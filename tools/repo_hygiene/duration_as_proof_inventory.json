@@ -2531,16 +2531,6 @@
     },
     {
       "path": "platform/qt/PlaybackAudioStartPolicy.h",
-      "anchor": "const double videoMs = frameMs ( frame , m_fps ) + ( sinceMs > 0.0 ? sinceMs : 0.0 ) ;",
-      "class": "value_fallback_select",
-      "clock": "qpc_stage_clock",
-      "justification": "PLAYBACK-STARTUP-WAIT-PREWARM-1 r2 StartEngine::sync: the video timeline position used for the printed offsets, with the same clamp as handoverContentMs; a value for the log line, never a run-proof.",
-      "lines": [
-        236
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackAudioStartPolicy.h",
       "anchor": "&& lastAppliedSec > 0.0",
       "class": "value_fallback_select",
       "clock": "qpc_stage_clock",
@@ -4127,6 +4117,286 @@
       "lines": [
         115,
         125
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( avSync . thresholdMs > 0.0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1: runAvSyncPresentCheck books a drift check only when the Controller measured one (thresholdMs is 0 for an ineligible, unanchored, inaudible or non-finite check and at least 45 ms otherwise). Selects whether a returned Decision carries a measurement; it is a config-derived threshold, never an elapsed time, and never decides whether a stage ran.",
+      "lines": [
+        21966
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_policy.cpp",
+      "anchor": "const bool oracle = lockMs + readMs <= 0 ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r12 test R12P27A1 (TIMING_SWEEP over a fake clock, no sleep): the final-outcome snapshot passes exactly when its read ended at or before the one deadline. A test oracle over synthetic offsets; it proves no stage ran.",
+      "lines": [
+        680
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_policy.cpp",
+      "anchor": "ASSERT_EQ ( offsetMs <= 0 , passed ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 test R11P26A1 (TIMING_SWEEP over a fake clock, no sleep): the final-outcome snapshot passes exactly when the post-lock clock is not past its one deadline. A test oracle over synthetic offsets; it proves no stage ran.",
+      "lines": [
+        653
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_policy.cpp",
+      "anchor": "ASSERT_EQ ( offsetMs <= 0 ? 1 : 0 , locks ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 test R11P26A1 (sol r12 key B3, fake clock, no sleep): a snapshot whose clock is already past its one deadline takes no gate hold and so tries no report lock. A test assertion over synthetic offsets; it proves no stage ran.",
+      "lines": [
+        659
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_policy.cpp",
+      "anchor": "ASSERT_EQ ( lockMs <= 0 ? 1 : 0 , reads ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r12 test R12P27A1: a lock taken past the synthetic deadline reads nothing (the r11 pass 26 A1 property kept). A test assertion over synthetic offsets; it proves no stage ran.",
+      "lines": [
+        682
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "return ( handOffMs > 0.0 && handOffMs <= nowMs ) ? handOffMs : nowMs ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r10 design machine (b) (sol pass 22 A4 on 5ae42410): presentAnchorMs anchors an applied audio sync at the present's hand-off stamp, falling back to the consumer clock for a stamp that is not positive or lies in the future. Picks which timestamp an anchor uses, never a proof that any stage ran.",
+      "lines": [
+        224
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "if ( ! std :: isfinite ( gapMs ) || ! ( gapMs > 0.0 ) ) return ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A4 on 2a06342c): Controller::noteGap drops a non-finite or non-positive present gap before it enters the render-latency floor ring (two presents on one stamp, or a stamp that went backwards). Input sanitation of a sample, never a proof that any stage ran.",
+      "lines": [
+        455
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_TRUE ( report . outLatencyMs > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): asserts the simulated held sink reported queued output ahead of the handover, so the next assertion (audibleFromMs = handoverMs + outLatencyMs) is not vacuous. A simulated-clock fixture over a pure policy; no stage runs.",
+      "lines": [
+        498
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , playback_av_sync :: thresholdMs ( 0.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R9: pins that thresholdMs returns 0 (ineligible) for an fps of 0. A pure arithmetic assertion on a policy function over a literal; no stage or clock runs.",
+      "lines": [
+        650
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , playback_av_sync :: thresholdMs ( - 24.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R9: pins that thresholdMs returns 0 (ineligible) for a negative fps. A pure arithmetic assertion on a policy function over a literal; no stage or clock runs.",
+      "lines": [
+        651
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , playback_av_sync :: thresholdMs ( std :: numeric_limits < double > :: infinity ( ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R9: pins that thresholdMs returns 0 (ineligible) for an infinite fps. A pure arithmetic assertion on a policy function over a literal; no stage or clock runs.",
+      "lines": [
+        652
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , playback_av_sync :: thresholdMs ( std :: numeric_limits < double > :: quiet_NaN ( ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R9: pins that thresholdMs returns 0 (ineligible) for a NaN fps. A pure arithmetic assertion on a policy function over a literal; no stage or clock runs.",
+      "lines": [
+        653
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "if ( firstCatchUpMs < 0.0 && at > flaggedMs ) firstCatchUpMs = at ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R11: -1 is the 'none found yet' sentinel while the row picks the first simulated catch-up after the flagged stall. A simulated-clock search over recorded fixture values; no stage runs.",
+      "lines": [
+        837
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( firstCatchUpMs > 0.0 , \"no catch-up after the stall\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 R11: asserts the simulated presenter recorded a catch-up after the stall (the -1 sentinel was replaced). A simulated-clock fixture assertion; no stage or clock runs.",
+      "lines": [
+        838
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , onTimeEngine . sync ( 100 , onTime . clock ) . contentLagMs , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R3P6A1: an on-time gate open on the simulated sink reports no lag (the control for the late-open rows above it). A simulated-clock fixture over a pure policy; no stage runs.",
+      "lines": [
+        655
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , longEngine . sync ( 0 , longTrack . clock ) . contentLagMs , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P9A1: the control for the drained-track row: a track with content left still reports its (zero) lag on the simulated sink. A simulated-clock fixture over a pure policy; no stage runs.",
+      "lines": [
+        954
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "if ( contentExhausted ( openedContentMs , sinceOpenMs , contentEndMs ) && ! ( servedMs - processedMs > 0.0 ) )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 fix iteration 1 (pass 10 A3): the lag probe reports NaN (unknown, the drift check stands down) only when the gate served the track to its end AND nothing served is still queued (served minus processed, a ring length); a value select of the reported lag, never a run-proof.",
+      "lines": [
+        409
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , report . contentLagMs , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P10A3: a short track whose served tail is still queued reports the on-time open's zero lag on the simulated sink (not NaN). A simulated-clock fixture over a pure policy; no stage runs.",
+      "lines": [
+        1013
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( measured . action == Action :: None && measured . thresholdMs == 0.0 , \"an unknown lag measures nothing on the same lap\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 R4P10A1: a NaN landed lag leaves a same-lap present unmeasured (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
+      "lines": [
+        1660
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( nan . action == Action :: None && nan . thresholdMs == 0.0 , \"a NaN lag measured\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R27: a NaN landed lag leaves the present unmeasured (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
+      "lines": [
+        1312
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( present . thresholdMs == 0.0 , \"an inaudible clock is never booked as a measured check\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R28: the Lap repair of an inaudible old-lap clock is not booked as a measured check (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). A pure-policy assertion; no stage or clock runs.",
+      "lines": [
+        1336
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "return delayMs >= 0.0 && delayMs <= kDeferredSampleSlackMs ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A3 on b881e24b, pass 7 A1): a deferred drift sample is used only when the GUI timer ran within kDeferredSampleSlackMs of the surface's paint report; otherwise the check is skipped. Selects whether a sample is measured, never whether a stage ran.",
+      "lines": [
+        155
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "if ( ! ( afterPaintMs >= 0.0 && afterPaintMs <= kHandOffAfterPaintSlackMs ) ) return false ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 fix iteration 1 (adversary pass 7 A6 on 86546806): a synchronous present's hand-off stamp is used only within kHandOffAfterPaintSlackMs of the surface's paint report (a GUI paused after the swap is not measured). Selects whether a drift sample is measured, never whether a stage ran.",
+      "lines": [
+        637
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( c . onPresent ( e , 103 , 103.0 , 1122.0 , 25.0 , 1120.0 ) . thresholdMs == 0.0 , \"shown before the audible window\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3: a pure-policy assertion that the drift check did not measure (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). No stage or clock runs.",
+      "lines": [
+        1375
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( early . action == Action :: None && early . thresholdMs == 0.0 , \"shown before the audible window\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3: a pure-policy assertion that the drift check did not measure (thresholdMs 0 is the policy's 'no measurement' value, not an elapsed time). No stage or clock runs.",
+      "lines": [
+        1458
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( g . onPresent ( e , 102 , 102.0 , 1085.0 , fps , 1082.0 ) . thresholdMs > 0.0 , \"shown inside it\" ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 R33: a pure-policy assertion that the check measured (thresholdMs is the configured threshold when measured, not an elapsed time). No stage or clock runs.",
+      "lines": [
+        1461
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "return clockLagMs > 0.0 ? clockLagMs : 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r7 (adversary pass 16 A4 on 80f4a523; was r5 pass 12 A2 and r3 pass 7 A3): clockBracketLagMs, the one fallback for a drained ring and for a sink that cannot report its served content: the clock reads around the gate open as the late-open lag, clamped at zero, used only inside kHandoverSlackMs (a wider bracket is NaN). A measured offset handed to the A/V policy, never a proof that a stage ran.",
+      "lines": [
+        427
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_av_sync_policy.cpp",
+      "anchor": "AV_CHECK ( again . driftMs >= again . thresholdMs && again . thresholdMs > 0.0 , \"drift=\" + fmt ( again . driftMs ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r5 R5G7a (Grok CoS G7): a pure-policy assertion that the check measured a drift at or past the threshold (thresholdMs is the configured threshold when measured, not an elapsed time). No stage or clock runs.",
+      "lines": [
+        1727
       ]
     },
     {

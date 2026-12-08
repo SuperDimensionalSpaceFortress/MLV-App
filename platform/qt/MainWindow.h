@@ -40,6 +40,7 @@
 #include "PlaybackFrameRange.h"
 #include "BadFramePlaybackPolicy.h"
 #include "PlaybackNativePaceGuard.h"
+#include "PlaybackAvSyncPolicy.h"
 #include "PlaybackDueWake.h"
 #include "PlaybackDueWakeSamples.h"
 #include "PlaybackPrepInFlightGate.h"
@@ -1322,6 +1323,28 @@ private:
     uint64_t m_playbackAudioSyncRequestCount = 0;
     uint64_t m_playbackAudioSyncAppliedCount = 0;
     uint64_t m_playbackAudioSyncSkippedCount = 0;
+    /* PLAYBACK-AV-SYNC-CONTINUOUS-1: continuous A/V drift correction while playing (PlaybackAvSyncPolicy.h). */
+    playback_av_sync::Controller m_avSync;
+    playback_av_sync::CatchUpLogCoalescer m_avSyncCatchUpLog;
+    uint64_t m_avSyncChecks = 0;
+    uint64_t m_avSyncCatchUps = 0;
+    double m_avSyncCatchUpFramesSum = 0.0;
+    uint64_t m_avSyncAudioResyncs = 0;
+    uint64_t m_avSyncSuppressed = 0;
+    double m_avSyncMaxAbsDriftMs = 0.0;   // since the smoke start (reset there)
+    double m_avSyncLastDriftMs = 0.0;
+    bool m_avSyncResyncRequested = false;   // a ResyncAudio is waiting for the consumer
+    playback_av_sync::Cause m_avSyncResyncCause = playback_av_sync::Cause::None;   // r4 (pass 9 A2): why it was asked for
+    playback_av_sync::Decision m_avSyncResyncDecision;   // r5 (G7): the request, logged where it is applied or refused
+    // the audio sync tickets A/V resyncs posted, each booked once its own outcome is known (r2, A2: more than one may be
+    // in flight when a re-open is slower than the resync interval)
+    std::vector<quint64> m_avSyncResyncAwaitTickets;
+    // r5 (G7; passes 13 A1 and 14 A1): each awaited resync's cause and apply time, booked against the rate limits when it lands
+    struct AvSyncResyncBooking { quint64 ticket; quint64 token; };   // r6: the Controller's booking, made at the apply
+    std::vector<AvSyncResyncBooking> m_avSyncResyncAwaitBookings;
+    playback_av_sync::ShownStamp m_avSyncShown;   // r2 (A5): the present's drift is read when the frame is shown
+    int m_avSyncDeferredFrame = -1;               // r2 (A5): the frame whose check waits for its paint
+    double m_lastPlaybackPresentEndStageTime = 0.0;   // r2 (A5): the end of the newest playback hand-off (seconds)
     /* PLAYBACK-HFR-CONFORM-DEFAULT-1: high-frame-rate clips play at a lower conform rate. */
     bool m_conformEnabled = playback_conform::kDefaultEnabled;
     // The persisted value. m_conformEnabled is the effective one (MLVAPP_PLAYBACK_CONFORM may override
@@ -1348,6 +1371,7 @@ private:
     quint64 m_conformPaintWaitEscapedSerial = 0;
     static void playbackPaintCreditSink( void *context, uint64_t serial );
     void notePlaybackSmokePainted( uint64_t serial );
+    void noteAvSyncPainted( uint64_t serial );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5)
     QPixmap grabGraphicsViewportOffscreen();
     int m_lastPlaybackAudioSyncFrame = -1;
     double m_lastPlaybackAudioSyncTime = 0.0;
@@ -1593,6 +1617,11 @@ private:
     uint64_t m_playbackSmokeStartAudioSyncRequests = 0;
     uint64_t m_playbackSmokeStartAudioSyncApplied = 0;
     uint64_t m_playbackSmokeStartAudioSyncSkipped = 0;
+    uint64_t m_playbackSmokeStartAvSyncChecks = 0;           // PLAYBACK-AV-SYNC-CONTINUOUS-1
+    uint64_t m_playbackSmokeStartAvSyncCatchUps = 0;
+    double m_playbackSmokeStartAvSyncCatchUpFrames = 0.0;
+    uint64_t m_playbackSmokeStartAvSyncAudioResyncs = 0;
+    uint64_t m_playbackSmokeStartAvSyncSuppressed = 0;
     double m_playbackSmokeStartTime = 0.0;
     double m_playbackSmokeLastPresentedTime = 0.0;
     double m_playbackSmokeFirstPresentMs = 0.0;
@@ -2422,6 +2451,16 @@ private:
     void setupPlaybackConformMenu( void );
     void noteConformStateBeforeChange( void );
     void forgetAppliedPlaybackAudioSync( void );
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's eligibility, read at the tick (catch-ups) and the present (resyncs)
+    playback_av_sync::Eligibility playbackAvSyncEligibility( void );
+    void noteAvSyncAction( const playback_av_sync::Decision &decision, int displayFrame, double nowMs, double appliedCatchUpFrames );
+    void runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs, double shownFromMs );   // r2 (A5), r3 (p7 A1/A6)
+    bool avSyncResyncWithdrawn( int displayFrame, double nowMs );                     // r4 (p9 A2)
+    void noteAvSyncResyncRefused( int displayFrame, double nowMs );                   // r5 (G7)
+    // r2 (A2); r11 (sol pass 25 A2): \a finals, when given, is the smoke end's final snapshot (one outcome per awaited ticket)
+    void settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals = nullptr );
+    void abandonAvSyncResyncAwait( void );                                            // r3 (pass 6 A6)
+    void refundAvSyncResyncBookings( void );                                          // r6 (G8)
     void applyPlaybackConformSettings( bool persist );
     void refreshPlaybackFpsStatus( void );
     double playbackPaceGuardFps( void );

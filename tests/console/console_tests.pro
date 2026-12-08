@@ -118,6 +118,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_texture_present_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_startup_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_start_policy.cpp \
+    $$REPO_ROOT/tests/console/test_playback_av_sync_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_start_engine.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_gate.cpp \
     $$REPO_ROOT/tests/console/test_playback_env_flags.cpp \
@@ -218,6 +219,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackStrideSampler.h \
     $$REPO_ROOT/platform/qt/PlaybackStartupSplit.h \
     $$REPO_ROOT/platform/qt/PlaybackAudioStartPolicy.h \
+    $$REPO_ROOT/platform/qt/PlaybackAvSyncPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackAudioGate.h \
     $$REPO_ROOT/platform/qt/PlaybackEnvFlags.h \
     $$REPO_ROOT/platform/qt/PlaybackAmazeOffloadPolicy.h \

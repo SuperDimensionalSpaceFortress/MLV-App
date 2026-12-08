@@ -259,6 +259,22 @@ static bool mlvappPlaybackAudioSyncLegacyRequested()
     return requested;
 }
 
+// PLAYBACK-AV-SYNC-CONTINUOUS-1: MLVAPP_PLAYBACK_AV_SYNC, read once ("0" off, "1" on everywhere, unset or anything else:
+// on interactively and off under automation pacing isolation, which is decided at run time, so the resolution itself
+// is playback_av_sync::enabledFor at the drift check). Null when unset.
+static const char *mlvappPlaybackAvSyncEnv()
+{
+    static const bool set = qEnvironmentVariableIsSet( "MLVAPP_PLAYBACK_AV_SYNC" );
+    static const QByteArray value = qgetenv( "MLVAPP_PLAYBACK_AV_SYNC" );
+    return set ? value.constData() : nullptr;
+}
+
+static bool mlvappPlaybackAvSyncEnabled( bool automationPacingIsolated )
+{
+    return playback_av_sync::enabledFor( mlvappPlaybackAvSyncEnv(), automationPacingIsolated,
+                                         mlvappPlaybackAudioSyncLegacyRequested() );
+}
+
 // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row B switch, read once: MLVAPP_PLAYBACK_ROUTE_PREWARM=0 (or false/off/no) never warms the
 // CUDA texture playback route while paused, so the first Play-present pays its one-time setup again. Default on.
 static bool mlvappPlaybackRoutePrewarmDisabled()
@@ -6225,6 +6241,15 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                   task.readyFrame.rawImage8Bytes,
                                   sourceImageBytes );
     bool framePresentedByViewport = false;
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 (sol adversary pass 24 A4 on 246b9232): the hand-off stamp is taken when a presenter returns
+    // true (a synchronous GL window has swapped by then) and at the pixmap swap, before the frame-slot release and the preview cache
+    // copy below; the A/V anchor reads it (m_lastPlaybackPresentEndStageTime), the end-of-present time only when nothing stamped.
+    double presentHandOffStageTime = 0.0;
+    auto notePresentHandOff = [&presentHandOffStageTime]( bool presented )
+    {
+        if( presented ) presentHandOffStageTime = mlv_stage_timing_now();
+        return presented;
+    };
     const size_t expectedAmazeTextureRawFloats =
         static_cast<size_t>( sourceWidth ) * static_cast<size_t>( sourceHeight );
     const bool gpuAmazeTexturePresentRequested =
@@ -6255,7 +6280,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         QString textureReason;
         QString textureRenderer;
         GpuAmazeDebayerBackendTiming textureTiming;
-        framePresentedByViewport =
+        framePresentedByViewport = notePresentHandOff(
             GpuDisplayViewport::presentAmazePostWbTexture(
                 ui->graphicsView,
                 m_pGraphicsItem,
@@ -6267,7 +6292,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 task.gpuPresentationOptions,
                 &textureReason,
                 &textureRenderer,
-                &textureTiming );
+                &textureTiming ) );
         readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_amaze_texture_present_active"),
             framePresentedByViewport );
@@ -6323,13 +6348,13 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 fallbackOk );
             if( fallbackOk )
             {
-                framePresentedByViewport =
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayViewport::presentRgb16( ui->graphicsView,
                                                       m_pGraphicsItem,
                                                       fallbackRgb16.data(),
                                                       sourceWidth,
                                                       sourceHeight,
-                                                      task.gpuPresentationOptions );
+                                                      task.gpuPresentationOptions ) );
                 readyFrame.usedGpuAmazeDebayer = framePresentedByViewport;
                 if( framePresentedByViewport ) readyFrame.usedGpuBilinearDebayer = false;   // r21 (Grok G1)
                 readyFrame.gpuAmazeFallbackReason =
@@ -6525,7 +6550,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         textureDisplaySourceHeight,
                         task.stretchX,
                         task.stretchY );
-                framePresentedByViewport =
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive(
                         task.gpuPlaybackReconTextureInputBayerFrame,
                         task.gpuPlaybackReconTextureInputBayerFrameSize,
@@ -6542,18 +6567,22 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         task.gpuPlaybackReconTextureRetainedDeviceHeight,
                         textureDisplaySize.width(),
                         textureDisplaySize.height(),
-                        task.requestSerial );
+                        task.requestSerial ) );
                 texturePresentSetupTiming =
                     GpuDisplayWindow::lastPresentSetupTimingIfActive();
                 texturePresentSetupTimingKnown = true;
                 m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();
                 m_lastPresentTailTimingKnown = true;
+                // r11 fix iteration 1 (sol pass 25 A3 on c85eced8): a paint-per-submit window can return well after its swap (warm-output
+                // verification on a reuse hit); its own swap-return stamp is the hand-off
+                if( framePresentedByViewport )
+                    presentHandOffStageTime = playback_av_sync::presentHandOffStageTime( presentHandOffStageTime, m_lastPresentTailTiming.swap_return_stage_time );
                 gpuPlaybackReconAmazeTexturePresentedByWindow =
                     framePresentedByViewport;
             }
             else
             {
-                framePresentedByViewport =
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayViewport::presentGpuPlaybackReconAmazePostWbTexture(
                         ui->graphicsView,
                         m_pGraphicsItem,
@@ -6569,7 +6598,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         noReadbackOutputValidationEnabled,
                         task.gpuPlaybackReconTextureRetainedDeviceBayer16,
                         task.gpuPlaybackReconTextureRetainedDeviceWidth,
-                        task.gpuPlaybackReconTextureRetainedDeviceHeight );
+                        task.gpuPlaybackReconTextureRetainedDeviceHeight ) );
                 texturePresentSetupTiming =
                     GpuDisplayViewport::lastPresentSetupTimingFor( ui->graphicsView );
                 texturePresentSetupTimingKnown = true;
@@ -6606,7 +6635,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             if( m_playbackSmokeActive && texturePresentSetupTimingKnown )
                 m_playbackSlipHistogram.noteUnreportedSetupBlock(
                     present_setup_reader::fromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );
-            framePresentedByViewport =
+            framePresentedByViewport = notePresentHandOff(
                 GpuDisplayViewport::presentGpuPlaybackReconTexture(
                     ui->graphicsView,
                     m_pGraphicsItem,
@@ -6615,7 +6644,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                     &gpuReconState,
                     task.gpuPresentationOptions,
                     &texturePresentReason,
-                    &texturePresentTiming );
+                    &texturePresentTiming ) );
             texturePresentSetupTiming =
                 GpuDisplayViewport::lastPresentSetupTimingFor( ui->graphicsView );
             texturePresentSetupTimingKnown = true;
@@ -6705,14 +6734,14 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             }
             if( fallbackOk )
             {
-                framePresentedByViewport =
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayViewport::presentRgb16(
                         ui->graphicsView,
                         m_pGraphicsItem,
                         fallbackRgb16.data(),
                         sourceWidth,
                         sourceHeight,
-                        task.gpuPresentationOptions );
+                        task.gpuPresentationOptions ) );
                 if( framePresentedByViewport )
                 {
                     texturePresentSource =
@@ -7401,13 +7430,13 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     if( !framePresentedByViewport && gpuPlaybackReconTextureReadbackCandidate )
     {
         const double texturePresentStart = mlv_stage_timing_now();
-        framePresentedByViewport =
+        framePresentedByViewport = notePresentHandOff(
             GpuDisplayViewport::presentBayer16( ui->graphicsView,
                                                 m_pGraphicsItem,
                                                 task.gpuPlaybackReconTextureBayerFrame,
                                                 sourceWidth,
                                                 sourceHeight,
-                                                task.gpuPresentationOptions );
+                                                task.gpuPresentationOptions ) );
         const double texturePresentMs =
             (mlv_stage_timing_now() - texturePresentStart) * 1000.0;
         if( framePresentedByViewport )
@@ -7473,12 +7502,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     if( !framePresentedByViewport && gpu16PreviewActive && rgb16DisplaySource
      && presentDisplayShaderRefusedStages.isEmpty() )
     {
-        framePresentedByViewport = GpuDisplayViewport::presentRgb16( ui->graphicsView,
+        framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentRgb16( ui->graphicsView,
                                                                     m_pGraphicsItem,
                                                                     rgb16DisplaySource,
                                                                     sourceWidth,
                                                                     sourceHeight,
-                                                                    task.gpuPresentationOptions );
+                                                                    task.gpuPresentationOptions ) );
     }
 
     prepRegionGpuMs = prepRegionElapsedMs( prepRegionGpuStartNs );
@@ -7662,10 +7691,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         GpuDisplayViewport::PresentationOptions presentationOptions = task.gpuPresentationOptions;
         presentationOptions.presentationSerial = task.requestSerial;
         const qint64 prepRegionImageViewportStartNs = prepRegionClock.nsecsElapsed();
-        imagePresentedByViewport = GpuDisplayViewport::presentImage( ui->graphicsView,
+        imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,
                                                                       m_pGraphicsItem,
                                                                       displayImage,
-                                                                      presentationOptions );
+                                                                      presentationOptions ) );
         prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );
     }
 
@@ -7728,6 +7757,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             pic.setDevicePixelRatio( devicePixelRatioF() );
         }
         m_pGraphicsItem->setPixmap( pic );
+        notePresentHandOff( true );   // r11 (pass 24 A4, pass 26 A2 sibling): the swap itself, before any other work and the slot release
         m_graphicsItemPresentedSerial = task.requestSerial;
         ui->graphicsView->notePixmapPresentSerial( static_cast<quint64>( task.requestSerial ) );   // r28: its paint is deferred
         prepRegionImageSetPixmapMs = prepRegionElapsedMs( prepRegionImageSetPixmapStartNs );
@@ -7818,6 +7848,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     }
 
     const double presentEndStageTime = mlv_stage_timing_now();
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): not the finish entry; r11 (pass 24 A4): the presenter's hand-off, not after the release
+    m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 ? presentHandOffStageTime : presentEndStageTime;
     m_lastDrawFrameReadyPresentMs = (presentEndStageTime - present_start) * 1000.0;
     if( m_playbackSmokeTimelineTelemetry )
     {
@@ -13916,6 +13948,8 @@ void MainWindow::playbackHandling(int timeDiff)
             else
             {
                 //Stop on last frame of clip
+                // r13 (pass r13 A1): the sync session is fenced before Play turns off (the toggle fences again)
+                m_pAudioPlayback->invalidateSyncSession();
                 ui->actionPlay->setChecked( false );
                 m_pAudioPlayback->stop(); //Stop audio immediately, that is faster on Linux
             }
@@ -13967,12 +14001,29 @@ void MainWindow::playbackHandling(int timeDiff)
                 const double dropFrameStart = playback_frame_range::dropFrameCorrectedStart(
                     m_newPosDropMode, ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), ui->actionLoop->isChecked(),
                     playbackConformActive() );
+                // PLAYBACK-AV-SYNC-CONTINUOUS-1: THIS tick decides the A/V catch-up (adversary A1 on 5a8f73b3: it is the tick
+                // that holds the credit a stall accrued; on drawFrameReady's early advance it runs before the ready frame's
+                // present) and only while it is itself eligible (A2). The frames join the request INSIDE the pace guard's
+                // grant, so the guard stays the ceiling, bounded to the tick's request limit (A7). Never under conform.
+                const double avSyncRequestFrames = playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff );
+                // r2 (adversary pass 4 A3 on 50f4cb3f): a start the frame-range fold corrects (a cut moved under the playhead)
+                // is re-synced below, so the anchor no longer describes this timeline: the tick is sync-pending
+                const bool avSyncStartCorrected = !( dropFrameStart == m_newPosDropMode );   // dropFrameCorrectedStart moved it
+                playback_av_sync::Eligibility avSyncTickEligibility = playbackAvSyncEligibility();
+                if( avSyncStartCorrected ) avSyncTickEligibility.syncPending = true;
+                // r2 (adversary pass 4 A4 on 50f4cb3f): a catch-up never carries the timeline across the Loop seam (or past
+                // the cut's end); only this tick's own request may wrap, and the wrap's resync then describes the new lap
+                const playback_av_sync::Decision avSyncTick = m_avSync.onTick(
+                    avSyncTickEligibility, dropFrameStart, paceNowMs,
+                    m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0,
+                    // r5 (adversary pass 11 A2): the catch-up is measured from where this tick's own request lands
+                    playback_frame_range::dropFrameLoopWrapAt( ui->spinBoxCutOut->value(), playbackConformActive() ) - dropFrameStart - avSyncRequestFrames, avSyncRequestFrames );
                 playback_frame_range::DropFrameTickResult dropFrameTick =   // r2: not const, for the paced hold's landing clamp
                     playback_frame_range::advanceDropFrameTick(
                         m_newPosDropMode,
                         playback_frame_range::conformDropFrameDelta(
                             dropFrameStart,
-                            m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), paceNowMs, playbackPaceGuardFps() ),
+                            m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),
                             playbackConformActive(), m_conformDropDebtFrames,
                             playback_frame_range::conformTargetShown(
                                 m_lastPresentedPlaybackFrame, conformDisplayedPlaybackFrame(), dropFrameStart,
@@ -14002,6 +14053,11 @@ void MainWindow::playbackHandling(int timeDiff)
                 // r7 (sol r6 on 9f3f5ebd): the present trace's advance, including whole laps that land back on the start
                 m_playbackTickAppliedFrames = grantedDropFrames;
                 m_newPosDropMode = dropFrameTick.position;
+                m_avSync.noteCatchUpApplied( m_newPosDropMode, paceNowMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1: a no-op unless this tick took one
+                // A5: the catch-up booked is the share the guard granted past this tick's own request
+                // (A6 on 2e678116: a rounding residue of the tick's own request is no catch-up)
+                noteAvSyncAction( avSyncTick, static_cast<int>( dropFrameStart ), paceNowMs,
+                                  playback_av_sync::appliedCatchUpFrames( grantedDropFrames, avSyncRequestFrames ) );
                 // PLAYBACK-CLIP-LENGTH-ENFORCE-3: the drop-frame engine's source-frame advance (dropped frames
                 // still advance the timeline; a wrap never counts). PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: from the
                 // corrected start (a fold or clamp of a stale start is not footage; the counter rebases there).
@@ -14054,6 +14110,7 @@ void MainWindow::playbackHandling(int timeDiff)
         m_newPosDropMode = ui->horizontalSliderPosition->value(); //track it also when playback is off
         m_playbackPaceGuard.reset();
         m_conformDropDebtFrames = 0.0;
+        m_avSync.clearAnchor();   // PLAYBACK-AV-SYNC-CONTINUOUS-1: no audio clock while not playing
         cancelPlaybackDueWake();   // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1: a wake is only due against this clock
     }
 }
@@ -14523,12 +14580,36 @@ void MainWindow::initGui( void )
     connect( ui->actionDropFrameMode,
              &QAction::toggled,
              this,
-             [this]( bool )
+             [this]( bool dropFrameOn )
              {
+                 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r15: pre-fence any in-flight audio sync before prep/label work when Drop Frame is turned off while playing
+                 if( !dropFrameOn && ui->actionPlay->isChecked() && m_pAudioPlayback )
+                     m_pAudioPlayback->invalidateSyncSession();
                  invalidatePlaybackPrepForDisplayChange(
                      "playback-drop-frame-mode-change" );
                  restartDropFrameRunCount( ui->actionPlay->isChecked(), true );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new run
                  updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: "DF on" / "DF off"
+                 // PLAYBACK-AV-SYNC-CONTINUOUS-1: audio only plays with Drop Frame on. Toggled off while playing, the audio
+                 // used to run on with nothing to resync it: it stops now. Toggled back on while playing, it restarts
+                 // exactly as Play starts it (the first present's consumer syncs it). Nothing changes while paused.
+                 if( !ui->actionPlay->isChecked() || !m_pAudioPlayback ) return;
+                 if( !dropFrameOn )
+                 {
+                     m_pAudioPlayback->stop();
+                     forgetAppliedPlaybackAudioSync();
+                 }
+                 else if( ui->actionAudioOutput->isChecked() && m_pMlvObject && doesMlvHaveAudio( m_pMlvObject ) )
+                 {
+                     requestPlaybackAudioSync();
+                     // r6 fix iteration 2 (pass 16 A3): the Play's start report keeps its FIRST audio start (only Play clears it)
+                     // A5 (2e678116): a present must come to apply it, even when the playhead holds one frame (a two-frame
+                     // Loop cut): the next draw bypasses the duplicate-frame suppression
+                     m_playbackRedrawAfterResize = true;
+                     m_frameChanged = true;
+                     if( playback_conform::audioSyncAllowed( playbackConformActive() )
+                      && !mlvappPlaybackAudioSyncLegacyRequested() )
+                         m_pAudioPlayback->prepare( ui->horizontalSliderPosition->value() );
+                 }
              } );
     // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): user input on the slider itself (whole wheel step, key, groove, drag)
     // restarts the run even when its value stays (no valueChanged). setValue never emits actionTriggered, so no engine move reaches this.
@@ -22162,6 +22243,9 @@ int MainWindow::effectivePlaybackAutoTargetFps( void )
 //rate cannot follow slowed-down picture); the saved actionAudioOutput is left untouched.
 void MainWindow::requestPlaybackAudioSync( void )
 {
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary pass 5 A5 on 09877b30): a sync asked for by anything else (a seek, a wrap)
+    // supersedes an A/V resync still waiting for the consumer, which then books it only if the A/V check asked last
+    m_avSyncResyncRequested = false;
     if( !playback_conform::audioSyncAllowed( playbackConformActive() ) ) return;
     m_tryToSyncAudio = true;
 }
@@ -22195,6 +22279,224 @@ void MainWindow::forgetAppliedPlaybackAudioSync( void )
 {
     m_lastPlaybackAudioSyncFrame = -1;
     m_lastPlaybackAudioSyncTime = 0.0;
+    m_avSync.clearAnchor();   // PLAYBACK-AV-SYNC-CONTINUOUS-1: the audio no longer runs from that anchor
+    m_avSyncResyncRequested = false;
+    // r2 (A2; pass 4 A1 on 50f4cb3f): a resync that already landed is booked now; one still pending stays awaited (its
+    // outcome is recorded in the commit that opened the gate, so a stop's invalidate never leaves a handover unrecorded)
+    settleAvSyncResyncAwait();
+    m_avSyncDeferredFrame = -1;   // r2 (A5): no check waits for a paint of a frame from that anchor
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's eligibility (PlaybackAvSyncPolicy.h), at the tick and at the present.
+playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
+{
+    playback_av_sync::Eligibility e;
+    e.enabled = mlvappPlaybackAvSyncEnabled( m_automationPacingIsolated );
+    e.playing = ui->actionPlay->isChecked();
+    e.audioOutput = ui->actionAudioOutput->isChecked();
+    e.dropFrame = ui->actionDropFrameMode->isChecked();
+    e.conformAllowsAudio = playback_conform::audioSyncAllowed( playbackConformActive() );
+    e.clipHasAudio = m_pMlvObject && doesMlvHaveAudio( m_pMlvObject );
+    e.syncPending = m_tryToSyncAudio;
+    e.fpsMatches = m_pMlvObject
+                && playback_av_sync::fpsMatchesFor( getPlaybackFramerate(), static_cast<double>( getMlvFramerate( m_pMlvObject ) ) );
+    // A4 (adversary on 5a8f73b3): the pace guard is the catch-up's ceiling only with a positive pace (unpaced: none)
+    e.paced = playbackPaceGuardFps() > 0.0;
+    // A3 (5a8f73b3) / A2 (2e678116): the LAST sync the GUI posted (the anchor being measured) was handed over by the
+    // audio thread: not merely the Play's first start, and never a failed, stale or dropped one (two atomics the audio
+    // thread publishes; neither the gate nor the sink is read here)
+    if( m_pAudioPlayback )
+    {
+        const quint64 postedSync = m_pAudioPlayback->lastPostedSyncTicket();
+        e.audioStarted = postedSync != 0 && m_pAudioPlayback->lastLandedSyncTicket() == postedSync;
+        // A6 (2a06342c): that sync's content is audible only after what was queued ahead of it (old output from before
+        // a seek) and only inside the clip's audio (the gate clamps a PCM track shorter than the clip to its end)
+        if( e.audioStarted )
+        {
+            const AudioPlayback::LandedSync landed = m_pAudioPlayback->landedSync();
+            if( landed.ticket == postedSync )
+            {
+                e.audibleFromMs = landed.audibleFromMs;
+                e.audioEndMs = landed.contentEndMs;
+                e.audioLagMs = landed.contentLagMs;   // r3 (pass 6 A1): a late gate open plays behind the anchor
+            }
+            else e.audioStarted = false;
+        }
+        // pass 4 A6 (50f4cb3f): an output device that failed while playing is no clock, whatever landed before
+        if( m_pAudioPlayback->sinkFailed() ) e.audioStarted = false;
+        // r3 fix iteration 2 (pass 8 A4): nor one that underran with content left since the landing (no PCM reached it)
+        if( m_pAudioPlayback->sinkStalled() ) e.audioStarted = false;
+    }
+    return e;
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A2 on 2a06342c): an A/V resync is booked by ITS OWN sync ticket once the audio
+// thread processed it (a failed one is never booked, whatever lands after it). Settled at every present, before a newer
+// resync is awaited, at the forget, and at the smoke end (a ticket landing after the last present is booked there).
+void MainWindow::settleAvSyncResyncAwait( const std::vector<playback_audio_start::SyncOutcomeLog::Outcome> *finals )
+{
+    if( m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback ) return;
+    const bool useFinals = finals && finals->size() == m_avSyncResyncAwaitTickets.size();   // r11 (pass 25 A2)
+    std::vector<quint64> stillPending;
+    for( std::size_t index = 0; index < m_avSyncResyncAwaitTickets.size(); ++index )
+    {
+        const quint64 ticket = m_avSyncResyncAwaitTickets[index];
+        const playback_audio_start::SyncOutcomeLog::Outcome outcome =
+            useFinals ? ( *finals )[index] : m_pAudioPlayback->syncOutcome( ticket );
+        if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Pending )
+        {
+            stillPending.push_back( ticket );
+            continue;
+        }
+        // r6 (G8, pass 15 A1): the rate limits booked at the apply run from the landing once its own ticket landed (seen here),
+        // and a ticket that failed refunds them once
+        for( auto booking = m_avSyncResyncAwaitBookings.begin(); booking != m_avSyncResyncAwaitBookings.end(); ++booking )
+        {
+            if( booking->ticket != ticket ) continue;
+            if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed )
+                m_avSync.landResync( booking->token, mlv_stage_timing_now() * 1000.0 );
+            else m_avSync.refundResync( booking->token );
+            m_avSyncResyncAwaitBookings.erase( booking );
+            break;
+        }
+        if( outcome == playback_audio_start::SyncOutcomeLog::Outcome::Landed ) ++m_avSyncAudioResyncs;
+        m_pAudioPlayback->releaseSyncOutcome( ticket );   // pass 5 A3: booked (or not) once; the watch ends
+    }
+    m_avSyncResyncAwaitTickets.swap( stillPending );
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (adversary pass 6 A6 on b881e24b): at a Play start, every resync an earlier Play left awaited
+// is released and never booked: its own summary already closed (it reported it as audio_resyncs_unsettled), and booking it
+// at this Play's first present would credit this Play with another one's resync.
+void MainWindow::abandonAvSyncResyncAwait( void )
+{
+    if( m_pAudioPlayback )
+        for( const quint64 ticket : m_avSyncResyncAwaitTickets ) m_pAudioPlayback->releaseSyncOutcome( ticket );
+    m_avSyncResyncAwaitTickets.clear();
+    refundAvSyncResyncBookings();   // r6 (G8): never landed in this Play: refunded once
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r6 (Grok CoS G8; HUB RULING 2026-12-05T15:4xZ): every resync still awaited is refunded exactly
+// once when a Play start abandons it (the earlier Play's stop invalidated its session, so its ticket can never land after this).
+// Fix iteration 2 (pass 17 A1): a timed-out barrier does NOT refund (that ticket may still land in the same Play).
+void MainWindow::refundAvSyncResyncBookings( void )
+{
+    for( const AvSyncResyncBooking &booking : m_avSyncResyncAwaitBookings ) m_avSync.refundResync( booking.token );
+    m_avSyncResyncAwaitBookings.clear();
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check of a shown frame (r2, A5 on 2a06342c: \a nowMs is when it was shown,
+// from finishPresentedFrame or from the paint a deferred surface reported). It asks only for audio resyncs.
+void MainWindow::runAvSyncPresentCheck( int displayFrame, double timelinePos, double nowMs, double shownFromMs )
+{
+    const double avSyncClipFps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
+    // r3 fix iteration 1 (pass 7 A1/A6): \a shownFromMs, the earliest the frame could have been shown, bounds the audible window
+    const playback_av_sync::Decision avSync = m_avSync.onPresent( playbackAvSyncEligibility(), displayFrame,
+                                                                  timelinePos, nowMs, avSyncClipFps, shownFromMs );
+    if( avSync.thresholdMs > 0.0 )   // measured: eligible, anchored, audible, finite
+    {
+        ++m_avSyncChecks;
+        m_avSyncLastDriftMs = avSync.driftMs;
+        if( std::fabs( avSync.driftMs ) > m_avSyncMaxAbsDriftMs ) m_avSyncMaxAbsDriftMs = std::fabs( avSync.driftMs );
+    }
+    // r5 (Grok CoS G7): a resync is logged where the consumer applies it (or as suppressed where it refuses or withdraws it)
+    if( avSync.action != playback_av_sync::Action::ResyncAudio ) noteAvSyncAction( avSync, displayFrame, nowMs, 0.0 );
+    if( avSync.action == playback_av_sync::Action::ResyncAudio )
+    {
+        m_avSyncResyncDecision = avSync;
+        requestPlaybackAudioSync();       // the consumer applies it (duplicate-sync memo) and re-anchors m_avSync
+        // booked by the consumer where it is applied (A5 on 5a8f73b3); pass 5 A5: set AFTER the request, which clears it,
+        // so a later seek's request clears it again and its sync is never booked as an A/V resync
+        m_avSyncResyncRequested = m_tryToSyncAudio;
+        m_avSyncResyncCause = avSync.cause;   // r4 (pass 9 A2): the consumer re-measures the drift for this cause
+    }
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 (adversary pass 9 A2 on 75194f5d): a drift-driven resync is applied at the next present,
+// which a deferred sample (the paint timer) and a frame held in rendering can put hundreds of ms after the measurement: the
+// drift of the frame the audio would be reset to is re-measured there, and a request it no longer calls for is withdrawn (the
+// next eligible tick or present measures afresh). This withdraws the pass 4 A2 DISTINGUISH.
+bool MainWindow::avSyncResyncWithdrawn( int displayFrame, double nowMs )
+{
+    const double fps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
+    return !m_avSync.resyncStillWanted( m_avSyncResyncCause, playbackAvSyncEligibility(), displayFrame, nowMs, fps );
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r5 (Grok CoS G7 on 0608c720): the consumer refused (memo) or withdrew the drift-driven resync:
+// booked and logged as suppressed, never as a resync. It booked no rate limit (m_avSync books those where a resync is applied).
+void MainWindow::noteAvSyncResyncRefused( int displayFrame, double nowMs )
+{
+    playback_av_sync::Decision refused = m_avSyncResyncDecision;
+    refused.action = playback_av_sync::Action::Suppressed;
+    noteAvSyncAction( refused, displayFrame, nowMs, 0.0 );
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A5 on 2a06342c): a surface painted \a serial; the deferred check of the frame
+// handed over under it runs once that paint is on screen.
+void MainWindow::noteAvSyncPainted( uint64_t serial )
+{
+    if( QThread::currentThread() != thread() ) return;
+    double paintReportMs = 0.0;
+    if( !m_avSyncShown.atPaint( serial, mlv_stage_timing_now() * 1000.0, &paintReportMs ) ) return;
+    const int frame = m_avSyncDeferredFrame;
+    m_avSyncDeferredFrame = -1;
+    if( frame < 0 ) return;
+    // pass 4 A5 (50f4cb3f): the report comes from inside the paint (paintGL before the GL swap, a widget paint before the
+    // backing-store flush): the frame is on screen once that paint event has returned, and is measured then (pass 5 A1:
+    // a frame that was shown is measured even when a newer one was handed over since). Only when the anchor moved in
+    // between is it dropped: its drift belonged to the old anchor. A GUI-thread zero timer, not a custom event (the
+    // app-play gate pins MainWindow's event-dispatch sites, tools/repo_hygiene/app_play_scan.py) nor a cross-thread
+    // queued delivery (test_look_assist_analysis_pump.cpp keeps their census).
+    // r3 (adversary pass 6 A3 on b881e24b, pass 5 A1's priority part): the frame was shown between the paint report and the
+    // timer, so the timer's sample is used only within kDeferredSampleSlackMs of the report (a GUI descheduled longer, or a
+    // timer queued behind other events, measures nothing); the frame counts as shown from the report (onPresent's window).
+    const double anchorMsAtPaint = m_avSync.anchorMs();
+    const int anchorFrameAtPaint = m_avSync.anchorFrame();
+    QTimer::singleShot( 0, this, [this, frame, anchorMsAtPaint, anchorFrameAtPaint, paintReportMs]()
+    {
+        if( m_avSync.anchorMs() != anchorMsAtPaint || m_avSync.anchorFrame() != anchorFrameAtPaint ) return;
+        const double sampleMs = mlv_stage_timing_now() * 1000.0;
+        // fix iteration 1 (pass 7 A1): only the delay filters here; onPresent applies the audible window to the report (after
+        // its Lap repair), so an old-lap anchor is repaired even when the paint came before its window
+        if( !playback_av_sync::deferredSampleUsable( paintReportMs, sampleMs ) ) return;
+        runAvSyncPresentCheck( frame, m_newPosDropMode, sampleMs, paintReportMs );
+    } );
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1: books and logs one decision (playback.av_sync). A catch-up is booked as the share the
+// guard granted past the tick's own request (A5): one the guard refused is no catch-up. A ResyncAudio is booked by the
+// consumer where it is applied (or refused by its memo).
+void MainWindow::noteAvSyncAction( const playback_av_sync::Decision &decision, int displayFrame, double nowMs,
+                                   double appliedCatchUpFrames )
+{
+    if( decision.action == playback_av_sync::Action::None ) return;
+    int coalesced = 1;
+    if( decision.action == playback_av_sync::Action::CatchUpVideo )
+    {
+        if( !( appliedCatchUpFrames > 0.0 ) ) return;
+        ++m_avSyncCatchUps;
+        m_avSyncCatchUpFramesSum += appliedCatchUpFrames;
+        if( !m_avSyncCatchUpLog.note( nowMs, &coalesced ) ) return;
+    }
+    else if( decision.action == playback_av_sync::Action::Suppressed )
+    {
+        ++m_avSyncSuppressed;
+    }
+    logInteractionEvent(
+        QStringLiteral("playback.av_sync"),
+        QStringLiteral("action=%1 cause=%2 drift_ms=%3 threshold_ms=%4 display_frame=%5 timeline=%6 anchor_frame=%7 "
+                       "catch_up_frames=%8 since_anchor_ms=%9 coalesced=%10")
+            .arg( QString::fromLatin1( playback_av_sync::actionName( decision.action ) ) )
+            .arg( QString::fromLatin1( playback_av_sync::causeName( decision.cause ) ) )
+            .arg( decision.driftMs, 0, 'f', 1 )
+            .arg( decision.thresholdMs, 0, 'f', 1 )
+            .arg( displayFrame )
+            .arg( static_cast<double>( m_newPosDropMode ), 0, 'f', 3 )
+            .arg( m_avSync.anchorFrame() )
+            .arg( appliedCatchUpFrames, 0, 'f', 3 )
+            .arg( nowMs - m_avSync.anchorMs(), 0, 'f', 0 )
+            .arg( coalesced ),
+        false );
 }
 
 //Playback > High Frame Rate Conform: enable, target rate and threshold, persisted under
@@ -24532,6 +24834,8 @@ void MainWindow::on_actionStop_triggered()
     }
     if( ui->actionPlay->isChecked() )
     {
+        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1): the sync session is fenced before Play turns off
+        if( m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
         ui->actionPlay->setChecked( false );
         on_actionPlay_triggered( false );
     }
@@ -25667,6 +25971,7 @@ void MainWindow::applyPlaybackScaleFactorOverride( int scaleFactor, bool persist
 
     if ( changed )
     {
+        m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );   // PLAYBACK-AV-SYNC-CONTINUOUS-1
         resetPlaybackQualityAutoRunState();
         const int newEffectiveScale = effectivePlaybackScaleFactorForRequest();
         logInteractionEvent(
@@ -25758,6 +26063,7 @@ void MainWindow::applyPlaybackQualityMode( int mode, bool persist, bool forceRef
 
     if ( changed )
     {
+        m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );   // PLAYBACK-AV-SYNC-CONTINUOUS-1
         /* Buffer size or HQ flag may have changed; cached frames are no
          * longer valid for the new mode. Existing scaleFactor changes
          * already invalidate the processed-frame cache via cache key,
@@ -28442,6 +28748,9 @@ void MainWindow::on_actionPlay_triggered(bool checked)
             .arg( bool01( m_frameChanged ) )
             .arg( bool01( m_frameStillDrawing ) ) );
 
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: Play on or off, the audio clock restarts (the first present's consumer re-anchors)
+    m_avSync.clearAnchor();
+
     if( checked && m_fileLoaded && m_pMlvObject )
     {
         normalizePlaybackCutRangeForLoadedClip( "triggered" );
@@ -28454,6 +28763,11 @@ void MainWindow::on_actionPlay_triggered(bool checked)
         m_playbackWrapRecorder.noteJumpToFirst();
         on_actionGoto_First_Frame_triggered();
     }
+
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r9 (sol adversary pass 21 A1 on 279b5dfc): every Play starts a new start-report epoch, whatever
+    // Audio Output and Drop Frame are now: a Drop Frame restart later in this Play posts under this Play's epoch. r10 (a-I3, sol pass
+    // 22 A1 on 5ae42410): BEFORE the no-audio return, so a Play of a clip with no audio reports none (never the previous Play's)
+    if( checked && m_pAudioPlayback ) m_pAudioPlayback->clearStartReport();
 
     //If no audio, we have nothing to do here
     if( !doesMlvHaveAudio( m_pMlvObject ) )
@@ -28475,7 +28789,7 @@ void MainWindow::on_actionPlay_triggered(bool checked)
     }
     else
     {
-        //Start Audio
+        //Start Audio (the start report was cleared above, before the no-audio return)
         if( ui->actionAudioOutput->isChecked() && playbackConformActive() )
         {
             statusBar()->showMessage( playback_conform::audioMutedStatusText(), 4000 );
@@ -28484,7 +28798,6 @@ void MainWindow::on_actionPlay_triggered(bool checked)
          && ui->actionDropFrameMode->isChecked() )
         {
             requestPlaybackAudioSync();
-            m_pAudioPlayback->clearStartReport();
             // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: open the device now, silently and off the GUI thread, while the
             // first frame renders; the first present only resumes it (finishPresentedFrame).
             // PLAYBACK-HFR-CONFORM-DEFAULT-1: not while conform mutes the audio (requestPlaybackAudioSync() left it off).
@@ -29036,6 +29349,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 {
     if( m_playbackSmokeActive )
         finishPlaybackSmokeTelemetry( "play-restart" );
+    abandonAvSyncResyncAwait();   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r3 (p6 A6): never booked to this Play
 
     ++m_playbackSmokeSessionId;
     if( m_playbackSmokeSessionId == 0 ) ++m_playbackSmokeSessionId;
@@ -29157,6 +29471,14 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAudioSyncRequests = m_playbackAudioSyncRequestCount;
     m_playbackSmokeStartAudioSyncApplied = m_playbackAudioSyncAppliedCount;
     m_playbackSmokeStartAudioSyncSkipped = m_playbackAudioSyncSkippedCount;
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: playback_smoke.av_sync reads deltas from here (the max and final drift restart here)
+    m_playbackSmokeStartAvSyncChecks = m_avSyncChecks;
+    m_playbackSmokeStartAvSyncCatchUps = m_avSyncCatchUps;
+    m_playbackSmokeStartAvSyncCatchUpFrames = m_avSyncCatchUpFramesSum;
+    m_playbackSmokeStartAvSyncAudioResyncs = m_avSyncAudioResyncs;
+    m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
+    m_avSyncMaxAbsDriftMs = 0.0;
+    m_avSyncLastDriftMs = 0.0;
     m_playbackSmokeStartTime = mlv_stage_timing_now();
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
     m_playbackSlipHistogram.reset( m_playbackSmokeStartPosition, getPlaybackFramerate() );
@@ -29537,7 +29859,10 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 // \a serial. The surfaces paint on the GUI thread; a report from any other thread is dropped, which only ever withholds a credit.
 void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial )
 {
-    if( context ) static_cast<MainWindow *>( context )->notePlaybackSmokePainted( serial );
+    if( !context ) return;
+    MainWindow *window = static_cast<MainWindow *>( context );
+    window->notePlaybackSmokePainted( serial );
+    window->noteAvSyncPainted( serial );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): a deferred drift check runs at its paint
 }
 
 void MainWindow::notePlaybackSmokePainted( uint64_t serial )
@@ -33787,6 +34112,33 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( avgSmokeMs( m_playbackSmokeProcessingCoreCreativeSaturationSumMs ), 0, 'f', 3 )
                .arg( avgSmokeMs( m_playbackSmokeProcessingCoreCreativeToningSumMs ), 0, 'f', 3 );
 
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift correction over the measured session, on its own line (deltas from
+    // the smoke start; the max and final drift restart there). r2 (A2): a resync landing after the last present is booked.
+    // r3 fix iteration 1 (pass 7 A5): first wait out a commit in progress, so a gate that already opened is booked here;
+    // fix iteration 2 (pass 8 A5): only when a resync is awaited (a commit holds only the gate open and its ticket note).
+    // r5 (adversary pass 12 A1 on 0608c720): a barrier that timed out leaves the awaited tickets unsettled (reported, never booked late)
+    // r6 fix iteration 2 (pass 17 A1 on aea4c4b9): a timed-out barrier refunds nothing (the worker may still open that gate);
+    // the bookings stay held until their own tickets settle, or the Play stops (clearAnchor)
+    // r11 fix iteration 1 (sol pass 25 A1/A2 on c85eced8): one deadline, and the outcomes read inside it (a final snapshot)
+    std::vector<playback_audio_start::SyncOutcomeLog::Outcome> avSyncFinalOutcomes;
+    const bool avSyncBarrierPassed = m_avSyncResyncAwaitTickets.empty() || !m_pAudioPlayback
+                                  || m_pAudioPlayback->finalSyncOutcomes( m_avSyncResyncAwaitTickets, &avSyncFinalOutcomes );
+    if( avSyncBarrierPassed ) settleAvSyncResyncAwait( &avSyncFinalOutcomes );
+    qInfo().noquote()
+        << QStringLiteral( "playback_smoke.av_sync enabled=%1 checks=%2 catch_ups=%3 catch_up_frames=%4 "
+                           "audio_resyncs=%5 suppressed=%6 max_abs_drift_ms=%7 final_drift_ms=%8"
+                           " audio_resyncs_unsettled=%9" )
+               .arg( bool01( mlvappPlaybackAvSyncEnabled( m_automationPacingIsolated ) ) )
+               .arg( static_cast<qulonglong>( m_avSyncChecks - m_playbackSmokeStartAvSyncChecks ) )
+               .arg( static_cast<qulonglong>( m_avSyncCatchUps - m_playbackSmokeStartAvSyncCatchUps ) )
+               .arg( m_avSyncCatchUpFramesSum - m_playbackSmokeStartAvSyncCatchUpFrames, 0, 'f', 3 )
+               .arg( static_cast<qulonglong>( m_avSyncAudioResyncs - m_playbackSmokeStartAvSyncAudioResyncs ) )
+               .arg( static_cast<qulonglong>( m_avSyncSuppressed - m_playbackSmokeStartAvSyncSuppressed ) )
+               .arg( m_avSyncMaxAbsDriftMs, 0, 'f', 1 )
+               .arg( m_avSyncLastDriftMs, 0, 'f', 1 )
+               // r3 (pass 6 A6): resyncs still pending after the settle above; the next Play releases them, never books them
+               .arg( static_cast<qulonglong>( m_avSyncResyncAwaitTickets.size() ) );
+
     /* Round-4 debt block: QString::arg place markers only go up to %99, so
      * the fields that used to sit at %100-%112 in the line above were
      * silently emitted as "%10"+"0"-style garbage. They live on their own
@@ -34748,6 +35100,9 @@ bool MainWindow::primePlaybackCacheOnPlayStart( void )
 //Play button toggled (by program)
 void MainWindow::on_actionPlay_toggled(bool checked)
 {
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the stop's sync-session fence is the FIRST thing the
+    // toggle does (no GUI work between Play turning off and it); a handover already past its check opens a fenced gate (silent)
+    if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
     invalidatePlaybackPrepForDisplayChange(
         checked ? "play-start" : "play-stop" );
     // r3 (adversary A2 on e7e5271e) / r4 (Dot B1, adversary A1 on 391464de and ebe2c4aa): the 8-bit pool
@@ -34818,6 +35173,9 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         m_playbackDisplayRequiredActive = false;
         // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row K: a kick still held ends with its Play
         endPlaybackGpuClockKick( "play_stop" );
+        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (sol r12 key B2 on 087255fa): the stop fenced the audio sync session (the toggle's first
+        // line) BEFORE the smoke end's barrier waits out a committed sync: a late-open retry it waits for is stale and opens no new PCM
+        // after Play was unchecked (Stop and the clip end both reach here first; on_actionPlay_triggered's stop() queues the silence)
         finishPlaybackSmokeTelemetry( "play-stop" );
         m_conformDropDebtFrames = 0.0;   // r30 (Dot D1): a stop clears it only after the conform line printed it (carried_debt)
         // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: selectDebayerAlgorithm and applyEffectiveDualIsoPlaybackSettings
@@ -37040,19 +37398,55 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         ( mlv_stage_timing_now() - scopeDispatchStart ) * 1000.0 );
     splitStep( playback_startup_split::StepScopes );
 
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check at this present, BEFORE the audio consumer below (a resync it
+    // asks for is applied in this very present). It measures the drift the viewer sees and asks only for audio resyncs:
+    // catch-ups are decided by the drop-frame tick itself (playbackHandling, m_avSync.onTick), because drawFrameReady's
+    // early advance ticks before this present (adversary A1 on 5a8f73b3). The audio clock is the wall-clock anchor the
+    // consumer's applied branch records: the audio thread's gate and sink are never read here.
+    {
+        // A3 (2e678116) / A2 (2a06342c): an A/V resync is booked once ITS OWN sync ticket handed its content over
+        settleAvSyncResyncAwait();
+        // A7 (2e678116) / A5 (2a06342c): the drift is read when this frame is SHOWN. A surface that paints later (the CPU
+        // pixmap item, the GL viewport, the GL window: a queued update) runs the check at that paint (noteAvSyncPainted);
+        // a frame already painted is read at its paint; one no surface reports at the end of its hand-off.
+        const quint64 avSyncSerial = m_lastDisplayedPlaybackSerial;
+        const bool avSyncPaintPending = avSyncSerial != 0
+            && ( GpuDisplayWindow::paintPendingForSerialIfActive( avSyncSerial )
+                 || GpuDisplayViewport::paintPendingForSerial( ui->graphicsView, avSyncSerial )
+                 || ui->graphicsView->pixmapPaintPendingForSerial( avSyncSerial ) );
+        double avSyncShownMs = 0.0;
+        double avSyncShownFromMs = 0.0;   // r3 fix iteration 1 (pass 7 A6): a synchronous stamp is bounded by its paint report
+        m_avSyncDeferredFrame = -1;
+        if( m_avSyncShown.atHandOff( avSyncSerial, avSyncPaintPending, m_lastPlaybackPresentEndStageTime * 1000.0,
+                                     &avSyncShownMs, &avSyncShownFromMs ) )
+            runAvSyncPresentCheck( static_cast<int>( displayFrame ), m_newPosDropMode, avSyncShownMs, avSyncShownFromMs );
+        else if( m_avSyncShown.deferred() )
+            m_avSyncDeferredFrame = static_cast<int>( displayFrame );
+    }
+
     const double overlay_start = mlv_stage_timing_now();
     if( m_tryToSyncAudio && m_pAudioPlayback && ui->actionAudioOutput->isChecked() && ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked()
      && playback_conform::audioSyncAllowed( playbackConformActive() ) )
     {
         m_tryToSyncAudio = false;
         ++m_playbackAudioSyncRequestCount;
+        const bool avSyncResync = m_avSyncResyncRequested;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (A5): booked here, where it lands
+        m_avSyncResyncRequested = false;
         const double syncNow = mlv_stage_timing_now();
-        const int syncFrame = m_newPosDropMode;
+        // r3 (pass 7 A2): the memo is the frame the audio is synced TO (held sink: the presented one, not the wrapped timeline)
+        const int syncFrame = mlvappPlaybackAudioSyncLegacyRequested() ? static_cast<int>( m_newPosDropMode )
+                                                                       : static_cast<int>( displayFrame );
         const bool duplicateRecentSync = playback_audio_start::isDuplicateSync( m_lastPlaybackAudioSyncFrame,
                                                                             m_lastPlaybackAudioSyncTime, syncFrame, syncNow );
         if( duplicateRecentSync )
         {
             ++m_playbackAudioSyncSkippedCount;
+            if( avSyncResync ) noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );   // the memo refused it
+        }
+        else if( avSyncResync && avSyncResyncWithdrawn( static_cast<int>( displayFrame ), syncNow * 1000.0 ) )
+        {
+            // r4 (pass 9 A2): its drift, re-measured at this frame, no longer calls for it; r5 (G7): logged as suppressed
+            noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );
         }
         else
         {
@@ -37060,6 +37454,9 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
             m_lastPlaybackAudioSyncTime = syncNow;
             ++m_playbackAudioSyncAppliedCount;
             m_playbackPresentTrace.noteAudioSync();
+            // r10 (b-I3, sol pass 22 A4 on 5ae42410): both routes anchor at (and the worker positions the content against) the
+            // time this frame was presented, its hand-off stamp; never the consumer's later clock
+            const double syncAnchorMs = playback_av_sync::presentAnchorMs( m_lastPlaybackPresentEndStageTime * 1000.0, syncNow * 1000.0 );
             if( mlvappPlaybackAudioSyncLegacyRequested() )
             {
                 const double audioStopStart = mlv_stage_timing_now();
@@ -37073,13 +37470,30 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                                                            ( audioPlayStart - audioJumpStart ) * 1000.0,
                                                            ( mlv_stage_timing_now() - audioPlayStart ) * 1000.0 );
                 m_pAudioPlayback->noteLegacyStart( syncFrame, static_cast<int>( displayFrame ) );
+                m_avSync.anchor( syncFrame, syncAnchorMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (the feature is off in legacy)
             }
             else
             {
                 // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: the audio thread hands the content to the held sink (resumed
                 // or re-opened first when needed) where the video will be when it is audible; this present is the
-                // anchor. The GUI thread never waits on it.
-                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), mlv_stage_timing_now() * 1000.0 );
+                // anchor (syncAnchorMs, its hand-off stamp). The GUI thread never waits on it.
+                // r7 (pass 16 A2): a resync's ticket is watched by the audio worker with its note (the GUI takes no report lock)
+                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
+                // r5 (Grok CoS G7): the resync line is logged here, where it is applied (before the anchor moves)
+                if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
+                // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
+                // thread hands it over); a resync it asked for is counted when that ticket lands (A3 on 2e678116). r6 (G8,
+                // HUB RULING 2026-12-05T15:4xZ): its rate limits are booked HERE, where it is applied, held while it is in
+                // flight, re-stamped to its landing by the settle (pass 15 A1), and refunded once if it never happens (its ticket
+                // failed or was dropped by a later seek's sync, barrier timed out, abandoned, stopped). Fix iteration 1 (pass 16 A1):
+                // a seek's sync applied here refunds nothing: a superseded ticket read Pending can still land; the settle decides
+                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
+                if( avSyncResync )
+                {
+                    settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
+                    m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );   // pass 5 A3: watched
+                    m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );
+                }
             }
         }
     }
@@ -37268,6 +37682,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                         decision.sharperHeadroomScaleAllowed;
                     if( effectiveQualityChanged )
                     {
+                        m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );   // PLAYBACK-AV-SYNC-CONTINUOUS-1
                         m_playbackQualityActiveScale = decision.scaleFactor;
                         m_playbackQualityActiveHq = decision.useHqMean23;
                         g_playbackQualityActiveHqMirror.store(
