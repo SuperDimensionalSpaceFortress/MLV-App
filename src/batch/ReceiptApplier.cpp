@@ -344,8 +344,10 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
     int finalWhite = applyWhite ? receiptRawWhite : getMlvWhiteLevel( mlvObject );
     if( applyWhite && explicitWhite )
     {
-        const double bl = applyBlack ? ( receiptRawBlackX10 / 10.0 )
-                                     : static_cast<double>( getMlvBlackLevel( mlvObject ) );
+        const double bl = applyBlack
+                        ? ( receiptRawBlackX10 / 10.0 )
+                        : std::max( static_cast<double>( getMlvBlackLevel( mlvObject ) ),
+                                    static_cast<double>( processingObject->black_level ) / blackScale );
         if( finalWhite <= bl + 1 ) finalWhite = static_cast<int>( bl + 1 );
         // Match raw_processing.c:5585's 0.993 white scaling and enforce white_level - black_level >= 2.0f
         // so stretch <= 32767.5 (zero divide-by-zero and zero INT_MAX LUT overflow across all 1..16-bit pairs).
