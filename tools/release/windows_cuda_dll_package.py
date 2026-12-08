@@ -160,7 +160,10 @@ SYSTEM_IMPORT_BASELINE: dict[str, frozenset[str]] = {
         WaitForThreadpoolTimerCallbacks WakeAllConditionVariable WakeConditionVariable
         WideCharToMultiByte
     """),
-    "api-ms-win-crt-convert-l1-1-0.dll": _symbols("atoi atol btowc strtod strtof"),
+    "api-ms-win-crt-convert-l1-1-0.dll": _symbols("""
+        atoi atol btowc strtod strtof strtol strtold strtoll strtoul strtoull wcstod wcstof wcstol
+        wcstold wcstoll wcstoul wcstoull
+    """),
     "api-ms-win-crt-environment-l1-1-0.dll": _symbols("_wgetcwd getenv"),
     "api-ms-win-crt-filesystem-l1-1-0.dll": _symbols("_lock_file _unlock_file _wchdir _wremove _wrename _wrmdir"),
     "api-ms-win-crt-heap-l1-1-0.dll": _symbols("_callnewh calloc free malloc realloc"),
@@ -198,15 +201,14 @@ def is_system_dll(name: str) -> bool:
     return lowered in SYSTEM_DLLS or lowered in SYSTEM_API_SETS
 
 
-def _check_system_symbols(dll: str, symbols: list[str], owner: str) -> None:
-    """Refuse a system import (normal, delay-load, or a forwarder target) outside the baseline."""
+def _unbaselined_system_symbols(dll: str, symbols: list[str], owner: str) -> list[str]:
+    """Return unbaselined ``dll!symbol`` descriptions; refuse ordinal system imports at once."""
     ordinals = [symbol for symbol in symbols if symbol.startswith("#")]
     if ordinals:
         raise PackageError("system-import-ordinal", f"{dll}!{', '.join(ordinals[:8])} imported by {owner} by ordinal: a system DLL's ordinals are not stable across Windows builds")
     known = SYSTEM_IMPORT_BASELINE.get(dll, frozenset())
     unbaselined = sorted(symbol for symbol in set(symbols) if symbol not in known)
-    if unbaselined:
-        raise PackageError("system-import-unbaselined", f"{', '.join(f'{dll}!{symbol}' for symbol in unbaselined[:8])} imported by {owner} is not in the Windows 10 baseline (SYSTEM_IMPORT_BASELINE)")
+    return [f"{dll}!{symbol} imported by {owner}" for symbol in unbaselined]
 
 
 def _u16(data: bytes, offset: int, what: str) -> int:
@@ -587,15 +589,29 @@ def _resolve_closure(root: PeImage, root_name: str, locate) -> tuple[list[tuple[
     entries: dict[str, tuple[dict[str, int], dict[int, int]]] = {}
     verified: set[tuple[str, str]] = set()
     edges: list[tuple[str, str, list[str], int]] = [(root_name, name, symbols, 0) for name, symbols in root.imports()]
+    unbaselined_all: list[str] = []
+
+    def raise_unbaselined_if_pending() -> None:
+        if unbaselined_all:
+            raise PackageError("system-import-unbaselined", f"{', '.join(unbaselined_all)} is not in the Windows 10 baseline (SYSTEM_IMPORT_BASELINE)")
+
     while edges:
         owner, name, symbols, depth = edges.pop(0)
         if depth > MAX_FORWARD_DEPTH:
+            raise_unbaselined_if_pending()
             raise PackageError("forwarder-loop", f"{name}!{','.join(symbols)} (via {owner}) is more than {MAX_FORWARD_DEPTH} forwarders deep")
         lowered = name.lower()
         if is_system_dll(lowered):
             system.add(lowered)
-            _check_system_symbols(lowered, symbols, owner)
+            if any(symbol.startswith("#") for symbol in symbols):
+                raise_unbaselined_if_pending()
+            missing = _unbaselined_system_symbols(lowered, symbols, owner)
+            if missing:
+                unbaselined_all.extend(missing[: 64 - len(unbaselined_all)])
+                if len(unbaselined_all) >= 64:
+                    raise_unbaselined_if_pending()
             continue
+        raise_unbaselined_if_pending()
         if lowered not in loaded:
             target = locate(lowered)
             if target is None:
@@ -616,6 +632,7 @@ def _resolve_closure(root: PeImage, root_name: str, locate) -> tuple[list[tuple[
             entries[lowered] = (image.export_entries(), image.export_ordinals())
         for dll, target_symbol, via in _imported_symbol_forwards(image, entries[lowered][0], entries[lowered][1], owner, todo):
             edges.append((f"{image.label} (forwarding {via})", dll, [target_symbol], depth + 1))
+    raise_unbaselined_if_pending()
     return found, system
 
 

@@ -815,6 +815,46 @@ class KeyR5SystemImportBaselineTests(_Tmp):
         self.put_backend([("api-ms-win-crt-string-l1-1-0.dll", ["_mlv_unbaselined_string_symbol"])])
         self.refused_with("system-import-unbaselined", "api-ms-win-crt-string-l1-1-0.dll!_mlv_unbaselined_string_symbol")
 
+    def test_r10_crt_convert_wcstod_wcstof_and_multi_dll_error_reporting(self) -> None:
+        convert_syms = ["strtol", "strtold", "strtoll", "strtoul", "strtoull", "wcstod", "wcstof", "wcstol", "wcstold", "wcstoll", "wcstoul", "wcstoull"]
+        self.put_backend([("api-ms-win-crt-convert-l1-1-0.dll", convert_syms)])
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], [])
+        self.put_backend([
+            ("api-ms-win-crt-convert-l1-1-0.dll", ["_mlv_unbaselined_convert_symbol"]),
+            ("KERNEL32.dll", ["_MlvUnbaselinedSecondDllSymbol"]),
+        ])
+        detail = self.refused("system-import-unbaselined").detail
+        self.assertIn("api-ms-win-crt-convert-l1-1-0.dll!_mlv_unbaselined_convert_symbol", detail)
+        self.assertIn("kernel32.dll!_MlvUnbaselinedSecondDllSymbol", detail)
+
+    def test_r10_fifo_precedence_and_64_entry_cap(self) -> None:
+        # Unbaselined before ordinal -> unbaselined wins
+        self.put_backend([("KERNEL32.dll", ["_MlvMissing"]), ("USER32.dll", ["#5"])])
+        self.refused_with("system-import-unbaselined", "kernel32.dll!_MlvMissing")
+        # Ordinal before unbaselined -> ordinal wins
+        self.put_backend([("USER32.dll", ["#5"]), ("KERNEL32.dll", ["_MlvMissing"])])
+        self.refused_with("system-import-ordinal", "user32.dll!#5")
+        # Unbaselined before unresolved dependency -> unbaselined wins
+        self.put_backend([("KERNEL32.dll", ["_MlvMissing"]), "absent_dep.dll"])
+        self.refused_with("system-import-unbaselined", "kernel32.dll!_MlvMissing")
+        # Unresolved dependency before unbaselined -> import-unresolved wins
+        self.put_backend(["absent_dep.dll", ("KERNEL32.dll", ["_MlvMissing"])])
+        self.refused_with("import-unresolved", "absent_dep.dll")
+        # >64 violations split across 2 consecutive system descriptors: cap=64 raises immediately before trailing edge
+        k32_syms = [f"_MlvA_{idx:02d}" for idx in range(40)]
+        nt_syms = [f"_MlvB_{idx:02d}" for idx in range(30)]
+        self.put_backend([("KERNEL32.dll", k32_syms), ("NTDLL.dll", nt_syms), ("USER32.dll", ["#5"]), "absent_after_cap.dll"])
+        classified: list[str] = []
+        real_is_system_dll = pkg.is_system_dll
+        with mock.patch.object(pkg, "is_system_dll", side_effect=lambda n: classified.append(n) or real_is_system_dll(n)):
+            detail = self.refused("system-import-unbaselined").detail
+        expected = [f"kernel32.dll!_MlvA_{idx:02d} imported by igpu_recon_cuda.dll" for idx in range(40)] + [
+            f"ntdll.dll!_MlvB_{idx:02d} imported by igpu_recon_cuda.dll" for idx in range(24)
+        ]
+        self.assertEqual(detail, f"{', '.join(expected)} is not in the Windows 10 baseline (SYSTEM_IMPORT_BASELINE)")
+        self.assertNotIn("_MlvB_24", detail)
+        self.assertEqual(classified, ["kernel32.dll", "ntdll.dll"])
+
 
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
 class BuildScriptCudaRootGuardTests(unittest.TestCase):
