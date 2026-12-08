@@ -833,8 +833,8 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
     }
     processingFreeClone( displayClone );
 
-    if( validSamples ) *validSamples = valid;
-    if( valid <= 0 ) return false;
+    if( validSamples ) *validSamples = valid > 0 ? valid : renderedCount;
+    if( renderedCount <= 0 ) return false;
 
     *out = lookAssistDisplayMeterAggregate( rendered, renderedCount );
     return true;
@@ -989,7 +989,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // It shapes the sliders only: the scene verdict and the white-balance decision below are the same for both.
     const LookAssistFlavorSelection flavorSelection = lookAssistSelectFlavor(
         lookAssistFlavorEnvironmentValue(), receipt->lookAssistFlavor(), QString() );
-    const LookAssistFlavor flavor = flavorSelection.flavor;
+    LookAssistFlavor flavor = flavorSelection.flavor;
     if( flavorSelection.unknownValue && !masterScenePass )
         BatchLogger::err( QStringLiteral(
             "[BATCH] WARNING LOOK_ASSIST unknown flavor '%1' from %2; using classic\n" )
@@ -1459,6 +1459,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
         safetyInput.useProcessedColorStats = useProcessedColorStats;
         safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
+        safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;
         safetyInput.chromaSmoothAutoApplied = chromaSmoothAutoApplied;
         safetyInput.baseTemperature = baseTemperature;
         safetyInput.baseTint = baseTint;
@@ -1527,14 +1528,16 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         {
             headlessSafetyFallback = true;
             restoreHeadlessLookAssistBaseline( receipt );
-            if( chromaSmoothAutoApplied )
-            {
-                const int chromaSmoothBefore = qBound( 0, receipt->lookAssistBaselineChromaSmooth(), 3 );
-                receipt->setChromaSmooth( chromaSmoothBefore );
-                llrpSetChromaSmoothMode( mlvObject, chromaSmoothBefore );
-                llrpResetFpmStatus( mlvObject );
-                llrpResetBpmStatus( mlvObject );
-            }
+            restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
+            const int targetChromaSmooth = qBound(
+                0,
+                chromaSmoothAutoApplied ? 1 : receipt->lookAssistBaselineChromaSmooth(),
+                3 );
+            receipt->setChromaSmooth( targetChromaSmooth );
+            llrpSetChromaSmoothMode( mlvObject, targetChromaSmooth );
+            llrpResetFpmStatus( mlvObject );
+            llrpResetBpmStatus( mlvObject );
+            flavor = LookAssistFlavor::Classic;
             receipt->setLookAssistFlavor( QStringLiteral("classic") );
             preset.exposure = receipt->exposure();
             finalTemperature = receipt->temperature() == -1 ? baseTemperature : receipt->temperature();

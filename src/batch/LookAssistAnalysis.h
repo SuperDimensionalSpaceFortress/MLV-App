@@ -1133,6 +1133,7 @@ struct LookAssistPostSafetyInput
     bool canAnalyzeProcessedColor = false;
     bool useProcessedColorStats = false;
     bool autoWhiteBalanceValid = false;
+    QString autoWhiteBalanceDecision = QStringLiteral("none");
     bool chromaSmoothAutoApplied = false;
     int baseTemperature = 6000;
     int baseTint = 0;

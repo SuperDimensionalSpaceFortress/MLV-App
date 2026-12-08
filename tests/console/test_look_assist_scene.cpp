@@ -5024,3 +5024,129 @@ TEST(LookAssistScene, WindowLitInteriorAppliesColorAnalysisExposureLiftStops)
     ASSERT_TRUE( check.applies );
     ASSERT_NEAR( 3.45, seenStops, 1e-6 );
 }
+
+TEST(LookAssistScene, AllBlackDisplayMeterPreservesZeroMedianAndVetoesManualLensDaylight)
+{
+    // r4 Fix #5: all-black (median == 0) rendered display frames keep median=0.0 (so preset exposure lift stays off),
+    // preserve rendered p95/p99/clip, and reach resolveLookAssistManualLensDaylight to trigger the dark-display veto.
+    LookAssistStats blackA;
+    blackA.median = 0.0; blackA.p95 = 2.0; blackA.p99 = 6.0; blackA.aboveVideoWhite = 0.0;
+    LookAssistStats blackB;
+    blackB.median = 0.0; blackB.p95 = 4.0; blackB.p99 = 11.0; blackB.aboveVideoWhite = 0.005;
+    LookAssistStats blackC;
+    blackC.median = 0.0; blackC.p95 = 3.0; blackC.p99 = 9.0; blackC.aboveVideoWhite = 0.001;
+    const LookAssistStats allBlack[3] = { blackA, blackB, blackC };
+
+    const LookAssistStats agg = lookAssistDisplayMeterAggregate( allBlack, 3 );
+    ASSERT_EQ( 0.0, agg.median );
+    ASSERT_EQ( 3.0, agg.p95 );
+    ASSERT_EQ( 9.0, agg.p99 );
+    ASSERT_NEAR( 0.001, agg.aboveVideoWhite, 1e-9 );
+
+    // Exposure preset ignores median==0 display meter (no spurious lift).
+    LookAssistStats raw = fixtureRawStats();
+    raw.median = 32.0; raw.p05 = 32.0; raw.p95 = 33.0; raw.p99 = 47.0; raw.dynamicRange = 1.0;
+    lookAssistSetSceneEv100( &raw, 100.0, 15608.0, 0.0, 1600.0 );
+    ASSERT_EQ( presetForLookAssistScene( LookAssistScene::Night, raw, nullptr, nullptr ).exposure,
+               presetForLookAssistScene( LookAssistScene::Night, raw, nullptr, &agg ).exposure );
+
+    // Manual-lens daylight corroboration receives the all-black meter and vetoes promotion
+    // (whereas with displayStats == nullptr the same lit processed stats would promote to Shade).
+    LookAssistStats proc;
+    proc.median = 88.0; proc.p05 = 14.0; proc.p95 = 185.0; proc.p99 = 215.0; proc.dynamicRange = 171.0; proc.midtoneFraction = 0.74; proc.clipLow = 0.05;
+    proc.balanceSamples = 3000; proc.balanceR = 90.0; proc.balanceG = 90.0; proc.balanceB = 90.0;
+    LookAssistWhiteBalanceRequest req;
+    req.stats = &raw;
+    req.scene = LookAssistScene::Night;
+    req.solvedOnProcessedPicture = true;
+    req.baseTemperature = 6000;
+    req.baseTint = 0;
+    LookAssistWhiteBalanceResolution wb;
+    wb.autoValid = true;
+    wb.candidateTemperature = 5600;
+    wb.solvedTemperature = 5600;
+    wb.temperature = 5600;
+    wb.tint = 0;
+    {
+        LookAssistStats rawNoDisplay = raw;
+        LookAssistScene sceneNoDisplay = LookAssistScene::Night;
+        LookAssistPreset presetNoDisplay = presetForLookAssistScene( sceneNoDisplay, rawNoDisplay, &proc, nullptr );
+        const LookAssistManualLensDaylightCheck withoutMeter =
+            resolveLookAssistManualLensDaylight( req, wb, &rawNoDisplay, &sceneNoDisplay, &presetNoDisplay, &proc, nullptr );
+        ASSERT_TRUE( withoutMeter.applies );
+        ASSERT_TRUE( sceneNoDisplay == LookAssistScene::Shade );
+    }
+    LookAssistScene scene = LookAssistScene::Night;
+    LookAssistPreset preset = presetForLookAssistScene( scene, raw, &proc, &agg );
+    const LookAssistManualLensDaylightCheck check =
+        resolveLookAssistManualLensDaylight( req, wb, &raw, &scene, &preset, &proc, &agg );
+    ASSERT_FALSE( check.applies );
+    ASSERT_EQ( std::string( "too-dark-for-daylight" ), check.reason.toStdString() );
+    ASSERT_TRUE( scene == LookAssistScene::Night );
+}
+
+TEST(LookAssistScene, RejectedUnstableFloorLiftedUnifiesAllThreePostSafetyCallers)
+{
+    // r4 Fix #4: evaluateLookAssistPostSafety / lookAssistResolvePostSafety unconditionally map
+    // (floorLiftedNight && !autoWhiteBalanceValid && autoWhiteBalanceDecision == "rejected-unstable")
+    // to rejected-unstable-floor-lifted + RevertBaseline across sync, async, and headless.
+    LookAssistPostSafetyInput in;
+    in.floorLiftedNight = true;
+    in.canAnalyzeProcessedColor = true;
+    in.useProcessedColorStats = true;
+    in.autoWhiteBalanceValid = false;
+    in.autoWhiteBalanceDecision = QStringLiteral("rejected-unstable");
+    in.postStatsValid = true;
+    in.postStats.median = 60.0;
+    in.postStats.balanceR = 60.0; in.postStats.balanceG = 60.0; in.postStats.balanceB = 60.0;
+    in.postStats.balanceSamples = 2000;
+
+    const LookAssistPostSafetyDecision d = evaluateLookAssistPostSafety( in, 220, 0 );
+    ASSERT_EQ( std::string( "rejected-unstable-floor-lifted" ), d.warning.toStdString() );
+    ASSERT_TRUE( d.action == LookAssistSafetyAction::RevertBaseline );
+
+    int retreatCalls = 0;
+    const LookAssistPostSafetyOutcome out = lookAssistResolvePostSafety(
+        in, 220, 0,
+        [&]( int exp ) { ++retreatCalls; return exp; },
+        [&]() { ++retreatCalls; return LookAssistRetreatMeasurement(); } );
+    ASSERT_TRUE( out.finalAction == LookAssistSafetyAction::RevertBaseline );
+    ASSERT_EQ( std::string( "rejected-unstable-floor-lifted" ), out.finalWarning.toStdString() );
+    ASSERT_EQ( 0, retreatCalls );
+
+    // Promoted Shade (floorLiftedNight == false) does NOT fire rejected-unstable-floor-lifted.
+    in.floorLiftedNight = false;
+    const LookAssistPostSafetyDecision promoted = evaluateLookAssistPostSafety( in, 220, 0 );
+    ASSERT_EQ( std::string( "none" ), promoted.warning.toStdString() );
+    ASSERT_TRUE( promoted.action == LookAssistSafetyAction::Keep );
+}
+
+TEST(LookAssistScene, AsyncAndHeadlessPostSafetyCallerWiringParity)
+{
+    // r4 Fixes #1-#5 caller wiring checks: headless RevertBaseline restores raw levels + preserves safe chromaSmooth +
+    // logs classic; async measures & evaluates using r.canAnalyzeProcessedColor; display meter accepts renderedCount > 0.
+    const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_FALSE( applier.isEmpty() );
+    ASSERT_FALSE( window.isEmpty() );
+
+    // Fix #1: headless RevertBaseline parity
+    const int revertAt = applier.indexOf( QStringLiteral("else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )") );
+    ASSERT_TRUE( revertAt > 0 );
+    const QString revertBlock = applier.mid( revertAt, 900 );
+    ASSERT_TRUE( revertBlock.contains( QStringLiteral("restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );") ) );
+    ASSERT_TRUE( revertBlock.contains( QStringLiteral("chromaSmoothAutoApplied ? 1 : receipt->lookAssistBaselineChromaSmooth()") ) );
+    ASSERT_TRUE( revertBlock.contains( QStringLiteral("flavor = LookAssistFlavor::Classic;") ) );
+
+    // Fix #2 & #3: async landing uses r.canAnalyzeProcessedColor for both post render and post safety
+    ASSERT_TRUE( window.contains( QStringLiteral("if( r.canAnalyzeProcessedColor && r.colorWidth > 0 && r.colorHeight > 0 )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("const bool asyncCanAnalyzeProcessedColor =\n                    r.canAnalyzeProcessedColor;") ) );
+
+    // Fix #4: all three paths feed autoWhiteBalanceDecision into LookAssistPostSafetyInput
+    ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("asyncSafetyInput.autoWhiteBalanceDecision = r.autoWhiteBalanceDecision;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;") ) );
+
+    // Fix #5: display meter returns rendered all-black readings whenever renderedCount > 0
+    ASSERT_TRUE( applier.contains( QStringLiteral("if( renderedCount <= 0 ) return false;") ) );
+}

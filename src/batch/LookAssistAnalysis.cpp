@@ -400,11 +400,13 @@ LookAssistStats lookAssistDisplayMeterAggregate( const LookAssistStats *rendered
     LookAssistStats result;
     if( !rendered || count <= 0 ) return result;
     count = qMin( count, 3 );
-    double median[3], p95[3], p99[3], readClip[3], renderedClip[3];
+    double median[3], p95[3], p99[3], readClip[3], renderedClip[3], renderedP95[3], renderedP99[3];
     int readCount = 0;
     for( int i = 0; i < count; ++i )
     {
         renderedClip[i] = rendered[i].aboveVideoWhite;
+        renderedP95[i] = rendered[i].p95;
+        renderedP99[i] = rendered[i].p99;
         if( !( rendered[i].median > 0.0 ) ) continue;   // black: rendered, not read
         median[readCount] = rendered[i].median;
         p95[readCount] = rendered[i].p95;
@@ -412,12 +414,24 @@ LookAssistStats lookAssistDisplayMeterAggregate( const LookAssistStats *rendered
         readClip[readCount] = rendered[i].aboveVideoWhite;
         ++readCount;
     }
-    if( readCount <= 0 ) return result;
+    std::sort( renderedClip, renderedClip + count );
+    if( readCount <= 0 )
+    {
+        // All rendered samples had median == 0 (all-black / dark frames): keep median=0.0 so exposure-lift paths
+        // never lift from it, while preserving rendered p95/p99/clip so dark-display vetoes see the real reading.
+        std::sort( renderedP95, renderedP95 + count );
+        std::sort( renderedP99, renderedP99 + count );
+        result.median = 0.0;
+        result.p05 = 0.0;
+        result.p95 = renderedP95[count / 2];
+        result.p99 = renderedP99[count / 2];
+        result.aboveVideoWhite = renderedClip[count / 2];
+        return result;
+    }
     std::sort( median, median + readCount );
     std::sort( p95, p95 + readCount );
     std::sort( p99, p99 + readCount );
     std::sort( readClip, readClip + readCount );
-    std::sort( renderedClip, renderedClip + count );
     result.median = median[readCount / 2];
     result.p95 = p95[readCount / 2];
     result.p99 = p99[readCount / 2];
@@ -2878,35 +2892,44 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                               ? input.postStats.balanceG
                                 - ( ( input.postStats.balanceR + input.postStats.balanceB ) * 0.5 )
                               : 0.0;
-    decision.warning = lookAssistColorCastWarning( input.postStatsValid,
-                                                   input.postStats,
-                                                   decision.visibleGreenAxis,
-                                                   input.finalTemperature,
-                                                   shownBlueAmberAxis );
-    if( decision.warning == QStringLiteral("none")
-     && lookAssistProcessedFloorLiftedAwbRisk( input.floorLiftedNight,
-                                               input.useProcessedColorStats,
-                                               input.autoWhiteBalanceValid,
-                                               input.baseTemperature,
-                                               input.baseTint,
-                                               input.finalTemperature,
-                                               input.finalTint,
-                                               input.postStatsValid,
-                                               input.postStats,
-                                               decision.visibleGreenAxis ) )
+    if( input.floorLiftedNight
+     && !input.autoWhiteBalanceValid
+     && input.autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") )
     {
-        decision.warning = QStringLiteral("processed-floor-lifted-awb-risk");
+        decision.warning = QStringLiteral("rejected-unstable-floor-lifted");
     }
-    else if( decision.warning == QStringLiteral("none")
-          && input.floorLiftedNight
-          && input.canAnalyzeProcessedColor
-          && !input.postStatsValid
-          && input.chromaSmoothAutoApplied
-          && input.originalRawWhite > 0
-          && input.rawWhite > 0
-          && input.rawWhite <= input.originalRawWhite )
+    else
     {
-        decision.warning = QStringLiteral("processed-floor-lifted-post-invalid");
+        decision.warning = lookAssistColorCastWarning( input.postStatsValid,
+                                                       input.postStats,
+                                                       decision.visibleGreenAxis,
+                                                       input.finalTemperature,
+                                                       shownBlueAmberAxis );
+        if( decision.warning == QStringLiteral("none")
+         && lookAssistProcessedFloorLiftedAwbRisk( input.floorLiftedNight,
+                                                   input.useProcessedColorStats,
+                                                   input.autoWhiteBalanceValid,
+                                                   input.baseTemperature,
+                                                   input.baseTint,
+                                                   input.finalTemperature,
+                                                   input.finalTint,
+                                                   input.postStatsValid,
+                                                   input.postStats,
+                                                   decision.visibleGreenAxis ) )
+        {
+            decision.warning = QStringLiteral("processed-floor-lifted-awb-risk");
+        }
+        else if( decision.warning == QStringLiteral("none")
+              && input.floorLiftedNight
+              && input.canAnalyzeProcessedColor
+              && !input.postStatsValid
+              && input.chromaSmoothAutoApplied
+              && input.originalRawWhite > 0
+              && input.rawWhite > 0
+              && input.rawWhite <= input.originalRawWhite )
+        {
+            decision.warning = QStringLiteral("processed-floor-lifted-post-invalid");
+        }
     }
     decision.action = lookAssistSafetyAction( decision.warning,
                                               input.postStatsValid ? input.postStats.greenArtifactRatio : 0.0,

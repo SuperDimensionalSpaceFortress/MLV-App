@@ -19169,6 +19169,7 @@ struct LookAssistAsyncResult
     LookAssistStats processedColorStats;
     LookAssistStats postColorStats;
     bool   floorLifted              = false;
+    bool   canAnalyzeProcessedColor = false;
     bool   useProcessedColorStats    = false;
     bool   postColorStatsValid       = false;
     QString scene;
@@ -19855,6 +19856,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         LookAssistScene sceneCopy = scene;
         LookAssistFlavor flavorCopy = flavor;
         bool floorLiftedCopy = floorLiftedNightThumbnail;
+        bool canAnalyzeProcessedColorCopy = canAnalyzeProcessedColor;
         int widthCopy = width;
         int heightCopy = height;
         int downscaleFactorCopy = downscaleFactor;
@@ -19895,6 +19897,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                      sceneCopy,
                      flavorCopy,
                      floorLiftedCopy,
+                     canAnalyzeProcessedColorCopy,
                      widthCopy,
                      heightCopy,
                      downscaleFactorCopy,
@@ -19939,6 +19942,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             r.stats                = statsCopy;
             r.processedColorStats  = processedColorStatsCopy;
             r.floorLifted          = floorLiftedCopy;
+            r.canAnalyzeProcessedColor = canAnalyzeProcessedColorCopy;
             r.useProcessedColorStats = useProcessedColorStatsCopy;
             r.scene                = lookAssistSceneName( sceneCopy );
             r.flavorName           = lookAssistFlavorName( flavorCopy );
@@ -20129,7 +20133,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 postVisibleGreenAxis,
                 temperature,
                 postBlueAmberAxis );
-            if( lookAssistProcessedFloorLiftedAwbRisk(
+            if( floorLiftedCopy
+             && !autoWhiteBalanceValid
+             && autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") )
+            {
+                r.colorCastWarning = QStringLiteral("rejected-unstable-floor-lifted");
+            }
+            else if( lookAssistProcessedFloorLiftedAwbRisk(
                     floorLiftedCopy,
                     useProcessedColorStatsCopy,
                     autoWhiteBalanceValid,
@@ -20142,12 +20152,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     0.0 ) )
             {
                 r.colorCastWarning = QStringLiteral("processed-floor-lifted-awb-risk");
-            }
-            else if( floorLiftedCopy
-             && !autoWhiteBalanceValid
-             && autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") )
-            {
-                r.colorCastWarning = QStringLiteral("rejected-unstable-floor-lifted");
             }
 
             // Fill result
@@ -20282,21 +20286,17 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lookLabelAppliedCloneLookAssist = false;   // activeReceipt's live switch decides
                 };
 
-                // Async has only pre-apply PROXY color stats here. The
-                // processed-floor-lifted-awb-risk guard fires on those proxy
-                // stats and was hard-restoring the whole look (exposure + WB)
-                // to baseline BEFORE the real image was ever measured -- which
-                // made Look Assist inert on bright dual-ISO clips whose black
-                // floor is lifted by blending (the analysis thumbnail mis-reads
-                // as "night"). Defer that one proxy guard to the real
-                // post-apply re-measurement below, matching the synchronous
-                // path: a genuine over-correction still restores there because
-                // it shows up in the measured image. Other semantic guards
-                // (e.g. rejected-unstable-floor-lifted) still hard-restore now.
-                const bool deferProxyFloorLiftedAwbRisk =
+                // Async has only pre-apply PROXY color stats here. Defer every
+                // measured color-cast / floor-lifted proxy warning to the real
+                // post-apply re-measurement + lookAssistResolvePostSafety below,
+                // matching the synchronous and headless paths 100%. Only the
+                // semantic hard stop (rejected-unstable-floor-lifted, which
+                // evaluateLookAssistPostSafety also maps unconditionally to
+                // RevertBaseline) short-circuits before applying sliders.
+                const bool hardPreApplyStop =
                     r.colorCastWarning
-                        == QStringLiteral("processed-floor-lifted-awb-risk");
-                if( !deferProxyFloorLiftedAwbRisk
+                        == QStringLiteral("rejected-unstable-floor-lifted");
+                if( hardPreApplyStop
                  && lookAssistColorCastShouldFailClosed( r.colorCastWarning,
                                                          r.postGreenArtifactRatio,
                                                          r.postGreenArtifactMeanAxis,
@@ -20368,7 +20368,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 double asyncPostGreenArtifactRatio = r.postGreenArtifactRatio;
                 double asyncPostGreenArtifactMeanAxis = r.postGreenArtifactMeanAxis;
                 QString asyncSafetyWarning = r.colorCastWarning;
-                if( r.useProcessedColorStats && r.colorWidth > 0 && r.colorHeight > 0 )
+                if( r.canAnalyzeProcessedColor && r.colorWidth > 0 && r.colorHeight > 0 )
                 {
                     QByteArray asyncPostProcessedThumbnail;
                     asyncPostProcessedThumbnail.resize( r.colorWidth * r.colorHeight * 3 );
@@ -20461,7 +20461,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 const int asyncOriginalRawWhite =
                     m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
                 const bool asyncCanAnalyzeProcessedColor =
-                    r.floorLifted && r.colorWidth > 0 && r.colorHeight > 0;
+                    r.canAnalyzeProcessedColor;
                 if( lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
                         r.floorLifted,
                         asyncCanAnalyzeProcessedColor,
@@ -20506,6 +20506,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 asyncSafetyInput.canAnalyzeProcessedColor = asyncCanAnalyzeProcessedColor;
                 asyncSafetyInput.useProcessedColorStats = r.useProcessedColorStats;
                 asyncSafetyInput.autoWhiteBalanceValid = r.autoWhiteBalanceValid;
+                asyncSafetyInput.autoWhiteBalanceDecision = r.autoWhiteBalanceDecision;
                 asyncSafetyInput.chromaSmoothAutoApplied = r.chromaSmoothAutoApplied;
                 asyncSafetyInput.baseTemperature = r.baseTemperature;
                 asyncSafetyInput.baseTint = r.baseTint;
@@ -20519,17 +20520,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                 ? activeReceipt->lookAssistBaselineExposure()
                                                 : r.preset.exposure;
                 const int asyncMinBalanceSamples = qMax( 32, ( r.colorWidth * r.colorHeight ) / 100 );
-                const bool asyncHardProxyWarning =
-                    asyncSafetyWarning == QStringLiteral("rejected-unstable-floor-lifted");
-                LookAssistPostSafetyOutcome asyncSafetyOutcome;
-                if( asyncHardProxyWarning )
-                {
-                    asyncSafetyOutcome.finalAction = LookAssistSafetyAction::RevertBaseline;
-                    asyncSafetyOutcome.finalWarning = asyncSafetyWarning;
-                }
-                else
-                {
-                    asyncSafetyOutcome = lookAssistResolvePostSafety(
+                const LookAssistPostSafetyOutcome asyncSafetyOutcome = lookAssistResolvePostSafety(
                         asyncSafetyInput,
                         r.preset.exposure,
                         asyncBaselineExposure,
@@ -20596,7 +20587,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                             }
                             return m;
                         } );
-                }
                 if( asyncSafetyOutcome.finalAction == LookAssistSafetyAction::Keep && asyncSafetyOutcome.retreated )
                 {
                     const LookAssistStats &kept = asyncSafetyOutcome.retreat.shown.stats;
@@ -21497,6 +21487,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
         safetyInput.useProcessedColorStats = useProcessedColorStats;
         safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
+        safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;
         safetyInput.chromaSmoothAutoApplied = m_lastLookAssistChromaSmoothAutoApplied;
         safetyInput.baseTemperature = baseTemperature;
         safetyInput.baseTint = baseTint;
