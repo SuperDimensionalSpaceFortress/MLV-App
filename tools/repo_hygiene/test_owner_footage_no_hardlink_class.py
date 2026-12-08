@@ -79,6 +79,12 @@ HARD_LINK_ALLOWED = {
         "temp file THIS call just created (mkstemp, beside the output, holding only the record's own JSON) "
         "onto the output name, then the temp name is unlinked. It operates only on the ledger record under "
         ".claude-state; it never reads, names or is handed a footage path.",
+    "tools/release/windows_cuda_dll_package.py":
+        "release-packaging validator. The only hit is the text of SYSTEM_IMPORT_BASELINE, a table of "
+        "Windows API NAMES that the MSVC runtime redistributables import (msvcp140.dll imports kernel32's "
+        "CreateHardLinkW for std::filesystem::create_hard_link), read as data to judge a DLL's imports. "
+        "It calls nothing, creates no link and is never handed a footage path; "
+        "test_the_cuda_package_validator_names_the_api_only_inside_its_symbol_table pins that.",
 }
 
 
@@ -148,35 +154,100 @@ def _tool_sources() -> list[Path]:
     return found
 
 
+def _subscript_slice_value(node: ast.Subscript):
+    sl = node.slice
+    return sl.value if isinstance(sl, ast.Index) else sl
+
+
+def _python_hard_link_hits(text: str) -> list[tuple[int, str]] | None:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if name in HARD_LINK_PY_ATTRIBUTES:
+                hits.append((node.lineno, ast.unparse(node)))
+            # getattr(os, "link") and friends
+            if name == "getattr" and any(
+                    isinstance(arg, ast.Constant) and arg.value in HARD_LINK_PY_ATTRIBUTES for arg in node.args):
+                hits.append((node.lineno, ast.unparse(node)))
+        if isinstance(node, ast.Subscript):
+            sl = _subscript_slice_value(node)
+            if isinstance(sl, ast.Constant) and sl.value in HARD_LINK_PY_ATTRIBUTES:
+                hits.append((node.lineno, ast.unparse(node)))
+        # `os.link` passed as a reference (shutil.copytree(copy_function=os.link))
+        if (isinstance(node, ast.Attribute) and node.attr in HARD_LINK_PY_ATTRIBUTES
+                and isinstance(node.value, ast.Name) and node.value.id in {"os", "pathlib", "ctypes", "kernel32"}):
+            hits.append((node.lineno, ast.unparse(node)))
+        # mklink /H split across argv list elements
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.lower() == "/h":
+            hits.append((node.lineno, repr(node.value)))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and HARD_LINK_TEXT_RE.search(node.value):
+            hits.append((node.lineno, node.value.strip()[:120]))
+    return sorted(set(hits))
+
+
+def _check_cuda_validator_hardlink_pin(source: str) -> None:
+    tree = ast.parse(source)
+    primitives = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in HARD_LINK_PY_ATTRIBUTES:
+            primitives.append(node.lineno)
+        if isinstance(node, ast.Name) and node.id in HARD_LINK_PY_ATTRIBUTES:
+            primitives.append(node.lineno)
+        if isinstance(node, ast.Call) and any(
+                isinstance(arg, ast.Constant) and arg.value in HARD_LINK_PY_ATTRIBUTES for arg in node.args):
+            primitives.append(node.lineno)
+        if isinstance(node, ast.Subscript):
+            sl = _subscript_slice_value(node)
+            if isinstance(sl, ast.Constant) and sl.value in HARD_LINK_PY_ATTRIBUTES:
+                primitives.append(node.lineno)
+    if primitives:
+        raise AssertionError(f"the validator must not call or reference a link primitive: lines {primitives}")
+
+    baseline_values = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "SYSTEM_IMPORT_BASELINE" for t in node.targets):
+            baseline_values.append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "SYSTEM_IMPORT_BASELINE":
+            if node.value is not None:
+                baseline_values.append(node.value)
+    if len(baseline_values) != 1:
+        raise AssertionError(f"expected exactly one SYSTEM_IMPORT_BASELINE assignment, got {len(baseline_values)}")
+
+    table_lines = {
+        node.lineno for node in ast.walk(baseline_values[0])
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and HARD_LINK_TEXT_RE.search(node.value)
+    }
+    if len(table_lines) != 1:
+        raise AssertionError(f"expected exactly one hard-link string inside SYSTEM_IMPORT_BASELINE, got {sorted(table_lines)}")
+
+    other_string_hits = sorted({
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        and HARD_LINK_TEXT_RE.search(node.value) and node.lineno not in table_lines
+    })
+    if other_string_hits:
+        raise AssertionError(f"unexpected hard-link text constant outside SYSTEM_IMPORT_BASELINE: lines {other_string_hits}")
+
+    hits = _python_hard_link_hits(source)
+    assert hits is not None
+    hit_lines = {number for number, _ in hits}
+    if hit_lines != table_lines:
+        raise AssertionError(f"hard_link_hits {sorted(hit_lines)} != table_lines {sorted(table_lines)}")
+
+
 def hard_link_hits(path: Path) -> list[tuple[int, str]]:
     text = path.read_text(encoding="utf-8", errors="ignore")
-    hits: list[tuple[int, str]] = []
     if path.suffix.lower() == ".py":
-        try:
-            tree = ast.parse(text)
-        except SyntaxError:
-            tree = None
-        if tree is not None:
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    func = node.func
-                    name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-                    if name in HARD_LINK_PY_ATTRIBUTES:
-                        hits.append((node.lineno, ast.unparse(node)))
-                    # getattr(os, "link") and friends
-                    if name == "getattr" and any(
-                            isinstance(arg, ast.Constant) and arg.value in HARD_LINK_PY_ATTRIBUTES for arg in node.args):
-                        hits.append((node.lineno, ast.unparse(node)))
-                # `os.link` passed as a reference (shutil.copytree(copy_function=os.link))
-                if (isinstance(node, ast.Attribute) and node.attr in HARD_LINK_PY_ATTRIBUTES
-                        and isinstance(node.value, ast.Name) and node.value.id in {"os", "pathlib", "ctypes", "kernel32"}):
-                    hits.append((node.lineno, ast.unparse(node)))
-                # mklink /H split across argv list elements
-                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.lower() == "/h":
-                    hits.append((node.lineno, repr(node.value)))
-                if isinstance(node, ast.Constant) and isinstance(node.value, str) and HARD_LINK_TEXT_RE.search(node.value):
-                    hits.append((node.lineno, node.value.strip()[:120]))
-            return sorted(set(hits))
+        py_hits = _python_hard_link_hits(text)
+        if py_hits is not None:
+            return py_hits
+    hits: list[tuple[int, str]] = []
     # A PowerShell backtick continuation puts the parameter name and its value on different physical lines
     # (`New-Item -ItemType `<newline>    HardLink ...`): join them first so a split spelling is still one statement.
     for number, line in _join_backtick_continuations(_strip_hash_comments(text)):
@@ -204,6 +275,23 @@ class NoHardLinkCreationTests(unittest.TestCase):
         # HARD_LINK_ALLOWED is keyed by file; a SECOND call in that file must not ride the allowance.
         ledger = ROOT / "tools" / "coordination" / "record_workstream_completion.py"
         self.assertEqual(len({number for number, _ in hard_link_hits(ledger)}), 1, hard_link_hits(ledger))
+
+    def test_the_cuda_package_validator_names_the_api_only_inside_its_symbol_table(self) -> None:
+        # HARD_LINK_ALLOWED is keyed by file; a real call or extra string in that file must not ride the allowance.
+        validator = ROOT / "tools" / "release" / "windows_cuda_dll_package.py"
+        _check_cuda_validator_hardlink_pin(validator.read_text(encoding="utf-8"))
+
+    def test_the_cuda_validator_pin_refuses_calls_and_extra_strings(self) -> None:
+        base = 'SYSTEM_IMPORT_BASELINE = {"kernel32.dll": "CreateHardLinkW"}\n'
+        _check_cuda_validator_hardlink_pin(base)
+        for bad in (
+            base + 'ctypes.windll.kernel32["CreateHardLinkW"](str(dst), str(src), None)\n',
+            base + '_api = "CreateHardLinkW"\ngetattr(ctypes.windll.kernel32, _api)(str(dst), str(src), None)\n',
+            base + 'EXTRA = "CreateHardLinkW"\n',
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(AssertionError):
+                    _check_cuda_validator_hardlink_pin(bad)
 
     def test_every_named_hard_link_exception_still_matches(self) -> None:
         present = {path.relative_to(ROOT).as_posix() for path in _tool_sources() if hard_link_hits(path)}

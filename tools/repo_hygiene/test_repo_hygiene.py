@@ -2712,9 +2712,12 @@ class RepoHygieneTests(unittest.TestCase):
 
         expected_remote_inventory = Counter(
             {
-                ("actions/checkout", "v5"): 17,
+                # WINDOWS-RELEASE-CUDA-DLL-PACKAGING-1: Windows.yml's cuda-backend job adds one
+                # checkout and one upload; its build job downloads that artifact (download v8).
+                ("actions/checkout", "v5"): 18,
                 ("actions/setup-python", "v6"): 16,
-                ("actions/upload-artifact", "v7"): 13,
+                ("actions/upload-artifact", "v7"): 14,
+                ("actions/download-artifact", "v8"): 1,
                 ("ConorMacBride/install-package", "v1"): 3,
             }
         )
