@@ -6,7 +6,8 @@
     Runs gated playback performance legs (Suite A: GPU Windowed/Fullscreen, Pure CPU AMaZE,
     optional 60p full-res CUDA) and Multi-Flavor Look Assist aesthetic captures (Suite B:
     classic, cinematic, film, vision50d, alexa) against an MLVApp build with isolated
-    QSettings per leg, live progress logging, 64-bit log seeking, per-suite clip-1
+    QSettings per leg, per-leg MLVAPP_RUN_NONCE correlation, display wake + mouse nudge +
+    foreground bring-up, live progress logging, 64-bit log seeking, per-suite clip-1
     preflights, and 2-consecutive-failure fail-fast abort.
 
     Zero hardcoded footage paths or usernames (NA-4 compliant). Pass clips via
@@ -50,12 +51,11 @@ if ($Seconds -lt 20) {
 }
 
 $exeAbs = [IO.Path]::GetFullPath($ExePath)
-if (-not (Test-Path -LiteralPath $exeAbs)) {
+if (-not (Test-Path -LiteralPath $exeAbs -PathType Leaf)) {
     throw "Missing MLVApp executable: $exeAbs"
 }
 $exeFull = (Resolve-Path -LiteralPath $exeAbs).Path
 $pkgDir = Split-Path -Parent $exeFull
-$env:PATH = "$pkgDir;$($env:PATH)"
 
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 if (-not [string]::IsNullOrWhiteSpace($ClipsDir)) {
@@ -83,10 +83,13 @@ if ([string]::IsNullOrWhiteSpace($AnalyzerScript)) {
     $AnalyzerScript = [IO.Path]::GetFullPath($AnalyzerScript)
 }
 
+$script:utf8NoBom = [Text.UTF8Encoding]::new($false)
+
 function Write-ProgressLog([string]$Message) {
     $line = ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
-    Add-Content -Path $progressPath -Value $line -Encoding UTF8
-    Write-Output $line
+    [IO.File]::AppendAllText($progressPath, $line + [Environment]::NewLine, $script:utf8NoBom)
+    # Write-Host keeps progress logging off the PowerShell success pipeline.
+    Write-Host $line
 }
 
 function Resolve-ClipPath([string]$Spec) {
@@ -101,8 +104,9 @@ function Resolve-ClipPath([string]$Spec) {
 
 function Get-Kv([string]$Text, [string]$Key) {
     if ([string]::IsNullOrEmpty($Text)) { return '' }
-    if ($Text -match "(?:^|\s)$Key=`"([^`"]*)`"") { return $Matches[1] }
-    if ($Text -match "(?:^|\s)$Key=(\S+)") { return $Matches[1] }
+    $esc = [regex]::Escape($Key)
+    if ($Text -match "(?:^|\s)$esc=`"([^`"]*)`"") { return $Matches[1] }
+    if ($Text -match "(?:^|\s)$esc=(\S+)") { return $Matches[1] }
     return ''
 }
 
@@ -126,6 +130,7 @@ function Register-MlvAutoSmokeWin32 {
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace MlvUmAutoSmokeWin32
 {
@@ -174,12 +179,31 @@ namespace MlvUmAutoSmokeWin32
         public const uint MOUSEEVENTF_MOVE = 0x0001u;
         public const ushort VK_MENU = 0x12;
         public const uint KEYEVENTF_KEYUP = 0x0002u;
+        public const uint SPI_GETSCREENSAVERRUNNING = 0x0072u;
+        public const uint SPI_GETSCREENSAVESECURE = 0x0076u;
+        public const uint DESKTOP_READOBJECTS = 0x0001u;
+        public const int UOI_NAME = 2;
 
         [DllImport("kernel32.dll")]
         public static extern uint SetThreadExecutionState(uint esFlags);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref bool pvParam, uint fWinIni);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr OpenInputDesktop(uint dwFlags, [MarshalAs(UnmanagedType.Bool)] bool fInherit, uint dwDesiredAccess);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseDesktop(IntPtr hDesktop);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, byte[] pvInfo, uint nLength, out uint lpnLengthNeeded);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -192,6 +216,61 @@ namespace MlvUmAutoSmokeWin32
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        public static bool ProbeInputDesktopSafe(out string reason)
+        {
+            bool ssRunning = false;
+            if (!SystemParametersInfo(SPI_GETSCREENSAVERRUNNING, 0, ref ssRunning, 0))
+            {
+                reason = "screensaver_running_probe_failed_" + Marshal.GetLastWin32Error();
+                return false;
+            }
+            bool ssSecure = false;
+            if (!SystemParametersInfo(SPI_GETSCREENSAVESECURE, 0, ref ssSecure, 0))
+            {
+                reason = "screensaver_secure_probe_failed_" + Marshal.GetLastWin32Error();
+                return false;
+            }
+            if (ssRunning && ssSecure)
+            {
+                reason = "screensaver_secure_owner_only";
+                return false;
+            }
+            IntPtr hDesk = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+            if (hDesk == IntPtr.Zero)
+            {
+                reason = "input_desktop_locked_or_unavailable_" + Marshal.GetLastWin32Error();
+                return false;
+            }
+            try
+            {
+                byte[] buf = new byte[512];
+                uint needed = 0;
+                if (!GetUserObjectInformationW(hDesk, UOI_NAME, buf, (uint)buf.Length, out needed) || needed < 2)
+                {
+                    reason = "input_desktop_name_unreadable_" + Marshal.GetLastWin32Error();
+                    return false;
+                }
+                int len = (int)Math.Min(needed, (uint)buf.Length);
+                string deskName = Encoding.Unicode.GetString(buf, 0, len).TrimEnd('\0');
+                if (string.Equals(deskName, "Winlogon", StringComparison.OrdinalIgnoreCase))
+                {
+                    reason = "session_locked_winlogon_desktop";
+                    return false;
+                }
+                if (!string.Equals(deskName, "Default", StringComparison.OrdinalIgnoreCase))
+                {
+                    reason = "input_desktop_not_default:" + deskName;
+                    return false;
+                }
+                reason = ssRunning ? "screensaver_running_nonsecure" : "ok";
+                return true;
+            }
+            finally
+            {
+                CloseDesktop(hDesk);
+            }
+        }
 
         public static uint SendRelativeMouseNudge(out int lastError)
         {
@@ -213,7 +292,7 @@ namespace MlvUmAutoSmokeWin32
             return sent;
         }
 
-        public static uint SendAltUnlockTap()
+        public static uint SendAltUnlockTap(out int lastError)
         {
             INPUT[] inputs = new INPUT[2];
             inputs[0].type = INPUT_KEYBOARD;
@@ -226,7 +305,9 @@ namespace MlvUmAutoSmokeWin32
             inputs[1].u.ki.dwFlags = KEYEVENTF_KEYUP;
             inputs[1].u.ki.dwExtraInfo = IntPtr.Zero;
 
-            return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            lastError = (sent == (uint)inputs.Length) ? 0 : Marshal.GetLastWin32Error();
+            return sent;
         }
     }
 }
@@ -237,17 +318,31 @@ namespace MlvUmAutoSmokeWin32
     }
 }
 
-function Invoke-MlvMouseNudge {
+function Test-MlvInputDesktopSafe {
     if (-not (Register-MlvAutoSmokeWin32)) {
-        return [PSCustomObject]@{ ok = $false; sent = 0; error = 'win32_native_unavailable' }
+        return [PSCustomObject]@{ safe = $false; reason = 'win32_native_unavailable' }
+    }
+    try {
+        $reason = ''
+        $safe = [MlvUmAutoSmokeWin32.NativeMethods]::ProbeInputDesktopSafe([ref]$reason)
+        return [PSCustomObject]@{ safe = [bool]$safe; reason = [string]$reason }
+    } catch {
+        return [PSCustomObject]@{ safe = $false; reason = $_.Exception.Message }
+    }
+}
+
+function Invoke-MlvMouseNudge {
+    $probe = Test-MlvInputDesktopSafe
+    if (-not $probe.safe) {
+        return [PSCustomObject]@{ ok = $false; sent = 0; refused = $true; error = "refused_unsafe_desktop:$($probe.reason)" }
     }
     try {
         $lastErr = 0
         $sent = [MlvUmAutoSmokeWin32.NativeMethods]::SendRelativeMouseNudge([ref]$lastErr)
         $err = if ($sent -eq 2) { '' } else { "SendInput sent $sent/2 lastError=$lastErr" }
-        return [PSCustomObject]@{ ok = ($sent -eq 2); sent = [int]$sent; error = $err }
+        return [PSCustomObject]@{ ok = ($sent -eq 2); sent = [int]$sent; refused = $false; error = $err }
     } catch {
-        return [PSCustomObject]@{ ok = $false; sent = 0; error = $_.Exception.Message }
+        return [PSCustomObject]@{ ok = $false; sent = 0; refused = $false; error = $_.Exception.Message }
     }
 }
 
@@ -259,14 +354,14 @@ function Set-MlvWindowForeground {
     )
 
     if (-not (Register-MlvAutoSmokeWin32)) {
-        return [PSCustomObject]@{ ok = $false; hwnd = 0; waited_ms = 0; used_alt_unlock = $false; reason = 'win32_native_unavailable' }
+        return [PSCustomObject]@{ ok = $false; hwnd = 0; waited_ms = 0; used_alt_unlock = $false; alt_sent = 0; reason = 'win32_native_unavailable' }
     }
 
     $pollSw = [Diagnostics.Stopwatch]::StartNew()
     $hwnd = [IntPtr]::Zero
     while ($pollSw.ElapsedMilliseconds -lt $MaxWaitMs) {
         if ($Process.HasExited) {
-            return [PSCustomObject]@{ ok = $false; hwnd = 0; waited_ms = [int]$pollSw.ElapsedMilliseconds; used_alt_unlock = $false; reason = 'process_exited' }
+            return [PSCustomObject]@{ ok = $false; hwnd = 0; waited_ms = [int]$pollSw.ElapsedMilliseconds; used_alt_unlock = $false; alt_sent = 0; reason = 'process_exited' }
         }
         try {
             $Process.Refresh()
@@ -279,28 +374,42 @@ function Set-MlvWindowForeground {
     }
 
     if ($hwnd -eq [IntPtr]::Zero) {
-        return [PSCustomObject]@{ ok = $false; hwnd = 0; waited_ms = [int]$pollSw.ElapsedMilliseconds; used_alt_unlock = $false; reason = 'no_main_window_handle' }
+        return [PSCustomObject]@{ ok = $false; hwnd = 0; waited_ms = [int]$pollSw.ElapsedMilliseconds; used_alt_unlock = $false; alt_sent = 0; reason = 'no_main_window_handle' }
     }
 
     $SW_RESTORE = 9
     $usedAltUnlock = $false
+    $altSent = 0
     try {
         if ([MlvUmAutoSmokeWin32.NativeMethods]::IsIconic($hwnd)) {
             [void][MlvUmAutoSmokeWin32.NativeMethods]::ShowWindow($hwnd, $SW_RESTORE)
         }
         $fgOk = [MlvUmAutoSmokeWin32.NativeMethods]::SetForegroundWindow($hwnd)
+        $failReason = ''
         if (-not $fgOk) {
-            # Gentle ALT-key SendInput unlock fallback when foreground lock rejects SetForegroundWindow
-            $usedAltUnlock = $true
-            [void][MlvUmAutoSmokeWin32.NativeMethods]::SendAltUnlockTap()
-            $fgOk = [MlvUmAutoSmokeWin32.NativeMethods]::SetForegroundWindow($hwnd)
+            # Verify input desktop is unlocked/non-secure before sending ALT unlock tap
+            $probe = Test-MlvInputDesktopSafe
+            if (-not $probe.safe) {
+                $failReason = "alt_unlock_refused:$($probe.reason)"
+            } else {
+                $usedAltUnlock = $true
+                $altErr = 0
+                $altSent = [int][MlvUmAutoSmokeWin32.NativeMethods]::SendAltUnlockTap([ref]$altErr)
+                if ($altSent -ne 2) {
+                    $failReason = "alt_unlock_sendinput_failed_sent=${altSent}_err=${altErr}"
+                } else {
+                    $fgOk = [MlvUmAutoSmokeWin32.NativeMethods]::SetForegroundWindow($hwnd)
+                    if (-not $fgOk) { $failReason = 'set_foreground_returned_false_after_alt' }
+                }
+            }
         }
         return [PSCustomObject]@{
             ok = [bool]$fgOk
             hwnd = $hwnd.ToInt64()
             waited_ms = [int]$pollSw.ElapsedMilliseconds
             used_alt_unlock = $usedAltUnlock
-            reason = $(if ($fgOk) { '' } else { 'set_foreground_returned_false' })
+            alt_sent = $altSent
+            reason = $(if ($fgOk) { '' } else { $failReason })
         }
     } catch {
         return [PSCustomObject]@{
@@ -308,6 +417,7 @@ function Set-MlvWindowForeground {
             hwnd = $hwnd.ToInt64()
             waited_ms = [int]$pollSw.ElapsedMilliseconds
             used_alt_unlock = $usedAltUnlock
+            alt_sent = $altSent
             reason = $_.Exception.Message
         }
     }
@@ -316,7 +426,7 @@ function Set-MlvWindowForeground {
 # Load optional manifest JSON
 $flavorEntries = @()
 if (-not [string]::IsNullOrWhiteSpace($ManifestJson)) {
-    if (-not (Test-Path -LiteralPath $ManifestJson)) {
+    if (-not (Test-Path -LiteralPath $ManifestJson -PathType Leaf)) {
         throw "Missing manifest JSON: $ManifestJson"
     }
     $m = Get-Content -LiteralPath $ManifestJson -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -342,8 +452,13 @@ if (-not [string]::IsNullOrWhiteSpace($ManifestJson)) {
 }
 
 if ($FlavorClips.Count -gt 0) {
-    foreach ($fc in $FlavorClips) {
-        $flavorEntries += [PSCustomObject]@{ file = $fc; scene_type = 'daytime' }
+    foreach ($fcRaw in $FlavorClips) {
+        foreach ($fcPart in ([string]$fcRaw).Split(',')) {
+            $fcTrim = $fcPart.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($fcTrim)) {
+                $flavorEntries += [PSCustomObject]@{ file = $fcTrim; scene_type = 'daytime' }
+            }
+        }
     }
 }
 
@@ -351,7 +466,101 @@ $resolvedPerfClip = Resolve-ClipPath $PerfClip
 $resolvedPerf60pClip = Resolve-ClipPath $Perf60pClip
 
 if ($Quick -and $flavorEntries.Count -gt 2) {
-    $flavorEntries = $flavorEntries | Select-Object -First 2
+    $flavorEntries = @($flavorEntries | Select-Object -First 2)
+}
+
+# Validate explicit 60p clip path up front (never silently omit an explicit 60p clip)
+if ($Suite -in @('All', 'Perf') -and -not [string]::IsNullOrWhiteSpace($Perf60pClip)) {
+    if (-not (Test-Path -LiteralPath $resolvedPerf60pClip -PathType Leaf)) {
+        throw "MISSING_PERF_60P_CLIP: Explicit -Perf60pClip not found: $resolvedPerf60pClip"
+    }
+}
+
+# Reject duplicate clip basenames and duplicate flavors up front so PNGs never overwrite each other
+$seenFlavorNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$normalizedFlavors = New-Object Collections.Generic.List[string]
+foreach ($flRaw in $Flavors) {
+    foreach ($flPart in ([string]$flRaw).Split(',')) {
+        $flTrim = $flPart.Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($flTrim)) { continue }
+        if (-not $seenFlavorNames.Add($flTrim)) {
+            throw "DUPLICATE_FLAVOR: Flavor '$flTrim' listed more than once."
+        }
+        $normalizedFlavors.Add($flTrim)
+    }
+}
+$Flavors = @($normalizedFlavors.ToArray())
+
+$seenClipBases = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$resolvedFlavorEntries = @()
+if ($Suite -in @('All', 'Flavors')) {
+    foreach ($entry in $flavorEntries) {
+        $cp = Resolve-ClipPath $entry.file
+        $cb = [IO.Path]::GetFileNameWithoutExtension($cp)
+        if ([string]::IsNullOrWhiteSpace($cb)) {
+            throw "INVALID_FLAVOR_CLIP: Empty clip basename for '$($entry.file)'"
+        }
+        if (-not $seenClipBases.Add($cb)) {
+            throw "DUPLICATE_CLIP_BASENAME: Multiple flavor clips share basename '$cb' (would overwrite PNGs)."
+        }
+        $resolvedFlavorEntries += [PSCustomObject]@{
+            file = $cp
+            clip_base = $cb
+            scene_type = $entry.scene_type
+        }
+    }
+}
+
+# Pre-build planned leg manifests so results.json always declares exact expected legs
+$perfPlan = @()
+$plannedPerfLegs = @()
+if ($Suite -in @('All', 'Perf')) {
+    if ([string]::IsNullOrWhiteSpace($resolvedPerfClip)) {
+        throw "Suite '$Suite' requires -PerfClip (or perf_clip in -ManifestJson)."
+    }
+    $perfPlan = @(
+        @{ Id = 'GPU_WIN_S1';   Clip = $resolvedPerfClip; Mode = 'GPU_WIN'; Scale = 1; Debayer = 'amaze'; Gate = @{ min_fps = 22.5; max_work_ms = 5.0; require_gpu_nr = $true } },
+        @{ Id = 'GPU_WIN_S4';   Clip = $resolvedPerfClip; Mode = 'GPU_WIN'; Scale = 4; Debayer = 'amaze'; Gate = @{ min_fps = 22.5; max_work_ms = 5.0; require_gpu_nr = $true } },
+        @{ Id = 'GPU_FS_S1';    Clip = $resolvedPerfClip; Mode = 'GPU_FS';  Scale = 1; Debayer = 'amaze'; Gate = @{ min_fps = 22.5; max_work_ms = 5.0; require_gpu_nr = $true; require_fs_ok = $true } },
+        @{ Id = 'CPU_S4_AMAZE'; Clip = $resolvedPerfClip; Mode = 'CPU_WIN'; Scale = 4; Debayer = 'amaze'; Gate = @{ min_fps = 20.0; require_cpu_recon = $true } }
+    )
+    if (-not $Quick) {
+        $perfPlan += @(
+            @{ Id = 'GPU_WIN_S2';   Clip = $resolvedPerfClip; Mode = 'GPU_WIN'; Scale = 2; Debayer = 'amaze'; Gate = @{ min_fps = 22.5; max_work_ms = 5.0; require_gpu_nr = $true } },
+            @{ Id = 'CPU_S2_AMAZE'; Clip = $resolvedPerfClip; Mode = 'CPU_WIN'; Scale = 2; Debayer = 'amaze'; Gate = @{ require_cpu_recon = $true } }
+        )
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Perf60pClip)) {
+        $perfPlan += @{ Id = 'GPU_60P_S1'; Clip = $resolvedPerf60pClip; Mode = 'GPU_WIN'; Scale = 1; Debayer = 'amaze'; Gate = @{ min_fps = 58.0; require_gpu_nr = $true; require_amaze_route = 'slot' } }
+    }
+    foreach ($leg in $perfPlan) {
+        $plannedPerfLegs += [PSCustomObject]@{
+            name = $leg.Id
+            clip_base = [IO.Path]::GetFileNameWithoutExtension($leg.Clip)
+            mode = $leg.Mode
+            scale = $leg.Scale
+            debayer = $leg.Debayer
+            png_name = ("perf-{0}.png" -f $leg.Id)
+        }
+    }
+}
+
+$plannedFlavorLegs = @()
+if ($Suite -in @('All', 'Flavors')) {
+    if ($resolvedFlavorEntries.Count -eq 0) {
+        throw "Suite '$Suite' requires -FlavorClips (or flavor_clips in -ManifestJson)."
+    }
+    foreach ($entry in $resolvedFlavorEntries) {
+        foreach ($flav in $Flavors) {
+            $plannedFlavorLegs += [PSCustomObject]@{
+                name = ("{0}-{1}" -f $entry.clip_base, $flav)
+                clip_base = $entry.clip_base
+                flavor = $flav
+                scene_type = $entry.scene_type
+                png_name = ("{0}-{1}.png" -f $entry.clip_base, $flav)
+            }
+        }
+    }
 }
 
 $script:consecFail = 0
@@ -360,6 +569,7 @@ $flavorResults = @()
 
 $legScopedEnvVars = @(
     'MLVAPP_AUTOMATION_SETTINGS_DIR',
+    'MLVAPP_RUN_NONCE',
     'MLVAPP_LOOK_ASSIST_FLAVOR',
     'MLVAPP_NO_LOOK_ASSIST',
     'MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT',
@@ -390,21 +600,23 @@ function Invoke-MlvSmokeLeg {
         [int]$LegSettleMs
     )
 
-    if (-not (Test-Path -LiteralPath $ClipPath)) {
+    if (-not (Test-Path -LiteralPath $ClipPath -PathType Leaf)) {
         throw "Clip not found for leg ${LegId}: $ClipPath"
     }
 
     $settingsDir = Join-Path $OutDir ("settings-" + ($LegId -replace '[^A-Za-z0-9_-]', '_'))
     [void](New-Item -ItemType Directory -Path $settingsDir -Force)
     $iniPath = Join-Path $settingsDir 'MLVApp.ini'
-    if ($UseLookAssist -and -not [string]::IsNullOrWhiteSpace($Flavor)) {
-        "[General]`r`nlookAssistFlavor=$Flavor`r`n" | Set-Content -Path $iniPath -Encoding ASCII
+    $iniBody = if ($UseLookAssist -and -not [string]::IsNullOrWhiteSpace($Flavor)) {
+        "[General]`r`nlookAssistFlavor=$Flavor`r`n"
     } else {
-        "[General]`r`n" | Set-Content -Path $iniPath -Encoding ASCII
+        "[General]`r`n"
     }
+    [IO.File]::WriteAllText($iniPath, $iniBody, [Text.Encoding]::ASCII)
 
-    if (Test-Path -LiteralPath $PngPath) { Remove-Item -LiteralPath $PngPath -Force }
+    if (Test-Path -LiteralPath $PngPath) { [void](Remove-Item -LiteralPath $PngPath -Force) }
     $logBefore = if (Test-Path -LiteralPath $LogFile) { [int64](Get-Item -LiteralPath $LogFile).Length } else { [int64]0 }
+    $runNonce = [guid]::NewGuid().ToString('N')
 
     $argParts = New-Object Collections.Generic.List[string]
     $argParts.Add('--gui-smoke-playback')
@@ -446,6 +658,7 @@ function Invoke-MlvSmokeLeg {
     }
 
     $psi.EnvironmentVariables['MLVAPP_AUTOMATION_SETTINGS_DIR'] = $settingsDir
+    $psi.EnvironmentVariables['MLVAPP_RUN_NONCE'] = $runNonce
     $psi.EnvironmentVariables['MLVAPP_PLAYBACK_QUALITY_MODE'] = 'phase3_hq'
     $psi.EnvironmentVariables['MLVAPP_PLAYBACK_PHASE3_UNATTENDED'] = '1'
     $psi.EnvironmentVariables['MLVAPP_PLAYBACK_SCALE_FACTOR'] = [string]$Scale
@@ -467,7 +680,10 @@ function Invoke-MlvSmokeLeg {
     if (-not $SkipDisplayWake) {
         $legNudge = Invoke-MlvMouseNudge
         if (-not $legNudge.ok) {
-            Write-ProgressLog ("DISPLAY_WAKE_NUDGE_WARN {0} sent={1} err={2}" -f $LegId, $legNudge.sent, $legNudge.error)
+            Write-ProgressLog ("DISPLAY_WAKE_NUDGE_WARN {0} sent={1} refused={2} err={3}" -f $LegId, $legNudge.sent, $legNudge.refused, $legNudge.error)
+            if ($legNudge.refused) {
+                throw "DISPLAY_WAKE_UNSAFE_DESKTOP: Refused pre-leg nudge for $LegId ($($legNudge.error))"
+            }
         }
     }
 
@@ -480,14 +696,21 @@ function Invoke-MlvSmokeLeg {
         $oTask = $p.StandardOutput.ReadToEndAsync()
         $eTask = $p.StandardError.ReadToEndAsync()
         if (-not $SkipDisplayWake) {
-            $fgRes = Set-MlvWindowForeground -Process $p -MaxWaitMs 4000
-            Write-ProgressLog ("FOREGROUND {0} ok={1} hwnd={2} waited_ms={3} alt_unlock={4} {5}" -f `
-                $LegId, $fgRes.ok, $fgRes.hwnd, $fgRes.waited_ms, $fgRes.used_alt_unlock, $fgRes.reason)
+            $fgWaitBudget = [Math]::Min(4000, [Math]::Max(0, $LegTimeoutMs - [int]$sw.ElapsedMilliseconds))
+            if ($fgWaitBudget -gt 0) {
+                $fgRes = Set-MlvWindowForeground -Process $p -MaxWaitMs $fgWaitBudget
+                Write-ProgressLog ("FOREGROUND {0} ok={1} hwnd={2} waited_ms={3} alt_unlock={4} alt_sent={5} {6}" -f `
+                    $LegId, $fgRes.ok, $fgRes.hwnd, $fgRes.waited_ms, $fgRes.used_alt_unlock, $fgRes.alt_sent, $fgRes.reason)
+            }
         }
-        $remainingMs = [Math]::Max(1000, $LegTimeoutMs - [int]$sw.ElapsedMilliseconds)
-        $timedOut = -not $p.WaitForExit($remainingMs)
+        $remainingMs = [int]($LegTimeoutMs - $sw.ElapsedMilliseconds)
+        if ($remainingMs -le 0) {
+            $timedOut = -not $p.HasExited
+        } else {
+            $timedOut = -not $p.WaitForExit($remainingMs)
+        }
         if ($timedOut) {
-            try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
+            try { [void]$p.Kill($true) } catch { try { [void]$p.Kill() } catch {} }
             [void]$p.WaitForExit(5000)
         } else {
             [void]$p.WaitForExit(5000)
@@ -497,17 +720,29 @@ function Invoke-MlvSmokeLeg {
         try { [void]$oTask.Wait(2000) } catch {}
         try { [void]$eTask.Wait(2000) } catch {}
     } finally {
-        if ($p) { $p.Dispose() }
+        if ($null -ne $p) {
+            try {
+                if (-not $p.HasExited) {
+                    try { [void]$p.Kill($true) } catch { try { [void]$p.Kill() } catch {} }
+                    [void]$p.WaitForExit(5000)
+                }
+            } catch {}
+            try { $p.Dispose() } catch {}
+        }
     }
 
     $summaryLine = ''
     $gpuSumLine = ''
     $reconSumLine = ''
     $texSplitLine = ''
+    $laResultLine = ''
     $laLastLine = ''
+    $laSafetyFallback = $false
+    $laSafetyRetreat = $false
     $fsLostCount = 0
     $fsLostMidSession = $false
 
+    $deltaLines = New-Object Collections.Generic.List[string]
     if (Test-Path -LiteralPath $LogFile) {
         $fs = [IO.File]::Open($LogFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
         try {
@@ -518,19 +753,58 @@ function Invoke-MlvSmokeLeg {
                 }
                 $sr = New-Object IO.StreamReader($fs)
                 while (-not $sr.EndOfStream) {
-                    $ln = $sr.ReadLine()
-                    if ($ln -match 'playback_smoke\.summary ') { $summaryLine = $ln }
-                    elseif ($ln -match 'playback_smoke\.gpu_summary ') { $gpuSumLine = $ln }
-                    elseif ($ln -match 'playback_smoke\.debayered16_recon_reuse_summary ') { $reconSumLine = $ln }
-                    elseif ($ln -match 'playback_smoke\.texture_present_split\b') { $texSplitLine = $ln }
-                    elseif ($ln -match 'look_assist\.apply\.(result|safety_fallback|safety_retreat|auto_wb_async_applied)\b') { $laLastLine = $ln }
-                    if ($ln -match 'fullscreen_lost_count=([1-9]\d*)') { $fsLostCount = [Math]::Max($fsLostCount, [int]$Matches[1]) }
-                    if ($ln -match 'fullscreen_lost_mid_session') { $fsLostMidSession = $true }
+                    $deltaLines.Add($sr.ReadLine())
                 }
             }
         } finally {
             $fs.Close()
         }
+    }
+
+    # First pass: locate the playback_smoke.summary line bound to THIS leg's MLVAPP_RUN_NONCE
+    foreach ($ln in $deltaLines) {
+        if ($ln -match 'playback_smoke\.summary ') {
+            $lineNonce = Get-Kv $ln 'run_nonce'
+            if ([string]::Equals($lineNonce, $runNonce, [StringComparison]::Ordinal)) {
+                $summaryLine = $ln
+            }
+        }
+    }
+
+    $runNonceMatched = -not [string]::IsNullOrEmpty($summaryLine)
+    $matchedSession = if ($runNonceMatched) { Get-Kv $summaryLine 'session' } else { '' }
+    $bestTexSplitFrames = -1
+
+    # Second pass: correlate sibling summary lines by session= (when matched) and collect Look Assist / fullscreen markers
+    foreach ($ln in $deltaLines) {
+        if ($runNonceMatched -and -not [string]::IsNullOrEmpty($matchedSession)) {
+            $lnSession = Get-Kv $ln 'session'
+            if ($ln -match 'playback_smoke\.gpu_summary ' -and $lnSession -eq $matchedSession) {
+                $gpuSumLine = $ln
+            } elseif ($ln -match 'playback_smoke\.debayered16_recon_reuse_summary ' -and $lnSession -eq $matchedSession) {
+                $reconSumLine = $ln
+            } elseif ($ln -match 'playback_smoke\.texture_present_split\b' -and $lnSession -eq $matchedSession) {
+                $splitFrames = To-IntOrZero (Get-Kv $ln 'frames')
+                if ($splitFrames -gt $bestTexSplitFrames -or ($splitFrames -eq $bestTexSplitFrames -and -not [string]::IsNullOrEmpty((Get-Kv $ln 'amaze_route')))) {
+                    $bestTexSplitFrames = $splitFrames
+                    $texSplitLine = $ln
+                }
+            }
+        }
+        if ($ln -match 'look_assist\.apply\.result\b') {
+            $laResultLine = $ln
+            $laLastLine = $ln
+        } elseif ($ln -match 'look_assist\.apply\.safety_fallback\b') {
+            $laSafetyFallback = $true
+            $laLastLine = $ln
+        } elseif ($ln -match 'look_assist\.apply\.safety_retreat\b') {
+            $laSafetyRetreat = $true
+            $laLastLine = $ln
+        } elseif ($ln -match 'look_assist\.apply\.auto_wb_async_applied\b') {
+            $laLastLine = $ln
+        }
+        if ($ln -match 'fullscreen_lost_count=([1-9]\d*)') { $fsLostCount = [Math]::Max($fsLostCount, [int]$Matches[1]) }
+        if ($ln -match 'fullscreen_lost_mid_session') { $fsLostMidSession = $true }
     }
 
     $pngBytes = if (Test-Path -LiteralPath $PngPath) { [int64](Get-Item -LiteralPath $PngPath).Length } else { [int64]0 }
@@ -541,16 +815,20 @@ function Invoke-MlvSmokeLeg {
     $gpuRb = To-IntOrZero (Get-Kv $gpuSumLine 'gpu_texture_readback_frames')
 
     $texSplitSeen = -not [string]::IsNullOrEmpty($texSplitLine)
+    $amazeRoute = Get-Kv $texSplitLine 'amaze_route'
     $amazeSlot = To-IntOrZero (Get-Kv $texSplitLine 'amaze_route_slot')
     $amazeInline = To-IntOrZero (Get-Kv $texSplitLine 'amaze_route_inline')
     $amazeSlotFallback = To-IntOrZero (Get-Kv $texSplitLine 'amaze_route_slot_fallback')
+    $amazeWarmReuse = To-IntOrZero (Get-Kv $texSplitLine 'amaze_route_warm_reuse')
+    $amazeBridge = To-IntOrZero (Get-Kv $texSplitLine 'amaze_route_bridge')
 
     $reconConsumed = To-IntOrZero (Get-Kv $reconSumLine 'debayered16_recon_consumed_frames')
-    $reconOwn = To-IntOrZero (Get-Kv $reconSumLine 'debayered16_recon_own_recon_frames')
+    $reconOwn = To-IntOrZero (Get-Kv $reconSumLine 'debayered16_own_recon_frames')
     $honourRefusal = Get-Kv $reconSumLine 'honour_scale_refusal_last'
 
+    $laAppliedFlavor = Get-Kv $laResultLine 'flavor'
     $fsLostTotal = if ($fsLostMidSession -and $fsLostCount -eq 0) { 1 } else { $fsLostCount }
-    $launchOk = (-not $timedOut) -and ($exitCode -eq 0) -and ($pngBytes -ge 20000) -and ($pf -gt 0)
+    $launchOk = (-not $timedOut) -and ($exitCode -eq 0) -and ($pngBytes -ge 20000) -and $runNonceMatched -and ($pf -gt 0)
 
     return [PSCustomObject]@{
         name = $LegId
@@ -560,6 +838,9 @@ function Invoke-MlvSmokeLeg {
         scale = $Scale
         debayer = $Debayer
         flavor = $Flavor
+        run_nonce = $runNonce
+        run_nonce_matched = $runNonceMatched
+        session_id = $matchedSession
         exit_code = $exitCode
         timed_out = $timedOut
         wall_ms = [Math]::Round($sw.Elapsed.TotalMilliseconds, 0)
@@ -571,18 +852,24 @@ function Invoke-MlvSmokeLeg {
         gpu_nr = $gpuNr
         gpu_rb = $gpuRb
         texture_split_seen = $texSplitSeen
+        amaze_route = $amazeRoute
         amaze_route_slot = $amazeSlot
         amaze_route_inline = $amazeInline
         amaze_route_slot_fallback = $amazeSlotFallback
+        amaze_route_warm_reuse = $amazeWarmReuse
+        amaze_route_bridge = $amazeBridge
         fullscreen_lost = $fsLostTotal
         fullscreen_lost_mid_session = $fsLostMidSession
         recon_consumed = $reconConsumed
         recon_own = $reconOwn
         honour_scale_refusal_last = $honourRefusal
+        look_assist_applied_flavor = $laAppliedFlavor
+        look_assist_safety_fallback = $laSafetyFallback
+        look_assist_safety_retreat = $laSafetyRetreat
         look_assist_line = $laLastLine
         launch_ok = $launchOk
         passed = $launchOk
-        fail_reason = $(if ($launchOk) { '' } else { "exit=$exitCode timed_out=$timedOut png=${pngBytes}B pf=$pf" })
+        fail_reason = $(if ($launchOk) { '' } else { "exit=$exitCode timed_out=$timedOut nonce_ok=$runNonceMatched png=${pngBytes}B pf=$pf" })
     }
 }
 
@@ -620,6 +907,8 @@ function Evaluate-LegGate([PSCustomObject]$Row, [hashtable]$Gate) {
     if ($Gate.ContainsKey('require_amaze_route') -and $Gate.require_amaze_route -eq 'slot') {
         if (-not $Row.texture_split_seen) {
             $reasons.Add("missing playback_smoke.texture_present_split telemetry")
+        } elseif ([string]::IsNullOrWhiteSpace($Row.amaze_route)) {
+            $reasons.Add("texture_present_split missing amaze_route telemetry")
         } else {
             if ($Row.amaze_route_slot -le 0) {
                 $reasons.Add("amaze_route_slot=$($Row.amaze_route_slot) <= 0")
@@ -627,10 +916,21 @@ function Evaluate-LegGate([PSCustomObject]$Row, [hashtable]$Gate) {
             if ($Row.amaze_route_slot_fallback -gt 0) {
                 $reasons.Add("amaze_route_slot_fallback=$($Row.amaze_route_slot_fallback) > 0")
             }
-            $routeTotal = $Row.amaze_route_slot + $Row.amaze_route_inline
-            if ($routeTotal -gt 0 -and ($Row.amaze_route_slot / [double]$routeTotal) -lt 0.95) {
-                $reasons.Add("amaze_route_slot=$($Row.amaze_route_slot)/$routeTotal < 95%")
+            $routeTotal = $Row.amaze_route_slot + $Row.amaze_route_inline + $Row.amaze_route_slot_fallback + $Row.amaze_route_warm_reuse + $Row.amaze_route_bridge
+            if ($routeTotal -le 0 -or ($Row.amaze_route_slot / [double]$routeTotal) -lt 0.95) {
+                $reasons.Add("amaze_route_slot=$($Row.amaze_route_slot)/$routeTotal < 95% (route=$($Row.amaze_route))")
             }
+        }
+    }
+    if ($Gate.ContainsKey('require_look_assist_flavor') -and -not [string]::IsNullOrWhiteSpace([string]$Gate.require_look_assist_flavor)) {
+        $reqFlavor = [string]$Gate.require_look_assist_flavor
+        if ($Row.look_assist_safety_fallback) {
+            $reasons.Add("look_assist safety_fallback triggered for flavor=$reqFlavor")
+        }
+        if ([string]::IsNullOrWhiteSpace($Row.look_assist_applied_flavor)) {
+            $reasons.Add("missing look_assist.apply.result telemetry for flavor=$reqFlavor")
+        } elseif (-not [string]::Equals($Row.look_assist_applied_flavor, $reqFlavor, [StringComparison]::OrdinalIgnoreCase)) {
+            $reasons.Add("look_assist applied flavor='$($Row.look_assist_applied_flavor)' != '$reqFlavor'")
         }
     }
     $Row.passed = ($reasons.Count -eq 0)
@@ -650,16 +950,18 @@ function Update-FailFast([PSCustomObject]$Row, [string]$SuiteLabel) {
 
 function Save-Results {
     $payload = [PSCustomObject]@{
-        schema_version = 1
+        schema_version = 2
         generated_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         exe_path = $exeFull
         suite = $Suite
         quick = [bool]$Quick
         full = [bool]$Full
-        perf_legs = $perfResults
-        flavor_legs = $flavorResults
+        planned_perf_legs = @($plannedPerfLegs)
+        planned_flavor_legs = @($plannedFlavorLegs)
+        perf_legs = @($perfResults)
+        flavor_legs = @($flavorResults)
     }
-    $payload | ConvertTo-Json -Depth 6 | Set-Content -Path $resultsJsonPath -Encoding UTF8
+    [IO.File]::WriteAllText($resultsJsonPath, ($payload | ConvertTo-Json -Depth 6), $script:utf8NoBom)
     $allRows = @() + $perfResults + $flavorResults
     if ($allRows.Count -gt 0) {
         $allRows | Export-Csv -Path $resultsCsvPath -NoTypeInformation -Encoding UTF8
@@ -667,6 +969,10 @@ function Save-Results {
 }
 
 Write-ProgressLog "START run-um-auto-smoke Suite=$Suite Quick=$Quick Full=$Full SkipDisplayWake=$SkipDisplayWake Exe=$exeFull OutDir=$OutDir"
+Save-Results
+
+$origPath = $env:PATH
+$env:PATH = "$pkgDir;$origPath"
 
 $wakeUsingBachelor = $false
 $wakeKeepAliveHandle = $null
@@ -678,7 +984,7 @@ try {
         $bachelorImported = $false
         if (Test-Path -LiteralPath $bachelorWakeModule -PathType Leaf) {
             try {
-                Import-Module -Name $bachelorWakeModule -Force -ErrorAction Stop
+                [void](Import-Module -Name $bachelorWakeModule -Force -ErrorAction Stop)
                 $bachelorImported = $true
             } catch {
                 Write-ProgressLog "DISPLAY_WAKE_IMPORT_WARN failed to import $bachelorWakeModule ($($_.Exception.Message)); using Win32 fallback"
@@ -697,21 +1003,32 @@ try {
             if ($wakeRes.screensaverSecureOwnerOnly) {
                 throw "SCREENSAVER_SECURE_OWNER_ONLY: Password-protected or unreadable screen saver active; aborting unattended smoke suite."
             }
+            if ($wakeRes.dismissFailed) {
+                throw "DISPLAY_WAKE_DISMISS_FAILED: Active screen saver failed to dismiss (ss_after=$($wakeRes.screensaverRunningAfter))."
+            }
             $wakeKeepAliveHandle = Start-AttrCudaDisplayWakeKeepAlive
-            Write-ProgressLog ("DISPLAY_WAKE_KEEPALIVE mode=bachelor started={0} setup_err={1}" -f ($null -ne $wakeKeepAliveHandle), $(if ($wakeKeepAliveHandle) { $wakeKeepAliveHandle.setupError } else { 'null_handle' }))
+            $keepAliveSetupErr = if ($null -ne $wakeKeepAliveHandle) { [string]$wakeKeepAliveHandle.setupError } else { 'null_handle' }
+            Write-ProgressLog ("DISPLAY_WAKE_KEEPALIVE mode=bachelor started={0} setup_err={1}" -f ($null -ne $wakeKeepAliveHandle), $keepAliveSetupErr)
+            if ($null -eq $wakeKeepAliveHandle -or -not [string]::IsNullOrWhiteSpace($keepAliveSetupErr)) {
+                throw "DISPLAY_WAKE_KEEPALIVE_FAILED: Failed to start display-wake keep-alive ($keepAliveSetupErr)."
+            }
         } else {
+            $probe = Test-MlvInputDesktopSafe
+            if (-not $probe.safe) {
+                throw "DISPLAY_WAKE_UNSAFE_DESKTOP: Cannot wake or inject input on desktop ($($probe.reason))."
+            }
             $ES_CONTINUOUS = [uint32]2147483648
             $ES_SYSTEM_REQUIRED = [uint32]0x00000001
             $ES_DISPLAY_REQUIRED = [uint32]0x00000002
-            $execOk = $false
-            if (Register-MlvAutoSmokeWin32) {
-                $prevExec = [MlvUmAutoSmokeWin32.NativeMethods]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED -bor $ES_DISPLAY_REQUIRED)
-                $execOk = ($prevExec -ne 0)
-                $wakeFallbackActive = $true
-            }
+            $prevExec = [MlvUmAutoSmokeWin32.NativeMethods]::SetThreadExecutionState($ES_CONTINUOUS -bor $ES_SYSTEM_REQUIRED -bor $ES_DISPLAY_REQUIRED)
+            $execOk = ($prevExec -ne 0)
+            $wakeFallbackActive = $true
             $suiteNudge = Invoke-MlvMouseNudge
             Write-ProgressLog ("DISPLAY_WAKE mode=win32_fallback exec_state_ok={0} nudge_ok={1} sent={2} err={3}" -f `
                 $execOk, $suiteNudge.ok, $suiteNudge.sent, $suiteNudge.error)
+            if (-not $suiteNudge.ok) {
+                throw "DISPLAY_WAKE_NUDGE_FAILED: Initial display-wake mouse nudge failed ($($suiteNudge.error))."
+            }
         }
     } else {
         Write-ProgressLog "DISPLAY_WAKE skipped=True"
@@ -719,26 +1036,6 @@ try {
 
     # --- SUITE A: PLAYBACK PERFORMANCE GATE ---
     if ($Suite -in @('All', 'Perf')) {
-        if ([string]::IsNullOrWhiteSpace($resolvedPerfClip)) {
-            throw "Suite '$Suite' requires -PerfClip (or perf_clip in -ManifestJson)."
-        }
-
-        $perfPlan = @(
-            @{ Id = 'GPU_WIN_S1';   Clip = $resolvedPerfClip; Mode = 'GPU_WIN'; Scale = 1; Debayer = 'amaze'; Gate = @{ min_fps = 22.5; max_work_ms = 5.0; require_gpu_nr = $true } },
-            @{ Id = 'GPU_WIN_S4';   Clip = $resolvedPerfClip; Mode = 'GPU_WIN'; Scale = 4; Debayer = 'amaze'; Gate = @{ min_fps = 22.5; max_work_ms = 5.0; require_gpu_nr = $true } },
-            @{ Id = 'GPU_FS_S1';    Clip = $resolvedPerfClip; Mode = 'GPU_FS';  Scale = 1; Debayer = 'amaze'; Gate = @{ min_fps = 22.5; max_work_ms = 5.0; require_gpu_nr = $true; require_fs_ok = $true } },
-            @{ Id = 'CPU_S4_AMAZE'; Clip = $resolvedPerfClip; Mode = 'CPU_WIN'; Scale = 4; Debayer = 'amaze'; Gate = @{ min_fps = 20.0; require_cpu_recon = $true } }
-        )
-        if (-not $Quick) {
-            $perfPlan += @(
-                @{ Id = 'GPU_WIN_S2';   Clip = $resolvedPerfClip; Mode = 'GPU_WIN'; Scale = 2; Debayer = 'amaze'; Gate = @{ min_fps = 22.5; max_work_ms = 5.0; require_gpu_nr = $true } },
-                @{ Id = 'CPU_S2_AMAZE'; Clip = $resolvedPerfClip; Mode = 'CPU_WIN'; Scale = 2; Debayer = 'amaze'; Gate = @{ require_cpu_recon = $true } }
-            )
-        }
-        if (-not [string]::IsNullOrWhiteSpace($resolvedPerf60pClip) -and (Test-Path -LiteralPath $resolvedPerf60pClip)) {
-            $perfPlan += @{ Id = 'GPU_60P_S1'; Clip = $resolvedPerf60pClip; Mode = 'GPU_WIN'; Scale = 1; Debayer = 'amaze'; Gate = @{ min_fps = 58.0; require_gpu_nr = $true; require_amaze_route = 'slot' } }
-        }
-
         $script:consecFail = 0
         $perfPreflightDone = $false
         $idx = 0
@@ -752,9 +1049,9 @@ try {
             $perfResults += $row
             Save-Results
 
-            Write-ProgressLog ("PERF {0}/{1} {2} PASS={3} EXIT={4} FPS={5} PF={6} WORK={7}ms GPU_NR={8} GPU_RB={9} RECON={10} PNG={11}B {12}" -f `
+            Write-ProgressLog ("PERF {0}/{1} {2} PASS={3} EXIT={4} FPS={5} PF={6} WORK={7}ms GPU_NR={8} GPU_RB={9} RECON={10}/{11} ROUTE={12} PNG={13}B {14}" -f `
                 $idx, $perfPlan.Count, $leg.Id, $row.passed, $row.exit_code, $row.presented_fps, $row.presented_frames, `
-                $row.avg_render_work_ms, $row.gpu_nr, $row.gpu_rb, $row.recon_consumed, $row.png_bytes, $row.fail_reason)
+                $row.avg_render_work_ms, $row.gpu_nr, $row.gpu_rb, $row.recon_consumed, $row.recon_own, $row.amaze_route, $row.png_bytes, $row.fail_reason)
 
             if (-not $perfPreflightDone) {
                 $perfPreflightDone = $true
@@ -768,33 +1065,27 @@ try {
 
     # --- SUITE B: MULTI-FLAVOR LOOK ASSIST MATRIX ---
     if ($Suite -in @('All', 'Flavors')) {
-        if ($flavorEntries.Count -eq 0) {
-            throw "Suite '$Suite' requires -FlavorClips (or flavor_clips in -ManifestJson)."
-        }
-
-        $flavorGate = @{ require_gpu_nr = $true }
         $script:consecFail = 0
         $flavorPreflightDone = $false
-        $totalLegs = $flavorEntries.Count * $Flavors.Count
+        $totalLegs = $resolvedFlavorEntries.Count * $Flavors.Count
         $legNum = 0
-        foreach ($entry in $flavorEntries) {
-            $clipPath = Resolve-ClipPath $entry.file
-            $clipBase = [IO.Path]::GetFileNameWithoutExtension($clipPath)
+        foreach ($entry in $resolvedFlavorEntries) {
             foreach ($flav in $Flavors) {
                 $legNum++
-                $legId = "{0}-{1}" -f $clipBase, $flav
-                $pngPath = Join-Path $pngDir ("{0}-{1}.png" -f $clipBase, $flav)
-                $row = Invoke-MlvSmokeLeg -LegId $legId -ClipPath $clipPath -PngPath $pngPath `
+                $legId = "{0}-{1}" -f $entry.clip_base, $flav
+                $pngPath = Join-Path $pngDir ("{0}-{1}.png" -f $entry.clip_base, $flav)
+                $row = Invoke-MlvSmokeLeg -LegId $legId -ClipPath $entry.file -PngPath $pngPath `
                     -Mode 'GPU_WIN' -Scale 1 -Debayer 'amaze' `
                     -UseLookAssist $true -Flavor $flav -LegSeconds $Seconds -LegSettleMs $SettleMs
-                $row | Add-Member -NotePropertyName 'scene_type' -NotePropertyValue $entry.scene_type -Force
+                [void]($row | Add-Member -NotePropertyName 'scene_type' -NotePropertyValue $entry.scene_type -Force)
+                $flavorGate = @{ require_gpu_nr = $true; require_look_assist_flavor = $flav }
                 Evaluate-LegGate -Row $row -Gate $flavorGate
                 $flavorResults += $row
                 Save-Results
 
-                Write-ProgressLog ("FLAVOR {0}/{1} {2} ({3}) PASS={4} EXIT={5} WALL={6}ms PNG={7}B FPS={8} PF={9} GPU_NR={10} GPU_RB={11} {12}" -f `
+                Write-ProgressLog ("FLAVOR {0}/{1} {2} ({3}) PASS={4} EXIT={5} WALL={6}ms PNG={7}B FPS={8} PF={9} GPU_NR={10} GPU_RB={11} LA={12} FB={13} {14}" -f `
                     $legNum, $totalLegs, $legId, $entry.scene_type, $row.passed, $row.exit_code, $row.wall_ms, $row.png_bytes, `
-                    $row.presented_fps, $row.presented_frames, $row.gpu_nr, $row.gpu_rb, $row.fail_reason)
+                    $row.presented_fps, $row.presented_frames, $row.gpu_nr, $row.gpu_rb, $row.look_assist_applied_flavor, $row.look_assist_safety_fallback, $row.fail_reason)
 
                 if (-not $flavorPreflightDone) {
                     $flavorPreflightDone = $true
@@ -807,6 +1098,7 @@ try {
         }
     }
 } finally {
+    $env:PATH = $origPath
     if (-not $SkipDisplayWake) {
         if ($wakeUsingBachelor) {
             try {
@@ -833,20 +1125,29 @@ try {
 Save-Results
 
 $overallExit = 0
-if (-not $SkipAnalyze -and (Test-Path -LiteralPath $AnalyzerScript)) {
-    $py = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
-    if ($py) {
-        Write-ProgressLog "ANALYZE running $($py.Source) $AnalyzerScript"
-        & $py.Source $AnalyzerScript --png-dir $pngDir --out-dir $OutDir --results-json $resultsJsonPath
-        if ($LASTEXITCODE -ne 0) { $overallExit = 1 }
-        Write-ProgressLog "ANALYZE_DONE exit=$LASTEXITCODE report=$(Join-Path $OutDir 'report.json') gallery=$(Join-Path $OutDir 'gallery.html')"
+if (-not $SkipAnalyze) {
+    if (-not (Test-Path -LiteralPath $AnalyzerScript -PathType Leaf)) {
+        Write-ProgressLog "ANALYZE_FAILED missing analyzer script: $AnalyzerScript"
+        $overallExit = 1
     } else {
-        Write-ProgressLog "ANALYZE_SKIPPED python not found in PATH"
+        $py = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $py) { $py = Get-Command python3 -ErrorAction SilentlyContinue }
+        if (-not $py) {
+            Write-ProgressLog "ANALYZE_FAILED python executable not found in PATH"
+            $overallExit = 1
+        } else {
+            Write-ProgressLog "ANALYZE running $($py.Source) $AnalyzerScript"
+            & $py.Source $AnalyzerScript --png-dir $pngDir --out-dir $OutDir --results-json $resultsJsonPath
+            if ($LASTEXITCODE -ne 0) { $overallExit = 1 }
+            Write-ProgressLog "ANALYZE_DONE exit=$LASTEXITCODE report=$(Join-Path $OutDir 'report.json') gallery=$(Join-Path $OutDir 'gallery.html')"
+        }
     }
 }
 
-# Never exit 0 if ANY perf or flavor capture leg failed or timed out
+# Never exit 0 if ANY planned leg is missing or ANY perf/flavor leg failed or timed out
+if ($perfResults.Count -lt $plannedPerfLegs.Count -or $flavorResults.Count -lt $plannedFlavorLegs.Count) {
+    $overallExit = 1
+}
 foreach ($r in $perfResults) {
     if (-not $r.passed -or $r.timed_out -or $r.exit_code -ne 0) { $overallExit = 1 }
 }

@@ -347,9 +347,10 @@ def compute_consensus_boxes(
     detected: Dict[str, Tuple[int, int, Tuple[int, int, int, int], str]]
 ) -> Dict[str, Tuple[int, int, int, int]]:
     """
-    Compute a shared consensus video box per (png_dims, layout) group across all flavors
-    of the same clip so every flavor with the same window layout is sampled on identical
-    pixel coordinates (and a dark/crushed flavor cannot over-crop its own viewport).
+    Compute ONE shared consensus video box per (png_dims, layout) group across all flavors
+    of the same clip so every flavor with the same image geometry and window layout is
+    sampled on identical pixel coordinates (preventing a dark/crushed flavor from
+    splitting into a narrower over-cropped box).
     `detected` maps flavor -> (w, h, (vx0, vy0, vx1, vy1), layout).
     """
     groups: Dict[Tuple[int, int, str], List[Tuple[str, Tuple[int, int, int, int]]]] = {}
@@ -363,8 +364,8 @@ def compute_consensus_boxes(
             consensus[fl] = box
             continue
 
-        # Filter out clearly over-cropped candidates (< 40% of the largest detected box
-        # area in the group) before computing the median box.
+        # Filter out clearly over-cropped dark-scene candidates (< 40% of the largest
+        # detected box area in the group) before taking the shared median box.
         areas = [
             (fl, box, max(1, box[2] - box[0]) * max(1, box[3] - box[1]))
             for fl, box in members
@@ -374,44 +375,18 @@ def compute_consensus_boxes(
         if not valid:
             valid = [box for _fl, box in members]
 
-        # When multiple flavors share the exact same window dims and layout, take the
-        # median of each coordinate (clamped inside [0, w] x [0, h]).
-        # Group by similar horizontal width (within 3% of w) so an open vs closed Edit dock
-        # in the same windowed capture does not blur the dock boundary.
-        subgroups: List[List[Tuple[str, Tuple[int, int, int, int]]]] = []
-        for fl, box in members:
-            bw = box[2] - box[0]
-            placed = False
-            for sg in subgroups:
-                ref_w = sg[0][1][2] - sg[0][1][0]
-                if abs(bw - ref_w) <= max(8, int(w * 0.03)):
-                    sg.append((fl, box))
-                    placed = True
-                    break
-            if not placed:
-                subgroups.append([(fl, box)])
-
-        for sg in subgroups:
-            sg_areas = [
-                (fl, box, max(1, box[2] - box[0]) * max(1, box[3] - box[1]))
-                for fl, box in sg
-            ]
-            sg_max = max(a[2] for a in sg_areas)
-            sg_valid = [box for _fl, box, area in sg_areas if area >= sg_max * 0.50] or [
-                box for _fl, box in sg
-            ]
-            xs0 = sorted(b[0] for b in sg_valid)
-            ys0 = sorted(b[1] for b in sg_valid)
-            xs1 = sorted(b[2] for b in sg_valid)
-            ys1 = sorted(b[3] for b in sg_valid)
-            mid = len(sg_valid) // 2
-            cx0 = max(0, min(w - 1, xs0[mid]))
-            cy0 = max(0, min(h - 1, ys0[mid]))
-            cx1 = max(cx0 + 1, min(w, xs1[mid]))
-            cy1 = max(cy0 + 1, min(h, ys1[mid]))
-            shared = (cx0, cy0, cx1, cy1)
-            for fl, _box in sg:
-                consensus[fl] = shared
+        xs0 = sorted(b[0] for b in valid)
+        ys0 = sorted(b[1] for b in valid)
+        xs1 = sorted(b[2] for b in valid)
+        ys1 = sorted(b[3] for b in valid)
+        mid = len(valid) // 2
+        cx0 = max(0, min(w - 1, xs0[mid]))
+        cy0 = max(0, min(h - 1, ys0[mid]))
+        cx1 = max(cx0 + 1, min(w, xs1[mid]))
+        cy1 = max(cy0 + 1, min(h, ys1[mid]))
+        shared = (cx0, cy0, cx1, cy1)
+        for fl, _box in members:
+            consensus[fl] = shared
 
     return consensus
 
@@ -566,29 +541,82 @@ def discover_png_matrix(png_dir: Path) -> Dict[str, Dict[str, Path]]:
 
 def load_telemetry(
     results_json: Optional[Path],
-) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Dict[str, Any]:
     """
-    Load optional run-um-auto-smoke.ps1 results.json (resilient to JSON null fields).
-    Returns (flavor_telemetry_by_clip_and_flavor, perf_legs).
+    Load optional run-um-auto-smoke.ps1 results.json (resilient to JSON null fields,
+    fail-closed on missing/unparseable file or duplicate clip/flavor entries).
     """
-    flavor_map: Dict[str, Dict[str, Any]] = {}
-    perf_legs: List[Dict[str, Any]] = []
-    if not results_json or not results_json.is_file():
-        return flavor_map, perf_legs
-    raw = json.loads(results_json.read_text(encoding="utf-8-sig")) or {}
+    out: Dict[str, Any] = {
+        "has_results_json": results_json is not None,
+        "load_errors": [],
+        "perf_legs": [],
+        "planned_perf_legs": [],
+        "flavor_map": {},
+        "planned_flavor_map": {},
+    }
+    if results_json is None:
+        return out
+    if not results_json.is_file():
+        out["load_errors"].append(f"results.json not found: {results_json}")
+        return out
+    try:
+        raw = json.loads(results_json.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        out["load_errors"].append(f"Failed to parse results.json {results_json}: {exc}")
+        return out
     if not isinstance(raw, dict):
-        return flavor_map, perf_legs
+        out["load_errors"].append(f"results.json root is not a JSON object: {results_json}")
+        return out
+
+    seen_perf_names: set = set()
     for leg in raw.get("perf_legs") or []:
         if isinstance(leg, dict):
-            perf_legs.append(leg)
+            name = str(leg.get("name") or "")
+            if name:
+                key = name.lower()
+                if key in seen_perf_names:
+                    out["load_errors"].append(f"Duplicate perf leg in results.json: {name}")
+                seen_perf_names.add(key)
+            out["perf_legs"].append(leg)
+
+    seen_planned_perf: set = set()
+    for leg in raw.get("planned_perf_legs") or []:
+        if isinstance(leg, dict):
+            name = str(leg.get("name") or "")
+            if name:
+                key = name.lower()
+                if key in seen_planned_perf:
+                    out["load_errors"].append(f"Duplicate planned perf leg in results.json: {name}")
+                seen_planned_perf.add(key)
+            out["planned_perf_legs"].append(leg)
+
+    seen_flavor_keys: set = set()
     for leg in raw.get("flavor_legs") or []:
         if not isinstance(leg, dict):
             continue
         clip = str(leg.get("clip_base") or leg.get("clip") or "")
         flavor = str(leg.get("flavor") or "").lower()
         if clip and flavor:
-            flavor_map.setdefault(clip, {})[flavor] = leg
-    return flavor_map, perf_legs
+            key = (clip.lower(), flavor)
+            if key in seen_flavor_keys:
+                out["load_errors"].append(f"Duplicate flavor leg in results.json: {clip}/{flavor}")
+            seen_flavor_keys.add(key)
+            out["flavor_map"].setdefault(clip, {})[flavor] = leg
+
+    seen_planned_flavor_keys: set = set()
+    for leg in raw.get("planned_flavor_legs") or []:
+        if not isinstance(leg, dict):
+            continue
+        clip = str(leg.get("clip_base") or leg.get("clip") or "")
+        flavor = str(leg.get("flavor") or "").lower()
+        if clip and flavor:
+            key = (clip.lower(), flavor)
+            if key in seen_planned_flavor_keys:
+                out["load_errors"].append(f"Duplicate planned flavor leg in results.json: {clip}/{flavor}")
+            seen_planned_flavor_keys.add(key)
+            out["planned_flavor_map"].setdefault(clip, {})[flavor] = leg
+
+    return out
 
 
 def render_summary_md(report: Dict[str, Any]) -> str:
@@ -908,47 +936,101 @@ def analyze_directory(
     scene_types: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    flavor_tel, perf_legs = load_telemetry(results_json)
+    tel_bundle = load_telemetry(results_json)
+    has_results_json: bool = tel_bundle["has_results_json"]
+    flavor_tel: Dict[str, Dict[str, Any]] = tel_bundle["flavor_map"]
+    planned_flavor_tel: Dict[str, Dict[str, Any]] = tel_bundle["planned_flavor_map"]
+    perf_legs: List[Dict[str, Any]] = tel_bundle["perf_legs"]
+    planned_perf_legs: List[Dict[str, Any]] = tel_bundle["planned_perf_legs"]
     matrix = discover_png_matrix(png_dir)
 
-    failures: List[str] = []
+    failures: List[str] = list(tel_bundle["load_errors"])
     if not png_dir.is_dir():
         failures.append(f"PNG directory does not exist or is unreadable: {png_dir}")
 
+    # Verify every planned perf leg executed and passed
+    perf_by_name = {str(leg.get("name") or "").lower(): leg for leg in perf_legs if leg.get("name")}
+    for planned in planned_perf_legs:
+        pname = str(planned.get("name") or "")
+        if pname and pname.lower() not in perf_by_name:
+            failures.append(f"Perf leg {pname}: planned leg missing from results.json")
+
     for leg in perf_legs:
-        if not leg.get("passed", False) or leg.get("timed_out", False) or int(leg.get("exit_code", 0) or 0) != 0:
+        exit_val = leg.get("exit_code")
+        exit_bad = exit_val is None or int(exit_val) != 0
+        if leg.get("passed") is not True or leg.get("timed_out") is True or exit_bad:
+            fallback_reason = (
+                f"failed (passed={leg.get('passed')}, exit={exit_val}, timed_out={leg.get('timed_out')})"
+            )
             failures.append(
-                f"Perf leg {leg.get('name', '?')}: {leg.get('fail_reason') or 'failed'}"
+                f"Perf leg {leg.get('name', '?')}: {leg.get('fail_reason') or fallback_reason}"
             )
 
-    # Collect union of clips seen in PNGs and expected in results.json telemetry
-    all_clips = sorted(set(matrix.keys()) | set(flavor_tel.keys()))
-    if not all_clips and not perf_legs:
+    # When results.json is provided, restrict strictly to planned/captured legs from THIS run
+    # so stale PNGs left in a reused directory can never pollute or satisfy gates.
+    if has_results_json:
+        all_clips = sorted(set(planned_flavor_tel.keys()) | set(flavor_tel.keys()))
+    else:
+        all_clips = sorted(matrix.keys())
+
+    if not all_clips and not perf_legs and not planned_perf_legs:
         failures.append(f"No multi-flavor PNGs or perf legs found in {png_dir}")
 
     clips_report: Dict[str, Any] = {}
     for clip_name in all_clips:
-        flavor_paths = matrix.get(clip_name, {})
+        discovered_paths = matrix.get(clip_name, {})
         tel_by_flavor = flavor_tel.get(clip_name, {})
+        planned_by_flavor = planned_flavor_tel.get(clip_name, {})
+
+        if has_results_json:
+            expected_flavors = sorted(set(planned_by_flavor.keys()) | set(tel_by_flavor.keys()))
+            flavor_paths: Dict[str, Path] = {}
+            for fl in expected_flavors:
+                tel_entry = tel_by_flavor.get(fl) or {}
+                explicit_png = tel_entry.get("png_path")
+                if explicit_png:
+                    cand = Path(str(explicit_png))
+                    if cand.is_file():
+                        flavor_paths[fl] = cand
+                        continue
+                if fl in discovered_paths:
+                    flavor_paths[fl] = discovered_paths[fl]
+        else:
+            expected_flavors = sorted(discovered_paths.keys())
+            flavor_paths = dict(discovered_paths)
 
         scene_type = (scene_types or {}).get(clip_name, "daytime").lower()
         if scene_type == "daytime":
-            for t in tel_by_flavor.values():
-                if t.get("scene_type"):
-                    scene_type = str(t["scene_type"]).lower()
+            for src_map in (tel_by_flavor, planned_by_flavor):
+                for t in src_map.values():
+                    if t.get("scene_type"):
+                        scene_type = str(t["scene_type"]).lower()
+                        break
+                if scene_type != "daytime":
                     break
 
         is_dark_scene = scene_type in ("night", "dark", "indoor_dark")
         pair_thresh = min_pair_mae_dark if is_dark_scene else min_pair_mae
 
-        # Validate every expected flavor leg from results.json (fail closed on missing PNG or failed capture)
+        # Validate every planned and recorded flavor leg from results.json (fail closed)
+        for fl in sorted(planned_by_flavor.keys()):
+            if fl not in tel_by_flavor:
+                failures.append(f"{clip_name}/{fl}: planned flavor leg missing from results.json")
+            if fl not in flavor_paths:
+                failures.append(f"{clip_name}/{fl}: planned PNG missing in {png_dir}")
+
         for fl, tel in sorted(tel_by_flavor.items()):
-            if int(tel.get("exit_code", 0) or 0) != 0:
-                failures.append(f"{clip_name}/{fl}: non-zero exit code {tel.get('exit_code')}")
-            if tel.get("timed_out", False):
+            exit_val = tel.get("exit_code")
+            if exit_val is None or int(exit_val) != 0:
+                failures.append(f"{clip_name}/{fl}: non-zero or missing exit code {exit_val}")
+            if tel.get("timed_out") is True:
                 failures.append(f"{clip_name}/{fl}: capture timed out")
-            if tel.get("passed") is False:
-                failures.append(f"{clip_name}/{fl}: capture gate failed ({tel.get('fail_reason', '')})")
+            if tel.get("passed") is not True:
+                failures.append(
+                    f"{clip_name}/{fl}: capture gate not passed (passed={tel.get('passed')}, reason={tel.get('fail_reason', '')})"
+                )
+            if tel.get("look_assist_safety_fallback") is True:
+                failures.append(f"{clip_name}/{fl}: Look Assist safety fallback triggered")
             pf = int(tel.get("presented_frames") or 0)
             nr = int(tel.get("gpu_nr") or 0)
             rb = int(tel.get("gpu_rb") or 0)
@@ -958,10 +1040,10 @@ def analyze_directory(
                 failures.append(f"{clip_name}/{fl}: GPU readback regression (GPU_RB={rb})")
             if pf > 0 and nr != pf:
                 failures.append(f"{clip_name}/{fl}: GPU Tex NR not 100% ({nr}/{pf})")
-            if fl not in flavor_paths:
+            if fl not in flavor_paths and fl not in planned_by_flavor:
                 failures.append(f"{clip_name}/{fl}: expected PNG missing in {png_dir}")
 
-        # Pass 1: decode all present flavor PNGs and detect per-image boxes
+        # Pass 1: decode all present expected flavor PNGs and detect per-image boxes
         decoded: Dict[str, Tuple[int, int, bytearray, Path]] = {}
         detected: Dict[str, Tuple[int, int, Tuple[int, int, int, int], str]] = {}
         for fl in CANONICAL_FLAVORS:
@@ -977,7 +1059,20 @@ def analyze_directory(
             decoded[fl] = (w, h, rgb, p)
             detected[fl] = (w, h, (vx0, vy0, vx1, vy1), layout)
 
-        # Pass 2: compute shared consensus box per (dims, layout) across flavors of this clip
+        # Enforce consistent capture geometry & layout across all flavors of the same clip
+        geom_by_flavor = {
+            fl: (w, h, layout) for fl, (w, h, _box, layout) in detected.items()
+        }
+        distinct_geoms = sorted(set(geom_by_flavor.values()))
+        if len(distinct_geoms) > 1:
+            geom_summary = ", ".join(
+                f"{fl}={w}x{h}/{layout}" for fl, (w, h, layout) in sorted(geom_by_flavor.items())
+            )
+            failures.append(
+                f"{clip_name}: inconsistent capture geometry/layout across flavors ({geom_summary})"
+            )
+
+        # Pass 2: compute ONE shared consensus box per (dims, layout) across flavors of this clip
         consensus_boxes = compute_consensus_boxes(detected)
 
         grids: Dict[str, List[Tuple[float, float, float]]] = {}
@@ -1013,8 +1108,14 @@ def analyze_directory(
                     f"({metrics['shadow_crush_pct']}%)"
                 )
 
-        # Pass 3: pairwise MAE across all present flavors
+        # Pass 3: pairwise MAE across all present flavors (fail closed if < 2 valid flavors)
         present = [fl for fl in CANONICAL_FLAVORS if fl in grids]
+        planned_count = len(expected_flavors)
+        if (not has_results_json or planned_count >= 2) and len(present) < 2:
+            failures.append(
+                f"{clip_name}: fewer than 2 valid flavors ({len(present)}/{max(planned_count, len(present))}) for pairwise comparison"
+            )
+
         pairwise: Dict[str, float] = {}
         min_pair: Optional[Dict[str, Any]] = None
         for i in range(len(present)):

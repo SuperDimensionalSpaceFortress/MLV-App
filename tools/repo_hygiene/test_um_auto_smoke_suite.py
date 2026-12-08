@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shutil
 import struct
@@ -246,10 +247,18 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
             }
             for fl, col in flavor_colors.items():
                 (png_dir / f"sample clip#1-{fl}.png").write_bytes(
-                    _make_windowed_frame(320, 200, col, right_dock=40 if fl == "alexa" else 0)
+                    _make_windowed_frame(320, 200, col, right_dock=40)
                 )
 
+            # Drop an unrelated stale PNG into png_dir; when results.json is provided it must be ignored
+            (png_dir / "stale_clip-classic.png").write_bytes(_make_windowed_frame(320, 200, (5, 5, 5)))
+
             results = {
+                "planned_perf_legs": [{"name": "GPU_WIN_S1", "clip_base": "sample clip#1"}],
+                "planned_flavor_legs": [
+                    {"name": f"sample clip#1-{fl}", "clip_base": "sample clip#1", "flavor": fl, "scene_type": "daytime"}
+                    for fl in flavor_colors
+                ],
                 "perf_legs": [
                     {
                         "name": "GPU_WIN_S1",
@@ -278,6 +287,7 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
                         "presented_frames": 480,
                         "gpu_nr": 480,
                         "gpu_rb": 0,
+                        "look_assist_safety_fallback": False,
                     }
                     for fl in flavor_colors
                 ],
@@ -287,33 +297,97 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
 
             rep = self.mod.analyze_directory(png_dir, out_dir, results_json=res_path, min_pair_mae=3.0)
             self.assertTrue(rep["passed"], rep["failures"])
+            self.assertNotIn("stale_clip", rep["clips"])
             gallery = (out_dir / "gallery.html").read_text(encoding="utf-8")
             self.assertIn("ARRI Alexa", gallery)
             # URL-encoded space and '#' in gallery img src
             self.assertIn("sample%20clip%231-alexa.png", gallery)
 
             # Mutation 1: collapse alexa onto film -> must FAIL flavor collapse gate
-            (png_dir / "sample clip#1-alexa.png").write_bytes(_make_windowed_frame(320, 200, flavor_colors["film"]))
+            (png_dir / "sample clip#1-alexa.png").write_bytes(
+                _make_windowed_frame(320, 200, flavor_colors["film"], right_dock=40)
+            )
             rep_collapse = self.mod.analyze_directory(png_dir, out_dir, results_json=res_path, min_pair_mae=3.0)
             self.assertFalse(rep_collapse["passed"])
             self.assertTrue(any("flavor collapse" in f for f in rep_collapse["failures"]))
 
-            # Restore alexa; Mutation 2: 99% GPU Tex NR (479/480) -> must FAIL strict 100% gate
-            (png_dir / "sample clip#1-alexa.png").write_bytes(_make_windowed_frame(320, 200, flavor_colors["alexa"]))
+            # Mutation 2: inconsistent capture geometry across flavors -> must FAIL geometry gate
+            (png_dir / "sample clip#1-alexa.png").write_bytes(
+                _make_windowed_frame(400, 240, flavor_colors["alexa"], right_dock=40)
+            )
+            rep_geom = self.mod.analyze_directory(png_dir, out_dir, results_json=res_path, min_pair_mae=3.0)
+            self.assertFalse(rep_geom["passed"])
+            self.assertTrue(any("inconsistent capture geometry/layout" in f for f in rep_geom["failures"]))
+
+            # Restore alexa; Mutation 3: 99% GPU Tex NR (479/480) -> must FAIL strict 100% gate
+            (png_dir / "sample clip#1-alexa.png").write_bytes(
+                _make_windowed_frame(320, 200, flavor_colors["alexa"], right_dock=40)
+            )
             results["flavor_legs"][0]["gpu_nr"] = 479
             res_path.write_text(json.dumps(results), encoding="utf-8")
             rep_nr = self.mod.analyze_directory(png_dir, out_dir, results_json=res_path, min_pair_mae=3.0)
             self.assertFalse(rep_nr["passed"])
             self.assertTrue(any("GPU Tex NR not 100%" in f for f in rep_nr["failures"]))
 
-            # Mutation 3: missing PNG for an expected flavor leg -> non-zero CLI exit
+            # Mutation 4: passed=None (not strictly True) -> must FAIL closed
             results["flavor_legs"][0]["gpu_nr"] = 480
+            results["flavor_legs"][0]["passed"] = None
+            res_path.write_text(json.dumps(results), encoding="utf-8")
+            rep_null_pass = self.mod.analyze_directory(png_dir, out_dir, results_json=res_path, min_pair_mae=3.0)
+            self.assertFalse(rep_null_pass["passed"])
+            self.assertTrue(any("capture gate not passed" in f for f in rep_null_pass["failures"]))
+
+            # Mutation 5: missing planned perf leg + missing planned flavor leg -> must FAIL closed
+            results["flavor_legs"][0]["passed"] = True
+            results["planned_perf_legs"].append({"name": "GPU_60P_S1", "clip_base": "sample clip#1"})
+            saved_last_flavor = results["flavor_legs"].pop()
+            res_path.write_text(json.dumps(results), encoding="utf-8")
+            rep_missing_plan = self.mod.analyze_directory(png_dir, out_dir, results_json=res_path, min_pair_mae=3.0)
+            self.assertFalse(rep_missing_plan["passed"])
+            self.assertTrue(any("GPU_60P_S1: planned leg missing" in f for f in rep_missing_plan["failures"]))
+            self.assertTrue(any("planned flavor leg missing" in f for f in rep_missing_plan["failures"]))
+
+            # Restore planned perf & flavor legs; Mutation 6: missing PNG for an expected flavor -> non-zero CLI exit
+            results["planned_perf_legs"].pop()
+            results["flavor_legs"].append(saved_last_flavor)
             res_path.write_text(json.dumps(results), encoding="utf-8")
             (png_dir / "sample clip#1-film.png").unlink()
             rc = self.mod.main(["--png-dir", str(png_dir), "--out-dir", str(out_dir), "--results-json", str(res_path)])
             self.assertNotEqual(rc, 0)
 
-            # Mutation 4: JSON null arrays + empty PNG directory -> resilient load & fail-closed
+            # Mutation 7: < 2 valid flavors when >= 2 planned -> no silent zero-pair pass
+            one_dir = root / "one_png"
+            one_dir.mkdir()
+            (one_dir / "clipA-classic.png").write_bytes(_make_windowed_frame(320, 200, (120, 110, 100), right_dock=40))
+            one_res = root / "one_results.json"
+            one_res.write_text(
+                json.dumps(
+                    {
+                        "planned_flavor_legs": [
+                            {"clip_base": "clipA", "flavor": "classic"},
+                            {"clip_base": "clipA", "flavor": "cinematic"},
+                        ],
+                        "flavor_legs": [
+                            {
+                                "clip_base": "clipA",
+                                "flavor": "classic",
+                                "exit_code": 0,
+                                "timed_out": False,
+                                "passed": True,
+                                "presented_frames": 480,
+                                "gpu_nr": 480,
+                                "gpu_rb": 0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_one = self.mod.analyze_directory(one_dir, out_dir, results_json=one_res)
+            self.assertFalse(rep_one["passed"])
+            self.assertTrue(any("fewer than 2 valid flavors" in f for f in rep_one["failures"]))
+
+            # Mutation 8: JSON null arrays + empty PNG directory -> resilient load & fail-closed
             empty_dir = root / "empty_pngs"
             empty_dir.mkdir()
             null_res = root / "null_results.json"
@@ -323,19 +397,34 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
 
     def test_runner_telemetry_regexes_and_guardrails(self) -> None:
         ps = RUNNER_PATH.read_text(encoding="utf-8")
+        # Write-ProgressLog must use Write-Host (never Write-Output) to avoid pipeline pollution
+        self.assertIn("Write-Host $line", ps)
+        self.assertNotIn("Write-Output $line", ps)
         # Stale log-seek fix: only read when $fs.Length -gt $logBefore
         self.assertIn("if ($fs.Length -gt $logBefore)", ps)
         self.assertIn("[void]$fs.Seek([int64]$logBefore, [IO.SeekOrigin]::Begin)", ps)
-        # Real MLVApp telemetry markers
+        # Per-leg MLVAPP_RUN_NONCE correlation + exact MLVApp telemetry markers
+        self.assertIn("MLVAPP_RUN_NONCE", ps)
+        self.assertIn("debayered16_own_recon_frames", ps)
+        self.assertNotIn("debayered16_recon_own_recon_frames", ps)
         self.assertIn("fullscreen_lost_count=([1-9]\\d*)", ps)
         self.assertIn("fullscreen_lost_mid_session", ps)
         self.assertIn("playback_smoke\\.texture_present_split\\b", ps)
         self.assertIn("amaze_route_slot", ps)
         self.assertIn("amaze_route_slot_fallback", ps)
-        self.assertIn("look_assist\\.apply\\.(result|safety_fallback|safety_retreat|auto_wb_async_applied)\\b", ps)
+        self.assertIn("amaze_route_warm_reuse", ps)
+        self.assertIn("amaze_route_bridge", ps)
+        self.assertIn("look_assist\\.apply\\.result\\b", ps)
+        self.assertIn("look_assist\\.apply\\.safety_fallback\\b", ps)
+        self.assertIn("require_look_assist_flavor", ps)
         # Strict 100% GPU Tex NR gate
         self.assertIn("$Row.gpu_nr -ne $Row.presented_frames", ps)
-        # Separate Suite A/B preflights, env cleanup, process tree kill + Dispose
+        # Completeness, duplicate basename rejection, explicit 60p check, PATH restore, orphan kill
+        self.assertIn("planned_perf_legs", ps)
+        self.assertIn("planned_flavor_legs", ps)
+        self.assertIn("DUPLICATE_CLIP_BASENAME", ps)
+        self.assertIn("MISSING_PERF_60P_CLIP", ps)
+        self.assertIn("$env:PATH = $origPath", ps)
         self.assertIn("$perfPreflightDone", ps)
         self.assertIn("$flavorPreflightDone", ps)
         self.assertIn("MLVAPP_LOOK_ASSIST_FLAVOR", ps)
@@ -346,16 +435,21 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
         ps = RUNNER_PATH.read_text(encoding="utf-8")
         # -SkipDisplayWake switch
         self.assertIn("[switch]$SkipDisplayWake", ps)
-        # Bachelor AttrCudaArtifacts.psm1 integration + finally cleanup
+        # Bachelor AttrCudaArtifacts.psm1 integration + fail-closed checks + finally cleanup
         self.assertIn("bachelor\\AttrCudaArtifacts.psm1", ps)
         self.assertIn("Start-AttrCudaDisplayWake", ps)
         self.assertIn("Start-AttrCudaDisplayWakeKeepAlive", ps)
         self.assertIn("Stop-AttrCudaDisplayWakeKeepAlive", ps)
         self.assertIn("Stop-AttrCudaDisplayWake", ps)
-        # Fail-closed session lock / secure screensaver refusal
         self.assertIn("SESSION_LOCKED_OWNER_ONLY", ps)
         self.assertIn("SCREENSAVER_SECURE_OWNER_ONLY", ps)
-        # Self-contained Win32 fallback + mouse nudge + foreground bring-up
+        self.assertIn("DISPLAY_WAKE_DISMISS_FAILED", ps)
+        self.assertIn("DISPLAY_WAKE_KEEPALIVE_FAILED", ps)
+        # Self-contained Win32 fallback + desktop safety probe + mouse nudge + foreground bring-up
+        self.assertIn("SPI_GETSCREENSAVESECURE", ps)
+        self.assertIn("OpenInputDesktop", ps)
+        self.assertIn("ProbeInputDesktopSafe", ps)
+        self.assertIn("Test-MlvInputDesktopSafe", ps)
         self.assertIn("SetThreadExecutionState", ps)
         self.assertIn("SendInput", ps)
         self.assertIn("MOUSEEVENTF_MOVE", ps)
@@ -367,10 +461,11 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
         self.assertIn("ShowWindow", ps)
         self.assertIn("SetForegroundWindow", ps)
         self.assertIn("SendAltUnlockTap", ps)
-        # Finally block must release both bachelor keep-alive/wake and fallback execution state
+        # Finally block must restore PATH and release both bachelor keep-alive/wake and fallback execution state
         finally_idx = ps.rfind("} finally {")
         self.assertNotEqual(finally_idx, -1, "Missing outer finally block for display-wake cleanup")
         finally_tail = ps[finally_idx:]
+        self.assertIn("$env:PATH = $origPath", finally_tail)
         self.assertIn("Stop-AttrCudaDisplayWakeKeepAlive", finally_tail)
         self.assertIn("Stop-AttrCudaDisplayWake", finally_tail)
         self.assertIn("SetThreadExecutionState([uint32]2147483648)", finally_tail)
@@ -390,6 +485,310 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
             ]
             res = subprocess.run(cmd, capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, f"PowerShell AST parse failed: {res.stderr}")
+
+    def test_runner_behavioral_execution_with_mock_exe(self) -> None:
+        """Execute the real run-um-auto-smoke.ps1 end-to-end against a compiled mock executable
+        with -SkipDisplayWake to prove zero success-stream pollution, MLVAPP_RUN_NONCE correlation,
+        exact telemetry parsing, planned-leg persistence, and fail-closed exit codes."""
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
+        csc = Path(windir) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe" if windir else None
+        if not pwsh or not csc or not csc.is_file():
+            self.skipTest("Requires Windows PowerShell/pwsh and .NET csc.exe for mock-exe behavioral test")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock_cs = root / "MockMlvApp.cs"
+            mock_exe = root / "MockMlvApp.exe"
+            png_classic = root / "tpl_classic.png"
+            png_alexa = root / "tpl_alexa.png"
+            # Generate valid >20KB synthetic windowed PNGs with distinct colors
+            pad_chunk = _png_chunk(b"tEXt", b"pad\x00" + b"0" * 20480)
+            def _pad_png(data: bytes) -> bytes:
+                # Insert harmless tEXt chunk immediately before IEND (last 12 bytes)
+                return data[:-12] + pad_chunk + data[-12:]
+
+            png_classic.write_bytes(_pad_png(_make_windowed_frame(320, 200, (135, 115, 95), right_dock=40)))
+            png_alexa.write_bytes(_pad_png(_make_windowed_frame(320, 200, (95, 125, 145), right_dock=40)))
+            self.assertGreaterEqual(png_classic.stat().st_size, 20000)
+            self.assertGreaterEqual(png_alexa.stat().st_size, 20000)
+
+            mock_cs.write_text(
+                r"""
+using System;
+using System.IO;
+using System.Text;
+
+class MockMlvApp
+{
+    static int Main(string[] args)
+    {
+        string pngOut = "";
+        bool noLook = false;
+        string inputClip = "";
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--window-screenshot-output" && i + 1 < args.Length) pngOut = args[++i];
+            else if (args[i] == "--input" && i + 1 < args.Length) inputClip = args[++i];
+            else if (args[i] == "--no-look-assist") noLook = true;
+        }
+        string logFile = Environment.GetEnvironmentVariable("MOCK_LOG_FILE") ?? "";
+        string tplClassic = Environment.GetEnvironmentVariable("MOCK_PNG_CLASSIC") ?? "";
+        string tplAlexa = Environment.GetEnvironmentVariable("MOCK_PNG_ALEXA") ?? "";
+        string forceFallback = Environment.GetEnvironmentVariable("MOCK_FORCE_LA_FALLBACK") ?? "0";
+        string nonce = Environment.GetEnvironmentVariable("MLVAPP_RUN_NONCE") ?? "";
+        string settingsDir = Environment.GetEnvironmentVariable("MLVAPP_AUTOMATION_SETTINGS_DIR") ?? "";
+        string gpuRecon = Environment.GetEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON") ?? "1";
+
+        string flavor = "classic";
+        string iniPath = Path.Combine(settingsDir, "MLVApp.ini");
+        if (File.Exists(iniPath))
+        {
+            foreach (string line in File.ReadAllLines(iniPath))
+            {
+                if (line.StartsWith("lookAssistFlavor="))
+                    flavor = line.Substring("lookAssistFlavor=".Length).Trim();
+            }
+        }
+
+        string srcPng = (flavor == "alexa") ? tplAlexa : tplClassic;
+        if (!string.IsNullOrEmpty(pngOut) && File.Exists(srcPng))
+            File.Copy(srcPng, pngOut, true);
+
+        bool is60p = inputClip.IndexOf("clip60p", StringComparison.OrdinalIgnoreCase) >= 0;
+        string fps = is60p ? "59.940" : "23.976";
+        int pf = is60p ? 1200 : 480;
+        int gpuNr = (gpuRecon == "0") ? 0 : pf;
+        int reconConsumed = (gpuRecon == "0") ? pf : 0;
+
+        var sb = new StringBuilder();
+        if (!noLook)
+        {
+            if (forceFallback == "1")
+                sb.AppendLine("look_assist.apply.safety_fallback warning=cast decision=revert frame=0");
+            else
+                sb.AppendLine("look_assist.apply.result analysis=raw scene=daytime flavor=" + flavor);
+        }
+        sb.AppendLine("playback_smoke.summary session=7 reason=play-stop elapsed_ms=20000.000 presented_frames=" + pf + " presented_fps=" + fps + " avg_render_work_ms=0.520 run_nonce=" + nonce);
+        sb.AppendLine("playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=0 gpu_texture_no_readback_frames=" + gpuNr);
+        sb.AppendLine("playback_smoke.debayered16_recon_reuse_summary session=7 scope=presented_frames debayered16_recon_consumed_frames=" + reconConsumed + " debayered16_own_recon_frames=0 honour_scale_refusal_last=none");
+        sb.AppendLine("playback_smoke.texture_present_split session=7 path=gl_window frames=" + pf + " painted=" + pf + " amaze_route=slot amaze_route_inline=0 amaze_route_slot=" + pf + " amaze_route_slot_fallback=0 amaze_route_warm_reuse=0 amaze_route_bridge=0");
+        File.AppendAllText(logFile, sb.ToString(), Encoding.UTF8);
+        return 0;
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            comp = subprocess.run(
+                [str(csc), "/nologo", "/optimize+", f"/out:{mock_exe}", str(mock_cs)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(comp.returncode, 0, f"csc.exe failed: {comp.stdout}\n{comp.stderr}")
+
+            clip_perf = root / "clip24p.mlv"
+            clip_60p = root / "clip60p.mlv"
+            clip_perf.write_bytes(b"MLVI")
+            clip_60p.write_bytes(b"MLVI")
+            log_file = root / "mlvapp-mock.log"
+            # Seed stale log lines with a different nonce to prove nonce correlation ignores stale data
+            log_file.write_text(
+                "playback_smoke.summary session=1 presented_frames=999 presented_fps=99.0 avg_render_work_ms=0.1 run_nonce=stale000000\n",
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["MOCK_LOG_FILE"] = str(log_file)
+            env["MOCK_PNG_CLASSIC"] = str(png_classic)
+            env["MOCK_PNG_ALEXA"] = str(png_alexa)
+            env["MOCK_FORCE_LA_FALLBACK"] = "0"
+
+            out_pass = root / "out_pass"
+            run_pass = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_pass),
+                    "-PerfClip",
+                    str(clip_perf),
+                    "-Perf60pClip",
+                    str(clip_60p),
+                    "-FlavorClips",
+                    str(clip_perf),
+                    "-Flavors",
+                    "classic,alexa",
+                    "-Suite",
+                    "All",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-LogFile",
+                    str(log_file),
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(
+                run_pass.returncode,
+                0,
+                f"Expected PASS (rc=0), got {run_pass.returncode}\nSTDOUT\n{run_pass.stdout}\nSTDERR\n{run_pass.stderr}",
+            )
+            res_data = json.loads((out_pass / "results.json").read_text(encoding="utf-8-sig"))
+            self.assertEqual(len(res_data["planned_perf_legs"]), 5)  # 4 Quick + 60p
+            self.assertEqual(len(res_data["perf_legs"]), 5)
+            self.assertEqual(len(res_data["planned_flavor_legs"]), 2)
+            self.assertEqual(len(res_data["flavor_legs"]), 2)
+            for row in res_data["perf_legs"] + res_data["flavor_legs"]:
+                self.assertTrue(row["run_nonce_matched"])
+                self.assertTrue(row["passed"])
+
+            # Negative 1: Look Assist safety_fallback -> runner must FAIL closed (non-zero exit)
+            env["MOCK_FORCE_LA_FALLBACK"] = "1"
+            out_fb = root / "out_fb"
+            run_fb = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_fb),
+                    "-FlavorClips",
+                    str(clip_perf),
+                    "-Flavors",
+                    "classic,alexa",
+                    "-Suite",
+                    "Flavors",
+                    "-Seconds",
+                    "20",
+                    "-LogFile",
+                    str(log_file),
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(run_fb.returncode, 0)
+
+            # Negative 2: Explicit missing -Perf60pClip -> must fail closed (never silently omit)
+            env["MOCK_FORCE_LA_FALLBACK"] = "0"
+            out_m60 = root / "out_missing60"
+            run_m60 = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_m60),
+                    "-PerfClip",
+                    str(clip_perf),
+                    "-Perf60pClip",
+                    str(root / "nonexistent_60p.mlv"),
+                    "-Suite",
+                    "Perf",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-LogFile",
+                    str(log_file),
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(run_m60.returncode, 0)
+            self.assertIn("MISSING_PERF_60P_CLIP", run_m60.stderr + run_m60.stdout)
+
+            # Negative 3: Missing analyzer script without -SkipAnalyze -> must fail closed
+            out_noana = root / "out_noana"
+            run_noana = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_noana),
+                    "-PerfClip",
+                    str(clip_perf),
+                    "-Suite",
+                    "Perf",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-LogFile",
+                    str(log_file),
+                    "-AnalyzerScript",
+                    str(root / "missing-analyzer.py"),
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(run_noana.returncode, 0)
+
+            # Negative 4: Duplicate clip basenames across different directories -> must fail closed up front
+            dir_a = root / "dir_a"
+            dir_b = root / "dir_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            dup_a = dir_a / "same_name.mlv"
+            dup_b = dir_b / "same_name.mlv"
+            dup_a.write_bytes(b"MLVI")
+            dup_b.write_bytes(b"MLVI")
+            out_dup = root / "out_dup"
+            run_dup = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_dup),
+                    "-FlavorClips",
+                    f"{dup_a},{dup_b}",
+                    "-Flavors",
+                    "classic,alexa",
+                    "-Suite",
+                    "Flavors",
+                    "-Seconds",
+                    "20",
+                    "-LogFile",
+                    str(log_file),
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(run_dup.returncode, 0)
+            self.assertIn("DUPLICATE_CLIP_BASENAME", run_dup.stderr + run_dup.stdout)
 
     def test_tracked_files_have_no_private_paths_or_camera_clip_names(self) -> None:
         # Generic structural NA-4 patterns only (zero literal private tokens in this test!)
