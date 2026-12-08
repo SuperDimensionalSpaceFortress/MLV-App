@@ -73,7 +73,7 @@ enum class Debayered16HonourScaleRefusal : int
     GpuPreviewRoute,
     GpuDebayer,
     GpuReconTextureRoute,
-    AmazeDebayer,
+    UnsupportedDebayer,
     ScaleUnsupported,
     PrepWouldNotReduce,
     Count
@@ -91,7 +91,7 @@ inline const char * debayered16HonourScaleRefusalName( Debayered16HonourScaleRef
     case Debayered16HonourScaleRefusal::GpuPreviewRoute: return "gpu_preview_route";
     case Debayered16HonourScaleRefusal::GpuDebayer: return "gpu_debayer";
     case Debayered16HonourScaleRefusal::GpuReconTextureRoute: return "gpu_recon_texture_route";
-    case Debayered16HonourScaleRefusal::AmazeDebayer: return "amaze_debayer";
+    case Debayered16HonourScaleRefusal::UnsupportedDebayer: return "unsupported_debayer";
     case Debayered16HonourScaleRefusal::ScaleUnsupported: return "scale_unsupported";
     case Debayered16HonourScaleRefusal::PrepWouldNotReduce: return "prep_would_not_reduce";
     case Debayered16HonourScaleRefusal::Count: break;
@@ -115,8 +115,8 @@ inline const char * debayered16HonourScaleRefusalReason( Debayered16HonourScaleR
     case Debayered16HonourScaleRefusal::GpuDebayer: return "debayered16 reduced recon: GPU debayer route";
     case Debayered16HonourScaleRefusal::GpuReconTextureRoute:
         return "debayered16 reduced recon: GPU playback recon texture route";
-    case Debayered16HonourScaleRefusal::AmazeDebayer:
-        return "debayered16 reduced recon: the debayer is not bilinear";
+    case Debayered16HonourScaleRefusal::UnsupportedDebayer:
+        return "debayered16 reduced recon: the debayer is neither bilinear nor AMaZE";
     case Debayered16HonourScaleRefusal::ScaleUnsupported:
         return "debayered16 reduced recon: preview scale is not 2 or 4";
     case Debayered16HonourScaleRefusal::PrepWouldNotReduce:
@@ -139,8 +139,9 @@ struct Debayered16HonourScaleInputs
     bool gpuBilinearDebayer = false;
     /*! PresentationContext::gpuPlaybackReconTexturePresentRequested. */
     bool gpuReconTextureRoute = false;
-    /*! doesMlvAlwaysUseAmaze != 0: the route's CPU debayer is not bilinear. */
-    bool amazeDebayer = false;
+    /*! doesMlvAlwaysUseAmaze(video): 0 = bilinear, 1 = AMaZE (both supported at
+     *  reduced scale); other debayer types stay at full resolution. */
+    int debayerType = 0;
     /*! PresentationContext::playbackScaleFactor. */
     int requestedScale = 1;
     /*! playbackPrepDecideReduced(...).factor with the prep's own inputs but the
@@ -164,7 +165,7 @@ inline Debayered16HonourScaleRefusal debayered16HonourScaleRefusal( const Debaye
     if( in.gpuPreviewRoute ) return Debayered16HonourScaleRefusal::GpuPreviewRoute;
     if( in.gpuAmazeDebayer || in.gpuBilinearDebayer ) return Debayered16HonourScaleRefusal::GpuDebayer;
     if( in.gpuReconTextureRoute ) return Debayered16HonourScaleRefusal::GpuReconTextureRoute;
-    if( in.amazeDebayer ) return Debayered16HonourScaleRefusal::AmazeDebayer;
+    if( in.debayerType != 0 && in.debayerType != 1 ) return Debayered16HonourScaleRefusal::UnsupportedDebayer;
     if( in.requestedScale != 2 && in.requestedScale != 4 ) return Debayered16HonourScaleRefusal::ScaleUnsupported;
     if( in.prepFactor != in.requestedScale ) return Debayered16HonourScaleRefusal::PrepWouldNotReduce;
     return Debayered16HonourScaleRefusal::None;

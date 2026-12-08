@@ -4773,9 +4773,10 @@ void RenderFrameThread::drawFrame( int slotIndex,
 bad_frame_redraw:
     const uint32_t frameNumber = resolvedSourceFrame;
     /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
-     * frame; otherwise this draw renders the source itself (no zeroed or foreign pixels under a good frame's key). */
+     * frame; otherwise this draw renders the source itself (no zeroed or foreign pixels under a good frame's key).
+     * Check the pre-resetMetadata() snapshot `reconProvenance` (resetMetadata() already cleared the slot copy). */
     if( decodedRawFrame
-        && ( !slot.reconProvenance.acquisitionSucceeded || slot.rawImage16SourceFrame != frameNumber ) )
+        && ( !reconProvenance.acquisitionSucceeded || slot.rawImage16SourceFrame != frameNumber ) )
     {
         decodedRawFrame = nullptr;
         decodedRawFrameAlreadyReconned = false;

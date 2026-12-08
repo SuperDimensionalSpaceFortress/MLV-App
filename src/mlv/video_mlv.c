@@ -7690,9 +7690,23 @@ int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
     const int out_w = full_w / reconScale;
     const int out_h = full_h / reconScale;
     if (reducedWidth != out_w || reducedHeight <= 0 || reducedHeight > out_h) return 0;
-    /* The reduced recon is debayered bilinear, the debayer this route runs at
-     * full resolution with type 0; any other debayer stays full resolution. */
-    if (doesMlvAlwaysUseAmaze(video) != 0) return 0;
+    if ((size_t)out_w > SIZE_MAX / (size_t)out_h
+        || (size_t)out_w * (size_t)out_h > SIZE_MAX / (sizeof(uint16_t) * 3u))
+    {
+        return 0;
+    }
+    /* The reduced recon supports bilinear (0) and AMaZE (1, requiring at least
+     * 33x33 for debayerAmaze); any other debayer stays at full resolution. */
+    const int debayer_type = doesMlvAlwaysUseAmaze(video);
+    if (debayer_type != 0 && debayer_type != 1) return 0;
+    float * amaze_scratch = NULL;
+    const size_t reduced_pixels = (size_t)reducedWidth * (size_t)reducedHeight;
+    if (debayer_type == 1)
+    {
+        if (reducedWidth < 33 || reducedHeight < 33) return 0;
+        amaze_scratch = mlv_ensure_thread_float_buffer((uint64_t)reduced_pixels);
+        if (!amaze_scratch) return 0;
+    }
 
     /* No decode and no llrawproc run on this thread for this frame (the recon
      * worker reconstructed it): clear the thread's last-run records, as
@@ -7710,10 +7724,31 @@ int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
     const int bit_shift = (reconHqDualIso ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel))
                         + g_mlv_debayered16_reduced_bit_shift_error_for_testing;
     const double debayer_start = mlv_stage_timing_now();
-    /* debayerBasicU16 applies a nonzero bit shift to its input in place; the
-     * caller's reduced Bayer is not read again after this frame. */
-    debayerBasicU16RecordingKernelMilliseconds(outputFrame, (uint16_t *)reducedReconnedRaw, reducedWidth, reducedHeight,
-                    getMlvCpuCores(video), bit_shift);
+    if (debayer_type == 1)
+    {
+        memcpy(amaze_scratch, reducedReconnedRaw, reduced_pixels * sizeof(uint16_t));
+        if (!get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
+                video,
+                frameIndex,
+                reducedWidth,
+                reducedHeight,
+                amaze_scratch,
+                outputFrame,
+                debayer_type,
+                bit_shift,
+                getMlvCpuCores(video),
+                "get_mlv_raw_frame_debayered_from_reduced_reconned_raw16"))
+        {
+            return 0;
+        }
+    }
+    else
+    {
+        /* debayerBasicU16 applies a nonzero bit shift to its input in place; the
+         * caller's reduced Bayer is not read again after this frame. */
+        debayerBasicU16RecordingKernelMilliseconds(outputFrame, (uint16_t *)reducedReconnedRaw, reducedWidth, reducedHeight,
+                        getMlvCpuCores(video), bit_shift);
+    }
     /* Rows the kernel's block crop dropped repeat the last reconstructed row,
      * as getMlvProcessedFrame8ScaledFromReducedReconnedRaw16 does. */
     const size_t row_words = (size_t)out_w * 3u;

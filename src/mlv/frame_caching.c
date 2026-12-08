@@ -1226,24 +1226,30 @@ static void run_mlv_cache_thread(mlvObject_t * video, int counter_already_claime
     mlv_cache_worker_count_release(video);
 }
 
-/* Post-acquisition tail of the debayered-16 render. On entry the first
- * Width * Height uint16 words of temp_memory hold the llrawproc'd Bayer (the
- * bit_shift widening not yet applied); temp_memory must be Width * Height *
- * sizeof(float). Writes Width * Height * 3 uint16 to output_frame, which must
- * not overlap temp_memory. Shared by get_mlv_raw_frame_debayered_checked and
- * getMlvRawFrameDebayeredFromReconnedRaw16 so the two cannot drift; it reads and
- * writes no frame cache. */
-int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
-                                                        uint64_t frame_index,
-                                                        float * temp_memory,
-                                                        uint16_t * output_frame,
-                                                        int debayer_type,
-                                                        int bit_shift,
-                                                        int debayer_threads,
-                                                        const char * capture_path_label )
+/* Post-acquisition tail of the debayered-16 render for explicit (width, height).
+ * On entry the first width * height uint16 words of temp_memory hold the
+ * llrawproc'd Bayer (the bit_shift widening not yet applied); temp_memory must
+ * be width * height * sizeof(float). Writes width * height * 3 uint16 to
+ * output_frame, which must not overlap temp_memory. Shared by full-resolution
+ * debayered-16 and reduced-scale debayered-16 so the two cannot drift; it reads
+ * and writes no frame cache. */
+int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video,
+                                                             uint64_t frame_index,
+                                                             int width,
+                                                             int height,
+                                                             float * temp_memory,
+                                                             uint16_t * output_frame,
+                                                             int debayer_type,
+                                                             int bit_shift,
+                                                             int debayer_threads,
+                                                             const char * capture_path_label )
 {
-    int width = getMlvWidth(video);
-    int height = getMlvHeight(video);
+    if (!video || !temp_memory || !output_frame || width <= 0 || height <= 0
+        || (size_t)width > SIZE_MAX / (size_t)height
+        || (size_t)width * (size_t)height > SIZE_MAX / (sizeof(uint16_t) * 3u))
+    {
+        return 0;
+    }
     const size_t frame_pixels = (size_t)width * (size_t)height;
 
     /* CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r2 (Grok G1): this frame's debayer sets only the
@@ -1284,7 +1290,12 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
         const uint16_t * raw_frame_u16 = (const uint16_t *)temp_memory;
         for (int64_t i = (int64_t)frame_pixels - 1; i >= 0; --i)
         {
-            temp_memory[i] = (float)((uint32_t)raw_frame_u16[i] << bit_shift);
+            const uint32_t shifted = (bit_shift >= 0 && bit_shift < 32)
+                ? ((uint32_t)raw_frame_u16[i] << bit_shift)
+                : (bit_shift < 0 && bit_shift > -32)
+                    ? ((uint32_t)raw_frame_u16[i] >> (-bit_shift))
+                    : 0u;
+            temp_memory[i] = (float)shifted;
         }
     }
 
@@ -1390,6 +1401,29 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
         mlv_pipeline_capture(frame_index, output_frame, &meta);
     }
     return 1;
+}
+
+int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
+                                                        uint64_t frame_index,
+                                                        float * temp_memory,
+                                                        uint16_t * output_frame,
+                                                        int debayer_type,
+                                                        int bit_shift,
+                                                        int debayer_threads,
+                                                        const char * capture_path_label )
+{
+    if (!video) return 0;
+    return get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
+        video,
+        frame_index,
+        getMlvWidth(video),
+        getMlvHeight(video),
+        temp_memory,
+        output_frame,
+        debayer_type,
+        bit_shift,
+        debayer_threads,
+        capture_path_label);
 }
 
 static int get_mlv_raw_frame_debayered_checked( mlvObject_t * video,

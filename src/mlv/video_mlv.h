@@ -245,14 +245,16 @@ int getMlvRawFrameDebayeredFromReconnedRaw16(mlvObject_t * video,
 /* CPU-DEBAYERED16-HONOUR-SCALE-1: the debayered-16 render of a frame the phase-3
  * recon worker reconstructed at preview scale 2 or 4
  * (mlvDualIsoPreviewScaleReconRun). Debayers reducedReconnedRaw (reducedWidth x
- * reducedHeight) bilinear into outputFrame and repeats the last row up to
- * Height / reconScale rows, so outputFrame holds (Width / reconScale) x
- * (Height / reconScale) RGB16 pixels, returned in outWidth / outHeight. No
- * decode, no llrawproc, no cache read or publish. A nonzero bit shift is applied
- * to reducedReconnedRaw in place. Returns 1 on success, 0 (nothing written) unless
- * reconScale is 2 or 4, reducedWidth == Width / reconScale, 0 < reducedHeight <=
- * Height / reconScale and the debayer is bilinear (doesMlvAlwaysUseAmaze == 0).
- * reconHqDualIso selects the bit shift as in ...FromReconnedRaw16. */
+ * reducedHeight) with bilinear (0) or AMaZE (1) into outputFrame and repeats
+ * the last row up to Height / reconScale rows, so outputFrame holds
+ * (Width / reconScale) x (Height / reconScale) RGB16 pixels, returned in
+ * outWidth / outHeight. No decode, no llrawproc, no cache read or publish.
+ * For bilinear, a nonzero bit shift is applied to reducedReconnedRaw in place.
+ * Returns 1 on success, 0 (nothing written) unless reconScale is 2 or 4,
+ * reducedWidth == Width / reconScale, 0 < reducedHeight <= Height / reconScale,
+ * and the debayer is bilinear (0) or AMaZE (1, with reducedWidth >= 33 and
+ * reducedHeight >= 33). reconHqDualIso selects the bit shift as in
+ * ...FromReconnedRaw16. */
 int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
                                                     uint64_t frameIndex,
                                                     const uint16_t * reducedReconnedRaw,
@@ -691,6 +693,16 @@ void get_mlv_raw_frame_debayered_isolated_analysis(mlvObject_t * video,
                                                    uint16_t * output_frame,
                                                    int debayer_type ); /* Debayer type: a doesMlvAlwaysUseAmaze value, see getMlvDebayerName */
 /* The tail both of the above run after their decode + llrawproc (see frame_caching.c). */
+int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(mlvObject_t * video,
+                                                            uint64_t frame_index,
+                                                            int width,
+                                                            int height,
+                                                            float * temp_memory,
+                                                            uint16_t * output_frame,
+                                                            int debayer_type,
+                                                            int bit_shift,
+                                                            int debayer_threads,
+                                                            const char * capture_path_label);
 int get_mlv_raw_frame_debayered_from_processed_raw_u16(mlvObject_t * video,
                                                        uint64_t frame_index,
                                                        float * temp_memory,

@@ -999,7 +999,14 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
     HonourScaleSwitchGuard guard;
     const auto why = [](const Debayered16HonourScaleInputs & in) { return debayered16HonourScaleRefusal(in); };
     for (const int scale : { 2, 4 })
-        ASSERT_TRUE(why(admittedHonourScaleInputs(scale)) == Debayered16HonourScaleRefusal::None);
+    {
+        for (const int debayerType : { 0, 1 })
+        {
+            Debayered16HonourScaleInputs ok = admittedHonourScaleInputs(scale);
+            ok.debayerType = debayerType;
+            ASSERT_TRUE(why(ok) == Debayered16HonourScaleRefusal::None);
+        }
+    }
 
     std::set<int> seen;
     const auto expect = [&](const Debayered16HonourScaleInputs & in, Debayered16HonourScaleRefusal expected) {
@@ -1022,8 +1029,16 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
     expect(in, Debayered16HonourScaleRefusal::GpuDebayer);
     in = admittedHonourScaleInputs(2); in.gpuReconTextureRoute = true;
     expect(in, Debayered16HonourScaleRefusal::GpuReconTextureRoute);
-    in = admittedHonourScaleInputs(2); in.amazeDebayer = true;
-    expect(in, Debayered16HonourScaleRefusal::AmazeDebayer);
+    // Bilinear (0) and AMaZE (1) are admitted; every other debayer type is refused.
+    in = admittedHonourScaleInputs(2); in.debayerType = 1;
+    expect(in, Debayered16HonourScaleRefusal::None);
+    in = admittedHonourScaleInputs(4); in.debayerType = 1;
+    expect(in, Debayered16HonourScaleRefusal::None);
+    for (const int unsupported : { -1, 2, 3, 4, 5, 6, 7, 8 })
+    {
+        in = admittedHonourScaleInputs(2); in.debayerType = unsupported;
+        expect(in, Debayered16HonourScaleRefusal::UnsupportedDebayer);
+    }
     for (const int scale : { 1, 8, 3, 0 })
     {
         in = admittedHonourScaleInputs(scale);
