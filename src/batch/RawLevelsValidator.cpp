@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <cmath>
 #include <cstdlib>
@@ -222,8 +223,15 @@ bool storedVerdictIsMeasured( ReceiptSettings *receipt, QString *black, QString 
  * reusable result either (a hand-edited inverted pair would otherwise be kept with zero reads). */
 bool pairIsWritable( int blackX10, int white, int headerBlack, int headerWhite, int bpp )
 {
-    if( blackX10 == headerBlack * 10 && white == headerWhite ) return true;
-    return white * 10 - blackX10 >= ( 256 / levelScale( bpp ) ) * 10;
+    if( static_cast<int64_t>( blackX10 ) == static_cast<int64_t>( headerBlack ) * 10 && white == headerWhite ) return true;
+    return static_cast<int64_t>( white ) * 10 - static_cast<int64_t>( blackX10 ) >= ( 256 / levelScale( bpp ) ) * 10;
+}
+
+int scaleBlackX10( int black )
+{
+    const int64_t scaled = static_cast<int64_t>( black ) * 10;
+    return static_cast<int>( std::max<int64_t>( std::numeric_limits<int>::min(),
+                                                std::min<int64_t>( scaled, std::numeric_limits<int>::max() ) ) );
 }
 
 /* r12 (sol r9 B5): the stamps THIS process measured. A receipt carries its stamp in from disk, another session or another
@@ -323,7 +331,7 @@ bool autoLevelsMatchStamp( ReceiptSettings *receipt )
     if( !parseStoredVerdict( receipt->rawLevelsVerdict(), &b, &w ) ) return false;
     const int black = b == QLatin1String( "corrected" ) ? receipt->rawLevelsMeasuredBlack() : receipt->rawLevelsHeaderBlack();
     const int white = w == QLatin1String( "corrected" ) ? receipt->rawLevelsMeasuredWhite() : receipt->rawLevelsHeaderWhite();
-    return receipt->rawBlack() == black * 10 && receipt->rawWhite() == white;
+    return static_cast<int64_t>( receipt->rawBlack() ) == static_cast<int64_t>( black ) * 10 && receipt->rawWhite() == white;
 }
 
 /* adversary A8 (e490bb98): an incomplete measurement (read failure, budget, one-frame view) is recorded but stamped with
@@ -500,7 +508,8 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
             uint64_t siteNonZero = 0;
             for( int v = 1; v < bins; ++v ) siteNonZero += h[v];
             nonZero += siteNonZero;
-            for( int v = 1; v < std::min( bins, input.headerBlack - tolB ); ++v ) belowHeader += h[v];
+            const int64_t belowLimit = std::min<int64_t>( bins, static_cast<int64_t>( input.headerBlack ) - tolB );
+            for( int v = 1; v < belowLimit; ++v ) belowHeader += h[v];
             if( siteNonZero == 0 ) continue;
             const uint64_t rank = std::max<uint64_t>( 1, static_cast<uint64_t>( std::ceil( 0.001 * static_cast<double>( siteNonZero ) ) ) );
             uint64_t cumulative = 0;
@@ -530,19 +539,20 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
          * canonical black; all four sites must give one, or the black abstains. */
         bool tailAtCanonical = nonZero > 0 && quantiles.size() == 4;
         for( const int siteQ : quantiles ) tailAtCanonical = tailAtCanonical && siteQ >= c - margin && siteQ <= c + margin;
-        if( std::abs( input.headerBlack - c ) <= tolB && tailAtCanonical )
+        const int64_t headerBlack64 = input.headerBlack;
+        if( std::abs( headerBlack64 - c ) <= tolB && tailAtCanonical )
         {
             verdict.black = Decision::Agrees;
             verdict.measuredBlack = c;
         }
-        else if( tailAtCanonical && input.headerBlack > c + tolB
+        else if( tailAtCanonical && headerBlack64 > static_cast<int64_t>( c ) + tolB
               && static_cast<double>( belowHeader ) >= 0.005 * static_cast<double>( nonZero ) )
         {
             verdict.black = Decision::Corrected;
             verdict.measuredBlack = c;
         }
-        else if( tailAtCanonical && input.headerBlack < c - tolB
-              && q > input.headerBlack + margin )
+        else if( tailAtCanonical && headerBlack64 < static_cast<int64_t>( c ) - tolB
+              && q > headerBlack64 + margin )
         {
             verdict.black = Decision::Corrected;
             verdict.measuredBlack = c;
@@ -642,23 +652,25 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
             verdict.measuredWhite = p;
             /* adversary A20 (e490bb98): the range is checked against the black that will be IN EFFECT with this white
              * (the header's when black abstains), so the resolver never writes an inverted pair. */
-            if( p - blackInEffect < 256 / s || p - c < 256 / s )
+            const int64_t headerWhite64 = input.headerWhite;
+            if( static_cast<int64_t>( p ) - blackInEffect < 256 / s || p - c < 256 / s )
             {
                 verdict.white = Decision::Abstain;
                 verdict.whiteReason = QStringLiteral( "range" );
             }
-            else if( std::abs( input.headerWhite - p ) <= tolW )
+            else if( std::abs( headerWhite64 - p ) <= tolW )
             {
                 verdict.white = Decision::Agrees;
             }
-            else if( input.headerWhite < p - tolW )
+            else if( headerWhite64 < p - tolW )
             {
                 verdict.white = Decision::Abstain;
                 verdict.whiteReason = QStringLiteral( "header_below_clip" );
             }
             /* adversary A5 (e490bb98): llrawproc decides restricted lossless on the 14-bit-equivalent white, so the guard
-             * compares headerWhite * s (10 / 12-bit headers scale to 14-bit) with 15000. */
-            else if( input.isLj92 && input.headerWhite * s >= 15000 && p - c > 4200 / s )
+             * compares headerWhite * s (10 / 12-bit headers scale to 14-bit) with 15000.
+             * r18 (Codex K6): widen headerWhite * s to int64_t so pasted INT_MAX on 10-/12-bit clips never overflows. */
+            else if( input.isLj92 && headerWhite64 * s >= 15000 && p - c > 4200 / s )
             {
                 /* A header >= 15000 on LJ92 is either a wrong header over restricted (pre-expansion) data or a genuine
                  * full-range clip with a low edge (fractional ISO): only a restricted-range edge is corrected. */
@@ -677,14 +689,16 @@ Verdict validate( const Input &input, const FrameReader &reader, const Clock &cl
      * would meet the white in effect is refused, then a white correction that would. */
     {
         const int minGap = 256 / s;
-        if( verdict.whiteToApply - verdict.blackToApply < minGap && verdict.black == Decision::Corrected )
+        if( static_cast<int64_t>( verdict.whiteToApply ) - static_cast<int64_t>( verdict.blackToApply ) < minGap
+         && verdict.black == Decision::Corrected )
         {
             verdict.black = Decision::Abstain;
             verdict.blackReason = QStringLiteral( "pair" );
             verdict.measuredBlack = -1;
             verdict.blackToApply = input.headerBlack;
         }
-        if( verdict.whiteToApply - verdict.blackToApply < minGap && verdict.white == Decision::Corrected )
+        if( static_cast<int64_t>( verdict.whiteToApply ) - static_cast<int64_t>( verdict.blackToApply ) < minGap
+         && verdict.white == Decision::Corrected )
         {
             verdict.white = Decision::Abstain;
             verdict.whiteReason = QStringLiteral( "pair" );
@@ -949,7 +963,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
          * white): such a change is refused and the pair it found stays. */
         if( receipt->rawBlack() != r.beforeBlackX10 || receipt->rawWhite() != r.beforeWhite )
         {
-            const int blackX10 = receipt->rawBlack() == -1 ? input.headerBlack * 10 : receipt->rawBlack();
+            const int blackX10 = receipt->rawBlack() == -1 ? scaleBlackX10( input.headerBlack ) : receipt->rawBlack();
             const int white = receipt->rawWhite() == -1 ? input.headerWhite : receipt->rawWhite();
             /* r2 pass 3 A7 (f89f0590): the HEADER pair (a pin / revert, or a correction that ends on it) is the file's own
              * and is never refused; the gap is compared in tenths, so a fractional black is not truncated into it. */
@@ -1061,12 +1075,12 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         const bool complete = verdictIsComplete( r.verdict, input.frameCount ) && measureStable;
         if( !complete )
         {
-            receipt->setRawBlack( input.headerBlack * 10 );
+            receipt->setRawBlack( scaleBlackX10( input.headerBlack ) );
             receipt->setRawWhite( input.headerWhite );
             receipt->setRawLevelsSource( SourceLegacy );
             return;
         }
-        receipt->setRawBlack( r.verdict.blackToApply * 10 );
+        receipt->setRawBlack( scaleBlackX10( r.verdict.blackToApply ) );
         receipt->setRawWhite( r.verdict.whiteToApply );
         /* r13 (fable / opus key3 r12 B1): only a verdict that DECIDED a level takes the levels (source auto). A full
          * abstention decided nothing: the levels stay unowned (legacy, the header pair) so headless Look Assist still
@@ -1104,7 +1118,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             else r.action = QStringLiteral( "kept_user" );
             break;
         case SourceHeaderPinned:
-            receipt->setRawBlack( input.headerBlack * 10 );
+            receipt->setRawBlack( scaleBlackX10( input.headerBlack ) );
             receipt->setRawWhite( input.headerWhite );
             r.action = QStringLiteral( "header_pinned" );
             break;
@@ -1145,7 +1159,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                 bool corrected = false;
                 if( complete && r.verdict.black == Decision::Corrected )
                 {
-                    receipt->setRawBlack( r.verdict.blackToApply * 10 );
+                    receipt->setRawBlack( scaleBlackX10( r.verdict.blackToApply ) );
                     corrected = true;
                 }
                 if( complete && r.verdict.white == Decision::Corrected )
@@ -1170,7 +1184,8 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         case SourceLegacy:
         default:
         {
-            const bool blackIsHeader = receipt->rawBlack() == -1 || receipt->rawBlack() == input.headerBlack * 10;
+            const bool blackIsHeader = receipt->rawBlack() == -1
+                                    || static_cast<int64_t>( receipt->rawBlack() ) == static_cast<int64_t>( input.headerBlack ) * 10;
             const bool whiteIsHeader = receipt->rawWhite() == -1 || receipt->rawWhite() == input.headerWhite;
             if( !blackIsHeader || !whiteIsHeader )
             {
@@ -1200,9 +1215,9 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
 
 QString formatRawLevelsFields( const Resolution &r )
 {
-    const int beforeBlack = r.beforeBlackX10 == -1 ? r.headerBlack * 10 : r.beforeBlackX10;
+    const int beforeBlack = r.beforeBlackX10 == -1 ? scaleBlackX10( r.headerBlack ) : r.beforeBlackX10;
     const int beforeWhite = r.beforeWhite == -1 ? r.headerWhite : r.beforeWhite;
-    const int appliedBlack = r.appliedBlackX10 == -1 ? r.headerBlack * 10 : r.appliedBlackX10;
+    const int appliedBlack = r.appliedBlackX10 == -1 ? scaleBlackX10( r.headerBlack ) : r.appliedBlackX10;
     const int appliedWhite = r.appliedWhite == -1 ? r.headerWhite : r.appliedWhite;
     /* adversary A17 (advisory): the verdict comes back from receipt XML as arbitrary text; it never breaks the quoted
      * field or the line in either log sink */
@@ -1273,7 +1288,9 @@ QString tooltipText( ReceiptSettings *receipt )
     if( receipt->rawLevelsSource() == SourceAuto && ( blackCorrected || whiteCorrected ) )
     {
         /* a correction is shown only when the applied levels are the corrected ones and differ from the header */
-        const bool blackShown = blackCorrected && black == receipt->rawLevelsMeasuredBlack() * 10 && black != headerBlack * 10;
+        const bool blackShown = blackCorrected
+                               && static_cast<int64_t>( black ) == static_cast<int64_t>( receipt->rawLevelsMeasuredBlack() ) * 10
+                               && static_cast<int64_t>( black ) != static_cast<int64_t>( headerBlack ) * 10;
         const bool whiteShown = whiteCorrected && white == receipt->rawLevelsMeasuredWhite() && white != headerWhite;
         if( blackShown || whiteShown )
             return QStringLiteral( "levels corrected: header %1/%2 -> %3" )
@@ -1299,7 +1316,7 @@ QString tooltipText( ReceiptSettings *receipt )
         if( !blackKnown || !whiteKnown ) return QString();
         const int suggestedBlack = blackCorrected ? receipt->rawLevelsMeasuredBlack() : headerBlack;
         const int suggestedWhite = whiteCorrected ? receipt->rawLevelsMeasuredWhite() : headerWhite;
-        if( suggestedBlack * 10 != black || suggestedWhite != white )
+        if( static_cast<int64_t>( suggestedBlack ) * 10 != black || suggestedWhite != white )
             return QStringLiteral( "hand-set; data suggests %1/%2" ).arg( suggestedBlack ).arg( suggestedWhite );
     }
     return QString();

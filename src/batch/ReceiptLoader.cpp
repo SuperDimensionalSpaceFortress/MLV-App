@@ -10,6 +10,10 @@
 #include <QFileInfo>
 #include <QXmlStreamReader>
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+
 /* These constants are defined locally in MainWindow.cpp for receipt
  * version < 2 compatibility scaling.  Duplicated here to avoid
  * pulling in MainWindow.h for three trivial numbers. */
@@ -180,7 +184,15 @@ static bool readRawLevelsElement( QXmlStreamReader *Rxml, ReceiptSettings *recei
         Rxml->raiseError( QStringLiteral( "<%1> is not an integer" ).arg( name ) );
         return true;
     }
-    if( black ) receipt->setRawBlack( version < 4 ? value * 10 : value );
+    if( black )
+    {
+        /* r18 (Codex K6): pre-v4 black is scaled by 10; widen to int64_t and clamp before storing so INT_MAX/INT_MIN
+         * never overflows signed int. */
+        const int64_t scaled = version < 4 ? static_cast<int64_t>( value ) * 10 : static_cast<int64_t>( value );
+        const int64_t clamped = std::max<int64_t>( std::numeric_limits<int>::min(),
+                                                   std::min<int64_t>( scaled, std::numeric_limits<int>::max() ) );
+        receipt->setRawBlack( static_cast<int>( clamped ) );
+    }
     else receipt->setRawWhite( value );
     return true;
 }

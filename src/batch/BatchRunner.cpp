@@ -816,6 +816,47 @@ static bool readDngRawLevels( const QString &path, int *black, int *white )
     return gotBlack && gotWhite;
 }
 
+/* r18 (Codex K6): the exact DNG (BlackLevel, WhiteLevel) pair CdngSequenceExport writes when no properties file
+ * overrides it, so --resume and post-export verification check every DNG against the expected pair rather than only
+ * checking self-consistency across credited frames. */
+static bool expectedDngRawLevels( mlvObject_t *mlvObject,
+                                  bool rawFixesEnabled,
+                                  bool lookAssistApplied,
+                                  int *expectedBlack,
+                                  int *expectedWhite )
+{
+    if( !mlvObject || !mlvObject->llrawproc ) return false;
+    if( !lookAssistApplied && llrpGetDualIsoMode( mlvObject ) == 0 )
+    {
+        if( expectedBlack ) *expectedBlack = static_cast<int>( getMlvBlackLevel( mlvObject ) );
+        if( expectedWhite ) *expectedWhite = static_cast<int>( getMlvWhiteLevel( mlvObject ) );
+        return true;
+    }
+    const size_t rawWidth = static_cast<size_t>( getMlvWidth( mlvObject ) );
+    const size_t rawHeight = static_cast<size_t>( getMlvHeight( mlvObject ) );
+    if( rawWidth == 0 || rawHeight == 0
+     || rawWidth > SIZE_MAX / rawHeight
+     || rawWidth * rawHeight > SIZE_MAX / 3u
+     || rawWidth * rawHeight * 3u > SIZE_MAX / sizeof( uint16_t ) )
+        return false;
+    uint16_t *imgBuffer = static_cast<uint16_t *>( malloc( rawWidth * rawHeight * 3u * sizeof( uint16_t ) ) );
+    if( !imgBuffer ) return false;
+    setMlvAlwaysUseAmaze( mlvObject );
+    llrpResetFpmStatus( mlvObject );
+    llrpResetBpmStatus( mlvObject );
+    llrpComputeStripesOn( mlvObject );
+    mlvObject->current_cached_frame_active = 0;
+    if( rawFixesEnabled || lookAssistApplied ) mlvObject->llrawproc->fix_raw = 1;
+    if( !qEnvironmentVariableIsSet( "MLVAPP_EXPORT_BAKE_CHROMA_SMOOTH" ) )
+        llrpSetChromaSmoothMode( mlvObject, 0 );
+    getMlvProcessedFrame16( mlvObject, 0, imgBuffer, mlvappEffectiveWorkerThreadCount() );
+    free( imgBuffer );
+    if( mlvObject->llrawproc->dng_white_level <= 0 ) return false;
+    if( expectedBlack ) *expectedBlack = mlvObject->llrawproc->dng_black_level;
+    if( expectedWhite ) *expectedWhite = mlvObject->llrawproc->dng_white_level;
+    return true;
+}
+
 int BatchRunner::withdrawStaleLevelsRecord( const QString &clipRoot,
                                             const QString &baseName,
                                             const QString &levelsRecordPath,
@@ -2531,31 +2572,31 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
          * re-reads it per frame), so a record already there (an older build's) credits nothing either: it is treated as
          * another attempt's record, removed below with the frames of the range, and none is published. */
         if( !recordMayVouch && !priorRecord.empty() ) priorRecord = "properties-present";
-        /* r17b (adversary 9d33bd0c A1): before crediting any existing DNGs under a matching record, confirm every
-         * credited frame carries the same IFD0 BlackLevel/WhiteLevel pair (catches mixed frames from an ABA properties
-         * change or an interrupted earlier run). */
+        /* r17b (adversary 9d33bd0c A1) + r18 (Codex K6): before crediting any existing DNGs under a matching record,
+         * confirm every credited frame carries the expected IFD0 BlackLevel/WhiteLevel pair (catches 1-frame wrong
+         * DNGs, uniformly wrong prefixes, and mixed frames). */
         if( !priorRecord.empty() && priorRecord == levelsRecord && ( resumeAllPresent || effectiveCutIn > cutIn ) )
         {
-            const uint32_t creditEnd = resumeAllPresent ? cutOut : ( effectiveCutIn - 1 );
-            bool firstSet = false;
-            int firstBlack = -1;
-            int firstWhite = -1;
-            for( uint32_t fi = cutIn - 1; fi < creditEnd; ++fi )
+            int expectedBlack = -1;
+            int expectedWhite = -1;
+            if( !expectedDngRawLevels( mlvObject, receipt->rawFixesEnabled(), lookAssistApplied, &expectedBlack, &expectedWhite ) )
             {
-                const QString framePath = QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
-                    QStringLiteral("%1_%2.dng").arg( baseName,
-                                                     QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
-                int b = -1, w = -1;
-                if( !readDngRawLevels( framePath, &b, &w ) )
+                priorRecord = "levels-unreadable";
+            }
+            else
+            {
+                const uint32_t creditEnd = resumeAllPresent ? cutOut : ( effectiveCutIn - 1 );
+                for( uint32_t fi = cutIn - 1; fi < creditEnd; ++fi )
                 {
-                    priorRecord = "levels-unreadable";
-                    break;
-                }
-                if( !firstSet ) { firstBlack = b; firstWhite = w; firstSet = true; }
-                else if( b != firstBlack || w != firstWhite )
-                {
-                    priorRecord = "levels-mismatch";
-                    break;
+                    const QString framePath = QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
+                        QStringLiteral("%1_%2.dng").arg( baseName,
+                                                         QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) ) );
+                    int b = -1, w = -1;
+                    if( !readDngRawLevels( framePath, &b, &w ) || b != expectedBlack || w != expectedWhite )
+                    {
+                        priorRecord = "levels-mismatch";
+                        break;
+                    }
                 }
             }
         }
@@ -2713,13 +2754,13 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     bool dngLevelsChanged = false;
     if( recordMayVouch )
     {
-        const bool checkExpected = !lookAssistApplied && mlvObject->llrawproc && mlvObject->llrawproc->dng_white_level > 0;
+        const bool checkExpected = mlvObject->llrawproc && mlvObject->llrawproc->dng_white_level > 0;
         const int expectedBlack = checkExpected ? mlvObject->llrawproc->dng_black_level : -1;
         const int expectedWhite = checkExpected ? mlvObject->llrawproc->dng_white_level : -1;
         bool firstSet = false;
         int firstBlack = -1;
         int firstWhite = -1;
-        for( uint32_t fi = effectiveCutIn - 1; fi < cutOut; ++fi )
+        for( uint32_t fi = cutIn - 1; fi < cutOut; ++fi )
         {
             const QString framePath = QDir( clipRoot + QStringLiteral("/") + baseName ).filePath(
                 QStringLiteral("%1_%2.dng").arg( baseName,
