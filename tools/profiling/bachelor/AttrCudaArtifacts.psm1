@@ -2315,7 +2315,7 @@ function Get-AttrCudaPresentMonOrphanSessionName {
     UM-PRESENTMON-ORPHAN-SWEEP-1 (Ultra-Magnus, 2026-10-03): an orphaned default-named session made every OTHER-named PresentMon session lose all of its events, and a killed
     capture leaves its own MLVAttr3-* session behind. Only those two shapes are ever candidates -- a name that merely starts with either (PresentMon_other, PresentMonitor2) or
     contains it (MyMLVAttr3-x) belongs to somebody else and is never listed here. A listing line is `<name> <type> <status>`, so the name must be followed by whitespace; the
-    header, the rule line and the footer never match. Each name is returned once, as the listing spells it (names are case-insensitive to PresentMon and logman). Pure text in,
+    header, the rule line and the footer never match. BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 (r1 adversary A5): the name must be followed by exactly the two remaining columns (type, status), so a session named 'MLVAttr3-job-1 Extended' is never read as its prefix 'MLVAttr3-job-1'. Each name is returned once, as the listing spells it (names are case-insensitive to PresentMon and logman). Pure text in,
     names out: it never runs logman.
     #>
     [CmdletBinding()]
@@ -2326,7 +2326,7 @@ function Get-AttrCudaPresentMonOrphanSessionName {
     $seen = @{}
     $names = @()
     foreach ($line in ($ListingText -split "\r?\n")) {
-        $match = [regex]::Match($line, '^\s*(PresentMon|MLVAttr3-[A-Za-z0-9_-]+)\s+\S', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $match = [regex]::Match($line, '^\s*(PresentMon|MLVAttr3-[A-Za-z0-9_-]+)\s+\S+\s+\S+\s*$', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
         if (-not $match.Success) { continue }
         $name = $match.Groups[1].Value
         if ($seen.ContainsKey($name.ToLowerInvariant())) { continue }
@@ -2371,7 +2371,7 @@ function Invoke-AttrCudaLogman {
         [int]$TimeoutSeconds = 15
     )
 
-    $result = [ordered]@{ exitCode = $null; text = ''; timedOut = $false; error = $null }
+    $result = [ordered]@{ exitCode = $null; text = ''; timedOut = $false; confirmedExited = $true; error = $null }
     try {
         $executable = $LogmanPath
         if ([string]::IsNullOrEmpty($executable)) { $executable = Join-Path ([Environment]::GetFolderPath('System')) 'logman.exe' }
@@ -2389,12 +2389,22 @@ function Invoke-AttrCudaLogman {
                 [void]$outTask.Wait(5000)
                 [void]$errTask.Wait(5000)
                 $result.exitCode = [int]$child.ExitCode
+                $result.confirmedExited = $true
                 if ($outTask.IsCompleted) { $result.text = [string]$outTask.Result }
             } else {
                 $result.timedOut = $true
+                $result.confirmedExited = $false
                 $result.error = "logman did not exit within $TimeoutSeconds s"
-                try { $child.Kill($true) } catch { $result.error = $result.error + "; Kill() failed: " + $_.Exception.Message }
-                [void]$child.WaitForExit(2000)
+                $alreadyExitedBeforeKill = $false
+                try { $alreadyExitedBeforeKill = [bool]$child.HasExited } catch { $alreadyExitedBeforeKill = $false }
+                if (-not $alreadyExitedBeforeKill) {
+                    $killFailed = $false
+                    try { $child.Kill($true) } catch { $killFailed = $true; $result.error = $result.error + "; Kill() failed: " + $_.Exception.Message }
+                    try { [void]$child.WaitForExit(2000) } catch { }
+                    try {
+                        $result.confirmedExited = (-not $killFailed) -and [bool]$child.HasExited
+                    } catch { $result.confirmedExited = $false }
+                }
             }
         } finally {
             $child.Dispose()
@@ -2420,16 +2430,203 @@ function Stop-AttrCudaEtsSession {
         [int]$TimeoutSeconds = 15
     )
 
-    $result = [ordered]@{ exitCode = $null; timedOut = $false; error = $null }
-    if ($SessionName -notmatch '^(?i:PresentMon|MLVAttr3-[A-Za-z0-9_-]+)$') {
+    $result = [ordered]@{ exitCode = $null; timedOut = $false; confirmedExited = $true; error = $null }
+    if ($SessionName -cnotmatch '^([Pp][Rr][Ee][Ss][Ee][Nn][Tt][Mm][Oo][Nn]|[Mm][Ll][Vv][Aa][Tt][Tt][Rr]3-[A-Za-z0-9_-]+)\z') {
         $result.error = 'refused: not a PresentMon or MLVAttr3-* session name'
         return $result
     }
     $run = Invoke-AttrCudaLogman -Argument @('stop', $SessionName, '-ets') -LogmanPath $LogmanPath -TimeoutSeconds $TimeoutSeconds
     $result.exitCode = $run.exitCode
     $result.timedOut = $run.timedOut
+    $result.confirmedExited = $run.confirmedExited
     $result.error = $run.error
     return $result
+}
+
+function Write-AttrCudaPresentMonOwnerRecord {
+    <#
+    .SYNOPSIS
+    Write the job's PresentMon session owner record (<root>\logs\<jobId>.presentmon-owner.json, schema mlvapp.presentmon-session-owner.v1) through a tmp file and one replacing rename. Never throws; returns { written; error }.
+    .DESCRIPTION
+    BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 (Bachelor, 2026-12-07): the only evidence a later job's own-name phase accepts that an MLVAttr3-<jobId> session is an orphan is THIS record
+    (written by the job that owns the session, before it starts PresentMon) plus a Win32_Process read showing its owner process gone. The record carries sessionName, jobId, ownerPid,
+    ownerCreatedUtc (the owner's own Win32_Process CreationDate as a microsecond UTC text) and writtenUtc. Refused, with nothing written: a session name that is not exactly
+    ^MLVAttr3-[A-Za-z0-9_-]+ (case-sensitive, no trailing line break) or not 'MLVAttr3-' + JobId; a pid that is not positive; an owner instant that is not the microsecond UTC text;
+    a path that is not strictly under -TrustedRoot, that crosses a link below it, or whose leaf is not <jobId>.presentmon-owner.json. The text goes to a fresh tmp name beside the
+    record (Publish-AttrCudaText) and is renamed over the record (Publish-AttrCudaFileMove): the last writer wins, and a reader sees the old record, no record, or the whole new one.
+    The error is a typed, path-free word. Records are never deleted.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$TrustedRoot = '',
+        [AllowNull()][AllowEmptyString()][string]$Path = '',
+        [AllowNull()][AllowEmptyString()][string]$SessionName = '',
+        [AllowNull()][AllowEmptyString()][string]$JobId = '',
+        [AllowNull()][object]$OwnerPid = $null,
+        [AllowNull()][AllowEmptyString()][string]$OwnerCreatedUtc = '',
+        # r1 adversary A1: an UNBOUND record (ownerCreatedUtc null) for a job that cannot read its own creation instant. No sweep accepts it, and it supersedes a stale
+        # record a former incarnation of the same job id left at the path (two jobs in one second, or the repeated DST hour), so that record can never authorize a sweep
+        # of THIS job's live session
+        [switch]$Unbound
+    )
+
+    $result = [ordered]@{ written = $false; error = $null }
+    try {
+        if ($SessionName -cnotmatch '^MLVAttr3-[A-Za-z0-9_-]+\z' -or -not [string]::Equals($SessionName, 'MLVAttr3-' + $JobId, [StringComparison]::Ordinal)) {
+            $result['error'] = 'session_name_refused'
+            return [pscustomobject]$result
+        }
+        $ownerPidText = [string]$OwnerPid
+        if ($ownerPidText -cnotmatch '^[1-9][0-9]{0,8}\z') {
+            $result['error'] = 'owner_pid_refused'
+            return [pscustomobject]$result
+        }
+        $ownerCreatedValue = $null
+        if (-not $Unbound) {
+            # r1 adversary A11: the text must also be a real instant (2026-13-45 matches the shape and no reader accepts it)
+            $instantOk = $false
+            if ($OwnerCreatedUtc -cmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\z') { try { $null = [DateTimeOffset]$OwnerCreatedUtc; $instantOk = $true } catch { $instantOk = $false } }
+            if (-not $instantOk) {
+                $result['error'] = 'owner_created_refused'
+                return [pscustomobject]$result
+            }
+            $ownerCreatedValue = $OwnerCreatedUtc
+        }
+        if ([string]::IsNullOrEmpty($TrustedRoot) -or [string]::IsNullOrEmpty($Path)) {
+            $result['error'] = 'path_not_under_root'
+            return [pscustomobject]$result
+        }
+        $full = $null
+        try { $full = Assert-AttrCudaNoLinkBelowRoot -TrustedRoot $TrustedRoot -Path $Path } catch {
+            $result['error'] = if ([string]$_.Exception.Message -like 'ATTRCUDA_ANCESTOR_IS_LINK*') { 'link_below_root' } else { 'path_not_under_root' }
+            return [pscustomobject]$result
+        }
+        $expectedLogsDir = [IO.Path]::GetFullPath($TrustedRoot).TrimEnd('\') + '\logs'
+        if (-not [string]::Equals([IO.Path]::GetDirectoryName($full), $expectedLogsDir, [StringComparison]::OrdinalIgnoreCase)) {
+            $result['error'] = 'record_dir_refused'
+            return [pscustomobject]$result
+        }
+        if (-not [string]::Equals([IO.Path]::GetFileName($full), $JobId + '.presentmon-owner.json', [StringComparison]::Ordinal)) {
+            $result['error'] = 'record_name_refused'
+            return [pscustomobject]$result
+        }
+        $text = [ordered]@{
+            schema          = 'mlvapp.presentmon-session-owner.v1'
+            sessionName     = $SessionName
+            jobId           = $JobId
+            ownerPid        = [int]$ownerPidText
+            ownerCreatedUtc = $ownerCreatedValue
+            writtenUtc      = (Get-Date).ToUniversalTime().ToString('o')
+        } | ConvertTo-Json -Compress
+        $nonce = [guid]::NewGuid().ToString('N')
+        $tmp = $full + '.' + $nonce + '.tmp'
+        $tmpSha = ''
+        try {
+            $exists = Test-Path -LiteralPath $full
+            if ($exists) {
+                if (Test-Path -LiteralPath $full -PathType Container) { throw "ATTRCUDA_SLOT_OCCUPIED $full is a directory; refusing to overwrite" }
+                try { $occupant = Get-AttrCudaFileId -Path $full } catch { throw "ATTRCUDA_SLOT_OCCUPANT_UNREADABLE $full" }
+                if ($occupant.NumberOfLinks -gt 1) { throw "ATTRCUDA_SLOT_OCCUPIED_MULTI_LINK $full has $($occupant.NumberOfLinks) names; refusing to replace one of them" }
+            }
+            [void](Publish-AttrCudaText -Path $tmp -Value $text -ErrorAction Stop)
+            $tmpSha = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            if ($exists) {
+                [void](Publish-AttrCudaFileReplace -TrustedRoot $TrustedRoot -Source $tmp -Destination $full -ErrorAction Stop)
+            } else {
+                [void](Publish-AttrCudaFileMoveNonOverwriting -Source $tmp -Destination $full -ErrorAction Stop)
+                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                    throw "ATTRCUDA_OWNER_RECORD_MOVE_MISSING $full did not land"
+                }
+            }
+        } catch {
+            $message = [string]$_.Exception.Message
+            $result['error'] = if ($message -like 'ATTRCUDA_SLOT_*') { 'slot_refused' } else { 'write_failed' }
+            return [pscustomobject]$result
+        } finally {
+            if ($tmpSha -ne '' -and (Test-Path -LiteralPath $tmp -PathType Leaf)) {
+                try { [void](Remove-AttrCudaFileByProof -Path $tmp -ExpectedSha256 $tmpSha) } catch { }
+            }
+        }
+        # r1 adversary A3: a move that failed without throwing must not read as written: the record is read back and must hold exactly this text (a record that is
+        # absent or another writer's reads as not written; an absent record is never swept, the fail-closed outcome)
+        $readBack = $null
+        try { $readBack = Get-Content -LiteralPath $full -Raw -ErrorAction Stop } catch { $readBack = $null }
+        if ($null -eq $readBack -or -not [string]::Equals(([string]$readBack).TrimEnd(), $text, [StringComparison]::Ordinal)) {
+            $result['error'] = 'write_unverified'
+            return [pscustomobject]$result
+        }
+        $result['written'] = $true
+    } catch {
+        $result['written'] = $false
+        $result['error'] = 'write_failed'
+    }
+    return [pscustomobject]$result
+}
+
+function Wait-AttrCudaChildProcessExit {
+    <#
+    .SYNOPSIS
+    Wait bounded for a started child process, killing the entire process tree on timeout, confirming exit, and disposing the handle. Never throws.
+    .DESCRIPTION
+    BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 r3 (Codex K6 #3): the own-name sweep's PresentMon terminate helper waits bounded and, on timeout, kills the whole process tree
+    (Kill($true)), waits bounded for exit confirmation, reads HasExited, and disposes the process handle in finally.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object]$Process,
+        [int]$TimeoutMs = 10000,
+        [int]$KillWaitMs = 2000
+    )
+
+    $result = [ordered]@{ exitCode = $null; timedOut = $false; confirmedExited = $true; error = $null }
+    if ($null -eq $Process) { return [pscustomobject]$result }
+    try {
+        if ($Process.WaitForExit($TimeoutMs)) {
+            $result['exitCode'] = $Process.ExitCode
+            $result['confirmedExited'] = $true
+        } else {
+            $result['timedOut'] = $true
+            $result['confirmedExited'] = $false
+            $alreadyExitedBeforeKill = $false
+            try { $alreadyExitedBeforeKill = [bool]$Process.HasExited } catch { $alreadyExitedBeforeKill = $false }
+            if ($alreadyExitedBeforeKill) {
+                $result['error'] = 'timed_out_exited_before_kill'
+                try { $result['exitCode'] = $Process.ExitCode } catch { }
+            } else {
+                $killFailed = $false
+                try { $Process.Kill($true) } catch { $killFailed = $true; $result['error'] = 'kill_failed' }
+                try { [void]$Process.WaitForExit($KillWaitMs) } catch { if ($null -eq $result['error']) { $result['error'] = 'wait_failed' } }
+                try {
+                    $hasExited = [bool]$Process.HasExited
+                    $result['confirmedExited'] = (-not $killFailed) -and $hasExited
+                    if ($hasExited) { $result['exitCode'] = $Process.ExitCode }
+                } catch {
+                    $result['confirmedExited'] = $false
+                    if ($null -eq $result['error']) { $result['error'] = 'exit_check_failed' }
+                }
+            }
+        }
+    } catch {
+        $result['confirmedExited'] = $false
+        if ($null -eq $result['error']) { $result['error'] = 'wait_failed' }
+    } finally {
+        try { $Process.Dispose() } catch { }
+    }
+    return [pscustomobject]$result
+}
+
+function Start-AttrCudaMonotonicClock {
+    <#
+    .SYNOPSIS
+    A started Stopwatch: a monotonic clock whose Elapsed never steps back (the wall clock can). Never throws; $null when it cannot be started.
+    .DESCRIPTION
+    BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 r2 (r1 adversary pass 3 A4): the job's own-name PresentMon sweep measures its 30 s budget on this clock, so a backward wall-clock
+    step can never let a destructive call start after the budget. It is spliced into the job (the template-side write scan admits no Stopwatch; the spliced-body scan lists
+    System.Diagnostics.Stopwatch::StartNew as inert). A caller treats $null as no time left.
+    #>
+    [CmdletBinding()]
+    param()
+    try { return [System.Diagnostics.Stopwatch]::StartNew() } catch { return $null }
 }
 
 function Get-AttrCudaTextEncodingFromHead {
@@ -2733,6 +2930,49 @@ function Add-AttrCudaPresentMonOrphanSweepDetailToReport {
         if (-not [string]::IsNullOrEmpty($listError)) { $parts += "listError=$listError" }
         $sweepError = [string]$field['error']
         if (-not [string]::IsNullOrEmpty($sweepError)) { $parts += "error=$sweepError" }
+        # BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1: the own-name phase's failures follow the legacy parts (whose text and order are unchanged): every session it could not stop
+        # (verdict stop_failed), a failed listing, and every foreign session lost while it acted. The phase record (ownPhase) and each session entry are read like the record itself
+        # (a dictionary by ContainsKey or Contains, anything else by its properties); a clean phase adds nothing.
+        $own = $null
+        if ($hasContainsKey) { if ($Sweep.ContainsKey('ownPhase')) { $own = $Sweep['ownPhase'] } }
+        elseif ($Sweep -is [System.Collections.IDictionary]) { if ($Sweep.Contains('ownPhase')) { $own = $Sweep['ownPhase'] } }
+        else { $property = $Sweep.PSObject.Properties['ownPhase']; if ($null -ne $property) { $own = $property.Value } }
+        if ($null -ne $own) {
+            $ownField = @{}
+            $ownHasContainsKey = ($null -ne $own.PSObject.Methods['ContainsKey'])
+            foreach ($name in @('sessions', 'listError', 'foreignLost', 'error')) {
+                if ($ownHasContainsKey) { if ($own.ContainsKey($name)) { $ownField[$name] = $own[$name] } }
+                elseif ($own -is [System.Collections.IDictionary]) { if ($own.Contains($name)) { $ownField[$name] = $own[$name] } }
+                else { $property = $own.PSObject.Properties[$name]; if ($null -ne $property) { $ownField[$name] = $property.Value } }
+            }
+            # r1 adversary pass 2 A9: a session the phase acted on and did not sweep (stop_failed, a stop the budget refused, or one aborted after its terminate) is named
+            # in ownStopFailed, a session whose verdict could not be computed in ownVerdictFailed, and a phase failure in ownError
+            $stopFailed = @()
+            $verdictFailed = @()
+            foreach ($entry in @($ownField['sessions'])) {
+                if ($null -eq $entry) { continue }
+                $entryName = ''
+                $entryVerdict = ''
+                $entryActions = @()
+                if ($entry -is [System.Collections.IDictionary]) { $entryName = [string]$entry['name']; $entryVerdict = [string]$entry['verdict']; $entryActions = @($entry['actions'] | Where-Object { $null -ne $_ }) }
+                else {
+                    $property = $entry.PSObject.Properties['name']; if ($null -ne $property) { $entryName = [string]$property.Value }
+                    $property = $entry.PSObject.Properties['verdict']; if ($null -ne $property) { $entryVerdict = [string]$property.Value }
+                    $property = $entry.PSObject.Properties['actions']; if ($null -ne $property) { $entryActions = @($property.Value | Where-Object { $null -ne $_ }) }
+                }
+                $isSwept = [string]::Equals($entryVerdict, 'swept', [StringComparison]::Ordinal)
+                if ([string]::Equals($entryVerdict, 'verdict_failed', [StringComparison]::Ordinal)) { $verdictFailed += $entryName }
+                elseif ([string]::Equals($entryVerdict, 'stop_failed', [StringComparison]::Ordinal) -or [string]::Equals($entryVerdict, 'stop_failed_time_budget', [StringComparison]::Ordinal) -or ($entryActions.Count -gt 0 -and -not $isSwept)) { $stopFailed += $entryName }
+            }
+            if ($stopFailed.Count -gt 0) { $parts += "ownStopFailed=$($stopFailed -join ',')" }
+            if ($verdictFailed.Count -gt 0) { $parts += "ownVerdictFailed=$($verdictFailed -join ',')" }
+            $ownListError = [string]$ownField['listError']
+            if (-not [string]::IsNullOrEmpty($ownListError)) { $parts += "ownListError=$ownListError" }
+            $ownError = [string]$ownField['error']
+            if (-not [string]::IsNullOrEmpty($ownError)) { $parts += "ownError=$ownError" }
+            $foreignLost = @(@($ownField['foreignLost']) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+            if ($foreignLost.Count -gt 0) { $parts += "foreignLost=$($foreignLost -join ',')" }
+        }
         if ($parts.Count -eq 0) { return $Report }
         $livePids = @(@($field['livePresentMonProcessIds']) | Where-Object { $null -ne $_ })
         if ($livePids.Count -gt 0) { $parts += "livePids=$($livePids -join ',')" }
@@ -3110,6 +3350,38 @@ function Publish-AttrCudaFileMoveNonOverwriting {
         throw "ATTRCUDA_NONOVERWRITE_DESTINATION_EXISTS $slot already exists: $($_.Exception.Message)"
     }
     return $slot
+}
+
+function Publish-AttrCudaFileReplace {
+    <#
+    .SYNOPSIS
+    Atomically replace an existing single-link non-reparse file under a trusted root using [IO.File]::Replace.
+    .DESCRIPTION
+    BACHELOR-PRESENTMON-SWEEP-UNREACHABLE-1 r3 (Codex K6 final #2): keeps an existing destination continuously
+    present on disk across replacement (no temp rename-aside gap). Refuses missing destination/source,
+    directories, reparse points below -TrustedRoot, and multi-link files before invoking [IO.File]::Replace($src, $full, $null).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$TrustedRoot,
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    $full = Assert-AttrCudaNoLinkBelowRoot -TrustedRoot $TrustedRoot -Path $Destination
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        throw "ATTRCUDA_REPLACE_DESTINATION_MISSING $full does not exist"
+    }
+    try { $occupant = Get-AttrCudaFileId -Path $full } catch { throw "ATTRCUDA_SLOT_OCCUPANT_UNREADABLE $full" }
+    if ($occupant.NumberOfLinks -gt 1) {
+        throw "ATTRCUDA_SLOT_OCCUPIED_MULTI_LINK $full has $($occupant.NumberOfLinks) names; refusing to replace one of them"
+    }
+    $src = Assert-AttrCudaNoLinkBelowRoot -TrustedRoot $TrustedRoot -Path $Source
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+        throw "ATTRCUDA_REPLACE_SOURCE_MISSING $src does not exist"
+    }
+    [IO.File]::Replace($src, $full, [NullString]::Value)
+    return $full
 }
 
 function Publish-AttrCudaDirectoryMoveNonOverwriting {
@@ -9205,8 +9477,12 @@ Export-ModuleMember -Function `
     Invoke-AttrCudaLogman, `
     Get-AttrCudaTextEncodingFromHead, `
     Stop-AttrCudaEtsSession, `
+    Write-AttrCudaPresentMonOwnerRecord, `
+    Start-AttrCudaMonotonicClock, `
+    Wait-AttrCudaChildProcessExit, `
     Publish-AttrCudaFileMove, `
     Publish-AttrCudaFileMoveNonOverwriting, `
+    Publish-AttrCudaFileReplace, `
     Publish-AttrCudaDirectoryMoveNonOverwriting, `
     New-AttrCudaDirectory, `
     Remove-AttrCudaPartialFile, `

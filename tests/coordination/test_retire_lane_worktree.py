@@ -4378,8 +4378,10 @@ DETACHED_LAUNCH_SITES = {
     "tools/profiling/bachelor/playback-attr-3-cuda-job.ps1": [
         ("Start-Process -FilePath (Join-Path $Cache $PresentMonName) -ArgumentList $pmArgs",
          "venue-side job: PresentMon / python helpers, not PowerShell drivers"),
-        ("-ArgumentList @('--session_name', $SessionName",
+        ("-ArgumentList @('--session_name', $SessionName, '--terminate_existing_session', '--no_csv')",
          "venue-side job: PresentMon session teardown helper, not a PowerShell driver"),
+        ("-ArgumentList @('--session_name', $SessionName, '--terminate_existing_session', '--no_console_stats')",
+         "venue-side job: own-session PresentMon teardown helper, not a PowerShell driver"),
         ("Start-Process -FilePath $candidate.exe -ArgumentList $depsArgs",
          "venue-side job: dependency probe exe, not a PowerShell driver"),
         ("Start-Process -FilePath $contactSheetPyExe -ArgumentList $composeArgs",
