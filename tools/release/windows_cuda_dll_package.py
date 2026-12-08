@@ -135,16 +135,17 @@ def _symbols(text: str) -> frozenset[str]:
 SYSTEM_IMPORT_BASELINE: dict[str, frozenset[str]] = {
     "kernel32.dll": _symbols("""
         AcquireSRWLockExclusive AcquireSRWLockShared AreFileApisANSI CloseHandle CloseThreadpoolTimer
-        CloseThreadpoolWait CloseThreadpoolWork CompareStringEx CopyFileW CreateDirectoryA CreateDirectoryW
-        CreateEventExW CreateFileW CreateHardLinkW CreateSemaphoreExW CreateSymbolicLinkW
+        CloseThreadpoolWait CloseThreadpoolWork CompareStringEx CopyFile2 CopyFileW CreateDirectoryA CreateDirectoryW
+        CreateEventExW CreateFile2 CreateFileW CreateHardLinkW CreateSemaphoreExW CreateSymbolicLinkW
         CreateThreadpoolTimer CreateThreadpoolWait CreateThreadpoolWork DecodePointer DeleteCriticalSection
         DisableThreadLibraryCalls EncodePointer EnterCriticalSection FindClose FindFirstFileExW
-        FindNextFileW FlushProcessWriteBuffers FormatMessageA FreeLibrary FreeLibraryWhenCallbackReturns
-        GetCPInfo GetCurrentProcess GetCurrentProcessId GetCurrentProcessorNumber GetCurrentThreadId
-        GetDiskFreeSpaceExW GetEnvironmentVariableA GetExitCodeThread GetFileAttributesExW
+        FindNextFileW FlsAlloc FlsFree FlsGetValue FlsSetValue FlushProcessWriteBuffers FormatMessageA FreeLibrary
+        FreeLibraryWhenCallbackReturns GetCPInfo GetCurrentProcess GetCurrentProcessId GetCurrentProcessorNumber
+        GetCurrentThreadId GetDiskFreeSpaceExW GetEnvironmentVariableA GetExitCodeThread GetFileAttributesExW
         GetFileInformationByHandle GetFileInformationByHandleEx GetLastError GetLocaleInfoEx
-        GetModuleFileNameW GetModuleHandleExW GetModuleHandleW GetNativeSystemInfo GetProcAddress
-        GetStringTypeW GetSystemTimeAsFileTime GetSystemTimePreciseAsFileTime GetTempPathW GetTickCount64
+        GetLogicalProcessorInformationEx GetModuleFileNameW GetModuleHandleExW GetModuleHandleW
+        GetNativeSystemInfo GetProcAddress GetStringTypeW GetSystemTimeAsFileTime
+        GetSystemTimePreciseAsFileTime GetTempPathW GetTickCount64
         HeapAlloc HeapCreate HeapDestroy HeapFree InitOnceExecuteOnce InitializeConditionVariable
         InitializeCriticalSection InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx
         InitializeSListHead InitializeSRWLock InterlockedFlushSList InterlockedPushEntrySList

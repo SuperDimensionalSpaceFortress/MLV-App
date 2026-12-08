@@ -855,6 +855,16 @@ class KeyR5SystemImportBaselineTests(_Tmp):
         self.assertNotIn("_MlvB_24", detail)
         self.assertEqual(classified, ["kernel32.dll", "ntdll.dll"])
 
+    def test_r11_kernel32_vs2026_msvcp_vcruntime_symbols_are_baselined(self) -> None:
+        k32_syms = [
+            "CopyFile2", "CreateFile2", "FlsAlloc", "FlsFree",
+            "FlsGetValue", "FlsSetValue", "GetLogicalProcessorInformationEx",
+        ]
+        self.put_backend([("KERNEL32.dll", k32_syms)])
+        self.assertEqual(pkg.check_staged(self.staged, DEF_PATH)["bundled"], [])
+        self.put_backend([("KERNEL32.dll", ["_MlvUnbaselinedKernel32Symbol"])])
+        self.refused_with("system-import-unbaselined", "kernel32.dll!_MlvUnbaselinedKernel32Symbol")
+
 
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
 class BuildScriptCudaRootGuardTests(unittest.TestCase):
