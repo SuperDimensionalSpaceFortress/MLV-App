@@ -445,7 +445,8 @@ TEST(PlaybackReconBackendPreloadWiring, RunCallsThePreloadAfterTheRunDecisionAnd
     const int first = llrawproc.indexOf(QStringLiteral("int llrpGpuPlaybackReconPreloadBackend(double * load_ms)\n{"));
     ASSERT_TRUE(first >= 0);
     const QString body = llrawproc.mid(first, llrawproc.indexOf(QStringLiteral("\n}\n"), first) - first);
-    ASSERT_TRUE(body.contains(QStringLiteral("llrawproc_gpu_recon_backend_available_guarded(1)")));
+    // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded check takes the backend name; NULL is the environment resolution.
+    ASSERT_TRUE(body.contains(QStringLiteral("llrawproc_gpu_recon_backend_available_guarded(1, NULL)")));
     ASSERT_FALSE(body.contains(QStringLiteral("set_clip")));
     ASSERT_FALSE(body.contains(QStringLiteral("set_luts")));
     ASSERT_FALSE(body.contains(QStringLiteral("run(")));

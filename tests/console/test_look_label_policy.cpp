@@ -2812,3 +2812,258 @@ TEST(LookLabelWiring, PolicyCallSitesPassTheWindowStateUnflipped)
     const QString textCall = QStringLiteral("look_label::text(");
     ASSERT_EQ(-1, mw.indexOf(textCall, mw.indexOf(textCall) + 1));
 }
+
+// PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b (adversary A1 on 93e5e38c): the longer pipeline field made a label raster wider than a
+// narrow fullscreen surface. The CPU blit clipped its tail while reporting the whole text as drawn, and the GPU window squeezed
+// it into the clamped quad. A raster wider than the surface less its right margin is now redrawn at a smaller text height.
+// A1's input: an 800x1280 device-pixel surface, DPR 1, Large label (36 px), info line A "CPU processing . CPU display . Quarter .
+// LMMSE->Scaled". Segoe UI Semibold at 36 px measures 926.3 px of text for it (722.1 px for 37b8a8cc's "CPU display CPU .
+// Quarter . LMMSE->Scaled"); rasterWidth adds renderLookLabelOverlayImage's padding.
+TEST(LookLabelPolicy, FitFontShrinksARasterWiderThanTheSurface)
+{
+    const int fontPx = look_label::fontPixels(1280, look_label::SizePreset::Large);
+    ASSERT_EQ(36, fontPx);
+    const int fit = look_label::fitWidthPixels(800, look_label::marginPixels(fontPx));
+    ASSERT_EQ(764, fit);
+    const auto rasterWidth = [](double textAt36) {
+        return [textAt36](int px) { return int(textAt36 * px / 36.0 + 0.5) + 2 * qMax(4, qRound(px * 0.55)); };
+    };
+    const auto newLine = rasterWidth(926.3);
+    ASSERT_TRUE(newLine(fontPx) > 800);   // unfitted it is wider than the whole surface
+    const int fitted = look_label::fittedFontPixels(fontPx, fit, newLine);
+    ASSERT_EQ(28, fitted);
+    ASSERT_TRUE(newLine(fitted) <= fit);
+    ASSERT_TRUE(newLine(fitted + 1) > fit);
+    // A raster that already fits keeps its size (the base line, 762 px).
+    ASSERT_EQ(fontPx, look_label::fittedFontPixels(fontPx, fit, rasterWidth(722.1)));
+
+    // fitFontPixels: fontPx when it fits, when it is empty, or at the floor; otherwise scaled down, at least one smaller.
+    // r2 (adversary A1 on d651eccb): with no width left it goes to the floor (was: kept fontPx).
+    ASSERT_EQ(36, look_label::fitFontPixels(36, 764, 764));
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fitFontPixels(36, 900, 0));
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fitFontPixels(36, 900, -5));
+    ASSERT_EQ(35, look_label::fitFontPixels(36, 765, 764));
+    ASSERT_EQ(27, look_label::fitFontPixels(36, 1000, 764));
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fitFontPixels(36, 100000, 10));
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fitFontPixels(look_label::minFitFontPixels(), 900, 100));
+    ASSERT_EQ(5, look_label::fitFontPixels(5, 900, 100));   // already under the floor: left alone
+    const int big = std::numeric_limits<int>::max();
+    ASSERT_EQ(big - 1, look_label::fitFontPixels(big, big, big - 1));   // 64-bit product, no overflow
+    // fitWidthPixels: the surface less the right margin, never below 0; a negative margin counts as 0.
+    ASSERT_EQ(0, look_label::fitWidthPixels(10, 36));
+    ASSERT_EQ(800, look_label::fitWidthPixels(800, -5));
+    ASSERT_EQ(0, look_label::fitWidthPixels(-3, 0));
+    ASSERT_EQ(big, look_label::fitWidthPixels(big, 0));
+    // fittedFontPixels ends: a raster that never fits stops at the floor; an empty raster (no text) keeps the size.
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fittedFontPixels(36, 10, [](int) { return 1000; }));
+    ASSERT_EQ(36, look_label::fittedFontPixels(36, 764, [](int) { return 0; }));
+}
+
+// r1b (adversary A1 siblings GraphicsZoomView.cpp:148/166, GpuDisplayViewport.cpp:1179, GpuDisplayWindow.cpp:2507): every
+// surface rasterises through the fitted renderer and keys its cache on the fit width, so a narrower surface re-fits.
+// GraphicsZoomView::refreshLookLabelPixmap serves drawForeground and paintLookLabel, which GpuDisplayViewport::paintGL calls.
+TEST(LookLabelWiring, BothSurfacesFitTheRasterToTheSurfaceWidth)
+{
+    const QString zoom = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
+    const QString refresh = functionBody(zoom, QStringLiteral("QRect GraphicsZoomView::refreshLookLabelPixmap()"));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral(
+        "const int fitWidth = look_label::fitWidthPixels( deviceSize.width(), look_label::marginPixels( fontPx ) );"))));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral("|| m_lookLabelPixmapFitWidth != fitWidth )"))));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral(
+        "QPixmap pixmap = QPixmap::fromImage( renderLookLabelOverlayImageFitted( m_lookLabelText, fontPx, fitWidth ) );"))));   // r2 A2
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral("m_lookLabelPixmapFitWidth = fitWidth;"))));
+    ASSERT_FALSE(zoom.contains(QStringLiteral("renderLookLabelOverlayImage(")));
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.h")).contains(QStringLiteral("int m_lookLabelPixmapFitWidth = -1;")));
+
+    const QString gpu = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString draw = functionBody(gpu, QStringLiteral("void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)"));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral("const int fitWidth = look_label::fitWidthPixels(fbw, look_label::marginPixels(fontPx));"))));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral("|| m_lookLabelImageFitWidth != fitWidth )"))));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral("QImage image = renderLookLabelOverlayImageFitted(m_lookLabelText, fontPx, fitWidth)"))));   // r2 A2
+    ASSERT_EQ(1, int(draw.count(QStringLiteral("m_lookLabelImageFitWidth = fitWidth;"))));
+    ASSERT_FALSE(gpu.contains(QStringLiteral("renderLookLabelOverlayImage(")));
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.h")).contains(QStringLiteral("int m_lookLabelImageFitWidth = -1;")));
+
+    const QString overlay = readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.cpp"));
+    const QString fitted =
+        functionBody(overlay, QStringLiteral("QImage renderLookLabelOverlayImageFitted( const QString &text, int fontPx, int maxWidthPx )"));
+    ASSERT_TRUE(fitted.contains(QStringLiteral("look_label::fittedFontPixels( fontPx, maxWidthPx,")));
+    ASSERT_TRUE(fitted.contains(QStringLiteral("return renderLookLabelOverlayImage( text, px );")));   // r2 A3: rendered once
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.h")).contains(QStringLiteral(
+        "QImage renderLookLabelOverlayImageFitted( const QString &text, int fontPx, int maxWidthPx );")));
+}
+
+// PLAYBACK-INFO-LABEL-CPU-WORDING-1 r2 (adversary A1 on d651eccb): A1's input, a 32 px wide surface with the Large (36 px) label,
+// leaves a fit width of 0 once the margin is taken, and the fit kept the 36 px font. With no width left the fit now goes to the
+// floor height (the narrowest raster); an empty raster (no text) still keeps its size.
+TEST(LookLabelPolicy, FitShrinksToTheFloorWhenNoWidthIsLeft)
+{
+    const int fontPx = look_label::fontPixels(1280, look_label::SizePreset::Large);
+    ASSERT_EQ(36, fontPx);
+    ASSERT_EQ(0, look_label::fitWidthPixels(32, look_label::marginPixels(fontPx)));
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fitFontPixels(fontPx, 1000, 0));
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fitFontPixels(fontPx, 1000, -5));
+    const auto rasterWidth = [](int px) { return int(926.3 * px / 36.0 + 0.5) + 2 * qMax(4, qRound(px * 0.55)); };
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fittedFontPixels(fontPx, 0, rasterWidth));
+    ASSERT_EQ(fontPx, look_label::fitFontPixels(fontPx, 0, 0));
+    ASSERT_EQ(fontPx, look_label::fitFontPixels(fontPx, 0, -5));
+
+    // The floor raster at 200 px (A1's positive-budget control: 214 px wide against a 164 px fit width) still does not fit, so
+    // it is not drawn; labelFitsWidth is the one drawing gate. A null or empty raster is never a fit (A2).
+    const int fit200 = look_label::fitWidthPixels(200, look_label::marginPixels(fontPx));
+    ASSERT_EQ(164, fit200);
+    ASSERT_EQ(look_label::minFitFontPixels(), look_label::fittedFontPixels(fontPx, fit200, rasterWidth));
+    ASSERT_FALSE(look_label::labelFitsWidth(rasterWidth(look_label::minFitFontPixels()), fit200));
+    ASSERT_FALSE(look_label::labelFitsWidth(1, 0));
+    ASSERT_FALSE(look_label::labelFitsWidth(0, 764));
+    ASSERT_FALSE(look_label::labelFitsWidth(-1, 764));
+    ASSERT_FALSE(look_label::labelFitsWidth(765, 764));
+    ASSERT_TRUE(look_label::labelFitsWidth(764, 764));
+    ASSERT_TRUE(look_label::labelFitsWidth(1, 764));
+}
+
+// r2 (adversary A2 on d651eccb): a null raster never replaces a cache that differs only in its fit width; any other fresh raster
+// does, and a null one does for a new text, size or DPR (as before), so a stale text is never shown.
+TEST(LookLabelPolicy, RefitFailureKeepsTheCachedLabel)
+{
+    ASSERT_FALSE(look_label::commitLabelRaster(/*rasterNull=*/true, /*onlyFitWidthChanged=*/true));
+    ASSERT_TRUE(look_label::commitLabelRaster(/*rasterNull=*/true, /*onlyFitWidthChanged=*/false));
+    ASSERT_TRUE(look_label::commitLabelRaster(/*rasterNull=*/false, /*onlyFitWidthChanged=*/true));
+    ASSERT_TRUE(look_label::commitLabelRaster(/*rasterNull=*/false, /*onlyFitWidthChanged=*/false));
+}
+
+// r2 pass 3 A2 (on 25898b43): widths 4096 -> 32 -> 4096, Large (36 px), same text and DPR, the third raster allocation failing.
+// The zero-budget refit used to commit the 8 px raster, so the failed refit at 4096 kept and drew it instead of the 36 px label.
+// The surface step below is the callers' (GraphicsZoomView::refreshLookLabelPixmap, GpuDisplayWindow::drawLookLabel, pinned by
+// LookLabelWiring.BothSurfacesDrawOnlyAWholeLabelAndKeepTheCacheOnARefitFailure) over the fitted renderer's contract (pinned by
+// LookLabelWiring.FittedLabelIsRasterisedOnce): no raster when even the floor does not fit.
+TEST(LookLabelPolicy, TooNarrowSurfaceKeepsTheLastDrawableLabel)
+{
+    const int fontPx = look_label::fontPixels(1280, look_label::SizePreset::Large);
+    const auto rasterWidth = [](int px) { return int(926.3 * px / 36.0 + 0.5) + 2 * qMax(4, qRound(px * 0.55)); };
+    const auto fitted = [&](int fitWidth, bool allocationFails) {
+        const int width = rasterWidth(look_label::fittedFontPixels(fontPx, fitWidth, rasterWidth));
+        if( !look_label::labelFitsWidth(width, fitWidth) ) return 0;   // nothing rasterised
+        return allocationFails ? 0 : width;
+    };
+    int cachedFit = -1, cachedWidth = 0;
+    const auto paint = [&](int surfaceWidth, bool allocationFails) {   // the drawn raster's width, 0 when nothing is drawn
+        const int fit = look_label::fitWidthPixels(surfaceWidth, look_label::marginPixels(fontPx));
+        if( cachedFit != fit )
+        {
+            const int width = fitted(fit, allocationFails);
+            if( look_label::commitLabelRaster(width == 0, /*onlyFitWidthChanged=*/cachedFit != -1) )
+            {
+                cachedWidth = width;
+                cachedFit = fit;
+            }
+        }
+        return look_label::labelFitsWidth(cachedWidth, fit) ? cachedWidth : 0;
+    };
+    const int full = rasterWidth(fontPx);
+    ASSERT_EQ(full, paint(4096, false));
+    ASSERT_EQ(0, paint(32, false));        // not drawn and not rasterised: the 36 px label stays cached
+    ASSERT_EQ(full, cachedWidth);
+    ASSERT_EQ(full, paint(4096, true));    // back at 4096 the 36 px label is drawn; no allocation was needed
+    ASSERT_EQ(full, paint(2000, true));    // a failed width-only refit keeps the 36 px label, which fits here
+    ASSERT_EQ(full, paint(2000, false));   // the next paint retries and succeeds
+    ASSERT_EQ(0, paint(800, true));        // 800 needs 28 px and the refit fails: the kept 36 px label does not fit, not drawn
+    ASSERT_EQ(rasterWidth(28), paint(800, false));
+}
+
+// r2 (adversary A1 and A2 on d651eccb, siblings GraphicsZoomView.cpp:130-173, GpuDisplayWindow.cpp:2472-2546): A1, a raster
+// still wider than the fit width at the floor height was clipped by the CPU blit and squeezed by the GPU quad while both reported
+// the whole text as drawn; now neither surface draws it, so no text is reported drawn. A2, a null raster (allocation failure) on a
+// width-only resize replaced the valid cached label and committed the new key, so later paints stayed blank; now it never replaces
+// a cache that differs only in its fit width, and the key stays uncommitted so the next paint retries.
+TEST(LookLabelWiring, BothSurfacesDrawOnlyAWholeLabelAndKeepTheCacheOnARefitFailure)
+{
+    const QString zoom = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
+    const QString refresh = functionBody(zoom, QStringLiteral("QRect GraphicsZoomView::refreshLookLabelPixmap()"));
+    const QString zoomGate = QStringLiteral("if( look_label::commitLabelRaster( pixmap.isNull(), onlyFitWidthChanged ) )");
+    ASSERT_EQ(1, int(refresh.count(zoomGate)));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral(
+        "QPixmap pixmap = QPixmap::fromImage( renderLookLabelOverlayImageFitted( m_lookLabelText, fontPx, fitWidth ) );"))));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral(
+        "const bool onlyFitWidthChanged = m_lookLabelPixmapText == m_lookLabelText && m_lookLabelPixmapFontPx == fontPx"))));
+    ASSERT_EQ(1, int(refresh.count(QStringLiteral("&& m_lookLabelPixmapDpr == dpr;"))));
+    // r2 pass 3 A5 (on 25898b43): the whole commit is the gate's own block, so a block split off the gate fails here.
+    ASSERT_EQ(1, int(refresh.count(zoomGate + QStringLiteral("\n"
+        "        {\n"
+        "            m_lookLabelPixmap = pixmap;\n"
+        "            m_lookLabelPixmap.setDevicePixelRatio( dpr );\n"
+        "            m_lookLabelPixmapText = m_lookLabelText;\n"
+        "            m_lookLabelPixmapFontPx = fontPx;\n"
+        "            m_lookLabelPixmapDpr = dpr;\n"
+        "            m_lookLabelPixmapFitWidth = fitWidth;\n"
+        "        }\n"))));
+    for( const char *commit : { "m_lookLabelPixmap = pixmap;", "m_lookLabelPixmapText = m_lookLabelText;", "m_lookLabelPixmapFontPx = fontPx;",
+                                "m_lookLabelPixmapDpr = dpr;", "m_lookLabelPixmapFitWidth = fitWidth;" } )
+        ASSERT_EQ(1, int(refresh.count(QString::fromLatin1(commit))));
+    const QString zoomWhole = QStringLiteral("if( !look_label::labelFitsWidth( m_lookLabelPixmap.width(), fitWidth ) ) return QRect();");
+    ASSERT_EQ(1, int(refresh.count(zoomWhole)));
+    ASSERT_TRUE(refresh.indexOf(zoomWhole) > refresh.indexOf(QStringLiteral("if( m_lookLabelPixmap.isNull() ) return QRect();")));
+    ASSERT_TRUE(refresh.indexOf(zoomWhole) < refresh.indexOf(QStringLiteral("const QRect deviceRect = lookLabelDeviceRect(")));
+    // paintLookLabel sets the drawn text only after refreshLookLabelPixmap returned a rect.
+    const QString paint = functionBody(zoom, QStringLiteral("void GraphicsZoomView::paintLookLabel(QPainter *painter)"));
+    ASSERT_TRUE(paint.indexOf(QStringLiteral("if( refreshLookLabelPixmap().isEmpty() ) return;"))
+                < paint.indexOf(QStringLiteral("m_lookLabelDrawnText = m_lookLabelText;")));
+
+    const QString gpu = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString draw = functionBody(gpu, QStringLiteral("void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)"));
+    const QString gpuGate = QStringLiteral("if ( look_label::commitLabelRaster(image.isNull(), onlyFitWidthChanged) )");
+    ASSERT_EQ(1, int(draw.count(gpuGate)));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral(
+        "QImage image = renderLookLabelOverlayImageFitted(m_lookLabelText, fontPx, fitWidth)"))));
+    ASSERT_EQ(1, int(draw.count(QStringLiteral(
+        "const bool onlyFitWidthChanged = m_lookLabelImageText == m_lookLabelText && m_lookLabelImageFontPx == fontPx;"))));
+    ASSERT_EQ(1, int(draw.count(gpuGate + QStringLiteral("\n"
+        "        {\n"
+        "            m_lookLabelImage = image;\n"
+        "            m_lookLabelImageText = m_lookLabelText;\n"
+        "            m_lookLabelImageFontPx = fontPx;\n"
+        "            m_lookLabelImageFitWidth = fitWidth;\n"
+        "            m_lookLabelTextureDirty = true;\n"
+        "        }\n"))));
+    for( const char *commit : { "m_lookLabelImage = image;", "m_lookLabelImageText = m_lookLabelText;", "m_lookLabelImageFontPx = fontPx;",
+                                "m_lookLabelImageFitWidth = fitWidth;" } )
+        ASSERT_EQ(1, int(draw.count(QString::fromLatin1(commit))));
+    const QString gpuWhole = QStringLiteral("if ( !look_label::labelFitsWidth(m_lookLabelImage.width(), fitWidth) ) return;");
+    ASSERT_EQ(1, int(draw.count(gpuWhole)));
+    ASSERT_TRUE(draw.indexOf(gpuWhole) > draw.indexOf(QStringLiteral("if ( m_lookLabelImage.isNull() ) return;")));
+    ASSERT_TRUE(draw.indexOf(gpuWhole) < draw.indexOf(QStringLiteral("ensureProgram();")));
+    ASSERT_TRUE(draw.indexOf(gpuWhole) < draw.indexOf(QStringLiteral("m_lookLabelDrawnText = m_lookLabelText;")));
+}
+
+// r2 (adversary A3 on d651eccb, siblings LookLabelOverlay.cpp:47, LookLabelOverlay.h): an overflowing label was rasterised at
+// every candidate height (36 px, then 28 px) for one cache change. The fit now asks a metrics-only size, which shares the
+// renderer's padding and line math, and the label is rasterised once, at the height the fit chose.
+TEST(LookLabelWiring, FittedLabelIsRasterisedOnce)
+{
+    const QString overlay = readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.cpp"));
+    const QString fitted =
+        functionBody(overlay, QStringLiteral("QImage renderLookLabelOverlayImageFitted( const QString &text, int fontPx, int maxWidthPx )"));
+    ASSERT_EQ(1, int(fitted.count(QStringLiteral("renderLookLabelOverlayImage("))));
+    ASSERT_EQ(1, int(fitted.count(QStringLiteral("return lookLabelOverlaySize( text, candidate ).width();"))));
+    ASSERT_EQ(1, int(fitted.count(QStringLiteral("return renderLookLabelOverlayImage( text, px );"))));
+    ASSERT_TRUE(fitted.indexOf(QStringLiteral("return renderLookLabelOverlayImage( text, px );"))
+                > fitted.indexOf(QStringLiteral("look_label::fittedFontPixels( fontPx, maxWidthPx,")));
+    // One padding and line math: the size query and the renderer both read it from LabelLayout.
+    ASSERT_EQ(1, int(overlay.count(QStringLiteral("qRound( fontPx * 0.55 )"))));
+    ASSERT_EQ(1, int(overlay.count(QStringLiteral("qRound( fontPx * 0.30 )"))));
+    const QString size = functionBody(overlay, QStringLiteral("QSize lookLabelOverlaySize( const QString &text, int fontPx )"));
+    ASSERT_TRUE(size.contains(QStringLiteral("return LabelLayout( text, lookLabelFont( fontPx ), fontPx ).size;")));
+    const QString render = functionBody(overlay, QStringLiteral("QImage renderLookLabelOverlayImage( const QString &text, int fontPx )"));
+    // r2 pass 3 A1 (on 25898b43): the renderer still builds its own font (the LOOK-LABEL-FONT-SETTINGS-1 pin above reads it).
+    ASSERT_TRUE(render.contains(QStringLiteral("const QFont font = lookLabelFont( fontPx );")));
+    ASSERT_TRUE(render.contains(QStringLiteral("const LabelLayout layout( text, font, fontPx );")));
+    // r2 pass 3 A2 (on 25898b43): a label still wider at the floor is not rasterised: a null image, which never replaces a cache
+    // that differs only in its fit width, so the last drawable label survives a too-narrow surface.
+    const QString unfit = QStringLiteral(
+        "if( !look_label::labelFitsWidth( lookLabelOverlaySize( text, px ).width(), maxWidthPx ) ) return QImage();");
+    ASSERT_EQ(1, int(fitted.count(unfit)));
+    ASSERT_TRUE(fitted.indexOf(unfit) < fitted.indexOf(QStringLiteral("return renderLookLabelOverlayImage( text, px );")));
+    ASSERT_TRUE(render.contains(QStringLiteral("QImage image( layout.size, QImage::Format_ARGB32_Premultiplied );")));
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.h")).contains(QStringLiteral(
+        "QSize lookLabelOverlaySize( const QString &text, int fontPx );")));
+}

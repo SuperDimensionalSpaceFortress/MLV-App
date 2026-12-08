@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 import unicodedata
 import unittest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from fractions import Fraction
 from pathlib import Path
 
@@ -144,8 +144,14 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$part = [int]$partText",
     "$weightTable = Get-Content -LiteralPath 'tools\\testing\\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable",
     "if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw \"pipeline test weights have an unexpected schema or unit\" }",
+    "if ($weightTable.partSeedMillis -isnot [array] -or @($weightTable.partSeedMillis | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt "
+    f"{plan.MAX_MILLIS} }}).Count -ne 0) {{ throw \"pipeline part seeds must be a list of whole milliseconds from 0 to {plan.MAX_MILLIS}\" }}",
+    "if ($weightTable.testMillis -isnot [System.Collections.IDictionary] -or @(@(,$weightTable.defaultTestMillis) + @($weightTable.testMillis.get_Values()) | Where-Object { ($_ -isnot [long] -and $_ -isnot [int]) -or $_ -lt 0 -or $_ -gt "
+    f"{plan.MAX_MILLIS} }}).Count -ne 0) {{ throw \"pipeline test weights must be whole milliseconds from 0 to {plan.MAX_MILLIS}\" }}",
     "$partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })",
-    "if ($partLoad.Count -ne $partCount) { throw \"pipeline part seeds must have one entry per part (seeds=$($partLoad.Count) parts=$partCount)\" }",
+    "if ($partLoad.Count -lt 1 -or $partLoad.Count -gt $partCount) { throw \"pipeline part seeds must have one entry per part, or fewer to extend with the last (seeds=$($partLoad.Count) parts=$partCount)\" }",
+    "if ($partLoad.Count -lt $partCount) { Write-Output (\"pipeline part seeds padded seeds={0} parts={1}\" -f $partLoad.Count, $partCount) }",
+    "while ($partLoad.Count -lt $partCount) { $partLoad += $partLoad[-1] }",
     "$defaultTestMillis = [long]$weightTable.defaultTestMillis",
     "foreach ($planned in $shards) {",
     "$weight = [long]0",
@@ -721,6 +727,23 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertEqual(sorted(flat), sorted(self.test_names))
         self.assertTrue(all(len(v) <= 12 for v in per_window.values()))
 
+    def test_the_corrupt_frame_walk_sweeps_each_run_alone(self) -> None:
+        # PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r9: run 47619195713 killed shard exact-08 at 240 s (exit 124). Its
+        # window held these three sweeps (72, 42 and 67 s locally, one process each) plus 9 more tests (about 66 s),
+        # so a window that holds them together can never fit. Each must be a solo shard of its own.
+        sweeps = (
+            "CorruptFramePlayback.R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp",
+            "CorruptFramePlayback.R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad",
+            "CorruptFramePlayback.R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames",
+        )
+        for name in sweeps:
+            with self.subTest(test=name):
+                self.assertIn(name, self.test_names)
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertEqual(tuple(owners[0].tests), (name,))
+                self.assertIn("-solo", owners[0].name)
+
 
 def _insert_before(part_job: str, anchor: str, new_line: str) -> str:
     """Put `new_line` on its own line, at the step's indentation, just before the line starting `anchor`."""
@@ -1255,6 +1278,806 @@ class PartJobStructureTests(unittest.TestCase):
         # A comment or a blank line alone does not move the pin.
         commented = self.part_job.replace(PARITY_STEP, "      # a note\n\n" + PARITY_STEP, 1)
         self.assertEqual(_part_job_fingerprint(commented), _part_job_fingerprint(self.part_job))
+
+
+# CI-ORACLE-PART-SEEDS-HEAD-SKEW-1: on pull_request the part job runs the merge ref's workflow against a
+# checkout of the PR head (EXPECTED_ROUTE_HEAD), so a head older than #1004 (5373a3de, 3 parts -> 5) reads
+# a 3-entry seed table under `$partCount = 5`. PR 999 run 47540902733 job 145741214778 and PR 1016 run
+# 47540713892 threw "pipeline part seeds must have one entry per part (seeds=3 parts=5)". A table with
+# fewer seeds than parts (at least one) is extended with its last seed, the rule #1004 itself applied
+# (parts 4 and 5 carry what part 3 carries), so that 3-entry table prices exactly the 5-entry one.
+FIVE_PARTS_COMMIT = "5373a3dee72d0fa234d365b6ce7b3da3de3212d6"
+SEEDS_BEFORE_FIVE_PARTS = [847515, 622750, 379445]  # FIVE_PARTS_COMMIT^:tools/testing/pipeline_test_weights.json
+
+
+def _seed_read_code(part_job: str) -> str:
+    """The pipeline step's top-level run lines from `$weightTable = ` up to `$defaultTestMillis = `: the seed read."""
+    lines = _ps_lines(part_job)
+    _first, run, last = _step_span(lines)
+    body = [line[10:] for line in lines[run + 1 : last + 1] if line.startswith("          ")]
+    start = next(i for i, line in enumerate(body) if line.startswith("$weightTable = "))
+    end = next(i for i, line in enumerate(body) if line.startswith("$defaultTestMillis = "))
+    return "\n".join(body[start:end])
+
+
+_DROP = object()
+
+
+def _table_text(seeds: object, drop_seeds: bool = False, **fields: object) -> str:
+    """The live weight table with its partSeedMillis replaced (or removed) and any other field set, as JSON text.
+
+    A field set to _DROP is removed; `test_weight=<n>` sets one listed test's weight.
+    """
+    table = json.loads(plan.WEIGHTS_PATH.read_text(encoding="utf-8"))
+    if drop_seeds:
+        del table["partSeedMillis"]
+    else:
+        table["partSeedMillis"] = seeds
+    if "test_weight" in fields:
+        table["testMillis"][next(iter(table["testMillis"]))] = fields.pop("test_weight")
+    for key, value in fields.items():
+        if value is _DROP:
+            del table[key]
+        else:
+            table[key] = value
+    return json.dumps(table, indent=1)
+
+
+def _pre_split_bytes() -> str | None:
+    """The exact weight table one commit before #1004, or None when the history is not available."""
+    git = shutil.which("git")
+    if not git:
+        return None
+    result = subprocess.run(
+        [git, "-C", str(plan.REPO_ROOT), "show", f"{FIVE_PARTS_COMMIT}^:tools/testing/pipeline_test_weights.json"],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+class PartSeedHeadSkewTests(unittest.TestCase):
+    """An older head's seed table does not fail the part plan; the plan's checks for the current shape stay."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.part_job = _workflow_job(_read_workflow(), "windows-product-oracles-part")
+        cls.part_count = int(re.findall(r"(?m)^\s*\$partCount = (\d+)$", cls.part_job)[0])
+        cls.weights = plan.load_weights()
+        cls.shards = plan.build_shards(plan.discover_test_names(), _tests_per_shard(cls.part_job), _solo_pattern(cls.part_job))
+
+    def test_a_three_seed_table_is_padded_with_its_last_seed_and_prices_the_five_part_plan(self) -> None:
+        self.assertEqual(self.part_count, 5)
+        self.assertEqual(self.weights["partSeedMillis"], SEEDS_BEFORE_FIVE_PARTS + [SEEDS_BEFORE_FIVE_PARTS[-1]] * 2)
+        older = plan.load_weights_from_text(_table_text(SEEDS_BEFORE_FIVE_PARTS))
+        self.assertEqual(plan.part_seeds(older, self.part_count), self.weights["partSeedMillis"])
+        self.assertEqual(
+            plan.assign_parts(self.shards, older, self.part_count),
+            plan.assign_parts(self.shards, self.weights, self.part_count),
+        )
+
+    def test_the_exact_table_before_the_split_plans_like_the_current_one(self) -> None:
+        text = _pre_split_bytes()
+        if text is None:
+            self.skipTest(f"git history with {FIVE_PARTS_COMMIT}^ is not available")
+        older = plan.load_weights_from_text(text)
+        self.assertEqual(older["partSeedMillis"], SEEDS_BEFORE_FIVE_PARTS)
+        self.assertEqual(plan.part_seeds(older, self.part_count), self.weights["partSeedMillis"])
+        self.assertEqual(
+            plan.assign_parts(self.shards, older, self.part_count),
+            plan.assign_parts(self.shards, self.weights, self.part_count),
+        )
+
+    def test_a_table_with_no_seed_too_many_seeds_or_a_negative_seed_is_still_refused(self) -> None:
+        base = {"defaultTestMillis": 1, "testMillis": {}}
+        for seeds in ([], [1] * (self.part_count + 1), [1, -1, 3], [1, 2.5, 3], [1, True, 3], ["7"], [1, 2**63, 3], [2**63 - 1], [1, plan.MAX_MILLIS + 1, 3], 5, None):
+            with self.subTest(seeds=seeds), self.assertRaises(ValueError):
+                plan.part_seeds(dict(base, partSeedMillis=seeds), self.part_count)
+            with self.subTest(seeds=seeds, via="assign_parts"), self.assertRaises(ValueError):
+                plan.assign_parts(self.shards, dict(base, partSeedMillis=seeds), self.part_count)
+        for seeds in ([], [1, -1, 3]):
+            with self.subTest(seeds=seeds, via="load"), self.assertRaises(ValueError):
+                plan.load_weights_from_text(_table_text(seeds))
+        # The rows the five-part table already had keep their plan: a full table is used as it is.
+        self.assertEqual(plan.part_seeds(self.weights, self.part_count), self.weights["partSeedMillis"])
+        self.assertEqual(plan.part_seeds(dict(base, partSeedMillis=[7]), 3), [7, 7, 7])
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's seed read")
+    def test_the_workflow_seed_read_matches_the_mirror_on_every_row(self) -> None:
+        # Each row runs the workflow's own lines (from `$weightTable = ` up to `$defaultTestMillis = `) in
+        # pwsh over a weight table holding those seeds, and compares with plan.part_seeds.
+        cap = plan.MAX_MILLIS
+        int64_max = 2**63 - 1
+        # (label, table text, does the workflow accept it)
+        rows: list[tuple[str, str, bool]] = [
+            ("three seeds, the exact table before #1004", _pre_split_bytes() or _table_text(SEEDS_BEFORE_FIVE_PARTS), True),
+            ("three seeds before CI-TESTS-WALL-TIME-1", _table_text([1010000, 630000, 330000]), True),
+            ("the live five seeds", plan.WEIGHTS_PATH.read_text(encoding="utf-8"), True),
+            ("one seed", _table_text([379445]), True),
+            ("four seeds", _table_text([4, 3, 2, 1]), True),
+            ("one seed at the job cap", _table_text([cap]), True),
+            ("a test weight at the job cap", _table_text([1, 2, 3], test_weight=cap), True),
+            ("zero seeds", _table_text([]), False),
+            ("six seeds", _table_text([1, 2, 3, 4, 5, 6]), False),
+            ("a negative seed", _table_text([847515, -1, 379445]), False),
+            ("a fractional seed", _table_text([847515, 622750.5, 379445]), False),
+            ("a string seed", _table_text([847515, "622750", 379445]), False),
+            ("a boolean seed", _table_text([847515, True, 379445]), False),
+            ("a null seed", _table_text([847515, None, 379445]), False),
+            ("a nested list", _table_text([[847515, 622750, 379445]]), False),
+            ("a seed past Int64", _table_text([847515, 2**63, 379445]), False),
+            ("a scalar, not a list", _table_text(379445), False),
+            ("no partSeedMillis key", _table_text(None, drop_seeds=True), False),
+            # adversary-348e3eed.json A1: one Int64.MaxValue seed, padded, overflowed the part loads to Double
+            # and every shard landed on part 1. Every number the loads add up is capped at the job cap.
+            ("adversary A1: one Int64-max seed", _table_text([int64_max]), False),
+            ("five Int64-max seeds", _table_text([int64_max] * 5), False),
+            ("a seed one past the job cap", _table_text([1, cap + 1, 3]), False),
+            ("a test weight one past the job cap", _table_text([1, 2, 3], test_weight=cap + 1), False),
+            ("an Int64-max test weight", _table_text([1, 2, 3], test_weight=int64_max), False),
+            ("a negative test weight", _table_text([1, 2, 3], test_weight=-1), False),
+            ("a string test weight", _table_text([1, 2, 3], test_weight="3000"), False),
+            ("an Int64-max default", _table_text([1, 2, 3], defaultTestMillis=int64_max), False),
+            ("a fractional default", _table_text([1, 2, 3], defaultTestMillis=0.5), False),
+            ("no defaultTestMillis", _table_text([1, 2, 3], defaultTestMillis=_DROP), False),
+            ("testMillis a list", _table_text([1, 2, 3], testMillis=[]), False),
+            ("no testMillis", _table_text([1, 2, 3], testMillis=_DROP), False),
+            # adversary-ff1c7b97.json A1: a test named `Values` made `.Values` read that one weight, so the
+            # Int64-max weights beside it were never checked and the part loads overflowed to Double.
+            ("adversary A1: a test named Values hides the other weights", _table_text(
+                [7], defaultTestMillis=717,
+                testMillis={"Values": 0, "Shell.A": int64_max, "Shell.B": int64_max}), False),
+            ("a test named Keys or Count", _table_text([7], testMillis={"Keys": 1, "Count": 2, "Shell.A": cap + 1}), False),
+            # adversary-ff1c7b97.json A2: an array default was flattened into the checked list.
+            ("adversary A2: an empty-list default", _table_text([7], defaultTestMillis=[]), False),
+            ("adversary A2: a one-item-list default", _table_text([7], defaultTestMillis=[1]), False),
+        ]
+        script = (
+            "$code = [IO.File]::ReadAllText($args[0])\n"
+            "foreach ($dir in [IO.File]::ReadAllLines($args[1])) {\n"
+            "  Set-Location -LiteralPath $dir\n"
+            "  try {\n"
+            "    $out = @(& ([scriptblock]::Create(\"`$partCount = \" + $args[2] + \"`n\" + $code + \"`n'SEEDS ' + (`$partLoad -join ',')\")))\n"
+            "    'ACCEPT ' + ($out -join ' | ')\n"
+            "  } catch { 'REFUSE' }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            dirs = []
+            for number, (_label, text, _accepted) in enumerate(rows):
+                table = folder / f"row{number}" / "tools" / "testing" / "pipeline_test_weights.json"
+                table.parent.mkdir(parents=True)
+                table.write_text(text, encoding="utf-8")
+                dirs.append(str(folder / f"row{number}"))
+            (folder / "seed-read.txt").write_text(_seed_read_code(self.part_job), encoding="utf-8")
+            (folder / "dirs.txt").write_text("\n".join(dirs), encoding="utf-8")
+            (folder / "run.ps1").write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(folder / "run.ps1"),
+                 str(folder / "seed-read.txt"), str(folder / "dirs.txt"), str(self.part_count)],
+                capture_output=True, text=True, encoding="utf-8", timeout=240,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verdicts = result.stdout.splitlines()
+        self.assertEqual(len(verdicts), len(rows), result.stdout[-2000:])
+        for (label, text, accepted), verdict in zip(rows, verdicts):
+            with self.subTest(row=label):
+                # The mirror's oracle: the loader the budget tests use, then the seed rule.
+                try:
+                    seeds = plan.part_seeds(plan.load_weights_from_text(text), self.part_count)
+                except ValueError:
+                    self.assertFalse(accepted, "the mirror refuses a row the test expects accepted")
+                    self.assertEqual(verdict, "REFUSE")
+                    continue
+                self.assertTrue(accepted, "the mirror accepts a row the test expects refused")
+                given = len(json.loads(text)["partSeedMillis"])
+                padded = [f"pipeline part seeds padded seeds={given} parts={self.part_count}"] if given < self.part_count else []
+                expected = "ACCEPT " + " | ".join(padded + ["SEEDS " + ",".join(str(seed) for seed in seeds)])
+                self.assertEqual(verdict, expected)
+
+
+# CI-ORACLE-PART-SEEDS-HEAD-SKEW-1 r2: GitHub reads a scalar that holds `${{ }}` as ONE expression,
+# format('<literal>', <expr0>, <expr1>, ...) with `'` written `''`, `{` and `}` doubled and `{n}` where each
+# expression stood, and refuses the whole workflow file when that expression is over 21000 characters. PR 1017
+# head 54cb65f7 grew the pipeline step's body to 21596 characters (21962 as the expression) and run 47549835310
+# said "Invalid workflow file: (Line: 738, Col: 14): Exceeded max expression length 21000". A refused file starts
+# no job, so no pull_request Tests run was created at all and nothing else here could see it.
+MAX_EXPRESSION_LENGTH = 21000
+EXPRESSION_OPEN = "${{"
+EXPRESSION_CLOSE = "}}"
+# r3 (adversary-ff1c7b97.json A3-A5): every scalar is measured, not only `key: |` blocks: plain, '...' and "..."
+# values (over several lines too), quoted keys, sequence items, an indentation indicator and keep chomping. An
+# expression ends at the first `}}` outside an Actions '...' string, a scalar that is one expression and nothing
+# else is that expression (no format() around it), and lengths are UTF-16 code units, which GitHub's .NET counts.
+_KEY_VALUE = re.compile(
+    r"""(?P<key>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s'"#{}\[\],|>&*!%@`][^#]*?)[ \t]*:(?:[ \t]+(?P<value>.*)|[ \t]*)$"""
+)
+_BLOCK_HEADER = re.compile(r"^[|>](?:(?P<i1>[1-9])(?P<c1>[-+])?|(?P<c2>[-+])(?P<i2>[1-9])?)?[ \t]*(?:#.*)?$")
+# Anchors and tags in front of a node; a line that holds only them (`key: &a`) leaves the value to the next line.
+_NODE_PROPERTIES = re.compile(r"^(?:[&!]\S*(?:[ \t]+|$))+")
+_DOUBLE_QUOTED_ESCAPES = {
+    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r",
+    "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": " ", "P": " ",
+}
+
+
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _fold(pieces: list[str], escapes: bool) -> str:
+    """YAML flow folding: a line break between text is one space, each empty line one newline."""
+    result = pieces[0]
+    pending = 0
+    for number, piece in enumerate(pieces[1:], 1):
+        last = number == len(pieces) - 1
+        trailing = len(result) - len(result.rstrip("\\"))
+        if escapes and pending == 0 and trailing % 2 == 1:
+            result = result[:-1] + piece.lstrip(" \t")  # an escaped line break joins with nothing
+            continue
+        text = piece.lstrip(" \t") if last else piece.strip(" \t")
+        if not text and not last:
+            pending += 1
+            continue
+        result = result.rstrip(" \t") + ("\n" * pending if pending else " ") + text
+        pending = 0
+    return result
+
+
+def _unescape(raw: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(raw):
+        char = raw[index]
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        code = raw[index + 1 : index + 2]
+        width = {"x": 2, "u": 4, "U": 8}.get(code)
+        if width:
+            out.append(chr(int(raw[index + 2 : index + 2 + width], 16)))
+            index += 2 + width
+        elif code in _DOUBLE_QUOTED_ESCAPES:
+            out.append(_DOUBLE_QUOTED_ESCAPES[code])
+            index += 2
+        else:
+            raise ValueError(f"invalid escape {raw[index:index + 2]!r} in a double-quoted scalar")
+    return "".join(out)
+
+
+def _closing_quote(text: str, quote: str) -> int | None:
+    index = 0
+    while index < len(text):
+        if quote == '"' and text[index] == "\\":
+            index += 2
+            continue
+        if text[index] == quote:
+            if quote == "'" and text[index + 1 : index + 2] == "'":
+                index += 2
+                continue
+            return index
+        index += 1
+    return None
+
+
+def _quoted_value(lines: list[str], index: int, first: str) -> tuple[str, int]:
+    quote = first[0]
+    pieces = [first[1:]]
+    while (end := _closing_quote(pieces[-1], quote)) is None:
+        if index >= len(lines):
+            raise ValueError("unclosed quoted scalar")
+        pieces.append(lines[index])
+        index += 1
+    pieces[-1] = pieces[-1][:end]
+    if quote == "'":
+        return _fold(pieces, escapes=False).replace("''", "'"), index
+    return _unescape(_fold(pieces, escapes=True)), index
+
+
+def _cut_comment(text: str) -> str:
+    found = re.search(r"[ \t]#", text)
+    return text[: found.start()].rstrip(" \t") if found else text
+
+
+def _plain_value(lines: list[str], index: int, first: str, parent: int) -> tuple[str, int]:
+    """A block-context plain scalar and its more-indented continuation lines."""
+    head = _cut_comment(first)
+    pieces = [head]
+    ended = head != first
+    while not ended and index < len(lines):
+        line = lines[index]
+        text = line.strip(" \t")
+        if text and (_indent(line) <= parent or text.startswith("#")):
+            break
+        cut = _cut_comment(text)
+        pieces.append(cut)
+        index += 1
+        ended = cut != text
+    while len(pieces) > 1 and pieces[-1] == "":
+        pieces.pop()
+    pieces.append("")  # _fold strips every piece but the last
+    return _fold(pieces, escapes=False).rstrip(" \t"), index
+
+
+_FLOW_INDICATORS = ",[]{}"
+_FLOW_BLANKS = " \t\n"
+
+
+def _key_text(raw: str) -> str:
+    """A mapping key as YAML decodes it (a key that does not decode is kept as written)."""
+    if raw[:1] == '"' and raw[-1:] == '"' and len(raw) > 1:
+        try:
+            return _unescape(raw[1:-1])
+        except ValueError:
+            return raw
+    if raw[:1] == "'" and raw[-1:] == "'" and len(raw) > 1:
+        return raw[1:-1].replace("''", "'")
+    return raw.strip()
+
+
+def _flow_scalars(lines: list[str], index: int, first: str) -> tuple[list[tuple[int, str | None, str]], int]:
+    """(line offset, key, value) for every scalar, key or value, of the flow collection that starts `first`, and the next line.
+
+    The collection runs until its brackets balance, over as many lines as that takes. Each quoted scalar is decoded as in
+    block context, and each plain scalar ends at a flow indicator, at `: `, or at ` #`, so one scalar is never joined to its
+    neighbour and an escaped opener (`\\u0024{{`) reaches github_expression as the `${{` YAML decodes it to. Anchors and tags
+    are skipped. A value carries the key written before its `:`, a key and a sequence item carry None.
+    """
+    text = first
+    found: list[tuple[int, str | None, str]] = []
+    key: str | None = None
+    previous: str | None = None  # the scalar just before this token, when the last token was one
+
+    def more() -> bool:
+        nonlocal text, index
+        if index >= len(lines):
+            return False
+        text += "\n" + lines[index]
+        index += 1
+        return True
+
+    def blank_before(at: int) -> bool:
+        return at == 0 or text[at - 1] in _FLOW_BLANKS
+
+    depth = 0
+    pos = 0
+    quoted_end = -1  # where the last quoted scalar ended: a `:` right after it is a JSON-like separator
+    while True:
+        if pos >= len(text):
+            if not more():
+                raise ValueError("unclosed flow collection")
+            continue
+        char = text[pos]
+        if char in "[{":
+            depth += 1
+            pos += 1
+            key = previous = None
+        elif char in "]}":
+            depth -= 1
+            pos += 1
+            key = previous = None
+            if depth == 0:
+                return found, index
+        elif char in _FLOW_BLANKS:
+            pos += 1
+        elif char == ",":
+            pos += 1
+            key = previous = None
+        elif char == "#" and blank_before(pos):
+            newline = text.find("\n", pos)
+            pos = len(text) if newline < 0 else newline
+        elif char in "&!" and (blank_before(pos) or text[pos - 1] in _FLOW_INDICATORS or text[pos - 1] == ":"):
+            while pos < len(text) and text[pos] not in _FLOW_BLANKS + _FLOW_INDICATORS:
+                pos += 1
+        elif char in "\"'":
+            while (end := _closing_quote(text[pos + 1 :], char)) is None:
+                if not more():
+                    raise ValueError("unclosed quoted scalar")
+            pieces = text[pos + 1 : pos + 1 + end].split("\n")
+            value = _fold(pieces, escapes=False).replace("''", "'") if char == "'" else _unescape(_fold(pieces, escapes=True))
+            found.append((text.count("\n", 0, pos), key, value))
+            pos += end + 2
+            quoted_end = pos
+            key, previous = None, value
+        elif char == ":" and (pos == quoted_end or pos + 1 >= len(text) or text[pos + 1] in _FLOW_BLANKS + _FLOW_INDICATORS):
+            pos += 1
+            key, previous = previous, None
+        else:
+            end = pos
+            while True:
+                if end >= len(text):
+                    if not more():
+                        raise ValueError("unclosed flow collection")
+                    continue
+                here = text[end]
+                if here in _FLOW_INDICATORS or (here == "#" and blank_before(end)):
+                    break
+                if here == ":" and (end + 1 >= len(text) or text[end + 1] in _FLOW_BLANKS + _FLOW_INDICATORS):
+                    break
+                end += 1
+            plain = _fold(text[pos:end].rstrip(_FLOW_BLANKS).split("\n") + [""], escapes=False).strip(" \t")
+            if plain:
+                found.append((text.count("\n", 0, pos), key, plain))
+                key, previous = None, plain
+            pos = end
+
+
+def _block_value(lines: list[str], index: int, header: str, parent: int) -> tuple[str, int]:
+    found = _BLOCK_HEADER.match(header)
+    assert found is not None
+    indicator = found.group("i1") or found.group("i2")
+    chomp = found.group("c1") or found.group("c2") or ""
+    content = parent + int(indicator) if indicator else None
+    body: list[str] = []
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip(" "):
+            body.append(line[content:] if content is not None else "")
+            index += 1
+            continue
+        if content is None:
+            if _indent(line) <= parent:
+                break
+            content = _indent(line)
+        if _indent(line) < content:
+            break
+        body.append(line[content:])
+        index += 1
+    trailing = 0
+    while body and body[-1] == "":
+        body.pop()
+        trailing += 1
+    text = "\n".join(body)
+    if chomp == "-":
+        return text, index
+    if chomp == "+":
+        return text + ("\n" if body else "") + "\n" * trailing, index
+    return (text + "\n" if body else ""), index
+
+
+def _workflow_nodes(text: str) -> Iterator[tuple[int, str | None, str]]:
+    """(1-based line, key, value) for every scalar of a workflow, decoded as YAML decodes it (`>` read as `|`, an upper bound).
+
+    The key is the mapping key the value sits under, decoded, or None for a sequence item and for a key itself.
+    """
+    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    if lines and lines[-1] == "":
+        lines.pop()
+    index = 0
+    carry: int | None = None  # the column a value that waits on the next line belongs to (`key: &anchor`, then the value)
+    while index < len(lines):
+        line = lines[index]
+        start = index
+        index += 1
+        stripped = line.strip(" \t")
+        if not stripped or stripped.startswith(("#", "%")) or stripped in ("---", "..."):
+            continue
+        column = parent = _indent(line)
+        rest = line[column:]
+        dashed = False
+        while rest.startswith("-") and (len(rest) == 1 or rest[1] in " \t"):
+            dashed = True
+            parent = column
+            after = rest[1:].lstrip(" \t")
+            column += len(rest) - len(after)
+            rest = after
+        rest = _NODE_PROPERTIES.sub("", rest)
+        key: str | None = None
+        mapping = _KEY_VALUE.match(rest)
+        if mapping:
+            parent = column
+            key = _key_text(mapping.group("key"))
+            rest = mapping.group("value") or ""
+        elif carry is not None and not dashed:
+            parent = carry
+        waiting, carry = carry, None
+        value = _NODE_PROPERTIES.sub("", rest)
+        if not value or value.startswith(("#", "*")):
+            if not value and (mapping or dashed):
+                carry = parent
+            elif not value and waiting is not None:
+                carry = waiting
+            continue
+        if value[0] in "|>" and _BLOCK_HEADER.match(value):
+            scalar, index = _block_value(lines, index, value, parent)
+        elif value[0] in "\"'":
+            scalar, index = _quoted_value(lines, index, value)
+        elif value[0] in "[{":
+            flow, index = _flow_scalars(lines, index, value)
+            for offset, flow_key, scalar in flow:
+                yield start + 1 + offset, flow_key, scalar
+            continue
+        else:
+            scalar, index = _plain_value(lines, index, value, parent)
+        yield start + 1, key, scalar
+
+
+def _workflow_scalars(text: str) -> Iterator[tuple[int, str]]:
+    """(1-based line, value) for every scalar of a workflow."""
+    for line, _key, value in _workflow_nodes(text):
+        yield line, value
+
+
+def _expression_end(value: str, index: int) -> int:
+    """Where `}}` closes the expression that starts at `index`: the first one outside an Actions '...' string."""
+    in_string = False
+    while index < len(value):
+        if value[index] == "'":
+            in_string = not in_string  # '' inside a string toggles twice
+        elif not in_string and value.startswith(EXPRESSION_CLOSE, index):
+            return index
+        index += 1
+    raise ValueError("unclosed expression")
+
+
+def github_expression(value: str) -> str | None:
+    """The expression GitHub builds from a scalar that holds `${{ }}`, or None when it holds none (no cap applies)."""
+    if EXPRESSION_OPEN not in value:
+        return None
+    literal: list[str] = []
+    args: list[str] = []
+    position = 0
+    while (start := value.find(EXPRESSION_OPEN, position)) >= 0:
+        literal.append(value[position:start])
+        end = _expression_end(value, start + len(EXPRESSION_OPEN))
+        args.append(value[start + len(EXPRESSION_OPEN) : end].strip())
+        position = end + len(EXPRESSION_CLOSE)
+    literal.append(value[position:])
+    if len(args) == 1 and not "".join(literal):
+        return args[0]
+    parts = [literal[0].replace("'", "''").replace("{", "{{").replace("}", "}}")]
+    for number, text in enumerate(literal[1:]):
+        parts.append("{%d}" % number + text.replace("'", "''").replace("{", "{{").replace("}", "}}"))
+    return "format('" + "".join(parts) + "'" + "".join(", " + arg for arg in args) + ")"
+
+
+def workflow_expressions_over_cap(text: str) -> list[str]:
+    """`line N: <UTF-16 length>` for each scalar whose GitHub expression is over MAX_EXPRESSION_LENGTH.
+
+    Known limits (narrow ruling, ledger `HUB RULING ROUND_TAIL CI-ORACLE-PART-SEEDS-HEAD-SKEW-1: narrow`):
+    this measures `run:` bodies and same-line `if:` conditions. Next-line, explicit-key and alias `if:`
+    values, and the other cases listed in r5's adversary-46facb0a.json (findings A1-A7), are out of scope
+    here and are tracked by the successor card CI-WORKFLOW-EXPR-CHECKER-YAML-LIMITS-1.
+    """
+    over = []
+    for line, key, value in _workflow_nodes(text):
+        expression = github_expression(value)
+        if expression is None and key == "if":
+            expression = value  # an `if:` condition is an expression with no `${{ }}` around it
+        if expression is not None and _utf16_length(expression) > MAX_EXPRESSION_LENGTH:
+            over.append(f"line {line}: {_utf16_length(expression)}")
+    return over
+
+
+_FLOW_ALPHABET = ["a", "Z", "7", " ", "$", "{", "}", "[", "]", ",", ":", "#", "'", '"', "\\", "é", "\U0001F600", "\t", "\n", "-"]
+_PLAIN_ALPHABET = "abcXYZ0129_.-"
+
+
+def _double_quoted(rng: random.Random, value: str) -> str:
+    out = []
+    for char in value:
+        if char in '\\"':
+            out.append("\\" + char)
+        elif char == "\n":
+            out.append("\\n")
+        elif rng.random() < 0.3:  # the same character written as an escape, as YAML decodes it
+            code = ord(char)
+            out.append("\\x%02x" % code if code < 0x100 else "\\u%04x" % code if code < 0x10000 else "\\U%08x" % code)
+        else:
+            out.append(char)
+    return '"' + "".join(out) + '"'
+
+
+def _flow_node(rng: random.Random, depth: int) -> tuple[str, list[str]]:
+    """A random flow collection and the scalars (keys and values, in order) that YAML decodes from it."""
+    mapping = rng.random() < 0.5
+    sep = rng.choice([", ", ",\n  ", ", # a ] } , comment\n  "])
+    items: list[str] = []
+    expected: list[str] = []
+
+    def scalar() -> str:
+        style = rng.choice(["double", "single", "plain"])
+        properties = rng.choice(["", "", "&a1 ", "!!str ", "&b2 !!str "])
+        if style == "plain":
+            token = "".join(rng.choice(_PLAIN_ALPHABET) for _ in range(rng.randint(1, 6)))
+            expected.append(token)
+            return properties + token
+        value = "".join(rng.choice(_FLOW_ALPHABET) for _ in range(rng.randint(0, 8)))
+        expected.append(value)
+        if style == "single" and "\n" not in value:
+            return properties + "'" + value.replace("'", "''") + "'"
+        return properties + _double_quoted(rng, value)
+
+    for _ in range(rng.randint(1, 4)):
+        if mapping:
+            key = scalar()
+            value = _flow_value(rng, depth, scalar, expected)
+            glue = ":" if key.startswith('"') and value[:1] not in "&!" and rng.random() < 0.4 else ": "
+            items.append(key + glue + value)
+        else:
+            items.append(_flow_value(rng, depth, scalar, expected))
+    open_, close = ("{", "}") if mapping else ("[", "]")
+    return open_ + rng.choice(["", "\n  "]) + sep.join(items) + rng.choice(["", "\n"]) + close, expected
+
+
+def _flow_value(rng: random.Random, depth: int, scalar: Callable[[], str], expected: list[str]) -> str:
+    if depth < 2 and rng.random() < 0.3:
+        text, inner = _flow_node(rng, depth + 1)
+        expected.extend(inner)
+        return text
+    return scalar()
+
+
+class WorkflowExpressionLengthTests(unittest.TestCase):
+    """No workflow scalar is longer, as GitHub's expression, than the 21000 characters GitHub accepts."""
+
+    def test_the_expression_model_matches_githubs_format(self) -> None:
+        self.assertIsNone(github_expression("echo plain {braces} and 'quotes'\n"))
+        self.assertEqual(
+            github_expression("$p = '${{ matrix.part }}'; if ($x) { throw \"${{strategy.job-total}}\" }\n"),
+            "format('$p = ''{0}''; if ($x) {{ throw \"{1}\" }}\n', matrix.part, strategy.job-total)",
+        )
+
+    def test_scalars_end_where_yaml_ends_them(self) -> None:
+        text = (
+            "jobs:\n  a:\n    steps:\n      - name: one\n        run: |\n          first ${{ x }}\n\n"
+            "            nested\n        shell: pwsh # a comment\n      - run: >-\n          second\n"
+            "      - with: { a: 1 }\n        \"key\": 'it''s'\n        env: \"a\\x41\\\n          b\"\n"
+        )
+        self.assertEqual(list(_workflow_scalars(text)), [
+            (4, "one"), (5, "first ${{ x }}\n\n  nested\n"), (9, "pwsh"), (10, "second"),
+            (12, "a"), (12, "1"), (13, "it's"), (14, "aAb"),
+        ])
+
+    def test_the_cap_is_measured_at_the_boundary(self) -> None:
+        fixed = len(github_expression("${{ x }}\n"))
+        at_cap = "run: |\n  " + "a" * (MAX_EXPRESSION_LENGTH - fixed) + "${{ x }}\n"
+        self.assertEqual(workflow_expressions_over_cap(at_cap), [])
+        self.assertEqual(workflow_expressions_over_cap(at_cap.replace("a", "aa", 1)), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+        # Braces and quotes are doubled in the expression, so they count twice.
+        self.assertEqual(workflow_expressions_over_cap(at_cap.replace("a", "{", 1)), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+
+    def test_the_length_is_counted_in_utf16_units(self) -> None:
+        # adversary-ff1c7b97.json A3: GitHub's .NET parser counts UTF-16 code units; one U+1F600 is two.
+        fixed = len(github_expression("${{ x }}\n"))
+        emoji = 1000
+        text = "run: |\n  " + "\U0001F600" * emoji + "a" * (MAX_EXPRESSION_LENGTH - fixed - 2 * emoji + 1) + "${{ x }}\n"
+        self.assertEqual(workflow_expressions_over_cap(text), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+
+    def test_every_scalar_style_and_key_form_is_measured(self) -> None:
+        # adversary-ff1c7b97.json A4: a flow scalar, a quoted key, an indentation indicator and keep chomping.
+        big = "a" * MAX_EXPRESSION_LENGTH
+        cases = (
+            ("double-quoted value", "steps:\n  - run: \"mkdir ${{ env.SOURCE_DIR }}/build # " + big + "\"\n", "line 2"),
+            ("single-quoted value", "steps:\n  - run: 'echo ${{ env.X }} " + big + "'\n", "line 2"),
+            ("plain value", "steps:\n  - run: echo ${{ env.X }} " + big + "\n", "line 2"),
+            ("plain value over two lines", "steps:\n  - run: echo ${{ env.X }}\n      " + big + "\n", "line 2"),
+            ("double-quoted key", "steps:\n  - \"run\": |\n      echo ${{ env.X }} " + big + "\n", "line 2"),
+            ("single-quoted key", "steps:\n  - 'run': |\n      echo ${{ env.X }} " + big + "\n", "line 2"),
+            ("indentation indicator", "run: |2\n    x\n  y " + big + " ${{ github.run_id }}\n", "line 1"),
+            ("a sequence item block", "args:\n  - |\n    echo ${{ env.X }} " + big + "\n", "line 2"),
+        )
+        for label, text, where in cases:
+            with self.subTest(case=label):
+                over = workflow_expressions_over_cap(text)
+                self.assertEqual(len(over), 1, over)
+                self.assertTrue(over[0].startswith(where + ": "), over)
+        # |+ keeps the trailing blank line: the value is one character longer than with |, which sits at the cap.
+        keep = "run: |+\n  x" + "a" * 20969 + " ${{ github.run_id }}\n\n"
+        self.assertEqual(workflow_expressions_over_cap(keep), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+        self.assertEqual(workflow_expressions_over_cap(keep.replace("|+", "|", 1)), [])
+
+    def test_an_expression_ends_at_the_first_close_outside_a_quoted_string(self) -> None:
+        # adversary-ff1c7b97.json A5: `}}` inside an Actions string does not end the expression.
+        quoted = "run: |\n  # ${{ '}}${{ " + " " * MAX_EXPRESSION_LENGTH + "x }}' }}\n"
+        self.assertEqual(len(workflow_expressions_over_cap(quoted)), 1)
+        # A scalar that is one expression and nothing else is that expression, with no format() around it.
+        inner = "'" + "a" * (MAX_EXPRESSION_LENGTH - 2) + "'"
+        self.assertEqual(workflow_expressions_over_cap("run: |-\n  ${{ " + inner + " }}\n"), [])
+        self.assertEqual(github_expression("${{ " + inner + " }}"), inner)
+        self.assertEqual(workflow_expressions_over_cap("run: |-\n  ${{ " + inner + "a }}\n"), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+
+    def test_flow_collections_are_decoded_and_measured_per_scalar(self) -> None:
+        # adversary-f8436ef7.json A1: a flow node was read whole and undecoded, so an escaped `${{` hid its expression.
+        big = "a" * MAX_EXPRESSION_LENGTH
+        cases = (
+            ("escaped dollar, flow mapping", 'env: {"X": "\\u0024{{ github.run_id }} ' + big + '"}\n', "line 1"),
+            ("escaped opening brace", 'env: {"X": "$\\x7b{ github.run_id }} ' + big + '"}\n', "line 1"),
+            ("both opening braces escaped", 'env: {"X": "$\\x7b\\x7b github.run_id }} ' + big + '"}\n', "line 1"),
+            ("flow sequence", 'env: ["\\u0024{{ github.run_id }} ' + big + '"]\n', "line 1"),
+            ("flow mapping as a sequence item", 'steps:\n  - {run: "\\u0024{{ x }} ' + big + '"}\n', "line 2"),
+            ("flow mapping in a flow sequence", 'steps: [{"run": "\\u0024{{ x }} ' + big + '"}]\n', "line 1"),
+            ("flow over several lines", 'steps: [\n  {\n    "run": "\\u0024{{ x }} ' + big + '"\n  }\n]\n', "line 3"),
+            ("single-quoted in a flow mapping", "env: {X: 'echo ${{ x }} " + big + "'}\n", "line 1"),
+            ("a literal opener", 'env: {"X": "${{ x }} ' + big + '"}\n', "line 1"),
+        )
+        for label, text, where in cases:
+            with self.subTest(case=label):
+                over = workflow_expressions_over_cap(text)
+                self.assertEqual(len(over), 1, over)
+                self.assertTrue(over[0].startswith(where + ": "), over)
+
+    def test_node_properties_do_not_hide_a_scalar(self) -> None:
+        # adversary-810d5a90.json A1: an anchor or tag in a flow collection, on its own line, or on a key was read as text.
+        big = "a" * MAX_EXPRESSION_LENGTH
+        hidden = '"\\u0024{{ github.run_id }} ' + big + '"'
+        cases = (
+            ("anchor in a flow mapping", "env: {X: &v " + hidden + "}\n", "line 1"),
+            ("tag in a flow sequence", "env: [!!str " + hidden + "]\n", "line 1"),
+            ("anchored flow key", "env: {&k " + hidden + ": x}\n", "line 1"),
+            ("anchor on its own line", "run: &v\n  " + hidden + "\n", "line 2"),
+            ("anchor on its own line before a block scalar", "run: &v\n  |\n  x ${{ y }} " + big + "\n", "line 2"),
+            ("anchored key", "- &k run: " + hidden + "\n", "line 1"),
+            ("anchored quoted key", '- &k "run": ' + hidden + "\n", "line 1"),
+            ("tagged key", "- !!str run: " + hidden + "\n", "line 1"),
+        )
+        for label, text, where in cases:
+            with self.subTest(case=label):
+                over = workflow_expressions_over_cap(text)
+                self.assertEqual(len(over), 1, over)
+                self.assertTrue(over[0].startswith(where + ": "), over)
+
+    def test_an_if_condition_is_an_expression_without_the_opener(self) -> None:
+        # adversary-810d5a90.json A2: `if:` takes an expression with no `${{ }}` around it, and GitHub measures it too.
+        condition = "github.run_id == '" + "a" * MAX_EXPRESSION_LENGTH + "'"
+        cases = (
+            ("step if", "steps:\n  - if: " + condition + "\n    run: echo ok\n", "line 2"),
+            ("job if", "jobs:\n  a:\n    if: " + condition + "\n", "line 3"),
+            ("quoted key", 'steps:\n  - "if": ' + condition + "\n", "line 2"),
+            ("quoted value", 'steps:\n  - if: "' + condition + '"\n', "line 2"),
+            ("flow step", 'steps: [{if: "' + condition + '", run: x}]\n', "line 1"),
+            ("block scalar", "steps:\n  - if: >-\n      " + condition + "\n", "line 2"),
+            ("anchored key", "- &k if: " + condition + "\n", "line 1"),
+        )
+        for label, text, where in cases:
+            with self.subTest(case=label):
+                over = workflow_expressions_over_cap(text)
+                self.assertEqual(len(over), 1, over)
+                self.assertTrue(over[0].startswith(where + ": "), over)
+        self.assertEqual(workflow_expressions_over_cap("steps:\n  - if: github.run_id == 'x'\n"), [])
+        self.assertEqual(workflow_expressions_over_cap("if: " + "a" * MAX_EXPRESSION_LENGTH + "\n"), [])
+        self.assertEqual(workflow_expressions_over_cap("if: " + "a" * (MAX_EXPRESSION_LENGTH + 1) + "\n"), [f"line 1: {MAX_EXPRESSION_LENGTH + 1}"])
+        # Only `if` is an implicit expression: the same text under another key is a plain string.
+        self.assertEqual(workflow_expressions_over_cap("run: " + condition + "\n"), [])
+
+    def test_small_expressions_in_one_flow_collection_are_not_summed(self) -> None:
+        # adversary-f8436ef7.json A1 notes: two valid 11029-unit expressions were measured as one 22068-unit expression.
+        half = "a" * 11000
+        for text in (
+            'env: ["${{ x }} ' + half + '", "${{ y }} ' + half + '"]\n',
+            "env: {A: '${{ x }} " + half + "', B: '${{ y }} " + half + "'}\n",
+            'env: [\n  "${{ x }} ' + half + '",\n  "${{ y }} ' + half + '"\n]\n',
+        ):
+            self.assertEqual(workflow_expressions_over_cap(text), [])
+
+    def test_flow_scalars_round_trip_through_every_style(self) -> None:
+        # Exact oracle: render known scalars into flow collections in every style (plain, single- and double-quoted,
+        # escapes, JSON-like adjacent values, nesting, line breaks, comments) and require the same scalars back, in order.
+        rng = random.Random(0xF8436EF7)
+        for case in range(300):
+            node, expected = _flow_node(rng, 0)
+            for prefix in ("key: ", "- ", "steps:\n  - run: "):
+                with self.subTest(case=case, prefix=prefix):
+                    text = prefix + node + "\nafter: end\n"
+                    got = [value for _, value in _workflow_scalars(text)]
+                    self.assertEqual(got, expected + ["end"], text)
+
+    def test_every_workflow_scalar_fits_githubs_expression_cap(self) -> None:
+        workflows = sorted((plan.REPO_ROOT / ".github" / "workflows").glob("*.y*ml"))
+        self.assertIn(plan.WORKFLOW_PATH.resolve(), [path.resolve() for path in workflows])
+        for path in workflows:
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+                self.assertEqual(
+                    workflow_expressions_over_cap(text), [],
+                    f"GitHub refuses {path.name} ('Exceeded max expression length {MAX_EXPRESSION_LENGTH}') and runs none of its jobs; "
+                    "move notes out of the run body into YAML comments above `run:`, or move code to a script",
+                )
 
 
 if __name__ == "__main__":

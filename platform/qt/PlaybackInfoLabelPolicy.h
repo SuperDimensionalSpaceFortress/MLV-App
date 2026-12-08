@@ -57,6 +57,8 @@ struct Facts
     bool dualIsoOn = false;
     int width = 0;                    // source resolution (<= 0 = omitted)
     int height = 0;
+    QString backend;                  // PLAYBACK-BACKEND-SETTING-UI-1: the session's playback backend (playback_backend::sessionLabel;
+                                      // "" = none decided this session, the pipeline field is then unchanged)
 };
 
 /*! \brief Which fields the user shows (View > Fullscreen Info). All shown by default. */
@@ -89,9 +91,27 @@ inline QString separator()
 
 inline QString pipelineField( const Facts &facts )
 {
-    QString text = facts.gpuDisplay ? QStringLiteral( "GPU display" ) : QStringLiteral( "CPU display" );
-    const QString badge = facts.processingBadge.trimmed();
-    if( !badge.isEmpty() ) text += QStringLiteral( " " ) + badge;
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 (owner, 2026-12-07): "CPU display CPU" read as a doubled CPU. The field names both
+    // halves, processing first: "CPU processing . CPU display"; a badge qualifier stays after the word ("CPU processing - scopes active").
+    const QString display = facts.gpuDisplay ? QStringLiteral( "GPU display" ) : QStringLiteral( "CPU display" );
+    QString text = display;
+    // r1b (adversary A2/A3 on 93e5e38c): compose turns field newlines into spaces later, so they are flattened before the
+    // qualifier is looked for; the index is a qsizetype, never narrowed. r2 (adversary advisory A4 on d651eccb/25898b43): every
+    // whitespace run (tab, NBSP, CR, LF) becomes one space, so "CPU\t-\tscopes active" still finds its qualifier.
+    QString processing = facts.processingBadge.simplified();
+    if( !processing.isEmpty() )
+    {
+        const qsizetype qualifier = processing.indexOf( QStringLiteral( " - " ) );
+        processing.insert( qualifier < 0 ? processing.size() : qualifier, QStringLiteral( " processing" ) );
+        text = processing + separator() + display;
+    }
+    // PLAYBACK-BACKEND-SETTING-UI-1: "CUDA (Auto): GPU Tex NR processing . GPU display". A CR/LF inside it reads as a space, so it never
+    // adds a line (compose normalises the joined fields too).
+    QString backend = facts.backend;
+    backend.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );
+    backend.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
+    backend = backend.trimmed();
+    if( !backend.isEmpty() ) text = backend + QStringLiteral( ": " ) + text;
     return text;
 }
 

@@ -1,0 +1,5 @@
+{"schema":"mlvapp.debayer-advisor-rules.v1","id":"paper-v1","calibrated":false,
+ "calibrationSource":"none: EXPORT-DEBAYER-QUALITY-1 venue legs owed (PR #861 parked)",
+ "noiseCleanMax":0.0015,"noiseNoisyMin":0.004,"isoNoisyMin":3200,"edgeDetailMin":0.10,
+ "edgeActivitySigmas":4.0,"highConfidenceMargin":1.5,
+ "recommend":{"clean":"AMaZE","noisy":"LMMSE","dualIso":"AMaZE"}}

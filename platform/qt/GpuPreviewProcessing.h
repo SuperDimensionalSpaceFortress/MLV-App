@@ -53,6 +53,16 @@ struct GpuPresentSetupTiming
     double blur_check_ms = 0.0;
     double realloc_ms = 0.0;
     double sampling_ms = 0.0;
+    /* PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5 (r4 adversary pass 10 A1): this call allocated a fresh display or
+     * recon-source texture inside its realloc span (a staged pair adopted or a texture kept is not an allocation; the
+     * S/H blur texture is not a display texture). An allocation is never play-start cost (PlaybackSlipHistogram.h).
+     * r9 (r9 adversary passes 16 A1 and 17 A1): the presenters set it for a new texture that has a GL name and for which
+     * Qt made the storage request (isCreated() && isStorageAllocated()). Qt caches that bit, so a driver that rejects
+     * the storage is not seen. Seeing it needs a glGetError or glGet* read, which on the NVIDIA threaded driver waits
+     * for the driver thread (136-421 ms on the HEAVY legs, GpuPreviewProcessing.cpp) and inside this timed span would
+     * move the stall meter itself (pass 17 A1). So the realloc span takes no GL query, and a rejected request counts as
+     * an allocation. */
+    bool texture_allocated = false;
     /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row 0: what the window's realloc branch did with the texture
      * slot ("kept", "realloc", "adopted", "discarded"; "none" outside GpuDisplayWindow), and this call's AMaZE-only
      * kernel / download time (the download includes the output texture's CUDA-GL register and map). */

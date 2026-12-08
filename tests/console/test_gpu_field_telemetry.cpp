@@ -1646,7 +1646,8 @@ TEST(GpuFieldTelemetry, SessionEndNeverWaitsUnboundedOnTheBackendLockOrTheWrite)
     const QString within = bodyFrom(llrawproc,
         QStringLiteral("int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t * info, int wait_ms)\n{"));
     ASSERT_TRUE(within.contains(QStringLiteral("    while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)\n")));
-    ASSERT_TRUE(within.contains(QStringLiteral("        if(GetTickCount64() >= deadline) return 0;\n")));
+    // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A6): the deadline, or a latched wedge, ends the wait
+    ASSERT_TRUE(within.contains(QStringLiteral("        if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;")));
     ASSERT_FALSE(within.contains(QStringLiteral("pthread_mutex_lock(")));
     // Mutations: each e8b04c7f shape is reported.
     const QString unboundedDescribe = replacedOnce(source,

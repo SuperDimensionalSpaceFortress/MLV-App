@@ -562,6 +562,26 @@
       ]
     },
     {
+      "path": "src/dng/dng.c",
+      "anchor": "if ( elapsed_ns < 0 ) elapsed_ns = 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "DNG-PUBLISH-RACE-HARDEN-1 r16 (adversary 9b682a88 A2): dngRetryWaitNs clamps a negative elapsed time (a caller's malformed input) to zero before it computes the next retry wait against the lock/removal budget. A wait-length decision on an input value, never whether any stage ran. The clock is the caller's: dng_retry_now_ns (QueryPerformanceCounter on Windows, CLOCK_MONOTONIC elsewhere) or a test's fake clock.",
+      "lines": [
+        3228
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_cdng_sequence_export.cpp",
+      "anchor": "const long long e = elapsed < 0 ? 0 : elapsed ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "DNG-PUBLISH-RACE-HARDEN-1 r16: RetryWaitMatchesItsOracle's oracle of the dngRetryWaitNs clamp (a negative elapsed input reads as zero), looped over generated integer inputs. Not a measured duration; never whether any stage ran.",
+      "lines": [
+        1765
+      ]
+    },
+    {
       "path": "src/mlv/video_mlv.c",
       "anchor": "const double max_slice_s = ( video -> processed8_prefetch_test_wait_slice_ms > 0 )",
       "class": "value_fallback_select",
@@ -569,6 +589,56 @@
       "justification": "mlv_processed8_prefetch_wait_slice_locked() picks the fallback slice length for the processed8 test idle waiters: a test-set slice override (ms, a config seam; production leaves it 0) when non-zero, else the 50 ms default. A config select on a seam value, never a measured duration and never used to prove a stage ran (PROCESSED8-IDLE-WAIT-PREDICATE-RECHECK-1 r2).",
       "lines": [
         9507
+      ]
+    },
+    {
+      "path": "src/mlv/video_mlv.c",
+      "anchor": "if ( ctx -> period_us <= 0.0 ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 resilient walk, mlv_vidf_continues_recording(): period_us is the clip's NOMINAL frame period from MLVI sourceFpsNom/Denom (file metadata, not a measured time). A clip with no frame rate gives 0, and then the timestamp-continuity rule is simply not applied (the candidate block needs its chain check instead). Never a measured duration and never proof that a stage ran.",
+      "lines": [
+        3391
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "expiresAtMs = timeoutMs > 0 ? nowMs + timeoutMs : - 1 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) test-only FakeStatusBar::show(): models QStatusBar::showMessage(text, timeoutMs) on the test's own fake millisecond clock. timeoutMs is a hand-chosen notice length (0 = stays until replaced, Qt's own rule), nowMs is the sweep's frame time (t += 40), and -1 is the 'never expires' sentinel. No timer is read; a sentinel select on synthetic input, never a stage run-proof.",
+      "lines": [
+        642
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "if ( expiresAtMs >= 0 && nowMs >= expiresAtMs ) clear ( ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) test-only FakeStatusBar::tick(): the fake bar's timed notice expires once the sweep's fake clock (nowMs, a multiple of 40 set by the loop) reaches its expiry; -1 means it never expires. No timer is read and nothing here can tell ran from not-run; it is the simulated expiry the sweep drives.",
+      "lines": [
+        647
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "const bool noticeDue = noticeMs == 0 || t < noticeMs ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep: the invariant's window. t is the sweep's own fake frame time (0..12000 step 40) and noticeMs a hand-chosen notice length (0 = stays). It selects the frames at which the foreign notice must still be on the fake bar; no timer is read.",
+      "lines": [
+        729
+      ]
+    },
+    {
+      "path": "tests/console/test_corrupt_frame_resilience.cpp",
+      "anchor": "if ( noticeMs > 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r5 (luna A1) R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep: noticeMs is a hand-chosen notice length from a fixed list; 0 means a notice that stays (expected show time stays the -1 sentinel), otherwise the expected show time is the first fake frame at or after max(noticeMs, detection time). No timer is read; a sentinel select on synthetic input.",
+      "lines": [
+        735
       ]
     },
     {
@@ -2194,6 +2264,16 @@
       ]
     },
     {
+      "path": "platform/qt/GpuDeviceLossBreaker.cpp",
+      "anchor": "g_sessionLossUtcMs . store ( fault . utcMs > 0.0 && fault . utcMs < 9.0 e15 ? static_cast < long long > ( fault . utcMs ) : 0LL ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): fault.utcMs is the fault's epoch wall-clock timestamp from GpuFieldTelemetry, not a duration. The compare filters a missing (0), NaN or out-of-range value to the 0 sentinel before the cast, so handleSessionLoss falls back to its own now. A data-validity filter on a timestamp, never a proof that a stage ran.",
+      "lines": [
+        273
+      ]
+    },
+    {
       "path": "platform/qt/GpuFieldTelemetry.cpp",
       "anchor": "const int ok = waitMs < 0 ? llrpGpuPlaybackReconGetBackendInfo ( & info )",
       "class": "value_fallback_select",
@@ -2362,6 +2442,51 @@
       "lines": [
         35,
         48
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackBackend.cpp",
+      "anchor": "g_probeWaitMsForTesting . store ( waitMs > 0 ? waitMs : 0 ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r10/r11 test seam setProbeWaitMsForTesting: clamps a test-supplied probe wait budget (a config value, no clock read) so a negative budget means the default wait. Selects how long the bounded startup probe waits; never proof that any stage ran.",
+      "lines": [
+        287
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_playback_backend_apply.cpp",
+      "anchor": "ASSERT_EQ ( 0 , llrpGpuPlaybackReconPreloadBackend ( & ms ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r11 wedge test: the 0 is the preload's return (no backend for the wedged session), not a duration; ms is only the load-time out-param and is never compared. The scanner matches because the out-param is named ms. Proves a backend was NOT loaded, paired with g_stuckCalls == 1 (nothing probed again). r13 (adversary pass 22 A1): the second site is the same shape in APresetTurnedOnAfterAMenuReadTimedOutWedgesTheCudaRoute, the preload refused for a session wedged by the preset's CUDA request, paired with g_menuCheckCalls == 1.",
+      "lines": [
+        585,
+        650
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_playback_backend_apply.cpp",
+      "anchor": "ASSERT_EQ ( 0 , llrpGpuPlaybackReconProbeBackend ( \"cuda\" , & ms ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r10 default-vs-explicit DLL cache test: the 0 is the probe's availability return (the default DLL is absent beside the test binary), not a duration; ms is only the load-time out-param and is never compared. The positive proof is the ASSERT_EQ(1, ...) of the explicit choice beside it.",
+      "lines": [
+        1388,
+        1392
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_playback_backend_dll_search.cpp",
+      "anchor": "ASSERT_EQ ( 0 , llrpGpuPlaybackReconProbeBackend ( \"cuda\" , & ms ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r10 DLL search-order tests: the 0 is the probe's availability return (no DLL loaded from cwd, PATH or a symbol-less module), not a duration; ms is only the load-time out-param and is never compared. The proof that nothing loaded is the LoadWatch assertion beside each call.",
+      "lines": [
+        211,
+        241,
+        281,
+        299
       ]
     },
     {
@@ -3702,6 +3827,36 @@
       ]
     },
     {
+      "path": "platform/qt/BatchJobStore.cpp",
+      "anchor": "if ( ms >= 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: ms is the child's --progress-json event timestamp, read with a -1 default; the guard only skips the fps/ETA rate window when an event carries no timestamp. Frame progress itself comes from the event's frame/total counts, never from a duration.",
+      "lines": [
+        254
+      ]
+    },
+    {
+      "path": "platform/qt/BatchJobStore.cpp",
+      "anchor": "if ( job -> rateStartMs < 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: rateStartMs is the -1 sentinel for 'no rate window yet'; the first frame event opens the window, later ones compute fps over it. Selects which branch of the rate arithmetic runs, never whether an export stage ran.",
+      "lines": [
+        256
+      ]
+    },
+    {
+      "path": "platform/qt/BatchPanel.cpp",
+      "anchor": "if ( ms < 0 ) return QStringLiteral ( \"-\" ) ;",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "IN-APP-BATCH-PROCESSING-1: formatDuration shows '-' for an unknown ETA (-1). Pure display of an already-computed estimate in the Batch Queue panel.",
+      "lines": [
+        50
+      ]
+    },
+    {
       "path": "tests/pipeline/test_dual_iso_applied_stage_log.cpp",
       "anchor": "ASSERT_TRUE ( llrpGetLastDualIsoMilliseconds ( ) >= 0.0 ) ;",
       "class": "not_run_proof_structural",
@@ -3972,6 +4127,48 @@
       "lines": [
         115,
         125
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "return std :: isfinite ( totalMs ) ? presentSetupSignedNs ( totalMs ) > 0 : totalMs > 0.0 ;",
+      "class": "run_proof",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5 iteration 1 (r5 adversary pass 11 A5): presentSetupTotalPublished, the one reader of 'the setup total was published' for presentSetupMeasured; presentSetupReachedAllocation reads the same ns rule inline and the timed parts through presentSetupPartNs (rounded to whole ns, so a value under half a ns timed nothing and proves nothing). A finite total counts only when it is at least 1 ns at the clock's resolution; +inf counts as before. r5 (r4 adversary pass 10 A1; iteration 1, pass 11 A1/A2): GpuPresentSetupTiming now carries texture_allocated (set only when a presenter really created a display or recon-source texture with storage inside its realloc span), which presentSetupReachedAllocation takes as proof of the allocation and notePresentSetup keeps out of startup; an adopted staged pair is not an allocation. No 'setup ran' flag exists, so this row stays open on that successor. The text below is the r1 row this one replaces. r1 (adversary passes 1-2): presentSetupMeasured decides whether a texture-present setup block ran, so a present refused before its setup (GpuPresentSetupTiming left default, texture timing setup_ms 0, then shown by the RGB16 readback fallback) takes no slot of the slip histogram's startup window and is neither startup nor steady. The setup total (QElapsedTimer::nsecsElapsed, QPC-backed on Windows, ns resolution) being above zero, or any timed part being above zero (the companion row), is the ONLY signal; no completed flag exists in GpuPresentSetupTiming. It only CLASSIFIES (startup vs steady) and picks the max, and a setup over 50 ms is always above zero, so no stall is ever dropped by it. r4 (r3 adversary pass 7 A4; iteration 2, r4 pass 9 A1/A2): the r2 pass 5 A1 first-report correction (counting the first report after an unreported block) is withdrawn, because an unreported block never takes ordinal 1 any more: the first reported setup is always the legacy exclusion, so every existing count again keeps exactly the base's samples.",
+      "status": "open",
+      "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
+      "lines": [
+        217
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "if ( s . totalMs > 0.0 ) return timed ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5 iteration 1 (r5 adversary pass 11 A5): in presentSetupEffectiveMs, a finite positive total that rounds to 0 ns (under half a ns: never published by a presenter, whose clock is QElapsedTimer::nsecsElapsed at ns resolution) reads as 0 ns, so the block's duration is the whole-ns sum of its finite timed parts (0 when none), never the fractional total. It selects a value only; it proves nothing and drops no sample. A total of zero or below keeps the earlier rule (the larger of the timed sum and the total).",
+      "lines": [
+        349
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_slip_histogram.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , s . presentSetupMaxSteadyMs , 1 e - 12 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 NoSteadySamplesReportsNone (injected values, no clock): with every setup inside the startup window the steady max is the 0.0 'none' value. Negative check, paired with ASSERT_TRUE(s.presentSetupMaxSteadyPart == SetupPart::Count) and ASSERT_EQ(-1, s.presentSetupMaxSteadyFrame); the part and frame sentinels, not this value, say no steady setup was seen.",
+      "lines": [
+        710
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "if ( ! std :: isfinite ( partMs ) || ! ( partMs > 0.0 ) ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (r1 adversary pass 4 A2/A3), r3 (r2 adversary pass 6 A1): presentSetupPartNs converts one timed part to whole nanoseconds for the sum presentSetupEffectiveMs uses ONLY when the setup total was never published (zero or below: a failed texture handoff returned before exporting setup_ms); a published total is not summed: since r4 iteration 1 (r4 adversary pass 8 A3) it is read rounded to whole ns through the same signed-ns conversion, so a 50000000 ns span published as 50.000000000000114 reads exactly 50.0 (no compare there needs a row; the earlier value-select row was rewritten away). The sum is in integer nanoseconds so parts covering exactly 50000000 ns read exactly 50.0. The > 0.0 only maps a zero, negative or non-finite part to 0 ns (it adds nothing to the sum either way); it never decides whether the block ran (presentSetupMeasured does) and never drops a sample from any count.",
+      "lines": [
+        280
       ]
     }
   ]
