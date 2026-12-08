@@ -27635,14 +27635,15 @@ void MainWindow::on_dockWidgetEdit_visibilityChanged(bool visible)
 {
     if( !isMinimized() )
     {
-        const bool manualChange = !m_programmaticEditPanelToggle && !ui->actionFullscreen->isChecked();
+        const bool wasProgrammatic = m_programmaticEditPanelToggle;
+        const bool manualChange = !wasProgrammatic && !ui->actionFullscreen->isChecked();
         m_programmaticEditPanelToggle = false;
         ui->actionShowEditArea->setChecked( visible );
         if( manualChange )
         {
             playback_autohide_edit_panel::onManualEditPanelVisibilityChanged( m_autoHideEditPanelState );
         }
-        qApp->processEvents();
+        if( !wasProgrammatic ) qApp->processEvents();
         m_frameChanged = true;
     }
 }
@@ -35256,7 +35257,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         forgetAppliedPlaybackAudioSync();
         resetPlaybackQualityAutoRunState();
     }
-    if( !checked ) syncAutoHideEditPanelForPlayback( false );
+    syncAutoHideEditPanelForPlayback( checked );
     selectDebayerAlgorithm();
     applyEffectiveDualIsoPlaybackSettings();
     // CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1: the last frame Play presented may be a reduced
@@ -35272,7 +35273,6 @@ void MainWindow::on_actionPlay_toggled(bool checked)
     }
     if( checked )
     {
-        syncAutoHideEditPanelForPlayback( true );
         // PLAYBACK-CLIP-LENGTH-ENFORCE-2: every Play start after the first in this process is a restart,
         // whatever started it; counted so a replay can never pass as a clean measured run.
         if( ++m_playStartsInProcess > 1 ) m_playbackWrapRecorder.noteRestart();

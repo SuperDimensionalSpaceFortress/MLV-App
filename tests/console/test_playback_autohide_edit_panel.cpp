@@ -401,8 +401,9 @@ TEST(PlaybackAutoHideEditPanel, UiAndMainWindowWiringMatchesPolicy)
         QStringLiteral( "\n}" ) );
     ASSERT_FALSE( dockSlot.isEmpty() );
     ASSERT_TRUE( dockSlot.contains( QStringLiteral( "playback_autohide_edit_panel::onManualEditPanelVisibilityChanged( m_autoHideEditPanelState );" ) ) );
+    ASSERT_TRUE( dockSlot.contains( QStringLiteral( "if( !wasProgrammatic ) qApp->processEvents();" ) ) );
     ASSERT_TRUE( dockSlot.indexOf( QStringLiteral( "m_programmaticEditPanelToggle = false;" ) )
-                 < dockSlot.indexOf( QStringLiteral( "qApp->processEvents();" ) ) );
+                 < dockSlot.indexOf( QStringLiteral( "if( !wasProgrammatic ) qApp->processEvents();" ) ) );
 
     const QString fullscreenSlot = functionBody(
         cpp,
@@ -417,6 +418,10 @@ TEST(PlaybackAutoHideEditPanel, UiAndMainWindowWiringMatchesPolicy)
         QStringLiteral( "void MainWindow::on_actionPlay_toggled(bool checked)" ),
         QStringLiteral( "double MainWindow::playGateNativeFps() const" ) );
     ASSERT_FALSE( playToggleSlot.isEmpty() );
-    ASSERT_TRUE( playToggleSlot.contains( QStringLiteral( "if( !checked ) syncAutoHideEditPanelForPlayback( false );" ) ) );
-    ASSERT_TRUE( playToggleSlot.contains( QStringLiteral( "syncAutoHideEditPanelForPlayback( true );" ) ) );
+    const int syncAt = playToggleSlot.indexOf( QStringLiteral( "syncAutoHideEditPanelForPlayback( checked );" ) );
+    const int debayerAt = playToggleSlot.indexOf( QStringLiteral( "selectDebayerAlgorithm();" ) );
+    const int dualIsoAt = playToggleSlot.indexOf( QStringLiteral( "applyEffectiveDualIsoPlaybackSettings();" ) );
+    ASSERT_TRUE( syncAt >= 0 );
+    ASSERT_TRUE( debayerAt > syncAt );
+    ASSERT_TRUE( dualIsoAt > debayerAt );
 }
