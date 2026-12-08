@@ -13,7 +13,6 @@
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
-#include <QTextStream>
 
 namespace
 {
@@ -24,8 +23,7 @@ QString readRepoFile( const QString &relativePath )
     ASSERT_FALSE( path.isEmpty() );
     QFile file( path );
     ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
-    QTextStream stream( &file );
-    return stream.readAll();
+    return QString::fromUtf8( file.readAll() );
 }
 
 QString functionBody( const QString &source, const QString &signature, const QString &nextSignature )
@@ -154,7 +152,13 @@ TEST(LookAssistFlavorUiLabels, UiItemsAndSummaryLabelMatchHelperAndWireUpdatePat
     ASSERT_FALSE( summaryWidget.isEmpty() );
     ASSERT_TRUE( summaryWidget.contains( QStringLiteral( "name=\"wordWrap\"" ) ) );
     ASSERT_TRUE( summaryWidget.contains( QStringLiteral( "<bool>true</bool>" ) ) );
+    ASSERT_TRUE( summaryWidget.contains( QStringLiteral( "color: palette(placeholder-text);" ) ) );
     ASSERT_TRUE( summaryWidget.contains( lookassist_ui::summarySubtitleForFlavorId( QStringLiteral( "classic" ) ) ) );
+
+    const QString darkStyle = readRepoFile( QStringLiteral( "platform/qt/DarkStyle.h" ) );
+    const QString darkStyleModern = readRepoFile( QStringLiteral( "platform/qt/DarkStyleModern.h" ) );
+    ASSERT_TRUE( darkStyle.contains( QStringLiteral( "QPalette::PlaceholderText" ) ) );
+    ASSERT_TRUE( darkStyleModern.contains( QStringLiteral( "QPalette::PlaceholderText" ) ) );
 
     const QString header = readRepoFile( QStringLiteral( "platform/qt/MainWindow.h" ) );
     ASSERT_TRUE( header.contains( QStringLiteral( "#include \"LookAssistFlavorUiLabels.h\"" ) ) );

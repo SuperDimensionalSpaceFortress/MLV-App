@@ -2881,7 +2881,7 @@ QGroupBox::indicator:checked:disabled {
                       </font>
                      </property>
                      <property name="styleSheet">
-                      <string notr="true">color: palette(placeholderText);</string>
+                      <string notr="true">color: palette(placeholder-text);</string>
                      </property>
                      <property name="text">
                       <string>Balanced contrast and natural colour — safe starting point for any clip.</string>
