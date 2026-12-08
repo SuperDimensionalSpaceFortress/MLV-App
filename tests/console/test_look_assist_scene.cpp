@@ -5130,16 +5130,23 @@ TEST(LookAssistScene, AsyncAndHeadlessPostSafetyCallerWiringParity)
     ASSERT_FALSE( applier.isEmpty() );
     ASSERT_FALSE( window.isEmpty() );
 
-    // Fix #1: headless RevertBaseline parity
+    // Fix #1 (r4/r5): headless RevertBaseline pushes receipt's restored baseline raw levels to mlvObject/processingObject
+    // (falling back to levelsBeforeAutoFix only when unset), preserves safe chromaSmooth, and logs classic.
     const int revertAt = applier.indexOf( QStringLiteral("else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )") );
     ASSERT_TRUE( revertAt > 0 );
-    const QString revertBlock = applier.mid( revertAt, 900 );
-    ASSERT_TRUE( revertBlock.contains( QStringLiteral("restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );") ) );
+    const int revertEnd = applier.indexOf( QStringLiteral("\n        }"), revertAt );
+    ASSERT_TRUE( revertEnd > revertAt );
+    const QString revertBlock = applier.mid( revertAt, revertEnd - revertAt );
+    ASSERT_TRUE( revertBlock.contains( QStringLiteral("revertedLevels.receiptBlack = receipt->rawBlack();") ) );
+    ASSERT_TRUE( revertBlock.contains( QStringLiteral("revertedLevels.receiptWhite = receipt->rawWhite();") ) );
+    ASSERT_TRUE( revertBlock.contains( QStringLiteral("restoreHeadlessRawLevels( revertedLevels, receipt, mlvObject, processingObject );") ) );
     ASSERT_TRUE( revertBlock.contains( QStringLiteral("chromaSmoothAutoApplied ? 1 : receipt->lookAssistBaselineChromaSmooth()") ) );
     ASSERT_TRUE( revertBlock.contains( QStringLiteral("flavor = LookAssistFlavor::Classic;") ) );
 
-    // Fix #2 & #3: async landing uses r.canAnalyzeProcessedColor for both post render and post safety
+    // Fix #2 & #3 (r4/r5): async landing uses r.canAnalyzeProcessedColor for both post render and post safety,
+    // and guards analyzeLookAssistThumbnail on asyncPostRendered so a failed render never reads unwritten bytes.
     ASSERT_TRUE( window.contains( QStringLiteral("if( r.canAnalyzeProcessedColor && r.colorWidth > 0 && r.colorHeight > 0 )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( asyncPostRendered )\n                    {\n                        asyncPostColorStats = analyzeLookAssistThumbnail(") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("const bool asyncCanAnalyzeProcessedColor =\n                    r.canAnalyzeProcessedColor;") ) );
 
     // Fix #4: all three paths feed autoWhiteBalanceDecision into LookAssistPostSafetyInput

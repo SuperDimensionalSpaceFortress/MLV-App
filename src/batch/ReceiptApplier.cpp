@@ -1528,7 +1528,26 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         {
             headlessSafetyFallback = true;
             restoreHeadlessLookAssistBaseline( receipt );
-            restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
+            if( receipt->rawFixesEnabled() )
+            {
+                HeadlessRawLevels revertedLevels = levelsBeforeAutoFix;
+                revertedLevels.receiptBlack = receipt->rawBlack();
+                revertedLevels.receiptWhite = receipt->rawWhite();
+                if( receipt->rawBlack() != -1 )
+                {
+                    const int32_t baselineBlack = qRound( receipt->rawBlack() / 10.0 );
+                    revertedLevels.mlvBlack = baselineBlack;
+                    revertedLevels.dngBlack = baselineBlack;
+                    revertedLevels.processingBlack = static_cast<float>( receipt->rawBlack() / 10.0 );
+                }
+                if( receipt->rawWhite() != -1 )
+                {
+                    revertedLevels.mlvWhite = receipt->rawWhite();
+                    revertedLevels.dngWhite = receipt->rawWhite();
+                    revertedLevels.processingWhite = receipt->rawWhite();
+                }
+                restoreHeadlessRawLevels( revertedLevels, receipt, mlvObject, processingObject );
+            }
             const int targetChromaSmooth = qBound(
                 0,
                 chromaSmoothAutoApplied ? 1 : receipt->lookAssistBaselineChromaSmooth(),

@@ -20379,11 +20379,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                         reinterpret_cast<unsigned char *>(
                             asyncPostProcessedThumbnail.data() ) );
-                    asyncPostColorStats = analyzeLookAssistThumbnail(
-                        reinterpret_cast<const unsigned char *>(
-                            asyncPostProcessedThumbnail.constData() ),
-                        r.colorWidth,
-                        r.colorHeight );
+                    if( asyncPostRendered )
+                    {
+                        asyncPostColorStats = analyzeLookAssistThumbnail(
+                            reinterpret_cast<const unsigned char *>(
+                                asyncPostProcessedThumbnail.constData() ),
+                            r.colorWidth,
+                            r.colorHeight );
+                    }
                     const int minColorBalanceSamples =
                         qMax( 32, ( r.colorWidth * r.colorHeight ) / 100 );
                     // r3 adversary pass 5 A1 sibling: an unrendered buffer is never a post-applied measurement.
