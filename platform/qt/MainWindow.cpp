@@ -19143,7 +19143,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 return;
             }
 
-            if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay && ui->actionPlay->isChecked() ) )
+            if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
             {
                 scheduleLookAssistAfterPlay( ACTIVE_RECEIPT, manualEditSerialAtDefer );
                 logInteractionEvent(
@@ -19189,7 +19189,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                     return;
                 }
 
-                if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay && ui->actionPlay->isChecked() ) )
+                if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
                 {
                     scheduleLookAssistAfterPlay( ACTIVE_RECEIPT, manualEditSerialAtDefer );
                     logInteractionEvent(
@@ -19552,7 +19552,7 @@ void MainWindow::resumePendingLookAssistAfterPlayStop()
         ( SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 ) ? ACTIVE_RECEIPT : nullptr;
     const bool shouldResume = look_assist_lifecycle::shouldResumeAfterPlayStop(
         m_fileLoaded,
-        !( ui->actionPlay && ui->actionPlay->isChecked() ),
+        !( ui->actionPlay->isChecked() ),
         activeReceipt != nullptr && activeReceipt == m_lookAssistPendingAfterPlayReceipt,
         activeReceipt && activeReceipt->lookAssistEnabled(),
         activeReceipt && m_lookAssistApplied.isApplied( activeReceipt ),
@@ -19589,7 +19589,7 @@ void MainWindow::executePendingLookAssistResume( ReceiptSettings *targetReceipt,
     {
         return;
     }
-    if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay && ui->actionPlay->isChecked() ) )
+    if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
     {
         scheduleLookAssistAfterPlay( ACTIVE_RECEIPT, expectedManualEditSerial );
         return;
@@ -19643,7 +19643,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
 {
     m_lastLookAssistFrameReadyAborted = false;
     m_lastLookAssistSyncGradeApplied = false;
-    if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay && ui->actionPlay->isChecked() ) )
+    if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
     {
         m_lastLookAssistFrameReadyAborted = true;
         scheduleLookAssistAfterPlay( receipt, m_lookAssistManualEditSerial );
@@ -20783,7 +20783,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                          QStringLiteral("reason=look_assist_off_at_delivery generation=%1").arg( dispatchGeneration ) );
                     return;
                 }
-                if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay && ui->actionPlay->isChecked() ) )
+                if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
                 {
                     m_lastLookAssistDiagnosticsValid = false;
                     m_lookAssistApplied.clearIf( receipt );
@@ -37525,7 +37525,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
                 return;
             }
 
-            if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay && ui->actionPlay->isChecked() ) )
+            if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
             {
                 scheduleLookAssistAfterPlay( ACTIVE_RECEIPT, manualEditSerialAtDefer );
                 logInteractionEvent(
