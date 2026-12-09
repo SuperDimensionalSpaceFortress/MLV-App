@@ -629,6 +629,8 @@ $script:consecFail = 0
 $script:wakeUsingBachelor = $false
 $script:wakeKeepAliveHandle = $null
 $script:wakeFallbackActive = $false
+$script:typedExitCode = $null
+$script:abortReason = ''
 $perfResults = @()
 $flavorResults = @()
 
@@ -673,7 +675,10 @@ function Invoke-MlvSmokeLeg {
     # PLAYBACK-CLIP-LENGTH-ENFORCE-1: refuse short, unreadable, or truncated clips before launching the app.
     $clipLengthGate = Test-GuiSmokeClipLength -Path $ClipPath -WindowSeconds $LegSeconds
     if ($clipLengthGate.verdict -ne 'OK') {
-        throw "PLAYBACK-CLIP-LENGTH-ENFORCE-1 ($LegId): $($clipLengthGate.message)"
+        $script:typedExitCode = Get-GuiSmokeGateExitCode -Verdict $clipLengthGate.verdict
+        $script:abortReason = "PLAYBACK-CLIP-LENGTH-ENFORCE-1 ($LegId): $($clipLengthGate.message)"
+        [Console]::Error.WriteLine($script:abortReason)
+        throw $script:abortReason
     }
 
     $settingsDir = Join-Path $OutDir ("settings-" + ($LegId -replace '[^A-Za-z0-9_-]', '_'))
@@ -1144,6 +1149,8 @@ $env:PATH = "$pkgDir;$origPath"
 $script:wakeUsingBachelor = $false
 $script:wakeKeepAliveHandle = $null
 $script:wakeFallbackActive = $false
+$script:typedExitCode = $null
+$script:abortReason = ''
 $bachelorWakeModule = Join-Path $PSScriptRoot 'bachelor\AttrCudaArtifacts.psm1'
 
 try {
@@ -1271,6 +1278,17 @@ try {
             }
         }
     }
+} catch {
+    $errMsg = $_.Exception.Message
+    if ($null -ne $script:typedExitCode) {
+        Write-ProgressLog ("ABORT_TYPED exit={0} {1}" -f $script:typedExitCode, $errMsg)
+    } elseif ($errMsg -like 'PREFLIGHT_ABORT:*' -or $errMsg -like 'FAIL_FAST:*') {
+        Write-ProgressLog ("ABORT {0}" -f $errMsg)
+        [Console]::Error.WriteLine($errMsg)
+        $script:abortReason = $errMsg
+    } else {
+        throw
+    }
 } finally {
     $env:PATH = $origPath
     if (-not $SkipDisplayWake) {
@@ -1298,7 +1316,15 @@ try {
 
 Save-Results
 
+if ($null -ne $script:typedExitCode) {
+    Write-ProgressLog "COMPLETE run-um-auto-smoke EXIT=$script:typedExitCode"
+    exit $script:typedExitCode
+}
+
 $overallExit = 0
+if (-not [string]::IsNullOrEmpty($script:abortReason)) {
+    $overallExit = 1
+}
 if (-not $SkipAnalyze) {
     if (-not (Test-Path -LiteralPath $AnalyzerScript -PathType Leaf)) {
         Write-ProgressLog "ANALYZE_FAILED missing analyzer script: $AnalyzerScript"

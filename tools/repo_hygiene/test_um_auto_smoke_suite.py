@@ -717,6 +717,7 @@ class MockMlvApp
             clip_60p = write_synthetic_mlv(root / ("clip60p" + MLV_EXTENSION), 1500, fps_nom=60000, fps_denom=1001)
 
             env = os.environ.copy()
+            env["MLVAPP_HUB_PLAYBACK_CI_FIXTURE"] = "CI_FIXTURE_ONLY"
             env["MOCK_PNG_CLASSIC"] = str(png_classic)
             env["MOCK_PNG_ALEXA"] = str(png_alexa)
             env["MOCK_FORCE_LA_FALLBACK"] = "0"
@@ -1031,7 +1032,7 @@ class MockMlvApp
             self.assertTrue(len(to_data["perf_legs"]) >= 1)
             self.assertTrue(to_data["perf_legs"][0]["timed_out"])
 
-            # Negative 8: Receipt oracle catches short source_advanced and fails closed
+            # Negative 8: Receipt oracle catches short source_advanced and exits 43 even on preflight abort
             env["MOCK_SLEEP_MS"] = "0"
             env["MOCK_SHORT_SOURCE_FRAMES"] = "1"
             out_short = root / "out_short_source"
@@ -1059,11 +1060,84 @@ class MockMlvApp
                 env=env,
                 check=False,
             )
-            self.assertNotEqual(run_short.returncode, 0)
+            self.assertEqual(
+                run_short.returncode,
+                43,
+                f"Expected exit 43 on receipt oracle invalid, got {run_short.returncode}\n{run_short.stdout}\n{run_short.stderr}",
+            )
             short_data = json.loads((out_short / "results.json").read_text(encoding="utf-8-sig"))
             self.assertTrue(len(short_data["perf_legs"]) >= 1)
             self.assertFalse(short_data["perf_legs"][0]["receipt_oracle_valid"])
             self.assertIn("INVALID_SOURCE_FRAMES", short_data["perf_legs"][0]["fail_reason"])
+
+            # Negative 9: Clip-length gate exits 41 (CLIP_TOO_SHORT) and 42 (CLIP_LENGTH_UNKNOWN)
+            env["MOCK_SHORT_SOURCE_FRAMES"] = "0"
+            clip_short = write_synthetic_mlv(root / ("clip_short" + MLV_EXTENSION), 16, fps_nom=24000, fps_denom=1001)
+            run_clip_short = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(root / "out_clip_short"),
+                    "-PerfClip",
+                    str(clip_short),
+                    "-Suite",
+                    "Perf",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(run_clip_short.returncode, 41, run_clip_short.stdout + run_clip_short.stderr)
+
+            clip_bad = root / ("clip_bad" + MLV_EXTENSION)
+            clip_bad.write_bytes(b"NOPE")
+            run_clip_bad = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(root / "out_clip_bad"),
+                    "-PerfClip",
+                    str(clip_bad),
+                    "-Suite",
+                    "Perf",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(run_clip_bad.returncode, 42, run_clip_bad.stdout + run_clip_bad.stderr)
+
+            # Quarantine hygiene: discover_png_matrix ignores STALE-*, INVALID-*, and *.INVALID.png files
+            q_dir = root / "quarantine_pngs"
+            q_dir.mkdir()
+            shutil.copy(png_classic, q_dir / "clipA-classic.png")
+            shutil.copy(png_alexa, q_dir / "clipA-alexa.png")
+            shutil.copy(png_classic, q_dir / "STALE-20261209T000000-clipA-film.png")
+            shutil.copy(png_classic, q_dir / "INVALID-20261209T000000-clipA-cinematic.png")
+            shutil.copy(png_classic, q_dir / "clipA-vision50d.INVALID.png")
+            discovered = self.mod.discover_png_matrix(q_dir)
+            self.assertEqual(sorted(discovered.keys()), ["clipA"])
+            self.assertEqual(sorted(discovered["clipA"].keys()), ["alexa", "classic"])
 
     def test_tracked_files_have_no_private_paths_or_camera_clip_names(self) -> None:
         # Generic structural NA-4 patterns only (zero literal private tokens in this test!)
