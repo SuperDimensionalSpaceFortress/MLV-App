@@ -7232,10 +7232,10 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
         QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
     }
 
-    // Case 4: Per-row retry isolation — edit ONLY ConformEnabled (Immediate), fail with rollback
-    // failure, simulate both partial persistence of ConformEnabled=false AND a concurrent external
-    // edit to Playback/Backend="cpu" in QSettings. Retrying after switching ConformEnabled back to
-    // true MUST write ConformEnabled=true, preserve concurrent Playback/Backend="cpu", and emit
+    // Case 4: Per-row rollback & retry isolation — open dialog2 (Playback/Backend="auto"), then
+    // write a concurrent external edit Playback/Backend="cpu" BEFORE triggering a failed Conform-only
+    // save. Both rollback (clean and failed) AND retry after switching ConformEnabled back to true
+    // MUST preserve concurrent Playback/Backend="cpu", write ConformEnabled=true, and emit
     // anyRestartRequired == false!
     {
         ToggleSettingsDialog dialog2( nullptr, nullptr, nullptr, &emptyEnv );
@@ -7255,8 +7255,29 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
         QPushButton * okBtn2 = buttons2 ? buttons2->button( QDialogButtonBox::Ok ) : nullptr;
         QVERIFY( conformCheck2 && okBtn2 );
 
+        // Concurrent external write to untouched Playback/Backend BEFORE failed Conform Apply.
+        {
+            auto setStore = automation_settings::openAppSettings();
+            app_toggle_settings::writeTokenSetting( app_toggle_settings::ToggleId::PlaybackBackend,
+                                                    QStringLiteral( "cpu" ), *setStore );
+        }
+
+        // First: clean rollback must not clobber untouched Playback/Backend="cpu".
         conformCheck2->setChecked( false );
         dialog2.setSimulateSaveFailureForTesting( true );
+        dialog2.setSimulateRollbackFailureForTesting( false );
+        okBtn2->click();
+
+        QVERIFY( dialog2.result() != QDialog::Accepted );
+        QCOMPARE( applied2, 0 );
+        {
+            auto setStore = automation_settings::openAppSettings();
+            QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
+            QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackBackend, *setStore, emptyEnv ).effectiveToken,
+                      QStringLiteral( "cpu" ) );
+        }
+
+        // Second: failed rollback + simulated partial persistence of ConformEnabled=false.
         dialog2.setSimulateRollbackFailureForTesting( true );
         okBtn2->click();
 
@@ -7264,15 +7285,15 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
         QCOMPARE( applied2, 1 );
         QVERIFY( lastPartial2 );
         QVERIFY( !lastRestart2 );
-
-        // Simulate partial write of ConformEnabled=false + concurrent untouched edit Playback/Backend=cpu.
         {
             auto setStore = automation_settings::openAppSettings();
             app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::ConformEnabled, false, *setStore );
-            app_toggle_settings::writeTokenSetting( app_toggle_settings::ToggleId::PlaybackBackend,
-                                                    QStringLiteral( "cpu" ), *setStore );
+            QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackBackend, *setStore, emptyEnv ).effectiveToken,
+                      QStringLiteral( "cpu" ) );
         }
 
+        // Third: toggle ConformEnabled back to true, clear failure, retry -> writes ConformEnabled=true,
+        // preserves Playback/Backend="cpu", and keeps anyRestartRequired == false.
         conformCheck2->setChecked( true );
         dialog2.setSimulateSaveFailureForTesting( false );
         dialog2.setSimulateRollbackFailureForTesting( false );

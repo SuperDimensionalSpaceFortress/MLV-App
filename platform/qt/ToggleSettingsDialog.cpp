@@ -543,8 +543,8 @@ bool ToggleSettingsDialog::applyPendingChanges()
     auto setStore = automation_settings::openAppSettings();
     QSettings & settings = *setStore;
 
-    // Snapshot every toggle's persisted state before staging mutations so a failed sync()
-    // can roll back Qt's in-memory QSettings cache atomically (mirroring PlaybackBackendPolicy.h).
+    // Snapshot ONLY the keys actually touched/staged by this Apply/Reset so a failed sync()
+    // rolls back only mutated keys and never clobbers untouched concurrent edits in QSettings.
     struct StoredKeyBackup
     {
         QString key;
@@ -552,23 +552,13 @@ bool ToggleSettingsDialog::applyPendingChanges()
         QVariant value;
     };
     QVector<StoredKeyBackup> backup;
-    backup.reserve( kDescriptorCount );
-    for( int i = 0; i < kDescriptorCount; ++i )
+    auto snapshotKey = [&settings, &backup]( const QString & key )
     {
         StoredKeyBackup entry;
-        entry.key = QString::fromLatin1( kDescriptors[i].settingsKey );
+        entry.key = key;
         entry.had = settings.contains( entry.key );
         if( entry.had ) entry.value = settings.value( entry.key );
         backup.push_back( entry );
-    }
-
-    auto rollbackCache = [&settings, &backup]()
-    {
-        for( int i = 0; i < backup.size(); ++i )
-        {
-            if( backup[i].had ) settings.setValue( backup[i].key, backup[i].value );
-            else settings.remove( backup[i].key );
-        }
     };
 
     const bool hadReset = m_pendingResetToDefaults;
@@ -578,6 +568,11 @@ bool ToggleSettingsDialog::applyPendingChanges()
 
     if( hadReset )
     {
+        backup.reserve( kDescriptorCount );
+        for( int i = 0; i < kDescriptorCount; ++i )
+        {
+            snapshotKey( QString::fromLatin1( kDescriptors[i].settingsKey ) );
+        }
         stageResetAllToDefaults( settings );
         anyStaged = true;
     }
@@ -606,6 +601,10 @@ bool ToggleSettingsDialog::applyPendingChanges()
 
         if( willWriteRow )
         {
+            if( !hadReset )
+            {
+                snapshotKey( QString::fromLatin1( d.settingsKey ) );
+            }
             if( d.kind == ValueKind::Bool )
             {
                 stageBoolSetting( row.id, current.toBool(), settings );
@@ -621,6 +620,15 @@ bool ToggleSettingsDialog::applyPendingChanges()
             anyStaged = true;
         }
     }
+
+    auto rollbackCache = [&settings, &backup]()
+    {
+        for( int i = 0; i < backup.size(); ++i )
+        {
+            if( backup[i].had ) settings.setValue( backup[i].key, backup[i].value );
+            else settings.remove( backup[i].key );
+        }
+    };
 
     if( !anyStaged )
     {
