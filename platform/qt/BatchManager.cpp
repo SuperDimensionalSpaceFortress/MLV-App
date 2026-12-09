@@ -1119,6 +1119,8 @@ void BatchManager::schedule()
             const bool wantsGpu = q.gpuExport && !isRenderedFormat( q.job.exportFormat );
             if( wantsGpu )
             {
+                if( gpuBusy && cachedGpuGateSnapshot().allowed )
+                    continue; /* at most 1 GPU job at a time; wait until the running GPU job finishes before probing */
                 if( !hasFreshLaunchGate )
                 {
                     needGpuGateRefresh = true;
@@ -1126,7 +1128,7 @@ void BatchManager::schedule()
                 }
                 const GpuGateSnapshot snap = cachedGpuGateSnapshot();
                 if( gpuBusy && snap.allowed )
-                    continue; /* at most 1 GPU job at a time; leave queued until current GPU job finishes */
+                    continue;
                 resolvedAllowGpu = snap.allowed && !gpuBusy;
                 resolvedFallbackReason = snap.reason;
                 resolvedPinnedDll = resolvedAllowGpu ? snap.pinnedDllPath : QString();
@@ -1310,6 +1312,9 @@ void BatchManager::onJobFinished( const QString &id, int exitCode, bool stopped 
         persist();
         emit jobChanged( id );
     }
+    /* Invalidate any prior launch refresh when a job finishes so the next waiting GPU job always runs
+     * a fresh off-thread gate probe after the previous GPU job exits. */
+    m_gpuLaunchRefreshGen = 0;
     schedule();
 }
 
@@ -1599,7 +1604,9 @@ void BatchManager::invalidateGpuProofOnFailure( const QString &reason )
         if( gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) || !QFile::remove( proofPath ) )
         {
             staleProofRemains = true;
-            gpu_export_proof::writeRevocationMarker( proofPath, reason );
+            QString revokeErr;
+            if( !gpu_export_proof::writeRevocationMarker( proofPath, reason, &revokeErr ) )
+                qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
         }
     }
     m_lastVerifySaveFailed = staleProofRemains;
@@ -1622,7 +1629,6 @@ void BatchManager::refreshGpuGateAsync( bool forLaunch )
         }
         return;
     }
-    m_gateRefreshForLaunch = forLaunch;
     const uint64_t startGen = m_gpuGateRefreshGen;
     const bool thisRefreshForLaunch = forLaunch;
     const ProofProbeConfig probeCfg = currentProbeConfig();
@@ -1643,11 +1649,10 @@ void BatchManager::refreshGpuGateAsync( bool forLaunch )
     m_gateRefreshThread = thread;
     connect( thread, &QThread::finished, this, [this, res, startGen, thisRefreshForLaunch, thread]() {
         m_gateRefreshThread = nullptr;
-        m_gateRefreshForLaunch = false;
         thread->deleteLater();
         /* Guard with monotonic generation: never let an older/slower async refresh overwrite a newer
-         * snapshot or verification result. Only a launch-requested refresh (thisRefreshForLaunch == true)
-         * may populate m_gpuLaunchRefreshGen. */
+         * snapshot or verification result. Only a launch-requested refresh completing while no GPU job
+         * is occupying the GPU slot may populate m_gpuLaunchRefreshGen. */
         if( m_gpuGateRefreshGen == startGen && !m_proofRun.active )
         {
             if( !m_identityOverriddenForTest )
@@ -1657,7 +1662,7 @@ void BatchManager::refreshGpuGateAsync( bool forLaunch )
             }
             updateGateSnapshotFromState( m_identityOverriddenForTest ? m_identity : res->identity,
                                          res->hasProof, res->proof );
-            if( thisRefreshForLaunch )
+            if( thisRefreshForLaunch && ( !m_pool.hasRunningGpuJob() || !m_gateSnapshot.allowed ) )
                 m_gpuLaunchRefreshGen = m_gpuGateRefreshGen;
             emit gpuProofChanged();
         }
@@ -2324,9 +2329,11 @@ void BatchManager::finishProof( bool record )
             if( saveError.isEmpty() )
                 saveError = tr( "proof path %1 crosses a link or cannot be written safely" )
                                 .arg( QDir::toNativeSeparators( proofPath ) );
-            /* Write a persistent sibling revocation marker so lockout survives process restart
-             * even after a locked gpu-export-proof.json handle is released! */
-            gpu_export_proof::writeRevocationMarker( proofPath, saveError );
+            /* Write persistent revocation (sibling marker + QSettings fallback) so lockout survives
+             * process restart even if the proof directory is read-only or the file lock is released! */
+            QString revokeErr;
+            if( !gpu_export_proof::writeRevocationMarker( proofPath, saveError, &revokeErr ) )
+                qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
             m_lastVerifySaveFailed = true;
             m_lastVerifyError = tr( "GPU export NOT verified: could not save proof (%1)" ).arg( saveError );
             updateGateSnapshotFromState( m_identityKnown ? m_identity : m_proofRun.proof.identity,

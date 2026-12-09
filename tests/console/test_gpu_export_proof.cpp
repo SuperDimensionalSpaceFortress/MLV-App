@@ -789,6 +789,15 @@ TEST(GpuExportProof, RelativeDllOverrideResolvesAgainstExeDirAndPinsChildDllAndG
         QString reason;
         ASSERT_TRUE(BatchRunner::verifyPinnedGpuExportDllBeforeRun(&reason));
         ASSERT_EQ(std::string("1"), qEnvironmentVariable("MLVAPP_GPU_EXPORT").toStdString());
+#ifdef Q_OS_WIN
+        /* While pinned with FILE_SHARE_READ only, nothing can overwrite or delete the DLL before LoadLibraryW! */
+        {
+            QFile tryOverwrite(expectedDll);
+            ASSERT_TRUE(!tryOverwrite.open(QIODevice::WriteOnly));
+            ASSERT_TRUE(!QFile::remove(expectedDll));
+        }
+#endif
+        batch_job::releasePinnedGpuExportDllForTests();
 
         /* Swap DLL bytes on disk -> mismatch must refuse and unset GPU switches! */
         writeFile(expectedDll, QByteArray("swapped-unverified-dll"));
@@ -1483,6 +1492,43 @@ TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErro
         }
     }
 #endif
+    /* 5) Secondary QSettings revocation fallback: even when the sibling .revoked file cannot be written
+     *    (e.g. read-only proof dir or blocked path), QSettings persists the revocation across restart
+     *    until a new passing proof successfully saves! */
+    {
+        QTemporaryDir roStore;
+        ASSERT_TRUE(roStore.isValid());
+        const QString proofPath = QDir(roStore.path()).filePath(QStringLiteral("gpu-export-proof.json"));
+        const QString markerPath = gpu_export_proof::revocationMarkerPath(proofPath);
+        ASSERT_TRUE(passingProof().save(proofPath, &error));
+        {
+            BatchManager before(roStore.path());
+            before.setGpuIdentityForTest(identity());
+            ASSERT_TRUE(before.gpuExportAllowed());
+        }
+        /* Block sibling marker path with a directory so file write fails, exercising QSettings fallback. */
+        ASSERT_TRUE(QDir().mkdir(markerPath));
+        QString revokeErr;
+        ASSERT_TRUE(gpu_export_proof::writeRevocationMarker(proofPath, QStringLiteral("proof dir read-only"), &revokeErr));
+        ASSERT_TRUE(QDir().rmdir(markerPath));
+        ASSERT_TRUE(!QFileInfo::exists(markerPath)); /* NO sibling file on disk — ONLY QSettings! */
+        ASSERT_TRUE(gpu_export_proof::isRevoked(proofPath));
+        {
+            BatchManager restarted(roStore.path());
+            restarted.setGpuIdentityForTest(identity());
+            QString restartWhy;
+            ASSERT_TRUE(!restarted.gpuExportAllowed(&restartWhy));
+            ASSERT_TRUE(restartWhy.contains(QStringLiteral("revoked")));
+        }
+        /* Saving a new passing proof clears QSettings revocation and unlocks the gate again. */
+        ASSERT_TRUE(passingProof().save(proofPath, &error));
+        ASSERT_TRUE(!gpu_export_proof::isRevoked(proofPath));
+        {
+            BatchManager unlocked(roStore.path());
+            unlocked.setGpuIdentityForTest(identity());
+            ASSERT_TRUE(unlocked.gpuExportAllowed());
+        }
+    }
 }
 
 TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclusionAndShutdownCleanup)

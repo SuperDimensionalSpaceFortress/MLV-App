@@ -275,7 +275,6 @@ private:
     uint64_t m_gpuGateRefreshGen = 0;
     uint64_t m_gpuLaunchRefreshGen = 0;
     bool m_gpuLaunchRefreshPending = false;
-    bool m_gateRefreshForLaunch = false;
     bool m_gateRefreshQueued = false;
     bool m_gateRefreshQueuedForLaunch = false;
     QThread *m_gateRefreshThread = nullptr;

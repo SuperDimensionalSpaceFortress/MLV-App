@@ -1,6 +1,7 @@
 #include "GpuExportProof.h"
 
 #include "AtomicFileReplace.h"
+#include "AutomationSettings.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -1445,6 +1446,22 @@ bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
         "or CUDA_DEVICE_ORDER=PCI_BUS_ID to verify GPU export." ) );
 }
 
+static QString revocationSettingsKey( const QString &proofPath )
+{
+    const QFileInfo fi( proofPath );
+    const QString canonicalDir = fi.dir().canonicalPath();
+    const QString normPath = canonicalDir.isEmpty()
+        ? QDir::cleanPath( fi.absoluteFilePath() )
+        : QDir::cleanPath( QDir( canonicalDir ).filePath( fi.fileName() ) );
+#ifdef Q_OS_WIN
+    const QByteArray keyBytes = normPath.toLower().toUtf8();
+#else
+    const QByteArray keyBytes = normPath.toUtf8();
+#endif
+    const QByteArray digest = QCryptographicHash::hash( keyBytes, QCryptographicHash::Sha256 ).toHex();
+    return QStringLiteral("batchQueue/gpuProofRevoked/%1").arg( QString::fromLatin1( digest ) );
+}
+
 QString revocationMarkerPath( const QString &proofPath )
 {
     return proofPath.isEmpty() ? QString() : ( proofPath + QStringLiteral(".revoked") );
@@ -1452,32 +1469,63 @@ QString revocationMarkerPath( const QString &proofPath )
 
 bool isRevoked( const QString &proofPath )
 {
+    if( proofPath.isEmpty() ) return false;
     const QString marker = revocationMarkerPath( proofPath );
-    if( marker.isEmpty() ) return false;
-    return hasLinkedAncestorOrSelf( marker ) || QFileInfo::exists( marker );
+    if( hasLinkedAncestorOrSelf( marker ) || QFileInfo::exists( marker ) )
+        return true;
+    auto settings = automation_settings::openAppSettings();
+    return settings && settings->contains( revocationSettingsKey( proofPath ) );
 }
 
 bool writeRevocationMarker( const QString &proofPath, const QString &reason, QString *error )
 {
+    if( proofPath.isEmpty() )
+    {
+        if( error ) *error = QStringLiteral("invalid revocation marker path");
+        return false;
+    }
+    /* Secondary persistent revocation in QSettings (keyed by canonical proof path) guarantees lockout
+     * persists across restarts even when the proof directory itself is read-only or unwritable. */
+    bool settingsOk = false;
+    {
+        auto settings = automation_settings::openAppSettings();
+        if( settings )
+        {
+            settings->setValue( revocationSettingsKey( proofPath ),
+                                reason.isEmpty() ? QStringLiteral("revoked") : reason );
+            settings->sync();
+            settingsOk = ( settings->status() == QSettings::NoError );
+        }
+    }
+
+    bool fileOk = false;
+    QString fileErr;
     const QString marker = revocationMarkerPath( proofPath );
-    if( marker.isEmpty() || hasLinkedAncestorOrSelf( marker ) )
+    if( hasLinkedAncestorOrSelf( marker ) )
     {
-        if( error ) *error = QStringLiteral("refused link or invalid revocation marker path");
-        return false;
+        fileErr = QStringLiteral("refused link at revocation marker path %1").arg( marker );
     }
-    const QString parentDir = QFileInfo( marker ).absolutePath();
-    if( hasLinkedAncestorOrSelf( parentDir ) )
+    else
     {
-        if( error ) *error = QStringLiteral("refused link at revocation marker parent directory");
-        return false;
+        const QString parentDir = QFileInfo( marker ).absolutePath();
+        if( hasLinkedAncestorOrSelf( parentDir ) )
+        {
+            fileErr = QStringLiteral("refused link at revocation marker parent directory %1").arg( parentDir );
+        }
+        else
+        {
+            QDir().mkpath( parentDir );
+            QJsonObject o;
+            o.insert( QStringLiteral("revoked"), true );
+            o.insert( QStringLiteral("reason"), reason );
+            fileOk = writeAtomically( marker, QJsonDocument( o ).toJson( QJsonDocument::Compact ) );
+            if( !fileOk ) fileErr = QStringLiteral("could not write %1").arg( marker );
+        }
     }
-    QDir().mkpath( parentDir );
-    QJsonObject o;
-    o.insert( QStringLiteral("revoked"), true );
-    o.insert( QStringLiteral("reason"), reason );
-    if( !writeAtomically( marker, QJsonDocument( o ).toJson( QJsonDocument::Compact ) ) )
+
+    if( !fileOk && !settingsOk )
     {
-        if( error ) *error = QStringLiteral("could not write %1").arg( marker );
+        if( error ) *error = fileErr.isEmpty() ? QStringLiteral("could not persist proof revocation") : fileErr;
         return false;
     }
     return true;
@@ -1485,18 +1533,38 @@ bool writeRevocationMarker( const QString &proofPath, const QString &reason, QSt
 
 bool clearRevocationMarker( const QString &proofPath, QString *error )
 {
+    if( proofPath.isEmpty() ) return true;
+    bool fileOk = true;
     const QString marker = revocationMarkerPath( proofPath );
-    if( marker.isEmpty() ) return true;
     if( hasLinkedAncestorOrSelf( marker ) )
     {
         if( error ) *error = QStringLiteral("refused link at revocation marker %1").arg( marker );
-        return false;
+        fileOk = false;
     }
-    if( !QFileInfo::exists( marker ) ) return true;
-    if( !QFile::remove( marker ) && QFileInfo::exists( marker ) )
+    else if( QFileInfo::exists( marker ) )
     {
-        if( error ) *error = QStringLiteral("could not remove revocation marker %1").arg( marker );
-        return false;
+        if( !QFile::remove( marker ) && QFileInfo::exists( marker ) )
+        {
+            if( error ) *error = QStringLiteral("could not remove revocation marker %1").arg( marker );
+            fileOk = false;
+        }
+    }
+    if( !fileOk ) return false;
+
+    auto settings = automation_settings::openAppSettings();
+    if( settings )
+    {
+        const QString key = revocationSettingsKey( proofPath );
+        if( settings->contains( key ) )
+        {
+            settings->remove( key );
+            settings->sync();
+            if( settings->status() != QSettings::NoError )
+            {
+                if( error ) *error = QStringLiteral("could not clear proof revocation in settings");
+                return false;
+            }
+        }
     }
     return true;
 }
