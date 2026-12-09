@@ -29,6 +29,7 @@
 #include "look_assist_gradation_curve.h"
 #include "mlv_pipeline_fixture.h"
 
+#include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/mlv_include.h"
 
@@ -595,6 +596,51 @@ TEST(LookAssistFlavorDistinctness, EveryPairOfFlavorsIsVisiblyDifferentInEverySc
         if( file.open( QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate ) ) file.write( md.toUtf8() );
     }
     ASSERT_TRUE( failures.isEmpty() );
+}
+
+TEST(LookAssistFlavorDistinctness, FilmAndAlexaExceedRgb8MaeFloorAndAllFiveFlavorsStayGpuSupported)
+{
+    Engine engine;
+    ASSERT_TRUE( engine.open() );
+    ASSERT_TRUE( calibrate( &engine ) );
+
+    const QList<LookAssistFlavor> flavors = flavorsUnderTest();
+    ASSERT_EQ( 5, static_cast<int>( flavors.size() ) );
+    const std::vector<Scene> all = scenes();
+
+    auto meanRgb8AbsDiff = []( const Render &a, const Render &b ) -> double {
+        if( a.rgb.empty() || a.rgb.size() != b.rgb.size() ) return 0.0;
+        double sum = 0.0;
+        for( size_t i = 0; i < a.rgb.size(); ++i )
+        {
+            const double ca = a.rgb[i] / 257.0;
+            const double cb = b.rgb[i] / 257.0;
+            sum += std::fabs( ca - cb );
+        }
+        return sum / static_cast<double>( a.rgb.size() );
+    };
+
+    for( const Scene &s : all )
+    {
+        Render filmRender, alexaRender;
+        for( LookAssistFlavor f : flavors )
+        {
+            const LookAssistPreset p = presetFor( s.preset, f );
+            const QString curve = lookAssistGradationCurveForFlavor( f, s.preset );
+            const Render r = engine.render( s, p, curve );
+            QString rejectReason;
+            const bool gpuSupported = gpuPreviewProcessingIsSupported( engine.fixture.processing(), &rejectReason );
+            if( !gpuSupported )
+                std::fprintf( stderr, "DISTINCT GPU-UNSUPPORTED scene=%s flavor=%s reason=%s\n",
+                              s.name, qPrintable( displayName( f ) ), qPrintable( rejectReason ) );
+            ASSERT_TRUE( gpuSupported );
+            if( f == LookAssistFlavor::Film ) filmRender = r;
+            if( f == LookAssistFlavor::Alexa ) alexaRender = r;
+        }
+        const double mae = meanRgb8AbsDiff( filmRender, alexaRender );
+        std::fprintf( stderr, "DISTINCT film_vs_alexa scene=%s rgb8_mae=%.2f (pinned > 3.0)\n", s.name, mae );
+        ASSERT_TRUE( mae > 3.0 );
+    }
 }
 
 // Report only (no assertion): the same matrix for the four flavors as they were BEFORE LOOK-ASSIST-FLAVOR-DISTINCT-1

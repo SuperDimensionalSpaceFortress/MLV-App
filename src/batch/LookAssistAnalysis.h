@@ -968,14 +968,15 @@ QString lookAssistVision50dGradationCurve( LookAssistScene scene );
  * scenes. A user's edit of a laid curve is not. */
 bool lookAssistVision50dOwnsGradationCurve( const QString &curve );
 
-/* ---- The ARRI Alexa grade, alexa-v1 (LOOK-ASSIST-FLAVOR-DISTINCT-1). ----
+/* ---- The ARRI Alexa grade, alexa-v1 (LOOK-ASSIST-FLAVOR-DISTINCT-1, polished in LOOK-ASSIST-FLAVOR-POLISH-1). ----
  * The Alexa LogC-to-Rec.709 character as a curve, each control point y = x + s * (y_full - x) at the scene's strength s
  * (kAlexaGradeStrength: Night 0.70, every other scene 1.0):
- *   Y: (1e-5, 0.010) (0.18, 0.176) (0.45, 0.455) (0.70, 0.688) (0.88, 0.835) (1, 0.945)   slight toe, LONG soft shoulder
+ *   Y: (1e-5, 1e-5) (0.18, 0.162) (0.45, 0.420) (0.70, 0.635) (0.88, 0.780) (1, 0.905)  clean neutral toe, LONG soft shoulder
  *   R: (1e-5, 1e-5) (0.35, 0.354) (0.65, 0.657) (1, 1)
  *   G: (1e-5, 1e-5) (0.35, 0.351) (0.65, 0.651) (1, 1)
  *   B: (1e-5, 1e-5) (0.35, 0.347) (0.65, 0.646) (1, 1)
- * R up and B down through the mid-tones warm skin slightly and turn greens a little toward yellow; a neutral leans warm
+ * Clean neutral blacks (zero lifted matte fade, unlike Film), gentle midtone density and a long soft highlight roll-off;
+ * R up and B down through the mid-tones warm skin slightly and turn greens a little toward yellow. A neutral leans warm
  * by at most 3 / 255 (B - R), inside the colour-cast safety's 4 / 255. ARRI and ALEXA are trademarks of ARRI AG; the
  * control points are original (no ARRI LUT or data). */
 struct LookAssistAlexaGrade
@@ -986,6 +987,9 @@ LookAssistAlexaGrade lookAssistAlexaGradeForScene( LookAssistScene scene );
 QString lookAssistAlexaGradeId();
 QString lookAssistAlexaGradationCurve( const LookAssistAlexaGrade &grade );
 QString lookAssistAlexaGradationCurve( LookAssistScene scene );
+/* Legacy pre-polish alexa-v1 curve (with the 0.010 black toe): kept so receipts saved before the polish are still
+ * recognised as Alexa's own curve by lookAssistAlexaOwnsGradationCurve and cleanly restored on Look Assist off. */
+QString lookAssistAlexaGradationCurveLegacyV1( LookAssistScene scene );
 
 /* True while the Alexa grade still owns the curve: point for point (within 1e-6) the curve it lays for one of the scenes. */
 bool lookAssistAlexaOwnsGradationCurve( const QString &curve );
@@ -1124,9 +1128,9 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
 /* ---- The GUI's post-applied colour-cast safety (moved verbatim from platform/qt/MainWindow.cpp,
  * LOOK-ASSIST-GREEN-ARTIFACT-FALLBACK-AT-LIFTED-EXPOSURE-1). ----
  * The warning the post-applied picture carries ("none" when the stats are invalid). Every threshold is an absolute 8-bit
- * code-value distance. High-vibrance flavors (Vision50d: +43..+65 vibrance) amplify non-neutral subject content without
- * shifting true neutrals, so global green/magenta cast checks corroborate against neutral balance samples unless the
- * visible cast is extreme (|postVisibleGreenAxis| >= 16.0). */
+ * code-value distance. High-vibrance flavors (Vision50d: +34..+48 vibrance) amplify non-neutral subject content without
+ * shifting true neutrals, so global green/magenta cast checks corroborate against neutral balance samples or clipped
+ * green/magenta artifact ratios (>= 6%) unless the visible cast is extreme (|postVisibleGreenAxis| >= 16.0). */
 QString lookAssistColorCastWarning( bool postColorStatsValid,
                                     const LookAssistStats &postColorStats,
                                     double postVisibleGreenAxis,

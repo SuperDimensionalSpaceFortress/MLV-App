@@ -1475,6 +1475,7 @@ TEST(LookAssistFlavors, CurveOwnershipAndTheDefaultTestAgreeWithAnExactOracleOve
         film.push_back( lookAssistFilmGradationCurveV1( sc.scene ) );
         vision.push_back( lookAssistVision50dGradationCurve( sc.scene ) );
         alexa.push_back( lookAssistAlexaGradationCurve( sc.scene ) );
+        alexa.push_back( lookAssistAlexaGradationCurveLegacyV1( sc.scene ) );
     }
     const QString identity = QStringLiteral("1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;");
     std::vector<QString> bases = film;
@@ -1862,4 +1863,111 @@ TEST(LookAssistFlavors, TheVision50dGradeIsReportedOnTheHeadlessAndGuiResultLine
     ASSERT_TRUE( line( LookAssistFlavor::Film, def ).endsWith( QStringLiteral(" flavor=film grade=film-v3") ) );
     ASSERT_TRUE( line( LookAssistFlavor::Cinematic, def ).endsWith( QStringLiteral(" flavor=cinematic") ) );
     ASSERT_TRUE( line( LookAssistFlavor::Classic, def ).endsWith( QStringLiteral(" flavor=classic") ) );
+}
+
+TEST(LookAssistFlavors, FilmAndAlexaHaveDistinctToneAndCurveProfilesAcrossEveryScene)
+{
+    // Film (Matte Teal / Warm) vs ARRI Alexa (Soft Highlights) must sit in clearly opposite corners of the tone,
+    // highlight roll-off, black toe, saturation, and shadow-tint space on every scene, with zero overlap.
+    const QString base = ReceiptSettings().gradationCurve();
+    for( const auto &sc : kSceneNames )
+    {
+        const LookAssistFlavorDeltas film = lookAssistFlavorDeltasForScene( sc.scene, LookAssistFlavor::Film );
+        const LookAssistFlavorDeltas alexa = lookAssistFlavorDeltasForScene( sc.scene, LookAssistFlavor::Alexa );
+
+        // Tone separation: Film lifts matte shadows and prints firmer contrast with open highlights and muted colour;
+        // Alexa anchors clean shadows with lower contrast, deep highlight roll-off, and organic saturation.
+        ASSERT_EQ( 0, film.exposure );
+        ASSERT_EQ( 0, alexa.exposure );
+        ASSERT_TRUE( film.shadows - alexa.shadows >= 55 );
+        ASSERT_TRUE( film.contrast - alexa.contrast >= 40 );
+        ASSERT_TRUE( film.highlights - alexa.highlights >= 45 );
+        ASSERT_TRUE( alexa.highlights <= -55 );
+        ASSERT_TRUE( alexa.contrast < 0 );
+        ASSERT_TRUE( film.vibrance < alexa.vibrance );
+        if( sc.scene != LookAssistScene::Night )
+        {
+            ASSERT_TRUE( alexa.shadows < 0 );
+            ASSERT_TRUE( alexa.vibrance >= -12 );
+            ASSERT_TRUE( alexa.vibrance - film.vibrance >= 24 );
+        }
+
+        // Gradation curves: Film lifts the black toe and carries cool-teal shadow / warm-midtone split;
+        // Alexa keeps a clean neutral black toe (zero matte lift), no teal shadow tint, and a soft highlight shoulder.
+        std::vector<LookAssistGradationPoint> filmLines[4], alexaLines[4];
+        bool filmFormed = false, alexaFormed = false;
+        ASSERT_EQ( 4, lookAssistParseGradationCurve( lookAssistFilmGradationCurve( sc.scene ), filmLines, &filmFormed ) );
+        ASSERT_EQ( 4, lookAssistParseGradationCurve( lookAssistAlexaGradationCurve( sc.scene ), alexaLines, &alexaFormed ) );
+        ASSERT_TRUE( filmFormed && alexaFormed );
+        ASSERT_TRUE( filmLines[0][0].y >= 0.009f );       // Film matte black lift
+        ASSERT_TRUE( alexaLines[0][0].y <= 1e-4f );       // Alexa clean neutral black toe (zero matte fade)
+        ASSERT_TRUE( alexaLines[0].back().y < filmLines[0].back().y );   // Alexa deeper highlight roll-off
+        // Film shadow split at 0.10: R < B (teal shadows); warm midtone at 0.48: R > B.
+        ASSERT_TRUE( filmLines[1][1].y < filmLines[3][1].y );
+        ASSERT_TRUE( filmLines[1][4].y > filmLines[3][4].y );
+        // Alexa has no teal shadow tint: R >= B at every knot.
+        for( size_t k = 0; k < alexaLines[1].size(); ++k )
+            ASSERT_TRUE( alexaLines[1][k].y >= alexaLines[3][k].y - 1e-6f );
+
+        // Legacy pre-polish alexa-v1 receipts remain owned and cleanly restored on Look Assist off.
+        const QString legacyAlexa = lookAssistAlexaGradationCurveLegacyV1( sc.scene );
+        ASSERT_TRUE( legacyAlexa != lookAssistAlexaGradationCurve( sc.scene ) );
+        ASSERT_TRUE( lookAssistAlexaOwnsGradationCurve( legacyAlexa ) );
+        ASSERT_TRUE( lookAssistGradeOwnsGradationCurve( legacyAlexa ) );
+        ASSERT_FALSE( lookAssistFilmOwnsGradationCurve( legacyAlexa ) );
+        ASSERT_FALSE( lookAssistVision50dOwnsGradationCurve( legacyAlexa ) );
+        ASSERT_TRUE( lookAssistGradationCurveAfterFilmRestore( legacyAlexa, base ) == base );
+    }
+}
+
+TEST(LookAssistFlavors, Vision50dModeratesShadeIndoorAndNightWhilePreservingBrightSunAndGuardingCasts)
+{
+    const LookAssistFlavorDeltas night = lookAssistFlavorDeltasForScene( LookAssistScene::Night, LookAssistFlavor::Vision50d );
+    const LookAssistFlavorDeltas indoor = lookAssistFlavorDeltasForScene( LookAssistScene::ArtificialLights, LookAssistFlavor::Vision50d );
+    const LookAssistFlavorDeltas shade = lookAssistFlavorDeltasForScene( LookAssistScene::Shade, LookAssistFlavor::Vision50d );
+    const LookAssistFlavorDeltas sun = lookAssistFlavorDeltasForScene( LookAssistScene::BrightSun, LookAssistFlavor::Vision50d );
+
+    // BrightSun retains full vivid daylight punch; Shade and ArtificialLights moderate vibrance strictly below BrightSun;
+    // Night stays moderated (<= +50, down from excessive +65) while all four scenes stay above Cinematic + D.
+    ASSERT_TRUE( sun.vibrance >= 40 );
+    ASSERT_TRUE( shade.vibrance < sun.vibrance );
+    ASSERT_TRUE( indoor.vibrance < sun.vibrance );
+    ASSERT_TRUE( night.vibrance <= 50 );
+    for( const auto &sc : kSceneNames )
+    {
+        const LookAssistFlavorDeltas v = lookAssistFlavorDeltasForScene( sc.scene, LookAssistFlavor::Vision50d );
+        const LookAssistFlavorDeltas c = lookAssistCinematicDeltasForScene( sc.scene );
+        ASSERT_TRUE( v.vibrance >= c.vibrance + lookAssistVision50dVibranceDelta() );
+        ASSERT_EQ( 0, v.exposure );
+    }
+
+    // Post-balance saturation/cast guard: shaded or mixed-light scenes where Vision50d clips magenta or green artifacts
+    // (>= 6%) alongside an elevated visible cast (|visG| >= 8.0) still fail closed even when neutral samples sit below 6.5.
+    LookAssistStats shadedNeutral;
+    shadedNeutral.median = 95.0;
+    shadedNeutral.balanceSamples = 1200;
+    shadedNeutral.balanceR = 104.0;
+    shadedNeutral.balanceG = 100.0;
+    shadedNeutral.balanceB = 104.0; // neutralG = -4.0 (within clean neutral band)
+    shadedNeutral.magentaArtifactRatio = 0.02;
+    shadedNeutral.greenArtifactRatio = 0.02;
+    ASSERT_EQ( std::string( "none" ),
+               lookAssistColorCastWarning( true, shadedNeutral, -10.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    ASSERT_EQ( std::string( "none" ),
+               lookAssistColorCastWarning( true, shadedNeutral, 10.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    LookAssistStats clippedMagentaShade = shadedNeutral;
+    clippedMagentaShade.magentaArtifactRatio = 0.06;
+    ASSERT_EQ( std::string( "global-magenta-cast" ),
+               lookAssistColorCastWarning( true, clippedMagentaShade, -8.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    LookAssistStats clippedGreenShade = shadedNeutral;
+    clippedGreenShade.greenArtifactRatio = 0.06;
+    ASSERT_EQ( std::string( "global-green-cast" ),
+               lookAssistColorCastWarning( true, clippedGreenShade, 8.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    // Opposite-sign artifact ratio does not cross-trigger the other axis.
+    ASSERT_EQ( std::string( "none" ),
+               lookAssistColorCastWarning( true, clippedGreenShade, -9.0, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    ASSERT_EQ( std::string( "none" ),
+               lookAssistColorCastWarning( true, clippedMagentaShade, 9.0, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
 }
