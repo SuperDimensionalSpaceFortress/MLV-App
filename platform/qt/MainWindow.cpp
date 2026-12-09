@@ -22596,19 +22596,24 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             }
             if( pendingTrim.active && ( !sampledOk || !sampledCurve.isDynamic() ) )
             {
-                export_receipt::applyDynamicPendingTrimToReceipt( receipt, pendingTrim );
+                const int trimmedExp = qBound( -400, ui->horizontalSliderExposure->value() + pendingTrim.dExp, 400 );
+                const int trimmedTemp = qBound( 2000, ui->horizontalSliderTemperature->value() + pendingTrim.dTemp, 10000 );
+                const int trimmedTint = qBound( -100, ui->horizontalSliderTint->value() + pendingTrim.dTint, 100 );
+                receipt->setExposure( trimmedExp );
+                receipt->setTemperature( trimmedTemp );
+                receipt->setTint( trimmedTint );
                 if( m_pProcessingObject )
                 {
                     processingSetExposureStops( m_pProcessingObject,
-                                                receipt_grade::exposureStops( receipt->exposure() ) );
+                                                receipt_grade::exposureStops( trimmedExp ) );
                     processingSetWhiteBalance( m_pProcessingObject,
-                                               receipt->temperature(),
-                                               receipt_grade::tint( receipt->tint() ) );
+                                               trimmedTemp,
+                                               receipt_grade::tint( trimmedTint ) );
                 }
                 ++m_lookAssistProgrammaticSliderUpdateDepth;
-                ui->horizontalSliderExposure->setValue( receipt->exposure() );
-                ui->horizontalSliderTemperature->setValue( receipt->temperature() );
-                ui->horizontalSliderTint->setValue( receipt->tint() );
+                ui->horizontalSliderExposure->setValue( trimmedExp );
+                ui->horizontalSliderTemperature->setValue( trimmedTemp );
+                ui->horizontalSliderTint->setValue( trimmedTint );
                 --m_lookAssistProgrammaticSliderUpdateDepth;
             }
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -23014,6 +23019,10 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
             receiptTarget == receiptSource,
             paste,
             lookAssistPasteMask ) );
+        if( paste && lookAssistPasteMask.touchesAnyLookAssistField() && receiptTarget != receiptSource )
+        {
+            m_lookAssistSafetyFallbackReceipts.remove( receiptTarget );
+        }
     }
 
     receiptTarget->setDeflickerTarget( receiptSource->deflickerTarget() );
@@ -30298,19 +30307,24 @@ void MainWindow::exportHandler( void )
                 }
                 if( pendingTrim.active && ( !sampledOk || !exportCurve.isDynamic() ) )
                 {
-                    export_receipt::applyDynamicPendingTrimToReceipt( m_exportQueue.first(), pendingTrim );
+                    const int trimmedExp = qBound( -400, ui->horizontalSliderExposure->value() + pendingTrim.dExp, 400 );
+                    const int trimmedTemp = qBound( 2000, ui->horizontalSliderTemperature->value() + pendingTrim.dTemp, 10000 );
+                    const int trimmedTint = qBound( -100, ui->horizontalSliderTint->value() + pendingTrim.dTint, 100 );
+                    m_exportQueue.first()->setExposure( trimmedExp );
+                    m_exportQueue.first()->setTemperature( trimmedTemp );
+                    m_exportQueue.first()->setTint( trimmedTint );
                     if( m_pProcessingObject )
                     {
                         processingSetExposureStops( m_pProcessingObject,
-                                                    receipt_grade::exposureStops( m_exportQueue.first()->exposure() ) );
+                                                    receipt_grade::exposureStops( trimmedExp ) );
                         processingSetWhiteBalance( m_pProcessingObject,
-                                                   m_exportQueue.first()->temperature(),
-                                                   receipt_grade::tint( m_exportQueue.first()->tint() ) );
+                                                   trimmedTemp,
+                                                   receipt_grade::tint( trimmedTint ) );
                     }
                     ++m_lookAssistProgrammaticSliderUpdateDepth;
-                    ui->horizontalSliderExposure->setValue( m_exportQueue.first()->exposure() );
-                    ui->horizontalSliderTemperature->setValue( m_exportQueue.first()->temperature() );
-                    ui->horizontalSliderTint->setValue( m_exportQueue.first()->tint() );
+                    ui->horizontalSliderExposure->setValue( trimmedExp );
+                    ui->horizontalSliderTemperature->setValue( trimmedTemp );
+                    ui->horizontalSliderTint->setValue( trimmedTint );
                     --m_lookAssistProgrammaticSliderUpdateDepth;
                 }
             }

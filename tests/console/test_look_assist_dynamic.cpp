@@ -505,6 +505,7 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("processingFreeClone( privateProc )")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("if( stoppedPtr->load( std::memory_order_acquire ) ) return;")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("Qt::DirectConnection")));
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("genPtr->compare_exchange_strong(")));
 
     // Major #3 + r4 #2: pending manual trim delta math + <=1-keyframe direct receipt application (with bounds clamping).
     const export_receipt::DynamicPendingTrimDelta noTrim =
@@ -545,10 +546,10 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_EQ(6350, defaultTempReceipt.temperature());
     ASSERT_EQ(0, defaultTempReceipt.tint());
 
-    // Blocker #2 + Majors #3, #4, #5 + r4 source pins in MainWindow.cpp.
+    // Blocker #2 + Majors #3, #4, #5 + r4/r5 source pins in MainWindow.cpp.
     ASSERT_TRUE(mwSource.contains(QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject )")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("m_exportPendingDynamicTrims")));
-    ASSERT_TRUE(mwSource.contains(QStringLiteral("applyDynamicPendingTrimToReceipt")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.remove( receiptTarget )")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_exportQueue.first()->isExportSnapshot()")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_lastLookAssistSafetyFallback")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("avfDynamicActive")));

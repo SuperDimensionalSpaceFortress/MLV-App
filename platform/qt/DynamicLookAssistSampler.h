@@ -126,14 +126,14 @@ public:
 
     uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete )
     {
-        const uint64_t gen = cancel();
-        job.generation = gen;
-
         std::shared_ptr<std::atomic<bool>> receiverAlive =
             std::make_shared<std::atomic<bool>>( receiver != nullptr );
 
+        uint64_t gen = 0;
         {
             std::lock_guard<std::mutex> deliveryLock( *m_deliveryMutex );
+            gen = cancel();
+            job.generation = gen;
             if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) )
             {
                 return gen;
@@ -147,15 +147,18 @@ public:
             {
                 auto genPtr = m_generation;
                 auto deliveryMutexPtr = m_deliveryMutex;
+                const uint64_t expectedGen = gen;
                 m_receiverDestroyedConn = QObject::connect(
                     receiver,
                     &QObject::destroyed,
                     receiver,
-                    [deliveryMutexPtr, genPtr, receiverAlive]()
+                    [deliveryMutexPtr, genPtr, receiverAlive, expectedGen]()
                     {
                         std::lock_guard<std::mutex> lock( *deliveryMutexPtr );
                         receiverAlive->store( false, std::memory_order_release );
-                        genPtr->fetch_add( 1, std::memory_order_acq_rel );
+                        uint64_t cur = expectedGen;
+                        genPtr->compare_exchange_strong(
+                            cur, expectedGen + 1, std::memory_order_acq_rel );
                     },
                     Qt::DirectConnection );
             }

@@ -444,5 +444,31 @@ TEST(LookAssistDynamicPipeline, SamplerQueuedCallbackBeforeStopAndJoinIsNoOp)
     ASSERT_TRUE(sampler2.waitForIdle(30000));
     QCoreApplication::processEvents();
     ASSERT_EQ(0, destroyedCallbackCount.load(std::memory_order_relaxed));
+
+    // r5 #1: destroying a PREVIOUS receiver after a replacement job started on a NEW receiver
+    // must NOT cancel the replacement job's generation!
+    std::atomic<int> replacementHits{ 0 };
+    QObject newReceiver;
+    {
+        QObject oldReceiver;
+        DynamicLookAssistSampler::Job job;
+        job.clipPath = clipPath;
+        job.receipt.setLookAssistEnabled(true);
+        job.receipt.setLookAssistDynamic(true);
+        job.receiptIdentity = &job.receipt;
+        job.cutIn0 = 0;
+        job.cutOut0 = 2;
+        job.anchorKeyframe = LookAssistKeyframe{ 0, 0, 5600, 0 };
+        job.config.sampleIntervalSeconds = 0.01;
+        job.downscaleFactor = 6;
+        sampler2.start(job, &oldReceiver, [&](const DynamicLookAssistSampler::Result &) {});
+        sampler2.start(job, &newReceiver, [&](const DynamicLookAssistSampler::Result &res) {
+            if (res.success && !res.cancelled) replacementHits.fetch_add(1, std::memory_order_relaxed);
+        });
+        // oldReceiver is destroyed here while newReceiver's job is active.
+    }
+    ASSERT_TRUE(sampler2.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(1, replacementHits.load(std::memory_order_relaxed));
     sampler2.stopAndJoin();
 }
