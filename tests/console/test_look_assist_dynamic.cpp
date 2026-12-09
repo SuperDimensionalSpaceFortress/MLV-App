@@ -348,3 +348,155 @@ TEST(LookAssistDynamic, ExportReceiptCloneAndApplyDynamicForFrameParity)
     ASSERT_NEAR(receipt_grade::tint(-8), processing->wb_tint, 1e-9);
     ASSERT_FALSE(ReceiptApplier::applyDynamicLookAssistForFrame(curve, processing.get(), 100, &state));
 }
+
+TEST(LookAssistDynamic, StrictXmlBoundaryValidationAndCanonicalization)
+{
+    bool valid = false;
+    ASSERT_TRUE(parseLookAssistDynamicXmlFlag(QStringLiteral("1"), &valid));
+    ASSERT_TRUE(valid);
+    ASSERT_TRUE(parseLookAssistDynamicXmlFlag(QStringLiteral(" true "), &valid));
+    ASSERT_TRUE(valid);
+    ASSERT_TRUE(parseLookAssistDynamicXmlFlag(QStringLiteral("TRUE"), &valid));
+    ASSERT_TRUE(valid);
+
+    ASSERT_FALSE(parseLookAssistDynamicXmlFlag(QStringLiteral("0"), &valid));
+    ASSERT_TRUE(valid);
+    ASSERT_FALSE(parseLookAssistDynamicXmlFlag(QStringLiteral("false"), &valid));
+    ASSERT_TRUE(valid);
+    ASSERT_FALSE(parseLookAssistDynamicXmlFlag(QStringLiteral("FALSE"), &valid));
+    ASSERT_TRUE(valid);
+
+    // Garbage flags must fail closed to false with valid=false.
+    ASSERT_FALSE(parseLookAssistDynamicXmlFlag(QStringLiteral("2"), &valid));
+    ASSERT_FALSE(valid);
+    ASSERT_FALSE(parseLookAssistDynamicXmlFlag(QStringLiteral("yes"), &valid));
+    ASSERT_FALSE(valid);
+    ASSERT_FALSE(parseLookAssistDynamicXmlFlag(QStringLiteral("abc"), &valid));
+    ASSERT_FALSE(valid);
+    ASSERT_FALSE(parseLookAssistDynamicXmlFlag(QStringLiteral(""), &valid));
+    ASSERT_FALSE(valid);
+
+    // Keyframe canonicalizer accepts valid curves and strips invalid/unsorted ones.
+    ASSERT_EQ(std::string("0:10:5200:-3;60:90:6100:4"),
+              canonicalizeLookAssistKeyframes(QStringLiteral(" 0:10:5200:-3;60:90:6100:4 ")).toStdString());
+    ASSERT_TRUE(canonicalizeLookAssistKeyframes(QStringLiteral("10:0:5000:0;5:0:5000:0")).isEmpty());
+    ASSERT_TRUE(canonicalizeLookAssistKeyframes(QStringLiteral("0:999:5000:0")).isEmpty());
+    ASSERT_TRUE(canonicalizeLookAssistKeyframes(QStringLiteral("garbage")).isEmpty());
+
+    // End-to-end ReceiptLoader XML boundary rejection.
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString badXmlPath = dir.filePath(QStringLiteral("malformed_dynamic.marxml"));
+    {
+        QFile f(badXmlPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        QXmlStreamWriter w(&f);
+        w.setAutoFormatting(true);
+        w.writeStartDocument();
+        w.writeStartElement(QStringLiteral("receipt"));
+        w.writeAttribute(QStringLiteral("version"), QStringLiteral("4"));
+        w.writeTextElement(QStringLiteral("lookAssistEnabled"), QStringLiteral("1"));
+        w.writeTextElement(QStringLiteral("lookAssistDynamic"), QStringLiteral("2"));
+        w.writeTextElement(QStringLiteral("lookAssistKeyframes"), QStringLiteral("10:0:5000:0;5:0:5000:0"));
+        w.writeEndElement();
+        w.writeEndDocument();
+    }
+    ReceiptSettings loaded;
+    QString err;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(badXmlPath, &loaded, &err));
+    ASSERT_FALSE(loaded.lookAssistDynamic());
+    ASSERT_TRUE(loaded.lookAssistKeyframes().isEmpty());
+
+    // Valid "true" flag + valid keyframes round-trip canonically.
+    const QString trueXmlPath = dir.filePath(QStringLiteral("true_dynamic.marxml"));
+    {
+        QFile f(trueXmlPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        QXmlStreamWriter w(&f);
+        w.setAutoFormatting(true);
+        w.writeStartDocument();
+        w.writeStartElement(QStringLiteral("receipt"));
+        w.writeAttribute(QStringLiteral("version"), QStringLiteral("4"));
+        w.writeTextElement(QStringLiteral("lookAssistEnabled"), QStringLiteral("1"));
+        w.writeTextElement(QStringLiteral("lookAssistDynamic"), QStringLiteral("true"));
+        w.writeTextElement(QStringLiteral("lookAssistKeyframes"), QStringLiteral("0:10:5200:-3;60:90:6100:4"));
+        w.writeEndElement();
+        w.writeEndDocument();
+    }
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(trueXmlPath, &loaded, &err));
+    ASSERT_TRUE(loaded.lookAssistDynamic());
+    ASSERT_EQ(std::string("0:10:5200:-3;60:90:6100:4"), loaded.lookAssistKeyframes().toStdString());
+}
+
+TEST(LookAssistDynamic, CdngResumeDigestDistinguishesCurvesAndSkipsStatic)
+{
+    LookAssistKeyframeCurve emptyCurve;
+    ASSERT_TRUE(lookAssistDynamicCurveDigest(emptyCurve).isEmpty());
+
+    LookAssistKeyframeCurve staticCurve;
+    staticCurve.keyframes = { { 0, 20, 5600, 0 } };
+    ASSERT_TRUE(lookAssistDynamicCurveDigest(staticCurve).isEmpty());
+
+    LookAssistKeyframeCurve curveA;
+    curveA.keyframes = { { 0, 20, 5400, -2 }, { 60, 100, 6200, 4 } };
+    const QString digestA1 = lookAssistDynamicCurveDigest(curveA);
+    const QString digestA2 = lookAssistDynamicCurveDigest(curveA);
+    ASSERT_EQ(16, digestA1.size());
+    ASSERT_EQ(digestA1.toStdString(), digestA2.toStdString());
+
+    LookAssistKeyframeCurve curveB = curveA;
+    curveB.keyframes[1].exposure = 110;
+    const QString digestB = lookAssistDynamicCurveDigest(curveB);
+    ASSERT_EQ(16, digestB.size());
+    ASSERT_TRUE(digestA1 != digestB);
+}
+
+TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
+{
+    // Static Look Assist landed -> frozen.
+    ASSERT_TRUE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+        true, true, false, QString()));
+    // Dynamic Look Assist landed with valid curve -> frozen (preserves user trims).
+    ASSERT_TRUE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+        true, true, true, QStringLiteral("0:10:5200:0;30:80:6000:2")));
+    // Dynamic Look Assist landed but curve still pending (empty or malformed) -> NOT frozen.
+    ASSERT_FALSE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+        true, true, true, QString()));
+    ASSERT_FALSE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+        true, true, true, QStringLiteral("malformed")));
+    // Look Assist disabled -> stays frozen even if dynamic bit is set.
+    ASSERT_TRUE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+        true, false, true, QString()));
+    // Base not frozen -> stays not frozen.
+    ASSERT_FALSE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+        false, true, true, QStringLiteral("0:10:5200:0;30:80:6000:2")));
+
+    // Verify async Look Assist landing, clean sampler shutdown, and in-flight trim wiring in MainWindow.cpp.
+    const QString mainWindowPath = repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_FALSE(mainWindowPath.isEmpty());
+    QFile mwFile(mainWindowPath);
+    ASSERT_TRUE(mwFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString mwSource = QString::fromUtf8(mwFile.readAll());
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("m_dynamicLookAssistSampler.stopAndJoin();")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("startDynamicLookAssistSamplingForReceipt( activeReceipt, r.analysisFrame, m_lastLookAssistWbBounds );")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("landedCurve.applyManualOffset( dExp, dTemp, dTint );")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::shouldFreezeLookAssistWithDynamicReadiness(")));
+
+    // Source-pin RenderFrameThread.cpp: must use mlvSetThreadLocalProcessingOverride, never mutate m_pMlvObject->processing.
+    const QString rftPath = repo_file_path(QStringLiteral("platform/qt/RenderFrameThread.cpp"));
+    QFile rftFile(rftPath);
+    ASSERT_TRUE(rftFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString rftSource = QString::fromUtf8(rftFile.readAll());
+    ASSERT_TRUE(rftSource.contains(QStringLiteral("mlvSetThreadLocalProcessingOverride")));
+    ASSERT_FALSE(rftSource.contains(QStringLiteral("processingSetExposureStops( m_pMlvObject->processing")));
+
+    // Source-pin DynamicLookAssistSampler.h: must open with MLV_OPEN_FULL (not MLV_OPEN_PREVIEW) and join on shutdown.
+    const QString samplerPath = repo_file_path(QStringLiteral("platform/qt/DynamicLookAssistSampler.h"));
+    QFile samplerFile(samplerPath);
+    ASSERT_TRUE(samplerFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString samplerSource = QString::fromUtf8(samplerFile.readAll());
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("MLV_OPEN_FULL")));
+    ASSERT_FALSE(samplerSource.contains(QStringLiteral("MLV_OPEN_PREVIEW")));
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("void stopAndJoin()")));
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("m_thread.join()")));
+}

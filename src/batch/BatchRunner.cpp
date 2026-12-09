@@ -2706,7 +2706,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             propertiesAtPublish, lookAssistApplied );
         if( cdngDynamicActive )
         {
-            levelsRecord += " dyn=1";
+            levelsRecord += " dyn=" + lookassist::lookAssistDynamicCurveDigest( cdngDynamicCurve ).toStdString();
         }
         std::string priorRecord;
         {

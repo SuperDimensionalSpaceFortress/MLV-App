@@ -195,7 +195,8 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_masks.cpp \
     $$REPO_ROOT/src/batch/DebayerAdvisor.cpp \
     $$REPO_ROOT/src/batch/DebayerAdvisorClip.cpp \
-    $$REPO_ROOT/tests/pipeline/test_debayer_advisor_fixture.cpp
+    $$REPO_ROOT/tests/pipeline/test_debayer_advisor_fixture.cpp \
+    $$REPO_ROOT/tests/pipeline/test_look_assist_dynamic_pipeline.cpp
 
 RESOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
@@ -241,6 +242,7 @@ HEADERS += \
     $$REPO_ROOT/tests/pipeline/dualiso_alias_gauss_saturation_fixture.h \
     $$REPO_ROOT/tests/pipeline/backend_parametric_fixture.h \
     $$REPO_ROOT/tests/pipeline/playback_path_test_state.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistSampler.h \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.h \
     $$REPO_ROOT/src/batch/CdngSequenceExport.h \
     $$REPO_ROOT/src/batch/DebayerAdvisor.h \

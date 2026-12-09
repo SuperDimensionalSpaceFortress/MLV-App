@@ -1420,6 +1420,18 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     int *outTemperature,
     int *outTint );
 
+/* Strict XML boundary parser for <lookAssistDynamic>: accepts only "1"/"true" (true)
+ * and "0"/"false" (false), case-insensitively after trimming; rejects garbage as false. */
+bool parseLookAssistDynamicXmlFlag( const QString &text, bool *validOut = nullptr );
+
+/* Strict XML boundary canonicalizer for <lookAssistKeyframes>: validates via
+ * LookAssistKeyframeCurve::parse and returns canonical serialize(), or empty string. */
+QString canonicalizeLookAssistKeyframes( const QString &raw );
+
+/* Deterministic 16-hex SHA-256 digest of a dynamic curve's canonical serialization
+ * (empty string when !curve.isDynamic()), used to key CinemaDNG resume records. */
+QString lookAssistDynamicCurveDigest( const LookAssistKeyframeCurve &curve );
+
 } // namespace lookassist
 
 #endif // LOOKASSISTANALYSIS_H

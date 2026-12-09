@@ -37,6 +37,32 @@
 
 namespace
 {
+struct ScopedThreadProcessingOverride
+{
+    processingObject_t *prev = nullptr;
+    bool active = false;
+
+    explicit ScopedThreadProcessingOverride( processingObject_t *overrideProc )
+    {
+        if( overrideProc )
+        {
+            prev = mlvSetThreadLocalProcessingOverride( overrideProc );
+            active = true;
+        }
+    }
+
+    ~ScopedThreadProcessingOverride()
+    {
+        if( active )
+        {
+            mlvSetThreadLocalProcessingOverride( prev );
+        }
+    }
+
+    ScopedThreadProcessingOverride( const ScopedThreadProcessingOverride & ) = delete;
+    ScopedThreadProcessingOverride &operator=( const ScopedThreadProcessingOverride & ) = delete;
+};
+
 bool releaseSlotRetainedDeviceBayer(
     const uint16_t * &deviceBayer16,
     int &width,
@@ -5549,17 +5575,10 @@ bad_frame_redraw:
     else if ( outputMode == OutputProcessed16 && !slot.rawImage16.empty() )
     {
         renderThreadProcessed16StageRan = true;
-        if( m_activeRenderRequest.dynamicLookOverride.active && m_pMlvObject && m_pMlvObject->processing )
-        {
-            const DynamicLookOverride &ov = m_activeRenderRequest.dynamicLookOverride;
-            const double targetExp = receipt_grade::exposureStops( ov.exposure );
-            const double targetTint = receipt_grade::tint( ov.tint );
-            if( std::fabs( m_pMlvObject->processing->exposure_stops - targetExp ) > 1e-6 )
-                processingSetExposureStops( m_pMlvObject->processing, targetExp );
-            if( std::fabs( processingGetWhiteBalanceKelvin( m_pMlvObject->processing ) - static_cast<double>( ov.temperature ) ) > 1e-6
-             || std::fabs( processingGetWhiteBalanceTint( m_pMlvObject->processing ) - targetTint ) > 1e-6 )
-                processingSetWhiteBalance( m_pMlvObject->processing, ov.temperature, targetTint );
-        }
+        const ScopedThreadProcessingOverride dynamicOverrideGuard(
+            m_activeRenderRequest.dynamicLookOverride.active
+                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
+                : nullptr );
         getMlvProcessedFrame16Scaled( m_pMlvObject,
                                       frameNumber,
                                       slot.rawImage16.data(),
@@ -6042,17 +6061,10 @@ bad_frame_redraw:
     {
         // Every path below reaches one getMlvProcessedFrame8* entry.
         renderThreadProcessed8StageRan = true;
-        if( m_activeRenderRequest.dynamicLookOverride.active && m_pMlvObject && m_pMlvObject->processing )
-        {
-            const DynamicLookOverride &ov = m_activeRenderRequest.dynamicLookOverride;
-            const double targetExp = receipt_grade::exposureStops( ov.exposure );
-            const double targetTint = receipt_grade::tint( ov.tint );
-            if( std::fabs( m_pMlvObject->processing->exposure_stops - targetExp ) > 1e-6 )
-                processingSetExposureStops( m_pMlvObject->processing, targetExp );
-            if( std::fabs( processingGetWhiteBalanceKelvin( m_pMlvObject->processing ) - static_cast<double>( ov.temperature ) ) > 1e-6
-             || std::fabs( processingGetWhiteBalanceTint( m_pMlvObject->processing ) - targetTint ) > 1e-6 )
-                processingSetWhiteBalance( m_pMlvObject->processing, ov.temperature, targetTint );
-        }
+        const ScopedThreadProcessingOverride dynamicOverrideGuard(
+            m_activeRenderRequest.dynamicLookOverride.active
+                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
+                : nullptr );
         bool renderedFromPhase3Raw = false;
         bool renderedFromReducedRecon = false;
         bool renderedFromGpuTextureNoReadbackStatePath = false;

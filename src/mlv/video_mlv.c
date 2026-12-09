@@ -89,6 +89,25 @@ static MLV_STAGE_THREAD_LOCAL int g_mlv_last_raw_uint16_source = 0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_frame_lj92_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_inflight_wait_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_llrawproc_ms = 0.0;
+/* LOOK-ASSIST-DYNAMIC-1: thread-local processing override (non-NULL only during a
+ * dynamic Look Assist frame render on the render thread). Never mutates video->processing. */
+static MLV_STAGE_THREAD_LOCAL processingObject_t * g_mlv_thread_processing_override = NULL;
+
+static inline processingObject_t * mlv_effective_processing(const mlvObject_t * video)
+{
+    if (g_mlv_thread_processing_override)
+    {
+        return g_mlv_thread_processing_override;
+    }
+    return video ? video->processing : NULL;
+}
+
+processingObject_t * mlvSetThreadLocalProcessingOverride(processingObject_t * processing)
+{
+    processingObject_t * prev = g_mlv_thread_processing_override;
+    g_mlv_thread_processing_override = processing;
+    return prev;
+}
 
 /* EXPORT-RENDER-PIPE-TIMING-1: the llrawproc run that just finished on THIS thread, its dual-ISO share, by the CDNG
  * export profile's name (dng.c export_profile_note_llrawproc_breakdown reads the same getter; llrawproc.c resets
@@ -632,6 +651,10 @@ uint32_t mlvRawUint16PrefetchLookaheadForTesting(const mlvObject_t * video)
 
 static int mlv_processed8_prefetch_enabled(const mlvObject_t * video)
 {
+    if (g_mlv_thread_processing_override)
+    {
+        return 0;
+    }
     /* Keep the env override for experimentation, but let the x2/x4 aggressive
      * paths benefit by default when the runtime is already in that preview
      * mode. The prefetch worker does not change pixels; it only tries to
@@ -1054,7 +1077,7 @@ static uint64_t mlv_processed_frame_state_signature_with_scale(mlvObject_t * vid
                                                                int scaleFactor)
 {
     uint64_t hash = MLV_FNV1A_OFFSET_BASIS;
-    processingObject_t * processing = video ? video->processing : NULL;
+    processingObject_t * processing = mlv_effective_processing(video);
 
     /* Phase 4A: hash the normalised scale factor so a scale=1 entry never
      * collides with a scale=2 lookup once Phase 4B starts producing scaled
@@ -1282,7 +1305,7 @@ static uint64_t mlv_render_mutable_state_fingerprint(mlvObject_t * video)
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.black_level, sizeof(video->RAWI.raw_info.black_level));
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.white_level, sizeof(video->RAWI.raw_info.white_level));
     hash = mlv_hash_llrawproc_state(hash, video->llrawproc);
-    processingObject_t * processing = video->processing;
+    processingObject_t * processing = mlv_effective_processing(video);
     if (processing)
     {
         hash = mlv_hash_bytes(hash, &processing->black_level, sizeof(processing->black_level));
@@ -2563,8 +2586,8 @@ static void mlv_store_processed_frame_8bit_cache_with_scale(mlvObject_t * video,
         && mlvPlaybackAggressivePreviewMode()
         && (scaleFactor == 1
             || !video
-            || !video->processing
-            || !processingCanUseDirect8BitOutput(video->processing)))
+            || !mlv_effective_processing(video)
+            || !processingCanUseDirect8BitOutput(mlv_effective_processing(video))))
     {
         return;
     }
@@ -7822,7 +7845,7 @@ static void mlv_sync_black_white_levels_into(mlvObject_t * video, processingObje
 
 static void mlv_sync_processing_black_white_levels(mlvObject_t * video)
 {
-    mlv_sync_black_white_levels_into(video, video->processing);
+    mlv_sync_black_white_levels_into(video, mlv_effective_processing(video));
 }
 
 /* The fast/subset playback-preview path renders through the GPU-preview
@@ -7936,9 +7959,10 @@ int mlvSetAnalysisProcessingDisplayLevels(mlvObject_t * video, processingObject_
 
 static int mlv_can_use_direct_processed_frame8_path(mlvObject_t * video)
 {
+    processingObject_t * processing = mlv_effective_processing(video);
     return video
-        && video->processing
-        && processingCanUseDirect8BitOutput(video->processing);
+        && processing
+        && processingCanUseDirect8BitOutput(processing);
 }
 
 /* Round-4 item 2 (x1 scope guard): the direct8 fused path renders at FULL
@@ -8041,8 +8065,9 @@ int mlvPreviewPlaybackCpuRoute(mlvObject_t * video,
         : mlv_dispatch_uses_direct8(video, normalizedScale);
     if (preCameraClamp)
     {
-        *preCameraClamp = (video && video->processing)
-            ? processingCpuRoutePreCameraClamps(video->processing, direct8Route)
+        processingObject_t * processing = mlv_effective_processing(video);
+        *preCameraClamp = (video && processing)
+            ? processingCpuRoutePreCameraClamps(processing, direct8Route)
             : 1;
     }
 
@@ -8719,7 +8744,7 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
                     const int previous_preview_scale_factor =
                         processingPlaybackPreviewScaleFactor();
                     processingSetPlaybackPreviewScaleFactor(4);
-                    applyProcessingObject( video->processing,
+                    applyProcessingObject( mlv_effective_processing(video),
                                            q_w, q_h,
                                            unprocessed_frame,
                                            processed_q,
@@ -8795,7 +8820,7 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
                 const int previous_preview_scale_factor =
                     processingPlaybackPreviewScaleFactor();
                 processingSetPlaybackPreviewScaleFactor(normalizedScale << usedHalvings);
-                applyProcessingObject( video->processing,
+                applyProcessingObject( mlv_effective_processing(video),
                                        mid_w, mid_h,
                                        unprocessed_frame,
                                        processed_mid,
@@ -8866,7 +8891,7 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
     const int previous_preview_scale_factor =
         processingPlaybackPreviewScaleFactor();
     processingSetPlaybackPreviewScaleFactor(normalizedScale);
-    applyProcessingObject( video->processing,
+    applyProcessingObject( mlv_effective_processing(video),
                            width, height,
                            unprocessed_frame,
                            outputFrame,
@@ -9131,7 +9156,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
     if (direct8PathActive)
     {
         if (!mlv_render_processed_frame8_direct_with_processing(video,
-                                                                video->processing,
+                                                                mlv_effective_processing(video),
                                                                 1,
                                                                 frameIndex,
                                                                 outputFrame,
@@ -9424,7 +9449,7 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
         mlvPlaybackAggressivePreviewMode() && normalizedScale >= 2;
 
     if (!mlv_render_processed_frame8_direct_with_processing_from_raw(video,
-                                                                      video->processing,
+                                                                      mlv_effective_processing(video),
                                                                       0,
                                                                       frameIndex,
                                                                       decodedRawFrame,
@@ -9538,7 +9563,7 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
         mlvPlaybackAggressivePreviewMode() && normalizedScale >= 2;
 
     if (!mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(video,
-                                                                              video->processing,
+                                                                              mlv_effective_processing(video),
                                                                               1,
                                                                               frameIndex,
                                                                               reconnedRawFrame,
@@ -9971,7 +9996,8 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
     /* Same reason as ...FromReconnedRaw16: the recon ran on the worker thread. */
     llrpResetLastPreDualIsoFixTelemetry();
 
-    if (!video || !reducedReconnedRaw || !outputFrame || !video->processing) return 0;
+    processingObject_t * effective_processing = mlv_effective_processing(video);
+    if (!video || !reducedReconnedRaw || !outputFrame || !effective_processing) return 0;
     processingSetPlaybackAggressivePreviewMode(mlvPlaybackAggressivePreviewMode());
 
     const int normalizedScale = mlv_effective_playback_scale_factor(video, scaleFactor);
@@ -9988,7 +10014,7 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
      || reducedHeight <= 0
      || reducedHeight > out_h
      || !mlv_can_use_direct_processed_frame8_path(video)
-     || !processingCanUseDirect8BitOutput(video->processing))
+     || !processingCanUseDirect8BitOutput(effective_processing))
     {
         processingSetPlaybackAggressivePreviewMode(previous_aggressive_preview_mode);
         processingSetPlaybackPreviewMode(previous_preview_mode);
@@ -10011,7 +10037,7 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
 
     mlv_sync_processing_black_white_levels(video);
     const double processing_start = mlv_stage_timing_now();
-    mlv_apply_processing_object8_published(video->processing,
+    mlv_apply_processing_object8_published(effective_processing,
                                            out_w,
                                            out_h,
                                            rgb,

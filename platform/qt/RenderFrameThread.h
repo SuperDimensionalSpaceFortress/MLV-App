@@ -163,14 +163,16 @@ public:
     };
 
     /* LOOK-ASSIST-DYNAMIC-1: per-frame exposure / white-balance override evaluated
-     * from a dynamic Look Assist keyframe curve and applied on the render thread
-     * before getMlvProcessedFrame8* / getMlvProcessedFrame16*. */
+     * from a dynamic Look Assist keyframe curve. processingClone is a GUI-snapshotted
+     * immutable clone bound via thread-local override on the render thread before
+     * getMlvProcessedFrame8* / getMlvProcessedFrame16* (never mutating m_pMlvObject->processing). */
     struct DynamicLookOverride
     {
         bool active = false;
         int exposure = 0;
         int temperature = 6000;
         int tint = 0;
+        std::shared_ptr<processingObject_t> processingClone;
     };
 
     struct ReadyFrame

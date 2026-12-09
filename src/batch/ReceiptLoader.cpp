@@ -1,5 +1,6 @@
 #include "ReceiptLoader.h"
 #include "BatchLogger.h"
+#include "LookAssistAnalysis.h"
 #include "ReceiptXmlWalk.h"
 #include "RawLevelsReceiptXml.h"
 
@@ -650,12 +651,12 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistDynamic" ) )
         {
-            receipt->setLookAssistDynamic( Rxml->readElementText().trimmed().toInt() != 0 );
+            receipt->setLookAssistDynamic( lookassist::parseLookAssistDynamicXmlFlag( Rxml->readElementText() ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistKeyframes" ) )
         {
-            receipt->setLookAssistKeyframes( Rxml->readElementText().trimmed() );
+            receipt->setLookAssistKeyframes( lookassist::canonicalizeLookAssistKeyframes( Rxml->readElementText() ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistBaselineValid" ) )

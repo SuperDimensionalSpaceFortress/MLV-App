@@ -7,6 +7,7 @@
 
 #include "LookAssistAnalysis.h"
 
+#include <QCryptographicHash>
 #include <QtGlobal>
 #include <algorithm>
 #include <cmath>
@@ -5638,6 +5639,44 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     lookAssistClampWhiteBalance( wbBounds, &temp, &tint );
     if( outTemperature ) *outTemperature = temp;
     if( outTint ) *outTint = tint;
+}
+
+bool parseLookAssistDynamicXmlFlag( const QString &text, bool *validOut )
+{
+    const QString trimmed = text.trimmed().toLower();
+    if( trimmed == QLatin1String("1") || trimmed == QLatin1String("true") )
+    {
+        if( validOut ) *validOut = true;
+        return true;
+    }
+    if( trimmed == QLatin1String("0") || trimmed == QLatin1String("false") )
+    {
+        if( validOut ) *validOut = true;
+        return false;
+    }
+    if( validOut ) *validOut = false;
+    return false;
+}
+
+QString canonicalizeLookAssistKeyframes( const QString &raw )
+{
+    LookAssistKeyframeCurve parsed;
+    if( !LookAssistKeyframeCurve::parse( raw, &parsed ) || parsed.isEmpty() )
+    {
+        return QString();
+    }
+    return parsed.serialize();
+}
+
+QString lookAssistDynamicCurveDigest( const LookAssistKeyframeCurve &curve )
+{
+    if( !curve.isDynamic() )
+    {
+        return QString();
+    }
+    const QByteArray canonical = curve.serialize().toUtf8();
+    const QByteArray hex = QCryptographicHash::hash( canonical, QCryptographicHash::Sha256 ).toHex();
+    return QString::fromLatin1( hex.left( 16 ) );
 }
 
 } // namespace lookassist

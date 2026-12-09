@@ -1661,40 +1661,54 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     resetMlvCache( mlvObject );
     resetMlvCachedFrame( mlvObject );
 
-    if( !headlessSafetyFallback && !masterScenePass && receipt->lookAssistDynamic() )
+    if( !headlessSafetyFallback && receipt->lookAssistDynamic() )
     {
-        const int cutIn0 = qBound( 0,
-                                   receipt->cutIn() > 0 ? static_cast<int>( receipt->cutIn() - 1 ) : 0,
-                                   totalFrames - 1 );
-        const int cutOut0 = qBound( cutIn0,
-                                    ( receipt->cutOut() == 0 || receipt->cutOut() > static_cast<uint32_t>( totalFrames ) )
-                                        ? ( totalFrames - 1 )
-                                        : static_cast<int>( receipt->cutOut() - 1 ),
-                                    totalFrames - 1 );
-        LookAssistKeyframe anchorKeyframe;
-        anchorKeyframe.frameIndex = frameIndex;
-        anchorKeyframe.exposure = receipt->exposure();
-        anchorKeyframe.temperature = finalTemperature;
-        anchorKeyframe.tint = finalTint;
-        const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
-        LookAssistKeyframeCurve dynamicCurve;
-        if( sampleDynamicLookAssistCurve( mlvObject,
-                                          processingObject,
-                                          cutIn0,
-                                          cutOut0,
-                                          anchorKeyframe,
-                                          wbBounds,
-                                          colorDownscaleFactor,
-                                          1,
-                                          LookAssistDynamicConfig(),
-                                          &dynamicCurve )
-            && !dynamicCurve.isEmpty() )
+        LookAssistKeyframeCurve existingCurve;
+        if( LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
+            && !existingCurve.isEmpty() )
         {
-            receipt->setLookAssistKeyframes( dynamicCurve.serialize() );
+            // Preserve user-saved / manually-trimmed dynamic curve verbatim (canonical form).
+            receipt->setLookAssistKeyframes( existingCurve.serialize() );
             BatchLogger::out( QStringLiteral(
-                "[BATCH] LOOK_ASSIST dynamic_curve keyframes=%1 dynamic=%2\n" )
-                .arg( static_cast<int>( dynamicCurve.keyframes.size() ) )
-                .arg( dynamicCurve.isDynamic() ? QStringLiteral("true") : QStringLiteral("false") ) );
+                "[BATCH] LOOK_ASSIST dynamic_curve source=saved keyframes=%1 dynamic=%2\n" )
+                .arg( static_cast<int>( existingCurve.keyframes.size() ) )
+                .arg( existingCurve.isDynamic() ? QStringLiteral("true") : QStringLiteral("false") ) );
+        }
+        else
+        {
+            const int cutIn0 = qBound( 0,
+                                       receipt->cutIn() > 0 ? static_cast<int>( receipt->cutIn() - 1 ) : 0,
+                                       totalFrames - 1 );
+            const int cutOut0 = qBound( cutIn0,
+                                        ( receipt->cutOut() == 0 || receipt->cutOut() > static_cast<uint32_t>( totalFrames ) )
+                                            ? ( totalFrames - 1 )
+                                            : static_cast<int>( receipt->cutOut() - 1 ),
+                                        totalFrames - 1 );
+            LookAssistKeyframe anchorKeyframe;
+            anchorKeyframe.frameIndex = frameIndex;
+            anchorKeyframe.exposure = receipt->exposure();
+            anchorKeyframe.temperature = finalTemperature;
+            anchorKeyframe.tint = finalTint;
+            const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
+            LookAssistKeyframeCurve dynamicCurve;
+            if( sampleDynamicLookAssistCurve( mlvObject,
+                                              processingObject,
+                                              cutIn0,
+                                              cutOut0,
+                                              anchorKeyframe,
+                                              wbBounds,
+                                              colorDownscaleFactor,
+                                              1,
+                                              LookAssistDynamicConfig(),
+                                              &dynamicCurve )
+                && !dynamicCurve.isEmpty() )
+            {
+                receipt->setLookAssistKeyframes( dynamicCurve.serialize() );
+                BatchLogger::out( QStringLiteral(
+                    "[BATCH] LOOK_ASSIST dynamic_curve source=sampled keyframes=%1 dynamic=%2\n" )
+                    .arg( static_cast<int>( dynamicCurve.keyframes.size() ) )
+                    .arg( dynamicCurve.isDynamic() ? QStringLiteral("true") : QStringLiteral("false") ) );
+            }
         }
     }
 

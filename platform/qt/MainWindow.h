@@ -1287,7 +1287,7 @@ private:
                                                    int anchorFrame,
                                                    const lookassist::LookAssistWhiteBalanceBounds &wbBounds );
     void applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint );
-    RenderFrameThread::DynamicLookOverride dynamicLookOverrideForFrame( int frameIndex ) const;
+    RenderFrameThread::DynamicLookOverride dynamicLookOverrideForFrame( int frameIndex );
     GpuPreviewProcessingConfig gpuPreviewProcessingConfigForDynamicOverride(
         int exposure, int temperature, int tint, QString *reason = nullptr );
     ClipLifecycleBarrier m_clipLifecycleBarrier;
@@ -2190,10 +2190,13 @@ private:
         uint64_t lastUse = 0;
         GpuPreviewProcessingConfig config;
         QString reason;
+        std::shared_ptr<processingObject_t> processingClone;
     };
-    static constexpr size_t kDynamicGpuConfigCacheCapacity = 32;
+    static constexpr size_t kDynamicGpuConfigCacheCapacity = 12;
     std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
     uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
+    const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
+        int exposure, int temperature, int tint );
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;

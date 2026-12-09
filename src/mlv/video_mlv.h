@@ -224,6 +224,13 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
                                                  int scaleFactor,
                                                  int allowScale1StateDebayer);
 
+/* LOOK-ASSIST-DYNAMIC-1: thread-local processing override for single-frame dynamic
+ * Look Assist renders. When non-NULL on the calling thread, getMlvProcessedFrame8*
+ * and getMlvProcessedFrame16* read this render-owned clone instead of video->processing
+ * so the shared GUI processingObject_t is never mutated from a render worker thread.
+ * Returns the previous override pointer for RAII restoration. */
+processingObject_t * mlvSetThreadLocalProcessingOverride(processingObject_t * processing);
+
 /* CPU-DEBAYERED16-REUSE-PHASE3-RECON-1: the debayered-16 render of a frame whose
  * full-resolution llrawproc (dual-ISO recon included) the phase-3 recon worker
  * already ran. On entry the first Width * Height uint16 words of

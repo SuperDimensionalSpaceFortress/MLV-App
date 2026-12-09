@@ -1,10 +1,13 @@
 #ifndef DYNAMIC_LOOK_ASSIST_SAMPLER_H
 #define DYNAMIC_LOOK_ASSIST_SAMPLER_H
 
-/* LOOK-ASSIST-DYNAMIC-1: single reusable background worker for Dynamic / Time-Keyframed
- * Look Assist sampling. Opens a private MLV_OPEN_PREVIEW handle and private processing
- * object so live GUI playback/rendering is never blocked or mutated, with monotonic
- * generation cancellation so clip switches, toggles, or closes abort cleanly. */
+/* LOOK-ASSIST-DYNAMIC-1: reusable background worker for Dynamic / Time-Keyframed
+ * Look Assist sampling. Opens a private MLV_OPEN_FULL handle (with caching disabled
+ * beforehand so all clip frames are accessible without spawning cache threads or
+ * writing .MAPP files) and a private processingObject_t so live GUI playback and
+ * rendering are never blocked or mutated. Uses monotonic generation cancellation,
+ * explicit stopAndJoin() shutdown, and mutex-guarded QMetaObject delivery so no
+ * callback can race receiver destruction. */
 
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
@@ -19,10 +22,10 @@
 #include <QString>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -54,14 +57,11 @@ public:
 
     using CompletionCallback = std::function<void( const Result & )>;
 
-    DynamicLookAssistSampler()
-        : m_shared( std::make_shared<SharedState>() )
-    {
-    }
+    DynamicLookAssistSampler() = default;
 
     ~DynamicLookAssistSampler()
     {
-        cancel();
+        stopAndJoin();
     }
 
     DynamicLookAssistSampler( const DynamicLookAssistSampler & ) = delete;
@@ -69,12 +69,44 @@ public:
 
     uint64_t generation() const
     {
-        return m_shared->generation.load( std::memory_order_acquire );
+        return m_generation.load( std::memory_order_acquire );
     }
 
     uint64_t cancel()
     {
-        return m_shared->generation.fetch_add( 1, std::memory_order_acq_rel ) + 1;
+        return m_generation.fetch_add( 1, std::memory_order_acq_rel ) + 1;
+    }
+
+    /* Stops the worker thread cleanly, cancels any in-flight sampling, blocks any
+     * further callback deliveries, and joins the worker thread. Idempotent. */
+    void stopAndJoin()
+    {
+        cancel();
+        {
+            std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
+            m_acceptingDeliveries = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            m_stop = true;
+            m_hasPending = false;
+            m_pending = PendingTask{};
+        }
+        m_cv.notify_all();
+        if( m_thread.joinable() )
+        {
+            m_thread.join();
+        }
+    }
+
+    /* Waits until no task is pending or executing (or until timeoutMs elapses). */
+    bool waitForIdle( int timeoutMs )
+    {
+        std::unique_lock<std::mutex> lock( m_mutex );
+        return m_idleCv.wait_for(
+            lock,
+            std::chrono::milliseconds( timeoutMs > 0 ? timeoutMs : 0 ),
+            [this]() { return !m_hasPending && !m_busy; } );
     }
 
     uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete )
@@ -82,207 +114,232 @@ public:
         const uint64_t gen = cancel();
         job.generation = gen;
 
-        Worker::instance().enqueue( PendingTask{
-            m_shared,
-            std::move( job ),
-            QPointer<QObject>( receiver ),
-            std::move( onComplete )
-        } );
+        {
+            std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
+            if( !m_acceptingDeliveries )
+            {
+                return gen;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            if( m_stop )
+            {
+                return gen;
+            }
+            if( !m_thread.joinable() )
+            {
+                m_thread = std::thread( [this]() { runLoop(); } );
+            }
+            m_pending = PendingTask{
+                std::move( job ),
+                receiver,
+                QPointer<QObject>( receiver ),
+                std::move( onComplete )
+            };
+            m_hasPending = true;
+        }
+        m_cv.notify_one();
         return gen;
     }
 
-private:
-    struct SharedState
+    /* Opens a private full-frame-indexed clip handle with caching disabled beforehand
+     * so all frames (0 .. totalFrames-1) of MLV, MCRAW, and DNG folders are readable
+     * without spawning background cache threads or writing .MAPP files. */
+    static mlvObject_t *openPrivateClipForSampling( const QString &clipPath )
     {
-        std::atomic<uint64_t> generation{ 0 };
-    };
+        if( clipPath.isEmpty() ) return nullptr;
+        mlvObject_t *obj = initMlvObject();
+        if( !obj ) return nullptr;
+        disableMlvCaching( obj );
+        setMlvCpuCores( obj, 1 );
 
+        int mlvErr = MLV_ERR_NONE;
+        char mlvErrMsg[256] = { 0 };
+#ifdef Q_OS_UNIX
+        QByteArray pathBytes = clipPath.toUtf8();
+#else
+        QByteArray pathBytes = clipPath.toLatin1();
+#endif
+        if( QFileInfo( clipPath ).isDir() )
+        {
+            mlvErr = openDngFolderClip( obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg );
+        }
+        else if( clipPath.endsWith( QStringLiteral(".mcraw"), Qt::CaseInsensitive ) )
+        {
+            mlvErr = openMcrawClip( obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg );
+        }
+        else
+        {
+            mlvErr = openMlvClip( obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg );
+        }
+        if( mlvErr || getMlvFrames( obj ) <= 0 )
+        {
+            freeMlvObject( obj );
+            return nullptr;
+        }
+        return obj;
+    }
+
+private:
     struct PendingTask
     {
-        std::shared_ptr<SharedState> state;
         Job job;
-        QPointer<QObject> receiver;
+        QObject *rawReceiver = nullptr;
+        QPointer<QObject> receiverGuard;
         CompletionCallback onComplete;
     };
 
-    /* Process-wide single reusable worker thread (mirrors look_assist_pump::AnalysisWorker:
-     * avoids thread/libgomp team churn and MinGW TLS exit-order destruction hazards). */
-    class Worker
+    void executeTask( const PendingTask &task )
     {
-    public:
-        static Worker &instance()
+        auto isCancelled = [this, &task]() -> bool
         {
-            static Worker *const s_worker = new Worker();
-            return *s_worker;
+            return m_generation.load( std::memory_order_acquire ) != task.job.generation;
+        };
+
+        Result result;
+        result.generation = task.job.generation;
+        result.receiptIdentity = task.job.receiptIdentity;
+
+        if( isCancelled() )
+        {
+            result.cancelled = true;
+            return;
         }
 
-        void enqueue( PendingTask task )
+        mlvObject_t *privateMlv = openPrivateClipForSampling( task.job.clipPath );
+        if( !privateMlv )
         {
-            {
-                std::lock_guard<std::mutex> lock( m_mutex );
-                m_pending = std::move( task );
-                m_hasPending = true;
-            }
-            m_cv.notify_one();
+            deliver( task, std::move( result ) );
+            return;
         }
 
-    private:
-        Worker()
-            : m_thread( [this]() { runLoop(); } )
+        processingObject_t *privateProc = initProcessingObject();
+        if( !privateProc )
         {
+            freeMlvObject( privateMlv );
+            deliver( task, std::move( result ) );
+            return;
         }
 
-        static mlvObject_t *openPrivatePreviewClip( const QString &clipPath )
+        setMlvProcessing( privateMlv, privateProc );
+        disableMlvCaching( privateMlv );
+        setMlvCpuCores( privateMlv, 1 );
+
+        ReceiptSettings receiptCopy = task.job.receipt;
+        ReceiptApplier::applyToMlv( &receiptCopy, privateMlv, privateProc );
+        ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, privateProc );
+        processingSetExposureStops( privateProc, receipt_grade::exposureStops( task.job.anchorKeyframe.exposure ) );
+        processingSetWhiteBalance( privateProc,
+                                   task.job.anchorKeyframe.temperature,
+                                   receipt_grade::tint( task.job.anchorKeyframe.tint ) );
+
+        if( !isCancelled() )
         {
-            if( clipPath.isEmpty() ) return nullptr;
-            int mlvErr = MLV_ERR_NONE;
-            char mlvErrMsg[256] = { 0 };
-            mlvObject_t *obj = nullptr;
-#ifdef Q_OS_UNIX
-            QByteArray pathBytes = clipPath.toUtf8();
-#else
-            QByteArray pathBytes = clipPath.toLatin1();
-#endif
-            if( QFileInfo( clipPath ).isDir() )
-            {
-                obj = initMlvObjectWithDngFolder( pathBytes.data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-            }
-            else if( clipPath.endsWith( QStringLiteral(".mcraw"), Qt::CaseInsensitive ) )
-            {
-                obj = initMlvObjectWithMcrawClip( pathBytes.data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-            }
-            else
-            {
-                obj = initMlvObjectWithClip( pathBytes.data(), MLV_OPEN_PREVIEW, &mlvErr, mlvErrMsg );
-            }
-            if( mlvErr || !obj )
-            {
-                if( obj ) freeMlvObject( obj );
-                return nullptr;
-            }
-            return obj;
-        }
-
-        void executeTask( const PendingTask &task )
-        {
-            auto isCancelled = [&task]() -> bool
-            {
-                return !task.state
-                    || task.state->generation.load( std::memory_order_acquire ) != task.job.generation;
-            };
-
-            Result result;
-            result.generation = task.job.generation;
-            result.receiptIdentity = task.job.receiptIdentity;
-
+            lookassist::LookAssistKeyframeCurve curve;
+            const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+                privateMlv,
+                privateProc,
+                task.job.cutIn0,
+                task.job.cutOut0,
+                task.job.anchorKeyframe,
+                task.job.wbBounds,
+                task.job.downscaleFactor,
+                1,
+                task.job.config,
+                &curve,
+                isCancelled );
             if( isCancelled() )
             {
                 result.cancelled = true;
-                return;
             }
-
-            mlvObject_t *privateMlv = openPrivatePreviewClip( task.job.clipPath );
-            if( !privateMlv )
+            else if( ok && !curve.isEmpty() )
             {
-                deliver( task, std::move( result ) );
-                return;
-            }
-
-            processingObject_t *privateProc = initProcessingObject();
-            if( !privateProc )
-            {
-                freeMlvObject( privateMlv );
-                deliver( task, std::move( result ) );
-                return;
-            }
-
-            setMlvProcessing( privateMlv, privateProc );
-            disableMlvCaching( privateMlv );
-            setMlvCpuCores( privateMlv, 1 );
-
-            ReceiptSettings receiptCopy = task.job.receipt;
-            ReceiptApplier::applyToMlv( &receiptCopy, privateMlv, privateProc );
-            ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, privateProc );
-            processingSetExposureStops( privateProc, receipt_grade::exposureStops( task.job.anchorKeyframe.exposure ) );
-            processingSetWhiteBalance( privateProc,
-                                       task.job.anchorKeyframe.temperature,
-                                       receipt_grade::tint( task.job.anchorKeyframe.tint ) );
-
-            if( !isCancelled() )
-            {
-                lookassist::LookAssistKeyframeCurve curve;
-                const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
-                    privateMlv,
-                    privateProc,
-                    task.job.cutIn0,
-                    task.job.cutOut0,
-                    task.job.anchorKeyframe,
-                    task.job.wbBounds,
-                    task.job.downscaleFactor,
-                    1,
-                    task.job.config,
-                    &curve,
-                    isCancelled );
-                if( isCancelled() )
-                {
-                    result.cancelled = true;
-                }
-                else if( ok && !curve.isEmpty() )
-                {
-                    result.success = true;
-                    result.curve = std::move( curve );
-                }
-            }
-            else
-            {
-                result.cancelled = true;
-            }
-
-            freeMlvObject( privateMlv );
-            freeProcessingObject( privateProc );
-
-            if( !result.cancelled && !isCancelled() )
-            {
-                deliver( task, std::move( result ) );
+                result.success = true;
+                result.curve = std::move( curve );
             }
         }
-
-        static void deliver( const PendingTask &task, Result result )
+        else
         {
-            if( !task.receiver || !task.onComplete ) return;
-            QPointer<QObject> guard = task.receiver;
-            CompletionCallback cb = task.onComplete;
-            QMetaObject::invokeMethod(
-                task.receiver.data(),
-                [guard, cb = std::move( cb ), res = std::move( result )]()
-                {
-                    if( guard ) cb( res );
-                },
-                Qt::QueuedConnection );
+            result.cancelled = true;
         }
 
-        void runLoop()
+        freeMlvObject( privateMlv );
+        freeProcessingObject( privateProc );
+
+        if( !result.cancelled && !isCancelled() )
         {
-            std::unique_lock<std::mutex> lock( m_mutex );
-            for( ;; )
+            deliver( task, std::move( result ) );
+        }
+    }
+
+    void deliver( const PendingTask &task, Result result )
+    {
+        if( !task.onComplete ) return;
+        std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
+        if( !m_acceptingDeliveries ) return;
+        if( m_generation.load( std::memory_order_acquire ) != task.job.generation ) return;
+
+        if( !task.rawReceiver )
+        {
+            task.onComplete( result );
+            return;
+        }
+
+        /* stopAndJoin() flips m_acceptingDeliveries under m_deliveryMutex and joins
+         * m_thread before the owning QObject is destroyed, so task.rawReceiver is
+         * guaranteed alive during invokeMethod submission; receiverGuard additionally
+         * guards against queued execution after later receiver teardown. */
+        QPointer<QObject> guard = task.receiverGuard;
+        CompletionCallback cb = task.onComplete;
+        QMetaObject::invokeMethod(
+            task.rawReceiver,
+            [guard, cb = std::move( cb ), res = std::move( result )]()
             {
-                m_cv.wait( lock, [this]() { return m_hasPending; } );
-                PendingTask task = std::move( m_pending );
-                m_hasPending = false;
-                lock.unlock();
-                executeTask( task );
-                lock.lock();
+                if( guard ) cb( res );
+            },
+            Qt::QueuedConnection );
+    }
+
+    void runLoop()
+    {
+        std::unique_lock<std::mutex> lock( m_mutex );
+        for( ;; )
+        {
+            m_cv.wait( lock, [this]() { return m_stop || m_hasPending; } );
+            if( m_stop )
+            {
+                m_busy = false;
+                m_idleCv.notify_all();
+                return;
+            }
+            PendingTask task = std::move( m_pending );
+            m_pending = PendingTask{};
+            m_hasPending = false;
+            m_busy = true;
+            lock.unlock();
+            executeTask( task );
+            lock.lock();
+            m_busy = false;
+            if( !m_hasPending )
+            {
+                m_idleCv.notify_all();
             }
         }
+    }
 
-        std::mutex m_mutex;
-        std::condition_variable m_cv;
-        PendingTask m_pending;
-        bool m_hasPending = false;
-        std::thread m_thread;
-    };
-
-    std::shared_ptr<SharedState> m_shared;
+    std::atomic<uint64_t> m_generation{ 0 };
+    std::mutex m_deliveryMutex;
+    bool m_acceptingDeliveries = true;
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::condition_variable m_idleCv;
+    PendingTask m_pending;
+    bool m_hasPending = false;
+    bool m_busy = false;
+    bool m_stop = false;
+    std::thread m_thread;
 };
 
 #endif // DYNAMIC_LOOK_ASSIST_SAMPLER_H

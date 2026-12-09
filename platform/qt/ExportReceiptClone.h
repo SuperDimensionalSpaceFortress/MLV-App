@@ -2,6 +2,7 @@
 #define EXPORTRECEIPTCLONE_H
 
 #include "ReceiptSettings.h"
+#include "../../src/batch/LookAssistAnalysis.h"
 
 namespace export_receipt
 {
@@ -32,6 +33,28 @@ inline bool shouldFreezeLookAssistForExport( bool lookAssistEnabled,
         return false;
     }
     return lookAssistGradeLanded;
+}
+
+/*! LOOK-ASSIST-DYNAMIC-1: dynamic readiness gate layered over shouldFreezeLookAssistForExport.
+ *  When Dynamic Look Assist is enabled but no valid curve has landed yet (e.g. background
+ *  sampling is still pending or never ran), do not freeze an empty curve so export runs
+ *  synchronously and builds the dynamic curve before exporting frames. */
+inline bool shouldFreezeLookAssistWithDynamicReadiness( bool baseFreezeLookAssist,
+                                                        bool lookAssistEnabled,
+                                                        bool lookAssistDynamic,
+                                                        const QString &lookAssistKeyframes )
+{
+    if( !baseFreezeLookAssist )
+    {
+        return false;
+    }
+    if( lookAssistEnabled
+     && lookAssistDynamic
+     && lookassist::canonicalizeLookAssistKeyframes( lookAssistKeyframes ).isEmpty() )
+    {
+        return false;
+    }
+    return true;
 }
 
 /*! Copy-mask bits for the slider/setting groups owned by Look Assist during
