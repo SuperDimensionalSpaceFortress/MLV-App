@@ -2029,9 +2029,11 @@ TEST(DualIsoPipeline, DngExportWritesBitsPerSampleBeforeHeaderForCompressedAndUn
                              reexport_pixels.size() * sizeof(uint16_t)));
     freeMlvObject(reopened);
 
-    /* A later frame may not silently replace calibration inherited from frame
-     * zero. Corrupt only the second frame's retained AsShotNeutral numerator
-     * and prove lazy frame decode rejects it before touching output pixels. */
+    /* LOOK-ASSIST-DYNAMIC-1: valid per-frame AsShotNeutral variation is
+     * permitted by the CinemaDNG spec and surfaced per frame via
+     * dng_sequence_get_bayer16_with_meta, whereas static calibration inherited
+     * from frame zero (such as ColorMatrix1) may NOT silently drift on a later
+     * frame. Verify both halves here. */
     const QString drift_path = temp_dir.filePath(QStringLiteral("uncompressed.dng"));
     QByteArray drift_bytes = read_all_bytes(drift_path);
     uint16_t neutral_type = 0;
@@ -2049,10 +2051,11 @@ TEST(DualIsoPipeline, DngExportWritesBitsPerSampleBeforeHeaderForCompressedAndUn
     for (int shift = 0; shift < 32; shift += 8)
         drift_bytes[static_cast<int>(neutral_offset) + shift / 8] =
             static_cast<char>((changed_red >> shift) & 0xffu);
-    QFile drift_file(drift_path);
-    ASSERT_TRUE(drift_file.open(QIODevice::WriteOnly | QIODevice::Truncate));
-    ASSERT_EQ(drift_bytes.size(), drift_file.write(drift_bytes));
-    drift_file.close();
+    {
+        QFile drift_file(drift_path);
+        ASSERT_TRUE(drift_file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(drift_bytes.size(), drift_file.write(drift_bytes));
+    }
 
     dng_sequence_t drift_sequence{};
     ASSERT_EQ(0, dng_sequence_open(folder_path.constData(), &drift_sequence));
@@ -2061,6 +2064,39 @@ TEST(DualIsoPipeline, DngExportWritesBitsPerSampleBeforeHeaderForCompressedAndUn
         if (QString::fromLocal8Bit(drift_sequence.paths[i]).endsWith(
                 QStringLiteral("uncompressed.dng"))) drift_index = i;
     ASSERT_NE(UINT32_MAX, drift_index);
+    std::vector<uint16_t> dynamic_wb_frame(
+        static_cast<std::size_t>(drift_sequence.info.width)
+        * static_cast<std::size_t>(drift_sequence.info.height));
+    dng_frame_dynamic_meta_t dynamic_meta{};
+    ASSERT_EQ(0, dng_sequence_get_bayer16_with_meta(&drift_sequence,
+                                                    drift_index,
+                                                    dynamic_wb_frame.data(),
+                                                    &dynamic_meta));
+    ASSERT_TRUE(dynamic_meta.valid && dynamic_meta.has_as_shot_neutral);
+    ASSERT_EQ(static_cast<int32_t>(changed_red), dynamic_meta.as_shot_neutral[0]);
+
+    /* Now corrupt static calibration (ColorMatrix1, tag 50721) on that second
+     * frame and prove lazy frame decode rejects it before touching output pixels. */
+    uint16_t cm1_type = 0;
+    uint32_t cm1_count = 0;
+    uint32_t cm1_offset = 0;
+    ASSERT_TRUE(dng_find_ifd0_entry(drift_bytes, 50721,
+                                    &cm1_type, &cm1_count,
+                                    &cm1_offset));
+    ASSERT_EQ(10, cm1_type);
+    ASSERT_EQ(9u, cm1_count);
+    ASSERT_TRUE(cm1_offset + 72u <= static_cast<uint32_t>(drift_bytes.size()));
+    const uint32_t original_cm0 = dng_u32(drift_bytes, static_cast<int>(cm1_offset));
+    const uint32_t changed_cm0 = original_cm0 + 1u;
+    for (int shift = 0; shift < 32; shift += 8)
+        drift_bytes[static_cast<int>(cm1_offset) + shift / 8] =
+            static_cast<char>((changed_cm0 >> shift) & 0xffu);
+    {
+        QFile drift_file(drift_path);
+        ASSERT_TRUE(drift_file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(drift_bytes.size(), drift_file.write(drift_bytes));
+    }
+
     std::vector<uint16_t> rejected_frame(
         static_cast<std::size_t>(drift_sequence.info.width)
         * static_cast<std::size_t>(drift_sequence.info.height));

@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstring>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 using namespace lookassist;
@@ -217,8 +218,8 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
 
     LookAssistKeyframeCurve dynamicCurve;
     dynamicCurve.keyframes = {
-        { 0, 0,   5000, -4 },
-        { static_cast<int>(exportCount - 1u), 150, 6800,  6 }
+        { 0, 100, 5000, -4 },
+        { static_cast<int>(exportCount - 1u), 250, 6800,  6 }
     };
     ASSERT_TRUE(dynamicCurve.isDynamic());
 
@@ -292,7 +293,8 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     const uint32_t h = getMlvHeight(reopened);
     ASSERT_TRUE(w > 0 && h > 0);
 
-    // r8 #3: verify per-frame BaselineExposure & AsShotNeutral are recovered on reopen (not dropped to frame 0).
+    // r8/r9 #2: verify absolute per-frame BaselineExposure (+1.0 EV on frame 0, +2.5 EV on last)
+    // and AsShotNeutral are recovered on reopen (not dropped to 0 / frame 0).
     mlv_dng_frame_grade_t grade0{};
     mlv_dng_frame_grade_t gradeLast{};
     ASSERT_EQ(1, getMlvDngFrameGrade(reopened, 0, &grade0));
@@ -300,13 +302,30 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     ASSERT_TRUE(grade0.valid && gradeLast.valid);
     ASSERT_EQ(0, grade0.differs_from_frame0);
     ASSERT_EQ(1, gradeLast.differs_from_frame0);
+    ASSERT_NEAR(1.0, grade0.exposure_stops, 0.05);
+    ASSERT_NEAR(2.5, gradeLast.exposure_stops, 0.05);
     ASSERT_NEAR(1.5, gradeLast.exposure_stops - grade0.exposure_stops, 0.1);
     ASSERT_TRUE(gradeLast.wb_temperature > grade0.wb_temperature + 800);
     ASSERT_TRUE(gradeLast.wb_gains[0] != grade0.wb_gains[0]
              || gradeLast.wb_gains[2] != grade0.wb_gains[2]);
+    ASSERT_EQ(0, std::memcmp(info0.as_shot_neutral, grade0.as_shot_neutral, sizeof(info0.as_shot_neutral)));
+    ASSERT_EQ(0, std::memcmp(infoLast.as_shot_neutral, gradeLast.as_shot_neutral, sizeof(infoLast.as_shot_neutral)));
+
+    // r9 #1 & #3: shared CPU/GPU clamping parity at slider +350 + +0.5 EV, plus extreme rational overflow safety.
+    ASSERT_EQ(400, mlvDngClampBaselineExposureSliderUnits(350, 0.5));
+    ASSERT_NEAR(receipt_grade::exposureStops(400),
+                mlvDngApplyBaselineExposureStops(receipt_grade::exposureStops(350), 0.5),
+                1e-9);
+    ASSERT_EQ(400, mlvDngClampBaselineExposureSliderUnits(0, 21474836.0));
+    ASSERT_EQ(-400, mlvDngClampBaselineExposureSliderUnits(0, -21474836.0));
+    ASSERT_NEAR(5.2, mlvDngApplyBaselineExposureStops(1.2, 21474836.0), 1e-9);
+    ASSERT_NEAR(-2.8, mlvDngApplyBaselineExposureStops(1.2, -21474836.0), 1e-9);
+    ASSERT_EQ(50, mlvDngClampBaselineExposureSliderUnits(50, std::numeric_limits<double>::quiet_NaN()));
+    ASSERT_EQ(50, mlvDngClampBaselineExposureSliderUnits(50, std::numeric_limits<double>::infinity()));
 
     std::vector<uint16_t> bayer(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     std::vector<uint8_t> rgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    uint64_t frame0DynamicSum = 0;
     uint64_t lastFrameDynamicSum = 0;
     const double entryExp = reopenProc->exposure_stops;
     const double entryKelvin = processingGetWhiteBalanceKelvin(reopenProc);
@@ -323,6 +342,7 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
         uint64_t rgbSum = 0;
         for (uint8_t v : rgb8) rgbSum += v;
         ASSERT_TRUE(rgbSum > 0);
+        if (f == 0) frame0DynamicSum = rgbSum;
         if (f == exportCount - 1u) lastFrameDynamicSum = rgbSum;
     }
 
@@ -330,17 +350,23 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     ASSERT_NEAR(entryExp, reopenProc->exposure_stops, 1e-9);
     ASSERT_NEAR(entryKelvin, processingGetWhiteBalanceKelvin(reopenProc), 1e-9);
 
-    // Compare last frame rendered WITH its per-frame +1.5 EV DNG override vs forced frame-0 static processing:
-    // the per-frame override must render strictly brighter (proving per-frame exposure/WB actually applied).
+    // r9 #2: Frame 0 itself (+1.0 EV absolute BaselineExposure) must render strictly brighter than
+    // forced un-biased static processing, AND last frame (+2.5 EV) must render strictly brighter than forced static.
+    std::vector<uint8_t> frame0StaticRgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
     std::vector<uint8_t> lastFrameStaticRgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
     processingObject_t *prevOv = mlvSetThreadLocalProcessingOverride(reopenProc);
+    getMlvProcessedFrame8(reopened, 0, frame0StaticRgb8.data(), 1);
     getMlvProcessedFrame8(reopened, exportCount - 1u, lastFrameStaticRgb8.data(), 1);
     mlvSetThreadLocalProcessingOverride(prevOv);
+    uint64_t frame0StaticSum = 0;
+    for (uint8_t v : frame0StaticRgb8) frame0StaticSum += v;
     uint64_t lastFrameStaticSum = 0;
     for (uint8_t v : lastFrameStaticRgb8) lastFrameStaticSum += v;
+    ASSERT_TRUE(frame0DynamicSum > frame0StaticSum);
     ASSERT_TRUE(lastFrameDynamicSum > lastFrameStaticSum);
 
-    // Re-exporting the reopened Dynamic CinemaDNG folder without overrides must preserve per-frame tags.
+    // r9 #4: Re-exporting the reopened Dynamic CinemaDNG folder without overrides must preserve
+    // exact BaselineExposure and AsShotNeutral rationals per frame (zero 1/1024 truncation).
     const QString reexportOutDir = QDir(tempDir.path()).filePath(QStringLiteral("reexport"));
     const QString reexportBase = QStringLiteral("dyn_cdng_reexport");
     const ProcessResult reexportRes = CdngSequenceExport::exportCdngSequence(
@@ -366,6 +392,12 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     dng_frame_info_t reInfoLast{};
     ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs.first()).toLocal8Bit().constData(), &reInfo0));
     ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs.last()).toLocal8Bit().constData(), &reInfoLast));
+    ASSERT_EQ(static_cast<int64_t>(info0.baseline_exposure[0]) * reInfo0.baseline_exposure[1],
+              static_cast<int64_t>(reInfo0.baseline_exposure[0]) * info0.baseline_exposure[1]);
+    ASSERT_EQ(static_cast<int64_t>(infoLast.baseline_exposure[0]) * reInfoLast.baseline_exposure[1],
+              static_cast<int64_t>(reInfoLast.baseline_exposure[0]) * infoLast.baseline_exposure[1]);
+    ASSERT_EQ(0, std::memcmp(info0.as_shot_neutral, reInfo0.as_shot_neutral, sizeof(info0.as_shot_neutral)));
+    ASSERT_EQ(0, std::memcmp(infoLast.as_shot_neutral, reInfoLast.as_shot_neutral, sizeof(infoLast.as_shot_neutral)));
     ASSERT_TRUE(std::memcmp(reInfo0.baseline_exposure, reInfoLast.baseline_exposure, sizeof(reInfo0.baseline_exposure)) != 0);
     ASSERT_TRUE(std::memcmp(reInfo0.as_shot_neutral, reInfoLast.as_shot_neutral, sizeof(reInfo0.as_shot_neutral)) != 0);
 

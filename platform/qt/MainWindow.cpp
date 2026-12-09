@@ -24424,41 +24424,43 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
         return ov;
     }
 
-    // LOOK-ASSIST-DYNAMIC-1 (r8): preserve per-frame BaselineExposure & AsShotNeutral
-    // on reopened Dynamic CinemaDNG sequences across GPU and CPU preview playback.
+    // LOOK-ASSIST-DYNAMIC-1 (r8/r9): preserve absolute per-frame BaselineExposure &
+    // AsShotNeutral on reopened Dynamic CinemaDNG sequences across GPU and CPU preview.
     if( m_pMlvObject && isDngFolderLoaded( m_pMlvObject ) && m_pProcessingObject && frameIndex >= 0 )
     {
         mlv_dng_frame_grade_t dngGrade;
-        if( getMlvDngFrameGrade( m_pMlvObject, static_cast<uint64_t>( frameIndex ), &dngGrade )
-         && dngGrade.differs_from_frame0 )
+        if( getMlvDngFrameGrade( m_pMlvObject, static_cast<uint64_t>( frameIndex ), &dngGrade ) )
         {
-            const double frame0Stops = ( m_pMlvObject->RAWI.raw_info.exposure_bias[1] != 0 )
-                ? ( static_cast<double>( m_pMlvObject->RAWI.raw_info.exposure_bias[0] )
-                    / static_cast<double>( m_pMlvObject->RAWI.raw_info.exposure_bias[1] ) )
-                : 0.0;
-            const int deltaExpUnits = static_cast<int>( std::lround( ( dngGrade.exposure_stops - frame0Stops ) * 100.0 ) );
-            const int baseExpUnits = ui->horizontalSliderExposure->value();
-            const int targetExp = qBound( -400, baseExpUnits + deltaExpUnits, 400 );
-
-            const double frame0Neutral[3] = {
-                static_cast<double>( m_pMlvObject->WBAL.wbgain_r ) / 1024.0,
-                static_cast<double>( m_pMlvObject->WBAL.wbgain_g ) / 1024.0,
-                static_cast<double>( m_pMlvObject->WBAL.wbgain_b ) / 1024.0
-            };
-            int temp0 = 6000;
-            int tint0 = 0;
-            processingWhiteBalanceControlsForAsShotNeutral( frame0Neutral, &temp0, &tint0 );
-            const int targetTemp = qBound( 2000, ui->horizontalSliderTemperature->value() + ( dngGrade.wb_temperature - temp0 ), 10000 );
-            const int targetTint = qBound( -100, ui->horizontalSliderTint->value() + ( dngGrade.wb_tint - tint0 ), 100 );
-
-            ov.active = true;
-            ov.exposure = targetExp;
-            ov.temperature = targetTemp;
-            ov.tint = targetTint;
-            if( const DynamicGpuConfigCacheEntry *entry =
-                    dynamicOverrideCacheEntry( targetExp, targetTemp, targetTint ) )
+            const bool hasNonZeroBaselineEv =
+                dngGrade.has_baseline_exposure
+                && std::isfinite( dngGrade.exposure_stops )
+                && std::fabs( dngGrade.exposure_stops ) > 1e-6;
+            if( dngGrade.differs_from_frame0 || hasNonZeroBaselineEv )
             {
-                ov.processingClone = entry->processingClone;
+                const int targetExp = mlvDngClampBaselineExposureSliderUnits(
+                    ui->horizontalSliderExposure->value(),
+                    hasNonZeroBaselineEv ? dngGrade.exposure_stops : 0.0 );
+
+                const double frame0Neutral[3] = {
+                    static_cast<double>( m_pMlvObject->WBAL.wbgain_r ) / 1024.0,
+                    static_cast<double>( m_pMlvObject->WBAL.wbgain_g ) / 1024.0,
+                    static_cast<double>( m_pMlvObject->WBAL.wbgain_b ) / 1024.0
+                };
+                int temp0 = 6000;
+                int tint0 = 0;
+                processingWhiteBalanceControlsForAsShotNeutral( frame0Neutral, &temp0, &tint0 );
+                const int targetTemp = qBound( 2000, ui->horizontalSliderTemperature->value() + ( dngGrade.wb_temperature - temp0 ), 10000 );
+                const int targetTint = qBound( -100, ui->horizontalSliderTint->value() + ( dngGrade.wb_tint - tint0 ), 100 );
+
+                ov.active = true;
+                ov.exposure = targetExp;
+                ov.temperature = targetTemp;
+                ov.tint = targetTint;
+                if( const DynamicGpuConfigCacheEntry *entry =
+                        dynamicOverrideCacheEntry( targetExp, targetTemp, targetTint ) )
+                {
+                    ov.processingClone = entry->processingClone;
+                }
             }
         }
     }

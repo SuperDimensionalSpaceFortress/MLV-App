@@ -4183,6 +4183,10 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
 
     out->valid = 1;
     out->has_as_shot_neutral = meta.has_as_shot_neutral;
+    if (meta.has_as_shot_neutral)
+    {
+        memcpy(out->as_shot_neutral, meta.as_shot_neutral, sizeof(out->as_shot_neutral));
+    }
     out->wb_gains[0] = wb_gains[0];
     out->wb_gains[1] = wb_gains[1];
     out->wb_gains[2] = wb_gains[2];
@@ -4208,6 +4212,35 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
     return 1;
 }
 
+int mlvDngClampBaselineExposureSliderUnits(int baseSliderUnits, double dngBaselineEv)
+{
+    int clampedBase = baseSliderUnits;
+    if (clampedBase < -400) clampedBase = -400;
+    if (clampedBase >  400) clampedBase =  400;
+    if (!isfinite(dngBaselineEv))
+    {
+        return clampedBase;
+    }
+    double clampedEv = dngBaselineEv;
+    if (clampedEv < -8.0) clampedEv = -8.0;
+    if (clampedEv >  8.0) clampedEv =  8.0;
+    double combinedUnits = (double)clampedBase + clampedEv * 100.0;
+    if (combinedUnits < -400.0) combinedUnits = -400.0;
+    if (combinedUnits >  400.0) combinedUnits =  400.0;
+    return (int)llround(combinedUnits);
+}
+
+double mlvDngApplyBaselineExposureStops(double baseExposureStops, double dngBaselineEv)
+{
+    double baseUnitsF = (baseExposureStops - 1.2) * 100.0;
+    if (!isfinite(baseUnitsF)) baseUnitsF = 0.0;
+    if (baseUnitsF < -400.0) baseUnitsF = -400.0;
+    if (baseUnitsF >  400.0) baseUnitsF =  400.0;
+    const int clampedUnits =
+        mlvDngClampBaselineExposureSliderUnits((int)llround(baseUnitsF), dngBaselineEv);
+    return (double)clampedUnits / 100.0 + 1.2;
+}
+
 static processingObject_t * mlv_create_dng_frame_processing_override(const mlvObject_t * video,
                                                                      uint64_t frameIndex)
 {
@@ -4216,7 +4249,16 @@ static processingObject_t * mlv_create_dng_frame_processing_override(const mlvOb
         return NULL;
     }
     mlv_dng_frame_grade_t grade;
-    if (!getMlvDngFrameGrade(video, frameIndex, &grade) || !grade.differs_from_frame0)
+    if (!getMlvDngFrameGrade(video, frameIndex, &grade))
+    {
+        return NULL;
+    }
+
+    const int has_nonzero_baseline_ev =
+        grade.has_baseline_exposure
+        && isfinite(grade.exposure_stops)
+        && fabs(grade.exposure_stops) > 1e-6;
+    if (!grade.differs_from_frame0 && !has_nonzero_baseline_ev)
     {
         return NULL;
     }
@@ -4227,15 +4269,10 @@ static processingObject_t * mlv_create_dng_frame_processing_override(const mlvOb
         return NULL;
     }
 
-    const double frame0_stops = (video->RAWI.raw_info.exposure_bias[1] != 0)
-        ? ((double)video->RAWI.raw_info.exposure_bias[0] / (double)video->RAWI.raw_info.exposure_bias[1])
-        : 0.0;
-    const double delta_stops = grade.exposure_stops - frame0_stops;
-    if (fabs(delta_stops) > 1e-6)
+    if (has_nonzero_baseline_ev)
     {
-        double target_stops = clone->exposure_stops + delta_stops;
-        if (target_stops < -4.0) target_stops = -4.0;
-        if (target_stops > 4.0) target_stops = 4.0;
+        const double target_stops =
+            mlvDngApplyBaselineExposureStops(clone->exposure_stops, grade.exposure_stops);
         processingSetExposureStops(clone, target_stops);
     }
 

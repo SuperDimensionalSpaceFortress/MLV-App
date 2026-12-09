@@ -40,6 +40,7 @@ typedef struct
 {
     int      valid;
     int      has_as_shot_neutral;
+    int32_t  as_shot_neutral[6];  /* exact DNG rational pairs [rN,rD, gN,gD, bN,bD] */
     uint32_t wb_gains[3];         /* scaled by 1024, same convention as WBAL.wbgain_{r,g,b} */
     int      wb_temperature;      /* Kelvin [2000..10000] fitted from AsShotNeutral */
     int      wb_tint;             /* receipt tint [-100..100] fitted from AsShotNeutral */
@@ -55,6 +56,13 @@ typedef struct
 int getMlvDngFrameGrade(const mlvObject_t * video,
                         uint64_t frameIndex,
                         mlv_dng_frame_grade_t * out);
+
+/* Shared exposure clamping for reopened CinemaDNG BaselineExposure across CPU
+ * render (video_mlv.c) and GPU preview (MainWindow.cpp). Clamps dngBaselineEv
+ * in double before narrowing so extreme DNG rationals cannot overflow int, and
+ * uses the exact same slider-unit domain [-400..400] <-> [-2.8..+5.2] stops. */
+int mlvDngClampBaselineExposureSliderUnits(int baseSliderUnits, double dngBaselineEv);
+double mlvDngApplyBaselineExposureStops(double baseExposureStops, double dngBaselineEv);
 
 /* Validate hostile frame metadata before allocating/reading compressed or
  * packed RAW bytes. Exposed for sizing regression tests. */
