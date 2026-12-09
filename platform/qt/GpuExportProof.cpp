@@ -935,11 +935,26 @@ bool GpuExportProof::save( const QString &path, QString *error ) const
         if( error ) *error = QStringLiteral("cannot write %1").arg( path );
         return false;
     }
+    /* Clear any persistent revocation marker only when a new passing proof successfully persists. */
+    if( passed() )
+    {
+        QString clearErr;
+        if( !gpu_export_proof::clearRevocationMarker( path, &clearErr ) )
+        {
+            if( error ) *error = clearErr.isEmpty() ? QStringLiteral("cannot clear proof revocation marker") : clearErr;
+            return false;
+        }
+    }
     return true;
 }
 
 bool GpuExportProof::load( const QString &path, GpuExportProof *out, QString *error )
 {
+    if( gpu_export_proof::isRevoked( path ) )
+    {
+        if( error ) *error = QStringLiteral("GPU export proof was revoked after a failed verification");
+        return false;
+    }
     if( gpu_export_proof::hasLinkedAncestorOrSelf( path ) )
     {
         if( error ) *error = QStringLiteral("proof file %1 crosses a symlink or reparse point").arg( path );
@@ -1428,6 +1443,62 @@ bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
     return failClosed( QStringLiteral(
         "Multiple GPUs detected with ambiguous CUDA ordering; set CUDA_VISIBLE_DEVICES=<GPU-UUID> "
         "or CUDA_DEVICE_ORDER=PCI_BUS_ID to verify GPU export." ) );
+}
+
+QString revocationMarkerPath( const QString &proofPath )
+{
+    return proofPath.isEmpty() ? QString() : ( proofPath + QStringLiteral(".revoked") );
+}
+
+bool isRevoked( const QString &proofPath )
+{
+    const QString marker = revocationMarkerPath( proofPath );
+    if( marker.isEmpty() ) return false;
+    return hasLinkedAncestorOrSelf( marker ) || QFileInfo::exists( marker );
+}
+
+bool writeRevocationMarker( const QString &proofPath, const QString &reason, QString *error )
+{
+    const QString marker = revocationMarkerPath( proofPath );
+    if( marker.isEmpty() || hasLinkedAncestorOrSelf( marker ) )
+    {
+        if( error ) *error = QStringLiteral("refused link or invalid revocation marker path");
+        return false;
+    }
+    const QString parentDir = QFileInfo( marker ).absolutePath();
+    if( hasLinkedAncestorOrSelf( parentDir ) )
+    {
+        if( error ) *error = QStringLiteral("refused link at revocation marker parent directory");
+        return false;
+    }
+    QDir().mkpath( parentDir );
+    QJsonObject o;
+    o.insert( QStringLiteral("revoked"), true );
+    o.insert( QStringLiteral("reason"), reason );
+    if( !writeAtomically( marker, QJsonDocument( o ).toJson( QJsonDocument::Compact ) ) )
+    {
+        if( error ) *error = QStringLiteral("could not write %1").arg( marker );
+        return false;
+    }
+    return true;
+}
+
+bool clearRevocationMarker( const QString &proofPath, QString *error )
+{
+    const QString marker = revocationMarkerPath( proofPath );
+    if( marker.isEmpty() ) return true;
+    if( hasLinkedAncestorOrSelf( marker ) )
+    {
+        if( error ) *error = QStringLiteral("refused link at revocation marker %1").arg( marker );
+        return false;
+    }
+    if( !QFileInfo::exists( marker ) ) return true;
+    if( !QFile::remove( marker ) && QFileInfo::exists( marker ) )
+    {
+        if( error ) *error = QStringLiteral("could not remove revocation marker %1").arg( marker );
+        return false;
+    }
+    return true;
 }
 
 QString reconDllPath( const QString &appPath )

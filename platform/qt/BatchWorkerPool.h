@@ -47,7 +47,8 @@ public:
     static QProcessEnvironment childEnvironment( const QProcessEnvironment &base, bool gpuExport,
                                                  const QString &appPath = QString(),
                                                  const QString &pinnedReconDllPath = QString(),
-                                                 const QString &pinnedGpuUuid = QString() );
+                                                 const QString &pinnedGpuUuid = QString(),
+                                                 const QString &pinnedReconDllSha256 = QString() );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
@@ -63,10 +64,16 @@ public:
     bool start( const QString &jobId, const QString &jobFile, bool gpuExport,
                 const QString &pinnedReconDllPath, QString *error )
     {
-        return start( jobId, jobFile, gpuExport, pinnedReconDllPath, QString(), error );
+        return start( jobId, jobFile, gpuExport, pinnedReconDllPath, QString(), QString(), error );
     }
     bool start( const QString &jobId, const QString &jobFile, bool gpuExport,
-                const QString &pinnedReconDllPath, const QString &pinnedGpuUuid, QString *error );
+                const QString &pinnedReconDllPath, const QString &pinnedGpuUuid, QString *error )
+    {
+        return start( jobId, jobFile, gpuExport, pinnedReconDllPath, pinnedGpuUuid, QString(), error );
+    }
+    bool start( const QString &jobId, const QString &jobFile, bool gpuExport,
+                const QString &pinnedReconDllPath, const QString &pinnedGpuUuid,
+                const QString &pinnedReconDllSha256, QString *error );
     /* Kill the job's child and everything it started. jobFinished follows with stopped = true once all of it is gone
      * (r6, adversary b5b3d699 A3); until then the job still holds its slot. */
     void stop( const QString &jobId );

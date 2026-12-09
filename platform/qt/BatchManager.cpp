@@ -1058,6 +1058,7 @@ void BatchManager::retryJob( const QString &id )
 void BatchManager::startQueue()
 {
     if( m_readOnly || m_proofRun.active ) return;
+    m_gpuLaunchRefreshGen = 0; /* every queue start must get a fresh off-thread launch check */
     m_queueRunning = true;
     emit queueChanged();
     schedule();
@@ -1106,6 +1107,7 @@ void BatchManager::schedule()
         bool resolvedAllowGpu = false;
         QString resolvedFallbackReason;
         QString resolvedPinnedDll;
+        QString resolvedPinnedDllSha256;
         QString resolvedPinnedGpuUuid;
         const bool gpuBusy = m_pool.hasRunningGpuJob();
         const bool hasFreshLaunchGate = m_gateSnapshot.ready
@@ -1128,6 +1130,7 @@ void BatchManager::schedule()
                 resolvedAllowGpu = snap.allowed && !gpuBusy;
                 resolvedFallbackReason = snap.reason;
                 resolvedPinnedDll = resolvedAllowGpu ? snap.pinnedDllPath : QString();
+                resolvedPinnedDllSha256 = resolvedAllowGpu ? snap.pinnedDllSha256 : QString();
                 resolvedPinnedGpuUuid = resolvedAllowGpu ? snap.pinnedGpuUuid : QString();
             }
             id = q.job.id;
@@ -1145,8 +1148,9 @@ void BatchManager::schedule()
         QueuedJob *q = m_store.find( id );
         const bool launchedWantsGpu = q->gpuExport && !isRenderedFormat( q->job.exportFormat );
         if( launchedWantsGpu )
-            m_gpuLaunchRefreshGen = 0; /* require a fresh off-thread check for the next GPU-requested launch */
-        if( !launch( q, resolvedAllowGpu, resolvedFallbackReason, resolvedPinnedDll, resolvedPinnedGpuUuid ) )
+            m_gpuLaunchRefreshGen = 0; /* consume per GPU launch so next GPU job gets a fresh off-thread check */
+        if( !launch( q, resolvedAllowGpu, resolvedFallbackReason,
+                     resolvedPinnedDll, resolvedPinnedGpuUuid, resolvedPinnedDllSha256 ) )
             continue; /* launch marked it Failed; try the next one */
     }
     bool anyActive = false;
@@ -1160,7 +1164,8 @@ void BatchManager::schedule()
 }
 
 bool BatchManager::launch( QueuedJob *job, bool allowGpu, const QString &gpuFallbackReason,
-                           const QString &pinnedDll, const QString &pinnedGpuUuid )
+                           const QString &pinnedDll, const QString &pinnedGpuUuid,
+                           const QString &pinnedDllSha256 )
 {
     if( hasClaimedOutput( *job ) ) job->outputClaimed = true; /* sol r8b A3 */
     BatchJobStore::resetRun( job );
@@ -1213,6 +1218,7 @@ bool BatchManager::launch( QueuedJob *job, bool allowGpu, const QString &gpuFall
     const bool wantsGpu = job->gpuExport && !isRenderedFormat( job->job.exportFormat );
     const bool gpu = wantsGpu && allowGpu && !m_pool.hasRunningGpuJob();
     const QString useDll = gpu ? pinnedDll : QString();
+    const QString useDllSha256 = gpu ? pinnedDllSha256 : QString();
     const QString useGpuUuid = gpu ? pinnedGpuUuid : QString();
     if( wantsGpu && !gpu )
     {
@@ -1233,7 +1239,7 @@ bool BatchManager::launch( QueuedJob *job, bool allowGpu, const QString &gpuFall
     if( gpu_export_proof::hasLinkedAncestorOrSelf( jobFile ) )
         return fail( tr( "Job document %1 crosses a link or reparse point; not started." )
                          .arg( QDir::toNativeSeparators( jobFile ) ) );
-    if( !m_pool.start( job->job.id, jobFile, gpu, useDll, useGpuUuid, &error ) ) return fail( error );
+    if( !m_pool.start( job->job.id, jobFile, gpu, useDll, useGpuUuid, useDllSha256, &error ) ) return fail( error );
     /* sol r8b A3: the child started, so it may have written into its output; from here on it owns that name. */
     /* fable key3 B3: never record Running for a child the pool no longer holds (it already finished; onJobFinished has
      * set its final state). */
@@ -1526,6 +1532,7 @@ BatchManager::GpuGateSnapshot BatchManager::cachedGpuGateSnapshot() const
         snap.ready = true;
         snap.allowed = false;
         snap.pinnedDllPath.clear();
+        snap.pinnedDllSha256.clear();
         snap.pinnedGpuUuid.clear();
         snap.reason = m_lastVerifyError.isEmpty()
             ? tr( "the latest GPU verification proof could not be saved" ) : m_lastVerifyError;
@@ -1534,6 +1541,7 @@ BatchManager::GpuGateSnapshot BatchManager::cachedGpuGateSnapshot() const
     {
         snap.allowed = false;
         snap.pinnedDllPath.clear();
+        snap.pinnedDllSha256.clear();
         snap.pinnedGpuUuid.clear();
         snap.reason = tr( "checking GPU verification status..." );
     }
@@ -1561,7 +1569,9 @@ void BatchManager::updateGateSnapshotFromState( const GpuExportIdentity &id, boo
     else if( !hasProof )
     {
         m_gateSnapshot.allowed = false;
-        m_gateSnapshot.reason = tr( "GPU export has not been verified on this machine" );
+        m_gateSnapshot.reason = gpu_export_proof::isRevoked( gpuProofPath() )
+            ? tr( "GPU export proof was revoked after a failed verification" )
+            : tr( "GPU export has not been verified on this machine" );
     }
     else
     {
@@ -1571,6 +1581,7 @@ void BatchManager::updateGateSnapshotFromState( const GpuExportIdentity &id, boo
         if( m_gateSnapshot.allowed )
         {
             m_gateSnapshot.pinnedDllPath = id.reconDllPath;
+            m_gateSnapshot.pinnedDllSha256 = id.reconDllSha256;
             m_gateSnapshot.pinnedGpuUuid = id.singlePinnedGpuUuid();
         }
     }
@@ -1578,14 +1589,18 @@ void BatchManager::updateGateSnapshotFromState( const GpuExportIdentity &id, boo
 
 void BatchManager::invalidateGpuProofOnFailure( const QString &reason )
 {
-    /* Fail closed on ANY verification failure (including setup failure): clear any previous proof file on disk
-     * and lock out the cached gate snapshot (bumping m_gpuGateRefreshGen so any in-flight refresh is discarded). */
+    /* Fail closed on ANY verification failure (including setup failure): clear any previous proof file on disk;
+     * if removal fails (e.g. locked file on Windows), write a persistent sibling revocation marker so lockout
+     * persists across restarts until a subsequent passing proof saves cleanly. */
     const QString proofPath = gpuProofPath();
     bool staleProofRemains = false;
     if( QFileInfo::exists( proofPath ) )
     {
         if( gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) || !QFile::remove( proofPath ) )
+        {
             staleProofRemains = true;
+            gpu_export_proof::writeRevocationMarker( proofPath, reason );
+        }
     }
     m_lastVerifySaveFailed = staleProofRemains;
     m_lastVerifyError = tr( "GPU export NOT verified: %1" ).arg( reason );
@@ -1595,15 +1610,21 @@ void BatchManager::invalidateGpuProofOnFailure( const QString &reason )
     emit gpuProofStatus( m_lastVerifyError );
 }
 
-void BatchManager::refreshGpuGateAsync( bool forceQueueIfBusy )
+void BatchManager::refreshGpuGateAsync( bool forLaunch )
 {
     if( m_proofRun.active ) return;
     if( m_gateRefreshThread )
     {
-        if( forceQueueIfBusy ) m_gateRefreshQueued = true;
+        if( forLaunch )
+        {
+            m_gateRefreshQueued = true;
+            m_gateRefreshQueuedForLaunch = true;
+        }
         return;
     }
+    m_gateRefreshForLaunch = forLaunch;
     const uint64_t startGen = m_gpuGateRefreshGen;
+    const bool thisRefreshForLaunch = forLaunch;
     const ProofProbeConfig probeCfg = currentProbeConfig();
     const QString proofPath = gpuProofPath();
 
@@ -1620,11 +1641,13 @@ void BatchManager::refreshGpuGateAsync( bool forceQueueIfBusy )
         res->hasProof = GpuExportProof::load( proofPath, &res->proof, &err );
     } );
     m_gateRefreshThread = thread;
-    connect( thread, &QThread::finished, this, [this, res, startGen, thread]() {
+    connect( thread, &QThread::finished, this, [this, res, startGen, thisRefreshForLaunch, thread]() {
         m_gateRefreshThread = nullptr;
+        m_gateRefreshForLaunch = false;
         thread->deleteLater();
         /* Guard with monotonic generation: never let an older/slower async refresh overwrite a newer
-         * snapshot or verification result. */
+         * snapshot or verification result. Only a launch-requested refresh (thisRefreshForLaunch == true)
+         * may populate m_gpuLaunchRefreshGen. */
         if( m_gpuGateRefreshGen == startGen && !m_proofRun.active )
         {
             if( !m_identityOverriddenForTest )
@@ -1634,15 +1657,18 @@ void BatchManager::refreshGpuGateAsync( bool forceQueueIfBusy )
             }
             updateGateSnapshotFromState( m_identityOverriddenForTest ? m_identity : res->identity,
                                          res->hasProof, res->proof );
-            m_gpuLaunchRefreshGen = m_gpuGateRefreshGen;
+            if( thisRefreshForLaunch )
+                m_gpuLaunchRefreshGen = m_gpuGateRefreshGen;
             emit gpuProofChanged();
         }
         if( m_gateRefreshQueued )
         {
+            const bool queuedForLaunch = m_gateRefreshQueuedForLaunch;
             m_gateRefreshQueued = false;
+            m_gateRefreshQueuedForLaunch = false;
             if( !m_proofRun.active )
             {
-                refreshGpuGateAsync( false );
+                refreshGpuGateAsync( queuedForLaunch );
                 return;
             }
         }
@@ -1670,16 +1696,23 @@ bool BatchManager::gpuExportAllowed( QString *why, bool forceHardwareProbe )
         if( why ) *why = reason;
         m_gateSnapshot.ready = true;
         m_gateSnapshot.allowed = false;
+        m_gateSnapshot.pinnedDllPath.clear();
+        m_gateSnapshot.pinnedDllSha256.clear();
+        m_gateSnapshot.pinnedGpuUuid.clear();
         m_gateSnapshot.reason = reason;
         return false;
     }
     GpuExportProof proof;
-    const bool hasProof = latestGpuProof( &proof );
+    QString loadError;
+    const bool hasProof = GpuExportProof::load( gpuProofPath(), &proof, &loadError );
     if( !hasProof )
     {
-        const QString reason = tr( "GPU export has not been verified on this machine" );
+        const QString reason = gpu_export_proof::isRevoked( gpuProofPath() )
+            ? ( loadError.isEmpty() ? tr( "GPU export proof was revoked after a failed verification" ) : loadError )
+            : tr( "GPU export has not been verified on this machine" );
         if( why ) *why = reason;
         updateGateSnapshotFromState( m_identity, false, proof );
+        m_gateSnapshot.reason = reason;
         return false;
     }
     const GpuExportIdentity &id = gpuIdentity( forceHardwareProbe );
@@ -2162,7 +2195,8 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             QString error;
             if( !m_pool.start( QLatin1String( kProofGpuId ), m_proofRun.gpuJobFile, true,
                                m_proofRun.proof.identity.reconDllPath,
-                               m_proofRun.proof.identity.singlePinnedGpuUuid(), &error ) )
+                               m_proofRun.proof.identity.singlePinnedGpuUuid(),
+                               m_proofRun.proof.identity.reconDllSha256, &error ) )
             {
                 m_proofRun.proof.gpuExitCode = -1;
                 finishProof( true );
@@ -2290,10 +2324,14 @@ void BatchManager::finishProof( bool record )
             if( saveError.isEmpty() )
                 saveError = tr( "proof path %1 crosses a link or cannot be written safely" )
                                 .arg( QDir::toNativeSeparators( proofPath ) );
+            /* Write a persistent sibling revocation marker so lockout survives process restart
+             * even after a locked gpu-export-proof.json handle is released! */
+            gpu_export_proof::writeRevocationMarker( proofPath, saveError );
             m_lastVerifySaveFailed = true;
             m_lastVerifyError = tr( "GPU export NOT verified: could not save proof (%1)" ).arg( saveError );
             updateGateSnapshotFromState( m_identityKnown ? m_identity : m_proofRun.proof.identity,
                                          false, GpuExportProof() );
+            m_gateSnapshot.reason = m_lastVerifyError;
             emit gpuProofStatus( m_lastVerifyError );
         }
         else

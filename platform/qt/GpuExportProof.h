@@ -150,6 +150,13 @@ bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
                                    QString *errorOut = nullptr );
 /* Verify raw POSIX directory entry bytes round-trip losslessly through QFile::decodeName/encodeName. */
 bool roundTripFilenameBytes( const QByteArray &rawName, QString *decodedOut = nullptr );
+/* Sibling revocation marker (<proofPath>.revoked) written when a failed verification cannot overwrite
+ * or delete a locked gpu-export-proof.json, persisting lockout across restarts until a passing proof saves. */
+QString revocationMarkerPath( const QString &proofPath );
+bool isRevoked( const QString &proofPath );
+bool writeRevocationMarker( const QString &proofPath, const QString &reason, QString *error = nullptr );
+bool clearRevocationMarker( const QString &proofPath, QString *error = nullptr );
+
 /* The backend DLL a child export loads: MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL, else
  * igpu_recon_cuda.dll next to the executable (the loader's own order, llrawproc.c).
  * Relative override paths resolve against the executable's directory (matching BatchWorkerPool's child CWD). */

@@ -1,5 +1,8 @@
 #include "BatchJob.h"
 
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
 #include <QHash>
 #include <QFileInfo>
@@ -347,6 +350,58 @@ QString folderOutputClash(const QStringList &clipPaths)
         seen.insert( key, path );
     }
     return QString();
+}
+
+bool verifyPinnedGpuExportDllBeforeRun( QString *reasonOut )
+{
+    const QString gpuSwitch = qEnvironmentVariable( "MLVAPP_GPU_EXPORT" ).trimmed();
+    if( gpuSwitch.isEmpty() || gpuSwitch == QLatin1String("0")
+     || gpuSwitch.compare( QLatin1String("false"), Qt::CaseInsensitive ) == 0 )
+        return true;
+
+    const QString expected = qEnvironmentVariable( "MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256" ).trimmed().toLower();
+    if( expected.isEmpty() )
+        return true;
+
+    auto disableGpu = [&]( const QString &reason ) {
+        qunsetenv( "MLVAPP_GPU_EXPORT" );
+        qunsetenv( "MLVAPP_GPU_EXPORT_TRUSTED" );
+        if( reasonOut ) *reasonOut = reason;
+        return false;
+    };
+
+    if( expected.size() != 64 )
+        return disableGpu( QStringLiteral("expected CUDA backend SHA-256 is malformed") );
+    for( const QChar c : expected )
+    {
+        const ushort u = c.unicode();
+        if( !( ( u >= '0' && u <= '9' ) || ( u >= 'a' && u <= 'f' ) ) )
+            return disableGpu( QStringLiteral("expected CUDA backend SHA-256 is malformed") );
+    }
+
+    /* Match llrawproc_gpu_recon_backend_dll_env(0): MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL,
+     * else igpu_recon_cuda.dll next to the executable. */
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QString dllPath = qEnvironmentVariable( "MLVAPP_GPU_EXPORT_DLL" ).trimmed();
+    if( dllPath.isEmpty() ) dllPath = qEnvironmentVariable( "MLVAPP_GPU_RECON_DLL" ).trimmed();
+    if( dllPath.isEmpty() )
+        dllPath = QDir( appDir ).filePath( QStringLiteral("igpu_recon_cuda.dll") );
+    else if( QFileInfo( dllPath ).isRelative() )
+        dllPath = QDir( appDir ).absoluteFilePath( dllPath );
+
+    QFile file( dllPath );
+    if( !file.open( QIODevice::ReadOnly ) )
+        return disableGpu( QStringLiteral("pinned CUDA backend DLL could not be read: %1").arg( dllPath ) );
+
+    QCryptographicHash hash( QCryptographicHash::Sha256 );
+    if( !hash.addData( &file ) )
+        return disableGpu( QStringLiteral("pinned CUDA backend DLL could not be hashed: %1").arg( dllPath ) );
+
+    const QString actual = QString::fromLatin1( hash.result().toHex() );
+    if( actual != expected )
+        return disableGpu( QStringLiteral("CUDA backend DLL SHA-256 mismatch at %1 (expected %2, got %3)")
+                               .arg( dllPath, expected, actual ) );
+    return true;
 }
 
 } // namespace batch_job

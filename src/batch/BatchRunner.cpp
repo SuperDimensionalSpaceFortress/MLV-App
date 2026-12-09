@@ -1963,6 +1963,17 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         return 2;
     }
 
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: verify pinned CUDA backend DLL SHA-256 before any clip opens
+     * or loads llrawproc GPU recon, failing closed to CPU on any missing or swapped DLL. */
+    {
+        QString gpuDllRefusal;
+        if( !BatchRunner::verifyPinnedGpuExportDllBeforeRun( &gpuDllRefusal ) )
+        {
+            BatchLogger::err( QStringLiteral("[BATCH] WARNING: GPU export disabled (%1); falling back to CPU.\n")
+                                  .arg( gpuDllRefusal ) );
+        }
+    }
+
     /* --- Receipt resolution (4-way priority) ---
      * 1. --receipt <file>       → explicit, exit 5 on failure
      * 2. --default-receipt      → GUI default, exit 5 if not configured/missing

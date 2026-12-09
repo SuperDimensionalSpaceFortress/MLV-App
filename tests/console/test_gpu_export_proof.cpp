@@ -21,6 +21,7 @@
 #include "../../platform/qt/BatchWorkerPool.h"
 #include "../../platform/qt/GpuExportProof.h"
 #include "../../src/batch/BatchProgressJson.h"
+#include "../../src/batch/BatchRunner.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -761,10 +762,12 @@ TEST(GpuExportProof, RelativeDllOverrideResolvesAgainstExeDirAndPinsChildDllAndG
     ScopedEnvVar relOverride("MLVAPP_GPU_EXPORT_DLL", relDll.toUtf8());
 
     const QString resolved = gpu_export_proof::reconDllPath(fakeApp);
+    const QString dllSha = gpu_export_proof::fileSha256(resolved);
     const QString uuid = QStringLiteral("GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
     const QProcessEnvironment base = QProcessEnvironment::systemEnvironment();
     const QProcessEnvironment childEnv = BatchWorkerPool::childEnvironment(base, true, fakeApp);
-    const QProcessEnvironment pinnedEnv = BatchWorkerPool::childEnvironment(QProcessEnvironment(), true, fakeApp, resolved, uuid);
+    const QProcessEnvironment pinnedEnv = BatchWorkerPool::childEnvironment(QProcessEnvironment(), true, fakeApp, resolved, uuid, dllSha);
+    const QProcessEnvironment cpuEnv = BatchWorkerPool::childEnvironment(pinnedEnv, false, fakeApp);
 
     QDir::setCurrent(savedCwd);
 
@@ -773,6 +776,48 @@ TEST(GpuExportProof, RelativeDllOverrideResolvesAgainstExeDirAndPinsChildDllAndG
     ASSERT_EQ(canonical, childEnv.value(QStringLiteral("MLVAPP_GPU_EXPORT_DLL")).toStdString());
     ASSERT_EQ(canonical, pinnedEnv.value(QStringLiteral("MLVAPP_GPU_EXPORT_DLL")).toStdString());
     ASSERT_EQ(uuid.toStdString(), pinnedEnv.value(QStringLiteral("CUDA_VISIBLE_DEVICES")).toStdString());
+    ASSERT_EQ(dllSha.toStdString(), pinnedEnv.value(QStringLiteral("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256")).toStdString());
+    ASSERT_TRUE(!cpuEnv.contains(QStringLiteral("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256")));
+
+    /* BatchRunner::verifyPinnedGpuExportDllBeforeRun(): matching DLL stays enabled; swapped, missing,
+     * or malformed expected SHA-256 fails closed by unsetting MLVAPP_GPU_EXPORT & MLVAPP_GPU_EXPORT_TRUSTED! */
+    {
+        ScopedEnvVar gpuOn("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
+        ScopedEnvVar trustedOn("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
+        ScopedEnvVar pinnedPath("MLVAPP_GPU_EXPORT_DLL", resolved.toUtf8());
+        ScopedEnvVar pinnedHash("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256", dllSha.toUtf8());
+        QString reason;
+        ASSERT_TRUE(BatchRunner::verifyPinnedGpuExportDllBeforeRun(&reason));
+        ASSERT_EQ(std::string("1"), qEnvironmentVariable("MLVAPP_GPU_EXPORT").toStdString());
+
+        /* Swap DLL bytes on disk -> mismatch must refuse and unset GPU switches! */
+        writeFile(expectedDll, QByteArray("swapped-unverified-dll"));
+        ASSERT_TRUE(!BatchRunner::verifyPinnedGpuExportDllBeforeRun(&reason));
+        ASSERT_TRUE(reason.contains(QStringLiteral("mismatch")));
+        ASSERT_TRUE(qEnvironmentVariableIsEmpty("MLVAPP_GPU_EXPORT"));
+        ASSERT_TRUE(qEnvironmentVariableIsEmpty("MLVAPP_GPU_EXPORT_TRUSTED"));
+    }
+    {
+        ScopedEnvVar gpuOn("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
+        ScopedEnvVar trustedOn("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
+        ScopedEnvVar missingPath("MLVAPP_GPU_EXPORT_DLL", QDir(appDir.path()).filePath(QStringLiteral("missing.dll")).toUtf8());
+        ScopedEnvVar pinnedHash("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256", dllSha.toUtf8());
+        QString reason;
+        ASSERT_TRUE(!BatchRunner::verifyPinnedGpuExportDllBeforeRun(&reason));
+        ASSERT_TRUE(qEnvironmentVariableIsEmpty("MLVAPP_GPU_EXPORT"));
+        ASSERT_TRUE(qEnvironmentVariableIsEmpty("MLVAPP_GPU_EXPORT_TRUSTED"));
+    }
+    {
+        ScopedEnvVar gpuOn("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
+        ScopedEnvVar trustedOn("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
+        ScopedEnvVar pinnedPath("MLVAPP_GPU_EXPORT_DLL", resolved.toUtf8());
+        ScopedEnvVar badHash("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256", QByteArrayLiteral("not-a-sha256"));
+        QString reason;
+        ASSERT_TRUE(!BatchRunner::verifyPinnedGpuExportDllBeforeRun(&reason));
+        ASSERT_TRUE(reason.contains(QStringLiteral("malformed")));
+        ASSERT_TRUE(qEnvironmentVariableIsEmpty("MLVAPP_GPU_EXPORT"));
+        ASSERT_TRUE(qEnvironmentVariableIsEmpty("MLVAPP_GPU_EXPORT_TRUSTED"));
+    }
 }
 
 TEST(GpuExportProof, ParsesNvidiaSmiDevicesAndResolvesSingleAndMultiGpuFidelity)
@@ -1066,10 +1111,17 @@ TEST(GpuExportProof, ModifyingDllOrCudaEnvAfterVerificationInvalidatesProofOnNex
                                       + ev.value(QStringLiteral("gpuTrusted")).toString());
     });
 
+    /* Populate cached gate via a passive panel refresh FIRST, then swap the DLL on disk:
+     * startQueue() must NOT reuse the stale panel snapshot — it must run a dedicated launch refresh
+     * and fall back to CPU cleanly! */
+    bool panelRefreshed = false;
+    QMetaObject::Connection cPanel = QObject::connect(&m, &BatchManager::gpuProofChanged, [&]() { panelRefreshed = true; });
+    m.refreshGpuGateAsync(false);
+    ASSERT_TRUE(waitUntil([&]() { return panelRefreshed; }));
+    QObject::disconnect(cPanel);
+    ASSERT_TRUE(m.cachedGpuGateSnapshot().allowed);
+
     writeFile(dllPath, QByteArray("cuda-backend-v2-modified"));
-    QString why;
-    ASSERT_TRUE(!m.gpuExportAllowed(&why));
-    ASSERT_TRUE(why.contains(QStringLiteral("CUDA backend")));
 
     ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("after_dll_swap"), outDir.path()), 10, &error, true));
     m.startQueue();
@@ -1383,11 +1435,28 @@ TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErro
         ASSERT_TRUE(!m.gpuExportAllowed(&why));
         ASSERT_TRUE(why.contains(QStringLiteral("could not save proof")));
 
-        /* A subsequent successful verification clears the error and unlocks the gate again. */
+        /* Persistent revocation marker MUST survive restart (fresh BatchManager) even after the OS lock
+         * on the older valid gpu-export-proof.json has been released! */
+        ASSERT_TRUE(gpu_export_proof::isRevoked(m.gpuProofPath()));
+        {
+            BatchManager restarted(store.path());
+            restarted.setGpuIdentityForTest(identity());
+            QString restartWhy;
+            ASSERT_TRUE(!restarted.gpuExportAllowed(&restartWhy));
+            ASSERT_TRUE(restartWhy.contains(QStringLiteral("revoked")));
+        }
+
+        /* A subsequent successful verification clears the revocation marker and unlocks the gate again. */
         ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
         ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
         ASSERT_TRUE(m.lastGpuVerificationError().isEmpty());
+        ASSERT_TRUE(!gpu_export_proof::isRevoked(m.gpuProofPath()));
         ASSERT_TRUE(m.gpuExportAllowed());
+        {
+            BatchManager restarted(store.path());
+            restarted.setGpuIdentityForTest(identity());
+            ASSERT_TRUE(restarted.gpuExportAllowed());
+        }
     }
 #else
     {
@@ -1402,8 +1471,16 @@ TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErro
 
         ASSERT_TRUE(lastStatus.contains(QStringLiteral("could not save proof")));
         ASSERT_TRUE(m.lastGpuVerificationError().contains(QStringLiteral("could not save proof")));
+        ASSERT_TRUE(gpu_export_proof::isRevoked(m.gpuProofPath()));
         ASSERT_TRUE(!m.gpuExportAllowed());
         ASSERT_TRUE(QDir(store.path()).rmdir(QStringLiteral("gpu-export-proof.json")));
+        {
+            BatchManager restarted(store.path());
+            restarted.setGpuIdentityForTest(identity());
+            QString restartWhy;
+            ASSERT_TRUE(!restarted.gpuExportAllowed(&restartWhy));
+            ASSERT_TRUE(restartWhy.contains(QStringLiteral("revoked")));
+        }
     }
 #endif
 }

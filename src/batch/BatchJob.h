@@ -62,6 +62,13 @@ QString expandNamingRule(const QString &rule, const QString &clipBaseName, int i
  * job without clips (fromJson never returns one). */
 QStringList toBatchArguments(const BatchJob &job);
 
+/* IN-APP-BATCH-GPU-EXPORT-GATE-1: when MLVAPP_GPU_EXPORT is enabled and
+ * MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256 is set, verify the exact SHA-256 of the resolved CUDA
+ * backend DLL before any clip export loads it. On missing/mismatched/malformed hash, unset
+ * MLVAPP_GPU_EXPORT and MLVAPP_GPU_EXPORT_TRUSTED so the worker fails closed safely to CPU
+ * without loading an unverified or swapped DLL. */
+bool verifyPinnedGpuExportDllBeforeRun(QString *reasonOut = nullptr);
+
 } // namespace batch_job
 
 #endif // BATCHJOB_H

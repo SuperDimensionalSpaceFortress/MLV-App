@@ -105,6 +105,7 @@ public:
         qint64 filesCompared = 0;
         qint64 gpuFramesTotal = 0;
         QString pinnedDllPath;
+        QString pinnedDllSha256;
         QString pinnedGpuUuid;
     };
 
@@ -121,7 +122,7 @@ public:
     void setGpuProofSetupDoneHookForTest( std::function<void()> hook ) { m_setupDoneHookForTest = std::move( hook ); }
     /* Non-blocking cached gate snapshot for GUI widgets; refresh asynchronously via refreshGpuGateAsync(). */
     GpuGateSnapshot cachedGpuGateSnapshot() const;
-    void refreshGpuGateAsync( bool forceQueueIfBusy = false );
+    void refreshGpuGateAsync( bool forLaunch = false );
     /* True only while the latest proof passed for exactly gpuIdentity(); *why says what is missing. */
     bool gpuExportAllowed( QString *why = nullptr, bool forceHardwareProbe = false );
     /* The latest proof (passed or not), if one was recorded. */
@@ -208,7 +209,8 @@ private:
     bool launch( QueuedJob *job, bool allowGpu = false,
                  const QString &gpuFallbackReason = QString(),
                  const QString &pinnedDll = QString(),
-                 const QString &pinnedGpuUuid = QString() );
+                 const QString &pinnedGpuUuid = QString(),
+                 const QString &pinnedDllSha256 = QString() );
     void onProofStageFinished( const QString &id, int exitCode, bool stopped );
     void compareProof();
     void finishProof( bool record );
@@ -273,7 +275,9 @@ private:
     uint64_t m_gpuGateRefreshGen = 0;
     uint64_t m_gpuLaunchRefreshGen = 0;
     bool m_gpuLaunchRefreshPending = false;
+    bool m_gateRefreshForLaunch = false;
     bool m_gateRefreshQueued = false;
+    bool m_gateRefreshQueuedForLaunch = false;
     QThread *m_gateRefreshThread = nullptr;
     ProofRun m_proofRun;
 };
