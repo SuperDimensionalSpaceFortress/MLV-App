@@ -2511,26 +2511,6 @@
       ]
     },
     {
-      "path": "platform/qt/PlaybackAudioGate.h",
-      "anchor": "if ( ! ( ms > 0.0 ) ) return 0 ;",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PLAYBACK-STARTUP-WAIT-PREWARM-1 r2 PlaybackAudioGate::bytesForMs clamps a zero, negative or NaN duration to 0 bytes before converting it to whole audio frames; a value select feeding a read position, never proof that anything ran.",
-      "lines": [
-        40
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackAudioStartPolicy.h",
-      "anchor": "return ( queued > 0.0 ? queued : 0.0 ) + ( hostBufferMs > 0.0 ? hostBufferMs : 0.0 ) ;",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PLAYBACK-STARTUP-WAIT-PREWARM-1 r2 outputLatencyMs clamps a negative ring queue (served minus processed) and an unmeasured host buffer to 0 before summing the audio output latency; a value select feeding the handover position, never a run-proof.",
-      "lines": [
-        77
-      ]
-    },
-    {
       "path": "platform/qt/PlaybackAudioStartPolicy.h",
       "anchor": "return frameMs ( frame , fps ) + ( sincePresentMs > 0.0 ? sincePresentMs : 0.0 ) + ( latencyMs > 0.0 ? latencyMs : 0.0 ) ;",
       "class": "value_fallback_select",
@@ -4291,16 +4271,6 @@
       ]
     },
     {
-      "path": "platform/qt/PlaybackAudioStartPolicy.h",
-      "anchor": "if ( contentExhausted ( openedContentMs , sinceOpenMs , contentEndMs ) && ! ( servedMs - processedMs > 0.0 ) )",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 fix iteration 1 (pass 10 A3): the lag probe reports NaN (unknown, the drift check stands down) only when the gate served the track to its end AND nothing served is still queued (served minus processed, a ring length); a value select of the reported lag, never a run-proof.",
-      "lines": [
-        409
-      ]
-    },
-    {
       "path": "tests/console/test_playback_audio_start_engine.cpp",
       "anchor": "ASSERT_NEAR ( 0.0 , report . contentLagMs , 1 e - 9 ) ;",
       "class": "not_run_proof_structural",
@@ -4470,6 +4440,146 @@
       "justification": "CUDA-DUALISO-1457-60P-FULLRES-GAP-1 first_present_split telemetry formatter: maps the -1.0 'not measured' sentinel for amazeKernelMs to literal 'na' when formatting the log line; purely formatting of an already-measured value, never run-proof.",
       "lines": [
         209
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioGate.h",
+      "anchor": "if ( ! m_validFormat || std :: isnan ( ms ) || ! ( ms > 0.0 ) ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1: bytesForMs guards invalid format, NaN, and non-positive content offset ms to byte offset 0 before scaling by sampleRate; input sanitation on a content position, never a run-proof.",
+      "lines": [
+        74
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioGate.h",
+      "anchor": "if ( ! ( ms > 0.0 ) || ! supportsInt16Fade ( ) ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1: fadeFramesForMs returns 0 frames for a non-positive crossfade/fade-in duration parameter or unsupported sample width; pure parameter guard, never a run-proof.",
+      "lines": [
+        304
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "const double cap = ( ! std :: isnan ( maxRingMs ) && maxRingMs >= 0.0 ) ? maxRingMs : std :: numeric_limits < double > :: infinity ( ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1: queuedBufferMs sanitizes the optional maxRingMs capacity bound (non-negative or +inf when unknown) to clamp ring occupancy; pure arithmetic clamp, never a run-proof.",
+      "lines": [
+        245
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "double fromSink = ( std :: isfinite ( reportedQueuedMs ) && reportedQueuedMs > 0.0 ) ? reportedQueuedMs : 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1: queuedBufferMs clamps the sink-reported unread ring occupancy (bufferSize() - bytesFree()) at zero for non-finite or non-positive values; arithmetic clamp, never a run-proof.",
+      "lines": [
+        248
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "+ ( ( std :: isfinite ( hostBufferMs ) && hostBufferMs > 0.0 ) ? hostBufferMs : 0.0 ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1: outputLatencyMs clamps hostBufferMs at zero before adding it to queuedBufferMs to compute audio output latency ahead of a handover; pure latency sum, never a run-proof.",
+      "lines": [
+        260
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAudioStartPolicy.h",
+      "anchor": "if ( contentExhausted ( openedContentMs , sinceOpenMs , contentEndMs ) && ! ( queuedMs > 0.0 ) )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1 (updated from PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 pass 10 A3): the lag probe falls back to clockBracketLagMs only when the gate served to track end AND nothing remains queued in the ring (queuedBufferMs); value select of reported lag, never a run-proof.",
+      "lines": [
+        594
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackAvSyncPolicy.h",
+      "anchor": "&& ! e . syncPending && e . fpsMatches && e . paced && e . audioStarted && ! ( e . audioEndMs <= 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1: eligibleForLapRepair disengages AV-sync when the clip audio track has zero audible duration (audioEndMs <= 0.0); structural clip-length eligibility check, never a run-proof.",
+      "lines": [
+        189
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_gate.cpp",
+      "anchor": "ASSERT_EQ ( 0 , static_cast < int > ( badRate . bytesForMs ( 100.0 ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1 unit test: asserts PlaybackAudioGate::bytesForMs returns 0 bytes when constructed with invalid sampleRate == 0; pure math unit test, no stage runs.",
+      "lines": [
+        354
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_gate.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , badRate . msForBytes ( 400 ) , 1 e - 12 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1 unit test: asserts PlaybackAudioGate::msForBytes returns 0.0 ms when constructed with invalid sampleRate == 0; pure math unit test, no stage runs.",
+      "lines": [
+        355
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_gate.cpp",
+      "anchor": "ASSERT_EQ ( 0 , static_cast < int > ( gate . bytesForMs ( std :: numeric_limits < double > :: quiet_NaN ( ) ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1 unit test: asserts PlaybackAudioGate::bytesForMs maps NaN input safely to byte offset 0; pure math unit test, no stage runs.",
+      "lines": [
+        380
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_gate.cpp",
+      "anchor": "ASSERT_EQ ( 0 , static_cast < int > ( gate . bytesForMs ( - std :: numeric_limits < double > :: infinity ( ) ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1 unit test: asserts PlaybackAudioGate::bytesForMs maps -Inf input safely to byte offset 0; pure math unit test, no stage runs.",
+      "lines": [
+        381
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_gate.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , gate . msForBytes ( - 100 ) , 1 e - 12 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1 unit test: asserts PlaybackAudioGate::msForBytes clamps negative byte count to 0.0 ms; pure math unit test, no stage runs.",
+      "lines": [
+        382
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "bool isGateOpen ( ) const { return contentServedSinceOpenMsConst ( ) >= 0.0 ; }",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1 unit test fixture helper: checks the simulated sink gate state in ActiveRingSink; simulated-clock test fixture, no stage runs.",
+      "lines": [
+        1245
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_audio_start_engine.cpp",
+      "anchor": "ASSERT_TRUE ( sink . servedMs ( ) - sink . processedMs ( ) <= 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "AUDIO-SYNC-ANTI-DOUBLING-1 unit test precondition: verifies the simulated sink processedBiasMs made servedMs - processedMs <= 0 so the test genuinely exercises queuedRingMs compensation; simulated-clock fixture, no stage runs.",
+      "lines": [
+        1265
       ]
     }
   ]
