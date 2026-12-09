@@ -8503,7 +8503,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         honourScale.gpuAmazeDebayer = requestContext.renderThreadUsingGpuAmazeDebayer;
         honourScale.gpuBilinearDebayer = requestContext.renderThreadUsingGpuBilinearDebayer;
         honourScale.gpuReconTextureRoute = requestContext.gpuPlaybackReconTexturePresentRequested;
-        honourScale.amazeDebayer = m_pMlvObject && doesMlvAlwaysUseAmaze( m_pMlvObject ) != 0;
+        honourScale.debayerType = m_pMlvObject ? doesMlvAlwaysUseAmaze( m_pMlvObject ) : 0;
         honourScale.requestedScale = requestContext.playbackScaleFactor;
         honourScale.prepFactor = playbackPrepDecideReduced( prepInputs ).factor;
         const Debayered16HonourScaleRefusal honourScaleRefusal =

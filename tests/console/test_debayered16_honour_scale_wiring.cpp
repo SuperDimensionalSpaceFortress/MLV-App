@@ -81,6 +81,10 @@ TEST(Debayered16HonourScaleWiring, Debayered16ReachesTheReducedPlanOnlyThroughTh
         "honourScale.prepFactor = playbackPrepDecideReduced( prepInputs ).factor;"));
     ASSERT_TRUE(prepFactorAt >= 0);
     ASSERT_TRUE(prepFactorAt < decideAt);
+    const int debayerTypeAt = mainWindow.indexOf(QStringLiteral(
+        "honourScale.debayerType = m_pMlvObject ? doesMlvAlwaysUseAmaze( m_pMlvObject ) : 0;"));
+    ASSERT_TRUE(debayerTypeAt >= 0);
+    ASSERT_TRUE(debayerTypeAt < decideAt);
 }
 
 TEST(Debayered16HonourScaleWiring, Processed8ReducedPlanAndRunBlockIsUnchanged)
