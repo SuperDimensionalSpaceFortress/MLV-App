@@ -34,15 +34,15 @@ TEST(LookAssistDynamic, SampleScheduleRespectsIntervalEndpointsAndCap)
     ASSERT_EQ(42, single[0]);
 
     // 10-second 24 fps clip (frames 0..239): step = round(24 * 1.25) = 30
-    const std::vector<int> tenSec = lookAssistDynamicSampleFrames(0, 239, 24.0, cfg);
-    ASSERT_TRUE(tenSec.size() >= 2 && tenSec.size() <= static_cast<size_t>(cfg.maxKeyframes));
-    ASSERT_EQ(0, tenSec.front());
-    ASSERT_EQ(239, tenSec.back());
-    for (size_t i = 1; i < tenSec.size(); ++i)
+    const std::vector<int> mediumClip = lookAssistDynamicSampleFrames(0, 239, 24.0, cfg);
+    ASSERT_TRUE(mediumClip.size() >= 2 && mediumClip.size() <= static_cast<size_t>(cfg.maxKeyframes));
+    ASSERT_EQ(0, mediumClip.front());
+    ASSERT_EQ(239, mediumClip.back());
+    for (size_t i = 1; i < mediumClip.size(); ++i)
     {
-        ASSERT_TRUE(tenSec[i] > tenSec[i - 1]);
+        ASSERT_TRUE(mediumClip[i] > mediumClip[i - 1]);
     }
-    ASSERT_EQ(30, tenSec[1] - tenSec[0]);
+    ASSERT_EQ(30, mediumClip[1] - mediumClip[0]);
 
     // Very long clip (600 s @ 24 fps = 14400 frames): capped to cfg.maxKeyframes (48)
     const std::vector<int> longClip = lookAssistDynamicSampleFrames(100, 14499, 24.0, cfg);

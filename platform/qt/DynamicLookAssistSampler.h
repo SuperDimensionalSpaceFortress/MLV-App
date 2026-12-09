@@ -23,6 +23,7 @@
 #include <QPointer>
 #include <QString>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -120,7 +121,7 @@ public:
         std::unique_lock<std::mutex> lock( m_mutex );
         return m_idleCv.wait_for(
             lock,
-            std::chrono::milliseconds( timeoutMs > 0 ? timeoutMs : 0 ),
+            std::chrono::milliseconds( std::max( 0, timeoutMs ) ),
             [this]() { return !m_hasPending && !m_busy; } );
     }
 

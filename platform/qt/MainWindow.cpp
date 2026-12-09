@@ -10776,6 +10776,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         QSignalBlocker blocker( ui->checkBoxLookAssistEnable );
         ui->checkBoxLookAssistEnable->setChecked( false );
         m_lastLookAssistDiagnosticsValid = false;
+        m_lookAssistSafetyFallbackReceipts.clear();
         m_lookAssistApplied.clear();
         m_lookAssistFlavorOutcome.clear();
         ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): forced Off is a regrade, so the kept label is re-derived
@@ -23248,8 +23249,7 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
             rowReceipt->lookAssistGradeLanded(),
             rowWasNeverLoaded );
         const bool safetyFallbackLanded =
-            m_lookAssistFlavorOutcome.fellBack( rowReceipt )
-            || m_lookAssistSafetyFallbackReceipts.contains( rowReceipt );
+            m_lookAssistSafetyFallbackReceipts.contains( rowReceipt );
         const bool freezeLookAssist = export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
             baseFreezeLookAssist,
             rowReceipt->lookAssistEnabled(),
@@ -28929,6 +28929,9 @@ void MainWindow::on_actionResetReceipt_triggered()
     m_lookAssistAsyncTarget = nullptr;
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
+    m_dynamicLookAssistSampler.cancel();
+    clearDynamicPendingTrim();
+    m_lookAssistSafetyFallbackReceipts.remove( ACTIVE_RECEIPT );
     m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
     m_lookAssistFlavorOutcome.clear();
     updateLookLabel();
@@ -38416,6 +38419,7 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
 
     m_dynamicLookAssistSampler.cancel();
     clearDynamicPendingTrim();
+    m_lookAssistSafetyFallbackReceipts.remove( ACTIVE_RECEIPT );
     ACTIVE_RECEIPT->setLookAssistDynamic( checked );
     logInteractionEvent(
         QStringLiteral("look_assist.dynamic.toggle"),
