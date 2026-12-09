@@ -735,7 +735,7 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         llrpComputeStripesOn( mlvObject );
     }
 
-    /* ---- Raw black / white levels (shared canonical helper with Look Assist RevertBaseline) ---- */
+    /* ---- Raw black / white levels ---- (shared canonical helper with Look Assist RevertBaseline) */
     applyRawLevelsToRuntime( receipt, mlvObject, processingObject, false );
 
     /* ---- AgX tonemap ----
