@@ -1,4 +1,5 @@
 #include "BatchWorkerPool.h"
+#include "AppToggleSettings.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -192,6 +193,7 @@ QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment
                                                        const QString &pinnedReconDllSha256 )
 {
     QProcessEnvironment env = base;
+    app_toggle_settings::stripGuiManagedEnvVars( env );
     env.remove( QStringLiteral("MLVAPP_GPU_EXPORT") );
     env.remove( QStringLiteral("MLVAPP_GPU_EXPORT_TRUSTED") );
     env.remove( QStringLiteral("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256") );

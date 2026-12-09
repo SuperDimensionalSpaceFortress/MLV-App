@@ -792,6 +792,8 @@ private slots:
     void toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnotation();
     void toggleSettingsDialog_acceptPersistsAndRejectDiscards();
     void toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservingEnvOverride();
+    void toggleSettingsDialog_externalMaxThreadsAbove64NotClampedAndDisableCapLocksMaxThreads();
+    void toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorBanner();
 };
 
 namespace
@@ -6872,6 +6874,7 @@ app_toggle_settings::EnvLookup guiMapEnv( const QMap<QString, QByteArray> & vars
     env.get = [vars]( const char * name ) {
         return name ? vars.value( QString::fromLatin1( name ) ) : QByteArray();
     };
+    env.isProcessManaged = []( const char * ) { return false; };
     return env;
 }
 } // namespace
@@ -6917,6 +6920,13 @@ void GuiSmokeTest::toggleSettingsDialog_instantiatesAllGroupsAndReflectsDefaults
 void GuiSmokeTest::toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnotation()
 {
     ScopedGuiIsolatedSettings isolated;
+    {
+        // Save PlaybackBackend="cpu" so we prove the disabled combo displays the EFFECTIVE external
+        // backend ("cuda"), NOT the shadowed saved preference ("cpu").
+        auto setStore = automation_settings::openAppSettings();
+        app_toggle_settings::writeTokenSetting(
+            app_toggle_settings::ToggleId::PlaybackBackend, QStringLiteral( "cpu" ), *setStore );
+    }
     QMap<QString, QByteArray> vars;
     vars.insert( QStringLiteral( "MLVAPP_DISABLE_AVX2" ), QByteArrayLiteral( "1" ) );
     vars.insert( QStringLiteral( "MLVAPP_SWAP_INTERVAL" ), QByteArrayLiteral( "0" ) );
@@ -6945,6 +6955,11 @@ void GuiSmokeTest::toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnota
                   QStringLiteral( "Overridden by environment: MLVAPP_GPU_PLAYBACK_RECON=1" ) );
     verifyLocked( app_toggle_settings::ToggleId::RenderLookaheadFrames,
                   QStringLiteral( "Overridden by environment: MLVAPP_PLAYBACK_RENDER_LOOKAHEAD_FRAMES=3" ) );
+
+    QComboBox * backendCombo = qobject_cast<QComboBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackBackend ) );
+    QVERIFY( backendCombo );
+    QCOMPARE( backendCombo->currentData().toString(), QStringLiteral( "cuda" ) );
 
     QCheckBox * avxCheck = qobject_cast<QCheckBox *>(
         dialog.controlForToggle( app_toggle_settings::ToggleId::Avx2Enabled ) );
@@ -7030,9 +7045,8 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
         QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackMaxThreads, *setStore, emptyEnv ).effectiveInt, 4 );
     }
-    // Clean up any live managed env var written during accept
-    qunsetenv( "MLVAPP_PLAYBACK_MAX_THREADS" );
-    qunsetenv( "MLVAPP_PLAYBACK_MAX_THREADS_GUI_MANAGED" );
+    // Dialog must NEVER mutate process environment at runtime!
+    QVERIFY( !qEnvironmentVariableIsSet( "MLVAPP_PLAYBACK_MAX_THREADS" ) );
 }
 
 void GuiSmokeTest::toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservingEnvOverride()
@@ -7075,6 +7089,79 @@ void GuiSmokeTest::toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservin
     QVERIFY( avxCtrl && !avxCtrl->isEnabled() );
     QVERIFY( avxBanner && !avxBanner->isHidden() );
     QCOMPARE( avxBanner->text(), QStringLiteral( "Overridden by environment: MLVAPP_DISABLE_AVX2=1" ) );
+}
+
+void GuiSmokeTest::toggleSettingsDialog_externalMaxThreadsAbove64NotClampedAndDisableCapLocksMaxThreads()
+{
+    ScopedGuiIsolatedSettings isolated;
+
+    // 1. External MLVAPP_PLAYBACK_MAX_THREADS=128 displays 128 without clamping to 64.
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert( QStringLiteral( "MLVAPP_PLAYBACK_MAX_THREADS" ), QByteArrayLiteral( "128" ) );
+        const app_toggle_settings::EnvLookup env = guiMapEnv( vars );
+        ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &env );
+
+        QSpinBox * spin = qobject_cast<QSpinBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads ) );
+        QLabel * banner = dialog.envBannerForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads );
+        QVERIFY( spin && banner );
+        QVERIFY( !spin->isEnabled() );
+        QVERIFY( spin->maximum() >= 128 );
+        QCOMPARE( spin->value(), 128 );
+        QVERIFY( !banner->isHidden() );
+        QCOMPARE( banner->text(), QStringLiteral( "Overridden by environment: MLVAPP_PLAYBACK_MAX_THREADS=128" ) );
+    }
+
+    // 2. External MLVAPP_DISABLE_PLAYBACK_THREAD_CAP=1 also locks cpu.playback_max_threads.
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert( QStringLiteral( "MLVAPP_DISABLE_PLAYBACK_THREAD_CAP" ), QByteArrayLiteral( "1" ) );
+        const app_toggle_settings::EnvLookup env = guiMapEnv( vars );
+        ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &env );
+
+        QSpinBox * spin = qobject_cast<QSpinBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads ) );
+        QLabel * banner = dialog.envBannerForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads );
+        QVERIFY( spin && banner );
+        QVERIFY( !spin->isEnabled() );
+        QVERIFY( !banner->isHidden() );
+        QCOMPARE( banner->text(), QStringLiteral( "Overridden by environment: MLVAPP_DISABLE_PLAYBACK_THREAD_CAP=1" ) );
+    }
+}
+
+void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorBanner()
+{
+    ScopedGuiIsolatedSettings isolated;
+    const app_toggle_settings::EnvLookup emptyEnv = guiMapEnv( {} );
+
+    ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &emptyEnv );
+    QCheckBox * clockKickCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::GpuClockKick ) );
+    QDialogButtonBox * buttons = dialog.findChild<QDialogButtonBox *>( QStringLiteral( "toggleSettingsButtonBox" ) );
+    QLabel * errorBanner = dialog.saveErrorBanner();
+    QVERIFY( clockKickCheck && buttons && errorBanner );
+    QVERIFY( errorBanner->isHidden() );
+
+    clockKickCheck->setChecked( true );
+    QVERIFY( dialog.hasPendingChanges() );
+
+    dialog.setSimulateSaveFailureForTesting( true );
+    QPushButton * okBtn = buttons->button( QDialogButtonBox::Ok );
+    QVERIFY( okBtn );
+    okBtn->click();
+
+    // Dialog MUST stay open (not accepted), show the inline error banner, preserve pending edits, and not mutate QSettings.
+    QVERIFY( dialog.result() != QDialog::Accepted );
+    QVERIFY( !dialog.anyChangesApplied() );
+    QVERIFY( dialog.hasPendingChanges() );
+    QVERIFY( !errorBanner->isHidden() );
+    QVERIFY( !errorBanner->text().isEmpty() );
+
+    {
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+    }
 }
 
 int main(int argc, char ** argv)

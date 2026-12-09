@@ -19,6 +19,8 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 using namespace app_toggle_settings;
 
 namespace
@@ -43,6 +45,14 @@ QString envBannerStyle()
         "QLabel { color: #f0b849; background-color: rgba(240, 184, 73, 0.12); "
         "border: 1px solid rgba(240, 184, 73, 0.45); border-radius: 3px; "
         "padding: 2px 6px; font-size: 11px; }" );
+}
+
+QString errorBannerStyle()
+{
+    return QStringLiteral(
+        "QLabel { color: #ff8a80; background-color: rgba(255, 82, 82, 0.14); "
+        "border: 1px solid rgba(255, 82, 82, 0.55); border-radius: 3px; "
+        "padding: 4px 8px; font-size: 12px; }" );
 }
 
 QString descriptionStyle()
@@ -116,6 +126,13 @@ void ToggleSettingsDialog::buildUi()
     m_pendingEffectLabel->setWordWrap( true );
     rootLayout->addWidget( m_pendingEffectLabel );
 
+    m_saveErrorBanner = new QLabel( this );
+    m_saveErrorBanner->setObjectName( QStringLiteral( "labelSaveErrorBanner" ) );
+    m_saveErrorBanner->setWordWrap( true );
+    m_saveErrorBanner->setStyleSheet( errorBannerStyle() );
+    m_saveErrorBanner->setVisible( false );
+    rootLayout->addWidget( m_saveErrorBanner );
+
     m_buttonBox = new QDialogButtonBox(
         QDialogButtonBox::RestoreDefaults | QDialogButtonBox::Ok
             | QDialogButtonBox::Apply | QDialogButtonBox::Cancel,
@@ -137,7 +154,10 @@ void ToggleSettingsDialog::buildUi()
     {
         if( hasPendingChanges() || m_pendingResetToDefaults )
         {
-            applyPendingChanges();
+            if( !applyPendingChanges() )
+            {
+                return; // Keep dialog open with error banner visible on persistence failure.
+            }
         }
         accept();
     } );
@@ -187,7 +207,11 @@ QWidget * ToggleSettingsDialog::buildGroupTab( ToggleGroup group )
             cb->setToolTip( tip );
             connect( cb, &QCheckBox::toggled, this, [this]( bool )
             {
-                if( !m_populating ) updatePendingStatusLabel();
+                if( !m_populating )
+                {
+                    clearSaveError();
+                    updatePendingStatusLabel();
+                }
             } );
             headerRow->addWidget( cb, 1 );
             row.checkBox = cb;
@@ -207,7 +231,11 @@ QWidget * ToggleSettingsDialog::buildGroupTab( ToggleGroup group )
             }
             connect( combo, QOverload<int>::of( &QComboBox::currentIndexChanged ), this, [this]( int )
             {
-                if( !m_populating ) updatePendingStatusLabel();
+                if( !m_populating )
+                {
+                    clearSaveError();
+                    updatePendingStatusLabel();
+                }
             } );
             headerRow->addWidget( title );
             headerRow->addWidget( combo, 1 );
@@ -228,7 +256,11 @@ QWidget * ToggleSettingsDialog::buildGroupTab( ToggleGroup group )
             }
             connect( spin, QOverload<int>::of( &QSpinBox::valueChanged ), this, [this]( int )
             {
-                if( !m_populating ) updatePendingStatusLabel();
+                if( !m_populating )
+                {
+                    clearSaveError();
+                    updatePendingStatusLabel();
+                }
             } );
             headerRow->addWidget( title, 1 );
             headerRow->addWidget( spin );
@@ -277,7 +309,6 @@ void ToggleSettingsDialog::populateFromSettings()
         const ToggleDescriptor & d = descriptor( row.id );
         row.resolved = resolve( row.id, settings, env );
 
-        // Update PlaybackBackend combo item texts/enabled flags if a startup probe was provided.
         if( row.id == ToggleId::PlaybackBackend && row.comboBox && m_hasBackendProbe )
         {
             const playback_backend::Backend stored =
@@ -297,6 +328,14 @@ void ToggleSettingsDialog::populateFromSettings()
                     }
                 }
             }
+        }
+
+        if( row.spinBox )
+        {
+            const int effectiveMax = row.resolved.isOverriddenByEnv
+                ? std::max( d.maxInt, row.resolved.effectiveInt )
+                : d.maxInt;
+            row.spinBox->setRange( d.minInt, effectiveMax );
         }
 
         QVariant uiVal;
@@ -397,6 +436,20 @@ bool ToggleSettingsDialog::hasPendingRestartRequiredChanges() const
     return false;
 }
 
+void ToggleSettingsDialog::showSaveError( const QString & message )
+{
+    if( !m_saveErrorBanner ) return;
+    m_saveErrorBanner->setText( message );
+    m_saveErrorBanner->setVisible( true );
+}
+
+void ToggleSettingsDialog::clearSaveError()
+{
+    if( !m_saveErrorBanner ) return;
+    m_saveErrorBanner->clear();
+    m_saveErrorBanner->setVisible( false );
+}
+
 void ToggleSettingsDialog::updatePendingStatusLabel()
 {
     if( !m_pendingEffectLabel ) return;
@@ -404,7 +457,6 @@ void ToggleSettingsDialog::updatePendingStatusLabel()
     int envOverrideCount = 0;
     bool anyChanged = false;
     bool anyRestart = false;
-    bool anyNextPlayback = false;
     bool anyImmediate = false;
 
     for( int i = 0; i < m_rows.size(); ++i )
@@ -420,8 +472,7 @@ void ToggleSettingsDialog::updatePendingStatusLabel()
             anyChanged = true;
             const ApplyTiming timing = descriptor( row.id ).timing;
             if( timing == ApplyTiming::RestartRequired ) anyRestart = true;
-            else if( timing == ApplyTiming::Immediate ) anyImmediate = true;
-            else anyNextPlayback = true;
+            else anyImmediate = true;
         }
     }
 
@@ -441,14 +492,6 @@ void ToggleSettingsDialog::updatePendingStatusLabel()
     {
         msg = tr( "Pending changes include settings marked 'Requires restart'; restart MLVApp after saving for those changes to take effect." );
     }
-    else if( anyNextPlayback && anyImmediate )
-    {
-        msg = tr( "Pending changes will take effect immediately or on the next playback / fullscreen transition (no restart required)." );
-    }
-    else if( anyNextPlayback )
-    {
-        msg = tr( "Pending changes will take effect on the next playback / fullscreen transition (no restart required)." );
-    }
     else if( anyImmediate )
     {
         msg = tr( "Pending changes will take effect immediately (no restart required)." );
@@ -462,6 +505,7 @@ void ToggleSettingsDialog::updatePendingStatusLabel()
 
 void ToggleSettingsDialog::resetControlsToDefaults()
 {
+    clearSaveError();
     m_populating = true;
     for( int i = 0; i < m_rows.size(); ++i )
     {
@@ -476,6 +520,13 @@ void ToggleSettingsDialog::resetControlsToDefaults()
 
 bool ToggleSettingsDialog::applyPendingChanges()
 {
+    clearSaveError();
+    if( m_simulateSaveFailureForTesting )
+    {
+        showSaveError( tr( "Could not save toggle settings: the settings store refused the write. Your changes were not saved." ) );
+        return false;
+    }
+
     auto setStore = automation_settings::openAppSettings();
     QSettings & settings = *setStore;
 
@@ -485,9 +536,11 @@ bool ToggleSettingsDialog::applyPendingChanges()
 
     if( hadReset )
     {
-        // Clear every stored toggle key so shipping defaults are restored cleanly,
-        // while preserving any non-default edits made after clicking Reset.
-        resetAllToDefaults( settings );
+        if( !resetAllToDefaults( settings ) )
+        {
+            showSaveError( tr( "Could not reset toggle settings: the settings store refused the write. Your changes were not saved." ) );
+            return false;
+        }
         anyWritten = true;
     }
 
@@ -506,8 +559,6 @@ bool ToggleSettingsDialog::applyPendingChanges()
             anyRestart = true;
         }
 
-        // After Reset, keys are already removed so only write controls edited away from default;
-        // otherwise write every control whose value changed.
         if( ( hadReset && differsFromDefault ) || ( !hadReset && changed ) )
         {
             bool ok = true;
@@ -523,14 +574,18 @@ bool ToggleSettingsDialog::applyPendingChanges()
             {
                 ok = writeIntSetting( row.id, current.toInt(), settings );
             }
-            if( !ok ) return false;
+            if( !ok )
+            {
+                showSaveError( tr( "Could not save '%1': the settings store refused the write." )
+                                   .arg( tr( d.label ) ) );
+                return false;
+            }
             anyWritten = true;
         }
     }
 
     if( anyWritten )
     {
-        applyLiveEnvironmentOverridesFromSettings( settings );
         m_anyChangesApplied = true;
         if( anyRestart ) m_anyRestartRequiredApplied = true;
         populateFromSettings();

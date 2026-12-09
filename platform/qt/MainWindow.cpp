@@ -14706,8 +14706,6 @@ void MainWindow::showToggleSettingsDialog( void )
 
 void MainWindow::applyToggleSettingsToMainWindow( bool anyRestartRequired )
 {
-    app_toggle_settings::applyLiveEnvironmentOverridesFromSettings();
-
     if( ui->actionPlaybackVSync )
     {
         QSignalBlocker block( ui->actionPlaybackVSync );

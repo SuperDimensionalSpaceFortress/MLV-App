@@ -5,7 +5,7 @@
  *
  * Pure (QtCore only) and C++14/Qt5 + C++17/Qt6 compatible so console_tests,
  * gui_tests, and MLVApp all compile and test the exact same descriptor table,
- * precedence resolver, and QSettings/environment bridge.
+ * precedence resolver, and startup QSettings-to-environment bridge.
  *
  * Precedence (strict):
  *   1. Valid external MLVAPP_* environment variable (always wins; never overwritten)
@@ -14,12 +14,19 @@
  *      Playback/AutoHideEditPanelDuringPlayback, Playback/ConformEnabled)
  *   3. Shipping default (never altered)
  *
- * For env-driven runtime consumers (including C kernels and startup-cached flags),
- * applyStartupEnvironmentFromSettings() / applyLiveEnvironmentOverridesFromSettings()
- * bridge non-default QSettings values into the exact MLVAPP_* variables those
- * consumers read, paired with <VAR>_GUI_MANAGED=1 markers so GUI-applied values
- * are never misreported as external environment overrides (mirroring
- * CrashForensics.cpp and PlaybackBackendPolicy.h).
+ * Thread-safety & child-process isolation:
+ *   - Process environment mutation (qputenv / qunsetenv) happens ONLY ONCE at
+ *     startup in applyStartupEnvironmentFromSettings(), before any worker
+ *     threads, QApplication, or MainWindow exist. No post-startup code ever
+ *     mutates the process environment.
+ *   - Variables written by THIS process at startup are tracked in an in-process
+ *     registry (never by trusting an inherited *_GUI_MANAGED env var from a
+ *     parent process). Pre-existing external environment variables are NEVER
+ *     overwritten, even if their text does not parse as a known token.
+ *   - stripGuiManagedEnvVars(QProcessEnvironment &) removes this process's
+ *     startup-bridged variables when spawning child processes (e.g. --batch
+ *     workers in BatchWorkerPool) so GUI playback toggles never leak into
+ *     batch exports.
  */
 
 #ifndef APPTOGGLESETTINGS_H
@@ -41,6 +48,8 @@
 
 #include <QByteArray>
 #include <QMetaType>
+#include <QProcessEnvironment>
+#include <QSet>
 #include <QSettings>
 #include <QString>
 #include <QVariant>
@@ -48,6 +57,7 @@
 
 #include <cstring>
 #include <functional>
+#include <mutex>
 
 namespace app_toggle_settings
 {
@@ -86,9 +96,7 @@ enum class ValueKind
 enum class ApplyTiming
 {
     Immediate = 0,
-    NextPlayback = 1,
-    NextFullscreen = 2,
-    RestartRequired = 3
+    RestartRequired = 1
 };
 
 inline const char * applyTimingLabel( ApplyTiming timing )
@@ -97,10 +105,6 @@ inline const char * applyTimingLabel( ApplyTiming timing )
     {
     case ApplyTiming::Immediate:
         return "Immediate";
-    case ApplyTiming::NextPlayback:
-        return "Next playback";
-    case ApplyTiming::NextFullscreen:
-        return "Next fullscreen";
     case ApplyTiming::RestartRequired:
         return "Requires restart";
     }
@@ -192,7 +196,7 @@ struct ToggleDescriptor
     int optionCount;
     bool envInverted;
     bool managedEnvAtStartup;
-    bool managedEnvLive;
+    bool envOverrideAutomationOnly;
 };
 
 constexpr ToggleDescriptor kDescriptors[] = {
@@ -370,7 +374,8 @@ constexpr ToggleDescriptor kDescriptors[] = {
         "Scopes during playback",
         "Choose whether visible scopes pause during playback (keeping GPU zero-readback active), update "
         "throttled, or update on every presented frame. Shares Playback/ScopesDuringPlayback. "
-        "Env override (automation runs): MLVAPP_PLAYBACK_SCOPES_DURING_PLAYBACK.",
+        "Env override: MLVAPP_PLAYBACK_SCOPES_DURING_PLAYBACK (automation runs only; ignored in ordinary "
+        "GUI sessions per PSO-01 so the saved setting wins).",
         "Playback/ScopesDuringPlayback",
         "MLVAPP_PLAYBACK_SCOPES_DURING_PLAYBACK",
         nullptr,
@@ -385,7 +390,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         kScopesOptionCount,
         false,
         false,
-        false
+        true
     },
     {
         ToggleId::AutoHideEditPanel,
@@ -394,7 +399,8 @@ constexpr ToggleDescriptor kDescriptors[] = {
         "Auto-hide edit panel during playback",
         "Automatically hide the Edit panel during windowed playback and restore it on stop. "
         "Shares Playback/AutoHideEditPanelDuringPlayback. "
-        "Env override (automation runs): MLVAPP_PLAYBACK_AUTOHIDE_EDIT_PANEL.",
+        "Env override: MLVAPP_PLAYBACK_AUTOHIDE_EDIT_PANEL (automation runs only; ignored in ordinary "
+        "GUI sessions so the saved setting wins).",
         "Playback/AutoHideEditPanelDuringPlayback",
         "MLVAPP_PLAYBACK_AUTOHIDE_EDIT_PANEL",
         nullptr,
@@ -409,7 +415,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         0,
         false,
         false,
-        false
+        true
     },
     {
         ToggleId::GpuWindowPaintPerSubmit,
@@ -417,7 +423,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         ToggleGroup::DisplayPresentation,
         "GPU window paint-per-submit",
         "Paint each submitted GPU playback frame promptly instead of coalescing behind Qt update timers. "
-        "Env override: MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT (1/0).",
+        "Env override: MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT (0 disables; any other set value enables).",
         "Playback/GpuWindowPaintPerSubmit",
         "MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT",
         nullptr,
@@ -445,7 +451,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         windows_fullscreen_border::kEnvVarName,
         nullptr,
         ValueKind::Bool,
-        ApplyTiming::NextFullscreen,
+        ApplyTiming::RestartRequired,
         windows_fullscreen_border::kDefaultEnabled,
         1,
         0,
@@ -455,7 +461,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         0,
         false,
         true,
-        true
+        false
     },
     {
         ToggleId::HqPlaybackDownscale,
@@ -463,12 +469,12 @@ constexpr ToggleDescriptor kDescriptors[] = {
         ToggleGroup::DisplayPresentation,
         "High-quality CPU playback downscale (anti-moire)",
         "Use wide-support Lanczos/AVIR downscaling when reducing full-resolution CPU frames to fit the viewer. "
-        "Env override: MLVAPP_DISABLE_PLAYBACK_HQ_DOWNSCALE (1 disables).",
+        "Env override: MLVAPP_DISABLE_PLAYBACK_HQ_DOWNSCALE (0 keeps enabled; any other set value disables).",
         "Playback/HqDownscale",
         "MLVAPP_DISABLE_PLAYBACK_HQ_DOWNSCALE",
         nullptr,
         ValueKind::Bool,
-        ApplyTiming::Immediate,
+        ApplyTiming::RestartRequired,
         true,
         1,
         0,
@@ -478,7 +484,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         0,
         true,
         true,
-        true
+        false
     },
 
     // --- Group 3: Playback Pipeline, Preroll & Audio ---
@@ -512,12 +518,12 @@ constexpr ToggleDescriptor kDescriptors[] = {
         ToggleGroup::PlaybackPipelineAudio,
         "Play-start frame preroll",
         "Pre-buffer the initial playback frames at Play start for smoother ramp-up. "
-        "Env override: MLVAPP_DISABLE_PLAY_START_PREROLL (1 disables).",
+        "Env override: MLVAPP_DISABLE_PLAY_START_PREROLL (0/false keeps enabled; any other non-empty value disables).",
         "Playback/PlayStartPreroll",
         "MLVAPP_DISABLE_PLAY_START_PREROLL",
         nullptr,
         ValueKind::Bool,
-        ApplyTiming::NextPlayback,
+        ApplyTiming::RestartRequired,
         true,
         1,
         0,
@@ -527,7 +533,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         0,
         true,
         true,
-        true
+        false
     },
     {
         ToggleId::RawUint16Prefetch,
@@ -535,7 +541,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         ToggleGroup::PlaybackPipelineAudio,
         "Raw frame read-ahead prefetch",
         "Decode upcoming compressed raw frames ahead of playback on background prefetch workers. "
-        "Env override: MLVAPP_DISABLE_RAW_UINT16_PREFETCH (1 disables).",
+        "Env override: MLVAPP_DISABLE_RAW_UINT16_PREFETCH (1/true/yes/on disables).",
         "Playback/RawUint16Prefetch",
         "MLVAPP_DISABLE_RAW_UINT16_PREFETCH",
         nullptr,
@@ -606,7 +612,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         ToggleGroup::PlaybackPipelineAudio,
         "Asynchronous audio start thread",
         "Prepare and start audio playback on a dedicated worker thread so Play start does not stall the UI. "
-        "Env override: MLVAPP_PLAYBACK_AUDIO_SYNC_LEGACY (1 disables).",
+        "Env override: MLVAPP_PLAYBACK_AUDIO_SYNC_LEGACY (1/true/on/yes disables).",
         "Playback/AsyncAudioStart",
         "MLVAPP_PLAYBACK_AUDIO_SYNC_LEGACY",
         nullptr,
@@ -631,7 +637,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         ToggleGroup::CpuSimdThreading,
         "AVX2 / FMA SIMD CPU acceleration",
         "Use AVX2+FMA vectorized kernels for debayer, dual-ISO, downsample, and raw processing when supported by the CPU. "
-        "Env override: MLVAPP_DISABLE_AVX2 (1 disables).",
+        "Env override: MLVAPP_DISABLE_AVX2 (1/true/yes/on disables).",
         "Performance/Avx2Enabled",
         "MLVAPP_DISABLE_AVX2",
         nullptr,
@@ -654,12 +660,12 @@ constexpr ToggleDescriptor kDescriptors[] = {
         ToggleGroup::CpuSimdThreading,
         "Cap playback worker threads",
         "Limit automatic playback worker thread count (default cap 16) to avoid CPU oversubscription on high-core hosts. "
-        "Env override: MLVAPP_DISABLE_PLAYBACK_THREAD_CAP (1 disables).",
+        "Env override: MLVAPP_DISABLE_PLAYBACK_THREAD_CAP (1/true/yes/on disables).",
         "Performance/PlaybackThreadCapEnabled",
         "MLVAPP_DISABLE_PLAYBACK_THREAD_CAP",
         nullptr,
         ValueKind::Bool,
-        ApplyTiming::NextPlayback,
+        ApplyTiming::RestartRequired,
         true,
         1,
         0,
@@ -669,7 +675,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         0,
         true,
         true,
-        true
+        false
     },
     {
         ToggleId::PlaybackMaxThreads,
@@ -677,12 +683,13 @@ constexpr ToggleDescriptor kDescriptors[] = {
         ToggleGroup::CpuSimdThreading,
         "Max playback worker threads",
         "Maximum CPU worker threads used during playback when the thread cap is enabled (0 = Auto, up to 16). "
-        "Env override: MLVAPP_PLAYBACK_MAX_THREADS.",
+        "Env override: MLVAPP_PLAYBACK_MAX_THREADS (also overridden by MLVAPP_DISABLE_PLAYBACK_THREAD_CAP=1, "
+        "MLVAPP_FORCE_THREADS, or MLVAPP_FORCE_SINGLETHREAD).",
         "Performance/PlaybackMaxThreads",
         "MLVAPP_PLAYBACK_MAX_THREADS",
         nullptr,
         ValueKind::Int,
-        ApplyTiming::NextPlayback,
+        ApplyTiming::RestartRequired,
         false,
         0,
         0,
@@ -692,7 +699,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         0,
         false,
         true,
-        true
+        false
     },
 };
 
@@ -713,10 +720,81 @@ inline const ToggleDescriptor & descriptor( ToggleId id )
     return kDescriptors[0];
 }
 
+namespace detail
+{
+
+struct ProcessManagedEnvRegistry
+{
+    std::mutex mutex;
+    QSet<QString> names;
+};
+
+/* Heap-allocated and never destroyed (mirroring GpuFieldTelemetry.cpp) so
+ * shutdown never hits static-destruction ordering issues. */
+inline ProcessManagedEnvRegistry & managedRegistry()
+{
+    static ProcessManagedEnvRegistry * reg = new ProcessManagedEnvRegistry();
+    return *reg;
+}
+
+inline void recordProcessManagedEnv( const char * envName )
+{
+    if( !envName || !*envName ) return;
+    ProcessManagedEnvRegistry & reg = managedRegistry();
+    std::lock_guard<std::mutex> lock( reg.mutex );
+    reg.names.insert( QString::fromLatin1( envName ) );
+}
+
+inline void removeProcessManagedEnv( const char * envName )
+{
+    if( !envName || !*envName ) return;
+    ProcessManagedEnvRegistry & reg = managedRegistry();
+    std::lock_guard<std::mutex> lock( reg.mutex );
+    reg.names.remove( QString::fromLatin1( envName ) );
+}
+
+} // namespace detail
+
+/*! \brief True iff THIS process wrote \a envName during applyStartupEnvironmentFromSettings().
+ *  Never trusts an inherited *_GUI_MANAGED env var from a parent process. */
+inline bool isProcessManagedEnv( const char * envName )
+{
+    if( !envName || !*envName ) return false;
+    detail::ProcessManagedEnvRegistry & reg = detail::managedRegistry();
+    std::lock_guard<std::mutex> lock( reg.mutex );
+    return reg.names.contains( QString::fromLatin1( envName ) );
+}
+
+/*! \brief Strips every startup-bridged toggle variable that THIS process wrote
+ *  from \a env before spawning a child process (e.g. BatchWorkerPool --batch).
+ *  External user environment variables are untouched. */
+inline void stripGuiManagedEnvVars( QProcessEnvironment & env )
+{
+    QSet<QString> snapshot;
+    {
+        detail::ProcessManagedEnvRegistry & reg = detail::managedRegistry();
+        std::lock_guard<std::mutex> lock( reg.mutex );
+        snapshot = reg.names;
+    }
+    for( QSet<QString>::const_iterator it = snapshot.constBegin(); it != snapshot.constEnd(); ++it )
+    {
+        env.remove( *it );
+    }
+}
+
+/*! \brief Test-only: clears the in-process managed-env registry. */
+inline void resetProcessManagedEnvRegistryForTesting()
+{
+    detail::ProcessManagedEnvRegistry & reg = detail::managedRegistry();
+    std::lock_guard<std::mutex> lock( reg.mutex );
+    reg.names.clear();
+}
+
 struct EnvLookup
 {
     std::function<bool( const char * )> isSet;
     std::function<QByteArray( const char * )> get;
+    std::function<bool( const char * )> isProcessManaged;
     bool automationIsolated = false;
 };
 
@@ -725,27 +803,25 @@ inline EnvLookup processEnvLookup()
     EnvLookup env;
     env.isSet = []( const char * name ) { return qEnvironmentVariableIsSet( name ); };
     env.get = []( const char * name ) { return qgetenv( name ); };
+    env.isProcessManaged = []( const char * name ) { return isProcessManagedEnv( name ); };
     env.automationIsolated = automation_settings::isolated();
     return env;
 }
 
-inline QByteArray guiManagedMarkerName( const char * envName )
-{
-    return QByteArray( envName ) + QByteArrayLiteral( "_GUI_MANAGED" );
-}
-
-inline bool isGuiManagedEnv( const char * envName, const EnvLookup & env )
+inline bool isManagedByThisProcess( const char * envName, const EnvLookup & env )
 {
     if( !envName || !*envName ) return false;
-    const QByteArray marker = guiManagedMarkerName( envName );
-    return playback_backend::guiManagedMarkerSet( env.get( marker.constData() ) );
+    return env.isProcessManaged ? env.isProcessManaged( envName ) : false;
 }
 
+/*! \brief Reads \a envName iff it is externally set (not written by THIS process's
+ *  startup bridge). Never ignores an env var merely because an inherited
+ *  *_GUI_MANAGED marker happens to be set in the environment. */
 inline bool readExternalEnv( const char * envName, const EnvLookup & env, QByteArray * outRaw )
 {
     if( !envName || !*envName ) return false;
     if( !env.isSet || !env.isSet( envName ) ) return false;
-    if( isGuiManagedEnv( envName, env ) ) return false;
+    if( isManagedByThisProcess( envName, env ) ) return false;
     if( outRaw ) *outRaw = env.get( envName );
     return true;
 }
@@ -808,28 +884,101 @@ inline bool parseForceThreadsExternal( const EnvLookup & env, int * outThreads, 
     return true;
 }
 
-/*! \brief Finds the first external GPU env var active under PlaybackBackendPolicy's exact rules. */
-inline bool findExternalPlaybackBackendEnv( const EnvLookup & env, QString * outVarName, QString * outRawValue )
+/*! \brief Exact parity with PlaybackBackendPolicy.h externalGpuEnvPresent + derives
+ *  the effective backend token ("cuda" vs "cpu") requested by the external GPU env
+ *  so the disabled UI combo shows the effective backend rather than the shadowed
+ *  saved setting. */
+inline bool findExternalPlaybackBackendEnv( const EnvLookup & env,
+                                            QString * outVarName,
+                                            QString * outRawValue,
+                                            playback_backend::Backend * outEffectiveBackend )
 {
+    bool found = false;
+    bool anyRequestsCuda = false;
+    bool anyExplicitCpu = false;
+
+    auto isBackendGuiManaged = [&env]( const char * name ) -> bool
+    {
+        if( !playback_backend::guiManagesName( name ) ) return false;
+        const QByteArray marker = playback_backend::guiManagedMarker( name );
+        return playback_backend::guiManagedMarkerSet( env.get( marker.constData() ) );
+    };
+
     for( const char * name : playback_backend::kExternalGpuRequestEnvNames )
     {
         const QByteArray raw = env.get( name );
         if( raw.isEmpty() ) continue;
-        if( !playback_backend::guiManagesName( name ) || !isGuiManagedEnv( name, env ) )
+        if( isBackendGuiManaged( name ) ) continue;
+        if( !found )
         {
+            found = true;
             if( outVarName ) *outVarName = QString::fromLatin1( name );
             if( outRawValue ) *outRawValue = QString::fromLocal8Bit( raw );
-            return true;
+        }
+        const QByteArray folded = raw.trimmed().toLower();
+        if( std::strcmp( name, "MLVAPP_GPU_PLAYBACK_RECON_BACKEND" ) == 0 )
+        {
+            if( folded == QByteArrayLiteral( "cpu" ) || folded == QByteArrayLiteral( "none" )
+             || folded == QByteArrayLiteral( "0" ) || folded == QByteArrayLiteral( "off" ) )
+            {
+                anyExplicitCpu = true;
+            }
+            else
+            {
+                anyRequestsCuda = true;
+            }
+        }
+        else if( folded == QByteArrayLiteral( "0" ) || folded == QByteArrayLiteral( "false" )
+              || folded == QByteArrayLiteral( "off" ) || folded == QByteArrayLiteral( "no" ) )
+        {
+            anyExplicitCpu = true;
+        }
+        else
+        {
+            anyRequestsCuda = true;
         }
     }
+
     const QByteArray gpuExportRaw = env.get( playback_backend::kRawWorkerGpuSwitchEnvName );
     if( playback_backend::llrawprocEnvTruthy( gpuExportRaw ) )
     {
-        if( outVarName ) *outVarName = QString::fromLatin1( playback_backend::kRawWorkerGpuSwitchEnvName );
-        if( outRawValue ) *outRawValue = QString::fromLocal8Bit( gpuExportRaw );
-        return true;
+        if( !found )
+        {
+            found = true;
+            if( outVarName ) *outVarName = QString::fromLatin1( playback_backend::kRawWorkerGpuSwitchEnvName );
+            if( outRawValue ) *outRawValue = QString::fromLocal8Bit( gpuExportRaw );
+        }
+        anyRequestsCuda = true;
     }
-    return false;
+
+    if( found && outEffectiveBackend )
+    {
+        if( anyRequestsCuda ) *outEffectiveBackend = playback_backend::Backend::Cuda;
+        else if( anyExplicitCpu ) *outEffectiveBackend = playback_backend::Backend::Cpu;
+        else *outEffectiveBackend = playback_backend::Backend::Auto;
+    }
+    return found;
+}
+
+/*! \brief Exact parser matching debayer.c / raw_processing.c / playback_downsample.c / dualiso.c
+ *  for MLVAPP_DISABLE_AVX2: returns 1 when disabled, 0 when explicitly off, -1 when empty/unrecognized. */
+inline int parseAvx2DisableEnv( const QByteArray & raw )
+{
+    if( raw.isEmpty() ) return -1;
+    const char * v = raw.constData();
+    if( std::strcmp( v, "1" ) == 0 || std::strcmp( v, "true" ) == 0
+     || std::strcmp( v, "TRUE" ) == 0 || std::strcmp( v, "True" ) == 0
+     || std::strcmp( v, "yes" ) == 0 || std::strcmp( v, "on" ) == 0 )
+    {
+        return 1;
+    }
+    const QByteArray trimmed = raw.trimmed().toLower();
+    if( trimmed.isEmpty() ) return -1;
+    if( trimmed == "0" || trimmed == "false" || trimmed == "no" || trimmed == "off" )
+    {
+        return 0;
+    }
+    return -1;
 }
 
 struct ResolvedToggle
@@ -958,11 +1107,14 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
     {
         QString envName;
         QString envVal;
-        if( findExternalPlaybackBackendEnv( env, &envName, &envVal ) )
+        playback_backend::Backend effective = playback_backend::Backend::Auto;
+        if( findExternalPlaybackBackendEnv( env, &envName, &envVal, &effective ) )
         {
             r.isOverriddenByEnv = true;
             r.overridingEnvVar = envName;
             r.overridingEnvRawValue = envVal;
+            r.effectiveInt = static_cast<int>( effective );
+            r.effectiveToken = QString::fromLatin1( playback_backend::token( effective ) );
         }
         return r;
     }
@@ -1051,13 +1203,84 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
         }
         return r;
     }
+    case ToggleId::GpuFieldTelemetry:
+    {
+        // Exact parity with GpuFieldTelemetryCore::parseEnabled(): empty/unset keeps default;
+        // 0/off/false/no disables; any other non-empty string enables.
+        QByteArray raw;
+        if( readExternalEnv( d.primaryEnvVar, env, &raw ) && !raw.trimmed().isEmpty() )
+        {
+            r.isOverriddenByEnv = true;
+            r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
+            r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
+            r.effectiveBool = GpuFieldTelemetryCore::parseEnabled( raw.constData() );
+            r.effectiveInt = r.effectiveBool ? 1 : 0;
+        }
+        return r;
+    }
     case ToggleId::GpuWindowPaintPerSubmit:
     {
+        // Exact parity with GpuDisplayWindow.cpp:118: unset -> default ON;
+        // literal "0" -> OFF; any other set value -> ON.
         QByteArray raw;
         if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
-            const playback_env_flag::Value parsed = playback_env_flag::parse( raw.constData() );
-            if( raw == QByteArrayLiteral( "0" ) )
+            r.isOverriddenByEnv = true;
+            r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
+            r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
+            r.effectiveBool = ( raw != QByteArrayLiteral( "0" ) );
+            r.effectiveInt = r.effectiveBool ? 1 : 0;
+        }
+        return r;
+    }
+    case ToggleId::HqPlaybackDownscale:
+    {
+        // Exact parity with MainWindow.cpp:5467: unset -> default ON;
+        // set to trimmed "0" -> ON; any other set value (including "", "false", "off", "1") -> OFF.
+        QByteArray raw;
+        if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
+        {
+            const bool disabled = ( raw.trimmed() != QByteArrayLiteral( "0" ) );
+            r.isOverriddenByEnv = true;
+            r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
+            r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
+            r.effectiveBool = !disabled;
+            r.effectiveInt = r.effectiveBool ? 1 : 0;
+        }
+        return r;
+    }
+    case ToggleId::PlayStartPreroll:
+    {
+        // Exact parity with MainWindow.cpp:2267: empty/whitespace -> not disabled (falls back);
+        // trimmed "0" or case-insensitive "false" -> ON; any other non-empty value (including
+        // "off", "no", "1", "true") -> OFF.
+        QByteArray raw;
+        if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
+        {
+            const QString trimmed = QString::fromLocal8Bit( raw ).trimmed();
+            if( !trimmed.isEmpty() )
+            {
+                const bool disabled = ( trimmed != QLatin1String( "0" )
+                    && trimmed.compare( QLatin1String( "false" ), Qt::CaseInsensitive ) != 0 );
+                r.isOverriddenByEnv = true;
+                r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
+                r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
+                r.effectiveBool = !disabled;
+                r.effectiveInt = r.effectiveBool ? 1 : 0;
+            }
+        }
+        return r;
+    }
+    case ToggleId::RawUint16Prefetch:
+    {
+        // Exact parity with video_mlv.c:257 (mlv_env_value_is_truthy):
+        // "1"/case-insensitive "true"/"yes"/"on" disables; "0"/"false"/"no"/"off" keeps enabled;
+        // empty/unrecognized falls back cleanly.
+        QByteArray raw;
+        if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
+        {
+            const QByteArray lower = raw.toLower();
+            if( lower == "1" || lower == "true" || lower == "yes" || lower == "on" )
             {
                 r.isOverriddenByEnv = true;
                 r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
@@ -1065,13 +1288,30 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
                 r.effectiveBool = false;
                 r.effectiveInt = 0;
             }
-            else if( parsed == playback_env_flag::Value::On )
+            else if( lower == "0" || lower == "false" || lower == "no" || lower == "off" )
             {
                 r.isOverriddenByEnv = true;
                 r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
                 r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
                 r.effectiveBool = true;
                 r.effectiveInt = 1;
+            }
+        }
+        return r;
+    }
+    case ToggleId::Avx2Enabled:
+    {
+        QByteArray raw;
+        if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
+        {
+            const int parsed = parseAvx2DisableEnv( raw );
+            if( parsed >= 0 )
+            {
+                r.isOverriddenByEnv = true;
+                r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
+                r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
+                r.effectiveBool = ( parsed == 0 );
+                r.effectiveInt = r.effectiveBool ? 1 : 0;
             }
         }
         return r;
@@ -1125,11 +1365,11 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
             const playback_env_flag::Value parsed = playback_env_flag::parse( raw.constData() );
             if( parsed == playback_env_flag::Value::On || parsed == playback_env_flag::Value::Off )
             {
-                const bool envBool = ( parsed == playback_env_flag::Value::On );
+                const bool disabled = mlvappEnvFlagEnabled( raw );
                 r.isOverriddenByEnv = true;
                 r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
                 r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
-                r.effectiveBool = d.envInverted ? !envBool : envBool;
+                r.effectiveBool = !disabled;
                 r.effectiveInt = r.effectiveBool ? 1 : 0;
             }
         }
@@ -1152,7 +1392,17 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
             r.isOverriddenByEnv = true;
             r.overridingEnvVar = QStringLiteral( "MLVAPP_FORCE_THREADS" );
             r.overridingEnvRawValue = forceRaw;
-            r.effectiveInt = qBound( 1, forcedThreads, d.maxInt );
+            r.effectiveInt = forcedThreads; // unclamped: preserve exact external thread count
+            return r;
+        }
+        QByteArray disableCapRaw;
+        if( readExternalEnv( "MLVAPP_DISABLE_PLAYBACK_THREAD_CAP", env, &disableCapRaw )
+         && mlvappEnvFlagEnabled( disableCapRaw ) )
+        {
+            r.isOverriddenByEnv = true;
+            r.overridingEnvVar = QStringLiteral( "MLVAPP_DISABLE_PLAYBACK_THREAD_CAP" );
+            r.overridingEnvRawValue = QString::fromLocal8Bit( disableCapRaw );
+            r.effectiveInt = 0;
             return r;
         }
         QByteArray raw;
@@ -1165,13 +1415,15 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
                 r.isOverriddenByEnv = true;
                 r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
                 r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
-                r.effectiveInt = qBound( 1, parsed, d.maxInt );
+                r.effectiveInt = parsed; // unclamped: display exact external value even if > 64
             }
         }
         return r;
     }
     default:
     {
+        // PlaybackEnvFlags.h exact parser (GpuAmazeOffload, GpuRoutePrewarm, GpuClockKick,
+        // GpuWarmOutputReuse, WindowsFullscreenBorder, AsyncAudioStart).
         QByteArray raw;
         if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
@@ -1288,14 +1540,30 @@ inline bool resetAllToDefaults()
 namespace detail
 {
 
+inline bool hasPreExistingExternalEnvForDescriptor( const ToggleDescriptor & d, const EnvLookup & env )
+{
+    // Never overwrite any pre-existing external env var, even if its raw text does not parse.
+    if( d.primaryEnvVar && env.isSet && env.isSet( d.primaryEnvVar )
+     && !isManagedByThisProcess( d.primaryEnvVar, env ) )
+    {
+        return true;
+    }
+    if( d.secondaryEnvVar && env.isSet && env.isSet( d.secondaryEnvVar )
+     && !isManagedByThisProcess( d.secondaryEnvVar, env ) )
+    {
+        return true;
+    }
+    return false;
+}
+
 inline void applyManagedEnvForDescriptor( const ToggleDescriptor & d,
                                           const ResolvedToggle & resolved,
                                           const EnvLookup & env )
 {
     if( !d.primaryEnvVar || !*d.primaryEnvVar ) return;
     if( resolved.isOverriddenByEnv ) return;
+    if( hasPreExistingExternalEnvForDescriptor( d, env ) ) return;
 
-    const QByteArray marker = guiManagedMarkerName( d.primaryEnvVar );
     bool needOverride = false;
     QByteArray targetValue;
 
@@ -1328,22 +1596,23 @@ inline void applyManagedEnvForDescriptor( const ToggleDescriptor & d,
     if( needOverride )
     {
         qputenv( d.primaryEnvVar, targetValue );
-        qputenv( marker.constData(), QByteArrayLiteral( "1" ) );
+        recordProcessManagedEnv( d.primaryEnvVar );
     }
-    else if( isGuiManagedEnv( d.primaryEnvVar, env ) )
+    else if( isManagedByThisProcess( d.primaryEnvVar, env ) )
     {
         qunsetenv( d.primaryEnvVar );
-        qunsetenv( marker.constData() );
+        removeProcessManagedEnv( d.primaryEnvVar );
     }
 }
 
 } // namespace detail
 
-/*! \brief Called once at startup in normal interactive GUI launches (after
- *  automation_settings::isolate and before GpuFieldTelemetry / PlaybackBackend /
- *  MainWindow / C kernel dispatch). Bridges persisted non-default toggle values
- *  into the exact MLVAPP_* env vars consumed at runtime, without ever overwriting
- *  an external user environment override. */
+/*! \brief MUST ONLY be called ONCE at single-threaded startup in main() (normal interactive
+ *  GUI launches, after automation_settings::isolate and before GpuFieldTelemetry /
+ *  PlaybackBackend / MainWindow / any worker thread). Bridges persisted non-default toggle
+ *  values into their MLVAPP_* env vars, recording them in the in-process registry so child
+ *  processes can strip them and the UI never confuses them with external overrides.
+ *  Never overwrites any pre-existing external env var. */
 inline void applyStartupEnvironmentFromSettings( QSettings & settings )
 {
     const EnvLookup env = processEnvLookup();
@@ -1360,27 +1629,6 @@ inline void applyStartupEnvironmentFromSettings()
 {
     auto setStore = automation_settings::openAppSettings();
     applyStartupEnvironmentFromSettings( *setStore );
-}
-
-/*! \brief Updates GUI-managed env vars for toggles whose runtime consumers re-read
- *  their env var dynamically (without requiring a restart), strictly preserving
- *  any active external environment override. */
-inline void applyLiveEnvironmentOverridesFromSettings( QSettings & settings )
-{
-    const EnvLookup env = processEnvLookup();
-    for( int i = 0; i < kDescriptorCount; ++i )
-    {
-        const ToggleDescriptor & d = kDescriptors[i];
-        if( !d.managedEnvLive ) continue;
-        const ResolvedToggle resolved = resolve( d.id, settings, env );
-        detail::applyManagedEnvForDescriptor( d, resolved, env );
-    }
-}
-
-inline void applyLiveEnvironmentOverridesFromSettings()
-{
-    auto setStore = automation_settings::openAppSettings();
-    applyLiveEnvironmentOverridesFromSettings( *setStore );
 }
 
 } // namespace app_toggle_settings

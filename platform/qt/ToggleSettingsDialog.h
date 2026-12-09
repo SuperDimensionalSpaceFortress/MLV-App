@@ -14,6 +14,8 @@
 #include <QVariant>
 #include <QVector>
 
+#include <functional>
+
 class QCheckBox;
 class QComboBox;
 class QDialogButtonBox;
@@ -42,6 +44,10 @@ public:
 
     QWidget * controlForToggle( app_toggle_settings::ToggleId id ) const;
     QLabel * envBannerForToggle( app_toggle_settings::ToggleId id ) const;
+    QLabel * saveErrorBanner() const { return m_saveErrorBanner; }
+
+    /*! Test-only seam: simulate a QSettings write/reset refusal without mutating host ACLs. */
+    void setSimulateSaveFailureForTesting( bool fail ) { m_simulateSaveFailureForTesting = fail; }
 
 public slots:
     void resetControlsToDefaults();
@@ -70,6 +76,8 @@ private:
     void setControlValue( RowWidgets & row, const QVariant & value );
     QVariant defaultUiValue( const app_toggle_settings::ToggleDescriptor & d ) const;
     void updatePendingStatusLabel();
+    void showSaveError( const QString & message );
+    void clearSaveError();
 
     bool m_hasBackendProbe = false;
     playback_backend::Probe m_backendProbe;
@@ -80,6 +88,7 @@ private:
 
     QTabWidget * m_tabs = nullptr;
     QLabel * m_pendingEffectLabel = nullptr;
+    QLabel * m_saveErrorBanner = nullptr;
     QDialogButtonBox * m_buttonBox = nullptr;
     QVector<RowWidgets> m_rows;
 
@@ -87,6 +96,7 @@ private:
     bool m_pendingResetToDefaults = false;
     bool m_anyChangesApplied = false;
     bool m_anyRestartRequiredApplied = false;
+    bool m_simulateSaveFailureForTesting = false;
 };
 
 #endif // TOGGLESETTINGSDIALOG_H
