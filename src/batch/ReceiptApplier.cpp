@@ -747,13 +747,24 @@ bool ReceiptApplier::asShotWhiteBalanceControls(mlvObject_t *mlvObject, int *tem
     {
         *temperature = 6000;
         if( ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_DNGSEQ ) == 0 ) break;
+        int fittedTemperature = 6000;
+        int fittedTint = 0;
+        // Prefer the exact immutable open-time AsShotNeutral fit from the opened DNG sequence
+        // so reopen WB matches per-frame delta anchoring without 1/1024 WBAL truncation drift.
+        if( mlvObject->dng_sequence != nullptr )
+        {
+            if( getMlvDngOpenTimeWbAnchor( mlvObject, &fittedTemperature, &fittedTint ) )
+            {
+                *temperature = fittedTemperature;
+                *tint = fittedTint;
+            }
+            break;
+        }
         const double neutral[3] = {
             static_cast<double>( getMlvWbRgain( mlvObject ) ) / 1024.0,
             static_cast<double>( getMlvWbGgain( mlvObject ) ) / 1024.0,
             static_cast<double>( getMlvWbBgain( mlvObject ) ) / 1024.0
         };
-        int fittedTemperature = 6000;
-        int fittedTint = 0;
         if( processingWhiteBalanceControlsForAsShotNeutral( neutral, &fittedTemperature, &fittedTint ) )
         {
             *temperature = fittedTemperature;

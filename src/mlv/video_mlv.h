@@ -79,6 +79,14 @@ void getMlvDngWbFitCacheStats(const mlvObject_t * video,
                               uint64_t * hits,
                               uint64_t * misses);
 
+/* Return the immutable open-time AsShotNeutral WB fit (Kelvin [2000..10000],
+ * receipt tint [-100..100]) for an opened CinemaDNG sequence, matching the
+ * exact anchor used by per-frame dynamic WB deltas without 1/1024 WBAL truncation.
+ * Returns 1 on success, 0 if not an opened CinemaDNG sequence or fit failed. */
+int getMlvDngOpenTimeWbAnchor(const mlvObject_t * video,
+                              int * outTemp,
+                              int * outTint);
+
 /* Shared exposure clamping for reopened CinemaDNG BaselineExposure across CPU
  * render (video_mlv.c) and GPU preview (MainWindow.cpp). Clamps dngBaselineEv
  * in double before narrowing so extreme DNG rationals cannot overflow int, and

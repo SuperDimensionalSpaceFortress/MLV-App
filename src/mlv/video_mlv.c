@@ -4365,6 +4365,21 @@ void getMlvDngWbFitCacheStats(const mlvObject_t * video,
     if (mtx) pthread_mutex_unlock(mtx);
 }
 
+int getMlvDngOpenTimeWbAnchor(const mlvObject_t * video,
+                              int * outTemp,
+                              int * outTint)
+{
+    if (outTemp) *outTemp = 6000;
+    if (outTint) *outTint = 0;
+    if (!video || !isDngFolderLoaded(video) || !video->dng_sequence) return 0;
+    dng_sequence_t * seq = (dng_sequence_t *)video->dng_sequence;
+    pthread_mutex_t * mtx = (pthread_mutex_t *)seq->wb_fit_mutex;
+    if (mtx) pthread_mutex_lock(mtx);
+    const int ok = mlv_dng_get_cached_frame0_wb_locked(video, seq, outTemp, outTint);
+    if (mtx) pthread_mutex_unlock(mtx);
+    return ok ? 1 : 0;
+}
+
 int getMlvDngFrameGradeEx(const mlvObject_t * video,
                           uint64_t frameIndex,
                           int fitWbMode,

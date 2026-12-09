@@ -228,6 +228,11 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double[3], int *, int *
     return 0; /* console tests never open a clip; only WB_CUSTOM DNG sequences reach the fit (pipeline test covers it) */
 }
 
+int getMlvDngOpenTimeWbAnchor(const mlvObject_t *, int *, int *)
+{
+    return 0;
+}
+
 void getMlvRawFrameFloat(mlvObject_t *, uint64_t, float *) {}
 /* RAW-LEVELS-AUTO-DETECT-1: console tests feed the validator through its reader seam; the default reader reads nothing. */
 int getMlvRawFrameUint16Uncached(mlvObject_t *, uint64_t, uint16_t *) { return 1; }

@@ -1226,7 +1226,7 @@ TEST(LookAssistDynamicPipeline, ExactWbFitterUnboundedCacheAndUntaggedFrame0)
     }
     ASSERT_EQ(0, std::memcmp(actualRgb16.data(), refRgb16.data(), actualRgb16.size() * sizeof(uint16_t)));
 
-    // Verify the old buggy double-nonlinear-tint path would have produced different wb_tint / pixels.
+    // Verify the old buggy double-nonlinear-tint path would have produced different wb_tint AND pixels.
     processingObject_t *buggyTintProc = processingCloneForRenderOverride(tintBaseProc);
     ASSERT_TRUE(buggyTintProc != nullptr);
     const double buggyTintArg = std::clamp(
@@ -1234,6 +1234,13 @@ TEST(LookAssistDynamicPipeline, ExactWbFitterUnboundedCacheAndUntaggedFrame0)
         -10.0, 10.0);
     processingSetWhiteBalance(buggyTintProc, expectedTargetKelvin, buggyTintArg);
     ASSERT_TRUE(std::abs(refTintProc->wb_tint - buggyTintProc->wb_tint) > 0.5);
+    std::vector<uint16_t> buggyRgb16(actualRgb16.size(), 0);
+    {
+        processingObject_t *prevOv = mlvSetThreadLocalProcessingOverride(buggyTintProc);
+        getMlvProcessedFrame16(untaggedSeq, 1u, buggyRgb16.data(), 1);
+        mlvSetThreadLocalProcessingOverride(prevOv);
+    }
+    ASSERT_TRUE(std::memcmp(buggyRgb16.data(), refRgb16.data(), refRgb16.size() * sizeof(uint16_t)) != 0);
     processingFreeClone(buggyTintProc);
     processingFreeClone(refTintProc);
 
@@ -1260,4 +1267,47 @@ TEST(LookAssistDynamicPipeline, ExactWbFitterUnboundedCacheAndUntaggedFrame0)
 
     freeMlvObject(untaggedSeq);
     processingFreeClone(tintBaseProc);
+
+    // r17: Export a CinemaDNG at exact 6000 K / tint 0, reopen it, and initialize receipt WB
+    // through ReceiptApplier::asShotWhiteBalanceControls() -> must recover exact 6000 K / 0
+    // from the immutable open-time AsShotNeutral anchor (NOT 6010 K / 4 from 1/1024 WBAL truncation)!
+    {
+        mlvObject_t *src6k = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+        ASSERT_TRUE(src6k != nullptr);
+        processingObject_t *proc6k = initProcessingObject();
+        ASSERT_TRUE(proc6k != nullptr);
+        setMlvProcessing(src6k, proc6k);
+        disableMlvCaching(src6k);
+        setMlvCpuCores(src6k, 1);
+        processingSetWhiteBalance(proc6k, 6000.0, 0.0);
+
+        const QString out6kDir = QDir(tempDir.path()).filePath(QStringLiteral("exact_6000k_reopen"));
+        const ProcessResult res6k = CdngSequenceExport::exportCdngSequence(
+            src6k, out6kDir, QStringLiteral("wb6k"), CODEC_CDNG_LOSSLESS, CODEC_CNDG_DEFAULT,
+            1, 1, 1.0, 1.0, false, false, nullptr, true, 0);
+        ASSERT_TRUE(res6k.success);
+        freeMlvObject(src6k);
+        processingFreeClone(proc6k);
+
+        mlvObject_t *reopen6k = initMlvObject();
+        ASSERT_TRUE(reopen6k != nullptr);
+        disableMlvCaching(reopen6k);
+        setMlvCpuCores(reopen6k, 1);
+        char err6k[256] = { 0 };
+        QByteArray dir6kBytes = QDir(out6kDir).filePath(QStringLiteral("wb6k")).toLocal8Bit();
+        ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(reopen6k, dir6kBytes.data(), MLV_OPEN_FULL, err6k));
+
+        int recTemp = -1;
+        int recTint = -1;
+        ASSERT_TRUE(ReceiptApplier::asShotWhiteBalanceControls(reopen6k, &recTemp, &recTint));
+        ASSERT_EQ(6000, recTemp);
+        ASSERT_EQ(0, recTint);
+
+        int anchorTemp = -1;
+        int anchorTint = -1;
+        ASSERT_EQ(1, getMlvDngOpenTimeWbAnchor(reopen6k, &anchorTemp, &anchorTint));
+        ASSERT_EQ(6000, anchorTemp);
+        ASSERT_EQ(0, anchorTint);
+        freeMlvObject(reopen6k);
+    }
 }
