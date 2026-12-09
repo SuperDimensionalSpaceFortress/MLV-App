@@ -108,12 +108,23 @@
     },
     {
       "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( remainingMs <= 0 ) break ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-P1-LIFECYCLE-PARITY-1: drainRenderAndPrepBoundedNoPump stops sleeping once remainingMs = boundMs - clock.elapsed() reaches zero so the non-pumping poll respects its 2000 ms deadline. Whether render/prep is idle is read from isIdleNoWait() and try_to_lock on m_playbackPrepInFlight, never from elapsed duration.",
+      "lines": [
+        19471
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
       "anchor": "if ( ! renderIdle || renderWaitMs > 0 )",
       "class": "display_or_format",
       "clock": "other",
-      "justification": "Decides only whether the look_assist.apply.render_wait log line is written: the wait for a running render took time or hit its bound. The analysis goes on either way; renderIdle, not the duration, says whether the render finished, and nothing reads this as proof a stage ran.",
+      "justification": "Decides only whether the look_assist.apply.render_wait log line is written on both the non-session bounded drain and the pump-session worker drain: the wait for a running render took time or hit its bound. renderIdle, not the duration, decides whether the render finished, and nothing reads this as proof a stage ran.",
       "lines": [
-        17086
+        19521,
+        19560
       ]
     },
     {

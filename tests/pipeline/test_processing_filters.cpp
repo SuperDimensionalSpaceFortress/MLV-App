@@ -19,6 +19,7 @@ extern "C" {
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1911,10 +1912,11 @@ TEST(WhiteBalanceSearch, OrdinaryUpdatesStillPrintAndSolverOutputPinned)
     ASSERT_EQ(1ul, plain_delta);
     freeProcessingObject(processing);
 
-    /* Solver results captured on the pre-fix (C1) build. */
+    /* Solver results pinned (P1-7 updated PATCH_WARM from the clipped 2300/-73 artifact
+     * to the unclipped 2810/-100 solution; PATCH_COOL stays identical at 3840/-94). */
     struct Patch { uint16_t r, g, b; int temp, tint; };
     const Patch patches[2] = {
-        { PATCH_WARM_R, PATCH_WARM_G, PATCH_WARM_B, 2300, -73 },  /* warm cast */
+        { PATCH_WARM_R, PATCH_WARM_G, PATCH_WARM_B, 2810, -100 }, /* warm cast */
         { PATCH_COOL_R, PATCH_COOL_G, PATCH_COOL_B, 3840, -94 },  /* cool / green cast */
     };
     for( const Patch & patch : patches )
@@ -1927,6 +1929,242 @@ TEST(WhiteBalanceSearch, OrdinaryUpdatesStillPrintAndSolverOutputPinned)
         processingFindWhiteBalance(p, 64, 64, image.data(), 32, 32, &temp, &tint, 0);
         ASSERT_EQ(patch.temp, temp);
         ASSERT_EQ(patch.tint, tint);
+        freeProcessingObject(p);
+    }
+}
+
+TEST(WhiteBalanceSearch, RejectsDegenerateAndOutOfBoundsPatchesSafely)
+{
+    processingObject_t * p = init_with_camera_matrix();
+    ASSERT_TRUE(p != nullptr);
+
+    // 1) Out-of-bounds patch (counter == 0), including INT_MIN / INT_MAX signed-overflow boundaries:
+    // must NOT SIGFPE or signed-overflow; preserves caller's initial WB.
+    {
+        std::vector<uint16_t> image = make_flat_rgb16(64, 64, PATCH_COOL_R, PATCH_COOL_G, PATCH_COOL_B);
+        int temp = 5600;
+        int tint = 12;
+        processingFindWhiteBalance(p, 64, 64, image.data(), -50, -50, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 64, 64, image.data(), 200, 200, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 64, 64, image.data(), INT_MIN, INT_MIN, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 64, 64, image.data(), INT_MAX, INT_MAX, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 64, 64, image.data(), INT_MIN, INT_MAX, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+    }
+
+    // 2) Invalid dimensions / null input: must NOT crash; preserves caller's initial WB.
+    {
+        std::vector<uint16_t> image = make_flat_rgb16(8, 8, PATCH_COOL_R, PATCH_COOL_G, PATCH_COOL_B);
+        int temp = 5600;
+        int tint = 12;
+        processingFindWhiteBalance(p, 0, 8, image.data(), 0, 0, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 8, 0, image.data(), 0, 0, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 8, 8, nullptr, 4, 4, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+    }
+
+    // 3) All-black patches (raw 0 and <= black_level): must NOT false-match 2300 K / -100.
+    {
+        for( uint16_t rawVal : { uint16_t(0), uint16_t(8192) } )
+        {
+            std::vector<uint16_t> blackImg = make_flat_rgb16(64, 64, rawVal, rawVal, rawVal);
+            int temp = 5600;
+            int tint = 12;
+            processingFindWhiteBalance(p, 64, 64, blackImg.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_EQ(5600, temp);
+            ASSERT_EQ(12, tint);
+        }
+    }
+
+    // 4) All-clipped patches (raw 65535 and >= white_level): must NOT false-match 2300 K / -100.
+    {
+        for( uint16_t rawVal : { uint16_t(59580), uint16_t(65535) } )
+        {
+            std::vector<uint16_t> whiteImg = make_flat_rgb16(64, 64, rawVal, rawVal, rawVal);
+            int temp = 5600;
+            int tint = 12;
+            processingFindWhiteBalance(p, 64, 64, whiteImg.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_EQ(5600, temp);
+            ASSERT_EQ(12, tint);
+        }
+    }
+
+    // 5) Skin WB mode (mode == 1) on high blue channel: clamps pixB safely without OOB read.
+    {
+        std::vector<uint16_t> brightBlue = make_flat_rgb16(64, 64, 40000, 42000, 58000);
+        int temp = 5600;
+        int tint = 0;
+        processingFindWhiteBalance(p, 64, 64, brightBlue.data(), 32, 32, &temp, &tint, 1);
+        ASSERT_TRUE(temp >= 2300 && temp <= 10000);
+        ASSERT_TRUE(tint >= -100 && tint <= 100);
+    }
+
+    freeProcessingObject(p);
+}
+
+TEST(LookAssistClone, FailedCloneNeverFreesLiveSourceBuffers)
+{
+    processingObject_t * src = make_non_default_source();
+    ASSERT_TRUE(src != nullptr);
+
+    /* Attach live scratch buffers to src so any un-rebound free inside a failed clone
+     * would immediately corrupt or double-free src's live heap allocations. */
+    src->gradient_mask = static_cast<uint16_t *>(std::calloc(64, sizeof(uint16_t)));
+    src->vignette_mask = static_cast<float *>(std::calloc(64, sizeof(float)));
+    src->sharpen_mask_gray = static_cast<uint16_t *>(std::calloc(64, sizeof(uint16_t)));
+    ASSERT_TRUE(src->gradient_mask != nullptr);
+    ASSERT_TRUE(src->vignette_mask != nullptr);
+    ASSERT_TRUE(src->sharpen_mask_gray != nullptr);
+    src->gradient_mask[0] = 0x1234;
+    src->vignette_mask[0] = 0.75f;
+    src->sharpen_mask_gray[0] = 0x5678;
+
+    const int32_t savedMat00 = src->pre_calc_matrix[0][1000];
+    char * const savedTfStr = src->transfer_function_string;
+    ASSERT_TRUE(savedTfStr != nullptr);
+
+    /* Case 1: Fail deterministically inside copy_transfer_function_for_analysis (invalid expression). */
+    char badExpr[] = "(((invalid_transfer_expr";
+    src->transfer_function_string = badExpr;
+    processingObject_t * failed1 = processingCloneForAnalysis(src);
+    ASSERT_TRUE(failed1 == nullptr);
+    src->transfer_function_string = savedTfStr;
+
+    /* Live source buffers must still be intact and usable after the failed clone. */
+    ASSERT_EQ(savedMat00, src->pre_calc_matrix[0][1000]);
+    ASSERT_EQ(0x1234, src->gradient_mask[0]);
+    ASSERT_NEAR(0.75f, src->vignette_mask[0], 1e-6f);
+    ASSERT_EQ(0x5678, src->sharpen_mask_gray[0]);
+
+    /* Case 2: Fail deterministically in the matrix validation path (NULL source matrix slot). */
+    int32_t * savedMatPtr = src->pre_calc_matrix[4];
+    src->pre_calc_matrix[4] = nullptr;
+    processingObject_t * failed2 = processingCloneForAnalysis(src);
+    ASSERT_TRUE(failed2 == nullptr);
+    src->pre_calc_matrix[4] = savedMatPtr;
+
+    /* A subsequent valid clone must succeed and render identically to src, and freeing both must stay clean. */
+    processingObject_t * okClone = processingCloneForAnalysis(src);
+    ASSERT_TRUE(okClone != nullptr);
+    ASSERT_EQ(0, render_pair_memcmp(src, okClone));
+
+    processingFreeClone(okClone);
+    freeProcessingObject(src);
+}
+
+TEST(WhiteBalanceSearch, StrongNegativeTintPreservesGreenChannelNormalizationWithoutExposureBlowup)
+{
+    /* P1-7 r2: When strong negative tint pulls R or B below untinted_lowest, normalizing
+     * wb_multipliers by untinted_lowest prevents 3.1x..10000x pre-LIMIT16 green clipping
+     * in both processingFindWhiteBalance and rendering, while keeping combined scientific WB
+     * green-channel throughput invariant and zero/positive/mild-negative tint bit-exact. */
+    const double kelvins[] = { 10000.0, 6500.0, 4000.0, 2300.0 };
+    for( double k : kelvins )
+    {
+        processingObject_t * base = init_with_camera_matrix();
+        processingObject_t * strongNeg = init_with_camera_matrix();
+        ASSERT_TRUE(base != nullptr && strongNeg != nullptr);
+
+        processingSetWhiteBalance(base, k, 0.0);
+        processingSetWhiteBalance(strongNeg, k, -10.0); /* receipt tint -100 */
+
+        /* Combined matrix M = proper_wb_matrix * diag(wb_multipliers): column 1 is the Green channel.
+         * Since tint only adjusts R and B, column 1 MUST be identical between tint=0 and tint=-100! */
+        for( int row = 0; row < 3; ++row )
+        {
+            const double col1Base = base->proper_wb_matrix[row * 3 + 1] * base->wb_multipliers[1];
+            const double col1Neg = strongNeg->proper_wb_matrix[row * 3 + 1] * strongNeg->wb_multipliers[1];
+            ASSERT_TRUE(std::isfinite(col1Neg));
+            ASSERT_TRUE(std::fabs(col1Base - col1Neg) < 1e-9);
+        }
+        /* Green multiplier itself stays identical to tint=0 (no 3.13x..10000x pre-LIMIT16 amplification). */
+        ASSERT_TRUE(std::fabs(strongNeg->wb_multipliers[1] - base->wb_multipliers[1]) < 1e-9);
+
+        /* Out-of-range negative tint and non-finite (NaN / +Inf / -Inf) inputs stay finite and positive. */
+        const double badTints[] = { -30.0, std::nan(""), INFINITY, -INFINITY };
+        for( double badTint : badTints )
+        {
+            processingSetWhiteBalance(strongNeg, k, badTint);
+            for( int i = 0; i < 3; ++i )
+            {
+                ASSERT_TRUE(std::isfinite(strongNeg->wb_multipliers[i]));
+                ASSERT_TRUE(strongNeg->wb_multipliers[i] > 0.0);
+            }
+            for( int i = 0; i < 9; ++i )
+            {
+                ASSERT_TRUE(std::isfinite(strongNeg->proper_wb_matrix[i]));
+            }
+        }
+
+        freeProcessingObject(base);
+        freeProcessingObject(strongNeg);
+    }
+
+    /* At 10000 K / tint=-100, a mid-green input of 25000 must NOT clip pre-LIMIT16 (25000 * 1.0 == 25000 < 65535). */
+    processingObject_t * highK = init_with_camera_matrix();
+    ASSERT_TRUE(highK != nullptr);
+    processingSetWhiteBalance(highK, 10000.0, -10.0);
+    ASSERT_TRUE(std::fabs(highK->wb_multipliers[1] - 1.0) < 1e-12);
+    ASSERT_EQ(25000, highK->pre_calc_matrix[4][25000]);
+    freeProcessingObject(highK);
+
+    /* Low-Kelvin mild negative tint (2000 K / tint=-12 where red starts as minimum at 1.134):
+     * normalizing by untinted_lowest intentionally keeps green-channel throughput invariant (< 1e-9 drift). */
+    processingObject_t * lowKBase = init_with_camera_matrix();
+    processingObject_t * lowKNeg = init_with_camera_matrix();
+    ASSERT_TRUE(lowKBase != nullptr && lowKNeg != nullptr);
+    processingSetWhiteBalance(lowKBase, 2000.0, 0.0);
+    processingSetWhiteBalance(lowKNeg, 2000.0, -1.2);
+    ASSERT_TRUE(std::fabs(lowKNeg->wb_multipliers[1] - lowKBase->wb_multipliers[1]) < 1e-9);
+    for( int row = 0; row < 3; ++row )
+    {
+        const double col1Base = lowKBase->proper_wb_matrix[row * 3 + 1] * lowKBase->wb_multipliers[1];
+        const double col1Neg = lowKNeg->proper_wb_matrix[row * 3 + 1] * lowKNeg->wb_multipliers[1];
+        ASSERT_TRUE(std::fabs(col1Base - col1Neg) < 1e-9);
+    }
+    freeProcessingObject(lowKBase);
+    freeProcessingObject(lowKNeg);
+
+    /* All WBTint >= 0 (including low-Kelvin 2000 K / +25) and high-K negative tints with
+     * lowest >= untinted_lowest must stay 100% bit-exact (==) across all 3 wb_multipliers[0..2]. */
+    struct BitExactCase { double kelvin; double receiptTintDiv10; };
+    const BitExactCase bitExactCases[] = {
+        { 6000.0,  0.0 },
+        { 6500.0,  4.0 },
+        { 2000.0,  2.5 },
+        { 6485.0, -1.2 },
+    };
+    for( const BitExactCase &tc : bitExactCases )
+    {
+        processingObject_t * p = init_with_camera_matrix();
+        ASSERT_TRUE(p != nullptr);
+        processingSetWhiteBalance(p, tc.kelvin, tc.receiptTintDiv10);
+        double ref[3] = { 0.0, 0.0, 0.0 };
+        get_kelvin_multipliers_rgb(tc.kelvin, ref);
+        const double absT = std::fabs(tc.receiptTintDiv10) / 10.0;
+        const double renderT = (tc.receiptTintDiv10 < 0.0 ? -1.0 : 1.0) * std::pow(absT, 1.75) * 10.0;
+        ref[2] += renderT / 11.0;
+        ref[0] += renderT / 19.0;
+        const double refLowest = std::min(std::min(ref[0], ref[1]), ref[2]);
+        for( int i = 0; i < 3; ++i ) ref[i] /= refLowest;
+        for( int i = 0; i < 3; ++i )
+        {
+            ASSERT_TRUE(p->wb_multipliers[i] == ref[i]);
+        }
         freeProcessingObject(p);
     }
 }

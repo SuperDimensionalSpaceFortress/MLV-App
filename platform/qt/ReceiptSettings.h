@@ -155,6 +155,8 @@ public:
     void setLastPlaybackPosition( uint32_t pos ){m_lastPlaybackPosition = pos;}
     void setDebayer( uint8_t algorithm )      {m_debayer = algorithm;}
     void setMark( uint8_t mark )              {m_mark = mark;}
+    void setExportSnapshot( bool on )         {m_isExportSnapshot = on;}
+    void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed;}
 
     bool wasNeverLoaded( void ){return m_neverLoaded;}
 
@@ -290,6 +292,8 @@ public:
     uint32_t lastPlaybackPosition( void ){return m_lastPlaybackPosition;}
     uint8_t debayer( void ){return m_debayer;}
     uint8_t mark( void ){return m_mark;}
+    bool isExportSnapshot( void ) const {return m_isExportSnapshot;}
+    bool lookAssistGradeLanded( void ) const {return m_lookAssistGradeLanded;}
 
 private:
     bool m_neverLoaded;
@@ -427,6 +431,8 @@ private:
     uint32_t m_lastPlaybackPosition;
     uint8_t m_debayer;
     uint8_t m_mark;
+    bool m_isExportSnapshot;
+    bool m_lookAssistGradeLanded;
 };
 
 #endif // RECEIPTSETTINGS_H

@@ -1181,7 +1181,24 @@ private:
     // A session is open while a first-frame analysis runs with the GUI thread pumping.
     look_assist_pump::AnalysisPump m_lookAssistPump;
     bool m_lookAssistResizeHeld = false;
+    bool m_lastLookAssistFrameReadyAborted = false;
+    bool m_lastLookAssistSyncGradeApplied = false;
+    int m_lookAssistProgrammaticSliderUpdateDepth = 0;
+    int m_lookAssistForceSyncDepth = 0;
+    uint64_t m_lookAssistManualEditSerial = 0;
+    uint64_t m_lookAssistDeferredGeneration = 0;
+    ReceiptSettings *m_lookAssistPendingAfterPlayReceipt = nullptr;
+    uint64_t m_lookAssistPendingAfterPlayManualEditSerial = 0;
     void applyLookAssistFromFrameReady( ReceiptSettings *receipt, int analysisFrame );
+    bool drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs = nullptr );
+    void invalidateLookAssistAsyncOnManualEdit( const char *control );
+    void markManualRawLevelsUserOwned();
+    void scheduleLookAssistAfterPlay( ReceiptSettings *receipt, uint64_t manualEditSerial );
+    void clearLookAssistPendingAfterPlay();
+    void resumePendingLookAssistAfterPlayStop();
+    void executePendingLookAssistResume( ReceiptSettings *targetReceipt,
+                                         uint64_t resumeGen,
+                                         uint64_t expectedManualEditSerial );
     bool m_lastLookAssistDiagnosticsValid = false;
     QString m_lastWarnedLookAssistFlavorValue;
     lookassist::LookAssistFlavorOutcome m_lookAssistFlavorOutcome;   // how the last analysis ended: telemetry and setReceipt read it

@@ -1255,6 +1255,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // damping -> as-shot prior -> clamp. Nothing here re-implements any step.
     LookAssistWhiteBalanceRequest wbRequest;
     wbRequest.stats = &stats;
+    wbRequest.colorStats = useProcessedColorStats ? &processedColorStats : nullptr;
     // The colour pictures were rendered at the scene's own lift; the daylight patch gates judge them there, and the
     // metered exposure is only what gets applied.
     if( displayStatsValid )
@@ -1271,6 +1272,13 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     wbRequest.rawHeight = raw_h;
     wbRequest.renderBalance = lookAssistBalanceRenderer( mlvObject, frameIndex, colorDownscaleFactor,
                                                    colorWidth, colorHeight, 1, false );
+    wbRequest.rotated180 = ( processingObject && processingObject->transformation == TR_ROT180 );
+    wbRequest.masterScenePass = masterScenePass;
+    if( !masterScenePass )
+    {
+        wbRequest.renderTungstenBalance = lookAssistMeasureOnlyDisplayRenderer( mlvObject, frameIndex, colorDownscaleFactor,
+                                                                                colorWidth, colorHeight, 1 );
+    }
     // [Jun-9 WB RESTORE] live solver (was findMlvWhiteBalanceIsolated); same signature.
     // Batch CLI is single-threaded so the live solver is safe here.
     const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
@@ -1281,6 +1289,53 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                                  solvedTemperature, solvedTint, 0 );
         },
         &preset );
+    if( wb.tungstenRefineAttempted )
+    {
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST tungsten_refine frame=%1 refined=%2 reason=%3 renders=%4 warmFraction=%5 "
+            "baseSamples=%6 finalSamples=%7 candidateBalance=%8/%9 finalBalance=%10/%11\n" )
+            .arg( frameIndex )
+            .arg( wb.tungstenRefined ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( wb.tungstenRefineReason )
+            .arg( wb.tungstenRefineRenders )
+            .arg( wb.tungstenRefineWarmFraction, 0, 'f', 3 )
+            .arg( wb.tungstenRefineBaseSamples )
+            .arg( wb.tungstenRefineFinalSamples )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint ) );
+    }
+    if( wb.coolDaylightRescueAttempted )
+    {
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST cool_daylight_rescue frame=%1 rescued=%2 reason=%3 renders=%4 baseCool=%5 verifyCool=%6 "
+            "candidateBalance=%7/%8 finalBalance=%9/%10\n" )
+            .arg( frameIndex )
+            .arg( wb.coolDaylightRescued ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( wb.coolDaylightRescueReason )
+            .arg( wb.coolDaylightRescueRenders )
+            .arg( wb.coolDaylightBaseCoolFraction, 0, 'f', 3 )
+            .arg( wb.coolDaylightVerifyCoolFraction, 0, 'f', 3 )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint ) );
+    }
+    if( wb.fluorescentRefineAttempted )
+    {
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST fluorescent_refine frame=%1 refined=%2 reason=%3 renders=%4 "
+            "candidateBalance=%5/%6 finalBalance=%7/%8\n" )
+            .arg( frameIndex )
+            .arg( wb.fluorescentRefined ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( wb.fluorescentRefineReason )
+            .arg( wb.fluorescentRefineRenders )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint ) );
+    }
     if( wb.legacyBalance && !masterScenePass )
     {
         BatchLogger::out( QStringLiteral(
@@ -1345,6 +1400,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         stats = windowLitStats;
         scene = windowLitScene;
         preset = windowLitPreset;
+        lookAssistApplyFlavorDeltas( &preset, scene, flavor );
     }
     lookAssistTraceSurfaceSearch( &decisionTrace, windowLit );
     if( windowLit.candidate )
@@ -1488,6 +1544,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         const bool postStatsValid =
             postRendered && postStats.median > 0.0 && postStats.balanceSamples >= minColorBalanceSamples;
         LookAssistPostSafetyInput safetyInput;
+        safetyInput.scene = scene;
         safetyInput.floorLiftedNight = floorLiftedNight;
         safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
         safetyInput.useProcessedColorStats = useProcessedColorStats;
@@ -1505,6 +1562,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         safetyInput.allowGreenCastEscalation =
             ( colorAnalysisExposureLiftStops > 0.0
               || autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") );
+        safetyInput.flavor = flavor;
 
         int currentProbeExposure = preset.exposure;
         const LookAssistPostSafetyOutcome safetyOutcome = lookAssistResolvePostSafety(
@@ -1537,8 +1595,10 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                         rungStats.visibleMeanG - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
                     m.warning = lookAssistColorCastWarning(
                         true, rungStats, m.visibleGreenAxis, finalTemperature, 0.0,
-                        safetyInput.allowGreenCastEscalation );
-                    if( m.warning == QStringLiteral("none")
+                        safetyInput.allowGreenCastEscalation, flavor );
+                    if( !lookAssistColorCastShouldFailClosed(
+                            m.warning, rungStats.greenArtifactRatio, rungStats.greenArtifactMeanAxis,
+                            m.visibleGreenAxis, true )
                      && lookAssistProcessedFloorLiftedAwbRisk( floorLiftedNight, useProcessedColorStats,
                                                                autoWhiteBalanceValid, baseTemperature, baseTint,
                                                                finalTemperature, finalTint, false, rungStats,
@@ -1598,6 +1658,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     resetMlvCache( mlvObject );
     resetMlvCachedFrame( mlvObject );
 
+    const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =
+        ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;
     BatchLogger::out( QStringLiteral(
         "[BATCH] LOOK_ASSIST applied frame=%1 scene=%2 median=%3 p95=%4 p99=%5 exposure=%6 temperature=%7 tint=%8 autoWbValid=%9 autoWbSource=%10 autoWbDecision=%11 autoWbDamping=%12 autoWbCandidateTemp=%13 autoWbCandidateTint=%14 chromaSmoothAuto=%15 rawBlack=%16 rawWhite=%17 p05=%18 clipHigh=%19 balanceRGB=%20/%21/%22 balanceSamples=%23 patchValid=%24 patchLuma=%25 patchChroma=%26 patchBlueAmber=%27 patchGreenAxis=%28 refineRenders=%29 refineStartScore=%30 refineScore=%31 refineBlueAmber=%32 refineGreen=%33 masterScenePass=%34 initialPatchChecked=%35 initialPatchRefused=%36 initialPatchBaseChroma=%37 initialPatchFinalChroma=%38 %39 flavor=%40\n" )
         .replace( QLatin1Char('\n'), filmGradeLogTail + QLatin1Char('\n') )
@@ -1624,11 +1686,11 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( stats.balanceG, 0, 'f', 1 )
         .arg( stats.balanceB, 0, 'f', 1 )
         .arg( stats.balanceSamples )
-        .arg( autoWbPatch.valid ? QStringLiteral("true") : QStringLiteral("false") )
-        .arg( autoWbPatch.luma, 0, 'f', 1 )
-        .arg( autoWbPatch.chroma, 0, 'f', 1 )
-        .arg( autoWbPatch.blueAmberAxis, 0, 'f', 1 )
-        .arg( autoWbPatch.greenAxis, 0, 'f', 1 )
+        .arg( loggedAutoWbPatch.valid ? QStringLiteral("true") : QStringLiteral("false") )
+        .arg( loggedAutoWbPatch.luma, 0, 'f', 1 )
+        .arg( loggedAutoWbPatch.chroma, 0, 'f', 1 )
+        .arg( loggedAutoWbPatch.blueAmberAxis, 0, 'f', 1 )
+        .arg( loggedAutoWbPatch.greenAxis, 0, 'f', 1 )
         .arg( wb.refineRenders )
         .arg( wb.refineStartScore, 0, 'f', 2 )
         .arg( wb.refineScore, 0, 'f', 2 )

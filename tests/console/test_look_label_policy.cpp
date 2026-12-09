@@ -1411,7 +1411,7 @@ TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
         }
     }
     printf("[A1r18bW] sites=%d\n", sites);
-    ASSERT_EQ(10, sites);
+    ASSERT_EQ(11, sites);
     // The switch-off branch relabels after its clear.
     const QString toggle = functionBody(mw, QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )"));
     const int cleared = toggle.indexOf(QStringLiteral("m_lookAssistFlavorOutcome.clear();   // the baseline is back"));

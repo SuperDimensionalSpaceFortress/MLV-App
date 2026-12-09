@@ -7094,3 +7094,31 @@ TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaul
 
     destroy_runtime_objects(video.get());
 }
+
+TEST(ReceiptApplier, IndoorTungstenRefineWiringParityAcrossGuiAndHeadless)
+{
+    QFile windowFile(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(windowFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString windowSrc = QString::fromUtf8(windowFile.readAll());
+
+    QFile applierFile(repo_file_path(QStringLiteral("src/batch/ReceiptApplier.cpp")));
+    ASSERT_TRUE(applierFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString applierSrc = QString::fromUtf8(applierFile.readAll());
+
+    // GUI sync wires renderTungstenBalance (gated on !s_lookAssistMasterScenePass) and rotated180 into wbRequest,
+    // logs look_assist.tungsten_refine, routes ALL tungsten candidates off the async worker (no flat-floor gate),
+    // and skips the +-500 K post-walk when tungstenRefined.
+    ASSERT_TRUE(windowSrc.contains(QStringLiteral("if( !s_lookAssistMasterScenePass )\n    {\n        wbRequest.renderTungstenBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(")));
+    ASSERT_TRUE(windowSrc.contains(QStringLiteral("wbRequest.rotated180 = ( m_pMlvObject && m_pMlvObject->processing")));
+    ASSERT_TRUE(windowSrc.contains(QStringLiteral("const bool tungstenNeedsLivePicture = !s_lookAssistMasterScenePass\n                                       && lookAssistIsTungstenRefineCandidate( stats, scene, routingBaseTemperature );")));
+    ASSERT_TRUE(windowSrc.contains(QStringLiteral("if( !s_syncMode && !daylightNeedsLivePicture && !tungstenNeedsLivePicture )")));
+    ASSERT_TRUE(windowSrc.contains(QStringLiteral("!wb.tungstenRefined && !daylightScene && ( !autoWhiteBalanceValid || useProcessedColorStats )")));
+    ASSERT_TRUE(windowSrc.contains(QStringLiteral("logLookAssistTungstenRefine( wb, QStringLiteral(\"sync\"), analysisFrame );")));
+
+    // Headless ReceiptApplier wires the same measure-only display renderer (gated on !masterScenePass),
+    // rotated180, tungstenPatch logging, and [BATCH] LOOK_ASSIST tungsten_refine.
+    ASSERT_TRUE(applierSrc.contains(QStringLiteral("if( !masterScenePass )\n    {\n        wbRequest.renderTungstenBalance = lookAssistMeasureOnlyDisplayRenderer(")));
+    ASSERT_TRUE(applierSrc.contains(QStringLiteral("wbRequest.rotated180 = ( processingObject && processingObject->transformation == TR_ROT180 );")));
+    ASSERT_TRUE(applierSrc.contains(QStringLiteral("const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =\n        ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;")));
+    ASSERT_TRUE(applierSrc.contains(QStringLiteral("[BATCH] LOOK_ASSIST tungsten_refine frame=%1")));
+}

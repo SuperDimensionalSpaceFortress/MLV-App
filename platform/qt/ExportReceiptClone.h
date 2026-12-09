@@ -1,0 +1,169 @@
+#ifndef EXPORTRECEIPTCLONE_H
+#define EXPORTRECEIPTCLONE_H
+
+#include "ReceiptSettings.h"
+
+namespace export_receipt
+{
+
+/*! Decide whether an export-queue snapshot should freeze Look Assist sliders
+ *  verbatim (isExportSnapshot = true) or let exportHandler run Look Assist
+ *  synchronously ONCE on the export clone (isExportSnapshot = false).
+ *
+ *  - Look Assist OFF clips (visited or unvisited) are ALWAYS frozen so export
+ *    never silently enables Look Assist or overwrites manual/default sliders.
+ *  - Never-opened (rowWasNeverLoaded == true) Look Assist ON clips opened
+ *    solely to queue export are NEVER frozen so exportHandler always runs
+ *    synchronous Look Assist cleanly on the export clone.
+ *  - Visited Look Assist ON clips are frozen iff Look Assist actually landed
+ *    its final decision on that receipt (normal grade or intentional safety
+ *    fallback), so a clip switched away before its 50ms deferred / async Look
+ *    Assist landed is NOT frozen and never exports an ungraded baseline. */
+inline bool shouldFreezeLookAssistForExport( bool lookAssistEnabled,
+                                             bool lookAssistGradeLanded,
+                                             bool rowWasNeverLoaded )
+{
+    if( !lookAssistEnabled )
+    {
+        return true;
+    }
+    if( rowWasNeverLoaded )
+    {
+        return false;
+    }
+    return lookAssistGradeLanded;
+}
+
+/*! Copy-mask bits for the slider/setting groups owned by Look Assist during
+ *  receipt paste (MainWindow::replaceReceipt). */
+struct LookAssistPasteMask
+{
+    bool exposure = false;
+    bool contrast = false;
+    bool pivot = false;
+    bool wb = false;
+    bool vibrance = false;
+    bool gradationCurve = false;
+    bool shadows = false;
+    bool highlights = false;
+    bool chromaSmooth = false;
+    bool rawBlackLevel = false;
+    bool rawWhiteLevel = false;
+    bool rawCorrectEnable = false;
+
+    bool isFullLookAssistPaste() const
+    {
+        return exposure && contrast && pivot && wb && vibrance
+            && gradationCurve && shadows && highlights
+            && chromaSmooth && rawBlackLevel && rawWhiteLevel
+            && rawCorrectEnable;
+    }
+
+    bool touchesAnyLookAssistField() const
+    {
+        return exposure || contrast || pivot || wb || vibrance
+            || gradationCurve || shadows || highlights
+            || chromaSmooth || rawBlackLevel || rawWhiteLevel
+            || rawCorrectEnable;
+    }
+};
+
+/*! Decide the destination receipt's runtime lookAssistGradeLanded state during
+ *  receipt paste (MainWindow::replaceReceipt):
+ *  - Non-paste calls or pastes that touch NO Look Assist-owned fields (e.g. only
+ *    Vignette/Debayer/Toning) leave \a targetGradeLanded untouched.
+ *  - Pastes that touch ALL 12 Look Assist-owned fields (or paste onto the same
+ *    receipt) preserve \a sourceGradeLanded.
+ *  - Any selective/partial paste touching a subset of Look Assist-owned fields
+ *    (with or without rawCorrectEnable checked) clears landed state to false so
+ *    export never freezes a mismatched hybrid of source and destination sliders. */
+inline bool lookAssistGradeLandedAfterPaste( bool targetGradeLanded,
+                                             bool sourceGradeLanded,
+                                             bool sameReceipt,
+                                             bool paste,
+                                             const LookAssistPasteMask &mask )
+{
+    if( !paste || !mask.touchesAnyLookAssistField() )
+    {
+        return targetGradeLanded;
+    }
+    return ( sameReceipt || mask.isFullLookAssistPaste() ) && sourceGradeLanded;
+}
+
+/*! Copy Look Assist state, Look Assist baseline, and raw-levels provenance from a
+ *  clip's live receipt onto an export-queue snapshot. When \a freezeLookAssist is
+ *  true, mark the snapshot so setSliders() exports its exact sliders without
+ *  re-enabling or double-applying Look Assist. */
+inline void copyLookAssistAndRawLevelsForExport( ReceiptSettings *dst,
+                                                 ReceiptSettings *src,
+                                                 bool freezeLookAssist = true )
+{
+    if( !dst || !src )
+    {
+        return;
+    }
+
+    dst->setRawLevelsSource( src->rawLevelsSource() );
+    dst->setRawLevelsHeaderBlack( src->rawLevelsHeaderBlack() );
+    dst->setRawLevelsHeaderWhite( src->rawLevelsHeaderWhite() );
+    dst->setRawLevelsMeasuredBlack( src->rawLevelsMeasuredBlack() );
+    dst->setRawLevelsMeasuredWhite( src->rawLevelsMeasuredWhite() );
+    dst->setRawLevelsVerdict( src->rawLevelsVerdict() );
+    dst->setRawLevelsValidatorVersion( src->rawLevelsValidatorVersion() );
+    dst->setRawLevelsClipKey( src->rawLevelsClipKey() );
+
+    dst->setLookAssistEnabled( src->lookAssistEnabled() );
+    dst->setLookAssistFlavor( src->lookAssistFlavor() );
+    dst->setLookAssistBaselineValid( src->lookAssistBaselineValid() );
+    dst->setLookAssistBaselineExposure( src->lookAssistBaselineExposure() );
+    dst->setLookAssistBaselineContrast( src->lookAssistBaselineContrast() );
+    dst->setLookAssistBaselinePivot( src->lookAssistBaselinePivot() );
+    dst->setLookAssistBaselineTemperature( src->lookAssistBaselineTemperature() );
+    dst->setLookAssistBaselineTint( src->lookAssistBaselineTint() );
+    dst->setLookAssistBaselineVibrance( src->lookAssistBaselineVibrance() );
+    dst->setLookAssistBaselineShadows( src->lookAssistBaselineShadows() );
+    dst->setLookAssistBaselineHighlights( src->lookAssistBaselineHighlights() );
+    dst->setLookAssistBaselineRawBlack( src->lookAssistBaselineRawBlack() );
+    dst->setLookAssistBaselineRawWhite( src->lookAssistBaselineRawWhite() );
+    dst->setLookAssistBaselineChromaSmooth( src->lookAssistBaselineChromaSmooth() );
+    dst->setLookAssistBaselineStretchX( src->lookAssistBaselineStretchX() );
+    dst->setLookAssistBaselineStretchY( src->lookAssistBaselineStretchY() );
+    dst->setLookAssistBaselineGradationCurve( src->lookAssistBaselineGradationCurve() );
+
+    dst->setExportSnapshot( freezeLookAssist );
+}
+
+/*! True when setSliders() should run Look Assist baseline/apply logic for \a receipt.
+ *  Frozen export-queue snapshots carry already-graded (or intentionally OFF) sliders
+ *  and must never re-run Look Assist or restore baseline over user tweaks. */
+inline bool shouldRunLookAssistInSetSliders( bool fileLoaded, ReceiptSettings *receipt )
+{
+    return fileLoaded
+        && receipt != nullptr
+        && !receipt->isExportSnapshot()
+        && receipt->lookAssistEnabled();
+}
+
+/*! True when setSliders() should restore a Look Assist baseline for a disabled receipt.
+ *  Frozen export-queue snapshots must export their exact sliders verbatim. */
+inline bool shouldRestoreLookAssistBaselineInSetSliders( ReceiptSettings *receipt )
+{
+    return receipt != nullptr
+        && !receipt->isExportSnapshot()
+        && receipt->lookAssistBaselineValid();
+}
+
+/*! Ordering helper when replaying a (rawBlack, rawWhite) slider pair against coupled
+ *  Qt valueChanged slots that clamp rawBlack < rawWhite - 1 and rawWhite > rawBlack + 1.
+ *  When moving rawWhite UP, update rawWhite first so a higher target rawBlack (even one
+ *  exceeding the old header rawWhite) is not clamped against the old white slider.
+ *  When moving rawWhite DOWN (or equal), update rawBlack first so rawWhite is not
+ *  clamped against an older, higher rawBlack slider. */
+inline bool shouldSetRawWhiteBeforeRawBlack( int targetRawWhite, int currentRawWhite )
+{
+    return targetRawWhite > currentRawWhite;
+}
+
+} // namespace export_receipt
+
+#endif // EXPORTRECEIPTCLONE_H

@@ -5355,6 +5355,9 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
         p_ciecam02 = ciecam02;
     }
 
+    if (!isfinite(WBKelvin)) WBKelvin = 6000.0;
+    if (!isfinite(WBTint)) WBTint = 0.0;
+
     processing->kelvin = WBKelvin;
 
     /* Avoid changing tint if just changing kelvin */
@@ -5362,6 +5365,7 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
     {
         /* Non-linear tint makes control finer in the middle */
         WBTint = processing_receipt_tint_to_render_tint(WBTint);
+        if (!isfinite(WBTint)) WBTint = 0.0;
 
         processing->wb_tint = WBTint;
     }
@@ -5379,18 +5383,33 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
         processing->wb_multipliers[i] = XYZ_White[i]/(XYZ_Temp[i]*I[i]);
     } */
 
-    get_kelvin_multipliers_rgb(WBKelvin, processing->wb_multipliers);
+    double untinted_multipliers[3];
+    get_kelvin_multipliers_rgb(WBKelvin, untinted_multipliers);
+    double untinted_lowest = MIN( MIN( untinted_multipliers[0], untinted_multipliers[1] ), untinted_multipliers[2] );
+    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] = untinted_multipliers[i];
 
     /* Do tint (green and red channel seem to be main ones) */
     processing->wb_multipliers[2] += (WBTint / 11.0);
     processing->wb_multipliers[0] += (WBTint / 19.0);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!isfinite(processing->wb_multipliers[i]) || processing->wb_multipliers[i] < 1e-4)
+            processing->wb_multipliers[i] = 1e-4;
+    }
 
-    /* Make all channel multipliers be >= 1 */
+    /* Normalize by untinted_lowest whenever negative tint pulls R or B below untinted_lowest
+     * (including low-Kelvin tints where R starts as the minimum), preventing pre-LIMIT16 green
+     * clipping and exposure drift in both processingFindWhiteBalance and rendering while keeping
+     * all WBTint >= 0 and all negative tints with lowest >= untinted_lowest 100% bit-exact. */
     double lowest = MIN( MIN( processing->wb_multipliers[0], 
                               processing->wb_multipliers[1] ), 
                               processing->wb_multipliers[2] );
+    double norm_denom = (lowest < untinted_lowest && untinted_lowest > 0.0)
+                      ? untinted_lowest
+                      : lowest;
+    if (!isfinite(norm_denom) || norm_denom < 1e-4) norm_denom = 1e-4;
 
-    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] /= lowest;
+    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] /= norm_denom;
 
     /* White balance is part of the matrix */
     processing_update_matrices(processing);
@@ -5403,7 +5422,7 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
 
     /* Get multipliers for this to undo what has been done, it was only done to do highlihgt reconstrucytion now */
     double multiplierz[3];
-    get_kelvin_multipliers_rgb(WBKelvin, multiplierz); 
+    get_kelvin_multipliers_rgb(WBKelvin, multiplierz);
 
     /* Now create a matrix, which will take us back to raw colour by undoing
      * basic wb (which was useful for highlight reconstruction, also where tint was done) */
@@ -5890,18 +5909,12 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
 
     *clone = *src;
 
+    /* Rebind EVERY owned pointer to the clone's own buffers and clear all borrowed
+     * scratch/context pointers BEFORE any fallible allocation or copy. If anything
+     * below fails and calls processingFreeClone(clone), only clone-owned memory is
+     * released and src's live processing buffers are never touched or double-freed. */
     clone->filter = clone_filter;
     clone->lut = clone_lut;
-    if (src->filter && clone->filter)
-    {
-        filterObjectSetFilterStrength(clone->filter, src->filter->strength);
-        filterObjectSetFilter(clone->filter, src->filter->filter_option);
-    }
-    if (copy_lut_for_analysis(clone->lut, src->lut))
-    {
-        processingFreeClone(clone);
-        return NULL;
-    }
     clone->shadows_highlights.blur_image = clone_blur_image;
     clone->shadows_highlights.blur_image_half_in = clone_blur_image_half_in;
     clone->shadows_highlights.blur_image_half_out = clone_blur_image_half_out;
@@ -5922,6 +5935,30 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
     clone->x_variable.name = "x";
     clone->x_variable.context = 0;
     clone->wbFindActive = 0;
+    for (int i = 0; i < 9; ++i)
+    {
+        clone->pre_calc_matrix[i] = clone_pre_calc_matrix[i];
+        clone->pre_calc_matrix_gradient[i] = clone_pre_calc_matrix_gradient[i];
+    }
+    for (int i = 0; i < 7; ++i)
+    {
+        clone->cs_zone.pre_calc_rgb_to_YCbCr[i] = clone_pre_calc_rgb_to_YCbCr[i];
+    }
+    for (int i = 0; i < 5; ++i)
+    {
+        clone->cs_zone.pre_calc_YCbCr_to_rgb[i] = clone_pre_calc_YCbCr_to_rgb[i];
+    }
+
+    if (src->filter && clone->filter)
+    {
+        filterObjectSetFilterStrength(clone->filter, src->filter->strength);
+        filterObjectSetFilter(clone->filter, src->filter->filter_option);
+    }
+    if (copy_lut_for_analysis(clone->lut, src->lut))
+    {
+        processingFreeClone(clone);
+        return NULL;
+    }
     if (copy_transfer_function_for_analysis(clone, src))
     {
         processingFreeClone(clone);
@@ -5930,8 +5967,6 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
 
     for (int i = 0; i < 9; ++i)
     {
-        clone->pre_calc_matrix[i] = clone_pre_calc_matrix[i];
-        clone->pre_calc_matrix_gradient[i] = clone_pre_calc_matrix_gradient[i];
         if (!clone->pre_calc_matrix[i] || !clone->pre_calc_matrix_gradient[i]
             || !src->pre_calc_matrix[i] || !src->pre_calc_matrix_gradient[i])
         {
@@ -5948,7 +5983,6 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
 
     for (int i = 0; i < 7; ++i)
     {
-        clone->cs_zone.pre_calc_rgb_to_YCbCr[i] = clone_pre_calc_rgb_to_YCbCr[i];
         if (clone->cs_zone.pre_calc_rgb_to_YCbCr[i] && src->cs_zone.pre_calc_rgb_to_YCbCr[i])
         {
             memcpy(clone->cs_zone.pre_calc_rgb_to_YCbCr[i],
@@ -5958,7 +5992,6 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
     }
     for (int i = 0; i < 5; ++i)
     {
-        clone->cs_zone.pre_calc_YCbCr_to_rgb[i] = clone_pre_calc_YCbCr_to_rgb[i];
         if (clone->cs_zone.pre_calc_YCbCr_to_rgb[i] && src->cs_zone.pre_calc_YCbCr_to_rgb[i])
         {
             memcpy(clone->cs_zone.pre_calc_YCbCr_to_rgb[i],
@@ -6023,65 +6056,101 @@ void processingFreeClone(processingObject_t * processing)
 /* Find correct white balance setting for one selected pixel */
 void processingFindWhiteBalance(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode)
 {
+    if (!processing || !inputImage || imageX <= 0 || imageY <= 0)
+    {
+        return;
+    }
+
     const char *wbValueTraceEnv = getenv("MLVAPP_LOOK_ASSIST_WB_VALUE_TRACE");
     const int wbValueTrace = wbValueTraceEnv
                            && wbValueTraceEnv[0] != '\0'
                            && strcmp(wbValueTraceEnv, "0") != 0;
 
-    /* Number of elements */
-    int img_s = imageX * imageY * 3;
-
     /* (for shorter code) */
     int32_t ** pm = processing->pre_calc_matrix;
     uint16_t * img = inputImage;
 
-    /* Apply some precalcuolated settings */
-    for (int i = 0; i < img_s; ++i)
-    {
-        /* Black + white level */
-        img[i] = processing->pre_calc_levels[ img[i] ];
-    }
-
     double oriTemp = processing->kelvin;
     double oriTint = processing->wb_tint;
-    int nearestTemp;
-    int nearestTint;
+    int nearestTemp = (int)llround(oriTemp);
+    int nearestTint = (int)llround(oriTint * 10.0);
     uint32_t deltaMin = UINT32_MAX;
 
     /* this is the pixel for what we search the parameters */
-    uint32_t pixR = 0;
-    uint32_t pixG = 0;
-    uint32_t pixB = 0;
+    uint64_t sumR = 0;
+    uint64_t sumG = 0;
+    uint64_t sumB = 0;
     uint32_t counter = 0;
 
-    /* average with neighbor pixels */
+    /* average with neighbor pixels (apply pre_calc_levels to the 21x21 patch) */
     for( int y = -10; y <= 10; y++ )
     {
+        const int64_t py = (int64_t)posY + (int64_t)y;
+        if( py < 0 || py >= (int64_t)imageY ) continue;
         for( int x = -10; x <= 10; x++ )
         {
-            if( posX+x < 0 || posY+y < 0 || posX+x >= imageX || posY+y >= imageY ) continue;
+            const int64_t px = (int64_t)posX + (int64_t)x;
+            if( px < 0 || px >= (int64_t)imageX ) continue;
 
-            uint16_t * pix = img + ( ( (posY+y) * imageX + (posX+x) ) * 3 );
+            uint16_t * pix = img + ( ( (size_t)py * (size_t)imageX + (size_t)px ) * 3u );
 
-            pixR += pix[0];
-            pixG += pix[1];
-            pixB += pix[2];
+            sumR += processing->pre_calc_levels[ pix[0] ];
+            sumG += processing->pre_calc_levels[ pix[1] ];
+            sumB += processing->pre_calc_levels[ pix[2] ];
             counter++;
         }
     }
-    pixR /= counter;
-    pixG /= counter;
-    pixB /= counter;
+    if( counter == 0 )
+    {
+        return;
+    }
+
+    uint32_t pixR = (uint32_t)( sumR / counter );
+    uint32_t pixG = (uint32_t)( sumG / counter );
+    uint32_t pixB = (uint32_t)( sumB / counter );
 
     const uint32_t patchMeanR = pixR;
     const uint32_t patchMeanG = pixG;
     const uint32_t patchMeanB = pixB;
 
+    /* Reject degenerate all-black (post-level 0,0,0) and all-clipped (65535,65535,65535)
+     * patches before searching: every WB candidate yields delta == 0 on them, which
+     * previously caused an immediate false match on the first grid point (2300 K / -100). */
+    const int degenerateBlack = (patchMeanR == 0u && patchMeanG == 0u && patchMeanB == 0u);
+    const int degenerateClipped = (patchMeanR >= 65535u && patchMeanG >= 65535u && patchMeanB >= 65535u);
+    if( degenerateBlack || degenerateClipped )
+    {
+        if( wbValueTrace )
+        {
+            fprintf( stderr,
+                     "WB_VALUE_TRACE_PROCESSING image=%dx%d pos=%d/%d mode=%d patch_count=%u "
+                     "black_level=%.3f white_level=%d level_range=%.3f "
+                     "post_levels_patch_mean_rgb=%u/%u/%u solver_rgb=%u/%u/%u "
+                     "candidate_temp=%d candidate_tint=%d original_temp=%.0f original_tint=%.3f rejected=%s\n",
+                     imageX, imageY, posX, posY, mode, counter,
+                     (double)processing->black_level,
+                     processing->white_level,
+                     (double)processing->white_level - (double)processing->black_level,
+                     patchMeanR, patchMeanG, patchMeanB,
+                     pixR, pixG, pixB,
+                     nearestTemp, nearestTint,
+                     oriTemp, oriTint,
+                     degenerateBlack ? "all_black" : "all_clipped" );
+            fflush( stderr );
+        }
+        return;
+    }
+
     /* skin wb mode */
     if( mode == 1 )
     {
-        pixR *= 1.0 / (4686.0 / 6069 * 1.979);
-        pixB *= 1.0 / (2817.0 / 6069 * 1.678);
+        pixR = (uint32_t)LIMIT16( (int32_t)( pixR * ( 1.0 / (4686.0 / 6069 * 1.979) ) ) );
+        pixB = (uint32_t)LIMIT16( (int32_t)( pixB * ( 1.0 / (2817.0 / 6069 * 1.678) ) ) );
+        if( (pixR == 0u && pixG == 0u && pixB == 0u)
+         || (pixR >= 65535u && pixG >= 65535u && pixB >= 65535u) )
+        {
+            return;
+        }
     }
 
     /* activate quick matrix build (we need matrix just for this RGB values) */
@@ -6171,8 +6240,8 @@ void processingFindWhiteBalance(processingObject_t *processing, int imageX, int 
     }
 
     /* give the GUI what it wanted */
-    *wbTemp = nearestTemp;
-    *wbTint = nearestTint;
+    if( wbTemp ) *wbTemp = nearestTemp;
+    if( wbTint ) *wbTint = nearestTint;
 }
 
 /* Vignette Mask Creation */
