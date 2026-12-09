@@ -116,11 +116,37 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq);
 /* Free the path list held by a sequence (does not free seq itself). */
 void dng_sequence_free(dng_sequence_t * seq);
 
+/* Per-frame dynamic metadata tags carried by CinemaDNG sequences (e.g. Dynamic
+ * Look Assist exports) that may legitimately vary from frame 0. */
+typedef struct
+{
+    int     valid;
+    int     has_as_shot_neutral;
+    int32_t as_shot_neutral[6];
+    int     has_baseline_exposure;
+    int32_t baseline_exposure[2];
+    int     has_baseline_exposure_offset;
+    int32_t baseline_exposure_offset[2];
+} dng_frame_dynamic_meta_t;
+
 /* Decode frame `index` of an opened sequence into `out16` (caller-allocated,
  * must hold width*height uint16). Returns 0 on success, non-zero on error.
  * The output is a row-major uint16 bayer frame (values in the low bits at
  * bits_per_sample), identical in layout to getMlvRawFrameUint16's output. */
 int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_t * out16);
+
+/* Decode frame `index` into `out16` and optionally populate *metaOut with that
+ * frame's validated per-frame dynamic tags (AsShotNeutral / BaselineExposure). */
+int dng_sequence_get_bayer16_with_meta(const dng_sequence_t * seq,
+                                       uint32_t index,
+                                       uint16_t * out16,
+                                       dng_frame_dynamic_meta_t * metaOut);
+
+/* Parse and validate frame `index`'s per-frame dynamic tags against seq->info
+ * without decoding the pixel strip. Returns 0 on success, non-zero on error. */
+int dng_sequence_get_frame_meta(const dng_sequence_t * seq,
+                                uint32_t index,
+                                dng_frame_dynamic_meta_t * out);
 
 /* Lower-level: decode an already-read strip blob. `info` describes geometry /
  * compression. `strip` / `strip_size` are the raw bytes read from the file at

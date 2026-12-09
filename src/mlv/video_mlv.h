@@ -32,6 +32,30 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
 int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * error_message);
 int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char * error_message);
 
+/* LOOK-ASSIST-DYNAMIC-1 (r8): Per-frame dynamic exposure & white balance
+ * recovered from a CinemaDNG sequence's BaselineExposure / AsShotNeutral tags
+ * so reopened Dynamic CinemaDNG folders preserve per-frame grades across
+ * playback, rendering, and CinemaDNG re-export. */
+typedef struct
+{
+    int      valid;
+    int      has_as_shot_neutral;
+    uint32_t wb_gains[3];         /* scaled by 1024, same convention as WBAL.wbgain_{r,g,b} */
+    int      wb_temperature;      /* Kelvin [2000..10000] fitted from AsShotNeutral */
+    int      wb_tint;             /* receipt tint [-100..100] fitted from AsShotNeutral */
+    int      has_baseline_exposure;
+    int32_t  exposure_bias[2];    /* signed rational EV, same convention as RAWI.raw_info.exposure_bias */
+    double   exposure_stops;      /* (double)exposure_bias[0] / (double)exposure_bias[1] */
+    int      differs_from_frame0; /* 1 iff BaselineExposure or AsShotNeutral differs from frame 0 */
+} mlv_dng_frame_grade_t;
+
+/* Query frameIndex's validated per-frame BaselineExposure and AsShotNeutral
+ * from an opened CinemaDNG sequence. Read-only on video (thread-safe).
+ * Returns 1 and populates *out on success; 0 otherwise. */
+int getMlvDngFrameGrade(const mlvObject_t * video,
+                        uint64_t frameIndex,
+                        mlv_dng_frame_grade_t * out);
+
 /* Validate hostile frame metadata before allocating/reading compressed or
  * packed RAW bytes. Exposed for sizing regression tests. */
 int mlvRawFrameInputCapacity(int width, int height, int bitdepth,

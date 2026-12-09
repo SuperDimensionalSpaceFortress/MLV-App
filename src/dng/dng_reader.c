@@ -683,8 +683,58 @@ int dng_reader_sequence_frame_compatible(const dng_frame_info_t * expected,
 /* Per-frame fetch.                                                    */
 /* ------------------------------------------------------------------ */
 
-int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_t * out16)
+static void dng_fill_dynamic_meta_from_info(const dng_frame_info_t * fi,
+                                            dng_frame_dynamic_meta_t * out)
 {
+    if(!out) return;
+    memset(out, 0, sizeof(*out));
+    if(!fi || !fi->valid) return;
+    out->valid = 1;
+    out->has_as_shot_neutral = fi->has_as_shot_neutral;
+    if(fi->has_as_shot_neutral)
+    {
+        memcpy(out->as_shot_neutral, fi->as_shot_neutral, sizeof(out->as_shot_neutral));
+    }
+    out->has_baseline_exposure = fi->has_baseline_exposure;
+    if(fi->has_baseline_exposure)
+    {
+        memcpy(out->baseline_exposure, fi->baseline_exposure, sizeof(out->baseline_exposure));
+    }
+    out->has_baseline_exposure_offset = fi->has_baseline_exposure_offset;
+    if(fi->has_baseline_exposure_offset)
+    {
+        memcpy(out->baseline_exposure_offset, fi->baseline_exposure_offset,
+               sizeof(out->baseline_exposure_offset));
+    }
+}
+
+int dng_sequence_get_frame_meta(const dng_sequence_t * seq,
+                                uint32_t index,
+                                dng_frame_dynamic_meta_t * out)
+{
+    if(out) memset(out, 0, sizeof(*out));
+    if(!seq || !out || index >= seq->count || !seq->info.valid) return 1;
+
+    if(index == 0)
+    {
+        dng_fill_dynamic_meta_from_info(&seq->info, out);
+        return 0;
+    }
+
+    dng_frame_info_t fi;
+    if(dng_reader_parse_file(seq->paths[index], &fi) != 0) return 1;
+    if(!dng_reader_sequence_frame_compatible(&seq->info, &fi)) return 1;
+
+    dng_fill_dynamic_meta_from_info(&fi, out);
+    return 0;
+}
+
+int dng_sequence_get_bayer16_with_meta(const dng_sequence_t * seq,
+                                       uint32_t index,
+                                       uint16_t * out16,
+                                       dng_frame_dynamic_meta_t * metaOut)
+{
+    if(metaOut) memset(metaOut, 0, sizeof(*metaOut));
     if(!seq || !out16 || index >= seq->count || !seq->info.valid) return 1;
 
     /* Each DNG in the folder is parsed lazily for its OWN strip geometry: the
@@ -721,7 +771,16 @@ int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_
 
     int ret = dng_reader_decode_strip(&fi, strip, rd, out16);
     free(strip);
+    if(ret == 0 && metaOut)
+    {
+        dng_fill_dynamic_meta_from_info(&fi, metaOut);
+    }
     return ret;
+}
+
+int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_t * out16)
+{
+    return dng_sequence_get_bayer16_with_meta(seq, index, out16, NULL);
 }
 
 /* ------------------------------------------------------------------ */

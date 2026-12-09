@@ -15940,7 +15940,8 @@ void MainWindow::startExportPipe(QString fileName)
 
             lookassist::LookAssistKeyframeCurve stabDynamicCurve;
             const bool stabDynamicActive =
-                m_exportQueue.first()->lookAssistEnabled()
+                !export_receipt::isLookAssistDisabledByEnv()
+                && m_exportQueue.first()->lookAssistEnabled()
                 && m_exportQueue.first()->lookAssistDynamic()
                 && lookassist::LookAssistKeyframeCurve::parse(
                        m_exportQueue.first()->lookAssistKeyframes(), &stabDynamicCurve )
@@ -16564,7 +16565,8 @@ void MainWindow::startExportPipe(QString fileName)
 
             lookassist::LookAssistKeyframeCurve pipeDynamicCurve;
             const bool pipeDynamicActive =
-                m_exportQueue.first()->lookAssistEnabled()
+                !export_receipt::isLookAssistDisabledByEnv()
+                && m_exportQueue.first()->lookAssistEnabled()
                 && m_exportQueue.first()->lookAssistDynamic()
                 && lookassist::LookAssistKeyframeCurve::parse(
                        m_exportQueue.first()->lookAssistKeyframes(), &pipeDynamicCurve )
@@ -16794,7 +16796,8 @@ void MainWindow::startExportCdng(QString fileName)
     const int guiExportChromaSmoothPrev = llrpGetChromaSmoothMode( m_pMlvObject );
     lookassist::LookAssistKeyframeCurve cdngDynamicCurve;
     const bool cdngDynamicActive =
-        m_exportQueue.first()->lookAssistEnabled()
+        !export_receipt::isLookAssistDisabledByEnv()
+        && m_exportQueue.first()->lookAssistEnabled()
         && m_exportQueue.first()->lookAssistBaselineValid()
         && m_exportQueue.first()->lookAssistDynamic()
         && lookassist::LookAssistKeyframeCurve::parse(
@@ -17106,7 +17109,8 @@ void MainWindow::startExportAVFoundation(QString fileName)
 
     lookassist::LookAssistKeyframeCurve avfDynamicCurve;
     const bool avfDynamicActive =
-        m_exportQueue.first()->lookAssistEnabled()
+        !export_receipt::isLookAssistDisabledByEnv()
+        && m_exportQueue.first()->lookAssistEnabled()
         && m_exportQueue.first()->lookAssistDynamic()
         && lookassist::LookAssistKeyframeCurve::parse(
                m_exportQueue.first()->lookAssistKeyframes(), &avfDynamicCurve )
@@ -24396,23 +24400,67 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
     if( !m_fileLoaded
      || SESSION_CLIP_COUNT <= 0
      || SESSION_ACTIVE_CLIP_ROW < 0
-     || !ACTIVE_RECEIPT
-     || m_activeDynamicLookReceipt != ACTIVE_RECEIPT
-     || !ACTIVE_RECEIPT->lookAssistEnabled()
-     || !ACTIVE_RECEIPT->lookAssistDynamic()
-     || !m_activeDynamicLookCurve.isDynamic() )
+     || !ACTIVE_RECEIPT )
     {
         return ov;
     }
-    const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( frameIndex );
-    ov.active = true;
-    ov.exposure = kf.exposure;
-    ov.temperature = kf.temperature;
-    ov.tint = kf.tint;
-    if( const DynamicGpuConfigCacheEntry *entry =
-            dynamicOverrideCacheEntry( kf.exposure, kf.temperature, kf.tint ) )
+
+    if( !export_receipt::isLookAssistDisabledByEnv()
+     && m_activeDynamicLookReceipt == ACTIVE_RECEIPT
+     && ACTIVE_RECEIPT->lookAssistEnabled()
+     && ACTIVE_RECEIPT->lookAssistDynamic()
+     && m_activeDynamicLookCurve.isDynamic() )
     {
-        ov.processingClone = entry->processingClone;
+        const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( frameIndex );
+        ov.active = true;
+        ov.exposure = kf.exposure;
+        ov.temperature = kf.temperature;
+        ov.tint = kf.tint;
+        if( const DynamicGpuConfigCacheEntry *entry =
+                dynamicOverrideCacheEntry( kf.exposure, kf.temperature, kf.tint ) )
+        {
+            ov.processingClone = entry->processingClone;
+        }
+        return ov;
+    }
+
+    // LOOK-ASSIST-DYNAMIC-1 (r8): preserve per-frame BaselineExposure & AsShotNeutral
+    // on reopened Dynamic CinemaDNG sequences across GPU and CPU preview playback.
+    if( m_pMlvObject && isDngFolderLoaded( m_pMlvObject ) && m_pProcessingObject && frameIndex >= 0 )
+    {
+        mlv_dng_frame_grade_t dngGrade;
+        if( getMlvDngFrameGrade( m_pMlvObject, static_cast<uint64_t>( frameIndex ), &dngGrade )
+         && dngGrade.differs_from_frame0 )
+        {
+            const double frame0Stops = ( m_pMlvObject->RAWI.raw_info.exposure_bias[1] != 0 )
+                ? ( static_cast<double>( m_pMlvObject->RAWI.raw_info.exposure_bias[0] )
+                    / static_cast<double>( m_pMlvObject->RAWI.raw_info.exposure_bias[1] ) )
+                : 0.0;
+            const int deltaExpUnits = static_cast<int>( std::lround( ( dngGrade.exposure_stops - frame0Stops ) * 100.0 ) );
+            const int baseExpUnits = ui->horizontalSliderExposure->value();
+            const int targetExp = qBound( -400, baseExpUnits + deltaExpUnits, 400 );
+
+            const double frame0Neutral[3] = {
+                static_cast<double>( m_pMlvObject->WBAL.wbgain_r ) / 1024.0,
+                static_cast<double>( m_pMlvObject->WBAL.wbgain_g ) / 1024.0,
+                static_cast<double>( m_pMlvObject->WBAL.wbgain_b ) / 1024.0
+            };
+            int temp0 = 6000;
+            int tint0 = 0;
+            processingWhiteBalanceControlsForAsShotNeutral( frame0Neutral, &temp0, &tint0 );
+            const int targetTemp = qBound( 2000, ui->horizontalSliderTemperature->value() + ( dngGrade.wb_temperature - temp0 ), 10000 );
+            const int targetTint = qBound( -100, ui->horizontalSliderTint->value() + ( dngGrade.wb_tint - tint0 ), 100 );
+
+            ov.active = true;
+            ov.exposure = targetExp;
+            ov.temperature = targetTemp;
+            ov.tint = targetTint;
+            if( const DynamicGpuConfigCacheEntry *entry =
+                    dynamicOverrideCacheEntry( targetExp, targetTemp, targetTint ) )
+            {
+                ov.processingClone = entry->processingClone;
+            }
+        }
     }
     return ov;
 }
@@ -24495,6 +24543,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     int anchorFrame,
     const lookassist::LookAssistWhiteBalanceBounds &wbBounds )
 {
+    if( export_receipt::isLookAssistDisabledByEnv() )
+        return;
     if( !m_fileLoaded || !m_pMlvObject || !receipt || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
         return;
     if( ACTIVE_RECEIPT != receipt || !ACTIVE_CLIP )
@@ -30250,8 +30300,10 @@ void MainWindow::exportHandler( void )
         m_lastLookAssistSafetyFallback = false;
         setSliders( m_exportQueue.first(), false );
         // LOOK-ASSIST-DYNAMIC-1: ensure Dynamic export jobs always have a populated curve before exporting,
-        // unless the snapshot was already frozen (e.g. settled safety fallback) or safety fallback just reverted.
-        if( m_exportQueue.first()->lookAssistEnabled()
+        // unless MLVAPP_NO_LOOK_ASSIST=1, the snapshot was already frozen (e.g. settled safety fallback),
+        // or safety fallback just reverted.
+        if( !export_receipt::isLookAssistDisabledByEnv()
+         && m_exportQueue.first()->lookAssistEnabled()
          && m_exportQueue.first()->lookAssistDynamic()
          && !m_exportQueue.first()->isExportSnapshot()
          && !m_lastLookAssistSafetyFallback
@@ -38167,12 +38219,10 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && checked );
     m_dynamicLookAssistSampler.cancel();
     clearDynamicPendingTrim();
+    m_activeDynamicLookCurve.keyframes.clear();
+    m_activeDynamicLookReceipt = nullptr;
+    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
     m_lookAssistSafetyFallbackReceipts.remove( ACTIVE_RECEIPT );
-    if( !checked )
-    {
-        m_activeDynamicLookCurve.keyframes.clear();
-        m_activeDynamicLookReceipt = nullptr;
-    }
     if( !checked ) ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
@@ -38456,7 +38506,8 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
     if( !export_receipt::shouldStartDynamicLookAssistOnToggle(
             checked,
             ACTIVE_RECEIPT->lookAssistEnabled(),
-            m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ) ) )
+            m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ),
+            export_receipt::isLookAssistDisabledByEnv() ) )
         return;
 
     startDynamicLookAssistSamplingForReceipt(

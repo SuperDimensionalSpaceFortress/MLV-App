@@ -64,15 +64,23 @@ inline bool shouldFreezeLookAssistWithDynamicReadiness( bool baseFreezeLookAssis
     return true;
 }
 
-/*! LOOK-ASSIST-DYNAMIC-1 (r7): toggling Dynamic on a clip whose Look Assist
- *  reverted to baseline via safety fallback must NOT erase the fallback marker
- *  or start sampling from the baseline; Dynamic only samples once Look Assist
- *  itself is enabled and has not fallen back to baseline. */
+/*! LOOK-ASSIST-DYNAMIC-1 (r8): shared environment diagnostic gate matching
+ *  ReceiptApplier::applyHeadlessLookAssist and MainWindow Look Assist apply. */
+inline bool isLookAssistDisabledByEnv()
+{
+    return qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
+}
+
+/*! LOOK-ASSIST-DYNAMIC-1 (r7/r8): toggling Dynamic on a clip whose Look Assist
+ *  reverted to baseline via safety fallback (or when MLVAPP_NO_LOOK_ASSIST=1)
+ *  must NOT erase the fallback marker or start sampling from the baseline;
+ *  Dynamic only samples once Look Assist itself is enabled and active. */
 inline bool shouldStartDynamicLookAssistOnToggle( bool dynamicChecked,
                                                   bool lookAssistEnabled,
-                                                  bool safetyFallbackLanded )
+                                                  bool safetyFallbackLanded,
+                                                  bool lookAssistDisabledByEnv = false )
 {
-    return dynamicChecked && lookAssistEnabled && !safetyFallbackLanded;
+    return dynamicChecked && lookAssistEnabled && !safetyFallbackLanded && !lookAssistDisabledByEnv;
 }
 
 /*! LOOK-ASSIST-DYNAMIC-1 (r7): setReceipt() persists an active dynamic curve

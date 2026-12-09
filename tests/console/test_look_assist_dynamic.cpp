@@ -557,11 +557,12 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
 
 TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssistParity)
 {
-    // 1. Dynamic toggle after safety fallback must NOT sample or erase fallback state.
-    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, true, true));
-    ASSERT_TRUE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, true, false));
-    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, false, false));
-    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(false, true, false));
+    // 1. Dynamic toggle after safety fallback (or MLVAPP_NO_LOOK_ASSIST=1) must NOT sample or erase fallback state.
+    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, true, true, false));
+    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, true, false, true));
+    ASSERT_TRUE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, true, false, false));
+    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, false, false, false));
+    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(false, true, false, false));
 
     // 2. setReceipt() only persists an active curve owned by the target receipt;
     //    reset/replace with an empty curve clears stored keyframes.
@@ -639,4 +640,22 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
         || batchSource.contains(QStringLiteral(
         "ReceiptApplier::resolveBatchDynamicLookAssistCurve(\r\n"
         "            lookAssistApplied, receipt, &cdngDynamicCurve )")));
+
+    // r8 #1: MLVAPP_NO_LOOK_ASSIST=1 suppresses GUI Dynamic toggle, background sampling, preview, and GUI exports.
+    ASSERT_TRUE(toggleBody.contains(QStringLiteral("export_receipt::isLookAssistDisabledByEnv()")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("!export_receipt::isLookAssistDisabledByEnv()")));
+    const int samplerStartPos = mwSource.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    ASSERT_TRUE(samplerStartPos >= 0);
+    const QString samplerStartHead = mwSource.mid(samplerStartPos, 400);
+    ASSERT_TRUE(samplerStartHead.contains(QStringLiteral("if( export_receipt::isLookAssistDisabledByEnv() )")));
+
+    // r8 #2: flavor switch (via on_checkBoxLookAssistEnable_clicked(true)) unconditionally clears previous flavor's
+    // active and serialized dynamic keyframes so the new flavor never reloads the previous flavor's curve.
+    const int enablePos = mwSource.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked("));
+    ASSERT_TRUE(enablePos >= 0);
+    const QString enableHead = mwSource.mid(enablePos, 3500);
+    const int clearCurvePos = enableHead.indexOf(QStringLiteral("m_activeDynamicLookCurve.keyframes.clear();"));
+    const int clearReceiptKfPos = enableHead.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );"));
+    const int ifCheckedPos = enableHead.indexOf(QStringLiteral("if( checked )"));
+    ASSERT_TRUE(clearCurvePos >= 0 && clearReceiptKfPos >= 0 && ifCheckedPos > clearReceiptKfPos && ifCheckedPos > clearCurvePos);
 }

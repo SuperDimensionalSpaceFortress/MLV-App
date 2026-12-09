@@ -4135,6 +4135,132 @@ int mlvDngBaselineExposureToBias(const int32_t baseline[2],
     return 1;
 }
 
+int getMlvDngFrameGrade(const mlvObject_t * video,
+                        uint64_t frameIndex,
+                        mlv_dng_frame_grade_t * out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!video || !out || !isDngFolderLoaded(video) || !video->dng_sequence
+        || frameIndex >= (uint64_t)video->frames)
+    {
+        return 0;
+    }
+
+    dng_frame_dynamic_meta_t meta;
+    if (dng_sequence_get_frame_meta((const dng_sequence_t *)video->dng_sequence,
+                                    (uint32_t)frameIndex, &meta) != 0
+        || !meta.valid)
+    {
+        return 0;
+    }
+
+    uint32_t wb_gains[3] = { 1024u, 1024u, 1024u };
+    if (meta.has_as_shot_neutral
+        && !mlvDngAsShotNeutralToWbGains(meta.as_shot_neutral, wb_gains))
+    {
+        return 0;
+    }
+
+    const int32_t zero_exposure[2] = { 0, 1 };
+    const int32_t * baseline_exposure = meta.has_baseline_exposure
+        ? meta.baseline_exposure : zero_exposure;
+    const int32_t * baseline_offset = meta.has_baseline_exposure_offset
+        ? meta.baseline_exposure_offset : zero_exposure;
+    int32_t exposure_bias[2] = { 0, 1 };
+    if (!mlvDngBaselineExposureToBias(baseline_exposure, baseline_offset, exposure_bias))
+    {
+        return 0;
+    }
+
+    int wb_temp = 6000;
+    int wb_tint = 0;
+    const double neutral[3] = {
+        (double)wb_gains[0] / 1024.0,
+        (double)wb_gains[1] / 1024.0,
+        (double)wb_gains[2] / 1024.0
+    };
+    processingWhiteBalanceControlsForAsShotNeutral(neutral, &wb_temp, &wb_tint);
+
+    out->valid = 1;
+    out->has_as_shot_neutral = meta.has_as_shot_neutral;
+    out->wb_gains[0] = wb_gains[0];
+    out->wb_gains[1] = wb_gains[1];
+    out->wb_gains[2] = wb_gains[2];
+    out->wb_temperature = wb_temp;
+    out->wb_tint = wb_tint;
+    out->has_baseline_exposure = meta.has_baseline_exposure || meta.has_baseline_exposure_offset;
+    out->exposure_bias[0] = exposure_bias[0];
+    out->exposure_bias[1] = exposure_bias[1];
+    out->exposure_stops = (exposure_bias[1] != 0)
+        ? ((double)exposure_bias[0] / (double)exposure_bias[1]) : 0.0;
+
+    const int32_t f0_exp_num = video->RAWI.raw_info.exposure_bias[0];
+    const int32_t f0_exp_den = (video->RAWI.raw_info.exposure_bias[1] != 0)
+        ? video->RAWI.raw_info.exposure_bias[1] : 1;
+    const int exp_differs =
+        ((int64_t)exposure_bias[0] * (int64_t)f0_exp_den)
+        != ((int64_t)f0_exp_num * (int64_t)exposure_bias[1]);
+    const int wb_differs =
+        (wb_gains[0] != video->WBAL.wbgain_r)
+        || (wb_gains[1] != video->WBAL.wbgain_g)
+        || (wb_gains[2] != video->WBAL.wbgain_b);
+    out->differs_from_frame0 = (exp_differs || wb_differs) ? 1 : 0;
+    return 1;
+}
+
+static processingObject_t * mlv_create_dng_frame_processing_override(const mlvObject_t * video,
+                                                                     uint64_t frameIndex)
+{
+    if (!video || !isDngFolderLoaded(video) || g_mlv_thread_processing_override || !video->processing)
+    {
+        return NULL;
+    }
+    mlv_dng_frame_grade_t grade;
+    if (!getMlvDngFrameGrade(video, frameIndex, &grade) || !grade.differs_from_frame0)
+    {
+        return NULL;
+    }
+
+    processingObject_t * clone = processingCloneForRenderOverride(video->processing);
+    if (!clone)
+    {
+        return NULL;
+    }
+
+    const double frame0_stops = (video->RAWI.raw_info.exposure_bias[1] != 0)
+        ? ((double)video->RAWI.raw_info.exposure_bias[0] / (double)video->RAWI.raw_info.exposure_bias[1])
+        : 0.0;
+    const double delta_stops = grade.exposure_stops - frame0_stops;
+    if (fabs(delta_stops) > 1e-6)
+    {
+        double target_stops = clone->exposure_stops + delta_stops;
+        if (target_stops < -4.0) target_stops = -4.0;
+        if (target_stops > 4.0) target_stops = 4.0;
+        processingSetExposureStops(clone, target_stops);
+    }
+
+    const double frame0_neutral[3] = {
+        (double)video->WBAL.wbgain_r / 1024.0,
+        (double)video->WBAL.wbgain_g / 1024.0,
+        (double)video->WBAL.wbgain_b / 1024.0
+    };
+    int temp0 = 6000;
+    int tint0 = 0;
+    processingWhiteBalanceControlsForAsShotNeutral(frame0_neutral, &temp0, &tint0);
+    if (grade.wb_temperature != temp0 || grade.wb_tint != tint0)
+    {
+        double target_kelvin = clone->kelvin + (double)(grade.wb_temperature - temp0);
+        if (target_kelvin < 2000.0) target_kelvin = 2000.0;
+        if (target_kelvin > 10000.0) target_kelvin = 10000.0;
+        double target_tint = clone->wb_tint + (double)(grade.wb_tint - tint0) / 10.0;
+        if (target_tint < -10.0) target_tint = -10.0;
+        if (target_tint > 10.0) target_tint = 10.0;
+        processingSetWhiteBalance(clone, target_kelvin, target_tint);
+    }
+
+    return clone;
+}
+
 /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: the decode's internal status. A DATA failure is a property of the frame's
  * bytes (read, open, decode, size mismatch, placeholder entry) and marks the frame BAD; a RESOURCE failure (malloc,
  * clip geometry) does not. Callers of getMlvRawFrameUint16Direct still see 0 / 1. */
@@ -8578,13 +8704,13 @@ static int mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(
 
 /* Get a processed frame in 16 bit, only use more than one thread for preview as
  * it may have minor artifacts (though I haven't found them yet) */
-static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
-                                              uint64_t frameIndex,
-                                              uint16_t * outputFrame,
-                                              int threads,
-                                              int scaleFactor,
-                                              int store_processed16_cache,
-                                              uint64_t precomputed_signature)
+static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
+                                                   uint64_t frameIndex,
+                                                   uint16_t * outputFrame,
+                                                   int threads,
+                                                   int scaleFactor,
+                                                   int store_processed16_cache,
+                                                   uint64_t precomputed_signature)
 {
     const double total_start = mlv_stage_timing_now();
     g_mlv_phase4bv2_path_taken = 0;
@@ -8959,6 +9085,30 @@ processed16_store:
     mlv_stage_timing_note("processed16_total", frameIndex, total_start);
 }
 
+static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
+                                              uint64_t frameIndex,
+                                              uint16_t * outputFrame,
+                                              int threads,
+                                              int scaleFactor,
+                                              int store_processed16_cache,
+                                              uint64_t precomputed_signature)
+{
+    processingObject_t * dng_override = mlv_create_dng_frame_processing_override(video, frameIndex);
+    processingObject_t * prev_override = NULL;
+    if (dng_override)
+    {
+        prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
+        precomputed_signature = 0;
+    }
+    getMlvProcessedFrame16_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
+                                           store_processed16_cache, precomputed_signature);
+    if (dng_override)
+    {
+        mlvSetThreadLocalProcessingOverride(prev_override);
+        processingFreeClone(dng_override);
+    }
+}
+
 /* Phase 4A: scale-1 entrypoint preserves the original public API. */
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)
 {
@@ -8981,12 +9131,12 @@ void getMlvProcessedFrame16Scaled(mlvObject_t * video,
 }
 
 /* Get a processed frame in 8 bit */
-static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
-                                             uint64_t frameIndex,
-                                             uint8_t * outputFrame,
-                                             int threads,
-                                             int scaleFactor,
-                                             int playbackPreview)
+static void getMlvProcessedFrame8_with_scale_impl(mlvObject_t * video,
+                                                  uint64_t frameIndex,
+                                                  uint8_t * outputFrame,
+                                                  int threads,
+                                                  int scaleFactor,
+                                                  int playbackPreview)
 {
     const double total_start = mlv_stage_timing_now();
     const int previous_preview_mode = processingPlaybackPreviewModeEnabled();
@@ -9343,6 +9493,28 @@ cleanup:
     processingSetPlaybackPreviewScaleFactor(previous_preview_scale_factor);
     processingSetPlaybackAggressivePreviewMode(previous_aggressive_preview_mode);
     processingSetPlaybackPreviewMode(previous_preview_mode);
+}
+
+static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
+                                             uint64_t frameIndex,
+                                             uint8_t * outputFrame,
+                                             int threads,
+                                             int scaleFactor,
+                                             int playbackPreview)
+{
+    processingObject_t * dng_override = mlv_create_dng_frame_processing_override(video, frameIndex);
+    processingObject_t * prev_override = NULL;
+    if (dng_override)
+    {
+        prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
+    }
+    getMlvProcessedFrame8_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
+                                          playbackPreview);
+    if (dng_override)
+    {
+        mlvSetThreadLocalProcessingOverride(prev_override);
+        processingFreeClone(dng_override);
+    }
 }
 
 /* Phase 4A: scale-1 entrypoint preserves the original public API. */

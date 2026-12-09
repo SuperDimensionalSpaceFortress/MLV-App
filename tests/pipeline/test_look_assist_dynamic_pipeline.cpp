@@ -291,8 +291,25 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     const uint32_t w = getMlvWidth(reopened);
     const uint32_t h = getMlvHeight(reopened);
     ASSERT_TRUE(w > 0 && h > 0);
+
+    // r8 #3: verify per-frame BaselineExposure & AsShotNeutral are recovered on reopen (not dropped to frame 0).
+    mlv_dng_frame_grade_t grade0{};
+    mlv_dng_frame_grade_t gradeLast{};
+    ASSERT_EQ(1, getMlvDngFrameGrade(reopened, 0, &grade0));
+    ASSERT_EQ(1, getMlvDngFrameGrade(reopened, exportCount - 1u, &gradeLast));
+    ASSERT_TRUE(grade0.valid && gradeLast.valid);
+    ASSERT_EQ(0, grade0.differs_from_frame0);
+    ASSERT_EQ(1, gradeLast.differs_from_frame0);
+    ASSERT_NEAR(1.5, gradeLast.exposure_stops - grade0.exposure_stops, 0.1);
+    ASSERT_TRUE(gradeLast.wb_temperature > grade0.wb_temperature + 800);
+    ASSERT_TRUE(gradeLast.wb_gains[0] != grade0.wb_gains[0]
+             || gradeLast.wb_gains[2] != grade0.wb_gains[2]);
+
     std::vector<uint16_t> bayer(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     std::vector<uint8_t> rgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    uint64_t lastFrameDynamicSum = 0;
+    const double entryExp = reopenProc->exposure_stops;
+    const double entryKelvin = processingGetWhiteBalanceKelvin(reopenProc);
     for (uint32_t f = 0; f < exportCount; ++f)
     {
         std::fill(bayer.begin(), bayer.end(), 0);
@@ -306,7 +323,51 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
         uint64_t rgbSum = 0;
         for (uint8_t v : rgb8) rgbSum += v;
         ASSERT_TRUE(rgbSum > 0);
+        if (f == exportCount - 1u) lastFrameDynamicSum = rgbSum;
     }
+
+    // Shared processingObject_t must never be mutated by per-frame DNG overrides.
+    ASSERT_NEAR(entryExp, reopenProc->exposure_stops, 1e-9);
+    ASSERT_NEAR(entryKelvin, processingGetWhiteBalanceKelvin(reopenProc), 1e-9);
+
+    // Compare last frame rendered WITH its per-frame +1.5 EV DNG override vs forced frame-0 static processing:
+    // the per-frame override must render strictly brighter (proving per-frame exposure/WB actually applied).
+    std::vector<uint8_t> lastFrameStaticRgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    processingObject_t *prevOv = mlvSetThreadLocalProcessingOverride(reopenProc);
+    getMlvProcessedFrame8(reopened, exportCount - 1u, lastFrameStaticRgb8.data(), 1);
+    mlvSetThreadLocalProcessingOverride(prevOv);
+    uint64_t lastFrameStaticSum = 0;
+    for (uint8_t v : lastFrameStaticRgb8) lastFrameStaticSum += v;
+    ASSERT_TRUE(lastFrameDynamicSum > lastFrameStaticSum);
+
+    // Re-exporting the reopened Dynamic CinemaDNG folder without overrides must preserve per-frame tags.
+    const QString reexportOutDir = QDir(tempDir.path()).filePath(QStringLiteral("reexport"));
+    const QString reexportBase = QStringLiteral("dyn_cdng_reexport");
+    const ProcessResult reexportRes = CdngSequenceExport::exportCdngSequence(
+        reopened,
+        reexportOutDir,
+        reexportBase,
+        CODEC_CDNG_LOSSLESS,
+        CODEC_CNDG_DEFAULT,
+        1,
+        exportCount,
+        1.0,
+        1.0,
+        false,
+        false,
+        nullptr,
+        false,
+        0);
+    ASSERT_TRUE(reexportRes.success);
+    const QString reexportSeqDir = QDir(reexportOutDir).filePath(reexportBase);
+    QStringList reexportDngs = QDir(reexportSeqDir).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(static_cast<int>(exportCount), reexportDngs.size());
+    dng_frame_info_t reInfo0{};
+    dng_frame_info_t reInfoLast{};
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs.first()).toLocal8Bit().constData(), &reInfo0));
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs.last()).toLocal8Bit().constData(), &reInfoLast));
+    ASSERT_TRUE(std::memcmp(reInfo0.baseline_exposure, reInfoLast.baseline_exposure, sizeof(reInfo0.baseline_exposure)) != 0);
+    ASSERT_TRUE(std::memcmp(reInfo0.as_shot_neutral, reInfoLast.as_shot_neutral, sizeof(reInfo0.as_shot_neutral)) != 0);
 
     freeMlvObject(reopened);
     processingFreeClone(reopenProc);

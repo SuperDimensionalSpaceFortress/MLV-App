@@ -2147,7 +2147,16 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         char datetime[255];
 
         /* Baseline exposure stuff */
-        int32_t basline_exposure[2] = {mlv_data->RAWI.raw_info.exposure_bias[0],mlv_data->RAWI.raw_info.exposure_bias[1]};
+        mlv_dng_frame_grade_t dng_frame_grade;
+        memset(&dng_frame_grade, 0, sizeof(dng_frame_grade));
+        const int has_dng_frame_grade =
+            isDngFolderLoaded(mlv_data)
+            && getMlvDngFrameGrade(mlv_data, frame_index, &dng_frame_grade);
+
+        int32_t basline_exposure[2] = {
+            has_dng_frame_grade ? dng_frame_grade.exposure_bias[0] : mlv_data->RAWI.raw_info.exposure_bias[0],
+            has_dng_frame_grade ? dng_frame_grade.exposure_bias[1] : mlv_data->RAWI.raw_info.exposure_bias[1]
+        };
         if(basline_exposure[1] == 0)
         {
             basline_exposure[0] = 0;
@@ -2208,7 +2217,15 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         
         /* White balance stuff */
         int32_t wbal[6];
-        get_white_balance(mlv_data->WBAL, wbal, mlv_data->IDNT.cameraModel);
+        mlv_wbal_hdr_t effective_wbal = mlv_data->WBAL;
+        if(has_dng_frame_grade)
+        {
+            effective_wbal.wb_mode = WB_CUSTOM;
+            effective_wbal.wbgain_r = dng_frame_grade.wb_gains[0];
+            effective_wbal.wbgain_g = dng_frame_grade.wb_gains[1];
+            effective_wbal.wbgain_b = dng_frame_grade.wb_gains[2];
+        }
+        get_white_balance(effective_wbal, wbal, mlv_data->IDNT.cameraModel);
         if(dng_data->overrides.enabled
         && dng_data->overrides.as_shot_neutral_enabled)
         {
