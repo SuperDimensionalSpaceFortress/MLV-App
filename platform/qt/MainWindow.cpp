@@ -7733,7 +7733,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     // Hybrid CPU-decode + OpenGL display shader fail-closed fallback: if prep skipped CPU RGB16->RGB8
     // grading expecting GpuDisplayWindow::presentRgb16IfActive to display it, and presentRgb16 refused
     // (e.g. context loss, shader compile failure, or S/H blur upload failure), grade to RGB8 here so
-    // the frame still presents cleanly through the ordinary CPU path.
+    // the frame still presents cleanly through the ordinary CPU path (preserving zebras when enabled).
+    bool fallbackZebrasApplied = false;
     if( !framePresentedByViewport && displayImage.isNull() && gpu16PreviewActive && rgb16DisplaySource )
     {
         const size_t pixelCount = static_cast<size_t>( sourceWidth ) * static_cast<size_t>( sourceHeight );
@@ -7762,6 +7763,18 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                               sourceHeight,
                                               sourceWidth * 3 ).copy();
         displayImageOwnsData = true;
+        if( zebrasEnabled )
+        {
+            if( GpuDisplayWindow::isActive() || !( useGpuImagePresentation && useGpuShaderZebras ) )
+            {
+                underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
+                fallbackZebrasApplied = true;
+            }
+            else
+            {
+                underOver = scanZebrasRgb8( fallbackRgb8.data(), sourceWidth, sourceHeight );
+            }
+        }
     }
 
     if( !framePresentedByViewport && displayImage.isNull() )
@@ -7867,41 +7880,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     }
     prepRegionImageHashMs = prepRegionElapsedMs( prepRegionImageHashStartNs );
 
-    bool imagePresentedByViewport = false;
-    // CPU-S1-RECON-UNDER-LOOK-PACE-LEVER-1 (Part B): region_image split into its two calls.
-    double prepRegionImageViewportMs = 0.0;
-    double prepRegionImageFromImageMs = 0.0;
-    if( !framePresentedByViewport )
-    {
-        // Threaded through so GpuDisplayWindow can record which requestSerial it actually
-        // swapped in -- see GpuDisplayWindow::grabPresentedFramebufferIfActive.
-        GpuDisplayViewport::PresentationOptions presentationOptions = task.gpuPresentationOptions;
-        presentationOptions.presentationSerial = task.requestSerial;
-        const qint64 prepRegionImageViewportStartNs = prepRegionClock.nsecsElapsed();
-        imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,
-                                                                      m_pGraphicsItem,
-                                                                      displayImage,
-                                                                      presentationOptions ) );
-        prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );
-    }
-
-    if( !framePresentedByViewport && !imagePresentedByViewport )
-    {
-        if( useGpuImagePresentation && useGpuShaderZebras && zebrasEnabled )
-        {
-            if( !displayImageOwnsData )
-            {
-                displayImage = displayImage.copy();
-                displayImageOwnsData = true;
-            }
-            underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
-        }
-
+    auto captureS6DisplayImageIfRequested = [&]() {
         /* S6_displayImage capture: final RGB8 buffer just before
-         * QPixmap::fromImage. Inert when MLVAPP_PIPELINE_CAPTURE_DIR is
-         * unset. We only capture when fromImage actually fires (cache
-         * miss); the cachedPixmap path already has its source captured
-         * earlier in this same path. */
+         * QPixmap::fromImage (or hybrid GL window RGB8 capture handoff).
+         * Inert when MLVAPP_PIPELINE_CAPTURE_DIR is unset. We only capture
+         * when fromImage actually fires (cache miss); the cachedPixmap path
+         * already has its source captured earlier in this same path. */
         if( !cachedPixmapAvailable
          && !displayImage.isNull()
          && mlv_pipeline_capture_should_capture_frame( display_frame ) )
@@ -7926,6 +7910,43 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                   displayImage.constBits(),
                                   &meta );
         }
+    };
+
+    bool imagePresentedByViewport = false;
+    // CPU-S1-RECON-UNDER-LOOK-PACE-LEVER-1 (Part B): region_image split into its two calls.
+    double prepRegionImageViewportMs = 0.0;
+    double prepRegionImageFromImageMs = 0.0;
+    if( !framePresentedByViewport )
+    {
+        // Threaded through so GpuDisplayWindow can record which requestSerial it actually
+        // swapped in -- see GpuDisplayWindow::grabPresentedFramebufferIfActive.
+        GpuDisplayViewport::PresentationOptions presentationOptions = task.gpuPresentationOptions;
+        presentationOptions.presentationSerial = task.requestSerial;
+        const qint64 prepRegionImageViewportStartNs = prepRegionClock.nsecsElapsed();
+        imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,
+                                                                      m_pGraphicsItem,
+                                                                      displayImage,
+                                                                      presentationOptions ) );
+        prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );
+        if( suppressHybridRgb16ForCapture && imagePresentedByViewport )
+        {
+            captureS6DisplayImageIfRequested();
+        }
+    }
+
+    if( !framePresentedByViewport && !imagePresentedByViewport )
+    {
+        if( useGpuImagePresentation && useGpuShaderZebras && zebrasEnabled && !fallbackZebrasApplied )
+        {
+            if( !displayImageOwnsData )
+            {
+                displayImage = displayImage.copy();
+                displayImageOwnsData = true;
+            }
+            underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
+        }
+
+        captureS6DisplayImageIfRequested();
 
         QPixmap pic;
         if( cachedPixmapAvailable )
@@ -14963,7 +14984,11 @@ void MainWindow::initGui( void )
         GpuDisplayViewport::installOn( ui->graphicsView );
     ui->graphicsView->show();
     if ( glWindowPreview )
+    {
         GpuDisplayWindow::installInPreview( ui->graphicsView );
+        if ( openGlHybridDisplaySessionActive() )
+            GpuDisplayWindow::setRequireHardwareGlIfActive( true );
+    }
     updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: the corner route (GPU window or CPU viewport) is known now
     connect( ui->graphicsView, SIGNAL( customContextMenuRequested(QPoint) ), this, SLOT( pictureCustomContextMenuRequested(QPoint) ) );
     connect( m_pScene, SIGNAL( wbPicked(int,int) ), this, SLOT( whiteBalancePicked(int,int) ) );

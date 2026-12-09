@@ -556,6 +556,31 @@ inline bool canSkipCpuPrepForOpenGlRgb16Display( bool gpu16PreviewActive,
         && !captureOrGrabActive;
 }
 
+/*! \brief Whether an exposed GpuDisplayWindow must fail closed and restore its replaced QGraphicsView.
+ *  An unexposed window has not created its GL context yet and is NOT failed. Once exposed:
+ *  - A missing/invalid GL context or a failed passthrough shader always restores the CPU view (would show blank).
+ *  - When hardware GL is required (hybrid OpenGL display sessions), a software renderer or OpenGL < 3.3
+ *    also restores the CPU view so the session falls back cleanly to visible CPU QGraphicsView rendering. */
+inline bool gpuWindowMustRestoreCpuView( bool exposed,
+                                         bool contextValid,
+                                         bool glInitialized,
+                                         int glMajor,
+                                         int glMinor,
+                                         bool isSoftwareRenderer,
+                                         bool passthroughProgramFailed,
+                                         bool requireHardwareGl )
+{
+    if( !exposed ) return false;
+    if( !contextValid ) return true;
+    if( passthroughProgramFailed ) return true;
+    if( glInitialized && requireHardwareGl )
+    {
+        if( isSoftwareRenderer ) return true;
+        if( glMajor < 3 || ( glMajor == 3 && glMinor < 3 ) ) return true;
+    }
+    return false;
+}
+
 } // namespace playback_backend
 
 #endif // PLAYBACKBACKENDPOLICY_H

@@ -909,6 +909,34 @@ TEST(PlaybackBackendPolicy, CpuPrepSkipForOpenGlRgb16FailsClosedOnScopesCaptureR
     ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, false, true));
 }
 
+TEST(PlaybackBackendPolicy, GpuWindowMustRestoreCpuViewCoversContextValiditySoftwareAndGlVersion)
+{
+    // Unexposed windows have not created their GL context yet: never prematurely restore.
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(false, false, false, 0, 0, true, true, true));
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(false, false, false, 0, 0, false, false, false));
+
+    // Exposed window with no valid GL context or failed passthrough shader ALWAYS restores CPU view.
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, false, false, 0, 0, false, false, false));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, false, false, 4, 6, false, false, true));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, false, true, false));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, false, true, true));
+
+    // Hardware OpenGL 3.3+ with valid context and passthrough program stays on GL window.
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 3, 3, false, false, true));
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, false, false, true));
+    // Exposed + valid context before initializeGL runs yet: stay on GL window until initialized.
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, false, 0, 0, false, false, true));
+
+    // When hardware GL is required (hybrid OpenGL session), software renderer or GL < 3.3 restores CPU view.
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, true, false, true));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 3, 2, false, false, true));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 2, 1, false, false, true));
+
+    // Non-hybrid explicit GL window sessions keep software GL working when context & passthrough shader are valid.
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 5, true, false, false));
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 2, 1, false, false, false));
+}
+
 TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
 {
     const QString cf = readRepoFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
@@ -931,11 +959,17 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     ASSERT_TRUE(win.contains(QStringLiteral("const GLenum uploadError = glGetError();")));
     ASSERT_TRUE(win.contains(QStringLiteral("playback_backend::openGlDisplayShaderRefusalReason(")));
     ASSERT_TRUE(win.contains(QStringLiteral("gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing)")));
+    ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::shouldFailClosedToCpuView() const")));
+    ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::restoreReplacedView()")));
+    ASSERT_TRUE(win.contains(QStringLiteral("playback_backend::gpuWindowMustRestoreCpuView(")));
 
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::canSkipCpuPrepForOpenGlRgb16Display(")));
     ASSERT_TRUE(mw.contains(QStringLiteral("task.openGlRgb16ShaderEligible")));
     ASSERT_TRUE(mw.contains(QStringLiteral("suppressHybridRgb16ForCapture")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("captureS6DisplayImageIfRequested();")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("bool fallbackZebrasApplied = false;")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("GpuDisplayWindow::setRequireHardwareGlIfActive( true );")));
     ASSERT_TRUE(mw.contains(QStringLiteral("!( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() )")));
     // Thread-safety pin: buildPlaybackPrepResult (background worker) must NEVER call GpuDisplayWindow directly
     const int prepStart = mw.indexOf(QStringLiteral("MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult("));

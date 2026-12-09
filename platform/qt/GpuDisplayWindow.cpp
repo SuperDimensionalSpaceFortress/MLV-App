@@ -532,6 +532,9 @@ bool GpuDisplayWindow::installInPreview(QGraphicsView *view)
     container->setFocusPolicy(Qt::NoFocus);
 
     QWidget *host = view->parentWidget();
+    win->m_replacedView = view;
+    win->m_containerWidget = container;
+    win->m_hostWidget = host;
     bool placed = false;
     if ( host && host->layout() )
     {
@@ -545,12 +548,18 @@ bool GpuDisplayWindow::installInPreview(QGraphicsView *view)
                 grid->removeWidget(view);   // clean swap: don't leave two items in the cell
                 container->setParent(host);
                 grid->addWidget(container, r, c, rs, cs);
+                win->m_placedInGrid = true;
+                win->m_gridRow = r;
+                win->m_gridCol = c;
+                win->m_gridRowSpan = rs;
+                win->m_gridColSpan = cs;
                 placed = true;
             }
         }
         if ( !placed )
         {
             host->layout()->replaceWidget(view, container);
+            win->m_placedInLayout = true;
             placed = true;
         }
     }
@@ -580,6 +589,13 @@ bool GpuDisplayWindow::presentImageIfActive(const QImage &image,
 
     if ( QThread::currentThread() == win->thread() )
     {
+        if ( win->shouldFailClosedToCpuView() )
+        {
+            g_activeWindow.store(nullptr, std::memory_order_release);
+            lock.unlock();
+            win->restoreReplacedView();
+            return false;
+        }
         // Same (GUI) thread: setPresentedImage deep-copies synchronously, and the
         // destructor runs on this same thread, so there is no race here.
         win->setPresentedImage(image, displaySize, presentationSerial);
@@ -609,7 +625,80 @@ bool GpuDisplayWindow::presentRgb16IfActive(const uint16_t *imageData,
     QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
     if ( !win || QThread::currentThread() != win->thread() ) return false;
-    return win->setPresentedRgb16(imageData, width, height, options, displaySize);
+    if ( win->shouldFailClosedToCpuView() )
+    {
+        g_activeWindow.store(nullptr, std::memory_order_release);
+        lock.unlock();
+        win->restoreReplacedView();
+        return false;
+    }
+    const bool ok = win->setPresentedRgb16(imageData, width, height, options, displaySize);
+    if ( !ok && win->shouldFailClosedToCpuView() )
+    {
+        g_activeWindow.store(nullptr, std::memory_order_release);
+        lock.unlock();
+        win->restoreReplacedView();
+        return false;
+    }
+    return ok;
+}
+
+void GpuDisplayWindow::setRequireHardwareGlIfActive(bool required)
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() ) return;
+    win->m_requireHardwareGl = required;
+}
+
+bool GpuDisplayWindow::shouldFailClosedToCpuView() const
+{
+    const QOpenGLContext *glContext = context();
+    return playback_backend::gpuWindowMustRestoreCpuView(
+        isExposed(),
+        glContext != nullptr && glContext->isValid(),
+        m_glInitialized,
+        m_glVersionMajor,
+        m_glVersionMinor,
+        m_isSoftwareRenderer,
+        m_programLinkFailed,
+        m_requireHardwareGl);
+}
+
+void GpuDisplayWindow::restoreReplacedView()
+{
+    qWarning().nospace()
+        << "gpu_window failing closed to CPU QGraphicsView (exposed=" << isExposed()
+        << ", context_valid=" << (context() != nullptr && context()->isValid())
+        << ", gl_initialized=" << m_glInitialized
+        << ", gl=" << m_glVersionMajor << "." << m_glVersionMinor
+        << ", software_renderer=" << m_isSoftwareRenderer
+        << ", renderer=" << m_rendererDescription
+        << ", program_link_failed=" << m_programLinkFailed
+        << ", require_hardware_gl=" << m_requireHardwareGl << ").";
+
+    if ( m_hostWidget && m_hostWidget->layout() && m_containerWidget && m_replacedView )
+    {
+        if ( m_placedInGrid )
+        {
+            if ( QGridLayout *grid = qobject_cast<QGridLayout *>(m_hostWidget->layout()) )
+            {
+                grid->removeWidget(m_containerWidget);
+                grid->addWidget(m_replacedView, m_gridRow, m_gridCol, m_gridRowSpan, m_gridColSpan);
+            }
+        }
+        else if ( m_placedInLayout )
+        {
+            QLayoutItem *oldItem = m_hostWidget->layout()->replaceWidget(m_containerWidget, m_replacedView);
+            delete oldItem;
+        }
+    }
+    if ( m_containerWidget ) m_containerWidget->hide();
+    if ( m_replacedView )
+    {
+        m_replacedView->show();
+        if ( !m_placedInGrid && !m_placedInLayout ) m_replacedView->raise();
+    }
 }
 
 bool GpuDisplayWindow::supportsPreviewProcessingShaderIfActive()
@@ -2500,6 +2589,11 @@ void GpuDisplayWindow::ensureProgram()
         qWarning() << "Experimental GPU window viewport shader setup failed:" << m_program->log();
         delete m_program;
         m_program = nullptr;
+        m_programLinkFailed = true;
+    }
+    else
+    {
+        m_programLinkFailed = false;
     }
 }
 
@@ -2593,6 +2687,8 @@ void GpuDisplayWindow::cleanupGLResources()
     m_previewProcessingProgram = nullptr;
     m_textureUsesPreviewProcessingShader = false;
     m_previewProcessingShaderRefused = false;
+    m_programLinkFailed = false;
+    m_glInitialized = false;
     // The label's image is kept: the next paint re-uploads it into the new context.
     delete m_lookLabelTexture;
     m_lookLabelTexture = nullptr;

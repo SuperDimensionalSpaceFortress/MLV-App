@@ -25,6 +25,7 @@
 #include <QImage>
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QPointer>
 #include <QSize>
 #include <QString>
 #include <QOpenGLFunctions>
@@ -83,6 +84,7 @@ public:
                                      const QSize &displaySize = QSize());
     static bool supportsPreviewProcessingShaderIfActive(void);
     static bool previewProcessingShaderRefusedIfActive(void);
+    static void setRequireHardwareGlIfActive(bool required);
     static bool clearIfActive(void);
     static QString rendererDescription(void);
     static bool presentGpuPlaybackReconAmazePostWbTextureIfActive(
@@ -430,6 +432,8 @@ private:
      * "already built" check and get bound as if still valid (GPU-TEXNR-S1-DARK-GREEN-1
      * round 2). */
     void cleanupGLResources(void);
+    bool shouldFailClosedToCpuView(void) const;
+    void restoreReplacedView(void);
     /* LOOK-FULLSCREEN-PARITY-1: composites the cached look label over the frame just drawn. */
     void drawLookLabel(int fbw, int fbh);
     /* PLAYER-FULLSCREEN-CONTROL-BAR-1: draws the cached bar quad and the playhead; returns at once when hidden. */
@@ -483,6 +487,17 @@ private:
     bool m_isSoftwareRenderer = false;
     bool m_previewProcessingShaderRefused = false;
     bool m_loggedPreviewProcessingRefusal = false;
+    bool m_requireHardwareGl = false;
+    bool m_programLinkFailed = false;
+    QPointer<QGraphicsView> m_replacedView;
+    QPointer<QWidget> m_containerWidget;
+    QPointer<QWidget> m_hostWidget;
+    bool m_placedInGrid = false;
+    int m_gridRow = 0;
+    int m_gridCol = 0;
+    int m_gridRowSpan = 1;
+    int m_gridColSpan = 1;
+    bool m_placedInLayout = false;
     std::vector<uint16_t> m_rgb16UploadScratch;
     quint64 m_pendingPresentationSerial;
     bool m_pendingPresentationSerialValid;
