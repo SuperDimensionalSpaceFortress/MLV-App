@@ -219,6 +219,21 @@ class ReceiptReadersTests(unittest.TestCase):
         self.assertEqual(summary["source_advanced"], 480)
         self.assertEqual(summary["required_source_frames"], 480)
 
+    def test_summary_bad_frames_line_does_not_shadow_playback_smoke_summary(self) -> None:
+        (self.tmp / "mlvapp-badframes.log").write_text(
+            "t1 playback_smoke.start session=1\n"
+            "t2 " + _good_line(source_advanced=512, required_source_frames=512) + "\n"
+            "t3 [INFO] [0x1] playback_smoke.summary_bad_frames session=1 bad_frames_skipped=0 bad_frames_known=0\n",
+            encoding="utf-8",
+        )
+        summary = self._summary_from_logs()
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["source_advanced"], 512)
+        self.assertEqual(summary["required_source_frames"], 512)
+        smoke_runner = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("*playback_smoke.summary*", smoke_runner)
+        self.assertIn(r"(?:^|\s)playback_smoke\.summary(?:\s|$)", smoke_runner)
+
     def test_no_directory_no_log_and_no_summary_line_all_read_as_none(self) -> None:
         self.assertIsNone(self._summary_from_logs())
         (self.tmp / "mlvapp-a.log").write_text("t1 playback_smoke.start session=1\n", encoding="utf-8")
