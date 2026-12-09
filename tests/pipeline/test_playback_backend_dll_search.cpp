@@ -213,6 +213,14 @@ TEST(PlaybackBackendDllSearch, AMarkerInTheWorkingDirectoryIsNeverLoadedWhenNone
     ASSERT_EQ(0, llrpGpuPlaybackReconBackendInstalled());
 
     // the default start reads it as not installed, and still loads nothing from the working directory
+    struct OpenGlProbeGuard
+    {
+        ~OpenGlProbeGuard() { playback_backend::setOpenGlProbeForTesting(nullptr); }
+    } openGlGuard;
+    playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+        if (reason) *reason = QString::fromLatin1(playback_backend::kReasonNoHardwareOpenGl);
+        return playback_backend::Probe::OpenGl::Unavailable;
+    });
     automation_settings::isolate(scope.dir(QStringLiteral("settings")));
     playback_backend::applyAtStartup(false, false);
     automation_settings::releaseForTest();

@@ -775,6 +775,10 @@ private:
         bool betterResizerEnabled = false;
         bool displayPreviewCachingAllowed = false;
         bool playbackFastScaleActive = false;
+        // GUI-thread snapshots for hybrid CPU-decode + OpenGL display shader prep passthrough
+        // (never query GpuDisplayWindow from the background prep worker thread).
+        bool openGlRgb16ShaderEligible = false;
+        bool frameGrabActive = false;
         GpuDisplayViewport::PresentationOptions gpuPresentationOptions;
         // CPU-S1-PACE-NEXT-LEVER-1 (Part A): sourceImage16 is the pinned slot's buffer, not a
         // copy (playbackPrepMayBorrowSlotRgb16). The hash is set only under smoke frame

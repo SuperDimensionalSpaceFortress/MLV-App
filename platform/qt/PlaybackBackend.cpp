@@ -256,7 +256,7 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     if( probeNeeded( setting, overrides ) ) probe = observeCuda( true );
     // r10 (sol S1): the menu says "not installed" also when nothing probed (a CPU setting): a file check, no load, bounded
     else if( !automationRun ) probe = observeCuda( false );
-    if( openGlProbeNeeded( setting, overrides ) ) observeOpenGl( &probe );
+    if( openGlProbeNeeded( setting, overrides, probe ) ) observeOpenGl( &probe );
 
     Decision decision = resolve( setting, probe, overrides );
     // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): the preset applies the full CUDA environment whatever was

@@ -614,8 +614,9 @@ bool GpuDisplayWindow::presentRgb16IfActive(const uint16_t *imageData,
 
 bool GpuDisplayWindow::supportsPreviewProcessingShaderIfActive()
 {
+    QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
-    if ( !win || !win->m_glInitialized ) return false;
+    if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized ) return false;
     return !win->m_previewProcessingShaderRefused
         && playback_backend::openGlDisplayShaderEligible(
             win->m_glVersionMajor,
@@ -627,8 +628,9 @@ bool GpuDisplayWindow::supportsPreviewProcessingShaderIfActive()
 
 bool GpuDisplayWindow::previewProcessingShaderRefusedIfActive()
 {
+    QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
-    if ( !win || !win->m_glInitialized ) return false;
+    if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized ) return false;
     return win->m_previewProcessingShaderRefused
         || !playback_backend::openGlDisplayShaderEligible(
             win->m_glVersionMajor,
@@ -1240,10 +1242,18 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
 {
     if ( !imageData || width <= 0 || height <= 0 ) return false;
     QOpenGLContext *glContext = context();
-    if ( !glContext || !isValid() ) return false;
+    if ( !glContext || !isValid() || !isExposed() ) return false;
 
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent )
+    {
+        makeCurrent();
+        if ( QOpenGLContext::currentContext() != glContext )
+        {
+            return false;
+        }
+    }
+    const bool madeCurrent = needsCurrent;
 
     if ( !m_glInitialized )
     {
@@ -1282,33 +1292,32 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
     }
     m_previewProcessingShaderRefused = false;
 
-    if ( options.previewProcessing.enabled )
+    if ( !options.previewProcessing.enabled )
     {
-        if ( !gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing).isEmpty() )
-        {
-            if ( madeCurrent ) doneCurrent();
-            return false;
-        }
-        gpuPreviewProcessingUpdateLutTextureSet(m_lutSet, options.previewProcessing);
-        if ( !gpuPreviewProcessingLutTextureSetReady(m_lutSet, options.previewProcessing) )
-        {
-            if ( madeCurrent ) doneCurrent();
-            return false;
-        }
-        if ( options.previewProcessing.applyShadowsHighlights )
-        {
-            if ( !options.previewProcessing.shadowsHighlightsFrameStateReady
-              || !gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
-                     m_lutSet, options.previewProcessing, width, height) )
-            {
-                gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
-                if ( madeCurrent ) doneCurrent();
-                return false;
-            }
-        }
-        else
+        gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    if ( !gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing).isEmpty() )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    gpuPreviewProcessingUpdateLutTextureSet(m_lutSet, options.previewProcessing);
+    if ( !gpuPreviewProcessingLutTextureSetReady(m_lutSet, options.previewProcessing) )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    if ( options.previewProcessing.applyShadowsHighlights )
+    {
+        if ( !options.previewProcessing.shadowsHighlightsFrameStateReady
+          || !gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
+                 m_lutSet, options.previewProcessing, width, height) )
         {
             gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
+            if ( madeCurrent ) doneCurrent();
+            return false;
         }
     }
     else
@@ -1327,6 +1336,8 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
         rgba[i * 4u + 3u] = 65535u;
     }
 
+    while ( glGetError() != GL_NO_ERROR ) {}
+
     if ( m_textureFromGpuRecon
       || !m_texture
       || m_texture->width() != width
@@ -1344,11 +1355,33 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
     if ( !m_texture || !m_texture->isCreated() || m_texture->textureId() == 0 )
     {
         destroyTexture();
+        m_previewProcessingShaderRefused = true;
+        if ( !m_loggedPreviewProcessingRefusal )
+        {
+            qWarning() << "gpu_window OpenGL RGB16 texture allocation failed - falling back to CPU presentation.";
+            m_loggedPreviewProcessingRefusal = true;
+        }
         if ( madeCurrent ) doneCurrent();
         return false;
     }
     m_texture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, rgba);
     applySamplingMode(options.samplingMode);
+    const GLenum uploadError = glGetError();
+    if ( uploadError != GL_NO_ERROR )
+    {
+        destroyTexture();
+        m_previewProcessingShaderRefused = true;
+        if ( !m_loggedPreviewProcessingRefusal )
+        {
+            qWarning().nospace()
+                << "gpu_window OpenGL RGB16 texture upload failed (glError=0x"
+                << QString::number(static_cast<unsigned int>(uploadError), 16)
+                << ") - falling back to CPU presentation.";
+            m_loggedPreviewProcessingRefusal = true;
+        }
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
 
     if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
     m_pendingImage = QImage();
@@ -2790,15 +2823,14 @@ void GpuDisplayWindow::paintGL()
     // here rather than trusted, so a texture that somehow reached this point with its
     // LUTs torn down (e.g. destroyTexture() racing a paint) is refused rather than ever
     // shown through passthrough (GPU-TEXNR-S1-DARK-GREEN-1).
-    const bool presentingShaderTexture = m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader;
-    const bool shaderLutsReady = presentingShaderTexture
+    const bool presentingReconTexture = m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader;
+    const bool reconLutsReady = presentingReconTexture
         && gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_reconPresentationOptions.previewProcessing);
-    const bool shaderRefused = gpuPreviewProcessingReconTexturePresentationRefused(
-        m_textureFromGpuRecon || (m_textureUsesPreviewProcessingShader && m_reconPresentationOptions.previewProcessing.enabled),
-        m_lutSet, m_reconPresentationOptions.previewProcessing);
-    QOpenGLShaderProgram *activeProgram = presentingShaderTexture ? m_previewProcessingProgram : m_program;
+    const bool reconRefused = gpuPreviewProcessingReconTexturePresentationRefused(
+        presentingReconTexture, m_lutSet, m_reconPresentationOptions.previewProcessing);
+    QOpenGLShaderProgram *activeProgram = presentingReconTexture ? m_previewProcessingProgram : m_program;
 
-    if ( !m_texture || !activeProgram || width() <= 0 || height() <= 0 || shaderRefused )
+    if ( !m_texture || !activeProgram || width() <= 0 || height() <= 0 || reconRefused )
     {
         m_texturePresentationActive = false;
         m_presentedSerialValid = false;
@@ -2842,7 +2874,7 @@ void GpuDisplayWindow::paintGL()
     activeProgram->bind();
     m_texture->bind(0);
     activeProgram->setUniformValue("frameTexture", 0);
-    if ( presentingShaderTexture )
+    if ( presentingReconTexture )
     {
         GpuPreviewProcessingDisplayUniforms displayUniforms;
         displayUniforms.textureSize = QVector2D(static_cast<float>(m_texture->width()),
@@ -2854,7 +2886,7 @@ void GpuDisplayWindow::paintGL()
         displayUniforms.zebraOverThreshold = m_reconPresentationOptions.zebraOverThreshold;
         gpuPreviewProcessingBindDisplayUniformsAndTextures(
             activeProgram, m_reconPresentationOptions.previewProcessing, m_lutSet,
-            displayUniforms, shaderLutsReady);
+            displayUniforms, reconLutsReady);
     }
     // attributeLocation() (not hardcoded 0/1) works for both programs: the passthrough
     // program's locations were pre-bound to 0/1 before linking (see ensureProgram()), and
@@ -2870,9 +2902,9 @@ void GpuDisplayWindow::paintGL()
     activeProgram->disableAttributeArray(posLoc);
     activeProgram->disableAttributeArray(texLoc);
     m_texture->release();
-    if ( presentingShaderTexture )
+    if ( presentingReconTexture )
     {
-        gpuPreviewProcessingReleaseDisplayTextures(m_lutSet, shaderLutsReady);
+        gpuPreviewProcessingReleaseDisplayTextures(m_lutSet, reconLutsReady);
     }
     activeProgram->release();
     m_texturePresentationActive = true;

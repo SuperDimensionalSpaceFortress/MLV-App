@@ -95,7 +95,8 @@ public:
                              const uint16_t *imageData,
                              int width,
                              int height,
-                             const PresentationOptions &options = PresentationOptions());
+                             const PresentationOptions &options = PresentationOptions(),
+                             bool allowGlWindowRouting = false);
     static bool presentBayer16(QGraphicsView *view,
                                QGraphicsPixmapItem *fallbackItem,
                                const uint16_t *imageData,

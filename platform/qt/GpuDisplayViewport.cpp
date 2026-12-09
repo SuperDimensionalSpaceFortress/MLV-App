@@ -771,13 +771,13 @@ bool GpuDisplayViewport::presentRgb16(QGraphicsView *view,
                                       const uint16_t *imageData,
                                       int width,
                                       int height,
-                                      const PresentationOptions &options)
+                                      const PresentationOptions &options,
+                                      bool allowGlWindowRouting)
 {
-    // Hybrid CPU-decode + OpenGL display shader: when the QOpenGLWindow preview is active,
-    // route the 16-bit RGB frame directly to its GLSL display shader (levels/WB/matrix/gamma/
-    // contrast/S&H/creative/hue-vs/AgX/zebras/hardware scaling). Fails closed back to CPU
-    // presentation when the GL window rejects the shader (software renderer, GL < 3.3, etc.).
-    if ( imageData && width > 0 && height > 0 )
+    // Hybrid CPU-decode + OpenGL display shader: only when explicitly admitted for the hybrid
+    // OpenGL backend (never on CUDA sessions), route the 16-bit RGB frame directly to the
+    // QOpenGLWindow's GLSL display shader. Fails closed back to CPU presentation on refusal.
+    if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )
     {
         const QSize displaySize =
             displaySizeForWindowPresent(view, fallbackItem, QSize(width, height));

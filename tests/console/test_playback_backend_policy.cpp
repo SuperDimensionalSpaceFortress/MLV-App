@@ -222,6 +222,23 @@ TEST(PlaybackBackendPolicy, ProbeNeededOnlyWhenTheSettingCanSelectCudaAndNothing
             ASSERT_EQ(expectedOpenGl, playback_backend::openGlProbeNeeded(s, overridesOf(ov)));
         }
     }
+    // Auto also probes OpenGL after a conclusive, non-suppressed/non-timed-out/non-lost CUDA miss
+    ASSERT_TRUE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), probeOf(Probe::Cuda::Unavailable)));
+    Probe notInstalled;
+    notInstalled.cuda = Probe::Cuda::Unavailable;
+    notInstalled.installed = 0;
+    notInstalled.reason = QString::fromLatin1(playback_backend::kReasonNotInstalled);
+    ASSERT_TRUE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), notInstalled));
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), probeOf(Probe::Cuda::Usable)));
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), probeOf(Probe::Cuda::Suppressed)));
+    Probe timedOutProbe = notInstalled;
+    timedOutProbe.reason = QString::fromLatin1(playback_backend::kReasonProbeTimedOut);
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), timedOutProbe));
+    Probe lostProbe = notInstalled;
+    lostProbe.reason = QString::fromLatin1(playback_backend::kReasonLostInProbe);
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), lostProbe));
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Cuda, Overrides(), notInstalled));
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Cpu, Overrides(), notInstalled));
     // an automation run never probes, alone and combined with every other field
     Overrides all;
     all.automationRun = all.gpuFlagOnCommandLine = all.externalGpuEnv = all.profilingPresetOn = true;
@@ -867,7 +884,7 @@ TEST(PlaybackBackendPolicy, OpenGlDisplayShaderEligibilityRejectsSoftwareBelow33
     ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(4, 6, true, false, true));
     ASSERT_EQ(std::string("software_renderer"), std::string(playback_backend::openGlDisplayShaderRefusalReason(4, 6, true, false, true)));
 
-    for (const std::pair<int, int> ver : {std::pair<int, int>{0, 0}, {2, 1}, {3, 0}, {3, 1}, {3, 2}})
+    for (const std::pair<int, int> &ver : {std::pair<int, int>{0, 0}, {2, 1}, {3, 0}, {3, 1}, {3, 2}})
     {
         ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(ver.first, ver.second, false, false, true));
         ASSERT_EQ(std::string("opengl_below_3_3"),
@@ -883,14 +900,13 @@ TEST(PlaybackBackendPolicy, OpenGlDisplayShaderEligibilityRejectsSoftwareBelow33
 
 TEST(PlaybackBackendPolicy, CpuPrepSkipForOpenGlRgb16FailsClosedOnScopesCaptureRefusedStageOrUnreadyWindow)
 {
-    ASSERT_TRUE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, true, false, false));
-    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(false, true, true, true, true, false, false));
-    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, false, true, true, true, false, false));
-    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, false, true, true, false, false));
-    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, false, true, false, false));
-    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, false, false, false));
-    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, true, true, false));
-    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, true, false, true));
+    ASSERT_TRUE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(false, true, true, true, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, false, true, true, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, false, true, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, false, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, true, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, false, true));
 }
 
 TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
@@ -900,19 +916,31 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     ASSERT_TRUE(cf.contains(QStringLiteral("kOpenGlPlaybackDisplayFlags")));
 
     const QString pb = readRepoFile(QStringLiteral("platform/qt/PlaybackBackend.cpp"));
-    ASSERT_TRUE(pb.contains(QStringLiteral("if( openGlProbeNeeded( setting, overrides ) ) observeOpenGl( &probe );")));
+    ASSERT_TRUE(pb.contains(QStringLiteral("if( openGlProbeNeeded( setting, overrides, probe ) ) observeOpenGl( &probe );")));
     ASSERT_TRUE(pb.contains(QStringLiteral("CrashForensics::applyOpenGlPlaybackBackendEnvironment(true)")));
     ASSERT_TRUE(pb.contains(QStringLiteral("CrashForensics::applyOpenGlPlaybackBackendEnvironment( true )")));
 
     const QString vp = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
+    ASSERT_TRUE(vp.contains(QStringLiteral("if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )")));
     ASSERT_TRUE(vp.contains(QStringLiteral("GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, displaySize)")));
 
     const QString win = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
     ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::presentRgb16IfActive(")));
+    ASSERT_TRUE(win.contains(QStringLiteral("if ( !glContext || !isValid() || !isExposed() ) return false;")));
+    ASSERT_TRUE(win.contains(QStringLiteral("if ( QOpenGLContext::currentContext() != glContext )")));
+    ASSERT_TRUE(win.contains(QStringLiteral("const GLenum uploadError = glGetError();")));
     ASSERT_TRUE(win.contains(QStringLiteral("playback_backend::openGlDisplayShaderRefusalReason(")));
     ASSERT_TRUE(win.contains(QStringLiteral("gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing)")));
 
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::canSkipCpuPrepForOpenGlRgb16Display(")));
-    ASSERT_TRUE(mw.contains(QStringLiteral("!GpuDisplayWindow::previewProcessingShaderRefusedIfActive()")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("task.openGlRgb16ShaderEligible")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("suppressHybridRgb16ForCapture")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("!( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() )")));
+    // Thread-safety pin: buildPlaybackPrepResult (background worker) must NEVER call GpuDisplayWindow directly
+    const int prepStart = mw.indexOf(QStringLiteral("MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult("));
+    ASSERT_TRUE(prepStart > 0);
+    const int prepEnd = mw.indexOf(QStringLiteral("void MainWindow::playbackPrepThreadLoop("), prepStart);
+    ASSERT_TRUE(prepEnd > prepStart);
+    ASSERT_FALSE(mw.mid(prepStart, prepEnd - prepStart).contains(QStringLiteral("GpuDisplayWindow::")));
 }

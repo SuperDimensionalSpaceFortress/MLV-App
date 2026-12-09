@@ -174,13 +174,20 @@ inline bool probeNeeded( Backend setting, const Overrides &o )
     return setting == Backend::Auto || setting == Backend::Cuda;
 }
 
-/*! \brief Whether the start-time hardware OpenGL adapter check runs (never makes a CUDA call). */
-inline bool openGlProbeNeeded( Backend setting, const Overrides &o )
+/*! \brief Whether the start-time hardware OpenGL adapter check runs: always for an explicit OpenGL setting,
+ *  and for Auto after a conclusive non-suppressed CUDA miss (not timed out, not device-lost). Never makes a CUDA call. */
+inline bool openGlProbeNeeded( Backend setting, const Overrides &o, const Probe &cudaProbe = Probe() )
 {
     if( o.automationRun ) return false;
     if( o.profilingPresetOn ) return false;
     if( o.gpuFlagOnCommandLine || o.externalGpuEnv ) return false;
-    return setting == Backend::OpenGl;
+    if( setting == Backend::OpenGl ) return true;
+    if( setting == Backend::Auto
+     && cudaProbe.cuda == Probe::Cuda::Unavailable
+     && cudaProbe.reason != QLatin1String( kReasonProbeTimedOut )
+     && cudaProbe.reason != QLatin1String( kReasonLostInProbe ) )
+        return true;
+    return false;
 }
 
 struct Decision
@@ -530,23 +537,23 @@ inline bool openGlDisplayShaderEligible( int glMajorVersion,
 
 /*! \brief Pure gate for skipping CPU RGB16->RGB8 reference grading & software upscale on the playback-prep
  *  worker when GpuDisplayWindow's OpenGL display shader will process and present the RGB16 frame directly.
- *  Fails closed whenever scopes or pipeline capture need CPU RGB8 pixels, when an unsupported display-shader
- *  stage is active, or when the GL window has not yet verified a hardware OpenGL 3.3+ display shader. */
+ *  \a openGlRgb16ShaderEligible MUST be snapshotted on the GUI thread when constructing the prep task
+ *  (never read from GpuDisplayWindow on a worker thread). Fails closed whenever scopes, S6 pipeline capture,
+ *  or frame-grab hooks need CPU RGB8 pixels, when an unsupported display-shader stage is active, or when the
+ *  hybrid OpenGL display shader is not active/ready. */
 inline bool canSkipCpuPrepForOpenGlRgb16Display( bool gpu16PreviewActive,
                                                  bool hasRgb16Source,
                                                  bool displayShaderCompatible,
-                                                 bool glWindowActive,
-                                                 bool glWindowShaderReady,
+                                                 bool openGlRgb16ShaderEligible,
                                                  bool scopesVisible,
-                                                 bool pipelineCaptureActive )
+                                                 bool captureOrGrabActive )
 {
     return gpu16PreviewActive
         && hasRgb16Source
         && displayShaderCompatible
-        && glWindowActive
-        && glWindowShaderReady
+        && openGlRgb16ShaderEligible
         && !scopesVisible
-        && !pipelineCaptureActive;
+        && !captureOrGrabActive;
 }
 
 } // namespace playback_backend

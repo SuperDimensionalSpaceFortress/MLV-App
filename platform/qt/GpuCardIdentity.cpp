@@ -130,11 +130,16 @@ HardwareGpuProbe enumerateHardwareDisplayAdapter(std::chrono::steady_clock::time
 {
     HardwareGpuProbe result;
     if (pastDeadline(deadline)) return result;
-    HMODULE dll = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dll) return result;
+    struct ModuleGuard
+    {
+        HMODULE handle;
+        ~ModuleGuard() { if (handle) FreeLibrary(handle); }
+    };
+    ModuleGuard dll{ LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if (!dll.handle) return result;
     if (pastDeadline(deadline)) return result;
     const CreateFactoryFn createFactory =
-        reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll, "CreateDXGIFactory1")));
+        reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll.handle, "CreateDXGIFactory1")));
     if (!createFactory) return result;
     if (pastDeadline(deadline)) return result;
     IDXGIFactory1 * factory = nullptr;
