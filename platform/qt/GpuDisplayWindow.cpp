@@ -1275,8 +1275,10 @@ GpuDisplayWindow::GpuDisplayWindow(QWindow *parent)
     , m_loggedSetGpuTexture(false)
 {
     QSurfaceFormat fmt = format();
+#ifndef Q_OS_MACOS
     fmt.setVersion(3, 3);
     fmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+#endif
     fmt.setSwapInterval(playbackSwapInterval());
     setFormat(fmt);
     m_tailClock.start();

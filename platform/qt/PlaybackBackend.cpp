@@ -211,7 +211,10 @@ void observeOpenGl( Probe *probe )
         return;
     }
     probe->opengl = Probe::OpenGl::Unavailable;
-    probe->openglReason = hw.complete ? QLatin1String( kReasonNoHardwareOpenGl ) : QLatin1String( kReasonProbeTimedOut );
+    if( !hw.unavailableReason.trimmed().isEmpty() )
+        probe->openglReason = hw.unavailableReason.trimmed();
+    else
+        probe->openglReason = hw.complete ? QLatin1String( kReasonNoHardwareOpenGl ) : QLatin1String( kReasonProbeTimedOut );
 }
 
 struct Session

@@ -20,6 +20,7 @@ struct HardwareGpuProbe
     bool complete = false;
     bool hasHardwareAdapter = false;
     QString adapterDescription;
+    QString unavailableReason;
 };
 
 /*! Windows: the display adapters (DXGI), read on a worker thread and waited for at most timeoutMs. Empty when nothing
@@ -31,8 +32,10 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
 GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs);
 
 /*! Hybrid CPU-decode + OpenGL display shader: checks whether at least one non-software hardware display adapter
- *  (NVIDIA, AMD, Intel, etc.) is present, without creating a GL surface or calling CUDA. Software adapters
- *  (DXGI_ADAPTER_FLAG_SOFTWARE, Microsoft Basic Render Driver, WARP, llvmpipe, SwiftShader, GDI Generic) are rejected. */
+ *  (NVIDIA, AMD, Intel, etc.) capable of OpenGL 3.3+ Compatibility Profile is available, without creating a GL
+ *  surface or calling CUDA. Software adapters (DXGI_ADAPTER_FLAG_SOFTWARE, Microsoft Basic Render Driver, WARP,
+ *  llvmpipe, SwiftShader, GDI Generic) are rejected. On macOS Cocoa (which exposes only 2.1 Legacy or 3.2/4.1
+ *  Core Profile, never 3.3 Compatibility), reports unavailable cleanly at startup. */
 HardwareGpuProbe probeHardwareDisplayAdapter(int timeoutMs);
 
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r15 (Grok G9): tests only. Runs between the read worker's start and its detach; a

@@ -278,6 +278,35 @@ void setBeforeDetachForTesting(void (*hook)(void))
     g_beforeDetachForTesting.store(hook);
 }
 
+#elif defined(__APPLE__)
+
+std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int)
+{
+    return std::vector<GpuDeviceLossBreakerCore::GpuIdentity>();
+}
+
+GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int)
+{
+    return GpuDeviceLossBreakerCore::CardRead();
+}
+
+HardwareGpuProbe probeHardwareDisplayAdapter(int)
+{
+    // macOS Cocoa OpenGL provides only 2.1 Legacy or 3.2/4.1 Core Profile, never the
+    // OpenGL 3.3+ Compatibility Profile required by MLVApp's GLSL display shaders.
+    // Fail closed at startup so Auto stays on CPU and explicit OpenGL reports why
+    // honestly instead of installing a GpuDisplayWindow that always falls back.
+    HardwareGpuProbe probe;
+    probe.complete = true;
+    probe.hasHardwareAdapter = false;
+    probe.unavailableReason = QStringLiteral("OpenGL 3.3 Compatibility unsupported on macOS");
+    return probe;
+}
+
+void setBeforeDetachForTesting(void (*)(void))
+{
+}
+
 #else
 
 std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int)

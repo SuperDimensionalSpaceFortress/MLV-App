@@ -873,6 +873,20 @@ TEST(PlaybackBackendPolicy, AutoPrefersCudaWhenUsableAndFallsBackToOpenGlOnlyWhe
     Probe lostInProbe = nonNvidia;
     lostInProbe.reason = QString::fromLatin1(playback_backend::kReasonLostInProbe);
     ASSERT_EQ(id(Backend::Cpu), id(playback_backend::resolve(Backend::Auto, lostInProbe, Overrides()).effective));
+
+    // Platform-specific OpenGL unavailability (e.g. macOS lacks 3.3 Compatibility Profile):
+    // Auto stays on CPU and explicit OpenGL fails closed with the platform reason.
+    Probe macOsUnsupported = nonNvidia;
+    macOsUnsupported.opengl = Probe::OpenGl::Unavailable;
+    macOsUnsupported.openglReason = QStringLiteral("OpenGL 3.3 Compatibility unsupported on macOS");
+    const Decision autoMac = playback_backend::resolve(Backend::Auto, macOsUnsupported, Overrides());
+    ASSERT_EQ(id(Backend::Cpu), id(autoMac.effective));
+    ASSERT_FALSE(autoMac.applyOpenGlBackendEnv);
+    const Decision explicitMac = playback_backend::resolve(Backend::OpenGl, macOsUnsupported, Overrides());
+    ASSERT_EQ(id(Backend::Cpu), id(explicitMac.effective));
+    ASSERT_TRUE(explicitMac.fellBack);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL unavailable: OpenGL 3.3 Compatibility unsupported on macOS)"),
+                   explicitMac.label);
 }
 
 TEST(PlaybackBackendPolicy, OpenGlDisplayShaderEligibilityRejectsSoftwareBelow33SuppressedAndCompileFailure)
@@ -975,6 +989,11 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     ASSERT_TRUE(pb.contains(QStringLiteral("CrashForensics::applyOpenGlPlaybackBackendEnvironment(true)")));
     ASSERT_TRUE(pb.contains(QStringLiteral("CrashForensics::applyOpenGlPlaybackBackendEnvironment( true )")));
     ASSERT_TRUE(pb.contains(QStringLiteral("void noteOpenGlDisplayFallbackToCpu( const QString &reason )")));
+    ASSERT_TRUE(pb.contains(QStringLiteral("if( !hw.unavailableReason.trimmed().isEmpty() )")));
+
+    const QString cardId = readRepoFile(QStringLiteral("platform/qt/GpuCardIdentity.cpp"));
+    ASSERT_TRUE(cardId.contains(QStringLiteral("#elif defined(__APPLE__)")));
+    ASSERT_TRUE(cardId.contains(QStringLiteral("OpenGL 3.3 Compatibility unsupported on macOS")));
 
     const QString vp = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
     ASSERT_TRUE(vp.contains(QStringLiteral("if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )")));
