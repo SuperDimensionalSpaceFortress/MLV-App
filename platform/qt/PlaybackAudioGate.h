@@ -86,14 +86,21 @@ public:
         return static_cast<double>( bytes / m_bytesPerFrame ) * 1000.0 / static_cast<double>( m_sampleRate );
     }
 
-    /*! Silence: serve \a primeZeroBytes of zeros (whole frames), then nothing. */
+    /*! Silence: serve \a primeZeroBytes of zeros (whole frames), then nothing. Preserves any partial-frame alignment
+     *  tail across closeGate() so a held sink that already pulled an odd byte count finishes that PCM frame cleanly
+     *  (with zero-padding, never fresh clip PCM) before any subsequent prime or openAt(). */
     void closeGate( qint64 primeZeroBytes = 0 )
     {
         QMutexLocker lock( &m_mutex );
+        if( m_validFormat && m_emittedPhase != 0 && remainingAlignTailLocked() == 0 )
+        {
+            const int rem = m_bytesPerFrame - static_cast<int>( m_emittedPhase );
+            m_alignTail.assign( static_cast<size_t>( rem ), '\0' );
+            m_alignTailOff = 0;
+        }
         m_open = false;
         m_primeLeft = primeZeroBytes > 0 ? primeZeroBytes - primeZeroBytes % m_bytesPerFrame : 0;
         clearFadeLocked();
-        clearAlignTailLocked();
     }
 
     /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the play session's generation (SessionStamp), read on
@@ -138,29 +145,29 @@ public:
             const qint64 prevPos = m_pos;
             const qint64 newPos = clampToContent( byteOffset );
             qint64 oldFadeCursor = prevPos;
-            if( wasOpen && m_validFormat )
+            if( m_validFormat && m_emittedPhase != 0 && remainingAlignTailLocked() == 0 )
             {
-                const int partial = static_cast<int>( prevPos % m_bytesPerFrame );
-                if( partial != 0 && remainingAlignTailLocked() == 0 )
+                // AUDIO-SYNC-ANTI-DOUBLING-1 r2/r3: an odd-sized readData left an unfinished PCM frame on the wire;
+                // emit the remaining bytes of that frame first so channel byte order never shifts at openAt().
+                const int rem = m_bytesPerFrame - static_cast<int>( m_emittedPhase );
+                m_alignTail.resize( static_cast<size_t>( rem ) );
+                if( wasOpen )
                 {
-                    // AUDIO-SYNC-ANTI-DOUBLING-1 r2: an odd-sized readData left an unfinished PCM frame on the wire;
-                    // emit the remaining bytes of that frame first so channel byte order never shifts at openAt().
-                    const int rem = m_bytesPerFrame - partial;
                     const qint64 alignedSize = alignedContentSize();
-                    m_alignTail.resize( static_cast<size_t>( rem ) );
+                    const char *raw = m_content.constData();
                     for( int i = 0; i < rem; ++i )
                     {
                         const qint64 src = prevPos + i;
-                        m_alignTail[static_cast<size_t>( i )] = ( src < alignedSize ) ? m_content[src] : '\0';
+                        m_alignTail[static_cast<size_t>( i )] = ( src < alignedSize ) ? raw[src] : '\0';
                     }
                     if( m_fadeActive ) applyFadeLocked( m_alignTail.data(), prevPos - m_openedAt, rem );
-                    m_alignTailOff = 0;
                     oldFadeCursor = prevPos + rem;
                 }
-            }
-            else
-            {
-                clearAlignTailLocked();
+                else
+                {
+                    std::memset( m_alignTail.data(), 0, static_cast<size_t>( rem ) );
+                }
+                m_alignTailOff = 0;
             }
             m_primeLeft = 0;
             m_pos = newPos;
@@ -209,7 +216,10 @@ public:
         qint64 own = 0;
         {
             QMutexLocker lock( &m_mutex );
-            own = m_open ? ( fencedLocked() ? 0 : ( alignedContentSize() - m_pos ) + remainingAlignTailLocked() ) : m_primeLeft;   // r13: a fenced gate offers nothing
+            if( m_open )
+                own = fencedLocked() ? 0 : ( alignedContentSize() - m_pos ) + remainingAlignTailLocked();   // r13: a fenced gate offers nothing
+            else
+                own = m_primeLeft > 0 ? m_primeLeft + remainingAlignTailLocked() : 0;
         }
         return ( own > 0 ? own : 0 ) + QIODevice::bytesAvailable();
     }
@@ -221,12 +231,31 @@ protected:
         QMutexLocker lock( &m_mutex );
         if( !m_open )
         {
-            const qint64 zeros = std::min( maxSize - maxSize % m_bytesPerFrame, m_primeLeft );
-            if( zeros <= 0 ) return 0;
-            std::memset( data, 0, static_cast<size_t>( zeros ) );
-            m_primeLeft -= zeros;
-            m_served += zeros;
-            return zeros;
+            if( m_primeLeft <= 0 ) return 0;
+            qint64 written = 0;
+            const qint64 tailAvail = remainingAlignTailLocked();
+            if( tailAvail > 0 )
+            {
+                const qint64 take = std::min( maxSize, tailAvail );
+                std::memcpy( data, m_alignTail.data() + m_alignTailOff, static_cast<size_t>( take ) );
+                m_alignTailOff += take;
+                if( m_alignTailOff >= static_cast<qint64>( m_alignTail.size() ) ) clearAlignTailLocked();
+                m_served += take;
+                m_emittedPhase = ( m_emittedPhase + take ) % m_bytesPerFrame;
+                written += take;
+                if( written >= maxSize ) return written;
+            }
+            const qint64 remMax = maxSize - written;
+            const qint64 zeros = std::min( remMax - remMax % m_bytesPerFrame, m_primeLeft );
+            if( zeros > 0 )
+            {
+                std::memset( data + written, 0, static_cast<size_t>( zeros ) );
+                m_primeLeft -= zeros;
+                m_served += zeros;
+                m_emittedPhase = ( m_emittedPhase + zeros ) % m_bytesPerFrame;
+                written += zeros;
+            }
+            return written;
         }
         if( fencedLocked() ) return 0;   // r13 (pass r13 A1): opened under a session a stop has since ended: no fresh PCM
         qint64 written = 0;
@@ -239,6 +268,7 @@ protected:
             if( m_alignTailOff >= static_cast<qint64>( m_alignTail.size() ) ) clearAlignTailLocked();
             m_served += take;
             m_servedSinceTicketOpen += take;
+            m_emittedPhase = ( m_emittedPhase + take ) % m_bytesPerFrame;
             written += take;
             if( written >= maxSize ) return written;
         }
@@ -250,6 +280,7 @@ protected:
         m_pos += n;
         m_served += n;
         m_servedSinceTicketOpen += n;
+        m_emittedPhase = ( m_emittedPhase + n ) % m_bytesPerFrame;
         return written + n;
     }
 
@@ -400,6 +431,7 @@ private:
     qint64 m_fadeTotalFrames = 0;
     std::vector<char> m_alignTail;
     qint64 m_alignTailOff = 0;
+    qint64 m_emittedPhase = 0;   // cumulative emitted bytes % m_bytesPerFrame over this gate's lifetime (never reset on closeGate/openAt)
     const std::atomic<std::uint64_t> *m_fence = nullptr;   // r13: the session generation (none: never fenced)
     std::uint64_t m_openGeneration = 0;
 };

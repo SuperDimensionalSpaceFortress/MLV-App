@@ -29759,16 +29759,6 @@ void MainWindow::on_actionPlay_triggered(bool checked)
                 .arg( ui->horizontalSliderPosition->value() ) );
         return;
     }
-    if( m_pAudioPlayback && !m_pAudioPlayback->hasValidAudio() )
-    {
-        logInteractionEvent(
-            QStringLiteral("play.triggered.end"),
-            QStringLiteral("checked=%1 reason=invalid_audio action_checked=%2 position=%3")
-                .arg( bool01( checked ) )
-                .arg( bool01( ui->actionPlay->isChecked() ) )
-                .arg( ui->horizontalSliderPosition->value() ) );
-        return;
-    }
 
     if( !checked )
     {
@@ -29776,7 +29766,7 @@ void MainWindow::on_actionPlay_triggered(bool checked)
         m_pAudioPlayback->stop();
         qApp->processEvents();
     }
-    else
+    else if( m_pAudioPlayback && m_pAudioPlayback->hasValidAudio() )
     {
         //Start Audio (the start report was cleared above, before the no-audio return)
         if( ui->actionAudioOutput->isChecked() && playbackConformActive() )

@@ -123,6 +123,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_audio_gate.cpp \
     $$REPO_ROOT/platform/qt/AudioWave.cpp \
     $$REPO_ROOT/tests/console/test_audio_wave.cpp \
+    $$REPO_ROOT/src/mlv/audio_mlv.c \
+    $$REPO_ROOT/tests/console/test_audio_mlv_corrupt.cpp \
     $$REPO_ROOT/tests/console/test_playback_env_flags.cpp \
     $$REPO_ROOT/tests/console/test_playback_amaze_offload_policy.cpp \
     $$REPO_ROOT/tests/console/test_windows_fullscreen_border_wiring.cpp \

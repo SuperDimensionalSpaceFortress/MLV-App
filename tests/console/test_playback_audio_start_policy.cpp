@@ -1322,3 +1322,30 @@ TEST(PlaybackAudioStartPolicy, R2_SinkProgressWatchdogDetectsFullRingFreezeAndRe
     ASSERT_FALSE(wd.stalled());
     ASSERT_FALSE(wd.observe(true, 600.0, 8100.0));
 }
+
+// AUDIO-SYNC-ANTI-DOUBLING-1 r3: Play/Stop on silent or rejected-audio clips must never early-return before stop(),
+// and AudioPlayback's stall watchdog must stay active across IdleState while the gate is open before EOF.
+TEST(PlaybackAudioStartWiring, R3_PlayStopNeverEarlyReturnsOnInvalidAudioAndWatchdogPollsIdleState)
+{
+    const QString mainWindow = sourceFile("platform/qt/MainWindow.cpp");
+    const QString play = bodyBetween(mainWindow,
+                                     QStringLiteral("void MainWindow::on_actionPlay_triggered(bool checked)"),
+                                     QStringLiteral("void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )"));
+    ASSERT_FALSE(play.isEmpty());
+    // No early return for invalid audio before the Stop branch
+    const int stopBranch = play.indexOf(QStringLiteral("if( !checked )"));
+    ASSERT_TRUE(stopBranch >= 0);
+    const QString beforeStop = play.left(stopBranch);
+    ASSERT_FALSE(beforeStop.contains(QStringLiteral("hasValidAudio")));
+    // Audio-start branch is strictly gated on hasValidAudio()
+    ASSERT_TRUE(play.mid(stopBranch).contains(QStringLiteral("else if( m_pAudioPlayback && m_pAudioPlayback->hasValidAudio() )")));
+
+    const QString audio = sourceFile("platform/qt/AudioPlayback.cpp");
+    const QString poll = bodyBetween(audio,
+                                     QStringLiteral("void AudioPlayback::pollStallWatchdogNow()"),
+                                     QStringLiteral("//Row A, at a present:"));
+    ASSERT_FALSE(poll.isEmpty());
+    ASSERT_TRUE(poll.contains(QStringLiteral("isOpenBeforeEof()")));
+    ASSERT_TRUE(poll.contains(QStringLiteral("isRunningOrIdleBeforeEof()")));
+    ASSERT_TRUE(audio.contains(QStringLiteral("st == QAudio::ActiveState || st == QAudio::IdleState")));
+}

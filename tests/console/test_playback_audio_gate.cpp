@@ -475,6 +475,77 @@ TEST(PlaybackAudioGate, R2_OddSizedReadFollowedByOpenAtPreservesStereoChannelAli
     }
 }
 
+// AUDIO-SYNC-ANTI-DOUBLING-1 r3: an odd-sized readData (3 of 4 stereo bytes) followed by closeGate() (Stop/Pause) and
+// a subsequent openAt() (Play) must NOT discard the alignment tail and split the stereo frame on the held sink!
+TEST(PlaybackAudioGate, R3_OddSizedReadThenCloseGateThenOpenAtPreservesStereoChannelAlignment)
+{
+    // First 200 ms: L = +20000, R = -15000; second 200 ms: L = -20000, R = +15000
+    QByteArray pcm = constantStereoPcm(200, 48000, 20000, -15000);
+    pcm.append(constantStereoPcm(200, 48000, -20000, 15000));
+
+    // Case 1: 3-byte read -> closeGate(0) -> openAt(jumpPos) -> reads
+    {
+        PlaybackAudioGate gate(pcm, 4, 48000);
+        gate.openAt(0);
+        const int warmBytes = static_cast<int>(gate.bytesForMs(10.0));
+        std::vector<char> warm(static_cast<size_t>(warmBytes));
+        ASSERT_EQ(warmBytes, static_cast<int>(gate.read(warm.data(), warmBytes)));
+
+        std::vector<char> wire;
+        char oddBuf[3];
+        ASSERT_EQ(3, static_cast<int>(gate.read(oddBuf, 3)));
+        wire.insert(wire.end(), oddBuf, oddBuf + 3);
+
+        // Stop/Pause: closed gate with 0 prime must offer 0 bytes while paused, yet remember the 1-byte phase tail
+        gate.closeGate(0);
+        ASSERT_FALSE(gate.gateOpen());
+        ASSERT_EQ(0, static_cast<int>(gate.bytesAvailable()));
+        char tmp[16];
+        ASSERT_EQ(0, static_cast<int>(gate.read(tmp, sizeof(tmp))));
+
+        // Resume at 250 ms (-20000, +15000)
+        const qint64 jumpPos = gate.bytesForMs(250.0);
+        gate.openAt(jumpPos);
+        ASSERT_EQ((pcm.size() - jumpPos) + 1, gate.bytesAvailable());
+
+        const int afterBytes = static_cast<int>(gate.bytesForMs(10.0)) + 1; // 1 tail pad byte + 10 ms (4 ms fade-in + 6 ms steady)
+        std::vector<char> after(static_cast<size_t>(afterBytes));
+        ASSERT_EQ(afterBytes, static_cast<int>(gate.read(after.data(), afterBytes)));
+        wire.insert(wire.end(), after.begin(), after.end());
+        ASSERT_EQ(0, static_cast<int>(wire.size() % 4));
+
+        // Frame 0: L is exact +20000, R high byte was zero-padded cleanly (frame completed at byte 4)
+        ASSERT_EQ(20000, static_cast<int>(readSample(wire.data(), 0, 0, 2)));
+        // Frame 1 starts fade-in from silence on exact stereo alignment; after 4 ms (192 frames), frames 193+ are exact (-20000, +15000)!
+        ASSERT_TRUE(std::abs(static_cast<int>(readSample(wire.data(), 1, 0, 2))) < 30);
+        ASSERT_TRUE(std::abs(static_cast<int>(readSample(wire.data(), 1, 1, 2))) < 30);
+        ASSERT_EQ(-20000, static_cast<int>(readSample(wire.data(), 193, 0, 2)));
+        ASSERT_EQ(15000, static_cast<int>(readSample(wire.data(), 193, 1, 2)));
+    }
+
+    // Case 2: 3-byte read -> closeGate(prime) -> drain prime -> openAt(jumpPos) -> exact alignment
+    {
+        PlaybackAudioGate gate(pcm, 4, 48000);
+        gate.openAt(0);
+        char oddBuf[3];
+        ASSERT_EQ(3, static_cast<int>(gate.read(oddBuf, 3)));
+        gate.closeGate(16); // 4 prime frames + 1 alignment tail byte = 17 bytes
+        ASSERT_EQ(17, static_cast<int>(gate.bytesAvailable()));
+        std::vector<char> prime(32);
+        ASSERT_EQ(17, static_cast<int>(gate.read(prime.data(), 32)));
+        ASSERT_EQ(0, static_cast<int>(gate.bytesAvailable()));
+        // Now total emitted bytes == 20 (exact multiple of 4!), so next openAt starts on frame boundary with no tail
+        const qint64 jumpPos = gate.bytesForMs(250.0);
+        gate.openAt(jumpPos);
+        ASSERT_EQ(pcm.size() - jumpPos, gate.bytesAvailable());
+        const int afterBytes = static_cast<int>(gate.bytesForMs(10.0));
+        std::vector<char> after(static_cast<size_t>(afterBytes));
+        ASSERT_EQ(afterBytes, static_cast<int>(gate.read(after.data(), afterBytes)));
+        ASSERT_EQ(-20000, static_cast<int>(readSample(after.data(), 192, 0, 2)));
+        ASSERT_EQ(15000, static_cast<int>(readSample(after.data(), 192, 1, 2)));
+    }
+}
+
 namespace
 {
 

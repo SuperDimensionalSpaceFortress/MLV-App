@@ -137,9 +137,12 @@ public:
 
     // r3 fix iteration 2 (pass 8 A4 on 2235d773): the gate is open with content left to serve (an underrun then is a stall)
     bool contentPending() const { return m_gate && m_gate->gateOpen() && m_gate->bytesAvailable() > 0; }
-    bool isActiveBeforeEof() const
+    bool isOpenBeforeEof() const { return m_owner.m_pAudioOutput && contentPending(); }
+    bool isRunningOrIdleBeforeEof() const
     {
-        return m_owner.m_pAudioOutput && m_owner.m_pAudioOutput->state() == QAudio::ActiveState && contentPending();
+        if( !isOpenBeforeEof() ) return false;
+        const QAudio::State st = m_owner.m_pAudioOutput->state();
+        return st == QAudio::ActiveState || st == QAudio::IdleState;
     }
     bool isResetting() const { return m_resetting; }
 
@@ -631,7 +634,7 @@ void AudioPlayback::startStallWatchTimer()
         m_pStallWatchTimer->setInterval( 200 );
         connect( m_pStallWatchTimer, &QTimer::timeout, this, [this]() { pollStallWatchdogNow(); } );
     }
-    if( m_pHeldSink && m_pHeldSink->isActiveBeforeEof() )
+    if( m_pHeldSink && m_pHeldSink->isRunningOrIdleBeforeEof() )
         m_stallWatchdog.observe( true, m_pHeldSink->processedMs(), audioNowMs() );
     m_pStallWatchTimer->start();
 }
@@ -644,18 +647,16 @@ void AudioPlayback::stopStallWatchTimer()
 
 void AudioPlayback::pollStallWatchdogNow()
 {
-    if( !m_audioEngineInitialized || !m_pHeldSink )
+    if( !m_audioEngineInitialized || !m_pHeldSink || !m_pHeldSink->isOpenBeforeEof() )
     {
+        // Gate closed (pause/stop/reset) or audio reached EOF: stop polling until next handover
         stopStallWatchTimer();
         return;
     }
-    if( !m_pHeldSink->isActiveBeforeEof() )
-    {
-        // Reached EOF, paused, or closed: not a stall; stop polling until next handover
-        stopStallWatchTimer();
-        return;
-    }
-    if( m_stallWatchdog.observe( true, m_pHeldSink->processedMs(), audioNowMs() ) )
+    // AUDIO-SYNC-ANTI-DOUBLING-1 r3: keep polling while gate is open before EOF (including IdleState, which Qt 5
+    // WASAPI can remain in after priming while still pulling PCM); only disarm observation on Suspended/Stopped.
+    const bool watchable = m_pHeldSink->isRunningOrIdleBeforeEof();
+    if( m_stallWatchdog.observe( watchable, m_pHeldSink->processedMs(), audioNowMs() ) )
     {
         m_sinkStalled.store( true );
         if( m_pStallWatchTimer ) m_pStallWatchTimer->stop();

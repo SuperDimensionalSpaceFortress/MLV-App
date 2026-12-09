@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <math.h>
 #include <pthread.h>
 #include <inttypes.h>
 
@@ -124,12 +125,35 @@ static uint64_t initMlvAudioSize(mlvObject_t * video)
     return size;
 }
 
+/* Validate WAVI header before any division/modulo so malformed MLVs (bitsPerSample==0, channels==0,
+ * samplingRate==0, non-PCM format, etc.) cleanly disable audio without crashing clip open or export. */
+static int mlv_audio_header_usable(const mlvObject_t *video, uint64_t *sample_size_out, uint64_t *block_align_out)
+{
+    if (!video || !doesMlvHaveAudio(video)) return 0;
+    if (video->WAVI.format != 1) return 0; /* 1 = WAVE_FORMAT_PCM (linear PCM) */
+    const uint16_t channels = getMlvAudioChannels(video);
+    const uint16_t bits = getMlvAudioBitsPerSample(video);
+    const uint32_t rate = getMlvSampleRate(video);
+    if (channels < 1 || channels > 8) return 0;
+    if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return 0;
+    if (rate < 8000 || rate > 384000) return 0;
+    const uint64_t sample_size = (uint64_t)channels * (uint64_t)(bits / 8);
+    const uint64_t block_align = sample_size * 1024ULL;
+    if (sample_size == 0 || block_align == 0) return 0;
+    if (sample_size_out) *sample_size_out = sample_size;
+    if (block_align_out) *block_align_out = block_align;
+    return 1;
+}
+
 /* Generate the header for the audio wave file */
 static wave_header_t generateMlvAudioToWaveHeader(mlvObject_t * video, uint64_t wave_data_size, uint32_t frame_offset)
 {
     uint64_t file_size = wave_data_size + sizeof(wave_header_t);
     /* time reference is the audio sample count from recording start */
-    uint64_t time_reference = (uint64_t)( (double)( (video->video_index[0].frame_number + frame_offset) * getMlvSampleRate(video) ) / (double)getMlvFramerateOrig(video) );
+    double orig_fps = (video->MLVI.sourceFpsDenom != 0) ? (double)getMlvFramerateOrig(video) : 0.0;
+    uint64_t time_reference = (orig_fps > 0.0 && isfinite(orig_fps) && video->video_index != NULL)
+        ? (uint64_t)( (double)( (video->video_index[0].frame_number + frame_offset) * getMlvSampleRate(video) ) / orig_fps )
+        : 0ULL;
 
     wave_header_t wave_header = {
         .RIFF                = {'R','I','F','F'},
@@ -180,27 +204,30 @@ static wave_header_t generateMlvAudioToWaveHeader(mlvObject_t * video, uint64_t 
 /* Writes the MLV's audio in WAVE format to a given file path, between the frames cut_in & cut_out (1<=..<=getMlvFrames) */
 void writeMlvAudioToWaveCut(mlvObject_t * video, char * path, uint32_t cut_in, uint32_t cut_out)
 {
-    if (!doesMlvHaveAudio(video)) return;
-    if( cut_in < 1 || cut_out > getMlvFrames(video) ) return;
+    uint64_t audio_sample_size = 0;
+    uint64_t block_align = 0;
+    if (!mlv_audio_header_usable(video, &audio_sample_size, &block_align)) return;
+    if (!video->audio_data || video->audio_size == 0) return;
+    if (cut_in < 1 || cut_out > getMlvFrames(video)) return;
 
     int32_t frames = cut_out - ( cut_in - 1 );
     if( frames <= 0 ) return;
 
-    /* Calculate the sum of audio sample sizes for all audio channels */
-    uint64_t audio_sample_size = (uint64_t)getMlvAudioChannels(video)
-        * (uint64_t)(getMlvAudioBitsPerSample(video) / 8);
-    /* Calculate the audio alignement block size in bytes */
-    uint16_t block_align = audio_sample_size * 1024;
+    double orig_fps = (video->MLVI.sourceFpsDenom != 0) ? (double)getMlvFramerateOrig(video) : 0.0;
+    double cur_fps = (double)getMlvFramerate(video);
+    if (!(orig_fps > 0.0) || !isfinite(orig_fps) || !(cur_fps > 0.0) || !isfinite(cur_fps)) return;
+
     /* Calculate cut_in offset */
-    uint64_t in_offset = (uint64_t)( (double)(getMlvSampleRate(video) * audio_sample_size * ( cut_in - 1 )) / (double)getMlvFramerateOrig(video) );
+    uint64_t in_offset = (uint64_t)( (double)(getMlvSampleRate(video) * audio_sample_size * ( cut_in - 1 )) / orig_fps );
     /* Make sure in offset value is multiple of sum of all channel sample sizes */
     uint64_t in_offset_aligned = in_offset - (in_offset % audio_sample_size);
+    if (in_offset_aligned >= video->audio_size) return;
     /* Calculate cut audio size */
-    uint64_t cut_audio_size = (uint64_t)( (double)(getMlvSampleRate(video) * audio_sample_size * frames) / (double)getMlvFramerate(video) );
-    /* Check if output_audio_size is multiple of 4096 bytes and add one more block */
+    uint64_t cut_audio_size = (uint64_t)( (double)(getMlvSampleRate(video) * audio_sample_size * frames) / cur_fps );
+    /* Check if output_audio_size is multiple of block_align bytes and add one more block */
     uint64_t cut_audio_size_aligned = cut_audio_size - (cut_audio_size % block_align) + block_align;
     /* Wav audio data size */
-    uint64_t wave_data_size = MIN(cut_audio_size_aligned, video->audio_size);
+    uint64_t wave_data_size = MIN(cut_audio_size_aligned, video->audio_size - in_offset_aligned);
     /* Get wav header */
     wave_header_t wave_header = generateMlvAudioToWaveHeader(video, wave_data_size, cut_in - 1);
 
@@ -217,7 +244,8 @@ void writeMlvAudioToWaveCut(mlvObject_t * video, char * path, uint32_t cut_in, u
 /* Writes the MLV's audio in WAVE format to a given file path */
 void writeMlvAudioToWave(mlvObject_t * video, char * path)
 {
-    if (!doesMlvHaveAudio(video)) return;
+    if (!mlv_audio_header_usable(video, NULL, NULL)) return;
+    if (!video->audio_data || video->audio_size == 0) return;
 
     /* Get wav header */
     wave_header_t wave_header = generateMlvAudioToWaveHeader(video, video->audio_size, 0);
@@ -234,7 +262,18 @@ void writeMlvAudioToWave(mlvObject_t * video, char * path)
 
 void readMlvAudioData(mlvObject_t * video)
 {
-    if (!doesMlvHaveAudio(video)) return;
+    if (!video) return;
+    uint64_t audio_sample_size = 0;
+    uint64_t block_align = 0;
+    if (!mlv_audio_header_usable(video, &audio_sample_size, &block_align)
+     || !video->audio_index || !video->video_index || video->frames == 0
+     || video->MLVI.sourceFpsDenom == 0 || video->MLVI.sourceFpsNom == 0)
+    {
+        video->audio_data = NULL;
+        video->audio_size = 0;
+        video->audio_buffer_size = 0;
+        return;
+    }
 
     int fread_err = 1;
     uint64_t mlv_audio_buffer_offset = 0;
@@ -340,54 +379,87 @@ void readMlvAudioData(mlvObject_t * video)
         }
     }
 
-    if(!fread_err)
+    if (!fread_err || !mlv_audio_buffer || mlv_audio_size == 0)
     {
 #ifndef STDOUT_SILENT
-        printf("Audio frame data read error");
+        if (!fread_err) printf("Audio frame data read error");
 #endif
         free(mlv_audio_buffer);
+        video->audio_data = NULL;
+        video->audio_size = 0;
+        video->audio_buffer_size = 0;
         return;
     }
-
-    /* Calculate the sum of audio sample sizes for all audio channels */
-    uint64_t audio_sample_size = (uint64_t)getMlvAudioChannels(video)
-        * (uint64_t)(getMlvAudioBitsPerSample(video) / 8);
-    /* Calculate the audio alignement block size in bytes */
-    uint16_t block_align = audio_sample_size * 1024;
 
     /* Get time difference of first video and audio frames and calculate the sync offset */
     uint64_t negative_offset = 0;
     uint64_t positive_offset = 0;
-    int64_t sync_offset = (int64_t)( ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time ) * (double)( getMlvSampleRate(video) * audio_sample_size / 1000000.0 ) );
+    const double raw_sync = ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time )
+                          * ( (double)getMlvSampleRate(video) * (double)audio_sample_size / 1000000.0 );
+    if (!isfinite(raw_sync) || fabs(raw_sync) >= (double)SIZE_MAX)
+    {
+        free(mlv_audio_buffer);
+        video->audio_data = NULL;
+        video->audio_size = 0;
+        video->audio_buffer_size = 0;
+        return;
+    }
+    int64_t sync_offset = (int64_t)raw_sync;
     if(sync_offset >= 0) negative_offset = (uint64_t)sync_offset - ((uint64_t)sync_offset % audio_sample_size); // Make sure value is multiple of sum of all channel sample sizes
     else positive_offset = (uint64_t)(-sync_offset) - ((uint64_t)(-sync_offset) % audio_sample_size);
 
+    if (negative_offset >= mlv_audio_size || positive_offset > (uint64_t)SIZE_MAX - mlv_audio_size)
+    {
+        free(mlv_audio_buffer);
+        video->audio_data = NULL;
+        video->audio_size = 0;
+        video->audio_buffer_size = 0;
+        return;
+    }
+
     /* Calculate synced audio size */
-    uint64_t synced_audio_size = mlv_audio_size - negative_offset + positive_offset;
+    uint64_t synced_audio_size = (mlv_audio_size - negative_offset) + positive_offset;
+    if (synced_audio_size > (uint64_t)SIZE_MAX - block_align)
+    {
+        free(mlv_audio_buffer);
+        video->audio_data = NULL;
+        video->audio_size = 0;
+        video->audio_buffer_size = 0;
+        return;
+    }
     /* Check if synced_audio_size is multiple of 'block_align' bytes and add one more block */
     uint64_t synced_audio_size_aligned = synced_audio_size - (synced_audio_size % block_align) + block_align;
 
     /* Allocate synced audio buffer */
-    video->audio_data = calloc( synced_audio_size_aligned, 1 );
+    video->audio_data = calloc( (size_t)synced_audio_size_aligned, 1 );
     if(!video->audio_data)
     {
 #ifndef STDOUT_SILENT
         printf("Synced and aligned audio buffer allocation error");
 #endif
         free(mlv_audio_buffer);
+        video->audio_size = 0;
+        video->audio_buffer_size = 0;
         return;
     }
 
     /* Copy cut/shifted audio data to the synced audio buffer */
-    memcpy(video->audio_data + positive_offset, mlv_audio_buffer + negative_offset, mlv_audio_size - negative_offset);
+    memcpy(video->audio_data + positive_offset, mlv_audio_buffer + negative_offset, (size_t)(mlv_audio_size - negative_offset));
     free(mlv_audio_buffer);
 
     /* Calculate theoretical audio size according to fps */
-    uint64_t theoretic_size = (uint64_t)( (double)( getMlvSampleRate(video) * audio_sample_size * getMlvFrames(video) ) / getMlvFramerateOrig(video) );
-    /* Check if theoretic_size is multiple of 'block_align' bytes and add one more block */
-    uint64_t theoretic_size_aligned = theoretic_size - (theoretic_size % block_align) + block_align;
-    /* Check calculated synced_audio_size_aligned against theoretic_size_aligned */
-    uint64_t final_audio_size_aligned = MIN(theoretic_size_aligned, synced_audio_size_aligned);
+    double orig_fps = (double)getMlvFramerateOrig(video);
+    uint64_t final_audio_size_aligned = synced_audio_size_aligned;
+    if (orig_fps > 0.0 && isfinite(orig_fps))
+    {
+        const double raw_theoretic = ( (double)getMlvSampleRate(video) * (double)audio_sample_size * (double)getMlvFrames(video) ) / orig_fps;
+        if (isfinite(raw_theoretic) && raw_theoretic >= 0.0 && raw_theoretic < (double)(UINT64_MAX - block_align))
+        {
+            uint64_t theoretic_size = (uint64_t)raw_theoretic;
+            uint64_t theoretic_size_aligned = theoretic_size - (theoretic_size % block_align) + block_align;
+            final_audio_size_aligned = MIN(theoretic_size_aligned, synced_audio_size_aligned);
+        }
+    }
 
     video->audio_buffer_size = synced_audio_size_aligned;
     video->audio_size = final_audio_size_aligned;
