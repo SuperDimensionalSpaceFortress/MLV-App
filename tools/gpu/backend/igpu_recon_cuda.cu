@@ -1615,7 +1615,10 @@ static int copy_bayer16_to_gl_r16_texture(igpu_recon_backend* b, unsigned int gl
         fprintf(stderr,
                 "[igpu_recon_cuda] cudaGraphicsMapResources(GL_R16 texture) failed: %s\n",
                 cudaGetErrorString(e));
-        reset_cached_gl_resource(&b->gl_r16_resource, 0);
+        if (reset_cached_gl_resource(&b->gl_r16_resource, 0) != 0) {
+            b->recon_drain_broken.store(true, std::memory_order_release);
+            return -3;
+        }
         return 2;
     }
 
@@ -1659,7 +1662,16 @@ static int copy_bayer16_to_gl_r16_texture(igpu_recon_backend* b, unsigned int gl
             fprintf(stderr,
                     "[igpu_recon_cuda] cudaGraphicsUnmapResources(GL_R16 texture) failed: %s\n",
                     cudaGetErrorString(unmap_error));
-        reset_cached_gl_resource(&b->gl_r16_resource, 0);
+        const cudaError_t sync_rc =
+            IGPU_LT_SYNC_CALL("gl_r16_out:error_drain_sync", cudaStreamSynchronize(b->recon_stream));
+        if (sync_rc != cudaSuccess) {
+            b->recon_drain_broken.store(true, std::memory_order_release);
+            return -3;
+        }
+        if (reset_cached_gl_resource(&b->gl_r16_resource, 0) != 0) {
+            b->recon_drain_broken.store(true, std::memory_order_release);
+            return -3;
+        }
         return 2;
     }
 

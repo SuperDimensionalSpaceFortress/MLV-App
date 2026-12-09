@@ -987,11 +987,16 @@ TEST(CudaLaunchTiming, ReconAndAmazeLiveHandoffUseNonBlockingStreamsWithNoStream
     ASSERT_FALSE(reconRetain.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpy\\s*\\("))));
     ASSERT_FALSE(reconRetain.contains(QRegularExpression(QStringLiteral("\\bcudaStreamSynchronize\\s*\\(\\s*0\\s*\\)"))));
 
-    // Recon GL R16 copy uses b->recon_stream and cudaMemcpy2DToArrayAsync.
+    // Recon GL R16 copy uses b->recon_stream and cudaMemcpy2DToArrayAsync, and drains
+    // b->recon_stream BEFORE resetting the cached GL registration on copy/unmap failure (r8).
     const QString reconGlCopy = functionBody(recon, QStringLiteral("static int copy_bayer16_to_gl_r16_texture("));
     ASSERT_TRUE(reconGlCopy.contains(QStringLiteral("cudaGraphicsMapResources(1, &resource, b->recon_stream)")));
     ASSERT_TRUE(reconGlCopy.contains(QStringLiteral("cudaMemcpy2DToArrayAsync(")));
     ASSERT_TRUE(reconGlCopy.contains(QStringLiteral("cudaGraphicsUnmapResources(1, &resource, b->recon_stream)")));
+    const int glErrorDrainPos = reconGlCopy.indexOf(QStringLiteral("gl_r16_out:error_drain_sync"));
+    const int glErrorResetPos = reconGlCopy.indexOf(QStringLiteral("reset_cached_gl_resource(&b->gl_r16_resource, 0)"), glErrorDrainPos);
+    ASSERT_TRUE(glErrorDrainPos >= 0 && glErrorResetPos > glErrorDrainPos);
+    ASSERT_TRUE(reconGlCopy.contains(QStringLiteral("b->recon_drain_broken.store(true, std::memory_order_release);")));
 
     // AMaZE creates liveGlHandoffStream (cudaStreamNonBlocking), uses cudaMemcpy2DToArrayAsync in
     // copy_rgba16_to_gl_rgba16_texture, registers GL resource before launching pack in
