@@ -38557,17 +38557,22 @@ void MainWindow::on_comboBoxLookAssistFlavor_currentIndexChanged( int )
     }
 }
 
-void MainWindow::on_comboBoxLookAssistFlavor_activated( int )
+void MainWindow::on_comboBoxLookAssistFlavor_activated( int index )
 {
     // Explicit user selection in the dropdown (including re-picking the already-displayed inherited
-    // default flavor, which emits activated without currentIndexChanged) pins the flavor to this clip.
+    // default flavor, which emits activated without currentIndexChanged) pins the item the user
+    // actually activated to this clip (never an active MLVAPP_LOOK_ASSIST_FLAVOR env override).
     if( !m_fileLoaded || !ACTIVE_RECEIPT || !receiptOwnedByLoadedClip( "look-assist-flavor" ) ) return;
+    if( !ui->comboBoxLookAssistFlavor ) return;
+    const QString rawActivated = ui->comboBoxLookAssistFlavor->itemData( index ).toString();
+    if( rawActivated.trimmed().isEmpty() ) return;
+    const QString activatedFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( rawActivated );
     if( ACTIVE_RECEIPT->lookAssistFlavor().trimmed().isEmpty() )
     {
         ACTIVE_RECEIPT->setLookAssistFlavor(
             look_assist_lifecycle::flavorAfterUserActivation(
                 ACTIVE_RECEIPT->lookAssistFlavor(),
-                lookAssistFlavorName( currentLookAssistFlavor() ) ) );
+                activatedFlavor ) );
     }
 }
 

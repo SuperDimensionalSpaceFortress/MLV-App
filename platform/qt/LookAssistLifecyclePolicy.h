@@ -150,27 +150,33 @@ inline QString effectiveSelectorFlavorForLoadedReceipt( const QString &normalize
 
 /*! Fallback flavor to pass to LookAssistFlavorOutcome::receiptValue() when
  *  setReceipt() saves live UI state into an outgoing receipt:
- *  - Preserve empty ("") for an untouched ungraded clip with Look Assist OFF
- *    (no explicit receipt flavor, baselineValid == false, gradeLanded == false)
- *    so switching clips does not freeze an inherited global default into a
- *    clip-specific override.
- *  - Once the clip has an explicit flavor (user interacted with the combo box
- *    or loaded an explicit receipt), or Look Assist is enabled / graded /
- *    landed, persist selectedFlavorName (subject to LookAssistFlavorOutcome). */
+ *  - When Look Assist is OFF: preserve an already-explicit non-empty receipt
+ *    flavor as-is (so an env override never overwrites a clip's explicit
+ *    choice), keep an untouched ungraded clip empty ("") so it continues
+ *    tracking the global Default Look Profile, and only fall back to
+ *    selectedFlavorName when baselineValid/gradeLanded is true.
+ *  - When Look Assist is ON: persist selectedFlavorName (subject to
+ *    LookAssistFlavorOutcome::receiptValue for landed grade / safety fallback). */
 inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
                                          bool lookAssistEnabled,
                                          bool baselineValid,
                                          bool gradeLanded,
                                          const QString &selectedFlavorName )
 {
-    if( !existingReceiptFlavor.trimmed().isEmpty()
-     || lookAssistEnabled
-     || baselineValid
-     || gradeLanded )
+    if( !lookAssistEnabled )
     {
-        return selectedFlavorName;
+        const QString trimmedExisting = existingReceiptFlavor.trimmed();
+        if( !trimmedExisting.isEmpty() )
+        {
+            return trimmedExisting.toLower();
+        }
+        if( baselineValid || gradeLanded )
+        {
+            return selectedFlavorName;
+        }
+        return QString();
     }
-    return QString();
+    return selectedFlavorName;
 }
 
 /*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:
