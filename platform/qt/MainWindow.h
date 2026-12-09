@@ -2460,6 +2460,8 @@ private:
     void playbackHandling( int timeDiff );
     void initGui( void );
     void showPerformanceProfilingDialog( void );
+    void showToggleSettingsDialog( void );
+    void applyToggleSettingsToMainWindow( bool anyRestartRequired );
     void initLib( void );
     void readSettings( void );
     void writeSettings( void );

@@ -1,0 +1,563 @@
+/*!
+ * \file ToggleSettingsDialog.cpp
+ * \brief SETTINGS-MENU-ENV-TOGGLES-1: implementation of ToggleSettingsDialog.
+ */
+
+#include "ToggleSettingsDialog.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSpinBox>
+#include <QStandardItem>
+#include <QStandardItemModel>
+#include <QTabWidget>
+#include <QVBoxLayout>
+
+using namespace app_toggle_settings;
+
+namespace
+{
+
+QString timingBadgeStyle( ApplyTiming timing )
+{
+    if( timing == ApplyTiming::RestartRequired )
+    {
+        return QStringLiteral(
+            "QLabel { color: #d9a05b; font-size: 11px; padding: 1px 6px; "
+            "border: 1px solid rgba(217, 160, 91, 0.45); border-radius: 3px; }" );
+    }
+    return QStringLiteral(
+        "QLabel { color: #7ec89b; font-size: 11px; padding: 1px 6px; "
+        "border: 1px solid rgba(126, 200, 155, 0.45); border-radius: 3px; }" );
+}
+
+QString envBannerStyle()
+{
+    return QStringLiteral(
+        "QLabel { color: #f0b849; background-color: rgba(240, 184, 73, 0.12); "
+        "border: 1px solid rgba(240, 184, 73, 0.45); border-radius: 3px; "
+        "padding: 2px 6px; font-size: 11px; }" );
+}
+
+QString descriptionStyle()
+{
+    return QStringLiteral( "QLabel { color: palette(mid); font-size: 11px; }" );
+}
+
+} // namespace
+
+ToggleSettingsDialog::ToggleSettingsDialog(
+    QWidget * parent,
+    const playback_backend::Probe * backendProbe,
+    const playback_backend::Decision * backendDecision,
+    const EnvLookup * envOverrideForTesting )
+    : QDialog( parent )
+{
+    if( backendProbe )
+    {
+        m_hasBackendProbe = true;
+        m_backendProbe = *backendProbe;
+    }
+    if( backendDecision )
+    {
+        m_hasBackendDecision = true;
+        m_backendDecision = *backendDecision;
+    }
+    if( envOverrideForTesting )
+    {
+        m_hasCustomEnv = true;
+        m_customEnv = *envOverrideForTesting;
+    }
+
+    setObjectName( QStringLiteral( "ToggleSettingsDialog" ) );
+    setWindowTitle( tr( "Preferences — Playback & GPU Toggles" ) );
+    setMinimumSize( 680, 520 );
+    resize( 740, 580 );
+
+    buildUi();
+    populateFromSettings();
+}
+
+void ToggleSettingsDialog::buildUi()
+{
+    QVBoxLayout * rootLayout = new QVBoxLayout( this );
+    rootLayout->setSpacing( 10 );
+
+    QLabel * introLabel = new QLabel(
+        tr( "Configure playback, GPU acceleration, display, preroll, audio, and CPU/SIMD options. "
+            "Saved values persist across sessions. When a corresponding MLVAPP_* environment variable "
+            "is set in the process environment, it overrides the saved setting and its control is locked." ),
+        this );
+    introLabel->setWordWrap( true );
+    rootLayout->addWidget( introLabel );
+
+    m_tabs = new QTabWidget( this );
+    m_tabs->setObjectName( QStringLiteral( "toggleSettingsTabs" ) );
+    const ToggleGroup groups[4] = {
+        ToggleGroup::GpuPlayback,
+        ToggleGroup::DisplayPresentation,
+        ToggleGroup::PlaybackPipelineAudio,
+        ToggleGroup::CpuSimdThreading
+    };
+    for( int i = 0; i < 4; ++i )
+    {
+        m_tabs->addTab( buildGroupTab( groups[i] ), tr( groupLabel( groups[i] ) ) );
+    }
+    rootLayout->addWidget( m_tabs, 1 );
+
+    m_pendingEffectLabel = new QLabel( this );
+    m_pendingEffectLabel->setObjectName( QStringLiteral( "labelPendingEffect" ) );
+    m_pendingEffectLabel->setWordWrap( true );
+    rootLayout->addWidget( m_pendingEffectLabel );
+
+    m_buttonBox = new QDialogButtonBox(
+        QDialogButtonBox::RestoreDefaults | QDialogButtonBox::Ok
+            | QDialogButtonBox::Apply | QDialogButtonBox::Cancel,
+        this );
+    m_buttonBox->setObjectName( QStringLiteral( "toggleSettingsButtonBox" ) );
+
+    if( QPushButton * resetBtn = m_buttonBox->button( QDialogButtonBox::RestoreDefaults ) )
+    {
+        resetBtn->setObjectName( QStringLiteral( "buttonResetToDefaults" ) );
+        resetBtn->setText( tr( "Reset to Defaults" ) );
+        connect( resetBtn, &QPushButton::clicked, this, &ToggleSettingsDialog::resetControlsToDefaults );
+    }
+    if( QPushButton * applyBtn = m_buttonBox->button( QDialogButtonBox::Apply ) )
+    {
+        applyBtn->setObjectName( QStringLiteral( "buttonApplyToggles" ) );
+        connect( applyBtn, &QPushButton::clicked, this, [this]() { applyPendingChanges(); } );
+    }
+    connect( m_buttonBox, &QDialogButtonBox::accepted, this, [this]()
+    {
+        if( hasPendingChanges() || m_pendingResetToDefaults )
+        {
+            applyPendingChanges();
+        }
+        accept();
+    } );
+    connect( m_buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject );
+
+    rootLayout->addWidget( m_buttonBox );
+}
+
+QWidget * ToggleSettingsDialog::buildGroupTab( ToggleGroup group )
+{
+    QScrollArea * scroll = new QScrollArea( m_tabs );
+    scroll->setWidgetResizable( true );
+    scroll->setFrameShape( QFrame::NoFrame );
+
+    QWidget * container = new QWidget( scroll );
+    QVBoxLayout * layout = new QVBoxLayout( container );
+    layout->setContentsMargins( 10, 10, 10, 10 );
+    layout->setSpacing( 10 );
+
+    int count = 0;
+    const ToggleDescriptor * list = descriptors( &count );
+    for( int i = 0; i < count; ++i )
+    {
+        const ToggleDescriptor & d = list[i];
+        if( d.group != group ) continue;
+
+        QFrame * card = new QFrame( container );
+        card->setFrameShape( QFrame::StyledPanel );
+        QVBoxLayout * cardLayout = new QVBoxLayout( card );
+        cardLayout->setContentsMargins( 10, 8, 10, 8 );
+        cardLayout->setSpacing( 4 );
+
+        RowWidgets row;
+        row.id = d.id;
+
+        QHBoxLayout * headerRow = new QHBoxLayout();
+        headerRow->setSpacing( 8 );
+
+        const QString stableKey = QString::fromLatin1( d.stableKey );
+        const QString controlName = QStringLiteral( "toggleControl_" ) + stableKey;
+        const QString tip = QString::fromUtf8( d.description );
+
+        if( d.kind == ValueKind::Bool )
+        {
+            QCheckBox * cb = new QCheckBox( tr( d.label ), card );
+            cb->setObjectName( controlName );
+            cb->setToolTip( tip );
+            connect( cb, &QCheckBox::toggled, this, [this]( bool )
+            {
+                if( !m_populating ) updatePendingStatusLabel();
+            } );
+            headerRow->addWidget( cb, 1 );
+            row.checkBox = cb;
+            row.control = cb;
+        }
+        else if( d.kind == ValueKind::Enum )
+        {
+            QLabel * title = new QLabel( tr( d.label ), card );
+            title->setToolTip( tip );
+            QComboBox * combo = new QComboBox( card );
+            combo->setObjectName( controlName );
+            combo->setToolTip( tip );
+            for( int optIdx = 0; optIdx < d.optionCount; ++optIdx )
+            {
+                const EnumOption & opt = d.options[optIdx];
+                combo->addItem( tr( opt.label ), QString::fromLatin1( opt.token ) );
+            }
+            connect( combo, QOverload<int>::of( &QComboBox::currentIndexChanged ), this, [this]( int )
+            {
+                if( !m_populating ) updatePendingStatusLabel();
+            } );
+            headerRow->addWidget( title );
+            headerRow->addWidget( combo, 1 );
+            row.comboBox = combo;
+            row.control = combo;
+        }
+        else
+        {
+            QLabel * title = new QLabel( tr( d.label ), card );
+            title->setToolTip( tip );
+            QSpinBox * spin = new QSpinBox( card );
+            spin->setObjectName( controlName );
+            spin->setToolTip( tip );
+            spin->setRange( d.minInt, d.maxInt );
+            if( d.id == ToggleId::PlaybackMaxThreads )
+            {
+                spin->setSpecialValueText( tr( "Auto (up to 16)" ) );
+            }
+            connect( spin, QOverload<int>::of( &QSpinBox::valueChanged ), this, [this]( int )
+            {
+                if( !m_populating ) updatePendingStatusLabel();
+            } );
+            headerRow->addWidget( title, 1 );
+            headerRow->addWidget( spin );
+            row.spinBox = spin;
+            row.control = spin;
+        }
+
+        QLabel * timingLabel = new QLabel( tr( applyTimingLabel( d.timing ) ), card );
+        timingLabel->setObjectName( QStringLiteral( "toggleTiming_" ) + stableKey );
+        timingLabel->setStyleSheet( timingBadgeStyle( d.timing ) );
+        headerRow->addWidget( timingLabel );
+        cardLayout->addLayout( headerRow );
+
+        QLabel * descLabel = new QLabel( tip, card );
+        descLabel->setWordWrap( true );
+        descLabel->setStyleSheet( descriptionStyle() );
+        cardLayout->addWidget( descLabel );
+
+        QLabel * envBanner = new QLabel( card );
+        envBanner->setObjectName( QStringLiteral( "toggleEnvBanner_" ) + stableKey );
+        envBanner->setWordWrap( true );
+        envBanner->setStyleSheet( envBannerStyle() );
+        envBanner->setVisible( false );
+        cardLayout->addWidget( envBanner );
+        row.envBanner = envBanner;
+
+        m_rows.push_back( row );
+        layout->addWidget( card );
+    }
+
+    layout->addStretch( 1 );
+    scroll->setWidget( container );
+    return scroll;
+}
+
+void ToggleSettingsDialog::populateFromSettings()
+{
+    m_populating = true;
+    const EnvLookup env = m_hasCustomEnv ? m_customEnv : processEnvLookup();
+    auto setStore = automation_settings::openAppSettings();
+    QSettings & settings = *setStore;
+
+    for( int i = 0; i < m_rows.size(); ++i )
+    {
+        RowWidgets & row = m_rows[i];
+        const ToggleDescriptor & d = descriptor( row.id );
+        row.resolved = resolve( row.id, settings, env );
+
+        // Update PlaybackBackend combo item texts/enabled flags if a startup probe was provided.
+        if( row.id == ToggleId::PlaybackBackend && row.comboBox && m_hasBackendProbe )
+        {
+            const playback_backend::Backend stored =
+                playback_backend::parseSetting( row.resolved.storedToken, nullptr );
+            const playback_backend::Decision decision =
+                m_hasBackendDecision ? m_backendDecision : playback_backend::Decision();
+            QStandardItemModel * model = qobject_cast<QStandardItemModel *>( row.comboBox->model() );
+            for( int k = 0; k < playback_backend::kRowCount && k < row.comboBox->count(); ++k )
+            {
+                const playback_backend::Row & bRow = playback_backend::kRows[k];
+                row.comboBox->setItemText( k, playback_backend::menuText( bRow, stored, decision, m_backendProbe ) );
+                if( model )
+                {
+                    if( QStandardItem * item = model->item( k ) )
+                    {
+                        item->setEnabled( playback_backend::rowEnabled( bRow, stored, m_backendProbe ) );
+                    }
+                }
+            }
+        }
+
+        QVariant uiVal;
+        if( d.kind == ValueKind::Bool )
+        {
+            uiVal = row.resolved.effectiveBool;
+        }
+        else if( d.kind == ValueKind::Enum )
+        {
+            uiVal = row.resolved.effectiveToken;
+        }
+        else
+        {
+            uiVal = row.resolved.effectiveInt;
+        }
+
+        setControlValue( row, uiVal );
+        row.initialUiValue = currentControlValue( row );
+
+        if( row.resolved.isOverriddenByEnv )
+        {
+            if( row.control ) row.control->setEnabled( false );
+            if( row.envBanner )
+            {
+                row.envBanner->setText( row.resolved.envOverrideDisplayText() );
+                row.envBanner->setVisible( true );
+            }
+        }
+        else
+        {
+            if( row.control ) row.control->setEnabled( true );
+            if( row.envBanner )
+            {
+                row.envBanner->clear();
+                row.envBanner->setVisible( false );
+            }
+        }
+    }
+
+    m_pendingResetToDefaults = false;
+    m_populating = false;
+    updatePendingStatusLabel();
+}
+
+QVariant ToggleSettingsDialog::currentControlValue( const RowWidgets & row ) const
+{
+    if( row.checkBox ) return QVariant( row.checkBox->isChecked() );
+    if( row.comboBox ) return row.comboBox->currentData();
+    if( row.spinBox ) return QVariant( row.spinBox->value() );
+    return QVariant();
+}
+
+void ToggleSettingsDialog::setControlValue( RowWidgets & row, const QVariant & value )
+{
+    if( row.checkBox )
+    {
+        row.checkBox->setChecked( value.toBool() );
+    }
+    else if( row.comboBox )
+    {
+        const QString token = value.toString();
+        const int idx = row.comboBox->findData( token );
+        row.comboBox->setCurrentIndex( idx >= 0 ? idx : 0 );
+    }
+    else if( row.spinBox )
+    {
+        row.spinBox->setValue( value.toInt() );
+    }
+}
+
+QVariant ToggleSettingsDialog::defaultUiValue( const ToggleDescriptor & d ) const
+{
+    if( d.kind == ValueKind::Bool ) return QVariant( d.defaultBool );
+    if( d.kind == ValueKind::Enum ) return QVariant( QString::fromLatin1( d.defaultToken ) );
+    return QVariant( d.defaultInt );
+}
+
+bool ToggleSettingsDialog::hasPendingChanges() const
+{
+    for( int i = 0; i < m_rows.size(); ++i )
+    {
+        const RowWidgets & row = m_rows[i];
+        if( row.resolved.isOverriddenByEnv ) continue;
+        if( currentControlValue( row ) != row.initialUiValue ) return true;
+    }
+    return false;
+}
+
+bool ToggleSettingsDialog::hasPendingRestartRequiredChanges() const
+{
+    for( int i = 0; i < m_rows.size(); ++i )
+    {
+        const RowWidgets & row = m_rows[i];
+        if( row.resolved.isOverriddenByEnv ) continue;
+        if( currentControlValue( row ) == row.initialUiValue ) continue;
+        if( descriptor( row.id ).timing == ApplyTiming::RestartRequired ) return true;
+    }
+    return false;
+}
+
+void ToggleSettingsDialog::updatePendingStatusLabel()
+{
+    if( !m_pendingEffectLabel ) return;
+
+    int envOverrideCount = 0;
+    bool anyChanged = false;
+    bool anyRestart = false;
+    bool anyNextPlayback = false;
+    bool anyImmediate = false;
+
+    for( int i = 0; i < m_rows.size(); ++i )
+    {
+        const RowWidgets & row = m_rows[i];
+        if( row.resolved.isOverriddenByEnv )
+        {
+            ++envOverrideCount;
+            continue;
+        }
+        if( currentControlValue( row ) != row.initialUiValue )
+        {
+            anyChanged = true;
+            const ApplyTiming timing = descriptor( row.id ).timing;
+            if( timing == ApplyTiming::RestartRequired ) anyRestart = true;
+            else if( timing == ApplyTiming::Immediate ) anyImmediate = true;
+            else anyNextPlayback = true;
+        }
+    }
+
+    if( QPushButton * applyBtn = m_buttonBox ? m_buttonBox->button( QDialogButtonBox::Apply ) : nullptr )
+    {
+        applyBtn->setEnabled( anyChanged || m_pendingResetToDefaults );
+    }
+
+    QString msg;
+    if( !anyChanged && !m_pendingResetToDefaults )
+    {
+        msg = envOverrideCount > 0
+            ? tr( "No unsaved changes. %1 toggle(s) currently overridden by environment variables." ).arg( envOverrideCount )
+            : tr( "No unsaved changes." );
+    }
+    else if( anyRestart )
+    {
+        msg = tr( "Pending changes include settings marked 'Requires restart'; restart MLVApp after saving for those changes to take effect." );
+    }
+    else if( anyNextPlayback && anyImmediate )
+    {
+        msg = tr( "Pending changes will take effect immediately or on the next playback / fullscreen transition (no restart required)." );
+    }
+    else if( anyNextPlayback )
+    {
+        msg = tr( "Pending changes will take effect on the next playback / fullscreen transition (no restart required)." );
+    }
+    else if( anyImmediate )
+    {
+        msg = tr( "Pending changes will take effect immediately (no restart required)." );
+    }
+    else
+    {
+        msg = tr( "Reset to defaults queued; click Apply or OK to clear stored overrides." );
+    }
+    m_pendingEffectLabel->setText( msg );
+}
+
+void ToggleSettingsDialog::resetControlsToDefaults()
+{
+    m_populating = true;
+    for( int i = 0; i < m_rows.size(); ++i )
+    {
+        RowWidgets & row = m_rows[i];
+        if( row.resolved.isOverriddenByEnv ) continue;
+        setControlValue( row, defaultUiValue( descriptor( row.id ) ) );
+    }
+    m_pendingResetToDefaults = true;
+    m_populating = false;
+    updatePendingStatusLabel();
+}
+
+bool ToggleSettingsDialog::applyPendingChanges()
+{
+    auto setStore = automation_settings::openAppSettings();
+    QSettings & settings = *setStore;
+
+    const bool hadReset = m_pendingResetToDefaults;
+    bool anyWritten = false;
+    bool anyRestart = false;
+
+    if( hadReset )
+    {
+        // Clear every stored toggle key so shipping defaults are restored cleanly,
+        // while preserving any non-default edits made after clicking Reset.
+        resetAllToDefaults( settings );
+        anyWritten = true;
+    }
+
+    for( int i = 0; i < m_rows.size(); ++i )
+    {
+        RowWidgets & row = m_rows[i];
+        if( row.resolved.isOverriddenByEnv ) continue;
+
+        const ToggleDescriptor & d = descriptor( row.id );
+        const QVariant current = currentControlValue( row );
+        const bool changed = ( current != row.initialUiValue );
+        const bool differsFromDefault = ( current != defaultUiValue( d ) );
+
+        if( changed && d.timing == ApplyTiming::RestartRequired )
+        {
+            anyRestart = true;
+        }
+
+        // After Reset, keys are already removed so only write controls edited away from default;
+        // otherwise write every control whose value changed.
+        if( ( hadReset && differsFromDefault ) || ( !hadReset && changed ) )
+        {
+            bool ok = true;
+            if( d.kind == ValueKind::Bool )
+            {
+                ok = writeBoolSetting( row.id, current.toBool(), settings );
+            }
+            else if( d.kind == ValueKind::Enum )
+            {
+                ok = writeTokenSetting( row.id, current.toString(), settings );
+            }
+            else
+            {
+                ok = writeIntSetting( row.id, current.toInt(), settings );
+            }
+            if( !ok ) return false;
+            anyWritten = true;
+        }
+    }
+
+    if( anyWritten )
+    {
+        applyLiveEnvironmentOverridesFromSettings( settings );
+        m_anyChangesApplied = true;
+        if( anyRestart ) m_anyRestartRequiredApplied = true;
+        populateFromSettings();
+        emit settingsApplied( anyRestart );
+    }
+    else
+    {
+        m_pendingResetToDefaults = false;
+        updatePendingStatusLabel();
+    }
+    return true;
+}
+
+QWidget * ToggleSettingsDialog::controlForToggle( ToggleId id ) const
+{
+    for( int i = 0; i < m_rows.size(); ++i )
+    {
+        if( m_rows[i].id == id ) return m_rows[i].control;
+    }
+    return nullptr;
+}
+
+QLabel * ToggleSettingsDialog::envBannerForToggle( ToggleId id ) const
+{
+    for( int i = 0; i < m_rows.size(); ++i )
+    {
+        if( m_rows[i].id == id ) return m_rows[i].envBanner;
+    }
+    return nullptr;
+}

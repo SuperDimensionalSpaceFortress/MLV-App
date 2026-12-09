@@ -28,7 +28,8 @@ SOURCES += \
     $$REPO_ROOT/tests/gui/gpu_field_telemetry_stub.cpp \
     $$REPO_ROOT/tests/gui/test_gui_smoke.cpp \
     $$REPO_ROOT/platform/qt/FullscreenControlBar.cpp \
-    $$REPO_ROOT/platform/qt/GraphicsZoomView.cpp
+    $$REPO_ROOT/platform/qt/GraphicsZoomView.cpp \
+    $$REPO_ROOT/platform/qt/ToggleSettingsDialog.cpp
 
 HEADERS += \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
@@ -66,4 +67,6 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/FullscreenControlBar.h \
     $$REPO_ROOT/platform/qt/GraphicsZoomView.h \
     $$REPO_ROOT/platform/qt/WindowsFullscreenBorderPolicy.h \
+    $$REPO_ROOT/platform/qt/AppToggleSettings.h \
+    $$REPO_ROOT/platform/qt/ToggleSettingsDialog.h \
     $$REPO_ROOT/tests/gui/look_label_lift_view_check.h

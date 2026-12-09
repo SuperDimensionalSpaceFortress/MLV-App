@@ -10,6 +10,8 @@
 #include "ui_MainWindow.h"
 #include "BadFrameTickStrip.h"
 #include "CrashForensics.h"
+#include "AppToggleSettings.h"
+#include "ToggleSettingsDialog.h"
 #include "PlaybackBackend.h"
 #include "ExportDimensions.h"
 #include "ExportProcess.h"
@@ -14690,6 +14692,75 @@ void MainWindow::showPerformanceProfilingDialog( void )
         5000 );
 }
 
+void MainWindow::showToggleSettingsDialog( void )
+{
+    const playback_backend::Probe probe = playback_backend::sessionProbe();
+    const playback_backend::Decision decision = playback_backend::sessionDecision();
+    ToggleSettingsDialog dialog( this, &probe, &decision );
+    connect( &dialog,
+             &ToggleSettingsDialog::settingsApplied,
+             this,
+             &MainWindow::applyToggleSettingsToMainWindow );
+    dialog.exec();
+}
+
+void MainWindow::applyToggleSettingsToMainWindow( bool anyRestartRequired )
+{
+    app_toggle_settings::applyLiveEnvironmentOverridesFromSettings();
+
+    if( ui->actionPlaybackVSync )
+    {
+        QSignalBlocker block( ui->actionPlaybackVSync );
+        ui->actionPlaybackVSync->setChecked( playbackVSyncFromSettings() );
+    }
+
+    applyPlaybackScopesMode( playbackScopesMode(), /*persist*/false );
+
+    const bool autoHideEnabled =
+        playback_autohide_edit_panel::effectiveEnabledFromSettingsAndEnv();
+    if( ui->actionAutoHideEditPanelDuringPlayback )
+    {
+        QSignalBlocker block( ui->actionAutoHideEditPanelDuringPlayback );
+        ui->actionAutoHideEditPanelDuringPlayback->setChecked( autoHideEnabled );
+    }
+    const bool playing = ui->actionPlay->isChecked();
+    const bool fullscreen = ui->actionFullscreen->isChecked();
+    const bool editPanelVisible = ui->actionShowEditArea->isChecked();
+    const playback_autohide_edit_panel::EditPanelVisibilityAction autoHideAction =
+        playback_autohide_edit_panel::onAutoHideSettingToggled(
+            m_autoHideEditPanelState, autoHideEnabled, playing, fullscreen, editPanelVisible );
+    if( autoHideAction.changeVisibility )
+    {
+        setEditPanelVisibleProgrammatically( autoHideAction.targetVisible );
+    }
+
+    {
+        auto setStore = automation_settings::openAppSettings();
+        const playback_conform::Settings saved = playback_conform::loadSettings( *setStore );
+        const bool effectiveConform = playback_conform::resolveConformEnabled(
+            playback_conform::conformEnvOverride(), saved.enabled );
+        if( m_conformEnabledSetting != saved.enabled || m_conformEnabled != effectiveConform )
+        {
+            noteConformStateBeforeChange();
+            m_conformEnabledSetting = saved.enabled;
+            m_conformEnabled = effectiveConform;
+            if( QAction * conformAction =
+                    ui->menuPlayback->findChild<QAction *>( QStringLiteral( "actionPlaybackConformEnabled" ) ) )
+            {
+                QSignalBlocker block( conformAction );
+                conformAction->setChecked( m_conformEnabled );
+            }
+            applyPlaybackConformSettings( /*persist*/false );
+        }
+    }
+
+    statusBar()->showMessage(
+        anyRestartRequired
+            ? tr( "Playback & GPU toggle settings saved; restart MLVApp for restart-required changes to take effect" )
+            : tr( "Playback & GPU toggle settings applied" ),
+        6000 );
+}
+
 //Initialize the GUI
 void MainWindow::initGui( void )
 {
@@ -14808,6 +14879,31 @@ void MainWindow::initGui( void )
              &MainWindow::showPerformanceProfilingDialog );
     ui->menuPlayback->addSeparator();
     ui->menuPlayback->addAction( performanceProfilingAction );
+
+    // SETTINGS-MENU-ENV-TOGGLES-1: Preferences dialog for owner-facing playback, GPU, display,
+    // pipeline, audio, and CPU/SIMD toggles (accessible from both Edit and Playback menus).
+    {
+        QAction * editPreferencesAction =
+            new QAction( tr( "Preferences / Playback && GPU Toggles..." ), this );
+        editPreferencesAction->setObjectName( QStringLiteral( "actionPreferencesPlaybackGpuToggles" ) );
+        editPreferencesAction->setMenuRole( QAction::PreferencesRole );
+        connect( editPreferencesAction,
+                 &QAction::triggered,
+                 this,
+                 &MainWindow::showToggleSettingsDialog );
+        ui->menuEdit->addSeparator();
+        ui->menuEdit->addAction( editPreferencesAction );
+
+        QAction * playbackTogglesAction =
+            new QAction( tr( "Playback && GPU Toggles..." ), this );
+        playbackTogglesAction->setObjectName( QStringLiteral( "actionPlaybackGpuToggles" ) );
+        playbackTogglesAction->setMenuRole( QAction::NoRole );
+        connect( playbackTogglesAction,
+                 &QAction::triggered,
+                 this,
+                 &MainWindow::showToggleSettingsDialog );
+        ui->menuPlayback->addAction( playbackTogglesAction );
+    }
     // PLAYBACK-BACKEND-SETTING-UI-1 (owner, 2026-12-01: "CUDA vs CPU playback needs to be a setting in the UI and enabled if a
     // CUDA card is detected"): Auto / CUDA / CPU, built from the policy's row table (the only list of backends). The choice is
     // decided at app start (main.cpp, playback_backend::applyAtStartup), so a change here is persisted and takes effect at
