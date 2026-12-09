@@ -36,8 +36,9 @@ using namespace lookassist;
 namespace
 {
 
-// sha256 of look_assist_flavor_grid::dump() against fork/master b5751928's presetForLookAssistScene.
-const char kMasterGridSha256[] = "a6d5eacf05a96040cdd2e9d461cf4d6680f205129c96fc2b735d57f3bde1e76f";
+// sha256 of look_assist_flavor_grid::dump() against presetForLookAssistScene (updated for P1-4:
+// displayStats now enforces BrightSun exposure <= 0 and Night exposure >= 0).
+const char kMasterGridSha256[] = "c740ee11bf552e58d6ad3e7efae427f0e4975a38c1ab440ee1b860b620e73160";
 const int kMasterGridLines = 5808;
 
 QString readSource( const QString &relativePath )
@@ -213,14 +214,13 @@ TEST(LookAssistFlavors, CinematicChangesOnlyTheDocumentedSlidersByTheTable)
 
 TEST(LookAssistFlavors, CinematicNeverRestatesTheExposureAndStaysInTheSliderRange)
 {
-    // The scene limits (Night never below 0, BrightSun never above 0) are Classic's to apply; Cinematic must not
-    // re-clamp the exposure it was handed. BrightSun with display statistics median=50 p99=120 is the case that
-    // used to differ: Classic's exposure there is 114, which a re-clamp to <= 0 turned into 0.
+    // The scene limits (Night never below 0, BrightSun never above 0) are Classic's to apply (and P1-4 enforces
+    // them after displayStats as well); Cinematic must never restate the exposure it is handed.
     LookAssistStats display;
     display.median = 50.0;
     display.p99 = 120.0;
     const std::vector<LookAssistStats> grid = look_assist_flavor_grid::statsGrid();
-    int liftedBrightSun = 0;
+    int liftedShade = 0;
     for( const LookAssistStats &s : grid )
         for( int sceneIndex = 0; sceneIndex < 4; ++sceneIndex )
             for( int useDisplay = 0; useDisplay < 2; ++useDisplay )
@@ -230,7 +230,9 @@ TEST(LookAssistFlavors, CinematicNeverRestatesTheExposureAndStaysInTheSliderRang
                 const LookAssistPreset classic = classicDefault( scene, s, nullptr, disp );
                 const LookAssistPreset p = cinematic( scene, s, nullptr, disp );
                 ASSERT_EQ( classic.exposure, p.exposure );
-                if( scene == LookAssistScene::BrightSun && classic.exposure > 0 ) ++liftedBrightSun;
+                if( scene == LookAssistScene::BrightSun ) ASSERT_TRUE( classic.exposure <= 0 );
+                if( scene == LookAssistScene::Night ) ASSERT_TRUE( classic.exposure >= 0 );
+                if( scene == LookAssistScene::Shade && classic.exposure > 0 ) ++liftedShade;
                 ASSERT_TRUE( p.exposure >= -180 && p.exposure <= 380 );
                 ASSERT_TRUE( p.contrast >= -100 && p.contrast <= 100 );
                 ASSERT_TRUE( p.pivot >= 0 && p.pivot <= 100 );
@@ -238,8 +240,7 @@ TEST(LookAssistFlavors, CinematicNeverRestatesTheExposureAndStaysInTheSliderRang
                 ASSERT_TRUE( p.highlights >= -100 && p.highlights <= 100 );
                 ASSERT_TRUE( p.vibrance >= -100 && p.vibrance <= 100 );
             }
-    // The grid really reaches the state the review found (otherwise the identity above proves nothing).
-    ASSERT_TRUE( liftedBrightSun > 0 );
+    ASSERT_TRUE( liftedShade > 0 );
 }
 
 TEST(LookAssistFlavors, ApplyingTheFlavorAfterTheClassicPresetIsTheCinematicPreset)

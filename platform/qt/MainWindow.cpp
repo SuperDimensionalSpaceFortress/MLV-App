@@ -20297,6 +20297,15 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                      : receipt->temperature();
     const bool tungstenNeedsLivePicture = !s_lookAssistMasterScenePass
                                        && lookAssistIsTungstenRefineCandidate( stats, scene, routingBaseTemperature );
+    const bool coolDaylightNeedsLivePicture = !s_lookAssistMasterScenePass
+                                           && lookAssistIsCoolDaylightRescueCandidate( stats, scene, routingBaseTemperature );
+    const bool fluorescentNeedsLivePicture = !s_lookAssistMasterScenePass
+                                          && lookAssistIsFluorescentRefineCandidate(
+                                                 stats,
+                                                 useProcessedColorStats ? &processedColorStats : nullptr,
+                                                 scene );
+    const bool allowAsyncLookAssist = !coolDaylightNeedsLivePicture && !fluorescentNeedsLivePicture;
+    if( allowAsyncLookAssist )
     if( !s_syncMode && !daylightNeedsLivePicture && !tungstenNeedsLivePicture )
     {
         // Capture slider bounds (UI-thread-only values) before dispatch.
@@ -20336,6 +20345,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         int raw_w_copy = raw_w;
         int raw_h_copy = raw_h;
         double colorAnalysisExposureLiftStopsCopy = colorAnalysisExposureLiftStops;
+        const bool rotated180Copy = ( m_pMlvObject && m_pMlvObject->processing
+                                   && m_pMlvObject->processing->transformation == TR_ROT180 );
 
         // The grade this apply will lay (the receipt's baseline restore already ran): appended only for Film, Vision50d and Alexa.
         const QString dispatchFilmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor )
@@ -20378,6 +20389,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                      raw_w_copy,
                      raw_h_copy,
                      colorAnalysisExposureLiftStopsCopy,
+                     rotated180Copy,
                      tempMin,
                      tempMax,
                      tintMin,
@@ -20469,6 +20481,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             // shared processing object during a ~155k-iter search.)
             LookAssistWhiteBalanceRequest wbRequest;
             wbRequest.stats = &statsCopy;
+            wbRequest.colorStats = useProcessedColorStatsCopy ? &processedColorStatsCopy : nullptr;
             wbRequest.scene = sceneCopy;
             wbRequest.patch = autoWbPatch;
             wbRequest.solvedOnProcessedPicture = useProcessedColorStatsCopy;
@@ -20479,6 +20492,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             wbRequest.minTint = tintMin;
             wbRequest.maxTint = tintMax;
             wbRequest.colorAnalysisExposureLiftStops = colorAnalysisExposureLiftStopsCopy;
+            wbRequest.rawWidth = raw_w_copy;
+            wbRequest.rawHeight = raw_h_copy;
+            wbRequest.rotated180 = rotated180Copy;
             // No renderer here on purpose: a corroborated daylight scene never reaches the worker (it takes
             // the synchronous path, see daylightNeedsLivePicture), so nothing in here renders a picture.
             const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
@@ -21001,6 +21017,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         .arg( bool01( asyncCanAnalyzeProcessedColor ) ) );
 
                 LookAssistPostSafetyInput asyncSafetyInput;
+                asyncSafetyInput.scene = r.sceneId;
                 asyncSafetyInput.floorLiftedNight = r.floorLifted;
                 asyncSafetyInput.canAnalyzeProcessedColor = asyncCanAnalyzeProcessedColor;
                 asyncSafetyInput.useProcessedColorStats = r.useProcessedColorStats;
@@ -21225,6 +21242,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // damping -> as-shot prior -> clamp. Nothing here re-implements any step.
     LookAssistWhiteBalanceRequest wbRequest;
     wbRequest.stats = &stats;
+    wbRequest.colorStats = useProcessedColorStats ? &processedColorStats : nullptr;
     // The colour pictures were rendered at the scene's own lift; the daylight patch gates judge them there, and the
     // metered exposure is only what gets applied.
     if( displayStatsValidUi )
@@ -21259,6 +21277,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         qMax( 1, mlvappEffectiveWorkerThreadCount() ), false ) );
     wbRequest.rotated180 = ( m_pMlvObject && m_pMlvObject->processing
                           && m_pMlvObject->processing->transformation == TR_ROT180 );
+    wbRequest.masterScenePass = s_lookAssistMasterScenePass;
     if( !s_lookAssistMasterScenePass )
     {
         wbRequest.renderTungstenBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(
@@ -21544,7 +21563,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         // whose scene is not daylight, so THIS is master's own post-balance walk, unchanged.
         const bool daylightScene = lookAssistIsDaylightScene( stats, scene );
         const bool refinePostBalance =
-            !wb.tungstenRefined && !daylightScene && ( !autoWhiteBalanceValid || useProcessedColorStats );
+            !wb.coolDaylightRescued && !wb.fluorescentRefined
+            && !wb.tungstenRefined && !daylightScene && ( !autoWhiteBalanceValid || useProcessedColorStats );
         if( refinePostBalance )
         {
             decisionTrace.postWalkRan = true;
@@ -22007,6 +22027,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     auto postColorCastWarningOf = [&]( bool statsValid, const LookAssistStats &shown ) -> QString
     {
         LookAssistPostSafetyInput safetyInput;
+        safetyInput.scene = scene;
         safetyInput.floorLiftedNight = floorLiftedNightThumbnail;
         safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
         safetyInput.useProcessedColorStats = useProcessedColorStats;
@@ -22172,7 +22193,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m.warning = QStringLiteral("none");
                 }
                 return m;
-            } );
+            },
+            ( scene == LookAssistScene::Night ) ? 0 : INT_MIN );
         postColorStats = retreat.shown.stats;
         if( retreat.action == LookAssistSafetyAction::Keep )
         {

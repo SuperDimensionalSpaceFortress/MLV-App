@@ -5355,6 +5355,9 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
         p_ciecam02 = ciecam02;
     }
 
+    if (!isfinite(WBKelvin)) WBKelvin = 6000.0;
+    if (!isfinite(WBTint)) WBTint = 0.0;
+
     processing->kelvin = WBKelvin;
 
     /* Avoid changing tint if just changing kelvin */
@@ -5362,6 +5365,7 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
     {
         /* Non-linear tint makes control finer in the middle */
         WBTint = processing_receipt_tint_to_render_tint(WBTint);
+        if (!isfinite(WBTint)) WBTint = 0.0;
 
         processing->wb_tint = WBTint;
     }
@@ -5379,18 +5383,33 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
         processing->wb_multipliers[i] = XYZ_White[i]/(XYZ_Temp[i]*I[i]);
     } */
 
-    get_kelvin_multipliers_rgb(WBKelvin, processing->wb_multipliers);
+    double untinted_multipliers[3];
+    get_kelvin_multipliers_rgb(WBKelvin, untinted_multipliers);
+    double untinted_lowest = MIN( MIN( untinted_multipliers[0], untinted_multipliers[1] ), untinted_multipliers[2] );
+    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] = untinted_multipliers[i];
 
     /* Do tint (green and red channel seem to be main ones) */
     processing->wb_multipliers[2] += (WBTint / 11.0);
     processing->wb_multipliers[0] += (WBTint / 19.0);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!isfinite(processing->wb_multipliers[i]) || processing->wb_multipliers[i] < 1e-4)
+            processing->wb_multipliers[i] = 1e-4;
+    }
 
-    /* Make all channel multipliers be >= 1 */
+    /* Normalize by untinted_lowest whenever negative tint pulls R or B below untinted_lowest
+     * (including low-Kelvin tints where R starts as the minimum), preventing pre-LIMIT16 green
+     * clipping and exposure drift in both processingFindWhiteBalance and rendering while keeping
+     * all WBTint >= 0 and all negative tints with lowest >= untinted_lowest 100% bit-exact. */
     double lowest = MIN( MIN( processing->wb_multipliers[0], 
                               processing->wb_multipliers[1] ), 
                               processing->wb_multipliers[2] );
+    double norm_denom = (lowest < untinted_lowest && untinted_lowest > 0.0)
+                      ? untinted_lowest
+                      : lowest;
+    if (!isfinite(norm_denom) || norm_denom < 1e-4) norm_denom = 1e-4;
 
-    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] /= lowest;
+    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] /= norm_denom;
 
     /* White balance is part of the matrix */
     processing_update_matrices(processing);
@@ -5403,7 +5422,7 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
 
     /* Get multipliers for this to undo what has been done, it was only done to do highlihgt reconstrucytion now */
     double multiplierz[3];
-    get_kelvin_multipliers_rgb(WBKelvin, multiplierz); 
+    get_kelvin_multipliers_rgb(WBKelvin, multiplierz);
 
     /* Now create a matrix, which will take us back to raw colour by undoing
      * basic wb (which was useful for highlight reconstruction, also where tint was done) */

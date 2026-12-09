@@ -1255,6 +1255,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // damping -> as-shot prior -> clamp. Nothing here re-implements any step.
     LookAssistWhiteBalanceRequest wbRequest;
     wbRequest.stats = &stats;
+    wbRequest.colorStats = useProcessedColorStats ? &processedColorStats : nullptr;
     // The colour pictures were rendered at the scene's own lift; the daylight patch gates judge them there, and the
     // metered exposure is only what gets applied.
     if( displayStatsValid )
@@ -1272,6 +1273,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     wbRequest.renderBalance = lookAssistBalanceRenderer( mlvObject, frameIndex, colorDownscaleFactor,
                                                    colorWidth, colorHeight, 1, false );
     wbRequest.rotated180 = ( processingObject && processingObject->transformation == TR_ROT180 );
+    wbRequest.masterScenePass = masterScenePass;
     if( !masterScenePass )
     {
         wbRequest.renderTungstenBalance = lookAssistMeasureOnlyDisplayRenderer( mlvObject, frameIndex, colorDownscaleFactor,
@@ -1299,6 +1301,36 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( wb.tungstenRefineWarmFraction, 0, 'f', 3 )
             .arg( wb.tungstenRefineBaseSamples )
             .arg( wb.tungstenRefineFinalSamples )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint ) );
+    }
+    if( wb.coolDaylightRescueAttempted )
+    {
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST cool_daylight_rescue frame=%1 rescued=%2 reason=%3 renders=%4 baseCool=%5 verifyCool=%6 "
+            "candidateBalance=%7/%8 finalBalance=%9/%10\n" )
+            .arg( frameIndex )
+            .arg( wb.coolDaylightRescued ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( wb.coolDaylightRescueReason )
+            .arg( wb.coolDaylightRescueRenders )
+            .arg( wb.coolDaylightBaseCoolFraction, 0, 'f', 3 )
+            .arg( wb.coolDaylightVerifyCoolFraction, 0, 'f', 3 )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint ) );
+    }
+    if( wb.fluorescentRefineAttempted )
+    {
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST fluorescent_refine frame=%1 refined=%2 reason=%3 renders=%4 "
+            "candidateBalance=%5/%6 finalBalance=%7/%8\n" )
+            .arg( frameIndex )
+            .arg( wb.fluorescentRefined ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( wb.fluorescentRefineReason )
+            .arg( wb.fluorescentRefineRenders )
             .arg( wb.candidateTemperature )
             .arg( wb.candidateTint )
             .arg( wb.temperature )
@@ -1512,6 +1544,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         const bool postStatsValid =
             postRendered && postStats.median > 0.0 && postStats.balanceSamples >= minColorBalanceSamples;
         LookAssistPostSafetyInput safetyInput;
+        safetyInput.scene = scene;
         safetyInput.floorLiftedNight = floorLiftedNight;
         safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
         safetyInput.useProcessedColorStats = useProcessedColorStats;

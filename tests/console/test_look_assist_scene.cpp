@@ -3465,12 +3465,13 @@ TEST(LookAssistScene, ADisplayMedianOfOneCodeValueLetsTheHighlightsGovernTheExpo
     ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::Night, raw, nullptr, &black ).exposure );
     ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::Shade, raw, nullptr, &black ).exposure );
 
-    // (e) Unchanged: the display.median 50 / p99 120 case the flavor tests use, per scene target (64/82/96/110).
+    // (e) The display.median 50 / p99 120 case per scene target (64/82/96/110); P1-4 enforces
+    // BrightSun <= 0 after the display meter so displayStats never lifts BrightSun positive.
     const LookAssistStats mid = meter( 50, 100, 120 );
     ASSERT_EQ( 36, presetForLookAssistScene( LookAssistScene::Night, raw, nullptr, &mid ).exposure );
     ASSERT_EQ( 71, presetForLookAssistScene( LookAssistScene::ArtificialLights, raw, nullptr, &mid ).exposure );
     ASSERT_EQ( 94, presetForLookAssistScene( LookAssistScene::Shade, raw, nullptr, &mid ).exposure );
-    ASSERT_EQ( 114, presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, &mid ).exposure );
+    ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, &mid ).exposure );
 }
 
 // LOOK-ASSIST-UNDEREXPOSED-DAYLIGHT-AUTO-EXPOSURE-1 r2 (PR #792, review ask 792-I1): the median-one branch away from
@@ -3630,16 +3631,15 @@ TEST(LookAssistScene, ADisplayMedianOfZeroNullOrBlackMeterKeepsItsFallback)
     }
 }
 
-// 792-I1 row 5: the override is shared by every scene. With a median of one there is no mid-tone to bring to the
-// scene's display target (ArtificialLights 82, BrightSun 110), so both get the same p99 cap as Night and Shade.
-// BrightSun's raw path keeps exposure <= 0; the display branch replaces it, as it does at median 50 (+114 above).
+// 792-I1 row 5 + P1-4: ArtificialLights still gets the median-one p99 highlight cap (+178),
+// while BrightSun enforces its exposure <= 0 invariant after the display meter as well.
 TEST(LookAssistScene, ADisplayMedianOfOneIgnoresTheSceneTargetInArtificialLightsAndBrightSun)
 {
     const LookAssistStats raw = lookAssistMedianOneRaw1457();
     const LookAssistStats meter = lookAssistMedianOneMeter( 1, 96, 128 );
     ASSERT_TRUE( presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, nullptr ).exposure <= 0 );
     ASSERT_EQ( 178, presetForLookAssistScene( LookAssistScene::ArtificialLights, raw, nullptr, &meter ).exposure );
-    ASSERT_EQ( 178, presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, &meter ).exposure );
+    ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, &meter ).exposure );
 }
 // ---- LOOK-ASSIST-GREEN-ARTIFACT-FALLBACK-AT-LIFTED-EXPOSURE-1: the GUI's safety decision, moved into the shared TU. ----
 // Every number below is a logged look_assist.apply.post_balance value (dual-venue evidence on Bachelor CUDA):
@@ -7094,4 +7094,727 @@ TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
         ASSERT_EQ( 3, wb.tungstenRefineRenders );
         ASSERT_EQ( std::string( "verify-room-cast-rejected" ), wb.tungstenRefineReason.toStdString() );
     }
+}
+
+// ---- LOOK-ASSIST-WB-REGIMES-AND-TONE-1: P1-2, P1-3, P1-4, P1-5, P1-6 ----
+
+TEST(LookAssistScene, P1_4_DisplayMeterEnforcesBrightSunAndNightExposureInvariants)
+{
+    const LookAssistStats raw = lookAssistMedianOneRaw1457();
+
+    // Dark display meter must NEVER push BrightSun exposure > 0.
+    const LookAssistStats darkDisplay = lookAssistMedianOneMeter( 50, 100, 120 );
+    ASSERT_TRUE( presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, &darkDisplay ).exposure <= 0 );
+    ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, &darkDisplay ).exposure );
+
+    const LookAssistStats medianOneDisplay = lookAssistMedianOneMeter( 1, 96, 128 );
+    ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, &medianOneDisplay ).exposure );
+
+    // Bright display meter on BrightSun may still pull exposure negative.
+    const LookAssistStats brightDisplay = lookAssistMedianOneMeter( 190, 235, 245 );
+    ASSERT_TRUE( presetForLookAssistScene( LookAssistScene::BrightSun, raw, nullptr, &brightDisplay ).exposure < 0 );
+
+    // Bright display meter must NEVER pull Night exposure negative.
+    const LookAssistStats brightNightDisplay = lookAssistMedianOneMeter( 128, 185, 210 );
+    ASSERT_TRUE( presetForLookAssistScene( LookAssistScene::Night, raw, nullptr, &brightNightDisplay ).exposure >= 0 );
+    ASSERT_EQ( 0, presetForLookAssistScene( LookAssistScene::Night, raw, nullptr, &brightNightDisplay ).exposure );
+
+    // Dark display meter on Night still lifts cleanly.
+    ASSERT_EQ( 36, presetForLookAssistScene( LookAssistScene::Night, raw, nullptr, &darkDisplay ).exposure );
+    // Shade and ArtificialLights remain unconstrained by the BrightSun/Night sign invariants.
+    ASSERT_EQ( 94, presetForLookAssistScene( LookAssistScene::Shade, raw, nullptr, &darkDisplay ).exposure );
+    ASSERT_EQ( 71, presetForLookAssistScene( LookAssistScene::ArtificialLights, raw, nullptr, &darkDisplay ).exposure );
+
+    // P1-4 r2: kept safety retreat for Night must never darken exposure below 0 (even when baseline < 0).
+    {
+        LookAssistStats greenPost;
+        greenPost.median = 60.0;
+        greenPost.balanceSamples = 200;
+        greenPost.balanceR = 100.0; greenPost.balanceG = 104.0; greenPost.balanceB = 100.0; // neutralG = +4 <= 8
+        greenPost.visibleSamples = 400;
+        greenPost.visibleMeanR = 100.0; greenPost.visibleMeanG = 114.0; greenPost.visibleMeanB = 100.0; // visG = +14 -> global-green-cast
+
+        LookAssistPostSafetyInput in;
+        in.scene = LookAssistScene::Night;
+        in.canAnalyzeProcessedColor = true;
+        in.postStatsValid = true;
+        in.postStats = greenPost;
+
+        // When retreat floor (0) is clean and intermediate rungs fail -> keeps 0 (>= 0), never -100.
+        int shown = 40;
+        const LookAssistPostSafetyOutcome keptZero = lookAssistResolvePostSafety(
+            in, 40, -100,
+            [&]( int exp ) { shown = exp; return exp; },
+            [&]() {
+                LookAssistRetreatMeasurement m;
+                m.valid = true;
+                m.stats = greenPost;
+                m.visibleGreenAxis = ( shown == 0 ) ? 2.0 : 12.0;
+                m.warning = ( shown == 0 ) ? QStringLiteral("none") : QStringLiteral("global-green-cast");
+                return m;
+            } );
+        ASSERT_TRUE( keptZero.finalAction == LookAssistSafetyAction::Keep );
+        ASSERT_EQ( 0, keptZero.finalExposure );
+        ASSERT_EQ( 0, shown );
+
+        // When even 0 fails safety -> RevertBaseline (caller restores user's -100 baseline).
+        const LookAssistPostSafetyOutcome reverted = lookAssistResolvePostSafety(
+            in, 40, -100,
+            [&]( int exp ) { shown = exp; return exp; },
+            [&]() {
+                LookAssistRetreatMeasurement m;
+                m.valid = true;
+                m.stats = greenPost;
+                m.visibleGreenAxis = 12.0;
+                m.warning = QStringLiteral("global-green-cast");
+                return m;
+            } );
+        ASSERT_TRUE( reverted.finalAction == LookAssistSafetyAction::RevertBaseline );
+    }
+}
+
+TEST(LookAssistScene, P1_5_HighKeyScenesPreserveCleanBrightLuminanceWithoutCrushingHardSun)
+{
+    // Clean snow / white-studio high-key scene: bright neutral midtones, bright unclipped p95/p99, clipHigh == 0.
+    const LookAssistStats snow = analyzeFrame( 64, 64, []( int x, int y ) {
+        if( x < 10 && y < 20 ) return std::vector<int>{ 95, 96, 98 };
+        const int v = 196 + ( ( x + y ) % 34 );   // 196..229
+        return std::vector<int>{ v, v, v };
+    } );
+    ASSERT_TRUE( lookAssistIsHighKeyScene( snow ) );
+    ASSERT_TRUE( classifyLookAssistScene( snow ) == LookAssistScene::Shade );
+    const LookAssistPreset snowPreset = presetForLookAssistScene( classifyLookAssistScene( snow ), snow );
+    ASSERT_TRUE( snowPreset.exposure >= -35 && snowPreset.exposure <= 0 );
+    ASSERT_TRUE( snowPreset.highlights >= -18 );
+    const LookAssistPreset snowDisplayPreset = presetForLookAssistScene( LookAssistScene::Shade, snow, &snow, &snow );
+    ASSERT_TRUE( snowDisplayPreset.exposure >= -35 && snowDisplayPreset.exposure <= 0 );
+    ASSERT_TRUE( snowDisplayPreset.highlights >= -18 );
+
+    // Clean bright white studio cyclorama near 232 (balanceSamples == 0 above luma 230, but visibleSamples + neutral medianRGB).
+    const LookAssistStats whiteStudio = analyzeFrame( 64, 64, []( int x, int ) {
+        const int v = ( x < 6 ) ? 150 : 232;
+        return std::vector<int>{ v, v, v };
+    } );
+    ASSERT_TRUE( lookAssistIsHighKeyScene( whiteStudio ) );
+    const LookAssistPreset studioPreset = presetForLookAssistScene( classifyLookAssistScene( whiteStudio ), whiteStudio );
+    ASSERT_TRUE( studioPreset.exposure >= -35 && studioPreset.exposure <= 0 );
+    ASSERT_TRUE( studioPreset.highlights >= -18 );
+
+    // Negative control 1: hard overexposed sun (pegged at 250 over > 60% of frame) stays BrightSun and pulls down hard.
+    const LookAssistStats hardSun = analyzeFrame( 64, 64, []( int x, int ) {
+        return ( x < 40 ) ? std::vector<int>{ 250, 250, 250 } : std::vector<int>{ 90, 100, 110 };
+    } );
+    ASSERT_FALSE( lookAssistIsHighKeyScene( hardSun ) );
+    ASSERT_TRUE( classifyLookAssistScene( hardSun ) == LookAssistScene::BrightSun );
+    ASSERT_TRUE( presetForLookAssistScene( LookAssistScene::BrightSun, hardSun ).exposure <= -60 );
+
+    // Negative control 2: blown clipped highlights (clipHigh > 0.02) stays BrightSun.
+    const LookAssistStats blown = analyzeFrame( 64, 64, []( int x, int ) {
+        return ( x < 8 ) ? std::vector<int>{ 255, 255, 255 } : std::vector<int>{ 195, 195, 195 };
+    } );
+    ASSERT_FALSE( lookAssistIsHighKeyScene( blown ) );
+    ASSERT_TRUE( classifyLookAssistScene( blown ) == LookAssistScene::BrightSun );
+
+    // Negative control 3: strong blue cast is NOT clean neutral high-key.
+    const LookAssistStats blueCast = analyzeFrame( 64, 64, []( int, int ) {
+        return std::vector<int>{ 150, 195, 240 };
+    } );
+    ASSERT_FALSE( lookAssistIsHighKeyScene( blueCast ) );
+
+    // Negative control 4 (P1-5 r2): single-channel highlight clipping (70% (220,220,220) + 30% (255,220,220))
+    // has luma clipHigh == 0.0 (luma ~ 227) but channelClipHigh == 0.30 > 0.02 -> must NOT qualify as high-key.
+    const LookAssistStats singleChannelClip = analyzeFrame( 100, 100, []( int x, int ) {
+        return ( x < 30 ) ? std::vector<int>{ 255, 220, 220 } : std::vector<int>{ 220, 220, 220 };
+    } );
+    ASSERT_TRUE( singleChannelClip.clipHigh <= 0.001 );
+    ASSERT_TRUE( singleChannelClip.channelClipHigh >= 0.25 );
+    ASSERT_FALSE( lookAssistIsHighKeyScene( singleChannelClip ) );
+    ASSERT_TRUE( classifyLookAssistScene( singleChannelClip ) == LookAssistScene::BrightSun );
+
+    // P1-5 r3: lookAssistDisplayMeterAggregate propagates single-channel clipping (channelClipHigh) via qMax
+    // so even 1 clipped-channel display frame disqualifies high-key on the display-meter path.
+    const LookAssistStats displaySamples[3] = { snow, singleChannelClip, snow };
+    const LookAssistStats aggregatedDisplay = lookAssistDisplayMeterAggregate( displaySamples, 3 );
+    ASSERT_TRUE( aggregatedDisplay.channelClipHigh >= 0.25 );
+    ASSERT_FALSE( lookAssistIsHighKeyScene( snow, &snow, &aggregatedDisplay ) );
+    // Without high-key preservation, BrightSun / Shade display meter pulls median ~210 well below -35.
+    const LookAssistPreset clippedDisplayPreset = presetForLookAssistScene( LookAssistScene::BrightSun, snow, &snow, &aggregatedDisplay );
+    ASSERT_TRUE( clippedDisplayPreset.exposure < -40 );
+}
+
+TEST(LookAssistScene, P1_2_CoolToDaylightRescueUnlocksTungstenWbDaylightAndProtectsBlueNeonAndSky)
+{
+    // Helper: daylight scene that renders deeply blue at <= 4000 K and clean neutral at 5600 K / tint 0.
+    auto makeCoolDaylightRenderer = []( bool rotated ) {
+        return [rotated]( double, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            // Linearized mired shift relative to 5600 K neutral: at 3200 K -> deeply blue (B-R ~ +85).
+            const double dMired = ( 1.0e6 / static_cast<double>( temperature ) ) - ( 1.0e6 / 5600.0 );
+            const int r = qBound( 0, qRound( 145.0 - dMired * 0.34 - tint * 0.3 ), 255 );
+            const int g = qBound( 0, qRound( 145.0 - tint * 0.6 ), 255 );
+            const int b = qBound( 0, qRound( 145.0 + dMired * 0.34 - tint * 0.3 ), 255 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const bool patchArea = rotated ? ( x >= 60 && y >= 45 ) : ( x < 20 && y < 15 );
+                    const int boost = patchArea ? 15 : 0;
+                    const size_t idx = ( static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x ) ) * 3u;
+                    out->rgb[idx + 0u] = static_cast<unsigned char>( qBound( 0, r + boost, 255 ) );
+                    out->rgb[idx + 1u] = static_cast<unsigned char>( qBound( 0, g + boost, 255 ) );
+                    out->rgb[idx + 2u] = static_cast<unsigned char>( qBound( 0, b + boost, 255 ) );
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+    };
+
+    // Positive case: daylight Shade clip left on 3200 K Tungsten WB rescues cleanly to ~5600 K.
+    {
+        LookAssistStats raw = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 95, 130, 180 };
+        } ), 100, 4000, 400 );
+        ASSERT_TRUE( lookAssistIsCoolDaylightRescueCandidate( raw, LookAssistScene::Shade, 3200 ) );
+        ASSERT_FALSE( lookAssistIsCoolDaylightRescueCandidate( raw, LookAssistScene::Shade, 5500 ) );
+
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Shade;
+        req.baseTemperature = 3200;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderBalance = makeCoolDaylightRenderer( false );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, raw );
+        int solvedX = -1, solvedY = -1;
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            [&]( int rx, int ry, int *t, int *tint ) { solvedX = rx; solvedY = ry; *t = 5600; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.coolDaylightRescueAttempted );
+        ASSERT_TRUE( wb.coolDaylightRescued );
+        ASSERT_TRUE( wb.autoValid );
+        ASSERT_TRUE( wb.temperature >= 5200 && wb.temperature <= 6000 );
+        ASSERT_TRUE( solvedX >= 0 && solvedX < 100 && solvedY >= 0 && solvedY < 80 );
+    }
+
+    // Positive case with 180-degree rotation: patch in bottom-right of rotated thumbnail unmaps to top-left RAW.
+    {
+        LookAssistStats raw = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 95, 130, 180 };
+        } ), 100, 4000, 400 );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Shade;
+        req.baseTemperature = 3200;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.rotated180 = true;
+        req.renderBalance = makeCoolDaylightRenderer( true );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, raw );
+        int solvedX = -1, solvedY = -1;
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            [&]( int rx, int ry, int *t, int *tint ) { solvedX = rx; solvedY = ry; *t = 5600; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.coolDaylightRescued );
+        ASSERT_TRUE( solvedX >= 0 && solvedX < 100 && solvedY >= 0 && solvedY < 80 );
+    }
+
+    // Negative control 1: blue night / club stage light (Night OR ArtificialLights, even at EV100 = 9.0) is NEVER rescued.
+    {
+        const LookAssistStats nightBlue = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 18, 30, 65 };
+        } ), 3200, 33333, 180 );
+        ASSERT_FALSE( lookAssistIsCoolDaylightRescueCandidate( nightBlue, LookAssistScene::Night, 3200 ) );
+        ASSERT_FALSE( lookAssistIsCoolDaylightRescueCandidate( nightBlue, LookAssistScene::ArtificialLights, 3200 ) );
+        const LookAssistStats brightStageBlue = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 30, 45, 110 };
+        } ), 200, 4000, 280 ); // EV100 ~ 10.0
+        ASSERT_FALSE( lookAssistIsCoolDaylightRescueCandidate( brightStageBlue, LookAssistScene::ArtificialLights, 3200 ) );
+    }
+
+    // Negative control 2: real blue sky/water scene that stays blue even at daylight Kelvin fails verification.
+    {
+        const LookAssistStats blueSky = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 80, 130, 210 };
+        } ), 100, 2000, 560 );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &blueSky;
+        req.scene = LookAssistScene::Shade;
+        req.baseTemperature = 3200;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderBalance = []( double, int, int, LookAssistRenderedPicture *out ) -> bool {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( size_t i = 0; i < static_cast<size_t>( w * h ); ++i )
+            {
+                // Still strongly blue at daylight Kelvin (real sky / water).
+                out->rgb[i * 3u + 0u] = 85; out->rgb[i * 3u + 1u] = 135; out->rgb[i * 3u + 2u] = 205;
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, blueSky );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 5800; *tint = 0; }, &preset );
+        ASSERT_FALSE( wb.coolDaylightRescued );
+    }
+
+    // Negative control 3 (P1-2 r2/r3/r4): baseline carries 3.75% warm pixels (<= 0.04 base cap, so
+    // baseWarmFraction + 0.08 = 11.75%); warming turns blue sky neutral while shifting 10.83% of pixels
+    // warm (0.10 < 10.83% <= 11.75% <= 0.15), isolating the 0.10 absolute warm-overshoot cap!
+    {
+        const LookAssistStats skyOverForeground = withEv( analyzeFrame( 64, 64, []( int, int y ) {
+            return ( y < 56 ) ? std::vector<int>{ 85, 135, 195 } : std::vector<int>{ 135, 135, 135 };
+        } ), 100, 2000, 560 );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &skyOverForeground;
+        req.scene = LookAssistScene::Shade;
+        req.baseTemperature = 3200;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool {
+            const int w = 80, h = 60;
+            const int total = w * h; // 4800 pixels
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( total ) * 3u, 0 );
+            for( int i = 0; i < total; ++i )
+            {
+                const size_t idx = static_cast<size_t>( i ) * 3u;
+                if( temperature < 4500 )
+                {
+                    // Base 3200 K: 180 warm pixels (3.75% <= 4.0%), rest cool blue sky.
+                    const bool baseWarm = i >= total - 180;
+                    out->rgb[idx + 0u] = baseWarm ? 195 : 85;
+                    out->rgb[idx + 1u] = baseWarm ? 140 : 135;
+                    out->rgb[idx + 2u] = baseWarm ? 85  : 195;
+                }
+                else
+                {
+                    // Warmed to 5600 K: 520 warm pixels (10.83% > 10.0% absolute cap, but <= 3.75% + 8.0% = 11.75%),
+                    // rest neutral so only the 0.10 absolute warm-overshoot ceiling rejects it.
+                    const bool verifyWarm = i >= total - 520;
+                    out->rgb[idx + 0u] = verifyWarm ? 195 : 145;
+                    out->rgb[idx + 1u] = verifyWarm ? 140 : 145;
+                    out->rgb[idx + 2u] = verifyWarm ? 85  : 145;
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, skyOverForeground );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 5600; *tint = 0; }, &preset );
+        ASSERT_FALSE( wb.coolDaylightRescued );
+        ASSERT_EQ( std::string( "verify-overshot-warm" ), wb.coolDaylightRescueReason.toStdString() );
+    }
+
+    // P1-2 r2: renderTungstenBalance is preferred over renderBalance, and masterScenePass blocks rescue.
+    {
+        LookAssistStats raw = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 95, 130, 180 };
+        } ), 100, 4000, 400 );
+        int displayCalls = 0, balanceCalls = 0;
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Shade;
+        req.baseTemperature = 3200;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        auto baseRenderer = makeCoolDaylightRenderer( false );
+        req.renderTungstenBalance = [&]( double e, int t, int ti, LookAssistRenderedPicture *o ) {
+            ++displayCalls;
+            return baseRenderer( e, t, ti, o );
+        };
+        req.renderBalance = [&]( double e, int t, int ti, LookAssistRenderedPicture *o ) {
+            ++balanceCalls;
+            return baseRenderer( e, t, ti, o );
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 5600; *tint = 0; }, &preset );
+        ASSERT_TRUE( wb.coolDaylightRescued );
+        ASSERT_TRUE( displayCalls > 0 );
+        ASSERT_EQ( 0, balanceCalls );
+
+        // masterScenePass suppresses cool rescue completely.
+        req.masterScenePass = true;
+        displayCalls = 0;
+        LookAssistPreset masterPreset = presetForLookAssistScene( LookAssistScene::Shade, raw );
+        const LookAssistWhiteBalanceResolution masterWb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 5600; *tint = 0; }, &masterPreset );
+        ASSERT_FALSE( masterWb.coolDaylightRescueAttempted );
+        ASSERT_EQ( 0, displayCalls );
+    }
+}
+
+TEST(LookAssistScene, P1_3_FluorescentIndoorRefinementGrantsVerifiedMagentaHeadroomAndRejectsUncorrectableGreen)
+{
+    auto makeFluorescentRenderer = []( bool uncorrectableGreen ) {
+        return [uncorrectableGreen]( double, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            const double dMired = ( 1.0e6 / static_cast<double>( temperature ) ) - ( 1.0e6 / 4400.0 );
+            for( size_t i = 0; i < static_cast<size_t>( w * h ); ++i )
+            {
+                int r = 135, g = 166, b = 135;
+                if( uncorrectableGreen )
+                {
+                    // Synthetic uncorrectable green screen: pushing magenta creates heavy magenta artifacts elsewhere.
+                    const bool split = ( i % 2u ) == 0u;
+                    r = qBound( 0, split ? 120 + tint * 2 : 90 + tint * 2, 255 );
+                    g = qBound( 0, split ? 185 - tint / 3 : 80 - tint / 2, 255 );
+                    b = qBound( 0, split ? 120 + tint * 2 : 90 + tint * 2, 255 );
+                }
+                else
+                {
+                    // True fluorescent room: neutralizes cleanly near 4400 K / tint +48.
+                    const double remainingGreen = 31.0 - tint * 0.65;
+                    r = qBound( 0, qRound( 145.0 - dMired * 0.25 - remainingGreen * 0.25 ), 255 );
+                    g = qBound( 0, qRound( 145.0 + remainingGreen * 0.75 ), 255 );
+                    b = qBound( 0, qRound( 145.0 + dMired * 0.25 - remainingGreen * 0.25 ), 255 );
+                }
+                out->rgb[i * 3u + 0u] = static_cast<unsigned char>( r );
+                out->rgb[i * 3u + 1u] = static_cast<unsigned char>( g );
+                out->rgb[i * 3u + 2u] = static_cast<unsigned char>( b );
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+    };
+
+    // Positive case 1: greenish indoor fluorescent room (no initial patch because greenAxis ~ +31 > 14)
+    // refines cleanly to verified neutral with tint ~ +48 (above the legacy +18 rail).
+    {
+        const LookAssistStats greenRoom = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 135, 166, 135 };
+        } ), 800, 20000, 280 );
+        ASSERT_TRUE( lookAssistIsFluorescentRefineCandidate( greenRoom, nullptr, LookAssistScene::ArtificialLights ) );
+
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &greenRoom;
+        req.scene = LookAssistScene::ArtificialLights;
+        req.baseTemperature = 4400;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderBalance = makeFluorescentRenderer( false );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, greenRoom );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 4400; *tint = 48; }, &preset );
+        ASSERT_TRUE( wb.fluorescentRefineAttempted );
+        ASSERT_TRUE( wb.fluorescentRefined );
+        ASSERT_TRUE( wb.autoValid );
+        ASSERT_TRUE( wb.tint >= 42 && wb.tint <= 54 );
+    }
+
+    // Positive case 2: initial patch exists and solver answers tint +46; verified neutral unlocks +46 instead of clamping +18.
+    {
+        const LookAssistStats mildGreenRoom = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 138, 150, 138 };
+        } ), 800, 20000, 280 );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &mildGreenRoom;
+        req.scene = LookAssistScene::ArtificialLights;
+        req.baseTemperature = 4400;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.solvedOnProcessedPicture = true;
+        req.patch.valid = true;
+        req.patch.thumbnailX = 40;
+        req.patch.thumbnailY = 30;
+        req.patch.rawX = 160;
+        req.patch.rawY = 120;
+        req.patch.downscaleFactor = 4;
+        req.patch.luma = 146.0;
+        req.patch.chroma = 12.0;
+        req.patch.greenAxis = 12.0;
+        req.patch.blueAmberAxis = 0.0;
+        req.renderTungstenBalance = makeFluorescentRenderer( false );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, mildGreenRoom );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 4400; *tint = 46; }, &preset );
+        ASSERT_TRUE( wb.autoValid );
+        ASSERT_EQ( 46, wb.tint );
+    }
+
+    // Positive case 3 (P1-3 r2): bright fluorescent patch (luma >= 200, chroma >= 12, |tempDelta| >= 1800,
+    // |tintDelta| >= 34) that verifies neutral is accepted instead of rejected by implausibleDualAxisSwing.
+    {
+        const LookAssistStats brightFlRoom = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 135, 166, 135 };
+        } ), 800, 20000, 280 );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &brightFlRoom;
+        req.scene = LookAssistScene::ArtificialLights;
+        req.baseTemperature = 6400;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.solvedOnProcessedPicture = true;
+        req.patch.valid = true;
+        req.patch.thumbnailX = 40;
+        req.patch.thumbnailY = 30;
+        req.patch.rawX = 160;
+        req.patch.rawY = 120;
+        req.patch.downscaleFactor = 4;
+        req.patch.luma = 205.0;
+        req.patch.chroma = 14.0;
+        req.patch.greenAxis = 14.0;
+        req.patch.blueAmberAxis = 0.0;
+        req.renderTungstenBalance = makeFluorescentRenderer( false );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, brightFlRoom );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 4400; *tint = 48; }, &preset );
+        ASSERT_TRUE( wb.autoValid );
+        ASSERT_EQ( 48, wb.tint );
+    }
+
+    // Negative control 0 (P1-3 r2): non-fluorescent neutral Shade clip stays capped at +18 (sync/async parity).
+    {
+        const LookAssistStats neutralShade = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 140, 140, 140 };
+        } ), 800, 20000, 280 );
+        ASSERT_FALSE( lookAssistIsFluorescentRefineCandidate( neutralShade, nullptr, LookAssistScene::Shade ) );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &neutralShade;
+        req.scene = LookAssistScene::Shade;
+        req.baseTemperature = 4400;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.solvedOnProcessedPicture = true;
+        req.patch.valid = true;
+        req.patch.thumbnailX = 40;
+        req.patch.thumbnailY = 30;
+        req.patch.rawX = 160;
+        req.patch.rawY = 120;
+        req.patch.downscaleFactor = 4;
+        req.patch.luma = 140.0;
+        req.patch.chroma = 4.0;
+        req.renderTungstenBalance = makeFluorescentRenderer( false );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, neutralShade );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 4400; *tint = 46; }, &preset );
+        ASSERT_TRUE( wb.tint <= 18 );
+    }
+
+    // Negative control 1: genuine uncorrectable green cast is rejected and post-safety still fails closed.
+    {
+        const LookAssistStats badGreen = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 110, 185, 110 };
+        } ), 800, 20000, 280 );
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &badGreen;
+        req.scene = LookAssistScene::ArtificialLights;
+        req.baseTemperature = 4400;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderBalance = makeFluorescentRenderer( true );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, badGreen );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 4400; *tint = 55; }, &preset );
+        ASSERT_FALSE( wb.fluorescentRefined );
+        const QString warn = lookAssistColorCastWarning( true, badGreen, 75.0, 4400, 0.0 );
+        ASSERT_TRUE( lookAssistColorCastShouldFailClosed( warn, badGreen.greenArtifactRatio,
+                                                          badGreen.greenArtifactMeanAxis, 75.0, true ) );
+    }
+
+    // Negative control 2: outdoor daylight clip (EV100 >= 11) is NEVER treated as indoor fluorescent.
+    {
+        const LookAssistStats outdoorGreen = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 120, 150, 120 };
+        } ), 100, 2000, 400 );
+        ASSERT_FALSE( lookAssistIsFluorescentRefineCandidate( outdoorGreen, nullptr, LookAssistScene::Shade ) );
+    }
+
+    // P1-3 r3: extended-tint surface check maps (patch.rawX, patch.rawY) into verifyPic's grid & orientation
+    // when solvedOnProcessedPicture == false + rotated180 == true + mismatched downscaleFactor (12 vs 4).
+    {
+        const LookAssistStats greenRoom = withEv( analyzeFrame( 64, 64, []( int, int ) {
+            return std::vector<int>{ 135, 166, 135 };
+        } ), 800, 20000, 280 );
+
+        auto makeCornerRenderer = []( bool trueCornerNeutral ) {
+            return [trueCornerNeutral]( double, int, int, LookAssistRenderedPicture *out ) -> bool {
+                // verifyPic is 80x60 at downscaleFactor=4 (320x240 raw), rotated 180 degrees.
+                // Raw patch is at top-left sensor (18, 18) (from unrotated coarse scale=12: tx=1, ty=1).
+                // In rotated verifyPic (scale=4), (18, 18) maps to (319-18)/4 = 75, (239-18)/4 = 55 (bottom-right!).
+                const int w = 80, h = 60;
+                out->width = w; out->height = h; out->downscaleFactor = 4;
+                out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 145 ); // neutral frame overall
+                // Paint ONLY a small 6x6 region at either the true mapped corner (72..78, 52..58)
+                // or the wrong unmapped corner (0..6, 0..6) strongly green so frame stats stay verified neutral
+                // while surface verification distinguishes true vs wrong corner!
+                for( int y = 0; y < h; ++y )
+                {
+                    for( int x = 0; x < w; ++x )
+                    {
+                        const bool inWrongCorner = ( x < 8 && y < 8 );
+                        const bool inTrueCorner = ( x >= 70 && y >= 50 );
+                        const bool paintGreen = trueCornerNeutral ? inWrongCorner : inTrueCorner;
+                        if( paintGreen )
+                        {
+                            const size_t idx = ( static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x ) ) * 3u;
+                            out->rgb[idx + 0u] = 115;
+                            out->rgb[idx + 1u] = 170;
+                            out->rgb[idx + 2u] = 115;
+                        }
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+        };
+
+        // Case A: neutral at wrong unmapped corner, green at true rotated corner -> MUST reject extended tint (<= 18).
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &greenRoom;
+            req.scene = LookAssistScene::ArtificialLights;
+            req.baseTemperature = 4400;
+            req.baseTint = 0;
+            req.rawWidth = 320;
+            req.rawHeight = 240;
+            req.solvedOnProcessedPicture = false;
+            req.rotated180 = true;
+            req.patch.valid = true;
+            req.patch.thumbnailX = 1;
+            req.patch.thumbnailY = 1;
+            req.patch.rawX = 18;
+            req.patch.rawY = 18;
+            req.patch.downscaleFactor = 12;
+            req.patch.luma = 146.0;
+            req.patch.chroma = 10.0;
+            req.renderTungstenBalance = makeCornerRenderer( false );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, greenRoom );
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 4400; *tint = 46; }, &preset );
+            ASSERT_TRUE( wb.tint <= 18 );
+        }
+
+        // Case B: green at wrong unmapped corner, neutral at true rotated corner -> MUST accept extended tint (46).
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &greenRoom;
+            req.scene = LookAssistScene::ArtificialLights;
+            req.baseTemperature = 4400;
+            req.baseTint = 0;
+            req.rawWidth = 320;
+            req.rawHeight = 240;
+            req.solvedOnProcessedPicture = false;
+            req.rotated180 = true;
+            req.patch.valid = true;
+            req.patch.thumbnailX = 1;
+            req.patch.thumbnailY = 1;
+            req.patch.rawX = 18;
+            req.patch.rawY = 18;
+            req.patch.downscaleFactor = 12;
+            req.patch.luma = 146.0;
+            req.patch.chroma = 10.0;
+            req.renderTungstenBalance = makeCornerRenderer( true );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, greenRoom );
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 4400; *tint = 46; }, &preset );
+            ASSERT_TRUE( wb.autoValid );
+            ASSERT_EQ( 46, wb.tint );
+        }
+    }
+}
+
+TEST(LookAssistScene, P1_6_Rotated180MapsProcessedPatchCoordsWithoutDoubleFlipAcrossAllPaths)
+{
+    // Direct helper tests.
+    {
+        int x = 0, y = 0;
+        lookAssistMapPatchToRawSolveCoords( 40, 25, 1920, 1080, false, &x, &y );
+        ASSERT_EQ( 40, x );
+        ASSERT_EQ( 25, y );
+        lookAssistMapPatchToRawSolveCoords( 40, 25, 1920, 1080, true, &x, &y );
+        ASSERT_EQ( 1920 - 1 - 40, x );
+        ASSERT_EQ( 1080 - 1 - 25, y );
+        // Out-of-bounds input clamps cleanly before flipping.
+        lookAssistMapPatchToRawSolveCoords( -5, 5000, 320, 240, true, &x, &y );
+        ASSERT_EQ( 319, x );
+        ASSERT_EQ( 0, y );
+        // P1-6 r2: non-divisible raw extent (4096x2160 at downscale=12 -> cropped extent 4092x2160)
+        // flips against croppedW=4092 so tx=0 (rawX=6) maps to exact block center 4085, not 4089.
+        lookAssistMapPatchToRawSolveCoords( 6, 6, 4096, 2160, true, &x, &y, 12 );
+        ASSERT_EQ( 4092 - 1 - 6, x );
+        ASSERT_EQ( 2160 - 1 - 6, y );
+    }
+
+    const LookAssistStats shade = analyzeFrame( 64, 64, []( int, int ) {
+        return std::vector<int>{ 130, 130, 130 };
+    } );
+
+    // Primary processed-thumbnail solve with rotated180 == true MUST flip into unrotated sensor coordinates.
+    {
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &shade;
+        req.scene = LookAssistScene::Shade;
+        req.solvedOnProcessedPicture = true;
+        req.rotated180 = true;
+        req.rawWidth = 1920;
+        req.rawHeight = 1080;
+        req.patch.valid = true;
+        req.patch.rawX = 120;
+        req.patch.rawY = 90;
+        req.patch.luma = 130.0;
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, shade );
+        int gotX = -1, gotY = -1;
+        resolveLookAssistWhiteBalance( req, [&]( int rx, int ry, int *t, int *tint ) {
+            gotX = rx; gotY = ry; *t = 5800; *tint = 0;
+        }, &preset );
+        ASSERT_EQ( 1920 - 1 - 120, gotX );
+        ASSERT_EQ( 1080 - 1 - 90, gotY );
+    }
+
+    // Primary RAW-thumbnail solve with rotated180 == true MUST NOT flip (RAW thumbnail is already unrotated).
+    {
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &shade;
+        req.scene = LookAssistScene::Shade;
+        req.solvedOnProcessedPicture = false;
+        req.rotated180 = true;
+        req.rawWidth = 1920;
+        req.rawHeight = 1080;
+        req.patch.valid = true;
+        req.patch.rawX = 120;
+        req.patch.rawY = 90;
+        req.patch.luma = 130.0;
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, shade );
+        int gotX = -1, gotY = -1;
+        resolveLookAssistWhiteBalance( req, [&]( int rx, int ry, int *t, int *tint ) {
+            gotX = rx; gotY = ry; *t = 5800; *tint = 0;
+        }, &preset );
+        ASSERT_EQ( 120, gotX );
+        ASSERT_EQ( 90, gotY );
+    }
+
+    // Wiring parity across GUI sync, GUI async, and Headless ReceiptApplier: all populate rotated180 + rawWidth/rawHeight.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const QString analysis = readRepoFile( QStringLiteral("src/batch/LookAssistAnalysis.cpp") );
+    ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.rotated180 = rotated180Copy;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.rawWidth = raw_w_copy;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.rawHeight = raw_h_copy;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.rotated180 = ( m_pMlvObject && m_pMlvObject->processing") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.masterScenePass = s_lookAssistMasterScenePass;") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("wbRequest.rotated180 = ( processingObject && processingObject->transformation == TR_ROT180 );") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("wbRequest.masterScenePass = masterScenePass;") ) );
+    ASSERT_TRUE( analysis.count( QStringLiteral("lookAssistMapPatchToRawSolveCoords(") ) >= 5 );
 }

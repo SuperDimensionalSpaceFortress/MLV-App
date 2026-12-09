@@ -5,6 +5,7 @@
 #include <QStringList>
 #include <QVector>
 
+#include <climits>
 #include <functional>
 #include <vector>
 
@@ -34,6 +35,9 @@ struct LookAssistStats
     double p99 = 0.0;
     double clipLow = 0.0;
     double clipHigh = 0.0;
+    // Fraction of pixels where any single RGB channel is clipped (>= 254): catches single-channel highlight
+    // clipping (e.g. R=255, G=220, B=220) whose luma sits below clipHigh (>= 252).
+    double channelClipHigh = 0.0;
     // Share of samples with any channel above video white (235): a saturated single-channel clip has a low luma.
     double aboveVideoWhite = 0.0;
     double dynamicRange = 0.0;
@@ -110,6 +114,7 @@ struct LookAssistAutoWhiteBalancePatch
     int thumbnailY = -1;
     int rawX = -1;
     int rawY = -1;
+    int downscaleFactor = 1;
     double luma = 0.0;
     double chroma = 0.0;
     double greenAxis = 0.0;
@@ -251,6 +256,12 @@ bool lookAssistPictureCorroboratesDaylight( const LookAssistStats &processedAtPl
 /* Without picture evidence the classification is exactly the legacy one. */
 LookAssistScene classifyLookAssistScene( const LookAssistStats &stats );
 
+/* True for a clean bright high-key scene (snow, white studio, bright neutral highlights with very low
+ * highlight clipping) that should preserve bright luminance instead of being crushed as overexposed BrightSun. */
+bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
+                               const LookAssistStats *colorStats = nullptr,
+                               const LookAssistStats *displayStats = nullptr );
+
 /* Render the processed thumbnail at an absolute exposure (stops) and return its statistics. */
 typedef std::function<bool( double exposureStops, LookAssistStats *processedStats )> LookAssistRenderFn;
 
@@ -330,6 +341,29 @@ LookAssistAutoWhiteBalancePatch findLookAssistAutoWhiteBalancePatch( const unsig
                                                                      int rawWidth,
                                                                      int rawHeight );
 
+/* Relaxed indoor-fluorescent patch search: admits neutral-under-fluorescent surfaces whose G channel is
+ * elevated (greenAxis up to +42) while R and B stay close. Used only by verified rendered-picture
+ * fluorescent refinement, never for unverified outdoor daylight patches. */
+LookAssistAutoWhiteBalancePatch findLookAssistFluorescentWhiteBalancePatch( const unsigned char *rgb,
+                                                                            int width,
+                                                                            int height,
+                                                                            int downscaleFactor,
+                                                                            int rawWidth,
+                                                                            int rawHeight );
+
+/* Map a thumbnail-derived patch coordinate into unrotated sensor coordinates for processingFindWhiteBalance.
+ * Processed thumbnails crop to ((rawWidth / downscaleFactor) * downscaleFactor) before rotating 180 degrees
+ * when processing->transformation == TR_ROT180, whereas RAW thumbnails and processingFindWhiteBalance operate
+ * in unrotated sensor coordinates. */
+void lookAssistMapPatchToRawSolveCoords( int rawX,
+                                         int rawY,
+                                         int rawWidth,
+                                         int rawHeight,
+                                         bool rotated180,
+                                         int *outRawX,
+                                         int *outRawY,
+                                         int downscaleFactor = 1 );
+
 bool lookAssistAutoWhiteBalanceSolutionIsStable( const LookAssistAutoWhiteBalancePatch &patch,
                                                  int baseTemperature,
                                                  int baseTint,
@@ -399,6 +433,9 @@ bool lookAssistRefineDaylightWithoutPatchEnabled();
 struct LookAssistWhiteBalanceRequest
 {
     const LookAssistStats *stats = nullptr;
+    // Optional processed colour-thumbnail stats when colour analysis ran on the processed picture
+    // (used by indoor fluorescent candidacy on flat-floor RAW clips).
+    const LookAssistStats *colorStats = nullptr;
     LookAssistScene scene = LookAssistScene::Shade;
     LookAssistAutoWhiteBalancePatch patch;
     bool solvedOnProcessedPicture = false;
@@ -437,8 +474,10 @@ struct LookAssistWhiteBalanceRequest
     // The narrowing switch, per request (default: lookAssistRefineDaylightWithoutPatchEnabled()).
     bool refineWithoutPatch = lookAssistRefineDaylightWithoutPatchEnabled();
     // True when the rendered thumbnail is rotated 180 degrees (processing->transformation == TR_ROT180):
-    // tungsten refinement flips (rawX, rawY) back into unrotated sensor coordinates before calling raw solve().
+    // rendered-patch solves flip (rawX, rawY) back into unrotated sensor coordinates before calling raw solve().
     bool rotated180 = false;
+    // True during master-scene fallback passes: suppresses extra rendered WB rescues so master fallback stays pure.
+    bool masterScenePass = false;
 };
 
 struct LookAssistWhiteBalanceResolution
@@ -503,6 +542,20 @@ struct LookAssistWhiteBalanceResolution
     int tungstenRefineBaseSamples = 0;
     int tungstenRefineFinalSamples = 0;
     LookAssistAutoWhiteBalancePatch tungstenPatch;
+    // Render-based cool-to-daylight WB rescue (daylight clip shot with camera WB left on Tungsten <= 4000 K).
+    bool coolDaylightRescueAttempted = false;
+    bool coolDaylightRescued = false;
+    int coolDaylightRescueRenders = 0;
+    QString coolDaylightRescueReason = QStringLiteral("not-run");
+    double coolDaylightBaseCoolFraction = 0.0;
+    double coolDaylightVerifyCoolFraction = 0.0;
+    LookAssistAutoWhiteBalancePatch coolDaylightPatch;
+    // Render-based indoor fluorescent WB refinement (greenish indoor lighting with verified magenta headroom).
+    bool fluorescentRefineAttempted = false;
+    bool fluorescentRefined = false;
+    int fluorescentRefineRenders = 0;
+    QString fluorescentRefineReason = QStringLiteral("not-run");
+    LookAssistAutoWhiteBalancePatch fluorescentPatch;
 };
 
 typedef std::function<void( int rawX, int rawY, int *temperature, int *tint )> LookAssistWhiteBalanceSolveFn;
@@ -540,6 +593,18 @@ bool lookAssistDaylightNeedsRenderedRefinement( const LookAssistStats &stats,
 bool lookAssistIsTungstenRefineCandidate( const LookAssistStats &stats,
                                           LookAssistScene scene,
                                           int baseTemperature );
+
+/* True when a non-night lit clip with camera WB left on Tungsten (<= 4000 K) is eligible for the
+ * bounded rendered-picture cool-to-daylight WB rescue. Shared by resolveLookAssistWhiteBalance and GUI routing. */
+bool lookAssistIsCoolDaylightRescueCandidate( const LookAssistStats &stats,
+                                              LookAssistScene scene,
+                                              int baseTemperature );
+
+/* True when a non-daylight indoor clip exhibits a greenish fluorescent bias eligible for verified
+ * rendered-picture fluorescent WB refinement with extended magenta tint headroom. */
+bool lookAssistIsFluorescentRefineCandidate( const LookAssistStats &stats,
+                                             const LookAssistStats *colorStats,
+                                             LookAssistScene scene );
 
 /* ---- Window-lit interior (LOOK-ASSIST-WINDOW-LIT-INTERIOR-1) ----
  * A dual-ISO clip of a dark room with daylight windows: its RAW thumbnail is a flat floor (so the legacy classifier
@@ -1156,7 +1221,8 @@ struct LookAssistRetreatOutcome
 LookAssistRetreatOutcome lookAssistRunSafetyRetreat( int appliedExposure,
                                                      int baselineExposure,
                                                      const std::function<int( int exposure )> &applyExposure,
-                                                     const std::function<LookAssistRetreatMeasurement()> &measure );
+                                                     const std::function<LookAssistRetreatMeasurement()> &measure,
+                                                     int minKeptExposure = INT_MIN );
 /* The fields of the look_assist.apply.safety_retreat line, from the outcome (kept_exposure is "none" on a revert). */
 QString lookAssistSafetyRetreatLogFields( const QString &firstWarning,
                                           int appliedExposure,
@@ -1167,6 +1233,7 @@ QString lookAssistSafetyRetreatLogFields( const QString &firstWarning,
 /* ---- Unified post-apply safety & exposure retreat (shared by GUI sync, GUI async, and headless) ---- */
 struct LookAssistPostSafetyInput
 {
+    LookAssistScene scene = LookAssistScene::Shade;
     bool floorLiftedNight = false;
     bool canAnalyzeProcessedColor = false;
     bool useProcessedColorStats = false;
