@@ -8,7 +8,11 @@
  * precedence resolver, and startup QSettings-to-environment bridge.
  *
  * Precedence (strict):
- *   1. Valid external MLVAPP_* environment variable (always wins; never overwritten)
+ *   1. External MLVAPP_* environment variable (always wins; never overwritten).
+ *      For startup-bridged toggles, even a malformed/unrecognized external value
+ *      is preserved untouched for the runtime consumer (which falls back to its
+ *      shipping default and ignores QSettings), so resolve() reports it as
+ *      env-overridden with envValueUnrecognized=true and the shipping default.
  *   2. Persisted QSettings value (reusing existing keys such as Playback/Backend,
  *      Playback/VSync, Playback/ScopesDuringPlayback,
  *      Playback/AutoHideEditPanelDuringPlayback, Playback/ConformEnabled)
@@ -209,7 +213,7 @@ constexpr ToggleDescriptor kDescriptors[] = {
         "Choose Auto (use CUDA when a compatible card and backend DLL are available), CUDA, or CPU. "
         "Shares the exact Playback > Playback Backend setting (Playback/Backend). "
         "Overridden when external GPU backend environment variables (e.g. MLVAPP_GPU_PLAYBACK_RECON, "
-        "MLVAPP_EXPERIMENTAL_GPU_PROCESSING, MLVAPP_GPU_EXPORT) are set.",
+        "MLVAPP_EXPERIMENTAL_GPU_PROCESSING, MLVAPP_EXPERIMENTAL_GL_VIEWPORT, MLVAPP_GPU_EXPORT) are set.",
         playback_backend::kSettingsKey,
         "MLVAPP_GPU_PLAYBACK_RECON",
         nullptr,
@@ -826,17 +830,22 @@ inline bool readExternalEnv( const char * envName, const EnvLookup & env, QByteA
     return true;
 }
 
-inline int parsePositiveDecimalInt( const QByteArray & raw, bool * outOk )
+/*! \brief Matches qEnvironmentVariableIntValue() (base 0: decimal, 0x hex, 0 octal). */
+inline bool parseEnvIntBase0( const QByteArray & raw, int * outValue )
 {
-    const QString text = QString::fromLocal8Bit( raw ).trimmed();
-    if( text.isEmpty() )
-    {
-        if( outOk ) *outOk = false;
-        return 0;
-    }
+    const QByteArray trimmed = raw.trimmed();
+    if( trimmed.isEmpty() ) return false;
     bool ok = false;
-    const int value = text.toInt( &ok, 10 );
-    if( ok && value > 0 )
+    const int value = trimmed.toInt( &ok, 0 );
+    if( !ok ) return false;
+    if( outValue ) *outValue = value;
+    return true;
+}
+
+inline int parsePositiveEnvInt( const QByteArray & raw, bool * outOk )
+{
+    int value = 0;
+    if( parseEnvIntBase0( raw, &value ) && value > 0 )
     {
         if( outOk ) *outOk = true;
         return value;
@@ -845,21 +854,16 @@ inline int parsePositiveDecimalInt( const QByteArray & raw, bool * outOk )
     return 0;
 }
 
-inline bool parseStrictInt( const QByteArray & raw, int * outValue )
-{
-    const QString text = QString::fromLocal8Bit( raw ).trimmed();
-    if( text.isEmpty() ) return false;
-    bool ok = false;
-    const int value = text.toInt( &ok, 10 );
-    if( !ok ) return false;
-    if( outValue ) *outValue = value;
-    return true;
-}
-
 inline bool parseForceSingleThreadExternal( const EnvLookup & env, QString * outRaw )
 {
     QByteArray raw;
     if( !readExternalEnv( "MLVAPP_FORCE_SINGLETHREAD", env, &raw ) ) return false;
+    int intVal = 0;
+    if( parseEnvIntBase0( raw, &intVal ) && intVal > 0 )
+    {
+        if( outRaw ) *outRaw = QString::fromLocal8Bit( raw );
+        return true;
+    }
     const QByteArray trimmed = raw.trimmed();
     if( trimmed.isEmpty() || trimmed == "0" ) return false;
     if( trimmed.compare( "false", Qt::CaseInsensitive ) == 0
@@ -877,26 +881,20 @@ inline bool parseForceThreadsExternal( const EnvLookup & env, int * outThreads, 
     QByteArray raw;
     if( !readExternalEnv( "MLVAPP_FORCE_THREADS", env, &raw ) ) return false;
     bool ok = false;
-    const int v = parsePositiveDecimalInt( raw, &ok );
+    const int v = parsePositiveEnvInt( raw, &ok );
     if( !ok ) return false;
     if( outThreads ) *outThreads = v;
     if( outRaw ) *outRaw = QString::fromLocal8Bit( raw );
     return true;
 }
 
-/*! \brief Exact parity with PlaybackBackendPolicy.h externalGpuEnvPresent + derives
- *  the effective backend token ("cuda" vs "cpu") requested by the external GPU env
- *  so the disabled UI combo shows the effective backend rather than the shadowed
- *  saved setting. */
+/*! \brief Exact parity with PlaybackBackendPolicy.h externalGpuEnvPresent.
+ *  When true, PlaybackBackendPolicy::resolve() marks the session unmanaged
+ *  with label "Environment" (never forcing a "CUDA" or "CPU" backend token). */
 inline bool findExternalPlaybackBackendEnv( const EnvLookup & env,
                                             QString * outVarName,
-                                            QString * outRawValue,
-                                            playback_backend::Backend * outEffectiveBackend )
+                                            QString * outRawValue )
 {
-    bool found = false;
-    bool anyRequestsCuda = false;
-    bool anyExplicitCpu = false;
-
     auto isBackendGuiManaged = [&env]( const char * name ) -> bool
     {
         if( !playback_backend::guiManagesName( name ) ) return false;
@@ -909,59 +907,23 @@ inline bool findExternalPlaybackBackendEnv( const EnvLookup & env,
         const QByteArray raw = env.get( name );
         if( raw.isEmpty() ) continue;
         if( isBackendGuiManaged( name ) ) continue;
-        if( !found )
-        {
-            found = true;
-            if( outVarName ) *outVarName = QString::fromLatin1( name );
-            if( outRawValue ) *outRawValue = QString::fromLocal8Bit( raw );
-        }
-        const QByteArray folded = raw.trimmed().toLower();
-        if( std::strcmp( name, "MLVAPP_GPU_PLAYBACK_RECON_BACKEND" ) == 0 )
-        {
-            if( folded == QByteArrayLiteral( "cpu" ) || folded == QByteArrayLiteral( "none" )
-             || folded == QByteArrayLiteral( "0" ) || folded == QByteArrayLiteral( "off" ) )
-            {
-                anyExplicitCpu = true;
-            }
-            else
-            {
-                anyRequestsCuda = true;
-            }
-        }
-        else if( folded == QByteArrayLiteral( "0" ) || folded == QByteArrayLiteral( "false" )
-              || folded == QByteArrayLiteral( "off" ) || folded == QByteArrayLiteral( "no" ) )
-        {
-            anyExplicitCpu = true;
-        }
-        else
-        {
-            anyRequestsCuda = true;
-        }
+        if( outVarName ) *outVarName = QString::fromLatin1( name );
+        if( outRawValue ) *outRawValue = QString::fromLocal8Bit( raw );
+        return true;
     }
 
     const QByteArray gpuExportRaw = env.get( playback_backend::kRawWorkerGpuSwitchEnvName );
     if( playback_backend::llrawprocEnvTruthy( gpuExportRaw ) )
     {
-        if( !found )
-        {
-            found = true;
-            if( outVarName ) *outVarName = QString::fromLatin1( playback_backend::kRawWorkerGpuSwitchEnvName );
-            if( outRawValue ) *outRawValue = QString::fromLocal8Bit( gpuExportRaw );
-        }
-        anyRequestsCuda = true;
+        if( outVarName ) *outVarName = QString::fromLatin1( playback_backend::kRawWorkerGpuSwitchEnvName );
+        if( outRawValue ) *outRawValue = QString::fromLocal8Bit( gpuExportRaw );
+        return true;
     }
-
-    if( found && outEffectiveBackend )
-    {
-        if( anyRequestsCuda ) *outEffectiveBackend = playback_backend::Backend::Cuda;
-        else if( anyExplicitCpu ) *outEffectiveBackend = playback_backend::Backend::Cpu;
-        else *outEffectiveBackend = playback_backend::Backend::Auto;
-    }
-    return found;
+    return false;
 }
 
 /*! \brief Exact parser matching debayer.c / raw_processing.c / playback_downsample.c / dualiso.c
- *  for MLVAPP_DISABLE_AVX2: returns 1 when disabled, 0 when explicitly off, -1 when empty/unrecognized. */
+ *  for MLVAPP_DISABLE_AVX2: returns 1 when disabled, 0 when explicitly off, -1 when unrecognized/empty. */
 inline int parseAvx2DisableEnv( const QByteArray & raw )
 {
     if( raw.isEmpty() ) return -1;
@@ -995,12 +957,18 @@ struct ResolvedToggle
     QString effectiveToken;
 
     bool isOverriddenByEnv = false;
+    bool envValueUnrecognized = false;
     QString overridingEnvVar;
     QString overridingEnvRawValue;
 
     QString envOverrideDisplayText() const
     {
         if( !isOverriddenByEnv ) return QString();
+        if( envValueUnrecognized )
+        {
+            return QStringLiteral( "Overridden by environment: %1=%2 (unrecognized; using default)" )
+                .arg( overridingEnvVar, overridingEnvRawValue );
+        }
         return QStringLiteral( "Overridden by environment: %1=%2" )
             .arg( overridingEnvVar, overridingEnvRawValue );
     }
@@ -1040,6 +1008,36 @@ inline int parseStoredMaxThreadsInt( const QVariant & value )
     if( !ok || parsed <= 0 ) return 0;
     return qBound( 1, parsed, 64 );
 }
+
+namespace detail
+{
+
+inline void markUnrecognizedExternalOverride( ResolvedToggle & r,
+                                              const ToggleDescriptor & d,
+                                              const char * envName,
+                                              const QByteArray & raw )
+{
+    r.isOverriddenByEnv = true;
+    r.envValueUnrecognized = true;
+    r.overridingEnvVar = QString::fromLatin1( envName );
+    r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
+    if( d.kind == ValueKind::Bool )
+    {
+        r.effectiveBool = d.defaultBool;
+        r.effectiveInt = d.defaultBool ? 1 : 0;
+    }
+    else if( d.kind == ValueKind::Enum )
+    {
+        r.effectiveInt = d.defaultInt;
+        r.effectiveToken = QString::fromLatin1( d.defaultToken );
+    }
+    else
+    {
+        r.effectiveInt = d.defaultInt;
+    }
+}
+
+} // namespace detail
 
 inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLookup & env )
 {
@@ -1105,21 +1103,23 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
     {
     case ToggleId::PlaybackBackend:
     {
+        // Matches PlaybackBackendPolicy.h:265: any external GPU env var leaves the backend
+        // unmanaged with label "Environment" (never guessing "CUDA" for e.g. GL_VIEWPORT=1).
         QString envName;
         QString envVal;
-        playback_backend::Backend effective = playback_backend::Backend::Auto;
-        if( findExternalPlaybackBackendEnv( env, &envName, &envVal, &effective ) )
+        if( findExternalPlaybackBackendEnv( env, &envName, &envVal ) )
         {
             r.isOverriddenByEnv = true;
             r.overridingEnvVar = envName;
             r.overridingEnvRawValue = envVal;
-            r.effectiveInt = static_cast<int>( effective );
-            r.effectiveToken = QString::fromLatin1( playback_backend::token( effective ) );
+            r.effectiveInt = -1;
+            r.effectiveToken = QStringLiteral( "environment" );
         }
         return r;
     }
     case ToggleId::VSync:
     {
+        // Direct QSettings-backed: invalid/empty env var falls back to QSettings (PlaybackSwapInterval.h).
         QByteArray raw;
         if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
@@ -1137,6 +1137,7 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
     }
     case ToggleId::ScopesDuringPlayback:
     {
+        // Direct QSettings-backed: honored only in automation runs (PSO-01); invalid/empty falls back to QSettings.
         QByteArray raw;
         if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
@@ -1155,6 +1156,7 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
     }
     case ToggleId::AutoHideEditPanel:
     {
+        // Direct QSettings-backed: honored only in automation runs; invalid/empty falls back to QSettings.
         QByteArray raw;
         if( env.automationIsolated && readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
@@ -1172,6 +1174,7 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
     }
     case ToggleId::ConformEnabled:
     {
+        // Direct QSettings-backed: invalid/empty env var falls back to QSettings (PlaybackConformPolicy.h).
         QByteArray raw;
         if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
@@ -1200,21 +1203,32 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
                 r.effectiveBool = ( raw == QByteArrayLiteral( "1" ) );
                 r.effectiveInt = r.effectiveBool ? 1 : 0;
             }
+            else
+            {
+                detail::markUnrecognizedExternalOverride( r, d, d.primaryEnvVar, raw );
+            }
         }
         return r;
     }
     case ToggleId::GpuFieldTelemetry:
     {
-        // Exact parity with GpuFieldTelemetryCore::parseEnabled(): empty/unset keeps default;
-        // 0/off/false/no disables; any other non-empty string enables.
+        // Exact parity with GpuFieldTelemetryCore::parseEnabled(): empty/whitespace keeps default ON
+        // (and blocks QSettings bridge because the external env var is preserved).
         QByteArray raw;
-        if( readExternalEnv( d.primaryEnvVar, env, &raw ) && !raw.trimmed().isEmpty() )
+        if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
-            r.isOverriddenByEnv = true;
-            r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
-            r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
-            r.effectiveBool = GpuFieldTelemetryCore::parseEnabled( raw.constData() );
-            r.effectiveInt = r.effectiveBool ? 1 : 0;
+            if( raw.trimmed().isEmpty() )
+            {
+                detail::markUnrecognizedExternalOverride( r, d, d.primaryEnvVar, raw );
+            }
+            else
+            {
+                r.isOverriddenByEnv = true;
+                r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
+                r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
+                r.effectiveBool = GpuFieldTelemetryCore::parseEnabled( raw.constData() );
+                r.effectiveInt = r.effectiveBool ? 1 : 0;
+            }
         }
         return r;
     }
@@ -1251,14 +1265,17 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
     }
     case ToggleId::PlayStartPreroll:
     {
-        // Exact parity with MainWindow.cpp:2267: empty/whitespace -> not disabled (falls back);
-        // trimmed "0" or case-insensitive "false" -> ON; any other non-empty value (including
-        // "off", "no", "1", "true") -> OFF.
+        // Exact parity with MainWindow.cpp:2267: empty/whitespace keeps default ON (unrecognized/empty
+        // external var blocks QSettings bridge); trimmed "0"/ci "false" -> ON; any other non-empty -> OFF.
         QByteArray raw;
         if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
             const QString trimmed = QString::fromLocal8Bit( raw ).trimmed();
-            if( !trimmed.isEmpty() )
+            if( trimmed.isEmpty() )
+            {
+                detail::markUnrecognizedExternalOverride( r, d, d.primaryEnvVar, raw );
+            }
+            else
             {
                 const bool disabled = ( trimmed != QLatin1String( "0" )
                     && trimmed.compare( QLatin1String( "false" ), Qt::CaseInsensitive ) != 0 );
@@ -1274,8 +1291,8 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
     case ToggleId::RawUint16Prefetch:
     {
         // Exact parity with video_mlv.c:257 (mlv_env_value_is_truthy):
-        // "1"/case-insensitive "true"/"yes"/"on" disables; "0"/"false"/"no"/"off" keeps enabled;
-        // empty/unrecognized falls back cleanly.
+        // "1"/ci "true"/"yes"/"on" disables; "0"/"false"/"no"/"off" keeps enabled;
+        // any other present external value keeps default ON (and blocks QSettings bridge).
         QByteArray raw;
         if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
@@ -1296,6 +1313,10 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
                 r.effectiveBool = true;
                 r.effectiveInt = 1;
             }
+            else
+            {
+                detail::markUnrecognizedExternalOverride( r, d, d.primaryEnvVar, raw );
+            }
         }
         return r;
     }
@@ -1313,18 +1334,25 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
                 r.effectiveBool = ( parsed == 0 );
                 r.effectiveInt = r.effectiveBool ? 1 : 0;
             }
+            else
+            {
+                detail::markUnrecognizedExternalOverride( r, d, d.primaryEnvVar, raw );
+            }
         }
         return r;
     }
     case ToggleId::RenderLookaheadFrames:
     {
         const char * candidates[2] = { d.primaryEnvVar, d.secondaryEnvVar };
+        const char * firstUnrecognizedName = nullptr;
+        QByteArray firstUnrecognizedRaw;
         for( int i = 0; i < 2; ++i )
         {
             if( !candidates[i] ) continue;
             QByteArray raw;
+            if( !readExternalEnv( candidates[i], env, &raw ) ) continue;
             int parsed = 0;
-            if( readExternalEnv( candidates[i], env, &raw ) && parseStrictInt( raw, &parsed ) )
+            if( parseEnvIntBase0( raw, &parsed ) )
             {
                 const int clamped = qBound( 0, parsed, playback_overlap::kMaxLookaheadFrames );
                 r.isOverriddenByEnv = true;
@@ -1334,6 +1362,15 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
                 r.effectiveToken = lookaheadTokenForInt( clamped );
                 return r;
             }
+            if( !firstUnrecognizedName )
+            {
+                firstUnrecognizedName = candidates[i];
+                firstUnrecognizedRaw = raw;
+            }
+        }
+        if( firstUnrecognizedName )
+        {
+            detail::markUnrecognizedExternalOverride( r, d, firstUnrecognizedName, firstUnrecognizedRaw );
         }
         return r;
     }
@@ -1372,6 +1409,10 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
                 r.effectiveBool = !disabled;
                 r.effectiveInt = r.effectiveBool ? 1 : 0;
             }
+            else
+            {
+                detail::markUnrecognizedExternalOverride( r, d, d.primaryEnvVar, raw );
+            }
         }
         return r;
     }
@@ -1409,13 +1450,17 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
         if( readExternalEnv( d.primaryEnvVar, env, &raw ) )
         {
             bool ok = false;
-            const int parsed = parsePositiveDecimalInt( raw, &ok );
+            const int parsed = parsePositiveEnvInt( raw, &ok );
             if( ok )
             {
                 r.isOverriddenByEnv = true;
                 r.overridingEnvVar = QString::fromLatin1( d.primaryEnvVar );
                 r.overridingEnvRawValue = QString::fromLocal8Bit( raw );
                 r.effectiveInt = parsed; // unclamped: display exact external value even if > 64
+            }
+            else
+            {
+                detail::markUnrecognizedExternalOverride( r, d, d.primaryEnvVar, raw );
             }
         }
         return r;
@@ -1437,6 +1482,10 @@ inline ResolvedToggle resolve( ToggleId id, QSettings & settings, const EnvLooku
                 r.effectiveBool = d.envInverted ? !envBool : envBool;
                 r.effectiveInt = r.effectiveBool ? 1 : 0;
             }
+            else
+            {
+                detail::markUnrecognizedExternalOverride( r, d, d.primaryEnvVar, raw );
+            }
         }
         return r;
     }
@@ -1449,24 +1498,21 @@ inline ResolvedToggle resolve( ToggleId id )
     return resolve( id, *setStore, processEnvLookup() );
 }
 
-inline bool writeBoolSetting( ToggleId id, bool value, QSettings & settings )
+/*! \brief Non-syncing staged writes (call settings.sync() once after batching edits). */
+inline void stageBoolSetting( ToggleId id, bool value, QSettings & settings )
 {
     const ToggleDescriptor & d = descriptor( id );
     settings.setValue( QString::fromLatin1( d.settingsKey ), value );
-    settings.sync();
-    return settings.status() == QSettings::NoError;
 }
 
-inline bool writeIntSetting( ToggleId id, int value, QSettings & settings )
+inline void stageIntSetting( ToggleId id, int value, QSettings & settings )
 {
     const ToggleDescriptor & d = descriptor( id );
     const int clamped = qBound( d.minInt, value, d.maxInt );
     settings.setValue( QString::fromLatin1( d.settingsKey ), clamped );
-    settings.sync();
-    return settings.status() == QSettings::NoError;
 }
 
-inline bool writeTokenSetting( ToggleId id, const QString & token, QSettings & settings )
+inline void stageTokenSetting( ToggleId id, const QString & token, QSettings & settings )
 {
     const ToggleDescriptor & d = descriptor( id );
     const QString key = QString::fromLatin1( d.settingsKey );
@@ -1492,6 +1538,33 @@ inline bool writeTokenSetting( ToggleId id, const QString & token, QSettings & s
     {
         settings.setValue( key, token );
     }
+}
+
+inline void stageResetAllToDefaults( QSettings & settings )
+{
+    for( int i = 0; i < kDescriptorCount; ++i )
+    {
+        settings.remove( QString::fromLatin1( kDescriptors[i].settingsKey ) );
+    }
+}
+
+inline bool writeBoolSetting( ToggleId id, bool value, QSettings & settings )
+{
+    stageBoolSetting( id, value, settings );
+    settings.sync();
+    return settings.status() == QSettings::NoError;
+}
+
+inline bool writeIntSetting( ToggleId id, int value, QSettings & settings )
+{
+    stageIntSetting( id, value, settings );
+    settings.sync();
+    return settings.status() == QSettings::NoError;
+}
+
+inline bool writeTokenSetting( ToggleId id, const QString & token, QSettings & settings )
+{
+    stageTokenSetting( id, token, settings );
     settings.sync();
     return settings.status() == QSettings::NoError;
 }
@@ -1523,10 +1596,7 @@ inline bool writeTokenSetting( ToggleId id, const QString & token )
  *  (external environment variables are never touched). */
 inline bool resetAllToDefaults( QSettings & settings )
 {
-    for( int i = 0; i < kDescriptorCount; ++i )
-    {
-        settings.remove( QString::fromLatin1( kDescriptors[i].settingsKey ) );
-    }
+    stageResetAllToDefaults( settings );
     settings.sync();
     return settings.status() == QSettings::NoError;
 }

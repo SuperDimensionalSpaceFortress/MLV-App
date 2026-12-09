@@ -6921,17 +6921,22 @@ void GuiSmokeTest::toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnota
 {
     ScopedGuiIsolatedSettings isolated;
     {
-        // Save PlaybackBackend="cpu" so we prove the disabled combo displays the EFFECTIVE external
-        // backend ("cuda"), NOT the shadowed saved preference ("cpu").
+        // Save PlaybackBackend="cpu" and GpuRoutePrewarm=false so we prove:
+        //  1) MLVAPP_EXPERIMENTAL_GL_VIEWPORT=1 shows "Environment (unmanaged)", NOT "cuda" or "cpu".
+        //  2) Malformed MLVAPP_PLAYBACK_ROUTE_PREWARM=garbage locks control, shows shipping default (checked),
+        //     and annotates "(unrecognized; using default)".
         auto setStore = automation_settings::openAppSettings();
         app_toggle_settings::writeTokenSetting(
             app_toggle_settings::ToggleId::PlaybackBackend, QStringLiteral( "cpu" ), *setStore );
+        app_toggle_settings::writeBoolSetting(
+            app_toggle_settings::ToggleId::GpuRoutePrewarm, false, *setStore );
     }
     QMap<QString, QByteArray> vars;
     vars.insert( QStringLiteral( "MLVAPP_DISABLE_AVX2" ), QByteArrayLiteral( "1" ) );
     vars.insert( QStringLiteral( "MLVAPP_SWAP_INTERVAL" ), QByteArrayLiteral( "0" ) );
-    vars.insert( QStringLiteral( "MLVAPP_GPU_PLAYBACK_RECON" ), QByteArrayLiteral( "1" ) );
+    vars.insert( QStringLiteral( "MLVAPP_EXPERIMENTAL_GL_VIEWPORT" ), QByteArrayLiteral( "1" ) );
     vars.insert( QStringLiteral( "MLVAPP_PLAYBACK_RENDER_LOOKAHEAD_FRAMES" ), QByteArrayLiteral( "3" ) );
+    vars.insert( QStringLiteral( "MLVAPP_PLAYBACK_ROUTE_PREWARM" ), QByteArrayLiteral( "garbage" ) );
     const app_toggle_settings::EnvLookup env = guiMapEnv( vars );
 
     ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &env );
@@ -6952,14 +6957,21 @@ void GuiSmokeTest::toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnota
     verifyLocked( app_toggle_settings::ToggleId::VSync,
                   QStringLiteral( "Overridden by environment: MLVAPP_SWAP_INTERVAL=0" ) );
     verifyLocked( app_toggle_settings::ToggleId::PlaybackBackend,
-                  QStringLiteral( "Overridden by environment: MLVAPP_GPU_PLAYBACK_RECON=1" ) );
+                  QStringLiteral( "Overridden by environment: MLVAPP_EXPERIMENTAL_GL_VIEWPORT=1" ) );
     verifyLocked( app_toggle_settings::ToggleId::RenderLookaheadFrames,
                   QStringLiteral( "Overridden by environment: MLVAPP_PLAYBACK_RENDER_LOOKAHEAD_FRAMES=3" ) );
+    verifyLocked( app_toggle_settings::ToggleId::GpuRoutePrewarm,
+                  QStringLiteral( "Overridden by environment: MLVAPP_PLAYBACK_ROUTE_PREWARM=garbage (unrecognized; using default)" ) );
 
     QComboBox * backendCombo = qobject_cast<QComboBox *>(
         dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackBackend ) );
     QVERIFY( backendCombo );
-    QCOMPARE( backendCombo->currentData().toString(), QStringLiteral( "cuda" ) );
+    QCOMPARE( backendCombo->currentData().toString(), QStringLiteral( "environment" ) );
+    QCOMPARE( backendCombo->currentText(), QStringLiteral( "Environment (unmanaged)" ) );
+
+    QCheckBox * prewarmCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::GpuRoutePrewarm ) );
+    QVERIFY( prewarmCheck && prewarmCheck->isChecked() );
 
     QCheckBox * avxCheck = qobject_cast<QCheckBox *>(
         dialog.controlForToggle( app_toggle_settings::ToggleId::Avx2Enabled ) );
@@ -7136,13 +7148,22 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
     const app_toggle_settings::EnvLookup emptyEnv = guiMapEnv( {} );
 
     ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &emptyEnv );
+    int appliedSignalCount = 0;
+    QObject::connect( &dialog, &ToggleSettingsDialog::settingsApplied, [&appliedSignalCount]( bool ) {
+        ++appliedSignalCount;
+    } );
+
+    QCheckBox * conformCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::ConformEnabled ) );
     QCheckBox * clockKickCheck = qobject_cast<QCheckBox *>(
         dialog.controlForToggle( app_toggle_settings::ToggleId::GpuClockKick ) );
     QDialogButtonBox * buttons = dialog.findChild<QDialogButtonBox *>( QStringLiteral( "toggleSettingsButtonBox" ) );
     QLabel * errorBanner = dialog.saveErrorBanner();
-    QVERIFY( clockKickCheck && buttons && errorBanner );
+    QVERIFY( conformCheck && clockKickCheck && buttons && errorBanner );
     QVERIFY( errorBanner->isHidden() );
 
+    // Edit BOTH an immediate toggle (ConformEnabled) and a restart toggle (GpuClockKick).
+    conformCheck->setChecked( false );
     clockKickCheck->setChecked( true );
     QVERIFY( dialog.hasPendingChanges() );
 
@@ -7151,8 +7172,11 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
     QVERIFY( okBtn );
     okBtn->click();
 
-    // Dialog MUST stay open (not accepted), show the inline error banner, preserve pending edits, and not mutate QSettings.
+    // Dialog MUST stay open (not accepted), NOT emit settingsApplied, show inline error banner,
+    // preserve pending UI edits, and roll back QSettings atomically so neither immediate nor
+    // restart keys drift from disk!
     QVERIFY( dialog.result() != QDialog::Accepted );
+    QCOMPARE( appliedSignalCount, 0 );
     QVERIFY( !dialog.anyChangesApplied() );
     QVERIFY( dialog.hasPendingChanges() );
     QVERIFY( !errorBanner->isHidden() );
@@ -7160,6 +7184,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
 
     {
         auto setStore = automation_settings::openAppSettings();
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
         QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
     }
 }

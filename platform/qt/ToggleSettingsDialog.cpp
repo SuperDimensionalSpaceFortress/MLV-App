@@ -309,22 +309,39 @@ void ToggleSettingsDialog::populateFromSettings()
         const ToggleDescriptor & d = descriptor( row.id );
         row.resolved = resolve( row.id, settings, env );
 
-        if( row.id == ToggleId::PlaybackBackend && row.comboBox && m_hasBackendProbe )
+        if( row.id == ToggleId::PlaybackBackend && row.comboBox )
         {
-            const playback_backend::Backend stored =
-                playback_backend::parseSetting( row.resolved.storedToken, nullptr );
-            const playback_backend::Decision decision =
-                m_hasBackendDecision ? m_backendDecision : playback_backend::Decision();
-            QStandardItemModel * model = qobject_cast<QStandardItemModel *>( row.comboBox->model() );
-            for( int k = 0; k < playback_backend::kRowCount && k < row.comboBox->count(); ++k )
+            // Manage transient "Environment (unmanaged)" display entry when externally overridden.
+            const int envIdx = row.comboBox->findData( QStringLiteral( "environment" ) );
+            if( row.resolved.isOverriddenByEnv && row.resolved.effectiveToken == QLatin1String( "environment" ) )
             {
-                const playback_backend::Row & bRow = playback_backend::kRows[k];
-                row.comboBox->setItemText( k, playback_backend::menuText( bRow, stored, decision, m_backendProbe ) );
-                if( model )
+                if( envIdx < 0 )
                 {
-                    if( QStandardItem * item = model->item( k ) )
+                    row.comboBox->addItem( tr( "Environment (unmanaged)" ), QStringLiteral( "environment" ) );
+                }
+            }
+            else if( envIdx >= 0 )
+            {
+                row.comboBox->removeItem( envIdx );
+            }
+
+            if( m_hasBackendProbe )
+            {
+                const playback_backend::Backend stored =
+                    playback_backend::parseSetting( row.resolved.storedToken, nullptr );
+                const playback_backend::Decision decision =
+                    m_hasBackendDecision ? m_backendDecision : playback_backend::Decision();
+                QStandardItemModel * model = qobject_cast<QStandardItemModel *>( row.comboBox->model() );
+                for( int k = 0; k < playback_backend::kRowCount && k < row.comboBox->count(); ++k )
+                {
+                    const playback_backend::Row & bRow = playback_backend::kRows[k];
+                    row.comboBox->setItemText( k, playback_backend::menuText( bRow, stored, decision, m_backendProbe ) );
+                    if( model )
                     {
-                        item->setEnabled( playback_backend::rowEnabled( bRow, stored, m_backendProbe ) );
+                        if( QStandardItem * item = model->item( k ) )
+                        {
+                            item->setEnabled( playback_backend::rowEnabled( bRow, stored, m_backendProbe ) );
+                        }
                     }
                 }
             }
@@ -521,27 +538,46 @@ void ToggleSettingsDialog::resetControlsToDefaults()
 bool ToggleSettingsDialog::applyPendingChanges()
 {
     clearSaveError();
-    if( m_simulateSaveFailureForTesting )
-    {
-        showSaveError( tr( "Could not save toggle settings: the settings store refused the write. Your changes were not saved." ) );
-        return false;
-    }
 
     auto setStore = automation_settings::openAppSettings();
     QSettings & settings = *setStore;
 
+    // Snapshot every toggle's persisted state before staging mutations so a failed sync()
+    // can roll back Qt's in-memory QSettings cache atomically (mirroring PlaybackBackendPolicy.h).
+    struct StoredKeyBackup
+    {
+        QString key;
+        bool had = false;
+        QVariant value;
+    };
+    QVector<StoredKeyBackup> backup;
+    backup.reserve( kDescriptorCount );
+    for( int i = 0; i < kDescriptorCount; ++i )
+    {
+        StoredKeyBackup entry;
+        entry.key = QString::fromLatin1( kDescriptors[i].settingsKey );
+        entry.had = settings.contains( entry.key );
+        if( entry.had ) entry.value = settings.value( entry.key );
+        backup.push_back( entry );
+    }
+
+    auto rollbackCache = [&settings, &backup]()
+    {
+        for( int i = 0; i < backup.size(); ++i )
+        {
+            if( backup[i].had ) settings.setValue( backup[i].key, backup[i].value );
+            else settings.remove( backup[i].key );
+        }
+    };
+
     const bool hadReset = m_pendingResetToDefaults;
-    bool anyWritten = false;
+    bool anyStaged = false;
     bool anyRestart = false;
 
     if( hadReset )
     {
-        if( !resetAllToDefaults( settings ) )
-        {
-            showSaveError( tr( "Could not reset toggle settings: the settings store refused the write. Your changes were not saved." ) );
-            return false;
-        }
-        anyWritten = true;
+        stageResetAllToDefaults( settings );
+        anyStaged = true;
     }
 
     for( int i = 0; i < m_rows.size(); ++i )
@@ -561,41 +597,48 @@ bool ToggleSettingsDialog::applyPendingChanges()
 
         if( ( hadReset && differsFromDefault ) || ( !hadReset && changed ) )
         {
-            bool ok = true;
             if( d.kind == ValueKind::Bool )
             {
-                ok = writeBoolSetting( row.id, current.toBool(), settings );
+                stageBoolSetting( row.id, current.toBool(), settings );
             }
             else if( d.kind == ValueKind::Enum )
             {
-                ok = writeTokenSetting( row.id, current.toString(), settings );
+                stageTokenSetting( row.id, current.toString(), settings );
             }
             else
             {
-                ok = writeIntSetting( row.id, current.toInt(), settings );
+                stageIntSetting( row.id, current.toInt(), settings );
             }
-            if( !ok )
-            {
-                showSaveError( tr( "Could not save '%1': the settings store refused the write." )
-                                   .arg( tr( d.label ) ) );
-                return false;
-            }
-            anyWritten = true;
+            anyStaged = true;
         }
     }
 
-    if( anyWritten )
-    {
-        m_anyChangesApplied = true;
-        if( anyRestart ) m_anyRestartRequiredApplied = true;
-        populateFromSettings();
-        emit settingsApplied( anyRestart );
-    }
-    else
+    if( !anyStaged )
     {
         m_pendingResetToDefaults = false;
         updatePendingStatusLabel();
+        return true;
     }
+
+    // Single atomic QSettings::sync() commit for the entire batch.
+    bool syncOk = false;
+    if( !m_simulateSaveFailureForTesting )
+    {
+        settings.sync();
+        syncOk = ( settings.status() == QSettings::NoError );
+    }
+
+    if( !syncOk )
+    {
+        rollbackCache();
+        showSaveError( tr( "Could not save toggle settings: the settings store refused the write. Your changes were not saved." ) );
+        return false;
+    }
+
+    m_anyChangesApplied = true;
+    if( anyRestart ) m_anyRestartRequiredApplied = true;
+    populateFromSettings();
+    emit settingsApplied( anyRestart );
     return true;
 }
 

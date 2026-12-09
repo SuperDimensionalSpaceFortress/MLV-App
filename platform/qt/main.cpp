@@ -2098,9 +2098,10 @@ int main(int argc, char *argv[])
     const bool normal_gui =
         !batch && !trim_mlv && !profile_playback && !gui_playback_smoke && !hasReceiptParityFlag(argc, argv);
     // SETTINGS-MENU-ENV-TOGGLES-1: apply persisted non-default GUI toggle values to their
-    // corresponding MLVAPP_* environment variables (with *_GUI_MANAGED markers) before any
-    // startup consumer (GpuFieldTelemetry, PlaybackBackend, MainWindow, C kernels) reads them.
-    // External user environment variables always win and are never overwritten.
+    // corresponding MLVAPP_* environment variables (tracked in an in-process registry so
+    // child processes strip them and pre-existing external env vars are never overwritten)
+    // before any startup consumer (GpuFieldTelemetry, PlaybackBackend, MainWindow, C kernels)
+    // reads them.
     if (normal_gui && !automationRun) app_toggle_settings::applyStartupEnvironmentFromSettings();
     // GPU-FIELD-TELEMETRY-1: local GPU field log (ON unless MLVAPP_GPU_TELEMETRY=0); never in batch / trim.
     if (!batch && !trim_mlv) GpuFieldTelemetry::install();

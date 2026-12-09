@@ -469,27 +469,28 @@ TEST(AppToggleSettings, ExactParserParityForPrerollAndHqDownscale)
     ASSERT_TRUE(writeBoolSetting(ToggleId::HqPlaybackDownscale, false, set));
 
     // 1. MLVAPP_DISABLE_PLAY_START_PREROLL (MainWindow.cpp:2267):
-    //    empty/whitespace -> not disabled (falls back); "0"/"false"(ci) -> enabled (true);
-    //    "off"/"no"/"1"/"true"/other non-empty -> disabled (false).
-    struct PrerollCase { const char * raw; bool overridden; bool expectedEffective; };
+    //    empty/whitespace -> unrecognized external override using default ON (true);
+    //    "0"/"false"(ci) -> enabled (true); "off"/"no"/"1"/"true"/other non-empty -> disabled (false).
+    struct PrerollCase { const char * raw; bool unrecognized; bool expectedEffective; };
     const PrerollCase prerollCases[] = {
-        { "",       false, false },
-        { "   ",    false, false },
-        { "0",      true,  true  },
-        { " 0 ",    true,  true  },
-        { "false",  true,  true  },
-        { "FALSE",  true,  true  },
-        { "off",    true,  false },
-        { "no",     true,  false },
-        { "1",      true,  false },
-        { "true",   true,  false },
+        { "",       true,  true  },
+        { "   ",    true,  true  },
+        { "0",      false, true  },
+        { " 0 ",    false, true  },
+        { "false",  false, true  },
+        { "FALSE",  false, true  },
+        { "off",    false, false },
+        { "no",     false, false },
+        { "1",      false, false },
+        { "true",   false, false },
     };
     for (const PrerollCase & tc : prerollCases)
     {
         QMap<QString, QByteArray> vars;
         vars.insert(QStringLiteral("MLVAPP_DISABLE_PLAY_START_PREROLL"), QByteArray(tc.raw));
         const ResolvedToggle r = resolve(ToggleId::PlayStartPreroll, set, mapEnv(vars));
-        ASSERT_EQ(tc.overridden, r.isOverriddenByEnv);
+        ASSERT_TRUE(r.isOverriddenByEnv);
+        ASSERT_EQ(tc.unrecognized, r.envValueUnrecognized);
         ASSERT_EQ(tc.expectedEffective, r.effectiveBool);
     }
 
@@ -555,47 +556,73 @@ TEST(AppToggleSettings, DisableThreadCapOverridesMaxThreadsAndDoesNotClampAbove6
         ASSERT_EQ(96, rMax.effectiveInt);
         ASSERT_QSTR_EQ(QStringLiteral("MLVAPP_FORCE_THREADS"), rMax.overridingEnvVar);
     }
+
+    // Base-0 integer parsing matching qEnvironmentVariableIntValue (hex 0x20=32, octal 010=8).
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert(QStringLiteral("MLVAPP_FORCE_THREADS"), QByteArrayLiteral("0x20"));
+        const ResolvedToggle rMax = resolve(ToggleId::PlaybackMaxThreads, set, mapEnv(vars));
+        ASSERT_TRUE(rMax.isOverriddenByEnv);
+        ASSERT_EQ(32, rMax.effectiveInt);
+    }
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert(QStringLiteral("MLVAPP_PLAYBACK_MAX_THREADS"), QByteArrayLiteral("0x20"));
+        const ResolvedToggle rMax = resolve(ToggleId::PlaybackMaxThreads, set, mapEnv(vars));
+        ASSERT_TRUE(rMax.isOverriddenByEnv);
+        ASSERT_EQ(32, rMax.effectiveInt);
+    }
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert(QStringLiteral("MLVAPP_PLAYBACK_MAX_THREADS"), QByteArrayLiteral("010"));
+        const ResolvedToggle rMax = resolve(ToggleId::PlaybackMaxThreads, set, mapEnv(vars));
+        ASSERT_TRUE(rMax.isOverriddenByEnv);
+        ASSERT_EQ(8, rMax.effectiveInt);
+    }
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert(QStringLiteral("MLVAPP_PLAYBACK_RENDER_LOOKAHEAD_FRAMES"), QByteArrayLiteral("0x2"));
+        const ResolvedToggle rLook = resolve(ToggleId::RenderLookaheadFrames, set, mapEnv(vars));
+        ASSERT_TRUE(rLook.isOverriddenByEnv);
+        ASSERT_EQ(2, rLook.effectiveInt);
+    }
 }
 
-TEST(AppToggleSettings, ExternalPlaybackBackendEnvDisplaysEffectiveBackendNotShadowedSetting)
+TEST(AppToggleSettings, ExternalPlaybackBackendEnvReportsUnmanagedEnvironmentNotCuda)
 {
     ScopedIsolatedSettings isolated;
     auto setStore = automation_settings::openAppSettings();
     QSettings & set = *setStore;
 
-    // Saved "cpu", but external MLVAPP_GPU_PLAYBACK_RECON=1 -> effective must report "cuda"!
+    // MLVAPP_EXPERIMENTAL_GL_VIEWPORT=1 alone leaves backend unmanaged ("Environment"), NEVER "cuda"!
     ASSERT_TRUE(writeTokenSetting(ToggleId::PlaybackBackend, QStringLiteral("cpu"), set));
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert(QStringLiteral("MLVAPP_EXPERIMENTAL_GL_VIEWPORT"), QByteArrayLiteral("1"));
+        const ResolvedToggle r = resolve(ToggleId::PlaybackBackend, set, mapEnv(vars));
+        ASSERT_TRUE(r.isOverriddenByEnv);
+        ASSERT_QSTR_EQ(QStringLiteral("cpu"), r.storedToken);
+        ASSERT_QSTR_EQ(QStringLiteral("environment"), r.effectiveToken);
+        ASSERT_QSTR_EQ(QStringLiteral("MLVAPP_EXPERIMENTAL_GL_VIEWPORT"), r.overridingEnvVar);
+        ASSERT_QSTR_EQ(QStringLiteral("Overridden by environment: MLVAPP_EXPERIMENTAL_GL_VIEWPORT=1"),
+                       r.envOverrideDisplayText());
+    }
+
+    // MLVAPP_GPU_PLAYBACK_RECON=1 and MLVAPP_GPU_EXPORT=1 also report unmanaged "environment".
     {
         QMap<QString, QByteArray> vars;
         vars.insert(QStringLiteral("MLVAPP_GPU_PLAYBACK_RECON"), QByteArrayLiteral("1"));
         const ResolvedToggle r = resolve(ToggleId::PlaybackBackend, set, mapEnv(vars));
         ASSERT_TRUE(r.isOverriddenByEnv);
-        ASSERT_QSTR_EQ(QStringLiteral("cpu"), r.storedToken);
-        ASSERT_QSTR_EQ(QStringLiteral("cuda"), r.effectiveToken);
+        ASSERT_QSTR_EQ(QStringLiteral("environment"), r.effectiveToken);
         ASSERT_QSTR_EQ(QStringLiteral("MLVAPP_GPU_PLAYBACK_RECON"), r.overridingEnvVar);
-        ASSERT_QSTR_EQ(QStringLiteral("Overridden by environment: MLVAPP_GPU_PLAYBACK_RECON=1"),
-                       r.envOverrideDisplayText());
     }
-
-    // Saved "cuda", but external MLVAPP_GPU_PLAYBACK_RECON=0 -> effective must report "cpu"!
-    ASSERT_TRUE(writeTokenSetting(ToggleId::PlaybackBackend, QStringLiteral("cuda"), set));
-    {
-        QMap<QString, QByteArray> vars;
-        vars.insert(QStringLiteral("MLVAPP_GPU_PLAYBACK_RECON"), QByteArrayLiteral("0"));
-        const ResolvedToggle r = resolve(ToggleId::PlaybackBackend, set, mapEnv(vars));
-        ASSERT_TRUE(r.isOverriddenByEnv);
-        ASSERT_QSTR_EQ(QStringLiteral("cuda"), r.storedToken);
-        ASSERT_QSTR_EQ(QStringLiteral("cpu"), r.effectiveToken);
-    }
-
-    // Saved "cpu", external MLVAPP_GPU_EXPORT=1 -> effective "cuda"
-    ASSERT_TRUE(writeTokenSetting(ToggleId::PlaybackBackend, QStringLiteral("cpu"), set));
     {
         QMap<QString, QByteArray> vars;
         vars.insert(QStringLiteral("MLVAPP_GPU_EXPORT"), QByteArrayLiteral("1"));
         const ResolvedToggle r = resolve(ToggleId::PlaybackBackend, set, mapEnv(vars));
         ASSERT_TRUE(r.isOverriddenByEnv);
-        ASSERT_QSTR_EQ(QStringLiteral("cuda"), r.effectiveToken);
+        ASSERT_QSTR_EQ(QStringLiteral("environment"), r.effectiveToken);
         ASSERT_QSTR_EQ(QStringLiteral("MLVAPP_GPU_EXPORT"), r.overridingEnvVar);
     }
 
@@ -719,26 +746,51 @@ TEST(AppToggleSettings, InvalidAndEmptyEnvVarsFallBackCleanly)
     invalidVars.insert(QStringLiteral("MLVAPP_PLAYBACK_MAX_THREADS"), QByteArrayLiteral("0"));
 
     const EnvLookup env = mapEnv(invalidVars);
+    // Direct QSettings-backed toggles (VSync, ConformEnabled) read QSettings directly when env is invalid.
     ASSERT_FALSE(resolve(ToggleId::VSync, set, env).isOverriddenByEnv);
     ASSERT_FALSE(resolve(ToggleId::VSync, set, env).effectiveBool);
 
     ASSERT_FALSE(resolve(ToggleId::ConformEnabled, set, env).isOverriddenByEnv);
     ASSERT_FALSE(resolve(ToggleId::ConformEnabled, set, env).effectiveBool);
 
-    ASSERT_FALSE(resolve(ToggleId::AvSync, set, env).isOverriddenByEnv);
-    ASSERT_FALSE(resolve(ToggleId::AvSync, set, env).effectiveBool);
+    // Startup-bridged toggles preserve pre-existing external env vars untouched, so the runtime falls back
+    // to shipping defaults and ignores QSettings -> UI MUST lock the control, show shipping default, and
+    // annotate "(unrecognized; using default)".
+    const ResolvedToggle avSync = resolve(ToggleId::AvSync, set, env);
+    ASSERT_TRUE(avSync.isOverriddenByEnv);
+    ASSERT_TRUE(avSync.envValueUnrecognized);
+    ASSERT_TRUE(avSync.effectiveBool);
+    ASSERT_QSTR_EQ(QStringLiteral("Overridden by environment: MLVAPP_PLAYBACK_AV_SYNC=yes (unrecognized; using default)"),
+                   avSync.envOverrideDisplayText());
 
-    ASSERT_FALSE(resolve(ToggleId::GpuRoutePrewarm, set, env).isOverriddenByEnv);
-    ASSERT_FALSE(resolve(ToggleId::GpuRoutePrewarm, set, env).effectiveBool);
+    const ResolvedToggle prewarm = resolve(ToggleId::GpuRoutePrewarm, set, env);
+    ASSERT_TRUE(prewarm.isOverriddenByEnv);
+    ASSERT_TRUE(prewarm.envValueUnrecognized);
+    ASSERT_TRUE(prewarm.effectiveBool);
+    ASSERT_QSTR_EQ(QStringLiteral("Overridden by environment: MLVAPP_PLAYBACK_ROUTE_PREWARM=1garbage (unrecognized; using default)"),
+                   prewarm.envOverrideDisplayText());
 
-    ASSERT_FALSE(resolve(ToggleId::Avx2Enabled, set, env).isOverriddenByEnv);
-    ASSERT_FALSE(resolve(ToggleId::Avx2Enabled, set, env).effectiveBool);
+    const ResolvedToggle avx = resolve(ToggleId::Avx2Enabled, set, env);
+    ASSERT_TRUE(avx.isOverriddenByEnv);
+    ASSERT_TRUE(avx.envValueUnrecognized);
+    ASSERT_TRUE(avx.effectiveBool);
+    ASSERT_QSTR_EQ(QStringLiteral("Overridden by environment: MLVAPP_DISABLE_AVX2=    (unrecognized; using default)"),
+                   avx.envOverrideDisplayText());
 
-    ASSERT_FALSE(resolve(ToggleId::RenderLookaheadFrames, set, env).isOverriddenByEnv);
-    ASSERT_EQ(2, resolve(ToggleId::RenderLookaheadFrames, set, env).effectiveInt);
+    const ResolvedToggle lookahead = resolve(ToggleId::RenderLookaheadFrames, set, env);
+    ASSERT_TRUE(lookahead.isOverriddenByEnv);
+    ASSERT_TRUE(lookahead.envValueUnrecognized);
+    ASSERT_EQ(-1, lookahead.effectiveInt);
+    ASSERT_QSTR_EQ(QStringLiteral("auto"), lookahead.effectiveToken);
+    ASSERT_QSTR_EQ(QStringLiteral("Overridden by environment: MLVAPP_PLAYBACK_RENDER_LOOKAHEAD_FRAMES=abc (unrecognized; using default)"),
+                   lookahead.envOverrideDisplayText());
 
-    ASSERT_FALSE(resolve(ToggleId::PlaybackMaxThreads, set, env).isOverriddenByEnv);
-    ASSERT_EQ(6, resolve(ToggleId::PlaybackMaxThreads, set, env).effectiveInt);
+    const ResolvedToggle maxThreads = resolve(ToggleId::PlaybackMaxThreads, set, env);
+    ASSERT_TRUE(maxThreads.isOverriddenByEnv);
+    ASSERT_TRUE(maxThreads.envValueUnrecognized);
+    ASSERT_EQ(0, maxThreads.effectiveInt);
+    ASSERT_QSTR_EQ(QStringLiteral("Overridden by environment: MLVAPP_PLAYBACK_MAX_THREADS=0 (unrecognized; using default)"),
+                   maxThreads.envOverrideDisplayText());
 }
 
 TEST(AppToggleSettings, ResetToDefaultsClearsStoredOverridesAndPreservesExternalEnv)
@@ -795,13 +847,15 @@ TEST(AppToggleSettings, StartupOnlyEnvMutationAndWiringPins)
     ASSERT_TRUE(telemetryAt > applyAt);
     ASSERT_TRUE(backendAt > applyAt);
 
-    // Thread-safety invariant: zero post-startup qputenv/qunsetenv in ToggleSettingsDialog or AppToggleSettings live path.
+    // Thread-safety invariant: zero post-startup qputenv/qunsetenv in ToggleSettingsDialog or AppToggleSettings live path,
+    // and single atomic settings.sync() batch in ToggleSettingsDialog.
     const QString header = readRepoFile(QStringLiteral("platform/qt/AppToggleSettings.h"));
     ASSERT_FALSE(header.contains(QStringLiteral("applyLiveEnvironmentOverridesFromSettings")));
     const QString dialogCpp = readRepoFile(QStringLiteral("platform/qt/ToggleSettingsDialog.cpp"));
     ASSERT_FALSE(dialogCpp.contains(QStringLiteral("qputenv")));
     ASSERT_FALSE(dialogCpp.contains(QStringLiteral("qunsetenv")));
     ASSERT_FALSE(dialogCpp.contains(QStringLiteral("applyLiveEnvironmentOverridesFromSettings")));
+    ASSERT_EQ(1, int(dialogCpp.count(QStringLiteral("settings.sync();"))));
 
     // Child-process isolation: BatchWorkerPool strips GUI-managed env vars.
     const QString poolCpp = readRepoFile(QStringLiteral("platform/qt/BatchWorkerPool.cpp"));
