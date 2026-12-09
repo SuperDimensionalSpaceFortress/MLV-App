@@ -1803,12 +1803,18 @@ TEST(GpuExportProof, ZeroGpuFramesTelemetryRevokesOlderProofEvenIfCancelledBefor
     ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j_zero_gpu"), outDir.path()), 2, &error, false));
 
     bool sawZeroGpuEvent = false;
+    bool revokedBeforeCancel = false;
+    bool oldProofRemovedBeforeCancel = false;
     QMetaObject::Connection conn = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
         [&](const QString &id, const QJsonObject &ev) {
             if( id == QLatin1String(BatchManager::kProofGpuId)
              && ev.value(QStringLiteral("event")).toString() == QStringLiteral("gpu") )
             {
                 sawZeroGpuEvent = true;
+                /* Revocation MUST already be persisted on disk BEFORE cancelGpuVerification() is called. */
+                revokedBeforeCancel = gpu_export_proof::isRevoked(m.gpuProofPath())
+                                   && QFileInfo::exists(gpu_export_proof::revocationMarkerPath(m.gpuProofPath()));
+                oldProofRemovedBeforeCancel = !QFileInfo::exists(m.gpuProofPath());
                 m.cancelGpuVerification();
             }
         });
@@ -1818,6 +1824,8 @@ TEST(GpuExportProof, ZeroGpuFramesTelemetryRevokesOlderProofEvenIfCancelledBefor
     QObject::disconnect(conn);
 
     ASSERT_TRUE(sawZeroGpuEvent);
+    ASSERT_TRUE(revokedBeforeCancel);
+    ASSERT_TRUE(oldProofRemovedBeforeCancel);
     ASSERT_TRUE(!m.gpuExportAllowed());
     ASSERT_TRUE(!m.lastGpuVerificationError().isEmpty());
 
