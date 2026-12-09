@@ -692,7 +692,8 @@ bool GpuDisplayWindow::shouldFailClosedToCpuView() const
         m_glVersionMinor,
         m_isSoftwareRenderer,
         m_programLinkFailed,
-        m_requireHardwareGl);
+        m_requireHardwareGl,
+        m_isCoreProfile);
 }
 
 QString GpuDisplayWindow::failClosedReason() const
@@ -700,6 +701,7 @@ QString GpuDisplayWindow::failClosedReason() const
     const QOpenGLContext *glContext = context();
     if ( !glContext || !glContext->isValid() ) return QStringLiteral("OpenGL context unavailable");
     if ( m_programLinkFailed ) return QStringLiteral("OpenGL shader failed");
+    if ( m_glInitialized && m_isCoreProfile ) return QStringLiteral("OpenGL Core Profile unsupported");
     if ( m_glInitialized && m_isSoftwareRenderer ) return QStringLiteral("software OpenGL renderer");
     if ( m_glInitialized && (m_glVersionMajor < 3 || (m_glVersionMajor == 3 && m_glVersionMinor < 3)) )
         return QStringLiteral("OpenGL < 3.3");
@@ -806,7 +808,8 @@ bool GpuDisplayWindow::supportsPreviewProcessingShaderIfActive()
             win->m_glVersionMinor,
             win->m_isSoftwareRenderer,
             llrpGpuCudaSuppressed() != 0,
-            true);
+            true,
+            win->m_isCoreProfile);
 }
 
 bool GpuDisplayWindow::previewProcessingShaderRefusedIfActive()
@@ -1456,6 +1459,7 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
         m_glVersionMajor = currentFormat.majorVersion();
         m_glVersionMinor = currentFormat.minorVersion();
         m_isSoftwareRenderer = gpuPreviewProcessingRendererIsSoftware(m_rendererDescription);
+        m_isCoreProfile = (currentFormat.profile() == QSurfaceFormat::CoreProfile);
         m_glInitialized = true;
     }
 
@@ -1465,7 +1469,8 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
         m_glVersionMinor,
         m_isSoftwareRenderer,
         llrpGpuCudaSuppressed() != 0,
-        m_previewProcessingProgram != nullptr);
+        m_previewProcessingProgram != nullptr,
+        m_isCoreProfile);
     if ( shaderRefusal[0] != '\0' )
     {
         m_previewProcessingShaderRefused = true;
@@ -2658,9 +2663,10 @@ void GpuDisplayWindow::initializeGL()
         m_glVersionMajor = currentFormat.majorVersion();
         m_glVersionMinor = currentFormat.minorVersion();
         m_isSoftwareRenderer = gpuPreviewProcessingRendererIsSoftware(m_rendererDescription);
+        m_isCoreProfile = (currentFormat.profile() == QSurfaceFormat::CoreProfile);
         m_glInitialized = true;
         m_previewProcessingShaderRefused = !playback_backend::openGlDisplayShaderEligible(
-            m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0, true);
+            m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0, true, m_isCoreProfile);
         if ( shouldFailClosedToCpuView() )
         {
             scheduleFailClosedToCpuView();
@@ -2808,6 +2814,7 @@ void GpuDisplayWindow::cleanupGLResources()
     m_previewProcessingShaderRefused = false;
     m_programLinkFailed = false;
     m_glInitialized = false;
+    m_isCoreProfile = false;
     // The label's image is kept: the next paint re-uploads it into the new context.
     delete m_lookLabelTexture;
     m_lookLabelTexture = nullptr;

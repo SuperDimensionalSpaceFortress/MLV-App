@@ -910,6 +910,15 @@ TEST(PlaybackBackendPolicy, OpenGlDisplayShaderEligibilityRejectsSoftwareBelow33
 
     ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(4, 6, false, false, false));
     ASSERT_EQ(std::string("shader_compile_failed"), std::string(playback_backend::openGlDisplayShaderRefusalReason(4, 6, false, false, false)));
+
+    // Core Profile contexts (without VAO / GLSL 110 compatibility) are refused even at GL >= 3.3;
+    // CompatibilityProfile and NoProfile (isCoreProfile=false) are accepted.
+    ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(3, 3, false, false, true, true));
+    ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(4, 6, false, false, true, true));
+    ASSERT_EQ(std::string("core_profile_unsupported"),
+              std::string(playback_backend::openGlDisplayShaderRefusalReason(4, 6, false, false, true, true)));
+    ASSERT_TRUE(playback_backend::openGlDisplayShaderEligible(3, 3, false, false, true, false));
+    ASSERT_TRUE(playback_backend::openGlDisplayShaderEligible(4, 6, false, false, true, false));
 }
 
 TEST(PlaybackBackendPolicy, CpuPrepSkipForOpenGlRgb16FailsClosedOnScopesCaptureRefusedStageOrUnreadyWindow)
@@ -949,6 +958,11 @@ TEST(PlaybackBackendPolicy, GpuWindowMustRestoreCpuViewCoversContextValiditySoft
     // Non-hybrid explicit GL window sessions keep software GL working when context & passthrough shader are valid.
     ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 5, true, false, false));
     ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 2, 1, false, false, false));
+
+    // Core Profile contexts ALWAYS restore CPU view once initialized (client vertex arrays fail without VAO).
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 3, 3, false, false, true, true));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, false, false, false, true));
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 3, 3, false, false, true, false));
 }
 
 TEST(PlaybackBackendPolicy, CpuFallbackDisplayTargetSizeMatchesZoomFitAnamorphicAndNativeGeometry)
@@ -1003,6 +1017,7 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     const QString win = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
     ASSERT_TRUE(win.contains(QStringLiteral("fmt.setVersion(3, 3);")));
     ASSERT_TRUE(win.contains(QStringLiteral("fmt.setProfile(QSurfaceFormat::CompatibilityProfile);")));
+    ASSERT_TRUE(win.contains(QStringLiteral("currentFormat.profile() == QSurfaceFormat::CoreProfile")));
     ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::presentRgb16IfActive(")));
     ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::setSuspendedForZoom(bool suspended)")));
     ASSERT_TRUE(win.contains(QStringLiteral("const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;")));

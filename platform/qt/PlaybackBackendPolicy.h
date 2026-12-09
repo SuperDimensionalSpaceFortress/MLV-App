@@ -512,16 +512,19 @@ inline bool managedGpuEnvPresent( const std::function<QByteArray( const char * )
 
 /*! \brief Pure fail-closed eligibility gate for the hybrid CPU-decode + OpenGL display shader route.
  *  Rejects software OpenGL renderers (Microsoft Basic Render Driver, GDI Generic, llvmpipe, softpipe,
- *  SwiftShader, WARP), OpenGL contexts below 3.3, GPU-suppressed / device-loss sessions, and shader
+ *  SwiftShader, WARP), OpenGL Core Profile contexts (GLSL 110 + client vertex arrays require Compatibility
+ *  or NoProfile), OpenGL contexts below 3.3, GPU-suppressed / device-loss sessions, and shader
  *  compile/link failures. */
 inline const char *openGlDisplayShaderRefusalReason( int glMajorVersion,
                                                      int glMinorVersion,
                                                      bool isSoftwareRenderer,
                                                      bool gpuSuppressed,
-                                                     bool displayShaderCompiled )
+                                                     bool displayShaderCompiled,
+                                                     bool isCoreProfile = false )
 {
     if( gpuSuppressed ) return "gpu_suppressed";
     if( isSoftwareRenderer ) return "software_renderer";
+    if( isCoreProfile ) return "core_profile_unsupported";
     if( glMajorVersion < 3 || ( glMajorVersion == 3 && glMinorVersion < 3 ) ) return "opengl_below_3_3";
     if( !displayShaderCompiled ) return "shader_compile_failed";
     return "";
@@ -531,10 +534,11 @@ inline bool openGlDisplayShaderEligible( int glMajorVersion,
                                          int glMinorVersion,
                                          bool isSoftwareRenderer,
                                          bool gpuSuppressed,
-                                         bool displayShaderCompiled )
+                                         bool displayShaderCompiled,
+                                         bool isCoreProfile = false )
 {
     return openGlDisplayShaderRefusalReason(
-        glMajorVersion, glMinorVersion, isSoftwareRenderer, gpuSuppressed, displayShaderCompiled )[0] == '\0';
+        glMajorVersion, glMinorVersion, isSoftwareRenderer, gpuSuppressed, displayShaderCompiled, isCoreProfile )[0] == '\0';
 }
 
 /*! \brief Pure gate for skipping CPU RGB16->RGB8 reference grading & software upscale on the playback-prep
@@ -560,7 +564,8 @@ inline bool canSkipCpuPrepForOpenGlRgb16Display( bool gpu16PreviewActive,
 
 /*! \brief Whether an exposed GpuDisplayWindow must fail closed and restore its replaced QGraphicsView.
  *  An unexposed window has not created its GL context yet and is NOT failed. Once exposed:
- *  - A missing/invalid GL context or a failed passthrough shader always restores the CPU view (would show blank).
+ *  - A missing/invalid GL context, a Core Profile context (stack client vertex arrays fail with
+ *    GL_INVALID_OPERATION without a VAO), or a failed passthrough shader always restores the CPU view.
  *  - When hardware GL is required (hybrid OpenGL display sessions), a software renderer or OpenGL < 3.3
  *    also restores the CPU view so the session falls back cleanly to visible CPU QGraphicsView rendering. */
 inline bool gpuWindowMustRestoreCpuView( bool exposed,
@@ -570,11 +575,13 @@ inline bool gpuWindowMustRestoreCpuView( bool exposed,
                                          int glMinor,
                                          bool isSoftwareRenderer,
                                          bool passthroughProgramFailed,
-                                         bool requireHardwareGl )
+                                         bool requireHardwareGl,
+                                         bool isCoreProfile = false )
 {
     if( !exposed ) return false;
     if( !contextValid ) return true;
     if( passthroughProgramFailed ) return true;
+    if( glInitialized && isCoreProfile ) return true;
     if( glInitialized && requireHardwareGl )
     {
         if( isSoftwareRenderer ) return true;

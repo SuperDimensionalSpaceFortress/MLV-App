@@ -499,6 +499,7 @@ private:
     int m_glVersionMinor = 0;
     bool m_glInitialized = false;
     bool m_isSoftwareRenderer = false;
+    bool m_isCoreProfile = false;
     bool m_previewProcessingShaderRefused = false;
     bool m_loggedPreviewProcessingRefusal = false;
     bool m_requireHardwareGl = false;
