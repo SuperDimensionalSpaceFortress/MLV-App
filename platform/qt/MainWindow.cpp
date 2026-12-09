@@ -2567,6 +2567,9 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     m_fileLoaded = false;
     m_fpsOverride = false;
     m_inOpeningProcess = false;
+    m_lastSliderExposureValue = ui->horizontalSliderExposure->value();
+    m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
+    m_lastSliderTintValue = ui->horizontalSliderTint->value();
     m_setSliders = false;
     m_zoomTo100Center = false;
     m_zoomModeChanged = false;
@@ -4798,6 +4801,26 @@ void MainWindow::queuePlaybackLookaheadRequests(
             static_cast<uint32_t>( qMax( 0, requestedFrame ) );
         lookaheadContext.playbackLookaheadDepth = offset;
         lookaheadContext.dropFramePlaybackActive = false;
+
+        const RenderFrameThread::DynamicLookOverride lookaheadDynamic =
+            dynamicLookOverrideForFrame( lookaheadFrame );
+        lookaheadContext.dynamicLookOverride = lookaheadDynamic;
+        if( lookaheadDynamic.active
+         && ( lookaheadContext.renderThreadUsingGpuPreviewProcessing
+           || lookaheadContext.renderThreadUsingCpuPreviewProcessing ) )
+        {
+            const GpuPreviewProcessingConfig dynCfg =
+                gpuPreviewProcessingConfigForDynamicOverride(
+                    lookaheadDynamic.exposure,
+                    lookaheadDynamic.temperature,
+                    lookaheadDynamic.tint,
+                    nullptr );
+            lookaheadContext.gpuPreviewProcessingConfig = dynCfg;
+            if( lookaheadContext.renderThreadUsingGpuPreviewProcessing )
+            {
+                lookaheadContext.gpuPresentationOptions.previewProcessing = dynCfg;
+            }
+        }
 
         queuePresentationRequest( lookaheadContext );
         m_pRenderThread->renderFrame( static_cast<uint32_t>( lookaheadFrame ),
@@ -8560,6 +8583,29 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
             phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) ) );
     }
     requestContext.frameNumber = static_cast<uint32_t>( requestedFrame );
+    const RenderFrameThread::DynamicLookOverride dynamicLookOverride =
+        dynamicLookOverrideForFrame( requestedFrame );
+    requestContext.dynamicLookOverride = dynamicLookOverride;
+    if( dynamicLookOverride.active
+     && ( m_renderThreadUsingGpuPreviewProcessing || m_renderThreadUsingCpuPreviewProcessing ) )
+    {
+        QString dynReason;
+        const GpuPreviewProcessingConfig dynCfg =
+            gpuPreviewProcessingConfigForDynamicOverride(
+                dynamicLookOverride.exposure,
+                dynamicLookOverride.temperature,
+                dynamicLookOverride.tint,
+                &dynReason );
+        requestContext.gpuPreviewProcessingConfig = dynCfg;
+        if( m_renderThreadUsingGpuPreviewProcessing )
+        {
+            requestContext.gpuPresentationOptions.previewProcessing = dynCfg;
+        }
+        if( !dynReason.isEmpty() )
+        {
+            requestContext.playbackProcessingReason = dynReason;
+        }
+    }
     m_playbackLookaheadTextureRouteAdmitted =
         ui->actionPlay->isChecked()
         && requestContext.gpuPlaybackReconTexturePresentRequested
@@ -15885,6 +15931,18 @@ void MainWindow::startExportPipe(QString fileName)
             uint16_t * imgBufferScaled;
             imgBufferScaled = ( uint16_t* )malloc( width * height * 3 * sizeof( uint16_t ) );
 
+            lookassist::LookAssistKeyframeCurve stabDynamicCurve;
+            const bool stabDynamicActive =
+                m_exportQueue.first()->lookAssistEnabled()
+                && m_exportQueue.first()->lookAssistDynamic()
+                && lookassist::LookAssistKeyframeCurve::parse(
+                       m_exportQueue.first()->lookAssistKeyframes(), &stabDynamicCurve )
+                && stabDynamicCurve.isDynamic();
+            ReceiptApplier::DynamicLookAssistFrameState stabDynamicState;
+            const double stabEntryExpStops = m_pProcessingObject ? m_pProcessingObject->exposure_stops : 0.0;
+            const double stabEntryKelvin = m_pProcessingObject ? processingGetWhiteBalanceKelvin( m_pProcessingObject ) : 6000.0;
+            const double stabEntryTint = m_pProcessingObject ? processingGetWhiteBalanceTint( m_pProcessingObject ) : 0.0;
+
             //Get all pictures and send to pipe
             for( uint32_t i = (m_exportQueue.first()->cutIn() - 1); i < m_exportQueue.first()->cutOut(); i++ )
             {
@@ -15894,6 +15952,11 @@ void MainWindow::startExportPipe(QString fileName)
                 {
                     //Get picture, and lock render thread... there can only be one!
                     m_pRenderThread->lock();
+                    if( stabDynamicActive )
+                    {
+                        ReceiptApplier::applyDynamicLookAssistForFrame(
+                            stabDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &stabDynamicState );
+                    }
                     getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
                     m_pRenderThread->unlock();
 
@@ -15919,6 +15982,11 @@ void MainWindow::startExportPipe(QString fileName)
                 {
                     //Get picture, and lock render thread... there can only be one!
                     m_pRenderThread->lock();
+                    if( stabDynamicActive )
+                    {
+                        ReceiptApplier::applyDynamicLookAssistForFrame(
+                            stabDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &stabDynamicState );
+                    }
                     getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
                     m_pRenderThread->unlock();
 
@@ -15941,6 +16009,14 @@ void MainWindow::startExportPipe(QString fileName)
                 checkDiskFull( fileName );
                 //Abort pressed? -> End the loop
                 if( m_exportAbortPressed ) break;
+            }
+            if( stabDynamicActive && m_pProcessingObject )
+            {
+                m_pRenderThread->lock();
+                processingSetExposureStops( m_pProcessingObject, stabEntryExpStops );
+                m_pProcessingObject->wb_tint = stabEntryTint;
+                processingSetWhiteBalance( m_pProcessingObject, stabEntryKelvin, stabEntryTint );
+                m_pRenderThread->unlock();
             }
             //Close pipe
             bool stabFinished = false;
@@ -16479,6 +16555,18 @@ void MainWindow::startExportPipe(QString fileName)
             uint16_t * imgBufferScaled;
             imgBufferScaled = ( uint16_t* )malloc( width * height * 3 * sizeof( uint16_t ) );
 
+            lookassist::LookAssistKeyframeCurve pipeDynamicCurve;
+            const bool pipeDynamicActive =
+                m_exportQueue.first()->lookAssistEnabled()
+                && m_exportQueue.first()->lookAssistDynamic()
+                && lookassist::LookAssistKeyframeCurve::parse(
+                       m_exportQueue.first()->lookAssistKeyframes(), &pipeDynamicCurve )
+                && pipeDynamicCurve.isDynamic();
+            ReceiptApplier::DynamicLookAssistFrameState pipeDynamicState;
+            const double pipeEntryExpStops = m_pProcessingObject ? m_pProcessingObject->exposure_stops : 0.0;
+            const double pipeEntryKelvin = m_pProcessingObject ? processingGetWhiteBalanceKelvin( m_pProcessingObject ) : 6000.0;
+            const double pipeEntryTint = m_pProcessingObject ? processingGetWhiteBalanceTint( m_pProcessingObject ) : 0.0;
+
             //Get all pictures and send to pipe
             for( uint32_t i = (m_exportQueue.first()->cutIn() - 1); i < m_exportQueue.first()->cutOut(); i++ )
             {
@@ -16488,6 +16576,11 @@ void MainWindow::startExportPipe(QString fileName)
                 {
                     //Get picture, and lock render thread... there can only be one!
                     m_pRenderThread->lock();
+                    if( pipeDynamicActive )
+                    {
+                        ReceiptApplier::applyDynamicLookAssistForFrame(
+                            pipeDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &pipeDynamicState );
+                    }
                     getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
                     m_pRenderThread->unlock();
 
@@ -16510,6 +16603,11 @@ void MainWindow::startExportPipe(QString fileName)
                 {
                     //Get picture, and lock render thread... there can only be one!
                     m_pRenderThread->lock();
+                    if( pipeDynamicActive )
+                    {
+                        ReceiptApplier::applyDynamicLookAssistForFrame(
+                            pipeDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &pipeDynamicState );
+                    }
                     getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
                     m_pRenderThread->unlock();
 
@@ -16538,6 +16636,14 @@ void MainWindow::startExportPipe(QString fileName)
                 checkDiskFull( fileName );
                 //Abort pressed? -> End the loop
                 if( m_exportAbortPressed ) break;
+            }
+            if( pipeDynamicActive && m_pProcessingObject )
+            {
+                m_pRenderThread->lock();
+                processingSetExposureStops( m_pProcessingObject, pipeEntryExpStops );
+                m_pProcessingObject->wb_tint = pipeEntryTint;
+                processingSetWhiteBalance( m_pProcessingObject, pipeEntryKelvin, pipeEntryTint );
+                m_pRenderThread->unlock();
             }
             //Close pipe
             bool processFinished = false;
@@ -16679,6 +16785,17 @@ void MainWindow::startExportCdng(QString fileName)
     /* exportCdngSequence forces chroma smoothing off for the export render (raw DNGs). Save the live
      * playback chroma mode and restore it afterwards so the GUI preview keeps its smoothing. */
     const int guiExportChromaSmoothPrev = llrpGetChromaSmoothMode( m_pMlvObject );
+    lookassist::LookAssistKeyframeCurve cdngDynamicCurve;
+    const bool cdngDynamicActive =
+        m_exportQueue.first()->lookAssistEnabled()
+        && m_exportQueue.first()->lookAssistBaselineValid()
+        && m_exportQueue.first()->lookAssistDynamic()
+        && lookassist::LookAssistKeyframeCurve::parse(
+               m_exportQueue.first()->lookAssistKeyframes(), &cdngDynamicCurve )
+        && cdngDynamicCurve.isDynamic();
+    const double cdngEntryExpStops = m_pProcessingObject ? m_pProcessingObject->exposure_stops : 0.0;
+    const double cdngEntryKelvin = m_pProcessingObject ? processingGetWhiteBalanceKelvin( m_pProcessingObject ) : 6000.0;
+    const double cdngEntryTint = m_pProcessingObject ? processingGetWhiteBalanceTint( m_pProcessingObject ) : 0.0;
     CdngSequenceExport::exportCdngSequence(
         m_pMlvObject,
         exportOutDir,
@@ -16694,7 +16811,16 @@ void MainWindow::startExportCdng(QString fileName)
         guiProgress,
         m_exportQueue.first()->lookAssistEnabled()
             && m_exportQueue.first()->lookAssistBaselineValid(),
-        m_exportQueue.first()->exposure() );
+        m_exportQueue.first()->exposure(),
+        nullptr,
+        nullptr,
+        cdngDynamicActive ? &cdngDynamicCurve : nullptr );
+    if( cdngDynamicActive && m_pProcessingObject )
+    {
+        processingSetExposureStops( m_pProcessingObject, cdngEntryExpStops );
+        m_pProcessingObject->wb_tint = cdngEntryTint;
+        processingSetWhiteBalance( m_pProcessingObject, cdngEntryKelvin, cdngEntryTint );
+    }
     llrpSetChromaSmoothMode( m_pMlvObject, guiExportChromaSmoothPrev );
 
     //Release clip folder lock before synchronous exportReady() listeners run
@@ -17526,6 +17652,8 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     receipt->setCamMatrixUsed( 0 );
     receipt->setLookAssistGradeLanded( false );
     receipt->setLookAssistFlavor( QString() );
+    receipt->setLookAssistDynamic( false );
+    receipt->setLookAssistKeyframes( QString() );
 
     //Compatibility for old saved dual iso projects
     receipt->setDualIsoForced( DISO_FORCED );
@@ -17964,6 +18092,16 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
             receipt->setLookAssistFlavor( Rxml->readElementText().trimmed() );
             Rxml->readNext();
         }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistDynamic" ) )
+        {
+            receipt->setLookAssistDynamic( Rxml->readElementText().trimmed().toInt() != 0 );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistKeyframes" ) )
+        {
+            receipt->setLookAssistKeyframes( Rxml->readElementText().trimmed() );
+            Rxml->readNext();
+        }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistBaselineValid" ) )
         {
             receipt->setLookAssistBaselineValid( (bool)Rxml->readElementText().toInt() );
@@ -18259,6 +18397,13 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
     if( !receipt->lookAssistFlavor().isEmpty()
      && receipt->lookAssistFlavor() != QLatin1String( "classic" ) )
         xmlWriter->writeTextElement( "lookAssistFlavor",    receipt->lookAssistFlavor() );
+    // LOOK-ASSIST-DYNAMIC-1: omit tags when Static so Static receipts remain byte-identical.
+    if( receipt->lookAssistDynamic() )
+    {
+        xmlWriter->writeTextElement( "lookAssistDynamic",   QStringLiteral("1") );
+        if( !receipt->lookAssistKeyframes().isEmpty() )
+            xmlWriter->writeTextElement( "lookAssistKeyframes", receipt->lookAssistKeyframes() );
+    }
     xmlWriter->writeTextElement( "lookAssistBaselineValid", QString( "%1" ).arg( receipt->lookAssistBaselineValid() ) );
     xmlWriter->writeTextElement( "lookAssistBaselineExposure", QString( "%1" ).arg( receipt->lookAssistBaselineExposure() ) );
     xmlWriter->writeTextElement( "lookAssistBaselineContrast", QString( "%1" ).arg( receipt->lookAssistBaselineContrast() ) );
@@ -18400,6 +18545,11 @@ void MainWindow::deleteSession()
     ui->toolButtonGradientPaint->setEnabled( false );
     ui->checkBoxLookAssistEnable->setChecked( false );
     ui->checkBoxLookAssistEnable->setEnabled( false );
+    m_dynamicLookAssistSampler.cancel();
+    m_activeDynamicLookCurve.keyframes.clear();
+    m_activeDynamicLookReceipt = nullptr;
+    ui->checkBoxLookAssistDynamic->setChecked( false );
+    ui->checkBoxLookAssistDynamic->setEnabled( false );
 
     //Cut In & Out
     initCutInOut( -1 );
@@ -18956,6 +19106,13 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         QSignalBlocker lookAssistBlocker( ui->checkBoxLookAssistEnable );
         ui->checkBoxLookAssistEnable->setEnabled( m_fileLoaded );
         ui->checkBoxLookAssistEnable->setChecked( lookAssistEnabled );
+        {
+            QSignalBlocker dynamicBlocker( ui->checkBoxLookAssistDynamic );
+            ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && lookAssistEnabled );
+            ui->checkBoxLookAssistDynamic->setChecked( receipt->lookAssistDynamic() );
+        }
+        m_dynamicLookAssistSampler.cancel();
+        refreshActiveDynamicLookCurveFromReceipt( receipt );
         // r18 (adversary r17 dc21c1c9 A1): the selector now shows this receipt's switch. A relabel inside the work above (a nested
         // open in a dialog's pump) read the old selector at the same count, so this write is a regrade too.
         ++m_lookLabelSlidersApplied;
@@ -19083,6 +19240,9 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             .arg( ui->horizontalSliderRawWhite->value() )
             .arg( ui->horizontalSliderPosition->value() ) );
 
+    m_lastSliderExposureValue = ui->horizontalSliderExposure->value();
+    m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
+    m_lastSliderTintValue = ui->horizontalSliderTint->value();
     m_setSliders = false;
     if( deferLookAssistUntilBaselineFrame )
     {
@@ -22297,6 +22457,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_lastLookAssistAutoWhiteBalanceSource = QStringLiteral("rejected-safety-fallback");
         m_lastLookAssistAutoWhiteBalanceDecision = QStringLiteral("rejected-safety-fallback");
         m_lastLookAssistChromaSmooth = toolButtonChromaSmoothCurrentIndex();
+        m_dynamicLookAssistSampler.cancel();
+        m_activeDynamicLookCurve.keyframes.clear();
+        m_activeDynamicLookReceipt = nullptr;
+        receipt->setLookAssistKeyframes( QString() );
+        m_lastSliderExposureValue = ui->horizontalSliderExposure->value();
+        m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
+        m_lastSliderTintValue = ui->horizontalSliderTint->value();
         syncLookAssistDerivedUiToReceipt( receipt );
         dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
         requestFrameRefresh( true, "look-assist-safety-fallback" );
@@ -22311,6 +22478,61 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     clearLookAssistPendingAfterPlay();
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
     updateLookLabel();   // the analysis landed: the label names the flavor applied
+    m_lastLookAssistWbBounds = lookAssistWhiteBalanceBounds( stats, scene );
+    m_lastSliderExposureValue = ui->horizontalSliderExposure->value();
+    m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
+    m_lastSliderTintValue = ui->horizontalSliderTint->value();
+    if( receipt->lookAssistEnabled() && receipt->lookAssistDynamic() )
+    {
+        LookAssistKeyframeCurve existingCurve;
+        const bool hasValidSavedCurve =
+            LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
+            && !existingCurve.isEmpty();
+        if( hasValidSavedCurve )
+        {
+            refreshActiveDynamicLookCurveFromReceipt( receipt );
+        }
+        else if( m_exportInProgress && m_pMlvObject && m_pProcessingObject )
+        {
+            const int totalFrames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+            const int cutIn0 = qBound( 0, receipt->cutIn() > 0 ? static_cast<int>( receipt->cutIn() - 1 ) : 0, qMax( 0, totalFrames - 1 ) );
+            const int cutOut0 = qBound( cutIn0,
+                                        ( receipt->cutOut() == 0 || static_cast<int>( receipt->cutOut() ) > totalFrames )
+                                            ? qMax( 0, totalFrames - 1 )
+                                            : static_cast<int>( receipt->cutOut() - 1 ),
+                                        qMax( 0, totalFrames - 1 ) );
+            LookAssistKeyframe anchorKf;
+            anchorKf.frameIndex = analysisFrame;
+            anchorKf.exposure = ui->horizontalSliderExposure->value();
+            anchorKf.temperature = ui->horizontalSliderTemperature->value();
+            anchorKf.tint = ui->horizontalSliderTint->value();
+            LookAssistKeyframeCurve sampledCurve;
+            if( ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
+                                                              m_pProcessingObject,
+                                                              cutIn0,
+                                                              cutOut0,
+                                                              anchorKf,
+                                                              m_lastLookAssistWbBounds,
+                                                              colorDownscaleFactor,
+                                                              1,
+                                                              LookAssistDynamicConfig(),
+                                                              &sampledCurve )
+                && !sampledCurve.isEmpty() )
+            {
+                receipt->setLookAssistKeyframes( sampledCurve.serialize() );
+            }
+            refreshActiveDynamicLookCurveFromReceipt( receipt );
+        }
+        else
+        {
+            startDynamicLookAssistSamplingForReceipt( receipt, analysisFrame, m_lastLookAssistWbBounds );
+        }
+    }
+    else
+    {
+        m_activeDynamicLookCurve.keyframes.clear();
+        m_activeDynamicLookReceipt = nullptr;
+    }
     // grade= is appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical.
     // No '%' in it.
     const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
@@ -22458,6 +22680,16 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // keeps the selector's value, the clip's setting.
     receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue(
         receipt, lookAssistFlavorName( currentLookAssistFlavor() ) ) );
+    const bool dynamicChecked = ui->checkBoxLookAssistDynamic->isChecked();
+    receipt->setLookAssistDynamic( dynamicChecked );
+    if( !dynamicChecked )
+    {
+        receipt->setLookAssistKeyframes( QString() );
+    }
+    else if( receipt == m_activeDynamicLookReceipt && !m_activeDynamicLookCurve.isEmpty() )
+    {
+        receipt->setLookAssistKeyframes( m_activeDynamicLookCurve.serialize() );
+    }
     receipt->setVerticalStripes( toolButtonVerticalStripesCurrentIndex() );
     receipt->setFocusPixels( toolButtonFocusPixelsCurrentIndex() );
     receipt->setFpiMethod( toolButtonFocusPixelsIntMethodCurrentIndex() );
@@ -22651,8 +22883,11 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
         receiptTarget->setLookAssistEnabled( receiptSource->lookAssistEnabled() );
         invalidateLookAssistAsyncOnDisable( receiptTarget, "disabled_paste" );   // r15 (sol r14 B1): no-op unless pasted off
         receiptTarget->setLookAssistFlavor( receiptSource->lookAssistFlavor() );
+        receiptTarget->setLookAssistDynamic( receiptSource->lookAssistDynamic() );
+        receiptTarget->setLookAssistKeyframes( QString() );
         if( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( receiptTarget, receiptSource, m_pReceiptClipboard ) )
         {
+            receiptTarget->setLookAssistKeyframes( receiptSource->lookAssistKeyframes() );
             receiptTarget->setLookAssistBaselineValid( receiptSource->lookAssistBaselineValid() );
             receiptTarget->setLookAssistBaselineExposure( receiptSource->lookAssistBaselineExposure() );
             receiptTarget->setLookAssistBaselineContrast( receiptSource->lookAssistBaselineContrast() );
@@ -23997,6 +24232,7 @@ void MainWindow::invalidateDisplayPreviewCache( void )
 void MainWindow::invalidateGpuPreviewProcessingConfigCache( void )
 {
     m_gpuPreviewProcessingConfigCacheValid = false;
+    m_dynamicGpuConfigCache.clear();
     ++m_gpuPreviewProcessingConfigCacheGeneration;
     if( m_gpuPreviewProcessingConfigCacheGeneration == 0 )
     {
@@ -24007,6 +24243,200 @@ void MainWindow::invalidateGpuPreviewProcessingConfigCache( void )
         m_pRenderThread->setGpuPlaybackReconTextureLutSnapshotGeneration(
             m_gpuPreviewProcessingConfigCacheGeneration );
     }
+}
+
+void MainWindow::refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *receipt )
+{
+    m_activeDynamicLookCurve.keyframes.clear();
+    m_activeDynamicLookReceipt = nullptr;
+    if( !receipt || !receipt->lookAssistEnabled() || !receipt->lookAssistDynamic() )
+        return;
+
+    lookassist::LookAssistKeyframeCurve parsed;
+    if( lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &parsed )
+     && !parsed.isEmpty() )
+    {
+        m_activeDynamicLookCurve = std::move( parsed );
+        m_activeDynamicLookReceipt = receipt;
+    }
+}
+
+RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( int frameIndex ) const
+{
+    RenderFrameThread::DynamicLookOverride ov;
+    if( !m_fileLoaded
+     || SESSION_CLIP_COUNT <= 0
+     || SESSION_ACTIVE_CLIP_ROW < 0
+     || !ACTIVE_RECEIPT
+     || m_activeDynamicLookReceipt != ACTIVE_RECEIPT
+     || !ACTIVE_RECEIPT->lookAssistEnabled()
+     || !ACTIVE_RECEIPT->lookAssistDynamic()
+     || !m_activeDynamicLookCurve.isDynamic() )
+    {
+        return ov;
+    }
+    const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( frameIndex );
+    ov.active = true;
+    ov.exposure = kf.exposure;
+    ov.temperature = kf.temperature;
+    ov.tint = kf.tint;
+    return ov;
+}
+
+GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverride(
+    int exposure, int temperature, int tint, QString *reason )
+{
+    const uint64_t baseGen = m_gpuPreviewProcessingConfigCacheGeneration;
+    for( DynamicGpuConfigCacheEntry &entry : m_dynamicGpuConfigCache )
+    {
+        if( entry.baseConfigGen == baseGen
+         && entry.exposure == exposure
+         && entry.temperature == temperature
+         && entry.tint == tint )
+        {
+            entry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
+            if( reason ) *reason = entry.reason;
+            return entry.config;
+        }
+    }
+
+    if( !m_pProcessingObject )
+    {
+        if( reason ) reason->clear();
+        return GpuPreviewProcessingConfig();
+    }
+
+    processingObject_t *clone = processingCloneForAnalysis( m_pProcessingObject );
+    if( !clone )
+    {
+        return gpuPreviewProcessingConfigForCurrentSettings( reason );
+    }
+    processingSetExposureStops( clone, receipt_grade::exposureStops( exposure ) );
+    processingSetWhiteBalance( clone, temperature, receipt_grade::tint( tint ) );
+    QString buildReason;
+    GpuPreviewProcessingConfig config = gpuPreviewProcessingBuildConfig( clone, &buildReason );
+    processingFreeClone( clone );
+
+    DynamicGpuConfigCacheEntry newEntry;
+    newEntry.baseConfigGen = baseGen;
+    newEntry.exposure = exposure;
+    newEntry.temperature = temperature;
+    newEntry.tint = tint;
+    newEntry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
+    newEntry.config = config;
+    newEntry.reason = buildReason;
+
+    if( m_dynamicGpuConfigCache.size() < kDynamicGpuConfigCacheCapacity )
+    {
+        m_dynamicGpuConfigCache.push_back( newEntry );
+    }
+    else
+    {
+        auto oldest = std::min_element(
+            m_dynamicGpuConfigCache.begin(),
+            m_dynamicGpuConfigCache.end(),
+            []( const DynamicGpuConfigCacheEntry &a, const DynamicGpuConfigCacheEntry &b ) {
+                return a.lastUse < b.lastUse;
+            } );
+        if( oldest != m_dynamicGpuConfigCache.end() )
+            *oldest = newEntry;
+    }
+
+    if( reason ) *reason = buildReason;
+    return config;
+}
+
+void MainWindow::startDynamicLookAssistSamplingForReceipt(
+    ReceiptSettings *receipt,
+    int anchorFrame,
+    const lookassist::LookAssistWhiteBalanceBounds &wbBounds )
+{
+    if( !m_fileLoaded || !m_pMlvObject || !receipt || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
+        return;
+    if( ACTIVE_RECEIPT != receipt || !ACTIVE_CLIP )
+        return;
+
+    const int totalFrames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+    if( totalFrames <= 1 )
+    {
+        m_activeDynamicLookCurve.keyframes.clear();
+        m_activeDynamicLookReceipt = nullptr;
+        return;
+    }
+
+    const int cutIn0 = qBound( 0, ui->spinBoxCutIn->value() - 1, totalFrames - 1 );
+    const int cutOut0 = qBound( cutIn0, ui->spinBoxCutOut->value() - 1, totalFrames - 1 );
+
+    const int rawW = m_pMlvObject->RAWI.xRes;
+    const int rawH = m_pMlvObject->RAWI.yRes;
+    int ds = 8;
+    if( rawW > 4000 || rawH > 2500 ) ds = 12;
+    else if( rawW > 2800 || rawH > 1900 ) ds = 10;
+    else if( rawW > 1800 || rawH > 1200 ) ds = 8;
+    else ds = 6;
+
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = ACTIVE_CLIP->getPath();
+    job.receipt = *receipt;
+    job.receiptIdentity = receipt;
+    job.cutIn0 = cutIn0;
+    job.cutOut0 = cutOut0;
+    job.anchorKeyframe.frameIndex = qBound( cutIn0, anchorFrame, cutOut0 );
+    job.anchorKeyframe.exposure = ui->horizontalSliderExposure->value();
+    job.anchorKeyframe.temperature = ui->horizontalSliderTemperature->value();
+    job.anchorKeyframe.tint = ui->horizontalSliderTint->value();
+    job.wbBounds = wbBounds;
+    job.downscaleFactor = ds;
+
+    logInteractionEvent(
+        QStringLiteral("look_assist.dynamic.sample_start"),
+        QStringLiteral("cut_in=%1 cut_out=%2 anchor=%3 exp=%4 temp=%5 tint=%6")
+            .arg( cutIn0 )
+            .arg( cutOut0 )
+            .arg( job.anchorKeyframe.frameIndex )
+            .arg( job.anchorKeyframe.exposure )
+            .arg( job.anchorKeyframe.temperature )
+            .arg( job.anchorKeyframe.tint ) );
+
+    m_dynamicLookAssistSampler.start(
+        std::move( job ),
+        this,
+        [this]( const DynamicLookAssistSampler::Result &result )
+        {
+            if( result.cancelled || !result.success ) return;
+            if( result.generation != m_dynamicLookAssistSampler.generation() ) return;
+            if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
+                return;
+            if( ACTIVE_RECEIPT != result.receiptIdentity ) return;
+            if( !ACTIVE_RECEIPT->lookAssistEnabled() || !ACTIVE_RECEIPT->lookAssistDynamic() ) return;
+            if( !receiptOwnedByLoadedClip( "look-assist-dynamic-apply" ) ) return;
+
+            ACTIVE_RECEIPT->setLookAssistKeyframes( result.curve.serialize() );
+            m_activeDynamicLookCurve = result.curve;
+            m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
+            invalidateGpuPreviewProcessingConfigCache();
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.sample_complete"),
+                QStringLiteral("keyframes=%1 dynamic=%2")
+                    .arg( static_cast<int>( result.curve.keyframes.size() ) )
+                    .arg( bool01( result.curve.isDynamic() ) ) );
+            requestFrameRefresh( true, "look-assist-dynamic-ready" );
+        } );
+}
+
+void MainWindow::applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint )
+{
+    if( dExp == 0 && dTemp == 0 && dTint == 0 ) return;
+    if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
+        return;
+    if( m_activeDynamicLookReceipt != ACTIVE_RECEIPT || !m_activeDynamicLookCurve.isDynamic() )
+        return;
+    if( !receiptOwnedByLoadedClip( "look-assist-dynamic-offset" ) )
+        return;
+
+    m_activeDynamicLookCurve.applyManualOffset( dExp, dTemp, dTint );
+    ACTIVE_RECEIPT->setLookAssistKeyframes( m_activeDynamicLookCurve.serialize() );
+    invalidateGpuPreviewProcessingConfigCache();
 }
 
 GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForCurrentSettings(
@@ -24060,6 +24490,9 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForCurrentSetti
 
 void MainWindow::clearPresentationForClipOpen( const char *reason )
 {
+    m_dynamicLookAssistSampler.cancel();
+    m_activeDynamicLookCurve.keyframes.clear();
+    m_activeDynamicLookReceipt = nullptr;
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row A: a clip close/open frees the prewarm's staged recon pair
     GpuDisplayWindow::releaseStagedPlaybackReconSlotIfActive();
     invalidateDisplayPreviewCache();
@@ -24848,6 +25281,12 @@ void MainWindow::on_horizontalSliderGamma_valueChanged(int position)
 void MainWindow::on_horizontalSliderExposure_valueChanged(int position)
 {
     invalidateLookAssistAsyncOnManualEdit( "exposure" );
+    const int dExp = position - m_lastSliderExposureValue;
+    m_lastSliderExposureValue = position;
+    if( !m_setSliders && m_lookAssistProgrammaticSliderUpdateDepth == 0 && dExp != 0 )
+    {
+        applyDynamicLookAssistManualOffset( dExp, 0, 0 );
+    }
     double value = position / 100.0;
     processingSetExposureStops( m_pProcessingObject, receipt_grade::exposureStops( position ) );
     ui->label_ExposureVal->setText( QString("%1").arg( value, 0, 'f', 2 ) );
@@ -24889,6 +25328,12 @@ void MainWindow::on_horizontalSliderContrastGradient_valueChanged(int position)
 void MainWindow::on_horizontalSliderTemperature_valueChanged(int position)
 {
     invalidateLookAssistAsyncOnManualEdit( "temperature" );
+    const int dTemp = position - m_lastSliderTemperatureValue;
+    m_lastSliderTemperatureValue = position;
+    if( !m_setSliders && m_lookAssistProgrammaticSliderUpdateDepth == 0 && dTemp != 0 )
+    {
+        applyDynamicLookAssistManualOffset( 0, dTemp, 0 );
+    }
     int value = ( 218 - 42 ) * ( ui->horizontalSliderTemperature->value() - ui->horizontalSliderTemperature->minimum() ) / ( ui->horizontalSliderTemperature->maximum() - ui->horizontalSliderTemperature->minimum() );
     ui->horizontalSliderTemperature->setStyleSheet(
         QString( "QSlider::add-page:horizontal{background-color: qlineargradient(spread:pad, x1:0, y1:0, x2:1, y2:0, stop:0 rgba(%1, 130, %2, 255), stop:1 rgba(218, 130, 42, 255));}"
@@ -24907,6 +25352,12 @@ void MainWindow::on_horizontalSliderTemperature_valueChanged(int position)
 void MainWindow::on_horizontalSliderTint_valueChanged(int position)
 {
     invalidateLookAssistAsyncOnManualEdit( "tint" );
+    const int dTint = position - m_lastSliderTintValue;
+    m_lastSliderTintValue = position;
+    if( !m_setSliders && m_lookAssistProgrammaticSliderUpdateDepth == 0 && dTint != 0 )
+    {
+        applyDynamicLookAssistManualOffset( 0, 0, dTint );
+    }
     int value = ( 218 - 42 ) * ( ui->horizontalSliderTint->value() - ui->horizontalSliderTint->minimum() ) / ( ui->horizontalSliderTint->maximum() - ui->horizontalSliderTint->minimum() );
     ui->horizontalSliderTint->setStyleSheet(
         QString( "QSlider::add-page:horizontal{background-color: qlineargradient(spread:pad, x1:0, y1:0, x2:1, y2:0, stop:0 rgba(%1, %2, %1, 255), stop:1 rgba(218, 42, 218, 255));}"
@@ -37452,6 +37903,13 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     }
     ACTIVE_RECEIPT->setLookAssistEnabled( checked );
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "toggle_off" );   // r15 (sol r14 B1): no-op when checked
+    ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && checked );
+    m_dynamicLookAssistSampler.cancel();
+    if( !checked )
+    {
+        m_activeDynamicLookCurve.keyframes.clear();
+        m_activeDynamicLookReceipt = nullptr;
+    }
     if( !checked ) ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
@@ -37693,6 +38151,49 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
             .arg( ui->horizontalSliderRawWhite->value() )
             .arg( ui->horizontalSliderPosition->value() ) );
     requestFrameRefresh( true, "look-assist-toggle" );
+}
+
+void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
+{
+    if( !m_fileLoaded || !ACTIVE_RECEIPT || !receiptOwnedByLoadedClip( "look-assist-dynamic-toggle" ) )
+        return;
+
+    m_dynamicLookAssistSampler.cancel();
+    ACTIVE_RECEIPT->setLookAssistDynamic( checked );
+    logInteractionEvent(
+        QStringLiteral("look_assist.dynamic.toggle"),
+        QStringLiteral("checked=%1 look_assist_enabled=%2 frame=%3")
+            .arg( bool01( checked ) )
+            .arg( bool01( ACTIVE_RECEIPT->lookAssistEnabled() ) )
+            .arg( ui->horizontalSliderPosition->value() ) );
+
+    if( !checked )
+    {
+        ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
+        m_activeDynamicLookCurve.keyframes.clear();
+        m_activeDynamicLookReceipt = nullptr;
+        waitForRenderThreadIdleBeforeCoreMutation( "look-assist-dynamic-off" );
+        if( m_pProcessingObject )
+        {
+            processingSetExposureStops( m_pProcessingObject,
+                                        receipt_grade::exposureStops( ui->horizontalSliderExposure->value() ) );
+            processingSetWhiteBalance( m_pProcessingObject,
+                                       ui->horizontalSliderTemperature->value(),
+                                       receipt_grade::tint( ui->horizontalSliderTint->value() ) );
+        }
+        invalidateGpuPreviewProcessingConfigCache();
+        requestFrameRefresh( true, "look-assist-dynamic-off" );
+        return;
+    }
+
+    if( !ACTIVE_RECEIPT->lookAssistEnabled() )
+        return;
+
+    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
+    startDynamicLookAssistSamplingForReceipt(
+        ACTIVE_RECEIPT,
+        ui->horizontalSliderPosition->value(),
+        m_lastLookAssistWbBounds );
 }
 
 //En-/disable all LUT processing

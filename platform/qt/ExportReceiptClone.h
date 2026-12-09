@@ -114,6 +114,8 @@ inline void copyLookAssistAndRawLevelsForExport( ReceiptSettings *dst,
 
     dst->setLookAssistEnabled( src->lookAssistEnabled() );
     dst->setLookAssistFlavor( src->lookAssistFlavor() );
+    dst->setLookAssistDynamic( src->lookAssistDynamic() );
+    dst->setLookAssistKeyframes( src->lookAssistKeyframes() );
     dst->setLookAssistBaselineValid( src->lookAssistBaselineValid() );
     dst->setLookAssistBaselineExposure( src->lookAssistBaselineExposure() );
     dst->setLookAssistBaselineContrast( src->lookAssistBaselineContrast() );

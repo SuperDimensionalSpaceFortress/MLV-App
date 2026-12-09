@@ -127,6 +127,8 @@
       "m_rawLevelsClipKey": "",
       "m_lookAssistEnabled": true,
       "m_lookAssistFlavor": "",
+      "m_lookAssistDynamic": false,
+      "m_lookAssistKeyframes": "",
       "m_lookAssistBaselineValid": false,
       "m_lookAssistBaselineExposure": 0,
       "m_lookAssistBaselineContrast": 0,
@@ -150,6 +152,6 @@
       "m_cutOut": 2147483647,
       "m_debayer": { "name": "amaze", "value": 5 }
     },
-    "uiMirrors": { "lookAssistChecked": true }
+    "uiMirrors": { "lookAssistChecked": true, "lookAssistDynamicChecked": false }
   }
 }

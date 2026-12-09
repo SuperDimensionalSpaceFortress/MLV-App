@@ -1393,9 +1393,23 @@ int BatchRunner::exportRenderedVideoFile(
 
     /* Same iteration the GUI runs (MainWindow::startExportPipe): 0-based frame indices
      * over the 1-based receipt cut range. */
+    lookassist::LookAssistKeyframeCurve renderedDynamicCurve;
+    const bool renderedDynamicActive =
+        receipt->lookAssistEnabled()
+        && receipt->lookAssistDynamic()
+        && lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &renderedDynamicCurve )
+        && renderedDynamicCurve.isDynamic();
+    ReceiptApplier::DynamicLookAssistFrameState renderedDynamicState;
+
     for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )
     {
         if( BatchRenderCancelScope::cancelled() ) break;
+
+        if( renderedDynamicActive )
+        {
+            ReceiptApplier::applyDynamicLookAssistForFrame(
+                renderedDynamicCurve, processingObject, static_cast<int>( frameIndex ), &renderedDynamicState );
+        }
 
         getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer, workerThreads );
 
@@ -2654,6 +2668,12 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         mlvObject,
         processingObject,
         CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, effectiveCutIn ) );
+    lookassist::LookAssistKeyframeCurve cdngDynamicCurve;
+    const bool cdngDynamicActive =
+        lookAssistApplied
+        && receipt->lookAssistDynamic()
+        && lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &cdngDynamicCurve )
+        && cdngDynamicCurve.isDynamic();
 
     /* RAW-LEVELS-AUTO-DETECT-1 r4 (Grok G4 / adversary 877fb79e A4): the frames --resume credits were written with the
      * RAW levels recorded beside them; when this attempt resolved another pair or provenance (e.g. the validator abstained
@@ -2680,10 +2700,14 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     {
         /* r15 (sol r14 B2): plus every other input that changes the levels the DNG writer publishes
          * r17 (adversary 25011b28 A3): headless Look Assist included */
-        const std::string levelsRecord = batch_resume::rawLevelsRecord(
+        std::string levelsRecord = batch_resume::rawLevelsRecord(
             static_cast<int>( getMlvBlackLevel( mlvObject ) ), static_cast<int>( getMlvWhiteLevel( mlvObject ) ),
             receipt->rawLevelsSource(), receipt->rawFixesEnabled(), llrpGetDualIsoMode( mlvObject ), cdngCodecProfile,
             propertiesAtPublish, lookAssistApplied );
+        if( cdngDynamicActive )
+        {
+            levelsRecord += " dyn=1";
+        }
         std::string priorRecord;
         {
             QFile prior( levelsRecordPath );
@@ -2883,7 +2907,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         lookAssistApplied,
         receipt->exposure(),
         &exporterFrozenBlack,
-        &exporterFrozenWhite
+        &exporterFrozenWhite,
+        cdngDynamicActive ? &cdngDynamicCurve : nullptr
     );
     if( s_exportLoopMlvMutatorForTests )
         s_exportLoopMlvMutatorForTests( mlvObject, -1 );

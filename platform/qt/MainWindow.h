@@ -33,6 +33,7 @@
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
+#include "DynamicLookAssistSampler.h"
 #include "LookLabelPolicy.h"                        // look_label::LabelGrade member below (r16)
 #include "PlaybackInfoLabelPolicy.h"                // playback_info_label::Toggles member below
 #include "ViewerCursorSurfaces.h"                   // PLAYER-CURSOR-AUTOHIDE-1 viewer_idle members below
@@ -403,6 +404,7 @@ private slots:
     void on_actionExportCurrentFrame_triggered();
     void on_checkBoxHighLightReconstruction_toggled(bool checked);
     void on_checkBoxLookAssistEnable_clicked(bool checked);
+    void on_checkBoxLookAssistDynamic_clicked(bool checked);
     void on_comboBoxLookAssistFlavor_currentIndexChanged(int index);
     void on_comboBoxUseCameraMatrix_currentIndexChanged(int index);
     void on_checkBoxCreativeAdjustments_toggled(bool checked);
@@ -1272,6 +1274,22 @@ private:
     // every freeMlvObject path must drainLookAssistWorkers() first or the
     // worker reads freed memory (0xC0000005 on fast clip switching).
     std::atomic<int> m_lookAssistWorkersInFlight{0};
+    // LOOK-ASSIST-DYNAMIC-1: active keyframe curve & background sampler for Dynamic Look Assist.
+    lookassist::LookAssistKeyframeCurve m_activeDynamicLookCurve;
+    const void *m_activeDynamicLookReceipt = nullptr;
+    DynamicLookAssistSampler m_dynamicLookAssistSampler;
+    lookassist::LookAssistWhiteBalanceBounds m_lastLookAssistWbBounds;
+    int m_lastSliderExposureValue = 0;
+    int m_lastSliderTemperatureValue = 6000;
+    int m_lastSliderTintValue = 0;
+    void refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *receipt );
+    void startDynamicLookAssistSamplingForReceipt( ReceiptSettings *receipt,
+                                                   int anchorFrame,
+                                                   const lookassist::LookAssistWhiteBalanceBounds &wbBounds );
+    void applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint );
+    RenderFrameThread::DynamicLookOverride dynamicLookOverrideForFrame( int frameIndex ) const;
+    GpuPreviewProcessingConfig gpuPreviewProcessingConfigForDynamicOverride(
+        int exposure, int temperature, int tint, QString *reason = nullptr );
     ClipLifecycleBarrier m_clipLifecycleBarrier;
     // PLAYBACK-SOURCE-FRAME-IDENTITY-1 r8 (fable r7 key A1): the open clip's files as they were when it was opened, before
     // any frame of it was decoded (SourceWriteGuard::openStamp), and the clip (lifecycle generation + object) they belong to.
@@ -2163,6 +2181,19 @@ private:
     int m_gpuPreviewProcessingConfigCacheGradientHighestGreenDiso = 0;
     GpuPreviewProcessingConfig m_gpuPreviewProcessingConfigCache;
     QString m_gpuPreviewProcessingConfigCacheReason;
+    struct DynamicGpuConfigCacheEntry
+    {
+        uint64_t baseConfigGen = 0;
+        int exposure = 0;
+        int temperature = 6000;
+        int tint = 0;
+        uint64_t lastUse = 0;
+        GpuPreviewProcessingConfig config;
+        QString reason;
+    };
+    static constexpr size_t kDynamicGpuConfigCacheCapacity = 32;
+    std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
+    uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;

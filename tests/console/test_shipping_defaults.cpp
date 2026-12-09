@@ -213,6 +213,8 @@ QJsonObject actualReceiptDefaults()
     ADD_STRING("m_rawLevelsClipKey", rawLevelsClipKey);
     ADD_BOOL("m_lookAssistEnabled", lookAssistEnabled);
     ADD_STRING("m_lookAssistFlavor", lookAssistFlavor);
+    ADD_BOOL("m_lookAssistDynamic", lookAssistDynamic);
+    ADD_STRING("m_lookAssistKeyframes", lookAssistKeyframes);
     ADD_BOOL("m_lookAssistBaselineValid", lookAssistBaselineValid);
     ADD_INT("m_lookAssistBaselineExposure", lookAssistBaselineExposure);
     ADD_INT("m_lookAssistBaselineContrast", lookAssistBaselineContrast);

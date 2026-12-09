@@ -216,6 +216,8 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
     receipt->setDualIsoPattern( 0 );
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
+    receipt->setLookAssistDynamic( false );
+    receipt->setLookAssistKeyframes( QString() );
 
     /* advance is the one advance rule, so a compact receipt reads as an indented one; optOutWatch settles the
      * Look Assist flag after the walk (ReceiptXmlWalk.h). */
@@ -644,6 +646,16 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistFlavor" ) )
         {
             receipt->setLookAssistFlavor( Rxml->readElementText().trimmed() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistDynamic" ) )
+        {
+            receipt->setLookAssistDynamic( Rxml->readElementText().trimmed().toInt() != 0 );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistKeyframes" ) )
+        {
+            receipt->setLookAssistKeyframes( Rxml->readElementText().trimmed() );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistBaselineValid" ) )

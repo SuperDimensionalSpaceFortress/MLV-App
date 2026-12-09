@@ -20,6 +20,7 @@
 #include "ReconWorkerSplit.h"
 #include "ResizeStillDrawingWait.h"
 
+#include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/WorkerThreadCount.h"
 #include "../../src/debayer/debayer.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
@@ -1249,6 +1250,7 @@ void RenderFrameThread::renderFrame(uint32_t frameNumber,
     request.phase3Mode = phase3Mode();
     request.presentationContext = presentationContext;
     request.presentationPreparationOptions = presentationPreparation;
+    request.dynamicLookOverride = presentationContext.dynamicLookOverride;
     if( requestStateTelemetry )
     {
         request.renderThreadRenderingAtRequest = m_renderingFrame;
@@ -5547,6 +5549,17 @@ bad_frame_redraw:
     else if ( outputMode == OutputProcessed16 && !slot.rawImage16.empty() )
     {
         renderThreadProcessed16StageRan = true;
+        if( m_activeRenderRequest.dynamicLookOverride.active && m_pMlvObject && m_pMlvObject->processing )
+        {
+            const DynamicLookOverride &ov = m_activeRenderRequest.dynamicLookOverride;
+            const double targetExp = receipt_grade::exposureStops( ov.exposure );
+            const double targetTint = receipt_grade::tint( ov.tint );
+            if( std::fabs( m_pMlvObject->processing->exposure_stops - targetExp ) > 1e-6 )
+                processingSetExposureStops( m_pMlvObject->processing, targetExp );
+            if( std::fabs( processingGetWhiteBalanceKelvin( m_pMlvObject->processing ) - static_cast<double>( ov.temperature ) ) > 1e-6
+             || std::fabs( processingGetWhiteBalanceTint( m_pMlvObject->processing ) - targetTint ) > 1e-6 )
+                processingSetWhiteBalance( m_pMlvObject->processing, ov.temperature, targetTint );
+        }
         getMlvProcessedFrame16Scaled( m_pMlvObject,
                                       frameNumber,
                                       slot.rawImage16.data(),
@@ -6029,6 +6042,17 @@ bad_frame_redraw:
     {
         // Every path below reaches one getMlvProcessedFrame8* entry.
         renderThreadProcessed8StageRan = true;
+        if( m_activeRenderRequest.dynamicLookOverride.active && m_pMlvObject && m_pMlvObject->processing )
+        {
+            const DynamicLookOverride &ov = m_activeRenderRequest.dynamicLookOverride;
+            const double targetExp = receipt_grade::exposureStops( ov.exposure );
+            const double targetTint = receipt_grade::tint( ov.tint );
+            if( std::fabs( m_pMlvObject->processing->exposure_stops - targetExp ) > 1e-6 )
+                processingSetExposureStops( m_pMlvObject->processing, targetExp );
+            if( std::fabs( processingGetWhiteBalanceKelvin( m_pMlvObject->processing ) - static_cast<double>( ov.temperature ) ) > 1e-6
+             || std::fabs( processingGetWhiteBalanceTint( m_pMlvObject->processing ) - targetTint ) > 1e-6 )
+                processingSetWhiteBalance( m_pMlvObject->processing, ov.temperature, targetTint );
+        }
         bool renderedFromPhase3Raw = false;
         bool renderedFromReducedRecon = false;
         bool renderedFromGpuTextureNoReadbackStatePath = false;

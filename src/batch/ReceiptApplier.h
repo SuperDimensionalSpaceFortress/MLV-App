@@ -164,6 +164,39 @@ public:
                                                                                 int thumbHeight,
                                                                                 int cpuCores);
 
+    /* ---- LOOK-ASSIST-DYNAMIC-1: Dynamic / Time-Keyframed Look Assist ---- */
+    struct DynamicLookAssistFrameState
+    {
+        bool initialized = false;
+        int lastExposure = 0;
+        int lastTemperature = 6000;
+        int lastTint = 0;
+    };
+
+    /* Samples a clip across [cutIn0, cutOut0] using one cache-free processed thumbnail per sample
+     * frame (read-only on llrawproc), estimating highlight-protected exposure deltas and neutral-patch /
+     * balance WB updates, then builds a smooth anti-pump keyframe curve via buildLookAssistKeyframeCurve.
+     * Safe to run on a background worker thread with a private mlvObject_t / processingObject_t. */
+    static bool sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
+                                             const processingObject_t *baseProcessing,
+                                             int cutIn0,
+                                             int cutOut0,
+                                             const lookassist::LookAssistKeyframe &anchorKeyframe,
+                                             const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
+                                             int downscaleFactor,
+                                             int cpuCores,
+                                             const lookassist::LookAssistDynamicConfig &cfg,
+                                             lookassist::LookAssistKeyframeCurve *outCurve,
+                                             const std::function<bool()> &isCancelled = nullptr);
+
+    /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
+     * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff
+     * processingObject was updated. */
+    static bool applyDynamicLookAssistForFrame(const lookassist::LookAssistKeyframeCurve &curve,
+                                               processingObject_t *processingObject,
+                                               int frameIndex,
+                                               DynamicLookAssistFrameState *state);
+
 private:
     ReceiptApplier() = delete; /* Pure static — no instances */
 };
