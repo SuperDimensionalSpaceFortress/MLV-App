@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -14,6 +15,7 @@
 #include <QSet>
 
 #include <cmath>
+#include <limits>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -28,6 +30,20 @@
 namespace {
 
 constexpr int kListCap = 20;
+constexpr qint64 kCompareChunkBytes = 64 * 1024; /* 64 KiB: fast cancellation responsiveness */
+
+bool isCancelled( const std::atomic<bool> *cancelFlag )
+{
+    return cancelFlag && cancelFlag->load( std::memory_order_acquire );
+}
+
+bool checkedAddInt64( qint64 a, qint64 b, qint64 *out )
+{
+    if( a < 0 || b < 0 ) return false;
+    if( a > std::numeric_limits<qint64>::max() - b ) return false;
+    *out = a + b;
+    return true;
+}
 
 #ifdef Q_OS_WIN
 std::wstring extendedWinPath( const QString &path )
@@ -59,6 +75,30 @@ bool readExactInt( const QJsonObject &o, const QString &key, int *out )
     return true;
 }
 
+bool readStringArrayStrict( const QJsonObject &o, const QString &key, QStringList *out )
+{
+    const QJsonValue v = o.value( key );
+    if( !v.isArray() ) return false;
+    QStringList list;
+    const QJsonArray arr = v.toArray();
+    for( const QJsonValue &item : arr )
+    {
+        if( !item.isString() ) return false;
+        list << item.toString();
+    }
+    *out = list;
+    return true;
+}
+
+bool diagnosticConsistent( qint64 count, const QStringList &list )
+{
+    if( count < 0 ) return false;
+    if( list.size() > kListCap ) return false;
+    if( count == 0 ) return list.isEmpty();
+    const qint64 expected = count < kListCap ? count : kListCap;
+    return static_cast<qint64>( list.size() ) == expected;
+}
+
 QJsonObject identityToJson( const GpuExportIdentity &id )
 {
     QJsonObject o;
@@ -67,6 +107,7 @@ QJsonObject identityToJson( const GpuExportIdentity &id )
     o.insert( QStringLiteral("reconDllSha256"), id.reconDllSha256 );
     o.insert( QStringLiteral("gpuName"), id.gpuName );
     o.insert( QStringLiteral("driverVersion"), id.driverVersion );
+    o.insert( QStringLiteral("cudaVisibleDevices"), id.cudaVisibleDevices );
     return o;
 }
 
@@ -76,21 +117,30 @@ bool identityFromJson( const QJsonObject &o, GpuExportIdentity *out )
     const QJsonValue dll = o.value( QStringLiteral("reconDllSha256") );
     const QJsonValue gpu = o.value( QStringLiteral("gpuName") );
     const QJsonValue drv = o.value( QStringLiteral("driverVersion") );
-    if( !app.isString() || !dll.isString() || !gpu.isString() || !drv.isString() ) return false;
+    const QJsonValue cvd = o.value( QStringLiteral("cudaVisibleDevices") );
+    if( !app.isString() || !dll.isString() || !gpu.isString() || !drv.isString() || !cvd.isString() )
+        return false;
     GpuExportIdentity id;
     id.appSha256 = app.toString();
     id.reconDllPath = o.value( QStringLiteral("reconDllPath") ).toString();
     id.reconDllSha256 = dll.toString();
     id.gpuName = gpu.toString();
     id.driverVersion = drv.toString();
+    id.cudaVisibleDevices = cvd.toString();
     *out = id;
     return true;
 }
 
 /* Recursively collect all regular files under root, explicitly refusing any symlink, NTFS junction
- * or reparse point at the root or anywhere beneath it. */
-bool collectTreeFiles( const QString &dirPath, const QString &relPrefix, QStringList *filesOut, QString *error )
+ * or reparse point at the root or anywhere beneath it, and checking cancelFlag on every entry. */
+bool collectTreeFiles( const QString &dirPath, const QString &relPrefix, QStringList *filesOut,
+                       QString *error, const std::atomic<bool> *cancelFlag )
 {
+    if( isCancelled( cancelFlag ) )
+    {
+        if( error ) *error = QStringLiteral("verification cancelled");
+        return false;
+    }
     if( gpu_export_proof::isLinkOrReparsePoint( dirPath ) )
     {
         if( error )
@@ -108,6 +158,11 @@ bool collectTreeFiles( const QString &dirPath, const QString &relPrefix, QString
         QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name );
     for( const QFileInfo &entry : entries )
     {
+        if( isCancelled( cancelFlag ) )
+        {
+            if( error ) *error = QStringLiteral("verification cancelled");
+            return false;
+        }
         const QString entryPath = entry.filePath();
         const QString rel = relPrefix.isEmpty() ? entry.fileName() : ( relPrefix + QLatin1Char('/') + entry.fileName() );
         if( gpu_export_proof::isLinkOrReparsePoint( entryPath ) )
@@ -117,7 +172,7 @@ bool collectTreeFiles( const QString &dirPath, const QString &relPrefix, QString
         }
         if( entry.isDir() )
         {
-            if( !collectTreeFiles( entryPath, rel, filesOut, error ) ) return false;
+            if( !collectTreeFiles( entryPath, rel, filesOut, error, cancelFlag ) ) return false;
         }
         else if( entry.isFile() )
         {
@@ -132,23 +187,46 @@ bool collectTreeFiles( const QString &dirPath, const QString &relPrefix, QString
     return true;
 }
 
-/* Byte-for-byte, in chunks, so a long sequence never loads whole files twice. */
-bool sameBytes( const QString &a, const QString &b, bool *same )
+/* Byte-for-byte in 64 KiB chunks, checking ancestor+leaf links before opening and checking cancelFlag
+ * on every chunk read so cancellation/shutdown interrupts promptly. */
+bool sameBytes( const QString &a, const QString &b, bool *same, QString *error,
+                const std::atomic<bool> *cancelFlag )
 {
-    if( gpu_export_proof::isLinkOrReparsePoint( a ) || gpu_export_proof::isLinkOrReparsePoint( b ) ) return false;
+    if( isCancelled( cancelFlag ) )
+    {
+        if( error ) *error = QStringLiteral("verification cancelled");
+        return false;
+    }
+    if( gpu_export_proof::hasLinkedAncestorOrSelf( a ) || gpu_export_proof::hasLinkedAncestorOrSelf( b ) )
+    {
+        if( error ) *error = QStringLiteral("refused symlink or reparse point while opening export file");
+        return false;
+    }
     QFile fa( a ), fb( b );
-    if( !fa.open( QIODevice::ReadOnly ) || !fb.open( QIODevice::ReadOnly ) ) return false;
+    if( !fa.open( QIODevice::ReadOnly ) || !fb.open( QIODevice::ReadOnly ) )
+    {
+        if( error ) *error = QStringLiteral("cannot open export file for byte comparison");
+        return false;
+    }
     if( fa.size() != fb.size() )
     {
         *same = false;
         return true;
     }
-    constexpr qint64 kChunk = 1 << 20;
     for( ;; )
     {
-        const QByteArray ca = fa.read( kChunk );
-        const QByteArray cb = fb.read( kChunk );
-        if( fa.error() != QFileDevice::NoError || fb.error() != QFileDevice::NoError ) return false;
+        if( isCancelled( cancelFlag ) )
+        {
+            if( error ) *error = QStringLiteral("verification cancelled");
+            return false;
+        }
+        const QByteArray ca = fa.read( kCompareChunkBytes );
+        const QByteArray cb = fb.read( kCompareChunkBytes );
+        if( fa.error() != QFileDevice::NoError || fb.error() != QFileDevice::NoError )
+        {
+            if( error ) *error = QStringLiteral("read error while comparing export files");
+            return false;
+        }
         if( ca != cb )
         {
             *same = false;
@@ -158,6 +236,16 @@ bool sameBytes( const QString &a, const QString &b, bool *same )
     }
     *same = true;
     return true;
+}
+
+GpuExportProofClip *findOrAppendClip( QList<GpuExportProofClip> *clips, const QString &clipName )
+{
+    for( int i = 0; i < clips->size(); ++i )
+        if( clips->at( i ).clip == clipName ) return &( *clips )[i];
+    GpuExportProofClip c;
+    c.clip = clipName;
+    clips->append( c );
+    return &clips->last();
 }
 
 } // namespace
@@ -172,16 +260,22 @@ bool GpuExportIdentity::complete() const
 
 bool GpuExportIdentity::operator==( const GpuExportIdentity &other ) const
 {
-    /* The DLL's path is informational: its bytes are what count. */
-    return appSha256 == other.appSha256 && reconDllSha256 == other.reconDllSha256
-        && gpuName == other.gpuName && driverVersion == other.driverVersion;
+    /* The DLL's path is informational: its bytes, plus app hash, GPU, driver, and CUDA_VISIBLE_DEVICES count. */
+    return appSha256 == other.appSha256
+        && reconDllSha256 == other.reconDllSha256
+        && gpuName == other.gpuName
+        && driverVersion == other.driverVersion
+        && cudaVisibleDevices == other.cudaVisibleDevices;
 }
 
 qint64 GpuExportProof::framesTotal() const
 {
     qint64 n = 0;
     for( const GpuExportProofClip &c : clips )
-        if( c.frames > 0 ) n += c.frames;
+    {
+        if( c.frames <= 0 ) continue;
+        if( !checkedAddInt64( n, c.frames, &n ) ) return std::numeric_limits<qint64>::max();
+    }
     return n;
 }
 
@@ -189,8 +283,19 @@ qint64 GpuExportProof::gpuFramesTotal() const
 {
     qint64 n = 0;
     for( const GpuExportProofClip &c : clips )
-        if( c.gpuFrames > 0 ) n += c.gpuFrames;
+    {
+        if( c.gpuFrames <= 0 ) continue;
+        if( !checkedAddInt64( n, c.gpuFrames, &n ) ) return std::numeric_limits<qint64>::max();
+    }
     return n;
+}
+
+qint64 GpuExportProof::missingTotal() const
+{
+    qint64 total = 0;
+    if( !checkedAddInt64( missingInGpuCount, extraInGpuCount, &total ) )
+        return std::numeric_limits<qint64>::max();
+    return total;
 }
 
 bool GpuExportProof::passed( QString *why ) const
@@ -205,44 +310,80 @@ bool GpuExportProof::passed( QString *why ) const
     if( filesCompared <= 0 ) return fail( QStringLiteral("no files were compared") );
     if( dngFilesCompared <= 0 ) return fail( QStringLiteral("no CinemaDNG (.dng) files were compared") );
     if( filesCompared < dngFilesCompared ) return fail( QStringLiteral("proof file has inconsistent file counts") );
-    if( mismatchedCount != 0 )
-        return fail( mismatchedCount > 0
-                         ? QStringLiteral("%1 file(s) differ from the CPU export, first %2").arg( mismatchedCount ).arg( mismatched.value( 0 ) )
-                         : QStringLiteral("proof file has invalid mismatch counter") );
-    if( missingInGpuCount != 0 )
-        return fail( missingInGpuCount > 0
-                         ? QStringLiteral("%1 file(s) missing from the GPU export, first %2").arg( missingInGpuCount ).arg( missingInGpu.value( 0 ) )
-                         : QStringLiteral("proof file has invalid missing-file counter") );
-    if( extraInGpuCount != 0 )
-        return fail( extraInGpuCount > 0
-                         ? QStringLiteral("%1 extra file(s) exist only in the GPU export, first %2").arg( extraInGpuCount ).arg( extraInGpu.value( 0 ) )
-                         : QStringLiteral("proof file has invalid extra-file counter") );
+
+    if( !diagnosticConsistent( mismatchedCount, mismatched )
+     || !diagnosticConsistent( missingInGpuCount, missingInGpu )
+     || !diagnosticConsistent( extraInGpuCount, extraInGpu ) )
+        return fail( QStringLiteral("proof file has inconsistent diagnostic arrays and counters") );
+
+    if( mismatchedCount != 0 || !mismatched.isEmpty() )
+        return fail( QStringLiteral("%1 file(s) differ from the CPU export, first %2").arg( mismatchedCount ).arg( mismatched.value( 0 ) ) );
+    if( missingInGpuCount != 0 || !missingInGpu.isEmpty() )
+        return fail( QStringLiteral("%1 file(s) missing from the GPU export, first %2").arg( missingInGpuCount ).arg( missingInGpu.value( 0 ) ) );
+    if( extraInGpuCount != 0 || !extraInGpu.isEmpty() )
+        return fail( QStringLiteral("%1 extra file(s) exist only in the GPU export, first %2").arg( extraInGpuCount ).arg( extraInGpu.value( 0 ) ) );
+
+    if( expectedClips.isEmpty() )
+        return fail( QStringLiteral("proof file has no expected clip list") );
+    QSet<QString> expectedSet;
+    for( const QString &ec : expectedClips )
+    {
+        if( ec.trimmed().isEmpty() )
+            return fail( QStringLiteral("proof expected clip list contains an empty clip name") );
+        if( expectedSet.contains( ec ) )
+            return fail( QStringLiteral("proof expected clip list contains duplicate clip '%1'").arg( ec ) );
+        expectedSet.insert( ec );
+    }
+
     if( clips.isEmpty() )
         return fail( QStringLiteral("the GPU produced no frames (not a Dual ISO clip, a setting outside the GPU's scope, or no CUDA backend)") );
+    if( clips.size() != expectedClips.size() )
+        return fail( QStringLiteral("proof clip count (%1) does not match expected clip count (%2)")
+                         .arg( clips.size() ).arg( expectedClips.size() ) );
 
+    QSet<QString> seenClips;
+    qint64 sumCpuFrames = 0;
     qint64 sumFrames = 0;
     qint64 sumGpuFrames = 0;
+    qint64 sumClipDngs = 0;
     for( const GpuExportProofClip &c : clips )
     {
         if( c.clip.trimmed().isEmpty() )
             return fail( QStringLiteral("proof clip entry has an empty clip name") );
+        if( seenClips.contains( c.clip ) )
+            return fail( QStringLiteral("proof contains duplicate receipt for clip '%1'").arg( c.clip ) );
+        if( !expectedSet.contains( c.clip ) )
+            return fail( QStringLiteral("proof contains unexpected clip '%1'").arg( c.clip ) );
+        seenClips.insert( c.clip );
+
+        if( c.cpuFrames <= 0 )
+            return fail( QStringLiteral("CPU reference exported no frames for clip '%1'").arg( c.clip ) );
         if( c.frames <= 0 )
-            return fail( QStringLiteral("clip '%1' exported no frames").arg( c.clip ) );
+            return fail( QStringLiteral("GPU run exported no frames for clip '%1'").arg( c.clip ) );
+        if( c.cpuFrames != c.frames )
+            return fail( QStringLiteral("clip '%1' exported %2 CPU frames vs %3 GPU frames")
+                             .arg( c.clip ).arg( c.cpuFrames ).arg( c.frames ) );
         if( c.gpuFrames <= 0 )
             return fail( QStringLiteral("the GPU produced no frames for clip '%1' (not a Dual ISO clip, a setting outside the GPU's scope, or no CUDA backend)").arg( c.clip ) );
         if( c.gpuFrames > c.frames )
             return fail( QStringLiteral("proof clip '%1' reports more GPU frames (%2) than exported frames (%3)")
                              .arg( c.clip ).arg( c.gpuFrames ).arg( c.frames ) );
-        sumFrames += c.frames;
-        sumGpuFrames += c.gpuFrames;
+        if( c.dngFiles != c.frames )
+            return fail( QStringLiteral("clip '%1' compared %2 CinemaDNG file(s), expected %3")
+                             .arg( c.clip ).arg( c.dngFiles ).arg( c.frames ) );
+
+        if( !checkedAddInt64( sumCpuFrames, c.cpuFrames, &sumCpuFrames )
+         || !checkedAddInt64( sumFrames, c.frames, &sumFrames )
+         || !checkedAddInt64( sumGpuFrames, c.gpuFrames, &sumGpuFrames )
+         || !checkedAddInt64( sumClipDngs, c.dngFiles, &sumClipDngs ) )
+            return fail( QStringLiteral("proof frame counts overflow") );
     }
+    if( seenClips != expectedSet )
+        return fail( QStringLiteral("proof clip set does not match expected clips") );
     if( sumGpuFrames <= 0 )
         return fail( QStringLiteral("the GPU produced no frames (not a Dual ISO clip, a setting outside the GPU's scope, or no CUDA backend)") );
-    if( dngFilesCompared < sumGpuFrames )
-        return fail( QStringLiteral("compared %1 CinemaDNG file(s), fewer than the %2 GPU frames reported")
-                         .arg( dngFilesCompared ).arg( sumGpuFrames ) );
-    if( dngFilesCompared < sumFrames )
-        return fail( QStringLiteral("compared %1 CinemaDNG file(s), fewer than the %2 exported frames reported")
+    if( dngFilesCompared != sumFrames || sumClipDngs != dngFilesCompared )
+        return fail( QStringLiteral("compared %1 CinemaDNG file(s), expected exactly %2 exported frames")
                          .arg( dngFilesCompared ).arg( sumFrames ) );
     if( why ) why->clear();
     return true;
@@ -264,7 +405,8 @@ bool GpuExportProof::validFor( const GpuExportIdentity &current, QString *why ) 
             else if( identity.appSha256 != current.appSha256 ) *why = QStringLiteral("MLV App was updated since the GPU export was verified");
             else if( identity.reconDllSha256 != current.reconDllSha256 ) *why = QStringLiteral("the CUDA backend changed since the GPU export was verified");
             else if( identity.gpuName != current.gpuName ) *why = QStringLiteral("the GPU changed since the GPU export was verified");
-            else *why = QStringLiteral("the GPU driver changed since the GPU export was verified");
+            else if( identity.driverVersion != current.driverVersion ) *why = QStringLiteral("the GPU driver changed since the GPU export was verified");
+            else *why = QStringLiteral("CUDA_VISIBLE_DEVICES changed since the GPU export was verified");
         }
         return false;
     }
@@ -279,6 +421,7 @@ QJsonObject GpuExportProof::toJson() const
     o.insert( QStringLiteral("identity"), identityToJson( identity ) );
     o.insert( QStringLiteral("createdUtc"), createdUtc );
     o.insert( QStringLiteral("jobName"), jobName );
+    o.insert( QStringLiteral("expectedClips"), QJsonArray::fromStringList( expectedClips ) );
     o.insert( QStringLiteral("cpuExitCode"), cpuExitCode );
     o.insert( QStringLiteral("gpuExitCode"), gpuExitCode );
     o.insert( QStringLiteral("filesCompared"), static_cast<double>( filesCompared ) );
@@ -296,8 +439,10 @@ QJsonObject GpuExportProof::toJson() const
     {
         QJsonObject co;
         co.insert( QStringLiteral("clip"), c.clip );
+        co.insert( QStringLiteral("cpuFrames"), static_cast<double>( c.cpuFrames ) );
         co.insert( QStringLiteral("frames"), static_cast<double>( c.frames ) );
         co.insert( QStringLiteral("gpuFrames"), static_cast<double>( c.gpuFrames ) );
+        co.insert( QStringLiteral("dngFiles"), static_cast<double>( c.dngFiles ) );
         clipArray.append( co );
     }
     o.insert( QStringLiteral("clips"), clipArray );
@@ -309,7 +454,7 @@ bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QStrin
 {
     /* Trust boundary: gpu-export-proof.json is an accidental-mismatch / staleness gate stored in the
      * user-owned batch directory (same trust boundary as QSettings / MLVAPP_GPU_EXPORT_TRUSTED).
-     * Every required structural field and counter must be present with exact expected types. */
+     * Every required structural field, counter, diagnostic array, and clip count must be strictly valid. */
     const QJsonValue schemaVal = o.value( QStringLiteral("schema") );
     if( !schemaVal.isString() || schemaVal.toString() != QLatin1String( kSchema ) )
     {
@@ -330,6 +475,11 @@ bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QStrin
     }
     p.createdUtc = o.value( QStringLiteral("createdUtc") ).toString();
     p.jobName = o.value( QStringLiteral("jobName") ).toString();
+    if( !readStringArrayStrict( o, QStringLiteral("expectedClips"), &p.expectedClips ) )
+    {
+        if( error ) *error = QStringLiteral("proof file is missing expectedClips array");
+        return false;
+    }
     if( !readExactInt( o, QStringLiteral("cpuExitCode"), &p.cpuExitCode )
      || !readExactInt( o, QStringLiteral("gpuExitCode"), &p.gpuExitCode )
      || !readExactInt64( o, QStringLiteral("filesCompared"), &p.filesCompared )
@@ -351,12 +501,20 @@ bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QStrin
         }
         p.comparisonError = errVal.toString();
     }
-    for( const QJsonValue &v : o.value( QStringLiteral("mismatched") ).toArray() )
-        if( v.isString() ) p.mismatched << v.toString();
-    for( const QJsonValue &v : o.value( QStringLiteral("missingInGpu") ).toArray() )
-        if( v.isString() ) p.missingInGpu << v.toString();
-    for( const QJsonValue &v : o.value( QStringLiteral("extraInGpu") ).toArray() )
-        if( v.isString() ) p.extraInGpu << v.toString();
+    if( !readStringArrayStrict( o, QStringLiteral("mismatched"), &p.mismatched )
+     || !readStringArrayStrict( o, QStringLiteral("missingInGpu"), &p.missingInGpu )
+     || !readStringArrayStrict( o, QStringLiteral("extraInGpu"), &p.extraInGpu ) )
+    {
+        if( error ) *error = QStringLiteral("proof file has malformed diagnostic arrays");
+        return false;
+    }
+    if( !diagnosticConsistent( p.mismatchedCount, p.mismatched )
+     || !diagnosticConsistent( p.missingInGpuCount, p.missingInGpu )
+     || !diagnosticConsistent( p.extraInGpuCount, p.extraInGpu ) )
+    {
+        if( error ) *error = QStringLiteral("proof file has contradictory diagnostic arrays and counters");
+        return false;
+    }
 
     const QJsonValue clipsVal = o.value( QStringLiteral("clips") );
     if( !clipsVal.isArray() )
@@ -364,6 +522,10 @@ bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QStrin
         if( error ) *error = QStringLiteral("proof file is missing clips array");
         return false;
     }
+    qint64 sumCpu = 0;
+    qint64 sumFrames = 0;
+    qint64 sumGpu = 0;
+    qint64 sumDng = 0;
     for( const QJsonValue &v : clipsVal.toArray() )
     {
         if( !v.isObject() )
@@ -375,10 +537,21 @@ bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QStrin
         const QJsonValue clipName = co.value( QStringLiteral("clip") );
         GpuExportProofClip c;
         if( !clipName.isString()
+         || !readExactInt64( co, QStringLiteral("cpuFrames"), &c.cpuFrames )
          || !readExactInt64( co, QStringLiteral("frames"), &c.frames )
-         || !readExactInt64( co, QStringLiteral("gpuFrames"), &c.gpuFrames ) )
+         || !readExactInt64( co, QStringLiteral("gpuFrames"), &c.gpuFrames )
+         || !readExactInt64( co, QStringLiteral("dngFiles"), &c.dngFiles ) )
         {
             if( error ) *error = QStringLiteral("proof file has malformed clip entry");
+            return false;
+        }
+        if( c.cpuFrames < 0 || c.frames < 0 || c.gpuFrames < 0 || c.dngFiles < 0
+         || !checkedAddInt64( sumCpu, c.cpuFrames, &sumCpu )
+         || !checkedAddInt64( sumFrames, c.frames, &sumFrames )
+         || !checkedAddInt64( sumGpu, c.gpuFrames, &sumGpu )
+         || !checkedAddInt64( sumDng, c.dngFiles, &sumDng ) )
+        {
+            if( error ) *error = QStringLiteral("proof file has negative or overflowing clip counts");
             return false;
         }
         c.clip = clipName.toString();
@@ -390,6 +563,11 @@ bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QStrin
 
 bool GpuExportProof::save( const QString &path, QString *error ) const
 {
+    if( gpu_export_proof::hasLinkedAncestorOrSelf( path ) )
+    {
+        if( error ) *error = QStringLiteral("proof path %1 crosses a symlink or reparse point").arg( path );
+        return false;
+    }
     QDir().mkpath( QFileInfo( path ).absolutePath() );
     if( !writeAtomically( path, QJsonDocument( toJson() ).toJson( QJsonDocument::Indented ) ) )
     {
@@ -401,9 +579,9 @@ bool GpuExportProof::save( const QString &path, QString *error ) const
 
 bool GpuExportProof::load( const QString &path, GpuExportProof *out, QString *error )
 {
-    if( gpu_export_proof::isLinkOrReparsePoint( path ) )
+    if( gpu_export_proof::hasLinkedAncestorOrSelf( path ) )
     {
-        if( error ) *error = QStringLiteral("proof file %1 is a symlink or reparse point").arg( path );
+        if( error ) *error = QStringLiteral("proof file %1 crosses a symlink or reparse point").arg( path );
         return false;
     }
     QFile file( path );
@@ -422,7 +600,8 @@ bool GpuExportProof::load( const QString &path, GpuExportProof *out, QString *er
     return fromJson( doc.object(), out, error );
 }
 
-bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoot, QString *error )
+bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoot, QString *error,
+                                   const std::atomic<bool> *cancelFlag )
 {
     filesCompared = 0;
     dngFilesCompared = 0;
@@ -433,12 +612,26 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     missingInGpu.clear();
     extraInGpu.clear();
     comparisonError.clear();
+    for( int i = 0; i < clips.size(); ++i ) clips[i].dngFiles = 0;
+
+    if( isCancelled( cancelFlag ) )
+    {
+        comparisonError = QStringLiteral("verification cancelled");
+        if( error ) *error = comparisonError;
+        return false;
+    }
+    if( gpu_export_proof::hasLinkedAncestorOrSelf( cpuRoot ) || gpu_export_proof::hasLinkedAncestorOrSelf( gpuRoot ) )
+    {
+        comparisonError = QStringLiteral("refused symlink or reparse point in export root or ancestor");
+        if( error ) *error = comparisonError;
+        return false;
+    }
 
     QStringList cpuFiles;
     QStringList gpuFiles;
     QString walkError;
-    if( !collectTreeFiles( cpuRoot, QString(), &cpuFiles, &walkError )
-     || !collectTreeFiles( gpuRoot, QString(), &gpuFiles, &walkError ) )
+    if( !collectTreeFiles( cpuRoot, QString(), &cpuFiles, &walkError, cancelFlag )
+     || !collectTreeFiles( gpuRoot, QString(), &gpuFiles, &walkError, cancelFlag ) )
     {
         comparisonError = walkError;
         if( error ) *error = walkError;
@@ -447,10 +640,21 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     cpuFiles.sort();
     gpuFiles.sort();
 
-    const QSet<QString> gpuSet( gpuFiles.cbegin(), gpuFiles.cend() );
-    const QSet<QString> cpuSet( cpuFiles.cbegin(), cpuFiles.cend() );
+    /* Explicit loops (not QSet(iter, iter)) for Qt 5.13.2 compatibility. */
+    QSet<QString> gpuSet;
+    for( const QString &f : gpuFiles ) gpuSet.insert( f );
+    QSet<QString> cpuSet;
+    for( const QString &f : cpuFiles ) cpuSet.insert( f );
+
+    QHash<QString, qint64> dngByClipDir;
     for( const QString &rel : cpuFiles )
     {
+        if( isCancelled( cancelFlag ) )
+        {
+            comparisonError = QStringLiteral("verification cancelled");
+            if( error ) *error = comparisonError;
+            return false;
+        }
         if( !gpuSet.contains( rel ) )
         {
             ++missingInGpuCount;
@@ -458,15 +662,24 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
             continue;
         }
         bool same = false;
-        if( !sameBytes( QDir( cpuRoot ).filePath( rel ), QDir( gpuRoot ).filePath( rel ), &same ) )
+        QString readError;
+        if( !sameBytes( QDir( cpuRoot ).filePath( rel ), QDir( gpuRoot ).filePath( rel ), &same, &readError, cancelFlag ) )
         {
-            comparisonError = QStringLiteral("cannot read %1").arg( rel );
+            comparisonError = readError.isEmpty() ? QStringLiteral("cannot read %1").arg( rel ) : readError;
             if( error ) *error = comparisonError;
             return false;
         }
         ++filesCompared;
         if( rel.endsWith( QLatin1String(".dng"), Qt::CaseInsensitive ) )
+        {
             ++dngFilesCompared;
+            const int slash = rel.indexOf( QLatin1Char('/') );
+            if( slash > 0 )
+            {
+                const QString topDir = rel.left( slash );
+                dngByClipDir[topDir] = dngByClipDir.value( topDir, 0 ) + 1;
+            }
+        }
         if( !same )
         {
             ++mismatchedCount;
@@ -475,21 +688,143 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     }
     for( const QString &rel : gpuFiles )
     {
+        if( isCancelled( cancelFlag ) )
+        {
+            comparisonError = QStringLiteral("verification cancelled");
+            if( error ) *error = comparisonError;
+            return false;
+        }
         if( cpuSet.contains( rel ) ) continue;
         ++extraInGpuCount;
         if( extraInGpu.size() < kListCap ) extraInGpu << rel;
     }
+
+    for( int i = 0; i < clips.size(); ++i )
+    {
+        const QString &name = clips.at( i ).clip;
+        qint64 count = dngByClipDir.value( name, -1 );
+#ifdef Q_OS_WIN
+        if( count < 0 )
+        {
+            for( auto it = dngByClipDir.constBegin(); it != dngByClipDir.constEnd(); ++it )
+            {
+                if( it.key().compare( name, Qt::CaseInsensitive ) == 0 )
+                {
+                    count = it.value();
+                    break;
+                }
+            }
+        }
+#endif
+        clips[i].dngFiles = count > 0 ? count : 0;
+    }
     return true;
+}
+
+void GpuExportProof::addCpuEvent( const QJsonObject &event )
+{
+    if( event.value( QStringLiteral("event") ).toString() != QLatin1String("done") ) return;
+    const QString clip = event.value( QStringLiteral("clip") ).toString();
+    qint64 exported = 0;
+    qint64 skipped = 0;
+    if( clip.trimmed().isEmpty()
+     || !readExactInt64( event, QStringLiteral("exported"), &exported )
+     || !readExactInt64( event, QStringLiteral("skipped"), &skipped )
+     || exported < 0 || skipped < 0 )
+    {
+        if( comparisonError.isEmpty() )
+            comparisonError = QStringLiteral("CPU verification emitted malformed done event");
+        return;
+    }
+    if( skipped > 0 )
+    {
+        if( comparisonError.isEmpty() )
+            comparisonError = QStringLiteral("CPU verification skipped %1 frame(s) for clip '%2'").arg( skipped ).arg( clip );
+        return;
+    }
+    if( cpuDoneClips.contains( clip ) )
+    {
+        if( comparisonError.isEmpty() )
+            comparisonError = QStringLiteral("CPU verification emitted duplicate receipt for clip '%1'").arg( clip );
+        return;
+    }
+    cpuDoneClips.insert( clip );
+    GpuExportProofClip *c = findOrAppendClip( &clips, clip );
+    c->cpuFrames = exported;
 }
 
 void GpuExportProof::addGpuEvent( const QJsonObject &event )
 {
-    if( event.value( QStringLiteral("event") ).toString() != QLatin1String("gpu") ) return;
-    GpuExportProofClip c;
-    c.clip = event.value( QStringLiteral("clip") ).toString();
-    c.frames = static_cast<qint64>( event.value( QStringLiteral("frames") ).toDouble() );
-    c.gpuFrames = static_cast<qint64>( event.value( QStringLiteral("gpuFrames") ).toDouble() );
-    clips.append( c );
+    const QString kind = event.value( QStringLiteral("event") ).toString();
+    if( kind == QLatin1String("done") )
+    {
+        const QString clip = event.value( QStringLiteral("clip") ).toString();
+        qint64 exported = 0;
+        qint64 skipped = 0;
+        if( clip.trimmed().isEmpty()
+         || !readExactInt64( event, QStringLiteral("exported"), &exported )
+         || !readExactInt64( event, QStringLiteral("skipped"), &skipped )
+         || exported < 0 || skipped < 0 )
+        {
+            if( comparisonError.isEmpty() )
+                comparisonError = QStringLiteral("GPU verification emitted malformed done event");
+            return;
+        }
+        if( skipped > 0 )
+        {
+            if( comparisonError.isEmpty() )
+                comparisonError = QStringLiteral("GPU verification skipped %1 frame(s) for clip '%2'").arg( skipped ).arg( clip );
+            return;
+        }
+        if( gpuDoneClips.contains( clip ) )
+        {
+            if( comparisonError.isEmpty() )
+                comparisonError = QStringLiteral("GPU verification emitted duplicate done receipt for clip '%1'").arg( clip );
+            return;
+        }
+        gpuDoneClips.insert( clip );
+        GpuExportProofClip *c = findOrAppendClip( &clips, clip );
+        if( gpuTelemetryClips.contains( clip ) && c->frames != exported )
+        {
+            if( comparisonError.isEmpty() )
+                comparisonError = QStringLiteral("GPU done exported=%1 disagrees with GPU_EXPORT frames=%2 for clip '%3'")
+                                      .arg( exported ).arg( c->frames ).arg( clip );
+            return;
+        }
+        c->frames = exported;
+        return;
+    }
+    if( kind != QLatin1String("gpu") ) return;
+
+    const QString clip = event.value( QStringLiteral("clip") ).toString();
+    qint64 frames = 0;
+    qint64 gpuFrames = 0;
+    if( clip.trimmed().isEmpty()
+     || !readExactInt64( event, QStringLiteral("frames"), &frames )
+     || !readExactInt64( event, QStringLiteral("gpuFrames"), &gpuFrames )
+     || frames < 0 || gpuFrames < 0 )
+    {
+        if( comparisonError.isEmpty() )
+            comparisonError = QStringLiteral("GPU verification emitted malformed gpu telemetry event");
+        return;
+    }
+    if( gpuTelemetryClips.contains( clip ) )
+    {
+        if( comparisonError.isEmpty() )
+            comparisonError = QStringLiteral("GPU verification emitted duplicate gpu receipt for clip '%1'").arg( clip );
+        return;
+    }
+    gpuTelemetryClips.insert( clip );
+    GpuExportProofClip *c = findOrAppendClip( &clips, clip );
+    if( gpuDoneClips.contains( clip ) && c->frames != frames )
+    {
+        if( comparisonError.isEmpty() )
+            comparisonError = QStringLiteral("GPU_EXPORT frames=%1 disagrees with GPU done exported=%2 for clip '%3'")
+                                  .arg( frames ).arg( c->frames ).arg( clip );
+        return;
+    }
+    c->frames = frames;
+    c->gpuFrames = gpuFrames;
 }
 
 namespace gpu_export_proof {
@@ -530,6 +865,81 @@ bool isLinkOrReparsePoint( const QString &path )
     }
     return S_ISLNK( st.st_mode ) || QFileInfo( path ).isSymLink();
 #endif
+}
+
+bool hasLinkedAncestorOrSelf( const QString &path )
+{
+    if( path.isEmpty() ) return true;
+    const QString cleaned = QDir::cleanPath( QFileInfo( path ).absoluteFilePath() );
+    if( cleaned.isEmpty() ) return true;
+
+    const QStringList parts = cleaned.split( QLatin1Char('/') );
+    QString prefix;
+    int startIdx = 0;
+#ifdef Q_OS_WIN
+    if( cleaned.startsWith( QStringLiteral("//") ) )
+    {
+        if( parts.size() < 4 ) return true;
+        prefix = QStringLiteral("//") + parts.at( 2 ) + QLatin1Char('/') + parts.at( 3 );
+        startIdx = 4;
+    }
+    else if( parts.size() >= 1 && parts.at( 0 ).endsWith( QLatin1Char(':') ) )
+    {
+        prefix = parts.at( 0 );
+        startIdx = 1;
+    }
+    else
+    {
+        return true;
+    }
+#else
+    prefix = QString();
+    startIdx = 1;
+#endif
+    for( int i = startIdx; i < parts.size(); ++i )
+    {
+        if( parts.at( i ).isEmpty() ) continue;
+        prefix += QLatin1Char('/') + parts.at( i );
+        if( isLinkOrReparsePoint( prefix ) ) return true;
+    }
+    return isLinkOrReparsePoint( cleaned );
+}
+
+bool resolveCudaVisibleDevice( bool isSet, const QString &rawValue,
+                               QString *firstDeviceOut, QString *normalizedSelectorOut )
+{
+    if( !isSet )
+    {
+        if( firstDeviceOut ) firstDeviceOut->clear();
+        if( normalizedSelectorOut ) normalizedSelectorOut->clear();
+        return true;
+    }
+    const QString trimmed = rawValue.trimmed();
+    if( trimmed.isEmpty() ) return false;
+    const QStringList tokens = trimmed.split( QLatin1Char(',') );
+    const QString first = tokens.isEmpty() ? QString() : tokens.at( 0 ).trimmed();
+    if( first.isEmpty() || first.startsWith( QLatin1Char('-') )
+     || first.compare( QLatin1String("NoDevFiles"), Qt::CaseInsensitive ) == 0 )
+        return false;
+
+    /* Accept either a non-negative GPU index ("0", "1", ...) or a GPU-/MIG- UUID token. */
+    bool allDigits = true;
+    for( const QChar c : first )
+    {
+        const ushort u = c.unicode();
+        if( u < '0' || u > '9' ) allDigits = false;
+        const bool okChar = ( u >= '0' && u <= '9' ) || ( u >= 'a' && u <= 'z' )
+                         || ( u >= 'A' && u <= 'Z' ) || u == '-' || u == '_';
+        if( !okChar ) return false;
+    }
+    if( !allDigits
+     && !first.startsWith( QLatin1String("GPU-"), Qt::CaseInsensitive )
+     && !first.startsWith( QLatin1String("MIG-"), Qt::CaseInsensitive ) )
+        return false;
+
+    if( firstDeviceOut ) *firstDeviceOut = first;
+    if( normalizedSelectorOut ) *normalizedSelectorOut = trimmed;
+    return true;
 }
 
 bool parseNvidiaSmi( const QByteArray &output, QString *name, QString *driver )
@@ -576,7 +986,7 @@ QString fileSha256( const QString &path )
     return QString::fromLatin1( hash.result().toHex() );
 }
 
-bool queryNvidiaSmi( QString *gpuName, QString *driverVersion )
+bool queryNvidiaSmi( QString *gpuName, QString *driverVersion, const QString &deviceSelector )
 {
     QProcess smi;
 #ifdef Q_OS_WIN
@@ -584,8 +994,11 @@ bool queryNvidiaSmi( QString *gpuName, QString *driverVersion )
         args->flags |= 0x08000000; /* CREATE_NO_WINDOW */
     } );
 #endif
-    smi.start( QStringLiteral("nvidia-smi"),
-               { QStringLiteral("--query-gpu=name,driver_version"), QStringLiteral("--format=csv,noheader") } );
+    QStringList args;
+    args << QStringLiteral("--query-gpu=name,driver_version") << QStringLiteral("--format=csv,noheader");
+    if( !deviceSelector.isEmpty() )
+        args << QStringLiteral("-i") << deviceSelector;
+    smi.start( QStringLiteral("nvidia-smi"), args );
     if( smi.waitForFinished( 10000 ) && smi.exitStatus() == QProcess::NormalExit && smi.exitCode() == 0 )
         return parseNvidiaSmi( smi.readAllStandardOutput(), gpuName, driverVersion );
     smi.kill();
@@ -599,7 +1012,12 @@ GpuExportIdentity currentIdentity( const QString &appPath )
     id.appSha256 = fileSha256( appPath );
     id.reconDllPath = reconDllPath( appPath );
     id.reconDllSha256 = fileSha256( id.reconDllPath );
-    queryNvidiaSmi( &id.gpuName, &id.driverVersion );
+    QString firstDevice;
+    if( !resolveCudaVisibleDevice( qEnvironmentVariableIsSet( "CUDA_VISIBLE_DEVICES" ),
+                                   qEnvironmentVariable( "CUDA_VISIBLE_DEVICES" ),
+                                   &firstDevice, &id.cudaVisibleDevices ) )
+        return id; /* fail closed: gpuName and driverVersion stay empty */
+    queryNvidiaSmi( &id.gpuName, &id.driverVersion, firstDevice );
     return id;
 }
 

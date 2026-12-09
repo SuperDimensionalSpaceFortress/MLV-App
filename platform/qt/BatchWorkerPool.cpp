@@ -157,7 +157,8 @@ QStringList BatchWorkerPool::childArguments( const QString &jobFile )
 }
 
 QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment &base, bool gpuExport,
-                                                       const QString &appPath )
+                                                       const QString &appPath,
+                                                       const QString &pinnedReconDllPath )
 {
     QProcessEnvironment env = base;
     env.remove( QStringLiteral("MLVAPP_GPU_EXPORT") );
@@ -166,7 +167,11 @@ QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment
     {
         env.insert( QStringLiteral("MLVAPP_GPU_EXPORT"), QStringLiteral("1") );
         env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_TRUSTED"), QStringLiteral("1") );
-        if( !appPath.isEmpty() )
+        if( !pinnedReconDllPath.isEmpty() )
+        {
+            env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_DLL"), pinnedReconDllPath );
+        }
+        else if( !appPath.isEmpty() )
         {
             const QString appDir = QFileInfo( appPath ).absolutePath();
             for( const QString &key : { QStringLiteral("MLVAPP_GPU_EXPORT_DLL"), QStringLiteral("MLVAPP_GPU_RECON_DLL") } )
@@ -183,7 +188,8 @@ QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment
     return env;
 }
 
-bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool gpuExport, QString *error )
+bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool gpuExport,
+                             const QString &pinnedReconDllPath, QString *error )
 {
     if( m_children.contains( jobId ) )
     {
@@ -234,7 +240,8 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool 
 #endif
     process->setProgram( m_program );
     process->setArguments( childArguments( jobFile ) );
-    QProcessEnvironment environment = childEnvironment( QProcessEnvironment::systemEnvironment(), gpuExport, m_program );
+    QProcessEnvironment environment = childEnvironment( QProcessEnvironment::systemEnvironment(), gpuExport,
+                                                        m_program, pinnedReconDllPath );
 #ifndef Q_OS_WIN
     /* r5 A3 (adversary f8b017a7 A3): no job object here, so the child watches this process itself (main.cpp
      * exitWithBatchParent) and exits once it is gone, on macOS as on Linux. */

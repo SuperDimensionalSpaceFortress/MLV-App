@@ -30,6 +30,7 @@
 #include <QObject>
 #include <QString>
 
+#include <atomic>
 #include <memory>
 
 class QThread;
@@ -101,7 +102,7 @@ public:
     bool verifyGpuExport( const QString &jobId, QString *error );
     void cancelGpuVerification();
     bool gpuVerificationRunning() const { return m_proofRun.active; }
-    bool gpuVerificationCancelling() const { return m_proofRun.active && m_verifyCancelled; }
+    bool gpuVerificationCancelling() const { return m_proofRun.active && m_verifyCancelled.load( std::memory_order_acquire ); }
 
     static constexpr const char *kProofCpuId = "gpu-proof-cpu";
     static constexpr const char *kProofGpuId = "gpu-proof-gpu";
@@ -184,7 +185,7 @@ private:
     bool m_gpuHardwareOverriddenForTest = false;
     QString m_testGpuName;
     QString m_testDriverVersion;
-    bool m_verifyCancelled = false;
+    std::atomic<bool> m_verifyCancelled{ false };
     ProofRun m_proofRun;
 };
 
