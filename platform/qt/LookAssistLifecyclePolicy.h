@@ -148,6 +148,70 @@ inline QString effectiveSelectorFlavorForLoadedReceipt( const QString &normalize
     return QString();
 }
 
+/*! Fallback flavor to pass to LookAssistFlavorOutcome::receiptValue() when
+ *  setReceipt() saves live UI state into an outgoing receipt:
+ *  - Preserve empty ("") for an untouched ungraded clip with Look Assist OFF
+ *    (no explicit receipt flavor, baselineValid == false, gradeLanded == false)
+ *    so switching clips does not freeze an inherited global default into a
+ *    clip-specific override.
+ *  - Once the clip has an explicit flavor (user interacted with the combo box
+ *    or loaded an explicit receipt), or Look Assist is enabled / graded /
+ *    landed, persist selectedFlavorName (subject to LookAssistFlavorOutcome). */
+inline QString flavorToPersistInReceipt( const QString &existingReceiptFlavor,
+                                         bool lookAssistEnabled,
+                                         bool baselineValid,
+                                         bool gradeLanded,
+                                         const QString &selectedFlavorName )
+{
+    if( !existingReceiptFlavor.trimmed().isEmpty()
+     || lookAssistEnabled
+     || baselineValid
+     || gradeLanded )
+    {
+        return selectedFlavorName;
+    }
+    return QString();
+}
+
+/*! True when writeXmlElementsToFile() should emit <lookAssistFlavor>:
+ *  - Empty flavor (ungraded clip tracking the global default) is omitted.
+ *  - Graded Classic (flavor == "classic" && baselineValid == true) is omitted
+ *    so graded Classic receipts remain byte-identical to master (and reload as
+ *    Classic via baselineValid == true).
+ *  - Non-Classic flavors AND explicit Classic on an ungraded clip
+ *    (flavor == "classic" && baselineValid == false) are written so an explicit
+ *    Classic choice is preserved across save/reopen when the global default is
+ *    non-Classic. */
+inline bool shouldWriteLookAssistFlavorElement( const QString &receiptFlavor,
+                                                bool baselineValid )
+{
+    return !receiptFlavor.isEmpty()
+        && ( receiptFlavor != QLatin1String( "classic" )
+          || !baselineValid );
+}
+
+/*! Resolve a source receipt's effective flavor when copying/pasting onto
+ *  another receipt or the clipboard. A legacy graded Classic receipt carries an
+ *  empty lookAssistFlavor with baselineValid/gradeLanded == true; cross-clip
+ *  paste intentionally drops clip-local baselineValid, so resolve that implicit
+ *  Classic to "classic" so pasting onto an ungraded target never switches to
+ *  the user's global default look profile. An ungraded source with no explicit
+ *  flavor remains empty. */
+inline QString flavorForReceiptCopy( const QString &sourceFlavor,
+                                     bool sourceBaselineValid,
+                                     bool sourceGradeLanded )
+{
+    if( !sourceFlavor.trimmed().isEmpty() )
+    {
+        return sourceFlavor;
+    }
+    if( sourceBaselineValid || sourceGradeLanded )
+    {
+        return QStringLiteral( "classic" );
+    }
+    return QString();
+}
+
 /*! True when replaceReceipt() should copy clip-local Look Assist baseline
  *  fields (baselineValid and all baseline* camera/slider fields). Cross-clip
  *  paste onto another clip copies only lookAssistEnabled and lookAssistFlavor,

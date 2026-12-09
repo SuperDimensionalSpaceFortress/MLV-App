@@ -18650,9 +18650,12 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
     xmlWriter->writeTextElement( "grainLumaWeight",         QString( "%1" ).arg( receipt->grainLumaWeight() ) );
     xmlWriter->writeTextElement( "rawFixesEnabled",         QString( "%1" ).arg( receipt->rawFixesEnabled() ) );
     xmlWriter->writeTextElement( "lookAssistEnabled",       QString( "%1" ).arg( receipt->lookAssistEnabled() ) );
-    // Only a non-Classic flavor is recorded: a Classic receipt stays byte-identical to master's.
+    // Graded Classic receipts omit <lookAssistFlavor> to stay byte-identical to master (reloading as Classic via
+    // lookAssistBaselineValid=1). Non-Classic flavors and explicit ungraded Classic choices (baselineValid=0) are
+    // written so saving/reopening preserves an explicit Classic choice even when the global default is non-Classic.
     if( !receipt->lookAssistFlavor().isEmpty()
-     && receipt->lookAssistFlavor() != QLatin1String( "classic" ) )
+     && ( receipt->lookAssistFlavor() != QLatin1String( "classic" )
+       || !receipt->lookAssistBaselineValid() ) )
         xmlWriter->writeTextElement( "lookAssistFlavor",    receipt->lookAssistFlavor() );
     // LOOK-ASSIST-DYNAMIC-1: omit tags when Static so Static receipts remain byte-identical.
     if( receipt->lookAssistDynamic() )
@@ -23010,10 +23013,16 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     receipt->setRawFixesEnabled( ui->checkBoxRawFixEnable->isChecked() );
     receipt->setLookAssistEnabled( ui->checkBoxLookAssistEnable->isChecked() );
     // The flavor APPLIED, not the one merely selected: after a safety fallback the sliders are the baseline's and the
-    // receipt must not name Cinematic over them. No recorded outcome for this clip (Look Assist off, analysis pending)
-    // keeps the selector's value, the clip's setting.
+    // receipt must not name Cinematic over them. Untouched ungraded clips with Look Assist off keep an empty flavor so
+    // they continue tracking the user's global Default Look Profile until explicitly changed or graded.
     receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue(
-        receipt, lookAssistFlavorName( currentLookAssistFlavor() ) ) );
+        receipt,
+        look_assist_lifecycle::flavorToPersistInReceipt(
+            receipt->lookAssistFlavor(),
+            receipt->lookAssistEnabled(),
+            receipt->lookAssistBaselineValid(),
+            receipt->lookAssistGradeLanded(),
+            lookAssistFlavorName( currentLookAssistFlavor() ) ) ) );
     const bool lookAssistChecked = ui->checkBoxLookAssistEnable->isChecked();
     const bool dynamicChecked = ui->checkBoxLookAssistDynamic->isChecked();
     receipt->setLookAssistDynamic( dynamicChecked );
@@ -23217,7 +23226,11 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     {
         receiptTarget->setLookAssistEnabled( receiptSource->lookAssistEnabled() );
         invalidateLookAssistAsyncOnDisable( receiptTarget, "disabled_paste" );   // r15 (sol r14 B1): no-op unless pasted off
-        receiptTarget->setLookAssistFlavor( receiptSource->lookAssistFlavor() );
+        receiptTarget->setLookAssistFlavor(
+            look_assist_lifecycle::flavorForReceiptCopy(
+                receiptSource->lookAssistFlavor(),
+                receiptSource->lookAssistBaselineValid(),
+                receiptSource->lookAssistGradeLanded() ) );
         receiptTarget->setLookAssistDynamic( receiptSource->lookAssistDynamic() );
         receiptTarget->setLookAssistKeyframes( QString() );
         if( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( receiptTarget, receiptSource, m_pReceiptClipboard ) )
@@ -29207,6 +29220,7 @@ void MainWindow::on_actionResetReceipt_triggered()
     // RAW-LEVELS-AUTO-DETECT-1 (adversary A14): the reset's resolved levels move to the active receipt WITH their
     // provenance, so its old pin / hand-set source does not re-apply over them
     rawlevels::copyRawLevels( ACTIVE_RECEIPT, receipt );
+    ACTIVE_RECEIPT->setLookAssistFlavor( receipt->lookAssistFlavor() );
     ACTIVE_RECEIPT->setLookAssistBaselineValid( receipt->lookAssistBaselineValid() );
     ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
     ACTIVE_RECEIPT->setLookAssistBaselineExposure( receipt->lookAssistBaselineExposure() );

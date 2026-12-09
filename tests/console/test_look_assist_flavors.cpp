@@ -2180,3 +2180,142 @@ TEST(LookAssistFlavors, DefaultLookProfileUiMenuAndSettingsWiring)
     ASSERT_TRUE( window.contains( QStringLiteral("kDefaultLookAssistFlavorSettingsKey") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("m_defaultLookAssistFlavor );") ) );
 }
+
+TEST(LookAssistFlavors, DefaultLookProfileUntouchedUngradedClipTracksDefaultAcrossClipSwitches)
+{
+    // Finding #1 (K6): opening an ungraded clip with Look Assist OFF while Film is default, switching away
+    // (setReceipt), changing global default to Alexa, and returning must select Alexa, not freeze Film.
+    int clipA = 0;
+    LookAssistFlavorOutcome outcome;
+
+    // Step 1: clipA opens ungraded with Look Assist OFF under global default "film".
+    QString clipAFlavor;
+    const QString shownOnFirstOpen = look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+        clipAFlavor, /*baselineValid=*/false, /*hasEnvOverride=*/false, QStringLiteral("film") );
+    ASSERT_EQ( std::string("film"), shownOnFirstOpen.toStdString() );
+
+    // Step 2: user switches away without touching comboBoxLookAssistFlavor -> setReceipt saves outgoing receipt.
+    const QString fallbackForSetReceipt = look_assist_lifecycle::flavorToPersistInReceipt(
+        clipAFlavor, /*lookAssistEnabled=*/false, /*baselineValid=*/false, /*gradeLanded=*/false, shownOnFirstOpen );
+    clipAFlavor = outcome.receiptValue( &clipA, fallbackForSetReceipt );
+    ASSERT_TRUE( clipAFlavor.isEmpty() );
+
+    // Step 3: user changes global default to "alexa" and returns to clipA -> clipA tracks the new default.
+    const QString shownOnReturn = look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+        clipAFlavor, /*baselineValid=*/false, /*hasEnvOverride=*/false, QStringLiteral("alexa") );
+    ASSERT_EQ( std::string("alexa"), shownOnReturn.toStdString() );
+
+    // Contrast: once the user explicitly picks a flavor (e.g. "classic" or "cinematic"), or Look Assist is enabled
+    // / graded / landed, setReceipt persists that clip-specific flavor (while safety fallback still yields "classic").
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QStringLiteral("classic"), false, false, false, QStringLiteral("classic") ).toStdString() );
+    ASSERT_EQ( std::string("film"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QString(), true, false, false, QStringLiteral("film") ).toStdString() );
+    ASSERT_EQ( std::string("film"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QString(), false, true, false, QStringLiteral("film") ).toStdString() );
+    ASSERT_EQ( std::string("film"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QString(), false, false, true, QStringLiteral("film") ).toStdString() );
+    outcome.landed( &clipA, QStringLiteral("film"), /*safetyFallback=*/true );
+    ASSERT_EQ( std::string("classic"),
+               outcome.receiptValue(
+                   &clipA,
+                   look_assist_lifecycle::flavorToPersistInReceipt(
+                       QStringLiteral("film"), true, true, false, QStringLiteral("film") ) ).toStdString() );
+
+    // Wiring pin: setReceipt delegates to flavorToPersistInReceipt and Reset Receipt resets lookAssistFlavor.
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int setReceiptAt = window.indexOf( QStringLiteral("void MainWindow::setReceipt( ReceiptSettings *receipt )") );
+    ASSERT_TRUE( setReceiptAt >= 0 );
+    const int setReceiptEnd = window.indexOf( QStringLiteral("\n}\n"), setReceiptAt );
+    ASSERT_TRUE( setReceiptEnd > setReceiptAt );
+    const QString setReceiptBody = window.mid( setReceiptAt, setReceiptEnd - setReceiptAt );
+    ASSERT_TRUE( setReceiptBody.contains( QStringLiteral("look_assist_lifecycle::flavorToPersistInReceipt(") ) );
+    const int resetAt = window.indexOf( QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()") );
+    ASSERT_TRUE( resetAt >= 0 );
+    ASSERT_TRUE( window.mid( resetAt, 2000 ).contains(
+        QStringLiteral("ACTIVE_RECEIPT->setLookAssistFlavor( receipt->lookAssistFlavor() );") ) );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileExplicitClassicSurvivesSaveAndReopenUnderNonClassicDefault)
+{
+    // Finding #2 (K6): explicit Classic on an ungraded clip (baselineValid=false) must be serialized to XML so
+    // reopening under a non-Classic global default (e.g. "film") preserves Classic, while graded Classic receipts
+    // (baselineValid=true) and untouched ungraded clips (empty flavor) remain omitted (byte-identical to master).
+    ASSERT_TRUE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("classic"), false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("classic"), true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QString(), false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QString(), true ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("film"), false ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("film"), true ) );
+
+    // Round-trip an explicit ungraded Classic receipt through ReceiptLoader and reopen under global default "film".
+    QTemporaryDir tempDir;
+    ASSERT_TRUE( tempDir.isValid() );
+    const QString path = tempDir.filePath( QStringLiteral("explicit-classic-ungraded.marxml") );
+    QFile file( path );
+    ASSERT_TRUE( file.open( QIODevice::WriteOnly | QIODevice::Text ) );
+    QTextStream out( &file );
+    out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        << "<receipt version=\"4\" mlvapp=\"test\">\n"
+        << "  <lookAssistEnabled>0</lookAssistEnabled>\n"
+        << "  <lookAssistFlavor>classic</lookAssistFlavor>\n"
+        << "  <lookAssistBaselineValid>0</lookAssistBaselineValid>\n"
+        << "</receipt>\n";
+    file.close();
+
+    ReceiptSettings loaded;
+    QString error;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( path, &loaded, &error ) );
+    ASSERT_FALSE( loaded.lookAssistEnabled() );
+    ASSERT_FALSE( loaded.lookAssistBaselineValid() );
+    ASSERT_EQ( std::string("classic"), loaded.lookAssistFlavor().toStdString() );
+    LookAssistFlavorSelection sel;
+    const QString normalized = lookAssistSelectorValueForReceipt( loaded.lookAssistFlavor(), &sel );
+    ASSERT_FALSE( sel.unknownValue );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   normalized, loaded.lookAssistBaselineValid(), /*hasEnvOverride=*/false, QStringLiteral("film") ).toStdString() );
+
+    // Wiring pin: writeXmlElementsToFile preserves explicit ungraded Classic via !receipt->lookAssistBaselineValid().
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int writeAt = window.indexOf( QStringLiteral("writeTextElement( \"lookAssistFlavor\"") );
+    ASSERT_TRUE( writeAt >= 0 );
+    const QString guard = window.mid( qMax( 0, writeAt - 260 ), 260 );
+    ASSERT_TRUE( guard.contains( QStringLiteral("!receipt->lookAssistBaselineValid()") ) );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfilePastingLegacyGradedClassicDoesNotFallBackToGlobalDefault)
+{
+    // Finding #3 (K6): a legacy graded Classic receipt carries lookAssistFlavor="" with baselineValid=true (or
+    // gradeLanded=true). Cross-clip paste intentionally drops clip-local baselineValid, so flavorForReceiptCopy
+    // resolves that implicit Classic to "classic" rather than letting an ungraded target adopt global default "film".
+    const QString copiedFromLegacyBaseline = look_assist_lifecycle::flavorForReceiptCopy(
+        QString(), /*sourceBaselineValid=*/true, /*sourceGradeLanded=*/false );
+    ASSERT_EQ( std::string("classic"), copiedFromLegacyBaseline.toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   copiedFromLegacyBaseline, /*baselineValid=*/false, /*hasEnvOverride=*/false, QStringLiteral("film") ).toStdString() );
+
+    const QString copiedFromLegacyLanded = look_assist_lifecycle::flavorForReceiptCopy(
+        QString(), /*sourceBaselineValid=*/false, /*sourceGradeLanded=*/true );
+    ASSERT_EQ( std::string("classic"), copiedFromLegacyLanded.toStdString() );
+
+    // Explicit non-Classic flavor is preserved; untouched ungraded source remains empty (keeps tracking global default).
+    ASSERT_EQ( std::string("alexa"),
+               look_assist_lifecycle::flavorForReceiptCopy( QStringLiteral("alexa"), true, true ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::flavorForReceiptCopy( QStringLiteral("classic"), false, false ).toStdString() );
+    ASSERT_TRUE( look_assist_lifecycle::flavorForReceiptCopy( QString(), false, false ).isEmpty() );
+
+    // Wiring pin: replaceReceipt resolves source flavor through flavorForReceiptCopy.
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int replaceAt = window.indexOf( QStringLiteral("void MainWindow::replaceReceipt(") );
+    const int replaceEnd = window.indexOf( QStringLiteral("bool MainWindow::addClipToExportQueue("), replaceAt );
+    ASSERT_TRUE( replaceAt > 0 && replaceEnd > replaceAt );
+    const QString replaceBody = window.mid( replaceAt, replaceEnd - replaceAt );
+    ASSERT_TRUE( replaceBody.contains( QStringLiteral("look_assist_lifecycle::flavorForReceiptCopy(") ) );
+}
