@@ -24,6 +24,7 @@
 // The report (DISTINCT lines on stderr; with MLVAPP_FLAVOR_DISTINCT_OUT=<file> also a markdown matrix) carries the
 // matrix and, per flavor and scene, the tone curve (L* at the ramp's p05 / p50 / p95), the mean chroma C*ab over the
 // chart, the skin hue, the foliage hue and the neutral patches' a* / b* lean.
+#include "../common/frame_compare.h"
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 #include "look_assist_gradation_curve.h"
@@ -640,6 +641,165 @@ TEST(LookAssistFlavorDistinctness, FilmAndAlexaExceedRgb8MaeFloorAndAllFiveFlavo
         const double mae = meanRgb8AbsDiff( filmRender, alexaRender );
         std::fprintf( stderr, "DISTINCT film_vs_alexa scene=%s rgb8_mae=%.2f (pinned > 3.0)\n", s.name, mae );
         ASSERT_TRUE( mae > 3.0 );
+    }
+}
+
+TEST(LookAssistFlavorDistinctness, AlexaSceneMatchedPresetsMatchGpuDisplayParityAndKeepMonotonicLuts)
+{
+    /* Verify both Night (s=0.70) and Shade (s=1.0) polished ARRI Alexa scene-matched presets + alexa-v1 curves:
+     * 1. Each scene uses its own flavor delta row (never reusing Night sliders for Shade).
+     * 2. All four gradation LUTs (Y, R, G, B) stay non-decreasing across all 65,536 entries.
+     * 3. The live GPU display shader matches the production engine (both 16-bit and direct8 routes) within the
+     *    engine-anchored parity budget (max abs diff <= 32, <= 0.1% samples above 4 in 16-bit; max abs diff <= 1 in 8-bit). */
+    LookAssistPreset classic;
+    classic.contrast = 14;
+    classic.pivot = 46;
+    classic.shadows = 32;
+    classic.highlights = -26;
+    classic.vibrance = 3;
+
+    const auto applyPresetToProcessing = []( processingObject_t * processing, const LookAssistPreset &preset ) {
+        processingSetSimpleContrast( processing, preset.contrast / 100.0 );
+        processingSetPivot( processing, preset.pivot / 100.0 );
+        processingSetShadows( processing, preset.shadows * 1.5 / 100.0 );
+        processingSetHighlights( processing, preset.highlights * 1.5 / 100.0 );
+        processingSetVibrance( processing,
+                               std::pow( ( preset.vibrance + 100 ) / 200.0 * 2.0, std::log( 3.6 ) / std::log( 2.0 ) ) );
+    };
+
+    for( const LookAssistScene scene : { LookAssistScene::Night, LookAssistScene::Shade } )
+    {
+        LookAssistPreset alexa = classic;
+        lookAssistApplyFlavorDeltas( &alexa, scene, LookAssistFlavor::Alexa );
+        const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, LookAssistFlavor::Alexa );
+        const int expectedContrast = std::clamp( classic.contrast + d.contrast, -100, 100 );
+        const int expectedPivot = std::clamp( classic.pivot + d.pivot, 0, 100 );
+        const int expectedShadows = std::clamp( classic.shadows + d.shadows, -100, 100 );
+        const int expectedHighlights = std::clamp( classic.highlights + d.highlights, -100, 100 );
+        const int expectedVibrance = std::clamp( classic.vibrance + d.vibrance, -100, 100 );
+        ASSERT_EQ( expectedContrast, alexa.contrast );
+        ASSERT_EQ( expectedPivot, alexa.pivot );
+        ASSERT_EQ( expectedShadows, alexa.shadows );
+        ASSERT_EQ( expectedHighlights, alexa.highlights );
+        ASSERT_EQ( expectedVibrance, alexa.vibrance );
+
+        MlvPipelineFixture fixture;
+        QString errorMessage;
+        ASSERT_TRUE( fixture.openTinyDualIso( &errorMessage ) );
+        ASSERT_TRUE( fixture.loadReceipt( QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"), &errorMessage ) );
+        ASSERT_TRUE( fixture.applyReceipt( &errorMessage ) );
+
+        processingObject_t * processing = fixture.processing();
+        ASSERT_TRUE( processing != nullptr );
+        processing->AgX = 0;
+        processingAllowCreativeAdjustments( processing );
+        processing->highlight_reconstruction = 0;
+        processing->gradient_enable = 0;
+        processing->lut_on = 0;
+        processing->filter_on = 0;
+        processing->exr_mode = 0;
+        processing->denoiserStrength = 0;
+        processing->rbfDenoiserLuma = 0;
+        processing->rbfDenoiserChroma = 0;
+        processing->grainStrength = 0;
+        processing->ca_desaturate = 0;
+        processing->sharpen = 0.0;
+        processing->cs_zone.use_cs = 0;
+        processing->cs_zone.chroma_blur_radius = 0;
+        processing->clarity = 0.0;
+        processing->shadows_highlights.shadows = 0.0;
+        processing->shadows_highlights.highlights = 0.0;
+        processing->vignette_strength = 0;
+        processingSetGamut( processing, GAMUT_Rec709 );
+        processingSetWhiteBalance( processing, 6250.0, 2.2 );
+        applyPresetToProcessing( processing, alexa );
+
+        const QString curve = lookAssistAlexaGradationCurve( scene );
+        lookAssistTestApplyGradationCurve( processing, curve );
+        int yMoved = 0;
+        int rSplit = 0;
+        for( int index = 0; index < 65536; ++index )
+        {
+            if( std::abs( static_cast<int>( processing->gcurve_y[index] ) - index ) > 200 ) ++yMoved;
+            if( std::abs( static_cast<int>( processing->gcurve_r[index] )
+                          - static_cast<int>( processing->gcurve_g[index] ) ) > 200 )
+                ++rSplit;
+            if( index > 0 )
+            {
+                ASSERT_TRUE( processing->gcurve_y[index] >= processing->gcurve_y[index - 1] );
+                ASSERT_TRUE( processing->gcurve_r[index] >= processing->gcurve_r[index - 1] );
+                ASSERT_TRUE( processing->gcurve_g[index] >= processing->gcurve_g[index - 1] );
+                ASSERT_TRUE( processing->gcurve_b[index] >= processing->gcurve_b[index - 1] );
+            }
+        }
+        ASSERT_TRUE( yMoved > 1000 );
+        ASSERT_TRUE( rSplit > 10000 );
+
+        const std::vector<uint16_t> primed = fixture.renderFrame16( 0, /*threads=*/1 );
+        ASSERT_TRUE( !primed.empty() );
+
+        QString reason;
+        ASSERT_TRUE( gpuPreviewProcessingIsSupported( processing, &reason ) );
+        GpuPreviewProcessingConfig config = gpuPreviewProcessingBuildConfig( processing, &reason );
+        ASSERT_TRUE( config.enabled );
+        ASSERT_TRUE( config.applyCreativeCurves );
+        ASSERT_TRUE( config.applyInLoopContrast );
+        ASSERT_TRUE( config.applyShadowsHighlights );
+        ASSERT_TRUE( config.applyVibrance );
+        ASSERT_TRUE( gpuPreviewProcessingDisplayShaderRefusedStages( config ).isEmpty() );
+        ASSERT_TRUE( gpuPreviewProcessingAttachFrameState( &config, processing, fixture.width(), fixture.height(), &reason ) );
+        gpuPreviewProcessingApplyCpuRoute( &config, processing, /*direct8Route=*/false );
+
+        const std::vector<uint16_t> engine = fixture.renderFrame16( 0, /*threads=*/1 );
+        const std::vector<uint16_t> debayered = fixture.renderDebayeredFrame16( 0 );
+        ASSERT_EQ( debayered.size(), engine.size() );
+
+        qputenv( "MLVAPP_GPU_PREVIEW_ALLOW_SOFTWARE", QByteArray( "1" ) );
+        const GpuPreviewProcessingBackendAvailability availability = gpuPreviewProcessingProbeGpuBackend();
+        std::vector<uint16_t> display( debayered.size(), 0 );
+        QString renderer;
+        const bool gpuRan = gpuPreviewProcessingApplyDisplayGpuOffscreen(
+            config, debayered.data(), display.data(), fixture.width(), fixture.height(), &reason, &renderer );
+        if( !gpuRan )
+        {
+            if( availability.available || qEnvironmentVariableIntValue( "MLVAPP_REQUIRE_DISPLAY_PARITY_GL" ) != 0 )
+                ::minitest::fail( __FILE__, __LINE__, "display shader offscreen render failed for scene-matched Alexa",
+                                  reason.toStdString() );
+            gpuPreviewProcessingApplyCpuReference( config, debayered.data(), display.data(), fixture.width(), fixture.height() );
+        }
+        const frame_compare_result_t res16 =
+            compare_frames_u16( engine.data(), display.data(), fixture.width(), fixture.height(), 3, /*tol=*/4 );
+        const frame_tolerance_verdict_t verdict16 = evaluate_frame_tolerance( res16, debayered.size(), 32, 0.001 );
+        std::fprintf( stderr, "[ALEXA-SCENE-PARITY] scene=%s gpu=%d: %s\n",
+                      scene == LookAssistScene::Night ? "night" : "shade", gpuRan ? 1 : 0,
+                      frame_compare_summary( res16 ).c_str() );
+        ASSERT_TRUE( verdict16.passed );
+
+        ASSERT_TRUE( processingCanUseDirect8BitOutput( processing ) != 0 );
+        const std::vector<uint8_t> engine8 = fixture.renderFrame8( 0, /*threads=*/1 );
+        ASSERT_EQ( debayered.size(), engine8.size() );
+        GpuPreviewProcessingConfig direct8Config = gpuPreviewProcessingBuildConfig( processing, &reason );
+        ASSERT_TRUE( direct8Config.enabled );
+        ASSERT_TRUE( gpuPreviewProcessingAttachFrameState( &direct8Config, processing, fixture.width(), fixture.height(), &reason ) );
+        gpuPreviewProcessingApplyCpuRoute( &direct8Config, processing, /*direct8Route=*/true );
+        std::vector<uint16_t> displayDirect8( debayered.size(), 0 );
+        if( gpuRan )
+        {
+            ASSERT_TRUE( gpuPreviewProcessingApplyDisplayGpuOffscreen(
+                direct8Config, debayered.data(), displayDirect8.data(), fixture.width(), fixture.height(), &reason, &renderer ) );
+        }
+        else
+        {
+            gpuPreviewProcessingApplyCpuReference(
+                direct8Config, debayered.data(), displayDirect8.data(), fixture.width(), fixture.height() );
+        }
+        int maxDiff8 = 0;
+        for( size_t i = 0; i < engine8.size(); ++i )
+        {
+            const int d8 = std::abs( static_cast<int>( engine8[i] ) - static_cast<int>( displayDirect8[i] >> 8 ) );
+            if( d8 > maxDiff8 ) maxDiff8 = d8;
+        }
+        ASSERT_TRUE( maxDiff8 <= 1 );
     }
 }
 
