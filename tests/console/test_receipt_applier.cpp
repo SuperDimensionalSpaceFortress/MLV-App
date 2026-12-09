@@ -6881,3 +6881,216 @@ TEST(ReceiptApplier, ClampsReceiptValuesToTheGuiSliders)
     ASSERT_EQ( 300, r.vignetteRadius() );
     ASSERT_EQ( 99999, r.deflickerTarget() );
 }
+
+TEST(ReceiptApplier, ApplyRawLevelsToRuntimeScales14BitAndRestoresOriginalDefaults)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto llrawproc = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_runtime_objects(video.get(), llrawproc.get(), processing.get());
+    // File defaults: 14-bit black=2048, white=15000.
+    // Simulate a stale Look Assist override currently sitting on mlvObject + processingObject.
+    setMlvBlackLevel(video.get(), 1900);
+    setMlvWhiteLevel(video.get(), 12000);
+    processingSetBlackAndWhiteLevel(processing.get(), 1900.0f, 12000, 14);
+    ASSERT_EQ(1900, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(12000, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(7600.0, processing->black_level, 1e-3);
+
+    // (a) Explicit baseline black 2048 (receiptBlack = 20480) + white 15000 on 14-bit clip:
+    // processingObject must receive 16-bit scaled black 8192.0 (NOT native 2048) and scaled white 59580.
+    ReceiptSettings explicitBaseline;
+    explicitBaseline.setRawFixesEnabled(true);
+    explicitBaseline.setRawBlack(20480);
+    explicitBaseline.setRawWhite(15000);
+    ReceiptApplier::applyRawLevelsToRuntime(&explicitBaseline, video.get(), processing.get(), true);
+    ASSERT_EQ(2048, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(15000, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(8192.0, processing->black_level, 1e-3);
+    ASSERT_EQ(static_cast<int>(static_cast<double>(15000 << 2) * 0.993), processing->white_level);
+
+    // (b) -1 baseline ("file defaults") with resetUnsetToOriginal=true restores original header defaults
+    // (2048 / 15000 -> 8192.0 / 59580) instead of inheriting stale Look Assist runtime overrides (1900 / 12000).
+    setMlvBlackLevel(video.get(), 1900);
+    setMlvWhiteLevel(video.get(), 12000);
+    processingSetBlackAndWhiteLevel(processing.get(), 1900.0f, 12000, 14);
+    ReceiptSettings defaultBaseline;
+    defaultBaseline.setRawFixesEnabled(true);
+    defaultBaseline.setRawBlack(-1);
+    defaultBaseline.setRawWhite(-1);
+    ReceiptApplier::applyRawLevelsToRuntime(&defaultBaseline, video.get(), processing.get(), true);
+    ASSERT_EQ(2048, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(15000, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(8192.0, processing->black_level, 1e-3);
+    ASSERT_EQ(static_cast<int>(static_cast<double>(15000 << 2) * 0.993), processing->white_level);
+
+    auto assertMonotonicLut = [](const processingObject_t *p)
+    {
+        ASSERT_TRUE(p->pre_calc_levels[0] <= 65535);
+        ASSERT_TRUE(p->pre_calc_levels[65535] <= 65535);
+        for (int i = 0; i < 65535; ++i)
+            ASSERT_TRUE(p->pre_calc_levels[i] <= p->pre_calc_levels[i + 1]);
+    };
+
+    // (c) Extreme explicit out-of-range values clamp cleanly to exact GUI native range (14-bit: 16382 / 16383,
+    //     10-bit: 1022 / 1023) without mutating native levels for the 0.993 white factor, while processingSetBlackAndWhiteLevel
+    //     guarantees a safe, finite, monotonic LUT (zero div-by-zero / INT_MAX LUT overflow).
+    ReceiptSettings outOfRange;
+    outOfRange.setRawFixesEnabled(true);
+    outOfRange.setRawBlack(200000);
+    outOfRange.setRawWhite(20000);
+    ReceiptApplier::applyRawLevelsToRuntime(&outOfRange, video.get(), processing.get(), true);
+    ASSERT_EQ(16382, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(16383, getMlvWhiteLevel(video.get()));
+    ASSERT_EQ(0, processing->pre_calc_levels[0]);
+    ASSERT_EQ(65535, processing->pre_calc_levels[65535]);
+    assertMonotonicLut(processing.get());
+
+    video->RAWI.raw_info.bits_per_pixel = 10;
+    ReceiptSettings pasted14BitOn10Bit;
+    pasted14BitOn10Bit.setRawFixesEnabled(true);
+    pasted14BitOn10Bit.setRawBlack(20480);
+    pasted14BitOn10Bit.setRawWhite(15000);
+    ReceiptApplier::applyRawLevelsToRuntime(&pasted14BitOn10Bit, video.get(), processing.get(), false);
+    ASSERT_EQ(1022, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(1023, getMlvWhiteLevel(video.get()));
+    assertMonotonicLut(processing.get());
+
+    // (d) Sentinel -1 on a 12-bit clip with out-of-range header white 5000 restores 5000 unclamped (NOT 4095).
+    video->RAWI.raw_info.bits_per_pixel = 12;
+    video->original_black_level = 512;
+    video->original_white_level = 5000;
+    setMlvBlackLevel(video.get(), 400);
+    setMlvWhiteLevel(video.get(), 3800);
+    processingSetBlackAndWhiteLevel(processing.get(), 400.0f, 3800, 12);
+    ReceiptApplier::applyRawLevelsToRuntime(&defaultBaseline, video.get(), processing.get(), true);
+    ASSERT_EQ(512, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(5000, getMlvWhiteLevel(video.get()));
+    ASSERT_NEAR(512.0 * 16.0, processing->black_level, 1e-3);
+    ASSERT_EQ(static_cast<int>(static_cast<double>(5000 << 4) * 0.993), processing->white_level);
+    ASSERT_TRUE(static_cast<double>(processing->white_level) - static_cast<double>(processing->black_level) >= 2.0);
+
+    // (e) 14-bit literal tight pair 2048/2049 reaches runtime unchanged (both explicit pair and sentinel black + explicit 2049)
+    //     while processingSetBlackAndWhiteLevel produces a safe, finite, monotonic LUT.
+    video->RAWI.raw_info.bits_per_pixel = 14;
+    video->original_black_level = 2048;
+    video->original_white_level = 15000;
+    setMlvBlackLevel(video.get(), 2048);
+    setMlvWhiteLevel(video.get(), 15000);
+    processingSetBlackAndWhiteLevel(processing.get(), 2048.0f, 15000, 14);
+    ReceiptSettings literalPair;
+    literalPair.setRawFixesEnabled(true);
+    literalPair.setRawBlack(20480);
+    literalPair.setRawWhite(2049);
+    ReceiptApplier::applyRawLevelsToRuntime(&literalPair, video.get(), processing.get(), false);
+    ASSERT_EQ(2048, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(2049, getMlvWhiteLevel(video.get()));
+    assertMonotonicLut(processing.get());
+
+    ReceiptSettings tightWhite;
+    tightWhite.setRawFixesEnabled(true);
+    tightWhite.setRawBlack(-1);
+    tightWhite.setRawWhite(2049);
+    ReceiptApplier::applyRawLevelsToRuntime(&tightWhite, video.get(), processing.get(), true);
+    ASSERT_EQ(2048, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(2049, getMlvWhiteLevel(video.get()));
+    assertMonotonicLut(processing.get());
+
+    // (f) Atomic update: prior 16-bit (black=1, white=1000) -> explicit (black=0, white=1) reaches runtime as 0/1,
+    //     rebuilds the LUT atomically (no mid-update div-by-zero), and produces a finite, monotonic LUT.
+    video->RAWI.raw_info.bits_per_pixel = 16;
+    video->original_black_level = 0;
+    video->original_white_level = 65535;
+    setMlvBlackLevel(video.get(), 1);
+    setMlvWhiteLevel(video.get(), 1000);
+    processingSetBlackAndWhiteLevel(processing.get(), 1.0f, 1000, 16);
+    ReceiptSettings bit16Tight;
+    bit16Tight.setRawFixesEnabled(true);
+    bit16Tight.setRawBlack(0);
+    bit16Tight.setRawWhite(1);
+    ReceiptApplier::applyRawLevelsToRuntime(&bit16Tight, video.get(), processing.get(), true);
+    ASSERT_EQ(0, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(1, getMlvWhiteLevel(video.get()));
+    ASSERT_EQ(0, processing->pre_calc_levels[0]);
+    ASSERT_EQ(65535, processing->pre_calc_levels[65535]);
+    assertMonotonicLut(processing.get());
+
+    // (g) 12-bit inherited high header black=4229, header white=5000, explicit white=4095 (black=-1):
+    //     restores unclamped header black 4229, caps explicit white at 12-bit whiteMax 4095, and produces a finite monotonic LUT.
+    video->RAWI.raw_info.bits_per_pixel = 12;
+    video->original_black_level = 4229;
+    video->original_white_level = 5000;
+    setMlvBlackLevel(video.get(), 4229);
+    setMlvWhiteLevel(video.get(), 5000);
+    processingSetBlackAndWhiteLevel(processing.get(), 4229.0f, 5000, 12);
+    ReceiptSettings highHeaderBlack;
+    highHeaderBlack.setRawFixesEnabled(true);
+    highHeaderBlack.setRawBlack(-1);
+    highHeaderBlack.setRawWhite(4095);
+    ReceiptApplier::applyRawLevelsToRuntime(&highHeaderBlack, video.get(), processing.get(), true);
+    ASSERT_EQ(4229, getMlvBlackLevel(video.get()));
+    ASSERT_EQ(4095, getMlvWhiteLevel(video.get()));
+    assertMonotonicLut(processing.get());
+
+    // (h) 16-bit fractional black=0.9 + white-only update (rawBlack=-1, rawWhite=1, resetUnsetToOriginal=false):
+    //     sets native white=1 without div-by-zero/overflow and produces a finite monotonic LUT.
+    video->RAWI.raw_info.bits_per_pixel = 16;
+    video->original_black_level = 0;
+    video->original_white_level = 65535;
+    setMlvBlackLevel(video.get(), 0);
+    setMlvWhiteLevel(video.get(), 65535);
+    processingSetBlackAndWhiteLevel(processing.get(), 0.9f, 65535, 16);
+    ReceiptSettings fracWhiteOnly;
+    fracWhiteOnly.setRawFixesEnabled(true);
+    fracWhiteOnly.setRawBlack(-1);
+    fracWhiteOnly.setRawWhite(1);
+    ReceiptApplier::applyRawLevelsToRuntime(&fracWhiteOnly, video.get(), processing.get(), false);
+    ASSERT_EQ(1, getMlvWhiteLevel(video.get()));
+    ASSERT_EQ(0, processing->pre_calc_levels[0]);
+    ASSERT_EQ(65535, processing->pre_calc_levels[65535]);
+    assertMonotonicLut(processing.get());
+
+    // (i) Root-cause LUT safety in processingSetBlackAndWhiteLevel: degenerate span <= 0 AND unit span == 1
+    // (which previously overflowed INT_MAX at index 32769) both stay clamped 0..65535 and monotonic,
+    // AND in-range fractional 14-bit (2048.1, 15000) stays bit-exact with fork/master (lut[12371] == 5328).
+    processingSetBlackAndWhiteLevel(processing.get(), 2048.1f, 15000, 14);
+    ASSERT_EQ(5328, processing->pre_calc_levels[12371]);
+    processingSetBlackAndWhiteLevel(processing.get(), 1000.0f, 1000, 16);
+    ASSERT_EQ(0, processing->pre_calc_levels[0]);
+    ASSERT_EQ(65535, processing->pre_calc_levels[65535]);
+    assertMonotonicLut(processing.get());
+    processingSetBlackAndWhiteLevel(processing.get(), 0.0f, 2, 16); // white_level=1, black_level=0 -> span=1
+    ASSERT_EQ(0, processing->pre_calc_levels[0]);
+    ASSERT_EQ(65535, processing->pre_calc_levels[65535]);
+    assertMonotonicLut(processing.get());
+
+    // Verify real src/processing/raw_processing.c preserves float subtraction precision, guards span <= 0,
+    // clamps scaled in double immediately before uint16_t cast, and has zero (int) casts anywhere in the LUT loop.
+    {
+        QFile rawProcFile(repo_file_path(QStringLiteral("src/processing/raw_processing.c")));
+        ASSERT_TRUE(rawProcFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString rawProcSrc = QString::fromUtf8(rawProcFile.readAll());
+        const int fnAt = rawProcSrc.indexOf(QStringLiteral("void processingSetBlackAndWhiteLevel("));
+        ASSERT_TRUE(fnAt >= 0);
+        const int fnEnd = rawProcSrc.indexOf(QStringLiteral("\n}\n"), fnAt);
+        ASSERT_TRUE(fnEnd > fnAt);
+        const QString fnBody = rawProcSrc.mid(fnAt, fnEnd - fnAt);
+        ASSERT_TRUE(fnBody.contains(QStringLiteral("double span = (double)(processing->white_level - processing->black_level);")));
+        ASSERT_TRUE(fnBody.contains(QStringLiteral("if (span <= 0.0)")));
+        const int stretchAt = fnBody.indexOf(QStringLiteral("double stretch = 65535.0 / span;"));
+        ASSERT_TRUE(stretchAt >= 0);
+        const int loopAt = fnBody.indexOf(QStringLiteral("for (int i = 0; i < 65536; ++i)"), stretchAt);
+        ASSERT_TRUE(loopAt > stretchAt);
+        const QString lutLoopBody = fnBody.mid(loopAt);
+        ASSERT_FALSE(lutLoopBody.contains(QStringLiteral("(int)")));
+        const int scaledAt = lutLoopBody.indexOf(QStringLiteral("double scaled = (double)(i - processing->black_level) * stretch;"));
+        const int clampZeroAt = lutLoopBody.indexOf(QStringLiteral("if (scaled <= 0.0)"));
+        ASSERT_TRUE(scaledAt >= 0 && clampZeroAt > scaledAt);
+        ASSERT_EQ(std::string("double scaled = (double)(i - processing->black_level) * stretch;"),
+                  lutLoopBody.mid(scaledAt, clampZeroAt - scaledAt).trimmed().toStdString());
+        ASSERT_TRUE(lutLoopBody.contains(QStringLiteral("else if (scaled >= 65535.0)")));
+        ASSERT_TRUE(lutLoopBody.contains(QStringLiteral("processing->pre_calc_levels[i] = (uint16_t)scaled;")));
+    }
+
+    destroy_runtime_objects(video.get());
+}

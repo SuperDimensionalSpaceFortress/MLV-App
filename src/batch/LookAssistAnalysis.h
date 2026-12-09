@@ -51,6 +51,14 @@ struct LookAssistStats
     double greenArtifactRatio = 0.0;
     double greenArtifactMeanAxis = 0.0;
     int greenArtifactSamples = 0;
+    double magentaArtifactRatio = 0.0;
+    double magentaArtifactMeanAxis = 0.0;
+    int magentaArtifactSamples = 0;
+    // Measured chroma artifact ratios copied from the processed colour analysis thumbnail (even when
+    // balanceSamples < minColorBalanceSamples, so saturated night-neon frames with few neutral pixels
+    // cannot bypass night-neon exposure caps).
+    double processedGreenArtifactRatio = 0.0;
+    double processedMagentaArtifactRatio = 0.0;
     // Scene-referred brightness from the camera's recorded exposure (ISO 100 equivalent EV).
     // Display statistics alone cannot tell an under-exposed daylight clip from a night scene.
     bool hasSceneEv100 = false;
@@ -72,6 +80,10 @@ struct LookAssistStats
     // is daylight and verifies on the picture (set only by resolveLookAssistWindowLitInterior). Daylight evidence
     // in its own right; see lookAssistSceneIsDaylight.
     bool windowLitInteriorEvidence = false;
+    // A manual-lens (aperture = 0, cinema shutter / base ISO: ev100_bound >= 5.0) flat-floor clip whose lifted
+    // processed picture is a lit daylight scene with non-warm (daylight-locus) colour (set only by
+    // resolveLookAssistManualLensDaylight). Daylight evidence in its own right; see lookAssistSceneIsDaylight.
+    bool manualLensDaylightEvidence = false;
     // The clip's recorded (as-shot) white balance, mapped to the app's temperature / tint controls
     // (tint in receipt units). Only a PRIOR: used when no neutral patch can be trusted.
     bool hasAsShotWb = false;
@@ -286,6 +298,26 @@ bool lookAssistIsFloorLiftedNightThumbnail( LookAssistScene scene, const LookAss
 /* Colour must come from the rendered (processed) picture: the RAW thumbnail is a flat floor AND the scene
  * is night (the rescue) or a corroborated daylight picture; every other scene keeps the raw-thumbnail balance. */
 bool lookAssistShouldAnalyzeProcessedColor( LookAssistScene scene, const LookAssistStats &stats );
+/* When a flat-floor Dual-ISO Night clip's unlifted processed thumbnail is too dark for reliable colour balance or
+ * neutral-patch search (fewer than minBalanceSamples above luma 20, or p95 < 70), returns an analysis-only
+ * exposure lift in stops (0.5..maxLiftStops) to bring the processed thumbnail into readable midtones without
+ * clipping highlights. Requires a flat RAW floor + Dual-ISO recovery stops (>= 2.0) and real non-noise image
+ * signal (p95 > 8, not near-black lens-cap noise). Returns 0.0 otherwise. */
+double lookAssistFlatFloorColorAnalysisLiftStops( const LookAssistStats &rawStats,
+                                                  const LookAssistStats &unliftedProcessed,
+                                                  int minBalanceSamples,
+                                                  double maxLiftStops = 3.0 );
+/* True when the lifted colour-analysis thumbnail actually gained usable neutral-balance coverage (never adopts
+ * a lifted near-black noise frame on p95 movement alone). Shared by GUI and headless. */
+bool lookAssistShouldAdoptLiftedColorAnalysis( const LookAssistStats &unliftedProcessed,
+                                               const LookAssistStats &liftedProcessed,
+                                               int minBalanceSamples );
+/* Copies measured green/magenta chroma artifact ratios from a rendered processed colour thumbnail onto rawStats
+ * whenever the render has sufficient visible pixels (luma >= 12), even if neutral balanceSamples are sparse. */
+void lookAssistSetProcessedChromaStats( LookAssistStats *rawStats,
+                                        bool processedRendered,
+                                        const LookAssistStats &processedStats,
+                                        int minVisibleSamples );
 bool lookAssistIsFlatNoiseFloorThumbnail( LookAssistScene scene, const LookAssistStats &stats );
 int lookAssistExposureForTarget( double sourceValue, double targetValue, int fallback );
 bool lookAssistHasNeutralBalanceSamples( const LookAssistStats &stats );
@@ -394,6 +426,10 @@ struct LookAssistWhiteBalanceRequest
     // (kLookAssistNoAnalysisExposure) = the preset's own exposure.
     static constexpr int kLookAssistNoAnalysisExposure = -100000;
     int analysisExposure = kLookAssistNoAnalysisExposure;
+    // Analysis-only exposure lift (stops above processing->exposure_stops) applied when rendering the processed
+    // colour thumbnail for a dark flat-floor Night clip (0.0 when unlifted). Added to patchPictureExposureStops
+    // in resolveLookAssistWindowLitInterior so surface verification renders the same picture that found the patch.
+    double colorAnalysisExposureLiftStops = 0.0;
     // The narrowing switch, per request (default: lookAssistRefineDaylightWithoutPatchEnabled()).
     bool refineWithoutPatch = lookAssistRefineDaylightWithoutPatchEnabled();
 };
@@ -600,6 +636,31 @@ LookAssistWindowLitCheck resolveLookAssistWindowLitInterior( const LookAssistWhi
                                                              LookAssistPreset *preset,
                                                              const LookAssistStats *colorStats = nullptr,
                                                              const LookAssistStats *displayStats = nullptr );
+
+/* ---- Manual-lens cinema-shutter daylight corroboration ----
+ * Manual / adapted lenses record LENS.aperture = 0, so a 24-30 fps cinema-shutter daylight clip (ISO 100,
+ * 1/48-1/64 s, ND filter / stopped-down lens) records ev100_bound ~5.5-6.5 (below the f/1.0 7.0 not-night
+ * bound), and a Dual-ISO flat-floor raw thumbnail cannot speak for itself. When the lifted processed picture
+ * IS a lit daylight picture (midtoneFraction >= 0.60, median 55..190, clipLow <= 0.15) with non-warm neutral
+ * balance and a daylight-locus white balance (>= 5000 K), promote Night -> Shade without disturbing genuine
+ * warm night scenes, high-ISO night exposures (ev100_bound < 5.0), or dark interiors. */
+static const double kLookAssistManualLensDaylightMinBound = 5.0;
+struct LookAssistManualLensDaylightCheck
+{
+    bool candidate = false;
+    bool applies = false;
+    QString reason = QStringLiteral("not-candidate");
+    int appliedTemperature = 0;
+    int appliedTint = 0;
+};
+LookAssistManualLensDaylightCheck resolveLookAssistManualLensDaylight(
+    const LookAssistWhiteBalanceRequest &request,
+    const LookAssistWhiteBalanceResolution &wb,
+    LookAssistStats *stats,
+    LookAssistScene *scene,
+    LookAssistPreset *preset,
+    const LookAssistStats *colorStats,
+    const LookAssistStats *displayStats = nullptr );
 
 int lookAssistDisplayTargetMedianForScene( LookAssistScene scene );
 
@@ -968,7 +1029,8 @@ QString lookAssistColorCastWarning( bool postColorStatsValid,
                                     const LookAssistStats &postColorStats,
                                     double postVisibleGreenAxis,
                                     int finalTemperature,
-                                    double postBlueAmberAxis );
+                                    double postBlueAmberAxis,
+                                    bool includeGreenWarnings = true );
 
 /* True when the warning must not be shown over the applied look. */
 bool lookAssistColorCastShouldFailClosed( const QString &warning,
@@ -976,6 +1038,34 @@ bool lookAssistColorCastShouldFailClosed( const QString &warning,
                                           double greenArtifactMeanAxis,
                                           double visibleGreenAxis,
                                           bool postAppliedStats );
+
+/* True when the measured post-applied picture is valid, out of the dark toe (median >= 32), unclipped, free of
+ * green/magenta neon or solarization artifacts, and its neutral and visible axes sit within neutral tolerances:
+ * a real measured clean look must not be reverted to baseline by the pre-apply proxy guess
+ * "processed-floor-lifted-awb-risk". */
+bool lookAssistPostAppliedBalanceIsVerifiedNeutral( bool postStatsValid,
+                                                    const LookAssistStats &postStats,
+                                                    double postVisibleGreenAxis );
+
+/* Shared floor-lifted AWB risk decision used by BOTH GUI sync and GUI async: returns true when a risky AWB
+ * swing (tempDelta <= -900 or tintDelta <= -24 or finalTint <= -24) on a flat-floor Night thumbnail is NOT
+ * backed by a verified-neutral, unclipped, artifact-free post-applied picture. */
+bool lookAssistProcessedFloorLiftedAwbRisk( bool floorLiftedNight,
+                                            bool useProcessedColorStats,
+                                            bool autoWhiteBalanceValid,
+                                            int baseTemperature,
+                                            int baseTint,
+                                            int finalTemperature,
+                                            int finalTint,
+                                            bool postStatsValid,
+                                            const LookAssistStats &postStats,
+                                            double postVisibleGreenAxis );
+
+/* True when a retreat measurement has enough visible pixels (luma >= 12) to actually observe green/magenta
+ * casts and green artifacts (rejects dark/green frames like RGB (0,15,0) where visibleSamples == 0). */
+bool lookAssistRetreatMeasurementHasVisibleCoverage( bool rendered,
+                                                     const LookAssistStats &stats,
+                                                     int minVisibleSamples );
 
 /* What the GUI's sync path does with a post-applied warning: keep the look, retreat only the exposure the analysis
  * raised, or revert to the baseline sliders. postNeutralGreenAxis = balanceG - (balanceR + balanceB) / 2 of the same
@@ -1036,6 +1126,63 @@ QString lookAssistSafetyRetreatLogFields( const QString &firstWarning,
                                           int baselineExposure,
                                           const LookAssistRetreatOutcome &outcome,
                                           int frame );
+
+/* ---- Unified post-apply safety & exposure retreat (shared by GUI sync, GUI async, and headless) ---- */
+struct LookAssistPostSafetyInput
+{
+    bool floorLiftedNight = false;
+    bool canAnalyzeProcessedColor = false;
+    bool useProcessedColorStats = false;
+    bool autoWhiteBalanceValid = false;
+    QString autoWhiteBalanceDecision = QStringLiteral("none");
+    bool chromaSmoothAutoApplied = false;
+    int baseTemperature = 6000;
+    int baseTint = 0;
+    int finalTemperature = 6000;
+    int finalTint = 0;
+    int rawWhite = -1;
+    int originalRawWhite = -1;
+    bool postStatsValid = false;
+    LookAssistStats postStats;
+    // When false (headless non-lifted accepted clips), suppress green-cast/localized-green-artifact escalation so
+    // sunlit turquoise/foliage scenes are not falsely reverted while magenta, unstable-AWB, and floor-lifted guards
+    // remain strictly active.
+    bool allowGreenCastEscalation = true;
+};
+
+struct LookAssistPostSafetyDecision
+{
+    QString warning = QStringLiteral("none");
+    double visibleGreenAxis = 0.0;
+    double neutralGreenAxis = 0.0;
+    LookAssistSafetyAction action = LookAssistSafetyAction::Keep;
+};
+
+/* Evaluates the full post-applied colour-cast warning ladder (ordinary cast, floor-lifted AWB risk,
+ * floor-lifted post-invalid) and returns the safety action (Keep / RetreatExposure / RevertBaseline). */
+LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostSafetyInput &input,
+                                                           int appliedExposure,
+                                                           int baselineExposure );
+
+struct LookAssistPostSafetyOutcome
+{
+    LookAssistPostSafetyDecision initial;
+    LookAssistSafetyAction finalAction = LookAssistSafetyAction::Keep;
+    bool retreated = false;
+    LookAssistRetreatOutcome retreat;
+    int finalExposure = 0;
+    QString finalWarning = QStringLiteral("none");
+};
+
+/* Runs evaluateLookAssistPostSafety and, when action == RetreatExposure and canAnalyzeProcessedColor,
+ * runs lookAssistRunSafetyRetreat through the caller's live/clone callbacks. Used identically by GUI async
+ * and headless (and matches GUI sync's exact decision and retreat orchestration). */
+LookAssistPostSafetyOutcome lookAssistResolvePostSafety(
+    const LookAssistPostSafetyInput &input,
+    int appliedExposure,
+    int baselineExposure,
+    const std::function<int( int exposure )> &applyExposure,
+    const std::function<LookAssistRetreatMeasurement()> &measure );
 
 /* ---- The env-gated picture dump (793-F1, MLVAPP_LOOK_ASSIST_PICTURE_DUMP). The look before the safety handling and the
  * look finally shown are two files; look-assist-final-frameN.png is always written AFTER the safety handling. ---- */
