@@ -1378,6 +1378,9 @@ struct igpu_recon_backend {
     ReconConstants h_const;
     uint16_t *h_in_pinned = nullptr;
     size_t h_in_pinned_bytes = 0;
+    /* Latched if any b->recon_stream drain fails so clip/preupload/pinned buffers
+     * are never overwritten or freed while in-flight CUDA work may still touch them. */
+    bool recon_drain_broken = false;
 };
 
 /* Ensures any async work enqueued on b->recon_stream has completed before
@@ -1387,15 +1390,18 @@ struct ReconStreamDrainGuard {
     cudaStream_t stream;
     const char* stage;
     int armed;
+    bool* drain_broken;
     bool* drain_succeeded;
-    ReconStreamDrainGuard(cudaStream_t s, const char* st, bool* ok = nullptr)
-        : stream(s), stage(st), armed(0), drain_succeeded(ok) {}
+    ReconStreamDrainGuard(cudaStream_t s, const char* st, bool* broken, bool* ok = nullptr)
+        : stream(s), stage(st), armed(0), drain_broken(broken), drain_succeeded(ok) {}
     void arm() { armed = 1; }
     void disarm() { armed = 0; }
     ~ReconStreamDrainGuard() {
         if (armed && stream) {
             const cudaError_t sync_rc = IGPU_LT_SYNC_CALL(stage, cudaStreamSynchronize(stream));
-            if (drain_succeeded) *drain_succeeded = (sync_rc == cudaSuccess);
+            const bool ok = (sync_rc == cudaSuccess);
+            if (!ok && drain_broken) *drain_broken = true;
+            if (drain_succeeded) *drain_succeeded = ok;
         } else if (drain_succeeded && !armed) {
             *drain_succeeded = true;
         }
@@ -1889,27 +1895,29 @@ void igpu_recon_destroy(igpu_recon_backend* b)
 {
     if (!b) return;
     cudaSetDevice(b->device);
-    reset_preupload_slots(b, 1);
-    for (int i = 0; i < PREUPLOAD_SLOTS; ++i) {
-        if (b->preupload[i].upload_start)
-            cudaEventDestroy(b->preupload[i].upload_start);
-        if (b->preupload[i].upload_ready)
-            cudaEventDestroy(b->preupload[i].upload_ready);
+    if (!b->recon_drain_broken) {
+        reset_preupload_slots(b, 1);
+        for (int i = 0; i < PREUPLOAD_SLOTS; ++i) {
+            if (b->preupload[i].upload_start)
+                cudaEventDestroy(b->preupload[i].upload_start);
+            if (b->preupload[i].upload_ready)
+                cudaEventDestroy(b->preupload[i].upload_ready);
+        }
+        if (b->preupload_stream) cudaStreamDestroy(b->preupload_stream);
+        reset_cached_gl_resource(&b->gl_r16_resource, 1);
+        free_retained_device_outputs(b);
+        free_clip_buffers(b);
+        free_lut_buffers(b);
+        if (b->ev_start)        cudaEventDestroy(b->ev_start);
+        if (b->ev_after_up)     cudaEventDestroy(b->ev_after_up);
+        if (b->ev_after_kernel) cudaEventDestroy(b->ev_after_kernel);
+        if (b->ev_after_dl)     cudaEventDestroy(b->ev_after_dl);
+        if (b->recon_stream)    cudaStreamDestroy(b->recon_stream);
     }
-    if (b->preupload_stream) cudaStreamDestroy(b->preupload_stream);
     if (b->preupload_lock_initialized) {
         DeleteCriticalSection(&b->preupload_lock);
         b->preupload_lock_initialized = 0;
     }
-    reset_cached_gl_resource(&b->gl_r16_resource, 1);
-    free_retained_device_outputs(b);
-    free_clip_buffers(b);
-    free_lut_buffers(b);
-    if (b->ev_start)        cudaEventDestroy(b->ev_start);
-    if (b->ev_after_up)     cudaEventDestroy(b->ev_after_up);
-    if (b->ev_after_kernel) cudaEventDestroy(b->ev_after_kernel);
-    if (b->ev_after_dl)     cudaEventDestroy(b->ev_after_dl);
-    if (b->recon_stream)    cudaStreamDestroy(b->recon_stream);
     free(b);
     igpu_lt::teardown("destroy");
 }
@@ -1951,6 +1959,7 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
      * k_border_toprows reads row 4, k_border_botrows row H-6, k_border_cols column W-5), before
      * any state changes. 33 x 1 used to pass here and k_border_toprows read raw32[66] of 33 cells. */
     if (clip->width < IGPU_RECON_MIN_WIDTH || clip->height < IGPU_RECON_MIN_HEIGHT) return -1;
+    if (b->recon_drain_broken) return -3;
 
     CK(cudaSetDevice(b->device));
     igpu_lt::FrameScope lt_frame(clip->width, clip->height);
@@ -1967,7 +1976,12 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
         igpu_lt::SyncScope lt_free("set_clip:free_buffers");
         b->have_clip = 0;
         if (b->recon_stream) {
-            (void)IGPU_LT_SYNC_CALL("set_clip:stream_sync", cudaStreamSynchronize(b->recon_stream));
+            const cudaError_t sync_rc =
+                IGPU_LT_SYNC_CALL("set_clip:stream_sync", cudaStreamSynchronize(b->recon_stream));
+            if (sync_rc != cudaSuccess) {
+                b->recon_drain_broken = true;
+                CK(sync_rc);
+            }
         }
         reset_preupload_slots(b, 1);
         free_retained_device_outputs(b);
@@ -2042,11 +2056,12 @@ IGPU_API
 int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts)
 {
     if (!b || !luts) return -1;
+    if (b->recon_drain_broken) return -3;
     CK(cudaSetDevice(b->device));
     /* Drain b->recon_stream on both success and partial-failure returns so
      * caller-owned host LUT buffers are never read after set_luts returns. */
     igpu_lt::SyncScope lt_luts("set_luts:upload");
-    ReconStreamDrainGuard drain_guard(b->recon_stream, "set_luts:drain_sync");
+    ReconStreamDrainGuard drain_guard(b->recon_stream, "set_luts:drain_sync", &b->recon_drain_broken);
 
     /* allocate LUT buffers if not already present. DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3
      * (sibling): lut_allocated_bytes is re-derived from the live buffers after EVERY allocation,
@@ -2159,6 +2174,7 @@ int igpu_recon_preupload_frame(igpu_recon_backend* b,
                                int submitted_while_prior_run_active)
 {
     if (!b || !in_bayer14 || !b->have_clip) return -1;
+    if (b->recon_drain_broken) return -3;
     const size_t expected_bytes =
         (size_t)b->width * (size_t)b->height * sizeof(uint16_t);
     if (input_bytes != expected_bytes) return -1;
@@ -2326,6 +2342,7 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
     const int amaze_frame_ready = b->amaze_frame_ready;
     b->amaze_frame_ready = 0;
     if (!frame || !in_bayer14) return -1;
+    if (b->recon_drain_broken) return -3;
     if (!b->have_clip || !b->have_luts) {
         fprintf(stderr, "[igpu_recon_cuda] run() before set_clip/set_luts\n");
         return -1;
@@ -2428,7 +2445,7 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
     PreuploadSlotReleaseGuard preupload_release_guard(
         b, &preupload_slot_index, allow_preupload, &error_drain_succeeded);
     ReconStreamDrainGuard drain_guard(
-        b->recon_stream, "run:error_drain_sync", &error_drain_succeeded);
+        b->recon_stream, "run:error_drain_sync", &b->recon_drain_broken, &error_drain_succeeded);
     drain_guard.arm();
 
     /* scratch buffers that the recon pre-zeroes */
@@ -2805,6 +2822,7 @@ int igpu_recon_retain_last_device_output(igpu_recon_backend* b,
         !b->d_out || !b->have_clip) {
         return -1;
     }
+    if (b->recon_drain_broken) return -3;
     CK(cudaSetDevice(b->device));
 
     int slot = -1;
@@ -2837,6 +2855,8 @@ int igpu_recon_retain_last_device_output(igpu_recon_backend* b,
         b->retained_device_output_allocated_bytes += (uint64_t)bytes;
     }
 
+    ReconStreamDrainGuard drain_guard(b->recon_stream, "retain:error_drain_sync", &b->recon_drain_broken);
+    drain_guard.arm();
     CK(cudaMemcpyAsync(b->retained_device_output[slot],
                        b->d_out,
                        bytes,
@@ -2847,6 +2867,7 @@ int igpu_recon_retain_last_device_output(igpu_recon_backend* b,
      * capture and compare) is cudaStreamNonBlocking, so none of them is ordered after it. The copy is host-complete
      * before the pointer is handed out. */
     CK(IGPU_LT_SYNC_CALL("retain:d2d_sync", cudaStreamSynchronize(b->recon_stream)));
+    drain_guard.disarm();
     uint64_t next = b->next_retained_device_output_token++;
     if (next == 0) {
         next = b->next_retained_device_output_token++;
@@ -2883,6 +2904,7 @@ int igpu_recon_copy_last_device_output_to_gl_texture(igpu_recon_backend* b,
     if (!b || !b->d_out || !b->have_clip || gl_texture == 0) {
         return -1;
     }
+    if (b->recon_drain_broken) return -3;
     CK(cudaSetDevice(b->device));
     return copy_bayer16_to_gl_r16_texture(b, gl_texture);
 }
@@ -2936,6 +2958,7 @@ int igpu_recon_set_amaze_frame(igpu_recon_backend* b, const igpu_recon_amaze_fra
     b->amaze_frame_ready = 0;
     if (!frame || !b->have_clip || !frame->red || !frame->green || !frame->blue ||
         !frame->squeezed || !frame->fullres_mask) return -1;
+    if (b->recon_drain_broken) return -3;
     const int W = b->width, H = b->height;
     /* r5 (sol r4 B2): the AMaZE floor (igpu_recon.h), the app prepare's 33 x 33, before any upload. */
     if (W < IGPU_RECON_AMAZE_MIN_DIM || H < IGPU_RECON_AMAZE_MIN_DIM) return -1;
@@ -2995,7 +3018,7 @@ int igpu_recon_set_amaze_frame(igpu_recon_backend* b, const igpu_recon_amaze_fra
     }
     /* Drain b->recon_stream on both success and partial-failure exits so
      * caller-owned host plane/mask buffers are free as soon as this returns. */
-    ReconStreamDrainGuard drain_guard(b->recon_stream, "set_amaze_frame:drain_sync");
+    ReconStreamDrainGuard drain_guard(b->recon_stream, "set_amaze_frame:drain_sync", &b->recon_drain_broken);
     drain_guard.arm();
     CK(cudaMemcpyAsync(b->d_amaze_red,   frame->red,   cells*sizeof(float), cudaMemcpyHostToDevice, b->recon_stream));
     CK(cudaMemcpyAsync(b->d_amaze_green, frame->green, cells*sizeof(float), cudaMemcpyHostToDevice, b->recon_stream));

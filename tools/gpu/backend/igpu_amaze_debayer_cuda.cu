@@ -1094,9 +1094,23 @@ void free_live_offload_slots(igpu_amaze_debayer_backend * backend)
     backend->liveTileJoinEvents.clear();
 }
 
+bool live_buffers_quarantined(const igpu_amaze_debayer_backend * backend)
+{
+    if (!backend) return false;
+    if (backend->liveInlineDrainBroken) return true;
+    for (int slot = 0; slot < IGPU_AMAZE_OFFLOAD_SLOTS; ++slot)
+    {
+        if (backend->liveSlotCopyFenceBroken[slot] || backend->liveSlotLaunchFenceBroken[slot])
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void free_live_compute_buffers(igpu_amaze_debayer_backend * backend)
 {
-    if (!backend) return;
+    if (!backend || live_buffers_quarantined(backend)) return;
     free_live_offload_slots(backend);
     cudaFree(backend->liveReconBayer16);
     cudaFree(backend->liveRawFloat);
@@ -1136,7 +1150,7 @@ void free_live_compute_buffers(igpu_amaze_debayer_backend * backend)
 
 void free_live_texture_buffers(igpu_amaze_debayer_backend * backend)
 {
-    if (!backend) return;
+    if (!backend || live_buffers_quarantined(backend)) return;
     reset_live_gl_resources(backend);
     free_live_compute_buffers(backend);
 }
@@ -3322,6 +3336,7 @@ extern "C" int igpu_amaze_debayer_set_reduced_hnyquist(igpu_amaze_debayer_backen
 extern "C" int igpu_amaze_debayer_reset_live_gl_texture_resources(igpu_amaze_debayer_backend * backend)
 {
     if (!backend) return -1;
+    if (live_buffers_quarantined(backend)) return -3;
     reset_live_gl_resources(backend);
     return 0;
 }
