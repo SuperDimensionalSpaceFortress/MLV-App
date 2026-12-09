@@ -57,10 +57,12 @@ typedef struct
 /* Query frameIndex's validated per-frame BaselineExposure and AsShotNeutral
  * from an opened CinemaDNG sequence. Read-only on video pixels/headers (thread-safe).
  * fitWbMode:
- *   0 = raw tags only (skip 161k-candidate WB fit completely; used by DNG re-export)
- *   1 = fit WB controls ONLY when has_as_shot_neutral && wb_differs_from_frame0
- *       (fast render/preview path; caches frame 0's WB fit once per sequence)
- *   2 = always populate wb_temperature/wb_tint (using cached frame-0 fit when matching)
+ *   0 = raw tags only (skip WB fit completely; used by DNG re-export)
+ *   1 = fit WB controls whenever the frame's effective neutral differs from frame 0
+ *       (including when frame 0 has AsShotNeutral and a later frame omits it,
+ *       yielding effective unity neutral {1.0, 1.0, 1.0}); caches results per frame
+ *       without eviction so seek/loop/lookahead never repeat fits
+ *   2 = always populate wb_temperature/wb_tint (using cached per-frame/frame-0 fit)
  * Returns 1 and populates *out on success; 0 otherwise. */
 int getMlvDngFrameGradeEx(const mlvObject_t * video,
                           uint64_t frameIndex,

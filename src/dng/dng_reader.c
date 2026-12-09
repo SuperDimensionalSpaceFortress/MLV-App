@@ -13,6 +13,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <limits.h>
+#include <pthread.h>
 
 #include "dng_tag_codes.h"
 #include "dng_tag_types.h"
@@ -957,15 +958,37 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
         return 1;
     }
 
+    pthread_mutex_t * wb_mtx = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if(!wb_mtx || pthread_mutex_init(wb_mtx, NULL) != 0)
+    {
+        free(wb_mtx);
+        for(uint32_t i = 0; i < count; i++) free(paths[i]);
+        free(paths);
+        return 1;
+    }
+
     seq->paths = paths;
     seq->count = count;
     seq->info  = info;
+    seq->wb_fit_mutex = wb_mtx;
     return 0;
 }
 
 void dng_sequence_free(dng_sequence_t * seq)
 {
     if(!seq) return;
+    if(seq->frame_wb_cache)
+    {
+        free(seq->frame_wb_cache);
+        seq->frame_wb_cache = NULL;
+    }
+    if(seq->wb_fit_mutex)
+    {
+        pthread_mutex_t * wb_mtx = (pthread_mutex_t *)seq->wb_fit_mutex;
+        pthread_mutex_destroy(wb_mtx);
+        free(wb_mtx);
+        seq->wb_fit_mutex = NULL;
+    }
     if(seq->paths)
     {
         for(uint32_t i = 0; i < seq->count; i++) free(seq->paths[i]);

@@ -316,6 +316,15 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     ASSERT_EQ(1, lastFastGrade.wb_controls_fitted);
     ASSERT_EQ(1, lastFastGrade.wb_differs_from_frame0);
     ASSERT_TRUE(lastFastGrade.wb_temperature > lastFastGrade.frame0_wb_temperature + 800);
+    // Verify coarse-to-fine fitter matches an independent direct call on the last frame's AsShotNeutral.
+    double lastNeutralDirect[3] = { 1.0, 1.0, 1.0 };
+    uint32_t lastGainsDirect[3] = { 1024u, 1024u, 1024u };
+    ASSERT_EQ(1, mlvDngDecodeAsShotNeutral(infoLast.as_shot_neutral, lastNeutralDirect, lastGainsDirect));
+    int expectedLastTemp = 0;
+    int expectedLastTint = 0;
+    ASSERT_EQ(1, processingWhiteBalanceControlsForAsShotNeutral(lastNeutralDirect, &expectedLastTemp, &expectedLastTint));
+    ASSERT_EQ(expectedLastTemp, lastFastGrade.wb_temperature);
+    ASSERT_EQ(expectedLastTint, lastFastGrade.wb_tint);
     uint64_t hitsAfterFirst = 0;
     uint64_t missesAfterFirst = 0;
     getMlvDngWbFitCacheStats(reopened, &hitsAfterFirst, &missesAfterFirst);
@@ -629,6 +638,20 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     ASSERT_EQ(1, edgeGrade.as_shot_neutral[0]);
     ASSERT_EQ(2048, edgeGrade.as_shot_neutral[1]);
     ASSERT_NEAR((1.0 / 50000.0) + (1.0 / 50001.0), edgeGrade.exposure_stops, 1e-12);
+    // r14 #2: Unrepresentable neutral (1/2048) fails processingWhiteBalanceControlsForAsShotNeutral ->
+    // MUST NOT mark wb_controls_fitted = 1 with bogus 6000K/0, and repeated query hits cached failure.
+    ASSERT_EQ(0, edgeGrade.wb_controls_fitted);
+    uint64_t edgeHits1 = 0, edgeMisses1 = 0;
+    getMlvDngWbFitCacheStats(edgeReopened, &edgeHits1, &edgeMisses1);
+    ASSERT_EQ(1u, edgeMisses1);
+    mlv_dng_frame_grade_t edgeGradeRepeat{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(edgeReopened, 0, 2, &edgeGradeRepeat));
+    ASSERT_EQ(0, edgeGradeRepeat.wb_controls_fitted);
+    uint64_t edgeHits2 = 0, edgeMisses2 = 0;
+    getMlvDngWbFitCacheStats(edgeReopened, &edgeHits2, &edgeMisses2);
+    ASSERT_EQ(edgeMisses1, edgeMisses2);
+    int rejTemp = -1, rejTint = -1;
+    ASSERT_EQ(0, processingWhiteBalanceControlsForAsShotNeutral(decodedNeutral, &rejTemp, &rejTint));
     std::vector<uint16_t> edgeBayer(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     ASSERT_EQ(0, getMlvRawFrameUint16(edgeReopened, 0, edgeBayer.data()));
     freeMlvObject(edgeReopened);
@@ -695,18 +718,39 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     ASSERT_TRUE(mixedProc != nullptr);
     setMlvProcessing(mixedSeq, mixedProc);
 
+    // r14 #2 & Minor #2: Compare frame 1's fitted outcome directly against an independent unity-neutral fit.
+    // Unity {1, 1, 1} is outside the Canon sensor WB locus (processingWhiteBalanceControlsForAsShotNeutral -> 0),
+    // so getMlvDngFrameGradeEx attempts the fit (caching the miss once) and accurately reports
+    // wb_controls_fitted == expectedUnityOk (0) instead of applying a bogus 6000K/0 fallback.
+    const double unityNeutral[3] = { 1.0, 1.0, 1.0 };
+    int expectedUnityTemp = 6000;
+    int expectedUnityTint = 0;
+    const int expectedUnityOk =
+        processingWhiteBalanceControlsForAsShotNeutral(unityNeutral, &expectedUnityTemp, &expectedUnityTint);
+
     mlv_dng_frame_grade_t g1Mode1{};
     mlv_dng_frame_grade_t g1Mode2{};
     ASSERT_EQ(1, getMlvDngFrameGradeEx(mixedSeq, 1, 1, &g1Mode1));
+    uint64_t mixHitsAfterFirst = 0, mixMissesAfterFirst = 0;
+    getMlvDngWbFitCacheStats(mixedSeq, &mixHitsAfterFirst, &mixMissesAfterFirst);
+    ASSERT_EQ(2u, mixMissesAfterFirst); // frame 0 + frame 1 both attempted (untagged frame 1 was NOT skipped!)
     ASSERT_EQ(1, getMlvDngFrameGradeEx(mixedSeq, 1, 2, &g1Mode2));
     ASSERT_EQ(0, g1Mode1.has_as_shot_neutral);
     ASSERT_EQ(1, g1Mode1.wb_differs_from_frame0);
-    ASSERT_EQ(1, g1Mode1.wb_controls_fitted);
-    ASSERT_EQ(1, g1Mode2.wb_controls_fitted);
+    ASSERT_EQ(expectedUnityOk, g1Mode1.wb_controls_fitted);
+    ASSERT_EQ(expectedUnityOk, g1Mode2.wb_controls_fitted);
     ASSERT_EQ(g1Mode1.wb_temperature, g1Mode2.wb_temperature);
     ASSERT_EQ(g1Mode1.wb_tint, g1Mode2.wb_tint);
-    ASSERT_TRUE(g1Mode1.wb_temperature != g1Mode1.frame0_wb_temperature
-             || g1Mode1.wb_tint != g1Mode1.frame0_wb_tint);
+    if (expectedUnityOk)
+    {
+        ASSERT_EQ(expectedUnityTemp, g1Mode1.wb_temperature);
+        ASSERT_EQ(expectedUnityTint, g1Mode1.wb_tint);
+    }
+    // Verify Tier-1 per-frame cache serves repeated frame-1 query with zero new misses.
+    uint64_t mixHitsAfterSecond = 0, mixMissesAfterSecond = 0;
+    getMlvDngWbFitCacheStats(mixedSeq, &mixHitsAfterSecond, &mixMissesAfterSecond);
+    ASSERT_EQ(mixMissesAfterFirst, mixMissesAfterSecond);
+    ASSERT_TRUE(mixHitsAfterSecond > mixHitsAfterFirst);
 
     // Re-exporting mixedSeq must preserve frame 0's AsShotNeutral and write unity AsShotNeutral on frame 1.
     const QString mixedReOut = QDir(tempDir.path()).filePath(QStringLiteral("mixed_reexport"));
