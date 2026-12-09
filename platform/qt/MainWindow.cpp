@@ -36345,7 +36345,7 @@ playback_info_label::Facts MainWindow::playbackInfoFacts( void )
     facts.clipFps = getMlvFramerate( m_pMlvObject );
     facts.playbackRate = getPlaybackFramerate();
     facts.dropFrame = ui->actionDropFrameMode->isChecked();
-    facts.dropCountKnown = m_dropFrameRun.armed;   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 (shown by the overlay only)
+    facts.dropCountKnown = m_dropFrameRun.armed;   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 (shown by both overlay and windowed twin)
     facts.droppedFrames = m_dropFrameRun.dropped;
     facts.dualIsoClip = llrpGetDualIsoValidity( m_pMlvObject ) != DISO_INVALID;
     // r1 adversary A2: with RAW corrections off llrawproc never runs, so the selected mode is not applied.
@@ -36441,23 +36441,31 @@ void MainWindow::updatePlaybackInfoLabel( bool forceWithdrawal )
     const bool twinVisible = m_pPlaybackInfoStatus && m_pPlaybackInfoStatus->isVisible();
     // r2 pass-2 A2: past the gate, a pending rate withdrawal is carried by this call's push, or there is nothing to withdraw.
     if( !m_lookLabelFullscreenShown && !twinVisible
-     && m_playbackInfoText.isEmpty() && m_lookLabelOverlayText.isEmpty() ) { m_playbackInfoRateWithdrawn = false; return; }
+     && m_playbackInfoText.isEmpty() && m_lookLabelOverlayText.isEmpty()
+     && m_playbackInfoStatusText.isEmpty() && m_playbackInfoLogKey.isEmpty() ) { m_playbackInfoRateWithdrawn = false; return; }
     // No clip loaded: no info at all.
     const bool clipLoaded = m_fileLoaded && m_pMlvObject;
     const playback_info_label::Facts facts = clipLoaded ? playbackInfoFacts() : playback_info_label::Facts();
     const QString overlay = ( clipLoaded && m_lookLabelFullscreenShown )
         ? playback_info_label::compose( facts, m_playbackInfoToggles, true ) : QString();
     const QString twin = clipLoaded ? playback_info_label::compose( facts, m_playbackInfoToggles, false ) : QString();
+    constexpr bool twinLogIncludeFps = false;
+    constexpr bool twinLogIncludeDroppedCount = false;
+    const QString twinLogKey = clipLoaded
+        ? playback_info_label::compose( facts, m_playbackInfoToggles, twinLogIncludeFps, twinLogIncludeDroppedCount )
+        : QString();
     const bool gpuWindow = GpuDisplayWindow::isActive();
     if( overlay == m_playbackInfoText && twin == m_playbackInfoStatusText && gpuWindow == m_lookLabelOverlayGpuWindow )
     {
         m_playbackInfoRateWithdrawn = false;
         return;
     }
-    // The twin carries every field but the rate, so a change it does not see is an fps-only change: never logged.
-    const bool nonFpsChange = twin != m_playbackInfoStatusText || gpuWindow != m_lookLabelOverlayGpuWindow;
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-WINDOWED-1: twin carries "DF on (N dropped)", while twinLogKey omits both
+    // fps and dropped count so playback_info_label.update logs only on structural non-fps/non-counter changes.
+    const bool nonFpsChange = twinLogKey != m_playbackInfoLogKey || gpuWindow != m_lookLabelOverlayGpuWindow;
     m_playbackInfoText = overlay;
     m_playbackInfoStatusText = twin;
+    m_playbackInfoLogKey = twinLogKey;
     if( m_pPlaybackInfoStatus && m_pPlaybackInfoStatus->text() != twin ) m_pPlaybackInfoStatus->setText( twin );
     pushLookLabelOverlay();
     m_playbackInfoRateWithdrawn = false;

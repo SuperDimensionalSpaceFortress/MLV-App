@@ -3200,9 +3200,9 @@ TEST(PlaybackInfoLabel, DfOffUnchanged)
     ASSERT_QSTR_EQ(QStringLiteral("DF off"), playback_info_label::dropFrameField(f, false));
 }
 
-// The status-bar twin carries no count: a twin change is a non-fps change in updatePlaybackInfoLabel (setText plus a
-// playback_info_label.update log line), which a count moving while playing would trigger up to 4 times a second.
-TEST(PlaybackInfoLabel, TwinHasNoCount)
+// PLAYBACK-INFO-DF-DROPPED-COUNT-WINDOWED-1: the status-bar twin carries "DF on (N dropped)" too, while the 4th-arg
+// log-diff key (includeDroppedCount=false) omits the count so updatePlaybackInfoLabel never spams playback_info_label.update.
+TEST(PlaybackInfoLabel, TwinShowsDroppedCountAndLogKeyOmitsIt)
 {
     playback_info_label::Facts f = ownerFacts();
     f.dropCountKnown = true;
@@ -3211,13 +3211,19 @@ TEST(PlaybackInfoLabel, TwinHasNoCount)
     {
         f.playing = playing != 0;
         const QString twin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
-        ASSERT_TRUE(twin.contains(QStringLiteral("\nDF on") + dot()));
-        ASSERT_FALSE(twin.contains(QStringLiteral("dropped")));
+        const QString logKey = playback_info_label::compose(f, playback_info_label::Toggles(), false, false);
+        ASSERT_TRUE(twin.contains(QStringLiteral("\nDF on (9 dropped)") + dot()));
+        ASSERT_FALSE(twin.contains(QStringLiteral(" fps")));
+        ASSERT_TRUE(logKey.contains(QStringLiteral("\nDF on") + dot()));
+        ASSERT_FALSE(logKey.contains(QStringLiteral("dropped")));
         f.droppedFrames = 10;
-        ASSERT_QSTR_EQ(twin, playback_info_label::compose(f, playback_info_label::Toggles(), false));
+        const QString twinNext = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+        ASSERT_TRUE(twinNext.contains(QStringLiteral("\nDF on (10 dropped)") + dot()));
+        ASSERT_QSTR_EQ(logKey, playback_info_label::compose(f, playback_info_label::Toggles(), false, false));
         f.droppedFrames = 9;
     }
     ASSERT_QSTR_EQ(QStringLiteral("DF on"), playback_info_label::dropFrameField(f, false));
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (9 dropped)"), playback_info_label::dropFrameField(f, true));
 }
 
 TEST(PlaybackInfoLabel, DfCountTickSkipped)
@@ -3420,9 +3426,9 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     // DfCountR2A1APresentedFrameWhoseCountGrewRelabelsThroughTheGate); no new relabel source while playing
     ASSERT_TRUE(source.contains(QStringLiteral("if( m_lookLabelFullscreenShown && m_playbackInfoToggles.fps ) m_playbackInfoInputsDirty = true;")));
 
-    // the policy: compose passes includeFps to the DF field, so the twin (includeFps false) carries no count
+    // the policy: compose takes includeDroppedCount (default true, so overlay and twin both show count; logKey passes false)
     const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
-    ASSERT_TRUE(policy.contains(QStringLiteral("if( toggles.fps ) lineB << dropFrameField( facts, includeFps );")));
+    ASSERT_TRUE(policy.contains(QStringLiteral("if( toggles.fps ) lineB << dropFrameField( facts, includeDroppedCount );")));
 
     // the header declares the member and the helper
     const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
@@ -3548,9 +3554,12 @@ TEST(PlaybackInfoLabel, DfCountR2A1APresentedFrameWhoseCountGrewRelabelsThroughT
     ASSERT_TRUE(toggles.fps);
     ASSERT_TRUE(playback_info_label::compose(before, toggles, true).contains(QStringLiteral("DF on (0 dropped)")));
     ASSERT_TRUE(playback_info_label::compose(after, toggles, true).contains(QStringLiteral("DF on (1 dropped)")));
-    // the twin stays count-free: the key's new fields relabel the overlay only
-    ASSERT_TRUE(playback_info_label::compose(before, toggles, false) == playback_info_label::compose(after, toggles, false));
-    ASSERT_FALSE(playback_info_label::compose(after, toggles, false).contains(QStringLiteral("dropped")));
+    // the twin grows (0 dropped) -> (1 dropped) too, while the log-diff key omits dropped so counter growth never spams logs
+    ASSERT_TRUE(playback_info_label::compose(before, toggles, false).contains(QStringLiteral("DF on (0 dropped)")));
+    ASSERT_TRUE(playback_info_label::compose(after, toggles, false).contains(QStringLiteral("DF on (1 dropped)")));
+    ASSERT_QSTR_EQ(playback_info_label::compose(before, toggles, false, false),
+                   playback_info_label::compose(after, toggles, false, false));
+    ASSERT_FALSE(playback_info_label::compose(after, toggles, false, false).contains(QStringLiteral("dropped")));
 
     // the relabel key (MainWindow.h) carries the run and compares it
     const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
@@ -4181,4 +4190,117 @@ TEST(PlaybackInfoLabel, DfCountR10A1SuppressedDuplicateDrawRepublishesTheCountWi
         QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus status, bool scopePerformanceCaveat )"));
     ASSERT_TRUE(refresh.contains(QStringLiteral("if( ui->actionPlay->isChecked() ) { m_playbackInfoInputsDirty = true; return; }")));
     ASSERT_TRUE(refresh.contains(QStringLiteral("inputs.droppedFrames = m_dropFrameRun.dropped;")));
+}
+
+// PLAYBACK-INFO-DF-DROPPED-COUNT-WINDOWED-1: windowed status-bar twin updates DF on (N dropped) at <=4 Hz via
+// flushPlaybackInfoIfDue while updatePlaybackInfoLabel keys playback_info_label.update on includeDroppedCount=false.
+TEST(PlaybackInfoLabel, DfCountWindowedTwinUpdatesWithZeroLogSpam)
+{
+    const playback_info_label::Toggles toggles;
+    playback_info_label::Facts base = ownerFacts();
+    base.playing = true;
+    base.dropFrame = true;
+    base.dropCountKnown = true;
+    base.droppedFrames = 0;
+
+    const QString twinZero = playback_info_label::compose(base, toggles, false);
+    const QString logKeyZero = playback_info_label::compose(base, toggles, false, false);
+    ASSERT_TRUE(twinZero.contains(QStringLiteral("DF on (0 dropped)")));
+    ASSERT_FALSE(twinZero.contains(QStringLiteral("fps")));
+    ASSERT_FALSE(logKeyZero.contains(QStringLiteral("dropped")));
+
+    playback_info_label::Facts movedCount = base;
+    movedCount.droppedFrames = 42;
+    const QString twinMoved = playback_info_label::compose(movedCount, toggles, false);
+    const QString logKeyMoved = playback_info_label::compose(movedCount, toggles, false, false);
+    ASSERT_TRUE(twinMoved.contains(QStringLiteral("DF on (42 dropped)")));
+    ASSERT_TRUE(twinZero != twinMoved);
+    ASSERT_QSTR_EQ(logKeyZero, logKeyMoved);
+
+    // Structural non-fps changes must still change logKey so playback_info_label.update keeps logging.
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.debayer = QStringLiteral("LMMSE");
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.requestedScale = 2;
+        changed.presentedScale = 2;
+        changed.presentedFrameScale = 2;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.dualIsoOn = false;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.dropFrame = false;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.gpuDisplay = !movedCount.gpuDisplay;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.processingBadge = QStringLiteral("CPU");
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.width = 1280;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+
+    // Source wiring checks for MainWindow.h and MainWindow.cpp.
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("QString m_playbackInfoLogKey;")));
+
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString update = functionBody(source, QStringLiteral("void MainWindow::updatePlaybackInfoLabel("));
+    ASSERT_FALSE(update.isEmpty());
+    // Codex K6 #1: hidden-twin early return must keep clearing m_playbackInfoStatusText & m_playbackInfoLogKey on clip close.
+    ASSERT_TRUE(update.contains(QStringLiteral(
+        "if( !m_lookLabelFullscreenShown && !twinVisible\n"
+        "     && m_playbackInfoText.isEmpty() && m_lookLabelOverlayText.isEmpty()\n"
+        "     && m_playbackInfoStatusText.isEmpty() && m_playbackInfoLogKey.isEmpty() ) { m_playbackInfoRateWithdrawn = false; return; }")));
+    ASSERT_TRUE(update.contains(QStringLiteral("const QString twin = clipLoaded ? playback_info_label::compose( facts, m_playbackInfoToggles, false ) : QString();")));
+    ASSERT_TRUE(update.contains(QStringLiteral("constexpr bool twinLogIncludeFps = false;")));
+    ASSERT_TRUE(update.contains(QStringLiteral("constexpr bool twinLogIncludeDroppedCount = false;")));
+    ASSERT_TRUE(update.contains(QStringLiteral("playback_info_label::compose( facts, m_playbackInfoToggles, twinLogIncludeFps, twinLogIncludeDroppedCount )")));
+    ASSERT_TRUE(update.contains(QStringLiteral(
+        "if( overlay == m_playbackInfoText && twin == m_playbackInfoStatusText && gpuWindow == m_lookLabelOverlayGpuWindow )")));
+    ASSERT_TRUE(update.contains(QStringLiteral("const bool nonFpsChange = twinLogKey != m_playbackInfoLogKey || gpuWindow != m_lookLabelOverlayGpuWindow;")));
+    ASSERT_TRUE(update.contains(QStringLiteral("m_playbackInfoLogKey = twinLogKey;")));
+    ASSERT_TRUE(update.contains(QStringLiteral("if( m_pPlaybackInfoStatus && m_pPlaybackInfoStatus->text() != twin ) m_pPlaybackInfoStatus->setText( twin );")));
+    const int logGuardAt = update.indexOf(QStringLiteral("if( nonFpsChange )"));
+    ASSERT_TRUE(logGuardAt >= 0);
+    const int blockOpenAt = update.indexOf(QLatin1Char('{'), logGuardAt);
+    ASSERT_TRUE(blockOpenAt > logGuardAt);
+    int braceDepth = 0;
+    int blockCloseAt = -1;
+    for (int i = blockOpenAt; i < update.size(); ++i)
+    {
+        if (update.at(i) == QLatin1Char('{')) ++braceDepth;
+        else if (update.at(i) == QLatin1Char('}') && --braceDepth == 0) { blockCloseAt = i; break; }
+    }
+    ASSERT_TRUE(blockCloseAt > blockOpenAt);
+    const QString logGuardBlock = update.mid(blockOpenAt, blockCloseAt - blockOpenAt + 1);
+    ASSERT_TRUE(logGuardBlock.contains(QStringLiteral("logInteractionEvent(")));
+    ASSERT_TRUE(logGuardBlock.contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(0, logGuardAt).contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(blockCloseAt + 1).contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(0, logGuardAt).contains(QStringLiteral("logInteractionEvent(")));
+    ASSERT_FALSE(update.mid(blockCloseAt + 1).contains(QStringLiteral("logInteractionEvent(")));
+
+    // Windowed status-bar label must not cap width with setMaximumWidth.
+    const int statusInitAt = source.indexOf(QStringLiteral("m_pPlaybackInfoStatus = new QLabel( statusBar() );"));
+    ASSERT_TRUE(statusInitAt >= 0);
+    const QString statusInit = source.mid(statusInitAt, 450);
+    ASSERT_TRUE(statusInit.contains(QStringLiteral("statusBar()->addPermanentWidget( m_pPlaybackInfoStatus );")));
+    ASSERT_FALSE(statusInit.contains(QStringLiteral("setMaximumWidth")));
 }
