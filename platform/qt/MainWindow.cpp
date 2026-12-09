@@ -21034,6 +21034,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         r.chromaSmoothValue,
                         r.chromaSmoothAutoApplied );
                     m_lastLookAssistSafetyFallback = true;
+                    m_lookAssistSafetyFallbackReceipts.insert( activeReceipt );
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
                     activeReceipt->setLookAssistGradeLanded( true );
@@ -21362,6 +21363,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         r.chromaSmoothValue,
                         r.chromaSmoothAutoApplied );
                     m_lastLookAssistSafetyFallback = true;
+                    m_lookAssistSafetyFallbackReceipts.insert( activeReceipt );
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
                     activeReceipt->setLookAssistGradeLanded( true );
@@ -21410,6 +21412,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     return;
                 }
 
+                m_lookAssistSafetyFallbackReceipts.remove( activeReceipt );
                 m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, false );
                 labelFollowsLanding();
                 activeReceipt->setLookAssistGradeLanded( true );
@@ -22492,6 +22495,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 .arg( m_lastLookAssistPostGreenArtifactMeanAxis, 0, 'f', 3 )
                 .arg( m_lastLookAssistPostVisibleGreenAxis, 0, 'f', 3 ) );
         m_lastLookAssistSafetyFallback = true;
+        m_lookAssistSafetyFallbackReceipts.insert( receipt );
         labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
         // The baseline sliders are back: the receipt must not keep naming the selected (Cinematic) flavor over them.
         m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );
@@ -22527,6 +22531,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     }
     dumpFinalPicture( receipt->exposure(), retreatKept ? QStringLiteral("retreat") : QStringLiteral("keep") );   // 793-F1
 
+    m_lookAssistSafetyFallbackReceipts.remove( receipt );
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
     receipt->setLookAssistGradeLanded( true );
@@ -22563,25 +22568,48 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             anchorKf.temperature = ui->horizontalSliderTemperature->value();
             anchorKf.tint = ui->horizontalSliderTint->value();
             LookAssistKeyframeCurve sampledCurve;
-            if( ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
-                                                              m_pProcessingObject,
-                                                              cutIn0,
-                                                              cutOut0,
-                                                              anchorKf,
-                                                              m_lastLookAssistWbBounds,
-                                                              colorDownscaleFactor,
-                                                              1,
-                                                              LookAssistDynamicConfig(),
-                                                              &sampledCurve )
-                && !sampledCurve.isEmpty() )
+            const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
+                                                                                 m_pProcessingObject,
+                                                                                 cutIn0,
+                                                                                 cutOut0,
+                                                                                 anchorKf,
+                                                                                 m_lastLookAssistWbBounds,
+                                                                                 colorDownscaleFactor,
+                                                                                 1,
+                                                                                 LookAssistDynamicConfig(),
+                                                                                 &sampledCurve )
+                                   && !sampledCurve.isEmpty();
+            export_receipt::DynamicPendingTrimDelta pendingTrim;
+            const auto pendingTrimIt = m_exportPendingDynamicTrims.find( receipt );
+            if( pendingTrimIt != m_exportPendingDynamicTrims.end() )
             {
-                const auto pendingTrimIt = m_exportPendingDynamicTrims.find( receipt );
-                if( pendingTrimIt != m_exportPendingDynamicTrims.end() && pendingTrimIt->active )
+                pendingTrim = *pendingTrimIt;
+                m_exportPendingDynamicTrims.erase( pendingTrimIt );
+            }
+            if( sampledOk )
+            {
+                if( pendingTrim.active )
                 {
-                    sampledCurve.applyManualOffset( pendingTrimIt->dExp, pendingTrimIt->dTemp, pendingTrimIt->dTint );
-                    m_exportPendingDynamicTrims.erase( pendingTrimIt );
+                    sampledCurve.applyManualOffset( pendingTrim.dExp, pendingTrim.dTemp, pendingTrim.dTint );
                 }
                 receipt->setLookAssistKeyframes( sampledCurve.serialize() );
+            }
+            if( pendingTrim.active && ( !sampledOk || !sampledCurve.isDynamic() ) )
+            {
+                export_receipt::applyDynamicPendingTrimToReceipt( receipt, pendingTrim );
+                if( m_pProcessingObject )
+                {
+                    processingSetExposureStops( m_pProcessingObject,
+                                                receipt_grade::exposureStops( receipt->exposure() ) );
+                    processingSetWhiteBalance( m_pProcessingObject,
+                                               receipt->temperature(),
+                                               receipt_grade::tint( receipt->tint() ) );
+                }
+                ++m_lookAssistProgrammaticSliderUpdateDepth;
+                ui->horizontalSliderExposure->setValue( receipt->exposure() );
+                ui->horizontalSliderTemperature->setValue( receipt->temperature() );
+                ui->horizontalSliderTint->setValue( receipt->tint() );
+                --m_lookAssistProgrammaticSliderUpdateDepth;
             }
             refreshActiveDynamicLookCurveFromReceipt( receipt );
         }
@@ -23210,11 +23238,15 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
             rowReceipt->lookAssistEnabled(),
             rowReceipt->lookAssistGradeLanded(),
             rowWasNeverLoaded );
+        const bool safetyFallbackLanded =
+            m_lookAssistFlavorOutcome.fellBack( rowReceipt )
+            || m_lookAssistSafetyFallbackReceipts.contains( rowReceipt );
         const bool freezeLookAssist = export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
             baseFreezeLookAssist,
             rowReceipt->lookAssistEnabled(),
             rowReceipt->lookAssistDynamic(),
-            rowReceipt->lookAssistKeyframes() );
+            rowReceipt->lookAssistKeyframes(),
+            safetyFallbackLanded );
         export_receipt::copyLookAssistAndRawLevelsForExport( receipt, rowReceipt, freezeLookAssist );
         if( !freezeLookAssist
          && rowReceipt == ACTIVE_RECEIPT
@@ -30202,9 +30234,10 @@ void MainWindow::exportHandler( void )
         m_lastLookAssistSafetyFallback = false;
         setSliders( m_exportQueue.first(), false );
         // LOOK-ASSIST-DYNAMIC-1: ensure Dynamic export jobs always have a populated curve before exporting,
-        // unless safety fallback just reverted the clip to baseline.
+        // unless the snapshot was already frozen (e.g. settled safety fallback) or safety fallback just reverted.
         if( m_exportQueue.first()->lookAssistEnabled()
          && m_exportQueue.first()->lookAssistDynamic()
+         && !m_exportQueue.first()->isExportSnapshot()
          && !m_lastLookAssistSafetyFallback
          && lookassist::canonicalizeLookAssistKeyframes( m_exportQueue.first()->lookAssistKeyframes() ).isEmpty()
          && m_pMlvObject
@@ -30237,25 +30270,48 @@ void MainWindow::exportHandler( void )
                 anchorKf.temperature = ui->horizontalSliderTemperature->value();
                 anchorKf.tint = ui->horizontalSliderTint->value();
                 lookassist::LookAssistKeyframeCurve exportCurve;
-                if( ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
-                                                                  m_pProcessingObject,
-                                                                  cutIn0,
-                                                                  cutOut0,
-                                                                  anchorKf,
-                                                                  m_lastLookAssistWbBounds,
-                                                                  ds,
-                                                                  1,
-                                                                  lookassist::LookAssistDynamicConfig(),
-                                                                  &exportCurve )
-                    && !exportCurve.isEmpty() )
+                const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
+                                                                                     m_pProcessingObject,
+                                                                                     cutIn0,
+                                                                                     cutOut0,
+                                                                                     anchorKf,
+                                                                                     m_lastLookAssistWbBounds,
+                                                                                     ds,
+                                                                                     1,
+                                                                                     lookassist::LookAssistDynamicConfig(),
+                                                                                     &exportCurve )
+                                       && !exportCurve.isEmpty();
+                export_receipt::DynamicPendingTrimDelta pendingTrim;
+                const auto pendingTrimIt = m_exportPendingDynamicTrims.find( m_exportQueue.first() );
+                if( pendingTrimIt != m_exportPendingDynamicTrims.end() )
                 {
-                    const auto pendingTrimIt = m_exportPendingDynamicTrims.find( m_exportQueue.first() );
-                    if( pendingTrimIt != m_exportPendingDynamicTrims.end() && pendingTrimIt->active )
+                    pendingTrim = *pendingTrimIt;
+                    m_exportPendingDynamicTrims.erase( pendingTrimIt );
+                }
+                if( sampledOk )
+                {
+                    if( pendingTrim.active )
                     {
-                        exportCurve.applyManualOffset( pendingTrimIt->dExp, pendingTrimIt->dTemp, pendingTrimIt->dTint );
-                        m_exportPendingDynamicTrims.erase( pendingTrimIt );
+                        exportCurve.applyManualOffset( pendingTrim.dExp, pendingTrim.dTemp, pendingTrim.dTint );
                     }
                     m_exportQueue.first()->setLookAssistKeyframes( exportCurve.serialize() );
+                }
+                if( pendingTrim.active && ( !sampledOk || !exportCurve.isDynamic() ) )
+                {
+                    export_receipt::applyDynamicPendingTrimToReceipt( m_exportQueue.first(), pendingTrim );
+                    if( m_pProcessingObject )
+                    {
+                        processingSetExposureStops( m_pProcessingObject,
+                                                    receipt_grade::exposureStops( m_exportQueue.first()->exposure() ) );
+                        processingSetWhiteBalance( m_pProcessingObject,
+                                                   m_exportQueue.first()->temperature(),
+                                                   receipt_grade::tint( m_exportQueue.first()->tint() ) );
+                    }
+                    ++m_lookAssistProgrammaticSliderUpdateDepth;
+                    ui->horizontalSliderExposure->setValue( m_exportQueue.first()->exposure() );
+                    ui->horizontalSliderTemperature->setValue( m_exportQueue.first()->temperature() );
+                    ui->horizontalSliderTint->setValue( m_exportQueue.first()->tint() );
+                    --m_lookAssistProgrammaticSliderUpdateDepth;
                 }
             }
         }
@@ -38090,6 +38146,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && checked );
     m_dynamicLookAssistSampler.cancel();
     clearDynamicPendingTrim();
+    m_lookAssistSafetyFallbackReceipts.remove( ACTIVE_RECEIPT );
     if( !checked )
     {
         m_activeDynamicLookCurve.keyframes.clear();

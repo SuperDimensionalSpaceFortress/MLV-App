@@ -419,4 +419,30 @@ TEST(LookAssistDynamicPipeline, SamplerQueuedCallbackBeforeStopAndJoinIsNoOp)
     // Drain the queued callback after stopAndJoin() + sampler destruction: MUST be a safe no-op.
     QCoreApplication::processEvents();
     ASSERT_EQ(0, callbackCount.load(std::memory_order_relaxed));
+
+    // r4 #1: receiver destroyed BEFORE stopAndJoin() while worker is active must synchronize
+    // with m_deliveryMutex via DirectConnection destroyed signal and never crash or deliver.
+    std::atomic<int> destroyedCallbackCount{ 0 };
+    DynamicLookAssistSampler sampler2;
+    {
+        QObject transientReceiver;
+        DynamicLookAssistSampler::Job job;
+        job.clipPath = clipPath;
+        job.receipt.setLookAssistEnabled(true);
+        job.receipt.setLookAssistDynamic(true);
+        job.receiptIdentity = &job.receipt;
+        job.cutIn0 = 0;
+        job.cutOut0 = 2;
+        job.anchorKeyframe = LookAssistKeyframe{ 0, 0, 5600, 0 };
+        job.config.sampleIntervalSeconds = 0.01;
+        job.downscaleFactor = 6;
+        sampler2.start(job, &transientReceiver, [&](const DynamicLookAssistSampler::Result &) {
+            destroyedCallbackCount.fetch_add(1, std::memory_order_relaxed);
+        });
+        // Destroy transientReceiver immediately while worker is running / delivering.
+    }
+    ASSERT_TRUE(sampler2.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(0, destroyedCallbackCount.load(std::memory_order_relaxed));
+    sampler2.stopAndJoin();
 }

@@ -36,17 +36,24 @@ inline bool shouldFreezeLookAssistForExport( bool lookAssistEnabled,
 }
 
 /*! LOOK-ASSIST-DYNAMIC-1: dynamic readiness gate layered over shouldFreezeLookAssistForExport.
- *  When Dynamic Look Assist is enabled but no valid curve has landed yet (e.g. background
+ *  When Dynamic Look Assist is enabled and no valid curve has landed yet (e.g. background
  *  sampling is still pending or never ran), do not freeze an empty curve so export runs
- *  synchronously and builds the dynamic curve before exporting frames. */
+ *  synchronously and builds the dynamic curve before exporting frames — UNLESS the receipt
+ *  already landed in a safety fallback (reverted to baseline), in which case Dynamic is
+ *  settled and the reverted baseline receipt should be frozen verbatim. */
 inline bool shouldFreezeLookAssistWithDynamicReadiness( bool baseFreezeLookAssist,
                                                         bool lookAssistEnabled,
                                                         bool lookAssistDynamic,
-                                                        const QString &lookAssistKeyframes )
+                                                        const QString &lookAssistKeyframes,
+                                                        bool safetyFallbackLanded = false )
 {
     if( !baseFreezeLookAssist )
     {
         return false;
+    }
+    if( safetyFallbackLanded )
+    {
+        return true;
     }
     if( lookAssistEnabled
      && lookAssistDynamic
@@ -80,6 +87,22 @@ inline DynamicPendingTrimDelta computeDynamicPendingTrimDelta( int currentExp,
     delta.dTint = currentTint - launchTint;
     delta.active = ( delta.dExp != 0 || delta.dTemp != 0 || delta.dTint != 0 );
     return delta;
+}
+
+/*! Applies a pending manual exposure/WB trim directly onto a receipt (clamped to slider
+ *  bounds) when a sampled Dynamic export curve has <= 1 keyframe (constant lighting or
+ *  1-frame cut) so FFmpeg, AVFoundation, and CinemaDNG exports preserve the trim. */
+inline void applyDynamicPendingTrimToReceipt( ReceiptSettings *receipt,
+                                              const DynamicPendingTrimDelta &trim )
+{
+    if( !receipt || !trim.active )
+    {
+        return;
+    }
+    const int baseTemp = ( receipt->temperature() < 0 ) ? 6000 : receipt->temperature();
+    receipt->setExposure( qBound( -400, receipt->exposure() + trim.dExp, 400 ) );
+    receipt->setTemperature( qBound( 2000, baseTemp + trim.dTemp, 10000 ) );
+    receipt->setTint( qBound( -100, receipt->tint() + trim.dTint, 100 ) );
 }
 
 /*! Copy-mask bits for the slider/setting groups owned by Look Assist during

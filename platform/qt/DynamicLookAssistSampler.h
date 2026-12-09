@@ -63,6 +63,7 @@ public:
     DynamicLookAssistSampler()
         : m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
         , m_stopped( std::make_shared<std::atomic<bool>>( false ) )
+        , m_deliveryMutex( std::make_shared<std::mutex>() )
     {
     }
 
@@ -92,7 +93,7 @@ public:
         m_stopped->store( true, std::memory_order_release );
         cancel();
         {
-            std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
+            std::lock_guard<std::mutex> deliveryLock( *m_deliveryMutex );
             m_acceptingDeliveries = false;
             if( m_receiverDestroyedConn )
             {
@@ -132,7 +133,7 @@ public:
             std::make_shared<std::atomic<bool>>( receiver != nullptr );
 
         {
-            std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
+            std::lock_guard<std::mutex> deliveryLock( *m_deliveryMutex );
             if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) )
             {
                 return gen;
@@ -145,14 +146,18 @@ public:
             if( receiver )
             {
                 auto genPtr = m_generation;
+                auto deliveryMutexPtr = m_deliveryMutex;
                 m_receiverDestroyedConn = QObject::connect(
                     receiver,
                     &QObject::destroyed,
-                    [genPtr, receiverAlive]()
+                    receiver,
+                    [deliveryMutexPtr, genPtr, receiverAlive]()
                     {
+                        std::lock_guard<std::mutex> lock( *deliveryMutexPtr );
                         receiverAlive->store( false, std::memory_order_release );
                         genPtr->fetch_add( 1, std::memory_order_acq_rel );
-                    } );
+                    },
+                    Qt::DirectConnection );
             }
         }
 
@@ -318,7 +323,7 @@ private:
     void deliver( const PendingTask &task, Result result )
     {
         if( !task.onComplete ) return;
-        std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
+        std::lock_guard<std::mutex> deliveryLock( *m_deliveryMutex );
         if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) ) return;
         if( m_generation->load( std::memory_order_acquire ) != task.job.generation ) return;
 
@@ -332,9 +337,13 @@ private:
             return;
         }
 
-        /* Capture ONLY value/shared_ptr handles (never `this`) so even a callback
-         * already queued on Qt's event loop before stopAndJoin() / cancel() / sampler
-         * destruction becomes a guaranteed no-op when the event loop later drains. */
+        /* Hold *m_deliveryMutex across both checking receiverAlive and posting via
+         * Qt::QueuedConnection (which only posts an event and never invokes
+         * synchronously, so no deadlock is possible). QObject::destroyed runs with
+         * Qt::DirectConnection and acquires *m_deliveryMutex before ~QObject finishes,
+         * preventing receiver teardown from racing invokeMethod submission. Capture
+         * ONLY value/shared_ptr handles (never `this`) so even a callback already
+         * queued before stopAndJoin() / cancel() / sampler destruction is a no-op. */
         QPointer<QObject> guard = task.receiverGuard;
         auto genPtr = m_generation;
         auto stoppedPtr = m_stopped;
@@ -383,7 +392,7 @@ private:
 
     std::shared_ptr<std::atomic<uint64_t>> m_generation;
     std::shared_ptr<std::atomic<bool>> m_stopped;
-    std::mutex m_deliveryMutex;
+    std::shared_ptr<std::mutex> m_deliveryMutex;
     bool m_acceptingDeliveries = true;
     QMetaObject::Connection m_receiverDestroyedConn;
     std::mutex m_mutex;

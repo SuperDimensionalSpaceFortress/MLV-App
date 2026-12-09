@@ -36,6 +36,7 @@
 #include "DynamicLookAssistSampler.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
+#include <QSet>
 #include "LookLabelPolicy.h"                        // look_label::LabelGrade member below (r16)
 #include "PlaybackInfoLabelPolicy.h"                // playback_info_label::Toggles member below
 #include "ViewerCursorSurfaces.h"                   // PLAYER-CURSOR-AUTOHIDE-1 viewer_idle members below
@@ -1286,6 +1287,7 @@ private:
     int m_dynamicPendingTrimLaunchTemp = 6000;
     int m_dynamicPendingTrimLaunchTint = 0;
     QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
+    QSet<const void *> m_lookAssistSafetyFallbackReceipts;
     void clearDynamicPendingTrim()
     {
         m_dynamicPendingTrimReceipt = nullptr;

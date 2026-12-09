@@ -464,6 +464,9 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
         true, true, true, QString()));
     ASSERT_FALSE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
         true, true, true, QStringLiteral("malformed")));
+    // r4 #3: Dynamic Look Assist that ALREADY reverted via safety fallback -> settled, freeze baseline verbatim!
+    ASSERT_TRUE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+        true, true, true, QString(), true));
     // Look Assist disabled -> stays frozen even if dynamic bit is set.
     ASSERT_TRUE(export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
         true, false, true, QString()));
@@ -501,8 +504,9 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("m_thread.join()")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("processingFreeClone( privateProc )")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("if( stoppedPtr->load( std::memory_order_acquire ) ) return;")));
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("Qt::DirectConnection")));
 
-    // Major #3: pending manual trim delta math + export wiring.
+    // Major #3 + r4 #2: pending manual trim delta math + <=1-keyframe direct receipt application (with bounds clamping).
     const export_receipt::DynamicPendingTrimDelta noTrim =
         export_receipt::computeDynamicPendingTrimDelta(40, 5600, -2, 40, 5600, -2);
     ASSERT_FALSE(noTrim.active);
@@ -522,9 +526,30 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_EQ(6550, sampledCurve.keyframes[1].temperature);
     ASSERT_EQ(9, sampledCurve.keyframes[1].tint);
 
-    // Blocker #2 + Majors #3, #4, #5 source pins in MainWindow.cpp.
+    // <= 1 keyframe (constant-lighting collapse or 1-frame cut): pending trim applies directly onto receipt & clamps.
+    ReceiptSettings singleKfReceipt;
+    singleKfReceipt.setExposure(380);
+    singleKfReceipt.setTemperature(9800);
+    singleKfReceipt.setTint(98);
+    export_receipt::applyDynamicPendingTrimToReceipt(&singleKfReceipt, trim);
+    ASSERT_EQ(400, singleKfReceipt.exposure());
+    ASSERT_EQ(10000, singleKfReceipt.temperature());
+    ASSERT_EQ(100, singleKfReceipt.tint());
+
+    ReceiptSettings defaultTempReceipt;
+    defaultTempReceipt.setExposure(20);
+    defaultTempReceipt.setTemperature(-1);
+    defaultTempReceipt.setTint(-5);
+    export_receipt::applyDynamicPendingTrimToReceipt(&defaultTempReceipt, trim);
+    ASSERT_EQ(55, defaultTempReceipt.exposure());
+    ASSERT_EQ(6350, defaultTempReceipt.temperature());
+    ASSERT_EQ(0, defaultTempReceipt.tint());
+
+    // Blocker #2 + Majors #3, #4, #5 + r4 source pins in MainWindow.cpp.
     ASSERT_TRUE(mwSource.contains(QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject )")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("m_exportPendingDynamicTrims")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("applyDynamicPendingTrimToReceipt")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_exportQueue.first()->isExportSnapshot()")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_lastLookAssistSafetyFallback")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("avfDynamicActive")));
 }
