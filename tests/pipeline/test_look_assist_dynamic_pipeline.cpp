@@ -3,15 +3,20 @@
 
 #include "../../platform/qt/DynamicLookAssistSampler.h"
 #include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
+#include "../../src/dng/dng_reader.h"
 #include "../../src/mlv_include.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
 #include <QObject>
+#include <QTemporaryDir>
 
 #include <atomic>
+#include <cstring>
 #include <cstdint>
 #include <vector>
 
@@ -188,4 +193,230 @@ TEST(LookAssistDynamicPipeline, HeadlessApplyPreservesSavedCurveAndCoversMasterF
 
     freeMlvObject(mlv);
     freeProcessingObject(proc);
+}
+
+TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    const uint32_t totalFrames = getMlvFrames(mlv);
+    ASSERT_TRUE(totalFrames >= 2u);
+    const uint32_t exportCount = totalFrames > 4u ? 4u : totalFrames;
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(mlv, proc);
+    disableMlvCaching(mlv);
+    setMlvCpuCores(mlv, 1);
+
+    LookAssistKeyframeCurve dynamicCurve;
+    dynamicCurve.keyframes = {
+        { 0, 0,   5000, -4 },
+        { static_cast<int>(exportCount - 1u), 150, 6800,  6 }
+    };
+    ASSERT_TRUE(dynamicCurve.isDynamic());
+
+    QTemporaryDir tempDir;
+    ASSERT_TRUE(tempDir.isValid());
+    const QString outDir = tempDir.path();
+    const QString clipBase = QStringLiteral("dyn_cdng_test");
+
+    const ProcessResult exportRes = CdngSequenceExport::exportCdngSequence(
+        mlv,
+        outDir,
+        clipBase,
+        CODEC_CDNG_LOSSLESS,
+        CODEC_CNDG_DEFAULT,
+        1,
+        exportCount,
+        1.0,
+        1.0,
+        false,
+        false,
+        nullptr,
+        true,
+        0,
+        nullptr,
+        nullptr,
+        &dynamicCurve);
+    ASSERT_TRUE(exportRes.success);
+    ASSERT_EQ(static_cast<int>(exportCount), exportRes.framesExported);
+
+    const QString seqDir = QDir(outDir).filePath(clipBase);
+    QStringList dngFiles = QDir(seqDir).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(static_cast<int>(exportCount), dngFiles.size());
+
+    // Confirm first and last frame actually carry distinct dynamic BaselineExposure & AsShotNeutral tags.
+    dng_frame_info_t info0{};
+    dng_frame_info_t infoLast{};
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(seqDir).filePath(dngFiles.first()).toLocal8Bit().constData(), &info0));
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(seqDir).filePath(dngFiles.last()).toLocal8Bit().constData(), &infoLast));
+    ASSERT_TRUE(info0.has_baseline_exposure && infoLast.has_baseline_exposure);
+    ASSERT_TRUE(info0.has_as_shot_neutral && infoLast.has_as_shot_neutral);
+    ASSERT_TRUE(std::memcmp(info0.baseline_exposure, infoLast.baseline_exposure, sizeof(info0.baseline_exposure)) != 0);
+    ASSERT_TRUE(std::memcmp(info0.as_shot_neutral, infoLast.as_shot_neutral, sizeof(info0.as_shot_neutral)) != 0);
+
+    // Sequence-frame compatibility must allow dynamic AsShotNeutral & BaselineExposure while staying strict on geometry/CFA/denominators.
+    ASSERT_TRUE(dng_reader_sequence_frame_compatible(&info0, &infoLast));
+    dng_frame_info_t badGeom = infoLast;
+    badGeom.width += 2;
+    ASSERT_FALSE(dng_reader_sequence_frame_compatible(&info0, &badGeom));
+    dng_frame_info_t badCfa = infoLast;
+    badCfa.cfa_pattern ^= 1u;
+    ASSERT_FALSE(dng_reader_sequence_frame_compatible(&info0, &badCfa));
+    dng_frame_info_t badDenom = infoLast;
+    badDenom.baseline_exposure[1] = 0;
+    ASSERT_FALSE(dng_reader_sequence_frame_compatible(&info0, &badDenom));
+
+    // Reopen the exported dynamic CinemaDNG folder via openDngFolderClip and decode EVERY frame cleanly!
+    mlvObject_t *reopened = initMlvObject();
+    ASSERT_TRUE(reopened != nullptr);
+    disableMlvCaching(reopened);
+    setMlvCpuCores(reopened, 1);
+    char errMsg[256] = { 0 };
+    QByteArray seqDirBytes = seqDir.toLocal8Bit();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(reopened, seqDirBytes.data(), MLV_OPEN_FULL, errMsg));
+    ASSERT_EQ(exportCount, getMlvFrames(reopened));
+
+    processingObject_t *reopenProc = initProcessingObject();
+    ASSERT_TRUE(reopenProc != nullptr);
+    setMlvProcessing(reopened, reopenProc);
+
+    const uint32_t w = getMlvWidth(reopened);
+    const uint32_t h = getMlvHeight(reopened);
+    ASSERT_TRUE(w > 0 && h > 0);
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    std::vector<uint8_t> rgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    for (uint32_t f = 0; f < exportCount; ++f)
+    {
+        std::fill(bayer.begin(), bayer.end(), 0);
+        ASSERT_EQ(0, getMlvRawFrameUint16(reopened, f, bayer.data()));
+        uint64_t bayerSum = 0;
+        for (uint16_t v : bayer) bayerSum += v;
+        ASSERT_TRUE(bayerSum > 0);
+
+        std::fill(rgb8.begin(), rgb8.end(), 0);
+        getMlvProcessedFrame8(reopened, f, rgb8.data(), 1);
+        uint64_t rgbSum = 0;
+        for (uint8_t v : rgb8) rgbSum += v;
+        ASSERT_TRUE(rgbSum > 0);
+    }
+
+    freeMlvObject(reopened);
+    processingFreeClone(reopenProc);
+    freeMlvObject(mlv);
+    processingFreeClone(proc);
+}
+
+TEST(LookAssistDynamicPipeline, RenderOverrideClonePreservesVignetteAndGradientMasks)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    processingObject_t *srcProc = initProcessingObject();
+    ASSERT_TRUE(srcProc != nullptr);
+    setMlvProcessing(mlv, srcProc);
+    disableMlvCaching(mlv);
+    setMlvCpuCores(mlv, 1);
+
+    const uint16_t w = static_cast<uint16_t>(getMlvWidth(mlv));
+    const uint16_t h = static_cast<uint16_t>(getMlvHeight(mlv));
+    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    ASSERT_TRUE(pixels > 0);
+
+    // Enable strong vignette and gradient masks on srcProc.
+    processingSetVignetteStrength(srcProc, -80);
+    processingSetVignetteMask(srcProc, w, h, 0.35f, 0.0f, 1.0f, 1.0f);
+    processingSetGradientEnable(srcProc, 1);
+    processingSetGradientExposure(srcProc, -2.0);
+    processingSetGradientMask(srcProc, w, h, 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
+
+    processingObject_t *overrideClone = processingCloneForRenderOverride(srcProc);
+    ASSERT_TRUE(overrideClone != nullptr);
+    ASSERT_TRUE(overrideClone->vignette_mask != nullptr);
+    ASSERT_TRUE(overrideClone->vignette_mask != srcProc->vignette_mask);
+    ASSERT_EQ(pixels, overrideClone->vignette_mask_pixels);
+    ASSERT_TRUE(overrideClone->vignette_end == overrideClone->vignette_mask + pixels);
+    ASSERT_EQ(0, std::memcmp(overrideClone->vignette_mask, srcProc->vignette_mask, pixels * sizeof(float)));
+
+    ASSERT_TRUE(overrideClone->gradient_mask != nullptr);
+    ASSERT_TRUE(overrideClone->gradient_mask != srcProc->gradient_mask);
+    ASSERT_EQ(pixels, overrideClone->gradient_mask_pixels);
+    ASSERT_EQ(0, std::memcmp(overrideClone->gradient_mask, srcProc->gradient_mask, pixels * sizeof(uint16_t)));
+
+    // Render with srcProc directly vs overrideClone under TLS override -> must be bit-for-bit identical!
+    std::vector<uint8_t> directFrame(pixels * 3u, 0);
+    std::vector<uint8_t> overrideFrame(pixels * 3u, 0);
+    getMlvProcessedFrame8(mlv, 0, directFrame.data(), 1);
+
+    processingObject_t *prev = mlvSetThreadLocalProcessingOverride(overrideClone);
+    getMlvProcessedFrame8(mlv, 0, overrideFrame.data(), 1);
+    mlvSetThreadLocalProcessingOverride(prev);
+    ASSERT_TRUE(directFrame == overrideFrame);
+
+    // Contrast with processingCloneForAnalysis (which intentionally strips masks): proves masks actually affected pixels.
+    processingObject_t *analysisClone = processingCloneForAnalysis(srcProc);
+    ASSERT_TRUE(analysisClone != nullptr);
+    ASSERT_TRUE(analysisClone->vignette_mask == nullptr);
+    ASSERT_TRUE(analysisClone->gradient_mask == nullptr);
+    std::vector<uint8_t> noMaskFrame(pixels * 3u, 0);
+    prev = mlvSetThreadLocalProcessingOverride(analysisClone);
+    getMlvProcessedFrame8(mlv, 0, noMaskFrame.data(), 1);
+    mlvSetThreadLocalProcessingOverride(prev);
+    ASSERT_TRUE(directFrame != noMaskFrame);
+
+    processingFreeClone(analysisClone);
+    processingFreeClone(overrideClone);
+    freeMlvObject(mlv);
+    processingFreeClone(srcProc);
+}
+
+TEST(LookAssistDynamicPipeline, SamplerQueuedCallbackBeforeStopAndJoinIsNoOp)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    std::atomic<int> callbackCount{ 0 };
+    QObject receiver;
+    {
+        DynamicLookAssistSampler sampler;
+        DynamicLookAssistSampler::Job job;
+        job.clipPath = clipPath;
+        job.receipt.setLookAssistEnabled(true);
+        job.receipt.setLookAssistDynamic(true);
+        job.receiptIdentity = &job.receipt;
+        job.cutIn0 = 0;
+        job.cutOut0 = 2;
+        job.anchorKeyframe = LookAssistKeyframe{ 0, 0, 5600, 0 };
+        job.config.sampleIntervalSeconds = 0.01;
+        job.downscaleFactor = 6;
+
+        sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &) {
+            callbackCount.fetch_add(1, std::memory_order_relaxed);
+        });
+        // Wait until the worker has finished and QUEUED its callback on Qt's event loop,
+        // WITHOUT calling processEvents().
+        ASSERT_TRUE(sampler.waitForIdle(30000));
+        // Now stop, join, and destroy the sampler BEFORE draining Qt's event loop!
+        sampler.stopAndJoin();
+    }
+    // Drain the queued callback after stopAndJoin() + sampler destruction: MUST be a safe no-op.
+    QCoreApplication::processEvents();
+    ASSERT_EQ(0, callbackCount.load(std::memory_order_relaxed));
 }

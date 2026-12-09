@@ -34,6 +34,8 @@
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "DynamicLookAssistSampler.h"
+#include "ExportReceiptClone.h"
+#include <QHash>
 #include "LookLabelPolicy.h"                        // look_label::LabelGrade member below (r16)
 #include "PlaybackInfoLabelPolicy.h"                // playback_info_label::Toggles member below
 #include "ViewerCursorSurfaces.h"                   // PLAYER-CURSOR-AUTOHIDE-1 viewer_idle members below
@@ -1279,6 +1281,18 @@ private:
     const void *m_activeDynamicLookReceipt = nullptr;
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     lookassist::LookAssistWhiteBalanceBounds m_lastLookAssistWbBounds;
+    const void *m_dynamicPendingTrimReceipt = nullptr;
+    int m_dynamicPendingTrimLaunchExp = 0;
+    int m_dynamicPendingTrimLaunchTemp = 6000;
+    int m_dynamicPendingTrimLaunchTint = 0;
+    QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
+    void clearDynamicPendingTrim()
+    {
+        m_dynamicPendingTrimReceipt = nullptr;
+        m_dynamicPendingTrimLaunchExp = 0;
+        m_dynamicPendingTrimLaunchTemp = 6000;
+        m_dynamicPendingTrimLaunchTint = 0;
+    }
     int m_lastSliderExposureValue = 0;
     int m_lastSliderTemperatureValue = 6000;
     int m_lastSliderTintValue = 0;

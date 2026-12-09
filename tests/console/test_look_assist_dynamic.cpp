@@ -499,4 +499,32 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_FALSE(samplerSource.contains(QStringLiteral("MLV_OPEN_PREVIEW")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("void stopAndJoin()")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("m_thread.join()")));
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("processingFreeClone( privateProc )")));
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("if( stoppedPtr->load( std::memory_order_acquire ) ) return;")));
+
+    // Major #3: pending manual trim delta math + export wiring.
+    const export_receipt::DynamicPendingTrimDelta noTrim =
+        export_receipt::computeDynamicPendingTrimDelta(40, 5600, -2, 40, 5600, -2);
+    ASSERT_FALSE(noTrim.active);
+    const export_receipt::DynamicPendingTrimDelta trim =
+        export_receipt::computeDynamicPendingTrimDelta(75, 5950, 3, 40, 5600, -2);
+    ASSERT_TRUE(trim.active);
+    ASSERT_EQ(35, trim.dExp);
+    ASSERT_EQ(350, trim.dTemp);
+    ASSERT_EQ(5, trim.dTint);
+    LookAssistKeyframeCurve sampledCurve;
+    sampledCurve.keyframes = { { 0, 40, 5600, -2 }, { 60, 120, 6200, 4 } };
+    sampledCurve.applyManualOffset(trim.dExp, trim.dTemp, trim.dTint);
+    ASSERT_EQ(75, sampledCurve.keyframes[0].exposure);
+    ASSERT_EQ(5950, sampledCurve.keyframes[0].temperature);
+    ASSERT_EQ(3, sampledCurve.keyframes[0].tint);
+    ASSERT_EQ(155, sampledCurve.keyframes[1].exposure);
+    ASSERT_EQ(6550, sampledCurve.keyframes[1].temperature);
+    ASSERT_EQ(9, sampledCurve.keyframes[1].tint);
+
+    // Blocker #2 + Majors #3, #4, #5 source pins in MainWindow.cpp.
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject )")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("m_exportPendingDynamicTrims")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_lastLookAssistSafetyFallback")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("avfDynamicActive")));
 }

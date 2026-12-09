@@ -5131,6 +5131,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     // PLAYBACK-STARTUP-WAIT-S1-WARM-RECON-DETERMINISM-1 r3 (U-02): the barrier above does not count a queued recon warm
     if( m_pRenderThread ) m_pRenderThread->detachClipBeforeFree();
     m_dynamicLookAssistSampler.cancel();
+    clearDynamicPendingTrim();
     m_dynamicGpuConfigCache.clear();
 
     logInteractionEvent(
@@ -15146,6 +15147,7 @@ void MainWindow::initGui( void )
 
     //Init Export Queue
     m_exportQueue.clear();
+    m_exportPendingDynamicTrims.clear();
 
     //TimeCode Label
     m_pTcLabel = new DoubleClickLabel( this );
@@ -17101,9 +17103,23 @@ void MainWindow::startExportAVFoundation(QString fileName)
     if( m_codecProfile == CODEC_H264 || m_codecProfile == CODEC_H265_8 ) imgBufferScaled8 = ( uint8_t* )malloc( width * height * 3 * sizeof( uint8_t ) );
     else imgBufferScaled = ( uint16_t* )malloc( width * height * 3 * sizeof( uint16_t ) );
 
+    lookassist::LookAssistKeyframeCurve avfDynamicCurve;
+    const bool avfDynamicActive =
+        m_exportQueue.first()->lookAssistEnabled()
+        && m_exportQueue.first()->lookAssistDynamic()
+        && lookassist::LookAssistKeyframeCurve::parse(
+               m_exportQueue.first()->lookAssistKeyframes(), &avfDynamicCurve )
+        && avfDynamicCurve.isDynamic();
+    ReceiptApplier::DynamicLookAssistFrameState avfDynamicState;
+
     //Encoder frames
     for( uint64_t frame = ( m_exportQueue.first()->cutIn() - 1 ); frame < m_exportQueue.first()->cutOut(); frame++ )
     {
+        if( avfDynamicActive )
+        {
+            ReceiptApplier::applyDynamicLookAssistForFrame(
+                avfDynamicCurve, m_pProcessingObject, static_cast<int>( frame ), &avfDynamicState );
+        }
         //Get&Encode
         if( m_codecProfile == CODEC_H264 || m_codecProfile == CODEC_H265_8 )
         {
@@ -21036,6 +21052,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lastLookAssistAutoWhiteBalanceSource = QStringLiteral("rejected-safety-fallback");
                     m_lastLookAssistAutoWhiteBalanceDecision = QStringLiteral("rejected-safety-fallback");
                     m_lastLookAssistChromaSmooth = toolButtonChromaSmoothCurrentIndex();
+                    m_dynamicLookAssistSampler.cancel();
+                    clearDynamicPendingTrim();
+                    m_activeDynamicLookCurve.keyframes.clear();
+                    m_activeDynamicLookReceipt = nullptr;
+                    activeReceipt->setLookAssistKeyframes( QString() );
+                    m_lastSliderExposureValue = ui->horizontalSliderExposure->value();
+                    m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
+                    m_lastSliderTintValue = ui->horizontalSliderTint->value();
                     logInteractionEvent(
                         QStringLiteral("look_assist.apply.safety_fallback"),
                         QStringLiteral("generation=%1 warning=%2 decision=%3 frame=%4 chroma_smooth=%5 chroma_auto=%6 green_ratio=%7 green_axis=%8 visible_green_axis=%9")
@@ -21361,6 +21385,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         QStringLiteral("rejected-safety-fallback");
                     m_lastLookAssistChromaSmooth = toolButtonChromaSmoothCurrentIndex();
                     m_lastLookAssistColorCastWarning = asyncSafetyWarning;
+                    m_dynamicLookAssistSampler.cancel();
+                    clearDynamicPendingTrim();
+                    m_activeDynamicLookCurve.keyframes.clear();
+                    m_activeDynamicLookReceipt = nullptr;
+                    activeReceipt->setLookAssistKeyframes( QString() );
+                    m_lastSliderExposureValue = ui->horizontalSliderExposure->value();
+                    m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
+                    m_lastSliderTintValue = ui->horizontalSliderTint->value();
                     logInteractionEvent(
                         QStringLiteral("look_assist.apply.safety_fallback"),
                         QStringLiteral("generation=%1 warning=%2 decision=%3 frame=%4 chroma_smooth=%5 chroma_auto=%6 green_ratio=%7 green_axis=%8 visible_green_axis=%9")
@@ -22481,6 +22513,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_lastLookAssistAutoWhiteBalanceDecision = QStringLiteral("rejected-safety-fallback");
         m_lastLookAssistChromaSmooth = toolButtonChromaSmoothCurrentIndex();
         m_dynamicLookAssistSampler.cancel();
+        clearDynamicPendingTrim();
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
         receipt->setLookAssistKeyframes( QString() );
@@ -22542,6 +22575,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                               &sampledCurve )
                 && !sampledCurve.isEmpty() )
             {
+                const auto pendingTrimIt = m_exportPendingDynamicTrims.find( receipt );
+                if( pendingTrimIt != m_exportPendingDynamicTrims.end() && pendingTrimIt->active )
+                {
+                    sampledCurve.applyManualOffset( pendingTrimIt->dExp, pendingTrimIt->dTemp, pendingTrimIt->dTint );
+                    m_exportPendingDynamicTrims.erase( pendingTrimIt );
+                }
                 receipt->setLookAssistKeyframes( sampledCurve.serialize() );
             }
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -23177,6 +23216,26 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
             rowReceipt->lookAssistDynamic(),
             rowReceipt->lookAssistKeyframes() );
         export_receipt::copyLookAssistAndRawLevelsForExport( receipt, rowReceipt, freezeLookAssist );
+        if( !freezeLookAssist
+         && rowReceipt == ACTIVE_RECEIPT
+         && rowReceipt->lookAssistEnabled()
+         && rowReceipt->lookAssistDynamic()
+         && lookassist::canonicalizeLookAssistKeyframes( rowReceipt->lookAssistKeyframes() ).isEmpty()
+         && m_dynamicPendingTrimReceipt == rowReceipt )
+        {
+            const export_receipt::DynamicPendingTrimDelta pendingTrim =
+                export_receipt::computeDynamicPendingTrimDelta(
+                    ui->horizontalSliderExposure->value(),
+                    ui->horizontalSliderTemperature->value(),
+                    ui->horizontalSliderTint->value(),
+                    m_dynamicPendingTrimLaunchExp,
+                    m_dynamicPendingTrimLaunchTemp,
+                    m_dynamicPendingTrimLaunchTint );
+            if( pendingTrim.active )
+            {
+                m_exportPendingDynamicTrims.insert( receipt, pendingTrim );
+            }
+        }
     }
 
     receipt->setTone( GET_RECEIPT( row )->tone() );
@@ -24337,7 +24396,7 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
         return nullptr;
     }
 
-    processingObject_t *rawClone = processingCloneForAnalysis( m_pProcessingObject );
+    processingObject_t *rawClone = processingCloneForRenderOverride( m_pProcessingObject );
     if( !rawClone )
     {
         return nullptr;
@@ -24444,6 +24503,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const int launchExp = job.anchorKeyframe.exposure;
     const int launchTemp = job.anchorKeyframe.temperature;
     const int launchTint = job.anchorKeyframe.tint;
+    m_dynamicPendingTrimReceipt = receipt;
+    m_dynamicPendingTrimLaunchExp = launchExp;
+    m_dynamicPendingTrimLaunchTemp = launchTemp;
+    m_dynamicPendingTrimLaunchTint = launchTint;
 
     m_dynamicLookAssistSampler.start(
         std::move( job ),
@@ -24458,6 +24521,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             if( !ACTIVE_RECEIPT->lookAssistEnabled() || !ACTIVE_RECEIPT->lookAssistDynamic() ) return;
             if( !receiptOwnedByLoadedClip( "look-assist-dynamic-apply" ) ) return;
 
+            clearDynamicPendingTrim();
             lookassist::LookAssistKeyframeCurve landedCurve = result.curve;
             // Preserve any manual exposure / WB trims made by the user while sampling was in flight.
             const int dExp = ui->horizontalSliderExposure->value() - launchExp;
@@ -30066,6 +30130,7 @@ void MainWindow::exportHandler( void )
         else if( !m_exportQueue.empty() ) //Only to avoid crashes
         {
             ReceiptSettings *receipt = m_exportQueue.takeFirst();
+            m_exportPendingDynamicTrims.remove( receipt );
             delete receipt;
         }
     }
@@ -30134,10 +30199,13 @@ void MainWindow::exportHandler( void )
         // r13 (adversary r12 31016339 A1): with its own switch -- the clone does not copy the row's.
         m_lookLabelAppliedCloneLookAssist = m_exportQueue.first()->lookAssistEnabled();
         //Set sliders to receipt
+        m_lastLookAssistSafetyFallback = false;
         setSliders( m_exportQueue.first(), false );
-        // LOOK-ASSIST-DYNAMIC-1: ensure Dynamic export jobs always have a populated curve before exporting.
+        // LOOK-ASSIST-DYNAMIC-1: ensure Dynamic export jobs always have a populated curve before exporting,
+        // unless safety fallback just reverted the clip to baseline.
         if( m_exportQueue.first()->lookAssistEnabled()
          && m_exportQueue.first()->lookAssistDynamic()
+         && !m_lastLookAssistSafetyFallback
          && lookassist::canonicalizeLookAssistKeyframes( m_exportQueue.first()->lookAssistKeyframes() ).isEmpty()
          && m_pMlvObject
          && m_pProcessingObject )
@@ -30181,6 +30249,12 @@ void MainWindow::exportHandler( void )
                                                                   &exportCurve )
                     && !exportCurve.isEmpty() )
                 {
+                    const auto pendingTrimIt = m_exportPendingDynamicTrims.find( m_exportQueue.first() );
+                    if( pendingTrimIt != m_exportPendingDynamicTrims.end() && pendingTrimIt->active )
+                    {
+                        exportCurve.applyManualOffset( pendingTrimIt->dExp, pendingTrimIt->dTemp, pendingTrimIt->dTint );
+                        m_exportPendingDynamicTrims.erase( pendingTrimIt );
+                    }
                     m_exportQueue.first()->setLookAssistKeyframes( exportCurve.serialize() );
                 }
             }
@@ -38015,6 +38089,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "toggle_off" );   // r15 (sol r14 B1): no-op when checked
     ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && checked );
     m_dynamicLookAssistSampler.cancel();
+    clearDynamicPendingTrim();
     if( !checked )
     {
         m_activeDynamicLookCurve.keyframes.clear();
@@ -38269,6 +38344,7 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         return;
 
     m_dynamicLookAssistSampler.cancel();
+    clearDynamicPendingTrim();
     ACTIVE_RECEIPT->setLookAssistDynamic( checked );
     logInteractionEvent(
         QStringLiteral("look_assist.dynamic.toggle"),
@@ -38715,6 +38791,7 @@ void MainWindow::exportAbort( void )
 {
     m_exportAbortPressed = true;
     m_exportQueue.clear();
+    m_exportPendingDynamicTrims.clear();
     resetExportOpenAbortRetries();
 }
 

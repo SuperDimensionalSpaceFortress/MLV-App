@@ -57,6 +57,31 @@ inline bool shouldFreezeLookAssistWithDynamicReadiness( bool baseFreezeLookAssis
     return true;
 }
 
+/*! Manual exposure/WB trim delta accumulated while Dynamic Look Assist sampling is
+ *  still in flight, so queuing export before the curve lands never drops user trims. */
+struct DynamicPendingTrimDelta
+{
+    int dExp = 0;
+    int dTemp = 0;
+    int dTint = 0;
+    bool active = false;
+};
+
+inline DynamicPendingTrimDelta computeDynamicPendingTrimDelta( int currentExp,
+                                                               int currentTemp,
+                                                               int currentTint,
+                                                               int launchExp,
+                                                               int launchTemp,
+                                                               int launchTint )
+{
+    DynamicPendingTrimDelta delta;
+    delta.dExp = currentExp - launchExp;
+    delta.dTemp = currentTemp - launchTemp;
+    delta.dTint = currentTint - launchTint;
+    delta.active = ( delta.dExp != 0 || delta.dTemp != 0 || delta.dTint != 0 );
+    return delta;
+}
+
 /*! Copy-mask bits for the slider/setting groups owned by Look Assist during
  *  receipt paste (MainWindow::replaceReceipt). */
 struct LookAssistPasteMask

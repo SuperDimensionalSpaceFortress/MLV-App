@@ -580,8 +580,8 @@ int dng_reader_strip_allocation_size(const dng_frame_info_t * info,
     return 1;
 }
 
-int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
-                                           const dng_frame_info_t * candidate)
+static int dng_reader_static_metadata_matches(const dng_frame_info_t * expected,
+                                              const dng_frame_info_t * candidate)
 {
     if(!expected || !candidate || !expected->valid || !candidate->valid) return 0;
     if(candidate->width != expected->width
@@ -594,14 +594,11 @@ int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
         || candidate->has_color_matrix2 != expected->has_color_matrix2
         || candidate->has_forward_matrix1 != expected->has_forward_matrix1
         || candidate->has_forward_matrix2 != expected->has_forward_matrix2
-        || candidate->has_as_shot_neutral != expected->has_as_shot_neutral
         || candidate->has_default_scale != expected->has_default_scale
         || candidate->has_frame_rate != expected->has_frame_rate
         || candidate->has_active_area != expected->has_active_area
         || candidate->has_default_crop_origin != expected->has_default_crop_origin
         || candidate->has_default_crop_size != expected->has_default_crop_size
-        || candidate->has_baseline_exposure != expected->has_baseline_exposure
-        || candidate->has_baseline_exposure_offset != expected->has_baseline_exposure_offset
         || candidate->has_iso != expected->has_iso
         || candidate->iso != expected->iso
         || strcmp(candidate->camera_model, expected->camera_model) != 0
@@ -622,9 +619,6 @@ int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
         && (!expected->has_forward_matrix2
             || memcmp(candidate->forward_matrix2, expected->forward_matrix2,
                       sizeof(expected->forward_matrix2)) == 0)
-        && (!expected->has_as_shot_neutral
-            || memcmp(candidate->as_shot_neutral, expected->as_shot_neutral,
-                      sizeof(expected->as_shot_neutral)) == 0)
         && (!expected->has_default_scale
             || memcmp(candidate->default_scale, expected->default_scale,
                       sizeof(expected->default_scale)) == 0)
@@ -636,7 +630,21 @@ int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
                       sizeof(expected->default_crop_origin)) == 0)
         && (!expected->has_default_crop_size
             || memcmp(candidate->default_crop_size, expected->default_crop_size,
-                      sizeof(expected->default_crop_size)) == 0)
+                      sizeof(expected->default_crop_size)) == 0);
+}
+
+int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
+                                           const dng_frame_info_t * candidate)
+{
+    if(!dng_reader_static_metadata_matches(expected, candidate)) return 0;
+    if(candidate->has_as_shot_neutral != expected->has_as_shot_neutral
+        || candidate->has_baseline_exposure != expected->has_baseline_exposure
+        || candidate->has_baseline_exposure_offset != expected->has_baseline_exposure_offset)
+        return 0;
+
+    return (!expected->has_as_shot_neutral
+            || memcmp(candidate->as_shot_neutral, expected->as_shot_neutral,
+                      sizeof(expected->as_shot_neutral)) == 0)
         && (!expected->has_baseline_exposure
             || memcmp(candidate->baseline_exposure, expected->baseline_exposure,
                       sizeof(expected->baseline_exposure)) == 0)
@@ -644,6 +652,31 @@ int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
             || memcmp(candidate->baseline_exposure_offset,
                       expected->baseline_exposure_offset,
                       sizeof(expected->baseline_exposure_offset)) == 0);
+}
+
+int dng_reader_sequence_frame_compatible(const dng_frame_info_t * expected,
+                                         const dng_frame_info_t * candidate)
+{
+    if(!dng_reader_static_metadata_matches(expected, candidate)) return 0;
+
+    /* Per the CinemaDNG spec, AsShotNeutral and BaselineExposure (and its
+     * offset) are legitimate per-frame dynamic tags (e.g. Dynamic Look Assist
+     * keyframed sequences). Validate rational denominators when present. */
+    if(candidate->has_as_shot_neutral)
+    {
+        for(int i = 0; i < 3; ++i)
+        {
+            if(candidate->as_shot_neutral[i * 2] <= 0
+                || candidate->as_shot_neutral[i * 2 + 1] <= 0)
+                return 0;
+        }
+    }
+    if(candidate->has_baseline_exposure && candidate->baseline_exposure[1] == 0)
+        return 0;
+    if(candidate->has_baseline_exposure_offset && candidate->baseline_exposure_offset[1] == 0)
+        return 0;
+
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -661,9 +694,10 @@ int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_
     dng_frame_info_t fi;
     if(dng_reader_parse_file(seq->paths[index], &fi) != 0) return 1;
 
-    /* Guard against geometry mismatch with the sequence -- the caller's buffer
-     * is sized for seq->info dimensions. */
-    if(!dng_reader_processing_metadata_matches(&seq->info, &fi)) return 1;
+    /* Guard against geometry / calibration mismatch with the sequence -- the
+     * caller's buffer is sized for seq->info dimensions, while dynamic per-frame
+     * AsShotNeutral and BaselineExposure tags are permitted. */
+    if(!dng_reader_sequence_frame_compatible(&seq->info, &fi)) return 1;
 
     FILE * f = fopen(seq->paths[index], "rb");
     if(!f) return 1;

@@ -141,6 +141,14 @@ int dng_reader_strip_allocation_size(const dng_frame_info_t * info,
 int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
                                            const dng_frame_info_t * candidate);
 
+/* Sequence-frame compatibility check used when reading per-frame Bayer data
+ * from a CinemaDNG folder (dng_sequence_get_bayer16). Keeps all geometry,
+ * bit-depth, CFA, black/white level, color-matrix, crop, scale, frame-rate,
+ * ISO, and camera checks strict while permitting per-frame AsShotNeutral and
+ * BaselineExposure / BaselineExposureOffset differences per the CinemaDNG spec. */
+int dng_reader_sequence_frame_compatible(const dng_frame_info_t * expected,
+                                         const dng_frame_info_t * candidate);
+
 #ifdef __cplusplus
 }
 #endif

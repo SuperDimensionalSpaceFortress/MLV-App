@@ -5454,9 +5454,12 @@ void setMlvProcessing(mlvObject_t * video, processingObject_t * processing)
         : NULL;
     if (vignette_mask) {
         video->processing->vignette_mask = vignette_mask;
+        video->processing->vignette_mask_pixels = processing_pixels;
     } else {
         free(video->processing->vignette_mask);
         video->processing->vignette_mask = NULL;
+        video->processing->vignette_end = NULL;
+        video->processing->vignette_mask_pixels = 0;
         video->processing->vignette_strength = 0;
     }
 
@@ -5468,9 +5471,11 @@ void setMlvProcessing(mlvObject_t * video, processingObject_t * processing)
         : NULL;
     if (gradient_mask) {
         video->processing->gradient_mask = gradient_mask;
+        video->processing->gradient_mask_pixels = processing_pixels;
     } else {
         free(video->processing->gradient_mask);
         video->processing->gradient_mask = NULL;
+        video->processing->gradient_mask_pixels = 0;
         video->processing->gradient_enable = 0;
     }
 

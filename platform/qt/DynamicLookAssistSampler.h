@@ -4,10 +4,12 @@
 /* LOOK-ASSIST-DYNAMIC-1: reusable background worker for Dynamic / Time-Keyframed
  * Look Assist sampling. Opens a private MLV_OPEN_FULL handle (with caching disabled
  * beforehand so all clip frames are accessible without spawning cache threads or
- * writing .MAPP files) and a private processingObject_t so live GUI playback and
- * rendering are never blocked or mutated. Uses monotonic generation cancellation,
- * explicit stopAndJoin() shutdown, and mutex-guarded QMetaObject delivery so no
- * callback can race receiver destruction. */
+ * writing .MAPP files) and a private processingObject_t (freed via processingFreeClone
+ * so transfer-function allocations never leak) so live GUI playback and rendering are
+ * never blocked or mutated. Uses shared monotonic generation + stopped flags checked
+ * both before QMetaObject::invokeMethod and inside the queued lambda, explicit
+ * stopAndJoin() shutdown, and QObject::destroyed cancellation so callbacks queued
+ * before stop/cancel or receiver teardown become guaranteed no-ops. */
 
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
@@ -26,6 +28,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -57,7 +60,11 @@ public:
 
     using CompletionCallback = std::function<void( const Result & )>;
 
-    DynamicLookAssistSampler() = default;
+    DynamicLookAssistSampler()
+        : m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
+        , m_stopped( std::make_shared<std::atomic<bool>>( false ) )
+    {
+    }
 
     ~DynamicLookAssistSampler()
     {
@@ -69,22 +76,29 @@ public:
 
     uint64_t generation() const
     {
-        return m_generation.load( std::memory_order_acquire );
+        return m_generation->load( std::memory_order_acquire );
     }
 
     uint64_t cancel()
     {
-        return m_generation.fetch_add( 1, std::memory_order_acq_rel ) + 1;
+        return m_generation->fetch_add( 1, std::memory_order_acq_rel ) + 1;
     }
 
-    /* Stops the worker thread cleanly, cancels any in-flight sampling, blocks any
-     * further callback deliveries, and joins the worker thread. Idempotent. */
+    /* Stops the worker thread cleanly, cancels any in-flight sampling and any
+     * already-queued event-loop callbacks, blocks further deliveries, and joins
+     * the worker thread. Idempotent. */
     void stopAndJoin()
     {
+        m_stopped->store( true, std::memory_order_release );
         cancel();
         {
             std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
             m_acceptingDeliveries = false;
+            if( m_receiverDestroyedConn )
+            {
+                QObject::disconnect( m_receiverDestroyedConn );
+                m_receiverDestroyedConn = QMetaObject::Connection();
+            }
         }
         {
             std::lock_guard<std::mutex> lock( m_mutex );
@@ -114,11 +128,31 @@ public:
         const uint64_t gen = cancel();
         job.generation = gen;
 
+        std::shared_ptr<std::atomic<bool>> receiverAlive =
+            std::make_shared<std::atomic<bool>>( receiver != nullptr );
+
         {
             std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
-            if( !m_acceptingDeliveries )
+            if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) )
             {
                 return gen;
+            }
+            if( m_receiverDestroyedConn )
+            {
+                QObject::disconnect( m_receiverDestroyedConn );
+                m_receiverDestroyedConn = QMetaObject::Connection();
+            }
+            if( receiver )
+            {
+                auto genPtr = m_generation;
+                m_receiverDestroyedConn = QObject::connect(
+                    receiver,
+                    &QObject::destroyed,
+                    [genPtr, receiverAlive]()
+                    {
+                        receiverAlive->store( false, std::memory_order_release );
+                        genPtr->fetch_add( 1, std::memory_order_acq_rel );
+                    } );
             }
         }
 
@@ -136,6 +170,7 @@ public:
                 std::move( job ),
                 receiver,
                 QPointer<QObject>( receiver ),
+                std::move( receiverAlive ),
                 std::move( onComplete )
             };
             m_hasPending = true;
@@ -188,6 +223,7 @@ private:
         Job job;
         QObject *rawReceiver = nullptr;
         QPointer<QObject> receiverGuard;
+        std::shared_ptr<std::atomic<bool>> receiverAlive;
         CompletionCallback onComplete;
     };
 
@@ -195,7 +231,10 @@ private:
     {
         auto isCancelled = [this, &task]() -> bool
         {
-            return m_generation.load( std::memory_order_acquire ) != task.job.generation;
+            return m_stopped->load( std::memory_order_acquire )
+                || m_generation->load( std::memory_order_acquire ) != task.job.generation
+                || ( task.rawReceiver && task.receiverAlive
+                     && !task.receiverAlive->load( std::memory_order_acquire ) );
         };
 
         Result result;
@@ -266,7 +305,9 @@ private:
         }
 
         freeMlvObject( privateMlv );
-        freeProcessingObject( privateProc );
+        /* Use processingFreeClone to ensure transfer-function strings and compiled
+         * expressions are released cleanly along with the processor buffers. */
+        processingFreeClone( privateProc );
 
         if( !result.cancelled && !isCancelled() )
         {
@@ -278,26 +319,37 @@ private:
     {
         if( !task.onComplete ) return;
         std::lock_guard<std::mutex> deliveryLock( m_deliveryMutex );
-        if( !m_acceptingDeliveries ) return;
-        if( m_generation.load( std::memory_order_acquire ) != task.job.generation ) return;
+        if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) ) return;
+        if( m_generation->load( std::memory_order_acquire ) != task.job.generation ) return;
 
         if( !task.rawReceiver )
         {
             task.onComplete( result );
             return;
         }
+        if( task.receiverAlive && !task.receiverAlive->load( std::memory_order_acquire ) )
+        {
+            return;
+        }
 
-        /* stopAndJoin() flips m_acceptingDeliveries under m_deliveryMutex and joins
-         * m_thread before the owning QObject is destroyed, so task.rawReceiver is
-         * guaranteed alive during invokeMethod submission; receiverGuard additionally
-         * guards against queued execution after later receiver teardown. */
+        /* Capture ONLY value/shared_ptr handles (never `this`) so even a callback
+         * already queued on Qt's event loop before stopAndJoin() / cancel() / sampler
+         * destruction becomes a guaranteed no-op when the event loop later drains. */
         QPointer<QObject> guard = task.receiverGuard;
+        auto genPtr = m_generation;
+        auto stoppedPtr = m_stopped;
+        auto alivePtr = task.receiverAlive;
+        const uint64_t expectedGen = task.job.generation;
         CompletionCallback cb = task.onComplete;
         QMetaObject::invokeMethod(
             task.rawReceiver,
-            [guard, cb = std::move( cb ), res = std::move( result )]()
+            [guard, genPtr, stoppedPtr, alivePtr, expectedGen, cb = std::move( cb ), res = std::move( result )]()
             {
-                if( guard ) cb( res );
+                if( !guard ) return;
+                if( alivePtr && !alivePtr->load( std::memory_order_acquire ) ) return;
+                if( stoppedPtr->load( std::memory_order_acquire ) ) return;
+                if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
+                cb( res );
             },
             Qt::QueuedConnection );
     }
@@ -329,9 +381,11 @@ private:
         }
     }
 
-    std::atomic<uint64_t> m_generation{ 0 };
+    std::shared_ptr<std::atomic<uint64_t>> m_generation;
+    std::shared_ptr<std::atomic<bool>> m_stopped;
     std::mutex m_deliveryMutex;
     bool m_acceptingDeliveries = true;
+    QMetaObject::Connection m_receiverDestroyedConn;
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::condition_variable m_idleCv;

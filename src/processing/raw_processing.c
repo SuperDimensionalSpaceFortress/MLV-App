@@ -5678,6 +5678,21 @@ void freeProcessingObject(processingObject_t * processing)
     free_image_buffer(processing->shadows_highlights.blur_image_half_in);
     free_image_buffer(processing->shadows_highlights.blur_image_half_out);
     denoise_2D_median_release(&processing->denoiser_context);
+    if (processing->transfer_function_string)
+    {
+        free(processing->transfer_function_string);
+        processing->transfer_function_string = NULL;
+    }
+    if (processing->transfer_function_string_formatted)
+    {
+        free(processing->transfer_function_string_formatted);
+        processing->transfer_function_string_formatted = NULL;
+    }
+    if (processing->transfer_function)
+    {
+        te_free(processing->transfer_function);
+        processing->transfer_function = NULL;
+    }
     free(processing);
 }
 
@@ -5920,8 +5935,10 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
     clone->shadows_highlights.blur_image_half_out = clone_blur_image_half_out;
     clone->shadows_highlights.quarter_blur_ready = 0;
     clone->gradient_mask = NULL;
+    clone->gradient_mask_pixels = 0;
     clone->vignette_mask = NULL;
     clone->vignette_end = NULL;
+    clone->vignette_mask_pixels = 0;
     clone->sharpen_mask_gray = NULL;
     clone->sharpen_mask_sobel_h = NULL;
     clone->sharpen_mask_sobel_v = NULL;
@@ -6027,6 +6044,62 @@ processingObject_t * processingCloneForAnalysis(const processingObject_t * src)
     }
 
     return NULL;
+}
+
+processingObject_t * processingCloneForRenderOverride(const processingObject_t * src)
+{
+    processingObject_t * clone = processingCloneForAnalysis(src);
+    if (!clone)
+    {
+        return NULL;
+    }
+
+    if (src->vignette_mask)
+    {
+        size_t vig_pixels = src->vignette_mask_pixels;
+        if (vig_pixels == 0 && src->vignette_end && src->vignette_end > src->vignette_mask)
+        {
+            vig_pixels = (size_t)(src->vignette_end - src->vignette_mask);
+        }
+        if (vig_pixels > 0 && vig_pixels <= SIZE_MAX / sizeof(float))
+        {
+            float * vig_copy = (float *)malloc(vig_pixels * sizeof(float));
+            if (!vig_copy)
+            {
+                processingFreeClone(clone);
+                return NULL;
+            }
+            memcpy(vig_copy, src->vignette_mask, vig_pixels * sizeof(float));
+            clone->vignette_mask = vig_copy;
+            clone->vignette_mask_pixels = vig_pixels;
+            if (src->vignette_end && src->vignette_end >= src->vignette_mask)
+            {
+                size_t end_offset = (size_t)(src->vignette_end - src->vignette_mask);
+                if (end_offset > vig_pixels) end_offset = vig_pixels;
+                clone->vignette_end = vig_copy + end_offset;
+            }
+            else
+            {
+                clone->vignette_end = vig_copy + vig_pixels;
+            }
+        }
+    }
+
+    if (src->gradient_mask && src->gradient_mask_pixels > 0
+        && src->gradient_mask_pixels <= SIZE_MAX / sizeof(uint16_t))
+    {
+        uint16_t * grad_copy = (uint16_t *)malloc(src->gradient_mask_pixels * sizeof(uint16_t));
+        if (!grad_copy)
+        {
+            processingFreeClone(clone);
+            return NULL;
+        }
+        memcpy(grad_copy, src->gradient_mask, src->gradient_mask_pixels * sizeof(uint16_t));
+        clone->gradient_mask = grad_copy;
+        clone->gradient_mask_pixels = src->gradient_mask_pixels;
+    }
+
+    return clone;
 }
 
 void processingFreeClone(processingObject_t * processing)
