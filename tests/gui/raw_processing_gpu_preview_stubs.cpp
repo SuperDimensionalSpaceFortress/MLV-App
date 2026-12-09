@@ -107,6 +107,11 @@ extern "C" int llrpGpuPlaybackReconResetGlTextureResources(void)
     return 0;
 }
 
+extern "C" int llrpGpuPlaybackReconDrainBroken(void)
+{
+    return 0;
+}
+
 extern "C" int llrpGpuPlaybackReconRunDeviceBayer16(
     const llrpGpuPlaybackReconState_t *,
     const uint16_t *,
