@@ -1902,21 +1902,76 @@ TEST(LookAssistFlavors, FilmAndAlexaHaveDistinctToneAndCurveProfilesAcrossEveryS
         ASSERT_TRUE( filmLines[0][0].y >= 0.009f );       // Film matte black lift
         ASSERT_TRUE( alexaLines[0][0].y <= 1e-4f );       // Alexa clean neutral black toe (zero matte fade)
         ASSERT_TRUE( alexaLines[0].back().y < filmLines[0].back().y );   // Alexa deeper highlight roll-off
+        // Alexa highlight shoulder above 0.18 is strictly concave and progressively softer (all slopes < 1.0, decreasing).
+        ASSERT_EQ( 6, static_cast<int>( alexaLines[0].size() ) );
+        double prevSlope = 10.0;
+        for( size_t k = 1; k + 1 < alexaLines[0].size(); ++k )
+        {
+            const double dx = static_cast<double>( alexaLines[0][k + 1].x ) - static_cast<double>( alexaLines[0][k].x );
+            const double dy = static_cast<double>( alexaLines[0][k + 1].y ) - static_cast<double>( alexaLines[0][k].y );
+            ASSERT_TRUE( dx > 0.0 && dy > 0.0 );
+            const double slope = dy / dx;
+            ASSERT_TRUE( slope < 1.0 );
+            ASSERT_TRUE( slope < prevSlope );
+            prevSlope = slope;
+        }
         // Film shadow split at 0.10: R < B (teal shadows); warm midtone at 0.48: R > B.
         ASSERT_TRUE( filmLines[1][1].y < filmLines[3][1].y );
         ASSERT_TRUE( filmLines[1][4].y > filmLines[3][4].y );
         // Alexa has no teal shadow tint: R >= B at every knot.
         for( size_t k = 0; k < alexaLines[1].size(); ++k )
             ASSERT_TRUE( alexaLines[1][k].y >= alexaLines[3][k].y - 1e-6f );
+    }
 
-        // Legacy pre-polish alexa-v1 receipts remain owned and cleanly restored on Look Assist off.
-        const QString legacyAlexa = lookAssistAlexaGradationCurveLegacyV1( sc.scene );
-        ASSERT_TRUE( legacyAlexa != lookAssistAlexaGradationCurve( sc.scene ) );
-        ASSERT_TRUE( lookAssistAlexaOwnsGradationCurve( legacyAlexa ) );
-        ASSERT_TRUE( lookAssistGradeOwnsGradationCurve( legacyAlexa ) );
-        ASSERT_FALSE( lookAssistFilmOwnsGradationCurve( legacyAlexa ) );
-        ASSERT_FALSE( lookAssistVision50dOwnsGradationCurve( legacyAlexa ) );
-        ASSERT_TRUE( lookAssistGradationCurveAfterFilmRestore( legacyAlexa, base ) == base );
+    // Legacy pre-polish alexa-v1 literals (Night s=0.70 and full-strength s=1.0) are still recognised by shape,
+    // restore a non-default baseline cleanly through the headless off path, and preserve any user edit.
+    const QString kLegacyAlexaNightLiteral = QStringLiteral(
+        "1e-05;0.007003;0.18;0.1772;0.45;0.4535;0.7;0.6916;0.88;0.8485;1;0.9615;"
+        "?1e-05;1e-05;0.35;0.3528;0.65;0.6549;1;1;"
+        "?1e-05;1e-05;0.35;0.3507;0.65;0.6507;1;1;"
+        "?1e-05;1e-05;0.35;0.3479;0.65;0.6472;1;1;" );
+    const QString kLegacyAlexaFullLiteral = QStringLiteral(
+        "1e-05;0.01;0.18;0.176;0.45;0.455;0.7;0.688;0.88;0.835;1;0.945;"
+        "?1e-05;1e-05;0.35;0.354;0.65;0.657;1;1;"
+        "?1e-05;1e-05;0.35;0.351;0.65;0.651;1;1;"
+        "?1e-05;1e-05;0.35;0.347;0.65;0.646;1;1;" );
+    const QString customBaseline = QStringLiteral(
+        "1e-05;1e-05;0.5;0.54;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;" );
+    ASSERT_TRUE( lookAssistAlexaGradationCurveLegacyV1( LookAssistScene::Night ) == kLegacyAlexaNightLiteral );
+    ASSERT_TRUE( lookAssistAlexaGradationCurveLegacyV1( LookAssistScene::Shade ) == kLegacyAlexaFullLiteral );
+    FlavorEnvGuard guard;
+    qunsetenv( "MLVAPP_LOOK_ASSIST_FLAVOR" );
+    for( const QString &legacyLiteral : { kLegacyAlexaNightLiteral, kLegacyAlexaFullLiteral } )
+    {
+        ASSERT_TRUE( lookAssistAlexaOwnsGradationCurve( legacyLiteral ) );
+        ASSERT_TRUE( lookAssistGradeOwnsGradationCurve( legacyLiteral ) );
+        ASSERT_FALSE( lookAssistFilmOwnsGradationCurve( legacyLiteral ) );
+        ASSERT_FALSE( lookAssistVision50dOwnsGradationCurve( legacyLiteral ) );
+        ASSERT_TRUE( lookAssistGradationCurveAfterFilmRestore( legacyLiteral, base ) == base );
+        ASSERT_TRUE( lookAssistGradationCurveAfterFilmRestore( legacyLiteral, customBaseline ) == customBaseline );
+
+        ReceiptSettings r;
+        r.setLookAssistEnabled( false );
+        r.setLookAssistFlavor( QStringLiteral("alexa") );
+        r.setGradationCurve( legacyLiteral );
+        r.setLookAssistBaselineGradationCurve( customBaseline );
+        ASSERT_FALSE( ReceiptApplier::applyHeadlessLookAssist( &r, nullptr, nullptr, 0 ) );
+        ASSERT_TRUE( r.gradationCurve() == customBaseline );
+        ASSERT_TRUE( r.lookAssistBaselineGradationCurve().isEmpty() );
+
+        QStringList lines = legacyLiteral.split( QLatin1Char('?') );
+        lines[0] = QStringLiteral("1e-05;0.01;0.18;0.176;0.45;0.49;0.7;0.688;0.88;0.835;1;0.945;");
+        const QString userEdited = lines.join( QLatin1Char('?') );
+        ASSERT_FALSE( lookAssistAlexaOwnsGradationCurve( userEdited ) );
+        ASSERT_FALSE( lookAssistGradeOwnsGradationCurve( userEdited ) );
+        ReceiptSettings editedReceipt;
+        editedReceipt.setLookAssistEnabled( false );
+        editedReceipt.setLookAssistFlavor( QStringLiteral("alexa") );
+        editedReceipt.setGradationCurve( userEdited );
+        editedReceipt.setLookAssistBaselineGradationCurve( customBaseline );
+        ASSERT_FALSE( ReceiptApplier::applyHeadlessLookAssist( &editedReceipt, nullptr, nullptr, 0 ) );
+        ASSERT_TRUE( editedReceipt.gradationCurve() == userEdited );
+        ASSERT_TRUE( editedReceipt.lookAssistBaselineGradationCurve().isEmpty() );
     }
 }
 
@@ -1941,33 +1996,90 @@ TEST(LookAssistFlavors, Vision50dModeratesShadeIndoorAndNightWhilePreservingBrig
         ASSERT_EQ( 0, v.exposure );
     }
 
-    // Post-balance saturation/cast guard: shaded or mixed-light scenes where Vision50d clips magenta or green artifacts
-    // (>= 6%) alongside an elevated visible cast (|visG| >= 8.0) still fail closed even when neutral samples sit below 6.5.
-    LookAssistStats shadedNeutral;
-    shadedNeutral.median = 95.0;
-    shadedNeutral.balanceSamples = 1200;
-    shadedNeutral.balanceR = 104.0;
-    shadedNeutral.balanceG = 100.0;
-    shadedNeutral.balanceB = 104.0; // neutralG = -4.0 (within clean neutral band)
-    shadedNeutral.magentaArtifactRatio = 0.02;
-    shadedNeutral.greenArtifactRatio = 0.02;
-    ASSERT_EQ( std::string( "none" ),
-               lookAssistColorCastWarning( true, shadedNeutral, -10.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
-    ASSERT_EQ( std::string( "none" ),
-               lookAssistColorCastWarning( true, shadedNeutral, 10.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    // Exercise the real thumbnail sampler + unified post-safety decision on balanced neutral scenes containing a
+    // vivid colored subject (91% neutral (110,110,110) + 9% green (50,150,50) or magenta (150,50,150)) as well as
+    // genuine global green/magenta casts and drifted-neutral artifact casts.
+    const auto makeTwoColorThumbnail = []( int totalPixels, int coloredPixels,
+                                           unsigned char nr, unsigned char ng, unsigned char nb,
+                                           unsigned char cr, unsigned char cg, unsigned char cb ) {
+        std::vector<unsigned char> rgb( static_cast<size_t>( totalPixels ) * 3u );
+        for( int i = 0; i < totalPixels; ++i )
+        {
+            const bool colored = ( i < coloredPixels );
+            rgb[static_cast<size_t>( i ) * 3u + 0u] = colored ? cr : nr;
+            rgb[static_cast<size_t>( i ) * 3u + 1u] = colored ? cg : ng;
+            rgb[static_cast<size_t>( i ) * 3u + 2u] = colored ? cb : nb;
+        }
+        return analyzeLookAssistThumbnail( rgb.data(), 100, totalPixels / 100 );
+    };
 
-    LookAssistStats clippedMagentaShade = shadedNeutral;
-    clippedMagentaShade.magentaArtifactRatio = 0.06;
-    ASSERT_EQ( std::string( "global-magenta-cast" ),
-               lookAssistColorCastWarning( true, clippedMagentaShade, -8.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    const auto evalVision50dPost = []( const LookAssistStats &stats ) {
+        LookAssistPostSafetyInput in;
+        in.scene = LookAssistScene::Shade;
+        in.canAnalyzeProcessedColor = true;
+        in.postStatsValid = true;
+        in.finalTemperature = 5600;
+        in.postStats = stats;
+        in.flavor = LookAssistFlavor::Vision50d;
+        return evaluateLookAssistPostSafety( in, 80, 0 );
+    };
 
-    LookAssistStats clippedGreenShade = shadedNeutral;
-    clippedGreenShade.greenArtifactRatio = 0.06;
-    ASSERT_EQ( std::string( "global-green-cast" ),
-               lookAssistColorCastWarning( true, clippedGreenShade, 8.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
-    // Opposite-sign artifact ratio does not cross-trigger the other axis.
+    // 91% dead-neutral (110,110,110) + 9% vivid green subject (50,150,50): visG = +9.0, greenArtifactRatio = 0.09,
+    // neutralG = 0.0 -> MUST NOT falsely trip global-green-cast on Vision50d.
+    const LookAssistStats neutralPlusGreenSubject =
+        makeTwoColorThumbnail( 10000, 900, 110, 110, 110, 50, 150, 50 );
+    ASSERT_TRUE( neutralPlusGreenSubject.greenArtifactRatio >= 0.089 && neutralPlusGreenSubject.greenArtifactRatio <= 0.091 );
+    const LookAssistPostSafetyDecision greenSubjectDec = evalVision50dPost( neutralPlusGreenSubject );
+    ASSERT_TRUE( greenSubjectDec.visibleGreenAxis >= 8.5 );
+    ASSERT_TRUE( std::fabs( greenSubjectDec.neutralGreenAxis ) <= 0.5 );
+    ASSERT_EQ( std::string( "none" ), greenSubjectDec.warning.toStdString() );
+    ASSERT_TRUE( greenSubjectDec.action == LookAssistSafetyAction::Keep );
+
+    // 91% dead-neutral (110,110,110) + 9% vivid magenta subject (150,50,150): visG = -9.0, magentaArtifactRatio = 0.09,
+    // neutralG = 0.0 -> MUST NOT falsely trip global-magenta-cast on Vision50d.
+    const LookAssistStats neutralPlusMagentaSubject =
+        makeTwoColorThumbnail( 10000, 900, 110, 110, 110, 150, 50, 150 );
+    ASSERT_TRUE( neutralPlusMagentaSubject.magentaArtifactRatio >= 0.089 && neutralPlusMagentaSubject.magentaArtifactRatio <= 0.091 );
+    const LookAssistPostSafetyDecision magentaSubjectDec = evalVision50dPost( neutralPlusMagentaSubject );
+    ASSERT_TRUE( magentaSubjectDec.visibleGreenAxis <= -8.5 );
+    ASSERT_TRUE( std::fabs( magentaSubjectDec.neutralGreenAxis ) <= 0.5 );
+    ASSERT_EQ( std::string( "none" ), magentaSubjectDec.warning.toStdString() );
+    ASSERT_TRUE( magentaSubjectDec.action == LookAssistSafetyAction::Keep );
+
+    // Genuine global green cast (every pixel shifted green (100,109,100)): neutralG = +9.0, visG = +9.0 -> fails closed.
+    const LookAssistStats globalGreenCastStats =
+        makeTwoColorThumbnail( 10000, 0, 100, 109, 100, 100, 109, 100 );
+    const LookAssistPostSafetyDecision globalGreenDec = evalVision50dPost( globalGreenCastStats );
+    ASSERT_EQ( std::string( "global-green-cast" ), globalGreenDec.warning.toStdString() );
+    ASSERT_TRUE( globalGreenDec.action != LookAssistSafetyAction::Keep );
+
+    // Genuine global magenta cast (every pixel shifted magenta (110,101,110)): neutralG = -9.0, visG = -9.0 -> fails closed.
+    const LookAssistStats globalMagentaCastStats =
+        makeTwoColorThumbnail( 10000, 0, 110, 101, 110, 110, 101, 110 );
+    const LookAssistPostSafetyDecision globalMagentaDec = evalVision50dPost( globalMagentaCastStats );
+    ASSERT_EQ( std::string( "global-magenta-cast" ), globalMagentaDec.warning.toStdString() );
+    ASSERT_TRUE( globalMagentaDec.action == LookAssistSafetyAction::RevertBaseline );
+
+    // Drifted neutrals (|neutralG| >= 4.0) paired with same-sign artifact saturation (>= 6%) still fail closed.
+    const LookAssistStats driftedShadeMagenta =
+        makeTwoColorThumbnail( 10000, 700, 110, 106, 110, 150, 50, 150 );
+    const LookAssistPostSafetyDecision driftedMagentaDec = evalVision50dPost( driftedShadeMagenta );
+    ASSERT_TRUE( driftedMagentaDec.neutralGreenAxis <= -4.0 );
+    ASSERT_EQ( std::string( "global-magenta-cast" ), driftedMagentaDec.warning.toStdString() );
+    ASSERT_TRUE( driftedMagentaDec.action == LookAssistSafetyAction::RevertBaseline );
+
+    const LookAssistStats driftedShadeGreen =
+        makeTwoColorThumbnail( 10000, 700, 106, 110, 106, 50, 150, 50 );
+    const LookAssistPostSafetyDecision driftedGreenDec = evalVision50dPost( driftedShadeGreen );
+    ASSERT_TRUE( driftedGreenDec.neutralGreenAxis >= 4.0 );
+    ASSERT_EQ( std::string( "global-green-cast" ), driftedGreenDec.warning.toStdString() );
+    ASSERT_TRUE( driftedGreenDec.action != LookAssistSafetyAction::Keep );
+
+    // Opposite-sign artifact ratio does not cross-trigger the other axis even with drifted neutrals.
+    LookAssistStats oppositeAxis = driftedShadeGreen;
     ASSERT_EQ( std::string( "none" ),
-               lookAssistColorCastWarning( true, clippedGreenShade, -9.0, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+               lookAssistColorCastWarning( true, oppositeAxis, -9.0, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    LookAssistStats oppositeAxis2 = driftedShadeMagenta;
     ASSERT_EQ( std::string( "none" ),
-               lookAssistColorCastWarning( true, clippedMagentaShade, 9.0, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+               lookAssistColorCastWarning( true, oppositeAxis2, 9.0, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
 }

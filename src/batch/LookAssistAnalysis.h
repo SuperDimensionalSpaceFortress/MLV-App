@@ -971,14 +971,14 @@ bool lookAssistVision50dOwnsGradationCurve( const QString &curve );
 /* ---- The ARRI Alexa grade, alexa-v1 (LOOK-ASSIST-FLAVOR-DISTINCT-1, polished in LOOK-ASSIST-FLAVOR-POLISH-1). ----
  * The Alexa LogC-to-Rec.709 character as a curve, each control point y = x + s * (y_full - x) at the scene's strength s
  * (kAlexaGradeStrength: Night 0.70, every other scene 1.0):
- *   Y: (1e-5, 1e-5) (0.18, 0.162) (0.45, 0.420) (0.70, 0.635) (0.88, 0.780) (1, 0.905)  clean neutral toe, LONG soft shoulder
+ *   Y: (1e-5, 1e-5) (0.18, 0.162) (0.45, 0.418) (0.70, 0.630) (0.88, 0.766) (1, 0.844)  clean neutral toe, concave shoulder
  *   R: (1e-5, 1e-5) (0.35, 0.354) (0.65, 0.657) (1, 1)
  *   G: (1e-5, 1e-5) (0.35, 0.351) (0.65, 0.651) (1, 1)
  *   B: (1e-5, 1e-5) (0.35, 0.347) (0.65, 0.646) (1, 1)
- * Clean neutral blacks (zero lifted matte fade, unlike Film), gentle midtone density and a long soft highlight roll-off;
- * R up and B down through the mid-tones warm skin slightly and turn greens a little toward yellow. A neutral leans warm
- * by at most 3 / 255 (B - R), inside the colour-cast safety's 4 / 255. ARRI and ALEXA are trademarks of ARRI AG; the
- * control points are original (no ARRI LUT or data). */
+ * Clean neutral blacks (zero lifted matte fade, unlike Film), organic midtone density and a strictly concave progressive
+ * highlight shoulder (consecutive chord slopes 0.948 -> 0.848 -> 0.756 -> 0.650); R up and B down through the mid-tones
+ * warm skin slightly and turn greens a little toward yellow. A neutral leans warm by at most 3 / 255 (B - R), inside the
+ * colour-cast safety's 4 / 255. ARRI and ALEXA are trademarks of ARRI AG; the control points are original (no ARRI LUT or data). */
 struct LookAssistAlexaGrade
 {
     double strength = 0.0;   // s
@@ -1129,8 +1129,9 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
  * LOOK-ASSIST-GREEN-ARTIFACT-FALLBACK-AT-LIFTED-EXPOSURE-1). ----
  * The warning the post-applied picture carries ("none" when the stats are invalid). Every threshold is an absolute 8-bit
  * code-value distance. High-vibrance flavors (Vision50d: +34..+48 vibrance) amplify non-neutral subject content without
- * shifting true neutrals, so global green/magenta cast checks corroborate against neutral balance samples or clipped
- * green/magenta artifact ratios (>= 6%) unless the visible cast is extreme (|postVisibleGreenAxis| >= 16.0). */
+ * shifting true neutrals, so global green/magenta cast checks corroborate against neutral balance drift
+ * (|neutralGreenAxis| >= 6.5, or >= 4.0 paired with >= 6% same-sign artifact ratio, or missing neutral samples) unless
+ * the visible cast is extreme (|postVisibleGreenAxis| >= 16.0). */
 QString lookAssistColorCastWarning( bool postColorStatsValid,
                                     const LookAssistStats &postColorStats,
                                     double postVisibleGreenAxis,

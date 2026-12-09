@@ -4196,13 +4196,14 @@ QString lookAssistAlexaGradationCurve( LookAssistScene scene )
 
 QString lookAssistAlexaGradationCurve( const LookAssistAlexaGrade &g )
 {
-    // Knots at full strength (the header's table): clean neutral black toe (zero matte lift) and a long soft
-    // LogC-style highlight shoulder; each point moves from identity toward them by the scene strength.
+    // Knots at full strength (the header's table): clean neutral black toe (zero matte lift) and a strictly concave
+    // progressive LogC-style highlight shoulder (consecutive chord slopes 0.948 -> 0.848 -> 0.756 -> 0.650); each point
+    // moves from identity toward them by the scene strength.
     const double s = g.strength;
     const auto at = [s]( double x, double yFull ) { return x + s * ( yFull - x ); };
     const double toneX[] = { 1e-5, 0.18, 0.45, 0.70, 0.88, 1.0 };
-    const double toneY[] = { at( 1e-5, 1e-5 ), at( 0.18, 0.162 ), at( 0.45, 0.420 ), at( 0.70, 0.635 ), at( 0.88, 0.780 ),
-                             at( 1.0, 0.905 ) };
+    const double toneY[] = { at( 1e-5, 1e-5 ), at( 0.18, 0.162 ), at( 0.45, 0.418 ), at( 0.70, 0.630 ), at( 0.88, 0.766 ),
+                             at( 1.0, 0.844 ) };
     const double knotX[] = { 1e-5, 0.35, 0.65, 1.0 };
     const double redY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.354 ), at( 0.65, 0.657 ), at( 1.0, 1.0 ) };
     const double greenY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.351 ), at( 0.65, 0.651 ), at( 1.0, 1.0 ) };
@@ -4621,24 +4622,27 @@ QString lookAssistColorCastWarning(
         }
         // High-vibrance flavors (Kodak Vision3 50D: +34..+48 vibrance) amplify existing warm/skin/wood or foliage
         // subject content across visibleMeanG - (R+B)/2 while leaving true neutrals unchanged
-        // (docs/look-assist-vision50d.md). Require corroborating neutral cast (|balanceG - (balanceR + balanceB)/2|
-        // >= 6.5, or missing neutral samples), clipped same-sign artifact saturation (artifact ratio >= 6%), or a
-        // catastrophic visible cast (|postVisibleGreenAxis| >= 16.0) before flagging global-green-cast /
-        // global-magenta-cast on Vision50d.
+        // (docs/look-assist-vision50d.md). Artifact ratios also count vivid non-clipped subject pixels (e.g. a
+        // green plant or magenta garment beside dead-neutral walls), so corroborating via artifact ratio >= 6%
+        // requires same-sign neutral drift (|neutralGreenAxis| >= 4.0) alongside |postVisibleGreenAxis| >= 8.0;
+        // stronger neutral drift (|neutralGreenAxis| >= 6.5), missing neutral samples, or catastrophic visible
+        // cast (|postVisibleGreenAxis| >= 16.0) still fail closed immediately.
         const bool highVibranceFlavor = ( flavor == LookAssistFlavor::Vision50d );
         const bool hasNeutralBalance = lookAssistHasNeutralBalanceSamples( postColorStats );
         const double neutralGreenAxis = hasNeutralBalance
             ? postColorStats.balanceG - ( ( postColorStats.balanceR + postColorStats.balanceB ) * 0.5 )
             : 0.0;
-        const bool highGreenArtifacts = std::isfinite( postColorStats.greenArtifactRatio )
-            && postColorStats.greenArtifactRatio >= 0.06;
-        const bool highMagentaArtifacts = std::isfinite( postColorStats.magentaArtifactRatio )
-            && postColorStats.magentaArtifactRatio >= 0.06;
+        const bool driftedGreenArtifacts = std::isfinite( postColorStats.greenArtifactRatio )
+            && postColorStats.greenArtifactRatio >= 0.06
+            && neutralGreenAxis >= 4.0;
+        const bool driftedMagentaArtifacts = std::isfinite( postColorStats.magentaArtifactRatio )
+            && postColorStats.magentaArtifactRatio >= 0.06
+            && neutralGreenAxis <= -4.0;
         const bool globalGreenCast = includeGreenWarnings
             && ( highVibranceFlavor
                 ? ( postVisibleGreenAxis >= 16.0
                     || ( postVisibleGreenAxis >= 8.0
-                         && ( !hasNeutralBalance || neutralGreenAxis >= 6.5 || highGreenArtifacts ) ) )
+                         && ( !hasNeutralBalance || neutralGreenAxis >= 6.5 || driftedGreenArtifacts ) ) )
                 : ( postVisibleGreenAxis >= 8.0 ) );
         if( globalGreenCast )
         {
@@ -4647,7 +4651,7 @@ QString lookAssistColorCastWarning(
         const bool globalMagentaCast = highVibranceFlavor
             ? ( postVisibleGreenAxis <= -16.0
                 || ( postVisibleGreenAxis <= -8.0
-                     && ( !hasNeutralBalance || neutralGreenAxis <= -6.5 || highMagentaArtifacts ) ) )
+                     && ( !hasNeutralBalance || neutralGreenAxis <= -6.5 || driftedMagentaArtifacts ) ) )
             : ( postVisibleGreenAxis <= -8.0 );
         if( globalMagentaCast )
         {
