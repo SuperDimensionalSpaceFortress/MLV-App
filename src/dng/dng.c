@@ -2165,8 +2165,21 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         if(dng_data->overrides.enabled
         && dng_data->overrides.baseline_exposure_enabled)
         {
-            dng_add_srational(basline_exposure,
-                              dng_data->overrides.baseline_exposure);
+            if(dng_data->overrides.baseline_exposure_replace)
+            {
+                basline_exposure[0] = dng_data->overrides.baseline_exposure[0];
+                basline_exposure[1] = dng_data->overrides.baseline_exposure[1];
+                if(basline_exposure[1] == 0)
+                {
+                    basline_exposure[0] = 0;
+                    basline_exposure[1] = 1;
+                }
+            }
+            else
+            {
+                dng_add_srational(basline_exposure,
+                                  dng_data->overrides.baseline_exposure);
+            }
         }
 
         int32_t dng_active_area[4] = {

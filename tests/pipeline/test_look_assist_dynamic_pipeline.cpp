@@ -459,6 +459,137 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     ASSERT_NEAR(1.0, decodedNeutral[2], 1e-12);
     ASSERT_TRUE(decodedGains[0] >= 1u);
 
+    // r11 #2: Re-exporting a reopened Dynamic CinemaDNG (+1.0 EV on frame 0, +2.5 EV on last) WITH an active
+    // Dynamic Look Assist curve (0.0 EV on frame 0, +1.0 EV on last) must REPLACE (not double-add) source
+    // DNG BaselineExposure, writing exact 0.0 EV and +1.0 EV instead of +1.0 EV and +3.5 EV!
+    LookAssistKeyframeCurve replaceCurve;
+    replaceCurve.keyframes = {
+        { 0, 0, 5200, 0 },
+        { static_cast<int>(lastIdx), 100, 6200, 2 }
+    };
+    const QString dynReexportOutDir = QDir(tempDir.path()).filePath(QStringLiteral("reexport_with_dyn_curve"));
+    const QString dynReexportBase = QStringLiteral("dyn_cdng_replaced");
+    const ProcessResult dynReexportRes = CdngSequenceExport::exportCdngSequence(
+        reopened,
+        dynReexportOutDir,
+        dynReexportBase,
+        CODEC_CDNG_LOSSLESS,
+        CODEC_CNDG_DEFAULT,
+        1,
+        exportCount,
+        1.0,
+        1.0,
+        false,
+        false,
+        nullptr,
+        true,
+        0,
+        nullptr,
+        nullptr,
+        &replaceCurve);
+    ASSERT_TRUE(dynReexportRes.success);
+    const QString dynReexportSeqDir = QDir(dynReexportOutDir).filePath(dynReexportBase);
+    QStringList dynReexportDngs = QDir(dynReexportSeqDir).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(static_cast<int>(exportCount), dynReexportDngs.size());
+    dng_frame_info_t dynReInfo0{};
+    dng_frame_info_t dynReInfoLast{};
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(dynReexportSeqDir).filePath(dynReexportDngs.first()).toLocal8Bit().constData(), &dynReInfo0));
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(dynReexportSeqDir).filePath(dynReexportDngs.last()).toLocal8Bit().constData(), &dynReInfoLast));
+    ASSERT_TRUE(dynReInfo0.has_baseline_exposure && dynReInfo0.baseline_exposure[1] != 0);
+    ASSERT_TRUE(dynReInfoLast.has_baseline_exposure && dynReInfoLast.baseline_exposure[1] != 0);
+    ASSERT_NEAR(0.0,
+                static_cast<double>(dynReInfo0.baseline_exposure[0]) / static_cast<double>(dynReInfo0.baseline_exposure[1]),
+                1e-6);
+    ASSERT_NEAR(1.0,
+                static_cast<double>(dynReInfoLast.baseline_exposure[0]) / static_cast<double>(dynReInfoLast.baseline_exposure[1]),
+                1e-6);
+
+    // r11 #1: Opening a CinemaDNG folder whose frame 0 has AsShotNeutral = 1/2048 and
+    // BaselineExposure = 1/50000 + BaselineExposureOffset = 1/50001 must open and decode cleanly!
+    const QString edgeFolder = QDir(tempDir.path()).filePath(QStringLiteral("edge_frame0_dng"));
+    ASSERT_TRUE(QDir().mkpath(edgeFolder));
+    const QString edgeDngPath = QDir(edgeFolder).filePath(QStringLiteral("edge_000000.dng"));
+    {
+        QFile srcDng(QDir(seqDir).filePath(dngFiles.first()));
+        ASSERT_TRUE(srcDng.open(QIODevice::ReadOnly));
+        QByteArray bytes = srcDng.readAll();
+        ASSERT_TRUE(bytes.size() > 64);
+
+        auto readLe16 = [&](int off) -> uint16_t {
+            return static_cast<uint16_t>(static_cast<uint8_t>(bytes[off]))
+                 | (static_cast<uint16_t>(static_cast<uint8_t>(bytes[off + 1])) << 8);
+        };
+        auto readLe32 = [&](int off) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<uint8_t>(bytes[off]))
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 1])) << 8)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 2])) << 16)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 3])) << 24);
+        };
+        auto writeLe32 = [&](int off, uint32_t val) {
+            bytes[off + 0] = static_cast<char>(val & 0xffu);
+            bytes[off + 1] = static_cast<char>((val >> 8) & 0xffu);
+            bytes[off + 2] = static_cast<char>((val >> 16) & 0xffu);
+            bytes[off + 3] = static_cast<char>((val >> 24) & 0xffu);
+        };
+
+        const int ifdOffset = static_cast<int>(readLe32(4));
+        const int entryCount = static_cast<int>(readLe16(ifdOffset));
+        bool patchedNeutral = false;
+        bool patchedBaseExp = false;
+        bool patchedBaseExpOff = false;
+        for (int e = 0; e < entryCount; ++e)
+        {
+            const int entryOff = ifdOffset + 2 + e * 12;
+            const uint16_t tag = readLe16(entryOff);
+            const int valOff = static_cast<int>(readLe32(entryOff + 8));
+            if (tag == 50728 && valOff + 24 <= bytes.size()) // AsShotNeutral
+            {
+                writeLe32(valOff + 0, 1u);
+                writeLe32(valOff + 4, 2048u);
+                writeLe32(valOff + 8, 1u);
+                writeLe32(valOff + 12, 1u);
+                writeLe32(valOff + 16, 1u);
+                writeLe32(valOff + 20, 1u);
+                patchedNeutral = true;
+            }
+            else if (tag == 50730 && valOff + 8 <= bytes.size()) // BaselineExposure
+            {
+                writeLe32(valOff + 0, 1u);
+                writeLe32(valOff + 4, 50000u);
+                patchedBaseExp = true;
+            }
+            else if (tag == 51109 && valOff + 8 <= bytes.size()) // BaselineExposureOffset
+            {
+                writeLe32(valOff + 0, 1u);
+                writeLe32(valOff + 4, 50001u);
+                patchedBaseExpOff = true;
+            }
+        }
+        ASSERT_TRUE(patchedNeutral && patchedBaseExp && patchedBaseExpOff);
+
+        QFile dstDng(edgeDngPath);
+        ASSERT_TRUE(dstDng.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(bytes.size(), dstDng.write(bytes));
+    }
+
+    mlvObject_t *edgeReopened = initMlvObject();
+    ASSERT_TRUE(edgeReopened != nullptr);
+    disableMlvCaching(edgeReopened);
+    setMlvCpuCores(edgeReopened, 1);
+    char edgeErr[256] = { 0 };
+    QByteArray edgeFolderBytes = edgeFolder.toLocal8Bit();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(edgeReopened, edgeFolderBytes.data(), MLV_OPEN_FULL, edgeErr));
+    ASSERT_EQ(1u, getMlvFrames(edgeReopened));
+    mlv_dng_frame_grade_t edgeGrade{};
+    ASSERT_EQ(1, getMlvDngFrameGrade(edgeReopened, 0, &edgeGrade));
+    ASSERT_TRUE(edgeGrade.valid && edgeGrade.has_as_shot_neutral && edgeGrade.has_baseline_exposure);
+    ASSERT_EQ(1, edgeGrade.as_shot_neutral[0]);
+    ASSERT_EQ(2048, edgeGrade.as_shot_neutral[1]);
+    ASSERT_NEAR((1.0 / 50000.0) + (1.0 / 50001.0), edgeGrade.exposure_stops, 1e-12);
+    std::vector<uint16_t> edgeBayer(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    ASSERT_EQ(0, getMlvRawFrameUint16(edgeReopened, 0, edgeBayer.data()));
+    freeMlvObject(edgeReopened);
+
     freeMlvObject(reopened);
     processingFreeClone(reopenProc);
     freeMlvObject(mlv);

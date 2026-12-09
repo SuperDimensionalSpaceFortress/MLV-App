@@ -12795,9 +12795,10 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
         snprintf(error_message, 256, "Invalid CinemaDNG sample range in folder:  %.188s", video->path);
         return MLV_ERR_INVALID;
     }
+    double dng_neutral[3] = { 1.0, 1.0, 1.0 };
     uint32_t dng_wb_gains[3] = { 1024, 1024, 1024 };
     if (fi->has_as_shot_neutral
-        && !mlvDngAsShotNeutralToWbGains(fi->as_shot_neutral, dng_wb_gains))
+        && !mlvDngDecodeAsShotNeutral(fi->as_shot_neutral, dng_neutral, dng_wb_gains))
     {
         dng_sequence_free(seq);
         free(seq);
@@ -12831,10 +12832,12 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
         ? fi->baseline_exposure : zero_exposure;
     const int32_t * baseline_offset = fi->has_baseline_exposure_offset
         ? fi->baseline_exposure_offset : zero_exposure;
+    double dng_exposure_stops = 0.0;
     int32_t dng_exposure_bias[2] = { 0, 1 };
-    if (!mlvDngBaselineExposureToBias(baseline_exposure,
-                                      baseline_offset,
-                                      dng_exposure_bias))
+    if (!mlvDngCombineBaselineExposure(baseline_exposure,
+                                       baseline_offset,
+                                       &dng_exposure_stops,
+                                       dng_exposure_bias))
     {
         dng_sequence_free(seq);
         free(seq);

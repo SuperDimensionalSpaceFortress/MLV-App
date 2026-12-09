@@ -77,7 +77,8 @@ static void setDngAsShotNeutralFromProcessing( dngExportOverrides_t *overrides,
 }
 
 static dngExportOverrides_t makeLookAssistDngOverrides( mlvObject_t *mlvObject,
-                                                        int exposureSlider )
+                                                        int exposureSlider,
+                                                        bool replaceSourceDngExposure = false )
 {
     dngExportOverrides_t overrides = {};
     if( !mlvObject ) return overrides;
@@ -90,9 +91,10 @@ static dngExportOverrides_t makeLookAssistDngOverrides( mlvObject_t *mlvObject,
         overrides.white_level_enabled = 1;
         overrides.white_level = mlvObject->llrawproc->dng_white_level;
     }
-    if( exposureSlider != 0 )
+    if( replaceSourceDngExposure || exposureSlider != 0 )
     {
         overrides.baseline_exposure_enabled = 1;
+        overrides.baseline_exposure_replace = replaceSourceDngExposure ? 1 : 0;
         overrides.baseline_exposure[0] = exposureSlider;
         overrides.baseline_exposure[1] = 100;
     }
@@ -294,7 +296,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
             {
                 const lookassist::LookAssistKeyframe kf = dynamicCurve->evaluate( static_cast<int>( frame ) );
                 const dngExportOverrides_t frameOverrides =
-                    makeLookAssistDngOverrides( mlvObject, kf.exposure );
+                    makeLookAssistDngOverrides( mlvObject, kf.exposure, isDngFolderLoaded( mlvObject ) != 0 );
                 setDngExportOverrides( cinemaDng, &frameOverrides );
             }
         }
