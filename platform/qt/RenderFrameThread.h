@@ -17,6 +17,7 @@
 #include "MainWindowGpuPreviewPolicy.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "Phase3Mode.h"
+#include "PlaybackAmazeOffloadPolicy.h"
 #include "PlaybackDecodeRenderOverlap.h"
 #include "PlaybackReconWarmRun.h"
 #include "PlaybackScaling.h"
@@ -477,6 +478,7 @@ public:
                                                     int lookaheadDepth,
                                                     bool loopEnabled );
     int cancelPlaybackPresentationRequests( uint64_t presentationGeneration );
+    void drainPendingRetainedBayerReleases( void );
     void releasePresentedFrame( void );
     void releasePresentedFrameForRequestSerial( uint64_t requestSerial );
     bool lastFrameUsedGpuBilinearDebayer( void ) const;
@@ -548,6 +550,9 @@ private:
         int gpuPlaybackReconTextureRetainedDeviceWidth = 0;
         int gpuPlaybackReconTextureRetainedDeviceHeight = 0;
         uint64_t gpuPlaybackReconTextureRetainedDeviceToken = 0;
+        int gpuPlaybackReconAmazeOffloadSlot = -1;
+        uint64_t gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+        bool gpuPlaybackReconAmazeInputUnverified = false;
         /* Recon-output Dual ISO bayer, snapshotted right after the recon stage.
          * The slot's rawImage16 buffer is later overwritten by the process stage
          * (getMlvProcessedFrame16Scaled), so the recon bayer that the no-readback
@@ -650,6 +655,9 @@ private:
             gpuPlaybackReconTextureRetainedDeviceWidth = 0;
             gpuPlaybackReconTextureRetainedDeviceHeight = 0;
             gpuPlaybackReconTextureRetainedDeviceToken = 0;
+            gpuPlaybackReconAmazeOffloadSlot = -1;
+            gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+            gpuPlaybackReconAmazeInputUnverified = false;
             gpuPlaybackReconTextureBayerFrame.clear();
             /* reducedRecon* deliberately survive: the process stage resets
              * metadata before it consumes them. The decode and recon stages
@@ -769,6 +777,18 @@ private:
         m_gpuPlaybackReconTextureLutCache;
     uint64_t m_gpuPlaybackReconTextureLutCacheUseCounter = 0;
     std::atomic<uint64_t> m_gpuPlaybackReconTextureLutSnapshotGeneration{1};
+    struct PendingRetainedBayerRelease
+    {
+        const uint16_t *deviceBayer16 = nullptr;
+        int width = 0;
+        int height = 0;
+        uint64_t token = 0;
+        int offloadSlot = -1;
+        uint64_t offloadLaunchSeq = 0;
+        bool inputUnverified = false;
+    };
+    playback_amaze_offload::RetainedBayerReleaseQueue<PendingRetainedBayerRelease> m_pendingRetainedBayerReleases;
+    bool m_retainedBayerDrainActive = false;
     DecodeWorker *m_decodeWorker;
     ReconWorker *m_reconWorker;
     bool m_decodeWorkerStop;
@@ -843,6 +863,8 @@ private:
     int findLatestReadySlotLocked( void ) const;
     int findOldestReadySlotLocked( void ) const;
     int findFreeSlotLocked( void ) const;
+    void enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot );
+    void drainPendingRetainedBayerReleasesLocked( QMutexLocker<QMutex> &locker );
     void releaseSlotLocked( int slotIndex );
     // PLAYER-FULLSCREEN-KEEPS-PLAYING-1 r1 fix 2: frees every Ready lookahead slot of a retired generation (PlaybackSlotRelease.h)
     int releaseRetiredPlaybackLookaheadSlotsLocked( uint64_t activeGeneration );

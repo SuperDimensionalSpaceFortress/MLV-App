@@ -7016,6 +7016,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 QStringLiteral("gpu_playback_recon_texture_present_amaze_kernel_ms"), st.amaze_kernel_ms );
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_amaze_download_ms"), st.amaze_download_ms );
+            readyFrame.stageTimingTelemetry.insert(
+                QStringLiteral("gpu_playback_recon_texture_present_amaze_route"),
+                QString::fromLatin1( st.amaze_route ? st.amaze_route : "inline" ) );
             // PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-WARM-OUTPUT-REUSE-1 R3: did this call keep the paused warm's output
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_warm_output_reuse"),
@@ -30620,8 +30623,10 @@ void MainWindow::notePlaybackSmokePresentedFrame(
                 telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_drain_ms" )
                 + telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_upload_ms" )
                 + telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_setup_blur_check_ms" );
-            tx.at( Part::AmazeKernel ) =
+            const double amazeKernelMs =
                 telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_amaze_kernel_ms" );
+            tx.amazeKernelKnown = ( amazeKernelMs >= 0.0 );
+            tx.at( Part::AmazeKernel ) = tx.amazeKernelKnown ? amazeKernelMs : 0.0;
             tx.at( Part::AmazeHandoff ) =
                 telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_amaze_download_ms" );
             tx.at( Part::AmazeWall ) = telemetryDoubleValue( timing, "gpu_playback_recon_texture_present_amaze_wall_ms" );
@@ -30640,6 +30645,10 @@ void MainWindow::notePlaybackSmokePresentedFrame(
             tx.tailWindowKnown = m_lastPresentTailTimingKnown && tail.prev_known;
             tx.at( Part::TailWindow ) = tx.tailWindowKnown ? tail.swap_return_to_setup_ms : 0.0;
             tx.reconInFlight = telemetryBoolValue( timing, "gpu_playback_recon_texture_present_recon_in_flight" );
+            const QByteArray amazeRouteBytes =
+                timing.value( QStringLiteral("gpu_playback_recon_texture_present_amaze_route") )
+                    .toString().toLatin1();
+            tx.amazeRoute = playback_texture_split::amazeRouteFromName( amazeRouteBytes.constData() );
             // fix 2 (A3): only a sample the split counted reaches the slip sums (the path's first present is in neither)
             slipSample.textureKnown = m_playbackTextureSplit.note( tx );
         }
@@ -35384,12 +35393,14 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (sol r12 key B2 on 087255fa): the stop fenced the audio sync session (the toggle's first
         // line) BEFORE the smoke end's barrier waits out a committed sync: a late-open retry it waits for is stale and opens no new PCM
         // after Play was unchecked (Stop and the clip end both reach here first; on_actionPlay_triggered's stop() queues the silence)
+        if( m_pRenderThread ) m_pRenderThread->drainPendingRetainedBayerReleases();
         finishPlaybackSmokeTelemetry( "play-stop" );
         m_conformDropDebtFrames = 0.0;   // r30 (Dot D1): a stop clears it only after the conform line printed it (carried_debt)
         // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: selectDebayerAlgorithm and applyEffectiveDualIsoPlaybackSettings
         // below mutate core state. r6 (adversary 7354a575 A2): drained after the telemetry has sampled its end
         // time, so the up-to-2 s wait is not counted in the Play interval.
         drainPlaybackPrepInFlight( "play-stop", 2000 );
+        if( m_pRenderThread ) m_pRenderThread->drainPendingRetainedBayerReleases();
         m_playbackStopped = true;
         m_playToFirstFramePending = false;
         m_playToFirstFrameTargetFrameValid = false;

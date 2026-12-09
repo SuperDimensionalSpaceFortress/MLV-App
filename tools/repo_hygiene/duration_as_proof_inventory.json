@@ -4440,6 +4440,26 @@
       "lines": [
         280
       ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "tx . amazeKernelKnown = ( amazeKernelMs >= 0.0 ) ;",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "CUDA-DUALISO-1457-60P-FULLRES-GAP-1 telemetry formatting: amazeKernelMs defaults to -1.0 when the CUDA AMaZE kernel timer was unavailable, and >= 0.0 only sets the amazeKernelKnown display flag for formatting amaze_kernel_ms in the startup/transfer log line; never proof that any pipeline stage ran.",
+      "lines": [
+        30628
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackStartupSplit.h",
+      "anchor": "+ QStringLiteral ( \" amaze_kernel_ms=\" ) + ( amazeKernelMs < 0.0 ? QStringLiteral ( \"na\" ) : ms ( amazeKernelMs ) )",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "CUDA-DUALISO-1457-60P-FULLRES-GAP-1 first_present_split telemetry formatter: maps the -1.0 'not measured' sentinel for amazeKernelMs to literal 'na' when formatting the log line; purely formatting of an already-measured value, never run-proof.",
+      "lines": [
+        209
+      ]
     }
   ]
 }

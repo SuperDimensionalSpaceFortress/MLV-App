@@ -686,3 +686,84 @@ TEST(PlaybackTexturePresentSplit, MainWindowWiring)
     ASSERT_NE( mw.find( "playback_texture_split::formatLine(" ), std::string::npos );
     ASSERT_NE( mw.find( "playback_texture_split::formatSlipFields( r.textureKnown, r.texture )" ), std::string::npos );
 }
+
+TEST(PlaybackTexturePresentSplit, AmazeRouteSummaryAndSlipField)
+{
+    PathAggregator agg;
+    Sample first = makeSample( 7.0, 0.3, 8.0, Path::Window );
+    first.amazeRoute = playback_texture_split::AmazeRoute::Inline;
+    ASSERT_FALSE( agg.note( first ) );   // excluded first present does not pollute steady-state summary
+
+    Sample s1 = makeSample( 7.0, 0.3, 2.0, Path::Window );
+    s1.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( s1 ) );
+    Sample s2 = makeSample( 7.1, 0.3, 2.1, Path::Window );
+    s2.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( s2 ) );
+
+    const std::string slotLine = playback_texture_split::formatLine( 1, Path::Window, agg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "slot" ), field( slotLine, "amaze_route" ) );
+    ASSERT_EQ( std::string( "0" ), field( slotLine, "amaze_route_inline" ) );
+    ASSERT_EQ( std::string( "2" ), field( slotLine, "amaze_route_slot" ) );
+    ASSERT_EQ( std::string( "0" ), field( slotLine, "amaze_route_slot_fallback" ) );
+    ASSERT_EQ( std::string( "slot" ), field( playback_texture_split::formatSlipFields( true, s1 ), "amaze_route" ) );
+    ASSERT_EQ( std::string( "none" ), field( playback_texture_split::formatSlipFields( false, s1 ), "amaze_route" ) );
+
+    Sample fallback = makeSample( 7.2, 0.3, 9.5, Path::Window );
+    fallback.amazeRoute = playback_texture_split::AmazeRoute::SlotFallback;
+    ASSERT_TRUE( agg.note( fallback ) );
+    const std::string mixedLine = playback_texture_split::formatLine( 2, Path::Window, agg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "mixed" ), field( mixedLine, "amaze_route" ) );
+    ASSERT_EQ( std::string( "1" ), field( mixedLine, "amaze_route_slot_fallback" ) );
+    ASSERT_EQ( std::string( "slot_fallback" ), field( playback_texture_split::formatSlipFields( true, fallback ), "amaze_route" ) );
+
+    PathAggregator warmAgg;
+    Sample warmFirst = makeSample( 0.0, 0.0, 1.0, Path::Window );
+    warmAgg.note( warmFirst );
+    Sample warmHit = makeSample( 0.0, 0.0, 1.0, Path::Window );
+    warmHit.amazeRoute = playback_texture_split::AmazeRoute::WarmReuse;
+    ASSERT_TRUE( warmAgg.note( warmHit ) );
+    const std::string warmLine = playback_texture_split::formatLine( 3, Path::Window, warmAgg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "warm_reuse" ), field( warmLine, "amaze_route" ) );
+    ASSERT_EQ( std::string( "1" ), field( warmLine, "amaze_route_warm_reuse" ) );
+    ASSERT_EQ( std::string( "0" ), field( warmLine, "amaze_route_bridge" ) );
+
+    PathAggregator bridgeAgg;
+    bridgeAgg.note( makeSample( 0.0, 0.0, 1.0, Path::Viewport ) );
+    Sample bridgeHit = makeSample( 0.0, 0.0, 1.0, Path::Viewport );
+    bridgeHit.amazeRoute = playback_texture_split::AmazeRoute::Bridge;
+    ASSERT_TRUE( bridgeAgg.note( bridgeHit ) );
+    const std::string bridgeLine =
+        playback_texture_split::formatLine( 4, Path::Viewport, bridgeAgg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "bridge" ), field( bridgeLine, "amaze_route" ) );
+    ASSERT_EQ( std::string( "1" ), field( bridgeLine, "amaze_route_bridge" ) );
+    ASSERT_EQ( std::string( "bridge" ), field( playback_texture_split::formatSlipFields( true, bridgeHit ), "amaze_route" ) );
+}
+
+TEST(PlaybackTexturePresentSplit, UnmeasuredAmazeKernelIsExcludedFromAvgAndPercentiles)
+{
+    PathAggregator agg;
+    Sample first = makeSample( 0.0, 0.0, 2.0 );
+    agg.note( first );   // excluded first present
+
+    Sample measured1 = makeSample( 4.0, 0.2, 5.0 );
+    measured1.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( measured1 ) );
+
+    Sample unmeasured = makeSample( 0.0, 0.2, 1.0 );   // simulates cudaErrorNotReady before handoff
+    unmeasured.amazeKernelKnown = false;
+    unmeasured.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( unmeasured ) );
+
+    Sample measured2 = makeSample( 6.0, 0.2, 7.0 );
+    measured2.amazeRoute = playback_texture_split::AmazeRoute::Slot;
+    ASSERT_TRUE( agg.note( measured2 ) );
+
+    ASSERT_EQ( 3, agg.frames() );
+    ASSERT_NEAR( 5.0, agg.avg( Part::AmazeKernel ), 1e-6 );
+    ASSERT_NEAR( 6.0, agg.p95( Part::AmazeKernel ), 1e-6 );
+    ASSERT_EQ( std::string( "na" ),
+               field( playback_texture_split::formatSlipFields( true, unmeasured ), "amaze_kernel_ms" ) );
+    ASSERT_EQ( std::string( "0.000" ),
+               field( playback_texture_split::formatSlipFields( false, unmeasured ), "amaze_kernel_ms" ) );
+}

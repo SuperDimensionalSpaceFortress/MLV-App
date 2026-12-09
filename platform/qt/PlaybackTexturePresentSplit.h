@@ -93,6 +93,29 @@ inline const char *pathName( Path p )
     return p == Path::Window ? "window" : p == Path::Viewport ? "viewport" : "none";
 }
 
+enum class AmazeRoute { Inline = 0, Slot, SlotFallback, WarmReuse, Bridge };
+
+inline const char *amazeRouteName( AmazeRoute r )
+{
+    switch( r )
+    {
+    case AmazeRoute::Slot: return "slot";
+    case AmazeRoute::SlotFallback: return "slot_fallback";
+    case AmazeRoute::WarmReuse: return "warm_reuse";
+    case AmazeRoute::Bridge: return "bridge";
+    default: return "inline";
+    }
+}
+
+inline AmazeRoute amazeRouteFromName( const char *name )
+{
+    if( name && std::string( name ) == "slot" ) return AmazeRoute::Slot;
+    if( name && std::string( name ) == "slot_fallback" ) return AmazeRoute::SlotFallback;
+    if( name && std::string( name ) == "warm_reuse" ) return AmazeRoute::WarmReuse;
+    if( name && std::string( name ) == "bridge" ) return AmazeRoute::Bridge;
+    return AmazeRoute::Inline;
+}
+
 /*! Adversary A3 on 2f1ec397: a present enters the split only when the AMaZE texture presenter itself drew it. A
  *  presenter that ran and FAILED still leaves its setup keys behind, and a later fallback (the bilinear R16 texture or
  *  the readback RGB16 present) then marks the frame presented: those parts describe a failed attempt, not this
@@ -107,10 +130,12 @@ inline bool sampleEligible( bool setupTimingKnown, bool amazeTexturePresented )
 struct Sample
 {
     std::array<double, kPartCount> ms {};
+    bool amazeKernelKnown = true;       // AmazeKernel holds a measured sample (false when cudaErrorNotReady before handoff)
     bool tailWindowKnown = false;       // TailWindow holds a measured window (else it is not counted)
     bool painted = false;               // paint-per-submit ran (Paint/Swap are real)
     bool reconInFlight = false;         // a worker recon ran at some point during this present
     Path path = Path::Window;
+    AmazeRoute amazeRoute = AmazeRoute::Inline;
 
     double &at( Part p ) { return ms[static_cast<size_t>( p )]; }
     double at( Part p ) const { return ms[static_cast<size_t>( p )]; }
@@ -121,6 +146,7 @@ struct PartSums
 {
     std::array<double, kPartCount> ms {};
     int events = 0;
+    int amazeKernelEvents = 0;          // events whose AmazeKernel was measured (AmazeKernel's divisor)
     int tailWindowEvents = 0;           // events whose TailWindow is known (TailWindow's divisor)
     int reconInFlight = 0;
 
@@ -129,16 +155,20 @@ struct PartSums
         for( int i = 0; i < kPartCount; ++i )
         {
             if( static_cast<Part>( i ) == Part::TailWindow && !s.tailWindowKnown ) continue;
+            if( static_cast<Part>( i ) == Part::AmazeKernel && !s.amazeKernelKnown ) continue;
             ms[static_cast<size_t>( i )] += s.ms[static_cast<size_t>( i )];
         }
         ++events;
+        if( s.amazeKernelKnown ) ++amazeKernelEvents;
         if( s.tailWindowKnown ) ++tailWindowEvents;
         if( s.reconInFlight ) ++reconInFlight;
     }
 
     double avg( Part p ) const
     {
-        const int n = p == Part::TailWindow ? tailWindowEvents : events;
+        const int n = p == Part::TailWindow ? tailWindowEvents
+                    : p == Part::AmazeKernel ? amazeKernelEvents
+                    : events;
         return n > 0 ? ms[static_cast<size_t>( p )] / n : 0.0;
     }
 };
@@ -172,9 +202,15 @@ public:
         }
         m_sums.add( s );
         if( s.painted ) ++m_painted;
+        if( s.amazeRoute == AmazeRoute::Slot ) ++m_amazeSlot;
+        else if( s.amazeRoute == AmazeRoute::SlotFallback ) ++m_amazeSlotFallback;
+        else if( s.amazeRoute == AmazeRoute::WarmReuse ) ++m_amazeWarmReuse;
+        else if( s.amazeRoute == AmazeRoute::Bridge ) ++m_amazeBridge;
+        else ++m_amazeInline;
         for( int i = 0; i < kPartCount; ++i )
         {
             if( static_cast<Part>( i ) == Part::TailWindow && !s.tailWindowKnown ) continue;
+            if( static_cast<Part>( i ) == Part::AmazeKernel && !s.amazeKernelKnown ) continue;
             m_values[static_cast<size_t>( i )].add( s.ms[static_cast<size_t>( i )] );
         }
         return true;
@@ -185,6 +221,20 @@ public:
     int painted() const { return m_painted; }
     int reconInFlight() const { return m_sums.reconInFlight; }
     int tailWindowKnown() const { return m_sums.tailWindowEvents; }
+    int amazeInline() const { return m_amazeInline; }
+    int amazeSlot() const { return m_amazeSlot; }
+    int amazeSlotFallback() const { return m_amazeSlotFallback; }
+    int amazeWarmReuse() const { return m_amazeWarmReuse; }
+    int amazeBridge() const { return m_amazeBridge; }
+    const char *amazeRouteSummary() const
+    {
+        if( m_amazeSlot > 0 && m_amazeInline == 0 && m_amazeSlotFallback == 0 && m_amazeWarmReuse == 0 && m_amazeBridge == 0 ) return "slot";
+        if( m_amazeSlotFallback > 0 && m_amazeSlot == 0 && m_amazeInline == 0 && m_amazeWarmReuse == 0 && m_amazeBridge == 0 ) return "slot_fallback";
+        if( m_amazeWarmReuse > 0 && m_amazeSlot == 0 && m_amazeInline == 0 && m_amazeSlotFallback == 0 && m_amazeBridge == 0 ) return "warm_reuse";
+        if( m_amazeBridge > 0 && m_amazeSlot == 0 && m_amazeInline == 0 && m_amazeSlotFallback == 0 && m_amazeWarmReuse == 0 ) return "bridge";
+        if( m_amazeSlot == 0 && m_amazeSlotFallback == 0 && m_amazeWarmReuse == 0 && m_amazeBridge == 0 ) return "inline";
+        return "mixed";
+    }
     double firstWallMs() const { return m_firstWallMs; }
     double avg( Part p ) const { return m_sums.avg( p ); }
     double p95( Part p ) const { return percentile( m_values[static_cast<size_t>( p )].values(), 0.95 ); }
@@ -208,6 +258,11 @@ private:
     double m_firstWallMs = 0.0;
     PartSums m_sums;
     int m_painted = 0;
+    int m_amazeInline = 0;
+    int m_amazeSlot = 0;
+    int m_amazeSlotFallback = 0;
+    int m_amazeWarmReuse = 0;
+    int m_amazeBridge = 0;
     std::array<playback_sampling::SessionSampler, kPartCount> m_values = makeSamplers();
 };
 
@@ -272,6 +327,13 @@ inline std::string formatLine( unsigned long long session, Path path, const Path
     appendMs( out, "any_slip_avg_", Part::DrawTotal, allSlips.avg( Part::DrawTotal ) );
     appendMs( out, "any_slip_avg_", Part::AmazeKernel, allSlips.avg( Part::AmazeKernel ) );
     appendMs( out, "any_slip_avg_", Part::AmazeHandoff, allSlips.avg( Part::AmazeHandoff ) );
+    out += " amaze_route=";
+    out += agg.amazeRouteSummary();
+    appendInt( out, "amaze_route_inline", agg.amazeInline() );
+    appendInt( out, "amaze_route_slot", agg.amazeSlot() );
+    appendInt( out, "amaze_route_slot_fallback", agg.amazeSlotFallback() );
+    appendInt( out, "amaze_route_warm_reuse", agg.amazeWarmReuse() );
+    appendInt( out, "amaze_route_bridge", agg.amazeBridge() );
     return out;
 }
 
@@ -279,12 +341,21 @@ inline std::string formatLine( unsigned long long session, Path path, const Path
  *  texture presenter, and every field reads 0 / -1). */
 inline std::string formatSlipFields( bool known, const Sample &s )
 {
-    char buf[384];
+    char kernelBuf[32];
+    if( known && !s.amazeKernelKnown )
+    {
+        std::snprintf( kernelBuf, sizeof( kernelBuf ), "na" );
+    }
+    else
+    {
+        std::snprintf( kernelBuf, sizeof( kernelBuf ), "%.3f", known ? s.at( Part::AmazeKernel ) : 0.0 );
+    }
+    char buf[512];
     std::snprintf( buf, sizeof( buf ),
-                   " amaze_kernel_ms=%.3f amaze_handoff_ms=%.3f amaze_wall_ms=%.3f present_setup_ms=%.3f"
+                   " amaze_kernel_ms=%s amaze_handoff_ms=%.3f amaze_wall_ms=%.3f present_setup_ms=%.3f"
                    " present_paint_ms=%.3f present_swap_ms=%.3f present_wall_ms=%.3f present_release_ms=%.3f"
-                   " recon_in_flight=%d present_path=%s",
-                   known ? s.at( Part::AmazeKernel ) : 0.0,
+                   " recon_in_flight=%d present_path=%s amaze_route=%s",
+                   kernelBuf,
                    known ? s.at( Part::AmazeHandoff ) : 0.0,
                    known ? s.at( Part::AmazeWall ) : 0.0,
                    known ? s.at( Part::Setup ) : 0.0,
@@ -293,7 +364,8 @@ inline std::string formatSlipFields( bool known, const Sample &s )
                    known ? s.at( Part::Wall ) : 0.0,
                    known ? s.at( Part::Release ) : 0.0,
                    known ? ( s.reconInFlight ? 1 : 0 ) : -1,
-                   known ? pathName( s.path ) : "none" );
+                   known ? pathName( s.path ) : "none",
+                   known ? amazeRouteName( s.amazeRoute ) : "none" );
     return buf;
 }
 

@@ -1758,19 +1758,24 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
           && deviceWidth == width
           && deviceHeight == height )
         {
+            GpuAmazePresentRoute directAmazeRoute = GpuAmazePresentRoute::Inline;
             const double directAmazeStartMs = elapsedMs();
             const bool directAmazeOk =
-                gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(
+                gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
+                    options.presentationSerial,
                     deviceBayer16,
                     m_texture->textureId(),
                     width,
                     height,
                     blackLevel,
                     wbMultipliers,
+                    validationProbeTexture,
+                    false,
                     &directAmazeReason,
                     &directAmazeRenderer,
                     &directAmazeTiming,
-                    reducedHnyquist);
+                    reducedHnyquist,
+                    &directAmazeRoute);
             const double directAmazeWallMs = elapsedMs() - directAmazeStartMs;
             if ( directAmazeOk )
             {
@@ -1800,6 +1805,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
                     handoffModeValue = retainedDeviceValid
                         ? QStringLiteral("retained_device_bayer16")
                         : QStringLiteral("direct_device_bayer16");
+                    setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);
                     m_gpuReconSourceTextureCurrent = validationProbeTexture;
                 }
                 else
@@ -1827,6 +1833,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
 
     if ( !reconOk || !amazeOk )
     {
+        setupTiming.amaze_route = "none";
         const double reconStartMs = elapsedMs();
         reconOk =
             llrpGpuPlaybackReconRunGlTexture(state,
@@ -1853,6 +1860,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         amazeWallMs = elapsedMs() - amazeStartMs;
         if ( reconOk && amazeOk )
         {
+            setupTiming.amaze_route = "bridge";
             handoffModeValue = QStringLiteral("gl_r16_bridge");
             m_gpuReconSourceTextureCurrent = true;
         }
