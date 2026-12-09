@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import random
 import re
 import shutil
@@ -1133,8 +1134,12 @@ class WindowsWorkflowWiringTests(unittest.TestCase):
         check_step = _step(self.text, "Check the CUDA playback backend in the release tree")
         self.assertTrue('--staged-dir "${{ env.SOURCE_DIR }}\\build\\MLVApp"' in check_step, "check runs on the renamed release tree")
         self.assertIn("--dll-name igpu_amaze_debayer_cuda.dll", check_step)
+        self.assertIn("igpu_amaze_debayer_cuda.arch.json", check_step)
+        for token in ("--require-arch sm_61", "--require-arch sm_75", "--require-arch sm_86", "--require-arch sm_89", "--require-arch compute_89"):
+            self.assertIn(token, check_step)
         upload_check_step = _step(self.text, "Check the CUDA playback backend in the upload tree")
         self.assertIn("--dll-name igpu_amaze_debayer_cuda.dll", upload_check_step)
+        self.assertIn("igpu_amaze_debayer_cuda.arch.json", upload_check_step)
 
     def test_amaze_dll_is_built_collected_and_staged_in_windows_workflow(self) -> None:
         build = _step(self.text, "Build the CUDA playback backend DLL")
@@ -1147,6 +1152,7 @@ class WindowsWorkflowWiringTests(unittest.TestCase):
         )
         collect = _step(self.text, "Collect the backend DLL and its compiler's MSVC runtime")
         self.assertIn("igpu_amaze_debayer_cuda.dll", collect)
+        self.assertIn("igpu_amaze_debayer_cuda.arch.json", collect)
         install = _step(self.text, "Install the CUDA playback backend")
         self.assertIn("--dll-name igpu_amaze_debayer_cuda.dll", install)
         self.assertIn("igpu_amaze_debayer_cuda.def", install)
@@ -1182,6 +1188,56 @@ class AmazeDebayerPackagingTests(_Tmp):
         self.assertEqual(report["bundled"], ["vcruntime140.dll"])
         self.assertEqual(report["required_exports"], len(self.amaze_exports()))
 
+    def test_hash_bound_arch_sidecar_verification(self) -> None:
+        data = make_pe(self.amaze_exports(), ["KERNEL32.dll"])
+        (self.staged / pkg.AMAZE_DLL_NAME).write_bytes(data)
+        sha = hashlib.sha256(data).hexdigest()
+        sidecar = self.tmp / "igpu_amaze_debayer_cuda.arch.json"
+        req = ["sm_61", "sm_75", "sm_86", "sm_89", "compute_89"]
+
+        def write_sidecar(**overrides: object) -> None:
+            payload: dict[str, object] = {
+                "schema": "mlvapp.cuda-backend-architecture-sidecar.v1",
+                "detector": "cuobjdump",
+                "detectionReliable": True,
+                "backend": {"fileName": pkg.AMAZE_DLL_NAME, "length": len(data), "sha256": sha},
+                "elfTokens": ["sm_61", "sm_75", "sm_86", "sm_89"],
+                "ptxTokens": ["compute_89"],
+                "tokens": ["compute_89", "sm_61", "sm_75", "sm_86", "sm_89"],
+            }
+            payload.update(overrides)
+            sidecar.write_text(json.dumps(payload), encoding="utf-8")
+
+        # Missing sidecar -> refused
+        with self.assertRaises(pkg.PackageError) as c1:
+            pkg.check_staged(self.staged, AMAZE_DEF_PATH, dll_name=pkg.AMAZE_DLL_NAME, arch_sidecar=sidecar, required_arches=req)
+        self.assertEqual(c1.exception.tag, "arch-sidecar-missing")
+
+        # Hash mismatch -> refused
+        write_sidecar(backend={"fileName": pkg.AMAZE_DLL_NAME, "length": len(data), "sha256": "0" * 64})
+        with self.assertRaises(pkg.PackageError) as c2:
+            pkg.check_staged(self.staged, AMAZE_DEF_PATH, dll_name=pkg.AMAZE_DLL_NAME, arch_sidecar=sidecar, required_arches=req)
+        self.assertEqual(c2.exception.tag, "arch-sidecar-hash-mismatch")
+
+        # Missing sm_61 SASS -> refused
+        write_sidecar(elfTokens=["sm_75", "sm_86", "sm_89"], tokens=["compute_89", "sm_75", "sm_86", "sm_89"])
+        with self.assertRaises(pkg.PackageError) as c3:
+            pkg.check_staged(self.staged, AMAZE_DEF_PATH, dll_name=pkg.AMAZE_DLL_NAME, arch_sidecar=sidecar, required_arches=req)
+        self.assertEqual(c3.exception.tag, "arch-missing")
+        self.assertIn("sm_61", c3.exception.detail)
+
+        # Missing compute_89 PTX -> refused
+        write_sidecar(ptxTokens=[], tokens=["sm_61", "sm_75", "sm_86", "sm_89"])
+        with self.assertRaises(pkg.PackageError) as c4:
+            pkg.check_staged(self.staged, AMAZE_DEF_PATH, dll_name=pkg.AMAZE_DLL_NAME, arch_sidecar=sidecar, required_arches=req)
+        self.assertEqual(c4.exception.tag, "arch-missing")
+        self.assertIn("compute_89", c4.exception.detail)
+
+        # Good hash + all 5 portable arches -> PASS
+        write_sidecar()
+        report = pkg.check_staged(self.staged, AMAZE_DEF_PATH, dll_name=pkg.AMAZE_DLL_NAME, arch_sidecar=sidecar, required_arches=req)
+        self.assertEqual(report["arches"], ["compute_89", "sm_61", "sm_75", "sm_86", "sm_89"])
+
     def test_unknown_dll_name_is_refused(self) -> None:
         with self.assertRaises(pkg.PackageError) as caught:
             pkg.check_staged(self.staged, DEF_PATH, dll_name="unknown_cuda.dll")
@@ -1199,16 +1255,23 @@ class AmazeDebayerPackagingTests(_Tmp):
         for token in ("'sm_61'", "'sm_75'", "'sm_86'", "'sm_89'", "'compute_89'"):
             self.assertIn(token, amaze_match.group(1))
 
+    def test_amaze_script_uses_unique_batch_cmd_v_off_and_vcvars_check(self) -> None:
+        amaze_text = (ROOT / "tools" / "gpu" / "backend" / "amaze-debayer-dll.ps1").read_text(encoding="utf-8")
+        self.assertIn('amaze_debayer_dll_$cmdId.cmd', amaze_text)
+        self.assertIn('cmd /d /v:off /c', amaze_text)
+        self.assertIn('VCVARS64_FAILED', amaze_text)
+        self.assertIn("Assert-CmdSafeBuildPath -Value $cudaRoot -Label 'discovered CUDA toolkit root'", amaze_text)
+
 
 @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
 class AmazeBuildScriptCudaRootGuardTests(unittest.TestCase):
-    """amaze-debayer-dll.ps1 applies the same -CudaRoot cmd-expansion guard as build-backend-dll.ps1."""
+    """amaze-debayer-dll.ps1 applies the same -CudaRoot/-Dir cmd-expansion guard as build-backend-dll.ps1."""
 
     SCRIPT = ROOT / "tools" / "gpu" / "backend" / "amaze-debayer-dll.ps1"
 
-    def run_script(self, cuda_root: Path) -> subprocess.CompletedProcess[str]:
+    def run_script(self, *extra_args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(self.SCRIPT), "-CudaRoot", str(cuda_root), "-SkipHarness"],
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(self.SCRIPT), *extra_args, "-SkipHarness"],
             capture_output=True, text=True, timeout=120, check=False,
         )
 
@@ -1218,14 +1281,24 @@ class AmazeBuildScriptCudaRootGuardTests(unittest.TestCase):
                 with self.subTest(leaf=leaf):
                     root = Path(tmp) / leaf
                     root.mkdir()
-                    result = self.run_script(root)
+                    result = self.run_script("-CudaRoot", str(root))
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("-CudaRoot must not contain", result.stdout + result.stderr)
             plain = Path(tmp) / "CUDAv12.6"
             plain.mkdir()
-            result = self.run_script(plain)
+            result = self.run_script("-CudaRoot", str(plain))
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("-CudaRoot must not contain", result.stdout + result.stderr)
+
+    def test_percent_and_caret_in_dir_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for leaf in ("dir%OS%bad", "dir^bad"):
+                with self.subTest(leaf=leaf):
+                    d = Path(tmp) / leaf
+                    d.mkdir()
+                    result = self.run_script("-Dir", str(d))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("-Dir must not contain", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

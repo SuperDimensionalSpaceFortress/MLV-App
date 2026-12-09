@@ -96,6 +96,7 @@ jobs:
            & pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${{ github.workspace }}\tools\gpu\backend\build-backend-dll.ps1" -Dir "${{ github.workspace }}\tools\gpu\backend" -CudaRoot "$env:CUDA_ROOT" -SkipHarness
            Get-Content -LiteralPath "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.arch.json"
            & pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${{ github.workspace }}\tools\gpu\backend\amaze-debayer-dll.ps1" -Dir "${{ github.workspace }}\tools\gpu\backend" -CudaRoot "$env:CUDA_ROOT" -Arch portable -SkipHarness
+           Get-Content -LiteralPath "${{ github.workspace }}\tools\gpu\backend\igpu_amaze_debayer_cuda.arch.json"
 
     - name: Collect the backend DLL and its compiler's MSVC runtime
       id: collect
@@ -108,6 +109,7 @@ jobs:
            Copy-Item -LiteralPath (Join-Path $backend "igpu_recon_cuda.dll") -Destination $out
            Copy-Item -LiteralPath (Join-Path $backend "igpu_recon_cuda.arch.json") -Destination $out
            Copy-Item -LiteralPath (Join-Path $backend "igpu_amaze_debayer_cuda.dll") -Destination $out
+           Copy-Item -LiteralPath (Join-Path $backend "igpu_amaze_debayer_cuda.arch.json") -Destination $out
            $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
            $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
            if (-not $vsRoot) { throw "MSVC (VC tools) not found via vswhere" }
@@ -343,6 +345,7 @@ jobs:
              Copy-Item -LiteralPath $file.FullName -Destination "${{ env.SOURCE_DIR }}\build\release"
            }
            Get-Content -LiteralPath "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.arch.json"
+           Get-Content -LiteralPath "${{ runner.temp }}\cuda-backend\igpu_amaze_debayer_cuda.arch.json"
 
     - name: Rename release folder
       working-directory: ${{ env.SOURCE_DIR }}\build
@@ -354,10 +357,10 @@ jobs:
 
     - name: Check the CUDA playback backend in the release tree
       run: |
-           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --dll-name igpu_recon_cuda.dll
-           if ($LASTEXITCODE -ne 0) { throw "the release tree lacks a loadable igpu_recon_cuda.dll (exit $LASTEXITCODE)" }
-           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_amaze_debayer_cuda.def" --dll-name igpu_amaze_debayer_cuda.dll
-           if ($LASTEXITCODE -ne 0) { throw "the release tree lacks a loadable igpu_amaze_debayer_cuda.dll (exit $LASTEXITCODE)" }
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --dll-name igpu_recon_cuda.dll --arch-sidecar "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.arch.json" --require-arch sm_61 --require-arch sm_75 --require-arch sm_86 --require-arch sm_89 --require-arch compute_89
+           if ($LASTEXITCODE -ne 0) { throw "the release tree lacks a loadable portable igpu_recon_cuda.dll (exit $LASTEXITCODE)" }
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_amaze_debayer_cuda.def" --dll-name igpu_amaze_debayer_cuda.dll --arch-sidecar "${{ runner.temp }}\cuda-backend\igpu_amaze_debayer_cuda.arch.json" --require-arch sm_61 --require-arch sm_75 --require-arch sm_86 --require-arch sm_89 --require-arch compute_89
+           if ($LASTEXITCODE -ne 0) { throw "the release tree lacks a loadable portable igpu_amaze_debayer_cuda.dll (exit $LASTEXITCODE)" }
 
     - name: Print toolchain
       shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -429,10 +432,10 @@ jobs:
 
     - name: Check the CUDA playback backend in the upload tree
       run: |
-           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --dll-name igpu_recon_cuda.dll
-           if ($LASTEXITCODE -ne 0) { throw "the tree about to be uploaded lacks a loadable igpu_recon_cuda.dll (exit $LASTEXITCODE)" }
-           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_amaze_debayer_cuda.def" --dll-name igpu_amaze_debayer_cuda.dll
-           if ($LASTEXITCODE -ne 0) { throw "the tree about to be uploaded lacks a loadable igpu_amaze_debayer_cuda.dll (exit $LASTEXITCODE)" }
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --dll-name igpu_recon_cuda.dll --arch-sidecar "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.arch.json" --require-arch sm_61 --require-arch sm_75 --require-arch sm_86 --require-arch sm_89 --require-arch compute_89
+           if ($LASTEXITCODE -ne 0) { throw "the tree about to be uploaded lacks a loadable portable igpu_recon_cuda.dll (exit $LASTEXITCODE)" }
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_amaze_debayer_cuda.def" --dll-name igpu_amaze_debayer_cuda.dll --arch-sidecar "${{ runner.temp }}\cuda-backend\igpu_amaze_debayer_cuda.arch.json" --require-arch sm_61 --require-arch sm_75 --require-arch sm_86 --require-arch sm_89 --require-arch compute_89
+           if ($LASTEXITCODE -ne 0) { throw "the tree about to be uploaded lacks a loadable portable igpu_amaze_debayer_cuda.dll (exit $LASTEXITCODE)" }
 
     - name: Save build artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

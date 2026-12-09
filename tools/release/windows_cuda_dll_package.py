@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import shutil
 import struct
 import sys
@@ -658,9 +659,62 @@ def _required_abi_exports_for(dll_name: str) -> tuple[str, ...]:
     return REQUIRED_ABI_EXPORTS_BY_DLL[dll_name]
 
 
-def check_staged(staged_dir: Path, def_path: Path, dll_name: str = DLL_NAME) -> dict[str, object]:
+def _verify_arch_sidecar(sidecar_path: Path, dll_name: str, expected_sha256: str, required_arches: list[str]) -> list[str]:
+    """Verify a hash-bound cuobjdump architecture sidecar against the staged DLL bytes."""
+    if not sidecar_path.is_file():
+        raise PackageError("arch-sidecar-missing", f"architecture sidecar not found: {sidecar_path}")
+    try:
+        data = json.loads(sidecar_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PackageError("arch-sidecar-malformed", f"could not parse {sidecar_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise PackageError("arch-sidecar-malformed", f"{sidecar_path} root must be a JSON object")
+    if data.get("detector") != "cuobjdump" or data.get("detectionReliable") is not True:
+        raise PackageError("arch-sidecar-unreliable", f"{sidecar_path} does not report a reliable cuobjdump inspection")
+    backend = data.get("backend")
+    if not isinstance(backend, dict):
+        raise PackageError("arch-sidecar-malformed", f"{sidecar_path} lacks backend metadata")
+    sidecar_name = str(backend.get("fileName", ""))
+    if sidecar_name != dll_name:
+        raise PackageError("arch-sidecar-name-mismatch", f"{sidecar_path} describes {sidecar_name!r}, expected {dll_name!r}")
+    sidecar_sha = str(backend.get("sha256", "")).strip().lower()
+    if sidecar_sha != expected_sha256.lower():
+        raise PackageError("arch-sidecar-hash-mismatch", f"{sidecar_path} sha256={sidecar_sha} does not match staged {dll_name} sha256={expected_sha256}")
+    tokens = data.get("tokens")
+    if not isinstance(tokens, list) or not all(isinstance(t, str) for t in tokens):
+        raise PackageError("arch-sidecar-malformed", f"{sidecar_path} tokens must be a list of strings")
+    elf_tokens = data.get("elfTokens")
+    ptx_tokens = data.get("ptxTokens")
+    elf_set = set(elf_tokens) if isinstance(elf_tokens, list) else set(tokens)
+    ptx_set = set(ptx_tokens) if isinstance(ptx_tokens, list) else set(tokens)
+    missing: list[str] = []
+    for arch in required_arches:
+        if arch.startswith("compute_"):
+            if arch not in ptx_set:
+                missing.append(arch)
+        elif arch.startswith("sm_"):
+            if arch not in elf_set:
+                missing.append(arch)
+        else:
+            if arch not in tokens:
+                missing.append(arch)
+    if missing:
+        raise PackageError("arch-missing", f"{dll_name} sidecar {sidecar_path.name} is missing required CUDA architecture(s): {', '.join(missing)} (observed: {', '.join(tokens)})")
+    return sorted(set(tokens))
+
+
+def check_staged(
+    staged_dir: Path,
+    def_path: Path,
+    dll_name: str = DLL_NAME,
+    *,
+    arch_sidecar: Path | None = None,
+    required_arches: list[str] | None = None,
+) -> dict[str, object]:
     """Refuse (PackageError) unless ``staged_dir`` carries a loadable backend DLL; return a report."""
     required_abi = _required_abi_exports_for(dll_name)
+    if required_arches and arch_sidecar is None:
+        raise PackageError("arch-sidecar-missing", f"--require-arch requires --arch-sidecar for {dll_name}")
     if not staged_dir.is_dir():
         raise PackageError("staged-dir-missing", f"not a directory: {staged_dir}")
     index = _directory_index(staged_dir)
@@ -685,6 +739,9 @@ def check_staged(staged_dir: Path, def_path: Path, dll_name: str = DLL_NAME) -> 
         if kind == "data":
             raise PackageError("export-not-code", f"{dll_name} export {name} (named in {def_path.name}) points at data (zero-fill, or a section without IMAGE_SCN_MEM_EXECUTE), not code")
     found, system = _resolve_closure(image, dll_name, index.get)
+    arch_tokens: list[str] = []
+    if arch_sidecar is not None:
+        arch_tokens = _verify_arch_sidecar(arch_sidecar, dll_name, image.sha256, list(required_arches or []))
     return {
         "dll": dll_name,
         "sha256": image.sha256,
@@ -693,6 +750,7 @@ def check_staged(staged_dir: Path, def_path: Path, dll_name: str = DLL_NAME) -> 
         "required_exports": len(required),
         "system_imports": sorted(system),
         "bundled": [path.name for path, _ in found],
+        "arches": arch_tokens,
     }
 
 
@@ -764,12 +822,20 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument("--staged-dir", required=True, type=Path)
     check_parser.add_argument("--def", dest="def_path", required=True, type=Path)
     check_parser.add_argument("--dll-name", default=DLL_NAME)
+    check_parser.add_argument("--arch-sidecar", default=None, type=Path)
+    check_parser.add_argument("--require-arch", action="append", default=[])
     args = parser.parse_args(argv)
     try:
         if args.command == "stage":
             report = stage(args.dll, args.def_path, args.out_dir, list(args.runtime_dir), dll_name=args.dll_name)
         else:
-            report = check_staged(args.staged_dir, args.def_path, dll_name=args.dll_name)
+            report = check_staged(
+                args.staged_dir,
+                args.def_path,
+                dll_name=args.dll_name,
+                arch_sidecar=args.arch_sidecar,
+                required_arches=list(args.require_arch),
+            )
     except (PackageError, OSError, UnicodeDecodeError) as exc:
         if isinstance(exc, PackageError):
             print(f"REFUSED {exc.tag} {exc.detail}")

@@ -10,40 +10,64 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if (-not $Dir) { $Dir = $PSScriptRoot }
+if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { throw "-Dir is not a directory: $Dir" }
+$Dir = (Resolve-Path -LiteralPath $Dir).Path
+$gpuRoot = (Resolve-Path (Join-Path $Dir '..')).Path
 
 $src = Join-Path $Dir 'igpu_amaze_debayer_cuda.cu'
 $dll = Join-Path $Dir 'igpu_amaze_debayer_cuda.dll'
+$archSidecar = Join-Path $Dir 'igpu_amaze_debayer_cuda.arch.json'
 $def = Join-Path $Dir 'igpu_amaze_debayer_cuda.def'
 $testsrc = Join-Path $Dir 'amaze_dll_test.cpp'
 $testexe = Join-Path $Dir 'amaze_dll_test.exe'
-$gpuRoot = (Resolve-Path (Join-Path $Dir '..')).Path
+
+function Assert-CmdSafeBuildPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Value,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [switch]$AllowBang
+    )
+    if ($Value -match '[^\x20-\x7E]') {
+        throw "$Label must be a printable-ASCII path (the build .cmd is ASCII): $Value"
+    }
+    $pattern = if ($AllowBang) { '[%"^]' } else { '[%!"^]' }
+    $desc = if ($AllowBang) { '% " or ^' } else { '% ! " or ^' }
+    if ($Value -match $pattern) {
+        throw "$Label must not contain $desc (cmd would re-expand or re-quote it in the build .cmd): $Value"
+    }
+}
 
 # Validate -Dir and -CudaRoot FIRST, before any toolchain discovery (same cmd-expansion guard as build-backend-dll.ps1).
-if ("$Dir|$gpuRoot" -match '[%"]') { throw "-Dir must not contain % or `" (cmd would re-expand or re-quote it in the build .cmd): $Dir" }
+# Note: ! is allowed in -Dir/$gpuRoot (e.g. C:\!Layi Wkspc) because cmd.exe is invoked with /d /v:off below.
+Assert-CmdSafeBuildPath -Value $Dir -Label '-Dir' -AllowBang
+Assert-CmdSafeBuildPath -Value $gpuRoot -Label '-Dir parent' -AllowBang
 if ($CudaRoot) {
     if (-not (Test-Path -LiteralPath $CudaRoot -PathType Container)) { throw "-CudaRoot is not a directory: $CudaRoot" }
     $cudaRoot = (Resolve-Path -LiteralPath $CudaRoot).Path
-    if ($cudaRoot -match '[^\x20-\x7E]') { throw "-CudaRoot must be a printable-ASCII path (the build .cmd is ASCII): $cudaRoot" }
-    if ($cudaRoot -match '[%!"^]') { throw "-CudaRoot must not contain % ! `" or ^ (cmd would re-expand or re-quote it in the build .cmd): $cudaRoot" }
+    Assert-CmdSafeBuildPath -Value $cudaRoot -Label '-CudaRoot'
 }
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1
 if (-not $vsRoot) { throw "MSVC (VC tools) not found via vswhere" }
-$vcvars = Join-Path $vsRoot 'VC\Auxiliary\Build\vcvars64.bat'
-if (-not (Test-Path $vcvars)) { throw "vcvars64 not found: $vcvars" }
+$vcvars = (Resolve-Path -LiteralPath (Join-Path $vsRoot 'VC\Auxiliary\Build\vcvars64.bat')).Path
+Assert-CmdSafeBuildPath -Value $vcvars -Label 'vcvars64.bat'
 
 if (-not $CudaRoot) {
     $cudaSdkRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA'
     if (-not (Test-Path -LiteralPath $cudaSdkRoot)) {
         throw "CUDA Toolkit root not found: $cudaSdkRoot"
     }
-    $cudaRoot = (Get-ChildItem -LiteralPath $cudaSdkRoot -Directory |
-        Sort-Object Name -Descending | Select-Object -First 1).FullName
-    if (-not $cudaRoot) { throw "No CUDA Toolkit version directories found under $cudaSdkRoot" }
+    $discoveredCuda = Get-ChildItem -LiteralPath $cudaSdkRoot -Directory |
+        Sort-Object Name -Descending | Select-Object -First 1
+    if (-not $discoveredCuda) { throw "No CUDA Toolkit version directories found under $cudaSdkRoot" }
+    $cudaRoot = (Resolve-Path -LiteralPath $discoveredCuda.FullName).Path
+    Assert-CmdSafeBuildPath -Value $cudaRoot -Label 'discovered CUDA toolkit root'
 }
-$nvcc = Join-Path $cudaRoot 'bin\nvcc.exe'
+$cudaBin = Join-Path $cudaRoot 'bin'
+$nvcc = Join-Path $cudaBin 'nvcc.exe'
 if (-not (Test-Path -LiteralPath $nvcc -PathType Leaf)) { throw "nvcc not found under $cudaRoot" }
+$cuobjdump = Join-Path $cudaBin 'cuobjdump.exe'
 
 function Convert-CudaArchitectureToGencode {
     param([Parameter(Mandatory = $true)][string]$Name)
@@ -82,14 +106,14 @@ if ($archFlags.Count -eq 0) {
 $archLabel = ($requestedArchitectures -join ',')
 $archArgLine = ($archFlags -join ' ')
 
-$cmdFile = Join-Path $env:TEMP 'amaze_debayer_dll.cmd'
-# The where.exe hit list is a temp file named by a per-run GUID that THIS script generates and writes into the .cmd text (adversary pass 13: a name built
-# from cmd's RANDOM variable was predictable when RANDOM is defined in the environment, was shared by concurrent backends, and the variable itself was
-# expanded from the inherited environment). A name no other process can know or share needs no pre-existing-file, directory or concurrency handling.
+# Per-invocation unique batch file + hit list so concurrent builds never clobber each other.
+$cmdId = [guid]::NewGuid().ToString('N')
+$cmdFile = Join-Path $env:TEMP "amaze_debayer_dll_$cmdId.cmd"
 $hitId = [guid]::NewGuid().ToString('N')
 @(
     '@echo off',
     "call `"$vcvars`" >nul",
+    'if errorlevel 1 (echo FAIL step=msvcEnvironment reason=VCVARS64_FAILED vcvars64 exited nonzero& exit /b 9)',
     # UM-DLLPAIR-VCVARS-PATH-OVERFLOW-1: an INCLUDE without the SDK's corecrt.h (an overgrown PATH broke winsdk.bat on 2026-11-15) is exit 9, typed,
     # before nvcc -- never a bare C1083 at compile time. INCLUDE never reaches a command line (a long one overflowed cmd's 8191-character limit, exit 1):
     # where.exe reads the list from its own environment, first as is (no size limit), then with quotes stripped by DELAYED expansion (& and ! in the
@@ -123,14 +147,83 @@ $hitId = [guid]::NewGuid().ToString('N')
 ) | Set-Content -Encoding ASCII $cmdFile
 
 Write-Host "build: $src -> $dll (arch=$archLabel)"
-& cmd /c "`"$cmdFile`"" 2>&1 | ForEach-Object { Write-Host $_ }
-$rc = $LASTEXITCODE
+try {
+    & cmd /d /v:off /c "`"$cmdFile`"" 2>&1 | ForEach-Object { Write-Host $_ }
+    $rc = $LASTEXITCODE
+} finally {
+    Remove-Item -LiteralPath $cmdFile -Force -ErrorAction SilentlyContinue
+}
 Write-Host "build exit=$rc"
 if ($rc -ne 0) { Write-Host 'BUILD FAILED'; exit $rc }
 
+function Get-AmazeCudaArchTokensFromText {
+    param([AllowNull()][string[]]$Text)
+    @($Text |
+        ForEach-Object { [string]$_ } |
+        ForEach-Object { [regex]::Matches($_, "(?:sm|compute)_[0-9]{2,3}") } |
+        ForEach-Object { $_.Value } |
+        Sort-Object -Unique)
+}
+
+Write-Host '--- writing architecture sidecar (cuobjdump, hash-bound) ---'
+if (-not (Test-Path -LiteralPath $cuobjdump -PathType Leaf)) {
+    throw "cuobjdump not found: $cuobjdump"
+}
+$listElf = @(& $cuobjdump --list-elf $dll 2>&1 | ForEach-Object { [string]$_ })
+$listElfExit = $LASTEXITCODE
+$ptx = @(& $cuobjdump --dump-ptx $dll 2>&1 | ForEach-Object { [string]$_ })
+$dumpPtxExit = $LASTEXITCODE
+$ptxArchLines = @($ptx |
+    Where-Object { $_ -match "\.(version|target)|arch\s*=\s*(?:sm|compute)_[0-9]{2,3}|(?:sm|compute)_[0-9]{2,3}" } |
+    Select-Object -First 120)
+$elfTokens = Get-AmazeCudaArchTokensFromText -Text $listElf
+$ptxTokens = Get-AmazeCudaArchTokensFromText -Text $ptxArchLines
+$tokens = @((@($elfTokens) + @($ptxTokens)) | Sort-Object -Unique)
+if ($listElfExit -ne 0 -or $dumpPtxExit -ne 0 -or $tokens.Count -eq 0) {
+    throw "cuobjdump architecture inspection failed; list-elf exit=$listElfExit dump-ptx exit=$dumpPtxExit tokens=$($tokens.Count)"
+}
+$missingArch = @()
+foreach ($reqArch in $requestedArchitectures) {
+    $normArch = if ($reqArch -match '^([0-9]+)$') { "sm_$($Matches[1])" } else { $reqArch }
+    if ($normArch -like 'compute_*') {
+        if (-not ($ptxTokens -contains $normArch)) { $missingArch += $normArch }
+    } elseif ($normArch -like 'sm_*') {
+        if (-not ($elfTokens -contains $normArch)) { $missingArch += $normArch }
+    }
+}
+if ($missingArch.Count -gt 0) {
+    throw "cuobjdump proved built $dll is missing requested architectures: $($missingArch -join ', ') (elf=$($elfTokens -join ',') ptx=$($ptxTokens -join ','))"
+}
+$dllItem = Get-Item -LiteralPath $dll
+$sidecar = [ordered]@{
+    schema = 'mlvapp.cuda-backend-architecture-sidecar.v1'
+    createdAtUtc = (Get-Date).ToUniversalTime().ToString('o')
+    backend = [ordered]@{
+        fileName = $dllItem.Name
+        length = $dllItem.Length
+        sha256 = (Get-FileHash -LiteralPath $dllItem.FullName -Algorithm SHA256).Hash
+    }
+    requestedArchitectures = @($requestedArchitectures)
+    archFlags = @($archFlags)
+    detector = 'cuobjdump'
+    detectionReliable = $true
+    elfTokens = @($elfTokens)
+    ptxTokens = @($ptxTokens)
+    tokens = @($tokens)
+    tool = [ordered]@{ cuobjdump = $cuobjdump }
+    raw = [ordered]@{
+        listElfExit = $listElfExit
+        listElf = @($listElf | Select-Object -First 120)
+        dumpPtxExit = $dumpPtxExit
+        ptxArchLines = @($ptxArchLines)
+    }
+}
+$sidecar | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $archSidecar -Encoding UTF8
+Write-Host "architecture sidecar: $archSidecar (tokens=$($tokens -join ','))"
+
 Write-Host '--- artifacts ---'
 Get-ChildItem -LiteralPath $Dir -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -in @('igpu_amaze_debayer_cuda.dll', 'igpu_amaze_debayer_cuda.lib', 'igpu_amaze_debayer_cuda.exp', 'amaze_dll_test.exe') } |
+    Where-Object { $_.Name -in @('igpu_amaze_debayer_cuda.dll', 'igpu_amaze_debayer_cuda.arch.json', 'igpu_amaze_debayer_cuda.lib', 'igpu_amaze_debayer_cuda.exp', 'amaze_dll_test.exe') } |
     Select-Object Name,Length | Format-Table -AutoSize
 
 Write-Host '--- export verification ---'
