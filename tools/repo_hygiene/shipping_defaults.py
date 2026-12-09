@@ -52,6 +52,8 @@ BOOL_RECEIPT_MEMBERS = {
     "m_agx",
     "m_lookAssistEnabled",
     "m_lookAssistBaselineValid",
+    "m_lookAssistGradeLanded",
+    "m_isExportSnapshot",
 }
 
 FLOAT_RECEIPT_MEMBERS = {
