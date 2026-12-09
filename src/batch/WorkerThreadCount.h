@@ -178,10 +178,10 @@ inline void mlvappDefaultPlaybackTeamPartition(int logicalCpus,
 }
 
 /* Resolve both recon and prep teams against a shared logicalCpus budget.
- * - Explicit requests are honoured on the requested side.
- * - When only one side is explicitly requested, the unset side's default is
- *   bounded to the remaining logical CPUs (at least 1) so a one-sided override
- *   does not oversubscribe the host. */
+ * - When both sides are explicitly requested, exact clamped requests are honoured.
+ * - When only one side is explicitly requested (and logicalCpus >= 2), cap that
+ *   side at logicalCpus - 1 and bound the unset peer to min(defaultPeer,
+ *   logicalCpus - explicitSide) so recon + prep <= logicalCpus always holds. */
 inline void mlvappResolvePlaybackTeamPartition(int logicalCpus,
                                                int playbackCap,
                                                int reconRequest,
@@ -201,11 +201,13 @@ inline void mlvappResolvePlaybackTeamPartition(int logicalCpus,
         recon = qBound(1, reconRequest, cap);
         prep = qBound(1, prepRequest, cap);
     } else if (reconRequest > 0) {
-        recon = qBound(1, reconRequest, cap);
+        const int maxOneSided = (cpus >= 2) ? qMin(cap, cpus - 1) : 1;
+        recon = qBound(1, reconRequest, maxOneSided);
         const int remaining = qMax(1, cpus - recon);
         prep = qBound(1, qMin(defaultPrep, remaining), cap);
     } else if (prepRequest > 0) {
-        prep = qBound(1, prepRequest, cap);
+        const int maxOneSided = (cpus >= 2) ? qMin(cap, cpus - 1) : 1;
+        prep = qBound(1, prepRequest, maxOneSided);
         const int remaining = qMax(1, cpus - prep);
         recon = qBound(1, qMin(defaultRecon, remaining), cap);
     }
@@ -218,10 +220,10 @@ inline void mlvappResolvePlaybackTeamPartition(int logicalCpus,
     }
 }
 
-/* The recon / prep team size: the explicit knob request when set, the exact
- * playback count under a forced thread override or disabled cap, and otherwise
- * the non-oversubscribed auto partition (also bounded when only the peer knob
- * is explicitly set). */
+/* The recon / prep team size: exact override under MLVAPP_FORCE_THREADS /
+ * MLVAPP_FORCE_SINGLETHREAD; full playback count when neither knob is set and
+ * MLVAPP_DISABLE_PLAYBACK_THREAD_CAP is enabled; otherwise resolved through
+ * mlvappResolvePlaybackTeamPartition against logicalCpus. */
 inline int mlvappPlaybackReconWorkerThreadCount()
 {
     const int cap = mlvappEffectivePlaybackWorkerThreadCount();
@@ -230,10 +232,8 @@ inline int mlvappPlaybackReconWorkerThreadCount()
     }
     const int reconReq = mlvappPlaybackReconTeamRequest();
     const int prepReq = mlvappPlaybackPrepTeamRequest();
-    if (reconReq > 0) {
-        return reconReq;
-    }
-    if (mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
+    if (reconReq == 0 && prepReq == 0
+        && mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
         return cap;
     }
     int recon = cap;
@@ -254,10 +254,8 @@ inline int mlvappPlaybackPrepWorkerThreadCount()
     }
     const int reconReq = mlvappPlaybackReconTeamRequest();
     const int prepReq = mlvappPlaybackPrepTeamRequest();
-    if (prepReq > 0) {
-        return prepReq;
-    }
-    if (mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
+    if (reconReq == 0 && prepReq == 0
+        && mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
         return cap;
     }
     int prep = cap;

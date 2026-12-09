@@ -1202,8 +1202,12 @@ TEST(PrepPointwiseFast, PrepTeamPartitionIsByteIdenticalAtTeams1And6And16)
     {
         EnvScope single("MLVAPP_FORCE_SINGLETHREAD", nullptr);
         EnvScope forced("MLVAPP_FORCE_THREADS", nullptr);
+        EnvScope recon("MLVAPP_PLAYBACK_RECON_OMP_THREADS", nullptr);
         EnvScope prep("MLVAPP_PLAYBACK_PREP_OMP_THREADS", "6");
-        const int expected = std::min(6, mlvappEffectivePlaybackWorkerThreadCount());
+        int expected = 0;
+        mlvappResolvePlaybackTeamPartition(QThread::idealThreadCount(),
+                                           mlvappEffectivePlaybackWorkerThreadCount(),
+                                           0, 6, nullptr, &expected);
         ASSERT_EQ(expected, mlvappPlaybackPrepWorkerThreadCount());
         const int team = ompTeamExpected(expected);
         if (team != expected) capped += " knob6->" + std::to_string(team);
@@ -1514,26 +1518,32 @@ TEST(PrepPointwiseFast, TablesCacheRebuildsOnMutatedConfigAndStaysBitExact)
             verify(cfg, true);
             verify(cfg, false);
 
-            /* Mutate through a QByteArray::fromRawData() buffer in place (same pointer,
-             * mutated bytes) -> owned key copy MUST detect the change and rebuild! */
+            /* Prime the cache directly from a QByteArray::fromRawData() buffer with
+             * distinct bytes (expect rebuild, then cache hit), then mutate that same
+             * backing buffer in place -> owned key copy MUST detect and rebuild! */
             std::vector<uint16_t> rawLevels(65536u);
-            std::memcpy(rawLevels.data(), cfg.levelsLut.constData(), 65536u * sizeof(uint16_t));
+            for (int i = 0; i < 65536; ++i) rawLevels[static_cast<size_t>(i)] = static_cast<uint16_t>((i * 5 + 17) & 0xFFFF);
             cfg.levelsLut = QByteArray::fromRawData(
                 reinterpret_cast<const char *>(rawLevels.data()),
                 static_cast<int>(rawLevels.size() * sizeof(uint16_t)));
-            verify(cfg, false); /* identical bytes -> still cache hit */
+            verify(cfg, true);  /* distinct bytes -> builds & caches from fromRawData */
+            verify(cfg, false); /* identical bytes -> cache hit */
             for (int i = 0; i < 65536; ++i) rawLevels[static_cast<size_t>(i)] = static_cast<uint16_t>((i * 3) & 0xFFFF);
             verify(cfg, true);  /* mutated in place at same address -> MUST rebuild */
             verify(cfg, false);
 
-            /* Mutate through a pre-retained writable QByteArray::data() pointer in place
-             * after caching -> owned key copy MUST detect the change and rebuild! */
-            cfg.levelsLut = QByteArray(reinterpret_cast<const char *>(rawLevels.data()),
-                                       static_cast<int>(rawLevels.size() * sizeof(uint16_t)));
-            uint16_t * retainedWritable = reinterpret_cast<uint16_t *>(cfg.levelsLut.data());
-            verify(cfg, false); /* identical bytes */
+            /* Prime the cache from a QByteArray with distinct bytes while holding a
+             * pre-retained writable .data() pointer (expect rebuild, then cache hit),
+             * then mutate through that pointer in place -> MUST detect and rebuild! */
+            QByteArray ownedLevels(static_cast<int>(65536u * sizeof(uint16_t)), Qt::Uninitialized);
+            uint16_t * retainedWritable = reinterpret_cast<uint16_t *>(ownedLevels.data());
+            for (int i = 0; i < 65536; ++i) retainedWritable[i] = static_cast<uint16_t>((i * 7 + 31) & 0xFFFF);
+            cfg.levelsLut = ownedLevels;
+            verify(cfg, true);  /* distinct bytes -> builds & caches while pointer retained */
+            verify(cfg, false); /* identical bytes -> cache hit */
             for (int i = 0; i < 65536; ++i) retainedWritable[i] = static_cast<uint16_t>(65535 - i);
             verify(cfg, true);  /* mutated through pre-retained pointer -> MUST rebuild */
+            verify(cfg, false);
 
             /* Clear matrixLutRawR to exercise the fallback clamped matrix table path. */
             cfg.matrixLutRawR.clear();

@@ -5497,6 +5497,8 @@ void applyCpuReferenceTimedImpl(const GpuPreviewProcessingConfig & configIn,
                                 GpuPreviewProcessingCpuSpans * spans,
                                 bool allowFast)
 {
+    mlvThreadExitCache<GpuPreviewProcessingPointwiseDispatchStats>() =
+        GpuPreviewProcessingPointwiseDispatchStats();
     QElapsedTimer clock;
     clock.start();
     if ( spans )
@@ -5622,6 +5624,8 @@ void gpuPreviewProcessingApplyCpuReferenceTo8(const GpuPreviewProcessingConfig &
                                               int height,
                                               GpuPreviewProcessingCpuSpans * spans)
 {
+    mlvThreadExitCache<GpuPreviewProcessingPointwiseDispatchStats>() =
+        GpuPreviewProcessingPointwiseDispatchStats();
     const int pixelCount = width * height;
     if ( !inputRgb16 || !outputRgb8 || pixelCount <= 0 )
     {
