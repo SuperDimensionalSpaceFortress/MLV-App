@@ -29004,12 +29004,7 @@ void MainWindow::on_actionResetReceipt_triggered()
     m_lookAssistAsyncTarget = nullptr;
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
-    m_dynamicLookAssistSampler.cancel();
-    clearDynamicPendingTrim();
-    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
-    m_activeDynamicLookCurve.keyframes.clear();
-    m_activeDynamicLookReceipt = nullptr;
-    m_lookAssistSafetyFallbackReceipts.remove( ACTIVE_RECEIPT );
+    resetDynamicLookAssistStateForReceipt( ACTIVE_RECEIPT );
     m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
     m_lookAssistFlavorOutcome.clear();
     updateLookLabel();

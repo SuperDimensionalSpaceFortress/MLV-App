@@ -1295,6 +1295,15 @@ private:
         m_dynamicPendingTrimLaunchTemp = 6000;
         m_dynamicPendingTrimLaunchTint = 0;
     }
+    void resetDynamicLookAssistStateForReceipt( ReceiptSettings *receipt )
+    {
+        m_dynamicLookAssistSampler.cancel();
+        clearDynamicPendingTrim();
+        if( receipt ) receipt->setLookAssistKeyframes( QString() );
+        m_activeDynamicLookCurve.keyframes.clear();
+        m_activeDynamicLookReceipt = nullptr;
+        m_lookAssistSafetyFallbackReceipts.remove( receipt );
+    }
     int m_lastSliderExposureValue = 0;
     int m_lastSliderTemperatureValue = 6000;
     int m_lastSliderTintValue = 0;

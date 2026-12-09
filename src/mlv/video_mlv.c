@@ -9479,13 +9479,19 @@ void getMlvProcessedFrame16Scaled(mlvObject_t * video,
 }
 
 /* Get a processed frame in 8 bit */
-static void getMlvProcessedFrame8_with_scale_impl(mlvObject_t * video,
-                                                  uint64_t frameIndex,
-                                                  uint8_t * outputFrame,
-                                                  int threads,
-                                                  int scaleFactor,
-                                                  int playbackPreview)
+static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
+                                             uint64_t frameIndex,
+                                             uint8_t * outputFrame,
+                                             int threads,
+                                             int scaleFactor,
+                                             int playbackPreview)
 {
+    processingObject_t * dng_override = mlv_create_dng_frame_processing_override(video, frameIndex);
+    processingObject_t * prev_override = NULL;
+    if (dng_override)
+    {
+        prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
+    }
     const double total_start = mlv_stage_timing_now();
     const int previous_preview_mode = processingPlaybackPreviewModeEnabled();
     const int previous_aggressive_preview_mode =
@@ -9841,23 +9847,6 @@ cleanup:
     processingSetPlaybackPreviewScaleFactor(previous_preview_scale_factor);
     processingSetPlaybackAggressivePreviewMode(previous_aggressive_preview_mode);
     processingSetPlaybackPreviewMode(previous_preview_mode);
-}
-
-static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
-                                             uint64_t frameIndex,
-                                             uint8_t * outputFrame,
-                                             int threads,
-                                             int scaleFactor,
-                                             int playbackPreview)
-{
-    processingObject_t * dng_override = mlv_create_dng_frame_processing_override(video, frameIndex);
-    processingObject_t * prev_override = NULL;
-    if (dng_override)
-    {
-        prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
-    }
-    getMlvProcessedFrame8_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
-                                          playbackPreview);
     if (dng_override)
     {
         mlvSetThreadLocalProcessingOverride(prev_override);

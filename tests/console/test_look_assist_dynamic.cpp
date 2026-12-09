@@ -619,9 +619,19 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     const int resetEnd = mwSource.indexOf(QStringLiteral("void MainWindow::on_actionCopyRecept_triggered()"), resetPos);
     ASSERT_TRUE(resetEnd > resetPos);
     const QString resetBody = mwSource.mid(resetPos, resetEnd - resetPos);
-    const int clearKfPos = resetBody.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );"));
+    const int clearKfPos = resetBody.indexOf(QStringLiteral("resetDynamicLookAssistStateForReceipt( ACTIVE_RECEIPT );"));
     const int setReceiptPos = resetBody.indexOf(QStringLiteral("setReceipt( ACTIVE_RECEIPT );"));
     ASSERT_TRUE(clearKfPos >= 0 && setReceiptPos > clearKfPos);
+    const QString mwHeaderPath = repo_file_path(QStringLiteral("platform/qt/MainWindow.h"));
+    QFile mwHeaderFile(mwHeaderPath);
+    ASSERT_TRUE(mwHeaderFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString mwHeaderSource = QString::fromUtf8(mwHeaderFile.readAll());
+    const int helperPos = mwHeaderSource.indexOf(QStringLiteral("void resetDynamicLookAssistStateForReceipt("));
+    ASSERT_TRUE(helperPos >= 0);
+    const QString helperBody = mwHeaderSource.mid(helperPos, 400);
+    ASSERT_TRUE(helperBody.contains(QStringLiteral("receipt->setLookAssistKeyframes( QString() );")));
+    ASSERT_TRUE(helperBody.contains(QStringLiteral("m_activeDynamicLookCurve.keyframes.clear();")));
+    ASSERT_TRUE(helperBody.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.remove( receipt );")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::serializedDynamicKeyframesForSetReceipt(")));
 
     const QString batchPath = repo_file_path(QStringLiteral("src/batch/BatchRunner.cpp"));
