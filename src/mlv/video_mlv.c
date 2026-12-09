@@ -4135,6 +4135,69 @@ int mlvDngBaselineExposureToBias(const int32_t baseline[2],
     return 1;
 }
 
+int mlvDngCombineBaselineExposure(const int32_t baseline[2],
+                                  const int32_t offset[2],
+                                  double * outStops,
+                                  int32_t outBias[2])
+{
+    if (!baseline || !offset || !outStops || !outBias) return 0;
+    if (baseline[1] == 0 || offset[1] == 0) return 0;
+
+    const double stops = ((double)baseline[0] / (double)baseline[1])
+                       + ((double)offset[0] / (double)offset[1]);
+    if (!isfinite(stops)) return 0;
+    *outStops = stops;
+
+    if (mlvDngBaselineExposureToBias(baseline, offset, outBias))
+    {
+        return 1;
+    }
+
+    /* Exact rational sum exceeded INT32_MAX (e.g. 1/50000 + 1/50001): encode as a
+     * bounded 1e-6-precision signed 32-bit rational so valid DNG tags never fail. */
+    const double maxRepresentableEv = (double)INT32_MAX / 1000000.0;
+    double clamped = stops;
+    if (clamped < -maxRepresentableEv) clamped = -maxRepresentableEv;
+    if (clamped >  maxRepresentableEv) clamped =  maxRepresentableEv;
+    int64_t scaledNum = llround(clamped * 1000000.0);
+    if (scaledNum < INT32_MIN) scaledNum = INT32_MIN;
+    if (scaledNum > INT32_MAX) scaledNum = INT32_MAX;
+    outBias[0] = (int32_t)scaledNum;
+    outBias[1] = 1000000;
+    return 1;
+}
+
+int mlvDngDecodeAsShotNeutral(const int32_t neutralRational[6],
+                              double outNeutral[3],
+                              uint32_t outWbGains[3])
+{
+    if (!neutralRational || !outNeutral || !outWbGains) return 0;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (neutralRational[i * 2] <= 0 || neutralRational[i * 2 + 1] <= 0)
+            return 0;
+        const double ratio = (double)neutralRational[i * 2] / (double)neutralRational[i * 2 + 1];
+        if (!isfinite(ratio) || ratio <= 0.0)
+            return 0;
+        outNeutral[i] = ratio;
+    }
+
+    /* Best-effort legacy 1/1024 wb_gains: valid small/large ratios like 1/2048
+     * must succeed and preserve exact double neutral / rationals. */
+    if (!mlvDngAsShotNeutralToWbGains(neutralRational, outWbGains))
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            double scaled = outNeutral[i] * 1024.0;
+            if (scaled < 1.0) scaled = 1.0;
+            if (scaled > (double)UINT32_MAX) scaled = (double)UINT32_MAX;
+            outWbGains[i] = (uint32_t)llround(scaled);
+        }
+    }
+    return 1;
+}
+
 int getMlvDngFrameGrade(const mlvObject_t * video,
                         uint64_t frameIndex,
                         mlv_dng_frame_grade_t * out)
@@ -4146,17 +4209,18 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
         return 0;
     }
 
+    const dng_sequence_t * seq = (const dng_sequence_t *)video->dng_sequence;
     dng_frame_dynamic_meta_t meta;
-    if (dng_sequence_get_frame_meta((const dng_sequence_t *)video->dng_sequence,
-                                    (uint32_t)frameIndex, &meta) != 0
+    if (dng_sequence_get_frame_meta(seq, (uint32_t)frameIndex, &meta) != 0
         || !meta.valid)
     {
         return 0;
     }
 
+    double neutral[3] = { 1.0, 1.0, 1.0 };
     uint32_t wb_gains[3] = { 1024u, 1024u, 1024u };
     if (meta.has_as_shot_neutral
-        && !mlvDngAsShotNeutralToWbGains(meta.as_shot_neutral, wb_gains))
+        && !mlvDngDecodeAsShotNeutral(meta.as_shot_neutral, neutral, wb_gains))
     {
         return 0;
     }
@@ -4166,19 +4230,16 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
         ? meta.baseline_exposure : zero_exposure;
     const int32_t * baseline_offset = meta.has_baseline_exposure_offset
         ? meta.baseline_exposure_offset : zero_exposure;
+    double exposure_stops = 0.0;
     int32_t exposure_bias[2] = { 0, 1 };
-    if (!mlvDngBaselineExposureToBias(baseline_exposure, baseline_offset, exposure_bias))
+    if (!mlvDngCombineBaselineExposure(baseline_exposure, baseline_offset,
+                                       &exposure_stops, exposure_bias))
     {
         return 0;
     }
 
     int wb_temp = 6000;
     int wb_tint = 0;
-    const double neutral[3] = {
-        (double)wb_gains[0] / 1024.0,
-        (double)wb_gains[1] / 1024.0,
-        (double)wb_gains[2] / 1024.0
-    };
     processingWhiteBalanceControlsForAsShotNeutral(neutral, &wb_temp, &wb_tint);
 
     out->valid = 1;
@@ -4195,19 +4256,42 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
     out->has_baseline_exposure = meta.has_baseline_exposure || meta.has_baseline_exposure_offset;
     out->exposure_bias[0] = exposure_bias[0];
     out->exposure_bias[1] = exposure_bias[1];
-    out->exposure_stops = (exposure_bias[1] != 0)
-        ? ((double)exposure_bias[0] / (double)exposure_bias[1]) : 0.0;
+    out->exposure_stops = exposure_stops;
 
     const int32_t f0_exp_num = video->RAWI.raw_info.exposure_bias[0];
     const int32_t f0_exp_den = (video->RAWI.raw_info.exposure_bias[1] != 0)
         ? video->RAWI.raw_info.exposure_bias[1] : 1;
+    const double f0_stops = (double)f0_exp_num / (double)f0_exp_den;
     const int exp_differs =
-        ((int64_t)exposure_bias[0] * (int64_t)f0_exp_den)
-        != ((int64_t)f0_exp_num * (int64_t)exposure_bias[1]);
-    const int wb_differs =
-        (wb_gains[0] != video->WBAL.wbgain_r)
-        || (wb_gains[1] != video->WBAL.wbgain_g)
-        || (wb_gains[2] != video->WBAL.wbgain_b);
+        (((int64_t)exposure_bias[0] * (int64_t)f0_exp_den)
+         != ((int64_t)f0_exp_num * (int64_t)exposure_bias[1]))
+        || (fabs(exposure_stops - f0_stops) > 1e-9);
+
+    int wb_differs = 0;
+    if (meta.has_as_shot_neutral != seq->info.has_as_shot_neutral)
+    {
+        wb_differs = 1;
+    }
+    else if (meta.has_as_shot_neutral)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            const int64_t lhs = (int64_t)meta.as_shot_neutral[i * 2] * (int64_t)seq->info.as_shot_neutral[i * 2 + 1];
+            const int64_t rhs = (int64_t)seq->info.as_shot_neutral[i * 2] * (int64_t)meta.as_shot_neutral[i * 2 + 1];
+            if (lhs != rhs)
+            {
+                wb_differs = 1;
+                break;
+            }
+        }
+    }
+    else
+    {
+        wb_differs =
+            (wb_gains[0] != video->WBAL.wbgain_r)
+            || (wb_gains[1] != video->WBAL.wbgain_g)
+            || (wb_gains[2] != video->WBAL.wbgain_b);
+    }
     out->differs_from_frame0 = (exp_differs || wb_differs) ? 1 : 0;
     return 1;
 }
@@ -4276,14 +4360,23 @@ static processingObject_t * mlv_create_dng_frame_processing_override(const mlvOb
         processingSetExposureStops(clone, target_stops);
     }
 
-    const double frame0_neutral[3] = {
-        (double)video->WBAL.wbgain_r / 1024.0,
-        (double)video->WBAL.wbgain_g / 1024.0,
-        (double)video->WBAL.wbgain_b / 1024.0
-    };
+    mlv_dng_frame_grade_t grade0;
     int temp0 = 6000;
     int tint0 = 0;
-    processingWhiteBalanceControlsForAsShotNeutral(frame0_neutral, &temp0, &tint0);
+    if (getMlvDngFrameGrade(video, 0, &grade0))
+    {
+        temp0 = grade0.wb_temperature;
+        tint0 = grade0.wb_tint;
+    }
+    else
+    {
+        const double frame0_neutral[3] = {
+            (double)video->WBAL.wbgain_r / 1024.0,
+            (double)video->WBAL.wbgain_g / 1024.0,
+            (double)video->WBAL.wbgain_b / 1024.0
+        };
+        processingWhiteBalanceControlsForAsShotNeutral(frame0_neutral, &temp0, &tint0);
+    }
     if (grade.wb_temperature != temp0 || grade.wb_tint != tint0)
     {
         double target_kelvin = clone->kelvin + (double)(grade.wb_temperature - temp0);
@@ -4383,8 +4476,8 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
     if (isDngFolderLoaded(video))
     {
         const double disk_read_start = mlv_stage_timing_now();
-        int ret = dng_sequence_get_bayer16((const dng_sequence_t *)video->dng_sequence,
-                                            (uint32_t)frameIndex, unpackedFrame);
+        int ret = dng_sequence_get_bayer16_with_meta((const dng_sequence_t *)video->dng_sequence,
+                                                     (uint32_t)frameIndex, unpackedFrame, NULL);
         g_mlv_last_raw_uint16_disk_read_ms = (mlv_stage_timing_now() - disk_read_start) * 1000.0;
         g_mlv_last_raw_uint16_decompress_ms = 0.0;
         g_mlv_last_raw_uint16_unpack_ms = 0.0;

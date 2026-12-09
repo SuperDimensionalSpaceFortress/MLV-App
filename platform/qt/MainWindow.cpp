@@ -15965,7 +15965,11 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::applyDynamicLookAssistForFrame(
                             stabDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &stabDynamicState );
                     }
-                    getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                    {
+                        ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
+                            stabDynamicActive, m_pProcessingObject );
+                        getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                    }
                     m_pRenderThread->unlock();
 
                     avir_scale_thread_pool scaling_pool;
@@ -15995,7 +15999,11 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::applyDynamicLookAssistForFrame(
                             stabDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &stabDynamicState );
                     }
-                    getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                    {
+                        ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
+                            stabDynamicActive, m_pProcessingObject );
+                        getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                    }
                     m_pRenderThread->unlock();
 
                     //Write to pipe
@@ -16590,7 +16598,11 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::applyDynamicLookAssistForFrame(
                             pipeDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &pipeDynamicState );
                     }
-                    getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                    {
+                        ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
+                            pipeDynamicActive, m_pProcessingObject );
+                        getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                    }
                     m_pRenderThread->unlock();
 
                     avir_scale_thread_pool scaling_pool;
@@ -16617,7 +16629,11 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::applyDynamicLookAssistForFrame(
                             pipeDynamicCurve, m_pProcessingObject, static_cast<int>( i ), &pipeDynamicState );
                     }
-                    getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                    {
+                        ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
+                            pipeDynamicActive, m_pProcessingObject );
+                        getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                    }
                     m_pRenderThread->unlock();
 
                     //Write to pipe
@@ -17128,7 +17144,11 @@ void MainWindow::startExportAVFoundation(QString fileName)
         //Get&Encode
         if( m_codecProfile == CODEC_H264 || m_codecProfile == CODEC_H265_8 )
         {
-            getMlvProcessedFrame8( m_pMlvObject, frame, m_pRawImage, QThread::idealThreadCount() );
+            {
+                ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
+                    avfDynamicActive, m_pProcessingObject );
+                getMlvProcessedFrame8( m_pMlvObject, frame, m_pRawImage, QThread::idealThreadCount() );
+            }
             if( scaled )
             {
                 avir_scale_thread_pool scaling_pool;
@@ -17151,7 +17171,11 @@ void MainWindow::startExportAVFoundation(QString fileName)
         }
         else
         {
-            getMlvProcessedFrame16( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() );
+            {
+                ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
+                    avfDynamicActive, m_pProcessingObject );
+                getMlvProcessedFrame16( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() );
+            }
             if( scaled )
             {
                 avir_scale_thread_pool scaling_pool;
@@ -24441,14 +24465,23 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
                     ui->horizontalSliderExposure->value(),
                     hasNonZeroBaselineEv ? dngGrade.exposure_stops : 0.0 );
 
-                const double frame0Neutral[3] = {
-                    static_cast<double>( m_pMlvObject->WBAL.wbgain_r ) / 1024.0,
-                    static_cast<double>( m_pMlvObject->WBAL.wbgain_g ) / 1024.0,
-                    static_cast<double>( m_pMlvObject->WBAL.wbgain_b ) / 1024.0
-                };
+                mlv_dng_frame_grade_t dngGrade0;
                 int temp0 = 6000;
                 int tint0 = 0;
-                processingWhiteBalanceControlsForAsShotNeutral( frame0Neutral, &temp0, &tint0 );
+                if( getMlvDngFrameGrade( m_pMlvObject, 0, &dngGrade0 ) )
+                {
+                    temp0 = dngGrade0.wb_temperature;
+                    tint0 = dngGrade0.wb_tint;
+                }
+                else
+                {
+                    const double frame0Neutral[3] = {
+                        static_cast<double>( m_pMlvObject->WBAL.wbgain_r ) / 1024.0,
+                        static_cast<double>( m_pMlvObject->WBAL.wbgain_g ) / 1024.0,
+                        static_cast<double>( m_pMlvObject->WBAL.wbgain_b ) / 1024.0
+                    };
+                    processingWhiteBalanceControlsForAsShotNeutral( frame0Neutral, &temp0, &tint0 );
+                }
                 const int targetTemp = qBound( 2000, ui->horizontalSliderTemperature->value() + ( dngGrade.wb_temperature - temp0 ), 10000 );
                 const int targetTint = qBound( -100, ui->horizontalSliderTint->value() + ( dngGrade.wb_tint - tint0 ), 100 );
 

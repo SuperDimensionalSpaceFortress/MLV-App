@@ -327,13 +327,17 @@ private:
     void deliver( const PendingTask &task, Result result )
     {
         if( !task.onComplete ) return;
-        std::lock_guard<std::mutex> deliveryLock( *m_deliveryMutex );
+        std::unique_lock<std::mutex> deliveryLock( *m_deliveryMutex );
         if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) ) return;
         if( m_generation->load( std::memory_order_acquire ) != task.job.generation ) return;
 
         if( !task.rawReceiver )
         {
-            task.onComplete( result );
+            /* Release *m_deliveryMutex before invoking a direct null-receiver
+             * callback so callbacks that call start()/cancel() cannot deadlock. */
+            CompletionCallback cb = task.onComplete;
+            deliveryLock.unlock();
+            cb( result );
             return;
         }
         if( task.receiverAlive && !task.receiverAlive->load( std::memory_order_acquire ) )

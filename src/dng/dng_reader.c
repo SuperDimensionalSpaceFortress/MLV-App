@@ -729,10 +729,11 @@ int dng_sequence_get_frame_meta(const dng_sequence_t * seq,
     return 0;
 }
 
-int dng_sequence_get_bayer16_with_meta(const dng_sequence_t * seq,
-                                       uint32_t index,
-                                       uint16_t * out16,
-                                       dng_frame_dynamic_meta_t * metaOut)
+static int dng_sequence_decode_frame_internal(const dng_sequence_t * seq,
+                                              uint32_t index,
+                                              uint16_t * out16,
+                                              int allowDynamicGradeMeta,
+                                              dng_frame_dynamic_meta_t * metaOut)
 {
     if(metaOut) memset(metaOut, 0, sizeof(*metaOut));
     if(!seq || !out16 || index >= seq->count || !seq->info.valid) return 1;
@@ -744,10 +745,16 @@ int dng_sequence_get_bayer16_with_meta(const dng_sequence_t * seq,
     dng_frame_info_t fi;
     if(dng_reader_parse_file(seq->paths[index], &fi) != 0) return 1;
 
-    /* Guard against geometry / calibration mismatch with the sequence -- the
-     * caller's buffer is sized for seq->info dimensions, while dynamic per-frame
-     * AsShotNeutral and BaselineExposure tags are permitted. */
-    if(!dng_reader_sequence_frame_compatible(&seq->info, &fi)) return 1;
+    /* Guard against geometry / calibration mismatch with the sequence:
+     * - Legacy dng_sequence_get_bayer16 callers receive no per-frame metadata,
+     *   so require strict dng_reader_processing_metadata_matches.
+     * - Dynamic-metadata-aware callers (dng_sequence_get_bayer16_with_meta)
+     *   handle per-frame AsShotNeutral & BaselineExposure via
+     *   dng_reader_sequence_frame_compatible. */
+    const int compatible = allowDynamicGradeMeta
+        ? dng_reader_sequence_frame_compatible(&seq->info, &fi)
+        : dng_reader_processing_metadata_matches(&seq->info, &fi);
+    if(!compatible) return 1;
 
     FILE * f = fopen(seq->paths[index], "rb");
     if(!f) return 1;
@@ -778,9 +785,17 @@ int dng_sequence_get_bayer16_with_meta(const dng_sequence_t * seq,
     return ret;
 }
 
+int dng_sequence_get_bayer16_with_meta(const dng_sequence_t * seq,
+                                       uint32_t index,
+                                       uint16_t * out16,
+                                       dng_frame_dynamic_meta_t * metaOut)
+{
+    return dng_sequence_decode_frame_internal(seq, index, out16, 1, metaOut);
+}
+
 int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_t * out16)
 {
-    return dng_sequence_get_bayer16_with_meta(seq, index, out16, NULL);
+    return dng_sequence_decode_frame_internal(seq, index, out16, 0, NULL);
 }
 
 /* ------------------------------------------------------------------ */

@@ -64,6 +64,20 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
 int mlvDngClampBaselineExposureSliderUnits(int baseSliderUnits, double dngBaselineEv);
 double mlvDngApplyBaselineExposureStops(double baseExposureStops, double dngBaselineEv);
 
+/* Overflow-resilient per-frame CinemaDNG tag decoders (r10):
+ * - mlvDngCombineBaselineExposure combines BaselineExposure + BaselineExposureOffset
+ *   in double and falls back to a bounded 1e-6 signed rational when exact rational
+ *   addition overflows INT32_MAX (e.g. 1/50000 + 1/50001).
+ * - mlvDngDecodeAsShotNeutral validates positive finite AsShotNeutral rationals
+ *   independently of legacy 1/1024 gain quantization (e.g. 1/2048). */
+int mlvDngCombineBaselineExposure(const int32_t baseline[2],
+                                  const int32_t offset[2],
+                                  double * outStops,
+                                  int32_t outBias[2]);
+int mlvDngDecodeAsShotNeutral(const int32_t neutralRational[6],
+                              double outNeutral[3],
+                              uint32_t outWbGains[3]);
+
 /* Validate hostile frame metadata before allocating/reading compressed or
  * packed RAW bytes. Exposed for sizing regression tests. */
 int mlvRawFrameInputCapacity(int width, int height, int bitdepth,

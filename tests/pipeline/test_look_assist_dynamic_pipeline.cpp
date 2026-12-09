@@ -388,18 +388,76 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     const QString reexportSeqDir = QDir(reexportOutDir).filePath(reexportBase);
     QStringList reexportDngs = QDir(reexportSeqDir).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
     ASSERT_EQ(static_cast<int>(exportCount), reexportDngs.size());
+    // r10 #5: verify exact BaselineExposure & AsShotNeutral across ALL exported frames (including interior frames).
+    for (uint32_t f = 0; f < exportCount; ++f)
+    {
+        dng_frame_info_t origInfo{};
+        dng_frame_info_t reInfo{};
+        ASSERT_EQ(0, dng_reader_parse_file(QDir(seqDir).filePath(dngFiles[static_cast<int>(f)]).toLocal8Bit().constData(), &origInfo));
+        ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs[static_cast<int>(f)]).toLocal8Bit().constData(), &reInfo));
+        ASSERT_EQ(static_cast<int64_t>(origInfo.baseline_exposure[0]) * reInfo.baseline_exposure[1],
+                  static_cast<int64_t>(reInfo.baseline_exposure[0]) * origInfo.baseline_exposure[1]);
+        ASSERT_EQ(0, std::memcmp(origInfo.as_shot_neutral, reInfo.as_shot_neutral, sizeof(origInfo.as_shot_neutral)));
+    }
     dng_frame_info_t reInfo0{};
     dng_frame_info_t reInfoLast{};
     ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs.first()).toLocal8Bit().constData(), &reInfo0));
     ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs.last()).toLocal8Bit().constData(), &reInfoLast));
-    ASSERT_EQ(static_cast<int64_t>(info0.baseline_exposure[0]) * reInfo0.baseline_exposure[1],
-              static_cast<int64_t>(reInfo0.baseline_exposure[0]) * info0.baseline_exposure[1]);
-    ASSERT_EQ(static_cast<int64_t>(infoLast.baseline_exposure[0]) * reInfoLast.baseline_exposure[1],
-              static_cast<int64_t>(reInfoLast.baseline_exposure[0]) * infoLast.baseline_exposure[1]);
-    ASSERT_EQ(0, std::memcmp(info0.as_shot_neutral, reInfo0.as_shot_neutral, sizeof(info0.as_shot_neutral)));
-    ASSERT_EQ(0, std::memcmp(infoLast.as_shot_neutral, reInfoLast.as_shot_neutral, sizeof(infoLast.as_shot_neutral)));
     ASSERT_TRUE(std::memcmp(reInfo0.baseline_exposure, reInfoLast.baseline_exposure, sizeof(reInfo0.baseline_exposure)) != 0);
     ASSERT_TRUE(std::memcmp(reInfo0.as_shot_neutral, reInfoLast.as_shot_neutral, sizeof(reInfo0.as_shot_neutral)) != 0);
+
+    // r10 #2: Preview vs rendered export parity when a reopened Dynamic CinemaDNG ALSO has an active
+    // Dynamic Look Assist curve: ScopedDynamicExportOverride prevents double-applying the embedded DNG
+    // +2.5 EV grade on top of Look Assist's solved curve, matching render-thread preview clone byte-for-byte.
+    LookAssistKeyframeCurve lookAssistCurveOnDng;
+    lookAssistCurveOnDng.keyframes = {
+        { 0, -20, 5200, 0 },
+        { static_cast<int>(exportCount - 1u), 40, 6000, 2 }
+    };
+    const uint32_t lastIdx = exportCount - 1u;
+    const LookAssistKeyframe expectedLastKf = lookAssistCurveOnDng.evaluate(static_cast<int>(lastIdx));
+
+    // Preview route (RenderFrameThread): render-thread clone with Look Assist curve applied via TLS override.
+    processingObject_t *previewClone = processingCloneForRenderOverride(reopenProc);
+    ASSERT_TRUE(previewClone != nullptr);
+    processingSetExposureStops(previewClone, receipt_grade::exposureStops(expectedLastKf.exposure));
+    processingSetWhiteBalance(previewClone, expectedLastKf.temperature, receipt_grade::tint(expectedLastKf.tint));
+    std::vector<uint16_t> previewRgb16(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    {
+        ReceiptApplier::ScopedDynamicExportOverride previewGuard(true, previewClone);
+        getMlvProcessedFrame16(reopened, lastIdx, previewRgb16.data(), 1);
+    }
+    processingFreeClone(previewClone);
+
+    // Export route (BatchRunner / MainWindow): applyDynamicLookAssistForFrame + ScopedDynamicExportOverride.
+    ReceiptApplier::DynamicLookAssistFrameState exportDynState;
+    ASSERT_TRUE(ReceiptApplier::applyDynamicLookAssistForFrame(
+        lookAssistCurveOnDng, reopenProc, static_cast<int>(lastIdx), &exportDynState));
+    std::vector<uint16_t> exportRgb16(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    {
+        ReceiptApplier::ScopedDynamicExportOverride exportGuard(true, reopenProc);
+        getMlvProcessedFrame16(reopened, lastIdx, exportRgb16.data(), 1);
+    }
+    ASSERT_EQ(0, std::memcmp(previewRgb16.data(), exportRgb16.data(), previewRgb16.size() * sizeof(uint16_t)));
+
+    // r10 #3 & #4: overflow-resilient BaselineExposure+Offset (1/50000 + 1/50001) and small AsShotNeutral (1/2048).
+    const int32_t bigDenBaseline[2] = { 1, 50000 };
+    const int32_t bigDenOffset[2]   = { 1, 50001 };
+    double combinedStops = 0.0;
+    int32_t combinedBias[2] = { 0, 0 };
+    ASSERT_EQ(1, mlvDngCombineBaselineExposure(bigDenBaseline, bigDenOffset, &combinedStops, combinedBias));
+    ASSERT_NEAR((1.0 / 50000.0) + (1.0 / 50001.0), combinedStops, 1e-12);
+    ASSERT_TRUE(combinedBias[1] > 0);
+    ASSERT_NEAR(combinedStops, static_cast<double>(combinedBias[0]) / static_cast<double>(combinedBias[1]), 1e-6);
+
+    const int32_t smallNeutralRat[6] = { 1, 2048, 1, 1, 1, 1 };
+    double decodedNeutral[3] = { 0.0, 0.0, 0.0 };
+    uint32_t decodedGains[3] = { 0, 0, 0 };
+    ASSERT_EQ(1, mlvDngDecodeAsShotNeutral(smallNeutralRat, decodedNeutral, decodedGains));
+    ASSERT_NEAR(1.0 / 2048.0, decodedNeutral[0], 1e-12);
+    ASSERT_NEAR(1.0, decodedNeutral[1], 1e-12);
+    ASSERT_NEAR(1.0, decodedNeutral[2], 1e-12);
+    ASSERT_TRUE(decodedGains[0] >= 1u);
 
     freeMlvObject(reopened);
     processingFreeClone(reopenProc);
@@ -471,6 +529,20 @@ TEST(LookAssistDynamicPipeline, RenderOverrideClonePreservesVignetteAndGradientM
     ASSERT_TRUE(directFrame != noMaskFrame);
 
     processingFreeClone(analysisClone);
+    // r10 #1: when vignette_strength == 0 and gradient_enable == 0, processingCloneForRenderOverride
+    // must SKIP deep-copying full-res masks (leaving both NULL so playback clones stay ~10 KB, not ~47 MiB).
+    processingSetVignetteStrength(srcProc, 0);
+    processingSetGradientEnable(srcProc, 0);
+    ASSERT_TRUE(srcProc->vignette_mask != nullptr);
+    ASSERT_TRUE(srcProc->gradient_mask != nullptr);
+    processingObject_t *disabledMasksClone = processingCloneForRenderOverride(srcProc);
+    ASSERT_TRUE(disabledMasksClone != nullptr);
+    ASSERT_TRUE(disabledMasksClone->vignette_mask == nullptr);
+    ASSERT_EQ(static_cast<size_t>(0), disabledMasksClone->vignette_mask_pixels);
+    ASSERT_TRUE(disabledMasksClone->gradient_mask == nullptr);
+    ASSERT_EQ(static_cast<size_t>(0), disabledMasksClone->gradient_mask_pixels);
+    processingFreeClone(disabledMasksClone);
+
     processingFreeClone(overrideClone);
     freeMlvObject(mlv);
     processingFreeClone(srcProc);

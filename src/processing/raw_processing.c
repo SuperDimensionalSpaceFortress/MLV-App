@@ -6054,7 +6054,7 @@ processingObject_t * processingCloneForRenderOverride(const processingObject_t *
         return NULL;
     }
 
-    if (src->vignette_mask)
+    if (src->vignette_strength != 0 && src->vignette_mask)
     {
         size_t vig_pixels = src->vignette_mask_pixels;
         if (vig_pixels == 0 && src->vignette_end && src->vignette_end > src->vignette_mask)
@@ -6085,7 +6085,7 @@ processingObject_t * processingCloneForRenderOverride(const processingObject_t *
         }
     }
 
-    if (src->gradient_mask && src->gradient_mask_pixels > 0
+    if (src->gradient_enable != 0 && src->gradient_mask && src->gradient_mask_pixels > 0
         && src->gradient_mask_pixels <= SIZE_MAX / sizeof(uint16_t))
     {
         uint16_t * grad_copy = (uint16_t *)malloc(src->gradient_mask_pixels * sizeof(uint16_t));

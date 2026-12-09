@@ -206,6 +206,28 @@ public:
                                                    ReceiptSettings *receipt,
                                                    lookassist::LookAssistKeyframeCurve *outCurve);
 
+    /* RAII guard that binds an explicit Dynamic Look Assist processingObject_t as the
+     * active thread-local processing override during rendered export frame decode, so
+     * reopened Dynamic CinemaDNG sequences do not double-apply their embedded DNG
+     * BaselineExposure/AsShotNeutral on top of the active Dynamic Look Assist curve
+     * (1:1 parity with GUI preview). */
+    struct ScopedDynamicExportOverride
+    {
+        processingObject_t *prev = nullptr;
+        bool active = false;
+        ScopedDynamicExportOverride(bool enable, processingObject_t *proc)
+            : active(enable && proc != nullptr)
+        {
+            if( active ) prev = mlvSetThreadLocalProcessingOverride( proc );
+        }
+        ~ScopedDynamicExportOverride()
+        {
+            if( active ) mlvSetThreadLocalProcessingOverride( prev );
+        }
+        ScopedDynamicExportOverride(const ScopedDynamicExportOverride &) = delete;
+        ScopedDynamicExportOverride &operator=(const ScopedDynamicExportOverride &) = delete;
+    };
+
 private:
     ReceiptApplier() = delete; /* Pure static — no instances */
 };

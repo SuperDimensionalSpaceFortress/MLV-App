@@ -5319,16 +5319,17 @@ std::vector<int> lookAssistDynamicSampleFrames(
                              : 1.25;
     const int maxCount = qBound( 2, cfg.maxKeyframes, kLookAssistDynamicMaxSerializedKeyframes );
     const int step = qMax( 1, static_cast<int>( std::llround( safeFps * intervalSec ) ) );
-    const int span = cutOut0 - start;
+    const int64_t step64 = static_cast<int64_t>( step );
+    const int64_t span64 = static_cast<int64_t>( cutOut0 ) - static_cast<int64_t>( start );
 
     // Determine whether natural stepping stays within maxCount (including the cutOut0 endpoint).
-    const int naturalCount = ( span / step ) + 1 + ( ( span % step ) != 0 ? 1 : 0 );
-    if( naturalCount <= maxCount )
+    const int64_t naturalCount = ( span64 / step64 ) + 1 + ( ( span64 % step64 ) != 0 ? 1 : 0 );
+    if( naturalCount <= static_cast<int64_t>( maxCount ) )
     {
         frames.reserve( static_cast<size_t>( naturalCount ) );
-        for( int f = start; f < cutOut0; f += step )
+        for( int64_t f = static_cast<int64_t>( start ); f < static_cast<int64_t>( cutOut0 ); f += step64 )
         {
-            frames.push_back( f );
+            frames.push_back( static_cast<int>( f ) );
         }
         if( frames.empty() || frames.back() != cutOut0 )
         {
@@ -5341,9 +5342,11 @@ std::vector<int> lookAssistDynamicSampleFrames(
     for( int i = 0; i < maxCount; ++i )
     {
         const double frac = static_cast<double>( i ) / static_cast<double>( maxCount - 1 );
-        const int f = qBound( start,
-                              start + static_cast<int>( std::llround( frac * static_cast<double>( span ) ) ),
-                              cutOut0 );
+        const int64_t offset64 = std::llround( frac * static_cast<double>( span64 ) );
+        const int f = static_cast<int>( qBound<int64_t>(
+            static_cast<int64_t>( start ),
+            static_cast<int64_t>( start ) + offset64,
+            static_cast<int64_t>( cutOut0 ) ) );
         if( frames.empty() || f > frames.back() )
         {
             frames.push_back( f );
