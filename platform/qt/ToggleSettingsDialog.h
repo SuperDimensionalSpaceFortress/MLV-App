@@ -68,6 +68,7 @@ private:
         QSpinBox * spinBox = nullptr;
         QLabel * envBanner = nullptr;
         QVariant initialUiValue;
+        bool forceWriteOnNextApply = false;
     };
 
     void buildUi();
@@ -95,7 +96,6 @@ private:
 
     bool m_populating = false;
     bool m_pendingResetToDefaults = false;
-    bool m_forceWriteAllOnNextApply = false;
     bool m_anyChangesApplied = false;
     bool m_anyRestartRequiredApplied = false;
     bool m_simulateSaveFailureForTesting = false;

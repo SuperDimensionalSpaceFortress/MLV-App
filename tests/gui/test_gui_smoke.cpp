@@ -7231,6 +7231,66 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
         QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
     }
+
+    // Case 4: Per-row retry isolation — edit ONLY ConformEnabled (Immediate), fail with rollback
+    // failure, simulate both partial persistence of ConformEnabled=false AND a concurrent external
+    // edit to Playback/Backend="cpu" in QSettings. Retrying after switching ConformEnabled back to
+    // true MUST write ConformEnabled=true, preserve concurrent Playback/Backend="cpu", and emit
+    // anyRestartRequired == false!
+    {
+        ToggleSettingsDialog dialog2( nullptr, nullptr, nullptr, &emptyEnv );
+        int applied2 = 0;
+        bool lastRestart2 = true;
+        bool lastPartial2 = false;
+        QObject::connect( &dialog2, &ToggleSettingsDialog::settingsApplied,
+                          [&applied2, &lastRestart2, &lastPartial2]( bool anyRestart, bool partialWarning ) {
+            ++applied2;
+            lastRestart2 = anyRestart;
+            lastPartial2 = partialWarning;
+        } );
+
+        QCheckBox * conformCheck2 = qobject_cast<QCheckBox *>(
+            dialog2.controlForToggle( app_toggle_settings::ToggleId::ConformEnabled ) );
+        QDialogButtonBox * buttons2 = dialog2.findChild<QDialogButtonBox *>( QStringLiteral( "toggleSettingsButtonBox" ) );
+        QPushButton * okBtn2 = buttons2 ? buttons2->button( QDialogButtonBox::Ok ) : nullptr;
+        QVERIFY( conformCheck2 && okBtn2 );
+
+        conformCheck2->setChecked( false );
+        dialog2.setSimulateSaveFailureForTesting( true );
+        dialog2.setSimulateRollbackFailureForTesting( true );
+        okBtn2->click();
+
+        QVERIFY( dialog2.result() != QDialog::Accepted );
+        QCOMPARE( applied2, 1 );
+        QVERIFY( lastPartial2 );
+        QVERIFY( !lastRestart2 );
+
+        // Simulate partial write of ConformEnabled=false + concurrent untouched edit Playback/Backend=cpu.
+        {
+            auto setStore = automation_settings::openAppSettings();
+            app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::ConformEnabled, false, *setStore );
+            app_toggle_settings::writeTokenSetting( app_toggle_settings::ToggleId::PlaybackBackend,
+                                                    QStringLiteral( "cpu" ), *setStore );
+        }
+
+        conformCheck2->setChecked( true );
+        dialog2.setSimulateSaveFailureForTesting( false );
+        dialog2.setSimulateRollbackFailureForTesting( false );
+        QVERIFY( dialog2.hasPendingChanges() );
+        QVERIFY( !dialog2.hasPendingRestartRequiredChanges() );
+        okBtn2->click();
+
+        QCOMPARE( dialog2.result(), static_cast<int>( QDialog::Accepted ) );
+        QCOMPARE( applied2, 2 );
+        QVERIFY( !lastPartial2 );
+        QVERIFY( !lastRestart2 );
+        QVERIFY( !dialog2.anyRestartRequiredApplied() );
+
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
+        QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackBackend, *setStore, emptyEnv ).effectiveToken,
+                  QStringLiteral( "cpu" ) );
+    }
 }
 
 int main(int argc, char ** argv)

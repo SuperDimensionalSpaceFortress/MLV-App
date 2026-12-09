@@ -152,7 +152,7 @@ void ToggleSettingsDialog::buildUi()
     }
     connect( m_buttonBox, &QDialogButtonBox::accepted, this, [this]()
     {
-        if( hasPendingChanges() || m_pendingResetToDefaults || m_forceWriteAllOnNextApply )
+        if( hasPendingChanges() || m_pendingResetToDefaults )
         {
             if( !applyPendingChanges() )
             {
@@ -390,10 +390,10 @@ void ToggleSettingsDialog::populateFromSettings()
                 row.envBanner->setVisible( false );
             }
         }
+        row.forceWriteOnNextApply = false;
     }
 
     m_pendingResetToDefaults = false;
-    m_forceWriteAllOnNextApply = false;
     m_populating = false;
     updatePendingStatusLabel();
 }
@@ -433,12 +433,11 @@ QVariant ToggleSettingsDialog::defaultUiValue( const ToggleDescriptor & d ) cons
 
 bool ToggleSettingsDialog::hasPendingChanges() const
 {
-    if( m_forceWriteAllOnNextApply ) return true;
     for( int i = 0; i < m_rows.size(); ++i )
     {
         const RowWidgets & row = m_rows[i];
         if( row.resolved.isOverriddenByEnv ) continue;
-        if( currentControlValue( row ) != row.initialUiValue ) return true;
+        if( row.forceWriteOnNextApply || currentControlValue( row ) != row.initialUiValue ) return true;
     }
     return false;
 }
@@ -449,7 +448,7 @@ bool ToggleSettingsDialog::hasPendingRestartRequiredChanges() const
     {
         const RowWidgets & row = m_rows[i];
         if( row.resolved.isOverriddenByEnv ) continue;
-        if( currentControlValue( row ) == row.initialUiValue ) continue;
+        if( !row.forceWriteOnNextApply && currentControlValue( row ) == row.initialUiValue ) continue;
         if( descriptor( row.id ).timing == ApplyTiming::RestartRequired ) return true;
     }
     return false;
@@ -486,7 +485,7 @@ void ToggleSettingsDialog::updatePendingStatusLabel()
             ++envOverrideCount;
             continue;
         }
-        if( currentControlValue( row ) != row.initialUiValue )
+        if( row.forceWriteOnNextApply || currentControlValue( row ) != row.initialUiValue )
         {
             anyChanged = true;
             const ApplyTiming timing = descriptor( row.id ).timing;
@@ -497,11 +496,11 @@ void ToggleSettingsDialog::updatePendingStatusLabel()
 
     if( QPushButton * applyBtn = m_buttonBox ? m_buttonBox->button( QDialogButtonBox::Apply ) : nullptr )
     {
-        applyBtn->setEnabled( anyChanged || m_pendingResetToDefaults || m_forceWriteAllOnNextApply );
+        applyBtn->setEnabled( anyChanged || m_pendingResetToDefaults );
     }
 
     QString msg;
-    if( !anyChanged && !m_pendingResetToDefaults && !m_forceWriteAllOnNextApply )
+    if( !anyChanged && !m_pendingResetToDefaults )
     {
         msg = envOverrideCount > 0
             ? tr( "No unsaved changes. %1 toggle(s) currently overridden by environment variables." ).arg( envOverrideCount )
@@ -573,9 +572,9 @@ bool ToggleSettingsDialog::applyPendingChanges()
     };
 
     const bool hadReset = m_pendingResetToDefaults;
-    const bool forceWriteAll = m_forceWriteAllOnNextApply;
     bool anyStaged = false;
     bool anyRestart = false;
+    QVector<bool> touchedRows( m_rows.size(), false );
 
     if( hadReset )
     {
@@ -591,14 +590,21 @@ bool ToggleSettingsDialog::applyPendingChanges()
         const ToggleDescriptor & d = descriptor( row.id );
         const QVariant current = currentControlValue( row );
         const bool changed = ( current != row.initialUiValue );
+        const bool forceRow = row.forceWriteOnNextApply;
         const bool differsFromDefault = ( current != defaultUiValue( d ) );
+        const bool willWriteRow = ( hadReset && differsFromDefault ) || ( !hadReset && ( forceRow || changed ) );
 
-        if( ( changed || forceWriteAll ) && d.timing == ApplyTiming::RestartRequired )
+        if( hadReset || willWriteRow )
+        {
+            touchedRows[i] = true;
+        }
+
+        if( ( changed || forceRow ) && d.timing == ApplyTiming::RestartRequired )
         {
             anyRestart = true;
         }
 
-        if( ( hadReset && differsFromDefault ) || ( !hadReset && ( forceWriteAll || changed ) ) )
+        if( willWriteRow )
         {
             if( d.kind == ValueKind::Bool )
             {
@@ -681,23 +687,24 @@ bool ToggleSettingsDialog::applyPendingChanges()
         }
         else
         {
-            // Refresh each row's baseline from whatever is actually persisted AND force a full write
-            // on the next Apply/OK so switching a partially-written control back to its original value
-            // still writes that original value back cleanly!
+            // Refresh baseline ONLY for rows touched by this failed save and mark ONLY those rows
+            // for forced write on retry so:
+            // - Switching a partially-written control back to its original value still writes cleanly.
+            // - Untouched rows preserve concurrent edits to other keys and do not trigger false restart flags.
             const EnvLookup env = m_hasCustomEnv ? m_customEnv : processEnvLookup();
             auto actualStore = automation_settings::openAppSettings();
             QSettings & actualSettings = *actualStore;
             for( int i = 0; i < m_rows.size(); ++i )
             {
                 RowWidgets & row = m_rows[i];
-                if( row.resolved.isOverriddenByEnv ) continue;
+                if( row.resolved.isOverriddenByEnv || !touchedRows[i] ) continue;
                 const ToggleDescriptor & d = descriptor( row.id );
                 const ResolvedToggle actual = resolve( row.id, actualSettings, env );
                 if( d.kind == ValueKind::Bool ) row.initialUiValue = actual.effectiveBool;
                 else if( d.kind == ValueKind::Enum ) row.initialUiValue = actual.effectiveToken;
                 else row.initialUiValue = actual.effectiveInt;
+                row.forceWriteOnNextApply = true;
             }
-            m_forceWriteAllOnNextApply = true;
             updatePendingStatusLabel();
 
             // Native Windows registry writes immediately per key, or rollback itself failed:
@@ -709,7 +716,6 @@ bool ToggleSettingsDialog::applyPendingChanges()
         return false;
     }
 
-    m_forceWriteAllOnNextApply = false;
     m_anyChangesApplied = true;
     if( anyRestart ) m_anyRestartRequiredApplied = true;
     populateFromSettings();
