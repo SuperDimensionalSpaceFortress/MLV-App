@@ -121,6 +121,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_av_sync_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_start_engine.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_gate.cpp \
+    $$REPO_ROOT/platform/qt/AudioWave.cpp \
+    $$REPO_ROOT/tests/console/test_audio_wave.cpp \
     $$REPO_ROOT/tests/console/test_playback_env_flags.cpp \
     $$REPO_ROOT/tests/console/test_playback_amaze_offload_policy.cpp \
     $$REPO_ROOT/tests/console/test_windows_fullscreen_border_wiring.cpp \
@@ -226,6 +228,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackAudioStartPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackAvSyncPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackAudioGate.h \
+    $$REPO_ROOT/platform/qt/AudioWave.h \
     $$REPO_ROOT/platform/qt/PlaybackEnvFlags.h \
     $$REPO_ROOT/platform/qt/PlaybackAmazeOffloadPolicy.h \
     $$REPO_ROOT/platform/qt/WindowsFullscreenBorderPolicy.h \

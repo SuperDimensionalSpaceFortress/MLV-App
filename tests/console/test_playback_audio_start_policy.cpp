@@ -1258,6 +1258,16 @@ TEST(PlaybackAudioStartPolicy, CorruptedAudio_FormatValidationAndOverflowSafeOff
         ASSERT_EQ(std::string("invalid_bits_per_sample"), std::string(v.reason));
     }
 
+    // Non-PCM WAVI.format (0=unset/corrupt, 3=IEEE float, 6=alaw, 7=mulaw, 65535=garbage)
+    for (std::uint16_t badFmt : { std::uint16_t(0), std::uint16_t(3), std::uint16_t(6), std::uint16_t(7), std::uint16_t(65535) })
+    {
+        AudioFormatSpec s = validBase();
+        s.audioFormat = badFmt;
+        const AudioFormatValidation v = validateAudioFormat(s);
+        ASSERT_FALSE(v.valid);
+        ASSERT_EQ(std::string("unsupported_audio_format"), std::string(v.reason));
+    }
+
     // Corrupted video frame rate (0, negative, NaN, Inf)
     for (double badFps : { 0.0, -24.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() })
     {
@@ -1278,4 +1288,37 @@ TEST(PlaybackAudioStartPolicy, CorruptedAudio_FormatValidationAndOverflowSafeOff
     ASSERT_EQ(static_cast<std::int64_t>(800000000LL), frameToByteOffset(100000, 48000, 4, 24.0, hugeBuf));
     // Past EOF clamps cleanly to aligned buffer size
     ASSERT_EQ(static_cast<std::int64_t>(192000), frameToByteOffset(std::numeric_limits<int>::max(), 384000, 4, 24.0, 192000));
+}
+
+// AUDIO-SYNC-ANTI-DOUBLING-1 r2: wall-clock stall watchdog catches a frozen audio device even with a full ring
+// (where served - processed stays == ringCapMs forever), while pauses/stops/EOF never falsely trip it.
+TEST(PlaybackAudioStartPolicy, R2_SinkProgressWatchdogDetectsFullRingFreezeAndResetsCleanly)
+{
+    using playback_audio_start::SinkProgressWatchdog;
+    SinkProgressWatchdog wd;
+    ASSERT_FALSE(wd.stalled());
+
+    // Normal advancing processedUSecs() never stalls
+    ASSERT_FALSE(wd.observe(true, 100.0, 1000.0));
+    ASSERT_FALSE(wd.observe(true, 300.0, 1200.0));
+    ASSERT_FALSE(wd.observe(true, 500.0, 1400.0));
+    ASSERT_FALSE(wd.stalled());
+
+    // Pause / EOF (active=false) disarms without tripping even across a 5 s pause
+    ASSERT_FALSE(wd.observe(false, 500.0, 1500.0));
+    ASSERT_FALSE(wd.observe(false, 500.0, 6500.0));
+    ASSERT_FALSE(wd.stalled());
+
+    // Resume, then device freezes at processedMs=500.0 with full ring: < 750 ms stays armed, >= 750 ms latches stalled!
+    ASSERT_FALSE(wd.observe(true, 500.0, 7000.0));
+    ASSERT_FALSE(wd.observe(true, 500.0, 7400.0));
+    ASSERT_FALSE(wd.observe(true, 500.0, 7749.0));
+    ASSERT_FALSE(wd.stalled());
+    ASSERT_TRUE(wd.observe(true, 500.0, 7750.0));
+    ASSERT_TRUE(wd.stalled());
+    // Stays latched until explicitly reset (e.g. seek/new handover/stop/init)
+    ASSERT_TRUE(wd.observe(true, 600.0, 8000.0));
+    wd.reset();
+    ASSERT_FALSE(wd.stalled());
+    ASSERT_FALSE(wd.observe(true, 600.0, 8100.0));
 }

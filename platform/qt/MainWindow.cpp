@@ -23889,6 +23889,7 @@ void MainWindow::paintAudioTrack( void )
         return;
     }
     const bool hasPaintableAudio = m_pMlvObject && doesMlvHaveAudio( m_pMlvObject )
+                                && ( !m_pAudioPlayback || m_pAudioPlayback->hasValidAudio() )
                                 && getMlvAudioData( m_pMlvObject ) != nullptr
                                 && getMlvAudioSize( m_pMlvObject ) >= sizeof( int16_t );
     //Make it disabled if clip has no audio

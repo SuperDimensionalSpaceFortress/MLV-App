@@ -388,6 +388,93 @@ TEST(PlaybackAudioGate, CorruptedAudio_InvalidFormatOddLengthAndOverflowTimestam
     ASSERT_EQ(0, static_cast<int>(gate.bytesAvailable()));
 }
 
+// AUDIO-SYNC-ANTI-DOUBLING-1 r2: an odd-sized readData (e.g. 3 bytes of a 4-byte stereo frame) followed by openAt()
+// must finish emitting the in-progress frame's remaining byte(s) BEFORE starting the frame-aligned crossfade / new cursor,
+// so the combined output stream keeps exact (L, R) channel byte alignment with zero sample shift or click.
+TEST(PlaybackAudioGate, R2_OddSizedReadFollowedByOpenAtPreservesStereoChannelAlignment)
+{
+    // First 200 ms: L = +20000, R = -15000; second 200 ms: L = -20000, R = +15000
+    QByteArray pcm = constantStereoPcm(200, 48000, 20000, -15000);
+    pcm.append(constantStereoPcm(200, 48000, -20000, 15000));
+
+    // Case 1: Steady state -> 3-byte odd read -> mid-playback openAt() -> subsequent reads
+    {
+        PlaybackAudioGate gate(pcm, 4, 48000);
+        gate.openAt(0);
+        // Drain past initial 4 ms fade-in so stream is in steady state (+20000, -15000)
+        const int warmBytes = static_cast<int>(gate.bytesForMs(10.0));
+        std::vector<char> warm(static_cast<size_t>(warmBytes));
+        ASSERT_EQ(warmBytes, static_cast<int>(gate.read(warm.data(), warmBytes)));
+
+        // Read 3 bytes (L0, L1, R0 of the next stereo frame)
+        std::vector<char> combined;
+        char oddBuf[3];
+        ASSERT_EQ(3, static_cast<int>(gate.read(oddBuf, 3)));
+        combined.insert(combined.end(), oddBuf, oddBuf + 3);
+
+        // Now jump mid-playback to 250 ms (-20000, +15000)
+        const qint64 jumpPos = gate.bytesForMs(250.0);
+        gate.openAt(jumpPos);
+        // bytesAvailable includes the 1 remaining alignment tail byte + remaining aligned content
+        ASSERT_EQ((pcm.size() - jumpPos) + 1, gate.bytesAvailable());
+
+        // Read 12 ms + 1 tail byte in irregular chunks
+        const int wantAfter = static_cast<int>(gate.bytesForMs(12.0)) + 1;
+        std::vector<char> tail(static_cast<size_t>(wantAfter));
+        int gotTotal = 0;
+        const int slices[] = { 1, 2, 7, 19, 128, 1024 };
+        int si = 0;
+        while (gotTotal < wantAfter)
+        {
+            const int req = std::min(slices[si++ % 6], wantAfter - gotTotal);
+            const int got = static_cast<int>(gate.read(tail.data() + gotTotal, req));
+            ASSERT_EQ(req, got);
+            gotTotal += got;
+        }
+        combined.insert(combined.end(), tail.begin(), tail.end());
+        ASSERT_EQ(0, static_cast<int>(combined.size() % 4));
+
+        // Frame 0 (assembled from 3 bytes pre-openAt + 1 tail byte post-openAt) must be exact (+20000, -15000)!
+        ASSERT_EQ(20000, static_cast<int>(readSample(combined.data(), 0, 0, 2)));
+        ASSERT_EQ(-15000, static_cast<int>(readSample(combined.data(), 0, 1, 2)));
+
+        // Frames 1..288 crossfade smoothly without channel swap; frames 289+ are exact (-20000, +15000)
+        const int totalFrames = static_cast<int>(combined.size() / 4);
+        int maxStepL = 0;
+        int maxStepR = 0;
+        std::int16_t prevL = 20000;
+        std::int16_t prevR = -15000;
+        for (int f = 1; f < totalFrames; ++f)
+        {
+            const std::int16_t curL = readSample(combined.data(), f, 0, 2);
+            const std::int16_t curR = readSample(combined.data(), f, 1, 2);
+            maxStepL = std::max(maxStepL, std::abs(static_cast<int>(curL) - static_cast<int>(prevL)));
+            maxStepR = std::max(maxStepR, std::abs(static_cast<int>(curR) - static_cast<int>(prevR)));
+            prevL = curL;
+            prevR = curR;
+        }
+        ASSERT_TRUE(maxStepL < 400);
+        ASSERT_TRUE(maxStepR < 300);
+        ASSERT_EQ(-20000, static_cast<int>(readSample(combined.data(), 289, 0, 2)));
+        ASSERT_EQ(15000, static_cast<int>(readSample(combined.data(), 289, 1, 2)));
+    }
+
+    // Case 2: Odd 3-byte read DURING active fade-in -> openAt() finishes the faded frame smoothly (no unfaded high-byte spike)
+    {
+        PlaybackAudioGate gate(pcm, 4, 48000);
+        gate.openAt(0); // starts 4 ms fade-in from silence
+        char first3[3];
+        ASSERT_EQ(3, static_cast<int>(gate.read(first3, 3)));
+        gate.openAt(gate.bytesForMs(250.0));
+        char rest[5];
+        ASSERT_EQ(5, static_cast<int>(gate.read(rest, 5)));
+        char frame0[4] = { first3[0], first3[1], first3[2], rest[0] };
+        // Both L and R of frame 0 started near 0 during fade-in (no unfaded high-byte garbage)
+        ASSERT_TRUE(std::abs(static_cast<int>(readSample(frame0, 0, 0, 2))) < 30);
+        ASSERT_TRUE(std::abs(static_cast<int>(readSample(frame0, 0, 1, 2))) < 30);
+    }
+}
+
 namespace
 {
 

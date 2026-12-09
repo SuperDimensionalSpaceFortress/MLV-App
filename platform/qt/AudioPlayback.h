@@ -123,6 +123,9 @@ private:
     void noteSyncOutcome( quint64 ticket, bool watch, quint64 session, StartReport report );
     void stopHeldNow( void );
     void armHoldTimer( void );
+    void startStallWatchTimer( void );
+    void stopStallWatchTimer( void );
+    void pollStallWatchdogNow( void );
     void storeReport( const StartReport &report );
     template <typename F> void post( F &&work );
     // r13 (sol r12 key B1): the GUI's report-lock waits (playback_audio_start::tryLockBy / readBy on one steady deadline)
@@ -154,6 +157,8 @@ private:
     std::unique_ptr<HeldSink> m_pHeldSink;              // QAudioSink + the gate it pulls from, as the engine's SinkPort
     std::unique_ptr<playback_audio_start::StartEngine> m_pEngine;
     QTimer *m_pHoldTimer = nullptr;                     // suspends a held sink after kAudioHeldRunningMs
+    QTimer *m_pStallWatchTimer = nullptr;               // AUDIO-SYNC-ANTI-DOUBLING-1 r2: polls processedUSecs() progress on audio thread
+    playback_audio_start::SinkProgressWatchdog m_stallWatchdog;   // audio thread only
     std::atomic<quint64> m_prepareTicket { 0 };         // GUI thread bumps it per prepare(); only the newest runs
     std::atomic<quint64> m_syncPostedTicket { 0 };      // PLAYBACK-AV-SYNC-CONTINUOUS-1: GUI thread, per syncAndPlay()
     std::atomic<quint64> m_syncLandedTicket { 0 };      // audio thread: the newest ticket whose content was handed over

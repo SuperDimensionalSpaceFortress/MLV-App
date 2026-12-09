@@ -137,6 +137,10 @@ public:
 
     // r3 fix iteration 2 (pass 8 A4 on 2235d773): the gate is open with content left to serve (an underrun then is a stall)
     bool contentPending() const { return m_gate && m_gate->gateOpen() && m_gate->bytesAvailable() > 0; }
+    bool isActiveBeforeEof() const
+    {
+        return m_owner.m_pAudioOutput && m_owner.m_pAudioOutput->state() == QAudio::ActiveState && contentPending();
+    }
     bool isResetting() const { return m_resetting; }
 
     // r3 (adversary pass 7 A3 on 86546806): the content served since the newest handover (what the engine times the lag by)
@@ -151,13 +155,16 @@ public:
         return m_owner.m_pAudioOutput ? m_owner.m_pAudioOutput->processedUSecs() / 1000.0 : 0.0;
     }
     double servedMs() override { return m_gate ? m_gate->msForBytes( m_gate->servedBytes() ) : 0.0; }
-    // AUDIO-SYNC-ANTI-DOUBLING-1: unread bytes currently buffered in QAudioSink's ring when active with the gate already
-    // open, clamped to [0, bufferSize()]. Prevents replaying the ~170 ms buffered PCM window on mid-playback resync while
-    // StartEngine avoids double-counting via max(served - processed, queuedRingMs) and keeps audibleFromMs/contentLagMs exact.
+    // AUDIO-SYNC-ANTI-DOUBLING-1 r2: on Qt 6, QAudioSink::bufferSize() - bytesFree() measures Qt 6's separate internal
+    // ring buffer (in series with m_hostBufferMs) when ActiveState or IdleState with the gate open. On Qt 5,
+    // QAudioOutput::bytesFree() already reflects WASAPI native render padding (already counted in m_hostBufferMs),
+    // so Qt 5 returns 0.0 to avoid double-counting host buffer latency.
     double queuedRingMs() override
     {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
         if( !m_owner.m_pAudioOutput || !m_gate || !m_gate->gateOpen() ) return 0.0;
-        if( m_owner.m_pAudioOutput->state() != QAudio::ActiveState ) return 0.0;
+        const QAudio::State st = m_owner.m_pAudioOutput->state();
+        if( st != QAudio::ActiveState && st != QAudio::IdleState ) return 0.0;
         const qint64 bufSize = static_cast<qint64>( m_owner.m_pAudioOutput->bufferSize() );
         if( bufSize <= 0 ) return 0.0;
         const qint64 freeBytes = static_cast<qint64>( m_owner.m_pAudioOutput->bytesFree() );
@@ -168,12 +175,19 @@ public:
         if( servedMs() - processedMs() > ringCapMs + 250.0 )
             m_owner.m_sinkStalled.store( true );
         return m_gate->msForBytes( queuedBytes );
+#else
+        return 0.0;
+#endif
     }
     double maxRingMs() override
     {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
         if( !m_owner.m_pAudioOutput || !m_gate ) return std::numeric_limits<double>::infinity();
         const qint64 bufSize = static_cast<qint64>( m_owner.m_pAudioOutput->bufferSize() );
         return bufSize > 0 ? m_gate->msForBytes( bufSize ) : std::numeric_limits<double>::infinity();
+#else
+        return std::numeric_limits<double>::infinity();
+#endif
     }
 
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the clip's audio ends here on the video timeline. r3 fix
@@ -308,6 +322,8 @@ bool AudioPlayback::shutdownWorkerThread()
         if( m_audioEngineInitialized ) resetEngineNow();
         delete m_pHoldTimer;
         m_pHoldTimer = nullptr;
+        delete m_pStallWatchTimer;
+        m_pStallWatchTimer = nullptr;
         moveToThread( callerThread );
     }, playback_worker_join::kHandBackTimeoutMs );
     if( !handedBack )
@@ -340,6 +356,7 @@ void AudioPlayback::initAudioEngine( mlvObject_t *pMlvObject )
         spec.sampleRate = getMlvSampleRate( pMlvObject );
         spec.channels = getMlvAudioChannels( pMlvObject );
         spec.bitsPerSample = getMlvAudioBitsPerSample( pMlvObject );
+        spec.audioFormat = pMlvObject->WAVI.format;
         spec.frameRate = getMlvFramerate( pMlvObject );
     }
     const playback_audio_start::AudioFormatValidation valid = playback_audio_start::validateAudioFormat( spec );
@@ -447,6 +464,8 @@ void AudioPlayback::initEngineFromBytes( const QByteArray &audio, uint32_t sampl
     m_pHeldSink.reset( new HeldSink( *this, audio, format ) );
     m_pEngine.reset( new playback_audio_start::StartEngine( *m_pHeldSink ) );
     m_pEngine->setFps( m_mlvFrameRate );
+    stopStallWatchTimer();
+    m_sinkStalled.store( false );
 
     m_audioEngineInitialized = true;
     m_audioEngineRunning = false;
@@ -467,6 +486,7 @@ void AudioPlayback::resetEngineNow()
     {
         // worker mode: close the held sink, then the sink itself (HeldSink owns it)
         if( m_pHoldTimer ) m_pHoldTimer->stop();
+        stopStallWatchTimer();
         m_pEngine->reset();
         m_pEngine.reset();
         m_pHeldSink.reset();
@@ -544,6 +564,7 @@ void AudioPlayback::stop()
 void AudioPlayback::stopHeldNow()
 {
     if( !m_audioEngineInitialized || !m_pEngine ) return;
+    stopStallWatchTimer();
     m_pEngine->stop();
     m_audioEngineRunning = false;
     armHoldTimer();
@@ -596,6 +617,49 @@ void AudioPlayback::armHoldTimer()
         } );
     }
     m_pHoldTimer->start();
+}
+
+// AUDIO-SYNC-ANTI-DOUBLING-1 r2: periodically poll processedUSecs() on the audio thread during active playback before
+// EOF so a frozen device with a full ring latches m_sinkStalled within ~750 ms and disengages AV-sync cleanly.
+void AudioPlayback::startStallWatchTimer()
+{
+    m_stallWatchdog.reset();
+    if( !m_pStallWatchTimer )
+    {
+        m_pStallWatchTimer = new QTimer( this );
+        m_pStallWatchTimer->setSingleShot( false );
+        m_pStallWatchTimer->setInterval( 200 );
+        connect( m_pStallWatchTimer, &QTimer::timeout, this, [this]() { pollStallWatchdogNow(); } );
+    }
+    if( m_pHeldSink && m_pHeldSink->isActiveBeforeEof() )
+        m_stallWatchdog.observe( true, m_pHeldSink->processedMs(), audioNowMs() );
+    m_pStallWatchTimer->start();
+}
+
+void AudioPlayback::stopStallWatchTimer()
+{
+    if( m_pStallWatchTimer ) m_pStallWatchTimer->stop();
+    m_stallWatchdog.reset();
+}
+
+void AudioPlayback::pollStallWatchdogNow()
+{
+    if( !m_audioEngineInitialized || !m_pHeldSink )
+    {
+        stopStallWatchTimer();
+        return;
+    }
+    if( !m_pHeldSink->isActiveBeforeEof() )
+    {
+        // Reached EOF, paused, or closed: not a stall; stop polling until next handover
+        stopStallWatchTimer();
+        return;
+    }
+    if( m_stallWatchdog.observe( true, m_pHeldSink->processedMs(), audioNowMs() ) )
+    {
+        m_sinkStalled.store( true );
+        if( m_pStallWatchTimer ) m_pStallWatchTimer->stop();
+    }
 }
 
 //Row A, at a present: hand the content over so it is audible on the video timeline (resume or re-open first if needed)
@@ -762,6 +826,8 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
         } );
     } );
     m_audioEngineRunning = m_pEngine->isPlaying();
+    if( report.handedOver && !report.stale ) startStallWatchTimer();
+    else stopStallWatchTimer();
     if( report.resumeMs > playback_audio_start::kAudioResumeSlackMs )
         qInfo().noquote() << QStringLiteral( "AudioPlayback: slow resume %1 ms; the handover re-anchored the audio" )
                                  .arg( report.resumeMs, 0, 'f', 3 );

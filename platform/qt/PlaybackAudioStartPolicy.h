@@ -86,6 +86,7 @@ inline constexpr std::uint32_t kMaxAudioSampleRate = 384000;
 inline constexpr std::uint16_t kMinAudioChannels = 1;
 inline constexpr std::uint16_t kMaxAudioChannels = 8;
 inline constexpr std::uint16_t kSupportedAudioBitsPerSample = 16;
+inline constexpr std::uint16_t kSupportedAudioFormatPcm = 1;   // RIFF WAV WAVE_FORMAT_PCM (WAVI.format == 1)
 
 struct AudioFormatSpec
 {
@@ -95,6 +96,7 @@ struct AudioFormatSpec
     std::uint32_t sampleRate = 0;
     std::uint16_t channels = 0;
     std::uint16_t bitsPerSample = kSupportedAudioBitsPerSample;
+    std::uint16_t audioFormat = kSupportedAudioFormatPcm;
     double frameRate = 0.0;
 };
 
@@ -132,6 +134,11 @@ inline AudioFormatValidation validateAudioFormat( const AudioFormatSpec &spec )
     if( spec.bitsPerSample == 0 || ( spec.bitsPerSample % 8 ) != 0 || spec.bitsPerSample != kSupportedAudioBitsPerSample )
     {
         out.reason = "invalid_bits_per_sample";
+        return out;
+    }
+    if( spec.audioFormat != kSupportedAudioFormatPcm )
+    {
+        out.reason = "unsupported_audio_format";
         return out;
     }
     if( !std::isfinite( spec.frameRate ) || !( spec.frameRate > 0.0 ) )
@@ -177,6 +184,56 @@ inline std::int64_t frameToByteOffset( int frame, std::uint32_t sampleRate, int 
         return static_cast<std::int64_t>( limitFrames * bpf );
     return static_cast<std::int64_t>( static_cast<std::uint64_t>( samples ) * bpf );
 }
+
+/*! AUDIO-SYNC-ANTI-DOUBLING-1 r2: wall-clock stall watchdog for processedUSecs(). Even if an audio device freezes with a
+ *  full ring (where served - processed stays == ringCapMs forever), zero forward progress in processedMs for >= kStallTimeoutMs
+ *  while active with the gate open and before audio EOF latches stalled() = true so AV-sync disengages cleanly. */
+class SinkProgressWatchdog
+{
+public:
+    static constexpr double kStallTimeoutMs = 750.0;
+
+    void reset()
+    {
+        m_armed = false;
+        m_stalled = false;
+        m_lastProcessedMs = 0.0;
+        m_lastProgressWallMs = 0.0;
+    }
+
+    bool observe( bool active, double processedMs, double wallNowMs )
+    {
+        if( !active || !std::isfinite( processedMs ) || !std::isfinite( wallNowMs ) )
+        {
+            m_armed = false;
+            return m_stalled;
+        }
+        if( !m_armed )
+        {
+            m_armed = true;
+            m_lastProcessedMs = processedMs;
+            m_lastProgressWallMs = wallNowMs;
+            return m_stalled;
+        }
+        if( processedMs > m_lastProcessedMs + 1e-6 )
+        {
+            m_lastProcessedMs = processedMs;
+            m_lastProgressWallMs = wallNowMs;
+            return m_stalled;
+        }
+        if( wallNowMs - m_lastProgressWallMs >= kStallTimeoutMs )
+            m_stalled = true;
+        return m_stalled;
+    }
+
+    bool stalled() const { return m_stalled; }
+
+private:
+    bool m_armed = false;
+    bool m_stalled = false;
+    double m_lastProcessedMs = 0.0;
+    double m_lastProgressWallMs = 0.0;
+};
 
 /*! AUDIO-SYNC-ANTI-DOUBLING-1: unread audio queued in the sink's ring buffer ahead of a new open: the larger of
  *  served - processed and the sink's direct queued-buffer report (bufferSize() - bytesFree()), clamped to maxRingMs
