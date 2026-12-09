@@ -23,6 +23,7 @@ class QLineEdit;
 class QMimeData;
 class QProgressBar;
 class QPushButton;
+class QShowEvent;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -47,6 +48,7 @@ signals:
 protected:
     void dragEnterEvent( QDragEnterEvent *event ) override;
     void dropEvent( QDropEvent *event ) override;
+    void showEvent( QShowEvent *event ) override;
 
 private slots:
     void rebuildRows();

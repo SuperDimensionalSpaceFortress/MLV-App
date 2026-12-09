@@ -880,12 +880,13 @@ TEST(GpuExportProof, RoundTripFilenameBytesAndLocalNonNetworkPathChecks)
     ASSERT_TRUE(!BatchManager::isLocalWindowsDriveType(1u)); /* DRIVE_NO_ROOT_DIR */
     ASSERT_TRUE(!BatchManager::isLocalWindowsDriveType(5u)); /* DRIVE_CDROM */
 
-    /* Deterministic POSIX network-filesystem classification (works on all platforms). */
-    for( const char *localFs : { "ext4", "xfs", "btrfs", "apfs", "hfs", "tmpfs", "zfs", "overlay" } )
+    /* Deterministic POSIX local-filesystem ALLOWLIST (works on all platforms). */
+    for( const char *localFs : { "ext2", "ext3", "ext4", "xfs", "btrfs", "apfs", "hfs", "hfs+",
+                                 "tmpfs", "ramfs", "zfs", "overlay", "overlayfs", "vfat", "exfat" } )
         ASSERT_TRUE(BatchManager::isLocalPosixFilesystemType(QByteArray(localFs)));
     for( const char *netFs : { "", "nfs", "nfs4", "NFS4", "cifs", "smbfs", "smb", "afpfs",
-                               "webdav", "davfs", "fuse.sshfs", "fuse.rclone", "glusterfs",
-                               "ceph", "9p", "autofs" } )
+                               "webdav", "davfs", "fuse.sshfs", "fuse.rclone", "fuse.s3fs",
+                               "fuse.gcsfuse", "glusterfs", "ceph", "9p", "autofs", "unknownfs" } )
         ASSERT_TRUE(!BatchManager::isLocalPosixFilesystemType(QByteArray(netFs)));
 
     /* Local temp dir is accepted; UNC paths (// and \\ on all platforms) and unmounted drives are rejected. */
@@ -1547,5 +1548,16 @@ TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclus
         ASSERT_TRUE(after.hasProof);
         ASSERT_EQ(24, static_cast<int>(after.filesCompared));
         ASSERT_EQ(24, static_cast<int>(after.gpuFramesTotal));
+
+        /* Setup failure on re-verification MUST fail closed: remove prior proof on disk and lock out
+         * both cachedGpuGateSnapshot() and gpuExportAllowed()! */
+        ASSERT_TRUE(sm.addJob(cdngTestJob(QStringLiteral("j_reverify"), outDir.path()), 2, &smErr, false));
+        sm.setGpuProofScratchParentForTest(QStringLiteral("//fileserver/share/scratch"));
+        ASSERT_TRUE(sm.verifyGpuExport(QStringLiteral("j_reverify"), &smErr));
+        ASSERT_TRUE(waitUntil([&]() { return !sm.gpuVerificationRunning(); }));
+        ASSERT_TRUE(!QFileInfo::exists(sm.gpuProofPath()));
+        ASSERT_TRUE(!sm.cachedGpuGateSnapshot().allowed);
+        ASSERT_TRUE(!sm.gpuExportAllowed());
+        ASSERT_TRUE(sm.lastGpuVerificationError().contains(QStringLiteral("network")));
     }
 }

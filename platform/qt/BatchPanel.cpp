@@ -17,6 +17,7 @@
 #include <QMimeData>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QStandardItemModel>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -199,7 +200,10 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     connect( m_manager, &BatchManager::gpuProofChanged, this, &BatchPanel::updateGpuGate );
     connect( m_manager, &BatchManager::gpuProofChanged, this, &BatchPanel::updateButtons );
     connect( m_manager, &BatchManager::gpuProofStatus, m_gpuStatus, &QLabel::setText );
-    connect( m_manager, &BatchManager::queueChanged, this, &BatchPanel::updateGpuGate );
+    connect( m_manager, &BatchManager::queueChanged, this, [this]() {
+        updateGpuGate();
+        m_manager->refreshGpuGateAsync( false );
+    } );
 
     connect( m_manager, &BatchManager::queueChanged, this, &BatchPanel::rebuildRows );
     connect( m_manager, &BatchManager::jobChanged, this, [this]( const QString &id ) {
@@ -210,7 +214,13 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
 
     rebuildRows();
     updateGpuGate();
-    m_manager->refreshGpuGateAsync();
+    m_manager->refreshGpuGateAsync( false );
+}
+
+void BatchPanel::showEvent( QShowEvent *event )
+{
+    QDockWidget::showEvent( event );
+    m_manager->refreshGpuGateAsync( false );
 }
 
 bool BatchPanel::gpuExportChecked() const

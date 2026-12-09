@@ -104,6 +104,8 @@ public:
         QString proofDate;
         qint64 filesCompared = 0;
         qint64 gpuFramesTotal = 0;
+        QString pinnedDllPath;
+        QString pinnedGpuUuid;
     };
 
     /* GPU export gate (IN-APP-BATCH-GPU-EXPORT-GATE-1). */
@@ -119,7 +121,7 @@ public:
     void setGpuProofSetupDoneHookForTest( std::function<void()> hook ) { m_setupDoneHookForTest = std::move( hook ); }
     /* Non-blocking cached gate snapshot for GUI widgets; refresh asynchronously via refreshGpuGateAsync(). */
     GpuGateSnapshot cachedGpuGateSnapshot() const;
-    void refreshGpuGateAsync();
+    void refreshGpuGateAsync( bool forceQueueIfBusy = false );
     /* True only while the latest proof passed for exactly gpuIdentity(); *why says what is missing. */
     bool gpuExportAllowed( QString *why = nullptr, bool forceHardwareProbe = false );
     /* The latest proof (passed or not), if one was recorded. */
@@ -203,11 +205,15 @@ private:
     };
 
     void schedule();
-    bool launch( QueuedJob *job );
+    bool launch( QueuedJob *job, bool allowGpu = false,
+                 const QString &gpuFallbackReason = QString(),
+                 const QString &pinnedDll = QString(),
+                 const QString &pinnedGpuUuid = QString() );
     void onProofStageFinished( const QString &id, int exitCode, bool stopped );
     void compareProof();
     void finishProof( bool record );
     void finalizeProofCleanupDone();
+    void invalidateGpuProofOnFailure( const QString &reason );
     ProofProbeConfig currentProbeConfig() const;
     static GpuExportIdentity probeGpuIdentityOffThread( const ProofProbeConfig &cfg, QString *errorOut = nullptr );
     static QString chooseGpuProofScratchParent( const QString &scratchParentForTest,
@@ -264,6 +270,10 @@ private:
     QString m_lastVerifyError;
     bool m_lastVerifySaveFailed = false;
     GpuGateSnapshot m_gateSnapshot;
+    uint64_t m_gpuGateRefreshGen = 0;
+    uint64_t m_gpuLaunchRefreshGen = 0;
+    bool m_gpuLaunchRefreshPending = false;
+    bool m_gateRefreshQueued = false;
     QThread *m_gateRefreshThread = nullptr;
     ProofRun m_proofRun;
 };
