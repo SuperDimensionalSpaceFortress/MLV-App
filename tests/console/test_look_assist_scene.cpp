@@ -18,6 +18,7 @@
 
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../platform/qt/ExportReceiptClone.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 
 #include <QFile>
 #include <QRegularExpression>
@@ -5659,7 +5660,7 @@ TEST(LookAssistScene, P0ExportSnapshotPreservesLookAssistOffAndPreventsDoubleApp
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     ASSERT_TRUE( window.contains( QStringLiteral("const bool rowWasNeverLoaded = GET_RECEIPT( row )->wasNeverLoaded();") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("export_receipt::shouldFreezeLookAssistForExport(\n            rowReceipt->lookAssistEnabled(),\n            rowReceipt->lookAssistGradeLanded(),\n            rowWasNeverLoaded );") ) );
-    const int pasteRawCorrectClose = window.indexOf( QStringLiteral("receiptTarget->setLookAssistBaselineStretchY( receiptSource->lookAssistBaselineStretchY() );\n    }") );
+    const int pasteRawCorrectClose = window.indexOf( QStringLiteral("receiptTarget->setLookAssistBaselineStretchY( receiptSource->lookAssistBaselineStretchY() );\n        }\n    }") );
     const int pasteLandedUpdate = window.indexOf( QStringLiteral("receiptTarget->setLookAssistGradeLanded( export_receipt::lookAssistGradeLandedAfterPaste(") );
     ASSERT_TRUE( pasteRawCorrectClose > 0 && pasteLandedUpdate > pasteRawCorrectClose );
     ASSERT_EQ( 5, window.count( QStringLiteral("setLookAssistGradeLanded( true );") ) );
@@ -5720,9 +5721,9 @@ TEST(LookAssistScene, P0RawLevelPairReplayOrderPreventsIntermediateClamping)
     ASSERT_EQ( 5000, s.rawBlack10 );
     ASSERT_EQ( 2000, s.rawWhite );
 
-    // Wiring pin in MainWindow.cpp (setSliders + restoreLookAssistSafetyBaseline)
+    // Wiring pin in MainWindow.cpp (setSliders + restoreLookAssistBaseline + restoreLookAssistSafetyBaseline)
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
-    ASSERT_EQ( 2, window.count( QStringLiteral("export_receipt::shouldSetRawWhiteBeforeRawBlack(") ) );
+    ASSERT_EQ( 3, window.count( QStringLiteral("export_receipt::shouldSetRawWhiteBeforeRawBlack(") ) );
 }
 
 TEST(LookAssistScene, P0PostSafetyUpgradesNonFailClosedCastWarningsOnFloorLiftedAwbRisk)
@@ -5845,4 +5846,221 @@ TEST(LookAssistScene, P0HeadlessWindowLitAppliesNonClassicFlavorDeltas)
                           || ( withFlavor.vibrance != baseClassic.vibrance );
         ASSERT_TRUE( anyDiff );
     }
+}
+
+TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
+{
+    // P0-6: Playback skip, post-play resume, & drainUntil timeout abort predicates.
+    ASSERT_TRUE( look_assist_lifecycle::shouldSkipDueToPlayback( true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldSkipDueToPlayback( false ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( true ) );
+
+    ASSERT_TRUE( look_assist_lifecycle::shouldResumeAfterPlayStop( true, true, true, true, false, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldResumeAfterPlayStop( false, true, true, true, false, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldResumeAfterPlayStop( true, false, true, true, false, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldResumeAfterPlayStop( true, true, false, true, false, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldResumeAfterPlayStop( true, true, true, false, false, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldResumeAfterPlayStop( true, true, true, true, true, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldResumeAfterPlayStop( true, true, true, true, false, false ) );
+
+    // P1-13: Early disconnect predicate fires whenever clip is unloaded, generation superseded, switched, or disabled.
+    ASSERT_FALSE( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly( true, true, true, true ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly( false, true, true, true ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly( true, false, true, true ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly( true, true, false, true ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly( true, true, true, false ) );
+
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    // P0-6: AnalysisPump::drainUntil is ONLY ever called inside beginSession()/endSession() (exactly 1 site in MainWindow.cpp);
+    // non-session routes (inline applyLookAssistFromFrameReady + toggle) use non-pumping, non-blocking drainRenderAndPrepBoundedNoPump()
+    // with isIdleNoWait(), std::try_to_lock, and strict boundMs enforcement.
+    ASSERT_EQ( 1, window.count( QStringLiteral("m_lookAssistPump.drainUntil(") ) );
+    const int noPumpFn = window.indexOf( QStringLiteral("bool MainWindow::drainRenderAndPrepBoundedNoPump(") );
+    const int applyFromReady = window.indexOf( QStringLiteral("void MainWindow::applyLookAssistFromFrameReady(") );
+    ASSERT_TRUE( noPumpFn > 0 && applyFromReady > noPumpFn );
+    const QString noPumpBody = window.mid( noPumpFn, applyFromReady - noPumpFn );
+    ASSERT_TRUE( noPumpBody.contains( QStringLiteral("m_pRenderThread->isIdleNoWait()") ) );
+    ASSERT_FALSE( noPumpBody.contains( QStringLiteral("m_pRenderThread->isIdle()") ) );
+    ASSERT_TRUE( noPumpBody.contains( QStringLiteral("std::try_to_lock") ) );
+    ASSERT_TRUE( noPumpBody.contains( QStringLiteral("return idle && finalElapsed <= boundMs;") ) );
+    const int applyFromReadyEnd = window.indexOf( QStringLiteral("MainWindow::LookAssistApplyTimingScope::LookAssistApplyTimingScope("), applyFromReady );
+    ASSERT_TRUE( applyFromReady > 0 && applyFromReadyEnd > applyFromReady );
+    const QString applyFromReadyBody = window.mid( applyFromReady, applyFromReadyEnd - applyFromReady );
+    // Inline route: non-pumping bounded drain precedes abort check, prepareBaselineBeforeApply, and applyLookAssistToReceipt.
+    const int inlineDrain = applyFromReadyBody.indexOf( QStringLiteral("drainRenderAndPrepBoundedNoPump( kRenderDrainBoundMs, &renderWaitMs )") );
+    const int inlineAbort = applyFromReadyBody.indexOf( QStringLiteral("if( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( renderIdle ) )"), inlineDrain );
+    const int inlinePrep = applyFromReadyBody.indexOf( QStringLiteral("prepareBaselineBeforeApply( receipt );"), inlineAbort );
+    const int inlineApply = applyFromReadyBody.indexOf( QStringLiteral("applyLookAssistToReceipt( receipt, analysisFrame );"), inlinePrep );
+    ASSERT_TRUE( inlineDrain > 0 && inlineAbort > inlineDrain && inlinePrep > inlineAbort && inlineApply > inlinePrep );
+    // Worker route: beginSession precedes m_lookAssistPump.drainUntil, which precedes abort check, prepareBaselineBeforeApply, and applyLookAssistToReceipt.
+    const int workerBegin = applyFromReadyBody.indexOf( QStringLiteral("m_lookAssistPump.beginSession("), inlineApply );
+    const int workerDrain = applyFromReadyBody.indexOf( QStringLiteral("m_lookAssistPump.drainUntil("), workerBegin );
+    const int workerAbort = applyFromReadyBody.indexOf( QStringLiteral("if( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( renderIdle ) )"), workerDrain );
+    const int workerPrep = applyFromReadyBody.indexOf( QStringLiteral("prepareBaselineBeforeApply( receipt );"), workerAbort );
+    const int workerApply = applyFromReadyBody.indexOf( QStringLiteral("applyLookAssistToReceipt( receipt, analysisFrame );"), workerPrep );
+    ASSERT_TRUE( workerBegin > inlineApply && workerDrain > workerBegin && workerAbort > workerDrain && workerPrep > workerAbort && workerApply > workerPrep );
+    ASSERT_EQ( 2, applyFromReadyBody.count( QStringLiteral("prepareBaselineBeforeApply( receipt );") ) );
+    ASSERT_TRUE( applyFromReadyBody.mid( workerAbort, workerPrep - workerAbort ).contains( QStringLiteral("m_lookAssistPump.endSession()") ) );
+    ASSERT_TRUE( applyFromReadyBody.mid( workerAbort, workerPrep - workerAbort ).contains( QStringLiteral("m_lastLookAssistFrameReadyAborted = true;") ) );
+    ASSERT_EQ( 3, window.count( QStringLiteral("if( m_lastLookAssistFrameReadyAborted ) return;") ) );
+
+    // P0-6: Toggle ON/OFF runs non-pumping drainRenderAndPrepBoundedNoPump BEFORE mutating setLookAssistEnabled(checked)
+    // and reverts ui->checkBoxLookAssistEnable under QSignalBlocker on timeout (zero partial state).
+    const int toggleFn = window.indexOf( QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )") );
+    const int toggleDrain = window.indexOf( QStringLiteral("drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &toggleWaitMs )"), toggleFn );
+    const int toggleAbort = window.indexOf( QStringLiteral("shouldAbortOnRenderDrainTimeout( toggleRenderIdle )"), toggleDrain );
+    const int toggleRevert = window.indexOf( QStringLiteral("ui->checkBoxLookAssistEnable->setChecked( previousEnabled );"), toggleAbort );
+    const int toggleMutateEnabled = window.indexOf( QStringLiteral("ACTIVE_RECEIPT->setLookAssistEnabled( checked );"), toggleFn );
+    const int toggleRestore = window.indexOf( QStringLiteral("restoreLookAssistBaseline( ACTIVE_RECEIPT );"), toggleMutateEnabled );
+    ASSERT_TRUE( toggleFn > 0 && toggleDrain > toggleFn && toggleAbort > toggleDrain && toggleRevert > toggleAbort && toggleMutateEnabled > toggleRevert && toggleRestore > toggleMutateEnabled );
+
+    // P0-6 + P1-13: Play-race guards + resumePendingLookAssistAfterPlayStop / executePendingLookAssistResume wired into
+    // on_actionPlay_toggled(!checked), invoking applyLookAssistFromFrameReady directly (bypassing WarmupHq catch-22)
+    // with resumeGen + m_lookAssistPump.hold(...) deferral if a pump session is open.
+    ASSERT_TRUE( window.count( QStringLiteral("look_assist_lifecycle::shouldSkipDueToPlayback(") ) >= 6 );
+    ASSERT_TRUE( window.count( QStringLiteral("scheduleLookAssistAfterPlay(") ) >= 6 );
+    ASSERT_TRUE( window.contains( QStringLiteral("reason=playing_at_delivery generation=%1") ) );
+    const int resumeFn = window.indexOf( QStringLiteral("void MainWindow::resumePendingLookAssistAfterPlayStop()") );
+    ASSERT_TRUE( resumeFn > 0 && applyFromReady > resumeFn );
+    const QString resumeBody = window.mid( resumeFn, applyFromReady - resumeFn );
+    ASSERT_TRUE( resumeBody.contains( QStringLiteral("const uint64_t resumeGen = ++m_lookAssistDeferredGeneration;") ) );
+    ASSERT_TRUE( resumeBody.contains( QStringLiteral("|| m_lookAssistDeferredGeneration != resumeGen") ) );
+    ASSERT_TRUE( resumeBody.contains( QStringLiteral("if( m_lookAssistPump.sessionOpen() )\n    {\n        m_lookAssistPump.hold(") ) );
+    ASSERT_TRUE( resumeBody.contains( QStringLiteral("applyLookAssistFromFrameReady( ACTIVE_RECEIPT, stoppedFrame );") ) );
+    ASSERT_FALSE( resumeBody.contains( QStringLiteral("on_checkBoxLookAssistEnable_clicked( true )") ) );
+    const int playToggled = window.indexOf( QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)") );
+    ASSERT_TRUE( playToggled > 0 );
+    const int playStopDrain = window.indexOf( QStringLiteral("drainPlaybackPrepInFlight( \"play-stop\", 2000 );"), playToggled );
+    const int playStopResume = window.indexOf( QStringLiteral("resumePendingLookAssistAfterPlayStop();"), playToggled );
+    ASSERT_TRUE( playStopDrain > playToggled && playStopResume > playStopDrain );
+
+    // P1-13: Monotonic m_lookAssistDeferredGeneration + early disconnect BEFORE isLookAssistFrameSettledForAnalysis
+    // in BOTH setSliders and toggle callbacks + 3000ms retry timers.
+    ASSERT_TRUE( window.count( QStringLiteral("const uint64_t expectedDeferredGen = ++m_lookAssistDeferredGeneration;") ) == 2 );
+    ASSERT_TRUE( window.count( QStringLiteral("m_lookAssistDeferredGeneration == expectedDeferredGen") ) >= 4 );
+    for( const QString &where : { QStringLiteral("look-assist-setsliders-frame-ready"), QStringLiteral("look-assist-toggle-frame-ready") } )
+    {
+        const int ownerCheck = window.indexOf( where );
+        ASSERT_TRUE( ownerCheck > 0 );
+        const int earlyCheck = window.lastIndexOf( QStringLiteral("shouldDisconnectDeferredFrameReadyEarly("), ownerCheck );
+        const int settleCheck = window.lastIndexOf( QStringLiteral("isLookAssistFrameSettledForAnalysis("), ownerCheck );
+        ASSERT_TRUE( earlyCheck > 0 && settleCheck > earlyCheck && ownerCheck > settleCheck );
+    }
+}
+
+TEST(LookAssistScene, P1ResetReceiptManualEditsFlavorImportPasteAndOwnershipParity)
+{
+    // P1-10: ProgrammaticSliderScope, manual-edit async invalidation, and Toggle-OFF restore guard.
+    int depth = 0;
+    ASSERT_TRUE( look_assist_lifecycle::shouldInvalidateAsyncOnManualEdit( false, depth, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldInvalidateAsyncOnManualEdit( true, depth, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldInvalidateAsyncOnManualEdit( false, depth, false ) );
+    {
+        look_assist_lifecycle::ProgrammaticSliderScope scope( depth );
+        ASSERT_EQ( 1, depth );
+        ASSERT_FALSE( look_assist_lifecycle::shouldInvalidateAsyncOnManualEdit( false, depth, true ) );
+    }
+    ASSERT_EQ( 0, depth );
+
+    ASSERT_TRUE( look_assist_lifecycle::shouldRestoreBaselineOnToggleOff( true, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldRestoreBaselineOnToggleOff( true, false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldRestoreBaselineOnToggleOff( false, true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldRestoreBaselineOnToggleOff( false, false ) );
+
+    // P1-11a: Classic graded receipt (empty flavor, baselineValid=true) selects "classic" when no env override is active;
+    // fresh ungraded clip / legacy ungraded Default Receipt (baselineValid=false, empty flavor) keeps user's current UI selector.
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt( QString(), true, false ).toStdString() );
+    ASSERT_TRUE( look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt( QString(), true, true ).isEmpty() );
+    ASSERT_TRUE( look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt( QString(), false, false ).isEmpty() );
+    ASSERT_EQ( std::string("alexa"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt( QStringLiteral("alexa"), true, false ).toStdString() );
+
+    // P1-11c: Cross-receipt paste never copies clip-local baseline fields; clipboard copy & same-receipt do.
+    int clipA = 0, clipB = 0, clipboard = 0;
+    ASSERT_TRUE( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( &clipA, &clipA, &clipboard ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( &clipboard, &clipA, &clipboard ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( &clipB, &clipboard, &clipboard ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( &clipB, &clipA, &clipboard ) );
+
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+
+    // P1-9: Reset Receipt unconditionally invalidates async generation/target + deferred gen + pending-after-play,
+    // clears dedup marker + flavor outcome + relabels, and resets baseline chroma smooth before setSliders.
+    const int resetAt = window.indexOf( QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()") );
+    ASSERT_TRUE( resetAt > 0 );
+    const QString resetBody = window.mid( resetAt, 3400 );
+    const int resetChroma = resetBody.indexOf( QStringLiteral("ACTIVE_RECEIPT->setLookAssistBaselineChromaSmooth( receipt->lookAssistBaselineChromaSmooth() );") );
+    const int resetAsyncGen = resetBody.indexOf( QStringLiteral("++m_lookAssistAsyncGeneration;") );
+    const int resetClearApplied = resetBody.indexOf( QStringLiteral("m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );") );
+    const int resetClearOutcome = resetBody.indexOf( QStringLiteral("m_lookAssistFlavorOutcome.clear();") );
+    const int resetSetSliders = resetBody.indexOf( QStringLiteral("setSliders( ACTIVE_RECEIPT, false );") );
+    ASSERT_TRUE( resetChroma > 0 && resetAsyncGen > resetChroma && resetClearApplied > resetAsyncGen && resetClearOutcome > resetClearApplied && resetSetSliders > resetClearOutcome );
+    ASSERT_TRUE( resetBody.contains( QStringLiteral("m_lookAssistAsyncTarget = nullptr;") ) );
+    ASSERT_TRUE( resetBody.contains( QStringLiteral("++m_lookAssistDeferredGeneration;") ) );
+    ASSERT_TRUE( resetBody.contains( QStringLiteral("clearLookAssistPendingAfterPlay();") ) );
+
+    // P1-10: Toggle-OFF restores baseline ONLY when grade actually landed (hadLandedGradeBeforeToggle) and clears baselineValid;
+    // manual slider handlers call invalidateLookAssistAsyncOnManualEdit; programmatic init/replay calls use ProgrammaticSliderScope.
+    ASSERT_TRUE( window.contains( QStringLiteral("const bool hadLandedGradeBeforeToggle = ACTIVE_RECEIPT->lookAssistGradeLanded();") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( look_assist_lifecycle::shouldRestoreBaselineOnToggleOff(\n                ACTIVE_RECEIPT->lookAssistBaselineValid(),\n                hadLandedGradeBeforeToggle ) )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("invalidateLookAssistAsyncOnManualEdit( \"exposure\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("invalidateLookAssistAsyncOnManualEdit( \"temperature\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("invalidateLookAssistAsyncOnManualEdit( \"tint\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("look_assist_lifecycle::ProgrammaticSliderScope initRawScope(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("look_assist_lifecycle::ProgrammaticSliderScope camMatrixTempScope(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("look_assist_lifecycle::ProgrammaticSliderScope rawFixReplayScope(") ) );
+
+    // P1-11: ImportReceipt uses a fresh ReceiptSettings; readXml does NOT unconditionally stamp "classic" on absent flavor
+    // (delegating to effectiveSelectorFlavorForLoadedReceipt); replaceReceipt gates ALL baseline fields (including
+    // lookAssistBaselineValid & Temperature/Tint) on shouldCopyClipLocalBaselineOnPaste, and chroma baseline under ChromaSmooth.
+    const int importAt = window.indexOf( QStringLiteral("void MainWindow::on_actionImportReceipt_triggered()") );
+    ASSERT_TRUE( importAt > 0 );
+    const QString importBody = window.mid( importAt, 1800 );
+    ASSERT_TRUE( importBody.contains( QStringLiteral("ReceiptSettings imported;") ) );
+    ASSERT_FALSE( importBody.contains( QStringLiteral("ReceiptSettings imported = *m_pReceiptClipboard;") ) );
+    const int readXmlAt = window.indexOf( QStringLiteral("void MainWindow::readXmlElementsFromFile(") );
+    const int writeXmlAt = window.indexOf( QStringLiteral("void MainWindow::writeXmlElementsToFile(") );
+    ASSERT_TRUE( readXmlAt > 0 && writeXmlAt > readXmlAt );
+    const QString readXmlBody = window.mid( readXmlAt, writeXmlAt - readXmlAt );
+    ASSERT_FALSE( readXmlBody.contains( QStringLiteral("receipt->setLookAssistFlavor( QStringLiteral(\"classic\") );") ) );
+    ASSERT_TRUE( readXmlBody.contains( QStringLiteral("receipt->setLookAssistGradeLanded( receipt->lookAssistEnabled() && receipt->lookAssistBaselineValid() );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("effectiveSelectorFlavorForLoadedReceipt(") ) );
+
+    const int replaceAt = window.indexOf( QStringLiteral("void MainWindow::replaceReceipt(") );
+    const int replaceEnd = window.indexOf( QStringLiteral("bool MainWindow::addClipToExportQueue("), replaceAt );
+    ASSERT_TRUE( replaceAt > 0 && replaceEnd > replaceAt );
+    const QString replaceBody = window.mid( replaceAt, replaceEnd - replaceAt );
+    const int gradCurveMask = replaceBody.indexOf( QStringLiteral("if( paste && cdui->checkBoxGradationCurve->isChecked() )") );
+    const int chromaSmoothMask = replaceBody.indexOf( QStringLiteral("if( paste && cdui->checkBoxChromaSmooth->isChecked() )") );
+    const int rawCorrectMask = replaceBody.indexOf( QStringLiteral("if( paste && cdui->checkBoxRawCorrectEnable->isChecked() )\n    {") );
+    const int gradCurveBaselineCopy = replaceBody.indexOf( QStringLiteral("receiptTarget->setLookAssistBaselineGradationCurve( receiptSource->lookAssistBaselineGradationCurve() );") );
+    const int chromaBaselineCopy = replaceBody.indexOf( QStringLiteral("receiptTarget->setLookAssistBaselineChromaSmooth( receiptSource->lookAssistBaselineChromaSmooth() );") );
+    const int rawClipLocalGuard = replaceBody.indexOf( QStringLiteral("if( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( receiptTarget, receiptSource, m_pReceiptClipboard ) )\n        {"), rawCorrectMask );
+    const int baselineValidCopy = replaceBody.indexOf( QStringLiteral("receiptTarget->setLookAssistBaselineValid( receiptSource->lookAssistBaselineValid() );"), rawCorrectMask );
+    ASSERT_TRUE( gradCurveMask > 0 && chromaSmoothMask > gradCurveMask && rawCorrectMask > chromaSmoothMask );
+    ASSERT_TRUE( gradCurveBaselineCopy > gradCurveMask && gradCurveBaselineCopy < chromaSmoothMask );
+    ASSERT_TRUE( chromaBaselineCopy > chromaSmoothMask && chromaBaselineCopy < rawCorrectMask );
+    ASSERT_TRUE( rawClipLocalGuard > rawCorrectMask && baselineValidCopy > rawClipLocalGuard );
+    // Audit EVERY setLookAssistBaseline* call inside replaceReceipt: all 15 must be guarded by shouldCopyClipLocalBaselineOnPaste.
+    ASSERT_EQ( 3, replaceBody.count( QStringLiteral("look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( receiptTarget, receiptSource, m_pReceiptClipboard )") ) );
+    const QRegularExpression baselineSetterRe( QStringLiteral("receiptTarget->setLookAssistBaseline\\w+\\(") );
+    int baselineSetterCount = 0;
+    QRegularExpressionMatchIterator baselineIt = baselineSetterRe.globalMatch( replaceBody );
+    while( baselineIt.hasNext() )
+    {
+        const QRegularExpressionMatch m = baselineIt.next();
+        ++baselineSetterCount;
+        const int guardBefore = replaceBody.lastIndexOf( QStringLiteral("shouldCopyClipLocalBaselineOnPaste("), m.capturedStart() );
+        ASSERT_TRUE( guardBefore > 0 );
+    }
+    ASSERT_EQ( 15, baselineSetterCount );
+
+    // P1-12b: Both GUI restore paths check rawlevels::levelsOwnership; manual GUI RAW slider edits record SourceUser;
+    // async worker sets colorAnalysisExposureLiftStops.
+    ASSERT_EQ( 2, window.count( QStringLiteral("rawlevels::levelsOwnership(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("ACTIVE_RECEIPT->setRawLevelsSource( rawlevels::SourceUser );") ) );
+    ASSERT_EQ( 2, window.count( QStringLiteral("markManualRawLevelsUserOwned();") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.colorAnalysisExposureLiftStops = colorAnalysisExposureLiftStopsCopy;") ) );
 }

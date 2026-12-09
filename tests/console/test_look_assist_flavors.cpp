@@ -1146,7 +1146,7 @@ TEST(LookAssistFlavors, TheFilmBaselineElementIsWrittenOnlyWhileSet)
     // Read by both readers; carried with the curve on paste and cleared on reset.
     ASSERT_TRUE( window.contains( QStringLiteral("Rxml->name() == QString( \"lookAssistBaselineGradationCurve\" )") ) );
     ASSERT_TRUE( loader.contains( QStringLiteral("Rxml->name() == QString( \"lookAssistBaselineGradationCurve\" )") ) );
-    ASSERT_TRUE( window.contains( QStringLiteral("if( paste && cdui->checkBoxGradationCurve->isChecked() ) receiptTarget->setLookAssistBaselineGradationCurve( receiptSource->lookAssistBaselineGradationCurve() );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( look_assist_lifecycle::shouldCopyClipLocalBaselineOnPaste( receiptTarget, receiptSource, m_pReceiptClipboard ) )\n            receiptTarget->setLookAssistBaselineGradationCurve( receiptSource->lookAssistBaselineGradationCurve() );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("ACTIVE_RECEIPT->setLookAssistBaselineGradationCurve( receipt->lookAssistBaselineGradationCurve() );") ) );
 }
 
