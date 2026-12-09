@@ -854,6 +854,8 @@ inline int parsePositiveEnvInt( const QByteArray & raw, bool * outOk )
     return 0;
 }
 
+/*! \brief Exact parity with WorkerThreadCount.h:38 (qEnvironmentVariableIntValue("MLVAPP_FORCE_SINGLETHREAD") > 0):
+ *  only a valid positive base-0 integer activates the single-thread override; non-integer garbage is ignored. */
 inline bool parseForceSingleThreadExternal( const EnvLookup & env, QString * outRaw )
 {
     QByteArray raw;
@@ -864,16 +866,7 @@ inline bool parseForceSingleThreadExternal( const EnvLookup & env, QString * out
         if( outRaw ) *outRaw = QString::fromLocal8Bit( raw );
         return true;
     }
-    const QByteArray trimmed = raw.trimmed();
-    if( trimmed.isEmpty() || trimmed == "0" ) return false;
-    if( trimmed.compare( "false", Qt::CaseInsensitive ) == 0
-     || trimmed.compare( "off", Qt::CaseInsensitive ) == 0
-     || trimmed.compare( "no", Qt::CaseInsensitive ) == 0 )
-    {
-        return false;
-    }
-    if( outRaw ) *outRaw = QString::fromLocal8Bit( raw );
-    return true;
+    return false;
 }
 
 inline bool parseForceThreadsExternal( const EnvLookup & env, int * outThreads, QString * outRaw )

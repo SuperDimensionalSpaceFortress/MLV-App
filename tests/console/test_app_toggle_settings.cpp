@@ -586,6 +586,21 @@ TEST(AppToggleSettings, DisableThreadCapOverridesMaxThreadsAndDoesNotClampAbove6
         ASSERT_TRUE(rLook.isOverriddenByEnv);
         ASSERT_EQ(2, rLook.effectiveInt);
     }
+
+    // WorkerThreadCount.h:38 parity: MLVAPP_FORCE_SINGLETHREAD=garbage is ignored (0),
+    // letting MLVAPP_FORCE_THREADS=8 take effect cleanly.
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert(QStringLiteral("MLVAPP_FORCE_SINGLETHREAD"), QByteArrayLiteral("garbage"));
+        vars.insert(QStringLiteral("MLVAPP_FORCE_THREADS"), QByteArrayLiteral("8"));
+        const ResolvedToggle rMax = resolve(ToggleId::PlaybackMaxThreads, set, mapEnv(vars));
+        ASSERT_TRUE(rMax.isOverriddenByEnv);
+        ASSERT_EQ(8, rMax.effectiveInt);
+        ASSERT_QSTR_EQ(QStringLiteral("MLVAPP_FORCE_THREADS"), rMax.overridingEnvVar);
+        const ResolvedToggle rCap = resolve(ToggleId::PlaybackThreadCap, set, mapEnv(vars));
+        ASSERT_TRUE(rCap.isOverriddenByEnv);
+        ASSERT_QSTR_EQ(QStringLiteral("MLVAPP_FORCE_THREADS"), rCap.overridingEnvVar);
+    }
 }
 
 TEST(AppToggleSettings, ExternalPlaybackBackendEnvReportsUnmanagedEnvironmentNotCuda)
@@ -848,14 +863,21 @@ TEST(AppToggleSettings, StartupOnlyEnvMutationAndWiringPins)
     ASSERT_TRUE(backendAt > applyAt);
 
     // Thread-safety invariant: zero post-startup qputenv/qunsetenv in ToggleSettingsDialog or AppToggleSettings live path,
-    // and single atomic settings.sync() batch in ToggleSettingsDialog.
+    // and batched staged writes (no per-row write*Setting syncs) in ToggleSettingsDialog.
     const QString header = readRepoFile(QStringLiteral("platform/qt/AppToggleSettings.h"));
     ASSERT_FALSE(header.contains(QStringLiteral("applyLiveEnvironmentOverridesFromSettings")));
     const QString dialogCpp = readRepoFile(QStringLiteral("platform/qt/ToggleSettingsDialog.cpp"));
     ASSERT_FALSE(dialogCpp.contains(QStringLiteral("qputenv")));
     ASSERT_FALSE(dialogCpp.contains(QStringLiteral("qunsetenv")));
     ASSERT_FALSE(dialogCpp.contains(QStringLiteral("applyLiveEnvironmentOverridesFromSettings")));
-    ASSERT_EQ(1, int(dialogCpp.count(QStringLiteral("settings.sync();"))));
+    ASSERT_TRUE(dialogCpp.contains(QStringLiteral("stageBoolSetting(")));
+    ASSERT_TRUE(dialogCpp.contains(QStringLiteral("stageTokenSetting(")));
+    ASSERT_TRUE(dialogCpp.contains(QStringLiteral("stageIntSetting(")));
+    ASSERT_TRUE(dialogCpp.contains(QStringLiteral("stageResetAllToDefaults(")));
+    ASSERT_FALSE(dialogCpp.contains(QStringLiteral("writeBoolSetting(")));
+    ASSERT_FALSE(dialogCpp.contains(QStringLiteral("writeTokenSetting(")));
+    ASSERT_FALSE(dialogCpp.contains(QStringLiteral("writeIntSetting(")));
+    ASSERT_FALSE(dialogCpp.contains(QStringLiteral("resetAllToDefaults(")));
 
     // Child-process isolation: BatchWorkerPool strips GUI-managed env vars.
     const QString poolCpp = readRepoFile(QStringLiteral("platform/qt/BatchWorkerPool.cpp"));

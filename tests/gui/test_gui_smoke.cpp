@@ -7167,26 +7167,41 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
     clockKickCheck->setChecked( true );
     QVERIFY( dialog.hasPendingChanges() );
 
+    // Case 1: File-store sync failure where rollback succeeds cleanly.
+    // Dialog stays open, does NOT emit settingsApplied, reports previous values restored,
+    // preserves pending UI edits, and rolls back QSettings cleanly.
     dialog.setSimulateSaveFailureForTesting( true );
+    dialog.setSimulateRollbackFailureForTesting( false );
     QPushButton * okBtn = buttons->button( QDialogButtonBox::Ok );
     QVERIFY( okBtn );
     okBtn->click();
 
-    // Dialog MUST stay open (not accepted), NOT emit settingsApplied, show inline error banner,
-    // preserve pending UI edits, and roll back QSettings atomically so neither immediate nor
-    // restart keys drift from disk!
     QVERIFY( dialog.result() != QDialog::Accepted );
     QCOMPARE( appliedSignalCount, 0 );
     QVERIFY( !dialog.anyChangesApplied() );
     QVERIFY( dialog.hasPendingChanges() );
     QVERIFY( !errorBanner->isHidden() );
-    QVERIFY( !errorBanner->text().isEmpty() );
+    QCOMPARE( errorBanner->text(), QStringLiteral( "Failed to save settings; previous values restored." ) );
 
     {
         auto setStore = automation_settings::openAppSettings();
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
         QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
     }
+
+    // Case 2: Sync fails AND rollback also fails (or Windows native registry partial-write risk).
+    // Dialog stays open, emits settingsApplied(false) so MainWindow re-syncs immediate state from
+    // whatever is actually persisted, and displays the honest partial-write warning banner!
+    dialog.setSimulateRollbackFailureForTesting( true );
+    okBtn->click();
+
+    QVERIFY( dialog.result() != QDialog::Accepted );
+    QCOMPARE( appliedSignalCount, 1 );
+    QVERIFY( !dialog.anyChangesApplied() );
+    QVERIFY( dialog.hasPendingChanges() );
+    QVERIFY( !errorBanner->isHidden() );
+    QCOMPARE( errorBanner->text(),
+              QStringLiteral( "Failed to save all settings cleanly (some changes may have been partially written) — please verify settings." ) );
 }
 
 int main(int argc, char ** argv)

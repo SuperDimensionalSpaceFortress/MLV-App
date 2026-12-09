@@ -46,8 +46,9 @@ public:
     QLabel * envBannerForToggle( app_toggle_settings::ToggleId id ) const;
     QLabel * saveErrorBanner() const { return m_saveErrorBanner; }
 
-    /*! Test-only seam: simulate a QSettings write/reset refusal without mutating host ACLs. */
+    /*! Test-only seams: simulate QSettings sync and rollback failures without mutating host ACLs. */
     void setSimulateSaveFailureForTesting( bool fail ) { m_simulateSaveFailureForTesting = fail; }
+    void setSimulateRollbackFailureForTesting( bool fail ) { m_simulateRollbackFailureForTesting = fail; }
 
 public slots:
     void resetControlsToDefaults();
@@ -97,6 +98,7 @@ private:
     bool m_anyChangesApplied = false;
     bool m_anyRestartRequiredApplied = false;
     bool m_simulateSaveFailureForTesting = false;
+    bool m_simulateRollbackFailureForTesting = false;
 };
 
 #endif // TOGGLESETTINGSDIALOG_H

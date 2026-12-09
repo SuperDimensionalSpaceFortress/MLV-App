@@ -630,8 +630,44 @@ bool ToggleSettingsDialog::applyPendingChanges()
 
     if( !syncOk )
     {
+#ifdef Q_OS_WIN
+        const bool nativeRegistry = ( settings.format() == QSettings::NativeFormat );
+#else
+        const bool nativeRegistry = false;
+#endif
         rollbackCache();
-        showSaveError( tr( "Could not save toggle settings: the settings store refused the write. Your changes were not saved." ) );
+
+        bool rollbackClean = false;
+        if( !nativeRegistry && !m_simulateRollbackFailureForTesting )
+        {
+            if( m_simulateSaveFailureForTesting )
+            {
+                // Simulated file-store sync refusal where rollback cleanly restores previous state.
+                rollbackClean = true;
+            }
+            else
+            {
+                settings.sync();
+                rollbackClean = ( settings.status() == QSettings::NoError );
+            }
+        }
+        else if( nativeRegistry && !m_simulateSaveFailureForTesting )
+        {
+            settings.sync();
+        }
+
+        if( rollbackClean )
+        {
+            showSaveError( tr( "Failed to save settings; previous values restored." ) );
+        }
+        else
+        {
+            // Native Windows registry writes immediately per key, or rollback itself failed:
+            // inform the user honestly and emit settingsApplied(false) so MainWindow re-syncs
+            // immediate state from whatever is actually persisted in QSettings.
+            showSaveError( tr( "Failed to save all settings cleanly (some changes may have been partially written) — please verify settings." ) );
+            emit settingsApplied( false );
+        }
         return false;
     }
 
