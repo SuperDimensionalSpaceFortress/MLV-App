@@ -79,12 +79,128 @@ inline double frameMs( int frame, double fps )
     return ( frame > 0 ? frame : 0 ) * 1000.0 / fps;
 }
 
-/*! What plays before content handed over now: zeros or content already in the sink's ring (served minus
- *  processed), then its host buffer. */
-inline double outputLatencyMs( double servedMs, double processedMs, double hostBufferMs )
+/*! AUDIO-SYNC-ANTI-DOUBLING-1: clip audio format and buffer bounds so malformed/corrupted MLV audio headers
+ *  or empty/truncated buffers never divide by zero, overflow, or disrupt video playback. */
+inline constexpr std::uint32_t kMinAudioSampleRate = 8000;
+inline constexpr std::uint32_t kMaxAudioSampleRate = 384000;
+inline constexpr std::uint16_t kMinAudioChannels = 1;
+inline constexpr std::uint16_t kMaxAudioChannels = 8;
+inline constexpr std::uint16_t kSupportedAudioBitsPerSample = 16;
+
+struct AudioFormatSpec
 {
-    const double queued = servedMs - processedMs;
-    return ( queued > 0.0 ? queued : 0.0 ) + ( hostBufferMs > 0.0 ? hostBufferMs : 0.0 );
+    bool hasAudioFlag = false;
+    const void *data = nullptr;
+    std::uint64_t sizeBytes = 0;
+    std::uint32_t sampleRate = 0;
+    std::uint16_t channels = 0;
+    std::uint16_t bitsPerSample = kSupportedAudioBitsPerSample;
+    double frameRate = 0.0;
+};
+
+struct AudioFormatValidation
+{
+    bool valid = false;
+    int bytesPerFrame = 0;
+    std::uint64_t alignedSizeBytes = 0;
+    const char *reason = "ok";
+};
+
+inline AudioFormatValidation validateAudioFormat( const AudioFormatSpec &spec )
+{
+    AudioFormatValidation out;
+    if( !spec.hasAudioFlag )
+    {
+        out.reason = "no_audio";
+        return out;
+    }
+    if( !spec.data || spec.sizeBytes == 0 )
+    {
+        out.reason = "empty_buffer";
+        return out;
+    }
+    if( spec.sampleRate < kMinAudioSampleRate || spec.sampleRate > kMaxAudioSampleRate )
+    {
+        out.reason = "invalid_sample_rate";
+        return out;
+    }
+    if( spec.channels < kMinAudioChannels || spec.channels > kMaxAudioChannels )
+    {
+        out.reason = "invalid_channels";
+        return out;
+    }
+    if( spec.bitsPerSample == 0 || ( spec.bitsPerSample % 8 ) != 0 || spec.bitsPerSample != kSupportedAudioBitsPerSample )
+    {
+        out.reason = "invalid_bits_per_sample";
+        return out;
+    }
+    if( !std::isfinite( spec.frameRate ) || !( spec.frameRate > 0.0 ) )
+    {
+        out.reason = "invalid_frame_rate";
+        return out;
+    }
+    const int bytesPerFrame = static_cast<int>( spec.channels ) * static_cast<int>( spec.bitsPerSample / 8 );
+    const std::uint64_t maxBufferBytes = static_cast<std::uint64_t>( std::numeric_limits<std::ptrdiff_t>::max() );
+    if( spec.sizeBytes > maxBufferBytes )
+    {
+        out.reason = "oversized_buffer";
+        return out;
+    }
+    const std::uint64_t alignedSize = spec.sizeBytes - ( spec.sizeBytes % static_cast<std::uint64_t>( bytesPerFrame ) );
+    if( alignedSize < static_cast<std::uint64_t>( bytesPerFrame ) )
+    {
+        out.reason = "truncated_buffer";
+        return out;
+    }
+    out.valid = true;
+    out.bytesPerFrame = bytesPerFrame;
+    out.alignedSizeBytes = alignedSize;
+    out.reason = "ok";
+    return out;
+}
+
+/*! AUDIO-SYNC-ANTI-DOUBLING-1: overflow-safe frame -> byte offset conversion clamped to [0, alignedSizeBytes]. */
+inline std::int64_t frameToByteOffset( int frame, std::uint32_t sampleRate, int bytesPerFrame,
+                                       double frameRate, std::uint64_t alignedSizeBytes )
+{
+    if( frame <= 0 || sampleRate == 0 || bytesPerFrame <= 0
+     || !std::isfinite( frameRate ) || !( frameRate > 0.0 ) || alignedSizeBytes == 0 )
+        return 0;
+    const std::uint64_t bpf = static_cast<std::uint64_t>( bytesPerFrame );
+    const std::uint64_t maxFrames = alignedSizeBytes / bpf;
+    if( maxFrames == 0 ) return 0;
+    const double samples = std::floor( static_cast<double>( frame ) * static_cast<double>( sampleRate ) / frameRate + 1e-9 );
+    if( !std::isfinite( samples ) || !( samples > 0.0 ) ) return 0;
+    const std::uint64_t maxInt64Frames = static_cast<std::uint64_t>( std::numeric_limits<std::int64_t>::max() ) / bpf;
+    const std::uint64_t limitFrames = maxFrames < maxInt64Frames ? maxFrames : maxInt64Frames;
+    if( samples >= static_cast<double>( limitFrames ) )
+        return static_cast<std::int64_t>( limitFrames * bpf );
+    return static_cast<std::int64_t>( static_cast<std::uint64_t>( samples ) * bpf );
+}
+
+/*! AUDIO-SYNC-ANTI-DOUBLING-1: unread audio queued in the sink's ring buffer ahead of a new open: the larger of
+ *  served - processed and the sink's direct queued-buffer report (bufferSize() - bytesFree()), clamped to maxRingMs
+ *  so an active sink never under-counts its ring buffer if processedUSecs() drifted ahead of servedBytes(), never
+ *  blows up if processedUSecs() stalled, and never double-counts when both agree. */
+inline double queuedBufferMs( double servedMs, double processedMs, double reportedQueuedMs = 0.0,
+                              double maxRingMs = std::numeric_limits<double>::infinity() )
+{
+    const double cap = ( !std::isnan( maxRingMs ) && maxRingMs >= 0.0 ) ? maxRingMs : std::numeric_limits<double>::infinity();
+    const double diff = servedMs - processedMs;
+    double fromCounts = ( std::isfinite( diff ) && diff > 0.0 ) ? diff : 0.0;
+    double fromSink = ( std::isfinite( reportedQueuedMs ) && reportedQueuedMs > 0.0 ) ? reportedQueuedMs : 0.0;
+    if( fromCounts > cap ) fromCounts = cap;
+    if( fromSink > cap ) fromSink = cap;
+    return fromSink > fromCounts ? fromSink : fromCounts;
+}
+
+/*! What plays before content handed over now: zeros or content already in the sink's ring (served minus
+ *  processed, or the sink's direct ring occupancy when larger), then its host buffer. */
+inline double outputLatencyMs( double servedMs, double processedMs, double hostBufferMs, double reportedQueuedMs = 0.0,
+                               double maxRingMs = std::numeric_limits<double>::infinity() )
+{
+    return queuedBufferMs( servedMs, processedMs, reportedQueuedMs, maxRingMs )
+         + ( ( std::isfinite( hostBufferMs ) && hostBufferMs > 0.0 ) ? hostBufferMs : 0.0 );
 }
 
 /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 r4 (adversary pass 9 A1 on 75194f5d): a gate opened at \a openedContentMs that has served
@@ -169,6 +285,12 @@ public:
      *  the served and processed counts it times the content that actually plays, whenever the open happened. NaN: unknown
      *  (the engine then takes the clock reads around the open as the lag, which can only over-state it). */
     virtual double contentServedSinceOpenMs() { return std::numeric_limits<double>::quiet_NaN(); }
+    /*! AUDIO-SYNC-ANTI-DOUBLING-1: unread audio currently queued in the sink's ring buffer (ms) when active with the gate
+     *  already open (e.g. clamp(bufferSize() - bytesFree(), 0, bufferSize())); 0 when closed, inactive, or unavailable. */
+    virtual double queuedRingMs() { return 0.0; }
+    /*! AUDIO-SYNC-ANTI-DOUBLING-1: upper bound (ms) of the sink's ring buffer (+inf when unknown), bounding served - processed
+     *  if processedUSecs() stalls on a broken audio driver. */
+    virtual double maxRingMs() { return std::numeric_limits<double>::infinity(); }
 };
 
 /*! The held-sink state machine. Audio thread only. */
@@ -318,12 +440,16 @@ public:
             // placed against the queue that applies at that clock (up to kMaxHandoverAttempts; the last read is kept)
             double servedMs = 0.0;
             double processedMs = 0.0;
+            double ringQueuedMs = 0.0;
+            double ringCapMs = std::numeric_limits<double>::infinity();
             double tryHandoverMs = 0.0;
             for( int read = 1; ; ++read )
             {
                 const double beforeReadsMs = m_sink.nowMs();
                 servedMs = m_sink.servedMs();
                 processedMs = m_sink.processedMs();
+                ringQueuedMs = m_sink.queuedRingMs();
+                ringCapMs = m_sink.maxRingMs();
                 tryHandoverMs = m_sink.nowMs();
                 if( tryHandoverMs - beforeReadsMs <= kHandoverSlackMs ) break;
                 // fix iteration 1 (pass 10 A4 on 652ebb4e): at the cap a wide snapshot is positioned for the clock read right
@@ -335,7 +461,7 @@ public:
                     break;
                 }
             }
-            const double tryLatencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs );
+            const double tryLatencyMs = outputLatencyMs( servedMs, processedMs, m_hostBufferMs, ringQueuedMs, ringCapMs );
             const double tryContentMs = handoverContentMs( frame, tryHandoverMs - presentMs, tryLatencyMs, m_fps );
             // a stale commit opens nothing; a gate an earlier attempt opened stays this sync's (the stop's silence follows it)
             if( !commit( [&]() { m_sink.handOver( tryContentMs ); } ) ) break;
@@ -401,14 +527,17 @@ private:
             if( !std::isfinite( sinceOpenMs ) ) return clockBracketLagMs( clockLagMs );
             const double servedMs = m_sink.servedMs();
             const double processedMs = m_sink.processedMs();
+            const double ringQueuedMs = m_sink.queuedRingMs();
+            const double ringCapMs = m_sink.maxRingMs();
             const double afterMs = m_sink.nowMs();
             if( !( afterMs - beforeMs <= kHandoverSlackMs ) ) continue;
             // fix iteration 1 (pass 10 A3 on 652ebb4e): drained = served to the end AND nothing served is still queued (a tail in
             // the ring still plays, and the newest content served then times it like any other)
-            if( contentExhausted( openedContentMs, sinceOpenMs, contentEndMs ) && !( servedMs - processedMs > 0.0 ) )
+            const double queuedMs = queuedBufferMs( servedMs, processedMs, ringQueuedMs, ringCapMs );
+            if( contentExhausted( openedContentMs, sinceOpenMs, contentEndMs ) && !( queuedMs > 0.0 ) )
                 return clockBracketLagMs( clockLagMs );
             const double midMs = 0.5 * ( beforeMs + afterMs );
-            return midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs ) - ( plannedAudibleMs + sinceOpenMs );
+            return midMs + outputLatencyMs( servedMs, processedMs, m_hostBufferMs, ringQueuedMs, ringCapMs ) - ( plannedAudibleMs + sinceOpenMs );
         }
         return std::numeric_limits<double>::quiet_NaN();
     }

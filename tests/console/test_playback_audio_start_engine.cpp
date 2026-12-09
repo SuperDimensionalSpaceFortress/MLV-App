@@ -1198,3 +1198,129 @@ TEST(PlaybackAudioStartEngine, R7P16A4_ADrainedRingInventsNoLagFromAWideOpenBrac
     }
     ASSERT_EQ(2 * ( 300 - static_cast<int>( playback_audio_start::kHandoverSlackMs ) ), wideBrackets);
 }
+
+// AUDIO-SYNC-ANTI-DOUBLING-1: queued-buffer compensation prevents replaying the same ~170 ms PCM window twice on
+// mid-playback resync when processedUSecs() drifted ahead of servedBytes(), never double-counts when both agree, and
+// keeps audibleFromMs, contentLagMs, and the A/V clock anchor exact. Also proves maxRingMs() bounds latency if
+// processedUSecs() stalls on a broken driver.
+TEST(PlaybackAudioStartEngine, AntiDoubling_QueuedBufferCompensationPreventsReplayWithoutDoubleCounting)
+{
+    struct ActiveRingSink : public SimulatedSink
+    {
+        double processedBiasMs = 0.0;
+        bool freezeProcessed = false;
+        double frozenProcessedMs = 0.0;
+        double ringCapMs = 170.0;
+        bool reportRing = true;
+        std::vector<double> playedTimeline;
+        double lastOpenedContentMs = -1.0;
+
+        double processedMs() override
+        {
+            if( freezeProcessed ) return frozenProcessedMs;
+            return SimulatedSink::processedMs() + processedBiasMs;
+        }
+        double queuedRingMs() override
+        {
+            if( !reportRing || !isGateOpen() ) return 0.0;
+            // Direct ring occupancy (equivalent to QAudioSink bufferSize() - bytesFree())
+            const double raw = SimulatedSink::servedMs() - SimulatedSink::processedMs();
+            if( raw <= 0.0 ) return 0.0;
+            return raw < ringCapMs ? raw : ringCapMs;
+        }
+        double maxRingMs() override { return ringCapMs; }
+        void handOver( double contentMs ) override
+        {
+            lastOpenedContentMs = contentMs;
+            SimulatedSink::handOver( contentMs );
+        }
+        void advanceRecording( double ms )
+        {
+            for( int i = 0; i < static_cast<int>( ms ); ++i )
+            {
+                SimulatedSink::advance( 1.0 );
+                if( lastAudible >= 0.0 ) playedTimeline.push_back( lastAudible );
+            }
+        }
+        bool isGateOpen() const { return contentServedSinceOpenMsConst() >= 0.0; }
+        double contentServedSinceOpenMsConst() const
+        {
+            return const_cast<ActiveRingSink *>( this )->SimulatedSink::contentServedSinceOpenMs();
+        }
+    };
+
+    // Case 1: processedUSecs() drifted +500 ms ahead of servedBytes() during a silent hold, so served - processed <= 0,
+    // yet QAudioSink still has ~170 ms unread in its ring during active playback. Mid-playback resync must advance
+    // contentMs by the queued ring (no doubled/replayed PCM window!) and report accurate audibleFromMs & ~0 lag.
+    {
+        ActiveRingSink sink;
+        StartEngine engine( sink );
+        engine.setFps( 25.0 ); // 40 ms/frame
+        ASSERT_TRUE( engine.prepare() );
+        sink.advance( 1000.0 );
+        sink.processedBiasMs = 500.0; // simulates processedUSecs() advancing during hold -> served - processed < 0
+        const double startPresentMs = sink.clock;
+        ASSERT_TRUE( engine.sync( 100, startPresentMs ).handedOver ); // frame 100 = 4000 ms
+        sink.advanceRecording( 400.0 );
+        ASSERT_TRUE( sink.servedMs() - sink.processedMs() <= 0.0 ); // precondition: served-processed misses the ring
+        ASSERT_TRUE( sink.queuedRingMs() >= 150.0 );                // precondition: ring still holds ~170 ms
+
+        // Mid-playback resync right on the live timeline (frame 110 = 4400 ms at startPresentMs + 400 ms):
+        // without queuedRingMs(), contentMs would jump backward ~170 ms and replay ~170 ms of audio a second time!
+        const double resyncPresentMs = sink.clock;
+        const StartReport rep = engine.sync( 110, resyncPresentMs );
+        ASSERT_TRUE( rep.handedOver );
+        ASSERT_TRUE( rep.outLatencyMs >= 195.0 && rep.outLatencyMs <= 230.0 ); // ~170 ring + 46 host
+        ASSERT_NEAR( rep.handoverMs + rep.outLatencyMs, rep.audibleFromMs, 1e-6 );
+        ASSERT_TRUE( std::fabs( rep.contentLagMs ) <= 2.0 ); // A/V clock anchor stays accurate!
+        const size_t beforePlay = sink.playedTimeline.size();
+        sink.advanceRecording( 400.0 );
+        // Verify zero backward jump / zero replayed PCM window across the resync boundary
+        for( size_t i = beforePlay; i < sink.playedTimeline.size(); ++i )
+        {
+            if( i > 0 ) ASSERT_TRUE( sink.playedTimeline[i] >= sink.playedTimeline[i - 1] - 1.0 );
+        }
+        const double videoMs = 110 * 40.0 + ( sink.lastAudibleAt - resyncPresentMs );
+        ASSERT_TRUE( std::fabs( sink.lastAudible - videoMs ) <= 10.0 );
+    }
+
+    // Case 2: Both servedMs - processedMs AND queuedRingMs() report ~170 ms -> NO double counting!
+    {
+        ActiveRingSink sink;
+        StartEngine engine( sink );
+        engine.setFps( 25.0 );
+        ASSERT_TRUE( engine.prepare() );
+        sink.advance( 1000.0 );
+        const double startPresentMs = sink.clock;
+        ASSERT_TRUE( engine.sync( 100, startPresentMs ).handedOver );
+        sink.advance( 400.0 );
+        ASSERT_TRUE( sink.servedMs() - sink.processedMs() >= 150.0 );
+        ASSERT_TRUE( sink.queuedRingMs() >= 150.0 );
+        const double resyncPresentMs = sink.clock;
+        const StartReport rep = engine.sync( 110, resyncPresentMs );
+        ASSERT_TRUE( rep.handedOver );
+        // Must be ~216 ms (170 + 46), NEVER ~386 ms (170 + 170 + 46)!
+        ASSERT_TRUE( rep.outLatencyMs >= 195.0 && rep.outLatencyMs <= 230.0 );
+        ASSERT_TRUE( std::fabs( rep.contentLagMs ) <= 2.0 );
+        sink.advance( 400.0 );
+        const double videoMs = 110 * 40.0 + ( sink.lastAudibleAt - resyncPresentMs );
+        ASSERT_TRUE( std::fabs( sink.lastAudible - videoMs ) <= 10.0 );
+    }
+
+    // Case 3: Stalled/frozen processedUSecs() on a broken driver never blows up outputLatencyMs past maxRingMs + hostBuffer
+    {
+        ActiveRingSink sink;
+        StartEngine engine( sink );
+        engine.setFps( 25.0 );
+        ASSERT_TRUE( engine.prepare() );
+        sink.advance( 1000.0 );
+        ASSERT_TRUE( engine.sync( 100, sink.clock ).handedOver );
+        sink.frozenProcessedMs = sink.processedMs();
+        sink.freezeProcessed = true;
+        sink.advance( 2000.0 ); // servedMs climbs +2000 ms while processedMs stays frozen!
+        ASSERT_TRUE( sink.servedMs() - sink.processedMs() > 1500.0 );
+        const StartReport rep = engine.sync( 150, sink.clock );
+        ASSERT_TRUE( rep.handedOver );
+        ASSERT_TRUE( rep.outLatencyMs <= sink.ringCapMs + engine.hostBufferMs() + 1.0 );
+    }
+}

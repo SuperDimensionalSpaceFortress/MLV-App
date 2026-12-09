@@ -1159,3 +1159,123 @@ TEST(PlaybackAudioStartSession, R11P25A4_AStaleReportIsNoAudioStart)
     const QString staleReturn = bodyBetween(policy, QStringLiteral("if( !handedOver )"), QStringLiteral("return report;"));
     ASSERT_TRUE(staleReturn.contains(QStringLiteral("report.stale = true;")));
 }
+
+// AUDIO-SYNC-ANTI-DOUBLING-1: missing, empty, truncated, or malformed audio headers are rejected cleanly without
+// divide-by-zero or integer overflow, and valid odd-length buffers are aligned down to whole frames.
+TEST(PlaybackAudioStartPolicy, CorruptedAudio_FormatValidationAndOverflowSafeOffsets)
+{
+    using playback_audio_start::AudioFormatSpec;
+    using playback_audio_start::AudioFormatValidation;
+    using playback_audio_start::frameToByteOffset;
+    using playback_audio_start::validateAudioFormat;
+
+    std::uint8_t dummy[1024] = {};
+    auto validBase = [&]()
+    {
+        AudioFormatSpec s;
+        s.hasAudioFlag = true;
+        s.data = dummy;
+        s.sizeBytes = sizeof(dummy);
+        s.sampleRate = 48000;
+        s.channels = 2;
+        s.bitsPerSample = 16;
+        s.frameRate = 24.0;
+        return s;
+    };
+
+    // Valid baseline
+    {
+        const AudioFormatValidation v = validateAudioFormat(validBase());
+        ASSERT_TRUE(v.valid);
+        ASSERT_EQ(4, v.bytesPerFrame);
+        ASSERT_EQ(static_cast<std::uint64_t>(1024), v.alignedSizeBytes);
+    }
+
+    // Odd-length valid buffer truncates cleanly to whole frames
+    {
+        AudioFormatSpec s = validBase();
+        s.sizeBytes = 1003;
+        const AudioFormatValidation v = validateAudioFormat(s);
+        ASSERT_TRUE(v.valid);
+        ASSERT_EQ(static_cast<std::uint64_t>(1000), v.alignedSizeBytes);
+    }
+
+    // Missing audio flag
+    {
+        AudioFormatSpec s = validBase();
+        s.hasAudioFlag = false;
+        const AudioFormatValidation v = validateAudioFormat(s);
+        ASSERT_FALSE(v.valid);
+        ASSERT_EQ(std::string("no_audio"), std::string(v.reason));
+    }
+
+    // Null pointer / zero-byte buffer
+    {
+        AudioFormatSpec s = validBase();
+        s.data = nullptr;
+        ASSERT_FALSE(validateAudioFormat(s).valid);
+        s = validBase();
+        s.sizeBytes = 0;
+        ASSERT_FALSE(validateAudioFormat(s).valid);
+    }
+
+    // Truncated shorter than 1 frame
+    {
+        AudioFormatSpec s = validBase();
+        s.sizeBytes = 3;
+        const AudioFormatValidation v = validateAudioFormat(s);
+        ASSERT_FALSE(v.valid);
+        ASSERT_EQ(std::string("truncated_buffer"), std::string(v.reason));
+    }
+
+    // Corrupted sample rate (0, too low, absurdly high)
+    for (std::uint32_t badRate : { 0u, 100u, 7999u, 384001u, 0xffffffffu })
+    {
+        AudioFormatSpec s = validBase();
+        s.sampleRate = badRate;
+        const AudioFormatValidation v = validateAudioFormat(s);
+        ASSERT_FALSE(v.valid);
+        ASSERT_EQ(std::string("invalid_sample_rate"), std::string(v.reason));
+    }
+
+    // Corrupted channel count (0, > 8)
+    for (std::uint16_t badCh : { std::uint16_t(0), std::uint16_t(9), std::uint16_t(65535) })
+    {
+        AudioFormatSpec s = validBase();
+        s.channels = badCh;
+        const AudioFormatValidation v = validateAudioFormat(s);
+        ASSERT_FALSE(v.valid);
+        ASSERT_EQ(std::string("invalid_channels"), std::string(v.reason));
+    }
+
+    // Corrupted bits per sample (0, non-byte-aligned, unsupported)
+    for (std::uint16_t badBps : { std::uint16_t(0), std::uint16_t(7), std::uint16_t(12), std::uint16_t(24), std::uint16_t(32) })
+    {
+        AudioFormatSpec s = validBase();
+        s.bitsPerSample = badBps;
+        const AudioFormatValidation v = validateAudioFormat(s);
+        ASSERT_FALSE(v.valid);
+        ASSERT_EQ(std::string("invalid_bits_per_sample"), std::string(v.reason));
+    }
+
+    // Corrupted video frame rate (0, negative, NaN, Inf)
+    for (double badFps : { 0.0, -24.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() })
+    {
+        AudioFormatSpec s = validBase();
+        s.frameRate = badFps;
+        const AudioFormatValidation v = validateAudioFormat(s);
+        ASSERT_FALSE(v.valid);
+        ASSERT_EQ(std::string("invalid_frame_rate"), std::string(v.reason));
+    }
+
+    // Overflow-safe frameToByteOffset: normal, negative, div-by-zero, and 32-bit-overflowing frame indices
+    ASSERT_EQ(static_cast<std::int64_t>(0), frameToByteOffset(-10, 48000, 4, 24.0, 192000));
+    ASSERT_EQ(static_cast<std::int64_t>(0), frameToByteOffset(10, 48000, 4, 0.0, 192000));
+    ASSERT_EQ(static_cast<std::int64_t>(0), frameToByteOffset(10, 48000, 0, 24.0, 192000));
+    ASSERT_EQ(static_cast<std::int64_t>(192000), frameToByteOffset(24, 48000, 4, 24.0, 384000));
+    // Frame 100000 at 48 kHz would overflow 32-bit int (frame * sampleRate = 4.8e9); must compute exact 64-bit byte offset!
+    const std::uint64_t hugeBuf = 1000000000ULL;
+    ASSERT_EQ(static_cast<std::int64_t>(800000000LL), frameToByteOffset(100000, 48000, 4, 24.0, hugeBuf));
+    // Past EOF clamps cleanly to aligned buffer size
+    ASSERT_EQ(static_cast<std::int64_t>(192000), frameToByteOffset(std::numeric_limits<int>::max(), 384000, 4, 24.0, 192000));
+}

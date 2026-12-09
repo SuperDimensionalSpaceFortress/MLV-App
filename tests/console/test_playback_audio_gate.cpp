@@ -11,8 +11,12 @@
 #include <QObject>
 #include <QThread>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 namespace
@@ -57,8 +61,14 @@ TEST(PlaybackAudioGate, OpeningServesTheContentFromAFrameAndTellsTheSinkAtOnce)
     ASSERT_EQ(192000 - 48000, static_cast<int>(gate.bytesAvailable())); // the unpulled prime is dropped
     char buffer[8];
     ASSERT_EQ(8, static_cast<int>(gate.read(buffer, 8)));
-    ASSERT_EQ(48000 & 0xff, static_cast<unsigned char>(buffer[0]));
     ASSERT_EQ(48008, static_cast<int>(gate.position()));
+    // AUDIO-SYNC-ANTI-DOUBLING-1: first 4 ms apply cosine fade-in from silence; raw content passes verbatim right after
+    const qint64 fadeBytes = gate.bytesForMs(PlaybackAudioGate::kFadeInMs);
+    std::vector<char> restOfFade(static_cast<size_t>(fadeBytes - 8));
+    ASSERT_EQ(static_cast<int>(restOfFade.size()), static_cast<int>(gate.read(restOfFade.data(), static_cast<qint64>(restOfFade.size()))));
+    ASSERT_EQ(8, static_cast<int>(gate.read(buffer, 8)));
+    ASSERT_EQ(static_cast<int>((48000 + fadeBytes) & 0xff), static_cast<int>(static_cast<unsigned char>(buffer[0])));
+    ASSERT_EQ(static_cast<int>(48000 + fadeBytes + 8), static_cast<int>(gate.position()));
 }
 
 TEST(PlaybackAudioGate, PositionsAreClampedAndSilenceStopsTheContent)
@@ -190,6 +200,192 @@ TEST(PlaybackAudioGate, R17_AtomicTicketResetBlocksPriorBleedAndPreservesRetryDe
     ASSERT_TRUE(gate.fenced());
     ASSERT_EQ(0, static_cast<int>(gate.read(buf.data(), 1920)));
     ASSERT_EQ(1920, static_cast<int>(gate.servedSinceTicketOpenBytes())); // opening #1 delivery preserved!
+}
+
+namespace
+{
+
+QByteArray constantStereoPcm(int ms, int sampleRate, std::int16_t left, std::int16_t right)
+{
+    const int frames = (ms * sampleRate) / 1000;
+    QByteArray out(frames * 4, '\0');
+    char *p = out.data();
+    for (int f = 0; f < frames; ++f)
+    {
+        std::memcpy(p + f * 4, &left, sizeof(left));
+        std::memcpy(p + f * 4 + 2, &right, sizeof(right));
+    }
+    return out;
+}
+
+std::int16_t readSample(const char *buf, int frame, int ch, int channels)
+{
+    std::int16_t s = 0;
+    std::memcpy(&s, buf + (frame * channels + ch) * 2, sizeof(s));
+    return s;
+}
+
+} // namespace
+
+// AUDIO-SYNC-ANTI-DOUBLING-1: mid-playback openAt applies a 6 ms cosine micro-crossfade from the old read cursor to the
+// new position with zero large step discontinuity, preserving exact byte count, channel separation, chunk invariance,
+// int16 clamping, and end-of-buffer clamping.
+TEST(PlaybackAudioGate, AntiDoubling_MidPlaybackCrossfadeIsSmoothAndExact)
+{
+    // First 200 ms: (+20000, -15000); second 200 ms: (-20000, +15000) -- worst-case polarity inversion
+    QByteArray pcm = constantStereoPcm(200, 48000, 20000, -15000);
+    pcm.append(constantStereoPcm(200, 48000, -20000, 15000));
+
+    PlaybackAudioGate gate(pcm, 4, 48000);
+    gate.openAt(0);
+    // Advance past the initial 4 ms fade-in so we are in steady state at (+20000, -15000)
+    const int warmBytes = static_cast<int>(gate.bytesForMs(20.0));
+    std::vector<char> warm(static_cast<size_t>(warmBytes));
+    ASSERT_EQ(warmBytes, static_cast<int>(gate.read(warm.data(), warmBytes)));
+    const int warmFrames = warmBytes / 4;
+    ASSERT_EQ(20000, static_cast<int>(readSample(warm.data(), warmFrames - 1, 0, 2)));
+    ASSERT_EQ(-15000, static_cast<int>(readSample(warm.data(), warmFrames - 1, 1, 2)));
+
+    // Mid-playback resync jump into the opposite-polarity second half (250 ms)
+    const qint64 jumpPos = gate.bytesForMs(250.0);
+    const qint64 expectedAvail = pcm.size() - jumpPos;
+    gate.openAt(jumpPos);
+    ASSERT_EQ(expectedAvail, gate.bytesAvailable());
+
+    const int readBytes = static_cast<int>(gate.bytesForMs(12.0)); // 6 ms crossfade + 6 ms steady state
+    std::vector<char> out(static_cast<size_t>(readBytes));
+    ASSERT_EQ(readBytes, static_cast<int>(gate.read(out.data(), readBytes)));
+    ASSERT_EQ(jumpPos + readBytes, gate.position());
+    ASSERT_EQ(readBytes, static_cast<int>(gate.servedSinceOpenBytes()));
+
+    const int crossfadeFrames = static_cast<int>(gate.bytesForMs(PlaybackAudioGate::kCrossfadeMs) / 4);
+    ASSERT_EQ(288, crossfadeFrames);
+    const int totalFrames = readBytes / 4;
+    int maxStepL = 0;
+    int maxStepR = 0;
+    std::int16_t prevL = 20000;
+    std::int16_t prevR = -15000;
+    for (int f = 0; f < totalFrames; ++f)
+    {
+        const std::int16_t curL = readSample(out.data(), f, 0, 2);
+        const std::int16_t curR = readSample(out.data(), f, 1, 2);
+        maxStepL = std::max(maxStepL, std::abs(static_cast<int>(curL) - static_cast<int>(prevL)));
+        maxStepR = std::max(maxStepR, std::abs(static_cast<int>(curR) - static_cast<int>(prevR)));
+        prevL = curL;
+        prevR = curR;
+    }
+    // Without crossfade, step would be 40000 L / 30000 R; with 6 ms cosine crossfade, max step is ~218 L / ~164 R
+    ASSERT_TRUE(maxStepL < 400);
+    ASSERT_TRUE(maxStepR < 300);
+    // Midpoint is near 0; post-crossfade frames are exact raw target samples
+    ASSERT_TRUE(std::abs(static_cast<int>(readSample(out.data(), crossfadeFrames / 2, 0, 2))) < 400);
+    ASSERT_EQ(-20000, static_cast<int>(readSample(out.data(), crossfadeFrames, 0, 2)));
+    ASSERT_EQ(15000, static_cast<int>(readSample(out.data(), crossfadeFrames, 1, 2)));
+
+    // Chunk-size invariance (including odd-byte reads): reading in small irregular slices yields byte-identical output
+    PlaybackAudioGate chunked(pcm, 4, 48000);
+    chunked.openAt(0);
+    std::vector<char> warm2(static_cast<size_t>(warmBytes));
+    ASSERT_EQ(warmBytes, static_cast<int>(chunked.read(warm2.data(), warmBytes)));
+    chunked.openAt(jumpPos);
+    std::vector<char> outChunked(static_cast<size_t>(readBytes));
+    int pos = 0;
+    const int chunks[] = { 3, 5, 17, 64, 192, 513 };
+    int ci = 0;
+    while (pos < readBytes)
+    {
+        const int want = std::min(chunks[ci++ % 6], readBytes - pos);
+        const int got = static_cast<int>(chunked.read(outChunked.data() + pos, want));
+        ASSERT_EQ(want, got);
+        pos += got;
+    }
+    ASSERT_TRUE(std::memcmp(out.data(), outChunked.data(), static_cast<size_t>(readBytes)) == 0);
+
+    // End-of-buffer clamping + full-scale int16 clamping: jumping within 2 ms of EOF never reads past end
+    QByteArray fullScale = constantStereoPcm(20, 48000, 32767, -32768);
+    fullScale.append(constantStereoPcm(20, 48000, -32768, 32767));
+    PlaybackAudioGate eofGate(fullScale, 4, 48000);
+    eofGate.openAt(eofGate.bytesForMs(19.0)); // old cursor only 1 ms from mid-seam / 21 ms from EOF
+    const qint64 nearEnd = eofGate.bytesForMs(38.0); // only 2 ms (< 6 ms) left before EOF
+    eofGate.openAt(nearEnd);
+    const qint64 rem = fullScale.size() - nearEnd;
+    ASSERT_EQ(rem, eofGate.bytesAvailable());
+    std::vector<char> tail(static_cast<size_t>(rem + 64));
+    ASSERT_EQ(rem, eofGate.read(tail.data(), static_cast<qint64>(tail.size())));
+    ASSERT_EQ(0, static_cast<int>(eofGate.bytesAvailable()));
+}
+
+TEST(PlaybackAudioGate, AntiDoubling_FadeInFromClosedSmoothlyRampsFromSilence)
+{
+    QByteArray pcm = constantStereoPcm(50, 48000, 24000, -18000);
+    PlaybackAudioGate gate(pcm, 4, 48000);
+    gate.closeGate(0);
+    gate.openAt(0);
+    const int fadeFrames = static_cast<int>(gate.bytesForMs(PlaybackAudioGate::kFadeInMs) / 4);
+    ASSERT_EQ(192, fadeFrames);
+    const int readBytes = (fadeFrames + 32) * 4;
+    std::vector<char> out(static_cast<size_t>(readBytes));
+    ASSERT_EQ(readBytes, static_cast<int>(gate.read(out.data(), readBytes)));
+
+    // Starts smoothly from silence (0), monotonic ramp, small sample-to-sample step, exact steady state after 4 ms
+    int maxStepL = 0;
+    std::int16_t prevL = 0;
+    for (int f = 0; f < fadeFrames + 32; ++f)
+    {
+        const std::int16_t curL = readSample(out.data(), f, 0, 2);
+        maxStepL = std::max(maxStepL, std::abs(static_cast<int>(curL) - static_cast<int>(prevL)));
+        prevL = curL;
+    }
+    ASSERT_TRUE(std::abs(static_cast<int>(readSample(out.data(), 0, 0, 2))) < 20);
+    ASSERT_TRUE(maxStepL < 300);
+    ASSERT_EQ(24000, static_cast<int>(readSample(out.data(), fadeFrames, 0, 2)));
+    ASSERT_EQ(-18000, static_cast<int>(readSample(out.data(), fadeFrames, 1, 2)));
+}
+
+TEST(PlaybackAudioGate, CorruptedAudio_InvalidFormatOddLengthAndOverflowTimestampsAreSafe)
+{
+    // Zero/negative sampleRate or bytesPerFrame never divides by zero or serves audio
+    PlaybackAudioGate badRate(content(10), 4, 0);
+    ASSERT_FALSE(badRate.validFormat());
+    badRate.openAt(0);
+    char buf[64];
+    ASSERT_EQ(0, static_cast<int>(badRate.bytesAvailable()));
+    ASSERT_EQ(0, static_cast<int>(badRate.read(buf, sizeof(buf))));
+    ASSERT_EQ(0, static_cast<int>(badRate.bytesForMs(100.0)));
+    ASSERT_NEAR(0.0, badRate.msForBytes(400), 1e-12);
+
+    PlaybackAudioGate badBpf(content(10), 0, 48000);
+    ASSERT_FALSE(badBpf.validFormat());
+    badBpf.openAt(0);
+    ASSERT_EQ(0, static_cast<int>(badBpf.bytesAvailable()));
+    ASSERT_EQ(0, static_cast<int>(badBpf.read(buf, sizeof(buf))));
+
+    // Odd / truncated buffer lengths never serve a split partial frame
+    QByteArray odd(1923, '\x2a'); // 480 complete 4-byte frames + 3 stray bytes
+    PlaybackAudioGate oddGate(odd, 4, 48000);
+    oddGate.openAt(0);
+    ASSERT_EQ(1920, static_cast<int>(oddGate.bytesAvailable()));
+    std::vector<char> drain(4096);
+    ASSERT_EQ(1920, static_cast<int>(oddGate.read(drain.data(), 4096)));
+    ASSERT_EQ(0, static_cast<int>(oddGate.bytesAvailable()));
+
+    QByteArray tiny(3, '\x2a'); // shorter than 1 frame
+    PlaybackAudioGate tinyGate(tiny, 4, 48000);
+    tinyGate.openAt(0);
+    ASSERT_EQ(0, static_cast<int>(tinyGate.bytesAvailable()));
+    ASSERT_EQ(0, static_cast<int>(tinyGate.read(buf, sizeof(buf))));
+
+    // Extreme / Inf / NaN timestamps never overflow qint64 or wrap back to offset 0
+    PlaybackAudioGate gate(content(100), 4, 48000);
+    ASSERT_EQ(0, static_cast<int>(gate.bytesForMs(std::numeric_limits<double>::quiet_NaN())));
+    ASSERT_EQ(0, static_cast<int>(gate.bytesForMs(-std::numeric_limits<double>::infinity())));
+    ASSERT_NEAR(0.0, gate.msForBytes(-100), 1e-12);
+    gate.openAt(gate.bytesForMs(std::numeric_limits<double>::infinity()));
+    ASSERT_EQ(19200, static_cast<int>(gate.position()));
+    ASSERT_EQ(0, static_cast<int>(gate.bytesAvailable()));
+    gate.openAt(gate.bytesForMs(1e20));
+    ASSERT_EQ(19200, static_cast<int>(gate.position()));
+    ASSERT_EQ(0, static_cast<int>(gate.bytesAvailable()));
 }
 
 namespace

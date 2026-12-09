@@ -14719,7 +14719,8 @@ void MainWindow::initGui( void )
                      m_pAudioPlayback->stop();
                      forgetAppliedPlaybackAudioSync();
                  }
-                 else if( ui->actionAudioOutput->isChecked() && m_pMlvObject && doesMlvHaveAudio( m_pMlvObject ) )
+                 else if( ui->actionAudioOutput->isChecked() && m_pMlvObject && doesMlvHaveAudio( m_pMlvObject )
+                       && m_pAudioPlayback->hasValidAudio() )
                  {
                      requestPlaybackAudioSync();
                      // r6 fix iteration 2 (pass 16 A3): the Play's start report keeps its FIRST audio start (only Play clears it)
@@ -23159,7 +23160,8 @@ playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
     e.audioOutput = ui->actionAudioOutput->isChecked();
     e.dropFrame = ui->actionDropFrameMode->isChecked();
     e.conformAllowsAudio = playback_conform::audioSyncAllowed( playbackConformActive() );
-    e.clipHasAudio = m_pMlvObject && doesMlvHaveAudio( m_pMlvObject );
+    e.clipHasAudio = m_pMlvObject && doesMlvHaveAudio( m_pMlvObject )
+                  && ( !m_pAudioPlayback || m_pAudioPlayback->hasValidAudio() );
     e.syncPending = m_tryToSyncAudio;
     e.fpsMatches = m_pMlvObject
                 && playback_av_sync::fpsMatchesFor( getPlaybackFramerate(), static_cast<double>( getMlvFramerate( m_pMlvObject ) ) );
@@ -23886,10 +23888,13 @@ void MainWindow::paintAudioTrack( void )
         ui->labelAudioTrack->setAlignment( Qt::AlignCenter ); //Always in the middle
         return;
     }
+    const bool hasPaintableAudio = m_pMlvObject && doesMlvHaveAudio( m_pMlvObject )
+                                && getMlvAudioData( m_pMlvObject ) != nullptr
+                                && getMlvAudioSize( m_pMlvObject ) >= sizeof( int16_t );
     //Make it disabled if clip has no audio
-    ui->labelAudioTrack->setEnabled( doesMlvHaveAudio( m_pMlvObject ) );
+    ui->labelAudioTrack->setEnabled( hasPaintableAudio );
     //Also fake graphic if no audio in clip
-    if( !doesMlvHaveAudio( m_pMlvObject ) )
+    if( !hasPaintableAudio )
     {
         pic = QPixmap::fromImage( m_pAudioWave->getMonoWave( NULL, 0, ui->labelAudioTrack->width(), devicePixelRatio() ) );
         pic.setDevicePixelRatio( devicePixelRatio() );
@@ -29748,6 +29753,16 @@ void MainWindow::on_actionPlay_triggered(bool checked)
         logInteractionEvent(
             QStringLiteral("play.triggered.end"),
             QStringLiteral("checked=%1 reason=no_audio action_checked=%2 position=%3")
+                .arg( bool01( checked ) )
+                .arg( bool01( ui->actionPlay->isChecked() ) )
+                .arg( ui->horizontalSliderPosition->value() ) );
+        return;
+    }
+    if( m_pAudioPlayback && !m_pAudioPlayback->hasValidAudio() )
+    {
+        logInteractionEvent(
+            QStringLiteral("play.triggered.end"),
+            QStringLiteral("checked=%1 reason=invalid_audio action_checked=%2 position=%3")
                 .arg( bool01( checked ) )
                 .arg( bool01( ui->actionPlay->isChecked() ) )
                 .arg( ui->horizontalSliderPosition->value() ) );
@@ -38540,7 +38555,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     }
 
     const double overlay_start = mlv_stage_timing_now();
-    if( m_tryToSyncAudio && m_pAudioPlayback && ui->actionAudioOutput->isChecked() && ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked()
+    if( m_tryToSyncAudio && m_pAudioPlayback && m_pAudioPlayback->hasValidAudio()
+     && ui->actionAudioOutput->isChecked() && ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked()
      && playback_conform::audioSyncAllowed( playbackConformActive() ) )
     {
         m_tryToSyncAudio = false;
@@ -39038,7 +39054,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
      && m_pAudioPlayback
      && ui->actionAudioOutput->isChecked()
      && ui->actionDropFrameMode->isChecked()
-     && m_pMlvObject && doesMlvHaveAudio( m_pMlvObject ) )
+     && m_pMlvObject && doesMlvHaveAudio( m_pMlvObject )
+     && m_pAudioPlayback->hasValidAudio() )
         m_pAudioPlayback->prepare( static_cast<int>( displayFrame ) );
     // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row B: the clip's first paused present means the open has settled; warm the
     // playback route from the event loop (runPlaybackRoutePrewarm re-decides: Play or another clip in between cancels).

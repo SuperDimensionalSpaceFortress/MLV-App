@@ -64,9 +64,19 @@ public:
 
     bool open( double primeMs ) override
     {
+        if( !m_format.isValid() || m_format.channelCount() <= 0 || m_format.sampleRate() <= 0 || m_content.isEmpty() )
+        {
+            m_owner.m_sinkFailed.store( true );
+            return false;
+        }
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
         // QAudioSink binds its device when it is made: after a default-device change, make it again on the new one
         const QAudioDevice device = QMediaDevices::defaultAudioOutput();
+        if( device.isNull() )
+        {
+            m_owner.m_sinkFailed.store( true );
+            return false;
+        }
         if( m_owner.m_pAudioOutput && device.id() != m_deviceId )
         {
             resetSink();
@@ -99,7 +109,7 @@ public:
             QThread::msleep( 1 );
         const bool opened = m_owner.m_pAudioOutput->error() == QAudio::NoError
                          && m_owner.m_pAudioOutput->state() != QAudio::StoppedState;
-        if( opened ) m_owner.m_sinkFailed.store( false );
+        m_owner.m_sinkFailed.store( !opened );
         return opened;
     }
 
@@ -127,6 +137,7 @@ public:
 
     // r3 fix iteration 2 (pass 8 A4 on 2235d773): the gate is open with content left to serve (an underrun then is a stall)
     bool contentPending() const { return m_gate && m_gate->gateOpen() && m_gate->bytesAvailable() > 0; }
+    bool isResetting() const { return m_resetting; }
 
     // r3 (adversary pass 7 A3 on 86546806): the content served since the newest handover (what the engine times the lag by)
     double contentServedSinceOpenMs() override
@@ -140,6 +151,30 @@ public:
         return m_owner.m_pAudioOutput ? m_owner.m_pAudioOutput->processedUSecs() / 1000.0 : 0.0;
     }
     double servedMs() override { return m_gate ? m_gate->msForBytes( m_gate->servedBytes() ) : 0.0; }
+    // AUDIO-SYNC-ANTI-DOUBLING-1: unread bytes currently buffered in QAudioSink's ring when active with the gate already
+    // open, clamped to [0, bufferSize()]. Prevents replaying the ~170 ms buffered PCM window on mid-playback resync while
+    // StartEngine avoids double-counting via max(served - processed, queuedRingMs) and keeps audibleFromMs/contentLagMs exact.
+    double queuedRingMs() override
+    {
+        if( !m_owner.m_pAudioOutput || !m_gate || !m_gate->gateOpen() ) return 0.0;
+        if( m_owner.m_pAudioOutput->state() != QAudio::ActiveState ) return 0.0;
+        const qint64 bufSize = static_cast<qint64>( m_owner.m_pAudioOutput->bufferSize() );
+        if( bufSize <= 0 ) return 0.0;
+        const qint64 freeBytes = static_cast<qint64>( m_owner.m_pAudioOutput->bytesFree() );
+        qint64 queuedBytes = bufSize - freeBytes;
+        if( queuedBytes < 0 ) queuedBytes = 0;
+        if( queuedBytes > bufSize ) queuedBytes = bufSize;
+        const double ringCapMs = m_gate->msForBytes( bufSize );
+        if( servedMs() - processedMs() > ringCapMs + 250.0 )
+            m_owner.m_sinkStalled.store( true );
+        return m_gate->msForBytes( queuedBytes );
+    }
+    double maxRingMs() override
+    {
+        if( !m_owner.m_pAudioOutput || !m_gate ) return std::numeric_limits<double>::infinity();
+        const qint64 bufSize = static_cast<qint64>( m_owner.m_pAudioOutput->bufferSize() );
+        return bufSize > 0 ? m_gate->msForBytes( bufSize ) : std::numeric_limits<double>::infinity();
+    }
 
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A6 on 2a06342c): the clip's audio ends here on the video timeline. r3 fix
     // iteration 2 (pass 8 A2 on 2235d773): after its last nonzero sample frame (src/mlv/audio_mlv.c pads the synced PCM with
@@ -185,14 +220,20 @@ private:
             if( state == QAudio::IdleState && error == QAudio::UnderrunError
              && owner->m_pHeldSink && owner->m_pHeldSink->contentPending() )
                 owner->m_sinkStalled.store( true );
+            // AUDIO-SYNC-ANTI-DOUBLING-1: an unexpected stop while active audio is pending disables the audio clock cleanly
+            if( state == QAudio::StoppedState
+             && owner->m_pHeldSink && !owner->m_pHeldSink->isResetting() && owner->m_pHeldSink->contentPending() )
+                owner->m_sinkFailed.store( true );
         } );
     }
 
     void resetSink()
     {
         // discard, not drain: the stream stops now and nothing it queued plays
+        m_resetting = true;
         if( m_owner.m_pAudioOutput && m_gate ) m_owner.m_pAudioOutput->reset();
         m_gate.reset();
+        m_resetting = false;
     }
 
     AudioPlayback &m_owner;
@@ -202,6 +243,7 @@ private:
     std::unique_ptr<PlaybackAudioGate> m_gate;
     std::uint64_t m_openGeneration = 0;   // r13 (pass r13 A1): armed inside the commit, before handOver
     bool m_newTicketPending = false;      // r17: true until the current ticket's first handOver arms openAt()
+    bool m_resetting = false;             // suppresses spurious sinkFailed during intentional resetSink()
     qint64 m_audibleFrames = -1;      // r3 fix iteration 2 (pass 8 A2): scanned at the first contentEndMs()
 };
 
@@ -289,16 +331,36 @@ bool AudioPlayback::shutdownWorkerThread()
 //Initialize audio engine
 void AudioPlayback::initAudioEngine( mlvObject_t *pMlvObject )
 {
-    if( !doesMlvHaveAudio( pMlvObject ) ) return;
+    playback_audio_start::AudioFormatSpec spec;
+    if( pMlvObject )
+    {
+        spec.hasAudioFlag = doesMlvHaveAudio( pMlvObject ) != 0;
+        spec.data = getMlvAudioData( pMlvObject );
+        spec.sizeBytes = getMlvAudioSize( pMlvObject );
+        spec.sampleRate = getMlvSampleRate( pMlvObject );
+        spec.channels = getMlvAudioChannels( pMlvObject );
+        spec.bitsPerSample = getMlvAudioBitsPerSample( pMlvObject );
+        spec.frameRate = getMlvFramerate( pMlvObject );
+    }
+    const playback_audio_start::AudioFormatValidation valid = playback_audio_start::validateAudioFormat( spec );
+    if( !valid.valid )
+    {
+        if( spec.hasAudioFlag )
+            qWarning() << "AudioPlayback: disabling malformed clip audio (" << valid.reason << ")";
+        m_hasValidAudio.store( false );
+        resetAudioEngine();
+        return;
+    }
 
     if( m_pWorkerThread )
     {
-        // the mlvObject owns the samples: copy them here, on the caller's thread, and open the sink on the audio thread
-        const QByteArray audio( reinterpret_cast<const char *>( getMlvAudioData( pMlvObject ) ),
-                                static_cast<qsizetype>( getMlvAudioSize( pMlvObject ) ) );
-        const uint32_t sampleRate = getMlvSampleRate( pMlvObject );
-        const uint16_t channels = getMlvAudioChannels( pMlvObject );
-        const double frameRate = getMlvFramerate( pMlvObject );
+        // the mlvObject owns the samples: copy whole aligned frames here, on the caller's thread, and open the sink on the audio thread
+        const QByteArray audio( reinterpret_cast<const char *>( spec.data ),
+                                static_cast<qsizetype>( valid.alignedSizeBytes ) );
+        const uint32_t sampleRate = spec.sampleRate;
+        const uint16_t channels = spec.channels;
+        const double frameRate = spec.frameRate;
+        m_hasValidAudio.store( true );
         post( [this, audio, sampleRate, channels, frameRate]()
         {
             initEngineFromBytes( audio, sampleRate, channels, frameRate );
@@ -306,13 +368,13 @@ void AudioPlayback::initAudioEngine( mlvObject_t *pMlvObject )
         return;
     }
 
-    m_audioSampleRate = getMlvSampleRate( pMlvObject );
-    m_audioChannels = getMlvAudioChannels( pMlvObject );
-    m_pMlvAudioData = getMlvAudioData( pMlvObject );
-    m_mlvAudioSize = getMlvAudioSize( pMlvObject );
-    m_mlvFrameRate = getMlvFramerate( pMlvObject );
-
     if( m_audioEngineInitialized ) resetAudioEngine();
+
+    m_audioSampleRate = spec.sampleRate;
+    m_audioChannels = spec.channels;
+    m_pMlvAudioData = getMlvAudioData( pMlvObject );
+    m_mlvAudioSize = valid.alignedSizeBytes;
+    m_mlvFrameRate = getMlvFramerate( pMlvObject );
 
     //Set up the format, eg.
     QAudioFormat format;
@@ -323,19 +385,27 @@ void AudioPlayback::initAudioEngine( mlvObject_t *pMlvObject )
     format.setCodec( "audio/pcm" );
     format.setByteOrder( QAudioFormat::LittleEndian );
     format.setSampleType( QAudioFormat::SignedInt );
+    if( !format.isValid() )
+    {
+        qWarning() << "AudioPlayback: invalid legacy audio format; disabling audio";
+        m_hasValidAudio.store( false );
+        return;
+    }
     m_pAudioOutput = new QAudioOutput( format, this );
 #else
     format.setSampleFormat( QAudioFormat::Int16 );
+    if( !format.isValid() || QMediaDevices::defaultAudioOutput().isNull() )
+    {
+        qWarning() << "AudioPlayback: invalid legacy audio format or no audio output device; disabling audio";
+        m_hasValidAudio.store( false );
+        return;
+    }
     m_pAudioOutput = new QAudioSink(format, (QObject*)this );
 #endif
 
-    m_pByteArrayAudio = new QByteArray();
+    m_pByteArrayAudio = new QByteArray( reinterpret_cast<const char *>( m_pMlvAudioData ),
+                                        static_cast<qsizetype>( m_mlvAudioSize ) );
     m_pAudioStream = new QDataStream(m_pByteArrayAudio, QIODevice::ReadWrite);
-
-    for( uint64_t x = 0; x < m_mlvAudioSize; x++ )
-    {
-        (*m_pAudioStream) << m_pMlvAudioData[x];
-    }
     m_pAudioStream->device()->seek( 0 );
 #ifdef Q_OS_LINUX
     m_pAudioOutput->setBufferSize( 131072 );
@@ -348,6 +418,7 @@ void AudioPlayback::initAudioEngine( mlvObject_t *pMlvObject )
 
     m_audioEngineInitialized = true;
     m_audioEngineRunning = false;
+    m_hasValidAudio.store( true );
 }
 
 //Row A: the engine for the audio thread, from samples already copied: the sink pulls from a gate (r2)
@@ -384,6 +455,7 @@ void AudioPlayback::initEngineFromBytes( const QByteArray &audio, uint32_t sampl
 //Unload the audio of a mlv
 void AudioPlayback::resetAudioEngine()
 {
+    m_hasValidAudio.store( false );
     post( [this]() { resetEngineNow(); } );
 }
 
@@ -424,7 +496,9 @@ void AudioPlayback::jumpToPosNow( int frame )
 {
     if( !m_audioEngineInitialized || !m_pAudioStream ) return;   // the legacy engine only
 
-    qint64 position = 4 * (qint64)( frame * m_audioSampleRate / m_mlvFrameRate );
+    const int bytesPerFrame = static_cast<int>( m_audioChannels ) * 2;
+    const qint64 position = static_cast<qint64>( playback_audio_start::frameToByteOffset(
+        frame, m_audioSampleRate, bytesPerFrame, m_mlvFrameRate, m_mlvAudioSize ) );
     m_pAudioStream->device()->seek( position );
 }
 

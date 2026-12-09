@@ -71,6 +71,9 @@ inline constexpr double kStallGapFloorMs = 150.0;
 inline constexpr double kCatchUpLogIntervalMs = 1000.0;
 /*! r2 (adversary A4 on 2a06342c): at most one Ineffective audio resync per this interval. */
 inline constexpr double kIneffectiveResyncIntervalMs = 4000.0;
+/*! AUDIO-SYNC-ANTI-DOUBLING-1: minimum late-video drift (ms) before ineffective catch-ups escalate to an emergency
+ *  backward audio resync. Below this floor, audio stays continuous while Drop Frame video catch-ups keep working. */
+inline constexpr double kMinIneffectiveAudioResyncDriftMs = 500.0;
 /*! r6: booked resyncs kept by the Controller. Each settles before the next can be asked, so live ones are at least
  *  kMinAudioResyncIntervalMs apart, and evicting the oldest of a full set never drops one still inside a limit's window. */
 inline constexpr int kBookedResyncCapacity = 16;
@@ -93,6 +96,13 @@ inline double thresholdMs( double fps )
     if( !fpsUsable( fps ) ) return 0.0;
     const double t = kThresholdFrames * 1000.0 / fps;
     return t > kMinThresholdMs ? t : kMinThresholdMs;
+}
+
+/*! AUDIO-SYNC-ANTI-DOUBLING-1: emergency late-video drift floor for Cause::Ineffective audio resyncs (never under thresholdMs). */
+inline double ineffectiveResyncFloorMs( double fps )
+{
+    const double t = thresholdMs( fps );
+    return t > kMinIneffectiveAudioResyncDriftMs ? t : kMinIneffectiveAudioResyncDriftMs;
 }
 
 inline double frameMs( double frame, double fps ) { return frame * 1000.0 / fps; }
@@ -176,7 +186,7 @@ inline constexpr double kHandOffAfterPaintSlackMs = 17.0;
 inline bool eligibleForLapRepair( const Eligibility &e )
 {
     return e.enabled && e.playing && e.audioOutput && e.dropFrame && e.conformAllowsAudio && e.clipHasAudio
-        && !e.syncPending && e.fpsMatches && e.paced && e.audioStarted;
+        && !e.syncPending && e.fpsMatches && e.paced && e.audioStarted && !( e.audioEndMs <= 0.0 );
 }
 
 inline bool eligible( const Eligibility &e )
@@ -453,9 +463,11 @@ public:
         if( drift <= -t ) return resync( d, Cause::AudioBehind, nowMs );
         if( drift >= t && !m_settling && m_ineffective >= kMaxIneffectiveCatchUps )
         {
+            // AUDIO-SYNC-ANTI-DOUBLING-1: modest under-pace drift (< kMinIneffectiveAudioResyncDriftMs) never seeks
+            // audio backward; restart the count so Drop Frame video catch-ups keep working while audio stays continuous.
             // r2 (adversary A4 on 2a06342c): at most one Ineffective resync per kIneffectiveResyncIntervalMs; a sooner
-            // escalation restarts the count (the catch-ups go on holding what they can; no Suppressed line per present)
-            if( ineffectiveHeld( nowMs ) )
+            // escalation also restarts the count (no Suppressed line per present).
+            if( drift < ineffectiveResyncFloorMs( fps ) || ineffectiveHeld( nowMs ) )
             {
                 m_ineffective = 0;
                 return d;
@@ -584,7 +596,7 @@ public:
         if( !std::isfinite( drift ) ) return false;   // unmeasurable now (no lag known): nothing is seeked on it
         const double t = thresholdMs( fps );
         if( cause == Cause::AudioBehind ) return drift <= -t;
-        if( cause == Cause::Ineffective ) return drift >= t;
+        if( cause == Cause::Ineffective ) return drift >= ineffectiveResyncFloorMs( fps );
         return true;
     }
 
