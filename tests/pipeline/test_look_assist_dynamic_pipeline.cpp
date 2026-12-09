@@ -1132,6 +1132,23 @@ TEST(LookAssistDynamicPipeline, ExactWbFitterUnboundedCacheAndUntaggedFrame0)
     uint64_t hitsAfterMut = 0, missesAfterMut = 0;
     getMlvDngWbFitCacheStats(evictSeq, &hitsAfterMut, &missesAfterMut);
     ASSERT_EQ(missesAfterRevisit + 1u, missesAfterMut);
+
+    // r16 #2 (tagged frame 0 edited on disk): dng_sequence_get_frame_meta must reparse frame 0
+    // from disk instead of returning stale seq->info, and fit the live edited AsShotNeutral!
+    {
+        const QByteArray mutatedF0 = makePatchedNeutralDng(520u, 1000u, 480u, 1000u);
+        const QString f0Path = QDir(evictFolder).filePath(QStringLiteral("ev_000000.dng"));
+        QFile f0Out(f0Path);
+        ASSERT_TRUE(f0Out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(mutatedF0.size(), f0Out.write(mutatedF0));
+    }
+    mlv_dng_frame_grade_t g0EvictEdited{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(evictSeq, 0u, 2, &g0EvictEdited));
+    ASSERT_EQ(1, g0EvictEdited.has_as_shot_neutral);
+    ASSERT_EQ(1, g0EvictEdited.wb_differs_from_frame0);
+    ASSERT_EQ(1, g0EvictEdited.wb_controls_fitted);
+    ASSERT_EQ(expectedMutTemp, g0EvictEdited.wb_temperature);
+    ASSERT_EQ(expectedMutTint, g0EvictEdited.wb_tint);
     freeMlvObject(evictSeq);
 
     // r15 #3: Untagged frame 0 (no AsShotNeutral -> base 6000 K / 0) -> tagged frame 1 (valid AsShotNeutral):
@@ -1173,5 +1190,74 @@ TEST(LookAssistDynamicPipeline, ExactWbFitterUnboundedCacheAndUntaggedFrame0)
     ASSERT_EQ(0, gTagged1.frame0_wb_tint);
     ASSERT_EQ(expectedTaggedTemp, gTagged1.wb_temperature);
     ASSERT_EQ(expectedTaggedTint, gTagged1.wb_tint);
+
+    // r16 #1: Non-zero base receipt tint (+50 -> 5.0 input, ~2.973 nonlinear render tint) +
+    // dynamic frame tint delta must invert clone->wb_tint back to linear input space before adding
+    // the delta, matching a direct processingSetWhiteBalance(ref, targetKelvin, 5.0 + deltaTint/10.0)
+    // pixel-for-pixel (and strictly differing from double-converting the nonlinear render tint).
+    ASSERT_TRUE(gTagged1.wb_tint != gTagged1.frame0_wb_tint);
+    processingObject_t *tintBaseProc = initProcessingObject();
+    ASSERT_TRUE(tintBaseProc != nullptr);
+    processingSetWhiteBalance(tintBaseProc, 5500.0, 5.0);
+    ASSERT_NEAR(5.0, processingRenderTintToInputTint(tintBaseProc->wb_tint), 1e-12);
+    setMlvProcessing(untaggedSeq, tintBaseProc);
+
+    const uint32_t uw = getMlvWidth(untaggedSeq);
+    const uint32_t uh = getMlvHeight(untaggedSeq);
+    ASSERT_TRUE(uw > 0 && uh > 0);
+    std::vector<uint16_t> actualRgb16(static_cast<size_t>(uw) * static_cast<size_t>(uh) * 3u, 0);
+    getMlvProcessedFrame16(untaggedSeq, 1u, actualRgb16.data(), 1);
+
+    const double expectedTargetKelvin = std::clamp(
+        5500.0 + static_cast<double>(gTagged1.wb_temperature - gTagged1.frame0_wb_temperature),
+        2000.0, 10000.0);
+    const double expectedTargetTintInput = std::clamp(
+        5.0 + static_cast<double>(gTagged1.wb_tint - gTagged1.frame0_wb_tint) / 10.0,
+        -10.0, 10.0);
+    processingObject_t *refTintProc = processingCloneForRenderOverride(tintBaseProc);
+    ASSERT_TRUE(refTintProc != nullptr);
+    refTintProc->wb_tint = std::numeric_limits<double>::quiet_NaN();
+    processingSetWhiteBalance(refTintProc, expectedTargetKelvin, expectedTargetTintInput);
+    std::vector<uint16_t> refRgb16(actualRgb16.size(), 0);
+    {
+        processingObject_t *prevOv = mlvSetThreadLocalProcessingOverride(refTintProc);
+        getMlvProcessedFrame16(untaggedSeq, 1u, refRgb16.data(), 1);
+        mlvSetThreadLocalProcessingOverride(prevOv);
+    }
+    ASSERT_EQ(0, std::memcmp(actualRgb16.data(), refRgb16.data(), actualRgb16.size() * sizeof(uint16_t)));
+
+    // Verify the old buggy double-nonlinear-tint path would have produced different wb_tint / pixels.
+    processingObject_t *buggyTintProc = processingCloneForRenderOverride(tintBaseProc);
+    ASSERT_TRUE(buggyTintProc != nullptr);
+    const double buggyTintArg = std::clamp(
+        tintBaseProc->wb_tint + static_cast<double>(gTagged1.wb_tint - gTagged1.frame0_wb_tint) / 10.0,
+        -10.0, 10.0);
+    processingSetWhiteBalance(buggyTintProc, expectedTargetKelvin, buggyTintArg);
+    ASSERT_TRUE(std::abs(refTintProc->wb_tint - buggyTintProc->wb_tint) > 0.5);
+    processingFreeClone(buggyTintProc);
+    processingFreeClone(refTintProc);
+
+    // r16 #2 (untagged frame 0 edited on disk to tagged): reparsing frame 0 from disk must pick up
+    // the new AsShotNeutral and fit it (not return stale (6000, 0) from open-time seq->info)!
+    {
+        const QByteArray liveTaggedF0 = makePatchedNeutralDng(420u, 1000u, 720u, 1000u);
+        QFile f0(QDir(untaggedF0Folder).filePath(QStringLiteral("u_000000.dng")));
+        ASSERT_TRUE(f0.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(liveTaggedF0.size(), f0.write(liveTaggedF0));
+    }
+    mlv_dng_frame_grade_t g0LiveMode1{};
+    mlv_dng_frame_grade_t g0LiveMode2{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(untaggedSeq, 0u, 1, &g0LiveMode1));
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(untaggedSeq, 0u, 2, &g0LiveMode2));
+    ASSERT_EQ(1, g0LiveMode1.has_as_shot_neutral);
+    ASSERT_EQ(1, g0LiveMode1.wb_differs_from_frame0);
+    ASSERT_EQ(1, g0LiveMode1.wb_controls_fitted);
+    ASSERT_EQ(1, g0LiveMode2.wb_controls_fitted);
+    ASSERT_EQ(expectedTaggedTemp, g0LiveMode1.wb_temperature);
+    ASSERT_EQ(expectedTaggedTint, g0LiveMode1.wb_tint);
+    ASSERT_EQ(expectedTaggedTemp, g0LiveMode2.wb_temperature);
+    ASSERT_EQ(expectedTaggedTint, g0LiveMode2.wb_tint);
+
     freeMlvObject(untaggedSeq);
+    processingFreeClone(tintBaseProc);
 }

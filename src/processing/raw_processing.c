@@ -5264,6 +5264,16 @@ static double processing_receipt_tint_to_render_tint(double receipt_tint)
     return negative ? -receipt_tint : receipt_tint;
 }
 
+double processingRenderTintToInputTint(double renderTint)
+{
+    if(!isfinite(renderTint) || renderTint == 0.0) return 0.0;
+    const int negative = renderTint < 0.0;
+    const double mag = fabs(renderTint) / 10.0;
+    const double linear = pow(mag, 1.0 / 1.75) * 10.0;
+    if(!isfinite(linear)) return 0.0;
+    return negative ? -linear : linear;
+}
+
 static inline double wb_fit_dist_to_range(double x, double a, double b)
 {
     const double lo = (a <= b) ? a : b;

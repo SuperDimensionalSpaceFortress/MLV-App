@@ -716,12 +716,6 @@ int dng_sequence_get_frame_meta(const dng_sequence_t * seq,
     if(out) memset(out, 0, sizeof(*out));
     if(!seq || !out || index >= seq->count || !seq->info.valid) return 1;
 
-    if(index == 0)
-    {
-        dng_fill_dynamic_meta_from_info(&seq->info, out);
-        return 0;
-    }
-
     dng_frame_info_t fi;
     if(dng_reader_parse_file(seq->paths[index], &fi) != 0) return 1;
     if(!dng_reader_sequence_frame_compatible(&seq->info, &fi)) return 1;

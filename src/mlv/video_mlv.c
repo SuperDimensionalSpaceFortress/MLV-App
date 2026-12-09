@@ -4571,10 +4571,24 @@ static processingObject_t * mlv_create_dng_frame_processing_override(const mlvOb
         double target_kelvin = clone->kelvin + (double)(grade.wb_temperature - grade.frame0_wb_temperature);
         if (target_kelvin < 2000.0) target_kelvin = 2000.0;
         if (target_kelvin > 10000.0) target_kelvin = 10000.0;
-        double target_tint = clone->wb_tint + (double)(grade.wb_tint - grade.frame0_wb_tint) / 10.0;
-        if (target_tint < -10.0) target_tint = -10.0;
-        if (target_tint > 10.0) target_tint = 10.0;
-        processingSetWhiteBalance(clone, target_kelvin, target_tint);
+        if (grade.wb_tint != grade.frame0_wb_tint)
+        {
+            /* clone->wb_tint stores the nonlinear render tint; invert back to linear
+             * input tint [-10..+10] before adding the receipt-space delta so
+             * processingSetWhiteBalance() applies the nonlinear curve exactly once. */
+            const double base_tint_input = processingRenderTintToInputTint(clone->wb_tint);
+            double target_tint_input = base_tint_input + (double)(grade.wb_tint - grade.frame0_wb_tint) / 10.0;
+            if (target_tint_input < -10.0) target_tint_input = -10.0;
+            if (target_tint_input > 10.0) target_tint_input = 10.0;
+            /* Clear stored render tint so processingSetWhiteBalance() never skips
+             * conversion when target_tint_input happens to equal old clone->wb_tint. */
+            clone->wb_tint = NAN;
+            processingSetWhiteBalance(clone, target_kelvin, target_tint_input);
+        }
+        else
+        {
+            processingSetWhiteBalance(clone, target_kelvin, clone->wb_tint);
+        }
     }
 
     return clone;

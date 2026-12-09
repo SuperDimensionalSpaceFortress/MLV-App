@@ -503,6 +503,9 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double neutral[3],
                                                     int * wbTint);
 #define processingGetWhiteBalanceKelvin(processing) (processing)->kelvin
 #define processingGetWhiteBalanceTint(processing) (processing)->wb_tint
+/* Invert the nonlinear render tint stored in processing->wb_tint back to the
+ * linear input tint scale [-10.0, +10.0] accepted by processingSetWhiteBalance(). */
+double processingRenderTintToInputTint(double renderTint);
 void processingFindWhiteBalance(processingObject_t * processing,
                                 int imageX, int imageY,
                                 uint16_t * __restrict inputImage,
