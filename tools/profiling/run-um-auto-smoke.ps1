@@ -44,8 +44,33 @@ param(
     [switch]$SkipDisplayWake
 )
 
+# HUB-VM-NO-LOCAL-PLAYBACK-1 guard (tools/profiling/dual-venue/hub-hosts.json; pinned by tools/repo_hygiene/test_hub_vm_no_local_playback.py):
+# no MLVApp playback, smoke or profile run starts on the hub VM, a guest on Ultra-Magnus. Run it as a venue job through the tracked venue chain.
+$hubHostsNoLocalPlayback = @('VIRTUAL-TEN')
+if (($hubHostsNoLocalPlayback -contains ([string]$env:COMPUTERNAME).Trim().ToUpperInvariant()) -and ($env:MLVAPP_HUB_PLAYBACK_CI_FIXTURE -cne 'CI_FIXTURE_ONLY')) {
+    [Console]::Error.WriteLine("HUB_VM_LOCAL_PLAYBACK_REFUSED: host $env:COMPUTERNAME is the hub VM (a guest on Ultra-Magnus); run this as a venue job through the tracked venue chain")
+    exit 17
+}
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# PLAYBACK-CLIP-LENGTH-ENFORCE-1/2/3/4: load the shared clip-length gate and receipt oracle (works in-repo and staged sibling kit).
+$gateCandidates = @(
+    (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1'),
+    (Join-Path (Split-Path -Parent $PSScriptRoot) 'profiling\gui-smoke-length-gate.ps1')
+)
+$gateScript = $gateCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if ([string]::IsNullOrWhiteSpace($gateScript)) {
+    throw "PLAYBACK-CLIP-LENGTH-ENFORCE-1: missing gui-smoke-length-gate.ps1 beside $PSScriptRoot"
+}
+. $gateScript
+
+$parentEnvironmentGate = Test-GuiSmokeParentEnvironment
+if ($parentEnvironmentGate.verdict -ne 'OK') {
+    [Console]::Error.WriteLine("PLAYBACK-CLIP-LENGTH-ENFORCE-2: $($parentEnvironmentGate.message)")
+    exit 44
+}
 
 if ($Seconds -lt 20) {
     throw "Refusing -Seconds $Seconds (< 20s playback floor)."
@@ -645,6 +670,12 @@ function Invoke-MlvSmokeLeg {
         throw "Clip not found for leg ${LegId}: $ClipPath"
     }
 
+    # PLAYBACK-CLIP-LENGTH-ENFORCE-1: refuse short, unreadable, or truncated clips before launching the app.
+    $clipLengthGate = Test-GuiSmokeClipLength -Path $ClipPath -WindowSeconds $LegSeconds
+    if ($clipLengthGate.verdict -ne 'OK') {
+        throw "PLAYBACK-CLIP-LENGTH-ENFORCE-1 ($LegId): $($clipLengthGate.message)"
+    }
+
     $settingsDir = Join-Path $OutDir ("settings-" + ($LegId -replace '[^A-Za-z0-9_-]', '_'))
     [void](New-Item -ItemType Directory -Path $settingsDir -Force)
     $iniPath = Join-Path $settingsDir 'MLVApp.ini'
@@ -655,8 +686,12 @@ function Invoke-MlvSmokeLeg {
     }
     [IO.File]::WriteAllText($iniPath, $iniBody, [Text.Encoding]::ASCII)
 
-    if (Test-Path -LiteralPath $PngPath) { [void](Remove-Item -LiteralPath $PngPath -Force) }
-    $runNonce = [guid]::NewGuid().ToString('N')
+    # PLAYBACK-CLIP-LENGTH-ENFORCE-4: move any pre-existing receipt/PNG aside before launch and bind a fresh nonce.
+    $asideResult = Move-GuiSmokeStaleReceiptAside -Path $PngPath
+    if (-not $asideResult.ok) {
+        throw "PLAYBACK-CLIP-LENGTH-ENFORCE-4 ($LegId): $($asideResult.message)"
+    }
+    $runNonce = New-GuiSmokeRunNonce
     $useIsolatedLogDir = [string]::IsNullOrWhiteSpace($LogFile)
     $legLogDir = ''
     $logBefore = [int64]0
@@ -751,6 +786,8 @@ function Invoke-MlvSmokeLeg {
     $p = $null
     $exitCode = -1
     $timedOut = $false
+    $killedByLauncher = $false
+    $appStderr = ''
     $childTerminateFailed = $false
     try {
         $p = [Diagnostics.Process]::Start($psi)
@@ -773,6 +810,7 @@ function Invoke-MlvSmokeLeg {
         }
         if ($timedOut) {
             if (-not $p.HasExited) {
+                $killedByLauncher = $true
                 try { [void]$p.Kill($true) } catch { try { [void]$p.Kill() } catch {} }
                 [void]$p.WaitForExit(5000)
             }
@@ -782,11 +820,14 @@ function Invoke-MlvSmokeLeg {
         $sw.Stop()
         if ($p.HasExited) { $exitCode = $p.ExitCode }
         try { [void]$oTask.Wait(2000) } catch {}
-        try { [void]$eTask.Wait(2000) } catch {}
+        try {
+            if ($eTask.Wait(2000)) { $appStderr = [string]$eTask.Result }
+        } catch {}
     } finally {
         if ($null -ne $p) {
             try {
                 if (-not $p.HasExited) {
+                    $killedByLauncher = $true
                     try { [void]$p.Kill($true) } catch { try { [void]$p.Kill() } catch {} }
                     [void]$p.WaitForExit(5000)
                     if (-not $p.HasExited) {
@@ -917,7 +958,40 @@ function Invoke-MlvSmokeLeg {
 
     $laAppliedFlavor = Get-Kv $laResultLine 'flavor'
     $fsLostTotal = if ($fsLostMidSession -and $fsLostCount -eq 0) { 1 } else { $fsLostCount }
-    $launchOk = (-not $timedOut) -and ($exitCode -eq 0) -and ($pngBytes -ge 20000) -and $runNonceMatched -and ($pf -gt 0)
+
+    # PLAYBACK-CLIP-LENGTH-ENFORCE-3/4: evaluate the shared receipt oracle bound to this run's nonce.
+    $parsedSummary = if (-not [string]::IsNullOrEmpty($summaryLine)) { Convert-PlaybackLogLineToObject $summaryLine } else { $null }
+    $clipFrames = if ($null -ne $clipLengthGate.frames) { [int64]$clipLengthGate.frames } else { [int64]0 }
+    $appExitForVerdict = if ($killedByLauncher) { $null } else { $exitCode }
+    $playbackVerdict = Get-GuiSmokeEvidencePlayVerdict `
+        -Summary $parsedSummary `
+        -ExitCode $appExitForVerdict `
+        -ExpectedRunNonce $runNonce `
+        -KilledByLauncher $killedByLauncher `
+        -WindowSeconds $LegSeconds `
+        -ClipFrames $clipFrames `
+        -AppMessage $appStderr
+    $validationFailures = New-Object Collections.Generic.List[string]
+    if ($playbackVerdict.invalid) {
+        foreach ($vf in @($playbackVerdict.failures)) {
+            $validationFailures.Add([string]$vf)
+        }
+        if (Test-Path -LiteralPath $PngPath -PathType Leaf) {
+            [void](Set-GuiSmokeReceiptInvalid -Path $PngPath -Failures @($playbackVerdict.failures))
+        }
+    }
+    $receiptOracleValid = (-not $playbackVerdict.invalid)
+    $launchOk = (-not $timedOut) -and ($exitCode -eq 0) -and ($pngBytes -ge 20000) -and $runNonceMatched -and ($pf -gt 0) -and $receiptOracleValid
+    $launchFailReason = if ($launchOk) {
+        ''
+    } else {
+        $baseReason = "exit=$exitCode timed_out=$timedOut nonce_ok=$runNonceMatched png=${pngBytes}B pf=$pf"
+        if ($validationFailures.Count -gt 0) {
+            "$baseReason; " + ($validationFailures -join '; ')
+        } else {
+            $baseReason
+        }
+    }
 
     return [PSCustomObject]@{
         name = $LegId
@@ -933,6 +1007,7 @@ function Invoke-MlvSmokeLeg {
         log_dir = $legLogDir
         exit_code = $exitCode
         timed_out = $timedOut
+        killed_by_launcher = $killedByLauncher
         wall_ms = [Math]::Round($sw.Elapsed.TotalMilliseconds, 0)
         png_path = $PngPath
         png_bytes = $pngBytes
@@ -957,9 +1032,11 @@ function Invoke-MlvSmokeLeg {
         look_assist_safety_fallback = $laSafetyFallback
         look_assist_safety_retreat = $laSafetyRetreat
         look_assist_line = $laLastLine
+        receipt_oracle_valid = $receiptOracleValid
+        receipt_oracle_failures = @($validationFailures)
         launch_ok = $launchOk
         passed = $launchOk
-        fail_reason = $(if ($launchOk) { '' } else { "exit=$exitCode timed_out=$timedOut nonce_ok=$runNonceMatched png=${pngBytes}B pf=$pf" })
+        fail_reason = $launchFailReason
     }
 }
 
@@ -1241,15 +1318,21 @@ if (-not $SkipAnalyze) {
     }
 }
 
-# Never exit 0 if ANY planned leg is missing or ANY perf/flavor leg failed or timed out
+# Never exit 0 if ANY planned leg is missing or ANY perf/flavor leg failed, timed out, or failed the receipt oracle
+$anyOracleInvalid = $false
 if ($perfResults.Count -lt $plannedPerfLegs.Count -or $flavorResults.Count -lt $plannedFlavorLegs.Count) {
     $overallExit = 1
 }
 foreach ($r in $perfResults) {
+    if (-not $r.receipt_oracle_valid) { $anyOracleInvalid = $true }
     if (-not $r.passed -or $r.timed_out -or $r.exit_code -ne 0) { $overallExit = 1 }
 }
 foreach ($r in $flavorResults) {
+    if (-not $r.receipt_oracle_valid) { $anyOracleInvalid = $true }
     if (-not $r.passed -or $r.timed_out -or $r.exit_code -ne 0) { $overallExit = 1 }
+}
+if ($anyOracleInvalid) {
+    $overallExit = 43
 }
 
 Write-ProgressLog "COMPLETE run-um-auto-smoke EXIT=$overallExit"

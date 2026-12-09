@@ -663,6 +663,7 @@ RECEIPT_ORACLE_REQUIRED = {
     "tools/profiling/run-release-playback-profile.ps1",
     "tools/profiling/capture-reference-frame.ps1",
     "tools/profiling/validate-visible-playback.ps1",
+    "tools/profiling/run-um-auto-smoke.ps1",
 }
 # The oracle must be ACTED ON: its result is assigned, and `.invalid` of that variable is tested before an exit /
 # the runner's validation failures.

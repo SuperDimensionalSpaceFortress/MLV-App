@@ -15,6 +15,8 @@ import zlib
 from pathlib import Path
 from typing import Iterable, Tuple
 
+from tools.repo_hygiene.synthetic_mlv import MLV_EXTENSION, write_synthetic_mlv
+
 ROOT = Path(__file__).resolve().parents[2]
 ANALYZER_PATH = ROOT / "tools" / "profiling" / "analyze-multiflavor-matrix.py"
 RUNNER_PATH = ROOT / "tools" / "profiling" / "run-um-auto-smoke.ps1"
@@ -520,6 +522,16 @@ class UmAutoSmokeSuiteTests(unittest.TestCase):
         self.assertIn("MLVAPP_LOOK_ASSIST_FLAVOR", ps)
         self.assertIn("$p.Kill($true)", ps)
         self.assertIn("$p.Dispose()", ps)
+        # Hub-VM guard, clip-length gate, run-binding, and receipt oracle (ENFORCE-1..4)
+        self.assertIn("HUB-VM-NO-LOCAL-PLAYBACK-1 guard", ps)
+        self.assertIn("gui-smoke-length-gate.ps1", ps)
+        self.assertIn("Test-GuiSmokeParentEnvironment", ps)
+        self.assertIn("Test-GuiSmokeClipLength", ps)
+        self.assertIn("Move-GuiSmokeStaleReceiptAside", ps)
+        self.assertIn("New-GuiSmokeRunNonce", ps)
+        self.assertIn("Get-GuiSmokeEvidencePlayVerdict", ps)
+        self.assertIn("-ExpectedRunNonce", ps)
+        self.assertIn("-KilledByLauncher", ps)
 
     def test_runner_display_wake_mouse_nudge_foreground_and_finally_cleanup(self) -> None:
         ps = RUNNER_PATH.read_text(encoding="utf-8")
@@ -638,6 +650,7 @@ class MockMlvApp
         string tplAlexa = Environment.GetEnvironmentVariable("MOCK_PNG_ALEXA") ?? "";
         string forceFallback = Environment.GetEnvironmentVariable("MOCK_FORCE_LA_FALLBACK") ?? "0";
         string emitAmazeRoute = Environment.GetEnvironmentVariable("MOCK_EMIT_AMAZE_ROUTE") ?? "0";
+        string shortSource = Environment.GetEnvironmentVariable("MOCK_SHORT_SOURCE_FRAMES") ?? "0";
         string nonce = Environment.GetEnvironmentVariable("MLVAPP_RUN_NONCE") ?? "";
         string settingsDir = Environment.GetEnvironmentVariable("MLVAPP_AUTOMATION_SETTINGS_DIR") ?? "";
         string gpuRecon = Environment.GetEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON") ?? "1";
@@ -660,6 +673,9 @@ class MockMlvApp
         bool is60p = inputClip.IndexOf("clip60p", StringComparison.OrdinalIgnoreCase) >= 0;
         string fps = is60p ? "59.940" : "23.976";
         int pf = is60p ? 1200 : 480;
+        int totalFrames = is60p ? 1500 : 600;
+        string clipSeconds = "25.025";
+        int srcAdv = (shortSource == "1") ? 120 : pf;
         int gpuNr = (gpuRecon == "0") ? 0 : pf;
         int reconConsumed = (gpuRecon == "0") ? pf : 0;
 
@@ -671,7 +687,7 @@ class MockMlvApp
             else
                 sb.AppendLine("look_assist.apply.result analysis=raw scene=daytime flavor=" + flavor);
         }
-        sb.AppendLine("playback_smoke.summary session=7 reason=play-stop elapsed_ms=20000.000 presented_frames=" + pf + " presented_fps=" + fps + " avg_render_work_ms=0.520 run_nonce=" + nonce);
+        sb.AppendLine("playback_smoke.summary session=7 reason=play-stop elapsed_ms=20000.000 presented_frames=" + pf + " presented_fps=" + fps + " avg_render_work_ms=0.520 wrapped=0 wrap_count=0 total_frames=" + totalFrames + " clip_seconds=" + clipSeconds + " source_advanced=" + srcAdv + " required_source_frames=" + pf + " native_fps=" + fps + " pace_fps=" + fps + " fps_override=0 source_start_frame=0 run_nonce=" + nonce);
         sb.AppendLine("playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=0 gpu_texture_no_readback_frames=" + gpuNr);
         sb.AppendLine("playback_smoke.debayered16_recon_reuse_summary session=7 scope=presented_frames debayered16_recon_consumed_frames=" + reconConsumed + " debayered16_own_recon_frames=0 honour_scale_refusal_last=none");
         string splitLine = "playback_smoke.texture_present_split session=7 path=gl_window frames=" + pf + " painted=" + pf + " tail_window_known=0 recon_in_flight=0 pct_sampled=0 first_wall_ms=1.000 median_draw_total_ms=2.000";
@@ -697,16 +713,15 @@ class MockMlvApp
             )
             self.assertEqual(comp.returncode, 0, f"csc.exe failed: {comp.stdout}\n{comp.stderr}")
 
-            clip_perf = root / "clip24p.mlv"
-            clip_60p = root / "clip60p.mlv"
-            clip_perf.write_bytes(b"MLVI")
-            clip_60p.write_bytes(b"MLVI")
+            clip_perf = write_synthetic_mlv(root / ("clip24p" + MLV_EXTENSION), 600, fps_nom=24000, fps_denom=1001)
+            clip_60p = write_synthetic_mlv(root / ("clip60p" + MLV_EXTENSION), 1500, fps_nom=60000, fps_denom=1001)
 
             env = os.environ.copy()
             env["MOCK_PNG_CLASSIC"] = str(png_classic)
             env["MOCK_PNG_ALEXA"] = str(png_alexa)
             env["MOCK_FORCE_LA_FALLBACK"] = "0"
             env["MOCK_EMIT_AMAZE_ROUTE"] = "0"
+            env["MOCK_SHORT_SOURCE_FRAMES"] = "0"
             env["MOCK_SLEEP_MS"] = "0"
 
             # Positive 1: Default master-compatible run (NO -LogFile -> isolated per-leg MLVAPP_CRASH_FORENSICS_LOG_DIR;
@@ -951,10 +966,8 @@ class MockMlvApp
             dir_b = root / "dir_b"
             dir_a.mkdir()
             dir_b.mkdir()
-            dup_a = dir_a / "same_name.mlv"
-            dup_b = dir_b / "same_name.mlv"
-            dup_a.write_bytes(b"MLVI")
-            dup_b.write_bytes(b"MLVI")
+            dup_a = write_synthetic_mlv(dir_a / ("same_name" + MLV_EXTENSION), 600, fps_nom=24000, fps_denom=1001)
+            dup_b = write_synthetic_mlv(dir_b / ("same_name" + MLV_EXTENSION), 600, fps_nom=24000, fps_denom=1001)
             out_dup = root / "out_dup"
             run_dup = subprocess.run(
                 [
@@ -1017,6 +1030,40 @@ class MockMlvApp
             to_data = json.loads((out_to / "results.json").read_text(encoding="utf-8-sig"))
             self.assertTrue(len(to_data["perf_legs"]) >= 1)
             self.assertTrue(to_data["perf_legs"][0]["timed_out"])
+
+            # Negative 8: Receipt oracle catches short source_advanced and fails closed
+            env["MOCK_SLEEP_MS"] = "0"
+            env["MOCK_SHORT_SOURCE_FRAMES"] = "1"
+            out_short = root / "out_short_source"
+            run_short = subprocess.run(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-File",
+                    str(RUNNER_PATH),
+                    "-ExePath",
+                    str(mock_exe),
+                    "-OutDir",
+                    str(out_short),
+                    "-PerfClip",
+                    str(clip_perf),
+                    "-Suite",
+                    "Perf",
+                    "-Quick",
+                    "-Seconds",
+                    "20",
+                    "-SkipDisplayWake",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(run_short.returncode, 0)
+            short_data = json.loads((out_short / "results.json").read_text(encoding="utf-8-sig"))
+            self.assertTrue(len(short_data["perf_legs"]) >= 1)
+            self.assertFalse(short_data["perf_legs"][0]["receipt_oracle_valid"])
+            self.assertIn("INVALID_SOURCE_FRAMES", short_data["perf_legs"][0]["fail_reason"])
 
     def test_tracked_files_have_no_private_paths_or_camera_clip_names(self) -> None:
         # Generic structural NA-4 patterns only (zero literal private tokens in this test!)
