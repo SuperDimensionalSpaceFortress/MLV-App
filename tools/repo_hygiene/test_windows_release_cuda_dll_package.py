@@ -36,6 +36,8 @@ from tools.release import windows_cuda_dll_package as pkg
 
 ROOT = Path(__file__).resolve().parents[2]
 DEF_PATH = ROOT / "tools" / "gpu" / "backend" / "igpu_recon_cuda.def"
+AMAZE_DEF_PATH = ROOT / "tools" / "gpu" / "backend" / "igpu_amaze_debayer_cuda.def"
+GPU_DEBAYER_CPP = ROOT / "platform" / "qt" / "GpuDebayer.cpp"
 WINDOWS_WORKFLOW = ROOT / ".github" / "workflows" / "Windows.yml"
 
 SECTION_RVA = 0x1000
@@ -1130,6 +1132,100 @@ class WindowsWorkflowWiringTests(unittest.TestCase):
                 self.assertNotRegex(_step(self.text, name), r"(?m)^\s+(if|continue-on-error)\s*:")
         check_step = _step(self.text, "Check the CUDA playback backend in the release tree")
         self.assertTrue('--staged-dir "${{ env.SOURCE_DIR }}\\build\\MLVApp"' in check_step, "check runs on the renamed release tree")
+        self.assertIn("--dll-name igpu_amaze_debayer_cuda.dll", check_step)
+        upload_check_step = _step(self.text, "Check the CUDA playback backend in the upload tree")
+        self.assertIn("--dll-name igpu_amaze_debayer_cuda.dll", upload_check_step)
+
+    def test_amaze_dll_is_built_collected_and_staged_in_windows_workflow(self) -> None:
+        build = _step(self.text, "Build the CUDA playback backend DLL")
+        lines = [line for line in build.splitlines() if "tools\\gpu\\backend\\amaze-debayer-dll.ps1" in line]
+        self.assertEqual(len(lines), 1, "the build step runs amaze-debayer-dll.ps1 once")
+        self.assertFalse(lines[0].lstrip().startswith("#"))
+        self.assertTrue(
+            "-SkipHarness" in lines[0] and '-CudaRoot "$env:CUDA_ROOT"' in lines[0] and "-Arch portable" in lines[0],
+            lines[0],
+        )
+        collect = _step(self.text, "Collect the backend DLL and its compiler's MSVC runtime")
+        self.assertIn("igpu_amaze_debayer_cuda.dll", collect)
+        install = _step(self.text, "Install the CUDA playback backend")
+        self.assertIn("--dll-name igpu_amaze_debayer_cuda.dll", install)
+        self.assertIn("igpu_amaze_debayer_cuda.def", install)
+
+
+class AmazeDebayerPackagingTests(_Tmp):
+    """Universal public Windows release also stages and verifies igpu_amaze_debayer_cuda.dll."""
+
+    def amaze_exports(self) -> list[str]:
+        return pkg.read_def_exports(AMAZE_DEF_PATH)
+
+    def test_amaze_abi_pins_match_gpu_debayer_cpp_loader(self) -> None:
+        source = GPU_DEBAYER_CPP.read_text(encoding="utf-8")
+        resolved = set(re.findall(r'resolveAmazeDebayerSymbol\s*\([^,]+,\s*"(igpu_amaze_debayer_[a-z0-9_]+)"', source))
+        self.assertEqual(set(pkg.REQUIRED_AMAZE_ABI_EXPORTS), resolved)
+        def_names = set(self.amaze_exports())
+        self.assertTrue(resolved.issubset(def_names))
+
+    def test_amaze_red_then_green_stage_and_check(self) -> None:
+        with self.assertRaises(pkg.PackageError) as missing:
+            pkg.check_staged(self.staged, AMAZE_DEF_PATH, dll_name=pkg.AMAZE_DLL_NAME)
+        self.assertEqual(missing.exception.tag, "dll-missing")
+
+        built = self.tmp / "build" / pkg.AMAZE_DLL_NAME
+        built.parent.mkdir()
+        built.write_bytes(make_pe(self.amaze_exports(), ["KERNEL32.dll", ("VCRUNTIME140.dll", ["memcpy"])]))
+        crt = self.tmp / "crt"
+        crt.mkdir()
+        (crt / "vcruntime140.dll").write_bytes(make_pe(["memcpy"], ["KERNEL32.dll"]))
+        out = self.tmp / "out-amaze"
+        report = pkg.stage(built, AMAZE_DEF_PATH, out, [crt], dll_name=pkg.AMAZE_DLL_NAME)
+        self.assertEqual(report["dll"], pkg.AMAZE_DLL_NAME)
+        self.assertEqual(report["bundled"], ["vcruntime140.dll"])
+        self.assertEqual(report["required_exports"], len(self.amaze_exports()))
+
+    def test_unknown_dll_name_is_refused(self) -> None:
+        with self.assertRaises(pkg.PackageError) as caught:
+            pkg.check_staged(self.staged, DEF_PATH, dll_name="unknown_cuda.dll")
+        self.assertEqual(caught.exception.tag, "unknown-dll-name")
+
+    def test_amaze_portable_arch_list_matches_recon_portable_arch_list(self) -> None:
+        recon_text = (ROOT / "tools" / "gpu" / "backend" / "build-backend-dll.ps1").read_text(encoding="utf-8")
+        amaze_text = (ROOT / "tools" / "gpu" / "backend" / "amaze-debayer-dll.ps1").read_text(encoding="utf-8")
+        arch_re = re.compile(r"Equals\('portable'[^}]*?\$requestedArchitectures\s*=\s*@\(([^)]+)\)", re.DOTALL)
+        recon_match = arch_re.search(recon_text)
+        amaze_match = arch_re.search(amaze_text)
+        self.assertIsNotNone(recon_match)
+        self.assertIsNotNone(amaze_match)
+        self.assertEqual(recon_match.group(1), amaze_match.group(1))
+        for token in ("'sm_61'", "'sm_75'", "'sm_86'", "'sm_89'", "'compute_89'"):
+            self.assertIn(token, amaze_match.group(1))
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell 7")
+class AmazeBuildScriptCudaRootGuardTests(unittest.TestCase):
+    """amaze-debayer-dll.ps1 applies the same -CudaRoot cmd-expansion guard as build-backend-dll.ps1."""
+
+    SCRIPT = ROOT / "tools" / "gpu" / "backend" / "amaze-debayer-dll.ps1"
+
+    def run_script(self, cuda_root: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(self.SCRIPT), "-CudaRoot", str(cuda_root), "-SkipHarness"],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+
+    def test_percent_bang_and_caret_in_cuda_root_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for leaf in ("CUDA%OS%v12.6", "CUDA!OS!v12.6", "CUDA^v12.6"):
+                with self.subTest(leaf=leaf):
+                    root = Path(tmp) / leaf
+                    root.mkdir()
+                    result = self.run_script(root)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("-CudaRoot must not contain", result.stdout + result.stderr)
+            plain = Path(tmp) / "CUDAv12.6"
+            plain.mkdir()
+            result = self.run_script(plain)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("-CudaRoot must not contain", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

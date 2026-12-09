@@ -38,6 +38,7 @@ import sys
 from pathlib import Path
 
 DLL_NAME = "igpu_recon_cuda.dll"
+AMAZE_DLL_NAME = "igpu_amaze_debayer_cuda.dll"
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_DLL = 0x2000
@@ -57,6 +58,20 @@ REQUIRED_ABI_EXPORTS = (
     "igpu_recon_create", "igpu_recon_destroy", "igpu_recon_abi_version", "igpu_recon_describe",
     "igpu_recon_set_clip", "igpu_recon_set_luts", "igpu_recon_run", "igpu_recon_last_timing",
 )
+
+# The symbols platform/qt/GpuDebayer.cpp resolves with resolveAmazeDebayerSymbol and requires
+# non-null before loadAmazeDebayerRuntime accepts igpu_amaze_debayer_cuda.dll.
+REQUIRED_AMAZE_ABI_EXPORTS = (
+    "igpu_amaze_debayer_create", "igpu_amaze_debayer_destroy", "igpu_amaze_debayer_abi_version",
+    "igpu_amaze_debayer_describe", "igpu_amaze_debayer_run", "igpu_amaze_debayer_last_timing",
+    "igpu_amaze_debayer_run_post_wb_gl_texture",
+    "igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture",
+)
+
+REQUIRED_ABI_EXPORTS_BY_DLL: dict[str, tuple[str, ...]] = {
+    DLL_NAME: REQUIRED_ABI_EXPORTS,
+    AMAZE_DLL_NAME: REQUIRED_AMAZE_ABI_EXPORTS,
+}
 
 # Module-definition statements that end an EXPORTS section; matched case-sensitively.
 DEF_STATEMENTS = frozenset({"LIBRARY", "NAME", "DESCRIPTION", "STACKSIZE", "SECTIONS", "HEAPSIZE", "VERSION"})
@@ -637,34 +652,41 @@ def _resolve_closure(root: PeImage, root_name: str, locate) -> tuple[list[tuple[
     return found, system
 
 
-def check_staged(staged_dir: Path, def_path: Path) -> dict[str, object]:
+def _required_abi_exports_for(dll_name: str) -> tuple[str, ...]:
+    if dll_name not in REQUIRED_ABI_EXPORTS_BY_DLL:
+        raise PackageError("unknown-dll-name", f"unsupported CUDA backend DLL name {dll_name!r} (expected one of {', '.join(sorted(REQUIRED_ABI_EXPORTS_BY_DLL))})")
+    return REQUIRED_ABI_EXPORTS_BY_DLL[dll_name]
+
+
+def check_staged(staged_dir: Path, def_path: Path, dll_name: str = DLL_NAME) -> dict[str, object]:
     """Refuse (PackageError) unless ``staged_dir`` carries a loadable backend DLL; return a report."""
+    required_abi = _required_abi_exports_for(dll_name)
     if not staged_dir.is_dir():
         raise PackageError("staged-dir-missing", f"not a directory: {staged_dir}")
     index = _directory_index(staged_dir)
-    if DLL_NAME not in {entry.name for entry in staged_dir.iterdir()}:
-        raise PackageError("dll-missing", f"{DLL_NAME} is not in the staged release tree {staged_dir}")
-    image = _load(staged_dir / DLL_NAME, DLL_NAME)
+    if dll_name not in {entry.name for entry in staged_dir.iterdir()}:
+        raise PackageError("dll-missing", f"{dll_name} is not in the staged release tree {staged_dir}")
+    image = _load(staged_dir / dll_name, dll_name)
     if not image.is_dll:
-        raise PackageError("not-a-dll", f"{DLL_NAME} PE header is not marked as a DLL")
+        raise PackageError("not-a-dll", f"{dll_name} PE header is not marked as a DLL")
     required = read_def_exports(def_path)
     exported = image.export_entries()
     missing = [name for name in required if name not in exported]
     if missing:
-        raise PackageError("exports-missing", f"{DLL_NAME} lacks {len(missing)} export(s) named in {def_path.name}: {', '.join(missing)}")
-    unpinned = [name for name in REQUIRED_ABI_EXPORTS if name not in required]
+        raise PackageError("exports-missing", f"{dll_name} lacks {len(missing)} export(s) named in {def_path.name}: {', '.join(missing)}")
+    unpinned = [name for name in required_abi if name not in required]
     if unpinned:
-        raise PackageError("def-abi-missing", f"{def_path.name} does not export {', '.join(unpinned)}, which MLVApp requires from the backend (src/mlv/llrawproc/llrawproc.c)")
+        raise PackageError("def-abi-missing", f"{def_path.name} does not export {', '.join(unpinned)}, which MLVApp requires from {dll_name}")
     for name in required:
         kind, target = image.export_kind(name, exported[name])
         if kind == "forwarder":
             # key3 B1 on a25a9d19: a forwarder string is not an entry point of this DLL.
-            raise PackageError("export-forwarded", f"{DLL_NAME} export {name} (named in {def_path.name}) forwards to {target} instead of being implemented")
+            raise PackageError("export-forwarded", f"{dll_name} export {name} (named in {def_path.name}) forwards to {target} instead of being implemented")
         if kind == "data":
-            raise PackageError("export-not-code", f"{DLL_NAME} export {name} (named in {def_path.name}) points at data (zero-fill, or a section without IMAGE_SCN_MEM_EXECUTE), not code")
-    found, system = _resolve_closure(image, DLL_NAME, index.get)
+            raise PackageError("export-not-code", f"{dll_name} export {name} (named in {def_path.name}) points at data (zero-fill, or a section without IMAGE_SCN_MEM_EXECUTE), not code")
+    found, system = _resolve_closure(image, dll_name, index.get)
     return {
-        "dll": DLL_NAME,
+        "dll": dll_name,
         "sha256": image.sha256,
         "bytes": len(image.data),
         "exports": len(exported),
@@ -674,7 +696,7 @@ def check_staged(staged_dir: Path, def_path: Path) -> dict[str, object]:
     }
 
 
-def stage(dll: Path, def_path: Path, out_dir: Path, runtime_dirs: list[Path]) -> dict[str, object]:
+def stage(dll: Path, def_path: Path, out_dir: Path, runtime_dirs: list[Path], dll_name: str = DLL_NAME) -> dict[str, object]:
     """Resolve the DLL's non-system import closure, then copy it all into an empty ``out_dir``.
 
     Nothing is written until the whole closure resolves, and any failure after the first copy
@@ -683,6 +705,7 @@ def stage(dll: Path, def_path: Path, out_dir: Path, runtime_dirs: list[Path]) ->
     listed on it as ``cleanup_residue`` (key3 B5 on a25a9d19: the first unlink error used to stop
     the loop and replace the refusal tag with io-error).
     """
+    _required_abi_exports_for(dll_name)
     source = _load(dll, str(dll))
     if not source.is_dll:
         raise PackageError("not-a-dll", f"{dll} PE header is not marked as a DLL")
@@ -694,19 +717,19 @@ def stage(dll: Path, def_path: Path, out_dir: Path, runtime_dirs: list[Path]) ->
     def locate(lowered: str) -> Path | None:
         return next((index[lowered] for index in indexes if lowered in index), None)
 
-    found, _ = _resolve_closure(source, DLL_NAME, locate)
+    found, _ = _resolve_closure(source, dll_name, locate)
     out_dir.mkdir(parents=True, exist_ok=True)
     if any(out_dir.iterdir()):
         raise PackageError("out-dir-not-empty", f"{out_dir} must be empty so the artifact holds only the backend closure")
     written: list[Path] = []
     try:
-        for name, data in [(DLL_NAME, source.data)] + [(path.name, image.data) for path, image in found]:
+        for name, data in [(dll_name, source.data)] + [(path.name, image.data) for path, image in found]:
             target = out_dir / name
             # Write the bytes that were parsed, never a second read of a path that may have changed.
             with open(target, "xb") as handle:
                 written.append(target)
                 handle.write(data)
-        return check_staged(out_dir, def_path)
+        return check_staged(out_dir, def_path, dll_name=dll_name)
     except BaseException as failure:
         residue: list[str] = []
         for target in written:
@@ -736,15 +759,17 @@ def main(argv: list[str] | None = None) -> int:
     stage_parser.add_argument("--def", dest="def_path", required=True, type=Path)
     stage_parser.add_argument("--out-dir", required=True, type=Path)
     stage_parser.add_argument("--runtime-dir", action="append", default=[], type=Path)
+    stage_parser.add_argument("--dll-name", default=DLL_NAME)
     check_parser = commands.add_parser("check", help="refuse unless the staged release tree carries a loadable backend DLL")
     check_parser.add_argument("--staged-dir", required=True, type=Path)
     check_parser.add_argument("--def", dest="def_path", required=True, type=Path)
+    check_parser.add_argument("--dll-name", default=DLL_NAME)
     args = parser.parse_args(argv)
     try:
         if args.command == "stage":
-            report = stage(args.dll, args.def_path, args.out_dir, list(args.runtime_dir))
+            report = stage(args.dll, args.def_path, args.out_dir, list(args.runtime_dir), dll_name=args.dll_name)
         else:
-            report = check_staged(args.staged_dir, args.def_path)
+            report = check_staged(args.staged_dir, args.def_path, dll_name=args.dll_name)
     except (PackageError, OSError, UnicodeDecodeError) as exc:
         if isinstance(exc, PackageError):
             print(f"REFUSED {exc.tag} {exc.detail}")

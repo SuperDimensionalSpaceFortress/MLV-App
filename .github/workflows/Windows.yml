@@ -95,6 +95,7 @@ jobs:
       run: |
            & pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${{ github.workspace }}\tools\gpu\backend\build-backend-dll.ps1" -Dir "${{ github.workspace }}\tools\gpu\backend" -CudaRoot "$env:CUDA_ROOT" -SkipHarness
            Get-Content -LiteralPath "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.arch.json"
+           & pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${{ github.workspace }}\tools\gpu\backend\amaze-debayer-dll.ps1" -Dir "${{ github.workspace }}\tools\gpu\backend" -CudaRoot "$env:CUDA_ROOT" -Arch portable -SkipHarness
 
     - name: Collect the backend DLL and its compiler's MSVC runtime
       id: collect
@@ -106,6 +107,7 @@ jobs:
            New-Item -ItemType Directory -Path $crtOut | Out-Null
            Copy-Item -LiteralPath (Join-Path $backend "igpu_recon_cuda.dll") -Destination $out
            Copy-Item -LiteralPath (Join-Path $backend "igpu_recon_cuda.arch.json") -Destination $out
+           Copy-Item -LiteralPath (Join-Path $backend "igpu_amaze_debayer_cuda.dll") -Destination $out
            $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
            $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
            if (-not $vsRoot) { throw "MSVC (VC tools) not found via vswhere" }
@@ -318,12 +320,26 @@ jobs:
 
     - name: Install the CUDA playback backend
       run: |
-           python -m tools.release.windows_cuda_dll_package stage --dll "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.dll" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --out-dir "${{ runner.temp }}\cuda-backend-stage" --runtime-dir "${{ runner.temp }}\cuda-backend\crt"
-           if ($LASTEXITCODE -ne 0) { throw "CUDA backend staging failed with exit code $LASTEXITCODE" }
-           $staged = @(Get-ChildItem -LiteralPath "${{ runner.temp }}\cuda-backend-stage" -File)
-           $collisions = @($staged | Where-Object { Test-Path -LiteralPath (Join-Path "${{ env.SOURCE_DIR }}\build\release" $_.Name) })
+           python -m tools.release.windows_cuda_dll_package stage --dll "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.dll" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --out-dir "${{ runner.temp }}\cuda-backend-stage-recon" --runtime-dir "${{ runner.temp }}\cuda-backend\crt" --dll-name igpu_recon_cuda.dll
+           if ($LASTEXITCODE -ne 0) { throw "CUDA recon backend staging failed with exit code $LASTEXITCODE" }
+           python -m tools.release.windows_cuda_dll_package stage --dll "${{ runner.temp }}\cuda-backend\igpu_amaze_debayer_cuda.dll" --def "${{ github.workspace }}\tools\gpu\backend\igpu_amaze_debayer_cuda.def" --out-dir "${{ runner.temp }}\cuda-backend-stage-amaze" --runtime-dir "${{ runner.temp }}\cuda-backend\crt" --dll-name igpu_amaze_debayer_cuda.dll
+           if ($LASTEXITCODE -ne 0) { throw "CUDA AMaZE debayer backend staging failed with exit code $LASTEXITCODE" }
+           $merged = @{}
+           foreach ($stageDir in @("${{ runner.temp }}\cuda-backend-stage-recon", "${{ runner.temp }}\cuda-backend-stage-amaze")) {
+             foreach ($file in @(Get-ChildItem -LiteralPath $stageDir -File)) {
+               $key = $file.Name.ToLowerInvariant()
+               if ($merged.ContainsKey($key)) {
+                 $h1 = (Get-FileHash -LiteralPath $merged[$key].FullName -Algorithm SHA256).Hash
+                 $h2 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+                 if ($h1 -ne $h2) { throw "Conflicting staged runtime file $($file.Name): $h1 vs $h2" }
+               } else {
+                 $merged[$key] = $file
+               }
+             }
+           }
+           $collisions = @($merged.Values | Where-Object { Test-Path -LiteralPath (Join-Path "${{ env.SOURCE_DIR }}\build\release" $_.Name) })
            if ($collisions.Count -gt 0) { throw "CUDA backend files would overwrite files already in the release tree: $($collisions.Name -join ', ')" }
-           foreach ($file in $staged) {
+           foreach ($file in $merged.Values) {
              Copy-Item -LiteralPath $file.FullName -Destination "${{ env.SOURCE_DIR }}\build\release"
            }
            Get-Content -LiteralPath "${{ runner.temp }}\cuda-backend\igpu_recon_cuda.arch.json"
@@ -338,8 +354,10 @@ jobs:
 
     - name: Check the CUDA playback backend in the release tree
       run: |
-           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def"
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --dll-name igpu_recon_cuda.dll
            if ($LASTEXITCODE -ne 0) { throw "the release tree lacks a loadable igpu_recon_cuda.dll (exit $LASTEXITCODE)" }
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_amaze_debayer_cuda.def" --dll-name igpu_amaze_debayer_cuda.dll
+           if ($LASTEXITCODE -ne 0) { throw "the release tree lacks a loadable igpu_amaze_debayer_cuda.dll (exit $LASTEXITCODE)" }
 
     - name: Print toolchain
       shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -411,8 +429,10 @@ jobs:
 
     - name: Check the CUDA playback backend in the upload tree
       run: |
-           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def"
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_recon_cuda.def" --dll-name igpu_recon_cuda.dll
            if ($LASTEXITCODE -ne 0) { throw "the tree about to be uploaded lacks a loadable igpu_recon_cuda.dll (exit $LASTEXITCODE)" }
+           python -m tools.release.windows_cuda_dll_package check --staged-dir "${{ env.SOURCE_DIR }}\build\MLVApp" --def "${{ github.workspace }}\tools\gpu\backend\igpu_amaze_debayer_cuda.def" --dll-name igpu_amaze_debayer_cuda.dll
+           if ($LASTEXITCODE -ne 0) { throw "the tree about to be uploaded lacks a loadable igpu_amaze_debayer_cuda.dll (exit $LASTEXITCODE)" }
 
     - name: Save build artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

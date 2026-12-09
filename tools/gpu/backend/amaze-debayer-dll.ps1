@@ -3,7 +3,9 @@
 param(
     [string]$Dir = $PSScriptRoot,
     [string]$Arch = 'portable',
-    [switch]$RunGlTexture
+    [switch]$RunGlTexture,
+    [string]$CudaRoot = '',
+    [switch]$SkipHarness
 )
 $ErrorActionPreference = 'Stop'
 
@@ -14,6 +16,16 @@ $dll = Join-Path $Dir 'igpu_amaze_debayer_cuda.dll'
 $def = Join-Path $Dir 'igpu_amaze_debayer_cuda.def'
 $testsrc = Join-Path $Dir 'amaze_dll_test.cpp'
 $testexe = Join-Path $Dir 'amaze_dll_test.exe'
+$gpuRoot = (Resolve-Path (Join-Path $Dir '..')).Path
+
+# Validate -Dir and -CudaRoot FIRST, before any toolchain discovery (same cmd-expansion guard as build-backend-dll.ps1).
+if ("$Dir|$gpuRoot" -match '[%"]') { throw "-Dir must not contain % or `" (cmd would re-expand or re-quote it in the build .cmd): $Dir" }
+if ($CudaRoot) {
+    if (-not (Test-Path -LiteralPath $CudaRoot -PathType Container)) { throw "-CudaRoot is not a directory: $CudaRoot" }
+    $cudaRoot = (Resolve-Path -LiteralPath $CudaRoot).Path
+    if ($cudaRoot -match '[^\x20-\x7E]') { throw "-CudaRoot must be a printable-ASCII path (the build .cmd is ASCII): $cudaRoot" }
+    if ($cudaRoot -match '[%!"^]') { throw "-CudaRoot must not contain % ! `" or ^ (cmd would re-expand or re-quote it in the build .cmd): $cudaRoot" }
+}
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1
@@ -21,17 +33,17 @@ if (-not $vsRoot) { throw "MSVC (VC tools) not found via vswhere" }
 $vcvars = Join-Path $vsRoot 'VC\Auxiliary\Build\vcvars64.bat'
 if (-not (Test-Path $vcvars)) { throw "vcvars64 not found: $vcvars" }
 
-$cudaSdkRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA'
-if (-not (Test-Path -LiteralPath $cudaSdkRoot)) {
-    throw "CUDA Toolkit root not found: $cudaSdkRoot"
+if (-not $CudaRoot) {
+    $cudaSdkRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA'
+    if (-not (Test-Path -LiteralPath $cudaSdkRoot)) {
+        throw "CUDA Toolkit root not found: $cudaSdkRoot"
+    }
+    $cudaRoot = (Get-ChildItem -LiteralPath $cudaSdkRoot -Directory |
+        Sort-Object Name -Descending | Select-Object -First 1).FullName
+    if (-not $cudaRoot) { throw "No CUDA Toolkit version directories found under $cudaSdkRoot" }
 }
-$cudaRoot = (Get-ChildItem -LiteralPath $cudaSdkRoot -Directory |
-    Sort-Object Name -Descending | Select-Object -First 1).FullName
-if (-not $cudaRoot) { throw "No CUDA Toolkit version directories found under $cudaSdkRoot" }
 $nvcc = Join-Path $cudaRoot 'bin\nvcc.exe'
-if (-not (Test-Path $nvcc)) { throw "nvcc not found under $cudaRoot" }
-
-$gpuRoot = (Resolve-Path (Join-Path $Dir '..')).Path
+if (-not (Test-Path -LiteralPath $nvcc -PathType Leaf)) { throw "nvcc not found under $cudaRoot" }
 
 function Convert-CudaArchitectureToGencode {
     param([Parameter(Mandatory = $true)][string]$Name)
@@ -54,7 +66,9 @@ function Convert-CudaArchitectureToGencode {
 
 $requestedArchitectures = @()
 if ($Arch -and $Arch.Trim().Equals('portable', [System.StringComparison]::OrdinalIgnoreCase)) {
-    $requestedArchitectures = @('sm_86', 'sm_89', 'compute_89')
+    # Match build-backend-dll.ps1 portable fatbin: Pascal (sm_61), Turing (sm_75),
+    # Ampere (sm_86), Ada (sm_89), and forward-compatible PTX (compute_89) for Blackwell+.
+    $requestedArchitectures = @('sm_61', 'sm_75', 'sm_86', 'sm_89', 'compute_89')
 } else {
     $requestedArchitectures = @($Arch -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
@@ -102,9 +116,9 @@ $hitId = [guid]::NewGuid().ToString('N')
     'echo === building igpu_amaze_debayer_cuda.dll (nvcc -shared --fmad=false, exports via .def) ===',
     "`"$nvcc`" $archArgLine -O3 --fmad=false -shared -allow-unsupported-compiler -Xcompiler `"/MD`" -Xlinker `"/DEF:$def`" -I `"$Dir`" -I `"$gpuRoot`" `"$src`" -o `"$dll`"",
     'if errorlevel 1 exit /b 11',
-    'echo === building amaze_dll_test.exe (cl, LoadLibrary harness, optional WGL texture check) ===',
-    "cl /nologo /EHsc /O2 /I `"$Dir`" /I `"$gpuRoot`" `"$testsrc`" /Fe:`"$testexe`" /Fo:`"$Dir\amaze_dll_test.obj`" opengl32.lib user32.lib gdi32.lib",
-    'if errorlevel 1 exit /b 12',
+    $(if (-not $SkipHarness) { 'echo === building amaze_dll_test.exe (cl, LoadLibrary harness, optional WGL texture check) ===' } else { 'rem -SkipHarness: skip host test harness on hosted CI runner' }),
+    $(if (-not $SkipHarness) { "cl /nologo /EHsc /O2 /I `"$Dir`" /I `"$gpuRoot`" `"$testsrc`" /Fe:`"$testexe`" /Fo:`"$Dir\amaze_dll_test.obj`" opengl32.lib user32.lib gdi32.lib" } else { 'rem -SkipHarness: no cl compile' }),
+    $(if (-not $SkipHarness) { 'if errorlevel 1 exit /b 12' } else { 'rem -SkipHarness: ok' }),
     'exit /b 0'
 ) | Set-Content -Encoding ASCII $cmdFile
 
@@ -171,7 +185,7 @@ if ($missing.Count -gt 0) {
 }
 Write-Host "export verification: PASS"
 
-if ($RunGlTexture) {
+if ($RunGlTexture -and -not $SkipHarness) {
     $cudaBin = Join-Path $cudaRoot 'bin'
     $env:PATH = "$cudaBin;$Dir;$env:PATH"
     Write-Host '--- running amaze_dll_test --gl-texture ---'
