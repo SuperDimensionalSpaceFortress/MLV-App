@@ -4807,38 +4807,23 @@ void MainWindow::queuePlaybackLookaheadRequests(
         const RenderFrameThread::DynamicLookOverride lookaheadDynamic =
             dynamicLookOverrideForFrame( lookaheadFrame );
         lookaheadContext.dynamicLookOverride = lookaheadDynamic;
-        if( lookaheadContext.renderThreadUsingGpuPreviewProcessing
-         || lookaheadContext.renderThreadUsingCpuPreviewProcessing )
-        {
-            if( lookaheadDynamic.active )
-            {
-                const GpuPreviewProcessingConfig dynCfg =
-                    gpuPreviewProcessingConfigForDynamicOverride(
-                        lookaheadDynamic.exposure,
-                        lookaheadDynamic.temperature,
-                        lookaheadDynamic.tint,
-                        nullptr );
-                lookaheadContext.gpuPreviewProcessingConfig = dynCfg;
-                if( lookaheadContext.renderThreadUsingGpuPreviewProcessing )
-                {
-                    lookaheadContext.gpuPresentationOptions.previewProcessing = dynCfg;
-                }
-            }
-            else if( baseContext.dynamicLookOverride.active )
-            {
-                /* Current frame carried a dynamic/DNG override while this future
-                 * lookahead frame uses the un-overridden base grade: restore the
-                 * cached base preview config instead of inheriting current frame's
-                 * overridden exposure/WB. */
-                const GpuPreviewProcessingConfig baseCfg =
-                    gpuPreviewProcessingConfigForCurrentSettings( nullptr );
-                lookaheadContext.gpuPreviewProcessingConfig = baseCfg;
-                if( lookaheadContext.renderThreadUsingGpuPreviewProcessing )
-                {
-                    lookaheadContext.gpuPresentationOptions.previewProcessing = baseCfg;
-                }
-            }
-        }
+        export_receipt::applyDynamicLookaheadPreviewConfig(
+            lookaheadContext.renderThreadUsingGpuPreviewProcessing,
+            lookaheadContext.renderThreadUsingCpuPreviewProcessing,
+            baseContext.dynamicLookOverride.active,
+            lookaheadDynamic.active,
+            &lookaheadContext.gpuPreviewProcessingConfig,
+            &lookaheadContext.gpuPresentationOptions.previewProcessing,
+            [&]() {
+                return gpuPreviewProcessingConfigForDynamicOverride(
+                    lookaheadDynamic.exposure,
+                    lookaheadDynamic.temperature,
+                    lookaheadDynamic.tint,
+                    nullptr );
+            },
+            [&]() {
+                return gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+            } );
 
         queuePresentationRequest( lookaheadContext );
         m_pRenderThread->renderFrame( static_cast<uint32_t>( lookaheadFrame ),

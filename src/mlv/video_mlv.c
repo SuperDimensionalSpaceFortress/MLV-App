@@ -4198,6 +4198,69 @@ int mlvDngDecodeAsShotNeutral(const int32_t neutralRational[6],
     return 1;
 }
 
+static void mlv_dng_fit_wb_cached(const mlvObject_t * video,
+                                  dng_sequence_t * seq,
+                                  const double neutral[3],
+                                  int * outTemp,
+                                  int * outTint)
+{
+    if (outTemp) *outTemp = 6000;
+    if (outTint) *outTint = 0;
+    if (!video || !seq || !neutral) return;
+
+    if (video->main_file_mutex) pthread_mutex_lock(video->main_file_mutex);
+    for (int i = 0; i < DNG_WB_FIT_CACHE_SLOTS; ++i)
+    {
+        if (seq->wb_fit_cache[i].valid
+            && seq->wb_fit_cache[i].neutral[0] == neutral[0]
+            && seq->wb_fit_cache[i].neutral[1] == neutral[1]
+            && seq->wb_fit_cache[i].neutral[2] == neutral[2])
+        {
+            ++seq->wb_fit_cache_hits;
+            if (outTemp) *outTemp = seq->wb_fit_cache[i].temp;
+            if (outTint) *outTint = seq->wb_fit_cache[i].tint;
+            if (video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
+            return;
+        }
+    }
+    if (video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
+
+    /* Run the 161k-candidate WB fit outside the mutex so concurrent readers do not block. */
+    int fittedTemp = 6000;
+    int fittedTint = 0;
+    processingWhiteBalanceControlsForAsShotNeutral(neutral, &fittedTemp, &fittedTint);
+
+    if (video->main_file_mutex) pthread_mutex_lock(video->main_file_mutex);
+    int found = 0;
+    for (int i = 0; i < DNG_WB_FIT_CACHE_SLOTS; ++i)
+    {
+        if (seq->wb_fit_cache[i].valid
+            && seq->wb_fit_cache[i].neutral[0] == neutral[0]
+            && seq->wb_fit_cache[i].neutral[1] == neutral[1]
+            && seq->wb_fit_cache[i].neutral[2] == neutral[2])
+        {
+            found = 1;
+            break;
+        }
+    }
+    if (!found)
+    {
+        const uint32_t slot = seq->wb_fit_cache_next % DNG_WB_FIT_CACHE_SLOTS;
+        seq->wb_fit_cache[slot].valid = 1;
+        seq->wb_fit_cache[slot].neutral[0] = neutral[0];
+        seq->wb_fit_cache[slot].neutral[1] = neutral[1];
+        seq->wb_fit_cache[slot].neutral[2] = neutral[2];
+        seq->wb_fit_cache[slot].temp = fittedTemp;
+        seq->wb_fit_cache[slot].tint = fittedTint;
+        seq->wb_fit_cache_next = (slot + 1u) % DNG_WB_FIT_CACHE_SLOTS;
+    }
+    ++seq->wb_fit_cache_misses;
+    if (video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
+
+    if (outTemp) *outTemp = fittedTemp;
+    if (outTint) *outTint = fittedTint;
+}
+
 static void mlv_dng_get_cached_frame0_wb_controls(const mlvObject_t * video,
                                                   dng_sequence_t * seq,
                                                   int * outTemp0,
@@ -4208,36 +4271,48 @@ static void mlv_dng_get_cached_frame0_wb_controls(const mlvObject_t * video,
     if (!video || !seq) return;
 
     if (video->main_file_mutex) pthread_mutex_lock(video->main_file_mutex);
-    if (!seq->frame0_wb_fitted)
+    if (seq->frame0_wb_fitted)
     {
-        double f0Neutral[3] = { 1.0, 1.0, 1.0 };
-        uint32_t f0Gains[3] = { 1024u, 1024u, 1024u };
-        if (seq->info.has_as_shot_neutral
-            && mlvDngDecodeAsShotNeutral(seq->info.as_shot_neutral, f0Neutral, f0Gains))
-        {
-            int t0 = 6000;
-            int ti0 = 0;
-            processingWhiteBalanceControlsForAsShotNeutral(f0Neutral, &t0, &ti0);
-            seq->frame0_wb_temp = t0;
-            seq->frame0_wb_tint = ti0;
-        }
-        else
-        {
-            const double wbalNeutral[3] = {
-                (double)video->WBAL.wbgain_r / 1024.0,
-                (double)video->WBAL.wbgain_g / 1024.0,
-                (double)video->WBAL.wbgain_b / 1024.0
-            };
-            int t0 = 6000;
-            int ti0 = 0;
-            processingWhiteBalanceControlsForAsShotNeutral(wbalNeutral, &t0, &ti0);
-            seq->frame0_wb_temp = t0;
-            seq->frame0_wb_tint = ti0;
-        }
-        seq->frame0_wb_fitted = 1;
+        if (outTemp0) *outTemp0 = seq->frame0_wb_temp;
+        if (outTint0) *outTint0 = seq->frame0_wb_tint;
+        if (video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
+        return;
     }
+    if (video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
+
+    double f0Neutral[3] = { 1.0, 1.0, 1.0 };
+    uint32_t f0Gains[3] = { 1024u, 1024u, 1024u };
+    if (!(seq->info.has_as_shot_neutral
+          && mlvDngDecodeAsShotNeutral(seq->info.as_shot_neutral, f0Neutral, f0Gains)))
+    {
+        f0Neutral[0] = (double)video->WBAL.wbgain_r / 1024.0;
+        f0Neutral[1] = (double)video->WBAL.wbgain_g / 1024.0;
+        f0Neutral[2] = (double)video->WBAL.wbgain_b / 1024.0;
+    }
+    int t0 = 6000;
+    int ti0 = 0;
+    mlv_dng_fit_wb_cached(video, seq, f0Neutral, &t0, &ti0);
+
+    if (video->main_file_mutex) pthread_mutex_lock(video->main_file_mutex);
+    seq->frame0_wb_temp = t0;
+    seq->frame0_wb_tint = ti0;
+    seq->frame0_wb_fitted = 1;
     if (outTemp0) *outTemp0 = seq->frame0_wb_temp;
     if (outTint0) *outTint0 = seq->frame0_wb_tint;
+    if (video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
+}
+
+void getMlvDngWbFitCacheStats(const mlvObject_t * video,
+                              uint64_t * hits,
+                              uint64_t * misses)
+{
+    if (hits) *hits = 0;
+    if (misses) *misses = 0;
+    if (!video || !isDngFolderLoaded(video) || !video->dng_sequence) return;
+    dng_sequence_t * seq = (dng_sequence_t *)video->dng_sequence;
+    if (video->main_file_mutex) pthread_mutex_lock(video->main_file_mutex);
+    if (hits) *hits = seq->wb_fit_cache_hits;
+    if (misses) *misses = seq->wb_fit_cache_misses;
     if (video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
 }
 
@@ -4322,21 +4397,23 @@ int getMlvDngFrameGradeEx(const mlvObject_t * video,
     int wb_tint = 0;
     int temp0 = 6000;
     int tint0 = 0;
-    if (fitWbMode > 0 && meta.has_as_shot_neutral)
+    /* r13: fit effective neutral (including unity {1,1,1} when frame 0 was tagged
+     * and a later frame omits AsShotNeutral) via the per-sequence neutral cache,
+     * keeping fitWbMode == 0 at zero fits and fitWbMode == 1 at zero fits whenever
+     * WB matches frame 0. */
+    if (fitWbMode >= 2 || (fitWbMode == 1 && wb_differs))
     {
+        mlv_dng_get_cached_frame0_wb_controls(video, seq, &temp0, &tint0);
         if (wb_differs)
         {
-            mlv_dng_get_cached_frame0_wb_controls(video, seq, &temp0, &tint0);
-            processingWhiteBalanceControlsForAsShotNeutral(neutral, &wb_temp, &wb_tint);
-            wb_controls_fitted = 1;
+            mlv_dng_fit_wb_cached(video, seq, neutral, &wb_temp, &wb_tint);
         }
-        else if (fitWbMode >= 2)
+        else
         {
-            mlv_dng_get_cached_frame0_wb_controls(video, seq, &temp0, &tint0);
             wb_temp = temp0;
             wb_tint = tint0;
-            wb_controls_fitted = 1;
         }
+        wb_controls_fitted = 1;
     }
 
     out->valid = 1;

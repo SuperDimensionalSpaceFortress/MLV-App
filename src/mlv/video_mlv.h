@@ -72,6 +72,11 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
                         uint64_t frameIndex,
                         mlv_dng_frame_grade_t * out);
 
+/* Read-only cache statistics for the per-sequence DNG AsShotNeutral WB fit cache. */
+void getMlvDngWbFitCacheStats(const mlvObject_t * video,
+                              uint64_t * hits,
+                              uint64_t * misses);
+
 /* Shared exposure clamping for reopened CinemaDNG BaselineExposure across CPU
  * render (video_mlv.c) and GPU preview (MainWindow.cpp). Clamps dngBaselineEv
  * in double before narrowing so extreme DNG rationals cannot overflow int, and

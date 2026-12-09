@@ -293,8 +293,10 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     const uint32_t h = getMlvHeight(reopened);
     ASSERT_TRUE(w > 0 && h > 0);
 
-    // r12 #2: verify getMlvDngFrameGradeEx skips the 161k-candidate WB fit when fitWbMode=0 (DNG re-export)
-    // and when fitWbMode=1 on a frame matching frame 0's WB, while caching frame-0 WB once when WB differs.
+    // r12/r13 #2: verify getMlvDngFrameGradeEx skips the 161k-candidate WB fit when fitWbMode=0 (DNG re-export)
+    // and when fitWbMode=1 on a frame matching frame 0's WB, while caching frame-0 AND every differing frame's WB.
+    uint64_t cacheHits = 0;
+    uint64_t cacheMisses = 0;
     mlv_dng_frame_grade_t rawOnlyGrade{};
     ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, exportCount - 1u, 0, &rawOnlyGrade));
     ASSERT_EQ(0, rawOnlyGrade.wb_controls_fitted);
@@ -305,12 +307,30 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, 0, 1, &f0FastGrade));
     ASSERT_EQ(0, f0FastGrade.wb_controls_fitted);
     ASSERT_EQ(0, f0FastGrade.wb_differs_from_frame0);
+    getMlvDngWbFitCacheStats(reopened, &cacheHits, &cacheMisses);
+    ASSERT_EQ(static_cast<uint64_t>(0), cacheHits);
+    ASSERT_EQ(static_cast<uint64_t>(0), cacheMisses);
 
     mlv_dng_frame_grade_t lastFastGrade{};
     ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, exportCount - 1u, 1, &lastFastGrade));
     ASSERT_EQ(1, lastFastGrade.wb_controls_fitted);
     ASSERT_EQ(1, lastFastGrade.wb_differs_from_frame0);
     ASSERT_TRUE(lastFastGrade.wb_temperature > lastFastGrade.frame0_wb_temperature + 800);
+    uint64_t hitsAfterFirst = 0;
+    uint64_t missesAfterFirst = 0;
+    getMlvDngWbFitCacheStats(reopened, &hitsAfterFirst, &missesAfterFirst);
+    ASSERT_EQ(static_cast<uint64_t>(2), missesAfterFirst);
+
+    // Second query for the same differing frame must hit the per-sequence WB fit cache (zero new misses!).
+    mlv_dng_frame_grade_t lastFastGradeRepeat{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, exportCount - 1u, 1, &lastFastGradeRepeat));
+    ASSERT_EQ(lastFastGrade.wb_temperature, lastFastGradeRepeat.wb_temperature);
+    ASSERT_EQ(lastFastGrade.wb_tint, lastFastGradeRepeat.wb_tint);
+    uint64_t hitsAfterRepeat = 0;
+    uint64_t missesAfterRepeat = 0;
+    getMlvDngWbFitCacheStats(reopened, &hitsAfterRepeat, &missesAfterRepeat);
+    ASSERT_EQ(missesAfterFirst, missesAfterRepeat);
+    ASSERT_TRUE(hitsAfterRepeat > hitsAfterFirst);
 
     // r8/r9 #2: verify absolute per-frame BaselineExposure (+1.0 EV on frame 0, +2.5 EV on last)
     // and AsShotNeutral are recovered on reopen (not dropped to 0 / frame 0).
@@ -532,57 +552,59 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
         QFile srcDng(QDir(seqDir).filePath(dngFiles.first()));
         ASSERT_TRUE(srcDng.open(QIODevice::ReadOnly));
         QByteArray bytes = srcDng.readAll();
-        ASSERT_TRUE(bytes.size() > 64);
+        const size_t totalBytes = static_cast<size_t>(bytes.size());
+        ASSERT_TRUE(totalBytes > 64u);
 
-        auto readLe16 = [&](int off) -> uint16_t {
-            return static_cast<uint16_t>(static_cast<uint8_t>(bytes[off]))
-                 | (static_cast<uint16_t>(static_cast<uint8_t>(bytes[off + 1])) << 8);
+        auto readLe16 = [&](size_t off) -> uint16_t {
+            return static_cast<uint16_t>(static_cast<uint8_t>(bytes[static_cast<int>(off)]))
+                 | (static_cast<uint16_t>(static_cast<uint8_t>(bytes[static_cast<int>(off + 1u)])) << 8);
         };
-        auto readLe32 = [&](int off) -> uint32_t {
-            return static_cast<uint32_t>(static_cast<uint8_t>(bytes[off]))
-                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 1])) << 8)
-                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 2])) << 16)
-                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 3])) << 24);
+        auto readLe32 = [&](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<int>(off)]))
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<int>(off + 1u)])) << 8)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<int>(off + 2u)])) << 16)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<int>(off + 3u)])) << 24);
         };
-        auto writeLe32 = [&](int off, uint32_t val) {
-            bytes[off + 0] = static_cast<char>(val & 0xffu);
-            bytes[off + 1] = static_cast<char>((val >> 8) & 0xffu);
-            bytes[off + 2] = static_cast<char>((val >> 16) & 0xffu);
-            bytes[off + 3] = static_cast<char>((val >> 24) & 0xffu);
+        auto writeLe32 = [&](size_t off, uint32_t val) {
+            bytes[static_cast<int>(off + 0u)] = static_cast<char>(val & 0xffu);
+            bytes[static_cast<int>(off + 1u)] = static_cast<char>((val >> 8) & 0xffu);
+            bytes[static_cast<int>(off + 2u)] = static_cast<char>((val >> 16) & 0xffu);
+            bytes[static_cast<int>(off + 3u)] = static_cast<char>((val >> 24) & 0xffu);
         };
 
-        const int ifdOffset = static_cast<int>(readLe32(4));
-        ASSERT_TRUE(ifdOffset >= 8 && ifdOffset + 2 <= bytes.size());
-        const int entryCount = static_cast<int>(readLe16(ifdOffset));
-        ASSERT_TRUE(entryCount >= 0 && ifdOffset + 2 + entryCount * 12 <= bytes.size());
+        const size_t ifdOffset = static_cast<size_t>(readLe32(4u));
+        ASSERT_TRUE(ifdOffset >= 8u && ifdOffset <= totalBytes && 2u <= totalBytes - ifdOffset);
+        const size_t entryCount = static_cast<size_t>(readLe16(ifdOffset));
+        const size_t entriesStart = ifdOffset + 2u;
+        ASSERT_TRUE(entryCount <= (totalBytes - entriesStart) / 12u);
         bool patchedNeutral = false;
         bool patchedBaseExp = false;
         bool patchedBaseExpOff = false;
-        for (int e = 0; e < entryCount; ++e)
+        for (size_t e = 0; e < entryCount; ++e)
         {
-            const int entryOff = ifdOffset + 2 + e * 12;
+            const size_t entryOff = entriesStart + e * 12u;
             const uint16_t tag = readLe16(entryOff);
-            const int valOff = static_cast<int>(readLe32(entryOff + 8));
-            if (tag == 50728 && valOff + 24 <= bytes.size()) // AsShotNeutral
+            const size_t valOff = static_cast<size_t>(readLe32(entryOff + 8u));
+            if (tag == 50728 && valOff <= totalBytes && 24u <= totalBytes - valOff) // AsShotNeutral
             {
-                writeLe32(valOff + 0, 1u);
-                writeLe32(valOff + 4, 2048u);
-                writeLe32(valOff + 8, 1u);
-                writeLe32(valOff + 12, 1u);
-                writeLe32(valOff + 16, 1u);
-                writeLe32(valOff + 20, 1u);
+                writeLe32(valOff + 0u, 1u);
+                writeLe32(valOff + 4u, 2048u);
+                writeLe32(valOff + 8u, 1u);
+                writeLe32(valOff + 12u, 1u);
+                writeLe32(valOff + 16u, 1u);
+                writeLe32(valOff + 20u, 1u);
                 patchedNeutral = true;
             }
-            else if (tag == 50730 && valOff + 8 <= bytes.size()) // BaselineExposure
+            else if (tag == 50730 && valOff <= totalBytes && 8u <= totalBytes - valOff) // BaselineExposure
             {
-                writeLe32(valOff + 0, 1u);
-                writeLe32(valOff + 4, 50000u);
+                writeLe32(valOff + 0u, 1u);
+                writeLe32(valOff + 4u, 50000u);
                 patchedBaseExp = true;
             }
-            else if (tag == 51109 && valOff + 8 <= bytes.size()) // BaselineExposureOffset
+            else if (tag == 51109 && valOff <= totalBytes && 8u <= totalBytes - valOff) // BaselineExposureOffset
             {
-                writeLe32(valOff + 0, 1u);
-                writeLe32(valOff + 4, 50001u);
+                writeLe32(valOff + 0u, 1u);
+                writeLe32(valOff + 4u, 50001u);
                 patchedBaseExpOff = true;
             }
         }
@@ -610,6 +632,104 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     std::vector<uint16_t> edgeBayer(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
     ASSERT_EQ(0, getMlvRawFrameUint16(edgeReopened, 0, edgeBayer.data()));
     freeMlvObject(edgeReopened);
+
+    // r13 #1: Tagged frame 0 (AsShotNeutral present) -> untagged frame 1 (AsShotNeutral omitted):
+    // frame 1's effective neutral is unity {1.0, 1.0, 1.0} and MUST be fitted in both mode 1 and mode 2,
+    // matching rendered output and re-exported DNG unity AsShotNeutral.
+    const QString mixedTagFolder = QDir(tempDir.path()).filePath(QStringLiteral("tagged_f0_untagged_f1"));
+    ASSERT_TRUE(QDir().mkpath(mixedTagFolder));
+    {
+        QFile srcDng(QDir(seqDir).filePath(dngFiles.first()));
+        ASSERT_TRUE(srcDng.open(QIODevice::ReadOnly));
+        const QByteArray frame0Bytes = srcDng.readAll();
+        QByteArray frame1Bytes = frame0Bytes;
+        const size_t totalBytes = static_cast<size_t>(frame1Bytes.size());
+        ASSERT_TRUE(totalBytes > 64u);
+        auto readLe16 = [&](const QByteArray &buf, size_t off) -> uint16_t {
+            return static_cast<uint16_t>(static_cast<uint8_t>(buf[static_cast<int>(off)]))
+                 | (static_cast<uint16_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 1u)])) << 8);
+        };
+        auto readLe32 = [&](const QByteArray &buf, size_t off) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off)]))
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 1u)])) << 8)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 2u)])) << 16)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 3u)])) << 24);
+        };
+        const size_t ifdOffset = static_cast<size_t>(readLe32(frame1Bytes, 4u));
+        ASSERT_TRUE(ifdOffset >= 8u && ifdOffset <= totalBytes && 2u <= totalBytes - ifdOffset);
+        const size_t entryCount = static_cast<size_t>(readLe16(frame1Bytes, ifdOffset));
+        const size_t entriesStart = ifdOffset + 2u;
+        ASSERT_TRUE(entryCount <= (totalBytes - entriesStart) / 12u);
+        bool strippedNeutralTag = false;
+        for (size_t e = 0; e < entryCount; ++e)
+        {
+            const size_t entryOff = entriesStart + e * 12u;
+            if (readLe16(frame1Bytes, entryOff) == 50728)
+            {
+                // Rewrite tag code to an unknown private tag (65000) so frame 1 omits AsShotNeutral cleanly.
+                frame1Bytes[static_cast<int>(entryOff + 0u)] = static_cast<char>(65000u & 0xffu);
+                frame1Bytes[static_cast<int>(entryOff + 1u)] = static_cast<char>((65000u >> 8) & 0xffu);
+                strippedNeutralTag = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(strippedNeutralTag);
+
+        QFile f0Out(QDir(mixedTagFolder).filePath(QStringLiteral("mix_000000.dng")));
+        ASSERT_TRUE(f0Out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(frame0Bytes.size(), f0Out.write(frame0Bytes));
+        QFile f1Out(QDir(mixedTagFolder).filePath(QStringLiteral("mix_000001.dng")));
+        ASSERT_TRUE(f1Out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(frame1Bytes.size(), f1Out.write(frame1Bytes));
+    }
+
+    mlvObject_t *mixedSeq = initMlvObject();
+    ASSERT_TRUE(mixedSeq != nullptr);
+    disableMlvCaching(mixedSeq);
+    setMlvCpuCores(mixedSeq, 1);
+    char mixedErr[256] = { 0 };
+    QByteArray mixedFolderBytes = mixedTagFolder.toLocal8Bit();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(mixedSeq, mixedFolderBytes.data(), MLV_OPEN_FULL, mixedErr));
+    ASSERT_EQ(2u, getMlvFrames(mixedSeq));
+    processingObject_t *mixedProc = initProcessingObject();
+    ASSERT_TRUE(mixedProc != nullptr);
+    setMlvProcessing(mixedSeq, mixedProc);
+
+    mlv_dng_frame_grade_t g1Mode1{};
+    mlv_dng_frame_grade_t g1Mode2{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(mixedSeq, 1, 1, &g1Mode1));
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(mixedSeq, 1, 2, &g1Mode2));
+    ASSERT_EQ(0, g1Mode1.has_as_shot_neutral);
+    ASSERT_EQ(1, g1Mode1.wb_differs_from_frame0);
+    ASSERT_EQ(1, g1Mode1.wb_controls_fitted);
+    ASSERT_EQ(1, g1Mode2.wb_controls_fitted);
+    ASSERT_EQ(g1Mode1.wb_temperature, g1Mode2.wb_temperature);
+    ASSERT_EQ(g1Mode1.wb_tint, g1Mode2.wb_tint);
+    ASSERT_TRUE(g1Mode1.wb_temperature != g1Mode1.frame0_wb_temperature
+             || g1Mode1.wb_tint != g1Mode1.frame0_wb_tint);
+
+    // Re-exporting mixedSeq must preserve frame 0's AsShotNeutral and write unity AsShotNeutral on frame 1.
+    const QString mixedReOut = QDir(tempDir.path()).filePath(QStringLiteral("mixed_reexport"));
+    const ProcessResult mixedReRes = CdngSequenceExport::exportCdngSequence(
+        mixedSeq, mixedReOut, QStringLiteral("mix_re"), CODEC_CDNG_LOSSLESS, CODEC_CNDG_DEFAULT,
+        1, 2, 1.0, 1.0, false, false, nullptr, false, 0);
+    ASSERT_TRUE(mixedReRes.success);
+    const QString mixedReSeq = QDir(mixedReOut).filePath(QStringLiteral("mix_re"));
+    QStringList mixedReDngs = QDir(mixedReSeq).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, mixedReDngs.size());
+    dng_frame_info_t mixRe0{};
+    dng_frame_info_t mixRe1{};
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(mixedReSeq).filePath(mixedReDngs[0]).toLocal8Bit().constData(), &mixRe0));
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(mixedReSeq).filePath(mixedReDngs[1]).toLocal8Bit().constData(), &mixRe1));
+    ASSERT_EQ(0, std::memcmp(info0.as_shot_neutral, mixRe0.as_shot_neutral, sizeof(info0.as_shot_neutral)));
+    ASSERT_TRUE(mixRe1.has_as_shot_neutral);
+    // Unity AsShotNeutral: R/G/B rationals all equal 1.0 (1024/1024).
+    ASSERT_EQ(mixRe1.as_shot_neutral[0], mixRe1.as_shot_neutral[1]);
+    ASSERT_EQ(mixRe1.as_shot_neutral[2], mixRe1.as_shot_neutral[3]);
+    ASSERT_EQ(mixRe1.as_shot_neutral[4], mixRe1.as_shot_neutral[5]);
+
+    freeMlvObject(mixedSeq);
+    processingFreeClone(mixedProc);
 
     freeMlvObject(reopened);
     processingFreeClone(reopenProc);

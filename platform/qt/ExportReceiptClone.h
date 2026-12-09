@@ -99,6 +99,49 @@ inline QString serializedDynamicKeyframesForSetReceipt( bool lookAssistChecked,
     return QString();
 }
 
+/*! LOOK-ASSIST-DYNAMIC-1 (r12/r13): resolves a playback lookahead frame's preview
+ *  processing config so a future un-overridden base-grade frame never inherits the
+ *  current frame's dynamic/DNG override config (both GPU and CPU preview modes). */
+template <typename ConfigT, typename BuildDynamicFn, typename BuildBaseFn>
+inline void applyDynamicLookaheadPreviewConfig( bool renderThreadUsingGpuPreviewProcessing,
+                                                bool renderThreadUsingCpuPreviewProcessing,
+                                                bool baseFrameOverrideActive,
+                                                bool lookaheadOverrideActive,
+                                                ConfigT *lookaheadGpuPreviewConfig,
+                                                ConfigT *lookaheadGpuPresentationPreviewConfig,
+                                                BuildDynamicFn &&buildDynamicConfig,
+                                                BuildBaseFn &&buildBaseConfig )
+{
+    if( !renderThreadUsingGpuPreviewProcessing && !renderThreadUsingCpuPreviewProcessing )
+    {
+        return;
+    }
+    if( lookaheadOverrideActive )
+    {
+        const ConfigT dynCfg = buildDynamicConfig();
+        if( lookaheadGpuPreviewConfig )
+        {
+            *lookaheadGpuPreviewConfig = dynCfg;
+        }
+        if( renderThreadUsingGpuPreviewProcessing && lookaheadGpuPresentationPreviewConfig )
+        {
+            *lookaheadGpuPresentationPreviewConfig = dynCfg;
+        }
+    }
+    else if( baseFrameOverrideActive )
+    {
+        const ConfigT baseCfg = buildBaseConfig();
+        if( lookaheadGpuPreviewConfig )
+        {
+            *lookaheadGpuPreviewConfig = baseCfg;
+        }
+        if( renderThreadUsingGpuPreviewProcessing && lookaheadGpuPresentationPreviewConfig )
+        {
+            *lookaheadGpuPresentationPreviewConfig = baseCfg;
+        }
+    }
+}
+
 /*! Manual exposure/WB trim delta accumulated while Dynamic Look Assist sampling is
  *  still in flight, so queuing export before the curve lands never drops user trims. */
 struct DynamicPendingTrimDelta

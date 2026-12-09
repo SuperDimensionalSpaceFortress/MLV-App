@@ -659,8 +659,56 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     const int ifCheckedPos = enableHead.indexOf(QStringLiteral("if( checked )"));
     ASSERT_TRUE(clearCurvePos >= 0 && clearReceiptKfPos >= 0 && ifCheckedPos > clearReceiptKfPos && ifCheckedPos > clearCurvePos);
 
-    // r12 #1: lookahead must restore base GpuPreviewProcessingConfig when current frame had an active
-    // dynamic/DNG override and a future lookahead frame uses the un-overridden base grade.
-    ASSERT_TRUE(mwSource.contains(QStringLiteral("else if( baseContext.dynamicLookOverride.active )")));
-    ASSERT_TRUE(mwSource.contains(QStringLiteral("gpuPreviewProcessingConfigForCurrentSettings( nullptr )")));
+    // r12/r13 #4: exercise applyDynamicLookaheadPreviewConfig directly for both GPU and CPU preview modes,
+    // verifying an active current frame followed by an inactive lookahead frame restores baseCfg on both fields.
+    struct FakePreviewConfig { int expTag = 0; };
+    const FakePreviewConfig baseCfg{ 10 };
+    const FakePreviewConfig currentOverriddenCfg{ 250 };
+    const FakePreviewConfig futureDynCfg{ 180 };
+
+    // GPU preview mode: current active -> future inactive restores BOTH gpuPreviewProcessingConfig and gpuPresentationOptions.previewProcessing.
+    FakePreviewConfig gpuCfg = currentOverriddenCfg;
+    FakePreviewConfig gpuPresCfg = currentOverriddenCfg;
+    int dynBuilds = 0;
+    int baseBuilds = 0;
+    export_receipt::applyDynamicLookaheadPreviewConfig(
+        true, false, true, false, &gpuCfg, &gpuPresCfg,
+        [&]() { ++dynBuilds; return futureDynCfg; },
+        [&]() { ++baseBuilds; return baseCfg; });
+    ASSERT_EQ(0, dynBuilds);
+    ASSERT_EQ(1, baseBuilds);
+    ASSERT_EQ(baseCfg.expTag, gpuCfg.expTag);
+    ASSERT_EQ(baseCfg.expTag, gpuPresCfg.expTag);
+
+    // CPU preview mode: current active -> future inactive restores gpuPreviewProcessingConfig (leaving gpuPresCfg untouched).
+    FakePreviewConfig cpuCfg = currentOverriddenCfg;
+    FakePreviewConfig cpuPresCfg = currentOverriddenCfg;
+    export_receipt::applyDynamicLookaheadPreviewConfig(
+        false, true, true, false, &cpuCfg, &cpuPresCfg,
+        [&]() { ++dynBuilds; return futureDynCfg; },
+        [&]() { ++baseBuilds; return baseCfg; });
+    ASSERT_EQ(0, dynBuilds);
+    ASSERT_EQ(2, baseBuilds);
+    ASSERT_EQ(baseCfg.expTag, cpuCfg.expTag);
+    ASSERT_EQ(currentOverriddenCfg.expTag, cpuPresCfg.expTag);
+
+    // GPU preview mode: future active updates BOTH fields to futureDynCfg.
+    export_receipt::applyDynamicLookaheadPreviewConfig(
+        true, false, true, true, &gpuCfg, &gpuPresCfg,
+        [&]() { ++dynBuilds; return futureDynCfg; },
+        [&]() { ++baseBuilds; return baseCfg; });
+    ASSERT_EQ(1, dynBuilds);
+    ASSERT_EQ(2, baseBuilds);
+    ASSERT_EQ(futureDynCfg.expTag, gpuCfg.expTag);
+    ASSERT_EQ(futureDynCfg.expTag, gpuPresCfg.expTag);
+
+    // Both inactive: neither builder runs.
+    export_receipt::applyDynamicLookaheadPreviewConfig(
+        true, false, false, false, &gpuCfg, &gpuPresCfg,
+        [&]() { ++dynBuilds; return futureDynCfg; },
+        [&]() { ++baseBuilds; return baseCfg; });
+    ASSERT_EQ(1, dynBuilds);
+    ASSERT_EQ(2, baseBuilds);
+
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::applyDynamicLookaheadPreviewConfig(")));
 }
