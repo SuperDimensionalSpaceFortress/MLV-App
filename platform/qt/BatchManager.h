@@ -31,6 +31,7 @@
 #include <QString>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 
 class QThread;
@@ -85,12 +86,25 @@ public:
     bool queueRunning() const { return m_queueRunning; }
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
 
-    /* Pure classifier for Windows GetDriveTypeW values (accepts fixed/removable/ramdisk; rejects
-     * DRIVE_REMOTE, DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, DRIVE_CDROM). Public for deterministic unit tests. */
+    /* Pure classifiers for local vs network filesystems (public for deterministic unit tests). */
     static bool isLocalWindowsDriveType( unsigned int driveType );
+    static bool isLocalPosixFilesystemType( const QByteArray &fsType );
     /* True when path is on a local non-network filesystem (rejects UNC // and \\ paths on all platforms,
-     * and on Windows mapped network drives DRIVE_REMOTE / DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR). */
+     * Windows DRIVE_REMOTE / DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR, and POSIX network filesystems via QStorageInfo). */
     static bool isLocalNonNetworkPath( const QString &path );
+
+    /* Cached GPU gate snapshot read by GUI callers (BatchPanel) without touching disk, hashing binaries,
+     * or invoking nvidia-smi on the UI thread. */
+    struct GpuGateSnapshot
+    {
+        bool ready = false;
+        bool allowed = false;
+        QString reason;
+        bool hasProof = false;
+        QString proofDate;
+        qint64 filesCompared = 0;
+        qint64 gpuFramesTotal = 0;
+    };
 
     /* GPU export gate (IN-APP-BATCH-GPU-EXPORT-GATE-1). */
     QString gpuProofPath() const;
@@ -102,6 +116,10 @@ public:
     void setGpuHardwareProbeForTest( const QString &gpuName, const QString &driverVersion,
                                      const QString &gpuUuid = QStringLiteral("GPU-00000000-0000-0000-0000-000000000001") );
     void setGpuProofScratchParentForTest( const QString &dir ) { m_scratchParentForTest = dir; }
+    void setGpuProofSetupDoneHookForTest( std::function<void()> hook ) { m_setupDoneHookForTest = std::move( hook ); }
+    /* Non-blocking cached gate snapshot for GUI widgets; refresh asynchronously via refreshGpuGateAsync(). */
+    GpuGateSnapshot cachedGpuGateSnapshot() const;
+    void refreshGpuGateAsync();
     /* True only while the latest proof passed for exactly gpuIdentity(); *why says what is missing. */
     bool gpuExportAllowed( QString *why = nullptr, bool forceHardwareProbe = false );
     /* The latest proof (passed or not), if one was recorded. */
@@ -197,6 +215,10 @@ private:
     static void cleanupExclusiveProofRunDir( const QString &base, const QString &runRoot,
                                              std::unique_ptr<ProofRunPin> pin,
                                              bool createdScratchParent, QString *refusedOut );
+    static void cleanupExclusiveProofRunDirAsync( const QString &base, const QString &runRoot,
+                                                  std::unique_ptr<ProofRunPin> pin,
+                                                  bool createdScratchParent );
+    void updateGateSnapshotFromState( const GpuExportIdentity &id, bool hasProof, const GpuExportProof &proof );
     bool persist( QString *error = nullptr );
     /* r4 B1: save queue.json without emitting persistFailed; *message gets the warning text on failure. A change
      * whose save fails is undone first and only then announced, so no listener sees tentative state. */
@@ -237,9 +259,12 @@ private:
     QString m_testDriverVersion;
     QString m_testGpuUuid;
     QString m_scratchParentForTest;
+    std::function<void()> m_setupDoneHookForTest;
     std::shared_ptr<std::atomic<bool>> m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     QString m_lastVerifyError;
     bool m_lastVerifySaveFailed = false;
+    GpuGateSnapshot m_gateSnapshot;
+    QThread *m_gateRefreshThread = nullptr;
     ProofRun m_proofRun;
 };
 

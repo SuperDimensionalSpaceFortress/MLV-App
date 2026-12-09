@@ -19,6 +19,7 @@
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D /* ProcThreadAttributeValue( 13, FALSE, TRUE, FALSE ), Windows 10 */
 #endif
 #else
+#include <cerrno>
 #include <signal.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -106,8 +107,20 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
                                || process->waitForFinished( waitMs );
         for( int i = 0; i < polls && treeAlive( child ); ++i ) QThread::msleep( 10 );
         const bool treeGone = !treeAlive( child );
-        if( !procFinished || !treeGone ) allExited = false;
         closeTree( child );
+        if( !procFinished || !treeGone )
+        {
+            allExited = false;
+            if( !procFinished && process->state() != QProcess::NotRunning )
+            {
+                /* ~QProcess() calls kill()+waitForFinished(-1), which would hang shutdown unboundedly
+                 * on a wedged child. Detach it so it self-deletes if it exits later. */
+                process->setParent( nullptr );
+                connect( process, QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished ),
+                         process, &QObject::deleteLater );
+                continue;
+            }
+        }
         delete process;
     }
     m_children.clear();
@@ -132,10 +145,14 @@ bool BatchWorkerPool::treeAlive( const Child &child )
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
     ZeroMemory( &info, sizeof( info ) );
     if( !QueryInformationJobObject( static_cast<HANDLE>( child.job ), JobObjectBasicAccountingInformation,
-                                    &info, sizeof( info ), nullptr ) ) return false;
+                                    &info, sizeof( info ), nullptr ) )
+        return true; /* fail closed: cannot confirm process tree exited */
     return info.ActiveProcesses > 0;
 #else
-    return child.pid > 1 && ::kill( -child.pid, 0 ) == 0;
+    if( child.pid <= 1 ) return false;
+    if( ::kill( -child.pid, 0 ) == 0 ) return true;
+    /* Only ESRCH confirms the process group is gone; EPERM or other errors fail closed as still alive. */
+    return errno != ESRCH;
 #endif
 }
 

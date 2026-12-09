@@ -880,6 +880,14 @@ TEST(GpuExportProof, RoundTripFilenameBytesAndLocalNonNetworkPathChecks)
     ASSERT_TRUE(!BatchManager::isLocalWindowsDriveType(1u)); /* DRIVE_NO_ROOT_DIR */
     ASSERT_TRUE(!BatchManager::isLocalWindowsDriveType(5u)); /* DRIVE_CDROM */
 
+    /* Deterministic POSIX network-filesystem classification (works on all platforms). */
+    for( const char *localFs : { "ext4", "xfs", "btrfs", "apfs", "hfs", "tmpfs", "zfs", "overlay" } )
+        ASSERT_TRUE(BatchManager::isLocalPosixFilesystemType(QByteArray(localFs)));
+    for( const char *netFs : { "", "nfs", "nfs4", "NFS4", "cifs", "smbfs", "smb", "afpfs",
+                               "webdav", "davfs", "fuse.sshfs", "fuse.rclone", "glusterfs",
+                               "ceph", "9p", "autofs" } )
+        ASSERT_TRUE(!BatchManager::isLocalPosixFilesystemType(QByteArray(netFs)));
+
     /* Local temp dir is accepted; UNC paths (// and \\ on all platforms) and unmounted drives are rejected. */
     QTemporaryDir localDir;
     ASSERT_TRUE(localDir.isValid());
@@ -1481,25 +1489,63 @@ TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclus
         ASSERT_TRUE(!QFileInfo::exists(scratchBase));
     }
 
-    /* Destroying BatchManager immediately after verifyGpuExport() (before queued finished slot runs)
-     * must clean up any unclaimed SetupResult runDir via RAII destructor without orphaning scratch! */
+    /* Destroying BatchManager AFTER setup worker completes (ok=true, runDirPin held) WITHOUT pumping
+     * the event loop guarantees SetupResult is destroyed unclaimed on the GUI thread and offloads
+     * cleanup off-thread without orphaning scratch! */
     {
         QTemporaryDir unclaimedStore;
         QTemporaryDir unclaimedScratch;
         ASSERT_TRUE(unclaimedStore.isValid() && unclaimedScratch.isValid());
         const QString scratchBase = QDir(unclaimedScratch.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"));
+        std::atomic<bool> setupWorkerDone{ false };
         {
             BatchManager um(unclaimedStore.path());
             um.setGpuIdentityForTest(identity());
             um.setGpuProofScratchParentForTest(unclaimedScratch.path());
+            um.setGpuProofSetupDoneHookForTest([&setupWorkerDone]() {
+                setupWorkerDone.store(true, std::memory_order_release);
+            });
             QString umErr;
             ASSERT_TRUE(um.loadQueue(&umErr));
             ASSERT_TRUE(um.addJob(cdngTestJob(QStringLiteral("j_unclaimed"), outDir.path()), 2, &umErr, false));
             ASSERT_TRUE(um.verifyGpuExport(QStringLiteral("j_unclaimed"), &umErr));
-            /* Wait briefly so the setup worker thread can finish before ~BatchManager() disconnects the queued slot. */
-            QThread::msleep(50);
-            /* ~BatchManager() runs here WITHOUT pumping the event loop! */
+            /* Deterministic barrier: wait for setup worker to set res->ok=true WITHOUT pumping Qt events. */
+            QElapsedTimer t;
+            t.start();
+            while( !setupWorkerDone.load(std::memory_order_acquire) && t.elapsed() < 5000 )
+                QThread::yieldCurrentThread();
+            ASSERT_TRUE(setupWorkerDone.load(std::memory_order_acquire));
+            ASSERT_TRUE(QFileInfo::exists(scratchBase));
+            /* ~BatchManager() runs here WITHOUT pumping the event loop -> SetupResult destroyed unclaimed! */
         }
-        ASSERT_TRUE(!QFileInfo::exists(scratchBase));
+        /* Off-thread cleanup removes runDir and created .mlvapp-gpu-proof cleanly. */
+        ASSERT_TRUE(waitUntil([&]() { return !QFileInfo::exists(scratchBase); }));
+    }
+
+    /* Async cached gate snapshot refreshes off-thread and never requires GUI-thread hashing or nvidia-smi. */
+    {
+        QTemporaryDir snapStore;
+        ASSERT_TRUE(snapStore.isValid());
+        BatchManager sm(snapStore.path());
+        sm.setGpuIdentityForTest(identity());
+        QString smErr;
+        ASSERT_TRUE(sm.loadQueue(&smErr));
+        ASSERT_TRUE(passingProof().save(sm.gpuProofPath(), &smErr));
+
+        const BatchManager::GpuGateSnapshot initial = sm.cachedGpuGateSnapshot();
+        ASSERT_TRUE(!initial.ready);
+        ASSERT_TRUE(!initial.allowed);
+
+        bool refreshed = false;
+        QObject::connect(&sm, &BatchManager::gpuProofChanged, [&]() { refreshed = true; });
+        sm.refreshGpuGateAsync();
+        ASSERT_TRUE(waitUntil([&]() { return refreshed; }));
+
+        const BatchManager::GpuGateSnapshot after = sm.cachedGpuGateSnapshot();
+        ASSERT_TRUE(after.ready);
+        ASSERT_TRUE(after.allowed);
+        ASSERT_TRUE(after.hasProof);
+        ASSERT_EQ(24, static_cast<int>(after.filesCompared));
+        ASSERT_EQ(24, static_cast<int>(after.gpuFramesTotal));
     }
 }

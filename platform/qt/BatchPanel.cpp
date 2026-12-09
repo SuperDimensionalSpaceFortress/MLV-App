@@ -210,11 +210,12 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
 
     rebuildRows();
     updateGpuGate();
+    m_manager->refreshGpuGateAsync();
 }
 
 bool BatchPanel::gpuExportChecked() const
 {
-    return m_gpu->isEnabled() && m_gpu->isChecked() && m_manager->gpuExportAllowed();
+    return m_gpu->isEnabled() && m_gpu->isChecked() && m_manager->cachedGpuGateSnapshot().allowed;
 }
 
 void BatchPanel::updateGpuGate()
@@ -226,28 +227,28 @@ void BatchPanel::updateGpuGate()
                                      : ( verifying ? tr( "Cancel verification" ) : tr( "Verify GPU export" ) ) );
     if( verifying )
     {
-        /* Skip synchronous gpuExportAllowed()/nvidia-smi/binary hashing while verification is running
-         * so the GUI thread never stalls during setup or stage transitions; gpuProofStatus() drives m_gpuStatus. */
+        /* Keep UI strictly non-blocking while verification runs; gpuProofStatus() drives m_gpuStatus. */
         m_gpu->setEnabled( false );
         return;
     }
-    QString why;
-    const bool allowed = m_manager->gpuExportAllowed( &why );
+    /* Read ONLY the off-thread cached gate snapshot: zero binary hashing, disk reads, or nvidia-smi
+     * calls ever execute on the GUI thread during gpuProofChanged / queueChanged / verifyGpuExport. */
+    const BatchManager::GpuGateSnapshot snap = m_manager->cachedGpuGateSnapshot();
+    const bool allowed = snap.allowed;
     m_gpu->setEnabled( allowed );
     m_gpu->setToolTip( allowed ? tr( "Dual ISO reconstruction runs on the GPU. Verified identical to the CPU export on this machine." )
-                               : tr( "Locked: %1. Use Verify GPU export." ).arg( why ) );
+                               : tr( "Locked: %1. Use Verify GPU export." ).arg( snap.reason ) );
     const QString lastErr = m_manager->lastGpuVerificationError();
     if( !lastErr.isEmpty() )
     {
         m_gpuStatus->setText( lastErr );
         return;
     }
-    GpuExportProof proof;
-    if( allowed && m_manager->latestGpuProof( &proof ) )
+    if( allowed && snap.hasProof )
         m_gpuStatus->setText( tr( "GPU verified %1: %2 files identical to the CPU export (%3 frames from the GPU)." )
-                              .arg( proof.createdUtc.left( 10 ) ).arg( proof.filesCompared ).arg( proof.gpuFramesTotal() ) );
+                              .arg( snap.proofDate ).arg( snap.filesCompared ).arg( snap.gpuFramesTotal ) );
     else
-        m_gpuStatus->setText( tr( "GPU locked: %1." ).arg( why ) );
+        m_gpuStatus->setText( tr( "GPU locked: %1." ).arg( snap.reason ) );
 }
 
 void BatchPanel::verifyGpuExport()

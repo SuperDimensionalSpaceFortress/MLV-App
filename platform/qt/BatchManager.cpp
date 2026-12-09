@@ -15,6 +15,7 @@
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStorageInfo>
 #include <QThread>
 #include <QUuid>
 
@@ -373,6 +374,21 @@ bool BatchManager::isLocalWindowsDriveType( unsigned int driveType )
         || driveType == 6u /* DRIVE_RAMDISK */;
 }
 
+bool BatchManager::isLocalPosixFilesystemType( const QByteArray &fsType )
+{
+    const QByteArray lower = fsType.trimmed().toLower();
+    if( lower.isEmpty() ) return false; /* fail closed when filesystem type cannot be identified */
+    static const char *const kNetworkFs[] = {
+        "nfs", "nfs4", "cifs", "smbfs", "smb", "smb2", "smb3",
+        "afpfs", "webdav", "davfs", "fuse.sshfs", "sshfs",
+        "fuse.rclone", "rclone", "glusterfs", "fuse.glusterfs",
+        "ceph", "fuse.ceph", "9p", "autofs", "ncpfs", "lustre", "gpfs"
+    };
+    for( const char *net : kNetworkFs )
+        if( lower == net ) return false;
+    return true;
+}
+
 bool BatchManager::isLocalNonNetworkPath( const QString &path )
 {
     const QString trimmed = path.trimmed();
@@ -413,7 +429,17 @@ bool BatchManager::isLocalNonNetworkPath( const QString &path )
     }
     return isLocalWindowsDriveType( static_cast<unsigned int>( GetDriveTypeW( rootPtr ) ) );
 #else
-    return true;
+    /* On POSIX, resolve the mount via QStorageInfo and reject network filesystems (nfs/cifs/smb/sshfs/9p/etc.). */
+    QString probe = QDir::cleanPath( QFileInfo( trimmed ).absoluteFilePath() );
+    while( !probe.isEmpty() && !QFileInfo::exists( probe ) )
+    {
+        const QString parent = QFileInfo( probe ).path();
+        if( parent == probe ) break;
+        probe = parent;
+    }
+    const QStorageInfo storage( probe );
+    if( !storage.isValid() ) return false;
+    return isLocalPosixFilesystemType( storage.fileSystemType() );
 #endif
 }
 
@@ -510,6 +536,30 @@ void BatchManager::cleanupExclusiveProofRunDir( const QString &base, const QStri
     if( refusedOut && !refused.isEmpty() ) *refusedOut = refused;
 }
 
+void BatchManager::cleanupExclusiveProofRunDirAsync( const QString &base, const QString &runRoot,
+                                                     std::unique_ptr<ProofRunPin> pin,
+                                                     bool createdScratchParent )
+{
+    if( runRoot.isEmpty() || !pin ) return;
+    /* Never run recursive scratch deletion synchronously on the GUI/main thread: if destroyed unclaimed
+     * on the UI thread, offload to a short-lived self-deleting background thread owning pin exclusively. */
+    QCoreApplication *app = QCoreApplication::instance();
+    const bool onGuiThread = app && QThread::currentThread() == app->thread();
+    if( !onGuiThread )
+    {
+        cleanupExclusiveProofRunDir( base, runRoot, std::move( pin ), createdScratchParent, nullptr );
+        return;
+    }
+    struct DetachedCleanup { std::unique_ptr<ProofRunPin> pin; };
+    auto state = std::make_shared<DetachedCleanup>();
+    state->pin = std::move( pin );
+    QThread *t = QThread::create( [base, runRoot, createdScratchParent, state]() {
+        cleanupExclusiveProofRunDir( base, runRoot, std::move( state->pin ), createdScratchParent, nullptr );
+    } );
+    QObject::connect( t, &QThread::finished, t, &QObject::deleteLater );
+    t->start();
+}
+
 BatchManager::~BatchManager()
 {
     if( m_verifyCancelled ) m_verifyCancelled->store( true, std::memory_order_release );
@@ -517,6 +567,14 @@ BatchManager::~BatchManager()
      * process & process tree exited before unlinking our exclusive runDir. */
     m_pool.disconnect( this );
     const bool allChildrenStopped = m_pool.stopAndWaitAll( 3000 );
+    if( m_gateRefreshThread )
+    {
+        QThread *gt = m_gateRefreshThread;
+        m_gateRefreshThread = nullptr;
+        gt->disconnect( this );
+        connect( gt, &QThread::finished, gt, &QObject::deleteLater );
+        if( gt->wait( 3000 ) ) delete gt;
+    }
     if( m_proofRun.workerThread )
     {
         QThread *thread = m_proofRun.workerThread;
@@ -1414,6 +1472,7 @@ void BatchManager::setGpuIdentityForTest( const GpuExportIdentity &identity )
     m_identityKnown = true;
     m_identityOverriddenForTest = true;
     m_gpuHardwareOverriddenForTest = false;
+    m_gateSnapshot.ready = false;
 }
 
 void BatchManager::setGpuHardwareProbeForTest( const QString &gpuName, const QString &driverVersion,
@@ -1425,6 +1484,89 @@ void BatchManager::setGpuHardwareProbeForTest( const QString &gpuName, const QSt
     m_testGpuName = gpuName;
     m_testDriverVersion = driverVersion;
     m_identityKnown = false;
+    m_gateSnapshot.ready = false;
+}
+
+BatchManager::GpuGateSnapshot BatchManager::cachedGpuGateSnapshot() const
+{
+    GpuGateSnapshot snap = m_gateSnapshot;
+    if( m_lastVerifySaveFailed )
+    {
+        snap.ready = true;
+        snap.allowed = false;
+        snap.reason = m_lastVerifyError.isEmpty()
+            ? tr( "the latest GPU verification proof could not be saved" ) : m_lastVerifyError;
+    }
+    else if( !snap.ready )
+    {
+        snap.allowed = false;
+        snap.reason = tr( "checking GPU verification status..." );
+    }
+    return snap;
+}
+
+void BatchManager::updateGateSnapshotFromState( const GpuExportIdentity &id, bool hasProof, const GpuExportProof &proof )
+{
+    m_gateSnapshot = GpuGateSnapshot();
+    m_gateSnapshot.ready = true;
+    m_gateSnapshot.hasProof = hasProof;
+    if( hasProof )
+    {
+        m_gateSnapshot.proofDate = proof.createdUtc.left( 10 );
+        m_gateSnapshot.filesCompared = proof.filesCompared;
+        m_gateSnapshot.gpuFramesTotal = proof.gpuFramesTotal();
+    }
+    if( m_lastVerifySaveFailed )
+    {
+        m_gateSnapshot.allowed = false;
+        m_gateSnapshot.reason = m_lastVerifyError.isEmpty()
+            ? tr( "the latest GPU verification proof could not be saved" ) : m_lastVerifyError;
+    }
+    else if( !hasProof )
+    {
+        m_gateSnapshot.allowed = false;
+        m_gateSnapshot.reason = tr( "GPU export has not been verified on this machine" );
+    }
+    else
+    {
+        QString why;
+        m_gateSnapshot.allowed = proof.validFor( id, &why );
+        m_gateSnapshot.reason = why;
+    }
+}
+
+void BatchManager::refreshGpuGateAsync()
+{
+    if( m_gateRefreshThread || m_proofRun.active ) return;
+    const ProofProbeConfig probeCfg = currentProbeConfig();
+    const QString proofPath = gpuProofPath();
+
+    struct GateRefreshResult
+    {
+        GpuExportIdentity identity;
+        bool hasProof = false;
+        GpuExportProof proof;
+    };
+    auto res = std::make_shared<GateRefreshResult>();
+    QThread *thread = QThread::create( [res, probeCfg, proofPath]() {
+        res->identity = probeGpuIdentityOffThread( probeCfg, nullptr );
+        QString err;
+        res->hasProof = GpuExportProof::load( proofPath, &res->proof, &err );
+    } );
+    m_gateRefreshThread = thread;
+    connect( thread, &QThread::finished, this, [this, res, thread]() {
+        m_gateRefreshThread = nullptr;
+        thread->deleteLater();
+        if( !m_identityOverriddenForTest )
+        {
+            m_identity = res->identity;
+            m_identityKnown = true;
+        }
+        updateGateSnapshotFromState( m_identityOverriddenForTest ? m_identity : res->identity,
+                                     res->hasProof, res->proof );
+        emit gpuProofChanged();
+    } );
+    thread->start();
 }
 
 bool BatchManager::latestGpuProof( GpuExportProof *out )
@@ -1437,17 +1579,29 @@ bool BatchManager::gpuExportAllowed( QString *why, bool forceHardwareProbe )
 {
     if( m_lastVerifySaveFailed )
     {
-        if( why ) *why = m_lastVerifyError.isEmpty()
+        const QString reason = m_lastVerifyError.isEmpty()
             ? tr( "the latest GPU verification proof could not be saved" ) : m_lastVerifyError;
+        if( why ) *why = reason;
+        m_gateSnapshot.ready = true;
+        m_gateSnapshot.allowed = false;
+        m_gateSnapshot.reason = reason;
         return false;
     }
     GpuExportProof proof;
-    if( !latestGpuProof( &proof ) )
+    const bool hasProof = latestGpuProof( &proof );
+    if( !hasProof )
     {
-        if( why ) *why = tr( "GPU export has not been verified on this machine" );
+        const QString reason = tr( "GPU export has not been verified on this machine" );
+        if( why ) *why = reason;
+        updateGateSnapshotFromState( m_identity, false, proof );
         return false;
     }
-    return proof.validFor( gpuIdentity( forceHardwareProbe ), why );
+    const GpuExportIdentity &id = gpuIdentity( forceHardwareProbe );
+    QString reason;
+    const bool ok = proof.validFor( id, &reason );
+    updateGateSnapshotFromState( id, true, proof );
+    if( why ) *why = reason;
+    return ok;
 }
 
 bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
@@ -1526,15 +1680,16 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         ~SetupResult()
         {
             /* If BatchManager was destroyed before the queued finished slot claimed runDirPin,
-             * clean up our exclusive runDir via our held pin so nothing is orphaned. */
+             * offload cleanup off the GUI thread via our held pin so nothing is orphaned or blocked. */
             if( !claimed && runDirPin && !root.isEmpty() )
-                BatchManager::cleanupExclusiveProofRunDir( base, root, std::move( runDirPin ),
-                                                           createdScratchParent, nullptr );
+                BatchManager::cleanupExclusiveProofRunDirAsync( base, root, std::move( runDirPin ),
+                                                                createdScratchParent );
         }
     };
     auto res = std::make_shared<SetupResult>();
+    std::function<void()> setupDoneHook = m_setupDoneHookForTest;
 
-    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, cancelFlag]() {
+    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, cancelFlag, setupDoneHook]() {
         if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
         {
             res->cancelled = true;
@@ -1690,6 +1845,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         res->jobName = names.join( QStringLiteral(", ") );
         res->createdUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODate );
         res->ok = true;
+        if( setupDoneHook ) setupDoneHook();
     } );
 
     m_proofRun.workerThread = thread;
@@ -1823,10 +1979,10 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             ~GpuProbeResult()
             {
                 /* If BatchManager was destroyed before the queued finished slot claimed runDirPin,
-                 * clean up our exclusive runDir via our held pin so nothing is orphaned. */
+                 * offload cleanup off the GUI thread via our held pin so nothing is orphaned or blocked. */
                 if( !claimed && !cleaned && runDirPin && !root.isEmpty() )
-                    BatchManager::cleanupExclusiveProofRunDir( base, root, std::move( runDirPin ),
-                                                               createdScratchParent, nullptr );
+                    BatchManager::cleanupExclusiveProofRunDirAsync( base, root, std::move( runDirPin ),
+                                                                    createdScratchParent );
             }
         };
         auto res = std::make_shared<GpuProbeResult>();
@@ -2052,6 +2208,8 @@ void BatchManager::finishProof( bool record )
                                 .arg( QDir::toNativeSeparators( proofPath ) );
             m_lastVerifySaveFailed = true;
             m_lastVerifyError = tr( "GPU export NOT verified: could not save proof (%1)" ).arg( saveError );
+            updateGateSnapshotFromState( m_identityKnown ? m_identity : m_proofRun.proof.identity,
+                                         false, GpuExportProof() );
             emit gpuProofStatus( m_lastVerifyError );
         }
         else
@@ -2059,6 +2217,8 @@ void BatchManager::finishProof( bool record )
             m_lastVerifySaveFailed = false;
             QString why;
             const bool ok = m_proofRun.proof.passed( &why );
+            updateGateSnapshotFromState( m_identityKnown ? m_identity : m_proofRun.proof.identity,
+                                         true, m_proofRun.proof );
             if( ok )
             {
                 m_lastVerifyError.clear();
