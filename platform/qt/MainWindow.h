@@ -2377,7 +2377,8 @@ private:
                                qint64 prepRegionStartNs,
                                double displayStart,
                                int rgb8DisplaySourceWidth = 0,
-                               int rgb8DisplaySourceHeight = 0 );
+                               int rgb8DisplaySourceHeight = 0,
+                               bool presentedZoom100OnGraphicsView = false );
     void setBadPixelCrosshairVisibility( bool visible, bool force = false );
     bool playbackPolicyActive( void ) const;
     void applyPlaybackDebayerSelection( void );

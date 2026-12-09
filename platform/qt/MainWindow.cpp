@@ -8186,7 +8186,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                           prepRegionStartNs,
                           display_start,
                           useScopeSourceImage ? scopeSourceWidth : 0,
-                          useScopeSourceImage ? scopeSourceHeight : 0 );
+                          useScopeSourceImage ? scopeSourceHeight : 0,
+                          !zoomFitEnabled && !framePresentedByViewport && !imagePresentedByViewport );
     // PLAYBACK-STARTUP-CATCHUP-BURST-1: this Play's first present is completely done -- the pace clock starts now,
     // so the wait for the first frame is never repaid as a drop-frame jump. On Bachelor CUDA the first frame's
     // finish (first-present stamp, audio start) still blocks the GUI thread ~0.6 s after the texture is handed
@@ -38408,7 +38409,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                                        qint64 prepRegionStartNs,
                                        double displayStart,
                                        int rgb8DisplaySourceWidth,
-                                       int rgb8DisplaySourceHeight )
+                                       int rgb8DisplaySourceHeight,
+                                       bool presentedZoom100OnGraphicsView )
 {
     // HFR-NATIVE-60FPS-FULLRES-1 r28 (CoS B1 on c4efe7e3): this frame is on screen; the tail advance below may move past it
     m_lastDisplayedPlaybackFrame = static_cast<long long>( displayFrame );
@@ -38805,7 +38807,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         updateTimeCodeLabelForFrame( static_cast<int>(displayFrame) );
     }
 
-    if( m_zoomTo100Center )
+    if( m_zoomTo100Center && !ui->actionZoomFit->isChecked() && presentedZoom100OnGraphicsView )
     {
         m_zoomTo100Center = false;
         ui->graphicsView->horizontalScrollBar()->setValue( ( getMlvWidth(m_pMlvObject) * getHorizontalStretchFactor(false) - ui->graphicsView->width() ) / 2 );

@@ -982,6 +982,8 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     ASSERT_TRUE(vp.contains(QStringLiteral("GpuDisplayWindow::presentImageIfActive(image, effectiveDisplaySize, options.presentationSerial)")));
 
     const QString win = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    ASSERT_TRUE(win.contains(QStringLiteral("fmt.setVersion(3, 3);")));
+    ASSERT_TRUE(win.contains(QStringLiteral("fmt.setProfile(QSurfaceFormat::CompatibilityProfile);")));
     ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::presentRgb16IfActive(")));
     ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::setSuspendedForZoom(bool suspended)")));
     ASSERT_TRUE(win.contains(QStringLiteral("const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;")));
