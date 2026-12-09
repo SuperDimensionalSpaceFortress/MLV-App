@@ -263,6 +263,7 @@
      <addaction name="actionPlaybackShowQualityIndicator"/>
      <addaction name="actionPlaybackVSync"/>
      <addaction name="menuPlaybackScopesDuringPlayback"/>
+     <addaction name="actionAutoHideEditPanelDuringPlayback"/>
      <addaction name="menuPlaybackPreviewMode"/>
      <addaction name="menuPlaybackPreviewResolution"/>
      <addaction name="menuPlaybackScaleFactor"/>
@@ -11470,6 +11471,20 @@ QGroupBox::indicator:checked:disabled {
    </property>
    <property name="toolTip">
     <string>Scopes update on every played frame, like upstream MLV App. This costs the most playback speed.</string>
+   </property>
+  </action>
+  <action name="actionAutoHideEditPanelDuringPlayback">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Auto-Hide Edit Panel During Playback</string>
+   </property>
+   <property name="toolTip">
+    <string>Temporarily hide the right Edit panel while playing in a window and restore it when playback stops, reducing play-start delay.</string>
    </property>
   </action>
   <action name="actionPlaybackAutoTarget24">

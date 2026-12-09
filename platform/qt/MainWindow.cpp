@@ -9115,6 +9115,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
     trace(QStringLiteral("playback-debayer-configured"));
 
     const bool scopesEnabled = options.scope != PlaybackProfileScope::None;
+    m_autoHideEditPanelState.suppressedByScopeOption = scopesEnabled;
     ui->actionShowEditArea->setChecked( scopesEnabled );
     ui->actionShowHistogram->setChecked( options.scope == PlaybackProfileScope::Histogram );
     ui->actionShowWaveFormMonitor->setChecked( options.scope == PlaybackProfileScope::Waveform );
@@ -10860,9 +10861,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         forceLookAssistOffForSmoke();
     }
 
+    m_autoHideEditPanelState.suppressedByScopeOption = false;
     if( options.forceScope )
     {
         const bool scopesEnabled = options.scope != PlaybackProfileScope::None;
+        m_autoHideEditPanelState.suppressedByScopeOption = scopesEnabled;
         ui->actionShowEditArea->setChecked( scopesEnabled );
         ui->actionShowHistogram->setChecked( options.scope == PlaybackProfileScope::Histogram );
         ui->actionShowWaveFormMonitor->setChecked( options.scope == PlaybackProfileScope::Waveform );
@@ -15002,6 +15005,7 @@ void MainWindow::initGui( void )
         pScopesSub->addAction( ui->actionPlaybackScopesThrottled );
         pScopesSub->addAction( ui->actionPlaybackScopesLive );
         m_pPlaybackQualityToolButtonMenu->addMenu( pScopesSub );
+        m_pPlaybackQualityToolButtonMenu->addAction( ui->actionAutoHideEditPanelDuringPlayback );
         QMenu *pAutoTargetSub = new QMenu( tr( "Auto Target FPS" ),
                                            m_pPlaybackQualityToolButtonMenu );
         pAutoTargetSub->addAction( ui->actionPlaybackAutoTarget24 );
@@ -25823,6 +25827,9 @@ void MainWindow::initPlaybackQualityFromSettings( void )
     updateLookLabel();
     updatePlaybackInfoLabel();
     applyPlaybackScopesMode( playbackScopesMode(), /*persist*/false );
+    m_autoHideEditPanelState.enabled = playback_autohide_edit_panel::effectiveEnabledFromSettingsAndEnv();
+    if( ui->actionAutoHideEditPanelDuringPlayback )
+        ui->actionAutoHideEditPanelDuringPlayback->setChecked( m_autoHideEditPanelState.enabled );
     updatePhase3PlaybackQualityUi();
 
     if ( envQualityMode >= 0 )
@@ -27073,6 +27080,47 @@ void MainWindow::on_actionPlaybackScopesLive_triggered()
     applyPlaybackScopesMode( PlaybackScopesMode::Live, /*persist*/true );
 }
 
+// PLAYBACK-AUTOHIDE-EDIT-PANEL-1: "Auto-Hide Edit Panel During Playback". Persists user choice and
+// hides/restores dockWidgetEdit at once if windowed playback is already running.
+void MainWindow::on_actionAutoHideEditPanelDuringPlayback_triggered()
+{
+    const bool newEnabled = ui->actionAutoHideEditPanelDuringPlayback
+        ? ui->actionAutoHideEditPanelDuringPlayback->isChecked()
+        : playback_autohide_edit_panel::kSettingsDefault();
+    playback_autohide_edit_panel::writeEnabledToSettings( newEnabled );
+    const bool playing = ui->actionPlay->isChecked();
+    const bool fullscreen = ui->actionFullscreen->isChecked();
+    const bool editPanelVisible = ui->actionShowEditArea->isChecked();
+    const playback_autohide_edit_panel::EditPanelVisibilityAction action =
+        playback_autohide_edit_panel::onAutoHideSettingToggled(
+            m_autoHideEditPanelState, newEnabled, playing, fullscreen, editPanelVisible );
+    if( action.changeVisibility )
+    {
+        setEditPanelVisibleProgrammatically( action.targetVisible );
+    }
+}
+
+void MainWindow::setEditPanelVisibleProgrammatically( bool visible )
+{
+    const bool previousGuard = m_programmaticEditPanelToggle;
+    m_programmaticEditPanelToggle = true;
+    ui->actionShowEditArea->setChecked( visible );
+    m_programmaticEditPanelToggle = previousGuard;
+}
+
+void MainWindow::syncAutoHideEditPanelForPlayback( bool playing )
+{
+    const bool fullscreen = ui->actionFullscreen->isChecked();
+    const bool editPanelVisible = ui->actionShowEditArea->isChecked();
+    const playback_autohide_edit_panel::EditPanelVisibilityAction action =
+        playback_autohide_edit_panel::onPlayStateChanged(
+            m_autoHideEditPanelState, playing, fullscreen, editPanelVisible );
+    if( action.changeVisibility )
+    {
+        setEditPanelVisibleProgrammatically( action.targetVisible );
+    }
+}
+
 void MainWindow::applyPlaybackScopesMode( PlaybackScopesMode mode, bool persist )
 {
     if ( persist ) playbackScopesModeWriteToSettings( mode );
@@ -27748,8 +27796,15 @@ void MainWindow::on_dockWidgetEdit_visibilityChanged(bool visible)
 {
     if( !isMinimized() )
     {
+        const bool wasProgrammatic = m_programmaticEditPanelToggle;
+        const bool manualChange = !wasProgrammatic && !ui->actionFullscreen->isChecked();
+        m_programmaticEditPanelToggle = false;
         ui->actionShowEditArea->setChecked( visible );
-        qApp->processEvents();
+        if( manualChange )
+        {
+            playback_autohide_edit_panel::onManualEditPanelVisibilityChanged( m_autoHideEditPanelState );
+        }
+        if( !wasProgrammatic ) qApp->processEvents();
         m_frameChanged = true;
     }
 }
@@ -28696,14 +28751,15 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
         ui->menuBar->hide();
         ui->horizontalSliderPosition->hide();
         ui->gridLayoutMain->setContentsMargins( 0, 0, 0, 0 );
-        editWasActive = ui->actionShowEditArea->isChecked();
+        editWasActive = playback_autohide_edit_panel::onFullscreenEntered(
+            m_autoHideEditPanelState, ui->actionShowEditArea->isChecked() );
         sessionWasActive = ui->actionShowSessionArea->isChecked();
         audioWasActive = ui->actionShowAudioTrack->isChecked();
         //showFullScreen() clears the maximized bit and showNormal() only restores the
         //pre-fullscreen normal geometry, so a maximized window would otherwise come back
         //un-maximized on exit -- capture it here and restore explicitly below.
         windowWasMaximized = isMaximized();
-        ui->actionShowEditArea->setChecked( false );
+        setEditPanelVisibleProgrammatically( false );
         ui->actionShowSessionArea->setChecked( false );
         ui->actionShowAudioTrack->setChecked( false );
         ui->actionShowEditArea->setEnabled( false );
@@ -28724,7 +28780,14 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
         ui->menuBar->show();
         ui->horizontalSliderPosition->show();
         ui->gridLayoutMain->setContentsMargins( 0, 5, 0, 5 );
-        if( !ui->actionShowEditArea->isChecked() && editWasActive ) ui->actionShowEditArea->setChecked( true );
+        if( playback_autohide_edit_panel::shouldRestoreEditPanelOnFullscreenExit(
+                m_autoHideEditPanelState,
+                editWasActive,
+                ui->actionShowEditArea->isChecked(),
+                ui->actionPlay->isChecked() ) )
+        {
+            setEditPanelVisibleProgrammatically( true );
+        }
         if( !ui->actionShowSessionArea->isChecked() && sessionWasActive ) ui->actionShowSessionArea->setChecked( true );
         if( !ui->actionShowAudioTrack->isChecked() && audioWasActive ) ui->actionShowAudioTrack->setChecked( true );
         ui->actionShowEditArea->setEnabled( true );
@@ -35410,6 +35473,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         forgetAppliedPlaybackAudioSync();
         resetPlaybackQualityAutoRunState();
     }
+    syncAutoHideEditPanelForPlayback( checked );
     selectDebayerAlgorithm();
     applyEffectiveDualIsoPlaybackSettings();
     // CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1: the last frame Play presented may be a reduced
