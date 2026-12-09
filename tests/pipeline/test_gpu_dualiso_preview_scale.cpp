@@ -3340,3 +3340,257 @@ TEST(GpuDualIsoPreviewScale, R7QueuedReleaseKeepsTheBlockingOutcomeUnderSuppress
     // ...and the blocking release of the same lost token reports the failure, as before r7.
     ASSERT_EQ(0, llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(lost));
 }
+
+// CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 (Part A): normal GUI CUDA playback does
+// not set MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT. Verify that reduced
+// recon at x2 and x4 succeeds in prepare-only mode with reduced_iso_notch=1 on
+// the prepared state, and that presenter direct-device and GL-texture runs
+// forward reduced_iso_notch=1 to the backend.
+TEST(GpuDualIsoPreviewScale, PrepareOnlyReducedReconSucceedsWithoutRetainDeviceEnvAtX2AndX4)
+{
+    GpuReconEnv env(true);
+    GPU_DUALISO_TEST_UNSETENV("MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT");
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openGpuEligibleFixture(fixture));
+    ASSERT_FALSE(fixture.renderFrame8(0).empty());
+    const FakeGpuBackendScope fake;
+
+    uint64_t expectedWithNotch = 0;
+    for (const int scale : { 2, 4 })
+    {
+        mlvDualIsoPreviewScaleRecon_t plan;
+        ASSERT_EQ(1, mlvDualIsoGpuPreviewScaleReconPlan(fixture.video(), scale, 1, &plan));
+        ASSERT_EQ(scale, plan.scale);
+
+        std::vector<uint16_t> raw = decodeRaw(fixture, 1);
+        ASSERT_FALSE(raw.empty());
+        std::vector<uint16_t> preparedInput(
+            static_cast<size_t>(plan.reducedWidth) * static_cast<size_t>(plan.reducedHeight));
+        WorkerState worker;
+        const TextureRouteThreadOptIn optIn;
+        mlv_pipeline_capture_set_current_frame(1);
+
+        ASSERT_EQ(1, mlvDualIsoGpuPreviewScaleReconRun(fixture.video(),
+                                                       &plan,
+                                                       raw.data(),
+                                                       preparedInput.data(),
+                                                       &worker.state,
+                                                       1,
+                                                       nullptr,
+                                                       nullptr));
+        ASSERT_EQ(1, llrpGpuPlaybackReconLastPrepareOnlyForTesting());
+        ASSERT_EQ(0, llrpGpuPlaybackReconLastRunRcForTesting());
+
+        llrpGpuPlaybackRetainedDeviceBayer16_t retained = {};
+        ASSERT_TRUE(!llrpGpuPlaybackReconGetLastRetainedDeviceBayer16(&retained) || !retained.valid);
+        ASSERT_EQ(0, llrpGpuPlaybackReconRetainedOutstandingCount());
+
+        llrpGpuPlaybackReconState_t state = {};
+        ASSERT_NE(0, llrpGpuPlaybackReconGetLastPreparedState(&state));
+        ASSERT_EQ(1, state.valid);
+        ASSERT_EQ(plan.reducedWidth, state.width);
+        ASSERT_EQ(plan.reducedHeight, state.height);
+        ASSERT_EQ(1, state.reduced_iso_notch);
+        state.frame_id = 1;
+
+        const uint16_t * deviceOut = nullptr;
+        int outW = 0;
+        int outH = 0;
+        int runRc = -1;
+        llrpGpuPlaybackReconTiming_t timing = {};
+        ASSERT_NE(0, llrpGpuPlaybackReconRunDeviceBayer16(
+            &state,
+            preparedInput.data(),
+            preparedInput.size() * sizeof(uint16_t),
+            &deviceOut,
+            &outW,
+            &outH,
+            &runRc,
+            &timing));
+        ASSERT_EQ(0, runRc);
+        ASSERT_TRUE(deviceOut != nullptr);
+        ASSERT_EQ(plan.reducedWidth, outW);
+        ASSERT_EQ(plan.reducedHeight, outH);
+        ++expectedWithNotch;
+
+        int glRc = -1;
+        ASSERT_NE(0, llrpGpuPlaybackReconRunGlTexture(
+            &state,
+            preparedInput.data(),
+            preparedInput.size() * sizeof(uint16_t),
+            /*gl_texture_id=*/42u,
+            &glRc,
+            &timing));
+        ASSERT_EQ(0, glRc);
+        ++expectedWithNotch;
+
+        llrpGpuPlaybackRetainedDeviceBayer16_t directRetained = {};
+        int retainedRc = -1;
+        ASSERT_NE(0, llrpGpuPlaybackReconRunRetainedDeviceBayer16(
+            &state,
+            preparedInput.data(),
+            preparedInput.size() * sizeof(uint16_t),
+            &directRetained,
+            &retainedRc,
+            &timing));
+        ASSERT_EQ(0, retainedRc);
+        ASSERT_EQ(1, directRetained.valid);
+        ASSERT_NE(0u, directRetained.token);
+        ASSERT_NE(0, llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(directRetained.token));
+        ASSERT_EQ(0, llrpGpuPlaybackReconRetainedOutstandingCount());
+        ++expectedWithNotch;
+
+        std::vector<uint16_t> cpuProbeOut(preparedInput.size(), 0u);
+        int cpuProbeRc = -1;
+        ASSERT_NE(0, llrpGpuPlaybackReconRunCpu16Probe(
+            &state,
+            preparedInput.data(),
+            preparedInput.size() * sizeof(uint16_t),
+            cpuProbeOut.data(),
+            &cpuProbeRc,
+            &timing));
+        ASSERT_EQ(0, cpuProbeRc);
+        ++expectedWithNotch;
+
+        int lastFlag = -1;
+        uint64_t withNotch = 0;
+        uint64_t withoutNotch = 0;
+        llrpFakeGpuBackendReducedIsoNotchStateForTesting(&lastFlag, &withNotch, &withoutNotch, nullptr);
+        ASSERT_EQ(1, lastFlag);
+        ASSERT_EQ(expectedWithNotch, withNotch);
+        ASSERT_EQ(0u, withoutNotch);
+    }
+}
+
+TEST(GpuDualIsoPreviewScale, PrepareOnlyReducedReconFailsClosedWithoutNotchSymbolWhenRetainDeviceUnset)
+{
+    GpuReconEnv env(true);
+    GPU_DUALISO_TEST_UNSETENV("MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT");
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openGpuEligibleFixture(fixture));
+    ASSERT_FALSE(fixture.renderFrame8(0).empty());
+    const FakeGpuBackendScope fake;
+
+    mlvDualIsoPreviewScaleRecon_t admitted;
+    ASSERT_EQ(1, mlvDualIsoGpuPreviewScaleReconPlan(fixture.video(), 4, 1, &admitted));
+    ASSERT_EQ(1, llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting(0));
+
+    std::vector<uint16_t> raw = decodeRaw(fixture, 1);
+    ASSERT_FALSE(raw.empty());
+    std::vector<uint16_t> preparedInput(
+        static_cast<size_t>(admitted.reducedWidth) * static_cast<size_t>(admitted.reducedHeight));
+    WorkerState worker;
+    const TextureRouteThreadOptIn optIn;
+    mlv_pipeline_capture_set_current_frame(1);
+
+    ASSERT_NE(1, mlvDualIsoGpuPreviewScaleReconRun(fixture.video(),
+                                                   &admitted,
+                                                   raw.data(),
+                                                   preparedInput.data(),
+                                                   &worker.state,
+                                                   1,
+                                                   nullptr,
+                                                   nullptr));
+    ASSERT_EQ(LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH, llrpGpuPlaybackReconLastRunRcForTesting());
+    ASSERT_EQ(0, llrpGpuPlaybackReconLastPrepareOnlyForTesting());
+    llrpGpuPlaybackReconState_t leakedState = {};
+    ASSERT_EQ(0, llrpGpuPlaybackReconGetLastPreparedState(&leakedState));
+}
+
+TEST(GpuDualIsoPreviewScale, PrepareOnlyReducedReconFailsClosedWhenCudaSuppressedAfterBackendLoad)
+{
+    GpuReconEnv env(true);
+    GPU_DUALISO_TEST_UNSETENV("MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT");
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openGpuEligibleFixture(fixture));
+    ASSERT_FALSE(fixture.renderFrame8(0).empty());
+    const FakeGpuBackendScope fake;
+
+    // Backend is already loaded and reports the notch symbol present.
+    ASSERT_EQ(1, llrpGpuPlaybackReconReducedIsoNotchAvailable());
+    mlvDualIsoPreviewScaleRecon_t admitted;
+    ASSERT_EQ(1, mlvDualIsoGpuPreviewScaleReconPlan(fixture.video(), 4, 1, &admitted));
+
+    struct SuppressedScope
+    {
+        SuppressedScope() { llrpSetGpuCudaSuppressed(1); }
+        ~SuppressedScope() { llrpSetGpuCudaSuppressed(0); }
+    };
+    const SuppressedScope suppressed;
+
+    std::vector<uint16_t> raw = decodeRaw(fixture, 1);
+    ASSERT_FALSE(raw.empty());
+    std::vector<uint16_t> preparedInput(
+        static_cast<size_t>(admitted.reducedWidth) * static_cast<size_t>(admitted.reducedHeight));
+    WorkerState worker;
+    const TextureRouteThreadOptIn optIn;
+    mlv_pipeline_capture_set_current_frame(1);
+
+    ASSERT_NE(1, mlvDualIsoGpuPreviewScaleReconRun(fixture.video(),
+                                                   &admitted,
+                                                   raw.data(),
+                                                   preparedInput.data(),
+                                                   &worker.state,
+                                                   1,
+                                                   nullptr,
+                                                   nullptr));
+    ASSERT_EQ(LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED, llrpGpuPlaybackReconLastRunRcForTesting());
+    ASSERT_EQ(0, llrpGpuPlaybackReconLastPrepareOnlyForTesting());
+    llrpGpuPlaybackReconState_t leakedState = {};
+    ASSERT_EQ(0, llrpGpuPlaybackReconGetLastPreparedState(&leakedState));
+}
+
+TEST(GpuDualIsoPreviewScale, PrepareOnlyFullResReconKeepsReducedIsoNotchOffWhenRetainDeviceUnset)
+{
+    GpuReconEnv env(true);
+    GPU_DUALISO_TEST_UNSETENV("MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT");
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openGpuEligibleFixture(fixture));
+    ASSERT_FALSE(fixture.renderFrame8(0).empty());
+    const FakeGpuBackendScope fake;
+
+    std::vector<uint16_t> raw = decodeRaw(fixture, 1);
+    ASSERT_FALSE(raw.empty());
+    WorkerState worker;
+    const TextureRouteThreadOptIn optIn;
+    mlv_pipeline_capture_set_current_frame(1);
+
+    applyLLRawProcObjectWorker(fixture.video(),
+                               raw.data(),
+                               raw.size() * sizeof(uint16_t),
+                               &worker.state,
+                               0);
+    ASSERT_EQ(1, llrpGpuPlaybackReconLastPrepareOnlyForTesting());
+
+    llrpGpuPlaybackReconState_t state = {};
+    ASSERT_NE(0, llrpGpuPlaybackReconGetLastPreparedState(&state));
+    ASSERT_EQ(1, state.valid);
+    ASSERT_EQ(fixture.width(), state.width);
+    ASSERT_EQ(fixture.height(), state.height);
+    ASSERT_EQ(0, state.reduced_iso_notch);
+    state.frame_id = 1;
+
+    const uint16_t * deviceOut = nullptr;
+    int outW = 0;
+    int outH = 0;
+    int runRc = -1;
+    llrpGpuPlaybackReconTiming_t timing = {};
+    ASSERT_NE(0, llrpGpuPlaybackReconRunDeviceBayer16(
+        &state,
+        raw.data(),
+        raw.size() * sizeof(uint16_t),
+        &deviceOut,
+        &outW,
+        &outH,
+        &runRc,
+        &timing));
+    ASSERT_EQ(0, runRc);
+
+    int lastFlag = -1;
+    uint64_t withNotch = 0;
+    uint64_t withoutNotch = 0;
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(&lastFlag, &withNotch, &withoutNotch, nullptr);
+    ASSERT_EQ(0, lastFlag);
+    ASSERT_EQ(0u, withNotch);
+    ASSERT_EQ(1u, withoutNotch);
+}

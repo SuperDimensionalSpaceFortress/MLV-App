@@ -119,6 +119,11 @@ typedef struct
     const double * fullres_curve;
     const float * randn05;
     int apply_dither;
+    /* CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1: 1 when this prepared state is for a
+     * reduced-scale (x2/x4) GPU recon that requires the backend's reduced
+     * ISO-period notch kernel. Carried with the state so direct device and GL
+     * texture runs apply the notch identically to retained-device runs. */
+    int reduced_iso_notch;
     /* Zero-based identity of the frame this state was prepared for. The async-H2D
      * preupload gate in llrawproc_gpu_recon_run_backend() keys on this value
      * to decide whether a previously host-staged upload matches the frame

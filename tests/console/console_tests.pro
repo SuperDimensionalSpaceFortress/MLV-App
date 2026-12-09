@@ -153,7 +153,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_fullscreen_control_bar_policy.cpp \
     $$REPO_ROOT/tests/console/test_fullscreen_control_bar_wiring.cpp \
     $$REPO_ROOT/tests/console/test_batch_job_progress.cpp \
-    $$REPO_ROOT/tests/console/test_batch_job_store.cpp
+    $$REPO_ROOT/tests/console/test_batch_job_store.cpp \
+    $$REPO_ROOT/tests/console/test_cuda_reduced_recon_fallback_tex_nr.cpp
 
 HEADERS += \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
@@ -238,6 +239,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/SmokeWindowToggleSchedule.h \
     $$REPO_ROOT/platform/qt/PlaybackGpuClockKickPolicy.h \
     $$REPO_ROOT/platform/qt/GpuTexturePresentAvailabilityPolicy.h \
+    $$REPO_ROOT/platform/qt/GpuPlaybackReconScaleEligibilityPolicy.h \
     $$REPO_ROOT/platform/qt/DisplayDeviceMapping.h \
     $$REPO_ROOT/tools/gpu/backend/igpu_launch_timing_format.h \
     $$REPO_ROOT/tools/gpu/backend/igpu_launch_budget.h \

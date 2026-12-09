@@ -1471,8 +1471,10 @@ TEST(PlaybackInfoLabel, R18B2ReducedCudaFrameMadeFullSizeByTheCpuRouteNamesFullA
     ASSERT_TRUE(widthKeyAt > slotAt);
     ASSERT_TRUE(heightKeyAt > slotAt);
     // the class sweep: every write of the rendered size after the first key insert is followed by its key rewrite
-    ASSERT_EQ(3, render.count(QStringLiteral("QStringLiteral(\"render_thread_rendered_width\"),")));
-    ASSERT_EQ(3, render.count(QStringLiteral("QStringLiteral(\"render_thread_rendered_height\"),")));
+    // (4 sites: initial slot write, CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 full-res fallback align,
+    //  reduced-CUDA-to-CPU-route full-size restore, and debayered16 reduced-recon consume)
+    ASSERT_EQ(4, render.count(QStringLiteral("QStringLiteral(\"render_thread_rendered_width\"),")));
+    ASSERT_EQ(4, render.count(QStringLiteral("QStringLiteral(\"render_thread_rendered_height\"),")));
 
     // the frame's telemetry after the fix: no CPU processed stage, not texture-presented, 1920 of 1920, render active 1
     const int source = 1920;

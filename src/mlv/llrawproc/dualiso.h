@@ -360,6 +360,7 @@ typedef struct
     const double * fullres_curve;
     const float * randn05;
     int apply_dither;
+    int reduced_iso_notch;
     /* DUALISO-CONFIGURE-CACHE-1 (sol r6 B3): changes whenever the contents behind raw2ev, ev2raw, mix_curve,
      * fullres_curve or randn05 are rewritten; never 0 when produced by diso_prepare_gpu_recon_state. */
     uint64_t lut_generation;
