@@ -554,3 +554,89 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_lastLookAssistSafetyFallback")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("avfDynamicActive")));
 }
+
+TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssistParity)
+{
+    // 1. Dynamic toggle after safety fallback must NOT sample or erase fallback state.
+    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, true, true));
+    ASSERT_TRUE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, true, false));
+    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(true, false, false));
+    ASSERT_FALSE(export_receipt::shouldStartDynamicLookAssistOnToggle(false, true, false));
+
+    // 2. setReceipt() only persists an active curve owned by the target receipt;
+    //    reset/replace with an empty curve clears stored keyframes.
+    const QString savedCurve = QStringLiteral("0:20:5400:0;30:80:6000:4");
+    ASSERT_EQ(savedCurve.toStdString(),
+              export_receipt::serializedDynamicKeyframesForSetReceipt(true, true, true, savedCurve).toStdString());
+    ASSERT_TRUE(export_receipt::serializedDynamicKeyframesForSetReceipt(true, true, false, savedCurve).isEmpty());
+    ASSERT_TRUE(export_receipt::serializedDynamicKeyframesForSetReceipt(true, true, true, QString()).isEmpty());
+    ASSERT_TRUE(export_receipt::serializedDynamicKeyframesForSetReceipt(false, true, true, savedCurve).isEmpty());
+    ASSERT_TRUE(export_receipt::serializedDynamicKeyframesForSetReceipt(true, false, true, savedCurve).isEmpty());
+
+    // 3. Batch export Dynamic gate requires lookAssistApplied (MLVAPP_NO_LOOK_ASSIST=1 parity
+    //    between rendered video export and CinemaDNG export).
+    ReceiptSettings dynamicReceipt;
+    dynamicReceipt.setLookAssistEnabled(true);
+    dynamicReceipt.setLookAssistDynamic(true);
+    dynamicReceipt.setLookAssistKeyframes(savedCurve);
+
+    LookAssistKeyframeCurve resolvedCurve;
+    ASSERT_FALSE(ReceiptApplier::resolveBatchDynamicLookAssistCurve(false, &dynamicReceipt, &resolvedCurve));
+    ASSERT_TRUE(resolvedCurve.isEmpty());
+
+    ASSERT_TRUE(ReceiptApplier::resolveBatchDynamicLookAssistCurve(true, &dynamicReceipt, &resolvedCurve));
+    ASSERT_TRUE(resolvedCurve.isDynamic());
+    ASSERT_EQ(static_cast<size_t>(2), resolvedCurve.keyframes.size());
+
+    // Static / disabled / single-keyframe receipts stay inactive even when lookAssistApplied == true.
+    ReceiptSettings singleKfReceipt = dynamicReceipt;
+    singleKfReceipt.setLookAssistKeyframes(QStringLiteral("0:20:5400:0"));
+    ASSERT_FALSE(ReceiptApplier::resolveBatchDynamicLookAssistCurve(true, &singleKfReceipt, &resolvedCurve));
+    ASSERT_TRUE(resolvedCurve.isEmpty());
+
+    ReceiptSettings disabledReceipt = dynamicReceipt;
+    disabledReceipt.setLookAssistEnabled(false);
+    ASSERT_FALSE(ReceiptApplier::resolveBatchDynamicLookAssistCurve(true, &disabledReceipt, &resolvedCurve));
+
+    // Source wiring pins in MainWindow.cpp & BatchRunner.cpp.
+    const QString mainWindowPath = repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp"));
+    QFile mwFile(mainWindowPath);
+    ASSERT_TRUE(mwFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString mwSource = QString::fromUtf8(mwFile.readAll());
+
+    const int togglePos = mwSource.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistDynamic_clicked("));
+    ASSERT_TRUE(togglePos >= 0);
+    const int toggleEnd = mwSource.indexOf(QStringLiteral("void MainWindow::on_checkBoxLutEnable_clicked("), togglePos);
+    ASSERT_TRUE(toggleEnd > togglePos);
+    const QString toggleBody = mwSource.mid(togglePos, toggleEnd - togglePos);
+    ASSERT_FALSE(toggleBody.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.remove(")));
+    ASSERT_TRUE(toggleBody.contains(QStringLiteral("export_receipt::shouldStartDynamicLookAssistOnToggle(")));
+    ASSERT_TRUE(toggleBody.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT )")));
+
+    const int resetPos = mwSource.indexOf(QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()"));
+    ASSERT_TRUE(resetPos >= 0);
+    const int resetEnd = mwSource.indexOf(QStringLiteral("void MainWindow::on_actionCopyRecept_triggered()"), resetPos);
+    ASSERT_TRUE(resetEnd > resetPos);
+    const QString resetBody = mwSource.mid(resetPos, resetEnd - resetPos);
+    const int clearKfPos = resetBody.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );"));
+    const int setReceiptPos = resetBody.indexOf(QStringLiteral("setReceipt( ACTIVE_RECEIPT );"));
+    ASSERT_TRUE(clearKfPos >= 0 && setReceiptPos > clearKfPos);
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::serializedDynamicKeyframesForSetReceipt(")));
+
+    const QString batchPath = repo_file_path(QStringLiteral("src/batch/BatchRunner.cpp"));
+    QFile batchFile(batchPath);
+    ASSERT_TRUE(batchFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString batchSource = QString::fromUtf8(batchFile.readAll());
+    ASSERT_TRUE(batchSource.contains(QStringLiteral(
+        "ReceiptApplier::resolveBatchDynamicLookAssistCurve(\n"
+        "            lookAssistApplied, receipt, &renderedDynamicCurve )"))
+        || batchSource.contains(QStringLiteral(
+        "ReceiptApplier::resolveBatchDynamicLookAssistCurve(\r\n"
+        "            lookAssistApplied, receipt, &renderedDynamicCurve )")));
+    ASSERT_TRUE(batchSource.contains(QStringLiteral(
+        "ReceiptApplier::resolveBatchDynamicLookAssistCurve(\n"
+        "            lookAssistApplied, receipt, &cdngDynamicCurve )"))
+        || batchSource.contains(QStringLiteral(
+        "ReceiptApplier::resolveBatchDynamicLookAssistCurve(\r\n"
+        "            lookAssistApplied, receipt, &cdngDynamicCurve )")));
+}

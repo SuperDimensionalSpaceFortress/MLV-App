@@ -197,6 +197,15 @@ public:
                                                int frameIndex,
                                                DynamicLookAssistFrameState *state);
 
+    /* Shared batch-export gate for Dynamic Look Assist (used by both rendered video and CinemaDNG
+     * export): returns true and populates *outCurve only when headless Look Assist actually applied
+     * (so MLVAPP_NO_LOOK_ASSIST=1 or safety fallback disables Dynamic keyframes consistently in both
+     * export paths), Look Assist + Dynamic are enabled on receipt, and the receipt holds a valid
+     * multi-keyframe dynamic curve. */
+    static bool resolveBatchDynamicLookAssistCurve(bool lookAssistApplied,
+                                                   ReceiptSettings *receipt,
+                                                   lookassist::LookAssistKeyframeCurve *outCurve);
+
 private:
     ReceiptApplier() = delete; /* Pure static — no instances */
 };

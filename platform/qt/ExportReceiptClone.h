@@ -64,6 +64,33 @@ inline bool shouldFreezeLookAssistWithDynamicReadiness( bool baseFreezeLookAssis
     return true;
 }
 
+/*! LOOK-ASSIST-DYNAMIC-1 (r7): toggling Dynamic on a clip whose Look Assist
+ *  reverted to baseline via safety fallback must NOT erase the fallback marker
+ *  or start sampling from the baseline; Dynamic only samples once Look Assist
+ *  itself is enabled and has not fallen back to baseline. */
+inline bool shouldStartDynamicLookAssistOnToggle( bool dynamicChecked,
+                                                  bool lookAssistEnabled,
+                                                  bool safetyFallbackLanded )
+{
+    return dynamicChecked && lookAssistEnabled && !safetyFallbackLanded;
+}
+
+/*! LOOK-ASSIST-DYNAMIC-1 (r7): setReceipt() persists an active dynamic curve
+ *  only when Look Assist and Dynamic are enabled and the active curve belongs
+ *  to the target receipt; otherwise stored keyframes are cleared so reset or
+ *  replace cannot resurrect stale pre-reset keyframes. */
+inline QString serializedDynamicKeyframesForSetReceipt( bool lookAssistChecked,
+                                                        bool dynamicChecked,
+                                                        bool activeCurveMatchesReceipt,
+                                                        const QString &serializedActiveCurve )
+{
+    if( lookAssistChecked && dynamicChecked && activeCurveMatchesReceipt && !serializedActiveCurve.isEmpty() )
+    {
+        return serializedActiveCurve;
+    }
+    return QString();
+}
+
 /*! Manual exposure/WB trim delta accumulated while Dynamic Look Assist sampling is
  *  still in flight, so queuing export before the curve lands never drops user trims. */
 struct DynamicPendingTrimDelta

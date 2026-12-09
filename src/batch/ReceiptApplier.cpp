@@ -2147,3 +2147,22 @@ void ReceiptApplier::printFingerprint(mlvObject_t *mlvObject,
         .arg( getMlvWhiteLevel( mlvObject ) )
     );
 }
+
+bool ReceiptApplier::resolveBatchDynamicLookAssistCurve(bool lookAssistApplied,
+                                                        ReceiptSettings *receipt,
+                                                        lookassist::LookAssistKeyframeCurve *outCurve)
+{
+    if( outCurve ) outCurve->keyframes.clear();
+    if( !lookAssistApplied || !receipt || !receipt->lookAssistEnabled() || !receipt->lookAssistDynamic() )
+        return false;
+
+    lookassist::LookAssistKeyframeCurve parsed;
+    if( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &parsed )
+     || !parsed.isDynamic() )
+    {
+        return false;
+    }
+
+    if( outCurve ) *outCurve = std::move( parsed );
+    return true;
+}

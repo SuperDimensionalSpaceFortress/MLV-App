@@ -22776,16 +22776,17 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // keeps the selector's value, the clip's setting.
     receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue(
         receipt, lookAssistFlavorName( currentLookAssistFlavor() ) ) );
+    const bool lookAssistChecked = ui->checkBoxLookAssistEnable->isChecked();
     const bool dynamicChecked = ui->checkBoxLookAssistDynamic->isChecked();
     receipt->setLookAssistDynamic( dynamicChecked );
-    if( !dynamicChecked )
-    {
-        receipt->setLookAssistKeyframes( QString() );
-    }
-    else if( receipt == m_activeDynamicLookReceipt && !m_activeDynamicLookCurve.isEmpty() )
-    {
-        receipt->setLookAssistKeyframes( m_activeDynamicLookCurve.serialize() );
-    }
+    const bool activeCurveMatchesReceipt =
+        ( receipt == m_activeDynamicLookReceipt && !m_activeDynamicLookCurve.isEmpty() );
+    receipt->setLookAssistKeyframes(
+        export_receipt::serializedDynamicKeyframesForSetReceipt(
+            lookAssistChecked,
+            dynamicChecked,
+            activeCurveMatchesReceipt,
+            activeCurveMatchesReceipt ? m_activeDynamicLookCurve.serialize() : QString() ) );
     receipt->setVerticalStripes( toolButtonVerticalStripesCurrentIndex() );
     receipt->setFocusPixels( toolButtonFocusPixelsCurrentIndex() );
     receipt->setFpiMethod( toolButtonFocusPixelsIntMethodCurrentIndex() );
@@ -28931,6 +28932,9 @@ void MainWindow::on_actionResetReceipt_triggered()
     clearLookAssistPendingAfterPlay();
     m_dynamicLookAssistSampler.cancel();
     clearDynamicPendingTrim();
+    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
+    m_activeDynamicLookCurve.keyframes.clear();
+    m_activeDynamicLookReceipt = nullptr;
     m_lookAssistSafetyFallbackReceipts.remove( ACTIVE_RECEIPT );
     m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
     m_lookAssistFlavorOutcome.clear();
@@ -38419,7 +38423,6 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
 
     m_dynamicLookAssistSampler.cancel();
     clearDynamicPendingTrim();
-    m_lookAssistSafetyFallbackReceipts.remove( ACTIVE_RECEIPT );
     ACTIVE_RECEIPT->setLookAssistDynamic( checked );
     logInteractionEvent(
         QStringLiteral("look_assist.dynamic.toggle"),
@@ -38447,10 +38450,15 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         return;
     }
 
-    if( !ACTIVE_RECEIPT->lookAssistEnabled() )
+    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
+    m_activeDynamicLookCurve.keyframes.clear();
+    m_activeDynamicLookReceipt = nullptr;
+    if( !export_receipt::shouldStartDynamicLookAssistOnToggle(
+            checked,
+            ACTIVE_RECEIPT->lookAssistEnabled(),
+            m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ) ) )
         return;
 
-    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
     startDynamicLookAssistSamplingForReceipt(
         ACTIVE_RECEIPT,
         ui->horizontalSliderPosition->value(),

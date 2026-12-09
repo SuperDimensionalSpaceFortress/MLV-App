@@ -1395,10 +1395,8 @@ int BatchRunner::exportRenderedVideoFile(
      * over the 1-based receipt cut range. */
     lookassist::LookAssistKeyframeCurve renderedDynamicCurve;
     const bool renderedDynamicActive =
-        receipt->lookAssistEnabled()
-        && receipt->lookAssistDynamic()
-        && lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &renderedDynamicCurve )
-        && renderedDynamicCurve.isDynamic();
+        ReceiptApplier::resolveBatchDynamicLookAssistCurve(
+            lookAssistApplied, receipt, &renderedDynamicCurve );
     ReceiptApplier::DynamicLookAssistFrameState renderedDynamicState;
 
     for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )
@@ -2670,10 +2668,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, effectiveCutIn ) );
     lookassist::LookAssistKeyframeCurve cdngDynamicCurve;
     const bool cdngDynamicActive =
-        lookAssistApplied
-        && receipt->lookAssistDynamic()
-        && lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &cdngDynamicCurve )
-        && cdngDynamicCurve.isDynamic();
+        ReceiptApplier::resolveBatchDynamicLookAssistCurve(
+            lookAssistApplied, receipt, &cdngDynamicCurve );
 
     /* RAW-LEVELS-AUTO-DETECT-1 r4 (Grok G4 / adversary 877fb79e A4): the frames --resume credits were written with the
      * RAW levels recorded beside them; when this attempt resolved another pair or provenance (e.g. the validator abstained
