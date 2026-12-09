@@ -19446,6 +19446,7 @@ struct LookAssistAsyncResult
     int    colorWidth                = 0;
     int    colorHeight               = 0;
     int    colorDownscaleFactor      = 0;
+    int    requestedFrame            = -1;
     int    analysisFrame             = -1;
     int    baseTemperature           = 0;
     int    baseTint                  = 0;
@@ -19641,6 +19642,7 @@ bool MainWindow::drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs )
 void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int analysisFrame )
 {
     m_lastLookAssistFrameReadyAborted = false;
+    m_lastLookAssistSyncGradeApplied = false;
     if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay && ui->actionPlay->isChecked() ) )
     {
         m_lastLookAssistFrameReadyAborted = true;
@@ -19822,6 +19824,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 m_playbackQualityAutoDecisionReason ) );
     m_lastLookAssistAnalysisAutoSampleCount =
         m_playbackQualityAutoDecisionSampleCount;
+    m_lastLookAssistSyncGradeApplied = false;
     m_lastLookAssistAnalysisAfterAutoSteady = false;
     // Diagnostic gate: MLVAPP_NO_LOOK_ASSIST=1 skips the auto-look analysis entirely so its
     // clip-open cost can be measured/disabled without touching the GUI checkbox.
@@ -19961,6 +19964,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 .arg( static_cast<qulonglong>(
                     m_lastLookAssistAnalysisAutoSampleCount ) ) );
     }
+    const int requestedFrame = analysisFrame;
     {
         // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: analyse the frame the viewer shows; a known-bad frame resolves to the
         // previous good one (never decoded here). r1 adversary A11: after the settled check, which compares the
@@ -20345,6 +20349,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         int colorWidthCopy = colorWidth;
         int colorHeightCopy = colorHeight;
         int colorDownscaleFactorCopy = colorDownscaleFactor;
+        int requestedFrameCopy = requestedFrame;
         int analysisFrameCopy = analysisFrame;
         int raw_w_copy = raw_w;
         int raw_h_copy = raw_h;
@@ -20389,6 +20394,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                      colorWidthCopy,
                      colorHeightCopy,
                      colorDownscaleFactorCopy,
+                     requestedFrameCopy,
                      analysisFrameCopy,
                      raw_w_copy,
                      raw_h_copy,
@@ -20441,6 +20447,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             r.colorWidth           = colorWidthCopy;
             r.colorHeight          = colorHeightCopy;
             r.colorDownscaleFactor = colorDownscaleFactorCopy;
+            r.requestedFrame       = requestedFrameCopy;
             r.analysisFrame        = analysisFrameCopy;
             r.baseTemperature      = baseTemperature;
             r.baseTint             = baseTint;
@@ -20797,11 +20804,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lookAssistApplied.clearIf( activeReceipt );
                     logInteractionEvent(
                         QStringLiteral("look_assist.apply.async_fluorescent_sync_fallback"),
-                        QStringLiteral("generation=%1 frame=%2")
+                        QStringLiteral("generation=%1 requested_frame=%2 frame=%3")
                             .arg( dispatchGeneration )
+                            .arg( r.requestedFrame )
                             .arg( r.analysisFrame ) );
-                    applyLookAssistFromFrameReady( activeReceipt, r.analysisFrame );
-                    if( !m_lastLookAssistFrameReadyAborted )
+                    applyLookAssistFromFrameReady( activeReceipt, r.requestedFrame );
+                    if( !m_lastLookAssistFrameReadyAborted && m_lastLookAssistSyncGradeApplied )
                     {
                         m_lookAssistApplied.markApplied( activeReceipt );
                         syncLookAssistDerivedUiToReceipt( activeReceipt );
@@ -22270,6 +22278,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         // The baseline sliders are back: the receipt must not keep naming the selected (Cinematic) flavor over them.
         m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );
         receipt->setLookAssistGradeLanded( true );
+        m_lastLookAssistSyncGradeApplied = true;
         clearLookAssistPendingAfterPlay();
         receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( receipt, lookAssistFlavorName( flavor ) ) );
         updateLookLabel();   // L-04: the label names the applied look (the baseline), not the selected flavor
@@ -22295,6 +22304,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
     receipt->setLookAssistGradeLanded( true );
+    m_lastLookAssistSyncGradeApplied = true;
     clearLookAssistPendingAfterPlay();
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
     updateLookLabel();   // the analysis landed: the label names the flavor applied

@@ -7821,22 +7821,27 @@ TEST(LookAssistScene, P1_6_Rotated180MapsProcessedPatchCoordsWithoutDoubleFlipAc
 
 TEST(LookAssistScene, FluorescentPostSolveRenderHandoffSetsFlagWithoutRendererAndHandsOffToSync)
 {
-    // Build a fluorescent indoor scene whose initial patch solves to +46 tint (clamped at +18 rail
-    // when no renderer is available to verify extended headroom or run rendered fluorescent refinement).
+    // Build an ArtificialLights indoor clip whose pre-solve stats have a neutral green axis
+    // (so lookAssistIsFluorescentRefineCandidate is FALSE and GUI genuinely routes it to the
+    // async worker), while the initial neutral patch solves to +46 tint (clamped at the +18
+    // positive rail without a renderer -> fluorescentNeedsRenderRefinement == true).
     LookAssistStats flRaw;
     flRaw.median = 62.0;
     flRaw.p95 = 165.0;
     flRaw.p99 = 195.0;
     flRaw.visibleSamples = 4000;
-    flRaw.visibleMeanR = 96.0;
-    flRaw.visibleMeanG = 114.0;
-    flRaw.visibleMeanB = 98.0;
+    flRaw.visibleMeanR = 112.0;
+    flRaw.visibleMeanG = 113.0;
+    flRaw.visibleMeanB = 112.0;
     flRaw.balanceSamples = 800;
-    flRaw.balanceR = 112.0;
-    flRaw.balanceG = 128.0;
-    flRaw.balanceB = 114.0;
+    flRaw.balanceR = 120.0;
+    flRaw.balanceG = 121.0;
+    flRaw.balanceB = 120.0;
     flRaw.hasSceneEv100 = true;
     flRaw.sceneEv100 = 7.5;
+
+    // Must explicitly miss the pre-dispatch green-bias gate so async mode would dispatch it to the worker.
+    ASSERT_FALSE( lookAssistIsFluorescentRefineCandidate( flRaw, &flRaw, LookAssistScene::ArtificialLights ) );
 
     LookAssistWhiteBalanceRequest baseReq;
     baseReq.stats = &flRaw;
@@ -7858,16 +7863,17 @@ TEST(LookAssistScene, FluorescentPostSolveRenderHandoffSetsFlagWithoutRendererAn
     baseReq.patch.thumbnailY = 20;
     baseReq.patch.downscaleFactor = 16;
     baseReq.patch.luma = 140.0;
-    baseReq.patch.chroma = 14.0;
-    baseReq.patch.greenAxis = 12.0;
+    baseReq.patch.chroma = 6.0;
+    baseReq.patch.greenAxis = 2.0;
 
     auto solveToHighMagenta = []( int, int, int *t, int *tint ) {
         *t = 4400;
         *tint = 46;
     };
 
-    // 1) Without a renderer (e.g. async worker): initialTintClampedAtPositiveRail triggers and
-    //    signals fluorescentNeedsRenderRefinement so the UI thread hands off to synchronous analysis.
+    // 1) Without a renderer (async worker): initialTintClampedAtPositiveRail triggers even though
+    //    lookAssistIsFluorescentRefineCandidate was false, signalling fluorescentNeedsRenderRefinement
+    //    so the UI thread hands off cleanly to synchronous analysis.
     {
         LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, flRaw );
         const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( baseReq, solveToHighMagenta, &preset );
@@ -7876,7 +7882,8 @@ TEST(LookAssistScene, FluorescentPostSolveRenderHandoffSetsFlagWithoutRendererAn
         ASSERT_EQ( 18, wb.candidateTint );
     }
 
-    // 2) With a renderer attached (sync / headless): fluorescentNeedsRenderRefinement stays false.
+    // 2) With a renderer attached (sync / headless): fluorescentNeedsRenderRefinement stays false
+    //    and verified neutral extended tint +46 is accepted cleanly.
     {
         LookAssistWhiteBalanceRequest withRenderer = baseReq;
         withRenderer.renderTungstenBalance = []( double, int, int, LookAssistRenderedPicture *out ) -> bool {
@@ -7904,22 +7911,33 @@ TEST(LookAssistScene, FluorescentPostSolveRenderHandoffSetsFlagWithoutRendererAn
         ASSERT_FALSE( wb.fluorescentNeedsRenderRefinement );
     }
 
-    // 4) Source-wiring pin in MainWindow.cpp: async worker propagates flag, landAsyncResult checks it
-    //    after staleness/enabled/playing guards and before hardPreApplyStop, and re-runs sync via RAII depth.
+    // 4) Source-wiring pin in MainWindow.cpp: async worker propagates fluorescentNeedsRenderRefinement
+    //    AND requestedFrame (pre-mlvResolveDisplayFrame), landAsyncResult checks the handoff strictly
+    //    after generation/ownership/active-receipt/enabled/playing guards and before hardPreApplyStop,
+    //    re-runs sync on r.requestedFrame via RAII ForceSyncLookAssistScope, and only marks applied
+    //    when !m_lastLookAssistFrameReadyAborted && m_lastLookAssistSyncGradeApplied.
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     ASSERT_FALSE( window.isEmpty() );
+    ASSERT_TRUE( window.contains( QStringLiteral("r.requestedFrame       = requestedFrameCopy;") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("r.fluorescentNeedsRenderRefinement     = wb.fluorescentNeedsRenderRefinement;") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("&& ( m_lookAssistForceSyncDepth == 0 );") ) );
+    ASSERT_EQ( 2, window.count( QStringLiteral("m_lastLookAssistSyncGradeApplied = false;") ) );
+    ASSERT_EQ( 2, window.count( QStringLiteral("m_lastLookAssistSyncGradeApplied = true;") ) );
+    const int reqFramePos = window.indexOf( QStringLiteral("const int requestedFrame = analysisFrame;") );
+    const int resolveFramePos = window.indexOf( QStringLiteral("mlvResolveDisplayFrame( m_pMlvObject") );
+    ASSERT_TRUE( reqFramePos > 0 && resolveFramePos > reqFramePos );
+    const int genGuardPos = window.indexOf( QStringLiteral("if( m_lookAssistAsyncGeneration.load() != dispatchGeneration )") );
+    const int offGuardPos = window.indexOf( QStringLiteral("reason=look_assist_off_at_delivery generation=%1") );
     const int playGuardPos = window.indexOf( QStringLiteral("reason=playing_at_delivery generation=%1") );
     const int handoffPos = window.indexOf( QStringLiteral("if( r.fluorescentNeedsRenderRefinement )") );
     const int hardStopPos = window.indexOf( QStringLiteral("const bool hardPreApplyStop =") );
-    ASSERT_TRUE( playGuardPos > 0 );
+    ASSERT_TRUE( genGuardPos > 0 && offGuardPos > genGuardPos && playGuardPos > offGuardPos );
     ASSERT_TRUE( handoffPos > playGuardPos );
     ASSERT_TRUE( hardStopPos > handoffPos );
     const QString handoffSlice = window.mid( handoffPos, hardStopPos - handoffPos );
     ASSERT_TRUE( handoffSlice.contains( QStringLiteral("ForceSyncLookAssistScope") ) );
     ASSERT_TRUE( handoffSlice.contains( QStringLiteral("m_lookAssistForceSyncDepth") ) );
     ASSERT_TRUE( handoffSlice.contains( QStringLiteral("m_lookAssistApplied.clearIf( activeReceipt );") ) );
-    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("applyLookAssistFromFrameReady( activeReceipt, r.analysisFrame );") ) );
-    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("if( !m_lastLookAssistFrameReadyAborted )") ) );
+    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("applyLookAssistFromFrameReady( activeReceipt, r.requestedFrame );") ) );
+    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("if( !m_lastLookAssistFrameReadyAborted && m_lastLookAssistSyncGradeApplied )") ) );
 }

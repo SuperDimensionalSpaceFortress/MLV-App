@@ -1181,6 +1181,7 @@ private:
     look_assist_pump::AnalysisPump m_lookAssistPump;
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
+    bool m_lastLookAssistSyncGradeApplied = false;
     int m_lookAssistProgrammaticSliderUpdateDepth = 0;
     int m_lookAssistForceSyncDepth = 0;
     uint64_t m_lookAssistManualEditSerial = 0;

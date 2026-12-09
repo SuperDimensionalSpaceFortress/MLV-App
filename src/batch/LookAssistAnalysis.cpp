@@ -2829,12 +2829,16 @@ LookAssistWhiteBalanceResolution resolveLookAssistWhiteBalance( const LookAssist
         solvedTint = qBound( request.minTint, solvedTint, request.maxTint );
         const int rawSolvedTintBeforeRail = solvedTint;
         int positiveTintRail = 18;
-        // Indoor fluorescent lighting can require magenta tint +20..+60; unlock extended headroom ONLY
-        // when not in masterScenePass, gated by lookAssistIsFluorescentRefineCandidate (matching GUI
-        // sync/async routing for exact parity), and verified neutral on both the frame and solved surface.
+        // Indoor fluorescent/artificial lighting can require magenta tint +20..+60; unlock extended headroom ONLY
+        // when not in masterScenePass and not daylight-EV, for fluorescent candidates OR ArtificialLights clips
+        // whose initial patch hits the +18 tint rail, and ONLY when verified neutral on both frame and solved surface.
         if( !request.masterScenePass
          && rawSolvedTintBeforeRail > 18
-         && lookAssistIsFluorescentRefineCandidate( stats, request.colorStats, request.scene ) )
+         && !lookAssistIsDaylightScene( stats, request.scene )
+         && request.scene != LookAssistScene::BrightSun
+         && !( stats.hasSceneEv100 && stats.sceneEv100 >= kLookAssistDaylightEv100 )
+         && ( request.scene == LookAssistScene::ArtificialLights
+           || lookAssistIsFluorescentRefineCandidate( stats, request.colorStats, request.scene ) ) )
         {
             const bool useDisplayRenderer = static_cast<bool>( request.renderTungstenBalance );
             const LookAssistRenderBalanceFn &renderer = useDisplayRenderer ? request.renderTungstenBalance : request.renderBalance;
