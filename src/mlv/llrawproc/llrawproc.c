@@ -1031,6 +1031,7 @@ static volatile LONG g_llrawproc_gpu_recon_run_active = 0;
 static volatile LONG g_llrawproc_gpu_preupload_bypass_active = 0;
 /* GPU-DEVICE-LOSS-SELF-HEAL-1: see llrpSetGpuCudaSuppressed in llrawproc.h. */
 static volatile LONG g_llrawproc_gpu_cuda_suppressed = 0;
+static volatile LONG g_llrawproc_gpu_recon_drain_broken = 0;
 /* r10 (CoS #437): frames that passed run_backend's check before the lock and
  * are about to take the backend mutex; a test's pre-lock rendezvous. */
 static volatile LONG g_llrawproc_gpu_recon_lock_arrivals = 0;
@@ -3602,6 +3603,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
                                 raw_input_bayer14,
                                 raw_image_size,
                                 run_active);
+        if(rc == -3) InterlockedExchange(&g_llrawproc_gpu_recon_drain_broken, 1);
         /* GPU-FIELD-TELEMETRY-1: a failed preupload is reported here, on its
          * own thread; a later successful render would never read the slot.
          * Failure branch only: the success path is unchanged. */
@@ -4395,8 +4397,15 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
      * callback (test hook, telemetry sink, event logger), so a run_backend() nested inside one of them on this
      * thread cannot leave its outcome where the caller reads this run's. */
     g_llrawproc_gpu_last_run_configure_outcome = configure_outcome;
+    if(rc == -3) InterlockedExchange(&g_llrawproc_gpu_recon_drain_broken, 1);
     if(rc_out) *rc_out = rc;
     return rc == 0;
+}
+
+int llrpGpuPlaybackReconDrainBroken(void);
+int llrpGpuPlaybackReconDrainBroken(void)
+{
+    return InterlockedCompareExchange(&g_llrawproc_gpu_recon_drain_broken, 0, 0) != 0 ? 1 : 0;
 }
 
 int llrpGpuPlaybackReconResetGlTextureResources(void);
@@ -4411,7 +4420,9 @@ int llrpGpuPlaybackReconResetGlTextureResources(void)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && g->reset_gl_texture_resources)
     {
-        ok = (g->reset_gl_texture_resources(g->backend) == 0) ? 1 : 0;
+        const int reset_rc = g->reset_gl_texture_resources(g->backend);
+        if(reset_rc == -3) InterlockedExchange(&g_llrawproc_gpu_recon_drain_broken, 1);
+        ok = (reset_rc == 0) ? 1 : 0;
     }
     /* r6: the GPU view releases its GL resources here, possibly after its
      * last render: the terminal drain, so the reset's own code is kept. */
@@ -4935,6 +4946,7 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
         if(telemetry_sink)
             llrawproc_gpu_stage_telemetry_enter(g, &copy_event, IGPU_CUDA_ERROR_CHANNEL_RENDER);
         rc = g->copy_last_device_output_to_gl_texture(g->backend, gl_texture_id);
+        if(rc == -3) InterlockedExchange(&g_llrawproc_gpu_recon_drain_broken, 1);
         if(telemetry_sink)
         {
             llrawproc_gpu_stage_telemetry_capture(g, &copy_event, "recon:copy_to_gl",
@@ -5480,6 +5492,12 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
 
 int llrpGpuPlaybackReconResetGlTextureResources(void);
 int llrpGpuPlaybackReconResetGlTextureResources(void)
+{
+    return 0;
+}
+
+int llrpGpuPlaybackReconDrainBroken(void);
+int llrpGpuPlaybackReconDrainBroken(void)
 {
     return 0;
 }

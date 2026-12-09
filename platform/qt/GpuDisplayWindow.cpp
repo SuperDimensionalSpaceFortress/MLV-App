@@ -1878,6 +1878,7 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
     scratch->setMipLevels(1);
     scratch->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
     QString amazeReason;
+    bool freshDrainBroken = false;
     const bool fresh = gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(deviceBayer16,
                                                                              scratch->textureId(),
                                                                              width,
@@ -1887,7 +1888,15 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
                                                                              &amazeReason,
                                                                              nullptr,
                                                                              nullptr,
-                                                                             reducedHnyquist);
+                                                                             reducedHnyquist,
+                                                                             &freshDrainBroken);
+    if ( freshDrainBroken || gpuAmazeDebayerInlineDrainBroken() )
+    {
+        line(0, -1, -1, amazeReason.isEmpty()
+            ? QStringLiteral("GPU AMaZE inline drain quarantine active")
+            : amazeReason);
+        return static_cast<double>(clock.nsecsElapsed()) / 1000000.0;
+    }
     const size_t words = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     std::vector<uint16_t> kept(words, 0);
     std::vector<uint16_t> again(words, 0);
@@ -2321,20 +2330,23 @@ void GpuDisplayWindow::ensurePreviewProcessingProgram()
 
 void GpuDisplayWindow::destroyTexture()
 {
-    const bool drainQuarantined = gpuAmazeDebayerInlineDrainBroken();
+    const bool drainQuarantined =
+        gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     if ( !drainQuarantined && ( m_texture || m_gpuReconSourceTexture ) )
     {
         gpuAmazeDebayerResetR16TextureBackendResources();
         llrpGpuPlaybackReconResetGlTextureResources();
     }
+    const bool textureDeleteQuarantined =
+        drainQuarantined || gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     if ( m_texture )
     {
-        if ( !drainQuarantined ) delete m_texture;
+        if ( !textureDeleteQuarantined ) delete m_texture;
         m_texture = nullptr;
     }
     if ( m_gpuReconSourceTexture )
     {
-        if ( !drainQuarantined ) delete m_gpuReconSourceTexture;
+        if ( !textureDeleteQuarantined ) delete m_gpuReconSourceTexture;
         m_gpuReconSourceTexture = nullptr;
     }
     m_pendingTextureFromGpuRecon = false;
@@ -2364,12 +2376,18 @@ void GpuDisplayWindow::releaseStagedReconSlot()
     QOpenGLContext *glContext = context();
     const bool needsCurrent = glContext && QOpenGLContext::currentContext() != glContext;
     const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
-    const bool drainQuarantined = gpuAmazeDebayerInlineDrainBroken();
+    const bool drainQuarantined =
+        gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     // unregister the staged pair from both runtimes' CUDA-GL caches before its GL names are freed
     if ( !drainQuarantined )
     {
         gpuAmazeDebayerResetR16TextureBackendResources();
         llrpGpuPlaybackReconResetGlTextureResources();
+    }
+    const bool textureDeleteQuarantined =
+        drainQuarantined || gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
+    if ( !textureDeleteQuarantined )
+    {
         delete m_stagedReconOutput;
         delete m_stagedReconSource;
     }
