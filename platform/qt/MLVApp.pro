@@ -435,6 +435,7 @@ HEADERS += MainWindow.h \
            ViewerCursorSurfaces.h \
            ViewerMouseRetrievalHook.h \
            LookLabelOverlay.h \
+           LookAssistFlavorUiLabels.h \
            PlaybackScopesDuringPlayback.h \
            PlaybackAutoHideEditPanelPolicy.h \
            PlayerShortcutBinding.h \

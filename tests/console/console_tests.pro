@@ -145,6 +145,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_present_trace.cpp \
     $$REPO_ROOT/tests/console/test_playback_scopes_during_playback.cpp \
     $$REPO_ROOT/tests/console/test_playback_autohide_edit_panel.cpp \
+    $$REPO_ROOT/tests/console/test_look_assist_flavor_ui_labels.cpp \
     $$REPO_ROOT/tests/console/test_playback_scale_label.cpp \
     $$REPO_ROOT/tests/console/test_playback_info_label.cpp \
     $$REPO_ROOT/tests/console/test_playback_backend_policy.cpp \
@@ -250,6 +251,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/VisualCaptureSourceGuard.h \
     $$REPO_ROOT/platform/qt/FullscreenControlBarPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackAutoHideEditPanelPolicy.h \
+    $$REPO_ROOT/platform/qt/LookAssistFlavorUiLabels.h \
     $$REPO_ROOT/src/batch/DebayerAdvisor.h
 
 RESOURCES += \

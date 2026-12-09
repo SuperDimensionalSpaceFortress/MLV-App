@@ -2848,29 +2848,47 @@ QGroupBox::indicator:checked:disabled {
                      </property>
                      <item>
                       <property name="text">
-                       <string>Classic</string>
+                       <string>Classic — Balanced Neutral</string>
                       </property>
                      </item>
                      <item>
                       <property name="text">
-                       <string>Cinematic</string>
+                       <string>Cinematic — Punchy Contrast</string>
                       </property>
                      </item>
                      <item>
                       <property name="text">
-                       <string>Film grade</string>
+                       <string>Film — Matte Teal / Warm</string>
                       </property>
                      </item>
                      <item>
                       <property name="text">
-                       <string>Kodak Vision3 50D</string>
+                       <string>Vision3 50D — Vivid Daylight</string>
                       </property>
                      </item>
                      <item>
                       <property name="text">
-                       <string>ARRI Alexa</string>
+                       <string>ARRI Alexa — Soft Highlights</string>
                       </property>
                      </item>
+                    </widget>
+                   </item>
+                   <item row="4" column="0" colspan="4">
+                    <widget class="QLabel" name="labelLookAssistFlavorSummary">
+                     <property name="font">
+                      <font>
+                       <pointsize>9</pointsize>
+                      </font>
+                     </property>
+                     <property name="styleSheet">
+                      <string notr="true">color: palette(placeholder-text);</string>
+                     </property>
+                     <property name="text">
+                      <string>Balanced contrast and natural colour — safe starting point for any clip.</string>
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
                     </widget>
                    </item>
                   </layout>
