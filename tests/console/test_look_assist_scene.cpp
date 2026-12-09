@@ -5156,3 +5156,104 @@ TEST(LookAssistScene, AsyncAndHeadlessPostSafetyCallerWiringParity)
     // Fix #5: display meter returns rendered all-black readings whenever renderedCount > 0
     ASSERT_TRUE( applier.contains( QStringLiteral("if( renderedCount <= 0 ) return false;") ) );
 }
+
+TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsParity)
+{
+    // 1. Non-lifted accepted turquoise/foliage scene (allowGreenCastEscalation == false):
+    //    global-green-cast and localized-green-artifact do NOT revert or retreat the grade.
+    {
+        LookAssistPostSafetyInput in;
+        in.canAnalyzeProcessedColor = true;
+        in.autoWhiteBalanceValid = true;
+        in.autoWhiteBalanceDecision = QStringLiteral("accepted");
+        in.baseTemperature = 6000;
+        in.finalTemperature = 5840;
+        in.finalTint = 6;
+        in.postStatsValid = true;
+        in.postStats.median = 130.0;
+        in.postStats.balanceSamples = 20000;
+        in.postStats.balanceR = 132.0;
+        in.postStats.balanceG = 140.0;
+        in.postStats.balanceB = 124.0;
+        in.postStats.visibleMeanR = 106.5;
+        in.postStats.visibleMeanG = 133.8;
+        in.postStats.visibleMeanB = 126.9;
+        in.postStats.greenArtifactRatio = 0.13;
+        in.postStats.greenArtifactMeanAxis = 26.3;
+        in.allowGreenCastEscalation = false;
+
+        const LookAssistPostSafetyDecision d = evaluateLookAssistPostSafety( in, 173, 0 );
+        ASSERT_EQ( std::string( "none" ), d.warning.toStdString() );
+        ASSERT_TRUE( d.action == LookAssistSafetyAction::Keep );
+
+        // With allowGreenCastEscalation == true (GUI or lifted/unstable headless), the same stats fail closed.
+        in.allowGreenCastEscalation = true;
+        const LookAssistPostSafetyDecision lifted = evaluateLookAssistPostSafety( in, 173, 0 );
+        ASSERT_EQ( std::string( "localized-green-artifact" ), lifted.warning.toStdString() );
+        ASSERT_TRUE( lifted.action == LookAssistSafetyAction::RevertBaseline );
+    }
+
+    // 2. High-risk guards (global-magenta-cast, processed-floor-lifted-awb-risk, processed-floor-lifted-post-invalid,
+    //    rejected-unstable-floor-lifted) ALWAYS revert even when allowGreenCastEscalation == false, and suppressed
+    //    green warnings never mask processed-floor-lifted-awb-risk.
+    {
+        LookAssistPostSafetyInput magenta;
+        magenta.canAnalyzeProcessedColor = true;
+        magenta.postStatsValid = true;
+        magenta.postStats.median = 95.0;
+        magenta.postStats.balanceSamples = 5000;
+        magenta.postStats.visibleMeanR = 120.0;
+        magenta.postStats.visibleMeanG = 95.0;
+        magenta.postStats.visibleMeanB = 120.0;
+        magenta.allowGreenCastEscalation = false;
+        const LookAssistPostSafetyDecision md = evaluateLookAssistPostSafety( magenta, 150, 0 );
+        ASSERT_EQ( std::string( "global-magenta-cast" ), md.warning.toStdString() );
+        ASSERT_TRUE( md.action == LookAssistSafetyAction::RevertBaseline );
+
+        LookAssistPostSafetyInput riskySwing;
+        riskySwing.floorLiftedNight = true;
+        riskySwing.canAnalyzeProcessedColor = true;
+        riskySwing.useProcessedColorStats = true;
+        riskySwing.autoWhiteBalanceValid = true;
+        riskySwing.autoWhiteBalanceDecision = QStringLiteral("accepted");
+        riskySwing.baseTemperature = 6000;
+        riskySwing.finalTemperature = 4800; // -1200 K risky swing
+        riskySwing.postStatsValid = true;
+        riskySwing.postStats.median = 90.0;
+        riskySwing.postStats.balanceSamples = 5000;
+        riskySwing.postStats.balanceR = 90.0;
+        riskySwing.postStats.balanceG = 104.0; // would trigger global-green-cast if not suppressed
+        riskySwing.postStats.balanceB = 90.0;
+        riskySwing.postStats.visibleMeanR = 90.0;
+        riskySwing.postStats.visibleMeanG = 104.0;
+        riskySwing.postStats.visibleMeanB = 90.0;
+        riskySwing.allowGreenCastEscalation = false;
+        const LookAssistPostSafetyDecision rd = evaluateLookAssistPostSafety( riskySwing, 180, 0 );
+        ASSERT_EQ( std::string( "processed-floor-lifted-awb-risk" ), rd.warning.toStdString() );
+        ASSERT_TRUE( rd.action == LookAssistSafetyAction::RevertBaseline );
+
+        LookAssistPostSafetyInput unstable;
+        unstable.floorLiftedNight = true;
+        unstable.canAnalyzeProcessedColor = true;
+        unstable.autoWhiteBalanceValid = false;
+        unstable.autoWhiteBalanceDecision = QStringLiteral("rejected-unstable");
+        unstable.allowGreenCastEscalation = false;
+        const LookAssistPostSafetyDecision ud = evaluateLookAssistPostSafety( unstable, 180, 0 );
+        ASSERT_EQ( std::string( "rejected-unstable-floor-lifted" ), ud.warning.toStdString() );
+        ASSERT_TRUE( ud.action == LookAssistSafetyAction::RevertBaseline );
+    }
+
+    // 3. Headless renderHeadlessPost passes explicit MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS and gates green escalation
+    //    on colorAnalysisExposureLiftStops > 0.0 || autoWhiteBalanceDecision == "rejected-unstable".
+    const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    ASSERT_FALSE( applier.isEmpty() );
+    const int headlessAt = applier.indexOf( QStringLiteral("auto renderHeadlessPost =") );
+    ASSERT_TRUE( headlessAt > 0 );
+    const int headlessEnd = applier.indexOf( QStringLiteral("\n        };"), headlessAt );
+    ASSERT_TRUE( headlessEnd > headlessAt );
+    const QString headlessBody = applier.mid( headlessAt, headlessEnd - headlessAt );
+    ASSERT_TRUE( headlessBody.contains( QStringLiteral("postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;") ) );
+    ASSERT_TRUE( headlessBody.contains( QStringLiteral("clone, &postSettings,") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.allowGreenCastEscalation =") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("colorAnalysisExposureLiftStops > 0.0") ) );
+}

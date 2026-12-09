@@ -2905,6 +2905,12 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                                                        decision.visibleGreenAxis,
                                                        input.finalTemperature,
                                                        shownBlueAmberAxis );
+        if( !input.allowGreenCastEscalation
+         && ( decision.warning == QStringLiteral("global-green-cast")
+           || decision.warning == QStringLiteral("localized-green-artifact") ) )
+        {
+            decision.warning = QStringLiteral("none");
+        }
         if( decision.warning == QStringLiteral("none")
          && lookAssistProcessedFloorLiftedAwbRisk( input.floorLiftedNight,
                                                    input.useProcessedColorStats,

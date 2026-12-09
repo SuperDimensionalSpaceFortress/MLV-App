@@ -1143,6 +1143,10 @@ struct LookAssistPostSafetyInput
     int originalRawWhite = -1;
     bool postStatsValid = false;
     LookAssistStats postStats;
+    // When false (headless non-lifted accepted clips), suppress green-cast/localized-green-artifact escalation so
+    // sunlit turquoise/foliage scenes are not falsely reverted while magenta, unstable-AWB, and floor-lifted guards
+    // remain strictly active.
+    bool allowGreenCastEscalation = true;
 };
 
 struct LookAssistPostSafetyDecision

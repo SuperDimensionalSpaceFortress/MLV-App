@@ -1497,8 +1497,11 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             processingSetWhiteBalance( clone, finalTemperature, finalTint / 10.0 );
             QByteArray postThumb;
             postThumb.resize( colorWidth * colorHeight * 3 );
+            mlv_processed_thumbnail_settings_t postSettings;
+            memset( &postSettings, 0, sizeof( postSettings ) );
+            postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
             const int rendered = get_area_average_downscale_thumnail_with_processing(
-                mlvObject, frameIndex, colorDownscaleFactor, 1, clone, nullptr,
+                mlvObject, frameIndex, colorDownscaleFactor, 1, clone, &postSettings,
                 reinterpret_cast<unsigned char *>( postThumb.data() ) );
             processingFreeClone( clone );
             if( !rendered )
@@ -1531,6 +1534,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         safetyInput.originalRawWhite = headlessOriginalRawWhite;
         safetyInput.postStatsValid = postStatsValid;
         safetyInput.postStats = postStats;
+        safetyInput.allowGreenCastEscalation =
+            ( colorAnalysisExposureLiftStops > 0.0
+              || autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") );
 
         int currentProbeExposure = preset.exposure;
         const LookAssistPostSafetyOutcome safetyOutcome = lookAssistResolvePostSafety(
@@ -1562,6 +1568,12 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                     m.visibleGreenAxis =
                         rungStats.visibleMeanG - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
                     m.warning = lookAssistColorCastWarning( true, rungStats, m.visibleGreenAxis, finalTemperature, 0.0 );
+                    if( !safetyInput.allowGreenCastEscalation
+                     && ( m.warning == QStringLiteral("global-green-cast")
+                       || m.warning == QStringLiteral("localized-green-artifact") ) )
+                    {
+                        m.warning = QStringLiteral("none");
+                    }
                     if( m.warning == QStringLiteral("none")
                      && lookAssistProcessedFloorLiftedAwbRisk( floorLiftedNight, useProcessedColorStats,
                                                                autoWhiteBalanceValid, baseTemperature, baseTint,
