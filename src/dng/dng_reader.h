@@ -96,6 +96,9 @@ typedef struct
     char **  paths;     /* paths[i] = absolute/relative path to frame i     */
     uint32_t count;     /* number of frames                                 */
     dng_frame_info_t info; /* metadata from frame 0 (assumed homogeneous)   */
+    int      frame0_wb_fitted;  /* 1 once frame 0's (kelvin, tint) are cached */
+    int      frame0_wb_temp;    /* cached Kelvin [2000..10000] for frame 0    */
+    int      frame0_wb_tint;    /* cached receipt tint [-100..100] for frame 0 */
 } dng_sequence_t;
 
 /* Parse a single DNG file's IFD0 into *out. Returns 0 on success, non-zero on

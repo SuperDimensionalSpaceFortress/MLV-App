@@ -4807,20 +4807,36 @@ void MainWindow::queuePlaybackLookaheadRequests(
         const RenderFrameThread::DynamicLookOverride lookaheadDynamic =
             dynamicLookOverrideForFrame( lookaheadFrame );
         lookaheadContext.dynamicLookOverride = lookaheadDynamic;
-        if( lookaheadDynamic.active
-         && ( lookaheadContext.renderThreadUsingGpuPreviewProcessing
-           || lookaheadContext.renderThreadUsingCpuPreviewProcessing ) )
+        if( lookaheadContext.renderThreadUsingGpuPreviewProcessing
+         || lookaheadContext.renderThreadUsingCpuPreviewProcessing )
         {
-            const GpuPreviewProcessingConfig dynCfg =
-                gpuPreviewProcessingConfigForDynamicOverride(
-                    lookaheadDynamic.exposure,
-                    lookaheadDynamic.temperature,
-                    lookaheadDynamic.tint,
-                    nullptr );
-            lookaheadContext.gpuPreviewProcessingConfig = dynCfg;
-            if( lookaheadContext.renderThreadUsingGpuPreviewProcessing )
+            if( lookaheadDynamic.active )
             {
-                lookaheadContext.gpuPresentationOptions.previewProcessing = dynCfg;
+                const GpuPreviewProcessingConfig dynCfg =
+                    gpuPreviewProcessingConfigForDynamicOverride(
+                        lookaheadDynamic.exposure,
+                        lookaheadDynamic.temperature,
+                        lookaheadDynamic.tint,
+                        nullptr );
+                lookaheadContext.gpuPreviewProcessingConfig = dynCfg;
+                if( lookaheadContext.renderThreadUsingGpuPreviewProcessing )
+                {
+                    lookaheadContext.gpuPresentationOptions.previewProcessing = dynCfg;
+                }
+            }
+            else if( baseContext.dynamicLookOverride.active )
+            {
+                /* Current frame carried a dynamic/DNG override while this future
+                 * lookahead frame uses the un-overridden base grade: restore the
+                 * cached base preview config instead of inheriting current frame's
+                 * overridden exposure/WB. */
+                const GpuPreviewProcessingConfig baseCfg =
+                    gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+                lookaheadContext.gpuPreviewProcessingConfig = baseCfg;
+                if( lookaheadContext.renderThreadUsingGpuPreviewProcessing )
+                {
+                    lookaheadContext.gpuPresentationOptions.previewProcessing = baseCfg;
+                }
             }
         }
 
@@ -24453,7 +24469,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
     if( m_pMlvObject && isDngFolderLoaded( m_pMlvObject ) && m_pProcessingObject && frameIndex >= 0 )
     {
         mlv_dng_frame_grade_t dngGrade;
-        if( getMlvDngFrameGrade( m_pMlvObject, static_cast<uint64_t>( frameIndex ), &dngGrade ) )
+        if( getMlvDngFrameGradeEx( m_pMlvObject, static_cast<uint64_t>( frameIndex ), 1, &dngGrade ) )
         {
             const bool hasNonZeroBaselineEv =
                 dngGrade.has_baseline_exposure
@@ -24465,25 +24481,13 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
                     ui->horizontalSliderExposure->value(),
                     hasNonZeroBaselineEv ? dngGrade.exposure_stops : 0.0 );
 
-                mlv_dng_frame_grade_t dngGrade0;
-                int temp0 = 6000;
-                int tint0 = 0;
-                if( getMlvDngFrameGrade( m_pMlvObject, 0, &dngGrade0 ) )
+                int targetTemp = ui->horizontalSliderTemperature->value();
+                int targetTint = ui->horizontalSliderTint->value();
+                if( dngGrade.wb_differs_from_frame0 && dngGrade.wb_controls_fitted )
                 {
-                    temp0 = dngGrade0.wb_temperature;
-                    tint0 = dngGrade0.wb_tint;
+                    targetTemp = qBound( 2000, targetTemp + ( dngGrade.wb_temperature - dngGrade.frame0_wb_temperature ), 10000 );
+                    targetTint = qBound( -100, targetTint + ( dngGrade.wb_tint - dngGrade.frame0_wb_tint ), 100 );
                 }
-                else
-                {
-                    const double frame0Neutral[3] = {
-                        static_cast<double>( m_pMlvObject->WBAL.wbgain_r ) / 1024.0,
-                        static_cast<double>( m_pMlvObject->WBAL.wbgain_g ) / 1024.0,
-                        static_cast<double>( m_pMlvObject->WBAL.wbgain_b ) / 1024.0
-                    };
-                    processingWhiteBalanceControlsForAsShotNeutral( frame0Neutral, &temp0, &tint0 );
-                }
-                const int targetTemp = qBound( 2000, ui->horizontalSliderTemperature->value() + ( dngGrade.wb_temperature - temp0 ), 10000 );
-                const int targetTint = qBound( -100, ui->horizontalSliderTint->value() + ( dngGrade.wb_tint - tint0 ), 100 );
 
                 ov.active = true;
                 ov.exposure = targetExp;

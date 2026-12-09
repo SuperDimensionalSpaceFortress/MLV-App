@@ -293,6 +293,25 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
     const uint32_t h = getMlvHeight(reopened);
     ASSERT_TRUE(w > 0 && h > 0);
 
+    // r12 #2: verify getMlvDngFrameGradeEx skips the 161k-candidate WB fit when fitWbMode=0 (DNG re-export)
+    // and when fitWbMode=1 on a frame matching frame 0's WB, while caching frame-0 WB once when WB differs.
+    mlv_dng_frame_grade_t rawOnlyGrade{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, exportCount - 1u, 0, &rawOnlyGrade));
+    ASSERT_EQ(0, rawOnlyGrade.wb_controls_fitted);
+    ASSERT_EQ(1, rawOnlyGrade.wb_differs_from_frame0);
+    ASSERT_EQ(0, std::memcmp(infoLast.as_shot_neutral, rawOnlyGrade.as_shot_neutral, sizeof(infoLast.as_shot_neutral)));
+
+    mlv_dng_frame_grade_t f0FastGrade{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, 0, 1, &f0FastGrade));
+    ASSERT_EQ(0, f0FastGrade.wb_controls_fitted);
+    ASSERT_EQ(0, f0FastGrade.wb_differs_from_frame0);
+
+    mlv_dng_frame_grade_t lastFastGrade{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, exportCount - 1u, 1, &lastFastGrade));
+    ASSERT_EQ(1, lastFastGrade.wb_controls_fitted);
+    ASSERT_EQ(1, lastFastGrade.wb_differs_from_frame0);
+    ASSERT_TRUE(lastFastGrade.wb_temperature > lastFastGrade.frame0_wb_temperature + 800);
+
     // r8/r9 #2: verify absolute per-frame BaselineExposure (+1.0 EV on frame 0, +2.5 EV on last)
     // and AsShotNeutral are recovered on reopen (not dropped to 0 / frame 0).
     mlv_dng_frame_grade_t grade0{};
@@ -533,7 +552,9 @@ TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame
         };
 
         const int ifdOffset = static_cast<int>(readLe32(4));
+        ASSERT_TRUE(ifdOffset >= 8 && ifdOffset + 2 <= bytes.size());
         const int entryCount = static_cast<int>(readLe16(ifdOffset));
+        ASSERT_TRUE(entryCount >= 0 && ifdOffset + 2 + entryCount * 12 <= bytes.size());
         bool patchedNeutral = false;
         bool patchedBaseExp = false;
         bool patchedBaseExpOff = false;

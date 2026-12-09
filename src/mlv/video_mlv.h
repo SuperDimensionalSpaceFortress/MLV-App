@@ -42,17 +42,32 @@ typedef struct
     int      has_as_shot_neutral;
     int32_t  as_shot_neutral[6];  /* exact DNG rational pairs [rN,rD, gN,gD, bN,bD] */
     uint32_t wb_gains[3];         /* scaled by 1024, same convention as WBAL.wbgain_{r,g,b} */
+    int      wb_controls_fitted;  /* 1 iff wb_temperature/wb_tint were fitted/resolved */
     int      wb_temperature;      /* Kelvin [2000..10000] fitted from AsShotNeutral */
     int      wb_tint;             /* receipt tint [-100..100] fitted from AsShotNeutral */
+    int      frame0_wb_temperature; /* cached frame-0 Kelvin when wb_controls_fitted == 1 */
+    int      frame0_wb_tint;        /* cached frame-0 tint when wb_controls_fitted == 1 */
     int      has_baseline_exposure;
     int32_t  exposure_bias[2];    /* signed rational EV, same convention as RAWI.raw_info.exposure_bias */
     double   exposure_stops;      /* (double)exposure_bias[0] / (double)exposure_bias[1] */
+    int      wb_differs_from_frame0; /* 1 iff AsShotNeutral differs from frame 0 */
     int      differs_from_frame0; /* 1 iff BaselineExposure or AsShotNeutral differs from frame 0 */
 } mlv_dng_frame_grade_t;
 
 /* Query frameIndex's validated per-frame BaselineExposure and AsShotNeutral
- * from an opened CinemaDNG sequence. Read-only on video (thread-safe).
+ * from an opened CinemaDNG sequence. Read-only on video pixels/headers (thread-safe).
+ * fitWbMode:
+ *   0 = raw tags only (skip 161k-candidate WB fit completely; used by DNG re-export)
+ *   1 = fit WB controls ONLY when has_as_shot_neutral && wb_differs_from_frame0
+ *       (fast render/preview path; caches frame 0's WB fit once per sequence)
+ *   2 = always populate wb_temperature/wb_tint (using cached frame-0 fit when matching)
  * Returns 1 and populates *out on success; 0 otherwise. */
+int getMlvDngFrameGradeEx(const mlvObject_t * video,
+                          uint64_t frameIndex,
+                          int fitWbMode,
+                          mlv_dng_frame_grade_t * out);
+
+/* Convenience wrapper calling getMlvDngFrameGradeEx(video, frameIndex, 2, out). */
 int getMlvDngFrameGrade(const mlvObject_t * video,
                         uint64_t frameIndex,
                         mlv_dng_frame_grade_t * out);

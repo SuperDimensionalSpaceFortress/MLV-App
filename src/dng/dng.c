@@ -2151,7 +2151,7 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         memset(&dng_frame_grade, 0, sizeof(dng_frame_grade));
         const int has_dng_frame_grade =
             isDngFolderLoaded(mlv_data)
-            && getMlvDngFrameGrade(mlv_data, frame_index, &dng_frame_grade);
+            && getMlvDngFrameGradeEx(mlv_data, frame_index, 0, &dng_frame_grade);
 
         int32_t basline_exposure[2] = {
             has_dng_frame_grade ? dng_frame_grade.exposure_bias[0] : mlv_data->RAWI.raw_info.exposure_bias[0],

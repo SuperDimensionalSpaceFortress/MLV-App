@@ -4198,9 +4198,53 @@ int mlvDngDecodeAsShotNeutral(const int32_t neutralRational[6],
     return 1;
 }
 
-int getMlvDngFrameGrade(const mlvObject_t * video,
-                        uint64_t frameIndex,
-                        mlv_dng_frame_grade_t * out)
+static void mlv_dng_get_cached_frame0_wb_controls(const mlvObject_t * video,
+                                                  dng_sequence_t * seq,
+                                                  int * outTemp0,
+                                                  int * outTint0)
+{
+    if (outTemp0) *outTemp0 = 6000;
+    if (outTint0) *outTint0 = 0;
+    if (!video || !seq) return;
+
+    if (video->main_file_mutex) pthread_mutex_lock(video->main_file_mutex);
+    if (!seq->frame0_wb_fitted)
+    {
+        double f0Neutral[3] = { 1.0, 1.0, 1.0 };
+        uint32_t f0Gains[3] = { 1024u, 1024u, 1024u };
+        if (seq->info.has_as_shot_neutral
+            && mlvDngDecodeAsShotNeutral(seq->info.as_shot_neutral, f0Neutral, f0Gains))
+        {
+            int t0 = 6000;
+            int ti0 = 0;
+            processingWhiteBalanceControlsForAsShotNeutral(f0Neutral, &t0, &ti0);
+            seq->frame0_wb_temp = t0;
+            seq->frame0_wb_tint = ti0;
+        }
+        else
+        {
+            const double wbalNeutral[3] = {
+                (double)video->WBAL.wbgain_r / 1024.0,
+                (double)video->WBAL.wbgain_g / 1024.0,
+                (double)video->WBAL.wbgain_b / 1024.0
+            };
+            int t0 = 6000;
+            int ti0 = 0;
+            processingWhiteBalanceControlsForAsShotNeutral(wbalNeutral, &t0, &ti0);
+            seq->frame0_wb_temp = t0;
+            seq->frame0_wb_tint = ti0;
+        }
+        seq->frame0_wb_fitted = 1;
+    }
+    if (outTemp0) *outTemp0 = seq->frame0_wb_temp;
+    if (outTint0) *outTint0 = seq->frame0_wb_tint;
+    if (video->main_file_mutex) pthread_mutex_unlock(video->main_file_mutex);
+}
+
+int getMlvDngFrameGradeEx(const mlvObject_t * video,
+                          uint64_t frameIndex,
+                          int fitWbMode,
+                          mlv_dng_frame_grade_t * out)
 {
     if (out) memset(out, 0, sizeof(*out));
     if (!video || !out || !isDngFolderLoaded(video) || !video->dng_sequence
@@ -4209,7 +4253,7 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
         return 0;
     }
 
-    const dng_sequence_t * seq = (const dng_sequence_t *)video->dng_sequence;
+    dng_sequence_t * seq = (dng_sequence_t *)video->dng_sequence;
     dng_frame_dynamic_meta_t meta;
     if (dng_sequence_get_frame_meta(seq, (uint32_t)frameIndex, &meta) != 0
         || !meta.valid)
@@ -4237,26 +4281,6 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
     {
         return 0;
     }
-
-    int wb_temp = 6000;
-    int wb_tint = 0;
-    processingWhiteBalanceControlsForAsShotNeutral(neutral, &wb_temp, &wb_tint);
-
-    out->valid = 1;
-    out->has_as_shot_neutral = meta.has_as_shot_neutral;
-    if (meta.has_as_shot_neutral)
-    {
-        memcpy(out->as_shot_neutral, meta.as_shot_neutral, sizeof(out->as_shot_neutral));
-    }
-    out->wb_gains[0] = wb_gains[0];
-    out->wb_gains[1] = wb_gains[1];
-    out->wb_gains[2] = wb_gains[2];
-    out->wb_temperature = wb_temp;
-    out->wb_tint = wb_tint;
-    out->has_baseline_exposure = meta.has_baseline_exposure || meta.has_baseline_exposure_offset;
-    out->exposure_bias[0] = exposure_bias[0];
-    out->exposure_bias[1] = exposure_bias[1];
-    out->exposure_stops = exposure_stops;
 
     const int32_t f0_exp_num = video->RAWI.raw_info.exposure_bias[0];
     const int32_t f0_exp_den = (video->RAWI.raw_info.exposure_bias[1] != 0)
@@ -4292,8 +4316,57 @@ int getMlvDngFrameGrade(const mlvObject_t * video,
             || (wb_gains[1] != video->WBAL.wbgain_g)
             || (wb_gains[2] != video->WBAL.wbgain_b);
     }
+
+    int wb_controls_fitted = 0;
+    int wb_temp = 6000;
+    int wb_tint = 0;
+    int temp0 = 6000;
+    int tint0 = 0;
+    if (fitWbMode > 0 && meta.has_as_shot_neutral)
+    {
+        if (wb_differs)
+        {
+            mlv_dng_get_cached_frame0_wb_controls(video, seq, &temp0, &tint0);
+            processingWhiteBalanceControlsForAsShotNeutral(neutral, &wb_temp, &wb_tint);
+            wb_controls_fitted = 1;
+        }
+        else if (fitWbMode >= 2)
+        {
+            mlv_dng_get_cached_frame0_wb_controls(video, seq, &temp0, &tint0);
+            wb_temp = temp0;
+            wb_tint = tint0;
+            wb_controls_fitted = 1;
+        }
+    }
+
+    out->valid = 1;
+    out->has_as_shot_neutral = meta.has_as_shot_neutral;
+    if (meta.has_as_shot_neutral)
+    {
+        memcpy(out->as_shot_neutral, meta.as_shot_neutral, sizeof(out->as_shot_neutral));
+    }
+    out->wb_gains[0] = wb_gains[0];
+    out->wb_gains[1] = wb_gains[1];
+    out->wb_gains[2] = wb_gains[2];
+    out->wb_controls_fitted = wb_controls_fitted;
+    out->wb_temperature = wb_temp;
+    out->wb_tint = wb_tint;
+    out->frame0_wb_temperature = temp0;
+    out->frame0_wb_tint = tint0;
+    out->has_baseline_exposure = meta.has_baseline_exposure || meta.has_baseline_exposure_offset;
+    out->exposure_bias[0] = exposure_bias[0];
+    out->exposure_bias[1] = exposure_bias[1];
+    out->exposure_stops = exposure_stops;
+    out->wb_differs_from_frame0 = wb_differs ? 1 : 0;
     out->differs_from_frame0 = (exp_differs || wb_differs) ? 1 : 0;
     return 1;
+}
+
+int getMlvDngFrameGrade(const mlvObject_t * video,
+                        uint64_t frameIndex,
+                        mlv_dng_frame_grade_t * out)
+{
+    return getMlvDngFrameGradeEx(video, frameIndex, 2, out);
 }
 
 int mlvDngClampBaselineExposureSliderUnits(int baseSliderUnits, double dngBaselineEv)
@@ -4333,7 +4406,7 @@ static processingObject_t * mlv_create_dng_frame_processing_override(const mlvOb
         return NULL;
     }
     mlv_dng_frame_grade_t grade;
-    if (!getMlvDngFrameGrade(video, frameIndex, &grade))
+    if (!getMlvDngFrameGradeEx(video, frameIndex, 1, &grade))
     {
         return NULL;
     }
@@ -4360,29 +4433,14 @@ static processingObject_t * mlv_create_dng_frame_processing_override(const mlvOb
         processingSetExposureStops(clone, target_stops);
     }
 
-    mlv_dng_frame_grade_t grade0;
-    int temp0 = 6000;
-    int tint0 = 0;
-    if (getMlvDngFrameGrade(video, 0, &grade0))
+    if (grade.wb_differs_from_frame0 && grade.wb_controls_fitted
+        && (grade.wb_temperature != grade.frame0_wb_temperature
+            || grade.wb_tint != grade.frame0_wb_tint))
     {
-        temp0 = grade0.wb_temperature;
-        tint0 = grade0.wb_tint;
-    }
-    else
-    {
-        const double frame0_neutral[3] = {
-            (double)video->WBAL.wbgain_r / 1024.0,
-            (double)video->WBAL.wbgain_g / 1024.0,
-            (double)video->WBAL.wbgain_b / 1024.0
-        };
-        processingWhiteBalanceControlsForAsShotNeutral(frame0_neutral, &temp0, &tint0);
-    }
-    if (grade.wb_temperature != temp0 || grade.wb_tint != tint0)
-    {
-        double target_kelvin = clone->kelvin + (double)(grade.wb_temperature - temp0);
+        double target_kelvin = clone->kelvin + (double)(grade.wb_temperature - grade.frame0_wb_temperature);
         if (target_kelvin < 2000.0) target_kelvin = 2000.0;
         if (target_kelvin > 10000.0) target_kelvin = 10000.0;
-        double target_tint = clone->wb_tint + (double)(grade.wb_tint - tint0) / 10.0;
+        double target_tint = clone->wb_tint + (double)(grade.wb_tint - grade.frame0_wb_tint) / 10.0;
         if (target_tint < -10.0) target_tint = -10.0;
         if (target_tint > 10.0) target_tint = 10.0;
         processingSetWhiteBalance(clone, target_kelvin, target_tint);

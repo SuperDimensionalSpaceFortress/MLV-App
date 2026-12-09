@@ -658,4 +658,9 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     const int clearReceiptKfPos = enableHead.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );"));
     const int ifCheckedPos = enableHead.indexOf(QStringLiteral("if( checked )"));
     ASSERT_TRUE(clearCurvePos >= 0 && clearReceiptKfPos >= 0 && ifCheckedPos > clearReceiptKfPos && ifCheckedPos > clearCurvePos);
+
+    // r12 #1: lookahead must restore base GpuPreviewProcessingConfig when current frame had an active
+    // dynamic/DNG override and a future lookahead frame uses the un-overridden base grade.
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("else if( baseContext.dynamicLookOverride.active )")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("gpuPreviewProcessingConfigForCurrentSettings( nullptr )")));
 }
