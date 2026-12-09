@@ -55,10 +55,26 @@ bool pastDeadline(std::chrono::steady_clock::time_point deadline)
     return std::chrono::steady_clock::now() >= deadline;
 }
 
+bool adapterDescriptionIsSoftware(const QString & description)
+{
+    const QString normalized = description.trimmed().toLower();
+    return normalized.contains(QStringLiteral("llvmpipe"))
+        || normalized.contains(QStringLiteral("softpipe"))
+        || normalized.contains(QStringLiteral("software rasterizer"))
+        || normalized.contains(QStringLiteral("software renderer"))
+        || normalized.contains(QStringLiteral("swiftshader"))
+        || normalized.contains(QStringLiteral("warp"))
+        || normalized.contains(QStringLiteral("microsoft basic render"))
+        || normalized.contains(QStringLiteral("gdi generic"));
+}
+
+thread_local HardwareGpuProbe t_lastHardwareProbe;
+
 // r20 (adversary a3ad0e1d:A7): the answer keeps its completion (core::CardRead), so a complete list without an NVIDIA card is
 // no longer the same empty answer as a read that failed.
 core::CardRead enumerateNvidiaCards(std::chrono::steady_clock::time_point deadline)
 {
+    t_lastHardwareProbe = HardwareGpuProbe();
     core::CardRead read;
     std::vector<core::GpuIdentity> & cards = read.cards;
     if (pastDeadline(deadline)) return read;
@@ -90,7 +106,17 @@ core::CardRead enumerateNvidiaCards(std::chrono::steady_clock::time_point deadli
         // r18 (adversary a3ad0e1d:A1 sibling): the adapter's own reads are driver calls too; none starts after the deadline
         if (pastDeadline(deadline)) { adapter->Release(); break; }   // incomplete: cleared below
         bool readable = SUCCEEDED(adapter->GetDesc1(&desc));
-        if (readable && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) ++hardwareAdapters;
+        if (readable && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+        {
+            desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
+            const QString adapterName = QString::fromWCharArray(desc.Description).trimmed();
+            if (!adapterDescriptionIsSoftware(adapterName))
+            {
+                ++hardwareAdapters;
+                t_lastHardwareProbe.hasHardwareAdapter = true;
+                if (t_lastHardwareProbe.adapterDescription.isEmpty()) t_lastHardwareProbe.adapterDescription = adapterName;
+            }
+        }
         if (readable && desc.VendorId == kNvidiaVendorId && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
         {
             // CheckInterfaceSupport reports the installed user-mode driver's version; no device is created.
@@ -108,79 +134,11 @@ core::CardRead enumerateNvidiaCards(std::chrono::steady_clock::time_point deadli
         if (!readable) break;
     }
     factory->Release();
+    t_lastHardwareProbe.complete = complete;
     read.complete = complete && hardwareAdapters > 0;
     if (!read.complete) cards.clear();
     return read;
 }
-
-bool adapterDescriptionIsSoftware(const QString & description)
-{
-    const QString normalized = description.trimmed().toLower();
-    return normalized.contains(QStringLiteral("llvmpipe"))
-        || normalized.contains(QStringLiteral("softpipe"))
-        || normalized.contains(QStringLiteral("software rasterizer"))
-        || normalized.contains(QStringLiteral("software renderer"))
-        || normalized.contains(QStringLiteral("swiftshader"))
-        || normalized.contains(QStringLiteral("warp"))
-        || normalized.contains(QStringLiteral("microsoft basic render"))
-        || normalized.contains(QStringLiteral("gdi generic"));
-}
-
-HardwareGpuProbe enumerateHardwareDisplayAdapter(std::chrono::steady_clock::time_point deadline)
-{
-    HardwareGpuProbe result;
-    if (pastDeadline(deadline)) return result;
-    struct ModuleGuard
-    {
-        HMODULE handle;
-        ~ModuleGuard() { if (handle) FreeLibrary(handle); }
-    };
-    ModuleGuard dll{ LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    if (!dll.handle) return result;
-    if (pastDeadline(deadline)) return result;
-    const CreateFactoryFn createFactory =
-        reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll.handle, "CreateDXGIFactory1")));
-    if (!createFactory) return result;
-    if (pastDeadline(deadline)) return result;
-    IDXGIFactory1 * factory = nullptr;
-    if (FAILED(createFactory(kIidDxgiFactory1, reinterpret_cast<void **>(&factory))) || !factory) return result;
-    bool complete = false;
-    for (UINT i = 0; i < kMaxAdapters; ++i)
-    {
-        if (pastDeadline(deadline)) break;
-        IDXGIAdapter1 * adapter = nullptr;
-        const HRESULT found = factory->EnumAdapters1(i, &adapter);
-        if (FAILED(found) || !adapter)
-        {
-            complete = found == DXGI_ERROR_NOT_FOUND;
-            break;
-        }
-        DXGI_ADAPTER_DESC1 desc = {};
-        if (pastDeadline(deadline)) { adapter->Release(); break; }
-        const bool readable = SUCCEEDED(adapter->GetDesc1(&desc));
-        adapter->Release();
-        if (!readable) break;
-        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
-        desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
-        const QString name = QString::fromWCharArray(desc.Description).trimmed();
-        if (adapterDescriptionIsSoftware(name)) continue;
-        result.hasHardwareAdapter = true;
-        if (result.adapterDescription.isEmpty()) result.adapterDescription = name;
-        complete = true;
-        break;
-    }
-    factory->Release();
-    result.complete = complete;
-    return result;
-}
-
-struct HardwareRead
-{
-    std::mutex mutex;
-    std::atomic<bool> finished{false};
-    steady_poll::PublishStamp published;
-    HardwareGpuProbe probe;
-};
 
 struct Read
 {
@@ -190,16 +148,16 @@ struct Read
     // "published by the deadline", and (a3ad0e1d:A2) a stamp taken AFTER the store keeps a list seen late but released in time
     steady_poll::PublishStamp published;
     core::CardRead cards;
+    HardwareGpuProbe hardware;
 };
 
-} // namespace
-
-std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs)
+struct BoundedDxgiRead
 {
-    return readNvidiaCardInventory(timeoutMs).cards;
-}
+    core::CardRead cards;
+    HardwareGpuProbe hardware;
+};
 
-GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs)
+BoundedDxgiRead runBoundedDxgiRead(int timeoutMs)
 {
     // Detached and shared: a driver that never answers costs the wait, not the start.
     const std::shared_ptr<Read> read = std::make_shared<Read>();
@@ -212,9 +170,11 @@ GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs)
             // here publishes nothing, so the waiter reads unknown
             if (pastDeadline(deadline)) return;
             core::CardRead cards = enumerateNvidiaCards(deadline);
+            HardwareGpuProbe hardware = std::move(t_lastHardwareProbe);
             {
                 std::lock_guard<std::mutex> lock(read->mutex);
                 read->cards = std::move(cards);
+                read->hardware = std::move(hardware);
             }
             // r16: polled on the steady clock, nothing to notify. r17 (f117acbd:A1 sibling): published after the mutex is let go
             read->finished.store(true, std::memory_order_release);
@@ -223,7 +183,7 @@ GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs)
     }
     catch (const std::system_error &)
     {
-        return core::CardRead();   // no thread: unknown
+        return BoundedDxgiRead();   // no thread: unknown
     }
     // r14 (adversary pass 25 A1 sibling on 471437e3): a detach that throws keeps the started read, never std::terminate
     (void)detachOrKeep(worker, g_beforeDetachForTesting.load());
@@ -237,40 +197,29 @@ GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs)
     // PLAYBACK-BACKEND-SETTING-UI-1 r10 (adversary A4 sibling on 71e67f52; e8b135b5:A3): a list published after the deadline
     // is unknown, even when this thread sees it on waking. r18 (adversary 383db220:A1 sibling): answered is false for it; the
     // time the worker used to stamp before its release store let a list published at 2005 ms (stamp 1999 ms) through.
-    if (!answered) return core::CardRead();
+    if (!answered) return BoundedDxgiRead();
     std::unique_lock<std::mutex> lock(read->mutex);
-    return read->cards;
+    BoundedDxgiRead out;
+    out.cards = read->cards;
+    out.hardware = read->hardware;
+    return out;
+}
+
+} // namespace
+
+std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs)
+{
+    return readNvidiaCardInventory(timeoutMs).cards;
+}
+
+GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs)
+{
+    return runBoundedDxgiRead(timeoutMs).cards;
 }
 
 HardwareGpuProbe probeHardwareDisplayAdapter(int timeoutMs)
 {
-    const std::shared_ptr<HardwareRead> read = std::make_shared<HardwareRead>();
-    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-    std::thread * worker = nullptr;
-    try
-    {
-        worker = new std::thread([read, deadline]() {
-            if (pastDeadline(deadline)) return;
-            HardwareGpuProbe probe = enumerateHardwareDisplayAdapter(deadline);
-            {
-                std::lock_guard<std::mutex> lock(read->mutex);
-                read->probe = std::move(probe);
-            }
-            read->finished.store(true, std::memory_order_release);
-            read->published.stampAfterPublishing();
-        });
-    }
-    catch (const std::system_error &)
-    {
-        return HardwareGpuProbe();
-    }
-    (void)detachOrKeep(worker, g_beforeDetachForTesting.load());
-    const bool answered = steady_poll::waitSteadyPolled([&read]() {
-        return read->finished.load(std::memory_order_acquire);
-    }, deadline) || read->published.publishedBy(deadline);
-    if (!answered) return HardwareGpuProbe();
-    std::unique_lock<std::mutex> lock(read->mutex);
-    return read->probe;
+    return runBoundedDxgiRead(timeoutMs).hardware;
 }
 
 void setBeforeDetachForTesting(void (*hook)(void))
