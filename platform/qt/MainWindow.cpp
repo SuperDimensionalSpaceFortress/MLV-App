@@ -7660,7 +7660,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                                                     sourceWidth,
                                                                     sourceHeight,
                                                                     task.gpuPresentationOptions,
-                                                                    hybridOpenGlActive ) );
+                                                                    hybridOpenGlActive,
+                                                                    QSize( sceneWidth, sceneHeight ) ) );
     }
 
     prepRegionGpuMs = prepRegionElapsedMs( prepRegionGpuStartNs );
@@ -7953,6 +7954,24 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
 
     if( !framePresentedByViewport && !imagePresentedByViewport )
     {
+        // If GPU presentation was active during prep (wrapping native source dimensions) and
+        // presentImage() then failed closed back to the CPU QGraphicsView, scale displayImage
+        // to the CPU QGraphicsView display geometry (zoom-to-fit at DPR / anamorphic de-squeeze)
+        // before applying zebras, S6 capture, and QPixmap::fromImage.
+        if( useGpuImagePresentation && !cachedPixmapAvailable && !displayImage.isNull() )
+        {
+            const double fallbackDpr = static_cast<double>( qMax( 1, devicePixelRatioMilli ) ) / 1000.0;
+            const QSize fallbackTarget = playback_backend::cpuFallbackDisplayTargetSize(
+                sourceWidth, sourceHeight, sceneWidth, sceneHeight,
+                zoomFitEnabled, fallbackDpr, task.stretchX, task.stretchY );
+            if( fallbackTarget.isValid() && fallbackTarget != displayImage.size() )
+            {
+                const Qt::TransformationMode fallbackMode =
+                    ( transformationMode == 1 ) ? Qt::SmoothTransformation : Qt::FastTransformation;
+                displayImage = displayImage.scaled( fallbackTarget, Qt::IgnoreAspectRatio, fallbackMode );
+                displayImageOwnsData = true;
+            }
+        }
         if( useGpuImagePresentation && useGpuShaderZebras && zebrasEnabled && !fallbackZebrasApplied )
         {
             if( !displayImageOwnsData )

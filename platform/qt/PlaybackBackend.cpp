@@ -327,15 +327,23 @@ void profilingPresetChanged( bool presetOn )
         // r10 (sol S4 on da7f8727): the label names what was observed. This start's probe answers when it ran and CUDA is not
         // suppressed since; otherwise CUDA is observed now (observeCuda: suppression, the timed-out latch and "not installed"
         // answer at once, and a probe waits at most kProbeWaitMs). It used to say CUDA with nothing probed.
-        if( s.probe.cuda != Probe::Cuda::Usable && s.probe.cuda != Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
-        else if( llrpGpuCudaSuppressed() ) s.probe = observeCuda( true );
+        auto refreshCudaProbe = [&]()
+        {
+            const Probe refreshed = observeCuda( true );
+            s.probe.cuda = refreshed.cuda;
+            s.probe.installed = refreshed.installed;
+            s.probe.reason = refreshed.reason;
+            s.probe.ms = refreshed.ms;
+        };
+        if( s.probe.cuda != Probe::Cuda::Usable && s.probe.cuda != Probe::Cuda::Unavailable ) refreshCudaProbe();
+        else if( llrpGpuCudaSuppressed() ) refreshCudaProbe();
         // r17 (adversary f117acbd:A7): "not installed" is a file check, and the DLL can be added during the session. The preset
         // reused the start's absence while the live loader could start CUDA recon from the new DLL under a "not installed"
         // label, so an absence is observed again (a bounded file check, then the probe when the DLL is there now).
         // r19 (adversary 6a14e44d:A7, a3ad0e1d:A4): ANY unavailable answer is observed again, not only "not installed". A
         // first file check that read the DLL while the loader's own read found it gone cached the miss under installed=1; the
         // restored DLL was then never re-checked, and the cached miss refused it. The install check re-opens that miss.
-        else if( s.probe.cuda == Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
+        else if( s.probe.cuda == Probe::Cuda::Unavailable ) refreshCudaProbe();
         // r19 (adversary 4dd9315f:A1): pinned from this observation BEFORE the preset's CUDA rows go on
         // r22 (adversary a60c26df:A6): but lifted only AFTER the label this observation earned is published. The lift used to
         // come first, so with the preset's rows already on a render worker passed the pin check and ran CUDA recon while the

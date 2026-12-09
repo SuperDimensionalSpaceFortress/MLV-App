@@ -3233,4 +3233,11 @@ TEST(PlaybackBackendApply, OpenGlFallbackRecordedWhileProfilingPresetIsOnPersist
     ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT"));
     ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GPU_PROCESSING"));
     ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: software OpenGL renderer)"), labelNow());
+
+    // Re-enabling the profiling preset later (which reprobes CUDA) must preserve the earlier OpenGL failure state.
+    playback_backend::profilingPresetChanged(true);
+    ASSERT_TRUE(playback_backend::sessionProbe().opengl == playback_backend::Probe::OpenGl::Unavailable);
+    ASSERT_QSTR_EQ(QStringLiteral("software OpenGL renderer"), playback_backend::sessionProbe().openglReason);
+    playback_backend::profilingPresetChanged(false);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: software OpenGL renderer)"), labelNow());
 }

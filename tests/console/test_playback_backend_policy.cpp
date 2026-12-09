@@ -970,7 +970,7 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
 
     const QString vp = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
     ASSERT_TRUE(vp.contains(QStringLiteral("if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )")));
-    ASSERT_TRUE(vp.contains(QStringLiteral("GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, displaySize)")));
+    ASSERT_TRUE(vp.contains(QStringLiteral("GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, effectiveDisplaySize)")));
 
     const QString win = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
     ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::presentRgb16IfActive(")));

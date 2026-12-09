@@ -772,16 +772,20 @@ bool GpuDisplayViewport::presentRgb16(QGraphicsView *view,
                                       int width,
                                       int height,
                                       const PresentationOptions &options,
-                                      bool allowGlWindowRouting)
+                                      bool allowGlWindowRouting,
+                                      const QSize &displaySize)
 {
     // Hybrid CPU-decode + OpenGL display shader: only when explicitly admitted for the hybrid
     // OpenGL backend (never on CUDA sessions), route the 16-bit RGB frame directly to the
-    // QOpenGLWindow's GLSL display shader. Fails closed back to CPU presentation on refusal.
+    // QOpenGLWindow's GLSL display shader using the current frame's computed scene display size
+    // (never a stale fallback pixmap from a prior clip). Fails closed back to CPU on refusal.
     if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )
     {
-        const QSize displaySize =
-            displaySizeForWindowPresent(view, fallbackItem, QSize(width, height));
-        if ( GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, displaySize) )
+        const QSize effectiveDisplaySize =
+            (displaySize.width() > 0 && displaySize.height() > 0)
+                ? displaySize
+                : QSize(width, height);
+        if ( GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, effectiveDisplaySize) )
         {
             if ( fallbackItem ) fallbackItem->setVisible(false);
             return true;
