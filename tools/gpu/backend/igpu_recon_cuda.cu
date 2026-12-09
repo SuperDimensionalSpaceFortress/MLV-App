@@ -1397,6 +1397,27 @@ struct ReconStreamDrainGuard {
     }
 };
 
+/* Releases a claimed preupload slot (state = 2 -> 0) on error exits. Declared
+ * BEFORE ReconStreamDrainGuard so C++ reverse-destruction order drains
+ * b->recon_stream FIRST and then releases the slot back to the ring. */
+struct PreuploadSlotReleaseGuard {
+    igpu_recon_backend* b;
+    int* slot_index;
+    int allow_preupload;
+    int armed;
+    PreuploadSlotReleaseGuard(igpu_recon_backend* backend, int* idx, int allow)
+        : b(backend), slot_index(idx), allow_preupload(allow), armed(1) {}
+    void disarm() { armed = 0; }
+    ~PreuploadSlotReleaseGuard() {
+        if (armed && b && allow_preupload && slot_index && *slot_index >= 0) {
+            EnterCriticalSection(&b->preupload_lock);
+            b->preupload[*slot_index].state = 0;
+            LeaveCriticalSection(&b->preupload_lock);
+            *slot_index = -1;
+        }
+    }
+};
+
 static double qpc_now_ms()
 {
     LARGE_INTEGER counter;
@@ -2067,8 +2088,8 @@ int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts)
 #undef IGPU_LUT_ALLOC
     b->lut_allocated_bytes = lut_live_bytes(b);
     if (drain_guard.armed) {
-        drain_guard.disarm();
         CK(IGPU_LT_SYNC_CALL("set_luts:sync", cudaStreamSynchronize(b->recon_stream)));
+        drain_guard.disarm();
     }
 
     b->have_luts = 1;
@@ -2392,9 +2413,10 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
     dim3 bt(16,16);
     dim3 gt((W+15)/16,(H+15)/16);
 
-    /* Any error exit after async work is submitted on b->recon_stream drains
-     * b->recon_stream so h_in_pinned, device buffers, and caller out_bayer16
-     * are never left in flight. Disarmed after ev_after_dl completes below. */
+    /* PreuploadSlotReleaseGuard is declared BEFORE ReconStreamDrainGuard so
+     * C++ reverse-destruction order drains b->recon_stream FIRST and only then
+     * returns any claimed preupload slot to the ring on error exits. */
+    PreuploadSlotReleaseGuard preupload_release_guard(b, &preupload_slot_index, allow_preupload);
     ReconStreamDrainGuard drain_guard(b->recon_stream, "run:error_drain_sync");
     drain_guard.arm();
 
@@ -2661,6 +2683,7 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
         b->preupload[preupload_slot_index].state = 0;
     }
     LeaveCriticalSection(&b->preupload_lock);
+    preupload_release_guard.disarm();
     return 0;
 }
 
@@ -2967,15 +2990,18 @@ int igpu_recon_set_amaze_frame(igpu_recon_backend* b, const igpu_recon_amaze_fra
     CK(cudaMemcpyAsync(b->d_amaze_green, frame->green, cells*sizeof(float), cudaMemcpyHostToDevice, b->recon_stream));
     CK(cudaMemcpyAsync(b->d_amaze_blue,  frame->blue,  cells*sizeof(float), cudaMemcpyHostToDevice, b->recon_stream));
     CK(cudaMemcpyAsync(b->d_amaze_squeezed, frame->squeezed, (size_t)H*sizeof(int), cudaMemcpyHostToDevice, b->recon_stream));
-    if (!b->amaze_mask_valid || frame->fullres_mask_generation == 0 ||
-        frame->fullres_mask_generation != b->amaze_mask_generation) {
+    const int upload_mask = !b->amaze_mask_valid || frame->fullres_mask_generation == 0 ||
+                            frame->fullres_mask_generation != b->amaze_mask_generation;
+    if (upload_mask) {
         b->amaze_mask_valid = 0;
         CK(cudaMemcpyAsync(b->d_amaze_mask, frame->fullres_mask, (size_t)RAW2EV_COUNT, cudaMemcpyHostToDevice, b->recon_stream));
+    }
+    CK(IGPU_LT_SYNC_CALL("set_amaze_frame:sync", cudaStreamSynchronize(b->recon_stream)));
+    drain_guard.disarm();
+    if (upload_mask) {
         b->amaze_mask_generation = frame->fullres_mask_generation;
         b->amaze_mask_valid = 1;
     }
-    drain_guard.disarm();
-    CK(IGPU_LT_SYNC_CALL("set_amaze_frame:sync", cudaStreamSynchronize(b->recon_stream)));
     b->amaze_stride = frame->plane_stride;
     b->amaze_rows = frame->plane_rows;
     b->amaze_frame_ready = 1;

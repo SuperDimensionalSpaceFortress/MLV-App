@@ -1324,6 +1324,7 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
     cudaArray_t mappedArray = nullptr;
     /* r8 class sweep: the mapped-array code keeps its own site (it was noted as the copy's). */
     const cudaError_t arrayRc = cudaGraphicsSubResourceGetMappedArray(&mappedArray, resource, 0, 0);
+    bool copyEnqueued = false;
     if (arrayRc == cudaSuccess)
     {
         const std::size_t rowBytes = static_cast<std::size_t>(width) * sizeof(uint16_t);
@@ -1337,6 +1338,7 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
                                                           static_cast<std::size_t>(height),
                                                           cudaMemcpyDeviceToDevice,
                                                           stream));
+        copyEnqueued = (rc == cudaSuccess);
     }
 
     const cudaError_t unmapRc =
@@ -1353,6 +1355,10 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
             {(int)unregisterRc, "gl_r16_in:unregister"},
         };
         IGPU_CUDA_ERROR_NOTE_EVALUATED(evaluated);
+        if (copyEnqueued)
+        {
+            (void)IGPU_LT_SYNC_CALL("gl_r16_in:error_drain_sync", cudaStreamSynchronize(stream));
+        }
         if (arrayRc != cudaSuccess)
             std::fprintf(stderr,
                          "[igpu_amaze_debayer_cuda] cudaGraphicsSubResourceGetMappedArray(GL_R16 source texture) failed: %s\n",
@@ -1374,6 +1380,24 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
         return 2;
     }
     return 0;
+}
+
+void drain_live_tile_and_handoff_streams_on_error(igpu_amaze_debayer_backend * backend)
+{
+    if (!backend) return;
+    for (std::size_t i = 0; i < backend->liveTileStreams.size(); ++i)
+    {
+        if (backend->liveTileStreams[i])
+        {
+            (void)IGPU_LT_SYNC_CALL("live:error_tile_drain",
+                                    cudaStreamSynchronize(backend->liveTileStreams[i]));
+        }
+    }
+    if (backend->liveGlHandoffStream)
+    {
+        (void)IGPU_LT_SYNC_CALL("live:handoff_error_drain_sync",
+                                cudaStreamSynchronize(backend->liveGlHandoffStream));
+    }
 }
 
 void clear_nyquist_dependent_scratch(const DeviceBuffers & d,
@@ -2828,11 +2852,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
     }
     catch (const CudaStageProbeError & error)
     {
-        if (backend->liveGlHandoffStream)
-        {
-            (void)IGPU_LT_SYNC_CALL("live:handoff_error_drain_sync",
-                                    cudaStreamSynchronize(backend->liveGlHandoffStream));
-        }
+        drain_live_tile_and_handoff_streams_on_error(backend);
         std::fprintf(stderr, "[igpu_amaze_debayer_cuda] %s\n", error.what());
         backend->lastTiming.total_ms = now_ms() - totalStart;
         return -2;
@@ -2946,11 +2966,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
     }
     catch (const CudaStageProbeError & error)
     {
-        if (backend->liveGlHandoffStream)
-        {
-            (void)IGPU_LT_SYNC_CALL("live:handoff_error_drain_sync",
-                                    cudaStreamSynchronize(backend->liveGlHandoffStream));
-        }
+        drain_live_tile_and_handoff_streams_on_error(backend);
         std::fprintf(stderr, "[igpu_amaze_debayer_cuda] %s\n", error.what());
         backend->lastTiming.total_ms = now_ms() - totalStart;
         return -2;
