@@ -877,10 +877,11 @@ TEST(CudaLaunchTiming, OffCostsOneCachedTestPerSite)
 
 TEST(CudaLaunchTiming, DeviceSpansSitOnTheirOwnStreamAfterTheExistingWaits)
 {
-    // CUDA-RECON-PRESENT-OVERLAP-TIMELINE-1. Recon: one run span per run, after the run's own
+    // CUDA-RECON-PRESENT-OVERLAP-TIMELINE-1 / CUDA-RECON-AMAZE-KERNEL-OVERLAP-1.
+    // Recon: one run span per run on b->recon_stream, after the run's own
     // cudaEventSynchronize(ev_after_dl) and its elapsed reads, so its four events are complete and
-    // no wait is added. AMaZE: the stream-0 GL handoff (map, copy, unmap) is bracketed by a span
-    // on stream 0, closed right after the unmap.
+    // no wait is added. AMaZE: the GL handoff (map, async copy, unmap) is bracketed by a span
+    // on `stream`, closed right after the unmap.
     const QString recon = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_recon_cuda.cu"));
     const QString amaze = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_amaze_debayer_cuda.cu"));
     const QString span = QStringLiteral(
@@ -890,7 +891,7 @@ TEST(CudaLaunchTiming, DeviceSpansSitOnTheirOwnStreamAfterTheExistingWaits)
     // Adversary r2 pass 2 A3: the span's utc_ms is the host clock at issue, read just before ev_start.
     ASSERT_TRUE(recon.contains(QStringLiteral(
         "    const double lt_issue_utc = igpu_lt::issue_utc_ms(); /* the run span's host issue time (env-gated) */\n"
-        "    CK(cudaEventRecord(b->ev_start, 0));")));
+        "    CK(cudaEventRecord(b->ev_start, b->recon_stream));")));
     const QString header = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_launch_timing.cuh"));
     ASSERT_TRUE(header.contains(QStringLiteral("        fill_locked(&rec, \"span\", stage);\n        rec.utc_ms = issue_utc;")));
     ASSERT_TRUE(header.contains(QStringLiteral("inline double issue_utc_ms()\n{\n    if (!enabled()) return 0.0;")));
@@ -898,10 +899,78 @@ TEST(CudaLaunchTiming, DeviceSpansSitOnTheirOwnStreamAfterTheExistingWaits)
                 < recon.indexOf(span));
     ASSERT_TRUE(recon.indexOf(QStringLiteral("cudaEventSynchronize(b->ev_after_dl)")) < recon.indexOf(span));
     ASSERT_TRUE(amaze.contains(QStringLiteral(
-        "igpu_lt::SpanScope handoff(\"gl_rgba16_direct:handoff\", 0);\n"
-        "        cudaError_t rc = IGPU_LT_SYNC_CALL(\"gl_rgba16_direct:map\", cudaGraphicsMapResources(1, &resource, 0));")));
+        "igpu_lt::SpanScope handoff(\"gl_rgba16_direct:handoff\", stream);\n"
+        "        cudaError_t rc = IGPU_LT_SYNC_CALL(\"gl_rgba16_direct:map\", cudaGraphicsMapResources(1, &resource, stream));")));
     ASSERT_TRUE(amaze.contains(QStringLiteral(
-        "IGPU_LT_SYNC_CALL(\"gl_rgba16_direct:unmap\", cudaGraphicsUnmapResources(1, &resource, 0));\n"
+        "IGPU_LT_SYNC_CALL(\"gl_rgba16_direct:unmap\", cudaGraphicsUnmapResources(1, &resource, stream));\n"
         "        handoff.end();")));
     ASSERT_EQ(1, (int)amaze.count(QStringLiteral("igpu_lt::SpanScope ")));
+}
+
+TEST(CudaLaunchTiming, ReconAndAmazeLiveHandoffUseNonBlockingStreamsWithNoStreamZeroOps)
+{
+    // CUDA-RECON-AMAZE-KERNEL-OVERLAP-1: both recon and AMaZE live GL handoffs run on dedicated
+    // cudaStreamNonBlocking streams with zero legacy stream-0 operations on the per-frame path.
+    const QString recon = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_recon_cuda.cu"));
+    const QString amaze = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_amaze_debayer_cuda.cu"));
+
+    // Recon creates recon_stream (cudaStreamNonBlocking) and pinned ReconConstants storage.
+    const QString reconCreate = functionBody(recon, QStringLiteral("igpu_recon_backend* igpu_recon_create("));
+    ASSERT_TRUE(reconCreate.contains(QStringLiteral(
+        "cudaStreamCreateWithPriority(&b->recon_stream, cudaStreamNonBlocking, greatest_prio)")));
+    ASSERT_TRUE(reconCreate.contains(QStringLiteral(
+        "cudaStreamCreateWithFlags(&b->recon_stream, cudaStreamNonBlocking)")));
+    ASSERT_TRUE(reconCreate.contains(QStringLiteral(
+        "cudaMallocHost((void**)&b->h_const_pinned, sizeof(ReconConstants))")));
+
+    // Recon run_internal has zero stream-0 ops: async constants/memsets/memcpys/events and all
+    // kernel launches execute on b->recon_stream.
+    const QString reconRun = functionBody(recon, QStringLiteral("static int igpu_recon_run_internal("));
+    ASSERT_TRUE(reconRun.contains(QStringLiteral("cudaMemcpyToSymbolAsync(d_const,")));
+    ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpyToSymbol\\s*\\("))));
+    ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaMemset\\s*\\("))));
+    ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpy\\s*\\("))));
+    ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaEventRecord\\s*\\([^,]+,\\s*0\\s*\\)"))));
+    ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaStreamSynchronize\\s*\\(\\s*0\\s*\\)"))));
+    ASSERT_TRUE(reconRun.count(QStringLiteral("<<<")) >= 25);
+    ASSERT_EQ(reconRun.count(QStringLiteral("<<<")), reconRun.count(QStringLiteral(",b->recon_stream>>>")));
+
+    // Recon retain_last_device_output copies and syncs on b->recon_stream (zero stream-0 ops).
+    const QString reconRetain = functionBody(recon, QStringLiteral("int igpu_recon_retain_last_device_output("));
+    ASSERT_TRUE(reconRetain.contains(QStringLiteral("cudaMemcpyAsync(b->retained_device_output[slot],")));
+    ASSERT_TRUE(reconRetain.contains(QStringLiteral("b->recon_stream));")));
+    ASSERT_TRUE(reconRetain.contains(QStringLiteral("cudaStreamSynchronize(b->recon_stream)")));
+    ASSERT_FALSE(reconRetain.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpy\\s*\\("))));
+    ASSERT_FALSE(reconRetain.contains(QRegularExpression(QStringLiteral("\\bcudaStreamSynchronize\\s*\\(\\s*0\\s*\\)"))));
+
+    // Recon GL R16 copy uses b->recon_stream and cudaMemcpy2DToArrayAsync.
+    const QString reconGlCopy = functionBody(recon, QStringLiteral("static int copy_bayer16_to_gl_r16_texture("));
+    ASSERT_TRUE(reconGlCopy.contains(QStringLiteral("cudaGraphicsMapResources(1, &resource, b->recon_stream)")));
+    ASSERT_TRUE(reconGlCopy.contains(QStringLiteral("cudaMemcpy2DToArrayAsync(")));
+    ASSERT_TRUE(reconGlCopy.contains(QStringLiteral("cudaGraphicsUnmapResources(1, &resource, b->recon_stream)")));
+
+    // AMaZE creates liveGlHandoffStream (cudaStreamNonBlocking), uses cudaMemcpy2DToArrayAsync in
+    // copy_rgba16_to_gl_rgba16_texture, and has zero stream-0 waits/records/syncs in the offload copy.
+    const QString amazeEnsure = functionBody(amaze, QStringLiteral("void ensure_live_compute_buffers("));
+    ASSERT_TRUE(amazeEnsure.contains(QStringLiteral(
+        "cudaStreamCreateWithPriority(&backend->liveGlHandoffStream, cudaStreamNonBlocking, greatestPrio)")));
+    ASSERT_TRUE(amazeEnsure.contains(QStringLiteral(
+        "cudaStreamCreateWithFlags(&backend->liveGlHandoffStream, cudaStreamNonBlocking)")));
+
+    const QString amazeDirectCopy = functionBody(amaze, QStringLiteral("int copy_rgba16_to_gl_rgba16_texture("));
+    ASSERT_TRUE(amazeDirectCopy.contains(QStringLiteral("cudaMemcpy2DToArrayAsync(")));
+    ASSERT_FALSE(amazeDirectCopy.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpy2DToArray\\s*\\("))));
+
+    const QString amazeSlotCopy = functionBody(amaze, QStringLiteral("extern \"C\" int igpu_amaze_debayer_copy_device_slot_to_gl_texture("));
+    ASSERT_TRUE(amazeSlotCopy.contains(QStringLiteral("cudaStream_t handoffStream = backend->liveGlHandoffStream;")));
+    ASSERT_TRUE(amazeSlotCopy.contains(QStringLiteral("cudaStreamWaitEvent(handoffStream, backend->liveSlotReadyEvent[slot], 0)")));
+    ASSERT_TRUE(amazeSlotCopy.contains(QStringLiteral("cudaEventRecord(backend->liveSlotCopyDoneEvent[slot], handoffStream)")));
+    ASSERT_TRUE(amazeSlotCopy.contains(QStringLiteral("cudaStreamSynchronize(handoffStream)")));
+    ASSERT_FALSE(amazeSlotCopy.contains(QRegularExpression(QStringLiteral("\\bcudaStreamWaitEvent\\s*\\(\\s*0\\s*,"))));
+    ASSERT_FALSE(amazeSlotCopy.contains(QRegularExpression(QStringLiteral("\\bcudaEventRecord\\s*\\([^,]+,\\s*0\\s*\\)"))));
+    ASSERT_FALSE(amazeSlotCopy.contains(QRegularExpression(QStringLiteral("\\bcudaStreamSynchronize\\s*\\(\\s*0\\s*\\)"))));
+
+    // Async offload tile launch does not host-sync on slot reuse when drainTiles is false.
+    const QString amazeBatched = functionBody(amaze, QStringLiteral("void run_frame_to_device_rgb16_bayer16_post_wb_batched("));
+    ASSERT_TRUE(amazeBatched.contains(QStringLiteral("if (inFlight >= batchSize && drainTiles)")));
 }
