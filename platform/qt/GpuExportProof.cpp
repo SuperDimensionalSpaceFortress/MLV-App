@@ -164,7 +164,16 @@ bool collectTreeFilesPosix( int dirFd, const QString &relPrefix, QStringList *fi
             break;
         }
         if( std::strcmp( ent->d_name, "." ) == 0 || std::strcmp( ent->d_name, ".." ) == 0 ) continue;
-        const QString name = QFile::decodeName( ent->d_name );
+        const QByteArray rawName( ent->d_name );
+        QString name;
+        if( !gpu_export_proof::roundTripFilenameBytes( rawName, &name ) )
+        {
+            if( error )
+                *error = QStringLiteral("refused non-round-trippable filename bytes in export tree under: %1")
+                             .arg( relPrefix.isEmpty() ? QStringLiteral(".") : relPrefix );
+            ok = false;
+            break;
+        }
         const QString rel = relPrefix.isEmpty() ? name : ( relPrefix + QLatin1Char('/') + name );
         struct stat st;
         if( ::fstatat( dirFd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW ) != 0 )
@@ -219,7 +228,7 @@ int openRelativeNoFollowPosix( int rootFd, const QString &relPath, qint64 *sizeO
     for( int i = 0; i + 1 < parts.size(); ++i )
     {
         const QByteArray comp = QFile::encodeName( parts.at( i ) );
-        if( comp.isEmpty() || comp == "." || comp == ".." ) return -1;
+        if( comp.isEmpty() || comp == "." || comp == ".." || QFile::decodeName( comp ) != parts.at( i ) ) return -1;
         int nextFd = ::openat( curFd, comp.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW );
         if( nextFd < 0 ) return -1;
         if( ownedDir.fd >= 0 ) ::close( ownedDir.fd );
@@ -227,7 +236,7 @@ int openRelativeNoFollowPosix( int rootFd, const QString &relPath, qint64 *sizeO
         curFd = nextFd;
     }
     const QByteArray leaf = QFile::encodeName( parts.last() );
-    if( leaf.isEmpty() || leaf == "." || leaf == ".." ) return -1;
+    if( leaf.isEmpty() || leaf == "." || leaf == ".." || QFile::decodeName( leaf ) != parts.last() ) return -1;
     int fd = ::openat( curFd, leaf.constData(), O_RDONLY | O_NOFOLLOW );
     if( fd < 0 ) return -1;
     struct stat st;
@@ -307,17 +316,6 @@ bool isValidSingleGpuUuid( const QString &uuid )
                      || ( u >= 'A' && u <= 'Z' ) || u == '-' || u == '_';
         if( !ok ) return false;
     }
-    return true;
-}
-
-bool isValidGpuUuidList( const QString &uuids )
-{
-    const QString trimmed = uuids.trimmed();
-    if( trimmed.isEmpty() ) return false;
-    const QStringList parts = trimmed.split( QLatin1Char(',') );
-    if( parts.isEmpty() ) return false;
-    for( const QString &part : parts )
-        if( !isValidSingleGpuUuid( part ) ) return false;
     return true;
 }
 
@@ -584,7 +582,7 @@ bool GpuExportIdentity::complete() const
 {
     return gpu_export_proof::isValidSha256Hex( appSha256 )
         && gpu_export_proof::isValidSha256Hex( reconDllSha256 )
-        && isValidGpuUuidList( gpuUuid )
+        && isValidSingleGpuUuid( gpuUuid )
         && !gpuName.trimmed().isEmpty()
         && !driverVersion.trimmed().isEmpty();
 }
@@ -1337,16 +1335,41 @@ bool parseNvidiaSmiDevices( const QByteArray &output, QList<GpuSmiDevice> *devic
     return true;
 }
 
+bool roundTripFilenameBytes( const QByteArray &rawName, QString *decodedOut )
+{
+    if( rawName.isEmpty() || rawName == "." || rawName == ".."
+     || rawName.contains( '\0' ) || rawName.contains( '/' ) )
+        return false;
+    const QString decoded = QFile::decodeName( rawName );
+    if( decoded.isEmpty() || QFile::encodeName( decoded ) != rawName )
+        return false;
+    if( decodedOut ) *decodedOut = decoded;
+    return true;
+}
+
 bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
                                    bool cvdSet, const QString &cvdRaw,
                                    const QString &deviceOrder,
-                                   GpuExportIdentity *idOut )
+                                   GpuExportIdentity *idOut,
+                                   QString *errorOut )
 {
-    if( !idOut || devices.isEmpty() ) return false;
+    if( !idOut || devices.isEmpty() )
+    {
+        if( errorOut ) *errorOut = QStringLiteral("No NVIDIA GPU found (nvidia-smi did not answer).");
+        return false;
+    }
+    auto failClosed = [idOut, errorOut]( const QString &reason ) {
+        idOut->gpuUuid.clear();
+        idOut->gpuName.clear();
+        idOut->driverVersion.clear();
+        if( errorOut ) *errorOut = reason;
+        return false;
+    };
+
     QString firstToken;
     QString normalizedCvd;
     if( !resolveCudaVisibleDevice( cvdSet, cvdRaw, &firstToken, &normalizedCvd ) )
-        return false;
+        return failClosed( QStringLiteral("CUDA_VISIBLE_DEVICES hides all GPUs or is invalid.") );
 
     const QString normOrder = deviceOrder.trimmed();
     idOut->cudaVisibleDevices = normalizedCvd;
@@ -1369,47 +1392,42 @@ bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
         {
             if( devices.at( i ).uuid.startsWith( firstToken, Qt::CaseInsensitive ) )
             {
-                if( matchIdx >= 0 ) return false; /* ambiguous UUID prefix */
+                if( matchIdx >= 0 )
+                    return failClosed( QStringLiteral("CUDA_VISIBLE_DEVICES UUID prefix matches multiple GPUs.") );
                 matchIdx = i;
             }
         }
-        return matchIdx >= 0 ? stampSingle( devices.at( matchIdx ) ) : false;
+        return matchIdx >= 0
+            ? stampSingle( devices.at( matchIdx ) )
+            : failClosed( QStringLiteral("CUDA_VISIBLE_DEVICES UUID does not match any detected NVIDIA GPU.") );
     }
 
     /* Numeric selector (or unset -> 0). */
     bool idxOk = true;
     const int numericIdx = cvdSet ? firstToken.toInt( &idxOk ) : 0;
     if( !idxOk || numericIdx < 0 || numericIdx >= devices.size() )
-        return false;
+        return failClosed( QStringLiteral("CUDA_VISIBLE_DEVICES index is out of range for detected NVIDIA GPUs.") );
 
     /* Case 2: Single-GPU system -> index 0 is unambiguous regardless of CUDA_DEVICE_ORDER. */
     if( devices.size() == 1 )
         return stampSingle( devices.at( 0 ) );
 
     /* Case 3: Multi-GPU with CUDA_DEVICE_ORDER=PCI_BUS_ID -> sort by pciBusId ascending (exact CUDA order). */
-    QList<GpuSmiDevice> sorted = devices;
-    std::sort( sorted.begin(), sorted.end(), []( const GpuSmiDevice &a, const GpuSmiDevice &b ) {
-        return a.pciBusId.compare( b.pciBusId, Qt::CaseInsensitive ) < 0;
-    } );
     if( normOrder.compare( QLatin1String("PCI_BUS_ID"), Qt::CaseInsensitive ) == 0 )
-        return stampSingle( sorted.at( numericIdx ) );
-
-    /* Case 4: Multi-GPU with default FASTEST_FIRST and numeric/unset CUDA_VISIBLE_DEVICES.
-     * Do NOT silently override CUDA_VISIBLE_DEVICES to a guessed GPU: bind ALL visible GPUs'
-     * (uuid, name, driver) in deterministic PCI-bus order into the proof identity so singlePinnedGpuUuid()
-     * returns empty (preserving user's CUDA_VISIBLE_DEVICES + CUDA_DEVICE_ORDER verbatim) while any GPU
-     * or driver change invalidates the proof. */
-    QStringList uuids, names, drivers;
-    for( const GpuSmiDevice &d : sorted )
     {
-        uuids << d.uuid;
-        names << d.name;
-        if( !drivers.contains( d.driverVersion ) ) drivers << d.driverVersion;
+        QList<GpuSmiDevice> sorted = devices;
+        std::sort( sorted.begin(), sorted.end(), []( const GpuSmiDevice &a, const GpuSmiDevice &b ) {
+            return a.pciBusId.compare( b.pciBusId, Qt::CaseInsensitive ) < 0;
+        } );
+        return stampSingle( sorted.at( numericIdx ) );
     }
-    idOut->gpuUuid = uuids.join( QLatin1Char(',') );
-    idOut->gpuName = names.join( QStringLiteral(" | ") );
-    idOut->driverVersion = drivers.join( QLatin1Char(',') );
-    return true;
+
+    /* Case 4: Multi-GPU without an explicit GPU-/MIG- UUID and without CUDA_DEVICE_ORDER=PCI_BUS_ID.
+     * Default FASTEST_FIRST numeric ordering cannot be mapped reliably from nvidia-smi alone, so fail
+     * closed until the user selects one unambiguous GPU via UUID or PCI_BUS_ID. */
+    return failClosed( QStringLiteral(
+        "Multiple GPUs detected with ambiguous CUDA ordering; set CUDA_VISIBLE_DEVICES=<GPU-UUID> "
+        "or CUDA_DEVICE_ORDER=PCI_BUS_ID to verify GPU export." ) );
 }
 
 QString reconDllPath( const QString &appPath )
@@ -1437,7 +1455,7 @@ QString fileSha256( const QString &path )
     return QString::fromLatin1( hash.result().toHex() );
 }
 
-bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut )
+bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut, QString *errorOut )
 {
     if( !idOut ) return false;
     QProcess smi;
@@ -1454,16 +1472,20 @@ bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut )
     {
         smi.kill();
         smi.waitForFinished( 1000 );
+        if( errorOut ) *errorOut = QStringLiteral("No NVIDIA GPU found (nvidia-smi did not answer).");
         return false;
     }
     QList<GpuSmiDevice> devices;
     if( !parseNvidiaSmiDevices( smi.readAllStandardOutput(), &devices ) )
+    {
+        if( errorOut ) *errorOut = QStringLiteral("No NVIDIA GPU found (nvidia-smi returned no valid GPU entries).");
         return false;
+    }
     return selectGpuIdentityFromDevices( devices,
                                          qEnvironmentVariableIsSet( "CUDA_VISIBLE_DEVICES" ),
                                          qEnvironmentVariable( "CUDA_VISIBLE_DEVICES" ),
                                          qEnvironmentVariable( "CUDA_DEVICE_ORDER" ),
-                                         idOut );
+                                         idOut, errorOut );
 }
 
 GpuExportIdentity currentIdentity( const QString &appPath )

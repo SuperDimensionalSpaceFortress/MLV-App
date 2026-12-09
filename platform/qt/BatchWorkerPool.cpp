@@ -86,6 +86,13 @@ BatchWorkerPool::~BatchWorkerPool()
 {
     /* The window is closing: no child may outlive it holding a half-written frame. r6 (adversary b5b3d699 A3): nor may
      * its encoder, so the wait is for the whole tree. */
+    stopAndWaitAll( 3000 );
+}
+
+void BatchWorkerPool::stopAndWaitAll( int timeoutMs )
+{
+    const int waitMs = timeoutMs < 100 ? 100 : timeoutMs;
+    const int polls = waitMs / 10;
     for( auto it = m_children.begin(); it != m_children.end(); ++it )
     {
         Child &child = it.value();
@@ -94,8 +101,8 @@ BatchWorkerPool::~BatchWorkerPool()
         process->disconnect( this );
         killTree( child );
         process->kill();
-        process->waitForFinished( 3000 );
-        for( int i = 0; i < 300 && treeAlive( child ); ++i ) QThread::msleep( 10 );
+        process->waitForFinished( waitMs );
+        for( int i = 0; i < polls && treeAlive( child ); ++i ) QThread::msleep( 10 );
         closeTree( child );
         delete process;
     }

@@ -17,11 +17,11 @@
  * produced frames.
  *
  * A proof is bound to what produced it: the MLVApp executable, the CUDA backend DLL (both by 64-char
- * lowercase SHA-256 hex), the GPU UUID(s), GPU model(s), driver version, CUDA_VISIBLE_DEVICES, and
- * CUDA_DEVICE_ORDER. When a single physical GPU is unambiguously resolved (1-GPU host, explicit GPU UUID,
- * or CUDA_DEVICE_ORDER=PCI_BUS_ID), GPU workers pin CUDA_VISIBLE_DEVICES=<gpuUuid>; on multi-GPU hosts
- * with FASTEST_FIRST numeric selection, the user's CUDA env is preserved verbatim while all visible GPUs
- * are bound into the proof identity so no silent device rerouting occurs.
+ * lowercase SHA-256 hex), the selected single GPU UUID, GPU model, driver version, CUDA_VISIBLE_DEVICES,
+ * and CUDA_DEVICE_ORDER. Single-GPU systems, explicit GPU-/MIG- UUIDs in CUDA_VISIBLE_DEVICES, and
+ * multi-GPU systems with CUDA_DEVICE_ORDER=PCI_BUS_ID resolve to one unambiguous GPU UUID that
+ * BatchWorkerPool pins via CUDA_VISIBLE_DEVICES=<gpuUuid>; multi-GPU systems with ambiguous FASTEST_FIRST
+ * numeric ordering fail closed until CUDA_VISIBLE_DEVICES=<GPU-UUID> or CUDA_DEVICE_ORDER=PCI_BUS_ID is set.
  *
  * Trust boundary: gpu-export-proof.json is an accidental-mismatch / staleness gate stored in the
  * user-owned batch directory (the same trust boundary as QSettings and MLVAPP_GPU_EXPORT_TRUSTED), while
@@ -53,16 +53,15 @@ struct GpuExportIdentity
     QString appSha256;
     QString reconDllPath;
     QString reconDllSha256;
-    QString gpuUuid;            /* single GPU UUID when unambiguous, or comma-joined visible UUIDs on multi-GPU FASTEST_FIRST */
+    QString gpuUuid;            /* single unambiguous GPU UUID (GPU-... / MIG-...) pinned via CUDA_VISIBLE_DEVICES */
     QString gpuName;
     QString driverVersion;
     QString cudaVisibleDevices; /* empty when CUDA_VISIBLE_DEVICES is unset; trimmed value when set */
     QString cudaDeviceOrder;    /* empty when CUDA_DEVICE_ORDER is unset; trimmed value when set */
 
-    /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, valid GPU UUID(s), non-empty name & driver). */
+    /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, valid single GPU UUID, non-empty name & driver). */
     bool complete() const;
-    /* Returns gpuUuid if it names a single unambiguous GPU (no comma) suitable for CUDA_VISIBLE_DEVICES pinning,
-     * else empty (preserve user's CUDA_VISIBLE_DEVICES / CUDA_DEVICE_ORDER verbatim). */
+    /* Returns gpuUuid if it names a single unambiguous GPU suitable for CUDA_VISIBLE_DEVICES pinning, else empty. */
     QString singlePinnedGpuUuid() const;
     bool operator==( const GpuExportIdentity &other ) const;
     bool operator!=( const GpuExportIdentity &other ) const { return !( *this == other ); }
@@ -142,12 +141,15 @@ bool resolveCudaVisibleDevice( bool isSet, const QString &rawValue,
 bool parseNvidiaSmiDevices( const QByteArray &output, QList<GpuSmiDevice> *devicesOut );
 /* Resolve GPU identity fields (gpuUuid, gpuName, driverVersion, cudaVisibleDevices, cudaDeviceOrder)
  * from the enumerated nvidia-smi device list and CUDA environment. Single GPU, explicit UUID, or
- * CUDA_DEVICE_ORDER=PCI_BUS_ID resolves to a single pinnable UUID; multi-GPU FASTEST_FIRST binds all
- * visible GPUs without silent device rerouting. */
+ * CUDA_DEVICE_ORDER=PCI_BUS_ID resolves to a single pinnable UUID; multi-GPU hosts with ambiguous
+ * FASTEST_FIRST ordering fail closed with a clear reason in *errorOut. */
 bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
                                    bool cvdSet, const QString &cvdRaw,
                                    const QString &deviceOrder,
-                                   GpuExportIdentity *idOut );
+                                   GpuExportIdentity *idOut,
+                                   QString *errorOut = nullptr );
+/* Verify raw POSIX directory entry bytes round-trip losslessly through QFile::decodeName/encodeName. */
+bool roundTripFilenameBytes( const QByteArray &rawName, QString *decodedOut = nullptr );
 /* The backend DLL a child export loads: MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL, else
  * igpu_recon_cuda.dll next to the executable (the loader's own order, llrawproc.c).
  * Relative override paths resolve against the executable's directory (matching BatchWorkerPool's child CWD). */
@@ -155,7 +157,7 @@ QString reconDllPath( const QString &appPath );
 QString fileSha256( const QString &path );
 /* Query nvidia-smi (CREATE_NO_WINDOW on Windows) for all GPUs and resolve against CUDA_VISIBLE_DEVICES
  * and CUDA_DEVICE_ORDER into idOut (gpuUuid, gpuName, driverVersion, cudaVisibleDevices, cudaDeviceOrder). */
-bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut );
+bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut, QString *errorOut = nullptr );
 /* The identity of this machine and build (respecting CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER). */
 GpuExportIdentity currentIdentity( const QString &appPath );
 

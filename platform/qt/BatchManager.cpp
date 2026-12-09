@@ -187,11 +187,6 @@ bool removeChildrenPosixFd( int dirFd, const QString &relPrefix, QString *refuse
 }
 #endif
 
-bool isUncPath( const QString &path )
-{
-    return QDir::fromNativeSeparators( path ).startsWith( QStringLiteral("//") );
-}
-
 /* r12 (adversary 43d3a7f3 A2): a folder held while its entries are listed and deleted, so it cannot become a link
  * between a check and the walk. ONLY WINDOWS PINS THE FOLDER: the folder itself is opened (FILE_FLAG_OPEN_REPARSE_POINT:
  * a link is opened as itself, never followed) with read access and shared for reading only, so while it is held nobody
@@ -280,18 +275,6 @@ bool isRenderedFormat( const QString &format )
 
 } // namespace
 
-BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
-    : QObject( parent )
-    , m_store( storeDirectory )
-{
-    connect( &m_pool, &BatchWorkerPool::jobEvent, this, &BatchManager::onJobEvent );
-    connect( &m_pool, &BatchWorkerPool::jobFinished, this, &BatchManager::onJobFinished );
-    connect( &m_pool, &BatchWorkerPool::jobLog, this, [this]( const QString &id, const QString &line ) {
-        m_lastLog.insert( id, line );
-        emit jobLog( id, line );
-    } );
-}
-
 struct BatchManager::ProofRunPin
 {
 #ifdef Q_OS_WIN
@@ -373,10 +356,70 @@ struct BatchManager::ProofRunPin
 #endif
 };
 
-/* Delete ONLY the contents of our exclusive runDir while holding its pin, then release the pin and remove
- * the now-empty runDir itself. Only removes `.mlvapp-gpu-proof` if WE created it and it is empty. */
+BatchManager::ProofRun::ProofRun() = default;
+BatchManager::ProofRun::~ProofRun() = default;
+BatchManager::ProofRun::ProofRun( ProofRun && ) noexcept = default;
+BatchManager::ProofRun &BatchManager::ProofRun::operator=( ProofRun && ) noexcept = default;
+
+bool BatchManager::isLocalNonNetworkPath( const QString &path )
+{
+    const QString cleaned = QDir::fromNativeSeparators( path.trimmed() );
+    if( cleaned.isEmpty() ) return false;
+    /* Reject UNC paths (//server/share, \\server\share, //?/UNC/...). */
+    if( cleaned.startsWith( QStringLiteral("//") ) ) return false;
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators( QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ) );
+    if( native.startsWith( QStringLiteral("\\\\") ) ) return false;
+    /* Walk up to an existing ancestor if path does not yet exist so GetVolumePathNameW succeeds. */
+    QString probe = native;
+    while( !probe.isEmpty() && !QFileInfo::exists( probe ) )
+    {
+        const QString parent = QFileInfo( probe ).path();
+        if( parent == probe ) break;
+        probe = parent;
+    }
+    const std::wstring probeW = QDir::toNativeSeparators( probe.isEmpty() ? native : probe ).toStdWString();
+    std::vector<wchar_t> volBuf( probeW.size() + MAX_PATH + 16, L'\0' );
+    const wchar_t *rootPtr = nullptr;
+    std::wstring driveRoot;
+    if( GetVolumePathNameW( probeW.c_str(), volBuf.data(), static_cast<DWORD>( volBuf.size() ) ) )
+    {
+        rootPtr = volBuf.data();
+    }
+    else if( probe.size() >= 2 && probe.at( 1 ) == QLatin1Char(':') )
+    {
+        driveRoot = ( probe.left( 2 ) + QLatin1Char('\\') ).toStdWString();
+        rootPtr = driveRoot.c_str();
+    }
+    else
+    {
+        return false;
+    }
+    const UINT driveType = GetDriveTypeW( rootPtr );
+    if( driveType == DRIVE_REMOTE || driveType == DRIVE_UNKNOWN || driveType == DRIVE_NO_ROOT_DIR )
+        return false;
+    return driveType == DRIVE_FIXED || driveType == DRIVE_REMOVABLE || driveType == DRIVE_RAMDISK;
+#else
+    return true;
+#endif
+}
+
+BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
+    : QObject( parent )
+    , m_store( storeDirectory )
+{
+    connect( &m_pool, &BatchWorkerPool::jobEvent, this, &BatchManager::onJobEvent );
+    connect( &m_pool, &BatchWorkerPool::jobFinished, this, &BatchManager::onJobFinished );
+    connect( &m_pool, &BatchWorkerPool::jobLog, this, [this]( const QString &id, const QString &line ) {
+        m_lastLog.insert( id, line );
+        emit jobLog( id, line );
+    } );
+}
+
+/* Delete ONLY the contents of our exclusive runDir while holding its exclusive pin, then release the pin
+ * and remove the now-empty runDir itself. Only removes `.mlvapp-gpu-proof` if WE created it and it is empty. */
 void BatchManager::cleanupExclusiveProofRunDir( const QString &base, const QString &runRoot,
-                                                const std::shared_ptr<ProofRunPin> &pin,
+                                                std::unique_ptr<ProofRunPin> pin,
                                                 bool createdScratchParent, QString *refusedOut )
 {
     if( runRoot.isEmpty() ) return;
@@ -457,17 +500,38 @@ void BatchManager::cleanupExclusiveProofRunDir( const QString &base, const QStri
 BatchManager::~BatchManager()
 {
     if( m_verifyCancelled ) m_verifyCancelled->store( true, std::memory_order_release );
-    if( m_proofRun.compareThread )
+    /* Stop all children (including any running verification CPU/GPU child) FIRST so no child holds
+     * open files inside our exclusive runDir before cleanup runs. */
+    m_pool.disconnect( this );
+    m_pool.stopAndWaitAll( 3000 );
+    if( m_proofRun.workerThread )
     {
-        QThread *thread = m_proofRun.compareThread;
-        m_proofRun.compareThread = nullptr;
+        QThread *thread = m_proofRun.workerThread;
+        m_proofRun.workerThread = nullptr;
         thread->disconnect( this );
-        /* Bound wait so a stalled I/O syscall never deadlocks window shutdown; the worker holds only
-         * shared_ptrs (no `this`) and self-deletes via deleteLater if it outlives the 3 s bound. */
+        /* Bound wait so a stalled I/O syscall or nvidia-smi never deadlocks window shutdown; the worker
+         * exclusively owns any ProofRunPin (m_proofRun.runDirPin is null while a worker runs) and
+         * self-deletes via deleteLater if it outlives the 3 s bound. */
         connect( thread, &QThread::finished, thread, &QObject::deleteLater );
         if( thread->wait( 3000 ) ) delete thread;
     }
-    if( m_proofRun.runDirPin ) m_proofRun.runDirPin->close();
+    /* If we were in the CPU/GPU child stage (no background worker owned the pin), clean up our exclusive
+     * runDir on a bounded background thread transferring pin ownership exclusively to that thread. */
+    if( !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && m_proofRun.runDirPin )
+    {
+        const QString base = m_proofRun.base;
+        const QString root = m_proofRun.root;
+        const bool createdParent = m_proofRun.createdScratchParent;
+        struct ShutdownCleanup { std::unique_ptr<ProofRunPin> pin; };
+        auto state = std::make_shared<ShutdownCleanup>();
+        state->pin = std::move( m_proofRun.runDirPin );
+        QThread *cleanup = QThread::create( [base, root, createdParent, state]() {
+            cleanupExclusiveProofRunDir( base, root, std::move( state->pin ), createdParent, nullptr );
+        } );
+        connect( cleanup, &QThread::finished, cleanup, &QObject::deleteLater );
+        cleanup->start();
+        if( cleanup->wait( 3000 ) ) delete cleanup;
+    }
 }
 
 /* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder.
@@ -1221,27 +1285,103 @@ const GpuExportIdentity &BatchManager::gpuIdentity( bool forceHardwareProbe )
     return m_identity;
 }
 
-QString BatchManager::chooseGpuProofScratchParent( QString *error ) const
+BatchManager::ProofProbeConfig BatchManager::currentProbeConfig() const
 {
-    if( !m_scratchParentForTest.isEmpty() )
+    ProofProbeConfig cfg;
+    cfg.programPath = m_pool.program();
+    cfg.identityOverridden = m_identityOverriddenForTest;
+    cfg.fixedIdentity = m_identity;
+    cfg.hardwareOverridden = m_gpuHardwareOverriddenForTest;
+    cfg.testGpuName = m_testGpuName;
+    cfg.testDriverVersion = m_testDriverVersion;
+    cfg.testGpuUuid = m_testGpuUuid;
+    return cfg;
+}
+
+GpuExportIdentity BatchManager::probeGpuIdentityOffThread( const ProofProbeConfig &cfg, QString *errorOut )
+{
+    if( cfg.identityOverridden )
     {
-        if( isUncPath( m_scratchParentForTest ) || gpu_export_proof::hasLinkedAncestorOrSelf( m_scratchParentForTest ) )
+        if( !cfg.fixedIdentity.complete() && errorOut )
+        {
+            *errorOut = cfg.fixedIdentity.reconDllSha256.isEmpty()
+                ? tr( "No CUDA backend at %1." ).arg( cfg.fixedIdentity.reconDllPath )
+                : tr( "No NVIDIA GPU found (nvidia-smi did not answer)." );
+        }
+        return cfg.fixedIdentity;
+    }
+
+    GpuExportIdentity id;
+    id.appSha256 = gpu_export_proof::fileSha256( cfg.programPath );
+    id.reconDllPath = gpu_export_proof::reconDllPath( cfg.programPath );
+    id.reconDllSha256 = gpu_export_proof::fileSha256( id.reconDllPath );
+    id.cudaDeviceOrder = qEnvironmentVariable( "CUDA_DEVICE_ORDER" ).trimmed();
+
+    QString firstDevice;
+    QString normalizedCvd;
+    const bool cvdOk = gpu_export_proof::resolveCudaVisibleDevice(
+        qEnvironmentVariableIsSet( "CUDA_VISIBLE_DEVICES" ),
+        qEnvironmentVariable( "CUDA_VISIBLE_DEVICES" ),
+        &firstDevice, &normalizedCvd );
+    id.cudaVisibleDevices = normalizedCvd;
+
+    if( id.reconDllSha256.isEmpty() )
+    {
+        if( errorOut ) *errorOut = tr( "No CUDA backend at %1." ).arg( id.reconDllPath );
+        return id;
+    }
+    if( !cvdOk )
+    {
+        if( errorOut ) *errorOut = tr( "CUDA_VISIBLE_DEVICES hides all GPUs or is invalid." );
+        return id;
+    }
+    if( cfg.hardwareOverridden )
+    {
+        id.gpuUuid = cfg.testGpuUuid;
+        id.gpuName = cfg.testGpuName;
+        id.driverVersion = cfg.testDriverVersion;
+        if( !id.complete() && errorOut )
+            *errorOut = tr( "No NVIDIA GPU found (nvidia-smi did not answer)." );
+        return id;
+    }
+    QString smiError;
+    if( !gpu_export_proof::queryNvidiaSmiIdentity( &id, &smiError ) )
+    {
+        id.gpuUuid.clear();
+        id.gpuName.clear();
+        id.driverVersion.clear();
+        if( errorOut )
+            *errorOut = smiError.isEmpty()
+                ? tr( "No NVIDIA GPU found (nvidia-smi did not answer)." )
+                : smiError;
+        return id;
+    }
+    return id;
+}
+
+QString BatchManager::chooseGpuProofScratchParent( const QString &scratchParentForTest,
+                                                   const QString &storeDir, QString *error )
+{
+    if( !scratchParentForTest.isEmpty() )
+    {
+        if( !isLocalNonNetworkPath( scratchParentForTest )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( scratchParentForTest ) )
         {
             if( error )
-                *error = tr( "Scratch parent directory (%1) is a network path, link, or reparse point." )
-                             .arg( QDir::toNativeSeparators( m_scratchParentForTest ) );
+                *error = tr( "Scratch parent directory (%1) is a network path, non-local drive, link, or reparse point." )
+                             .arg( QDir::toNativeSeparators( scratchParentForTest ) );
             return QString();
         }
-        return m_scratchParentForTest;
+        return scratchParentForTest;
     }
-    /* Prefer local QDir::tempPath() (refusing UNC paths), falling back to m_store.directory() only when local. */
+    /* Prefer local QDir::tempPath() (refusing UNC paths and Windows mapped network drives),
+     * falling back to m_store.directory() only when local. */
     const QString tempDir = QDir::cleanPath( QDir::tempPath() );
-    if( !tempDir.isEmpty() && !isUncPath( tempDir )
+    if( !tempDir.isEmpty() && isLocalNonNetworkPath( tempDir )
      && !gpu_export_proof::hasLinkedAncestorOrSelf( tempDir )
      && QFileInfo( tempDir ).isDir() )
         return tempDir;
-    const QString storeDir = m_store.directory();
-    if( !storeDir.isEmpty() && !isUncPath( storeDir )
+    if( !storeDir.isEmpty() && isLocalNonNetworkPath( storeDir )
      && !gpu_export_proof::hasLinkedAncestorOrSelf( storeDir ) )
         return storeDir;
     if( error )
@@ -1310,15 +1450,6 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         if( error ) *error = tr( "Select a CinemaDNG job with a Dual ISO clip to verify with." );
         return false;
     }
-    const GpuExportIdentity &id = gpuIdentity( true );
-    if( !id.complete() )
-    {
-        if( error )
-            *error = id.reconDllSha256.isEmpty()
-                ? tr( "No CUDA backend at %1." ).arg( id.reconDllPath )
-                : tr( "No NVIDIA GPU found (nvidia-smi did not answer)." );
-        return false;
-    }
 
     QStringList expectedClips;
     QSet<QString> expectedSet;
@@ -1339,146 +1470,273 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         return false;
     }
 
-    /* Scratch lives under local temp (falling back to local store dir if needed, refusing UNC paths).
-     * Never recursively delete a pre-existing .mlvapp-gpu-proof directory, and never remove it on exit
-     * unless WE created it. Proof job JSON files live inside our exclusive run-<ts>-<uuid> directory
-     * so setup/cleanup never collides with jobs/. */
-    const QString scratchParent = chooseGpuProofScratchParent( error );
-    if( scratchParent.isEmpty() ) return false;
-
-    const QString base = QDir( scratchParent ).filePath( QStringLiteral(".mlvapp-gpu-proof") );
-    if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) )
-    {
-        if( error )
-            *error = tr( "The scratch directory (%1) or an ancestor is a link or reparse point." )
-                         .arg( QDir::toNativeSeparators( base ) );
-        return false;
-    }
-    bool createdScratchParent = false;
-    if( !QFileInfo::exists( base ) )
-    {
-        if( !QDir( scratchParent ).mkdir( QStringLiteral(".mlvapp-gpu-proof") ) )
-        {
-            if( error )
-                *error = tr( "Could not create scratch folder %1." ).arg( QDir::toNativeSeparators( base ) );
-            return false;
-        }
-        createdScratchParent = true;
-    }
-    if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) || !QFileInfo( base ).isDir() )
-    {
-        if( error )
-            *error = tr( "Scratch path %1 (or an ancestor folder) is a link, reparse point, or not a directory." )
-                         .arg( QDir::toNativeSeparators( base ) );
-        return false;
-    }
-
-    const QString runName = QStringLiteral("run-%1-%2")
-                                .arg( QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmssZ") ),
-                                      QUuid::createUuid().toString( QUuid::Id128 ).left( 8 ) );
-    const QString runRoot = QDir( base ).filePath( runName );
-    if( QFileInfo::exists( runRoot ) || !QDir( base ).mkdir( runName )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( runRoot ) )
-    {
-        if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
-        if( error )
-            *error = tr( "Could not create exclusive verification folder %1." )
-                         .arg( QDir::toNativeSeparators( runRoot ) );
-        return false;
-    }
-
-    std::shared_ptr<ProofRunPin> pin = std::make_shared<ProofRunPin>();
-    if( !pin->open( runRoot ) )
-    {
-        QDir().rmdir( runRoot );
-        if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
-        if( error )
-            *error = tr( "Could not pin exclusive verification folder %1 safely." )
-                         .arg( QDir::toNativeSeparators( runRoot ) );
-        return false;
-    }
-
+    /* Mark active immediately so cancellation and queue exclusion cover the entire async setup stage.
+     * Identity probing (nvidia-smi + binary hashing), scratch creation, and job-doc writes all run
+     * off the GUI thread so the window never stalls. */
     m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     m_proofRun = ProofRun();
-    m_proofRun.base = base;
-    m_proofRun.root = runRoot;
-    m_proofRun.createdScratchParent = createdScratchParent;
-    m_proofRun.runDirPin = pin;
-    m_proofRun.cpuJobFile = QDir( runRoot ).filePath( QStringLiteral("proof-cpu.job.json") );
-    m_proofRun.gpuJobFile = QDir( runRoot ).filePath( QStringLiteral("proof-gpu.job.json") );
-    m_proofRun.proof.identity = id;
-    m_proofRun.proof.expectedClips = expectedClips;
-    m_proofRun.proof.createdUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODate );
-    QStringList names;
-    for( const BatchJobClip &clip : q->job.clips ) names << QFileInfo( clip.path ).completeBaseName();
-    m_proofRun.proof.jobName = names.join( QStringLiteral(", ") );
-
-    auto cleanupSetupFailure = [&]() {
-        cleanupExclusiveProofRunDir( m_proofRun.base, m_proofRun.root, m_proofRun.runDirPin,
-                                     m_proofRun.createdScratchParent, nullptr );
-        m_proofRun = ProofRun();
-    };
-
-    for( int side = 0; side < 2; ++side )
-    {
-        const QString subName = side == 0 ? QStringLiteral("cpu") : QStringLiteral("gpu");
-        const QString sideDir = QDir( m_proofRun.root ).filePath( subName );
-        if( !QDir( m_proofRun.root ).mkdir( subName ) || gpu_export_proof::hasLinkedAncestorOrSelf( sideDir ) )
-        {
-            if( error )
-                *error = tr( "Could not create verification output directory %1." )
-                             .arg( QDir::toNativeSeparators( sideDir ) );
-            cleanupSetupFailure();
-            return false;
-        }
-        QueuedJob &run = side == 0 ? m_proofRun.cpuJob : m_proofRun.gpuJob;
-        run = QueuedJob();
-        run.job = q->job;
-        run.job.id = QLatin1String( side == 0 ? kProofCpuId : kProofGpuId );
-        run.job.outputPath = sideDir;
-        run.job.resume = false;
-        run.job.skipErrors = false; /* a skipped frame would hide a failure */
-        run.framesTotal = q->estimateTotal > 0 ? q->estimateTotal : q->framesTotal;
-        const QString &jobPath = side == 0 ? m_proofRun.cpuJobFile : m_proofRun.gpuJobFile;
-        if( gpu_export_proof::hasLinkedAncestorOrSelf( jobPath )
-         || !writeAtomically( jobPath, batch_job::toJson( run.job ) ) )
-        {
-            if( error ) *error = tr( "Could not write verification job file %1." ).arg( QDir::toNativeSeparators( jobPath ) );
-            cleanupSetupFailure();
-            return false;
-        }
-    }
-    /* Re-verify scratch and run-owned job-document ancestor link safety right before launching the CPU stage. */
-    if( !m_proofRun.runDirPin->stillMatches( m_proofRun.root )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.root )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.cpuJob.job.outputPath )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.cpuJobFile ) )
-    {
-        if( error )
-            *error = tr( "Scratch or job document path (%1) became a link or reparse point before CPU launch." )
-                         .arg( QDir::toNativeSeparators( m_proofRun.root ) );
-        cleanupSetupFailure();
-        return false;
-    }
-
     m_proofRun.active = true;
-    QString startError;
-    if( !m_pool.start( QLatin1String( kProofCpuId ), m_proofRun.cpuJobFile, false, QString(), QString(), &startError ) )
+    m_proofRun.settingUp = true;
+
+    const BatchJob sourceJob = q->job;
+    const qint64 framesTotal = q->estimateTotal > 0 ? q->estimateTotal : q->framesTotal;
+    const ProofProbeConfig probeCfg = currentProbeConfig();
+    const QString scratchParentForTest = m_scratchParentForTest;
+    const QString storeDir = m_store.directory();
+    std::shared_ptr<std::atomic<bool>> cancelFlag = m_verifyCancelled;
+
+    struct SetupResult
     {
-        if( error ) *error = startError;
-        finishProof( false );
-        return false;
-    }
+        bool ok = false;
+        bool cancelled = false;
+        bool hasProbedIdentity = false;
+        GpuExportIdentity identity;
+        QString error;
+        QString base;
+        QString root;
+        QString cpuJobFile;
+        QString gpuJobFile;
+        QString jobName;
+        QString createdUtc;
+        bool createdScratchParent = false;
+        std::unique_ptr<ProofRunPin> runDirPin;
+        QueuedJob cpuJob;
+        QueuedJob gpuJob;
+        QString cleanupRefused;
+    };
+    auto res = std::make_shared<SetupResult>();
+
+    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, cancelFlag]() {
+        if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+        {
+            res->cancelled = true;
+            return;
+        }
+
+        QString probeErr;
+        res->identity = probeGpuIdentityOffThread( probeCfg, &probeErr );
+        res->hasProbedIdentity = true;
+        if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+        {
+            res->cancelled = true;
+            return;
+        }
+        if( !res->identity.complete() )
+        {
+            res->error = probeErr.isEmpty()
+                ? QStringLiteral("No NVIDIA GPU found (nvidia-smi did not answer).")
+                : probeErr;
+            return;
+        }
+
+        /* Scratch lives under local temp (falling back to local store dir if needed, refusing UNC paths and
+         * Windows mapped network drives). Never recursively delete a pre-existing .mlvapp-gpu-proof directory,
+         * and never remove it on exit unless WE created it. Proof job JSON files live inside our exclusive
+         * run-<ts>-<uuid> directory so setup/cleanup never collides with jobs/. */
+        QString scratchErr;
+        const QString scratchParent = chooseGpuProofScratchParent( scratchParentForTest, storeDir, &scratchErr );
+        if( scratchParent.isEmpty() )
+        {
+            res->error = scratchErr;
+            return;
+        }
+
+        const QString base = QDir( scratchParent ).filePath( QStringLiteral(".mlvapp-gpu-proof") );
+        if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) )
+        {
+            res->error = QStringLiteral("The scratch directory (%1) or an ancestor is a link or reparse point.")
+                             .arg( QDir::toNativeSeparators( base ) );
+            return;
+        }
+        bool createdScratchParent = false;
+        if( !QFileInfo::exists( base ) )
+        {
+            if( !QDir( scratchParent ).mkdir( QStringLiteral(".mlvapp-gpu-proof") ) )
+            {
+                res->error = QStringLiteral("Could not create scratch folder %1.")
+                                 .arg( QDir::toNativeSeparators( base ) );
+                return;
+            }
+            createdScratchParent = true;
+        }
+        if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) || !QFileInfo( base ).isDir() )
+        {
+            res->error = QStringLiteral("Scratch path %1 (or an ancestor folder) is a link, reparse point, or not a directory.")
+                             .arg( QDir::toNativeSeparators( base ) );
+            return;
+        }
+
+        const QString runName = QStringLiteral("run-%1-%2")
+                                    .arg( QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmssZ") ),
+                                          QUuid::createUuid().toString( QUuid::Id128 ).left( 8 ) );
+        const QString runRoot = QDir( base ).filePath( runName );
+        if( QFileInfo::exists( runRoot ) || !QDir( base ).mkdir( runName )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( runRoot ) )
+        {
+            if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
+            res->error = QStringLiteral("Could not create exclusive verification folder %1.")
+                             .arg( QDir::toNativeSeparators( runRoot ) );
+            return;
+        }
+
+        std::unique_ptr<ProofRunPin> pin( new ProofRunPin() );
+        if( !pin->open( runRoot ) )
+        {
+            QDir().rmdir( runRoot );
+            if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
+            res->error = QStringLiteral("Could not pin exclusive verification folder %1 safely.")
+                             .arg( QDir::toNativeSeparators( runRoot ) );
+            return;
+        }
+
+        auto abortAndClean = [&]( const QString &errMsg, bool wasCancelled ) {
+            cleanupExclusiveProofRunDir( base, runRoot, std::move( pin ), createdScratchParent, &res->cleanupRefused );
+            res->cancelled = wasCancelled;
+            if( !wasCancelled ) res->error = errMsg;
+        };
+
+        if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+        {
+            abortAndClean( QString(), true );
+            return;
+        }
+
+        const QString cpuJobFile = QDir( runRoot ).filePath( QStringLiteral("proof-cpu.job.json") );
+        const QString gpuJobFile = QDir( runRoot ).filePath( QStringLiteral("proof-gpu.job.json") );
+        QueuedJob cpuJob, gpuJob;
+        for( int side = 0; side < 2; ++side )
+        {
+            const QString subName = side == 0 ? QStringLiteral("cpu") : QStringLiteral("gpu");
+            const QString sideDir = QDir( runRoot ).filePath( subName );
+            if( !QDir( runRoot ).mkdir( subName ) || gpu_export_proof::hasLinkedAncestorOrSelf( sideDir ) )
+            {
+                abortAndClean( QStringLiteral("Could not create verification output directory %1.")
+                                   .arg( QDir::toNativeSeparators( sideDir ) ), false );
+                return;
+            }
+            QueuedJob &run = side == 0 ? cpuJob : gpuJob;
+            run = QueuedJob();
+            run.job = sourceJob;
+            run.job.id = QLatin1String( side == 0 ? kProofCpuId : kProofGpuId );
+            run.job.outputPath = sideDir;
+            run.job.resume = false;
+            run.job.skipErrors = false; /* a skipped frame would hide a failure */
+            run.framesTotal = framesTotal;
+            const QString &jobPath = side == 0 ? cpuJobFile : gpuJobFile;
+            if( gpu_export_proof::hasLinkedAncestorOrSelf( jobPath )
+             || !writeAtomically( jobPath, batch_job::toJson( run.job ) ) )
+            {
+                abortAndClean( QStringLiteral("Could not write verification job file %1.")
+                                   .arg( QDir::toNativeSeparators( jobPath ) ), false );
+                return;
+            }
+        }
+
+        if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+        {
+            abortAndClean( QString(), true );
+            return;
+        }
+
+        if( !pin->stillMatches( runRoot )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( base )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( runRoot )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( cpuJob.job.outputPath )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( cpuJobFile ) )
+        {
+            abortAndClean( QStringLiteral("Scratch or job document path (%1) became a link or reparse point before CPU launch.")
+                               .arg( QDir::toNativeSeparators( runRoot ) ), false );
+            return;
+        }
+
+        QStringList names;
+        for( const BatchJobClip &clip : sourceJob.clips ) names << QFileInfo( clip.path ).completeBaseName();
+        res->base = base;
+        res->root = runRoot;
+        res->createdScratchParent = createdScratchParent;
+        res->runDirPin = std::move( pin );
+        res->cpuJobFile = cpuJobFile;
+        res->gpuJobFile = gpuJobFile;
+        res->cpuJob = cpuJob;
+        res->gpuJob = gpuJob;
+        res->jobName = names.join( QStringLiteral(", ") );
+        res->createdUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODate );
+        res->ok = true;
+    } );
+
+    m_proofRun.workerThread = thread;
+    connect( thread, &QThread::finished, this, [this, res, expectedClips, thread]() {
+        m_proofRun.workerThread = nullptr;
+        m_proofRun.settingUp = false;
+        thread->deleteLater();
+
+        if( !m_identityOverriddenForTest && res->hasProbedIdentity )
+        {
+            m_identity = res->identity;
+            m_identityKnown = true;
+        }
+
+        if( res->cancelled || ( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
+        {
+            if( res->runDirPin && !res->root.isEmpty() )
+            {
+                m_proofRun.base = res->base;
+                m_proofRun.root = res->root;
+                m_proofRun.createdScratchParent = res->createdScratchParent;
+                m_proofRun.runDirPin = std::move( res->runDirPin );
+                emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+                finishProof( false );
+                return;
+            }
+            m_proofRun.cleanupRefused = res->cleanupRefused;
+            emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+            finalizeProofCleanupDone();
+            return;
+        }
+
+        if( !res->ok )
+        {
+            m_proofRun.cleanupRefused = res->cleanupRefused;
+            m_lastVerifyError = tr( "GPU export NOT verified: %1" ).arg( res->error );
+            emit gpuProofStatus( m_lastVerifyError );
+            finalizeProofCleanupDone();
+            return;
+        }
+
+        m_proofRun.base = res->base;
+        m_proofRun.root = res->root;
+        m_proofRun.createdScratchParent = res->createdScratchParent;
+        m_proofRun.runDirPin = std::move( res->runDirPin );
+        m_proofRun.cpuJobFile = res->cpuJobFile;
+        m_proofRun.gpuJobFile = res->gpuJobFile;
+        m_proofRun.cpuJob = res->cpuJob;
+        m_proofRun.gpuJob = res->gpuJob;
+        m_proofRun.proof.identity = res->identity;
+        m_proofRun.proof.expectedClips = expectedClips;
+        m_proofRun.proof.createdUtc = res->createdUtc;
+        m_proofRun.proof.jobName = res->jobName;
+
+        QString startError;
+        if( !m_pool.start( QLatin1String( kProofCpuId ), m_proofRun.cpuJobFile, false, QString(), QString(), &startError ) )
+        {
+            m_lastVerifyError = tr( "GPU export NOT verified: %1" ).arg( startError );
+            emit gpuProofStatus( m_lastVerifyError );
+            finishProof( false );
+            return;
+        }
+        emit gpuProofStatus( tr( "Verifying GPU export: CPU run" ) );
+    } );
+
     emit gpuProofChanged();
-    emit gpuProofStatus( tr( "Verifying GPU export: CPU run" ) );
+    emit gpuProofStatus( tr( "Verifying GPU export: probing GPU and preparing scratch folder..." ) );
+    thread->start();
     return true;
 }
 
 void BatchManager::cancelGpuVerification()
 {
     if( !m_proofRun.active ) return;
-    /* Latch cancellation across every verification sub-state (RunningCpu, settling, RunningGpu, Comparing). */
+    /* Latch cancellation across every verification sub-state (Setup, RunningCpu, ProbingGpu, RunningGpu, Comparing). */
     if( m_verifyCancelled ) m_verifyCancelled->store( true, std::memory_order_release );
     emit gpuProofStatus( tr( "Cancelling GPU verification..." ) );
     m_pool.stop( QLatin1String( kProofCpuId ) );
@@ -1503,43 +1761,130 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             finishProof( true );
             return;
         }
-        /* Run the hardware/binary identity probe FIRST, then check scratch + run-owned job-document ancestors
-         * and binary hashes immediately before launching the GPU stage. */
-        const GpuExportIdentity &now = gpuIdentity( true );
-        if( !now.complete() || now != m_proofRun.proof.identity )
+
+        /* Run the CPU->GPU hardware/binary re-probe and ancestor link checks OFF the GUI thread,
+         * transferring exclusive ProofRunPin ownership to the worker while it runs. */
+        m_proofRun.probingGpu = true;
+        emit gpuProofStatus( tr( "Verifying GPU export: re-checking GPU identity before GPU run..." ) );
+
+        const ProofProbeConfig probeCfg = currentProbeConfig();
+        const GpuExportIdentity expectedId = m_proofRun.proof.identity;
+        const QString base = m_proofRun.base;
+        const QString root = m_proofRun.root;
+        const QString gpuOutputPath = m_proofRun.gpuJob.job.outputPath;
+        const QString gpuJobFile = m_proofRun.gpuJobFile;
+        const bool createdParent = m_proofRun.createdScratchParent;
+        std::shared_ptr<std::atomic<bool>> cancelFlag = m_verifyCancelled;
+
+        struct GpuProbeResult
         {
-            m_proofRun.proof.comparisonError = tr( "the app, CUDA backend, GPU or driver changed before the GPU stage launched" );
-            finishProof( true );
-            return;
-        }
-        if( !m_proofRun.runDirPin || !m_proofRun.runDirPin->stillMatches( m_proofRun.root )
-         || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
-         || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.root )
-         || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.gpuJob.job.outputPath )
-         || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.gpuJobFile ) )
-        {
-            m_proofRun.proof.comparisonError = tr( "verification scratch or job document path became a link or reparse point before GPU launch" );
-            finishProof( true );
-            return;
-        }
-        if( !m_identityOverriddenForTest
-         && ( gpu_export_proof::fileSha256( m_pool.program() ) != m_proofRun.proof.identity.appSha256
-           || gpu_export_proof::fileSha256( m_proofRun.proof.identity.reconDllPath ) != m_proofRun.proof.identity.reconDllSha256 ) )
-        {
-            m_proofRun.proof.comparisonError = tr( "the app or CUDA backend changed immediately before the GPU stage launched" );
-            finishProof( true );
-            return;
-        }
-        QString error;
-        if( !m_pool.start( QLatin1String( kProofGpuId ), m_proofRun.gpuJobFile, true,
-                           m_proofRun.proof.identity.reconDllPath,
-                           m_proofRun.proof.identity.singlePinnedGpuUuid(), &error ) )
-        {
-            m_proofRun.proof.gpuExitCode = -1;
-            finishProof( true );
-            return;
-        }
-        emit gpuProofStatus( tr( "Verifying GPU export: GPU run" ) );
+            bool ok = false;
+            bool cancelled = false;
+            bool cleaned = false;
+            bool hasProbedIdentity = false;
+            GpuExportIdentity nowIdentity;
+            QString error;
+            QString cleanupRefused;
+            std::unique_ptr<ProofRunPin> runDirPin;
+        };
+        auto res = std::make_shared<GpuProbeResult>();
+        res->runDirPin = std::move( m_proofRun.runDirPin );
+
+        QThread *thread = QThread::create(
+            [res, probeCfg, expectedId, base, root, gpuOutputPath, gpuJobFile, createdParent, cancelFlag]() {
+            auto cleanAndFail = [&]( const QString &errMsg, bool wasCancelled ) {
+                cleanupExclusiveProofRunDir( base, root, std::move( res->runDirPin ), createdParent, &res->cleanupRefused );
+                res->cleaned = true;
+                res->cancelled = wasCancelled;
+                if( !wasCancelled ) res->error = errMsg;
+            };
+
+            if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+            {
+                cleanAndFail( QString(), true );
+                return;
+            }
+            res->nowIdentity = probeGpuIdentityOffThread( probeCfg, nullptr );
+            res->hasProbedIdentity = true;
+            if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+            {
+                cleanAndFail( QString(), true );
+                return;
+            }
+            if( !res->nowIdentity.complete() || res->nowIdentity != expectedId )
+            {
+                cleanAndFail( QStringLiteral("the app, CUDA backend, GPU or driver changed before the GPU stage launched"), false );
+                return;
+            }
+            if( !res->runDirPin || !res->runDirPin->stillMatches( root )
+             || gpu_export_proof::hasLinkedAncestorOrSelf( base )
+             || gpu_export_proof::hasLinkedAncestorOrSelf( root )
+             || gpu_export_proof::hasLinkedAncestorOrSelf( gpuOutputPath )
+             || gpu_export_proof::hasLinkedAncestorOrSelf( gpuJobFile ) )
+            {
+                cleanAndFail( QStringLiteral("verification scratch or job document path became a link or reparse point before GPU launch"), false );
+                return;
+            }
+            if( !probeCfg.identityOverridden
+             && ( gpu_export_proof::fileSha256( probeCfg.programPath ) != expectedId.appSha256
+               || gpu_export_proof::fileSha256( expectedId.reconDllPath ) != expectedId.reconDllSha256 ) )
+            {
+                cleanAndFail( QStringLiteral("the app or CUDA backend changed immediately before the GPU stage launched"), false );
+                return;
+            }
+            if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+            {
+                cleanAndFail( QString(), true );
+                return;
+            }
+            res->ok = true;
+        } );
+
+        m_proofRun.workerThread = thread;
+        connect( thread, &QThread::finished, this, [this, res, thread]() {
+            m_proofRun.workerThread = nullptr;
+            m_proofRun.probingGpu = false;
+            thread->deleteLater();
+
+            if( !m_identityOverriddenForTest && res->hasProbedIdentity )
+            {
+                m_identity = res->nowIdentity;
+                m_identityKnown = true;
+            }
+            if( res->cleaned )
+            {
+                m_proofRun.cleaned = true;
+                m_proofRun.cleanupRefused = res->cleanupRefused;
+            }
+            else
+            {
+                m_proofRun.runDirPin = std::move( res->runDirPin );
+            }
+
+            if( res->cancelled || ( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
+            {
+                emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+                finishProof( false );
+                return;
+            }
+            if( !res->ok )
+            {
+                m_proofRun.proof.comparisonError = res->error;
+                finishProof( true );
+                return;
+            }
+            QString error;
+            if( !m_pool.start( QLatin1String( kProofGpuId ), m_proofRun.gpuJobFile, true,
+                               m_proofRun.proof.identity.reconDllPath,
+                               m_proofRun.proof.identity.singlePinnedGpuUuid(), &error ) )
+            {
+                m_proofRun.proof.gpuExitCode = -1;
+                finishProof( true );
+                return;
+            }
+            emit gpuProofStatus( tr( "Verifying GPU export: GPU run" ) );
+        } );
+        thread->start();
         return;
     }
     m_proofRun.proof.gpuExitCode = exitCode;
@@ -1559,8 +1904,9 @@ void BatchManager::compareProof()
         finishProof( false );
         return;
     }
-    /* Preflight link checks, byte-for-byte comparison, AND recursive cleanup of our exclusive runDir
-     * all execute OFF the GUI thread on shared_ptrs so the UI never blocks and shutdown can detach safely. */
+    /* Preflight link checks, byte-for-byte comparison, final identity re-probe, AND recursive cleanup
+     * of our exclusive runDir all execute OFF the GUI thread with exclusive ProofRunPin ownership so
+     * the UI never blocks and shutdown can detach safely without handle races. */
     m_proofRun.comparing = true;
     emit gpuProofStatus( tr( "Verifying GPU export: comparing every file byte for byte" ) );
     if( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) )
@@ -1575,38 +1921,63 @@ void BatchManager::compareProof()
     const QString cpuRoot = m_proofRun.cpuJob.job.outputPath;
     const QString gpuRoot = m_proofRun.gpuJob.job.outputPath;
     const bool createdParent = m_proofRun.createdScratchParent;
-    std::shared_ptr<ProofRunPin> pin = m_proofRun.runDirPin;
-    std::shared_ptr<GpuExportProof> work = std::make_shared<GpuExportProof>( m_proofRun.proof );
+    const ProofProbeConfig probeCfg = currentProbeConfig();
     std::shared_ptr<std::atomic<bool>> cancelFlag = m_verifyCancelled;
-    std::shared_ptr<QString> cleanupRefused = std::make_shared<QString>();
 
-    QThread *thread = QThread::create( [work, base, root, cpuRoot, gpuRoot, createdParent, pin, cancelFlag, cleanupRefused]() {
-        if( !pin || !pin->stillMatches( root )
+    struct CompareState
+    {
+        GpuExportProof work;
+        std::unique_ptr<ProofRunPin> runDirPin;
+        bool hasProbedIdentity = false;
+        GpuExportIdentity nowIdentity;
+        QString cleanupRefused;
+    };
+    auto state = std::make_shared<CompareState>();
+    state->work = m_proofRun.proof;
+    state->runDirPin = std::move( m_proofRun.runDirPin );
+
+    QThread *thread = QThread::create( [state, base, root, cpuRoot, gpuRoot, createdParent, probeCfg, cancelFlag]() {
+        if( !state->runDirPin || !state->runDirPin->stillMatches( root )
          || gpu_export_proof::hasLinkedAncestorOrSelf( base )
          || gpu_export_proof::hasLinkedAncestorOrSelf( root )
          || gpu_export_proof::hasLinkedAncestorOrSelf( cpuRoot )
          || gpu_export_proof::hasLinkedAncestorOrSelf( gpuRoot ) )
         {
-            if( work->comparisonError.isEmpty() )
-                work->comparisonError = QStringLiteral("verification scratch folder or an ancestor became a link or reparse point");
+            if( state->work.comparisonError.isEmpty() )
+                state->work.comparisonError = QStringLiteral("verification scratch folder or an ancestor became a link or reparse point");
         }
         else
         {
             QString error;
-            if( !work->compareTrees( cpuRoot, gpuRoot, &error, cancelFlag.get() ) )
+            if( !state->work.compareTrees( cpuRoot, gpuRoot, &error, cancelFlag.get() ) )
             {
-                if( work->comparisonError.isEmpty() )
-                    work->comparisonError = error.isEmpty() ? QStringLiteral("comparison failed") : error;
+                if( state->work.comparisonError.isEmpty() )
+                    state->work.comparisonError = error.isEmpty() ? QStringLiteral("comparison failed") : error;
+            }
+            /* Re-verify binaries/GPU identity off the GUI thread before recording so an update
+             * mid-verification cannot stamp a stale proof. */
+            if( !( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+             && state->work.comparisonError.isEmpty() )
+            {
+                state->nowIdentity = probeGpuIdentityOffThread( probeCfg, nullptr );
+                state->hasProbedIdentity = true;
+                if( !state->nowIdentity.complete() || state->nowIdentity != state->work.identity )
+                    state->work.comparisonError = QStringLiteral("the app, CUDA backend, GPU or driver changed during verification");
             }
         }
-        cleanupExclusiveProofRunDir( base, root, pin, createdParent, cleanupRefused.get() );
+        cleanupExclusiveProofRunDir( base, root, std::move( state->runDirPin ), createdParent, &state->cleanupRefused );
     } );
-    m_proofRun.compareThread = thread;
-    connect( thread, &QThread::finished, this, [this, work, cleanupRefused, thread]() {
-        m_proofRun.compareThread = nullptr;
-        m_proofRun.proof = *work;
+    m_proofRun.workerThread = thread;
+    connect( thread, &QThread::finished, this, [this, state, thread]() {
+        m_proofRun.workerThread = nullptr;
+        if( !m_identityOverriddenForTest && state->hasProbedIdentity )
+        {
+            m_identity = state->nowIdentity;
+            m_identityKnown = true;
+        }
+        m_proofRun.proof = state->work;
         m_proofRun.cleaned = true;
-        m_proofRun.cleanupRefused = *cleanupRefused;
+        m_proofRun.cleanupRefused = state->cleanupRefused;
         thread->deleteLater();
         m_proofRun.comparing = false;
         if( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) )
@@ -1624,14 +1995,6 @@ void BatchManager::finishProof( bool record )
 {
     if( record && !( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
     {
-        /* Re-verify binaries/identity before recording so an update mid-verification cannot stamp a stale proof. */
-        const GpuExportIdentity &now = gpuIdentity( true );
-        if( !now.complete() || now != m_proofRun.proof.identity )
-        {
-            if( m_proofRun.proof.comparisonError.isEmpty() )
-                m_proofRun.proof.comparisonError = tr( "the app, CUDA backend, GPU or driver changed during verification" );
-        }
-
         QString saveError;
         const QString proofPath = gpuProofPath();
         const bool saved = !gpu_export_proof::hasLinkedAncestorOrSelf( proofPath )
@@ -1664,24 +2027,30 @@ void BatchManager::finishProof( bool record )
         }
     }
 
-    if( !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && !m_proofRun.cleaning )
+    if( !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && !m_proofRun.cleaning && m_proofRun.runDirPin )
     {
-        /* Run recursive cleanup off the GUI thread (early-exit path before compareProof). */
+        /* Run recursive cleanup off the GUI thread (early-exit path before compareProof),
+         * transferring exclusive ProofRunPin ownership to the worker. */
         m_proofRun.cleaning = true;
         const QString base = m_proofRun.base;
         const QString root = m_proofRun.root;
         const bool createdParent = m_proofRun.createdScratchParent;
-        std::shared_ptr<ProofRunPin> pin = m_proofRun.runDirPin;
-        std::shared_ptr<QString> cleanupRefused = std::make_shared<QString>();
-        QThread *thread = QThread::create( [base, root, createdParent, pin, cleanupRefused]() {
-            cleanupExclusiveProofRunDir( base, root, pin, createdParent, cleanupRefused.get() );
+        struct CleanupState
+        {
+            std::unique_ptr<ProofRunPin> runDirPin;
+            QString cleanupRefused;
+        };
+        auto state = std::make_shared<CleanupState>();
+        state->runDirPin = std::move( m_proofRun.runDirPin );
+        QThread *thread = QThread::create( [base, root, createdParent, state]() {
+            cleanupExclusiveProofRunDir( base, root, std::move( state->runDirPin ), createdParent, &state->cleanupRefused );
         } );
-        m_proofRun.compareThread = thread;
-        connect( thread, &QThread::finished, this, [this, cleanupRefused, thread]() {
-            m_proofRun.compareThread = nullptr;
+        m_proofRun.workerThread = thread;
+        connect( thread, &QThread::finished, this, [this, state, thread]() {
+            m_proofRun.workerThread = nullptr;
             m_proofRun.cleaned = true;
             m_proofRun.cleaning = false;
-            m_proofRun.cleanupRefused = *cleanupRefused;
+            m_proofRun.cleanupRefused = state->cleanupRefused;
             thread->deleteLater();
             finalizeProofCleanupDone();
         } );
@@ -1702,7 +2071,6 @@ void BatchManager::finalizeProofCleanupDone()
                            tr( "GPU verification scratch files were kept at %1 (link, reparse point, or in use)." )
                                .arg( QDir::toNativeSeparators( m_proofRun.cleanupRefused ) ) );
     }
-    if( m_proofRun.runDirPin ) m_proofRun.runDirPin->close();
     m_proofRun = ProofRun();
     emit gpuProofChanged();
     schedule();

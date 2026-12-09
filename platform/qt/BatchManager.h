@@ -85,6 +85,10 @@ public:
     bool queueRunning() const { return m_queueRunning; }
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
 
+    /* True when path is on a local non-network filesystem (rejects UNC // / \\ paths and on Windows
+     * mapped network drives DRIVE_REMOTE / DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR). */
+    static bool isLocalNonNetworkPath( const QString &path );
+
     /* GPU export gate (IN-APP-BATCH-GPU-EXPORT-GATE-1). */
     QString gpuProofPath() const;
     /* This machine's build/backend/GPU/driver; re-hashes binaries and re-probes GPU/driver as needed. */
@@ -136,11 +140,31 @@ private slots:
 private:
     enum class StopIntent { None, Pause, Cancel };
 
+    struct ProofProbeConfig
+    {
+        QString programPath;
+        bool identityOverridden = false;
+        GpuExportIdentity fixedIdentity;
+        bool hardwareOverridden = false;
+        QString testGpuName;
+        QString testDriverVersion;
+        QString testGpuUuid;
+    };
+
     struct ProofRunPin;
 
     struct ProofRun
     {
+        ProofRun();
+        ~ProofRun();
+        ProofRun( ProofRun && ) noexcept;
+        ProofRun &operator=( ProofRun && ) noexcept;
+        ProofRun( const ProofRun & ) = delete;
+        ProofRun &operator=( const ProofRun & ) = delete;
+
         bool active = false;
+        bool settingUp = false;
+        bool probingGpu = false;
         bool comparing = false;
         bool cleaning = false;
         bool cleaned = false;
@@ -150,11 +174,11 @@ private:
         QString cpuJobFile;
         QString gpuJobFile;
         QString cleanupRefused;
-        std::shared_ptr<ProofRunPin> runDirPin;
+        std::unique_ptr<ProofRunPin> runDirPin;
         QueuedJob cpuJob;
         QueuedJob gpuJob;
         GpuExportProof proof;
-        QThread *compareThread = nullptr;
+        QThread *workerThread = nullptr;
     };
 
     void schedule();
@@ -163,9 +187,12 @@ private:
     void compareProof();
     void finishProof( bool record );
     void finalizeProofCleanupDone();
-    QString chooseGpuProofScratchParent( QString *error ) const;
+    ProofProbeConfig currentProbeConfig() const;
+    static GpuExportIdentity probeGpuIdentityOffThread( const ProofProbeConfig &cfg, QString *errorOut = nullptr );
+    static QString chooseGpuProofScratchParent( const QString &scratchParentForTest,
+                                                const QString &storeDir, QString *error );
     static void cleanupExclusiveProofRunDir( const QString &base, const QString &runRoot,
-                                             const std::shared_ptr<ProofRunPin> &pin,
+                                             std::unique_ptr<ProofRunPin> pin,
                                              bool createdScratchParent, QString *refusedOut );
     bool persist( QString *error = nullptr );
     /* r4 B1: save queue.json without emitting persistFailed; *message gets the warning text on failure. A change
