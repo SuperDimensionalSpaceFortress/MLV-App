@@ -7,6 +7,7 @@
 
 #include "CrashForensics.h"
 #include "DetachedThread.h"
+#include "GpuCardIdentity.h"
 
 #include <QByteArray>
 #include <QDebug>
@@ -35,6 +36,9 @@ std::atomic<int ( * )( void )> g_installedCheckForTesting{ nullptr };
 std::atomic<void ( * )( void )> g_beforeDetachForTesting{ nullptr };
 // r22 (adversary a60c26df:A6): tests only, run once the preset change's pins hold their final value
 std::atomic<void ( * )( void )> g_afterPresetPinsForTesting{ nullptr };
+// Hybrid CPU-decode + OpenGL display: tests only, replaces the DXGI hardware-adapter check
+std::atomic<Probe::OpenGl ( * )( QString *reason )> g_openGlProbeForTesting{ nullptr };
+constexpr int kOpenGlProbeWaitMs = 2000;
 void runAfterPresetPinsForTesting()
 {
     if( void ( *hook )( void ) = g_afterPresetPinsForTesting.load() ) hook();
@@ -183,6 +187,33 @@ Probe observeCuda( bool runProbe )
     return probe;
 }
 
+void observeOpenGl( Probe *probe )
+{
+    if( !probe ) return;
+    if( llrpGpuCudaSuppressed() )
+    {
+        probe->opengl = Probe::OpenGl::Suppressed;
+        probe->openglReason = QStringLiteral( "GPU safe start" );
+        return;
+    }
+    if( Probe::OpenGl ( *const hook )( QString * ) = g_openGlProbeForTesting.load() )
+    {
+        QString reason;
+        probe->opengl = hook( &reason );
+        probe->openglReason = reason;
+        return;
+    }
+    const GpuCardIdentity::HardwareGpuProbe hw = GpuCardIdentity::probeHardwareDisplayAdapter( kOpenGlProbeWaitMs );
+    if( hw.hasHardwareAdapter )
+    {
+        probe->opengl = Probe::OpenGl::Usable;
+        probe->openglReason.clear();
+        return;
+    }
+    probe->opengl = Probe::OpenGl::Unavailable;
+    probe->openglReason = hw.complete ? QLatin1String( kReasonNoHardwareOpenGl ) : QLatin1String( kReasonProbeTimedOut );
+}
+
 struct Session
 {
     Decision start;      // what applyAtStartup decided (the preset dialog restores its backend rows)
@@ -225,6 +256,7 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     if( probeNeeded( setting, overrides ) ) probe = observeCuda( true );
     // r10 (sol S1): the menu says "not installed" also when nothing probed (a CPU setting): a file check, no load, bounded
     else if( !automationRun ) probe = observeCuda( false );
+    if( openGlProbeNeeded( setting, overrides ) ) observeOpenGl( &probe );
 
     Decision decision = resolve( setting, probe, overrides );
     // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): the preset applies the full CUDA environment whatever was
@@ -245,6 +277,11 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     {
         CrashForensics::applyCudaPlaybackBackendEnvironment(true);
         applied = "backend";
+    }
+    else if( decision.applyOpenGlBackendEnv )
+    {
+        CrashForensics::applyOpenGlPlaybackBackendEnvironment(true);
+        applied = "opengl";
     }
     else if( decision.clearManagedBackendEnv && managedGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } ) )
     {
@@ -343,6 +380,14 @@ void profilingPresetChanged( bool presetOn )
         qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=backend" );
         return;
     }
+    if( s.start.applyOpenGlBackendEnv )
+    {
+        CrashForensics::applyOpenGlPlaybackBackendEnvironment( true );
+        s.decision = s.start;
+        liftPresetPins();
+        qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=opengl" );
+        return;
+    }
     if( s.decision.applyProfilingPreset && s.decision.managed )
     {
         Decision d = s.decision;
@@ -406,6 +451,11 @@ void setBeforeDetachForTesting( void ( *hook )( void ) )
 void setAfterPresetPinsForTesting( void ( *hook )( void ) )
 {
     g_afterPresetPinsForTesting.store( hook );
+}
+
+void setOpenGlProbeForTesting( Probe::OpenGl ( *probe )( QString *reason ) )
+{
+    g_openGlProbeForTesting.store( probe );
 }
 
 void resetProbeLatchForTesting()

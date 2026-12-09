@@ -27,10 +27,9 @@
 namespace playback_backend
 {
 
-enum class Backend { Auto = 0, Cuda, Cpu };
+enum class Backend { Auto = 0, Cuda, OpenGl, Cpu };
 
-/*! \brief One selectable backend. The table below is the ONLY list of backends: no other code may enumerate them.
- *  OpenGL is one more row here ({OpenGl, "opengl", "OpenGL", false}) plus one capability field in Probe. */
+/*! \brief One selectable backend. The table below is the ONLY list of backends: no other code may enumerate them. */
 struct Row
 {
     Backend id;
@@ -44,6 +43,7 @@ struct Row
 constexpr Row kRows[] = {
     { Backend::Auto, "auto", "Auto", false },
     { Backend::Cuda, "cuda", "CUDA", true },
+    { Backend::OpenGl, "opengl", "OpenGL (CPU Decode + GPU Display)", false },
     { Backend::Cpu, "cpu", "CPU", false },
 };
 constexpr int kRowCount = static_cast<int>( sizeof( kRows ) / sizeof( kRows[0] ) );
@@ -118,11 +118,13 @@ inline bool writeSetting( Backend id )
     return false;
 }
 
-/*! \brief What the start-time CUDA probe (llrpGpuPlaybackReconProbeBackend, by name; r2) found. */
+/*! \brief What the start-time CUDA probe (llrpGpuPlaybackReconProbeBackend, by name; r2) and OpenGL hardware-adapter probe found. */
 struct Probe
 {
     enum class Cuda { NotProbed, Usable, Unavailable, Suppressed } cuda = Cuda::NotProbed;
-    QString reason;           // why Unavailable (kReasonNotInstalled, kReasonProbeTimedOut, kReasonLoadOrCreateFailed)
+    enum class OpenGl { NotProbed, Usable, Unavailable, Suppressed } opengl = OpenGl::NotProbed;
+    QString reason;           // why CUDA Unavailable (kReasonNotInstalled, kReasonProbeTimedOut, kReasonLoadOrCreateFailed)
+    QString openglReason;     // why OpenGL Unavailable (kReasonNoHardwareOpenGl, kReasonSoftwareOpenGl, ...)
     double ms = 0.0;
     // r10 (sol S1 on da7f8727): llrpGpuPlaybackReconBackendInstalled(), read at every managed start whether or not the probe
     // runs (a file check, no load): 1 the backend DLL is in the application directory, 0 it is not, -1 unknown (an explicit
@@ -135,6 +137,8 @@ constexpr const char *kReasonNotInstalled = "not installed";              // fab
 constexpr const char *kReasonProbeTimedOut = "probe timed out";           // sol S3: the probe did not answer within the bound
 constexpr const char *kReasonLoadOrCreateFailed = "backend load or create failed";
 constexpr const char *kReasonLostInProbe = "device lost during the probe";   // r10 adversary A8 on 71e67f52
+constexpr const char *kReasonNoHardwareOpenGl = "no hardware OpenGL GPU";
+constexpr const char *kReasonSoftwareOpenGl = "software OpenGL renderer";
 
 /*! \brief r10 (sol S1): the backend DLL is known to be absent from the application directory. */
 inline bool backendNotInstalled( const Probe &probe )
@@ -167,7 +171,16 @@ inline bool probeNeeded( Backend setting, const Overrides &o )
     if( o.automationRun ) return false;
     if( o.profilingPresetOn ) return true;
     if( o.gpuFlagOnCommandLine || o.externalGpuEnv ) return false;
-    return setting != Backend::Cpu;
+    return setting == Backend::Auto || setting == Backend::Cuda;
+}
+
+/*! \brief Whether the start-time hardware OpenGL adapter check runs (never makes a CUDA call). */
+inline bool openGlProbeNeeded( Backend setting, const Overrides &o )
+{
+    if( o.automationRun ) return false;
+    if( o.profilingPresetOn ) return false;
+    if( o.gpuFlagOnCommandLine || o.externalGpuEnv ) return false;
+    return setting == Backend::OpenGl;
 }
 
 struct Decision
@@ -176,8 +189,9 @@ struct Decision
     Backend effective = Backend::Auto;   // meaningful only when managed (an unmanaged start keeps Auto: not decided here)
     bool managed = false;                // the app decided the backend at this start
     bool applyCudaBackendEnv = false;    // CrashForensics::applyCudaPlaybackBackendEnvironment(true)
+    bool applyOpenGlBackendEnv = false;  // CrashForensics::applyOpenGlPlaybackBackendEnvironment(true)
     bool applyProfilingPreset = false;   // CrashForensics::applyCudaPlaybackProfilingEnvironment(true) (the base behaviour)
-    bool fellBack = false;               // CUDA was chosen and is not usable: CPU in use
+    bool fellBack = false;               // CUDA or OpenGL was chosen and is not usable: CPU in use
     bool clearManagedBackendEnv = false; // managed and nothing applied: remove GUI-marked backend values a parent left
     QString label;                       // the info label's backend ("" = nothing shown)
     QString reason;                      // the log's reason
@@ -189,6 +203,23 @@ inline QString unavailableReason( const Probe &probe )
     const QString reason = probe.reason.trimmed();
     if( !reason.isEmpty() ) return reason;
     return probe.cuda == Probe::Cuda::NotProbed ? QStringLiteral( "not probed" ) : QStringLiteral( "unknown" );
+}
+
+inline QString openGlUnavailableReason( const Probe &probe )
+{
+    if( probe.opengl == Probe::OpenGl::Suppressed ) return QStringLiteral( "GPU safe start" );
+    const QString reason = probe.openglReason.trimmed();
+    if( !reason.isEmpty() ) return reason;
+    return probe.opengl == Probe::OpenGl::NotProbed ? QStringLiteral( "not probed" ) : QStringLiteral( "unknown" );
+}
+
+inline bool autoCanFallbackToOpenGl( const Probe &probe )
+{
+    if( probe.cuda == Probe::Cuda::Usable || probe.cuda == Probe::Cuda::Suppressed ) return false;
+    if( probe.opengl != Probe::OpenGl::Usable ) return false;
+    if( probe.reason == QLatin1String( kReasonProbeTimedOut )
+     || probe.reason == QLatin1String( kReasonLostInProbe ) ) return false;
+    return true;
 }
 
 /*! \brief The preset's decision from what the probe observed (r10, sol S4 on da7f8727). The preset's environment is applied as
@@ -279,6 +310,23 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
         d.reason = QStringLiteral( "setting cpu" );
         return d;
     }
+    if( setting == Backend::OpenGl )
+    {
+        if( probe.opengl == Probe::OpenGl::Usable && probe.cuda != Probe::Cuda::Suppressed )
+        {
+            d.effective = Backend::OpenGl;
+            d.applyOpenGlBackendEnv = true;
+            d.clearManagedBackendEnv = false;
+            d.label = QStringLiteral( "OpenGL" );
+            d.reason = QStringLiteral( "opengl usable" );
+            return d;
+        }
+        d.effective = Backend::Cpu;
+        d.fellBack = true;
+        d.reason = probe.cuda == Probe::Cuda::Suppressed ? QStringLiteral( "GPU safe start" ) : openGlUnavailableReason( probe );
+        d.label = QStringLiteral( "CPU (OpenGL unavailable: " ) + d.reason + QStringLiteral( ")" );
+        return d;
+    }
     if( usable )
     {
         d.effective = Backend::Cuda;
@@ -286,6 +334,15 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
         d.clearManagedBackendEnv = false;
         d.label = setting == Backend::Cuda ? QStringLiteral( "CUDA" ) : QStringLiteral( "CUDA (Auto)" );
         d.reason = QStringLiteral( "cuda usable" );
+        return d;
+    }
+    if( setting == Backend::Auto && autoCanFallbackToOpenGl( probe ) )
+    {
+        d.effective = Backend::OpenGl;
+        d.applyOpenGlBackendEnv = true;
+        d.clearManagedBackendEnv = false;
+        d.label = QStringLiteral( "OpenGL (Auto)" );
+        d.reason = QStringLiteral( "opengl usable" );
         return d;
     }
     d.effective = Backend::Cpu;
@@ -305,13 +362,15 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
     return d;
 }
 
-/*! \brief The label for now: a CUDA decision whose CUDA is suppressed now reads CPU. lostThisSession is the breaker's own
+/*! \brief The label for now: a CUDA/OpenGL decision whose GPU is suppressed now reads CPU. lostThisSession is the breaker's own
  *  record (GpuDeviceLossBreaker::sessionLost); without one the suppression is a GPU safe start (adversary A5 on e901c6bf and
  *  pass-2 A2 on 10a55068: a launch-time copy went stale once the safe start was lifted mid-session). */
 inline QString sessionLabel( const Decision &decision, bool cudaSuppressedNow, bool lostThisSession = true )
 {
     if( decision.managed && decision.effective == Backend::Cuda && cudaSuppressedNow )
         return lostThisSession ? QStringLiteral( "CPU (CUDA lost this session)" ) : QStringLiteral( "CPU (GPU safe start)" );
+    if( decision.managed && decision.effective == Backend::OpenGl && cudaSuppressedNow )
+        return lostThisSession ? QStringLiteral( "CPU (OpenGL lost this session)" ) : QStringLiteral( "CPU (GPU safe start)" );
     return decision.label;
 }
 
@@ -321,8 +380,19 @@ inline QString menuText( const Row &row, Backend stored, const Decision &decisio
     const QString base = QString::fromLatin1( row.menuText );
     if( row.id == Backend::Auto )
     {
+        if( probe.cuda == Probe::Cuda::Usable ) return base + QStringLiteral( " (CUDA)" );
+        if( autoCanFallbackToOpenGl( probe ) ) return base + QStringLiteral( " (OpenGL)" );
         if( probe.cuda == Probe::Cuda::NotProbed ) return base + QStringLiteral( " (checked at next start)" );
-        return base + ( probe.cuda == Probe::Cuda::Usable ? QStringLiteral( " (CUDA)" ) : QStringLiteral( " (CPU)" ) );
+        return base + QStringLiteral( " (CPU)" );
+    }
+    if( row.id == Backend::OpenGl )
+    {
+        if( stored == Backend::OpenGl
+         && ( ( decision.setting == Backend::OpenGl && decision.fellBack )
+           || probe.opengl == Probe::OpenGl::Unavailable
+           || probe.opengl == Probe::OpenGl::Suppressed ) )
+            return base + QStringLiteral( " (unavailable: CPU in use)" );
+        return base;
     }
     if( row.needsCudaDevice )
     {
@@ -429,6 +499,54 @@ inline bool managedGpuEnvPresent( const std::function<QByteArray( const char * )
     for( const char *name : kBackendEnvNames )
         if( guiManagedMarkerSet( get( guiManagedMarker( name ).constData() ) ) ) return true;
     return guiManagedMarkerSet( get( "MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED" ) );
+}
+
+/*! \brief Pure fail-closed eligibility gate for the hybrid CPU-decode + OpenGL display shader route.
+ *  Rejects software OpenGL renderers (Microsoft Basic Render Driver, GDI Generic, llvmpipe, softpipe,
+ *  SwiftShader, WARP), OpenGL contexts below 3.3, GPU-suppressed / device-loss sessions, and shader
+ *  compile/link failures. */
+inline const char *openGlDisplayShaderRefusalReason( int glMajorVersion,
+                                                     int glMinorVersion,
+                                                     bool isSoftwareRenderer,
+                                                     bool gpuSuppressed,
+                                                     bool displayShaderCompiled )
+{
+    if( gpuSuppressed ) return "gpu_suppressed";
+    if( isSoftwareRenderer ) return "software_renderer";
+    if( glMajorVersion < 3 || ( glMajorVersion == 3 && glMinorVersion < 3 ) ) return "opengl_below_3_3";
+    if( !displayShaderCompiled ) return "shader_compile_failed";
+    return "";
+}
+
+inline bool openGlDisplayShaderEligible( int glMajorVersion,
+                                         int glMinorVersion,
+                                         bool isSoftwareRenderer,
+                                         bool gpuSuppressed,
+                                         bool displayShaderCompiled )
+{
+    return openGlDisplayShaderRefusalReason(
+        glMajorVersion, glMinorVersion, isSoftwareRenderer, gpuSuppressed, displayShaderCompiled )[0] == '\0';
+}
+
+/*! \brief Pure gate for skipping CPU RGB16->RGB8 reference grading & software upscale on the playback-prep
+ *  worker when GpuDisplayWindow's OpenGL display shader will process and present the RGB16 frame directly.
+ *  Fails closed whenever scopes or pipeline capture need CPU RGB8 pixels, when an unsupported display-shader
+ *  stage is active, or when the GL window has not yet verified a hardware OpenGL 3.3+ display shader. */
+inline bool canSkipCpuPrepForOpenGlRgb16Display( bool gpu16PreviewActive,
+                                                 bool hasRgb16Source,
+                                                 bool displayShaderCompatible,
+                                                 bool glWindowActive,
+                                                 bool glWindowShaderReady,
+                                                 bool scopesVisible,
+                                                 bool pipelineCaptureActive )
+{
+    return gpu16PreviewActive
+        && hasRgb16Source
+        && displayShaderCompatible
+        && glWindowActive
+        && glWindowShaderReady
+        && !scopesVisible
+        && !pipelineCaptureActive;
 }
 
 } // namespace playback_backend

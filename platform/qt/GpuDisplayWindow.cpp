@@ -11,6 +11,7 @@
 #include "LookLabelOverlay.h"
 #include "LookLabelPolicy.h"
 #include "FullscreenControlBar.h"
+#include "PlaybackBackendPolicy.h"
 #include "PlaybackEnvFlags.h"
 #include "PlaybackRouteStagedSlotPolicy.h"
 #include "PreviewPaintTiming.h"
@@ -599,6 +600,44 @@ bool GpuDisplayWindow::presentImageIfActive(const QImage &image,
     return true;
 }
 
+bool GpuDisplayWindow::presentRgb16IfActive(const uint16_t *imageData,
+                                            int width,
+                                            int height,
+                                            const GpuDisplayViewport::PresentationOptions &options,
+                                            const QSize &displaySize)
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() ) return false;
+    return win->setPresentedRgb16(imageData, width, height, options, displaySize);
+}
+
+bool GpuDisplayWindow::supportsPreviewProcessingShaderIfActive()
+{
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || !win->m_glInitialized ) return false;
+    return !win->m_previewProcessingShaderRefused
+        && playback_backend::openGlDisplayShaderEligible(
+            win->m_glVersionMajor,
+            win->m_glVersionMinor,
+            win->m_isSoftwareRenderer,
+            llrpGpuCudaSuppressed() != 0,
+            true);
+}
+
+bool GpuDisplayWindow::previewProcessingShaderRefusedIfActive()
+{
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || !win->m_glInitialized ) return false;
+    return win->m_previewProcessingShaderRefused
+        || !playback_backend::openGlDisplayShaderEligible(
+            win->m_glVersionMajor,
+            win->m_glVersionMinor,
+            win->m_isSoftwareRenderer,
+            llrpGpuCudaSuppressed() != 0,
+            true);
+}
+
 bool GpuDisplayWindow::clearIfActive()
 {
     QMutexLocker lock(&g_activeMutex);
@@ -1182,6 +1221,7 @@ void GpuDisplayWindow::clearPresented()
     m_pendingDisplayHeight = 0;
     m_gpuReconSourceTextureCurrent = false;
     m_pendingTextureFromGpuRecon = false;
+    m_textureUsesPreviewProcessingShader = false;
     m_texturePresentationActive = false;
     m_textureDirty = true;
     m_pendingPresentationSerial = 0;
@@ -1190,6 +1230,147 @@ void GpuDisplayWindow::clearPresented()
     m_presentedSerialValid = false;
     m_composedPaint.reset();   // r30
     update();
+}
+
+bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
+                                         int width,
+                                         int height,
+                                         const GpuDisplayViewport::PresentationOptions &options,
+                                         const QSize &displaySize)
+{
+    if ( !imageData || width <= 0 || height <= 0 ) return false;
+    QOpenGLContext *glContext = context();
+    if ( !glContext || !isValid() ) return false;
+
+    const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
+    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+
+    if ( !m_glInitialized )
+    {
+        const GLubyte *currentRenderer = glGetString(GL_RENDERER);
+        m_rendererDescription = currentRenderer
+            ? QString::fromLatin1(reinterpret_cast<const char *>(currentRenderer))
+            : QStringLiteral("unknown");
+        const QSurfaceFormat currentFormat = glContext->format();
+        m_glVersionMajor = currentFormat.majorVersion();
+        m_glVersionMinor = currentFormat.minorVersion();
+        m_isSoftwareRenderer = gpuPreviewProcessingRendererIsSoftware(m_rendererDescription);
+        m_glInitialized = true;
+    }
+
+    ensurePreviewProcessingProgram();
+    const char *shaderRefusal = playback_backend::openGlDisplayShaderRefusalReason(
+        m_glVersionMajor,
+        m_glVersionMinor,
+        m_isSoftwareRenderer,
+        llrpGpuCudaSuppressed() != 0,
+        m_previewProcessingProgram != nullptr);
+    if ( shaderRefusal[0] != '\0' )
+    {
+        m_previewProcessingShaderRefused = true;
+        if ( !m_loggedPreviewProcessingRefusal )
+        {
+            qWarning().nospace()
+                << "gpu_window OpenGL display shader refused (reason=" << shaderRefusal
+                << ", renderer=" << m_rendererDescription
+                << ", gl=" << m_glVersionMajor << "." << m_glVersionMinor
+                << ") - falling back to CPU presentation.";
+            m_loggedPreviewProcessingRefusal = true;
+        }
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    m_previewProcessingShaderRefused = false;
+
+    if ( options.previewProcessing.enabled )
+    {
+        if ( !gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing).isEmpty() )
+        {
+            if ( madeCurrent ) doneCurrent();
+            return false;
+        }
+        gpuPreviewProcessingUpdateLutTextureSet(m_lutSet, options.previewProcessing);
+        if ( !gpuPreviewProcessingLutTextureSetReady(m_lutSet, options.previewProcessing) )
+        {
+            if ( madeCurrent ) doneCurrent();
+            return false;
+        }
+        if ( options.previewProcessing.applyShadowsHighlights )
+        {
+            if ( !options.previewProcessing.shadowsHighlightsFrameStateReady
+              || !gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
+                     m_lutSet, options.previewProcessing, width, height) )
+            {
+                gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
+                if ( madeCurrent ) doneCurrent();
+                return false;
+            }
+        }
+        else
+        {
+            gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
+        }
+    }
+    else
+    {
+        gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
+    }
+
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    m_rgb16UploadScratch.resize(pixelCount * 4u);
+    uint16_t *rgba = m_rgb16UploadScratch.data();
+    for ( size_t i = 0; i < pixelCount; ++i )
+    {
+        rgba[i * 4u + 0u] = imageData[i * 3u + 0u];
+        rgba[i * 4u + 1u] = imageData[i * 3u + 1u];
+        rgba[i * 4u + 2u] = imageData[i * 3u + 2u];
+        rgba[i * 4u + 3u] = 65535u;
+    }
+
+    if ( m_textureFromGpuRecon
+      || !m_texture
+      || m_texture->width() != width
+      || m_texture->height() != height
+      || m_texture->format() != QOpenGLTexture::RGBA16_UNorm )
+    {
+        destroyTexture();
+        m_texture = new QOpenGLTexture(QOpenGLTexture::Target2D);
+        m_texture->setFormat(QOpenGLTexture::RGBA16_UNorm);
+        m_texture->setSize(width, height);
+        m_texture->setMipLevels(1);
+        m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
+        m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
+    }
+    if ( !m_texture || !m_texture->isCreated() || m_texture->textureId() == 0 )
+    {
+        destroyTexture();
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    m_texture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, rgba);
+    applySamplingMode(options.samplingMode);
+
+    if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
+    m_pendingImage = QImage();
+    m_pendingTextureWidth = width;
+    m_pendingTextureHeight = height;
+    const QSize effectiveDisplaySize =
+        effectiveDisplaySizeForImage(QSize(width, height), displaySize);
+    m_pendingDisplayWidth = effectiveDisplaySize.width();
+    m_pendingDisplayHeight = effectiveDisplaySize.height();
+    m_gpuReconSourceTextureCurrent = false;
+    m_pendingTextureFromGpuRecon = false;
+    m_textureFromGpuRecon = false;
+    m_textureUsesPreviewProcessingShader = true;
+    m_textureDirty = false;
+    m_texturePresentationActive = false;
+    m_reconPresentationOptions = options;
+    m_pendingPresentationSerial = options.presentationSerial;
+    m_pendingPresentationSerialValid = options.presentationSerial != 0;
+
+    if ( madeCurrent ) doneCurrent();
+    update();
+    return true;
 }
 
 bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
@@ -2240,6 +2421,13 @@ void GpuDisplayWindow::initializeGL()
         m_rendererDescription = currentRenderer
             ? QString::fromLatin1(reinterpret_cast<const char *>(currentRenderer))
             : QStringLiteral("unknown");
+        const QSurfaceFormat currentFormat = context()->format();
+        m_glVersionMajor = currentFormat.majorVersion();
+        m_glVersionMinor = currentFormat.minorVersion();
+        m_isSoftwareRenderer = gpuPreviewProcessingRendererIsSoftware(m_rendererDescription);
+        m_glInitialized = true;
+        m_previewProcessingShaderRefused = !playback_backend::openGlDisplayShaderEligible(
+            m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0, true);
     }
 
     if ( m_loggedContext ) return;
@@ -2313,6 +2501,7 @@ void GpuDisplayWindow::destroyTexture()
     m_pendingTextureFromGpuRecon = false;
     m_gpuReconSourceTextureCurrent = false;
     m_textureFromGpuRecon = false;
+    m_textureUsesPreviewProcessingShader = false;
     m_texturePresentationActive = false;
     m_pendingTextureWidth = 0;
     m_pendingTextureHeight = 0;
@@ -2369,6 +2558,8 @@ void GpuDisplayWindow::cleanupGLResources()
     m_program = nullptr;
     delete m_previewProcessingProgram;
     m_previewProcessingProgram = nullptr;
+    m_textureUsesPreviewProcessingShader = false;
+    m_previewProcessingShaderRefused = false;
     // The label's image is kept: the next paint re-uploads it into the new context.
     delete m_lookLabelTexture;
     m_lookLabelTexture = nullptr;
@@ -2431,7 +2622,7 @@ void GpuDisplayWindow::updateTextureIfNeeded()
 
     const QSize pendingDisplaySize(m_pendingDisplayWidth,
                                    m_pendingDisplayHeight);
-    if ( m_textureFromGpuRecon )
+    if ( m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader )
     {
         destroyTexture();
     }
@@ -2599,14 +2790,15 @@ void GpuDisplayWindow::paintGL()
     // here rather than trusted, so a texture that somehow reached this point with its
     // LUTs torn down (e.g. destroyTexture() racing a paint) is refused rather than ever
     // shown through passthrough (GPU-TEXNR-S1-DARK-GREEN-1).
-    const bool presentingReconTexture = m_textureFromGpuRecon;
-    const bool reconLutsReady = presentingReconTexture
+    const bool presentingShaderTexture = m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader;
+    const bool shaderLutsReady = presentingShaderTexture
         && gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_reconPresentationOptions.previewProcessing);
-    const bool reconRefused = gpuPreviewProcessingReconTexturePresentationRefused(
-        presentingReconTexture, m_lutSet, m_reconPresentationOptions.previewProcessing);
-    QOpenGLShaderProgram *activeProgram = presentingReconTexture ? m_previewProcessingProgram : m_program;
+    const bool shaderRefused = gpuPreviewProcessingReconTexturePresentationRefused(
+        m_textureFromGpuRecon || (m_textureUsesPreviewProcessingShader && m_reconPresentationOptions.previewProcessing.enabled),
+        m_lutSet, m_reconPresentationOptions.previewProcessing);
+    QOpenGLShaderProgram *activeProgram = presentingShaderTexture ? m_previewProcessingProgram : m_program;
 
-    if ( !m_texture || !activeProgram || width() <= 0 || height() <= 0 || reconRefused )
+    if ( !m_texture || !activeProgram || width() <= 0 || height() <= 0 || shaderRefused )
     {
         m_texturePresentationActive = false;
         m_presentedSerialValid = false;
@@ -2650,19 +2842,19 @@ void GpuDisplayWindow::paintGL()
     activeProgram->bind();
     m_texture->bind(0);
     activeProgram->setUniformValue("frameTexture", 0);
-    if ( presentingReconTexture )
+    if ( presentingShaderTexture )
     {
         GpuPreviewProcessingDisplayUniforms displayUniforms;
         displayUniforms.textureSize = QVector2D(static_cast<float>(m_texture->width()),
                                                 static_cast<float>(m_texture->height()));
-        displayUniforms.frameTextureMode = 0;   // already-debayered RGBA16 post-WB-undo texture
+        displayUniforms.frameTextureMode = 0;   // already-debayered RGBA16 texture
         displayUniforms.samplingMode = static_cast<int>(m_reconPresentationOptions.samplingMode);
         displayUniforms.zebraEnabled = m_reconPresentationOptions.showZebras;
         displayUniforms.zebraUnderThreshold = m_reconPresentationOptions.zebraUnderThreshold;
         displayUniforms.zebraOverThreshold = m_reconPresentationOptions.zebraOverThreshold;
         gpuPreviewProcessingBindDisplayUniformsAndTextures(
             activeProgram, m_reconPresentationOptions.previewProcessing, m_lutSet,
-            displayUniforms, reconLutsReady);
+            displayUniforms, shaderLutsReady);
     }
     // attributeLocation() (not hardcoded 0/1) works for both programs: the passthrough
     // program's locations were pre-bound to 0/1 before linking (see ensureProgram()), and
@@ -2678,9 +2870,9 @@ void GpuDisplayWindow::paintGL()
     activeProgram->disableAttributeArray(posLoc);
     activeProgram->disableAttributeArray(texLoc);
     m_texture->release();
-    if ( presentingReconTexture )
+    if ( presentingShaderTexture )
     {
-        gpuPreviewProcessingReleaseDisplayTextures(m_lutSet, reconLutsReady);
+        gpuPreviewProcessingReleaseDisplayTextures(m_lutSet, shaderLutsReady);
     }
     activeProgram->release();
     m_texturePresentationActive = true;

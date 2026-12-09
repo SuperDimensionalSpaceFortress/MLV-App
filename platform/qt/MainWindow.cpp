@@ -5257,6 +5257,24 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         return result;
     }
 
+    if( playback_backend::canSkipCpuPrepForOpenGlRgb16Display(
+            gpu16PreviewActive,
+            rgb16DisplaySource != nullptr,
+            gpuPreviewProcessingDisplayShaderRefusedStages( gpuPreviewProcessingConfig ).isEmpty(),
+            GpuDisplayWindow::isActive(),
+            GpuDisplayWindow::supportsPreviewProcessingShaderIfActive(),
+            mainWindowHasScopeVisualization( task.requestContext.gpuPreviewPolicy ),
+            mlv_pipeline_capture_enabled() != 0 ) )
+    {
+        result.preparedWidth = sourceWidth;
+        result.preparedHeight = sourceHeight;
+        result.task.readyFrame.stageTimingTelemetry.insert(
+            QStringLiteral("gpu_rgb16_display_shader_prep_passthrough"),
+            true );
+        result.imageBuildMs = (mlv_stage_timing_now() - image_start) * 1000.0;
+        return result;
+    }
+
     QImage displayImage;
     bool displayImageOwnsData = false;
     std::vector<uint8_t> displayImageBacking;
@@ -7694,6 +7712,40 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         }
     }
 
+    // Hybrid CPU-decode + OpenGL display shader fail-closed fallback: if prep skipped CPU RGB16->RGB8
+    // grading expecting GpuDisplayWindow::presentRgb16IfActive to display it, and presentRgb16 refused
+    // (e.g. context loss, shader compile failure, or S/H blur upload failure), grade to RGB8 here so
+    // the frame still presents cleanly through the ordinary CPU path.
+    if( !framePresentedByViewport && displayImage.isNull() && gpu16PreviewActive && rgb16DisplaySource )
+    {
+        const size_t pixelCount = static_cast<size_t>( sourceWidth ) * static_cast<size_t>( sourceHeight );
+        std::vector<uint16_t> fallbackProcessed;
+        std::vector<uint8_t> fallbackRgb8( pixelCount * 3u );
+        if( playbackProcessingSubsetActive )
+        {
+            fallbackProcessed.resize( pixelCount * 3u );
+            gpuPreviewProcessingApplyCpuReference( task.gpuPresentationOptions.previewProcessing,
+                                                   rgb16DisplaySource,
+                                                   fallbackProcessed.data(),
+                                                   sourceWidth,
+                                                   sourceHeight );
+            convert_rgb16_to_rgb8( fallbackProcessed.data(),
+                                   fallbackRgb8.data(),
+                                   sourceWidth * sourceHeight );
+        }
+        else
+        {
+            convert_rgb16_to_rgb8( rgb16DisplaySource,
+                                   fallbackRgb8.data(),
+                                   sourceWidth * sourceHeight );
+        }
+        displayImage = playbackWrapRgb8Image( fallbackRgb8.data(),
+                                              sourceWidth,
+                                              sourceHeight,
+                                              sourceWidth * 3 ).copy();
+        displayImageOwnsData = true;
+    }
+
     if( !framePresentedByViewport && displayImage.isNull() )
     {
         prepRegionImageMs = prepRegionElapsedMs( prepRegionImageStartNs );
@@ -8160,7 +8212,9 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     renderPolicy.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
-    renderPolicy.gpuPreviewProcessingCompatible = gpuPreviewProcessingIsSupported( m_pProcessingObject );
+    renderPolicy.gpuPreviewProcessingCompatible =
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !GpuDisplayWindow::previewProcessingShaderRefusedIfActive();
     // PLAYBACK-SEEK-RENDER-PARITY-1: the texture-present routes draw through the live
     // display shader, which applies the full per-pixel chain but not these stages.
     // While one is active those routes refuse (typed reason below), and playback
@@ -24199,7 +24253,9 @@ bool MainWindow::shouldUseGpuPreviewProcessingPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
-    policyState.gpuPreviewProcessingCompatible = gpuPreviewProcessingIsSupported( m_pProcessingObject );
+    policyState.gpuPreviewProcessingCompatible =
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !GpuDisplayWindow::previewProcessingShaderRefusedIfActive();
     const bool scopeDisplayVisible =
         scopeDisplayConsumesPresentedPixels( ui->dockWidgetEdit->isVisible() );
     policyState.histogramEnabled = mainWindowScopeActionConsumesPresentedPixels(
@@ -24223,7 +24279,9 @@ bool MainWindow::shouldUseGpuBilinearDebayerPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
-    policyState.gpuPreviewProcessingCompatible = gpuPreviewProcessingIsSupported( m_pProcessingObject );
+    policyState.gpuPreviewProcessingCompatible =
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !GpuDisplayWindow::previewProcessingShaderRefusedIfActive();
     policyState.gpuBilinearDebayerBackendRequest = m_gpuBilinearDebayerBackendRequest;
     policyState.gpuBilinearDebayerEnvironmentRequested =
         gpuBilinearDebayerRequestedByEnvironment();
@@ -24252,7 +24310,9 @@ bool MainWindow::shouldUseGpuAmazeDebayerPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
-    policyState.gpuPreviewProcessingCompatible = gpuPreviewProcessingIsSupported( m_pProcessingObject );
+    policyState.gpuPreviewProcessingCompatible =
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !GpuDisplayWindow::previewProcessingShaderRefusedIfActive();
     policyState.gpuAmazeDebayerBackendRequest = m_gpuAmazeDebayerBackendRequest;
     policyState.gpuAmazeDebayerEnvironmentRequested =
         gpuAmazeDebayerRequestedByEnvironment() && !llrpGpuCudaSuppressed();
@@ -27905,7 +27965,8 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
-        gpuPreviewProcessingIsSupported( m_pProcessingObject );
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !GpuDisplayWindow::previewProcessingShaderRefusedIfActive();
     policyState.gpuBilinearDebayerBackendRequest =
         m_gpuBilinearDebayerBackendRequest;
     policyState.gpuBilinearDebayerEnvironmentRequested =

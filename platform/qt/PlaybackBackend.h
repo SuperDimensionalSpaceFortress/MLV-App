@@ -51,6 +51,8 @@ void setBeforeDetachForTesting( void ( *hook )( void ) );
 /*! \brief Tests only (r22, adversary a60c26df:A6): run by profilingPresetChanged once the loader's two pins hold their final
  *  value for this change (nullptr clears it), so a test reads the pins and the session label a render worker would see then. */
 void setAfterPresetPinsForTesting( void ( *hook )( void ) );
+/*! \brief Tests only: replaces the start-time hardware OpenGL adapter check (nullptr restores GpuCardIdentity::probeHardwareDisplayAdapter). */
+void setOpenGlProbeForTesting( Probe::OpenGl ( *probe )( QString *reason ) );
 
 } // namespace playback_backend
 

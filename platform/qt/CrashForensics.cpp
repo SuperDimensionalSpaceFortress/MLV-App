@@ -765,6 +765,13 @@ const CudaPlaybackManagedFlag kCudaPlaybackBackendFlags[] = {
       "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT_GUI_MANAGED", "1" }
 };
 
+const CudaPlaybackManagedFlag kOpenGlPlaybackDisplayFlags[] = {
+    { "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT",
+      "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT_GUI_MANAGED", "1" },
+    { "MLVAPP_EXPERIMENTAL_GPU_PROCESSING",
+      "MLVAPP_EXPERIMENTAL_GPU_PROCESSING_GUI_MANAGED", "1" }
+};
+
 const CudaPlaybackManagedFlag kCudaPlaybackPresetOnlyFlags[] = {
     { "MLVAPP_PLAYBACK_PHASE3_UNATTENDED",
       "MLVAPP_PLAYBACK_PHASE3_UNATTENDED_GUI_MANAGED", "1" },
@@ -823,6 +830,17 @@ void applyCudaPlaybackBackendEnvironment(bool enabled)
 
     unsetCudaPlaybackFlags(kCudaPlaybackLegacyFlags);
     setCudaPlaybackFlags(kCudaPlaybackBackendFlags);
+}
+
+void applyOpenGlPlaybackBackendEnvironment(bool enabled)
+{
+    unsetCudaPlaybackFlags(kCudaPlaybackBackendFlags);
+    unsetCudaPlaybackFlags(kCudaPlaybackLegacyFlags);
+    if (!enabled) {
+        return;
+    }
+
+    setCudaPlaybackFlags(kOpenGlPlaybackDisplayFlags);
 }
 
 bool dngAsyncCompressionProfilingSettingsEnabled()

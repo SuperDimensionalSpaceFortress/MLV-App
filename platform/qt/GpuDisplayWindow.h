@@ -40,6 +40,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 class QGraphicsView;
 struct GpuAmazeDebayerBackendTiming;
@@ -71,6 +72,17 @@ public:
     static bool presentImageIfActive(const QImage &image,
                                      const QSize &displaySize = QSize(),
                                      quint64 presentationSerial = 0);
+    /* Hybrid CPU-decode + OpenGL display shader (non-NVIDIA / OpenGL 3.3+ GPUs): upload a
+     * CPU-debayered 16-bit RGB frame and grade/scale it through the shared preview-processing
+     * GLSL display shader. Fails closed (returns false) on software OpenGL renderers, OpenGL
+     * < 3.3, shader compile failure, GPU suppression, or unsupported active stages. GUI-thread only. */
+    static bool presentRgb16IfActive(const uint16_t *imageData,
+                                     int width,
+                                     int height,
+                                     const GpuDisplayViewport::PresentationOptions &options,
+                                     const QSize &displaySize = QSize());
+    static bool supportsPreviewProcessingShaderIfActive(void);
+    static bool previewProcessingShaderRefusedIfActive(void);
     static bool clearIfActive(void);
     static QString rendererDescription(void);
     static bool presentGpuPlaybackReconAmazePostWbTextureIfActive(
@@ -275,6 +287,11 @@ public:
     void setPresentedImage(const QImage &image,
                            const QSize &displaySize = QSize(),
                            quint64 presentationSerial = 0);
+    bool setPresentedRgb16(const uint16_t *imageData,
+                           int width,
+                           int height,
+                           const GpuDisplayViewport::PresentationOptions &options,
+                           const QSize &displaySize = QSize());
     void clearPresented(void);
     bool setPresentedGpuPlaybackReconAmazePostWbTexture(
         const uint16_t *rawInputBayer14,
@@ -457,8 +474,16 @@ private:
     bool m_gpuReconSourceTextureCurrent;
     bool m_pendingTextureFromGpuRecon;
     bool m_textureFromGpuRecon;
+    bool m_textureUsesPreviewProcessingShader = false;
     bool m_texturePresentationActive;
     bool m_textureDirty;
+    int m_glVersionMajor = 0;
+    int m_glVersionMinor = 0;
+    bool m_glInitialized = false;
+    bool m_isSoftwareRenderer = false;
+    bool m_previewProcessingShaderRefused = false;
+    bool m_loggedPreviewProcessingRefusal = false;
+    std::vector<uint16_t> m_rgb16UploadScratch;
     quint64 m_pendingPresentationSerial;
     bool m_pendingPresentationSerialValid;
     quint64 m_presentedSerial;

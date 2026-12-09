@@ -8,10 +8,19 @@
 
 #include "GpuDeviceLossBreakerCore.h"
 
+#include <QString>
+
 #include <vector>
 
 namespace GpuCardIdentity
 {
+
+struct HardwareGpuProbe
+{
+    bool complete = false;
+    bool hasHardwareAdapter = false;
+    QString adapterDescription;
+};
 
 /*! Windows: the display adapters (DXGI), read on a worker thread and waited for at most timeoutMs. Empty when nothing
  *  could be read in time, when there is no NVIDIA card, and on every other platform: the caller reads empty as unknown. */
@@ -20,6 +29,11 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int timeoutMs
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A7): the same read with its completion (CardRead::complete): the end
  *  of the adapter list was reached and at least one hardware adapter was read. readNvidiaCards() is its card list. */
 GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs);
+
+/*! Hybrid CPU-decode + OpenGL display shader: checks whether at least one non-software hardware display adapter
+ *  (NVIDIA, AMD, Intel, etc.) is present, without creating a GL surface or calling CUDA. Software adapters
+ *  (DXGI_ADAPTER_FLAG_SOFTWARE, Microsoft Basic Render Driver, WARP, llvmpipe, SwiftShader, GDI Generic) are rejected. */
+HardwareGpuProbe probeHardwareDisplayAdapter(int timeoutMs);
 
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r15 (Grok G9): tests only. Runs between the read worker's start and its detach; a
  *  std::system_error it throws stands for a detach that failed (detachOrKeep keeps the worker). nullptr turns it off. */

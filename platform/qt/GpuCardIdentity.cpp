@@ -113,6 +113,70 @@ core::CardRead enumerateNvidiaCards(std::chrono::steady_clock::time_point deadli
     return read;
 }
 
+bool adapterDescriptionIsSoftware(const QString & description)
+{
+    const QString normalized = description.trimmed().toLower();
+    return normalized.contains(QStringLiteral("llvmpipe"))
+        || normalized.contains(QStringLiteral("softpipe"))
+        || normalized.contains(QStringLiteral("software rasterizer"))
+        || normalized.contains(QStringLiteral("software renderer"))
+        || normalized.contains(QStringLiteral("swiftshader"))
+        || normalized.contains(QStringLiteral("warp"))
+        || normalized.contains(QStringLiteral("microsoft basic render"))
+        || normalized.contains(QStringLiteral("gdi generic"));
+}
+
+HardwareGpuProbe enumerateHardwareDisplayAdapter(std::chrono::steady_clock::time_point deadline)
+{
+    HardwareGpuProbe result;
+    if (pastDeadline(deadline)) return result;
+    HMODULE dll = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return result;
+    if (pastDeadline(deadline)) return result;
+    const CreateFactoryFn createFactory =
+        reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll, "CreateDXGIFactory1")));
+    if (!createFactory) return result;
+    if (pastDeadline(deadline)) return result;
+    IDXGIFactory1 * factory = nullptr;
+    if (FAILED(createFactory(kIidDxgiFactory1, reinterpret_cast<void **>(&factory))) || !factory) return result;
+    bool complete = false;
+    for (UINT i = 0; i < kMaxAdapters; ++i)
+    {
+        if (pastDeadline(deadline)) break;
+        IDXGIAdapter1 * adapter = nullptr;
+        const HRESULT found = factory->EnumAdapters1(i, &adapter);
+        if (FAILED(found) || !adapter)
+        {
+            complete = found == DXGI_ERROR_NOT_FOUND;
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc = {};
+        if (pastDeadline(deadline)) { adapter->Release(); break; }
+        const bool readable = SUCCEEDED(adapter->GetDesc1(&desc));
+        adapter->Release();
+        if (!readable) break;
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+        desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
+        const QString name = QString::fromWCharArray(desc.Description).trimmed();
+        if (adapterDescriptionIsSoftware(name)) continue;
+        result.hasHardwareAdapter = true;
+        if (result.adapterDescription.isEmpty()) result.adapterDescription = name;
+        complete = true;
+        break;
+    }
+    factory->Release();
+    result.complete = complete;
+    return result;
+}
+
+struct HardwareRead
+{
+    std::mutex mutex;
+    std::atomic<bool> finished{false};
+    steady_poll::PublishStamp published;
+    HardwareGpuProbe probe;
+};
+
 struct Read
 {
     std::mutex mutex;
@@ -173,6 +237,37 @@ GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs)
     return read->cards;
 }
 
+HardwareGpuProbe probeHardwareDisplayAdapter(int timeoutMs)
+{
+    const std::shared_ptr<HardwareRead> read = std::make_shared<HardwareRead>();
+    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    std::thread * worker = nullptr;
+    try
+    {
+        worker = new std::thread([read, deadline]() {
+            if (pastDeadline(deadline)) return;
+            HardwareGpuProbe probe = enumerateHardwareDisplayAdapter(deadline);
+            {
+                std::lock_guard<std::mutex> lock(read->mutex);
+                read->probe = std::move(probe);
+            }
+            read->finished.store(true, std::memory_order_release);
+            read->published.stampAfterPublishing();
+        });
+    }
+    catch (const std::system_error &)
+    {
+        return HardwareGpuProbe();
+    }
+    (void)detachOrKeep(worker, g_beforeDetachForTesting.load());
+    const bool answered = steady_poll::waitSteadyPolled([&read]() {
+        return read->finished.load(std::memory_order_acquire);
+    }, deadline) || read->published.publishedBy(deadline);
+    if (!answered) return HardwareGpuProbe();
+    std::unique_lock<std::mutex> lock(read->mutex);
+    return read->probe;
+}
+
 void setBeforeDetachForTesting(void (*hook)(void))
 {
     g_beforeDetachForTesting.store(hook);
@@ -188,6 +283,15 @@ std::vector<GpuDeviceLossBreakerCore::GpuIdentity> readNvidiaCards(int)
 GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int)
 {
     return GpuDeviceLossBreakerCore::CardRead();
+}
+
+HardwareGpuProbe probeHardwareDisplayAdapter(int)
+{
+    HardwareGpuProbe probe;
+    probe.complete = true;
+    probe.hasHardwareAdapter = true;
+    probe.adapterDescription = QStringLiteral("system-gl");
+    return probe;
 }
 
 void setBeforeDetachForTesting(void (*)(void))

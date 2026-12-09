@@ -83,7 +83,7 @@ bool rectsNearlyEqual(const QRectF &a, const QRectF &b)
 
 QSize displaySizeForWindowPresent(const QGraphicsView *view,
                                   const QGraphicsPixmapItem *fallbackItem,
-                                  const QImage &image)
+                                  const QSize &sourceSize)
 {
     const QRectF viewSceneRect = view ? view->sceneRect() : QRectF();
     const QRectF sceneObjectRect =
@@ -94,12 +94,12 @@ QSize displaySizeForWindowPresent(const QGraphicsView *view,
         itemRect = fallbackItem->sceneBoundingRect();
     }
 
-    const auto rectMatchesImage = [&image](const QRectF &rect) -> bool
+    const auto rectMatchesImage = [&sourceSize](const QRectF &rect) -> bool
     {
         constexpr qreal kTolerance = 0.01;
         return !rect.isEmpty()
-            && std::abs(rect.width() - image.width()) <= kTolerance
-            && std::abs(rect.height() - image.height()) <= kTolerance;
+            && std::abs(rect.width() - sourceSize.width()) <= kTolerance
+            && std::abs(rect.height() - sourceSize.height()) <= kTolerance;
     };
 
     QRectF sceneRect;
@@ -126,11 +126,18 @@ QSize displaySizeForWindowPresent(const QGraphicsView *view,
 
     if ( sceneRect.isEmpty() )
     {
-        return image.size();
+        return sourceSize;
     }
 
     return QSize(std::max(1, qRound(sceneRect.width())),
                  std::max(1, qRound(sceneRect.height())));
+}
+
+QSize displaySizeForWindowPresent(const QGraphicsView *view,
+                                  const QGraphicsPixmapItem *fallbackItem,
+                                  const QImage &image)
+{
+    return displaySizeForWindowPresent(view, fallbackItem, image.size());
 }
 
 /* Frame-grab telemetry: when MLVAPP_FRAME_GRAB_DIR is set, save the exact display
@@ -766,6 +773,21 @@ bool GpuDisplayViewport::presentRgb16(QGraphicsView *view,
                                       int height,
                                       const PresentationOptions &options)
 {
+    // Hybrid CPU-decode + OpenGL display shader: when the QOpenGLWindow preview is active,
+    // route the 16-bit RGB frame directly to its GLSL display shader (levels/WB/matrix/gamma/
+    // contrast/S&H/creative/hue-vs/AgX/zebras/hardware scaling). Fails closed back to CPU
+    // presentation when the GL window rejects the shader (software renderer, GL < 3.3, etc.).
+    if ( imageData && width > 0 && height > 0 )
+    {
+        const QSize displaySize =
+            displaySizeForWindowPresent(view, fallbackItem, QSize(width, height));
+        if ( GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, displaySize) )
+        {
+            if ( fallbackItem ) fallbackItem->setVisible(false);
+            return true;
+        }
+    }
+
     GpuDisplayViewport *viewport = from(view);
     if ( !viewport || !imageData || width <= 0 || height <= 0 )
     {
