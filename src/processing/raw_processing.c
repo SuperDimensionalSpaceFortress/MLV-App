@@ -5264,20 +5264,40 @@ static double processing_receipt_tint_to_render_tint(double receipt_tint)
     return negative ? -receipt_tint : receipt_tint;
 }
 
-static void processing_wb_controls_to_multipliers(int kelvin, int receipt_tint,
-                                                  double multipliers[3])
+static inline double wb_fit_dist_to_range(double x, double a, double b)
 {
-    get_kelvin_multipliers_rgb((double)kelvin, multipliers);
-    /* Receipt/UI tint is stored as -100..100, while every production caller
-     * passes receiptTint/10 to processingSetWhiteBalance. Model that exact
-     * call boundary here so fitting cannot converge on a 10x stronger tint. */
-    const double tint = processing_receipt_tint_to_render_tint(
-        (double)receipt_tint / 10.0);
-    multipliers[2] += tint / 11.0;
-    multipliers[0] += tint / 19.0;
-    const double lowest = MIN(MIN(multipliers[0], multipliers[1]), multipliers[2]);
-    if(lowest > 0.0)
-        for(int channel = 0; channel < 3; ++channel) multipliers[channel] /= lowest;
+    const double lo = (a <= b) ? a : b;
+    const double hi = (a <= b) ? b : a;
+    if(x < lo) return lo - x;
+    if(x > hi) return x - hi;
+    return 0.0;
+}
+
+static inline int wb_fit_u_to_ti_floor(double u)
+{
+    if(!isfinite(u)) return -100;
+    if(u == 0.0) return 0;
+    const double mag = pow(fabs(u) / 10.0, 1.0 / 1.75) * 100.0;
+    if(!isfinite(mag)) return (u < 0.0) ? -100 : 100;
+    const double signed_ti = (u < 0.0) ? -mag : mag;
+    if(signed_ti <= -100.0) return -100;
+    if(signed_ti >= 100.0) return 100;
+    return (int)floor(signed_ti);
+}
+
+static inline double wb_fit_eval_candidate(double r0, double g0, double b0,
+                                           double dr, double db,
+                                           const double target[3])
+{
+    const double r = r0 + dr;
+    const double g = g0;
+    const double b = b0 + db;
+    if(r <= 0.0 || g <= 0.0 || b <= 0.0) return DBL_MAX;
+    const double lo = MIN(MIN(r, g), b);
+    const double d0 = log((r / lo) / target[0]);
+    const double d1 = log((g / lo) / target[1]);
+    const double d2 = log((b / lo) / target[2]);
+    return d0 * d0 + d1 * d1 + d2 * d2;
 }
 
 int processingWhiteBalanceControlsForAsShotNeutral(const double neutral[3],
@@ -5293,80 +5313,175 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double neutral[3],
     }
     const double target_lowest = MIN(MIN(target[0], target[1]), target[2]);
     if(!isfinite(target_lowest) || target_lowest <= 0.0) return 0;
-    for(int channel = 0; channel < 3; ++channel) target[channel] /= target_lowest;
+    double log_target[3];
+    for(int channel = 0; channel < 3; ++channel)
+    {
+        target[channel] /= target_lowest;
+        log_target[channel] = log(target[channel]);
+    }
+
+    /* Precompute tint offsets once per call (eliminates 161,001 redundant pow() calls). */
+    double tint_dr[201];
+    double tint_db[201];
+    for(int ti = -100; ti <= 100; ++ti)
+    {
+        const double render_tint = processing_receipt_tint_to_render_tint((double)ti / 10.0);
+        tint_dr[ti + 100] = render_tint / 19.0;
+        tint_db[ti + 100] = render_tint / 11.0;
+    }
 
     double best_error = DBL_MAX;
     int best_temperature = 6000;
     int best_tint = 0;
 
-    /* Fast 2-stage coarse-to-fine search over [2000..10000] step 10 x [-100..100] step 1:
-     * ~2,100 evaluations (< 0.1 ms) instead of 161,001 brute-force evaluations, with
-     * boundary recentering so the global optimum matches exact 10 K / 1-tint resolution. */
-    int coarse_temp = 6000;
-    int coarse_tint = 0;
+    /* Stage 1: Coarse seed (41 x 21 = 861 evals) to tighten the upper bound immediately.
+     * Stage 2 below is an exact monotone branch-and-bound over all 801 temperatures x 201 tints,
+     * so Stage 1 can only accelerate pruning and can NEVER discard the true global optimum. */
     for(int temperature = 2000; temperature <= 10000; temperature += 200)
     {
-        for(int tint = -100; tint <= 100; tint += 10)
+        double km[3];
+        get_kelvin_multipliers_rgb((double)temperature, km);
+        for(int ti = -100; ti <= 100; ti += 10)
         {
-            double candidate[3];
-            processing_wb_controls_to_multipliers(temperature, tint, candidate);
-            if(candidate[0] <= 0.0 || candidate[1] <= 0.0 || candidate[2] <= 0.0)
-                continue;
-            double error = 0.0;
-            for(int channel = 0; channel < 3; ++channel)
-            {
-                const double delta = log(candidate[channel] / target[channel]);
-                error += delta * delta;
-            }
-            if(error < best_error)
+            const double error = wb_fit_eval_candidate(
+                km[0], km[1], km[2], tint_dr[ti + 100], tint_db[ti + 100], target);
+            if(error < best_error
+               || (error == best_error
+                   && (temperature < best_temperature
+                       || (temperature == best_temperature && ti < best_tint))))
             {
                 best_error = error;
-                coarse_temp = temperature;
-                coarse_tint = tint;
+                best_temperature = temperature;
+                best_tint = ti;
             }
         }
     }
 
-    best_temperature = coarse_temp;
-    best_tint = coarse_tint;
-    for(int refine_pass = 0; refine_pass < 2; ++refine_pass)
+    /* Stage 2: Exact monotone branch-and-bound across ALL 801 temperatures [2000..10000 step 10].
+     * For fixed temperature, R(t)=r0+u(t)/19, G(t)=g0, B(t)=b0+u(t)/11 with u(t) strictly
+     * increasing. Splitting at R==G, B==G, R==B yields subintervals with a single constant
+     * minimum channel where every normalized ratio is strictly monotone, giving a mathematically
+     * sound lower bound with zero unimodality assumptions (~2,300 total evals, 100% identical to
+     * the 161,001 exhaustive grid for every accepted input). */
+    const double inv_rb_slope = 1.0 / (1.0 / 11.0 - 1.0 / 19.0);
+    for(int temperature = 2000; temperature <= 10000; temperature += 10)
     {
-        const int t_min = (coarse_temp - 250) < 2000 ? 2000 : ((coarse_temp - 250) / 10) * 10;
-        const int t_max = (coarse_temp + 250) > 10000 ? 10000 : ((coarse_temp + 250) / 10) * 10;
-        const int ti_min = (coarse_tint - 12) < -100 ? -100 : (coarse_tint - 12);
-        const int ti_max = (coarse_tint + 12) > 100 ? 100 : (coarse_tint + 12);
+        double km[3];
+        get_kelvin_multipliers_rgb((double)temperature, km);
+        const double r0 = km[0];
+        const double g0 = km[1];
+        const double b0 = km[2];
+        if(g0 <= 0.0) continue;
 
-        for(int temperature = t_min; temperature <= t_max; temperature += 10)
+        const double u_r0 = -r0 * 19.0;
+        const double u_b0 = -b0 * 11.0;
+        int lo_valid = wb_fit_u_to_ti_floor(u_r0 > u_b0 ? u_r0 : u_b0);
+        if(lo_valid < -100) lo_valid = -100;
+        while(lo_valid <= 100 && (r0 + tint_dr[lo_valid + 100] <= 0.0 || b0 + tint_db[lo_valid + 100] <= 0.0))
         {
-            for(int tint = ti_min; tint <= ti_max; ++tint)
-            {
-                double candidate[3];
-                processing_wb_controls_to_multipliers(temperature, tint, candidate);
-                if(candidate[0] <= 0.0 || candidate[1] <= 0.0 || candidate[2] <= 0.0)
-                    continue;
-                double error = 0.0;
-                for(int channel = 0; channel < 3; ++channel)
-                {
-                    const double delta = log(candidate[channel] / target[channel]);
-                    error += delta * delta;
-                }
-                if(error < best_error)
-                {
-                    best_error = error;
-                    best_temperature = temperature;
-                    best_tint = tint;
-                }
-            }
+            ++lo_valid;
+        }
+        if(lo_valid > 100) continue;
+
+        int cuts[10];
+        int ncuts = 0;
+        cuts[ncuts++] = lo_valid;
+        cuts[ncuts++] = 100;
+        const double break_u[3] = {
+            (g0 - r0) * 19.0,
+            (g0 - b0) * 11.0,
+            (r0 - b0) * inv_rb_slope
+        };
+        for(int bi = 0; bi < 3; ++bi)
+        {
+            const int f = wb_fit_u_to_ti_floor(break_u[bi]);
+            if(f > lo_valid && f < 100) cuts[ncuts++] = f;
+            if(f + 1 > lo_valid && f + 1 < 100) cuts[ncuts++] = f + 1;
+        }
+        /* Insertion-sort and deduplicate cuts (ncuts <= 8). */
+        for(int i = 1; i < ncuts; ++i)
+        {
+            const int key = cuts[i];
+            int j = i - 1;
+            while(j >= 0 && cuts[j] > key) { cuts[j + 1] = cuts[j]; --j; }
+            cuts[j + 1] = key;
+        }
+        int ucuts = 0;
+        for(int i = 0; i < ncuts; ++i)
+        {
+            if(ucuts == 0 || cuts[i] != cuts[ucuts - 1]) cuts[ucuts++] = cuts[i];
         }
 
-        const int hit_interior_edge =
-            ((best_temperature == t_min && t_min > 2000)
-             || (best_temperature == t_max && t_max < 10000)
-             || (best_tint == ti_min && ti_min > -100)
-             || (best_tint == ti_max && ti_max < 100));
-        if(!hit_interior_edge) break;
-        coarse_temp = best_temperature;
-        coarse_tint = best_tint;
+        int stack_lo[32];
+        int stack_hi[32];
+        int top = 0;
+        for(int j = 0; j < ucuts - 1; ++j)
+        {
+            stack_lo[top] = cuts[j];
+            stack_hi[top] = cuts[j + 1];
+            ++top;
+        }
+
+        while(top > 0)
+        {
+            --top;
+            const int lo_t = stack_lo[top];
+            const int hi_t = stack_hi[top];
+            const double bound = (best_error < 0.01 ? best_error : 0.01) + 1e-9;
+
+            const double r_lo = r0 + tint_dr[lo_t + 100];
+            const double b_lo = b0 + tint_db[lo_t + 100];
+            const double r_hi = r0 + tint_dr[hi_t + 100];
+            const double b_hi = b0 + tint_db[hi_t + 100];
+            const int c_lo = (g0 <= r_lo && g0 <= b_lo) ? 1 : ((r_lo <= b_lo) ? 0 : 2);
+            const int c_hi = (g0 <= r_hi && g0 <= b_hi) ? 1 : ((r_hi <= b_hi) ? 0 : 2);
+            if(c_lo == c_hi)
+            {
+                const double base_lb = log_target[c_lo] * log_target[c_lo];
+                if(base_lb > bound) continue;
+
+                const double m_lo[3] = { r_lo, g0, b_lo };
+                const double m_hi[3] = { r_hi, g0, b_hi };
+                double lb = base_lb;
+                for(int ch = 0; ch < 3; ++ch)
+                {
+                    if(ch == c_lo) continue;
+                    const double a = log(m_lo[ch] / m_lo[c_lo]);
+                    const double b = log(m_hi[ch] / m_hi[c_lo]);
+                    const double d = wb_fit_dist_to_range(log_target[ch], a, b);
+                    lb += d * d;
+                }
+                if(lb > bound) continue;
+            }
+
+            if(hi_t - lo_t <= 4 || top + 2 > 32)
+            {
+                for(int ti = lo_t; ti <= hi_t; ++ti)
+                {
+                    const double error = wb_fit_eval_candidate(
+                        r0, g0, b0, tint_dr[ti + 100], tint_db[ti + 100], target);
+                    if(error < best_error
+                       || (error == best_error
+                           && (temperature < best_temperature
+                               || (temperature == best_temperature && ti < best_tint))))
+                    {
+                        best_error = error;
+                        best_temperature = temperature;
+                        best_tint = ti;
+                    }
+                }
+            }
+            else
+            {
+                const int mid = lo_t + (hi_t - lo_t) / 2;
+                stack_lo[top] = mid + 1;
+                stack_hi[top] = hi_t;
+                ++top;
+                stack_lo[top] = lo_t;
+                stack_hi[top] = mid;
+                ++top;
+            }
+        }
     }
 
     /* Refuse a finite but visibly wrong boundary-clamped approximation. The

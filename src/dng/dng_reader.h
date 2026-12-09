@@ -94,10 +94,11 @@ typedef struct
 
 typedef struct
 {
-    uint8_t valid; /* 1 once populated */
-    uint8_t ok;    /* 1 iff WB fit succeeded */
-    int16_t temp;  /* Kelvin [2000..10000] */
-    int16_t tint;  /* receipt tint [-100..100] */
+    uint8_t valid;     /* 1 once populated */
+    uint8_t ok;        /* 1 iff WB fit succeeded */
+    int16_t temp;      /* Kelvin [2000..10000] */
+    int16_t tint;      /* receipt tint [-100..100] */
+    double neutral[3]; /* exact AsShotNeutral key validated on hit */
 } dng_frame_wb_cache_entry_t;
 
 typedef struct

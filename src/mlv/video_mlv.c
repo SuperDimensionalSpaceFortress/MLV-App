@@ -4200,11 +4200,12 @@ int mlvDngDecodeAsShotNeutral(const int32_t neutralRational[6],
 
 static void mlv_dng_store_frame_wb_cache_locked(dng_sequence_t * seq,
                                                 uint32_t frameIndex,
+                                                const double neutral[3],
                                                 int ok,
                                                 int temp,
                                                 int tint)
 {
-    if (!seq || frameIndex >= seq->count) return;
+    if (!seq || !neutral || frameIndex >= seq->count) return;
     if (!seq->frame_wb_cache)
     {
         if (seq->count == 0 || seq->count > SIZE_MAX / sizeof(dng_frame_wb_cache_entry_t))
@@ -4217,6 +4218,9 @@ static void mlv_dng_store_frame_wb_cache_locked(dng_sequence_t * seq,
     seq->frame_wb_cache[frameIndex].ok = ok ? 1 : 0;
     seq->frame_wb_cache[frameIndex].temp = (int16_t)temp;
     seq->frame_wb_cache[frameIndex].tint = (int16_t)tint;
+    seq->frame_wb_cache[frameIndex].neutral[0] = neutral[0];
+    seq->frame_wb_cache[frameIndex].neutral[1] = neutral[1];
+    seq->frame_wb_cache[frameIndex].neutral[2] = neutral[2];
 }
 
 static int mlv_dng_fit_wb_locked(dng_sequence_t * seq,
@@ -4229,8 +4233,13 @@ static int mlv_dng_fit_wb_locked(dng_sequence_t * seq,
     if (outTint) *outTint = 0;
     if (!seq || !neutral) return 0;
 
-    /* Tier 1: O(1) unbounded per-frame cache (never evicts any frame). */
-    if (seq->frame_wb_cache && frameIndex < seq->count && seq->frame_wb_cache[frameIndex].valid)
+    /* Tier 1: O(1) unbounded per-frame cache (never evicts any frame), validating exact neutral[3]
+     * so an on-disk AsShotNeutral edit never returns a stale cached entry. */
+    if (seq->frame_wb_cache && frameIndex < seq->count
+        && seq->frame_wb_cache[frameIndex].valid
+        && seq->frame_wb_cache[frameIndex].neutral[0] == neutral[0]
+        && seq->frame_wb_cache[frameIndex].neutral[1] == neutral[1]
+        && seq->frame_wb_cache[frameIndex].neutral[2] == neutral[2])
     {
         ++seq->wb_fit_cache_hits;
         const int ok = seq->frame_wb_cache[frameIndex].ok ? 1 : 0;
@@ -4254,7 +4263,7 @@ static int mlv_dng_fit_wb_locked(dng_sequence_t * seq,
             const int ok = seq->wb_fit_cache[i].ok ? 1 : 0;
             const int temp = seq->wb_fit_cache[i].temp;
             const int tint = seq->wb_fit_cache[i].tint;
-            mlv_dng_store_frame_wb_cache_locked(seq, frameIndex, ok, temp, tint);
+            mlv_dng_store_frame_wb_cache_locked(seq, frameIndex, neutral, ok, temp, tint);
             if (ok)
             {
                 if (outTemp) *outTemp = temp;
@@ -4279,7 +4288,7 @@ static int mlv_dng_fit_wb_locked(dng_sequence_t * seq,
     seq->wb_fit_cache[slot].tint = fittedTint;
     seq->wb_fit_cache_next = (slot + 1u) % DNG_WB_FIT_CACHE_SLOTS;
     ++seq->wb_fit_cache_misses;
-    mlv_dng_store_frame_wb_cache_locked(seq, frameIndex, ok, fittedTemp, fittedTint);
+    mlv_dng_store_frame_wb_cache_locked(seq, frameIndex, neutral, ok, fittedTemp, fittedTint);
 
     if (ok)
     {
@@ -4300,22 +4309,37 @@ static int mlv_dng_get_cached_frame0_wb_locked(const mlvObject_t * video,
 
     if (!seq->frame0_wb_fitted)
     {
-        double f0Neutral[3] = { 1.0, 1.0, 1.0 };
-        uint32_t f0Gains[3] = { 1024u, 1024u, 1024u };
-        if (!(seq->info.has_as_shot_neutral
-              && mlvDngDecodeAsShotNeutral(seq->info.as_shot_neutral, f0Neutral, f0Gains)))
+        if (!seq->info.has_as_shot_neutral)
         {
-            f0Neutral[0] = (double)video->WBAL.wbgain_r / 1024.0;
-            f0Neutral[1] = (double)video->WBAL.wbgain_g / 1024.0;
-            f0Neutral[2] = (double)video->WBAL.wbgain_b / 1024.0;
+            /* Untagged frame 0 initializes clip WB to base (6000 K, 0); treat that as a valid
+             * anchor so later frames with valid AsShotNeutral can apply their delta cleanly. */
+            seq->frame0_wb_ok = 1;
+            seq->frame0_wb_temp = 6000;
+            seq->frame0_wb_tint = 0;
+            seq->frame0_wb_fitted = 1;
         }
-        int t0 = 6000;
-        int ti0 = 0;
-        const int ok = mlv_dng_fit_wb_locked(seq, 0u, f0Neutral, &t0, &ti0);
-        seq->frame0_wb_ok = ok;
-        seq->frame0_wb_temp = t0;
-        seq->frame0_wb_tint = ti0;
-        seq->frame0_wb_fitted = 1;
+        else
+        {
+            double f0Neutral[3] = { 1.0, 1.0, 1.0 };
+            uint32_t f0Gains[3] = { 1024u, 1024u, 1024u };
+            if (!mlvDngDecodeAsShotNeutral(seq->info.as_shot_neutral, f0Neutral, f0Gains))
+            {
+                seq->frame0_wb_ok = 0;
+                seq->frame0_wb_temp = 6000;
+                seq->frame0_wb_tint = 0;
+                seq->frame0_wb_fitted = 1;
+            }
+            else
+            {
+                int t0 = 6000;
+                int ti0 = 0;
+                const int ok = mlv_dng_fit_wb_locked(seq, 0u, f0Neutral, &t0, &ti0);
+                seq->frame0_wb_ok = ok;
+                seq->frame0_wb_temp = t0;
+                seq->frame0_wb_tint = ti0;
+                seq->frame0_wb_fitted = 1;
+            }
+        }
     }
 
     if (seq->frame0_wb_ok)
