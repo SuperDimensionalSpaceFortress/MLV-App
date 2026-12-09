@@ -25,6 +25,7 @@
 
 #ifndef Q_OS_WIN
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -329,7 +330,7 @@ struct BatchManager::ProofRunPin
         if( fd < 0 ) return false;
         struct stat st;
         if( ::fstat( fd, &st ) != 0 || !S_ISDIR( st.st_mode )
-         || st.st_uid != ::geteuid() || ( st.st_mode & 0077 ) != 0 )
+         || st.st_uid != ::geteuid() || ( st.st_mode & 0777 ) != 0700 )
         {
             close();
             return false;
@@ -1842,8 +1843,23 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     };
     auto res = std::make_shared<SetupResult>();
     std::function<void()> setupDoneHook = m_setupDoneHookForTest;
+    const QString proofPath = gpuProofPath();
 
-    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, cancelFlag, setupDoneHook]() {
+    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, proofPath, cancelFlag, setupDoneHook]() {
+        auto persistSetupRevocation = [&]( const QString &errMsg ) {
+            /* Persist failure revocation on the worker BEFORE cleanup/exit so closing the window
+             * mid-cleanup can never let a previous passing proof survive restart. */
+            if( QFileInfo::exists( proofPath ) && !gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) )
+                QFile::remove( proofPath );
+            QString revokeErr;
+            if( !gpu_export_proof::writeRevocationMarker( proofPath, errMsg, &revokeErr ) )
+                qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
+        };
+        auto failSetup = [&]( const QString &errMsg ) {
+            res->error = errMsg;
+            persistSetupRevocation( errMsg );
+        };
+
         if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
         {
             res->cancelled = true;
@@ -1853,16 +1869,16 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         QString probeErr;
         res->identity = probeGpuIdentityOffThread( probeCfg, &probeErr );
         res->hasProbedIdentity = true;
+        if( !res->identity.complete() )
+        {
+            failSetup( probeErr.isEmpty()
+                           ? QStringLiteral("No NVIDIA GPU found (nvidia-smi did not answer).")
+                           : probeErr );
+            return;
+        }
         if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
         {
             res->cancelled = true;
-            return;
-        }
-        if( !res->identity.complete() )
-        {
-            res->error = probeErr.isEmpty()
-                ? QStringLiteral("No NVIDIA GPU found (nvidia-smi did not answer).")
-                : probeErr;
             return;
         }
 
@@ -1874,49 +1890,76 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         const QString scratchParent = chooseGpuProofScratchParent( scratchParentForTest, storeDir, &scratchErr );
         if( scratchParent.isEmpty() )
         {
-            res->error = scratchErr;
+            failSetup( scratchErr );
             return;
         }
 
+        bool createdScratchParent = false;
+        QString base;
 #ifdef Q_OS_WIN
         const QString baseName = QStringLiteral(".mlvapp-gpu-proof");
-#else
-        /* On POSIX, if scratchParent is not owned by geteuid() (e.g. shared /tmp fallback), use a
-         * per-user subdirectory name so another local user cannot pre-create and squat on the base dir. */
-        struct stat parentSt;
-        const bool parentOwnedByMe = ::lstat( QFile::encodeName( scratchParent ).constData(), &parentSt ) == 0
-                                  && S_ISDIR( parentSt.st_mode ) && parentSt.st_uid == ::geteuid();
-        const QString baseName = parentOwnedByMe
-            ? QStringLiteral(".mlvapp-gpu-proof")
-            : QStringLiteral(".mlvapp-gpu-proof-%1").arg( static_cast<qulonglong>( ::geteuid() ) );
-#endif
-        const QString base = QDir( scratchParent ).filePath( baseName );
+        base = QDir( scratchParent ).filePath( baseName );
         if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) )
         {
-            res->error = QStringLiteral("The scratch directory (%1) or an ancestor is a link or reparse point.")
-                             .arg( QDir::toNativeSeparators( base ) );
+            failSetup( QStringLiteral("The scratch directory (%1) or an ancestor is a link or reparse point.")
+                           .arg( QDir::toNativeSeparators( base ) ) );
             return;
         }
-        bool createdScratchParent = false;
         if( !QFileInfo::exists( base ) )
         {
-#ifdef Q_OS_WIN
-            const bool madeBase = QDir( scratchParent ).mkdir( baseName );
-#else
-            const bool madeBase = ::mkdir( QFile::encodeName( base ).constData(), 0700 ) == 0;
-#endif
-            if( !madeBase )
+            if( !QDir( scratchParent ).mkdir( baseName ) )
             {
-                res->error = QStringLiteral("Could not create scratch folder %1.")
-                                 .arg( QDir::toNativeSeparators( base ) );
+                failSetup( QStringLiteral("Could not create scratch folder %1.")
+                               .arg( QDir::toNativeSeparators( base ) ) );
                 return;
             }
             createdScratchParent = true;
         }
+#else
+        /* On POSIX, if scratchParent is owned by geteuid(), use .mlvapp-gpu-proof (mode 0700);
+         * if scratchParent is a shared directory (not owned by geteuid()), create a randomized 0700
+         * directory via mkdtemp() so another local user cannot pre-create and squat on a predictable name. */
+        struct stat parentSt;
+        const bool parentOwnedByMe = ::lstat( QFile::encodeName( scratchParent ).constData(), &parentSt ) == 0
+                                  && S_ISDIR( parentSt.st_mode ) && parentSt.st_uid == ::geteuid();
+        if( parentOwnedByMe )
+        {
+            base = QDir( scratchParent ).filePath( QStringLiteral(".mlvapp-gpu-proof") );
+            if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) )
+            {
+                failSetup( QStringLiteral("The scratch directory (%1) or an ancestor is a link or reparse point.")
+                               .arg( QDir::toNativeSeparators( base ) ) );
+                return;
+            }
+            if( !QFileInfo::exists( base ) )
+            {
+                if( ::mkdir( QFile::encodeName( base ).constData(), 0700 ) != 0 )
+                {
+                    failSetup( QStringLiteral("Could not create scratch folder %1.")
+                                   .arg( QDir::toNativeSeparators( base ) ) );
+                    return;
+                }
+                createdScratchParent = true;
+            }
+        }
+        else
+        {
+            QByteArray tmpl = QFile::encodeName( QDir( scratchParent ).filePath( QStringLiteral("mlvapp-gpu-proof-XXXXXX") ) );
+            char *made = ::mkdtemp( tmpl.data() );
+            if( !made )
+            {
+                failSetup( QStringLiteral("Could not create randomized 0700 scratch folder under %1.")
+                               .arg( QDir::toNativeSeparators( scratchParent ) ) );
+                return;
+            }
+            base = QFile::decodeName( made );
+            createdScratchParent = true;
+        }
+#endif
         if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) || !QFileInfo( base ).isDir() )
         {
-            res->error = QStringLiteral("Scratch path %1 (or an ancestor folder) is a link, reparse point, or not a directory.")
-                             .arg( QDir::toNativeSeparators( base ) );
+            failSetup( QStringLiteral("Scratch path %1 (or an ancestor folder) is a link, reparse point, or not a directory.")
+                           .arg( QDir::toNativeSeparators( base ) ) );
             return;
         }
 
@@ -1927,17 +1970,17 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
 #ifdef Q_OS_WIN
         const bool madeRun = !QFileInfo::exists( runRoot ) && QDir( base ).mkdir( runName );
 #else
-        /* Validate base directory owner (geteuid) and owner-only mode (0700) on an O_NOFOLLOW fd,
+        /* Validate base directory owner (geteuid) and exact 0700 mode on an O_NOFOLLOW fd,
          * and create runName anchored directly to baseFd via mkdirat(baseFd, ..., 0700). */
         int baseFd = ::open( QFile::encodeName( base ).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW );
         struct stat baseSt;
         if( baseFd < 0 || ::fstat( baseFd, &baseSt ) != 0 || !S_ISDIR( baseSt.st_mode )
-         || baseSt.st_uid != ::geteuid() || ( baseSt.st_mode & 0077 ) != 0 )
+         || baseSt.st_uid != ::geteuid() || ( baseSt.st_mode & 0777 ) != 0700 )
         {
             if( baseFd >= 0 ) ::close( baseFd );
             if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
-            res->error = QStringLiteral("Scratch base directory %1 must be owned by the current user with mode 0700.")
-                             .arg( QDir::toNativeSeparators( base ) );
+            failSetup( QStringLiteral("Scratch base directory %1 must be owned by the current user with exact mode 0700.")
+                           .arg( QDir::toNativeSeparators( base ) ) );
             return;
         }
         const bool madeRun = ::mkdirat( baseFd, QFile::encodeName( runName ).constData(), 0700 ) == 0;
@@ -1946,8 +1989,8 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         if( !madeRun || gpu_export_proof::hasLinkedAncestorOrSelf( runRoot ) )
         {
             if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
-            res->error = QStringLiteral("Could not create exclusive verification folder %1.")
-                             .arg( QDir::toNativeSeparators( runRoot ) );
+            failSetup( QStringLiteral("Could not create exclusive verification folder %1.")
+                           .arg( QDir::toNativeSeparators( runRoot ) ) );
             return;
         }
 
@@ -1956,15 +1999,22 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         {
             QDir().rmdir( runRoot );
             if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
-            res->error = QStringLiteral("Could not pin exclusive verification folder %1 safely.")
-                             .arg( QDir::toNativeSeparators( runRoot ) );
+            failSetup( QStringLiteral("Could not pin exclusive verification folder %1 safely.")
+                           .arg( QDir::toNativeSeparators( runRoot ) ) );
             return;
         }
 
         auto abortAndClean = [&]( const QString &errMsg, bool wasCancelled ) {
+            if( !wasCancelled )
+            {
+                res->error = errMsg;
+                persistSetupRevocation( errMsg );
+            }
+            else
+            {
+                res->cancelled = true;
+            }
             cleanupExclusiveProofRunDir( base, runRoot, std::move( pin ), createdScratchParent, &res->cleanupRefused );
-            res->cancelled = wasCancelled;
-            if( !wasCancelled ) res->error = errMsg;
         };
 
         if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
@@ -2213,14 +2263,16 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             }
             res->nowIdentity = probeGpuIdentityOffThread( probeCfg, nullptr );
             res->hasProbedIdentity = true;
-            if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
-            {
-                cleanAndFail( QString(), true );
-                return;
-            }
+            /* Evaluate the completed hardware/binary identity probe BEFORE checking late cancel so a
+             * detected GPU/driver/DLL swap is always persisted as confirmedFailure. */
             if( !res->nowIdentity.complete() || res->nowIdentity != expectedId )
             {
                 cleanAndFail( QStringLiteral("the app, CUDA backend, GPU or driver changed before the GPU stage launched"), false );
+                return;
+            }
+            if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
+            {
+                cleanAndFail( QString(), true );
                 return;
             }
             if( !res->runDirPin || !res->runDirPin->stillMatches( root )
@@ -2382,20 +2434,23 @@ void BatchManager::compareProof()
                 if( state->work.comparisonError.isEmpty() )
                     state->work.comparisonError = error.isEmpty() ? QStringLiteral("comparison failed") : error;
             }
-            /* Latch confirmed failure IMMEDIATELY after compareTrees() (including byte mismatches where
-             * comparisonError is empty!) before running any slower re-probe where a late cancel could arrive. */
-            if( !isCancelledNow() && !state->work.passed( &failWhy ) )
+            /* Any already-recorded mismatch/missing/extra file beats a mid-scan cancel; otherwise
+             * latch confirmed failure immediately if not cancelled and proof did not pass. */
+            const bool hasRecordedMismatch = state->work.mismatchedCount > 0
+                                          || state->work.missingInGpuCount > 0
+                                          || state->work.extraInGpuCount > 0;
+            if( hasRecordedMismatch || ( !isCancelledNow() && !state->work.passed( &failWhy ) ) )
             {
                 state->definitiveFailurePersisted = true;
             }
             else if( !isCancelledNow() )
             {
                 /* Re-verify binaries/GPU identity off the GUI thread before recording so an update
-                 * mid-verification cannot stamp a stale proof. */
+                 * mid-verification cannot stamp a stale proof. Evaluate the completed probe result
+                 * BEFORE checking late cancel. */
                 state->nowIdentity = probeGpuIdentityOffThread( probeCfg, nullptr );
                 state->hasProbedIdentity = true;
-                if( !isCancelledNow()
-                 && ( !state->nowIdentity.complete() || state->nowIdentity != state->work.identity ) )
+                if( !state->nowIdentity.complete() || state->nowIdentity != state->work.identity )
                 {
                     state->work.comparisonError = QStringLiteral("the app, CUDA backend, GPU or driver changed during verification");
                     state->work.passed( &failWhy );
