@@ -68,78 +68,6 @@ bool adapterDescriptionIsSoftware(const QString & description)
         || normalized.contains(QStringLiteral("gdi generic"));
 }
 
-thread_local HardwareGpuProbe t_lastHardwareProbe;
-
-// r20 (adversary a3ad0e1d:A7): the answer keeps its completion (core::CardRead), so a complete list without an NVIDIA card is
-// no longer the same empty answer as a read that failed.
-core::CardRead enumerateNvidiaCards(std::chrono::steady_clock::time_point deadline)
-{
-    t_lastHardwareProbe = HardwareGpuProbe();
-    core::CardRead read;
-    std::vector<core::GpuIdentity> & cards = read.cards;
-    if (pastDeadline(deadline)) return read;
-    // System32 only, never the application directory. Not freed: Qt and the display drivers use the same DLL.
-    HMODULE dll = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dll) return read;
-    // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 6a14e44d:A3): a load that returned after the deadline resolves nothing
-    if (pastDeadline(deadline)) return read;
-    const CreateFactoryFn createFactory =
-        reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll, "CreateDXGIFactory1")));
-    if (!createFactory) return read;
-    if (pastDeadline(deadline)) return read;
-    IDXGIFactory1 * factory = nullptr;
-    if (FAILED(createFactory(kIidDxgiFactory1, reinterpret_cast<void **>(&factory))) || !factory) return read;
-    // All or nothing: a card that is there but could not be read must not look like a card that is gone.
-    bool complete = false;
-    int hardwareAdapters = 0;   // r20 (a3ad0e1d:A7): a list of software adapters only (a remote session) proves nothing
-    for (UINT i = 0; i < kMaxAdapters; ++i)
-    {
-        if (pastDeadline(deadline)) break;   // incomplete: cleared below
-        IDXGIAdapter1 * adapter = nullptr;
-        const HRESULT found = factory->EnumAdapters1(i, &adapter);
-        if (FAILED(found) || !adapter)
-        {
-            complete = found == DXGI_ERROR_NOT_FOUND;   // the end of the list
-            break;
-        }
-        DXGI_ADAPTER_DESC1 desc = {};
-        // r18 (adversary a3ad0e1d:A1 sibling): the adapter's own reads are driver calls too; none starts after the deadline
-        if (pastDeadline(deadline)) { adapter->Release(); break; }   // incomplete: cleared below
-        bool readable = SUCCEEDED(adapter->GetDesc1(&desc));
-        if (readable && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
-        {
-            desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
-            const QString adapterName = QString::fromWCharArray(desc.Description).trimmed();
-            if (!adapterDescriptionIsSoftware(adapterName))
-            {
-                ++hardwareAdapters;
-                t_lastHardwareProbe.hasHardwareAdapter = true;
-                if (t_lastHardwareProbe.adapterDescription.isEmpty()) t_lastHardwareProbe.adapterDescription = adapterName;
-            }
-        }
-        if (readable && desc.VendorId == kNvidiaVendorId && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
-        {
-            // CheckInterfaceSupport reports the installed user-mode driver's version; no device is created.
-            LARGE_INTEGER version = {};
-            if (pastDeadline(deadline)) { adapter->Release(); break; }   // incomplete: cleared below
-            readable = SUCCEEDED(adapter->CheckInterfaceSupport(kIidDxgiDevice, &version));
-            desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
-            core::GpuIdentity card;
-            card.renderer = GpuFieldTelemetryCore::sanitize(QString::fromWCharArray(desc.Description).toStdString(), 96);
-            card.driver = core::nvidiaDriverFromWindowsVersion(HIWORD(version.LowPart), LOWORD(version.LowPart));
-            readable = readable && core::identityKnown(card);
-            if (readable) cards.push_back(card);
-        }
-        adapter->Release();
-        if (!readable) break;
-    }
-    factory->Release();
-    t_lastHardwareProbe.complete = complete;
-    read.complete = complete && hardwareAdapters > 0;
-    if (!read.complete) cards.clear();
-    return read;
-}
-
 struct Read
 {
     std::mutex mutex;
@@ -149,6 +77,97 @@ struct Read
     steady_poll::PublishStamp published;
     core::CardRead cards;
     HardwareGpuProbe hardware;
+};
+
+struct DxgiReadWorker
+{
+    HardwareGpuProbe hardware;
+
+    // r20 (adversary a3ad0e1d:A7): the answer keeps its completion (core::CardRead), so a complete list without an NVIDIA card is
+    // no longer the same empty answer as a read that failed.
+    core::CardRead enumerateNvidiaCards(std::chrono::steady_clock::time_point deadline)
+    {
+        hardware = HardwareGpuProbe();
+        core::CardRead read;
+        std::vector<core::GpuIdentity> & cards = read.cards;
+        if (pastDeadline(deadline)) return read;
+        // System32 only, never the application directory. Not freed: Qt and the display drivers use the same DLL.
+        HMODULE dll = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dll) return read;
+        // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 6a14e44d:A3): a load that returned after the deadline resolves nothing
+        if (pastDeadline(deadline)) return read;
+        const CreateFactoryFn createFactory =
+            reinterpret_cast<CreateFactoryFn>(reinterpret_cast<void *>(GetProcAddress(dll, "CreateDXGIFactory1")));
+        if (!createFactory) return read;
+        if (pastDeadline(deadline)) return read;
+        IDXGIFactory1 * factory = nullptr;
+        if (FAILED(createFactory(kIidDxgiFactory1, reinterpret_cast<void **>(&factory))) || !factory) return read;
+        // All or nothing: a card that is there but could not be read must not look like a card that is gone.
+        bool complete = false;
+        int hardwareAdapters = 0;   // r20 (a3ad0e1d:A7): a list of software adapters only (a remote session) proves nothing
+        for (UINT i = 0; i < kMaxAdapters; ++i)
+        {
+            if (pastDeadline(deadline)) break;   // incomplete: cleared below
+            IDXGIAdapter1 * adapter = nullptr;
+            const HRESULT found = factory->EnumAdapters1(i, &adapter);
+            if (FAILED(found) || !adapter)
+            {
+                complete = found == DXGI_ERROR_NOT_FOUND;   // the end of the list
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc = {};
+            // r18 (adversary a3ad0e1d:A1 sibling): the adapter's own reads are driver calls too; none starts after the deadline
+            if (pastDeadline(deadline)) { adapter->Release(); break; }   // incomplete: cleared below
+            bool readable = SUCCEEDED(adapter->GetDesc1(&desc));
+            if (readable && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            {
+                desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
+                const QString adapterName = QString::fromWCharArray(desc.Description).trimmed();
+                if (!adapterDescriptionIsSoftware(adapterName))
+                {
+                    ++hardwareAdapters;
+                    hardware.hasHardwareAdapter = true;
+                    if (hardware.adapterDescription.isEmpty()) hardware.adapterDescription = adapterName;
+                }
+            }
+            if (readable && desc.VendorId == kNvidiaVendorId && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+            {
+                // CheckInterfaceSupport reports the installed user-mode driver's version; no device is created.
+                LARGE_INTEGER version = {};
+                if (pastDeadline(deadline)) { adapter->Release(); break; }   // incomplete: cleared below
+                readable = SUCCEEDED(adapter->CheckInterfaceSupport(kIidDxgiDevice, &version));
+                desc.Description[sizeof(desc.Description) / sizeof(desc.Description[0]) - 1] = L'\0';
+                core::GpuIdentity card;
+                card.renderer = GpuFieldTelemetryCore::sanitize(QString::fromWCharArray(desc.Description).toStdString(), 96);
+                card.driver = core::nvidiaDriverFromWindowsVersion(HIWORD(version.LowPart), LOWORD(version.LowPart));
+                readable = readable && core::identityKnown(card);
+                if (readable) cards.push_back(card);
+            }
+            adapter->Release();
+            if (!readable) break;
+        }
+        factory->Release();
+        hardware.complete = complete;
+        read.complete = complete && hardwareAdapters > 0;
+        if (!read.complete) cards.clear();
+        return read;
+    }
+
+    void run(const std::shared_ptr<Read> & read, std::chrono::steady_clock::time_point deadline)
+    {
+        // r18 (adversary 383db220:A6 sibling): a worker first scheduled after the deadline starts no read; one that stops
+        // here publishes nothing, so the waiter reads unknown
+        if (pastDeadline(deadline)) return;
+        core::CardRead cards = enumerateNvidiaCards(deadline);
+        {
+            std::lock_guard<std::mutex> lock(read->mutex);
+            read->cards = std::move(cards);
+            read->hardware = std::move(hardware);
+        }
+        // r16: polled on the steady clock, nothing to notify. r17 (f117acbd:A1 sibling): published after the mutex is let go
+        read->finished.store(true, std::memory_order_release);
+        read->published.stampAfterPublishing();   // r18 (adversary a3ad0e1d:A2 sibling)
+    }
 };
 
 struct BoundedDxgiRead
@@ -166,19 +185,8 @@ BoundedDxgiRead runBoundedDxgiRead(int timeoutMs)
     try
     {
         worker = new std::thread([read, deadline]() {
-            // r18 (adversary 383db220:A6 sibling): a worker first scheduled after the deadline starts no read; one that stops
-            // here publishes nothing, so the waiter reads unknown
-            if (pastDeadline(deadline)) return;
-            core::CardRead cards = enumerateNvidiaCards(deadline);
-            HardwareGpuProbe hardware = std::move(t_lastHardwareProbe);
-            {
-                std::lock_guard<std::mutex> lock(read->mutex);
-                read->cards = std::move(cards);
-                read->hardware = std::move(hardware);
-            }
-            // r16: polled on the steady clock, nothing to notify. r17 (f117acbd:A1 sibling): published after the mutex is let go
-            read->finished.store(true, std::memory_order_release);
-            read->published.stampAfterPublishing();   // r18 (adversary a3ad0e1d:A2 sibling)
+            DxgiReadWorker dxgiWorker;
+            dxgiWorker.run(read, deadline);
         });
     }
     catch (const std::system_error &)
