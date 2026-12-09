@@ -531,7 +531,7 @@ def discover_png_matrix(png_dir: Path) -> Dict[str, Dict[str, Path]]:
         return matrix
     for p in sorted(png_dir.glob("*.png")):
         upper_name = p.name.upper()
-        if upper_name.startswith(("STALE-", "INVALID-")) or ".INVALID." in upper_name:
+        if upper_name.startswith(("STALE-", "INVALID-")) or upper_name.endswith(".INVALID.PNG"):
             continue
         m = pattern.match(p.name)
         if not m:

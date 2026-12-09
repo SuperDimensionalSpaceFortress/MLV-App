@@ -1127,17 +1127,22 @@ class MockMlvApp
             )
             self.assertEqual(run_clip_bad.returncode, 42, run_clip_bad.stdout + run_clip_bad.stderr)
 
-            # Quarantine hygiene: discover_png_matrix ignores STALE-*, INVALID-*, and *.INVALID.png files
-            q_dir = root / "quarantine_pngs"
-            q_dir.mkdir()
-            shutil.copy(png_classic, q_dir / "clipA-classic.png")
-            shutil.copy(png_alexa, q_dir / "clipA-alexa.png")
-            shutil.copy(png_classic, q_dir / "STALE-20261209T000000-clipA-film.png")
-            shutil.copy(png_classic, q_dir / "INVALID-20261209T000000-clipA-cinematic.png")
-            shutil.copy(png_classic, q_dir / "clipA-vision50d.INVALID.png")
+    def test_discover_png_matrix_ignores_stale_and_invalid_and_keeps_valid_dotted_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            q_dir = Path(tmp)
+            for name in (
+                "clipA-classic.png",
+                "clipA-alexa.png",
+                "clip.INVALID.take-classic.png",
+                "STALE-20261209T000000-clipA-film.png",
+                "INVALID-20261209T000000-clipA-cinematic.png",
+                "clipA-vision50d.INVALID.png",
+            ):
+                (q_dir / name).write_bytes(b"png")
             discovered = self.mod.discover_png_matrix(q_dir)
-            self.assertEqual(sorted(discovered.keys()), ["clipA"])
+            self.assertEqual(sorted(discovered.keys()), ["clip.INVALID.take", "clipA"])
             self.assertEqual(sorted(discovered["clipA"].keys()), ["alexa", "classic"])
+            self.assertEqual(sorted(discovered["clip.INVALID.take"].keys()), ["classic"])
 
     def test_tracked_files_have_no_private_paths_or_camera_clip_names(self) -> None:
         # Generic structural NA-4 patterns only (zero literal private tokens in this test!)

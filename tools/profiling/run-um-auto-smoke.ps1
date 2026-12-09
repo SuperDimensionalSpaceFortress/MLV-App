@@ -1322,10 +1322,26 @@ if ($null -ne $script:typedExitCode) {
 }
 
 $overallExit = 0
+$anyOracleInvalid = $false
 if (-not [string]::IsNullOrEmpty($script:abortReason)) {
     $overallExit = 1
 }
-if (-not $SkipAnalyze) {
+if ($perfResults.Count -lt $plannedPerfLegs.Count -or $flavorResults.Count -lt $plannedFlavorLegs.Count) {
+    $overallExit = 1
+}
+foreach ($r in $perfResults) {
+    if (-not $r.receipt_oracle_valid) { $anyOracleInvalid = $true }
+    if (-not $r.passed -or $r.timed_out -or $r.exit_code -ne 0) { $overallExit = 1 }
+}
+foreach ($r in $flavorResults) {
+    if (-not $r.receipt_oracle_valid) { $anyOracleInvalid = $true }
+    if (-not $r.passed -or $r.timed_out -or $r.exit_code -ne 0) { $overallExit = 1 }
+}
+if ($anyOracleInvalid) {
+    $overallExit = 43
+}
+
+if (-not $SkipAnalyze -and [string]::IsNullOrEmpty($script:abortReason) -and -not $anyOracleInvalid) {
     if (-not (Test-Path -LiteralPath $AnalyzerScript -PathType Leaf)) {
         Write-ProgressLog "ANALYZE_FAILED missing analyzer script: $AnalyzerScript"
         $overallExit = 1
@@ -1342,23 +1358,6 @@ if (-not $SkipAnalyze) {
             Write-ProgressLog "ANALYZE_DONE exit=$LASTEXITCODE report=$(Join-Path $OutDir 'report.json') gallery=$(Join-Path $OutDir 'gallery.html')"
         }
     }
-}
-
-# Never exit 0 if ANY planned leg is missing or ANY perf/flavor leg failed, timed out, or failed the receipt oracle
-$anyOracleInvalid = $false
-if ($perfResults.Count -lt $plannedPerfLegs.Count -or $flavorResults.Count -lt $plannedFlavorLegs.Count) {
-    $overallExit = 1
-}
-foreach ($r in $perfResults) {
-    if (-not $r.receipt_oracle_valid) { $anyOracleInvalid = $true }
-    if (-not $r.passed -or $r.timed_out -or $r.exit_code -ne 0) { $overallExit = 1 }
-}
-foreach ($r in $flavorResults) {
-    if (-not $r.receipt_oracle_valid) { $anyOracleInvalid = $true }
-    if (-not $r.passed -or $r.timed_out -or $r.exit_code -ne 0) { $overallExit = 1 }
-}
-if ($anyOracleInvalid) {
-    $overallExit = 43
 }
 
 Write-ProgressLog "COMPLETE run-um-auto-smoke EXIT=$overallExit"
