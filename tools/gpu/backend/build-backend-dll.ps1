@@ -116,6 +116,19 @@ function Get-CudaArchitectureTokensFromText {
         Sort-Object -Unique)
 }
 
+function Get-CudaPtxArchitectureTokensFromText {
+    param([AllowNull()][string[]]$Text)
+
+    # cuobjdump --dump-ptx prints PTX targets as `.target sm_89` / `arch = sm_89`;
+    # normalize PTX targets to virtual `compute_XX` tokens so cubins and PTX stay distinct.
+    @($Text |
+        ForEach-Object { [string]$_ } |
+        Where-Object { $_ -match "\.target\s+(?:sm|compute)_[0-9]{2,3}|arch\s*=\s*(?:sm|compute)_[0-9]{2,3}" } |
+        ForEach-Object { [regex]::Matches($_, "(?:sm|compute)_([0-9]{2,3})") } |
+        ForEach-Object { "compute_$($_.Groups[1].Value)" } |
+        Sort-Object -Unique)
+}
+
 function Write-CudaBackendArchitectureSidecar {
     param(
         [Parameter(Mandatory = $true)][string]$DllPath,
@@ -139,9 +152,11 @@ function Write-CudaBackendArchitectureSidecar {
     $ptxArchLines = @($ptx |
         Where-Object { $_ -match "\.(version|target)|arch\s*=\s*(?:sm|compute)_[0-9]{2,3}|(?:sm|compute)_[0-9]{2,3}" } |
         Select-Object -First 120)
-    $tokens = Get-CudaArchitectureTokensFromText -Text (@($listElf) + @($ptxArchLines))
-    if ($listElfExit -ne 0 -or $tokens.Count -eq 0) {
-        throw "cuobjdump architecture inspection failed; list-elf exit=$listElfExit tokens=$($tokens.Count)"
+    $elfTokens = @((Get-CudaArchitectureTokensFromText -Text $listElf) | Where-Object { $_ -like 'sm_*' })
+    $ptxTokens = @(Get-CudaPtxArchitectureTokensFromText -Text $ptxArchLines)
+    $tokens = @((@($elfTokens) + @($ptxTokens)) | Sort-Object -Unique)
+    if ($listElfExit -ne 0 -or $dumpPtxExit -ne 0 -or $tokens.Count -eq 0) {
+        throw "cuobjdump architecture inspection failed; list-elf exit=$listElfExit dump-ptx exit=$dumpPtxExit tokens=$($tokens.Count)"
     }
 
     $item = Get-Item -LiteralPath $DllPath
@@ -157,11 +172,13 @@ function Write-CudaBackendArchitectureSidecar {
         archFlags = @($ArchFlags)
         detector = 'cuobjdump'
         detectionReliable = $true
+        elfTokens = @($elfTokens)
+        ptxTokens = @($ptxTokens)
         tokens = @($tokens)
-        hasSm86 = [bool]($tokens -contains 'sm_86')
-        hasSm89 = [bool]($tokens -contains 'sm_89')
-        dellAmpereReady = [bool]($tokens -contains 'sm_86')
-        ultraMagnusAdaReady = [bool](($tokens -contains 'sm_89') -or ($tokens -contains 'compute_89'))
+        hasSm86 = [bool]($elfTokens -contains 'sm_86')
+        hasSm89 = [bool]($elfTokens -contains 'sm_89')
+        dellAmpereReady = [bool]($elfTokens -contains 'sm_86')
+        ultraMagnusAdaReady = [bool](($elfTokens -contains 'sm_89') -or ($ptxTokens -contains 'compute_89'))
         tool = [ordered]@{
             cuobjdump = $CuobjdumpPath
         }
