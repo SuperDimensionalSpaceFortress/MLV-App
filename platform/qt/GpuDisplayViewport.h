@@ -89,7 +89,8 @@ public:
     static bool presentImage(QGraphicsView *view,
                              QGraphicsPixmapItem *fallbackItem,
                              const QImage &image,
-                             const PresentationOptions &options = PresentationOptions());
+                             const PresentationOptions &options = PresentationOptions(),
+                             const QSize &displaySize = QSize());
     static bool presentRgb16(QGraphicsView *view,
                              QGraphicsPixmapItem *fallbackItem,
                              const uint16_t *imageData,

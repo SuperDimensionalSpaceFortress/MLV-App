@@ -609,6 +609,14 @@ inline QSize cpuFallbackDisplayTargetSize( int sourceWidth,
     return QSize( sourceWidth, sourceHeight );
 }
 
+/*! \brief Whether an installed GpuDisplayWindow should temporarily yield back to the replaced QGraphicsView
+ *  (GraphicsZoomView) so interactive Zoom 100% / wheel-zoom / pan works without altering the GL window's
+ *  letterboxed fit quad. Never re-activates a window that permanently failed closed to CPU. */
+inline bool gpuWindowShouldSuspendForZoom( bool zoomFitEnabled, bool permanentlyRestored )
+{
+    return !zoomFitEnabled && !permanentlyRestored;
+}
+
 } // namespace playback_backend
 
 #endif // PLAYBACKBACKENDPOLICY_H

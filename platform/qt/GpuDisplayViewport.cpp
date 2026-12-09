@@ -735,7 +735,8 @@ bool GpuDisplayViewport::readGpuReconSourceBayer16Texture(QGraphicsView *view,
 bool GpuDisplayViewport::presentImage(QGraphicsView *view,
                                       QGraphicsPixmapItem *fallbackItem,
                                       const QImage &image,
-                                      const PresentationOptions &options)
+                                      const PresentationOptions &options,
+                                      const QSize &displaySize)
 {
     maybeGrabDisplayFrame(image);
 
@@ -744,9 +745,11 @@ bool GpuDisplayViewport::presentImage(QGraphicsView *view,
     // installed in that mode.
     if ( !image.isNull() )
     {
-        const QSize displaySize =
-            displaySizeForWindowPresent(view, fallbackItem, image);
-        if ( GpuDisplayWindow::presentImageIfActive(image, displaySize, options.presentationSerial) )
+        const QSize effectiveDisplaySize =
+            (displaySize.width() > 0 && displaySize.height() > 0)
+                ? displaySize
+                : displaySizeForWindowPresent(view, fallbackItem, image);
+        if ( GpuDisplayWindow::presentImageIfActive(image, effectiveDisplaySize, options.presentationSerial) )
             return true;
     }
     else if ( GpuDisplayWindow::clearIfActive() )

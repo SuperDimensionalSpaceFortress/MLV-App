@@ -956,6 +956,14 @@ TEST(PlaybackBackendPolicy, CpuFallbackDisplayTargetSizeMatchesZoomFitAnamorphic
     ASSERT_FALSE(playback_backend::cpuFallbackDisplayTargetSize(0, 1080, 1280, 720, true, 1.0, 1.0, 1.0).isValid());
 }
 
+TEST(PlaybackBackendPolicy, GpuWindowSuspendsForZoomOnlyWhenZoomFitOffAndNotPermanentlyRestored)
+{
+    ASSERT_FALSE(playback_backend::gpuWindowShouldSuspendForZoom(true, false));
+    ASSERT_TRUE(playback_backend::gpuWindowShouldSuspendForZoom(false, false));
+    ASSERT_FALSE(playback_backend::gpuWindowShouldSuspendForZoom(false, true));
+    ASSERT_FALSE(playback_backend::gpuWindowShouldSuspendForZoom(true, true));
+}
+
 TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
 {
     const QString cf = readRepoFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
@@ -971,9 +979,12 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     const QString vp = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
     ASSERT_TRUE(vp.contains(QStringLiteral("if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )")));
     ASSERT_TRUE(vp.contains(QStringLiteral("GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, effectiveDisplaySize)")));
+    ASSERT_TRUE(vp.contains(QStringLiteral("GpuDisplayWindow::presentImageIfActive(image, effectiveDisplaySize, options.presentationSerial)")));
 
     const QString win = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
     ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::presentRgb16IfActive(")));
+    ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::setSuspendedForZoom(bool suspended)")));
+    ASSERT_TRUE(win.contains(QStringLiteral("const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;")));
     ASSERT_TRUE(win.contains(QStringLiteral("if ( !glContext || !isValid() || !isExposed() ) return false;")));
     ASSERT_TRUE(win.contains(QStringLiteral("if ( QOpenGLContext::currentContext() != glContext )")));
     ASSERT_TRUE(win.contains(QStringLiteral("const GLenum uploadError = glGetError();")));

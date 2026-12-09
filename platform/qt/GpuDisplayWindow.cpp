@@ -51,6 +51,7 @@ namespace
  * race; g_activeMutex serializes the render-thread read+post against the GUI-thread
  * destructor clear so the receiver cannot be freed between the load and the post. */
 std::atomic<GpuDisplayWindow *> g_activeWindow{nullptr};
+QPointer<GpuDisplayWindow> g_installedWindow;
 QMutex g_activeMutex;
 
 // Swap-telemetry session identity: file scope, not a GpuDisplayWindow member, so it
@@ -572,6 +573,7 @@ bool GpuDisplayWindow::installInPreview(QGraphicsView *view)
     view->hide();
     container->show();
 
+    g_installedWindow = win;
     g_activeWindow.store(win, std::memory_order_release);
     qInfo() << "Experimental GPU window viewport enabled via"
             << environmentVariableName()
@@ -651,6 +653,34 @@ void GpuDisplayWindow::setRequireHardwareGlIfActive(bool required)
     win->m_requireHardwareGl = required;
 }
 
+void GpuDisplayWindow::setSuspendedForZoom(bool suspended)
+{
+    GpuDisplayWindow *win = g_installedWindow.data();
+    if ( !win || QThread::currentThread() != win->thread() ) return;
+    if ( win->m_restoredToCpuView ) return;
+    const bool wantSuspend = playback_backend::gpuWindowShouldSuspendForZoom(!suspended, win->m_restoredToCpuView);
+    if ( wantSuspend == win->m_suspendedForZoom ) return;
+    if ( wantSuspend )
+    {
+        win->m_suspendedForZoom = true;
+        {
+            QMutexLocker lock(&g_activeMutex);
+            if ( g_activeWindow.load(std::memory_order_acquire) == win )
+                g_activeWindow.store(nullptr, std::memory_order_release);
+        }
+        win->swapToReplacedView();
+    }
+    else
+    {
+        win->m_suspendedForZoom = false;
+        win->swapToGlContainer();
+        {
+            QMutexLocker lock(&g_activeMutex);
+            g_activeWindow.store(win, std::memory_order_release);
+        }
+    }
+}
+
 bool GpuDisplayWindow::shouldFailClosedToCpuView() const
 {
     const QOpenGLContext *glContext = context();
@@ -690,24 +720,8 @@ void GpuDisplayWindow::scheduleFailClosedToCpuView()
     }, Qt::QueuedConnection);
 }
 
-void GpuDisplayWindow::restoreReplacedView()
+void GpuDisplayWindow::swapToReplacedView()
 {
-    if ( m_restoredToCpuView ) return;
-    m_restoredToCpuView = true;
-    GpuDisplayWindow *expected = this;
-    g_activeWindow.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
-    const QString reason = failClosedReason();
-    qWarning().nospace()
-        << "gpu_window failing closed to CPU QGraphicsView (reason=\"" << reason << "\""
-        << ", exposed=" << isExposed()
-        << ", context_valid=" << (context() != nullptr && context()->isValid())
-        << ", gl_initialized=" << m_glInitialized
-        << ", gl=" << m_glVersionMajor << "." << m_glVersionMinor
-        << ", software_renderer=" << m_isSoftwareRenderer
-        << ", renderer=" << m_rendererDescription
-        << ", program_link_failed=" << m_programLinkFailed
-        << ", require_hardware_gl=" << m_requireHardwareGl << ").";
-
     if ( m_hostWidget && m_hostWidget->layout() && m_containerWidget && m_replacedView )
     {
         if ( m_placedInGrid )
@@ -730,6 +744,54 @@ void GpuDisplayWindow::restoreReplacedView()
         m_replacedView->show();
         if ( !m_placedInGrid && !m_placedInLayout ) m_replacedView->raise();
     }
+}
+
+void GpuDisplayWindow::swapToGlContainer()
+{
+    if ( m_hostWidget && m_hostWidget->layout() && m_containerWidget && m_replacedView )
+    {
+        if ( m_placedInGrid )
+        {
+            if ( QGridLayout *grid = qobject_cast<QGridLayout *>(m_hostWidget->layout()) )
+            {
+                grid->removeWidget(m_replacedView);
+                grid->addWidget(m_containerWidget, m_gridRow, m_gridCol, m_gridRowSpan, m_gridColSpan);
+            }
+        }
+        else if ( m_placedInLayout )
+        {
+            QLayoutItem *oldItem = m_hostWidget->layout()->replaceWidget(m_replacedView, m_containerWidget);
+            delete oldItem;
+        }
+    }
+    if ( m_replacedView ) m_replacedView->hide();
+    if ( m_containerWidget )
+    {
+        m_containerWidget->show();
+        if ( !m_placedInGrid && !m_placedInLayout ) m_containerWidget->raise();
+    }
+}
+
+void GpuDisplayWindow::restoreReplacedView()
+{
+    if ( m_restoredToCpuView ) return;
+    m_restoredToCpuView = true;
+    m_suspendedForZoom = false;
+    GpuDisplayWindow *expected = this;
+    g_activeWindow.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
+    const QString reason = failClosedReason();
+    qWarning().nospace()
+        << "gpu_window failing closed to CPU QGraphicsView (reason=\"" << reason << "\""
+        << ", exposed=" << isExposed()
+        << ", context_valid=" << (context() != nullptr && context()->isValid())
+        << ", gl_initialized=" << m_glInitialized
+        << ", gl=" << m_glVersionMajor << "." << m_glVersionMinor
+        << ", software_renderer=" << m_isSoftwareRenderer
+        << ", renderer=" << m_rendererDescription
+        << ", program_link_failed=" << m_programLinkFailed
+        << ", require_hardware_gl=" << m_requireHardwareGl << ").";
+
+    swapToReplacedView();
     emit cpuViewRestored(reason);
 }
 
@@ -1276,6 +1338,8 @@ GpuDisplayWindow::~GpuDisplayWindow()
         QMutexLocker lock(&g_activeMutex);
         if ( g_activeWindow.load(std::memory_order_acquire) == this )
             g_activeWindow.store(nullptr, std::memory_order_release);
+        if ( g_installedWindow.data() == this )
+            g_installedWindow.clear();
     }
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row K: a Play-start clock kick ends with the window it was
     // started for (it holds no GL resource; this only raises its stop flag, with no CUDA call)
@@ -1303,9 +1367,11 @@ void GpuDisplayWindow::setPresentedImage(const QImage &image,
     m_pendingImage = image.format() == QImage::Format_RGBA8888
         ? image.copy()
         : image.convertToFormat(QImage::Format_RGBA8888);
+    const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;
     QSize effectiveDisplaySize =
         effectiveDisplaySizeForImage(m_pendingImage.size(), displaySize);
-    if ( effectiveDisplaySize == m_pendingImage.size()
+    if ( !explicitDisplaySize
+      && effectiveDisplaySize == m_pendingImage.size()
       && previousDisplaySize.width() > 0
       && previousDisplaySize.height() > 0
       && previousDisplaySize != effectiveDisplaySize

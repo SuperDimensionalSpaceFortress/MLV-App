@@ -85,6 +85,10 @@ public:
     static bool supportsPreviewProcessingShaderIfActive(void);
     static bool previewProcessingShaderRefusedIfActive(void);
     static void setRequireHardwareGlIfActive(bool required);
+    /* Temporarily yield to the replaced QGraphicsView (GraphicsZoomView) while Zoom 100% /
+     * interactive pan-zoom is active, and resume the GL window when returning to Zoom Fit.
+     * GUI-thread only; no-op if no window is installed or it permanently failed closed. */
+    static void setSuspendedForZoom(bool suspended);
     static bool clearIfActive(void);
     static QString rendererDescription(void);
     static bool presentGpuPlaybackReconAmazePostWbTextureIfActive(
@@ -441,6 +445,8 @@ private:
     bool shouldFailClosedToCpuView(void) const;
     QString failClosedReason(void) const;
     void scheduleFailClosedToCpuView(void);
+    void swapToReplacedView(void);
+    void swapToGlContainer(void);
     void restoreReplacedView(void);
     /* LOOK-FULLSCREEN-PARITY-1: composites the cached look label over the frame just drawn. */
     void drawLookLabel(int fbw, int fbh);
@@ -499,6 +505,7 @@ private:
     bool m_programLinkFailed = false;
     bool m_restoreScheduled = false;
     bool m_restoredToCpuView = false;
+    bool m_suspendedForZoom = false;
     QPointer<QGraphicsView> m_replacedView;
     QPointer<QWidget> m_containerWidget;
     QPointer<QWidget> m_hostWidget;

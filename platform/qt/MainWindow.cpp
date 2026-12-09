@@ -7944,7 +7944,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,
                                                                       m_pGraphicsItem,
                                                                       displayImage,
-                                                                      presentationOptions ) );
+                                                                      presentationOptions,
+                                                                      QSize( sceneWidth, sceneHeight ) ) );
         prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );
         if( suppressHybridRgb16ForCapture && imagePresentedByViewport )
         {
@@ -7957,7 +7958,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         // If GPU presentation was active during prep (wrapping native source dimensions) and
         // presentImage() then failed closed back to the CPU QGraphicsView, scale displayImage
         // to the CPU QGraphicsView display geometry (zoom-to-fit at DPR / anamorphic de-squeeze)
-        // before applying zebras, S6 capture, and QPixmap::fromImage.
+        // before applying zebras, S6 capture, and QPixmap::fromImage. When zebras are enabled
+        // and clean unmarked RGB8 source pixels are available, scale from the unmarked source
+        // and apply zebras once at the final display size so zebra stripes stay crisp.
         if( useGpuImagePresentation && !cachedPixmapAvailable && !displayImage.isNull() )
         {
             const double fallbackDpr = static_cast<double>( qMax( 1, devicePixelRatioMilli ) ) / 1000.0;
@@ -7968,8 +7971,32 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             {
                 const Qt::TransformationMode fallbackMode =
                     ( transformationMode == 1 ) ? Qt::SmoothTransformation : Qt::FastTransformation;
-                displayImage = displayImage.scaled( fallbackTarget, Qt::IgnoreAspectRatio, fallbackMode );
-                displayImageOwnsData = true;
+                const size_t expectedSourceBytes =
+                    static_cast<size_t>( sourceWidth ) * static_cast<size_t>( sourceHeight ) * 3u;
+                const uint8_t *unmarkedRgb8 = nullptr;
+                if( zebrasEnabled && !useGpuShaderZebras && !fallbackZebrasApplied )
+                {
+                    if( result.scopeSourceImage.size() >= expectedSourceBytes )
+                        unmarkedRgb8 = result.scopeSourceImage.data();
+                    else if( !playbackProcessingSubsetActive && rgb8DisplaySource )
+                        unmarkedRgb8 = rgb8DisplaySource;
+                }
+                if( unmarkedRgb8 )
+                {
+                    displayImage = playbackWrapRgb8Image( const_cast<uint8_t *>( unmarkedRgb8 ),
+                                                          sourceWidth,
+                                                          sourceHeight )
+                                       .scaled( fallbackTarget, Qt::IgnoreAspectRatio, fallbackMode );
+                    displayImageOwnsData = true;
+                    underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
+                    fallbackZebrasApplied = true;
+                }
+                else
+                {
+                    displayImage = displayImage.scaled( fallbackTarget, Qt::IgnoreAspectRatio, fallbackMode );
+                    displayImageOwnsData = true;
+                    if( zebrasEnabled && !useGpuShaderZebras ) fallbackZebrasApplied = true;
+                }
             }
         }
         if( useGpuImagePresentation && useGpuShaderZebras && zebrasEnabled && !fallbackZebrasApplied )
@@ -26381,6 +26408,7 @@ void MainWindow::on_actionZoomFit_triggered(bool on)
     }
     else
     {
+        GpuDisplayWindow::setSuspendedForZoom( false );
         ui->graphicsView->resetZoom();
         ui->graphicsView->setZoomEnabled( false );
         ui->actionZoomFit->setChecked( true );
@@ -26393,6 +26421,7 @@ void MainWindow::on_actionZoomFit_triggered(bool on)
 void MainWindow::on_actionZoom100_triggered()
 {
     ui->actionZoomFit->setChecked( false );
+    GpuDisplayWindow::setSuspendedForZoom( true );
     if( !m_fileLoaded )
     {
         return;
