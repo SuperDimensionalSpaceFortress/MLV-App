@@ -102,10 +102,10 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     QHBoxLayout *gpuRow = new QHBoxLayout();
     m_gpu = new QCheckBox( tr( "Use GPU for Dual ISO (CUDA)" ), body );
     m_verifyGpu = new QPushButton( tr( "Verify GPU export" ), body );
-    m_verifyGpu->setToolTip( tr( "Exports the selected CinemaDNG job once on the CPU and once on the GPU, in a scratch "
-                                 "folder under its destination, and compares every file byte for byte. The GPU option "
-                                 "unlocks only if they are identical, and only for this MLV App build, CUDA backend, "
-                                 "GPU and driver." ) );
+    m_verifyGpu->setToolTip( tr( "Exports the selected CinemaDNG job once on the CPU and once on the GPU, in a local "
+                                 "scratch folder (.mlvapp-gpu-proof), and compares every file byte for byte. The GPU "
+                                 "option unlocks only if they are identical, and only for this MLV App build, CUDA "
+                                 "backend, GPU and driver." ) );
     m_gpuStatus = new QLabel( body );
     m_gpuStatus->setWordWrap( true );
     gpuRow->addWidget( m_gpu );
@@ -230,6 +230,12 @@ void BatchPanel::updateGpuGate()
     m_verifyGpu->setText( cancelling ? tr( "Cancelling..." )
                                      : ( verifying ? tr( "Cancel verification" ) : tr( "Verify GPU export" ) ) );
     if( verifying ) return; /* the manager's status line is showing progress */
+    const QString lastErr = m_manager->lastGpuVerificationError();
+    if( !lastErr.isEmpty() )
+    {
+        m_gpuStatus->setText( lastErr );
+        return;
+    }
     GpuExportProof proof;
     if( allowed && m_manager->latestGpuProof( &proof ) )
         m_gpuStatus->setText( tr( "GPU verified %1: %2 files identical to the CPU export (%3 frames from the GPU)." )

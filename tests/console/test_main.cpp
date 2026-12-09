@@ -66,8 +66,10 @@ static int run_batch_sleeper()
     if (mode == "env_exit" || mode == "env_hold") {
         const QByteArray gpu = qgetenv("MLVAPP_GPU_EXPORT");
         const QByteArray trusted = qgetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+        const QByteArray cvd = qgetenv("CUDA_VISIBLE_DEVICES");
         std::cout << "{\"event\":\"test_env\",\"gpuExport\":\"" << gpu.toStdString()
-                  << "\",\"gpuTrusted\":\"" << trusted.toStdString() << "\"}" << std::endl;
+                  << "\",\"gpuTrusted\":\"" << trusted.toStdString()
+                  << "\",\"cudaVisible\":\"" << cvd.toStdString() << "\"}" << std::endl;
         if (mode == "env_exit") {
             return 0;
         }

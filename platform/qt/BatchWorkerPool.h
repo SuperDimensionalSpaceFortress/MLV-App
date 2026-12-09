@@ -41,25 +41,32 @@ public:
      * MLVAPP_GPU_EXPORT_TRUSTED=1; without it both are removed, so a CPU job (and a GPU proof's CPU reference)
      * never inherits them from the shell that started the app. When pinnedReconDllPath is given and gpuExport is
      * true, MLVAPP_GPU_EXPORT_DLL is pinned to that exact resolved DLL path so the child loads the exact DLL
-     * GpuExportProof hashed; otherwise, when appPath is given, relative DLL overrides are normalized against
-     * appPath's directory. Other CLI switches (such as MLVAPP_CDNG_EXPORT_ASYNC_WRITER) pass through unchanged. */
+     * GpuExportProof hashed; when pinnedGpuUuid is given and gpuExport is true, CUDA_VISIBLE_DEVICES is pinned
+     * to that GPU UUID (which CUDA honors regardless of CUDA_DEVICE_ORDER). Other CLI switches (such as
+     * MLVAPP_CDNG_EXPORT_ASYNC_WRITER) pass through unchanged. */
     static QProcessEnvironment childEnvironment( const QProcessEnvironment &base, bool gpuExport,
                                                  const QString &appPath = QString(),
-                                                 const QString &pinnedReconDllPath = QString() );
+                                                 const QString &pinnedReconDllPath = QString(),
+                                                 const QString &pinnedGpuUuid = QString() );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
      * IN-APP-BATCH-GPU-EXPORT-GATE-1: at most one GPU child runs at a time. */
     bool start( const QString &jobId, const QString &jobFile, QString *error )
     {
-        return start( jobId, jobFile, false, QString(), error );
+        return start( jobId, jobFile, false, QString(), QString(), error );
     }
     bool start( const QString &jobId, const QString &jobFile, bool gpuExport, QString *error )
     {
-        return start( jobId, jobFile, gpuExport, QString(), error );
+        return start( jobId, jobFile, gpuExport, QString(), QString(), error );
     }
     bool start( const QString &jobId, const QString &jobFile, bool gpuExport,
-                const QString &pinnedReconDllPath, QString *error );
+                const QString &pinnedReconDllPath, QString *error )
+    {
+        return start( jobId, jobFile, gpuExport, pinnedReconDllPath, QString(), error );
+    }
+    bool start( const QString &jobId, const QString &jobFile, bool gpuExport,
+                const QString &pinnedReconDllPath, const QString &pinnedGpuUuid, QString *error );
     /* Kill the job's child and everything it started. jobFinished follows with stopped = true once all of it is gone
      * (r6, adversary b5b3d699 A3); until then the job still holds its slot. */
     void stop( const QString &jobId );

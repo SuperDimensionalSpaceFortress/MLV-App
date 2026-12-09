@@ -9,16 +9,16 @@
  *
  * A proof is one verification run: the same job exported twice, once with the GPU switches removed
  * from the child's environment (the reference) and once with them set, then every output file compared
- * byte for byte (refusing any symlink, NTFS junction or reparse point at any ancestor or leaf). It
- * passes only when both runs succeeded, every file matches, nothing is missing or extra on either side,
- * expected clips match the received CPU and GPU clip receipts 1-to-1 with CPU frames == GPU frames,
- * actual CinemaDNG (.dng) files reconcile exactly with per-clip and total exported frames, and the GPU
- * really produced frames (a run where the backend never loaded proves nothing).
+ * byte for byte (refusing any symlink, NTFS junction or reparse point at any ancestor or leaf, verified
+ * against the opened file handle on Windows). It passes only when both runs succeeded, every file matches,
+ * nothing is missing or extra on either side, expected clips match all three receipts (CPU done, GPU done,
+ * GPU telemetry) 1-to-1 with CPU frames == GPU done frames == GPU telemetry frames, actual CinemaDNG (.dng)
+ * files reconcile exactly with per-clip and total exported frames, and the GPU really produced frames.
  *
  * A proof is bound to what produced it: the MLVApp executable, the CUDA backend DLL (both by 64-char
- * lowercase SHA-256 hex), the GPU model, driver version, and effective CUDA_VISIBLE_DEVICES selector.
- * Change any of them and the proof no longer counts, so the option locks again until the new combination
- * is verified. The latest verification is the only one kept, so a failed one locks the option too.
+ * lowercase SHA-256 hex), the GPU UUID, GPU model, driver version, CUDA_VISIBLE_DEVICES, and
+ * CUDA_DEVICE_ORDER. Verified GPU workers are pinned to CUDA_VISIBLE_DEVICES=<gpuUuid> and
+ * MLVAPP_GPU_EXPORT_DLL=<canonicalDllPath>. Change any of them and the proof no longer counts.
  *
  * Trust boundary: gpu-export-proof.json is an accidental-mismatch / staleness gate stored in the
  * user-owned batch directory (the same trust boundary as QSettings and MLVAPP_GPU_EXPORT_TRUSTED), while
@@ -41,11 +41,13 @@ struct GpuExportIdentity
     QString appSha256;
     QString reconDllPath;
     QString reconDllSha256;
+    QString gpuUuid;            /* NVIDIA GPU UUID (e.g. GPU-...) used to pin worker device selection */
     QString gpuName;
     QString driverVersion;
     QString cudaVisibleDevices; /* empty when CUDA_VISIBLE_DEVICES is unset; trimmed value when set */
+    QString cudaDeviceOrder;    /* empty when CUDA_DEVICE_ORDER is unset; trimmed value when set */
 
-    /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, non-empty GPU name & driver). */
+    /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, non-empty GPU UUID/name/driver). */
     bool complete() const;
     bool operator==( const GpuExportIdentity &other ) const;
     bool operator!=( const GpuExportIdentity &other ) const { return !( *this == other ); }
@@ -54,10 +56,14 @@ struct GpuExportIdentity
 struct GpuExportProofClip
 {
     QString clip;
-    qint64 cpuFrames = 0;  /* frames the CPU reference run exported for this clip */
-    qint64 frames = 0;     /* frames the GPU run exported for this clip */
-    qint64 gpuFrames = 0;  /* of those, frames whose reconstruction came from the trusted GPU path */
-    qint64 dngFiles = 0;   /* actual .dng files compared for this clip */
+    qint64 cpuFrames = 0;          /* frames the CPU reference run exported for this clip */
+    qint64 frames = 0;             /* frames the GPU run's DONE event reported exported */
+    qint64 gpuTelemetryFrames = 0; /* frames the GPU run's GPU_EXPORT telemetry event reported */
+    qint64 gpuFrames = 0;          /* of those, frames whose reconstruction came from the trusted GPU path */
+    qint64 dngFiles = 0;           /* actual .dng files compared for this clip */
+    bool hasCpuDone = false;
+    bool hasGpuDone = false;
+    bool hasGpuTelemetry = false;
 };
 
 struct GpuExportProof
@@ -78,13 +84,8 @@ struct GpuExportProof
     qint64 mismatchedCount = 0;
     qint64 missingInGpuCount = 0;
     qint64 extraInGpuCount = 0;
-    QString comparisonError;    /* non-empty when compareTrees refused a link/reparse point, cancelled, or failed */
+    QString comparisonError;    /* non-empty when receipts failed, compareTrees refused a link, cancelled, or failed */
     QList<GpuExportProofClip> clips;
-
-    /* Run-local receipt tracking (not persisted). */
-    QSet<QString> cpuDoneClips;
-    QSet<QString> gpuDoneClips;
-    QSet<QString> gpuTelemetryClips;
 
     qint64 framesTotal() const;
     qint64 gpuFramesTotal() const;
@@ -101,7 +102,7 @@ struct GpuExportProof
 
     /* Compare two output trees file by file (relative paths, raw bytes) into this proof's counters.
      * Refuses any symlink, NTFS junction or reparse point at any ancestor or leaf in either tree.
-     * When cancelFlag is non-null and becomes true, aborts promptly and returns false. */
+     * Preserves any pre-existing receipt/comparison error. Aborts promptly when cancelFlag becomes true. */
     bool compareTrees( const QString &cpuRoot, const QString &gpuRoot, QString *error,
                        const std::atomic<bool> *cancelFlag = nullptr );
     /* Fold one --progress-json event of the CPU reference run ("done") into clips. */
@@ -123,17 +124,19 @@ bool hasLinkedAncestorOrSelf( const QString &path );
  * "-1"/"NoDevFiles"/invalid -> false (fail closed). */
 bool resolveCudaVisibleDevice( bool isSet, const QString &rawValue,
                                QString *firstDeviceOut, QString *normalizedSelectorOut );
-/* Name and driver of the first GPU in `nvidia-smi --query-gpu=name,driver_version --format=csv,noheader`. */
-bool parseNvidiaSmi( const QByteArray &output, QString *name, QString *driver );
+/* UUID, name and driver of the first GPU in
+ * `nvidia-smi --query-gpu=uuid,name,driver_version --format=csv,noheader`. */
+bool parseNvidiaSmi( const QByteArray &output, QString *uuid, QString *name, QString *driver );
 /* The backend DLL a child export loads: MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL, else
  * igpu_recon_cuda.dll next to the executable (the loader's own order, llrawproc.c).
  * Relative override paths resolve against the executable's directory (matching BatchWorkerPool's child CWD). */
 QString reconDllPath( const QString &appPath );
 QString fileSha256( const QString &path );
-/* Query GPU name and driver via nvidia-smi (CREATE_NO_WINDOW on Windows), passing `-i <deviceSelector>`
+/* Query GPU UUID, name and driver via nvidia-smi (CREATE_NO_WINDOW on Windows), passing `-i <deviceSelector>`
  * when deviceSelector is non-empty. */
-bool queryNvidiaSmi( QString *gpuName, QString *driverVersion, const QString &deviceSelector = QString() );
-/* The identity of this machine and build (respecting CUDA_VISIBLE_DEVICES). Runs nvidia-smi. */
+bool queryNvidiaSmi( QString *gpuUuid, QString *gpuName, QString *driverVersion,
+                     const QString &deviceSelector = QString() );
+/* The identity of this machine and build (respecting CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER). */
 GpuExportIdentity currentIdentity( const QString &appPath );
 
 } // namespace gpu_export_proof

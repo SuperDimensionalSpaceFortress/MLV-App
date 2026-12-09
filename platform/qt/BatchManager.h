@@ -92,17 +92,23 @@ public:
     /* Test hooks: inject either a full fixed identity or just the nvidia-smi (gpuName, driverVersion)
      * pair while still hashing the real executable and CUDA backend DLL on disk. */
     void setGpuIdentityForTest( const GpuExportIdentity &identity );
-    void setGpuHardwareProbeForTest( const QString &gpuName, const QString &driverVersion );
+    void setGpuHardwareProbeForTest( const QString &gpuName, const QString &driverVersion,
+                                     const QString &gpuUuid = QStringLiteral("GPU-00000000-0000-0000-0000-000000000001") );
     /* True only while the latest proof passed for exactly gpuIdentity(); *why says what is missing. */
     bool gpuExportAllowed( QString *why = nullptr, bool forceHardwareProbe = false );
     /* The latest proof (passed or not), if one was recorded. */
     bool latestGpuProof( GpuExportProof *out );
-    /* Export the job once on the CPU and once on the GPU into a scratch folder, compare, record the proof.
+    /* Non-empty when the most recent completed verification failed or could not save its proof. */
+    QString lastGpuVerificationError() const { return m_lastVerifyError; }
+    /* Export the job once on the CPU and once on the GPU into a local scratch folder, compare, record the proof.
      * Needs the queue idle. */
     bool verifyGpuExport( const QString &jobId, QString *error );
     void cancelGpuVerification();
     bool gpuVerificationRunning() const { return m_proofRun.active; }
-    bool gpuVerificationCancelling() const { return m_proofRun.active && m_verifyCancelled.load( std::memory_order_acquire ); }
+    bool gpuVerificationCancelling() const
+    {
+        return m_proofRun.active && m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire );
+    }
 
     static constexpr const char *kProofCpuId = "gpu-proof-cpu";
     static constexpr const char *kProofGpuId = "gpu-proof-gpu";
@@ -135,11 +141,12 @@ private:
         bool comparing = false;
         QString base;
         QString root;
+        void *runDirPinHandle = nullptr; /* Windows HANDLE pinning exclusive run dir against delete/rename */
+        QString runDirFinalPath;         /* canonical final path captured when runDirPinHandle was opened */
         QueuedJob cpuJob;
         QueuedJob gpuJob;
         GpuExportProof proof;
         QThread *compareThread = nullptr;
-        GpuExportProof *compareWork = nullptr;
     };
 
     void schedule();
@@ -185,7 +192,10 @@ private:
     bool m_gpuHardwareOverriddenForTest = false;
     QString m_testGpuName;
     QString m_testDriverVersion;
-    std::atomic<bool> m_verifyCancelled{ false };
+    QString m_testGpuUuid;
+    std::shared_ptr<std::atomic<bool>> m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
+    QString m_lastVerifyError;
+    bool m_lastVerifySaveFailed = false;
     ProofRun m_proofRun;
 };
 
