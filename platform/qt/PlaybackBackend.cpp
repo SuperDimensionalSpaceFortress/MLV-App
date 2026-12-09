@@ -419,6 +419,29 @@ const Probe &sessionProbe()
     return session().probe;
 }
 
+void noteOpenGlDisplayFallbackToCpu( const QString &reason )
+{
+    Session &s = session();
+    if( !s.decision.managed || s.decision.effective != Backend::OpenGl ) return;
+    QString cleanReason = reason.trimmed();
+    if( cleanReason.isEmpty() ) cleanReason = QStringLiteral( "OpenGL unavailable" );
+    s.decision.effective = Backend::Cpu;
+    s.decision.applyOpenGlBackendEnv = false;
+    s.decision.fellBack = true;
+    s.decision.label = QStringLiteral( "CPU (OpenGL: " ) + cleanReason + QStringLiteral( ")" );
+    s.decision.reason = QStringLiteral( "opengl display failed closed: " ) + cleanReason;
+    if( s.start.managed && s.start.effective == Backend::OpenGl )
+    {
+        s.start = s.decision;
+    }
+    QString logReason = cleanReason;
+    logReason.replace( QLatin1Char( '"' ), QLatin1Char( '\'' ) );
+    logReason.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );
+    logReason.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
+    qWarning().noquote() << QStringLiteral( "playback_backend opengl_fallback effective=cpu reason=\"" )
+                         + logReason + QStringLiteral( "\"" );
+}
+
 // r11 (Grok G4 on ac39795e): llrawproc answers its UNKNOWN value at once while wedged (no wait on the backend mutex)
 QString reconRetainedOutstandingText()
 {

@@ -665,10 +665,48 @@ bool GpuDisplayWindow::shouldFailClosedToCpuView() const
         m_requireHardwareGl);
 }
 
+QString GpuDisplayWindow::failClosedReason() const
+{
+    const QOpenGLContext *glContext = context();
+    if ( !glContext || !glContext->isValid() ) return QStringLiteral("OpenGL context unavailable");
+    if ( m_programLinkFailed ) return QStringLiteral("OpenGL shader failed");
+    if ( m_glInitialized && m_isSoftwareRenderer ) return QStringLiteral("software OpenGL renderer");
+    if ( m_glInitialized && (m_glVersionMajor < 3 || (m_glVersionMajor == 3 && m_glVersionMinor < 3)) )
+        return QStringLiteral("OpenGL < 3.3");
+    return QStringLiteral("OpenGL unavailable");
+}
+
+void GpuDisplayWindow::scheduleFailClosedToCpuView()
+{
+    if ( m_restoreScheduled || m_restoredToCpuView ) return;
+    m_restoreScheduled = true;
+    {
+        QMutexLocker lock(&g_activeMutex);
+        if ( g_activeWindow.load(std::memory_order_acquire) == this )
+        {
+            g_activeWindow.store(nullptr, std::memory_order_release);
+        }
+    }
+    QMetaObject::invokeMethod(this, [this]() {
+        restoreReplacedView();
+    }, Qt::QueuedConnection);
+}
+
 void GpuDisplayWindow::restoreReplacedView()
 {
+    if ( m_restoredToCpuView ) return;
+    m_restoredToCpuView = true;
+    {
+        QMutexLocker lock(&g_activeMutex);
+        if ( g_activeWindow.load(std::memory_order_acquire) == this )
+        {
+            g_activeWindow.store(nullptr, std::memory_order_release);
+        }
+    }
+    const QString reason = failClosedReason();
     qWarning().nospace()
-        << "gpu_window failing closed to CPU QGraphicsView (exposed=" << isExposed()
+        << "gpu_window failing closed to CPU QGraphicsView (reason=\"" << reason << "\""
+        << ", exposed=" << isExposed()
         << ", context_valid=" << (context() != nullptr && context()->isValid())
         << ", gl_initialized=" << m_glInitialized
         << ", gl=" << m_glVersionMajor << "." << m_glVersionMinor
@@ -699,6 +737,7 @@ void GpuDisplayWindow::restoreReplacedView()
         m_replacedView->show();
         if ( !m_placedInGrid && !m_placedInLayout ) m_replacedView->raise();
     }
+    emit cpuViewRestored(reason);
 }
 
 bool GpuDisplayWindow::supportsPreviewProcessingShaderIfActive()
@@ -2516,6 +2555,15 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
     return presentedSerialIfActive(presentedSerial);
 }
 
+void GpuDisplayWindow::exposeEvent(QExposeEvent *event)
+{
+    QOpenGLWindow::exposeEvent(event);
+    if ( shouldFailClosedToCpuView() )
+    {
+        scheduleFailClosedToCpuView();
+    }
+}
+
 void GpuDisplayWindow::initializeGL()
 {
     initializeOpenGLFunctions();
@@ -2550,6 +2598,10 @@ void GpuDisplayWindow::initializeGL()
         m_glInitialized = true;
         m_previewProcessingShaderRefused = !playback_backend::openGlDisplayShaderEligible(
             m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0, true);
+        if ( shouldFailClosedToCpuView() )
+        {
+            scheduleFailClosedToCpuView();
+        }
     }
 
     if ( m_loggedContext ) return;
@@ -2590,6 +2642,10 @@ void GpuDisplayWindow::ensureProgram()
         delete m_program;
         m_program = nullptr;
         m_programLinkFailed = true;
+        if ( shouldFailClosedToCpuView() )
+        {
+            scheduleFailClosedToCpuView();
+        }
     }
     else
     {

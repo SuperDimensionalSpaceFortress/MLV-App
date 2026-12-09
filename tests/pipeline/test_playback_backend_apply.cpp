@@ -3183,3 +3183,28 @@ TEST(PlaybackBackendApply, AutoSelectsOpenGlWhenCudaIsUnavailableAndHardwareOpen
         assertBackendRows(true);
     }
 }
+
+TEST(PlaybackBackendApply, NoteOpenGlDisplayFallbackToCpuUpdatesSessionDecisionAndLabel)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+        if (reason) reason->clear();
+        return playback_backend::Probe::OpenGl::Usable;
+    });
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::OpenGl),
+              static_cast<int>(playback_backend::sessionDecision().effective));
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL (Auto)"), labelNow());
+
+    playback_backend::noteOpenGlDisplayFallbackToCpu(QStringLiteral("OpenGL context unavailable"));
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::Cpu),
+              static_cast<int>(playback_backend::sessionDecision().effective));
+    ASSERT_TRUE(playback_backend::sessionDecision().fellBack);
+    ASSERT_FALSE(playback_backend::sessionDecision().applyOpenGlBackendEnv);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: OpenGL context unavailable)"), labelNow());
+
+    // Calling again after already fallen back to CPU is a no-op.
+    playback_backend::noteOpenGlDisplayFallbackToCpu(QStringLiteral("ignored"));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: OpenGL context unavailable)"), labelNow());
+}

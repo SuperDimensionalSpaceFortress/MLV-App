@@ -937,6 +937,24 @@ TEST(PlaybackBackendPolicy, GpuWindowMustRestoreCpuViewCoversContextValiditySoft
     ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 2, 1, false, false, false));
 }
 
+TEST(PlaybackBackendPolicy, CpuFallbackDisplayTargetSizeMatchesZoomFitAnamorphicAndNativeGeometry)
+{
+    auto assertSize = [](int w, int h, const QSize &actual) {
+        ASSERT_EQ(w, actual.width());
+        ASSERT_EQ(h, actual.height());
+    };
+    // Zoom-to-fit scales to sceneWidth x sceneHeight * DPR.
+    assertSize(1920, 1080, playback_backend::cpuFallbackDisplayTargetSize(3840, 2160, 1280, 720, true, 1.5, 1.0, 1.0));
+    assertSize(1280, 720, playback_backend::cpuFallbackDisplayTargetSize(3840, 2160, 1280, 720, true, 1.0, 2.0, 1.0));
+    // Non-zoom-fit with anamorphic stretch scales to de-squeezed sceneWidth x sceneHeight.
+    assertSize(2880, 1080, playback_backend::cpuFallbackDisplayTargetSize(1440, 1080, 2880, 1080, false, 1.0, 2.0, 1.0));
+    assertSize(1920, 1440, playback_backend::cpuFallbackDisplayTargetSize(1920, 1080, 1920, 1440, false, 2.0, 1.0, 1.333));
+    // Non-zoom-fit with 1:1 stretch keeps native source dimensions.
+    assertSize(1920, 1080, playback_backend::cpuFallbackDisplayTargetSize(1920, 1080, 960, 540, false, 1.0, 1.0, 1.0));
+    // Invalid source dimensions return empty size.
+    ASSERT_FALSE(playback_backend::cpuFallbackDisplayTargetSize(0, 1080, 1280, 720, true, 1.0, 1.0, 1.0).isValid());
+}
+
 TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
 {
     const QString cf = readRepoFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
@@ -947,6 +965,7 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     ASSERT_TRUE(pb.contains(QStringLiteral("if( openGlProbeNeeded( setting, overrides, probe ) ) observeOpenGl( &probe );")));
     ASSERT_TRUE(pb.contains(QStringLiteral("CrashForensics::applyOpenGlPlaybackBackendEnvironment(true)")));
     ASSERT_TRUE(pb.contains(QStringLiteral("CrashForensics::applyOpenGlPlaybackBackendEnvironment( true )")));
+    ASSERT_TRUE(pb.contains(QStringLiteral("void noteOpenGlDisplayFallbackToCpu( const QString &reason )")));
 
     const QString vp = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
     ASSERT_TRUE(vp.contains(QStringLiteral("if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )")));
@@ -960,11 +979,17 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     ASSERT_TRUE(win.contains(QStringLiteral("playback_backend::openGlDisplayShaderRefusalReason(")));
     ASSERT_TRUE(win.contains(QStringLiteral("gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing)")));
     ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::shouldFailClosedToCpuView() const")));
+    ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::scheduleFailClosedToCpuView()")));
+    ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::exposeEvent(QExposeEvent *event)")));
     ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::restoreReplacedView()")));
+    ASSERT_TRUE(win.contains(QStringLiteral("emit cpuViewRestored(reason);")));
     ASSERT_TRUE(win.contains(QStringLiteral("playback_backend::gpuWindowMustRestoreCpuView(")));
 
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::canSkipCpuPrepForOpenGlRgb16Display(")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::cpuFallbackDisplayTargetSize(")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::noteOpenGlDisplayFallbackToCpu( reason );")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("&GpuDisplayWindow::cpuViewRestored")));
     ASSERT_TRUE(mw.contains(QStringLiteral("task.openGlRgb16ShaderEligible")));
     ASSERT_TRUE(mw.contains(QStringLiteral("suppressHybridRgb16ForCapture")));
     ASSERT_TRUE(mw.contains(QStringLiteral("captureS6DisplayImageIfRequested();")));

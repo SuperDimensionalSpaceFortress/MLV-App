@@ -18,9 +18,11 @@
 #include <QByteArray>
 #include <QMetaType>
 #include <QSettings>
+#include <QSize>
 #include <QString>
 #include <QVariant>
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 
@@ -579,6 +581,32 @@ inline bool gpuWindowMustRestoreCpuView( bool exposed,
         if( glMajor < 3 || ( glMajor == 3 && glMinor < 3 ) ) return true;
     }
     return false;
+}
+
+/*! \brief Target pixel dimensions for synchronous RGB16->RGB8 fallback when presenting onto the CPU QGraphicsView.
+ *  Matches MainWindow's normal CPU display geometry (zoom-to-fit at DPR, or anamorphic de-squeeze to sceneWidth x sceneHeight,
+ *  or native sourceWidth x sourceHeight when 1:1 unstretched). */
+inline QSize cpuFallbackDisplayTargetSize( int sourceWidth,
+                                           int sourceHeight,
+                                           int sceneWidth,
+                                           int sceneHeight,
+                                           bool zoomFitEnabled,
+                                           double devicePixelRatio,
+                                           double stretchX,
+                                           double stretchY )
+{
+    if( sourceWidth <= 0 || sourceHeight <= 0 ) return QSize();
+    if( zoomFitEnabled && sceneWidth > 0 && sceneHeight > 0 )
+    {
+        const double dpr = devicePixelRatio > 0.0 ? devicePixelRatio : 1.0;
+        return QSize( std::max( 1, qRound( sceneWidth * dpr ) ),
+                      std::max( 1, qRound( sceneHeight * dpr ) ) );
+    }
+    if( ( stretchX != 1.0 || stretchY != 1.0 ) && sceneWidth > 0 && sceneHeight > 0 )
+    {
+        return QSize( sceneWidth, sceneHeight );
+    }
+    return QSize( sourceWidth, sourceHeight );
 }
 
 } // namespace playback_backend

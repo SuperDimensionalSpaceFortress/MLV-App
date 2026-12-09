@@ -7763,9 +7763,26 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                               sourceHeight,
                                               sourceWidth * 3 ).copy();
         displayImageOwnsData = true;
+        const bool fallbackTargetsCpuGraphicsView =
+            !GpuDisplayWindow::isActive() && !GpuDisplayViewport::isInstalledOn( ui->graphicsView );
+        if( fallbackTargetsCpuGraphicsView )
+        {
+            const double fallbackDpr = static_cast<double>( qMax( 1, devicePixelRatioMilli ) ) / 1000.0;
+            const QSize fallbackTarget = playback_backend::cpuFallbackDisplayTargetSize(
+                sourceWidth, sourceHeight, sceneWidth, sceneHeight,
+                zoomFitEnabled, fallbackDpr, task.stretchX, task.stretchY );
+            if( fallbackTarget.isValid() && fallbackTarget != displayImage.size() )
+            {
+                const Qt::TransformationMode fallbackMode =
+                    ( transformationMode == 1 ) ? Qt::SmoothTransformation : Qt::FastTransformation;
+                displayImage = displayImage.scaled( fallbackTarget, Qt::IgnoreAspectRatio, fallbackMode );
+            }
+        }
         if( zebrasEnabled )
         {
-            if( GpuDisplayWindow::isActive() || !( useGpuImagePresentation && useGpuShaderZebras ) )
+            if( fallbackTargetsCpuGraphicsView
+             || GpuDisplayWindow::isActive()
+             || !( useGpuImagePresentation && useGpuShaderZebras ) )
             {
                 underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
                 fallbackZebrasApplied = true;
@@ -14988,6 +15005,20 @@ void MainWindow::initGui( void )
         GpuDisplayWindow::installInPreview( ui->graphicsView );
         if ( openGlHybridDisplaySessionActive() )
             GpuDisplayWindow::setRequireHardwareGlIfActive( true );
+        if ( GpuDisplayWindow *glWin = qobject_cast<GpuDisplayWindow *>( GpuDisplayWindow::activeWindow() ) )
+        {
+            connect( glWin, &GpuDisplayWindow::cpuViewRestored, this, [this]( const QString &reason ) {
+                if ( openGlHybridDisplaySessionActive() )
+                {
+                    playback_backend::noteOpenGlDisplayFallbackToCpu( reason );
+                    updatePlaybackInfoLabel();
+                }
+                if ( m_fileLoaded && !ui->actionPlay->isChecked() )
+                {
+                    drawFrame();
+                }
+            } );
+        }
     }
     updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: the corner route (GPU window or CPU viewport) is known now
     connect( ui->graphicsView, SIGNAL( customContextMenuRequested(QPoint) ), this, SLOT( pictureCustomContextMenuRequested(QPoint) ) );

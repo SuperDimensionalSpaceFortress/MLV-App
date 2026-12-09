@@ -322,11 +322,17 @@ public:
                                           QString *reason);
 
 protected:
+    void exposeEvent(QExposeEvent *event) override;
     void initializeGL() override;
     void paintGL() override;
     /* PLAYBACK-PRESENT-TAIL-TIMING-1: runs only in Qt's own paint cycle (swap path 1), never for a direct paintGL()
      * call; stamps the path-1 paint start for noteQtPaintSwap(). */
     void paintUnderGL() override;
+
+signals:
+    /* Emitted on the GUI thread when this window fails closed and restores the replaced QGraphicsView
+     * so MainWindow can update its backend status label and re-present any paused frame immediately. */
+    void cpuViewRestored(const QString &reason);
 
 private:
     friend class GuiSmokeTest; // Exercise real context-loss teardown/rebuild without requiring the OS to recreate the platform window.
@@ -433,6 +439,8 @@ private:
      * round 2). */
     void cleanupGLResources(void);
     bool shouldFailClosedToCpuView(void) const;
+    QString failClosedReason(void) const;
+    void scheduleFailClosedToCpuView(void);
     void restoreReplacedView(void);
     /* LOOK-FULLSCREEN-PARITY-1: composites the cached look label over the frame just drawn. */
     void drawLookLabel(int fbw, int fbh);
@@ -489,6 +497,8 @@ private:
     bool m_loggedPreviewProcessingRefusal = false;
     bool m_requireHardwareGl = false;
     bool m_programLinkFailed = false;
+    bool m_restoreScheduled = false;
+    bool m_restoredToCpuView = false;
     QPointer<QGraphicsView> m_replacedView;
     QPointer<QWidget> m_containerWidget;
     QPointer<QWidget> m_hostWidget;
