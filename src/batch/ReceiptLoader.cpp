@@ -701,6 +701,11 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setLookAssistBaselineRawWhite( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistBaselineChromaSmooth" ) )
+        {
+            receipt->setLookAssistBaselineChromaSmooth( Rxml->readElementText().toInt() );
+            Rxml->readNext();
+        }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistBaselineStretchX" ) )
         {
             receipt->setLookAssistBaselineStretchX( Rxml->readElementText().toDouble() );

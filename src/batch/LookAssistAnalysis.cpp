@@ -2929,7 +2929,13 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                                                        shownBlueAmberAxis,
                                                        input.allowGreenCastEscalation,
                                                        input.flavor );
-        if( decision.warning == QStringLiteral("none")
+        const bool warningFailsClosed = lookAssistColorCastShouldFailClosed(
+            decision.warning,
+            input.postStatsValid ? input.postStats.greenArtifactRatio : 0.0,
+            input.postStatsValid ? input.postStats.greenArtifactMeanAxis : 0.0,
+            decision.visibleGreenAxis,
+            input.postStatsValid );
+        if( !warningFailsClosed
          && lookAssistProcessedFloorLiftedAwbRisk( input.floorLiftedNight,
                                                    input.useProcessedColorStats,
                                                    input.autoWhiteBalanceValid,

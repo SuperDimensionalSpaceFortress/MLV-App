@@ -1863,3 +1863,38 @@ TEST(ReceiptLoader, LoadsDualIsoPreviewReceiptMode)
     ASSERT_EQ(0, receipt.dualIsoAliasMap());
     ASSERT_EQ(0, receipt.dualIsoFrBlending());
 }
+
+TEST(ReceiptLoader, LoadsLookAssistBaselineChromaSmooth)
+{
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE(tmpDir.isValid());
+    const QString path = tmpDir.filePath(QStringLiteral("baseline_chroma_smooth.marxml"));
+
+    for (int expectedCs : { 0, 1, 2, 3 })
+    {
+        QFile f(path);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        const QByteArray xml = QStringLiteral(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<mlv_files>\n"
+            "  <receipt>\n"
+            "    <exposure>10</exposure>\n"
+            "    <lookAssistEnabled>1</lookAssistEnabled>\n"
+            "    <lookAssistBaselineValid>1</lookAssistBaselineValid>\n"
+            "    <lookAssistBaselineRawBlack>2048</lookAssistBaselineRawBlack>\n"
+            "    <lookAssistBaselineRawWhite>15000</lookAssistBaselineRawWhite>\n"
+            "    <lookAssistBaselineChromaSmooth>%1</lookAssistBaselineChromaSmooth>\n"
+            "  </receipt>\n"
+            "</mlv_files>\n").arg(expectedCs).toUtf8();
+        ASSERT_EQ(xml.size(), f.write(xml));
+        f.close();
+
+        ReceiptSettings receipt;
+        receipt.setLookAssistBaselineChromaSmooth(99);
+        QString error_message;
+        ASSERT_TRUE(ReceiptLoader::loadFromFile(path, &receipt, &error_message));
+        ASSERT_EQ(expectedCs, receipt.lookAssistBaselineChromaSmooth());
+        ASSERT_EQ(2048, receipt.lookAssistBaselineRawBlack());
+        ASSERT_EQ(15000, receipt.lookAssistBaselineRawWhite());
+    }
+}

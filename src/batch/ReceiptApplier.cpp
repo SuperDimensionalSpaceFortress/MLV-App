@@ -1345,6 +1345,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         stats = windowLitStats;
         scene = windowLitScene;
         preset = windowLitPreset;
+        lookAssistApplyFlavorDeltas( &preset, scene, flavor );
     }
     lookAssistTraceSurfaceSearch( &decisionTrace, windowLit );
     if( windowLit.candidate )
@@ -1539,7 +1540,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                     m.warning = lookAssistColorCastWarning(
                         true, rungStats, m.visibleGreenAxis, finalTemperature, 0.0,
                         safetyInput.allowGreenCastEscalation, flavor );
-                    if( m.warning == QStringLiteral("none")
+                    if( !lookAssistColorCastShouldFailClosed(
+                            m.warning, rungStats.greenArtifactRatio, rungStats.greenArtifactMeanAxis,
+                            m.visibleGreenAxis, true )
                      && lookAssistProcessedFloorLiftedAwbRisk( floorLiftedNight, useProcessedColorStats,
                                                                autoWhiteBalanceValid, baseTemperature, baseTint,
                                                                finalTemperature, finalTint, false, rungStats,

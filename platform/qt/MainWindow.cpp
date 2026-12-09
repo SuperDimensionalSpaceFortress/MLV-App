@@ -13,6 +13,7 @@
 #include "PlaybackBackend.h"
 #include "ExportDimensions.h"
 #include "ExportProcess.h"
+#include "ExportReceiptClone.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
@@ -10682,6 +10683,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         if( ACTIVE_RECEIPT )
         {
             ACTIVE_RECEIPT->setLookAssistEnabled( false );
+            ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
         }
         QSignalBlocker blocker( ui->checkBoxLookAssistEnable );
         ui->checkBoxLookAssistEnable->setChecked( false );
@@ -17480,6 +17482,7 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
 {
     //Compatibility for Cam Matrix (files without the tag will disable it
     receipt->setCamMatrixUsed( 0 );
+    receipt->setLookAssistGradeLanded( false );
 
     //Compatibility for old saved dual iso projects
     receipt->setDualIsoForced( DISO_FORCED );
@@ -18957,11 +18960,9 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         activeReceiptAtLoad = ACTIVE_RECEIPT;
     }
     const bool deferLookAssistUntilBaselineFrame =
-        m_fileLoaded
-        && receipt
+        export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt )
         && activeReceiptAtLoad
-        && receipt == activeReceiptAtLoad
-        && receipt->lookAssistEnabled();
+        && receipt == activeReceiptAtLoad;
 
     m_lastLookAssistDiagnosticsValid = false;
     // LOOK-FULLSCREEN-PARITY-1 r11 (adversary r10 A1 on 0b840efd): the baseline goes back below, so the screen shows the
@@ -18972,7 +18973,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     // while the outcome stays here. The mark is the outcome's (keyed by this receipt), so the next landing forgets it
     // (sol + fable r9: an async result already in flight when this runs must still be named when it lands).
     bool baselineRestoredUngraded = false;
-    if( m_fileLoaded && receipt->lookAssistEnabled() )
+    if( export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt ) )
     {
         if( receipt->lookAssistBaselineValid() )
         {
@@ -18998,7 +18999,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         }
         syncLookAssistDerivedUiToReceipt( receipt );
     }
-    else if( receipt->lookAssistBaselineValid() )
+    else if( export_receipt::shouldRestoreLookAssistBaselineInSetSliders( receipt ) )
     {
         restoreLookAssistBaseline( receipt );
         syncLookAssistDerivedUiToReceipt( receipt );
@@ -19212,6 +19213,7 @@ void MainWindow::captureLookAssistBaseline( ReceiptSettings *receipt )
 
     receipt->setLookAssistBaselineChromaSmooth( toolButtonChromaSmoothCurrentIndex() );
     receipt->setLookAssistBaselineValid( true );
+    receipt->setLookAssistGradeLanded( false );
 }
 
 void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
@@ -19245,6 +19247,7 @@ void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
     setToolButtonChromaSmooth( receipt->chromaSmooth() );
     toolButtonChromaSmoothChanged();
     restoreLookAssistBaselineGradationCurve( receipt );
+    receipt->setLookAssistGradeLanded( false );
 }
 
 // The grade's curve baseline (Film, Kodak Vision3 50D or ARRI Alexa): non-empty only while a grade replaced the user's
@@ -19513,7 +19516,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // so the only way to reach the async path is the explicit opt-in env var.
     static const bool s_asyncOptIn = qEnvironmentVariableIntValue( "MLVAPP_LOOK_ASSIST_ASYNC" ) != 0;
     static const bool s_syncForced = qEnvironmentVariableIntValue( "MLVAPP_LOOK_ASSIST_SYNC" ) != 0;
-    static const bool s_syncMode = s_syncForced || !s_asyncOptIn;
+    static const bool s_syncEnvMode = s_syncForced || !s_asyncOptIn;
+    const bool s_syncMode = s_syncEnvMode || m_exportInProgress;
     auto restoreLookAssistSafetyBaseline =
         [this]( ReceiptSettings *targetReceipt, int safeChromaSmooth, bool keepSafeChromaSmooth )
     {
@@ -19555,6 +19559,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             setToolButtonChromaSmooth( targetChromaSmooth );
             toolButtonChromaSmoothChanged();
         }
+        targetReceipt->setLookAssistGradeLanded( false );
     };
     if( s_noLookAssist || !m_fileLoaded || !m_pMlvObject || !receipt || !receipt->lookAssistEnabled() )
     {
@@ -20451,6 +20456,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lastLookAssistSafetyFallback = true;
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
+                    activeReceipt->setLookAssistGradeLanded( true );
                     activeReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( activeReceipt, r.flavorName ) );
                     updateLookLabel();   // L-04: the label names the applied look (the baseline), not the selected flavor
                     m_lastLookAssistExposure = activeReceipt->exposure();
@@ -20568,7 +20574,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         if( !semanticAsyncWarning )
                         {
                             asyncSafetyWarning = asyncPostWarning;
-                            if( asyncSafetyWarning == QStringLiteral("none")
+                            if( !lookAssistColorCastShouldFailClosed(
+                                    asyncSafetyWarning,
+                                    asyncPostGreenArtifactRatio,
+                                    asyncPostGreenArtifactMeanAxis,
+                                    asyncPostVisibleGreenAxis,
+                                    asyncPostColorStatsValid )
                              && lookAssistProcessedFloorLiftedAwbRisk(
                                     r.floorLifted,
                                     r.useProcessedColorStats,
@@ -20714,7 +20725,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                     - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
                                 m.warning = lookAssistColorCastWarning(
                                     true, rungStats, m.visibleGreenAxis, r.temperature, 0.0, true, r.flavor );
-                                if( m.warning == QStringLiteral("none")
+                                if( !lookAssistColorCastShouldFailClosed(
+                                        m.warning, rungStats.greenArtifactRatio, rungStats.greenArtifactMeanAxis,
+                                        m.visibleGreenAxis, true )
                                  && lookAssistProcessedFloorLiftedAwbRisk(
                                         r.floorLifted, r.useProcessedColorStats, r.autoWhiteBalanceValid,
                                         r.baseTemperature, r.baseTint, r.temperature, r.tint,
@@ -20761,6 +20774,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lastLookAssistSafetyFallback = true;
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
+                    activeReceipt->setLookAssistGradeLanded( true );
                     activeReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( activeReceipt, r.flavorName ) );
                     updateLookLabel();   // L-04: the label names the applied look (the baseline), not the selected flavor
                     m_lastLookAssistExposure = activeReceipt->exposure();
@@ -20799,6 +20813,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
 
                 m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, false );
                 labelFollowsLanding();
+                activeReceipt->setLookAssistGradeLanded( true );
                 updateLookLabel();   // the analysis landed: the label names the flavor applied
                 logInteractionEvent(
                     QStringLiteral("look_assist.apply.auto_wb_async_applied"),
@@ -21787,7 +21802,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 {
                     m.warning = lookAssistColorCastWarning(
                         m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0, true, flavor );
-                    if( m.warning == QStringLiteral("none")
+                    if( !lookAssistColorCastShouldFailClosed(
+                            m.warning, m.stats.greenArtifactRatio, m.stats.greenArtifactMeanAxis,
+                            m.visibleGreenAxis, m.valid )
                      && lookAssistProcessedFloorLiftedAwbRisk(
                             floorLiftedNightThumbnail, useProcessedColorStats, autoWhiteBalanceValid,
                             baseTemperature, baseTint, temperature, tint, false, m.stats, m.visibleGreenAxis ) )
@@ -21845,6 +21862,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
         // The baseline sliders are back: the receipt must not keep naming the selected (Cinematic) flavor over them.
         m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );
+        receipt->setLookAssistGradeLanded( true );
         receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( receipt, lookAssistFlavorName( flavor ) ) );
         updateLookLabel();   // L-04: the label names the applied look (the baseline), not the selected flavor
         m_lastLookAssistExposure = receipt->exposure();
@@ -21868,6 +21886,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
 
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
+    receipt->setLookAssistGradeLanded( true );
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
     updateLookLabel();   // the analysis landed: the label names the flavor applied
     // grade= is appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical.
@@ -22213,6 +22232,28 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
         receiptTarget->setLookAssistBaselineStretchX( receiptSource->lookAssistBaselineStretchX() );
         receiptTarget->setLookAssistBaselineStretchY( receiptSource->lookAssistBaselineStretchY() );
     }
+    {
+        const export_receipt::LookAssistPasteMask lookAssistPasteMask{
+            cdui->checkBoxExposure->isChecked(),
+            cdui->checkBoxContrast->isChecked(),
+            cdui->checkBoxPivot->isChecked(),
+            cdui->checkBoxWb->isChecked(),
+            cdui->checkBoxVibrance->isChecked(),
+            cdui->checkBoxGradationCurve->isChecked(),
+            cdui->checkBoxShadows->isChecked(),
+            cdui->checkBoxHighlights->isChecked(),
+            cdui->checkBoxChromaSmooth->isChecked(),
+            cdui->checkBoxRawBlackLevel->isChecked(),
+            cdui->checkBoxRawWhiteLevel->isChecked(),
+            cdui->checkBoxRawCorrectEnable->isChecked()
+        };
+        receiptTarget->setLookAssistGradeLanded( export_receipt::lookAssistGradeLandedAfterPaste(
+            receiptTarget->lookAssistGradeLanded(),
+            receiptSource->lookAssistGradeLanded(),
+            receiptTarget == receiptSource,
+            paste,
+            lookAssistPasteMask ) );
+    }
 
     receiptTarget->setDeflickerTarget( receiptSource->deflickerTarget() );
 
@@ -22340,7 +22381,8 @@ int MainWindow::showFileInEditor(int row)
 bool MainWindow::addClipToExportQueue(int row, QString fileName)
 {
     //A file must be opened once before being able to be exported
-    if( GET_RECEIPT( row )->wasNeverLoaded() )
+    const bool rowWasNeverLoaded = GET_RECEIPT( row )->wasNeverLoaded();
+    if( rowWasNeverLoaded )
     {
         m_pStatusDialog->ui->label->setText( "Preparing export..." );
         m_pStatusDialog->ui->labelEstimatedTime->setText( "" );
@@ -22429,6 +22471,14 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
     receipt->setDarkFrameEnabled( GET_RECEIPT( row )->darkFrameEnabled() );
     // RAW-LEVELS-AUTO-DETECT-1 (adversary A14): the export clone carries the levels WITH their provenance
     rawlevels::copyRawLevels( receipt, GET_RECEIPT( row ) );
+    {
+        ReceiptSettings *rowReceipt = GET_RECEIPT( row );
+        const bool freezeLookAssist = export_receipt::shouldFreezeLookAssistForExport(
+            rowReceipt->lookAssistEnabled(),
+            rowReceipt->lookAssistGradeLanded(),
+            rowWasNeverLoaded );
+        export_receipt::copyLookAssistAndRawLevelsForExport( receipt, rowReceipt, freezeLookAssist );
+    }
 
     receipt->setTone( GET_RECEIPT( row )->tone() );
     receipt->setToningStrength( GET_RECEIPT( row )->toningStrength() );
@@ -27790,6 +27840,7 @@ void MainWindow::on_actionResetReceipt_triggered()
     // provenance, so its old pin / hand-set source does not re-apply over them
     rawlevels::copyRawLevels( ACTIVE_RECEIPT, receipt );
     ACTIVE_RECEIPT->setLookAssistBaselineValid( receipt->lookAssistBaselineValid() );
+    ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
     ACTIVE_RECEIPT->setLookAssistBaselineExposure( receipt->lookAssistBaselineExposure() );
     ACTIVE_RECEIPT->setLookAssistBaselineContrast( receipt->lookAssistBaselineContrast() );
     ACTIVE_RECEIPT->setLookAssistBaselinePivot( receipt->lookAssistBaselinePivot() );
@@ -36903,6 +36954,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
 
     ACTIVE_RECEIPT->setLookAssistEnabled( checked );
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "toggle_off" );   // r15 (sol r14 B1): no-op when checked
+    if( !checked ) ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
     ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): the switch regrades, so the kept label reads the click (sameGrade)
     labelFollowsActiveSliders( ACTIVE_RECEIPT );   // r17 (adversary r17 4fcae002 A1): the switch regrades this receipt's sliders
     updateLookLabel();
@@ -37283,9 +37335,10 @@ void MainWindow::whiteBalancePicked( int x, int y )
     }
 
     //Quit if click not in picture
-    if( x < 0 || y < 0 || x > getMlvWidth( m_pMlvObject ) || y > getMlvHeight( m_pMlvObject ) ) return;
+    if( x < 0 || y < 0 || x >= (int)getMlvWidth( m_pMlvObject ) || y >= (int)getMlvHeight( m_pMlvObject ) ) return;
 
-    int temp, tint;
+    int temp = ui->horizontalSliderTemperature->value();
+    int tint = ui->horizontalSliderTint->value();
     //qDebug() << "Click in Scene:" << x << y;
     // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: pick on the frame shown (a known-bad frame shows the previous good one).
     const int64_t wbSourceFrame = mlvResolveDisplayFrame( m_pMlvObject, ui->horizontalSliderPosition->value() );

@@ -1930,3 +1930,136 @@ TEST(WhiteBalanceSearch, OrdinaryUpdatesStillPrintAndSolverOutputPinned)
         freeProcessingObject(p);
     }
 }
+
+TEST(WhiteBalanceSearch, RejectsDegenerateAndOutOfBoundsPatchesSafely)
+{
+    processingObject_t * p = init_with_camera_matrix();
+    ASSERT_TRUE(p != nullptr);
+
+    // 1) Out-of-bounds patch (counter == 0), including INT_MIN / INT_MAX signed-overflow boundaries:
+    // must NOT SIGFPE or signed-overflow; preserves caller's initial WB.
+    {
+        std::vector<uint16_t> image = make_flat_rgb16(64, 64, PATCH_COOL_R, PATCH_COOL_G, PATCH_COOL_B);
+        int temp = 5600;
+        int tint = 12;
+        processingFindWhiteBalance(p, 64, 64, image.data(), -50, -50, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 64, 64, image.data(), 200, 200, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 64, 64, image.data(), INT_MIN, INT_MIN, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 64, 64, image.data(), INT_MAX, INT_MAX, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 64, 64, image.data(), INT_MIN, INT_MAX, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+    }
+
+    // 2) Invalid dimensions / null input: must NOT crash; preserves caller's initial WB.
+    {
+        std::vector<uint16_t> image = make_flat_rgb16(8, 8, PATCH_COOL_R, PATCH_COOL_G, PATCH_COOL_B);
+        int temp = 5600;
+        int tint = 12;
+        processingFindWhiteBalance(p, 0, 8, image.data(), 0, 0, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 8, 0, image.data(), 0, 0, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+        processingFindWhiteBalance(p, 8, 8, nullptr, 4, 4, &temp, &tint, 0);
+        ASSERT_EQ(5600, temp);
+        ASSERT_EQ(12, tint);
+    }
+
+    // 3) All-black patches (raw 0 and <= black_level): must NOT false-match 2300 K / -100.
+    {
+        for( uint16_t rawVal : { uint16_t(0), uint16_t(8192) } )
+        {
+            std::vector<uint16_t> blackImg = make_flat_rgb16(64, 64, rawVal, rawVal, rawVal);
+            int temp = 5600;
+            int tint = 12;
+            processingFindWhiteBalance(p, 64, 64, blackImg.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_EQ(5600, temp);
+            ASSERT_EQ(12, tint);
+        }
+    }
+
+    // 4) All-clipped patches (raw 65535 and >= white_level): must NOT false-match 2300 K / -100.
+    {
+        for( uint16_t rawVal : { uint16_t(59580), uint16_t(65535) } )
+        {
+            std::vector<uint16_t> whiteImg = make_flat_rgb16(64, 64, rawVal, rawVal, rawVal);
+            int temp = 5600;
+            int tint = 12;
+            processingFindWhiteBalance(p, 64, 64, whiteImg.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_EQ(5600, temp);
+            ASSERT_EQ(12, tint);
+        }
+    }
+
+    // 5) Skin WB mode (mode == 1) on high blue channel: clamps pixB safely without OOB read.
+    {
+        std::vector<uint16_t> brightBlue = make_flat_rgb16(64, 64, 40000, 42000, 58000);
+        int temp = 5600;
+        int tint = 0;
+        processingFindWhiteBalance(p, 64, 64, brightBlue.data(), 32, 32, &temp, &tint, 1);
+        ASSERT_TRUE(temp >= 2300 && temp <= 10000);
+        ASSERT_TRUE(tint >= -100 && tint <= 100);
+    }
+
+    freeProcessingObject(p);
+}
+
+TEST(LookAssistClone, FailedCloneNeverFreesLiveSourceBuffers)
+{
+    processingObject_t * src = make_non_default_source();
+    ASSERT_TRUE(src != nullptr);
+
+    /* Attach live scratch buffers to src so any un-rebound free inside a failed clone
+     * would immediately corrupt or double-free src's live heap allocations. */
+    src->gradient_mask = static_cast<uint16_t *>(std::calloc(64, sizeof(uint16_t)));
+    src->vignette_mask = static_cast<float *>(std::calloc(64, sizeof(float)));
+    src->sharpen_mask_gray = static_cast<uint16_t *>(std::calloc(64, sizeof(uint16_t)));
+    ASSERT_TRUE(src->gradient_mask != nullptr);
+    ASSERT_TRUE(src->vignette_mask != nullptr);
+    ASSERT_TRUE(src->sharpen_mask_gray != nullptr);
+    src->gradient_mask[0] = 0x1234;
+    src->vignette_mask[0] = 0.75f;
+    src->sharpen_mask_gray[0] = 0x5678;
+
+    const int32_t savedMat00 = src->pre_calc_matrix[0][1000];
+    char * const savedTfStr = src->transfer_function_string;
+    ASSERT_TRUE(savedTfStr != nullptr);
+
+    /* Case 1: Fail deterministically inside copy_transfer_function_for_analysis (invalid expression). */
+    char badExpr[] = "(((invalid_transfer_expr";
+    src->transfer_function_string = badExpr;
+    processingObject_t * failed1 = processingCloneForAnalysis(src);
+    ASSERT_TRUE(failed1 == nullptr);
+    src->transfer_function_string = savedTfStr;
+
+    /* Live source buffers must still be intact and usable after the failed clone. */
+    ASSERT_EQ(savedMat00, src->pre_calc_matrix[0][1000]);
+    ASSERT_EQ(0x1234, src->gradient_mask[0]);
+    ASSERT_NEAR(0.75f, src->vignette_mask[0], 1e-6f);
+    ASSERT_EQ(0x5678, src->sharpen_mask_gray[0]);
+
+    /* Case 2: Fail deterministically in the matrix validation path (NULL source matrix slot). */
+    int32_t * savedMatPtr = src->pre_calc_matrix[4];
+    src->pre_calc_matrix[4] = nullptr;
+    processingObject_t * failed2 = processingCloneForAnalysis(src);
+    ASSERT_TRUE(failed2 == nullptr);
+    src->pre_calc_matrix[4] = savedMatPtr;
+
+    /* A subsequent valid clone must succeed and render identically to src, and freeing both must stay clean. */
+    processingObject_t * okClone = processingCloneForAnalysis(src);
+    ASSERT_TRUE(okClone != nullptr);
+    ASSERT_EQ(0, render_pair_memcmp(src, okClone));
+
+    processingFreeClone(okClone);
+    freeProcessingObject(src);
+}

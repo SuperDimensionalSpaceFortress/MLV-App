@@ -17,6 +17,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../src/batch/LookAssistAnalysis.h"
+#include "../../platform/qt/ExportReceiptClone.h"
 
 #include <QFile>
 #include <QRegularExpression>
@@ -5448,4 +5449,400 @@ TEST(LookAssistScene, Vision50dVibranceContentDoesNotFalseFallbackWhileRealCasts
     ASSERT_TRUE( window.contains( QStringLiteral("m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0, true, flavor );") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.flavor = flavor;") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.allowGreenCastEscalation, flavor );") ) );
+}
+
+TEST(LookAssistScene, P0ExportSnapshotPreservesLookAssistOffAndPreventsDoubleApply)
+{
+    // P0-1a: Look Assist OFF clip with manual sliders + raw-levels provenance exports exact manual sliders
+    // without re-enabling Look Assist or restoring any stale baseline.
+    {
+        ReceiptSettings src;
+        src.setExposure( 45 );
+        src.setContrast( 12 );
+        src.setTemperature( 5200 );
+        src.setTint( -4 );
+        src.setRawBlack( 2048 );
+        src.setRawWhite( 15200 );
+        src.setRawLevelsSource( 2 );
+        src.setRawLevelsHeaderBlack( 2048 );
+        src.setRawLevelsHeaderWhite( 16383 );
+        src.setRawLevelsMeasuredBlack( 2048 );
+        src.setRawLevelsMeasuredWhite( 15200 );
+        src.setRawLevelsVerdict( QStringLiteral("user-override") );
+        src.setRawLevelsValidatorVersion( 3 );
+        src.setRawLevelsClipKey( QStringLiteral("clip-key-off") );
+        src.setLookAssistEnabled( false );
+        src.setLookAssistFlavor( QStringLiteral("classic") );
+        src.setLookAssistBaselineValid( true ); // even if a stale baseline were marked valid
+        src.setLookAssistBaselineExposure( 0 );
+
+        ReceiptSettings exportClone;
+        exportClone.setExposure( src.exposure() );
+        exportClone.setContrast( src.contrast() );
+        exportClone.setTemperature( src.temperature() );
+        exportClone.setTint( src.tint() );
+        exportClone.setRawBlack( src.rawBlack() );
+        exportClone.setRawWhite( src.rawWhite() );
+        export_receipt::copyLookAssistAndRawLevelsForExport( &exportClone, &src );
+
+        ASSERT_TRUE( exportClone.isExportSnapshot() );
+        ASSERT_FALSE( exportClone.lookAssistEnabled() );
+        ASSERT_EQ( 2, exportClone.rawLevelsSource() );
+        ASSERT_EQ( 2048, exportClone.rawLevelsHeaderBlack() );
+        ASSERT_EQ( 16383, exportClone.rawLevelsHeaderWhite() );
+        ASSERT_EQ( 2048, exportClone.rawLevelsMeasuredBlack() );
+        ASSERT_EQ( 15200, exportClone.rawLevelsMeasuredWhite() );
+        ASSERT_EQ( std::string("user-override"), exportClone.rawLevelsVerdict().toStdString() );
+        ASSERT_EQ( 3, exportClone.rawLevelsValidatorVersion() );
+        ASSERT_EQ( std::string("clip-key-off"), exportClone.rawLevelsClipKey().toStdString() );
+        ASSERT_FALSE( export_receipt::shouldRunLookAssistInSetSliders( true, &exportClone ) );
+        ASSERT_FALSE( export_receipt::shouldRestoreLookAssistBaselineInSetSliders( &exportClone ) );
+    }
+
+    // P0-1b: Look Assist ON clip (already graded with non-Classic flavor + user tweaks) copies all
+    // Look Assist & baseline provenance and does NOT re-run Look Assist or restore baseline in setSliders().
+    {
+        ReceiptSettings src;
+        src.setExposure( 115 );
+        src.setContrast( 18 );
+        src.setTemperature( 6400 );
+        src.setTint( 3 );
+        src.setLookAssistEnabled( true );
+        src.setLookAssistFlavor( QStringLiteral("alexa") );
+        src.setLookAssistBaselineValid( true );
+        src.setLookAssistBaselineExposure( 0 );
+        src.setLookAssistBaselineContrast( 0 );
+        src.setLookAssistBaselinePivot( 75 );
+        src.setLookAssistBaselineTemperature( 6000 );
+        src.setLookAssistBaselineTint( 0 );
+        src.setLookAssistBaselineVibrance( 0 );
+        src.setLookAssistBaselineShadows( 0 );
+        src.setLookAssistBaselineHighlights( 0 );
+        src.setLookAssistBaselineRawBlack( 2048 );
+        src.setLookAssistBaselineRawWhite( 15000 );
+        src.setLookAssistBaselineChromaSmooth( 2 );
+        src.setLookAssistBaselineStretchX( 1.33 );
+        src.setLookAssistBaselineStretchY( 1.0 );
+        src.setLookAssistBaselineGradationCurve( QStringLiteral("0;0;1;1;") );
+
+        ReceiptSettings exportClone;
+        export_receipt::copyLookAssistAndRawLevelsForExport( &exportClone, &src );
+
+        ASSERT_TRUE( exportClone.isExportSnapshot() );
+        ASSERT_TRUE( exportClone.lookAssistEnabled() );
+        ASSERT_EQ( std::string("alexa"), exportClone.lookAssistFlavor().toStdString() );
+        ASSERT_TRUE( exportClone.lookAssistBaselineValid() );
+        ASSERT_EQ( 2, exportClone.lookAssistBaselineChromaSmooth() );
+        ASSERT_EQ( 2048, exportClone.lookAssistBaselineRawBlack() );
+        ASSERT_EQ( 15000, exportClone.lookAssistBaselineRawWhite() );
+        ASSERT_NEAR( 1.33, exportClone.lookAssistBaselineStretchX(), 1e-9 );
+        ASSERT_EQ( std::string("0;0;1;1;"), exportClone.lookAssistBaselineGradationCurve().toStdString() );
+        ASSERT_FALSE( export_receipt::shouldRunLookAssistInSetSliders( true, &exportClone ) );
+        ASSERT_FALSE( export_receipt::shouldRestoreLookAssistBaselineInSetSliders( &exportClone ) );
+
+        // Normal (non-export) live receipt still runs Look Assist / restores baseline normally.
+        ASSERT_FALSE( src.isExportSnapshot() );
+        ASSERT_TRUE( export_receipt::shouldRunLookAssistInSetSliders( true, &src ) );
+        ASSERT_TRUE( export_receipt::shouldRestoreLookAssistBaselineInSetSliders( &src ) );
+    }
+
+    // P0-1c: Multi-clip & unsettled Look Assist freeze policy via lookAssistGradeLanded() + rowWasNeverLoaded:
+    // Default ReceiptSettings starts with lookAssistGradeLanded == false.
+    {
+        ReceiptSettings fresh;
+        ASSERT_FALSE( fresh.lookAssistGradeLanded() );
+    }
+    // Case 1: Visited Look Assist ON where grade landed (normal grade OR safety-fallback landing, active OR non-active) -> frozen.
+    ASSERT_TRUE( export_receipt::shouldFreezeLookAssistForExport( true, true, false ) );
+    // Case 2: Look Assist OFF (visited OR unvisited, whether or not grade ever landed) -> ALWAYS frozen.
+    ASSERT_TRUE( export_receipt::shouldFreezeLookAssistForExport( false, false, false ) );
+    ASSERT_TRUE( export_receipt::shouldFreezeLookAssistForExport( false, true, false ) );
+    ASSERT_TRUE( export_receipt::shouldFreezeLookAssistForExport( false, false, true ) );
+    ASSERT_TRUE( export_receipt::shouldFreezeLookAssistForExport( false, true, true ) );
+    // Case 3: Never-opened (rowWasNeverLoaded) Look Assist ON clip -> NEVER frozen (even if a modal nested event
+    // loop during showFileInEditor ran), so exportHandler always runs synchronous Look Assist cleanly on the clone.
+    ASSERT_FALSE( export_receipt::shouldFreezeLookAssistForExport( true, false, true ) );
+    ASSERT_FALSE( export_receipt::shouldFreezeLookAssistForExport( true, true, true ) );
+    // Case 4: Visited Look Assist ON where grade has NOT landed -> NOT frozen so exportHandler runs Look Assist
+    // synchronously ONCE (never exports ungraded baseline):
+    //   - active row before deferred/async Look Assist lands
+    //   - visited clip A opened (captureLookAssistBaseline sets lookAssistBaselineValid=true, lookAssistGradeLanded=false),
+    //     user switches to clip B before A's 50ms deferred Look Assist lands, then exports A while B is active!
+    ASSERT_FALSE( export_receipt::shouldFreezeLookAssistForExport( true, false, false ) );
+    {
+        ReceiptSettings clipASwitchedEarly;
+        clipASwitchedEarly.setLoaded();
+        clipASwitchedEarly.setLookAssistEnabled( true );
+        clipASwitchedEarly.setLookAssistBaselineValid( true ); // baseline captured on open before deferred apply landed
+        clipASwitchedEarly.setLookAssistGradeLanded( false );  // switched to clip B before 50ms deferred Look Assist ran
+        const bool freezeA = export_receipt::shouldFreezeLookAssistForExport(
+            clipASwitchedEarly.lookAssistEnabled(),
+            clipASwitchedEarly.lookAssistGradeLanded(),
+            false );
+        ASSERT_FALSE( freezeA );
+
+        ReceiptSettings exportClone;
+        export_receipt::copyLookAssistAndRawLevelsForExport( &exportClone, &clipASwitchedEarly, freezeA );
+        ASSERT_FALSE( exportClone.isExportSnapshot() );
+        ASSERT_TRUE( exportClone.lookAssistEnabled() );
+        ASSERT_TRUE( export_receipt::shouldRunLookAssistInSetSliders( true, &exportClone ) );
+
+        // Once Look Assist actually lands on clip A (even after switching away to clip B), exporting A freezes its landed sliders.
+        clipASwitchedEarly.setLookAssistGradeLanded( true );
+        const bool freezeALanded = export_receipt::shouldFreezeLookAssistForExport(
+            clipASwitchedEarly.lookAssistEnabled(),
+            clipASwitchedEarly.lookAssistGradeLanded(),
+            false );
+        ASSERT_TRUE( freezeALanded );
+        ReceiptSettings exportCloneLanded;
+        export_receipt::copyLookAssistAndRawLevelsForExport( &exportCloneLanded, &clipASwitchedEarly, freezeALanded );
+        ASSERT_TRUE( exportCloneLanded.isExportSnapshot() );
+        ASSERT_FALSE( export_receipt::shouldRunLookAssistInSetSliders( true, &exportCloneLanded ) );
+    }
+
+    // Case 5: Receipt paste landed-state policy:
+    //   - Non-Look-Assist paste (e.g. only Vignette/Debayer/Toning) leaves target's landed state untouched.
+    //   - Full Look Assist paste (all 12 groups checked) preserves source's landed state.
+    //   - Selective paste touching ANY subset of Look Assist-owned groups (including Exposure/WB with
+    //     rawCorrectEnable == false!) clears destination's landed state to false.
+    {
+        export_receipt::LookAssistPasteMask emptyMask;
+        ASSERT_FALSE( emptyMask.touchesAnyLookAssistField() );
+        ASSERT_FALSE( emptyMask.isFullLookAssistPaste() );
+        ASSERT_TRUE( export_receipt::lookAssistGradeLandedAfterPaste( true, false, false, true, emptyMask ) );
+        ASSERT_FALSE( export_receipt::lookAssistGradeLandedAfterPaste( false, true, false, true, emptyMask ) );
+
+        export_receipt::LookAssistPasteMask fullMask{ true, true, true, true, true, true, true, true, true, true, true, true };
+        ASSERT_TRUE( fullMask.touchesAnyLookAssistField() );
+        ASSERT_TRUE( fullMask.isFullLookAssistPaste() );
+        ASSERT_TRUE( export_receipt::lookAssistGradeLandedAfterPaste( false, true, false, true, fullMask ) );
+        ASSERT_FALSE( export_receipt::lookAssistGradeLandedAfterPaste( true, false, false, true, fullMask ) );
+        // Non-paste (paste == false) leaves target untouched regardless of mask.
+        ASSERT_TRUE( export_receipt::lookAssistGradeLandedAfterPaste( true, false, false, false, fullMask ) );
+
+        // Pasting ONLY Exposure (with rawCorrectEnable == false) clears target's landed state!
+        export_receipt::LookAssistPasteMask exposureOnlyMask;
+        exposureOnlyMask.exposure = true;
+        ASSERT_TRUE( exposureOnlyMask.touchesAnyLookAssistField() );
+        ASSERT_FALSE( exposureOnlyMask.isFullLookAssistPaste() );
+        ASSERT_FALSE( export_receipt::lookAssistGradeLandedAfterPaste( true, true, false, true, exposureOnlyMask ) );
+
+        // Unchecking ANY single Look Assist-owned field group turns it into a selective paste -> clears landed state!
+        bool export_receipt::LookAssistPasteMask::* const fields[] = {
+            &export_receipt::LookAssistPasteMask::exposure,
+            &export_receipt::LookAssistPasteMask::contrast,
+            &export_receipt::LookAssistPasteMask::pivot,
+            &export_receipt::LookAssistPasteMask::wb,
+            &export_receipt::LookAssistPasteMask::vibrance,
+            &export_receipt::LookAssistPasteMask::gradationCurve,
+            &export_receipt::LookAssistPasteMask::shadows,
+            &export_receipt::LookAssistPasteMask::highlights,
+            &export_receipt::LookAssistPasteMask::chromaSmooth,
+            &export_receipt::LookAssistPasteMask::rawBlackLevel,
+            &export_receipt::LookAssistPasteMask::rawWhiteLevel,
+            &export_receipt::LookAssistPasteMask::rawCorrectEnable,
+        };
+        for( auto field : fields )
+        {
+            export_receipt::LookAssistPasteMask partialMask = fullMask;
+            partialMask.*field = false;
+            ASSERT_TRUE( partialMask.touchesAnyLookAssistField() );
+            ASSERT_FALSE( partialMask.isFullLookAssistPaste() );
+            ASSERT_FALSE( export_receipt::lookAssistGradeLandedAfterPaste( true, true, false, true, partialMask ) );
+            // Pasting onto the same receipt still preserves its own landed state.
+            ASSERT_TRUE( export_receipt::lookAssistGradeLandedAfterPaste( true, true, true, true, partialMask ) );
+        }
+    }
+
+    // Wiring pins in MainWindow.cpp (pre-open rowWasNeverLoaded, lookAssistGradeLanded freeze & outside-rawCorrectEnable
+    // selective-paste gate, all 5 landing sites, forced sync during export, eyedropper WB init & bounds)
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( window.contains( QStringLiteral("const bool rowWasNeverLoaded = GET_RECEIPT( row )->wasNeverLoaded();") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("export_receipt::shouldFreezeLookAssistForExport(\n            rowReceipt->lookAssistEnabled(),\n            rowReceipt->lookAssistGradeLanded(),\n            rowWasNeverLoaded );") ) );
+    const int pasteRawCorrectClose = window.indexOf( QStringLiteral("receiptTarget->setLookAssistBaselineStretchY( receiptSource->lookAssistBaselineStretchY() );\n    }") );
+    const int pasteLandedUpdate = window.indexOf( QStringLiteral("receiptTarget->setLookAssistGradeLanded( export_receipt::lookAssistGradeLandedAfterPaste(") );
+    ASSERT_TRUE( pasteRawCorrectClose > 0 && pasteLandedUpdate > pasteRawCorrectClose );
+    ASSERT_EQ( 5, window.count( QStringLiteral("setLookAssistGradeLanded( true );") ) );
+    ASSERT_TRUE( window.count( QStringLiteral("setLookAssistGradeLanded( false );") ) >= 7 );
+    ASSERT_TRUE( window.contains( QStringLiteral("export_receipt::copyLookAssistAndRawLevelsForExport( receipt, rowReceipt, freezeLookAssist );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( export_receipt::shouldRunLookAssistInSetSliders( m_fileLoaded, receipt ) )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("else if( export_receipt::shouldRestoreLookAssistBaselineInSetSliders( receipt ) )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("const bool s_syncMode = s_syncEnvMode || m_exportInProgress;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( x < 0 || y < 0 || x >= (int)getMlvWidth( m_pMlvObject ) || y >= (int)getMlvHeight( m_pMlvObject ) ) return;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("int temp = ui->horizontalSliderTemperature->value();\n    int tint = ui->horizontalSliderTint->value();") ) );
+}
+
+TEST(LookAssistScene, P0RawLevelPairReplayOrderPreventsIntermediateClamping)
+{
+    // Simulate coupled rawBlack / rawWhite Qt slider slots from MainWindow.cpp:24503 and :24536:
+    // rawBlack slider is in tenths (rawBlack = slider / 10.0), rawWhite slider is in integer ADU.
+    struct CoupledRawSliders {
+        int rawBlack10 = 10000; // 1000.0
+        int rawWhite = 2000;
+        void setRawBlack10( int pos )
+        {
+            double rb = pos / 10.0;
+            if( rb >= rawWhite - 1 ) rb = rawWhite - 1;
+            rawBlack10 = static_cast<int>( rb * 10.0 );
+        }
+        void setRawWhite( int pos )
+        {
+            if( pos <= rawBlack10 / 10.0 + 1 ) pos = static_cast<int>( rawBlack10 / 10.0 + 1 );
+            rawWhite = pos;
+        }
+        void replayOrdered( int targetBlack10, int targetWhite )
+        {
+            if( export_receipt::shouldSetRawWhiteBeforeRawBlack( targetWhite, rawWhite ) )
+            {
+                setRawWhite( targetWhite );
+                setRawBlack10( targetBlack10 );
+            }
+            else
+            {
+                setRawBlack10( targetBlack10 );
+                setRawWhite( targetWhite );
+            }
+        }
+    };
+
+    // Case 1: Saved rawBlack (2500.0) > old header white (2000), but < saved rawWhite (15000).
+    // Naive black-first order clamps rawBlack to 1999.0; ordered replay preserves exact (25000, 15000).
+    CoupledRawSliders s;
+    s.rawBlack10 = 10000;
+    s.rawWhite = 2000;
+    s.replayOrdered( 25000, 15000 );
+    ASSERT_EQ( 25000, s.rawBlack10 );
+    ASSERT_EQ( 15000, s.rawWhite );
+
+    // Case 2: Saved rawWhite (2000) < old rawBlack (2500.0), with saved rawBlack (500.0) < 2000.
+    // Naive white-first order clamps rawWhite to 2501; ordered replay preserves exact (5000, 2000).
+    s.replayOrdered( 5000, 2000 );
+    ASSERT_EQ( 5000, s.rawBlack10 );
+    ASSERT_EQ( 2000, s.rawWhite );
+
+    // Wiring pin in MainWindow.cpp (setSliders + restoreLookAssistSafetyBaseline)
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_EQ( 2, window.count( QStringLiteral("export_receipt::shouldSetRawWhiteBeforeRawBlack(") ) );
+}
+
+TEST(LookAssistScene, P0PostSafetyUpgradesNonFailClosedCastWarningsOnFloorLiftedAwbRisk)
+{
+    auto makeBaseInput = []() {
+        LookAssistPostSafetyInput in;
+        in.floorLiftedNight = true;
+        in.canAnalyzeProcessedColor = true;
+        in.useProcessedColorStats = true;
+        in.autoWhiteBalanceValid = true;
+        in.baseTemperature = 6000;
+        in.baseTint = 0;
+        in.postStatsValid = true;
+        in.postStats.median = 75.0;
+        in.postStats.balanceSamples = 2000;
+        in.postStats.visibleSamples = 4000;
+        in.postStats.greenArtifactRatio = 0.0;
+        in.postStats.greenArtifactMeanAxis = 0.0;
+        in.postStats.magentaArtifactRatio = 0.0;
+        in.postStats.aboveVideoWhite = 0.0;
+        return in;
+    };
+
+    // P0-2a: cool-blue-cast (non-fail-closed warning) with risky floor-lifted AWB swing MUST upgrade
+    // to processed-floor-lifted-awb-risk and RevertBaseline instead of returning Keep.
+    {
+        LookAssistPostSafetyInput in = makeBaseInput();
+        in.finalTemperature = 4800; // delta = -1200 <= -900 (risky) & <= 5200
+        in.finalTint = -28;
+        in.postStats.balanceR = 90.0;
+        in.postStats.balanceG = 96.0;
+        in.postStats.balanceB = 104.0; // B - R = +14.0 >= 4.0 -> cool-blue-cast
+        in.postStats.visibleMeanR = 80.0;
+        in.postStats.visibleMeanG = 81.0;
+        in.postStats.visibleMeanB = 82.0;
+
+        const LookAssistPostSafetyDecision d = evaluateLookAssistPostSafety( in, 200, 0 );
+        ASSERT_EQ( std::string("processed-floor-lifted-awb-risk"), d.warning.toStdString() );
+        ASSERT_TRUE( d.action == LookAssistSafetyAction::RevertBaseline );
+    }
+
+    // P0-2b: warm-amber-cast (non-fail-closed warning) with risky tint swing MUST upgrade
+    // to processed-floor-lifted-awb-risk and RevertBaseline instead of returning Keep.
+    {
+        LookAssistPostSafetyInput in = makeBaseInput();
+        in.finalTemperature = 7000; // >= 6800
+        in.finalTint = -28;         // <= -24 (risky)
+        in.postStats.balanceR = 112.0;
+        in.postStats.balanceG = 104.0;
+        in.postStats.balanceB = 96.0; // B - R = -16.0 <= -4.0 -> warm-amber-cast
+        in.postStats.visibleMeanR = 82.0;
+        in.postStats.visibleMeanG = 81.0;
+        in.postStats.visibleMeanB = 80.0;
+
+        const LookAssistPostSafetyDecision d = evaluateLookAssistPostSafety( in, 200, 0 );
+        ASSERT_EQ( std::string("processed-floor-lifted-awb-risk"), d.warning.toStdString() );
+        ASSERT_TRUE( d.action == LookAssistSafetyAction::RevertBaseline );
+    }
+
+    // P0-2c: Already fail-closed global-green-cast stays global-green-cast (not overwritten).
+    {
+        LookAssistPostSafetyInput in = makeBaseInput();
+        in.finalTemperature = 4800;
+        in.finalTint = -28;
+        in.postStats.balanceR = 90.0;
+        in.postStats.balanceG = 102.0;
+        in.postStats.balanceB = 90.0;
+        in.postStats.visibleMeanR = 80.0;
+        in.postStats.visibleMeanG = 95.0; // visibleGreenAxis = +15 >= 8 -> global-green-cast
+        in.postStats.visibleMeanB = 80.0;
+
+        const LookAssistPostSafetyDecision d = evaluateLookAssistPostSafety( in, 200, 0 );
+        ASSERT_EQ( std::string("global-green-cast"), d.warning.toStdString() );
+        ASSERT_TRUE( d.action == LookAssistSafetyAction::RevertBaseline || d.action == LookAssistSafetyAction::RetreatExposure );
+    }
+
+    // Wiring parity across LookAssistAnalysis.cpp, ReceiptApplier.cpp, and MainWindow.cpp (sync + async):
+    // no remaining warning == "none" gate before lookAssistProcessedFloorLiftedAwbRisk.
+    const QRegularExpression oldNoneGate(
+        QStringLiteral(R"(warning\s*==\s*QStringLiteral\(\s*"none"\s*\)\s*&&\s*lookAssistProcessedFloorLiftedAwbRisk)") );
+    for( const char *relPath : { "src/batch/LookAssistAnalysis.cpp", "src/batch/ReceiptApplier.cpp", "platform/qt/MainWindow.cpp" } )
+    {
+        const QString src = readRepoFile( QString::fromLatin1( relPath ) );
+        ASSERT_FALSE( oldNoneGate.match( src ).hasMatch() );
+    }
+}
+
+TEST(LookAssistScene, P0HeadlessWindowLitAppliesNonClassicFlavorDeltas)
+{
+    // P0-5: Headless ReceiptApplier must re-apply non-Classic flavor slider deltas when windowLitApplied
+    // overwrites preset with windowLitPreset (matching manualDaylight.applies and GUI sync).
+    const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const QString expectedBlock = QStringLiteral(
+        "    if( windowLitApplied )\n"
+        "    {\n"
+        "        stats = windowLitStats;\n"
+        "        scene = windowLitScene;\n"
+        "        preset = windowLitPreset;\n"
+        "        lookAssistApplyFlavorDeltas( &preset, scene, flavor );\n"
+        "    }" );
+    ASSERT_TRUE( applier.contains( expectedBlock ) );
+
+    // Verify non-Classic flavors actually produce distinct slider deltas on reclassified Shade scene.
+    LookAssistStats shadeStats;
+    shadeStats.median = 95.0;
+    shadeStats.p05 = 20.0;
+    shadeStats.p95 = 160.0;
+    shadeStats.p99 = 195.0;
+    const LookAssistPreset baseClassic = presetForLookAssistScene(
+        LookAssistScene::Shade, shadeStats, nullptr, nullptr, LookAssistFlavor::Classic );
+    for( LookAssistFlavor fl : { LookAssistFlavor::Cinematic, LookAssistFlavor::Film, LookAssistFlavor::Vision50d, LookAssistFlavor::Alexa } )
+    {
+        LookAssistPreset withFlavor = baseClassic;
+        lookAssistApplyFlavorDeltas( &withFlavor, LookAssistScene::Shade, fl );
+        const bool anyDiff = ( withFlavor.exposure != baseClassic.exposure )
+                          || ( withFlavor.contrast != baseClassic.contrast )
+                          || ( withFlavor.pivot != baseClassic.pivot )
+                          || ( withFlavor.shadows != baseClassic.shadows )
+                          || ( withFlavor.highlights != baseClassic.highlights )
+                          || ( withFlavor.vibrance != baseClassic.vibrance );
+        ASSERT_TRUE( anyDiff );
+    }
 }

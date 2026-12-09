@@ -429,6 +429,7 @@ HEADERS += MainWindow.h \
            PlaybackPresentTrace.h \
            PlaybackSlotRelease.h \
            PlaybackSwapInterval.h \
+           ExportReceiptClone.h \
            LookLabelPolicy.h \
            RawLevelsAutoButton.h \
            ViewerIdlePolicy.h \

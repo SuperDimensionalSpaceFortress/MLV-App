@@ -142,4 +142,6 @@ ReceiptSettings::ReceiptSettings()
     m_lastPlaybackPosition = 0;
     m_debayer = AMaZE;
     m_mark = 0;
+    m_isExportSnapshot = false;
+    m_lookAssistGradeLanded = false;
 }
