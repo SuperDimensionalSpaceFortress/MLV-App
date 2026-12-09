@@ -1567,13 +1567,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                     // Dark visible rung without neutral balance samples: check ordinary cast AND floor-lifted AWB risk.
                     m.visibleGreenAxis =
                         rungStats.visibleMeanG - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
-                    m.warning = lookAssistColorCastWarning( true, rungStats, m.visibleGreenAxis, finalTemperature, 0.0 );
-                    if( !safetyInput.allowGreenCastEscalation
-                     && ( m.warning == QStringLiteral("global-green-cast")
-                       || m.warning == QStringLiteral("localized-green-artifact") ) )
-                    {
-                        m.warning = QStringLiteral("none");
-                    }
+                    m.warning = lookAssistColorCastWarning(
+                        true, rungStats, m.visibleGreenAxis, finalTemperature, 0.0,
+                        safetyInput.allowGreenCastEscalation );
                     if( m.warning == QStringLiteral("none")
                      && lookAssistProcessedFloorLiftedAwbRisk( floorLiftedNight, useProcessedColorStats,
                                                                autoWhiteBalanceValid, baseTemperature, baseTint,

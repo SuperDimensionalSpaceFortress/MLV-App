@@ -5241,10 +5241,43 @@ TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsPar
         const LookAssistPostSafetyDecision ud = evaluateLookAssistPostSafety( unstable, 180, 0 );
         ASSERT_EQ( std::string( "rejected-unstable-floor-lifted" ), ud.warning.toStdString() );
         ASSERT_TRUE( ud.action == LookAssistSafetyAction::RevertBaseline );
+
+        // Mixed localized-green (gArt=0.13, gAxis=26.3) + severe global-magenta (visG=-25) with
+        // allowGreenCastEscalation == false MUST still return global-magenta-cast (never masked by green).
+        LookAssistPostSafetyInput mixedGreenMagenta;
+        mixedGreenMagenta.canAnalyzeProcessedColor = true;
+        mixedGreenMagenta.postStatsValid = true;
+        mixedGreenMagenta.postStats.median = 95.0;
+        mixedGreenMagenta.postStats.balanceSamples = 5000;
+        mixedGreenMagenta.postStats.visibleMeanR = 120.0;
+        mixedGreenMagenta.postStats.visibleMeanG = 95.0;
+        mixedGreenMagenta.postStats.visibleMeanB = 120.0;
+        mixedGreenMagenta.postStats.greenArtifactRatio = 0.13;
+        mixedGreenMagenta.postStats.greenArtifactMeanAxis = 26.3;
+        mixedGreenMagenta.allowGreenCastEscalation = false;
+        const LookAssistPostSafetyDecision mmd = evaluateLookAssistPostSafety( mixedGreenMagenta, 150, 0 );
+        ASSERT_EQ( std::string( "global-magenta-cast" ), mmd.warning.toStdString() );
+        ASSERT_TRUE( mmd.action == LookAssistSafetyAction::RevertBaseline );
+        ASSERT_EQ( std::string( "global-magenta-cast" ),
+                   lookAssistColorCastWarning( true, mixedGreenMagenta.postStats, -25.0, 5800, 0.0, false ).toStdString() );
+
+        // Invalid post-render on floor-lifted night with allowGreenCastEscalation == false still reverts.
+        LookAssistPostSafetyInput postInvalid;
+        postInvalid.floorLiftedNight = true;
+        postInvalid.canAnalyzeProcessedColor = true;
+        postInvalid.chromaSmoothAutoApplied = true;
+        postInvalid.rawWhite = 6000;
+        postInvalid.originalRawWhite = 6000;
+        postInvalid.postStatsValid = false;
+        postInvalid.allowGreenCastEscalation = false;
+        const LookAssistPostSafetyDecision pid = evaluateLookAssistPostSafety( postInvalid, 180, 0 );
+        ASSERT_EQ( std::string( "processed-floor-lifted-post-invalid" ), pid.warning.toStdString() );
+        ASSERT_TRUE( pid.action == LookAssistSafetyAction::RevertBaseline );
     }
 
-    // 3. Headless renderHeadlessPost passes explicit MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS and gates green escalation
-    //    on colorAnalysisExposureLiftStops > 0.0 || autoWhiteBalanceDecision == "rejected-unstable".
+    // 3. Headless renderHeadlessPost passes explicit MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS, gates green escalation
+    //    on colorAnalysisExposureLiftStops > 0.0 || autoWhiteBalanceDecision == "rejected-unstable", and forwards
+    //    safetyInput.allowGreenCastEscalation into the dark-visible retreat rung's lookAssistColorCastWarning call.
     const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     ASSERT_FALSE( applier.isEmpty() );
     const int headlessAt = applier.indexOf( QStringLiteral("auto renderHeadlessPost =") );
@@ -5256,4 +5289,10 @@ TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsPar
     ASSERT_TRUE( headlessBody.contains( QStringLiteral("clone, &postSettings,") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.allowGreenCastEscalation =") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("colorAnalysisExposureLiftStops > 0.0") ) );
+    const int rungWarnAt = applier.indexOf( QStringLiteral("m.warning = lookAssistColorCastWarning(") );
+    ASSERT_TRUE( rungWarnAt > 0 );
+    const int rungWarnEnd = applier.indexOf( QStringLiteral(");"), rungWarnAt );
+    ASSERT_TRUE( rungWarnEnd > rungWarnAt );
+    const QString rungWarnCall = applier.mid( rungWarnAt, rungWarnEnd - rungWarnAt );
+    ASSERT_TRUE( rungWarnCall.contains( QStringLiteral("safetyInput.allowGreenCastEscalation") ) );
 }

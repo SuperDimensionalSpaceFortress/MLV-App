@@ -1029,7 +1029,8 @@ QString lookAssistColorCastWarning( bool postColorStatsValid,
                                     const LookAssistStats &postColorStats,
                                     double postVisibleGreenAxis,
                                     int finalTemperature,
-                                    double postBlueAmberAxis );
+                                    double postBlueAmberAxis,
+                                    bool includeGreenWarnings = true );
 
 /* True when the warning must not be shown over the applied look. */
 bool lookAssistColorCastShouldFailClosed( const QString &warning,

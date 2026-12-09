@@ -2758,16 +2758,18 @@ QString lookAssistColorCastWarning(
         const LookAssistStats &postColorStats,
         double postVisibleGreenAxis,
         int finalTemperature,
-        double postBlueAmberAxis )
+        double postBlueAmberAxis,
+        bool includeGreenWarnings )
 {
     if( postColorStatsValid )
     {
-        if( postColorStats.greenArtifactRatio >= 0.10
+        if( includeGreenWarnings
+         && postColorStats.greenArtifactRatio >= 0.10
          && postColorStats.greenArtifactMeanAxis >= 25.0 )
         {
             return QStringLiteral("localized-green-artifact");
         }
-        if( postVisibleGreenAxis >= 8.0 )
+        if( includeGreenWarnings && postVisibleGreenAxis >= 8.0 )
         {
             return QStringLiteral("global-green-cast");
         }
@@ -2904,13 +2906,8 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                                                        input.postStats,
                                                        decision.visibleGreenAxis,
                                                        input.finalTemperature,
-                                                       shownBlueAmberAxis );
-        if( !input.allowGreenCastEscalation
-         && ( decision.warning == QStringLiteral("global-green-cast")
-           || decision.warning == QStringLiteral("localized-green-artifact") ) )
-        {
-            decision.warning = QStringLiteral("none");
-        }
+                                                       shownBlueAmberAxis,
+                                                       input.allowGreenCastEscalation );
         if( decision.warning == QStringLiteral("none")
          && lookAssistProcessedFloorLiftedAwbRisk( input.floorLiftedNight,
                                                    input.useProcessedColorStats,
