@@ -72,6 +72,7 @@ GUARDED_LAUNCHERS = [
     "run-local-gpu-capability.ps1",
     SMOKE_SCRIPT,
     "run-release-playback-profile.ps1",
+    "run-um-auto-smoke.ps1",
     "start-release-cuda-playback.ps1",
     "test-app-play-gate-offscreen.ps1",
     "validate-visible-playback.ps1",

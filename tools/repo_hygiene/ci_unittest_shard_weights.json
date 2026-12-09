@@ -6,6 +6,7 @@
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.MixedMeasuredFieldTests": 0.1,
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.NumericOnlyLogUnchangedTests": 0.0,
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.RatioDisclosureTests": 0.1,
+   "tools.repo_hygiene.test_app_play_scan_main_pins.MainPinsRefuseADisagreeingMainCpp": 0.2,
    "tools.repo_hygiene.test_attr3_footage_io_inventory.Attr3FootageIoInventoryTests": 3.2,
    "tools.repo_hygiene.test_attr3_footage_presence_job.FootagePresenceJobTests": 23.4,
    "tools.repo_hygiene.test_attr3_footage_presence_job.GetPresentPartIndexesTests": 3.7,
@@ -769,6 +770,7 @@
    "tools.repo_hygiene.test_stage_chain_deadline_boundaries.StageChainPropagationTests": 8.8,
    "tools.repo_hygiene.test_stage_chain_deadline_boundaries.TrackedAssemblerCallerAstTests": 17.8,
    "tools.repo_hygiene.test_ultra_magnus_agent_metadata.UltraMagnusAgentMetadataFallbackTests": 19.9,
+   "tools.repo_hygiene.test_um_auto_smoke_suite.UmAutoSmokeSuiteTests": 21.3,
    "tools.repo_hygiene.test_um_display_qt_windows_mapping.JobPresentationDeviceMappingTests": 4.3,
    "tools.repo_hygiene.test_um_display_qt_windows_mapping.MeasuredPremiseTests": 2.0,
    "tools.repo_hygiene.test_um_display_qt_windows_mapping.ParserAndIdentityTests": 3.2,
@@ -927,14 +929,14 @@
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR6Tests": 0.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR7Tests": 0.1,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardTests": 0.1,
-   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0,
-   "tools.repo_hygiene.test_app_play_scan_main_pins.MainPinsRefuseADisagreeingMainCpp": 0.2
+   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0
   },
   "ubuntu": {
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.AllNaFieldTests": 0.2,
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.MixedMeasuredFieldTests": 0.2,
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.NumericOnlyLogUnchangedTests": 0.1,
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.RatioDisclosureTests": 0.2,
+   "tools.repo_hygiene.test_app_play_scan_main_pins.MainPinsRefuseADisagreeingMainCpp": 0.2,
    "tools.repo_hygiene.test_attr3_footage_io_inventory.Attr3FootageIoInventoryTests": 7.5,
    "tools.repo_hygiene.test_attr3_footage_presence_job.FootagePresenceJobTests": 0.0,
    "tools.repo_hygiene.test_attr3_footage_presence_job.GetPresentPartIndexesTests": 0.0,
@@ -1698,6 +1700,7 @@
    "tools.repo_hygiene.test_stage_chain_deadline_boundaries.StageChainPropagationTests": 0.0,
    "tools.repo_hygiene.test_stage_chain_deadline_boundaries.TrackedAssemblerCallerAstTests": 10.0,
    "tools.repo_hygiene.test_ultra_magnus_agent_metadata.UltraMagnusAgentMetadataFallbackTests": 0.0,
+   "tools.repo_hygiene.test_um_auto_smoke_suite.UmAutoSmokeSuiteTests": 0.5,
    "tools.repo_hygiene.test_um_display_qt_windows_mapping.JobPresentationDeviceMappingTests": 6.2,
    "tools.repo_hygiene.test_um_display_qt_windows_mapping.MeasuredPremiseTests": 3.3,
    "tools.repo_hygiene.test_um_display_qt_windows_mapping.ParserAndIdentityTests": 5.9,
@@ -1856,8 +1859,7 @@
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR6Tests": 2.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR7Tests": 2.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardTests": 2.0,
-   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0,
-   "tools.repo_hygiene.test_app_play_scan_main_pins.MainPinsRefuseADisagreeingMainCpp": 0.2
+   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0
   }
  },
  "unit": "module.Class"
