@@ -52,6 +52,14 @@ extern "C" int processingGetShadowsHighlightsBlurData(
     return 0;
 }
 
+/* Wave F4a: S/H blur generation counter used by GpuPreviewProcessing.cpp's attach cache.
+ * No engine is linked into the GUI harness, so no blur generation is ever active. */
+extern "C" uint64_t processingGetShadowsHighlightsBlurGeneration(
+    const processingObject_t *)
+{
+    return 0;
+}
+
 /* PLAYBACK-SH-OFF-CPU-PATH-1: quarter-res S/H frame state. No engine, so never ready. */
 extern "C" int processingGetShadowsHighlightsQuarterBlurData(
     const processingObject_t *,
