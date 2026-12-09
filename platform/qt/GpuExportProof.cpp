@@ -1597,18 +1597,35 @@ QString fileSha256( const QString &path )
 QString trustedNvidiaSmiPath()
 {
 #ifdef Q_OS_WIN
+    /* Resolve nvidia-smi strictly via Win32 system APIs / admin-owned HKLM registry (zero environment
+     * variable lookups such as SystemRoot or ProgramFiles, and never CWD/PATH). */
     QStringList candidates;
     wchar_t sysDir[MAX_PATH + 1];
     const UINT sysLen = GetSystemDirectoryW( sysDir, MAX_PATH );
     if( sysLen > 0 && sysLen < MAX_PATH )
         candidates << QDir( QString::fromWCharArray( sysDir, static_cast<int>( sysLen ) ) )
                           .filePath( QStringLiteral("nvidia-smi.exe") );
-    const QString sysRoot = qEnvironmentVariable( "SystemRoot" ).trimmed();
-    if( !sysRoot.isEmpty() )
-        candidates << QDir( sysRoot ).filePath( QStringLiteral("System32/nvidia-smi.exe") );
-    const QString progFiles = qEnvironmentVariable( "ProgramFiles" ).trimmed();
-    if( !progFiles.isEmpty() )
-        candidates << QDir( progFiles ).filePath( QStringLiteral("NVIDIA Corporation/NVSMI/nvidia-smi.exe") );
+    wchar_t winDir[MAX_PATH + 1];
+    const UINT winLen = GetSystemWindowsDirectoryW( winDir, MAX_PATH );
+    if( winLen > 0 && winLen < MAX_PATH )
+    {
+        const QString winSys32 = QDir( QString::fromWCharArray( winDir, static_cast<int>( winLen ) ) )
+                                     .filePath( QStringLiteral("System32/nvidia-smi.exe") );
+        if( !candidates.contains( winSys32, Qt::CaseInsensitive ) )
+            candidates << winSys32;
+    }
+    wchar_t pfDir[MAX_PATH + 1];
+    DWORD pfBytes = sizeof( pfDir ) - sizeof( wchar_t );
+    if( RegGetValueW( HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+                      L"ProgramFilesDir",
+                      RRF_RT_REG_SZ, nullptr, pfDir, &pfBytes ) == ERROR_SUCCESS )
+    {
+        pfDir[MAX_PATH] = L'\0';
+        const QString pf = QString::fromWCharArray( pfDir ).trimmed();
+        if( !pf.isEmpty() )
+            candidates << QDir( pf ).filePath( QStringLiteral("NVIDIA Corporation/NVSMI/nvidia-smi.exe") );
+    }
     for( const QString &cand : candidates )
     {
         const QFileInfo fi( cand );

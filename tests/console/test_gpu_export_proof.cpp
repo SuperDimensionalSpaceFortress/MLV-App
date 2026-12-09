@@ -1708,7 +1708,8 @@ TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclus
         ASSERT_TRUE(!sm.gpuExportAllowed());
         ASSERT_TRUE(sm.lastGpuVerificationError().contains(QStringLiteral("network")));
 
-        /* Setup failure when NO proof file existed still writes persistent QSettings revocation! */
+        /* Setup failure when NO proof file existed still writes persistent QSettings revocation
+         * (independent of the sibling .revoked file)! */
         QTemporaryDir absentStore;
         ASSERT_TRUE(absentStore.isValid());
         BatchManager am(absentStore.path());
@@ -1720,6 +1721,9 @@ TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclus
         ASSERT_TRUE(!QFileInfo::exists(am.gpuProofPath()));
         ASSERT_TRUE(am.verifyGpuExport(QStringLiteral("j_absent"), &amErr));
         ASSERT_TRUE(waitUntil([&]() { return !am.gpuVerificationRunning(); }));
+        const QString absentMarker = gpu_export_proof::revocationMarkerPath(am.gpuProofPath());
+        QFile::remove(absentMarker);
+        ASSERT_TRUE(!QFileInfo::exists(absentMarker));
         ASSERT_TRUE(gpu_export_proof::isRevoked(am.gpuProofPath()));
     }
 }

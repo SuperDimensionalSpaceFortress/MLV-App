@@ -2927,8 +2927,8 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     }
     else
     {
-        /* MLVAPP_GPU_EXPORT_DLL (export path): UTF-8->UTF-16 restricted LoadLibraryExW (no CWD/PATH search); playback keeps user's explicit override */
-        if(llrpGpuPlaybackReconWedged()) { return 0; } if(!prefer_playback_dll) { wchar_t wd[4096]; int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dll_path, -1, wd, 4096); g->dll = (wn > 0) ? LoadLibraryExW(wd, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) : NULL; } else { g->dll = LoadLibraryA(dll_path); } /* r16 (aa73021f:A2) + IN-APP-BATCH-GPU-EXPORT-GATE-1 r12 */
+        /* MLVAPP_GPU_EXPORT_DLL (export path): UTF-8->UTF-16 full path + restricted LoadLibraryExW (no CWD/PATH search); playback keeps user's explicit override */
+        if(llrpGpuPlaybackReconWedged()) { return 0; } if(!prefer_playback_dll) { wchar_t wd[4096], wf[4096]; int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dll_path, -1, wd, 4096); DWORD fl = (wn > 0) ? GetFullPathNameW(wd, 4096, wf, NULL) : 0; g->dll = (fl > 0 && fl < 4096) ? LoadLibraryExW(wf, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) : NULL; } else { g->dll = LoadLibraryA(dll_path); } /* r16 (aa73021f:A2) + IN-APP-BATCH-GPU-EXPORT-GATE-1 r13 */
     }
     if(!g->dll)
     {
