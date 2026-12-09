@@ -3695,38 +3695,38 @@ int lookAssistVision50dVibranceDelta()
 // test_look_assist_flavor_distinctness.cpp pins mean CIEDE2000 >= 3.5, the 'clear difference' band, between every pair
 // in every test scene; tuned with that test's sweep):
 //   Cinematic   the punchy S-curve: most contrast, shadows pressed well down                    (kCinematicFlavorDeltas)
-//   Film grade  matte: less contrast than Cinematic, LIFTED shadows (with its curve's black lift), muted colour, so the
-//               teal / warm split reads as the grade
-//   Vision50d   clean daylight stock: crisp contrast with open shadows, brighter, less-rolled highlights and by far the
-//               richest colour (its own vibrance plus the vibrance delta). Night opens the shadows more instead of pushing
-//               vibrance past ~+65, where the GPU display shader drifts from the engine (look_assist_vision50d_night)
-//   Alexa       the ARRI Alexa (LogC to Rec.709) character: gentle contrast, a long soft highlight roll-off (the slider and
-//               the alexa-v1 shoulder), lower saturation; its curve warms skin slightly and nudges greens toward yellow
+//   Film grade  matte: lifted shadows (+62) with film-v3's lifted black toe, print midtone contrast (+22), open highlights
+//               (-10) and muted colour (-38), so the cool-teal shadow / warm-midtone split reads unmistakably as the grade
+//   Vision50d   clean vivid daylight stock: punchy BrightSun (+43 vibrance), moderated in Shade / ArtificialLights (+34) and
+//               Night (+48) so shaded neutrals/skin and low-light footage stay free of clipped saturation or cast, with open
+//               shadows and crisp bright highlights (each row's vibrance includes kVision50dVibranceDelta = +12)
+//   Alexa       the ARRI Alexa (LogC to Rec.709) character: clean neutral blacks (no matte lift), anchored shadows, gentle
+//               low contrast (-22), long soft highlight roll-off (-60 + alexa-v1 shoulder), and organic skin-friendly colour
 static const LookAssistFlavorDeltas kFilmFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance
-    {      0,      10,     -3,    48,     -20,       -36 },   // Night
-    {      0,      10,     -3,    48,     -20,       -36 },   // ArtificialLights
-    {      0,      10,     -3,    48,     -20,       -36 },   // Shade
-    {      0,      10,     -3,    48,     -20,       -36 },   // BrightSun
+    {      0,      22,     -6,    62,     -10,       -38 },   // Night
+    {      0,      22,     -6,    62,     -10,       -38 },   // ArtificialLights
+    {      0,      22,     -6,    62,     -10,       -38 },   // Shade
+    {      0,      22,     -6,    62,     -10,       -38 },   // BrightSun
 };
 
 static const LookAssistFlavorDeltas kVision50dFlavorDeltas[] =
 {
-    //  exposure contrast pivot shadows highlights vibrance (+ kVision50dVibranceDelta)
-    {      0,      50,     -5,    20,      10,       53 },   // Night (open shadows carry the look where colour reads least)
-    {      0,      40,     -5,     0,       5,       31 },   // ArtificialLights
-    {      0,      35,     -5,     0,       5,       31 },   // Shade
-    {      0,      35,     -5,     0,       5,       31 },   // BrightSun
+    //  exposure contrast pivot shadows highlights vibrance (+ kVision50dVibranceDelta = +12)
+    {      0,      56,     -7,    30,      18,       36 },   // Night            (total vib +48: open shadows + moderated vibrance)
+    {      0,      38,     -5,     4,       8,       22 },   // ArtificialLights (total vib +34: moderated for indoor/mixed light)
+    {      0,      35,     -5,     4,       8,       22 },   // Shade            (total vib +34: moderated for shaded neutral/skin)
+    {      0,      35,     -5,     0,       8,       31 },   // BrightSun        (total vib +43: vivid sunny daylight preserved)
 };
 
 static const LookAssistFlavorDeltas kAlexaFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance
-    {      0,      -8,      0,     3,     -42,       -42 },   // Night (a dark picture needs the most to read as softer)
-    {      0,      -8,      0,     3,     -42,       -28 },   // ArtificialLights
-    {      0,      -8,      0,     3,     -42,       -28 },   // Shade
-    {      0,      -8,      0,     3,     -42,       -28 },   // BrightSun
+    {      0,     -22,      6,     2,     -60,       -34 },   // Night (clean neutral shadows, gentle contrast, soft lamps)
+    {      0,     -22,     10,   -14,     -60,       -10 },   // ArtificialLights (organic colour, anchored shadows, soft highlights)
+    {      0,     -22,     10,   -14,     -60,       -10 },   // Shade
+    {      0,     -22,     10,   -14,     -60,       -10 },   // BrightSun
 };
 
 LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, LookAssistFlavor flavor )
@@ -4196,8 +4196,25 @@ QString lookAssistAlexaGradationCurve( LookAssistScene scene )
 
 QString lookAssistAlexaGradationCurve( const LookAssistAlexaGrade &g )
 {
-    // Knots at full strength (the header's table); each point moves from identity toward them by the strength.
+    // Knots at full strength (the header's table): clean neutral black toe (zero matte lift) and a strictly concave
+    // progressive LogC-style highlight shoulder (consecutive chord slopes 0.948 -> 0.848 -> 0.756 -> 0.650); each point
+    // moves from identity toward them by the scene strength.
     const double s = g.strength;
+    const auto at = [s]( double x, double yFull ) { return x + s * ( yFull - x ); };
+    const double toneX[] = { 1e-5, 0.18, 0.45, 0.70, 0.88, 1.0 };
+    const double toneY[] = { at( 1e-5, 1e-5 ), at( 0.18, 0.162 ), at( 0.45, 0.418 ), at( 0.70, 0.630 ), at( 0.88, 0.766 ),
+                             at( 1.0, 0.844 ) };
+    const double knotX[] = { 1e-5, 0.35, 0.65, 1.0 };
+    const double redY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.354 ), at( 0.65, 0.657 ), at( 1.0, 1.0 ) };
+    const double greenY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.351 ), at( 0.65, 0.651 ), at( 1.0, 1.0 ) };
+    const double blueY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.347 ), at( 0.65, 0.646 ), at( 1.0, 1.0 ) };
+    return filmCurveLine( toneX, toneY, 6 ) + QStringLiteral("?") + filmCurveLine( knotX, redY, 4 ) + QStringLiteral("?")
+         + filmCurveLine( knotX, greenY, 4 ) + QStringLiteral("?") + filmCurveLine( knotX, blueY, 4 );
+}
+
+QString lookAssistAlexaGradationCurveLegacyV1( LookAssistScene scene )
+{
+    const double s = lookAssistAlexaGradeForScene( scene ).strength;
     const auto at = [s]( double x, double yFull ) { return x + s * ( yFull - x ); };
     const double toneX[] = { 1e-5, 0.18, 0.45, 0.70, 0.88, 1.0 };
     const double toneY[] = { at( 1e-5, 0.010 ), at( 0.18, 0.176 ), at( 0.45, 0.455 ), at( 0.70, 0.688 ), at( 0.88, 0.835 ),
@@ -4213,11 +4230,15 @@ QString lookAssistAlexaGradationCurve( const LookAssistAlexaGrade &g )
 bool lookAssistAlexaOwnsGradationCurve( const QString &curve )
 {
     std::vector<LookAssistGradationPoint> current[4];
-    if( lookAssistParseGradationCurve( curve, current ) != 4 ) return false;
+    bool wellFormed = false;
+    if( lookAssistParseGradationCurve( curve, current, &wellFormed ) != 4 || !wellFormed ) return false;
     for( int s = 0; s < kAlexaGradeScenes; ++s )
     {
+        const LookAssistScene scene = static_cast<LookAssistScene>( s );
         std::vector<LookAssistGradationPoint> laid[4];
-        lookAssistParseGradationCurve( lookAssistAlexaGradationCurve( static_cast<LookAssistScene>( s ) ), laid );
+        lookAssistParseGradationCurve( lookAssistAlexaGradationCurve( scene ), laid );
+        if( sameGradationCurve( current, laid ) ) return true;
+        lookAssistParseGradationCurve( lookAssistAlexaGradationCurveLegacyV1( scene ), laid );
         if( sameGradationCurve( current, laid ) ) return true;
     }
     return false;
@@ -4599,20 +4620,29 @@ QString lookAssistColorCastWarning(
         {
             return QStringLiteral("localized-green-artifact");
         }
-        // High-vibrance flavors (Kodak Vision3 50D: +43 daylight / +65 night vibrance, ~2.0-2.6x chroma gain)
-        // amplify existing warm/skin/wood or foliage subject content across visibleMeanG - (R+B)/2 while leaving
-        // true neutrals unchanged (docs/look-assist-vision50d.md). Require either corroborating neutral cast
-        // (|balanceG - (balanceR + balanceB)/2| >= 6.5, or missing neutral samples) or a catastrophic visible cast
-        // (|postVisibleGreenAxis| >= 16.0) before flagging global-green-cast / global-magenta-cast on Vision50d.
+        // High-vibrance flavors (Kodak Vision3 50D: +34..+48 vibrance) amplify existing warm/skin/wood or foliage
+        // subject content across visibleMeanG - (R+B)/2 while leaving true neutrals unchanged
+        // (docs/look-assist-vision50d.md). Artifact ratios also count vivid non-clipped subject pixels (e.g. a
+        // green plant or magenta garment beside dead-neutral walls), so corroborating via artifact ratio >= 6%
+        // requires same-sign neutral drift (|neutralGreenAxis| >= 4.0) alongside |postVisibleGreenAxis| >= 8.0;
+        // stronger neutral drift (|neutralGreenAxis| >= 6.5), missing neutral samples, or catastrophic visible
+        // cast (|postVisibleGreenAxis| >= 16.0) still fail closed immediately.
         const bool highVibranceFlavor = ( flavor == LookAssistFlavor::Vision50d );
         const bool hasNeutralBalance = lookAssistHasNeutralBalanceSamples( postColorStats );
         const double neutralGreenAxis = hasNeutralBalance
             ? postColorStats.balanceG - ( ( postColorStats.balanceR + postColorStats.balanceB ) * 0.5 )
             : 0.0;
+        const bool driftedGreenArtifacts = std::isfinite( postColorStats.greenArtifactRatio )
+            && postColorStats.greenArtifactRatio >= 0.06
+            && neutralGreenAxis >= 4.0;
+        const bool driftedMagentaArtifacts = std::isfinite( postColorStats.magentaArtifactRatio )
+            && postColorStats.magentaArtifactRatio >= 0.06
+            && neutralGreenAxis <= -4.0;
         const bool globalGreenCast = includeGreenWarnings
             && ( highVibranceFlavor
                 ? ( postVisibleGreenAxis >= 16.0
-                    || ( postVisibleGreenAxis >= 8.0 && ( !hasNeutralBalance || neutralGreenAxis >= 6.5 ) ) )
+                    || ( postVisibleGreenAxis >= 8.0
+                         && ( !hasNeutralBalance || neutralGreenAxis >= 6.5 || driftedGreenArtifacts ) ) )
                 : ( postVisibleGreenAxis >= 8.0 ) );
         if( globalGreenCast )
         {
@@ -4620,7 +4650,8 @@ QString lookAssistColorCastWarning(
         }
         const bool globalMagentaCast = highVibranceFlavor
             ? ( postVisibleGreenAxis <= -16.0
-                || ( postVisibleGreenAxis <= -8.0 && ( !hasNeutralBalance || neutralGreenAxis <= -6.5 ) ) )
+                || ( postVisibleGreenAxis <= -8.0
+                     && ( !hasNeutralBalance || neutralGreenAxis <= -6.5 || driftedMagentaArtifacts ) ) )
             : ( postVisibleGreenAxis <= -8.0 );
         if( globalMagentaCast )
         {

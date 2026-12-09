@@ -292,11 +292,13 @@ own corner of the look space, and the white balance and exposure are still Class
   strengthened by this card (it was +20..+40 contrast, -10..-20 shadows) so it separates from Classic.
 * **Film grade** -- matte: less contrast than Cinematic, **lifted** shadows (with film-v3's black lift), muted colour,
   so the teal / warm split reads as the grade.
-* **Kodak Vision3 50D** -- clean daylight stock: crisp contrast with open shadows and brighter, less-rolled
-  highlights, and by far the richest colour (the vibrance column includes `kVision50dVibranceDelta`, +12). Night carries
-  the most vibrance and opens the shadows further, because colour reads least in a dark picture; past about +65 total
-  vibrance the GPU display shader drifted from the engine on the Night real-frame parity case, so shadows carry the rest.
-* **ARRI Alexa** -- gentle contrast, a long soft highlight roll-off, lower saturation (below).
+* **Kodak Vision3 50D** -- clean vivid daylight stock: crisp contrast with open shadows and brighter, less-rolled
+  highlights, and by far the richest colour (the vibrance column includes `kVision50dVibranceDelta`, +12). BrightSun
+  keeps the full +43 daylight punch; Shade and ArtificialLights moderate vibrance to +34 so shaded neutral and skin
+  regions stay free of clipped saturation or cast; Night moderates vibrance to +48 and opens the shadows further (+30)
+  so dark footage stays distinct without over-amplifying shadow noise or drifting from the GPU display shader.
+* **ARRI Alexa** -- clean neutral blacks (no lifted matte fade), anchored shadows, gentle lower contrast, a long
+  strictly concave soft highlight roll-off, and organic skin-friendly saturation (below).
 
 A test pins each table against the code (`LookAssistFlavors.TheDocumentedFlavorToneTablesAreTheCodeTables`).
 
@@ -305,10 +307,10 @@ Film grade:
 <!-- film-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +10 | -3 | +48 | -20 | -36 |
-| ArtificialLights | 0 | +10 | -3 | +48 | -20 | -36 |
-| Shade | 0 | +10 | -3 | +48 | -20 | -36 |
-| BrightSun | 0 | +10 | -3 | +48 | -20 | -36 |
+| Night | 0 | +22 | -6 | +62 | -10 | -38 |
+| ArtificialLights | 0 | +22 | -6 | +62 | -10 | -38 |
+| Shade | 0 | +22 | -6 | +62 | -10 | -38 |
+| BrightSun | 0 | +22 | -6 | +62 | -10 | -38 |
 <!-- film-tone-table:end -->
 
 Kodak Vision3 50D:
@@ -316,10 +318,10 @@ Kodak Vision3 50D:
 <!-- vision50d-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +50 | -5 | +20 | +10 | +65 |
-| ArtificialLights | 0 | +40 | -5 | 0 | +5 | +43 |
-| Shade | 0 | +35 | -5 | 0 | +5 | +43 |
-| BrightSun | 0 | +35 | -5 | 0 | +5 | +43 |
+| Night | 0 | +56 | -7 | +30 | +18 | +48 |
+| ArtificialLights | 0 | +38 | -5 | +4 | +8 | +34 |
+| Shade | 0 | +35 | -5 | +4 | +8 | +34 |
+| BrightSun | 0 | +35 | -5 | 0 | +8 | +43 |
 <!-- vision50d-tone-table:end -->
 
 ARRI Alexa:
@@ -327,10 +329,10 @@ ARRI Alexa:
 <!-- alexa-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | -8 | 0 | +3 | -42 | -42 |
-| ArtificialLights | 0 | -8 | 0 | +3 | -42 | -28 |
-| Shade | 0 | -8 | 0 | +3 | -42 | -28 |
-| BrightSun | 0 | -8 | 0 | +3 | -42 | -28 |
+| Night | 0 | -22 | +6 | +2 | -60 | -34 |
+| ArtificialLights | 0 | -22 | +10 | -14 | -60 | -10 |
+| Shade | 0 | -22 | +10 | -14 | -60 | -10 |
+| BrightSun | 0 | -22 | +10 | -14 | -60 | -10 |
 <!-- alexa-tone-table:end -->
 
 ### The distinctness floor
@@ -363,28 +365,31 @@ that looks like Arri Alexa ... Feel free to use the name despite trademark."*). 
 Alexa-like (Cinematic and Vision50d are the two most contrasty, Film grade is a split-tone grade), so it is a new flavor,
 not a rename.
 
-**ARRI Alexa = its own tone row (above) + its own gradation curve (`alexa-v1`).** The tone row is gentle contrast, a
-strong highlight-slider roll-off and lower vibrance. The curve, each control point `y = x + s * (y_full - x)` at the
-scene's strength `s` (`kAlexaGradeStrength`: Night 0.70, every other scene 1.0):
+**ARRI Alexa = its own tone row (above) + its own gradation curve (`alexa-v1`).** The tone row gives clean anchored
+shadows, gentle lower contrast, a strong highlight-slider roll-off, and organic skin-friendly vibrance. The curve, each
+control point `y = x + s * (y_full - x)` at the scene's strength `s` (`kAlexaGradeStrength`: Night 0.70, every other
+scene 1.0):
 
 <!-- alexa-table:begin -->
 | Line | Knots at full strength |
 |---|---|
-| Y | (1e-5, 0.010) (0.18, 0.176) (0.45, 0.455) (0.70, 0.688) (0.88, 0.835) (1, 0.945) |
+| Y | (1e-5, 1e-5) (0.18, 0.162) (0.45, 0.418) (0.70, 0.630) (0.88, 0.766) (1, 0.844) |
 | R | (1e-5, 1e-5) (0.35, 0.354) (0.65, 0.657) (1, 1) |
 | G | (1e-5, 1e-5) (0.35, 0.351) (0.65, 0.651) (1, 1) |
 | B | (1e-5, 1e-5) (0.35, 0.347) (0.65, 0.646) (1, 1) |
 <!-- alexa-table:end -->
 
-* **Y:** a slight toe and a long, soft shoulder from 0.70 up, with white rolled to 0.945: highlights compress instead of
-  clipping, the Alexa's signature.
+* **Y:** a clean neutral black toe (zero lifted matte fade, unlike Film grade) and a strictly concave, progressively
+  softer shoulder from midtones through white (0.844, chord slopes 0.948 -> 0.848 -> 0.756 -> 0.650): highlights
+  compress organically instead of clipping, the Alexa's signature.
 * **R / B:** R a little up and B a little down through the mid-tones: skin reads neutral to slightly warm and greens turn
   a little toward yellow. At every knot the neutral lean is warm and at most 3 / 255 (B - R), inside the colour-cast
   safety's 4 / 255, and the green-magenta lean is within 1.5 / 255
   (`LookAssistFlavors.TheAlexaCurveIsOwnedOnlyByItsGradeAndLeansWarmWithinTheCastSafety`).
 * The curve is laid exactly where and how Film's is: only over a default curve, the same baseline element, and the
-  restore puts it back (`lookAssistGradeOwnsGradationCurve` includes `lookAssistAlexaOwnsGradationCurve`). Its grade id
-  is `alexa-v1`, reported as ` grade=alexa-v1|skipped_user_curve` after `flavor=`.
+  restore puts it back (`lookAssistGradeOwnsGradationCurve` includes `lookAssistAlexaOwnsGradationCurve`, which
+  recognises both the polished and legacy pre-polish `alexa-v1` shapes so receipts saved before the polish still restore
+  cleanly on Look Assist off). Its grade id is `alexa-v1`, reported as ` grade=alexa-v1|skipped_user_curve` after `flavor=`.
 
 ## Choosing the flavor
 
