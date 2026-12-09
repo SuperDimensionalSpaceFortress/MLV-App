@@ -420,6 +420,10 @@ struct LookAssistWhiteBalanceRequest
     // the neutral-patch solve reads (#259), where a window-bright surface is not clamped at the clip white. Only the
     // window-lit check asks it, after its verdict, about the balance it applies. Unset = the clip-level answer stands.
     LookAssistRenderBalanceFn renderDisplayBalance;
+    // Measure-only display-level render dedicated to indoor-tungsten refinement (Night / ArtificialLights with cool
+    // base WB and no neutral patch): renders at the planned display exposure (preset->exposure / 100.0 + 1.2) so
+    // tungsten-lit white surfaces stay inside [70, 220] on Dual-ISO without touching window-lit's renderDisplayBalance.
+    LookAssistRenderBalanceFn renderTungstenBalance;
     // The exposure (in receipt units) the colour analysis pictures are rendered at when it is not the exposure that
     // gets applied: the daylight neutral-patch gates were calibrated on the picture at the scene's own lift, and the
     // display-space meter then sets the exposure that is applied (a different, usually lower, one). Unset
@@ -432,6 +436,9 @@ struct LookAssistWhiteBalanceRequest
     double colorAnalysisExposureLiftStops = 0.0;
     // The narrowing switch, per request (default: lookAssistRefineDaylightWithoutPatchEnabled()).
     bool refineWithoutPatch = lookAssistRefineDaylightWithoutPatchEnabled();
+    // True when the rendered thumbnail is rotated 180 degrees (processing->transformation == TR_ROT180):
+    // tungsten refinement flips (rawX, rawY) back into unrotated sensor coordinates before calling raw solve().
+    bool rotated180 = false;
 };
 
 struct LookAssistWhiteBalanceResolution
@@ -478,13 +485,33 @@ struct LookAssistWhiteBalanceResolution
     double initialPatchBaseChroma = 0.0;         // that surface's chroma / blue-amber in the as-shot base picture
     double initialPatchBaseBlueAmber = 0.0;
     double initialPatchFinalChroma = 0.0;        // that SAME surface's chroma in the picture rendered at the solution
+    // Render-based indoor-tungsten refinement (Night / ArtificialLights with a cool/daylight base WB such as
+    // 6000 K and no trusted neutral patch). Runs on request.renderDisplayBalance at the planned display exposure
+    // (preset->exposure / 100.0 + 1.2) so neutral surfaces under 2600-4000 K tungsten are unlocked, solved via
+    // the raw WB solver, and verified on both the acquired surface and whole-room balance.
+    bool tungstenRefineAttempted = false;
+    bool tungstenRefined = false;
+    int tungstenRefineRenders = 0;
+    QString tungstenRefineReason = QStringLiteral("not-run");
+    double tungstenRefineWarmFraction = 0.0;
+    double tungstenVerifyWarmFraction = 0.0;
+    double tungstenVerifyBalG = 0.0;
+    double tungstenVerifyBalBA = 0.0;
+    double tungstenVerifyVisG = 0.0;
+    double tungstenVerifyGreenArt = 0.0;
+    double tungstenVerifyMagentaArt = 0.0;
+    int tungstenRefineBaseSamples = 0;
+    int tungstenRefineFinalSamples = 0;
+    LookAssistAutoWhiteBalancePatch tungstenPatch;
 };
 
 typedef std::function<void( int rawX, int rawY, int *temperature, int *tint )> LookAssistWhiteBalanceSolveFn;
 
 /* preset->temperatureDelta / tintDelta are read (the colour-balance default) and rewritten to
  * final - base, so the preset always describes what was applied. When request.renderBalance is set the
- * render-based daylight refinement below runs inside this call (GUI sync and headless). */
+ * render-based daylight refinement runs inside this call (GUI sync and headless); when
+ * request.renderTungstenBalance is set, the render-based indoor-tungsten refinement runs for eligible
+ * non-daylight scenes with no trusted neutral patch. */
 LookAssistWhiteBalanceResolution resolveLookAssistWhiteBalance( const LookAssistWhiteBalanceRequest &request,
                                                                 const LookAssistWhiteBalanceSolveFn &solve,
                                                                 LookAssistPreset *preset );
@@ -506,6 +533,13 @@ bool lookAssistDaylightNeedsRenderedRefinement( const LookAssistStats &stats,
                                                 LookAssistScene scene,
                                                 const LookAssistWhiteBalanceResolution &resolution,
                                                 bool refineEnabled );
+
+/* True when a non-daylight clip (Night / ArtificialLights) with a cool/daylight base white balance
+ * (>= 4600 K) is eligible for the rendered-picture indoor-tungsten refinement when no trusted neutral
+ * patch was found. Shared by resolveLookAssistWhiteBalance and GUI async/sync routing. */
+bool lookAssistIsTungstenRefineCandidate( const LookAssistStats &stats,
+                                          LookAssistScene scene,
+                                          int baseTemperature );
 
 /* ---- Window-lit interior (LOOK-ASSIST-WINDOW-LIT-INTERIOR-1) ----
  * A dual-ISO clip of a dark room with daylight windows: its RAW thumbnail is a flat floor (so the legacy classifier

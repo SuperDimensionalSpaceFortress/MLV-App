@@ -1588,6 +1588,40 @@ static void logLookAssistDaylightRefine( const LookAssistWhiteBalanceResolution 
             .arg( wb.initialPatchFinalChroma, 0, 'f', 2 ) );
 }
 
+static void logLookAssistTungstenRefine( const LookAssistWhiteBalanceResolution &wb,
+                                         const QString &path,
+                                         int frame )
+{
+    if( !wb.tungstenRefineAttempted ) return;
+    logInteractionEvent(
+        QStringLiteral("look_assist.tungsten_refine"),
+        QStringLiteral("path=%1 refined=%2 reason=%3 renders=%4 warm_fraction=%5 base_samples=%6 final_samples=%7 "
+                       "candidate_temp=%8 candidate_tint=%9 final_temp=%10 final_tint=%11 "
+                       "patch_chroma_base=%12 patch_chroma_final=%13 "
+                       "verify_warm_fraction=%14 verify_bal_g=%15 verify_bal_ba=%16 verify_vis_g=%17 "
+                       "verify_green_art=%18 verify_magenta_art=%19 frame=%20")
+            .arg( path )
+            .arg( bool01( wb.tungstenRefined ) )
+            .arg( wb.tungstenRefineReason )
+            .arg( wb.tungstenRefineRenders )
+            .arg( wb.tungstenRefineWarmFraction, 0, 'f', 3 )
+            .arg( wb.tungstenRefineBaseSamples )
+            .arg( wb.tungstenRefineFinalSamples )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint )
+            .arg( wb.refineStartPatchChroma, 0, 'f', 2 )
+            .arg( wb.refineFinalPatchChroma, 0, 'f', 2 )
+            .arg( wb.tungstenVerifyWarmFraction, 0, 'f', 3 )
+            .arg( wb.tungstenVerifyBalG, 0, 'f', 2 )
+            .arg( wb.tungstenVerifyBalBA, 0, 'f', 2 )
+            .arg( wb.tungstenVerifyVisG, 0, 'f', 2 )
+            .arg( wb.tungstenVerifyGreenArt, 0, 'f', 4 )
+            .arg( wb.tungstenVerifyMagentaArt, 0, 'f', 4 )
+            .arg( frame ) );
+}
+
 static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
         bool floorLifted,
         bool canAnalyzeProcessedColor,
@@ -20258,7 +20292,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // search) on the isolated read-only render of the clip, never the live picture.
     const bool daylightNeedsLivePicture = lookAssistIsDaylightScene( stats, scene ) || s_lookAssistMasterScenePass
                                         || lookAssistNotNightByExposureBoundCandidate( stats, scene );
-    if( !s_syncMode && !daylightNeedsLivePicture )
+    const int routingBaseTemperature = receipt->temperature() == -1
+                                     ? ui->horizontalSliderTemperature->value()
+                                     : receipt->temperature();
+    const bool tungstenNeedsLivePicture = !s_lookAssistMasterScenePass
+                                       && lookAssistIsTungstenRefineCandidate( stats, scene, routingBaseTemperature );
+    if( !s_syncMode && !daylightNeedsLivePicture && !tungstenNeedsLivePicture )
     {
         // Capture slider bounds (UI-thread-only values) before dispatch.
         const int tempMin  = ui->horizontalSliderTemperature->minimum();
@@ -21218,6 +21257,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     wbRequest.renderBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistBalanceRenderer(
         m_pMlvObject, analysisFrame, colorDownscaleFactor, colorWidth, colorHeight,
         qMax( 1, mlvappEffectiveWorkerThreadCount() ), false ) );
+    wbRequest.rotated180 = ( m_pMlvObject && m_pMlvObject->processing
+                          && m_pMlvObject->processing->transformation == TR_ROT180 );
+    if( !s_lookAssistMasterScenePass )
+    {
+        wbRequest.renderTungstenBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(
+            m_pMlvObject, analysisFrame, colorDownscaleFactor, colorWidth, colorHeight,
+            qMax( 1, mlvappEffectiveWorkerThreadCount() ) ) );
+    }
     LookAssistWhiteBalanceResolution wb;
     {
     const look_assist_pump::SegmentClock solveSegment( &m_lookAssistApplyTiming.solveMs );
@@ -21249,6 +21296,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         &preset );
     }
     logLookAssistDaylightRefine( wb, QStringLiteral("sync"), analysisFrame );
+    logLookAssistTungstenRefine( wb, QStringLiteral("sync"), analysisFrame );
     if( wb.legacyBalance && !s_lookAssistMasterScenePass )
     {
         // Corroborated daylight that neither an accepted patch nor a VERIFIED surface backs: the verdict is
@@ -21496,7 +21544,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         // whose scene is not daylight, so THIS is master's own post-balance walk, unchanged.
         const bool daylightScene = lookAssistIsDaylightScene( stats, scene );
         const bool refinePostBalance =
-            !daylightScene && ( !autoWhiteBalanceValid || useProcessedColorStats );
+            !wb.tungstenRefined && !daylightScene && ( !autoWhiteBalanceValid || useProcessedColorStats );
         if( refinePostBalance )
         {
             decisionTrace.postWalkRan = true;
@@ -21925,14 +21973,16 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         autoWhiteBalanceCandidateTemperature;
     m_lastLookAssistAutoWhiteBalanceCandidateTint =
         autoWhiteBalanceCandidateTint;
+    const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =
+        ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;
     m_lastLookAssistAutoWhiteBalanceRawX =
-        autoWbPatch.valid ? autoWbPatch.rawX : -1;
+        loggedAutoWbPatch.valid ? loggedAutoWbPatch.rawX : -1;
     m_lastLookAssistAutoWhiteBalanceRawY =
-        autoWbPatch.valid ? autoWbPatch.rawY : -1;
+        loggedAutoWbPatch.valid ? loggedAutoWbPatch.rawY : -1;
     m_lastLookAssistAutoWhiteBalanceLuma =
-        autoWbPatch.valid ? autoWbPatch.luma : 0.0;
+        loggedAutoWbPatch.valid ? loggedAutoWbPatch.luma : 0.0;
     m_lastLookAssistAutoWhiteBalanceChroma =
-        autoWbPatch.valid ? autoWbPatch.chroma : 0.0;
+        loggedAutoWbPatch.valid ? loggedAutoWbPatch.chroma : 0.0;
     m_lastLookAssistPostBalanceValid = postColorStatsValid;
     m_lastLookAssistPostBalanceR = postColorStatsValid ? postColorStats.balanceR : 0.0;
     m_lastLookAssistPostBalanceG = postColorStatsValid ? postColorStats.balanceG : 0.0;
@@ -21991,12 +22041,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             .arg( m_lastLookAssistAutoWhiteBalanceSource )
             .arg( m_lastLookAssistAutoWhiteBalanceDecision )
             .arg( m_lastLookAssistAutoWhiteBalanceDamping, 0, 'f', 3 )
-            .arg( autoWbPatch.valid ? autoWbPatch.rawX : -1 )
-            .arg( autoWbPatch.valid ? autoWbPatch.rawY : -1 )
-            .arg( autoWbPatch.valid ? autoWbPatch.luma : 0.0, 0, 'f', 3 )
-            .arg( autoWbPatch.valid ? autoWbPatch.chroma : 0.0, 0, 'f', 3 )
-            .arg( autoWbPatch.valid ? autoWbPatch.greenAxis : 0.0, 0, 'f', 3 )
-            .arg( autoWbPatch.valid ? autoWbPatch.blueAmberAxis : 0.0, 0, 'f', 3 )
+            .arg( loggedAutoWbPatch.valid ? loggedAutoWbPatch.rawX : -1 )
+            .arg( loggedAutoWbPatch.valid ? loggedAutoWbPatch.rawY : -1 )
+            .arg( loggedAutoWbPatch.valid ? loggedAutoWbPatch.luma : 0.0, 0, 'f', 3 )
+            .arg( loggedAutoWbPatch.valid ? loggedAutoWbPatch.chroma : 0.0, 0, 'f', 3 )
+            .arg( loggedAutoWbPatch.valid ? loggedAutoWbPatch.greenAxis : 0.0, 0, 'f', 3 )
+            .arg( loggedAutoWbPatch.valid ? loggedAutoWbPatch.blueAmberAxis : 0.0, 0, 'f', 3 )
             .arg( baseTemperature )
             .arg( baseTint )
             .arg( autoWhiteBalanceCandidateTemperature )

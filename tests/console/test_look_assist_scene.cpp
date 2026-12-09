@@ -1604,7 +1604,7 @@ TEST(LookAssistScene, EveryConsumerReachesTheRefinementThroughTheOneDecision)
     ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.renderBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistBalanceRenderer(") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("wbRequest.renderBalance =") ) );   // sync only
     const int guard = window.indexOf( QStringLiteral("const bool daylightNeedsLivePicture") );
-    const int dispatch = window.indexOf( QStringLiteral("if( !s_syncMode && !daylightNeedsLivePicture )") );
+    const int dispatch = window.indexOf( QStringLiteral("if( !s_syncMode && !daylightNeedsLivePicture && !tungstenNeedsLivePicture )") );
     ASSERT_TRUE( guard > 0 );
     ASSERT_TRUE( dispatch > guard );
     const int worker = window.indexOf( QStringLiteral("std::thread([this,"), dispatch );
@@ -6063,4 +6063,1035 @@ TEST(LookAssistScene, P1ResetReceiptManualEditsFlavorImportPasteAndOwnershipPari
     ASSERT_TRUE( window.contains( QStringLiteral("ACTIVE_RECEIPT->setRawLevelsSource( rawlevels::SourceUser );") ) );
     ASSERT_EQ( 2, window.count( QStringLiteral("markManualRawLevelsUserOwned();") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.colorAnalysisExposureLiftStops = colorAnalysisExposureLiftStopsCopy;") ) );
+}
+
+namespace {
+
+struct SyntheticTungstenRoom
+{
+    int width = 80;
+    int height = 60;
+    int downscale = 4;
+    int rawWidth = 320;
+    int rawHeight = 240;
+    int neutralTemperature = 3200;
+    int neutralTint = 0;
+    bool includeWarmWood = false;
+    bool includePurpleGreenNeon = false;
+    bool includePureRedMagentaNeon = false;
+    bool includeGreenFoliage = false;
+    bool includeMostlyAmberPaintedRoom = false;
+    bool darkSilhouette = false;
+    bool alreadyNeutralAtBase = false;
+    bool asymmetricWhitePatchTopLeft = false;
+    int displayRenders = 0;
+    double lastDisplayExposureStops = 0.0;
+
+    static unsigned char clampByte( double v )
+    {
+        return static_cast<unsigned char>( qBound( 0, static_cast<int>( qRound( v ) ), 255 ) );
+    }
+
+    LookAssistRenderBalanceFn displayRenderer()
+    {
+        return [this]( double exposureStops, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
+        {
+            ++displayRenders;
+            lastDisplayExposureStops = exposureStops;
+            if( !out ) return false;
+            out->width = width;
+            out->height = height;
+            out->downscaleFactor = downscale;
+            out->rgb.assign( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
+
+            const double dMired = ( 1.0e6 / static_cast<double>( qMax( 1, temperature ) ) )
+                                - ( 1.0e6 / static_cast<double>( qMax( 1, neutralTemperature ) ) );
+            const double dTint = static_cast<double>( tint - neutralTint );
+
+            for( int y = 0; y < height; ++y )
+            {
+                for( int x = 0; x < width; ++x )
+                {
+                    double r = 148.0, g = 148.0, b = 148.0;
+                    if( darkSilhouette )
+                    {
+                        if( x < 8 && y < 8 ) { r = 110.0; g = 108.0; b = 104.0; }
+                        else { r = 8.0; g = 7.0; b = 6.0; }
+                    }
+                    else if( alreadyNeutralAtBase )
+                    {
+                        // Already neutral at 6000 K regardless of tungsten probe
+                        r = 135.0; g = 135.0; b = 135.0;
+                    }
+                    else if( includeGreenFoliage )
+                    {
+                        if( y < height / 2 ) { r = 68.0; g = 148.0; b = 52.0; }
+                        else { r = 142.0; g = 142.0; b = 142.0; }
+                    }
+                    else if( includePurpleGreenNeon )
+                    {
+                        if( y < height / 4 ) { r = 192.0; g = 42.0; b = 198.0; }      // magenta-purple neon (B > G, B-R < 20)
+                        else if( y < height / 2 ) { r = 42.0; g = 188.0; b = 54.0; }  // green neon (G > R)
+                        else { r = 145.0; g = 145.0; b = 145.0; }
+                    }
+                    else if( includePureRedMagentaNeon )
+                    {
+                        // Pure red-heavy magenta / hot-pink neon (220, 40, 195) with NO green neon and R > B.
+                        if( y < height / 5 ) { r = 220.0; g = 40.0; b = 195.0; }
+                        else { r = 148.0; g = 148.0; b = 148.0; }
+                    }
+                    else if( includeMostlyAmberPaintedRoom )
+                    {
+                        // 90% saturated orange/amber painted walls (stays warm-locus even at 3200 K) + 10% central gray card.
+                        if( x >= 30 && x < 50 && y >= 18 && y < 42 ) { r = 145.0; g = 145.0; b = 145.0; }
+                        else { r = 205.0; g = 122.0; b = 42.0; }
+                    }
+                    else if( asymmetricWhitePatchTopLeft )
+                    {
+                        // Bright neutral target strictly in top-left quadrant (away from center); rest is mid-gray wall.
+                        if( x >= 10 && x < 26 && y >= 8 && y < 22 ) { r = 175.0; g = 175.0; b = 175.0; }
+                        else { r = 110.0; g = 110.0; b = 110.0; }
+                    }
+                    else if( includeWarmWood )
+                    {
+                        // Top 45% warm orange-red wood (R > G > B at 6000 K; G-(R+B)/2 < -16 at 6000 K, normal at 3200 K),
+                        // bottom 55% bright white fabric.
+                        if( y < ( height * 45 ) / 100 ) { r = 122.0; g = 78.0; b = 52.0; }
+                        else { r = 152.0; g = 152.0; b = 152.0; }
+                    }
+
+                    double outR = r;
+                    double outG = g;
+                    double outB = b;
+                    if( !alreadyNeutralAtBase
+                     && !( includePurpleGreenNeon && y < height / 2 )
+                     && !( includePureRedMagentaNeon && y < height / 5 )
+                     && !( includeGreenFoliage && y < height / 2 ) )
+                    {
+                        // Cool camera WB (> neutralTemp -> dMired < 0) pushes neutral tungsten white strongly amber (R up, B down).
+                        outR = r - dMired * 0.36;
+                        outG = g - dTint * 0.32;
+                        outB = b + dMired * 0.44;
+                    }
+
+                    const size_t idx = ( static_cast<size_t>( y ) * static_cast<size_t>( width ) + static_cast<size_t>( x ) ) * 3u;
+                    out->rgb[idx + 0u] = clampByte( outR );
+                    out->rgb[idx + 1u] = clampByte( outG );
+                    out->rgb[idx + 2u] = clampByte( outB );
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), width, height );
+            return out->stats.median > 0.0;
+        };
+    }
+
+    LookAssistWhiteBalanceRequest request( const LookAssistStats *stats,
+                                           LookAssistScene scene = LookAssistScene::Night,
+                                           int baseTemp = 6000,
+                                           int baseTint = 0 )
+    {
+        LookAssistWhiteBalanceRequest req;
+        req.stats = stats;
+        req.scene = scene;
+        req.baseTemperature = baseTemp;
+        req.baseTint = baseTint;
+        req.rawWidth = rawWidth;
+        req.rawHeight = rawHeight;
+        req.renderTungstenBalance = displayRenderer();
+        return req;
+    }
+};
+
+LookAssistStats flatFloorNightRawStats()
+{
+    LookAssistStats s;
+    s.median = 33.0;
+    s.p05 = 32.0;
+    s.p95 = 36.0;
+    s.p99 = 44.0;
+    s.balanceR = 33.0;
+    s.balanceG = 33.0;
+    s.balanceB = 33.0;
+    s.balanceSamples = 40000;
+    s.sceneRecoveryStops = 4.0;
+    return s;
+}
+
+} // namespace
+
+TEST(LookAssistScene, IndoorTungstenRoomRefinesAndVerifiesNeutralWhiteBalance)
+{
+    // Test 1: Synthetic warm-tungsten indoor rooms (3250 K and 2850 K) at 6000 K camera WB.
+    for( int targetKelvin : { 3250, 2850 } )
+    {
+        SyntheticTungstenRoom room;
+        room.neutralTemperature = targetKelvin;
+        room.neutralTint = 2;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        preset.exposure = 220;
+
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            [&]( int, int, int *t, int *tint ) { *t = targetKelvin; *tint = 2; },
+            &preset );
+
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_TRUE( wb.autoValid );
+        ASSERT_EQ( std::string( "rendered-tungsten-patch" ), wb.source.toStdString() );
+        ASSERT_EQ( std::string( "accepted" ), wb.decision.toStdString() );
+        ASSERT_EQ( std::string( "accepted" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( targetKelvin, wb.temperature );
+        ASSERT_EQ( 2, wb.tint );
+        ASSERT_EQ( targetKelvin - 6000, preset.temperatureDelta );
+        ASSERT_EQ( 2, preset.tintDelta );
+        ASSERT_TRUE( wb.tungstenPatch.valid );
+        ASSERT_TRUE( wb.tungstenRefineRenders >= 3 && wb.tungstenRefineRenders <= 4 );
+        // Display exposure includes the +1.2 offset matching receipt_grade::exposureStops.
+        ASSERT_TRUE( fabs( room.lastDisplayExposureStops - ( 2.20 + 1.2 ) ) < 0.001 );
+        // Post-applied room at the verified tungsten WB passes lookAssistPostAppliedBalanceIsVerifiedNeutral.
+        LookAssistRenderedPicture verifiedPic;
+        ASSERT_TRUE( room.displayRenderer()( 2.20 + 1.2, wb.temperature, wb.tint, &verifiedPic ) );
+        const double visG = verifiedPic.stats.visibleMeanG - ( verifiedPic.stats.visibleMeanR + verifiedPic.stats.visibleMeanB ) * 0.5;
+        ASSERT_TRUE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, verifiedPic.stats, visG ) );
+    }
+}
+
+TEST(LookAssistScene, IndoorTungstenWithWarmRedWoodIsNotFalselyRejectedAsMagentaNeon)
+{
+    // Test 2: Warm orange-red wood + white fabric under 2900 K tungsten at 6000 K WB.
+    // Warm wood has negative G-(R+B)/2 at 6000 K (R > G > B), NOT purple neon (B > G); cools cleanly at 2900 K.
+    SyntheticTungstenRoom room;
+    room.neutralTemperature = 2900;
+    room.includeWarmWood = true;
+    const LookAssistStats raw = flatFloorNightRawStats();
+    LookAssistWhiteBalanceRequest req = room.request( &raw );
+    LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+    preset.exposure = 350;
+
+    const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+        req,
+        []( int, int, int *t, int *tint ) { *t = 2900; *tint = 0; },
+        &preset );
+
+    ASSERT_TRUE( wb.tungstenRefineAttempted );
+    ASSERT_TRUE( wb.tungstenRefined );
+    ASSERT_TRUE( wb.autoValid );
+    ASSERT_EQ( std::string( "rendered-tungsten-patch" ), wb.source.toStdString() );
+    ASSERT_EQ( 2900, wb.temperature );
+    ASSERT_EQ( 0, wb.tint );
+}
+
+TEST(LookAssistScene, IndoorTungstenRejectsPurpleGreenNeonAndGreenFoliage)
+{
+    // Test 3: Green + purple neon night tunnel must be rejected before probing.
+    {
+        SyntheticTungstenRoom room;
+        room.includePurpleGreenNeon = true;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_FALSE( wb.autoValid );
+        ASSERT_EQ( std::string( "colored-lighting-present" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 1, room.displayRenders );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 4: Green-dominant foliage / mossy rock must be rejected before probing.
+    {
+        SyntheticTungstenRoom room;
+        room.includeGreenFoliage = true;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_FALSE( wb.autoValid );
+        ASSERT_EQ( std::string( "colored-lighting-present" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 1, room.displayRenders );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+}
+
+TEST(LookAssistScene, IndoorTungstenRejectsDarkSilhouetteAlreadyNeutralAndDaylight)
+{
+    // Test 5: Dark silhouetted night frame exits early in 1 render (low warm-locus coverage).
+    {
+        SyntheticTungstenRoom room;
+        room.darkSilhouette = true;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_FALSE( wb.autoValid );
+        ASSERT_EQ( std::string( "low-warm-locus-coverage" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 1, room.displayRenders );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 6a: Already-neutral Night frame exits early in 1 render (already-neutral-at-base).
+    {
+        SyntheticTungstenRoom room;
+        room.alreadyNeutralAtBase = true;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_FALSE( wb.autoValid );
+        ASSERT_EQ( std::string( "already-neutral-at-base" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 1, room.displayRenders );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 6b: Corroborated daylight never attempts tungsten refinement (0 display renders).
+    {
+        SyntheticTungstenRoom room;
+        const LookAssistStats day = daylightWithPrior( 6000, 0 );
+        LookAssistWhiteBalanceRequest req = room.request( &day, LookAssistScene::Shade, 6000, 0 );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Shade, day );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; },
+            &preset );
+        ASSERT_FALSE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_EQ( 0, room.displayRenders );
+    }
+}
+
+TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers)
+{
+    // Test 7a: Dark Dual-ISO degenerate raw solver (2300 K / -100) records candidate telemetry and recovers via
+    // direct rendered-picture convergence fallback on the acquired display-level surface.
+    {
+        SyntheticTungstenRoom room;
+        room.neutralTemperature = 3250;
+        room.neutralTint = 0;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 2300; *tint = -100; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_TRUE( wb.autoValid );
+        ASSERT_EQ( 2300, wb.candidateTemperature );
+        ASSERT_EQ( -100, wb.candidateTint );
+        ASSERT_EQ( std::string( "rendered-tungsten-patch" ), wb.source.toStdString() );
+        ASSERT_EQ( std::string( "accepted-rendered-fallback" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_TRUE( qAbs( wb.temperature - 3250 ) <= 180 );
+        ASSERT_TRUE( qAbs( wb.tint ) <= 3 );
+    }
+    // Test 7b: Pure red-heavy magenta / hot-pink neon (220, 40, 195) with NO green neon is rejected at base.
+    {
+        SyntheticTungstenRoom room;
+        room.includePureRedMagentaNeon = true;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_FALSE( wb.autoValid );
+        ASSERT_EQ( std::string( "colored-lighting-present" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 1, room.displayRenders );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 7c: 90%-amber painted room + 10%-gray card stays overwhelmingly amber even at 3600 K:
+    // raw solve neutralizes the gray card, and Render 3 definitively rejects via verify-room-still-amber (no fallback).
+    {
+        SyntheticTungstenRoom room;
+        room.neutralTemperature = 3600;
+        room.includeMostlyAmberPaintedRoom = true;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3600; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_FALSE( wb.autoValid );
+        ASSERT_EQ( std::string( "verify-room-still-amber" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 7d: 180-degree rotated clips unflip (rawX, rawY) into unrotated sensor coordinates before calling raw solve().
+    {
+        SyntheticTungstenRoom unrotatedRoom;
+        unrotatedRoom.asymmetricWhitePatchTopLeft = true;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest reqNormal = unrotatedRoom.request( &raw );
+        reqNormal.rotated180 = false;
+        LookAssistPreset presetNormal = presetForLookAssistScene( LookAssistScene::Night, raw );
+        int seenNormalX = -1, seenNormalY = -1;
+        const LookAssistWhiteBalanceResolution wbNormal = resolveLookAssistWhiteBalance(
+            reqNormal,
+            [&]( int rx, int ry, int *t, int *tint ) { seenNormalX = rx; seenNormalY = ry; *t = 3200; *tint = 0; },
+            &presetNormal );
+        ASSERT_TRUE( wbNormal.tungstenRefined );
+        ASSERT_TRUE( seenNormalX >= 0 && seenNormalY >= 0 );
+
+        SyntheticTungstenRoom rotatedRoom;
+        rotatedRoom.asymmetricWhitePatchTopLeft = true;
+        LookAssistWhiteBalanceRequest reqRotated = rotatedRoom.request( &raw );
+        reqRotated.rotated180 = true;
+        LookAssistPreset presetRotated = presetForLookAssistScene( LookAssistScene::Night, raw );
+        int seenRotX = -1, seenRotY = -1;
+        const LookAssistWhiteBalanceResolution wbRotated = resolveLookAssistWhiteBalance(
+            reqRotated,
+            [&]( int rx, int ry, int *t, int *tint ) { seenRotX = rx; seenRotY = ry; *t = 3200; *tint = 0; },
+            &presetRotated );
+        ASSERT_TRUE( wbRotated.tungstenRefined );
+        ASSERT_EQ( reqRotated.rawWidth - 1 - seenNormalX, seenRotX );
+        ASSERT_EQ( reqRotated.rawHeight - 1 - seenNormalY, seenRotY );
+    }
+    // Test 7e: Non-flat-floor ArtificialLights clip with solvedOnProcessedPicture=true and no initial patch
+    // gets identical tungsten refinement (parity across non-Dual-ISO / processed-color clips), and masterScenePass
+    // (unset renderTungstenBalance) performs 0 renders.
+    {
+        SyntheticTungstenRoom room;
+        room.neutralTemperature = 3100;
+        LookAssistStats nonFlatRaw;
+        nonFlatRaw.median = 52.0;
+        nonFlatRaw.p05 = 12.0;
+        nonFlatRaw.p95 = 195.0;
+        nonFlatRaw.p99 = 238.0;
+        nonFlatRaw.balanceSamples = 500;
+        LookAssistWhiteBalanceRequest req = room.request( &nonFlatRaw, LookAssistScene::ArtificialLights, 6000, 0 );
+        req.solvedOnProcessedPicture = true;
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, nonFlatRaw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3100; *tint = 0; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_EQ( 3100, wb.temperature );
+
+        // Master scene pass (no renderTungstenBalance wired): 0 renders, baseline preserved.
+        req.renderTungstenBalance = LookAssistRenderBalanceFn();
+        room.displayRenders = 0;
+        LookAssistPreset masterPreset = presetForLookAssistScene( LookAssistScene::ArtificialLights, nonFlatRaw );
+        const LookAssistWhiteBalanceResolution masterWb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 3100; *tint = 0; },
+            &masterPreset );
+        ASSERT_FALSE( masterWb.tungstenRefineAttempted );
+        ASSERT_EQ( 0, room.displayRenders );
+    }
+    // Test 7f: Degenerate raw solve (2300 K / -100) enters rendered-picture fallback on a 90%-amber painted room +
+    // 10%-gray card, finds the gray patch, and STILL rejects via verify-room-still-amber (fallback never bypasses room guard).
+    {
+        SyntheticTungstenRoom room;
+        room.neutralTemperature = 3600;
+        room.includeMostlyAmberPaintedRoom = true;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 2300; *tint = -100; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_FALSE( wb.autoValid );
+        ASSERT_EQ( 2300, wb.candidateTemperature );
+        ASSERT_EQ( -100, wb.candidateTint );
+        ASSERT_EQ( std::string( "verify-room-still-amber" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 7g: Warm indoor tungsten+LED scene solving to 2950 K / tint +42 is accepted at full +42 tint
+    // (never chopped down to +18 or +22) when the rendered room verifies cleanly neutral.
+    {
+        SyntheticTungstenRoom room;
+        room.neutralTemperature = 2950;
+        room.neutralTint = 42;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 2950; *tint = 42; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_TRUE( wb.autoValid );
+        ASSERT_EQ( 2950, wb.temperature );
+        ASSERT_EQ( 42, wb.tint );
+        ASSERT_EQ( 42, preset.tintDelta );
+        ASSERT_EQ( std::string( "rendered-tungsten-patch" ), wb.source.toStdString() );
+    }
+    // Test 7h: Out-of-range baseTint (-60) is clamped into [-28, +50] BEFORE probing so a 0-step rendered
+    // fallback can never accept an out-of-window tint.
+    {
+        SyntheticTungstenRoom room;
+        room.neutralTemperature = 3200;
+        room.neutralTint = -28;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req = room.request( &raw, LookAssistScene::Night, 6000, -60 );
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req,
+            []( int, int, int *t, int *tint ) { *t = 2300; *tint = -100; },
+            &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_TRUE( wb.tint >= -28 && wb.tint <= 60 );
+        ASSERT_EQ( -28, wb.tint );
+    }
+    // Test 7i: Codex r3 guard -- verifyWarmFraction > baseWarmFraction (e.g. 10% -> 40%) is ALWAYS rejected
+    // via verify-room-still-amber even with >= 10x neutral sample gain and verifyWarmFraction <= 0.45.
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    unsigned char r = 10, g = 10, b = 10;
+                    if( temperature >= 5000 )
+                    {
+                        // Base at 6000 K: 12% warm-locus strip in center (0.12 >= 0.08), rest dark.
+                        if( x >= 24 && x < 56 && y >= 21 && y < 39 ) { r = 185; g = 135; b = 75; }
+                    }
+                    else
+                    {
+                        // Cooled to tungsten: same 12% rectangle neutralizes (huge gain!), while 30% of the
+                        // surrounding frame becomes warm-locus (0.30 > base 0.12, yet <= 0.45!).
+                        if( x >= 24 && x < 56 && y >= 21 && y < 39 ) { r = 150; g = 150; b = 150; }
+                        else if( y < 18 ) { r = 195; g = 135; b = 75; }
+                    }
+                    const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                    out->rgb[idx + 0u] = r; out->rgb[idx + 1u] = g; out->rgb[idx + 2u] = b;
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; }, &preset );
+        ASSERT_TRUE( wb.tungstenRefineAttempted );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_EQ( std::string( "verify-room-still-amber" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 7j: Warm-wood portrait background (balG=0, balBA=-4, visG=-7.5, mArt<1%) is accepted when
+    // !solvedOnProcessedPicture, and strictly rejected when solvedOnProcessedPicture (aligned with verified-neutral).
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        auto makeWoodPortraitRenderer = []() -> LookAssistRenderBalanceFn
+        {
+            return []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+            {
+                const int w = 80, h = 60;
+                out->width = w; out->height = h; out->downscaleFactor = 4;
+                out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+                for( int y = 0; y < h; ++y )
+                {
+                    for( int x = 0; x < w; ++x )
+                    {
+                        unsigned char r, g, b;
+                        if( temperature >= 5000 )
+                        {
+                            // Base at 6000 K: 100% warm tungsten (0 neutral samples).
+                            r = 185; g = 128; b = 60;
+                        }
+                        else
+                        {
+                            // At 3000 K: 35% dead-neutral white fabric (152,150,148 -> balG=0, balBA=-4),
+                            // 65% dark warm mahogany wood (98, 50, 24 -> luma 58, G-(R+B)/2=-11, mArt=0%, pulls visG to ~-7.2).
+                            if( y >= 39 ) { r = 152; g = 150; b = 148; }
+                            else { r = 98; g = 50; b = 24; }
+                        }
+                        const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                        out->rgb[idx + 0u] = r; out->rgb[idx + 1u] = g; out->rgb[idx + 2u] = b;
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+        };
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.solvedOnProcessedPicture = false;
+        req.renderTungstenBalance = makeWoodPortraitRenderer();
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbAccepted = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 2980; *tint = 42; }, &preset );
+        ASSERT_TRUE( wbAccepted.tungstenRefined );
+        ASSERT_EQ( 2980, wbAccepted.temperature );
+        ASSERT_EQ( 42, wbAccepted.tint );
+        ASSERT_TRUE( wbAccepted.tungstenVerifyVisG <= -6.0 && wbAccepted.tungstenVerifyVisG > -8.0 );
+
+        req.solvedOnProcessedPicture = true;
+        LookAssistPreset presetStrict = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbStrict = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 2980; *tint = 42; }, &presetStrict );
+        ASSERT_FALSE( wbStrict.tungstenRefined );
+        ASSERT_EQ( std::string( "verify-room-cast-rejected" ), wbStrict.tungstenRefineReason.toStdString() );
+    }
+    // Test 7k: Residual room balG (+18 at raw solve 2650 K / +35) and residual room balBA (-13 at raw solve
+    // 3400 K / +44) both seed rendered fallback directly from (solvedTemp, solvedTint) and converge to neutral.
+    {
+        // (i) Residual green tint bias (+9 balG at 2650 K / +30) -> seeded fallback converges to ~+52..+58 tint.
+        SyntheticTungstenRoom greenBiasRoom;
+        greenBiasRoom.neutralTemperature = 2650;
+        greenBiasRoom.neutralTint = 58;
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest reqG = greenBiasRoom.request( &raw );
+        LookAssistPreset presetG = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbG = resolveLookAssistWhiteBalance(
+            reqG, []( int, int, int *t, int *tint ) { *t = 2650; *tint = 30; }, &presetG );
+        ASSERT_TRUE( wbG.tungstenRefined );
+        ASSERT_EQ( std::string( "accepted-rendered-fallback" ), wbG.tungstenRefineReason.toStdString() );
+        ASSERT_TRUE( wbG.tint >= 46 && wbG.tint <= 60 );
+        ASSERT_TRUE( fabs( wbG.tungstenVerifyBalG ) <= 6.0 );
+
+        // (ii) Residual amber bias (-13 B-R) at 3400 K / +44 -> cools to ~3100 K / +44 (neutral room).
+        SyntheticTungstenRoom amberBiasRoom;
+        amberBiasRoom.neutralTemperature = 3100;
+        amberBiasRoom.neutralTint = 44;
+        LookAssistWhiteBalanceRequest reqA = amberBiasRoom.request( &raw );
+        LookAssistPreset presetA = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbA = resolveLookAssistWhiteBalance(
+            reqA, []( int, int, int *t, int *tint ) { *t = 3400; *tint = 44; }, &presetA );
+        ASSERT_TRUE( wbA.tungstenRefined );
+        ASSERT_EQ( std::string( "accepted-rendered-fallback" ), wbA.tungstenRefineReason.toStdString() );
+        ASSERT_TRUE( qAbs( wbA.temperature - 3100 ) <= 180 );
+        ASSERT_TRUE( fabs( wbA.tungstenVerifyBalBA ) <= 8.0 );
+    }
+    // Test 7l: Codex r4 guard -- verifyBalBA >= 4.0 at tungsten Kelvin is rejected so cool-blue-cast never fires.
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    // Base 6000 K: amber tungsten; cooled: slightly cool blue (R=146, G=148, B=151 -> balBA=+5.0 >= 4.0).
+                    const unsigned char r = ( temperature >= 5000 ) ? 185 : 146;
+                    const unsigned char g = ( temperature >= 5000 ) ? 128 : 148;
+                    const unsigned char b = ( temperature >= 5000 ) ? 60  : 151;
+                    const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                    out->rgb[idx + 0u] = r; out->rgb[idx + 1u] = g; out->rgb[idx + 2u] = b;
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; }, &preset );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_EQ( std::string( "verify-room-cast-rejected" ), wb.tungstenRefineReason.toStdString() );
+    }
+    // Test 7m: Codex r5 guard -- dead-neutral warm-wood/skin room (balG=0, visG=-8.5, visBA=-30, mArt=0.004)
+    // returns "none", while 55% (70,70,70) + 45% (90,70,90) magenta (visBA=0, visG=-9) AND genuine magenta
+    // (balG=-6 OR visG=-13 OR mArt=0.03) ALL still trigger "global-magenta-cast".
+    {
+        LookAssistStats s;
+        s.balanceSamples = 5000;
+        s.balanceR = 70.0; s.balanceG = 70.0; s.balanceB = 70.0;
+        s.visibleMeanR = 105.0; s.visibleMeanG = 81.5; s.visibleMeanB = 75.0; // visBA = -30 <= -15 (warm wood/skin)
+        s.magentaArtifactRatio = 0.004;
+        ASSERT_EQ( std::string( "none" ),
+                   lookAssistColorCastWarning( true, s, -8.5, 3000, 0.0 ).toStdString() );
+        // Codex counterexample: 55% neutral (70,70,70) + 45% magenta (90,70,90) has visBA = 0 (NOT warm wood!).
+        LookAssistStats neutralPlusMagenta;
+        neutralPlusMagenta.balanceSamples = 5000;
+        neutralPlusMagenta.balanceR = 70.0; neutralPlusMagenta.balanceG = 70.0; neutralPlusMagenta.balanceB = 70.0;
+        neutralPlusMagenta.visibleMeanR = 79.0; neutralPlusMagenta.visibleMeanG = 70.0; neutralPlusMagenta.visibleMeanB = 79.0;
+        neutralPlusMagenta.magentaArtifactRatio = 0.0;
+        ASSERT_EQ( std::string( "global-magenta-cast" ),
+                   lookAssistColorCastWarning( true, neutralPlusMagenta, -9.0, 3000, 0.0 ).toStdString() );
+        // Genuine extreme visG (-13) still triggers global-magenta-cast even with warm visBA.
+        ASSERT_EQ( std::string( "global-magenta-cast" ),
+                   lookAssistColorCastWarning( true, s, -13.0, 3000, 0.0 ).toStdString() );
+        // Genuine magenta shift on neutral pixels (balG = -6) still triggers global-magenta-cast.
+        LookAssistStats shiftedNeutral = s;
+        shiftedNeutral.balanceG = 64.0;
+        ASSERT_EQ( std::string( "global-magenta-cast" ),
+                   lookAssistColorCastWarning( true, shiftedNeutral, -8.5, 3000, 0.0 ).toStdString() );
+        // Genuine magenta artifacts (3%) still trigger global-magenta-cast.
+        LookAssistStats withArtifacts = s;
+        withArtifacts.magentaArtifactRatio = 0.03;
+        ASSERT_EQ( std::string( "global-magenta-cast" ),
+                   lookAssistColorCastWarning( true, withArtifacts, -8.5, 3000, 0.0 ).toStdString() );
+        // Codex r6 guard: finite channel means whose difference overflows to -inf must NOT satisfy visBA <= -15.
+        LookAssistStats overflowVisBA = s;
+        overflowVisBA.visibleMeanB = -1.0e308;
+        overflowVisBA.visibleMeanR = 1.0e308;
+        ASSERT_EQ( std::string( "global-magenta-cast" ),
+                   lookAssistColorCastWarning( true, overflowVisBA, -8.5, 3000, 0.0 ).toStdString() );
+    }
+    // Test 7n: Room-steered fallback when the acquired handrail patch is already neutral at 3410 K while the
+    // surrounding room neutral walls still have balBA = -13 -> cools directly on room balBA to ~3100 K neutral.
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = []( double, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            const double dMiredHandrail = ( 1.0e6 / qMax( 1, temperature ) ) - ( 1.0e6 / 3410.0 );
+            const double dMiredWalls    = ( 1.0e6 / qMax( 1, temperature ) ) - ( 1.0e6 / 3220.0 );
+            const double dTint = static_cast<double>( tint - 44 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const bool isHandrail = ( x >= 24 && x < 44 && y >= 20 && y < 30 );
+                    const double baseL = isHandrail ? 172.0 : 128.0;
+                    const double dM = isHandrail ? dMiredHandrail : dMiredWalls;
+                    const double outR = baseL - dM * 0.36;
+                    const double outG = baseL - dTint * 0.32;
+                    const double outB = baseL + dM * 0.44;
+                    const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                    out->rgb[idx + 0u] = SyntheticTungstenRoom::clampByte( outR );
+                    out->rgb[idx + 1u] = SyntheticTungstenRoom::clampByte( outG );
+                    out->rgb[idx + 2u] = SyntheticTungstenRoom::clampByte( outB );
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return out->stats.median > 0.0;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 3410; *tint = 44; }, &preset );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_EQ( std::string( "accepted-rendered-fallback" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_TRUE( wb.temperature < 3320 && wb.temperature >= 3100 );
+        ASSERT_TRUE( wb.tungstenVerifyBalBA < 4.0 && wb.tungstenVerifyBalBA >= -6.0 );
+    }
+    // Test 7o: Codex r6 [+4.0..+6.0] balBA trigger range + small green prop that reads warm/olive (R > G,
+    // greenDominantFraction == 0.0) at 6000 K and emerges as 5.3% localized green after amber removal (with
+    // >= 20% dead-neutral room, |balG| <= 3, |visG| < 4) -> warms from balBA = +5.0 into < 4.0 and accepts cleanly.
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = []( double, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            const double dM = ( 1.0e6 / qMax( 1, temperature ) ) - ( 1.0e6 / 3150.0 );
+            const double dT = static_cast<double>( tint );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    // 5.33% small green corner prop: at 6000 K reads olive/warm (R > G, greenDominantFraction == 0),
+                    // once amber is removed at ~3150 K emerges as localized green (G=106, R=58, B=58 -> GA=+48, visG ~ +2.6).
+                    if( x >= 64 && y < 16 )
+                    {
+                        const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                        if( temperature >= 5000 )
+                        {
+                            out->rgb[idx + 0u] = 128; out->rgb[idx + 1u] = 110; out->rgb[idx + 2u] = 48;
+                        }
+                        else
+                        {
+                            out->rgb[idx + 0u] = 58; out->rgb[idx + 1u] = 106; out->rgb[idx + 2u] = 58;
+                        }
+                        continue;
+                    }
+                    const double outR = 142.0 - dM * 0.36;
+                    const double outG = 142.0 - dT * 0.32;
+                    const double outB = 142.0 + dM * 0.44;
+                    const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                    out->rgb[idx + 0u] = SyntheticTungstenRoom::clampByte( outR );
+                    out->rgb[idx + 1u] = SyntheticTungstenRoom::clampByte( outG );
+                    out->rgb[idx + 2u] = SyntheticTungstenRoom::clampByte( outB );
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return out->stats.median > 0.0;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        // Raw solve 3090 K yields room balBA = +5.0 (strictly inside Codex's [4.0, 6.0] range) -> warms to ~3150 K.
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 3090; *tint = 0; }, &preset );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_EQ( std::string( "accepted-rendered-fallback" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_TRUE( wb.temperature > 3090 && wb.temperature <= 3250 );
+        ASSERT_TRUE( wb.tungstenVerifyBalBA < 4.0 && wb.tungstenVerifyBalBA >= -6.0 );
+        ASSERT_TRUE( wb.tungstenVerifyGreenArt >= 0.045 && wb.tungstenVerifyGreenArt < 0.08 );
+    }
+    // Test 7p: Truncated-sample warm-wall progression -- raw solve 3410 K neutralizes a local 4% metallic highlight
+    // while 80%+ warm walls sit at 2900-3100 K (with moderate room green bias +4.5 at tint +44). Room-steered
+    // fallback actively adjusts BOTH Kelvin and tint, cools cleanly to ~2950 K without pushing the frame cool-blue
+    // (visBA <= 6.0, coolFrac <= 0.25), and lands inside |balG| <= 3.5, balBA <= 1.5!
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = []( double, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            const double dTint = static_cast<double>( tint - 56 ); // +44 raw tint leaves +3.8..+4.5 room green bias
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    // Realistic wall distribution: small 4% bright highlight at 3410 K, 20% upper trim at 3080 K,
+                    // 76% main walls at 2920 K (never creates 44% cool-blue area at solution).
+                    double targetK = 2920.0;
+                    double baseL = 132.0;
+                    if( x >= 24 && x < 44 && y >= 20 && y < 30 ) { targetK = 3410.0; baseL = 172.0; }
+                    else if( y < 12 ) { targetK = 3080.0; baseL = 136.0; }
+                    const double dM = ( 1.0e6 / qMax( 1, temperature ) ) - ( 1.0e6 / targetK );
+                    const double outR = baseL - dM * 0.36;
+                    const double outG = baseL - dTint * 0.32;
+                    const double outB = baseL + dM * 0.44;
+                    const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                    out->rgb[idx + 0u] = SyntheticTungstenRoom::clampByte( outR );
+                    out->rgb[idx + 1u] = SyntheticTungstenRoom::clampByte( outG );
+                    out->rgb[idx + 2u] = SyntheticTungstenRoom::clampByte( outB );
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return out->stats.median > 0.0;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 3410; *tint = 44; }, &preset );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_EQ( std::string( "accepted-rendered-fallback" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_TRUE( wb.temperature < 3150 && wb.temperature >= 2750 );
+        ASSERT_TRUE( wb.tint > 44 && wb.tint <= 60 );
+        ASSERT_TRUE( wb.tungstenVerifyBalBA <= 1.5 && wb.tungstenVerifyBalBA >= -6.0 );
+        ASSERT_TRUE( fabs( wb.tungstenVerifyBalG ) <= 3.5 );
+    }
+    // Test 7q-a (mean-only cool guard): broad mild blue bias (B-R = +14 < 20 -> coolFraction = 0.0 <= 0.25)
+    // with frame-wide verifyVisBA = +11.2 > 6.0 MUST be rejected by verifyVisBA > 6.0.
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        double observedVerifyVisBA = 0.0;
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = [&observedVerifyVisBA]( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    // Base 6000 K: 100% warm-locus; cooled (< 4500 K): bottom 20% neutral (132/132/132),
+                    // top 80% mild blue (125/132/139 -> B-R=+14 < 20 so coolFraction=0.0, visBA=+11.2 > 6.0).
+                    unsigned char r, g, b;
+                    if( temperature >= 5000 )
+                    {
+                        r = 185; g = 130; b = 62;
+                    }
+                    else if( y < 48 )
+                    {
+                        r = 125; g = 132; b = 139;
+                    }
+                    else
+                    {
+                        r = 132; g = 132; b = 132;
+                    }
+                    const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                    out->rgb[idx + 0u] = r; out->rgb[idx + 1u] = g; out->rgb[idx + 2u] = b;
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            if( temperature < 4500 )
+                observedVerifyVisBA = out->stats.visibleMeanB - out->stats.visibleMeanR;
+            return out->stats.median > 0.0;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 2950; *tint = 0; }, &preset );
+        ASSERT_TRUE( observedVerifyVisBA > 6.0 );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_EQ( std::string( "verify-room-cool-cast-rejected" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 7q-b (population-only cool guard): 30% cool-blue (B-R = +32 >= 20 -> coolFraction = 0.30 > 0.25)
+    // balanced by 35% neutral and 35% warm (B-R = -26) so frame-wide verifyVisBA <= +6.0 MUST still be
+    // rejected solely by verifyCoolFraction > 0.25.
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        double observedVerifyVisBA = 999.0;
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = [&observedVerifyVisBA]( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    // Base 6000 K: 100% warm-locus; cooled (< 4500 K): top 30% cool-blue (116/132/148 -> B-R=+32),
+                    // middle 35% neutral (132/132/132), bottom 35% warm (156/144/130 -> B-R=-26);
+                    // net visBA = 0.30*32 + 0.35*(-26) = +0.5 <= 6.0 while coolFraction = 0.30 > 0.25.
+                    unsigned char r, g, b;
+                    if( temperature >= 5000 )
+                    {
+                        r = 185; g = 130; b = 62;
+                    }
+                    else if( y < 18 )
+                    {
+                        r = 116; g = 132; b = 148;
+                    }
+                    else if( y < 39 )
+                    {
+                        r = 132; g = 132; b = 132;
+                    }
+                    else
+                    {
+                        r = 156; g = 144; b = 130;
+                    }
+                    const size_t idx = ( static_cast<size_t>( y ) * w + x ) * 3u;
+                    out->rgb[idx + 0u] = r; out->rgb[idx + 1u] = g; out->rgb[idx + 2u] = b;
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            if( temperature < 4500 )
+                observedVerifyVisBA = out->stats.visibleMeanB - out->stats.visibleMeanR;
+            return out->stats.median > 0.0;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 2950; *tint = 0; }, &preset );
+        ASSERT_TRUE( observedVerifyVisBA <= 6.0 );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_EQ( std::string( "verify-room-cool-cast-rejected" ), wb.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+    // Test 7r: Finite balance channel means whose subtraction overflows to +Inf pass finiteStats, write
+    // verifyBalBA = +Inf into the caller out-param, fail verifyCandidatePicture, and are blocked solely by
+    // residualRoomBalanceBias's std::isfinite guard (no fallback entered).
+    {
+        const LookAssistStats raw = flatFloorNightRawStats();
+        int renders = 0;
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &raw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 320;
+        req.rawHeight = 240;
+        req.renderTungstenBalance = [&renders]( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            ++renders;
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            const unsigned char r = ( temperature >= 5000 ) ? 185 : 145;
+            const unsigned char g = ( temperature >= 5000 ) ? 130 : 145;
+            const unsigned char b = ( temperature >= 5000 ) ? 62  : 145;
+            for( size_t i = 0; i < static_cast<size_t>( w * h ); ++i )
+            {
+                out->rgb[i * 3u + 0u] = r; out->rgb[i * 3u + 1u] = g; out->rgb[i * 3u + 2u] = b;
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            if( renders == 3 )
+            {
+                // All individual channel means are finite: balanceR + balanceB == 0.0 gives finite verifyBalG = +5.0
+                // (not > 5.0, so only verifyBalBA = +Inf could trigger residualRoomBalanceBias, yet > 2.5 gDeadBand
+                // so entering fallback would take a tint step and increment renders from 3 to 4).
+                out->stats.balanceR = -1e308;
+                out->stats.balanceG = 5.0;
+                out->stats.balanceB = 1e308;
+            }
+            return true;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 3200; *tint = 0; }, &preset );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_TRUE( std::isfinite( wb.tungstenVerifyBalG ) && fabs( wb.tungstenVerifyBalG - 5.0 ) < 0.01 );
+        ASSERT_FALSE( std::isfinite( wb.tungstenVerifyBalBA ) );
+        ASSERT_EQ( 3, renders ); // Base + probe + verify only; fallback MUST NOT run on +Inf verifyBalBA.
+        ASSERT_EQ( 3, wb.tungstenRefineRenders );
+        ASSERT_EQ( std::string( "verify-room-cast-rejected" ), wb.tungstenRefineReason.toStdString() );
+    }
 }
