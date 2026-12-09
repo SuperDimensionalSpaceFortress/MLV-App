@@ -237,7 +237,7 @@ int openRelativeNoFollowPosix( int rootFd, const QString &relPath, qint64 *sizeO
     }
     const QByteArray leaf = QFile::encodeName( parts.last() );
     if( leaf.isEmpty() || leaf == "." || leaf == ".." || QFile::decodeName( leaf ) != parts.last() ) return -1;
-    int fd = ::openat( curFd, leaf.constData(), O_RDONLY | O_NOFOLLOW );
+    int fd = ::openat( curFd, leaf.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK );
     if( fd < 0 ) return -1;
     struct stat st;
     if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) )

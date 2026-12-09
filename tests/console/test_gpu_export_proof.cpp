@@ -871,7 +871,16 @@ TEST(GpuExportProof, RoundTripFilenameBytesAndLocalNonNetworkPathChecks)
     ASSERT_TRUE(!gpu_export_proof::roundTripFilenameBytes(invalidUtf8));
 #endif
 
-    /* Local temp dir is accepted; UNC paths and (on Windows) non-existent/unmounted drives are rejected. */
+    /* Deterministic Windows drive-type classification (works on all platforms). */
+    ASSERT_TRUE(BatchManager::isLocalWindowsDriveType(3u));  /* DRIVE_FIXED */
+    ASSERT_TRUE(BatchManager::isLocalWindowsDriveType(2u));  /* DRIVE_REMOVABLE */
+    ASSERT_TRUE(BatchManager::isLocalWindowsDriveType(6u));  /* DRIVE_RAMDISK */
+    ASSERT_TRUE(!BatchManager::isLocalWindowsDriveType(4u)); /* DRIVE_REMOTE (mapped network drive) */
+    ASSERT_TRUE(!BatchManager::isLocalWindowsDriveType(0u)); /* DRIVE_UNKNOWN */
+    ASSERT_TRUE(!BatchManager::isLocalWindowsDriveType(1u)); /* DRIVE_NO_ROOT_DIR */
+    ASSERT_TRUE(!BatchManager::isLocalWindowsDriveType(5u)); /* DRIVE_CDROM */
+
+    /* Local temp dir is accepted; UNC paths (// and \\ on all platforms) and unmounted drives are rejected. */
     QTemporaryDir localDir;
     ASSERT_TRUE(localDir.isValid());
     ASSERT_TRUE(BatchManager::isLocalNonNetworkPath(localDir.path()));
@@ -879,6 +888,7 @@ TEST(GpuExportProof, RoundTripFilenameBytesAndLocalNonNetworkPathChecks)
     ASSERT_TRUE(!BatchManager::isLocalNonNetworkPath(QStringLiteral("//fileserver/share/scratch")));
     ASSERT_TRUE(!BatchManager::isLocalNonNetworkPath(QStringLiteral("\\\\fileserver\\share\\scratch")));
     ASSERT_TRUE(!BatchManager::isLocalNonNetworkPath(QStringLiteral("//?/UNC/fileserver/share/scratch")));
+    ASSERT_TRUE(!BatchManager::isLocalNonNetworkPath(QStringLiteral("\\\\?\\UNC\\fileserver\\share\\scratch")));
 #ifdef Q_OS_WIN
     for( char letter = 'Z'; letter >= 'D'; --letter )
     {
@@ -1467,6 +1477,28 @@ TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclus
             ASSERT_TRUE(waitUntil([&]() { return childStarted; }));
             ASSERT_TRUE(QFileInfo::exists(scratchBase));
             /* ~BatchManager() runs here while kProofCpuId is actively running! */
+        }
+        ASSERT_TRUE(!QFileInfo::exists(scratchBase));
+    }
+
+    /* Destroying BatchManager immediately after verifyGpuExport() (before queued finished slot runs)
+     * must clean up any unclaimed SetupResult runDir via RAII destructor without orphaning scratch! */
+    {
+        QTemporaryDir unclaimedStore;
+        QTemporaryDir unclaimedScratch;
+        ASSERT_TRUE(unclaimedStore.isValid() && unclaimedScratch.isValid());
+        const QString scratchBase = QDir(unclaimedScratch.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"));
+        {
+            BatchManager um(unclaimedStore.path());
+            um.setGpuIdentityForTest(identity());
+            um.setGpuProofScratchParentForTest(unclaimedScratch.path());
+            QString umErr;
+            ASSERT_TRUE(um.loadQueue(&umErr));
+            ASSERT_TRUE(um.addJob(cdngTestJob(QStringLiteral("j_unclaimed"), outDir.path()), 2, &umErr, false));
+            ASSERT_TRUE(um.verifyGpuExport(QStringLiteral("j_unclaimed"), &umErr));
+            /* Wait briefly so the setup worker thread can finish before ~BatchManager() disconnects the queued slot. */
+            QThread::msleep(50);
+            /* ~BatchManager() runs here WITHOUT pumping the event loop! */
         }
         ASSERT_TRUE(!QFileInfo::exists(scratchBase));
     }

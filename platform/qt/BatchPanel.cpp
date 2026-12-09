@@ -219,17 +219,23 @@ bool BatchPanel::gpuExportChecked() const
 
 void BatchPanel::updateGpuGate()
 {
-    QString why;
-    const bool allowed = m_manager->gpuExportAllowed( &why );
     const bool verifying = m_manager->gpuVerificationRunning();
     const bool cancelling = m_manager->gpuVerificationCancelling();
-    m_gpu->setEnabled( allowed && !verifying );
-    m_gpu->setToolTip( allowed ? tr( "Dual ISO reconstruction runs on the GPU. Verified identical to the CPU export on this machine." )
-                               : tr( "Locked: %1. Use Verify GPU export." ).arg( why ) );
     m_verifyGpu->setEnabled( !cancelling );
     m_verifyGpu->setText( cancelling ? tr( "Cancelling..." )
                                      : ( verifying ? tr( "Cancel verification" ) : tr( "Verify GPU export" ) ) );
-    if( verifying ) return; /* the manager's status line is showing progress */
+    if( verifying )
+    {
+        /* Skip synchronous gpuExportAllowed()/nvidia-smi/binary hashing while verification is running
+         * so the GUI thread never stalls during setup or stage transitions; gpuProofStatus() drives m_gpuStatus. */
+        m_gpu->setEnabled( false );
+        return;
+    }
+    QString why;
+    const bool allowed = m_manager->gpuExportAllowed( &why );
+    m_gpu->setEnabled( allowed );
+    m_gpu->setToolTip( allowed ? tr( "Dual ISO reconstruction runs on the GPU. Verified identical to the CPU export on this machine." )
+                               : tr( "Locked: %1. Use Verify GPU export." ).arg( why ) );
     const QString lastErr = m_manager->lastGpuVerificationError();
     if( !lastErr.isEmpty() )
     {

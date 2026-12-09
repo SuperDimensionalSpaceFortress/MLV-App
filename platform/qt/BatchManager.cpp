@@ -361,14 +361,30 @@ BatchManager::ProofRun::~ProofRun() = default;
 BatchManager::ProofRun::ProofRun( ProofRun && ) noexcept = default;
 BatchManager::ProofRun &BatchManager::ProofRun::operator=( ProofRun && ) noexcept = default;
 
+bool BatchManager::isLocalWindowsDriveType( unsigned int driveType )
+{
+#ifdef Q_OS_WIN
+    static_assert( DRIVE_UNKNOWN == 0u && DRIVE_NO_ROOT_DIR == 1u && DRIVE_REMOVABLE == 2u
+                && DRIVE_FIXED == 3u && DRIVE_REMOTE == 4u && DRIVE_CDROM == 5u && DRIVE_RAMDISK == 6u,
+                   "Windows GetDriveTypeW constants mismatch" );
+#endif
+    return driveType == 2u /* DRIVE_REMOVABLE */
+        || driveType == 3u /* DRIVE_FIXED */
+        || driveType == 6u /* DRIVE_RAMDISK */;
+}
+
 bool BatchManager::isLocalNonNetworkPath( const QString &path )
 {
-    const QString cleaned = QDir::fromNativeSeparators( path.trimmed() );
-    if( cleaned.isEmpty() ) return false;
-    /* Reject UNC paths (//server/share, \\server\share, //?/UNC/...). */
+    const QString trimmed = path.trimmed();
+    if( trimmed.isEmpty() ) return false;
+    /* Reject UNC paths (//server/share, \\server\share, //?/UNC/...) unconditionally on ALL platforms
+     * (on POSIX QDir::fromNativeSeparators() preserves backslashes). */
+    if( trimmed.startsWith( QStringLiteral("//") ) || trimmed.startsWith( QStringLiteral("\\\\") ) )
+        return false;
+    const QString cleaned = QDir::fromNativeSeparators( trimmed );
     if( cleaned.startsWith( QStringLiteral("//") ) ) return false;
 #ifdef Q_OS_WIN
-    const QString native = QDir::toNativeSeparators( QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ) );
+    const QString native = QDir::toNativeSeparators( QDir::cleanPath( QFileInfo( trimmed ).absoluteFilePath() ) );
     if( native.startsWith( QStringLiteral("\\\\") ) ) return false;
     /* Walk up to an existing ancestor if path does not yet exist so GetVolumePathNameW succeeds. */
     QString probe = native;
@@ -395,10 +411,7 @@ bool BatchManager::isLocalNonNetworkPath( const QString &path )
     {
         return false;
     }
-    const UINT driveType = GetDriveTypeW( rootPtr );
-    if( driveType == DRIVE_REMOTE || driveType == DRIVE_UNKNOWN || driveType == DRIVE_NO_ROOT_DIR )
-        return false;
-    return driveType == DRIVE_FIXED || driveType == DRIVE_REMOVABLE || driveType == DRIVE_RAMDISK;
+    return isLocalWindowsDriveType( static_cast<unsigned int>( GetDriveTypeW( rootPtr ) ) );
 #else
     return true;
 #endif
@@ -500,24 +513,25 @@ void BatchManager::cleanupExclusiveProofRunDir( const QString &base, const QStri
 BatchManager::~BatchManager()
 {
     if( m_verifyCancelled ) m_verifyCancelled->store( true, std::memory_order_release );
-    /* Stop all children (including any running verification CPU/GPU child) FIRST so no child holds
-     * open files inside our exclusive runDir before cleanup runs. */
+    /* Stop all children (including any running verification CPU/GPU child) FIRST and confirm every
+     * process & process tree exited before unlinking our exclusive runDir. */
     m_pool.disconnect( this );
-    m_pool.stopAndWaitAll( 3000 );
+    const bool allChildrenStopped = m_pool.stopAndWaitAll( 3000 );
     if( m_proofRun.workerThread )
     {
         QThread *thread = m_proofRun.workerThread;
         m_proofRun.workerThread = nullptr;
         thread->disconnect( this );
         /* Bound wait so a stalled I/O syscall or nvidia-smi never deadlocks window shutdown; the worker
-         * exclusively owns any ProofRunPin (m_proofRun.runDirPin is null while a worker runs) and
-         * self-deletes via deleteLater if it outlives the 3 s bound. */
+         * exclusively owns any ProofRunPin (m_proofRun.runDirPin is null while a worker runs), its result
+         * RAII destructor cleans up any unclaimed runDir when dropped, and the thread self-deletes via
+         * deleteLater if it outlives the 3 s bound. */
         connect( thread, &QThread::finished, thread, &QObject::deleteLater );
         if( thread->wait( 3000 ) ) delete thread;
     }
-    /* If we were in the CPU/GPU child stage (no background worker owned the pin), clean up our exclusive
-     * runDir on a bounded background thread transferring pin ownership exclusively to that thread. */
-    if( !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && m_proofRun.runDirPin )
+    /* Only clean up runDir if every child process confirmed exit; if a child survived timeout, preserve
+     * scratch so we never unlink under a live process. */
+    if( allChildrenStopped && !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && m_proofRun.runDirPin )
     {
         const QString base = m_proofRun.base;
         const QString root = m_proofRun.root;
@@ -531,6 +545,11 @@ BatchManager::~BatchManager()
         connect( cleanup, &QThread::finished, cleanup, &QObject::deleteLater );
         cleanup->start();
         if( cleanup->wait( 3000 ) ) delete cleanup;
+    }
+    else if( !allChildrenStopped && !m_proofRun.cleaned && !m_proofRun.root.isEmpty() )
+    {
+        qWarning().noquote() << "BatchManager: preserving GPU verification scratch folder on shutdown because a child process did not confirm exit:"
+                             << QDir::toNativeSeparators( m_proofRun.root );
     }
 }
 
@@ -1489,6 +1508,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     {
         bool ok = false;
         bool cancelled = false;
+        bool claimed = false;
         bool hasProbedIdentity = false;
         GpuExportIdentity identity;
         QString error;
@@ -1503,6 +1523,14 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         QueuedJob cpuJob;
         QueuedJob gpuJob;
         QString cleanupRefused;
+        ~SetupResult()
+        {
+            /* If BatchManager was destroyed before the queued finished slot claimed runDirPin,
+             * clean up our exclusive runDir via our held pin so nothing is orphaned. */
+            if( !claimed && runDirPin && !root.isEmpty() )
+                BatchManager::cleanupExclusiveProofRunDir( base, root, std::move( runDirPin ),
+                                                           createdScratchParent, nullptr );
+        }
     };
     auto res = std::make_shared<SetupResult>();
 
@@ -1680,6 +1708,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         {
             if( res->runDirPin && !res->root.isEmpty() )
             {
+                res->claimed = true;
                 m_proofRun.base = res->base;
                 m_proofRun.root = res->root;
                 m_proofRun.createdScratchParent = res->createdScratchParent;
@@ -1703,6 +1732,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
             return;
         }
 
+        res->claimed = true;
         m_proofRun.base = res->base;
         m_proofRun.root = res->root;
         m_proofRun.createdScratchParent = res->createdScratchParent;
@@ -1781,13 +1811,28 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             bool ok = false;
             bool cancelled = false;
             bool cleaned = false;
+            bool claimed = false;
             bool hasProbedIdentity = false;
+            QString base;
+            QString root;
+            bool createdScratchParent = false;
             GpuExportIdentity nowIdentity;
             QString error;
             QString cleanupRefused;
             std::unique_ptr<ProofRunPin> runDirPin;
+            ~GpuProbeResult()
+            {
+                /* If BatchManager was destroyed before the queued finished slot claimed runDirPin,
+                 * clean up our exclusive runDir via our held pin so nothing is orphaned. */
+                if( !claimed && !cleaned && runDirPin && !root.isEmpty() )
+                    BatchManager::cleanupExclusiveProofRunDir( base, root, std::move( runDirPin ),
+                                                               createdScratchParent, nullptr );
+            }
         };
         auto res = std::make_shared<GpuProbeResult>();
+        res->base = base;
+        res->root = root;
+        res->createdScratchParent = createdParent;
         res->runDirPin = std::move( m_proofRun.runDirPin );
 
         QThread *thread = QThread::create(
@@ -1858,6 +1903,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             }
             else
             {
+                res->claimed = true;
                 m_proofRun.runDirPin = std::move( res->runDirPin );
             }
 

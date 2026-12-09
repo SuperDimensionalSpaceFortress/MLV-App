@@ -85,8 +85,11 @@ public:
     bool queueRunning() const { return m_queueRunning; }
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
 
-    /* True when path is on a local non-network filesystem (rejects UNC // / \\ paths and on Windows
-     * mapped network drives DRIVE_REMOTE / DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR). */
+    /* Pure classifier for Windows GetDriveTypeW values (accepts fixed/removable/ramdisk; rejects
+     * DRIVE_REMOTE, DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, DRIVE_CDROM). Public for deterministic unit tests. */
+    static bool isLocalWindowsDriveType( unsigned int driveType );
+    /* True when path is on a local non-network filesystem (rejects UNC // and \\ paths on all platforms,
+     * and on Windows mapped network drives DRIVE_REMOTE / DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR). */
     static bool isLocalNonNetworkPath( const QString &path );
 
     /* GPU export gate (IN-APP-BATCH-GPU-EXPORT-GATE-1). */

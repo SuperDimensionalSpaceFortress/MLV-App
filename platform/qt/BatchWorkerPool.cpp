@@ -89,8 +89,9 @@ BatchWorkerPool::~BatchWorkerPool()
     stopAndWaitAll( 3000 );
 }
 
-void BatchWorkerPool::stopAndWaitAll( int timeoutMs )
+bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
 {
+    bool allExited = true;
     const int waitMs = timeoutMs < 100 ? 100 : timeoutMs;
     const int polls = waitMs / 10;
     for( auto it = m_children.begin(); it != m_children.end(); ++it )
@@ -101,12 +102,16 @@ void BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         process->disconnect( this );
         killTree( child );
         process->kill();
-        process->waitForFinished( waitMs );
+        const bool procFinished = process->state() == QProcess::NotRunning
+                               || process->waitForFinished( waitMs );
         for( int i = 0; i < polls && treeAlive( child ); ++i ) QThread::msleep( 10 );
+        const bool treeGone = !treeAlive( child );
+        if( !procFinished || !treeGone ) allExited = false;
         closeTree( child );
         delete process;
     }
     m_children.clear();
+    return allExited;
 }
 
 void BatchWorkerPool::killTree( const Child &child )

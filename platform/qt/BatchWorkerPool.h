@@ -72,8 +72,9 @@ public:
     void stop( const QString &jobId );
     void stopAll();
     /* Synchronously kill and wait (up to timeoutMs per child) for all running child trees to exit.
+     * Returns true only when every child process and process tree is confirmed exited.
      * Used during shutdown so verification scratch folders have no open child handles before cleanup. */
-    void stopAndWaitAll( int timeoutMs = 3000 );
+    bool stopAndWaitAll( int timeoutMs = 3000 );
 
 signals:
     void jobEvent( const QString &jobId, const QJsonObject &event );
