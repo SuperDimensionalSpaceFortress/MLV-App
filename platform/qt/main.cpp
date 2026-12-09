@@ -2038,6 +2038,13 @@ static int runGuiPlaybackSmoke(QApplication &app)
 
 int main(int argc, char *argv[])
 {
+    /* Wave F4a: prevent libgomp threads from busy-spinning between concurrent
+     * ReconWorker / PlaybackPrep OpenMP regions unless explicitly configured. */
+    if (!qEnvironmentVariableIsSet("GOMP_SPINCOUNT"))
+    {
+        qputenv("GOMP_SPINCOUNT", QByteArrayLiteral("0"));
+    }
+
     /* Crash forensics initialization runs BEFORE QApplication so the
      * qInstallMessageHandler file sink and (on Windows) minidump filter
      * are ready to capture any early failures.  Version/organization

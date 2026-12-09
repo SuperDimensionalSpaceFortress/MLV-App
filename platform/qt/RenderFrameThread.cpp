@@ -2557,16 +2557,10 @@ void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
 void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                                              llrawprocWorkerState_t *workerState )
 {
-    /* CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the Phase-3 recon runs HERE, on the ReconWorker thread,
-     * whose OpenMP team is the libgomp default (nothing sets it; the render thread's
-     * omp_set_num_threads binds to the render thread only). Only when
-     * MLVAPP_PLAYBACK_RECON_OMP_THREADS is set is this thread's team sized (lower-only), before
-     * the frame's llrawproc; unset, no call and no change. */
-    const int reconTeamRequest = mlvappPlaybackReconTeamRequest();
-    if( reconTeamRequest > 0 )
-    {
-        (void)mlvappApplyPlaybackOpenMpThreadCount( reconTeamRequest );
-    }
+    /* CPU-S1-FS-SPIKE-TEAM-PARTITION-1 / Wave F4a: size the ReconWorker's OpenMP team to the
+     * recon-side count (lower-only) before llrawproc so ReconWorker and PlaybackPrepThread do
+     * not oversubscribe the CPU's logical threads concurrently. */
+    (void)mlvappApplyPlaybackOpenMpThreadCount( mlvappPlaybackReconWorkerThreadCount() );
     {
         QMutexLocker locker( &m_mutex );
         drainPendingRetainedBayerReleasesLocked( locker );

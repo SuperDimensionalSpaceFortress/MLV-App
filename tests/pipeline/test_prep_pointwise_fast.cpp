@@ -341,7 +341,7 @@ void checkConfig(const std::string & label, const GpuPreviewProcessingConfig & c
          * mlvappEffectivePlaybackWorkerThreadCount, so MLVAPP_FORCE_THREADS picks it. */
         EnvScope single("MLVAPP_FORCE_SINGLETHREAD", nullptr);
         EnvScope forced("MLVAPP_FORCE_THREADS", threadText.c_str());
-        EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), nullptr);
+        EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), "0");
         OmpRuntimeLimitsScope limits;
         OmpThreads scope(threads);
         const int team = ompTeamExpected(threads);
@@ -568,7 +568,7 @@ TEST(PrepPointwiseFast, LookAssistOnAndOffAreAdmittedAndByteIdenticalAtFullSize)
  * byte-identical to out8 from the old zeroed buffer, and the route wrote that scratch. */
 TEST(PrepPointwiseFast, Tier1OffWorkspaceScratchIsByteIdenticalWhenPoisoned)
 {
-    EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), nullptr);
+    EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), "0");
     ASSERT_TRUE(!gpuPreviewProcessingTier1Enabled());
 
     MlvPipelineFixture offFixture;
@@ -683,13 +683,14 @@ TEST(PrepPointwiseFast, CpuRouteRecycledOut8IsByteIdenticalWhenPoisoned)
         { "look_assist_cinematic_pointwise", &lookAssist, &full },
         { "enabled_pointwise_x2", &enabledPointwise, &x2 },
     };
-    for (const char * tier1Value : { static_cast<const char *>(nullptr), "1" })
+    for (const char * tier1Value : { "0", static_cast<const char *>(nullptr), "1" })
     {
         EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), tier1Value);
-        ASSERT_EQ(tier1Value != nullptr, gpuPreviewProcessingTier1Enabled());
+        const bool expectedOn = (tier1Value == nullptr || std::strcmp(tier1Value, "0") != 0);
+        ASSERT_EQ(expectedOn, gpuPreviewProcessingTier1Enabled());
         for (const auto & c : cases)
         {
-            const std::string label = std::string(c.label) + (tier1Value ? ".tier1_on" : ".tier1_off");
+            const std::string label = std::string(c.label) + (expectedOn ? ".tier1_on" : ".tier1_off");
             PlaybackPrepRgb8Pool pool;
             pool.open(1);   /* r4: a playing span */
             PlaybackPrepCpuWorkspace workspace;
@@ -1169,7 +1170,7 @@ TEST(PrepPointwiseFast, PrepTeamPartitionIsByteIdenticalAtTeams1And6And16)
     const GpuPreviewProcessingConfig laOn = buildLookAssistOnConfig(fixture, blur, kMatrixWidth, kMatrixHeight);
     std::vector<uint16_t> ref(frame.size(), 0);
     gpuPreviewProcessingApplyCpuReference(laOn, frame.data(), ref.data(), kMatrixWidth, kMatrixHeight);
-    EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), nullptr);
+    EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), "0");
     EnvScope prepUnset("MLVAPP_PLAYBACK_PREP_OMP_THREADS", nullptr);
     OmpRuntimeLimitsScope limits;
     std::string capped;   /* teams the runtime's thread limit could not give (r3: skip, never a false failure) */
@@ -1381,4 +1382,143 @@ TEST(PrepPointwiseFast, OptInBenchmarkOnAPrepStyleThread)
         if (!identical) allIdentical = false;
     }
     ASSERT_TRUE(allIdentical);
+}
+
+TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
+{
+    MlvPipelineFixture laFixture;
+    openFixture(laFixture);
+    MlvPipelineFixture offFixture;
+    openFixture(offFixture);
+
+    struct Dim { int w; int h; };
+    const Dim dims[] = { { 7, 3 }, { 8, 2 }, { 15, 5 }, { 129, 73 } };
+    for (const Dim dim : dims)
+    {
+        const std::vector<uint16_t> frame = makeSyntheticFrame(dim.w, dim.h, 0xA0B0u + dim.w * 17u);
+        const std::vector<uint16_t> blur = makeBlockBlur(frame, dim.w, dim.h);
+
+        GpuPreviewProcessingConfig laAgx = buildLookAssistOnConfig(
+            laFixture, blur, dim.w, dim.h, applyM16LookAssistPreset, true);
+        GpuPreviewProcessingConfig laIndexMask = laAgx;
+        laIndexMask.shadowsHighlightsCurveIndexMask = !laAgx.shadowsHighlightsCurveIndexMask;
+        GpuPreviewProcessingConfig laLowVib = laAgx;
+        laLowVib.vibrance = 0.65f;
+        laLowVib.applySaturation = true;
+        laLowVib.saturation = 1.25f;
+        laLowVib.applyToning = true;
+        laLowVib.toningGain[0] = 0.92f;
+        laLowVib.toningGain[1] = 0.85f;
+        laLowVib.toningGain[2] = 0.78f;
+
+        const GpuPreviewProcessingConfig offAgx = buildConfig(offFixture, [](processingObject_t * p) {
+            applyLookAssistOff(p);
+            processingEnableAgX(p);
+        });
+
+        const GpuPreviewProcessingConfig * configs[] = { &laAgx, &laIndexMask, &laLowVib, &offAgx };
+        for (size_t ci = 0; ci < sizeof(configs) / sizeof(configs[0]); ++ci)
+        {
+            const GpuPreviewProcessingConfig & cfg = *configs[ci];
+            std::vector<uint16_t> oracle(frame.size(), 0);
+            gpuPreviewProcessingApplyCpuReference(cfg, frame.data(), oracle.data(), dim.w, dim.h);
+
+            std::vector<uint16_t> avx16(frame.size(), 0), scalar16(frame.size(), 0);
+            std::vector<uint8_t> avx8(frame.size(), 0), scalar8(frame.size(), 0);
+            {
+                EnvScope avxOn("MLVAPP_DISABLE_AVX2", nullptr);
+                EnvScope t1On(gpuPreviewProcessingTier1SwitchName(), "1");
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), avx16.data(), dim.w, dim.h, nullptr);
+                gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, avx8.data(), dim.w, dim.h, nullptr);
+            }
+            {
+                EnvScope avxOff("MLVAPP_DISABLE_AVX2", "1");
+                EnvScope t1On(gpuPreviewProcessingTier1SwitchName(), "1");
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), scalar16.data(), dim.w, dim.h, nullptr);
+                gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, scalar8.data(), dim.w, dim.h, nullptr);
+            }
+            int first = -1;
+            ASSERT_EQ(0, maxAbsDiff16(avx16, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff16(scalar16, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff8(avx8, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff8(scalar8, oracle, &first));
+        }
+    }
+}
+
+TEST(PrepPointwiseFast, TablesCacheRebuildsOnMutatedConfigAndStaysBitExact)
+{
+    MlvPipelineFixture fixture;
+    openFixture(fixture);
+    const int w = 64, h = 48;
+    const std::vector<uint16_t> frame = makeSyntheticFrame(w, h, 0xCA5Eu);
+    const std::vector<uint16_t> blur = makeBlockBlur(frame, w, h);
+    GpuPreviewProcessingConfig cfg = buildLookAssistOnConfig(
+        fixture, blur, w, h, applyM16LookAssistPreset, true);
+
+    auto verify = [&](const GpuPreviewProcessingConfig & c) {
+        std::vector<uint16_t> oracle(frame.size(), 0);
+        std::vector<uint16_t> fast(frame.size(), 0);
+        gpuPreviewProcessingApplyCpuReference(c, frame.data(), oracle.data(), w, h);
+        gpuPreviewProcessingApplyCpuReferenceTimed(c, frame.data(), fast.data(), w, h, nullptr);
+        int first = -1;
+        ASSERT_EQ(0, maxAbsDiff16(fast, oracle, &first));
+    };
+
+    /* Two calls with identical config (table cache hit on second call). */
+    verify(cfg);
+    verify(cfg);
+
+    /* Mutate toningGain without updating signature -> cache MUST detect and rebuild. */
+    cfg.applyToning = true;
+    cfg.toningGain[0] = 0.5f;
+    cfg.toningGain[1] = 0.75f;
+    cfg.toningGain[2] = 0.9f;
+    verify(cfg);
+
+    /* Mutate levelsLut in place (triggers QByteArray COW detach) -> cache MUST rebuild. */
+    uint16_t * levels = reinterpret_cast<uint16_t *>(cfg.levelsLut.data());
+    for (int i = 0; i < 65536; ++i) levels[i] = static_cast<uint16_t>((i * 3) & 0xFFFF);
+    verify(cfg);
+
+    /* Clear matrixLutRawR to exercise the fallback clamped matrix table path. */
+    cfg.matrixLutRawR.clear();
+    verify(cfg);
+}
+
+TEST(PrepPointwiseFast, AttachFrameStateSharesUnchangedBlurAndRefreshesOnRecompute)
+{
+    MlvPipelineFixture fixture;
+    openFixture(fixture);
+    processingObject_t * p = fixture.processing();
+    ASSERT_TRUE(p != nullptr);
+    configureBaseSubset(p);
+    applyM16LookAssistPreset(p);
+    (void)fixture.renderFrame16(0, 1);
+    const int w = fixture.width();
+    const int h = fixture.height();
+    QString reason;
+    const GpuPreviewProcessingConfig base = gpuPreviewProcessingBuildConfig(p, &reason);
+    ASSERT_TRUE(base.enabled && base.applyShadowsHighlights);
+    const uint64_t gen0 = processingGetShadowsHighlightsBlurGeneration(p);
+    ASSERT_TRUE(gen0 > 0);
+
+    GpuPreviewProcessingConfig a = base;
+    GpuPreviewProcessingConfig b = base;
+    ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&a, p, w, h, &reason));
+    ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&b, p, w, h, &reason));
+    ASSERT_EQ(a.shadowsHighlightsBlur.size(), b.shadowsHighlightsBlur.size());
+    /* Unchanged blur generation -> COW-shared buffer (zero deep copy!). */
+    ASSERT_TRUE(a.shadowsHighlightsBlur.constData() == b.shadowsHighlightsBlur.constData());
+
+    /* Refresh blur from a different frame -> generation advances and new snapshot is created. */
+    std::vector<uint16_t> diffFrame = makeSyntheticFrame(w, h, 0xBEEFu);
+    ASSERT_NE(0, processingRefreshShadowsHighlightsBlurFromRgb16(p, diffFrame.data(), w, h, 1, 0));
+    const uint64_t gen1 = processingGetShadowsHighlightsBlurGeneration(p);
+    ASSERT_TRUE(gen1 > gen0);
+
+    GpuPreviewProcessingConfig c = base;
+    ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&c, p, w, h, &reason));
+    ASSERT_TRUE(c.shadowsHighlightsBlur.constData() != a.shadowsHighlightsBlur.constData());
+    ASSERT_EQ(a.shadowsHighlightsBlur.size(), c.shadowsHighlightsBlur.size());
 }

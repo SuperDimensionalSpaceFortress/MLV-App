@@ -122,6 +122,10 @@ typedef struct {
         int quarter_blur_ready;
         int quarter_blur_frame_width;
         int quarter_blur_frame_height;
+        /* Monotonic globally-unique generation bumped every time blur_image or
+         * blur_image_half_in is recomputed, so consumers can COW-share unchanged
+         * snapshots without repeating a 24.6 MB full-res memcpy every frame. */
+        uint64_t blur_generation;
     } shadows_highlights;
 
     /* White balance */

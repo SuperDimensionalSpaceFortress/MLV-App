@@ -1128,6 +1128,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     buffer_set_size(processing->shadows_highlights.blur_image, 2, 2); /* Fix craxh */
     buffer_set_size(processing->shadows_highlights.blur_image_half_in, 2, 2);
     buffer_set_size(processing->shadows_highlights.blur_image_half_out, 2, 2);
+    processing->shadows_highlights.blur_generation = 0;
 
     double rgb_to_YCbCr[7] = {  0.299000,  0.587000,  0.114000,
                                -0.168736, -0.331264, /* 0.5 */
@@ -1541,6 +1542,16 @@ static void processing_shadows_highlights_quarterres_rbf(processingObject_t * pr
                 processing->pre_calc_levels);
 }
 
+static uint64_t processing_next_shadows_highlights_blur_generation(void)
+{
+    static volatile uint64_t g_sh_blur_generation = 0;
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_add_fetch(&g_sh_blur_generation, 1ull, __ATOMIC_RELAXED);
+#else
+    return ++g_sh_blur_generation;
+#endif
+}
+
 static void processing_compute_shadows_highlights_blur( processingObject_t * processing,
                                                         uint16_t * __restrict inputImage,
                                                         int imageX, int imageY, int threads,
@@ -1757,6 +1768,8 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
     g_processing_last_shadows_highlights_filter_ms +=
         (omp_get_wtime() - shadows_highlights_filter_start) * 1000.0;
     g_processing_last_shadows_highlights_filter_run_count++;
+    processing->shadows_highlights.blur_generation =
+        processing_next_shadows_highlights_blur_generation();
 }
 
 static void processing_reset_last_shadows_highlights_timing(void)
@@ -2032,6 +2045,8 @@ int processingRefreshShadowsHighlightsQuarterBlurFromBayer16(processingObject_t 
     processing->shadows_highlights.quarter_blur_frame_width = width;
     processing->shadows_highlights.quarter_blur_frame_height = height;
     processing->shadows_highlights.quarter_blur_ready = 1;
+    processing->shadows_highlights.blur_generation =
+        processing_next_shadows_highlights_blur_generation();
     return 1;
 }
 
@@ -2839,6 +2854,12 @@ int processingGetShadowsHighlightsBlurData(const processingObject_t * processing
     if( width ) *width = buffer->width;
     if( height ) *height = buffer->height;
     return 1;
+}
+
+uint64_t processingGetShadowsHighlightsBlurGeneration(const processingObject_t * processing)
+{
+    if( !processing ) return 0;
+    return processing->shadows_highlights.blur_generation;
 }
 
 /* A private part of the processing machine.
@@ -5919,6 +5940,7 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
     clone->shadows_highlights.blur_image_half_in = clone_blur_image_half_in;
     clone->shadows_highlights.blur_image_half_out = clone_blur_image_half_out;
     clone->shadows_highlights.quarter_blur_ready = 0;
+    clone->shadows_highlights.blur_generation = 0;
     clone->gradient_mask = NULL;
     clone->vignette_mask = NULL;
     clone->vignette_end = NULL;

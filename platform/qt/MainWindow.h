@@ -2191,6 +2191,10 @@ private:
     // CPU-S1-PACE-NEXT-LEVER-1 r3: the CPU route's 8-bit buffers, taken by the prep thread and
     // given back by onPlaybackPrepResultReady once the frame is presented (thread-safe).
     PlaybackPrepRgb8Pool m_playbackPrepRgb8Pool;
+    // Wave F4a: separate bounded pool for displayImageBacking / result.preparedImage (e.g.
+    // 3840x1605x3 = 18.49 MB fullscreen scaled RGB8) so buildPlaybackPrepResult does not
+    // allocate and page-fault a fresh ~18 MB vector every playback frame.
+    PlaybackPrepRgb8Pool m_playbackPrepPreparedImagePool;
     std::atomic<uint64_t> m_playbackPrepStaleDropCount{0};
     std::atomic<uint64_t> m_playbackPrepGenerationDropCount{0};
     std::atomic<uint64_t> m_playbackPrepReplacedBeforeComputeCount{0};

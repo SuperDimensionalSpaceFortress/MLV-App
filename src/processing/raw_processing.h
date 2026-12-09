@@ -46,6 +46,7 @@ int processingGetShadowsHighlightsBlurData(const processingObject_t * processing
                                            int * width,
                                            int * height,
                                            int * curveIndexMask);
+uint64_t processingGetShadowsHighlightsBlurGeneration(const processingObject_t * processing);
 int processingRefreshShadowsHighlightsBlurFromRgb16(processingObject_t * processing,
                                                     uint16_t * inputImage,
                                                     int width,

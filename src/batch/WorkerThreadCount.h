@@ -147,18 +147,69 @@ inline int mlvappPlaybackPrepTeamRequest()
     return mlvappPlaybackTeamRequest("MLVAPP_PLAYBACK_PREP_OMP_THREADS");
 }
 
-/* The recon / prep team size: the request when it is set, otherwise exactly
- * mlvappEffectivePlaybackWorkerThreadCount() (so an unset knob changes nothing). */
+/* Wave F4a: default non-oversubscribed split of the concurrent playback OpenMP
+ * teams (ReconWorker + PlaybackPrepThread) when no explicit team knob or
+ * test/debug thread override is active. Leaves headroom for the GUI thread and
+ * prefetch decoders so recon_omp + prep_omp <= logicalCpus. */
+inline void mlvappDefaultPlaybackTeamPartition(int logicalCpus,
+                                               int playbackCap,
+                                               int *reconOut,
+                                               int *prepOut)
+{
+    const int cap = qMax(1, playbackCap);
+    const int cpus = logicalCpus > 0 ? logicalCpus : cap;
+    int recon = cap;
+    int prep = cap;
+    if (cpus >= 4) {
+        const int reserve = (cpus >= 8) ? 2 : 1;
+        const int budget = qMax(2, cpus - reserve);
+        recon = qBound(1, (budget * 2 + 1) / 3, cap);
+        prep = qBound(1, budget - recon, cap);
+    } else if (cpus >= 2) {
+        recon = qBound(1, cpus - 1, cap);
+        prep = qBound(1, cpus - recon, cap);
+    }
+    if (reconOut) {
+        *reconOut = recon;
+    }
+    if (prepOut) {
+        *prepOut = prep;
+    }
+}
+
+/* The recon / prep team size: the explicit knob request when set, the exact
+ * playback count under a forced thread override or disabled cap, and otherwise
+ * the non-oversubscribed auto partition. */
 inline int mlvappPlaybackReconWorkerThreadCount()
 {
     const int requested = mlvappPlaybackReconTeamRequest();
-    return requested > 0 ? requested : mlvappEffectivePlaybackWorkerThreadCount();
+    if (requested > 0) {
+        return requested;
+    }
+    const int cap = mlvappEffectivePlaybackWorkerThreadCount();
+    if (mlvappPlaybackTeamOverrideActive()
+        || mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
+        return cap;
+    }
+    int recon = cap;
+    mlvappDefaultPlaybackTeamPartition(QThread::idealThreadCount(), cap, &recon, nullptr);
+    return recon;
 }
 
 inline int mlvappPlaybackPrepWorkerThreadCount()
 {
     const int requested = mlvappPlaybackPrepTeamRequest();
-    return requested > 0 ? requested : mlvappEffectivePlaybackWorkerThreadCount();
+    if (requested > 0) {
+        return requested;
+    }
+    const int cap = mlvappEffectivePlaybackWorkerThreadCount();
+    if (mlvappPlaybackTeamOverrideActive()
+        || mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
+        return cap;
+    }
+    int prep = cap;
+    mlvappDefaultPlaybackTeamPartition(QThread::idealThreadCount(), cap, nullptr, &prep);
+    return prep;
 }
 
 inline int mlvappPlaybackOpenMpThreadTargetFor(int workerThreads, int currentOpenMpMaxThreads)

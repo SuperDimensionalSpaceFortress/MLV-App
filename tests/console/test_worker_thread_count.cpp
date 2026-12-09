@@ -145,10 +145,39 @@ TEST(WorkerThreadCount, PlaybackTeamKnobsUnsetAreExactlyThePlaybackCount)
 {
     EnvGuard forceThreads("MLVAPP_FORCE_THREADS");
     EnvGuard forceSingle("MLVAPP_FORCE_SINGLETHREAD");
+    EnvGuard disableCap("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP");
     EnvGuard recon("MLVAPP_PLAYBACK_RECON_OMP_THREADS");
     EnvGuard prep("MLVAPP_PLAYBACK_PREP_OMP_THREADS");
     qunsetenv("MLVAPP_FORCE_THREADS");
     qunsetenv("MLVAPP_FORCE_SINGLETHREAD");
+    qunsetenv("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP");
+
+    /* Verify deterministic auto partition table (recon + prep <= logicalCpus). */
+    const struct { int cpus; int cap; int expectedRecon; int expectedPrep; } table[] = {
+        {  1,  1,  1, 1 },
+        {  2,  2,  1, 1 },
+        {  4,  4,  2, 1 },
+        {  8,  8,  4, 2 },
+        { 12, 12,  7, 3 },
+        { 16, 16,  9, 5 },
+        { 20, 16, 12, 6 },
+        { 32, 16, 16, 14 },
+    };
+    for (const auto & row : table) {
+        int r = 0, p = 0;
+        mlvappDefaultPlaybackTeamPartition(row.cpus, row.cap, &r, &p);
+        ASSERT_EQ(row.expectedRecon, r);
+        ASSERT_EQ(row.expectedPrep, p);
+        ASSERT_TRUE(r <= row.cap && p <= row.cap);
+        if (row.cpus >= 2) {
+            ASSERT_TRUE(r + p <= row.cpus);
+        }
+    }
+
+    int expectedAutoRecon = 0;
+    int expectedAutoPrep = 0;
+    const int playbackCap = mlvappEffectivePlaybackWorkerThreadCount();
+    mlvappDefaultPlaybackTeamPartition(QThread::idealThreadCount(), playbackCap, &expectedAutoRecon, &expectedAutoPrep);
     for (const char *value : { static_cast<const char *>(nullptr), "", "0", "junk", "-3" }) {
         if (value) {
             qputenv("MLVAPP_PLAYBACK_RECON_OMP_THREADS", QByteArray(value));
@@ -159,9 +188,16 @@ TEST(WorkerThreadCount, PlaybackTeamKnobsUnsetAreExactlyThePlaybackCount)
         }
         ASSERT_EQ(0, mlvappPlaybackReconTeamRequest());
         ASSERT_EQ(0, mlvappPlaybackPrepTeamRequest());
-        ASSERT_EQ(mlvappEffectivePlaybackWorkerThreadCount(), mlvappPlaybackReconWorkerThreadCount());
-        ASSERT_EQ(mlvappEffectivePlaybackWorkerThreadCount(), mlvappPlaybackPrepWorkerThreadCount());
+        ASSERT_EQ(expectedAutoRecon, mlvappPlaybackReconWorkerThreadCount());
+        ASSERT_EQ(expectedAutoPrep, mlvappPlaybackPrepWorkerThreadCount());
     }
+
+    /* Escape hatch: disabling the playback thread cap returns the full playback count. */
+    qunsetenv("MLVAPP_PLAYBACK_RECON_OMP_THREADS");
+    qunsetenv("MLVAPP_PLAYBACK_PREP_OMP_THREADS");
+    qputenv("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP", QByteArrayLiteral("1"));
+    ASSERT_EQ(mlvappEffectivePlaybackWorkerThreadCount(), mlvappPlaybackReconWorkerThreadCount());
+    ASSERT_EQ(mlvappEffectivePlaybackWorkerThreadCount(), mlvappPlaybackPrepWorkerThreadCount());
 }
 
 TEST(WorkerThreadCount, PlaybackTeamKnobsClampToThePlaybackCount)
