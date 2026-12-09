@@ -11405,7 +11405,7 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
     if(video->RAWC.blockType[0]) mlv_headers_size += video->RAWC.blockSize;
     if(video->STYL.blockType[0]) mlv_headers_size += video->STYL.blockSize;
     if(video->DISO.blockType[0]) mlv_headers_size += video->DISO.blockSize;
-    if(has_exportable_audio) mlv_headers_size += video->WAVI.blockSize;
+    if(has_exportable_audio) mlv_headers_size += sizeof(mlv_wavi_hdr_t);
     if(video->INFO.blockType[0] && video->INFO_STRING[0]) mlv_headers_size += video->INFO.blockSize;
     if(video->llrawproc->dark_frame && export_mode < MLV_AVERAGED_FRAME) // if normal MLV export specified and dark frame exists
     {
@@ -11552,8 +11552,10 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
 
     if(has_exportable_audio)
     {
-        memcpy(ptr, (uint8_t*)&(video->WAVI), sizeof(mlv_wavi_hdr_t));
-        ptr += video->WAVI.blockSize;
+        mlv_wavi_hdr_t wavi = video->WAVI;
+        wavi.blockSize = (uint32_t)sizeof(mlv_wavi_hdr_t);
+        memcpy(ptr, (uint8_t*)&wavi, sizeof(mlv_wavi_hdr_t));
+        ptr += sizeof(mlv_wavi_hdr_t);
     }
 
     if(video->llrawproc->dark_frame && export_mode < MLV_AVERAGED_FRAME) // if normal MLV export specified and dark frame exists

@@ -197,9 +197,14 @@ static wave_header_t generateMlvAudioToWaveHeader(mlvObject_t * video, uint64_t 
     uint64_t file_size = wave_data_size + sizeof(wave_header_t);
     /* time reference is the audio sample count from recording start */
     double orig_fps = (video->MLVI.sourceFpsDenom != 0) ? (double)getMlvFramerateOrig(video) : 0.0;
-    uint64_t time_reference = (orig_fps > 0.0 && isfinite(orig_fps) && video->video_index != NULL)
-        ? (uint64_t)( (double)( (video->video_index[0].frame_number + frame_offset) * getMlvSampleRate(video) ) / orig_fps )
-        : 0ULL;
+    uint64_t time_reference = 0ULL;
+    if (orig_fps > 0.0 && isfinite(orig_fps) && video->video_index != NULL)
+    {
+        const double raw_ref = (((double)video->video_index[0].frame_number + (double)frame_offset)
+                              * (double)getMlvSampleRate(video)) / orig_fps;
+        if (isfinite(raw_ref) && raw_ref >= 0.0 && raw_ref < 9007199254740992.0)
+            time_reference = (uint64_t)raw_ref;
+    }
 
     wave_header_t wave_header = {
         .RIFF                = {'R','I','F','F'},
@@ -254,26 +259,36 @@ void writeMlvAudioToWaveCut(mlvObject_t * video, char * path, uint32_t cut_in, u
     uint64_t block_align = 0;
     if (!mlv_audio_header_usable(video, &audio_sample_size, &block_align)) return;
     if (!video->audio_data || video->audio_size == 0) return;
-    if (cut_in < 1 || cut_out > getMlvFrames(video)) return;
+    if (cut_in < 1 || cut_out < cut_in || cut_out > getMlvFrames(video)) return;
 
-    int32_t frames = cut_out - ( cut_in - 1 );
-    if( frames <= 0 ) return;
+    const uint64_t frames = (uint64_t)(cut_out - cut_in) + 1ULL;
 
     double orig_fps = (video->MLVI.sourceFpsDenom != 0) ? (double)getMlvFramerateOrig(video) : 0.0;
     double cur_fps = (double)getMlvFramerate(video);
     if (!(orig_fps > 0.0) || !isfinite(orig_fps) || !(cur_fps > 0.0) || !isfinite(cur_fps)) return;
 
-    /* Calculate cut_in offset */
-    uint64_t in_offset = (uint64_t)( (double)(getMlvSampleRate(video) * audio_sample_size * ( cut_in - 1 )) / orig_fps );
+    /* Calculate cut_in offset safely before casting float -> uint64_t */
+    const double start_raw = ((double)getMlvSampleRate(video) * (double)audio_sample_size * (double)(cut_in - 1)) / orig_fps;
+    if (!isfinite(start_raw) || start_raw < 0.0 || start_raw >= (double)video->audio_size) return;
+    const uint64_t in_offset = (uint64_t)start_raw;
     /* Make sure in offset value is multiple of sum of all channel sample sizes */
-    uint64_t in_offset_aligned = in_offset - (in_offset % audio_sample_size);
+    const uint64_t in_offset_aligned = in_offset - (in_offset % audio_sample_size);
     if (in_offset_aligned >= video->audio_size) return;
-    /* Calculate cut audio size */
-    uint64_t cut_audio_size = (uint64_t)( (double)(getMlvSampleRate(video) * audio_sample_size * frames) / cur_fps );
-    /* Check if output_audio_size is multiple of block_align bytes and add one more block */
-    uint64_t cut_audio_size_aligned = cut_audio_size - (cut_audio_size % block_align) + block_align;
-    /* Wav audio data size */
-    uint64_t wave_data_size = MIN(cut_audio_size_aligned, video->audio_size - in_offset_aligned);
+
+    /* Calculate cut audio size clamped strictly against remaining bytes before casting float -> uint64_t */
+    const uint64_t remaining = video->audio_size - in_offset_aligned;
+    const double len_raw = ((double)getMlvSampleRate(video) * (double)audio_sample_size * (double)frames) / cur_fps;
+    if (!isfinite(len_raw) || !(len_raw > 0.0)) return;
+    uint64_t wave_data_size = remaining;
+    if (len_raw < (double)remaining)
+    {
+        const uint64_t cut_audio_size = (uint64_t)len_raw;
+        const uint64_t cut_audio_size_aligned = (cut_audio_size <= UINT64_MAX - block_align)
+            ? (cut_audio_size - (cut_audio_size % block_align) + block_align)
+            : remaining;
+        wave_data_size = MIN(cut_audio_size_aligned, remaining);
+    }
+    if (wave_data_size == 0) return;
     /* Get wav header */
     wave_header_t wave_header = generateMlvAudioToWaveHeader(video, wave_data_size, cut_in - 1);
 
@@ -282,7 +297,7 @@ void writeMlvAudioToWaveCut(mlvObject_t * video, char * path, uint32_t cut_in, u
     /* Write header */
     fwrite(&wave_header, sizeof(wave_header_t), 1, wave_file);
     /* Write data, shift buffer by in_offset_aligned */
-    fwrite(video->audio_data + in_offset_aligned, wave_data_size, 1, wave_file);
+    fwrite(video->audio_data + in_offset_aligned, (size_t)wave_data_size, 1, wave_file);
 
     fclose(wave_file);
 }

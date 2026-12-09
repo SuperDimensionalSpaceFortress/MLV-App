@@ -1,11 +1,13 @@
 // AUDIO-SYNC-ANTI-DOUBLING-1 r3: corrupted WAVI metadata (bitsPerSample == 0, channels == 0 / 64,
 // samplingRate == 0, non-PCM format, zero fps denom) must never divide by zero or crash in src/mlv/audio_mlv.c.
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
 
 extern "C" {
 #include "../../src/mlv/audio_mlv.h"
 }
 
+#include <QFile>
 #include <QTemporaryFile>
 
 #include <cstdio>
@@ -244,4 +246,59 @@ TEST(PlaybackAudioMlvLoader, R4_MlvTrimAudioSliceBoundsRemainingBytesAndRejectsU
         nonPcm.WAVI.format = 6;
         ASSERT_EQ(0, computeMlvTrimAudioSlice(&nonPcm, 1, 10, nullptr, nullptr));
     }
+}
+
+// AUDIO-SYNC-ANTI-DOUBLING-1 r5: tiny fps (1 / UINT32_MAX) in writeMlvAudioToWaveCut never invokes float->uint64_t UB,
+// and saveMlvHeaders normalizes WAVI.blockSize to sizeof(mlv_wavi_hdr_t) instead of trusting a corrupt header size.
+TEST(PlaybackAudioMlvLoader, R5_TinyFpsWaveCutAndCorruptWaviBlockSizeAreSafe)
+{
+    std::vector<uint8_t> pcm(4096, 0x33);
+    frame_index_t vidx[1] = {};
+    vidx[0].frame_number = 100;
+
+    mlvObject_t obj;
+    std::memset(&obj, 0, sizeof(obj));
+    obj.MLVI.audioClass = 1;
+    obj.MLVI.sourceFpsNom = 1;
+    obj.MLVI.sourceFpsDenom = UINT32_MAX; // ~2.3e-10 fps: start_raw & len_raw would overflow uint64_t without pre-cast clamp
+    obj.frame_rate = 1.0 / static_cast<double>(UINT32_MAX);
+    obj.frames = 10;
+    obj.audios = 1;
+    obj.WAVI.format = 1;
+    obj.WAVI.channels = 2;
+    obj.WAVI.samplingRate = 48000;
+    obj.WAVI.bitsPerSample = 16;
+    obj.video_index = vidx;
+    obj.audio_data = pcm.data();
+    obj.audio_size = pcm.size();
+
+    // 1. cut_in = 1, cut_out = 2 -> len_raw >> remaining -> safely clamped to remaining (4096 bytes) and written
+    {
+        QTemporaryFile qwav;
+        ASSERT_TRUE(qwav.open());
+        const QByteArray wavPath = qwav.fileName().toLocal8Bit();
+        qwav.close();
+        writeMlvAudioToWaveCut(&obj, const_cast<char *>(wavPath.constData()), 1, 2);
+        QFile written(qwav.fileName());
+        ASSERT_TRUE(written.size() > static_cast<qint64>(pcm.size()));
+    }
+
+    // 2. cut_in = 2, cut_out = 3 -> start_raw >> audio_size -> safely returns without writing or UB
+    {
+        QTemporaryFile qwav;
+        ASSERT_TRUE(qwav.open());
+        const QByteArray wavPath = qwav.fileName().toLocal8Bit();
+        qwav.close();
+        writeMlvAudioToWaveCut(&obj, const_cast<char *>(wavPath.constData()), 2, 3);
+        QFile written(qwav.fileName());
+        ASSERT_EQ(static_cast<qint64>(0), written.size());
+    }
+
+    // 3. saveMlvHeaders uses sizeof(mlv_wavi_hdr_t) and normalizes local wavi.blockSize (never trusts video->WAVI.blockSize)
+    QFile videoMlv(repo_file_path(QStringLiteral("src/mlv/video_mlv.c")));
+    ASSERT_TRUE(videoMlv.open(QIODevice::ReadOnly));
+    const QString src = QString::fromUtf8(videoMlv.readAll());
+    ASSERT_TRUE(src.contains(QStringLiteral("if(has_exportable_audio) mlv_headers_size += sizeof(mlv_wavi_hdr_t);")));
+    ASSERT_TRUE(src.contains(QStringLiteral("wavi.blockSize = (uint32_t)sizeof(mlv_wavi_hdr_t);")));
+    ASSERT_FALSE(src.contains(QStringLiteral("ptr += video->WAVI.blockSize;")));
 }
