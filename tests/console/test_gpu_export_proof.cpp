@@ -999,6 +999,30 @@ TEST(GpuExportProof, TheEngineGpuLineBecomesAGpuEvent)
                                { QStringLiteral("skipped"), 0.0 } });
     ASSERT_EQ(1, p.clips.size());
     ASSERT_EQ(96, static_cast<int>(p.gpuFramesTotal()));
+
+    /* Structured GPU_FALLBACK progress line preserves worker DLL-hash refusal reason in BatchJobStore. */
+    const QJsonObject fb = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] GPU_FALLBACK reason=CUDA backend DLL SHA-256 mismatch\n"));
+    ASSERT_EQ(std::string("gpu_fallback"), fb.value(QStringLiteral("event")).toString().toStdString());
+    ASSERT_EQ(std::string("CUDA backend DLL SHA-256 mismatch"), fb.value(QStringLiteral("reason")).toString().toStdString());
+    QueuedJob q;
+    ASSERT_TRUE(BatchJobStore::applyEvent(&q, fb));
+    ASSERT_EQ(std::string("CUDA backend DLL SHA-256 mismatch"), q.gpuFallbackReason.toStdString());
+    ASSERT_TRUE(q.message.contains(QStringLiteral("running on the CPU")));
+
+    /* trustedNvidiaSmiPath() never resolves a decoy nvidia-smi from the current working directory. */
+    QTemporaryDir decoyDir;
+    ASSERT_TRUE(decoyDir.isValid());
+    writeFile(QDir(decoyDir.path()).filePath(QStringLiteral("nvidia-smi.exe")), QByteArray("decoy"));
+    writeFile(QDir(decoyDir.path()).filePath(QStringLiteral("nvidia-smi")), QByteArray("decoy"));
+    const QString prevCwd = QDir::currentPath();
+    ASSERT_TRUE(QDir::setCurrent(decoyDir.path()));
+    const QString trustedSmi = gpu_export_proof::trustedNvidiaSmiPath();
+    QDir::setCurrent(prevCwd);
+    ASSERT_TRUE(trustedSmi.isEmpty()
+             || !QDir::fromNativeSeparators(trustedSmi).startsWith(
+                    QDir::fromNativeSeparators(QFileInfo(decoyDir.path()).canonicalFilePath()),
+                    Qt::CaseInsensitive));
 }
 
 TEST(GpuExportProof, BatchManagerFallsBackToCpuWithClearReasonWhenProofMissingOrInvalidated)
@@ -1679,8 +1703,23 @@ TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclus
         ASSERT_TRUE(sm.verifyGpuExport(QStringLiteral("j_reverify"), &smErr));
         ASSERT_TRUE(waitUntil([&]() { return !sm.gpuVerificationRunning(); }));
         ASSERT_TRUE(!QFileInfo::exists(sm.gpuProofPath()));
+        ASSERT_TRUE(gpu_export_proof::isRevoked(sm.gpuProofPath()));
         ASSERT_TRUE(!sm.cachedGpuGateSnapshot().allowed);
         ASSERT_TRUE(!sm.gpuExportAllowed());
         ASSERT_TRUE(sm.lastGpuVerificationError().contains(QStringLiteral("network")));
+
+        /* Setup failure when NO proof file existed still writes persistent QSettings revocation! */
+        QTemporaryDir absentStore;
+        ASSERT_TRUE(absentStore.isValid());
+        BatchManager am(absentStore.path());
+        am.setGpuIdentityForTest(identity());
+        am.setGpuProofScratchParentForTest(QStringLiteral("//fileserver/share/scratch"));
+        QString amErr;
+        ASSERT_TRUE(am.loadQueue(&amErr));
+        ASSERT_TRUE(am.addJob(cdngTestJob(QStringLiteral("j_absent"), outDir.path()), 2, &amErr, false));
+        ASSERT_TRUE(!QFileInfo::exists(am.gpuProofPath()));
+        ASSERT_TRUE(am.verifyGpuExport(QStringLiteral("j_absent"), &amErr));
+        ASSERT_TRUE(waitUntil([&]() { return !am.gpuVerificationRunning(); }));
+        ASSERT_TRUE(gpu_export_proof::isRevoked(am.gpuProofPath()));
     }
 }

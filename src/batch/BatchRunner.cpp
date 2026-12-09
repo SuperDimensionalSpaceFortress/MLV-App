@@ -1971,6 +1971,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         {
             BatchLogger::err( QStringLiteral("[BATCH] WARNING: GPU export disabled (%1); falling back to CPU.\n")
                                   .arg( gpuDllRefusal ) );
+            /* Also emit on the structured progress channel so the queue UI retains the CPU fallback reason. */
+            BatchLogger::out( QStringLiteral("[BATCH] GPU_FALLBACK reason=%1\n").arg( gpuDllRefusal ) );
         }
     }
 

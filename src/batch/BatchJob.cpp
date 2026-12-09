@@ -471,7 +471,7 @@ bool verifyPinnedGpuExportDllBeforeRun( QString *reasonOut )
             return disableGpu( QStringLiteral("pinned CUDA backend DLL could not be read: %1").arg( dllPath ) );
         }
         if( got == 0 ) break;
-        hash.addData( buf.data(), static_cast<int>( got ) );
+        hash.addData( QByteArray::fromRawData( buf.data(), static_cast<int>( got ) ) );
     }
     const QString actual = QString::fromLatin1( hash.result().toHex() );
     if( actual != expected )
@@ -480,6 +480,24 @@ bool verifyPinnedGpuExportDllBeforeRun( QString *reasonOut )
         return disableGpu( QStringLiteral("CUDA backend DLL SHA-256 mismatch at %1 (expected %2, got %3)")
                                .arg( dllPath, expected, actual ) );
     }
+    /* Normalize MLVAPP_GPU_EXPORT_DLL to the pinned handle's exact canonical absolute UTF-8 Windows path
+     * so llrawproc.c LoadLibraryExW loads the exact verified DLL we hold open. */
+    QString pinnedPath = QDir::toNativeSeparators( QDir::cleanPath( QFileInfo( dllPath ).absoluteFilePath() ) );
+    const DWORD needed = GetFinalPathNameByHandleW( h, nullptr, 0, FILE_NAME_NORMALIZED );
+    if( needed > 0 && needed < 4096 )
+    {
+        std::vector<wchar_t> finalBuf( needed + 1, L'\0' );
+        const DWORD written = GetFinalPathNameByHandleW( h, finalBuf.data(), needed, FILE_NAME_NORMALIZED );
+        if( written > 0 && written < needed )
+        {
+            QString fp = QString::fromWCharArray( finalBuf.data(), static_cast<int>( written ) );
+            if( fp.startsWith( QStringLiteral("\\\\?\\") ) && !fp.startsWith( QStringLiteral("\\\\?\\UNC\\") ) )
+                fp = fp.mid( 4 );
+            if( !fp.isEmpty() ) pinnedPath = fp;
+        }
+    }
+    qputenv( "MLVAPP_GPU_EXPORT_DLL", pinnedPath.toUtf8() );
+    qunsetenv( "MLVAPP_GPU_RECON_DLL" );
     {
         PinnedGpuDllGuard &guard = pinnedGpuDllGuard();
         QMutexLocker locker( &guard.mutex );
@@ -506,7 +524,7 @@ bool verifyPinnedGpuExportDllBeforeRun( QString *reasonOut )
             return disableGpu( QStringLiteral("pinned CUDA backend DLL could not be read: %1").arg( dllPath ) );
         }
         if( got == 0 ) break;
-        hash.addData( buf.data(), static_cast<int>( got ) );
+        hash.addData( QByteArray::fromRawData( buf.data(), static_cast<int>( got ) ) );
     }
     struct stat pathSt;
     if( ::lstat( encPath.constData(), &pathSt ) != 0

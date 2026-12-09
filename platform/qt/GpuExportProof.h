@@ -162,6 +162,8 @@ bool clearRevocationMarker( const QString &proofPath, QString *error = nullptr )
  * Relative override paths resolve against the executable's directory (matching BatchWorkerPool's child CWD). */
 QString reconDllPath( const QString &appPath );
 QString fileSha256( const QString &path );
+/* Resolve nvidia-smi from a trusted system installation directory (never CWD or arbitrary PATH). */
+QString trustedNvidiaSmiPath();
 /* Query nvidia-smi (CREATE_NO_WINDOW on Windows) for all GPUs and resolve against CUDA_VISIBLE_DEVICES
  * and CUDA_DEVICE_ORDER into idOut (gpuUuid, gpuName, driverVersion, cudaVisibleDevices, cudaDeviceOrder). */
 bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut, QString *errorOut = nullptr );

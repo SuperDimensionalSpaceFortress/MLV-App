@@ -541,6 +541,11 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         o.insert( QStringLiteral("clip"), clip );
         addKeyValues( &o, afterClip );
     }
+    else if( tag == QStringLiteral("GPU_FALLBACK") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("gpu_fallback") );
+        o.insert( QStringLiteral("reason"), rest.startsWith( QStringLiteral("reason=") ) ? rest.mid( 7 ) : rest );
+    }
     else if( tag == QStringLiteral("COMPLETE") )
     {
         o.insert( QStringLiteral("event"), QStringLiteral("complete") );

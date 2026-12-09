@@ -203,7 +203,10 @@ QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment
             env.insert( QStringLiteral("CUDA_VISIBLE_DEVICES"), pinnedGpuUuid );
         if( !pinnedReconDllPath.isEmpty() )
         {
-            env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_DLL"), pinnedReconDllPath );
+            const QFileInfo fi( pinnedReconDllPath );
+            const QString canonical = fi.canonicalFilePath();
+            const QString normalized = canonical.isEmpty() ? QDir::cleanPath( fi.absoluteFilePath() ) : canonical;
+            env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_DLL"), normalized );
             env.remove( QStringLiteral("MLVAPP_GPU_RECON_DLL") );
         }
         else if( !appPath.isEmpty() )

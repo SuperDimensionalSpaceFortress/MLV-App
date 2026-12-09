@@ -1594,9 +1594,48 @@ QString fileSha256( const QString &path )
     return QString::fromLatin1( hash.result().toHex() );
 }
 
+QString trustedNvidiaSmiPath()
+{
+#ifdef Q_OS_WIN
+    QStringList candidates;
+    wchar_t sysDir[MAX_PATH + 1];
+    const UINT sysLen = GetSystemDirectoryW( sysDir, MAX_PATH );
+    if( sysLen > 0 && sysLen < MAX_PATH )
+        candidates << QDir( QString::fromWCharArray( sysDir, static_cast<int>( sysLen ) ) )
+                          .filePath( QStringLiteral("nvidia-smi.exe") );
+    const QString sysRoot = qEnvironmentVariable( "SystemRoot" ).trimmed();
+    if( !sysRoot.isEmpty() )
+        candidates << QDir( sysRoot ).filePath( QStringLiteral("System32/nvidia-smi.exe") );
+    const QString progFiles = qEnvironmentVariable( "ProgramFiles" ).trimmed();
+    if( !progFiles.isEmpty() )
+        candidates << QDir( progFiles ).filePath( QStringLiteral("NVIDIA Corporation/NVSMI/nvidia-smi.exe") );
+    for( const QString &cand : candidates )
+    {
+        const QFileInfo fi( cand );
+        if( fi.isFile() && !hasLinkedAncestorOrSelf( cand ) )
+            return QDir::toNativeSeparators( QDir::cleanPath( fi.absoluteFilePath() ) );
+    }
+    return QString();
+#else
+    for( const char *p : { "/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi", "/bin/nvidia-smi" } )
+    {
+        const QString cand = QString::fromLatin1( p );
+        if( QFileInfo( cand ).isFile() && !hasLinkedAncestorOrSelf( cand ) )
+            return cand;
+    }
+    return QString();
+#endif
+}
+
 bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut, QString *errorOut )
 {
     if( !idOut ) return false;
+    const QString smiExe = trustedNvidiaSmiPath();
+    if( smiExe.isEmpty() )
+    {
+        if( errorOut ) *errorOut = QStringLiteral("No trusted nvidia-smi executable found in system directory.");
+        return false;
+    }
     QProcess smi;
 #ifdef Q_OS_WIN
     smi.setCreateProcessArgumentsModifier( []( QProcess::CreateProcessArguments *args ) {
@@ -1606,7 +1645,7 @@ bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut, QString *errorOut )
     QStringList args;
     args << QStringLiteral("--query-gpu=index,pci.bus_id,uuid,name,driver_version")
          << QStringLiteral("--format=csv,noheader");
-    smi.start( QStringLiteral("nvidia-smi"), args );
+    smi.start( smiExe, args );
     if( !( smi.waitForFinished( 10000 ) && smi.exitStatus() == QProcess::NormalExit && smi.exitCode() == 0 ) )
     {
         smi.kill();

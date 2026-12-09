@@ -376,6 +376,17 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
 {
     const QString kind = event.value( QStringLiteral("event") ).toString();
     const qint64 ms = static_cast<qint64>( event.value( QStringLiteral("ms") ).toDouble( -1 ) );
+    if( kind == QLatin1String("gpu_fallback") )
+    {
+        const QString reason = event.value( QStringLiteral("reason") ).toString().trimmed();
+        if( !reason.isEmpty() )
+        {
+            job->gpuFallbackReason = reason;
+            job->message = QStringLiteral("GPU export disabled (%1); running on the CPU").arg( reason );
+            return true;
+        }
+        return false;
+    }
     /* sol r4b A7: a job can export one clip twice (two output names), and both exports report the clip's
      * name. The child exports its clips one after another and opens each with a FILE event, so progress is
      * counted per FILE event, not per name. */
