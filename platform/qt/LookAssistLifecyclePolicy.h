@@ -212,6 +212,39 @@ inline QString flavorForReceiptCopy( const QString &sourceFlavor,
     return QString();
 }
 
+/*! True when changing the global Default Look Profile should immediately sync
+ *  comboBoxLookAssistFlavor (under QSignalBlocker) for an already-open clip:
+ *  only when no env override is active and the clip is untouched and ungraded
+ *  with Look Assist OFF (empty receipt flavor, baselineValid == false,
+ *  gradeLanded == false). */
+inline bool shouldSyncComboToNewDefaultFlavor( const QString &existingReceiptFlavor,
+                                               bool lookAssistEnabled,
+                                               bool baselineValid,
+                                               bool gradeLanded,
+                                               bool hasEnvOverride )
+{
+    return !hasEnvOverride
+        && existingReceiptFlavor.trimmed().isEmpty()
+        && !lookAssistEnabled
+        && !baselineValid
+        && !gradeLanded;
+}
+
+/*! Resolve the clip receipt's flavor after the user explicitly activates an
+ *  item in comboBoxLookAssistFlavor (QComboBox::activated, which fires even
+ *  when re-picking the already-displayed inherited default flavor). Pins an
+ *  inherited empty flavor to selectedFlavorName while leaving an already-set
+ *  flavor untouched (changed indexes are handled by currentIndexChanged). */
+inline QString flavorAfterUserActivation( const QString &existingReceiptFlavor,
+                                          const QString &selectedFlavorName )
+{
+    if( existingReceiptFlavor.trimmed().isEmpty() )
+    {
+        return selectedFlavorName;
+    }
+    return existingReceiptFlavor;
+}
+
 /*! True when replaceReceipt() should copy clip-local Look Assist baseline
  *  fields (baselineValid and all baseline* camera/slider fields). Cross-clip
  *  paste onto another clip copies only lookAssistEnabled and lookAssistFlavor,

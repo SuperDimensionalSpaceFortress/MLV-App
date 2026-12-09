@@ -18653,9 +18653,9 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
     // Graded Classic receipts omit <lookAssistFlavor> to stay byte-identical to master (reloading as Classic via
     // lookAssistBaselineValid=1). Non-Classic flavors and explicit ungraded Classic choices (baselineValid=0) are
     // written so saving/reopening preserves an explicit Classic choice even when the global default is non-Classic.
-    if( !receipt->lookAssistFlavor().isEmpty()
-     && ( receipt->lookAssistFlavor() != QLatin1String( "classic" )
-       || !receipt->lookAssistBaselineValid() ) )
+    if( look_assist_lifecycle::shouldWriteLookAssistFlavorElement(
+            receipt->lookAssistFlavor(),
+            receipt->lookAssistBaselineValid() ) )
         xmlWriter->writeTextElement( "lookAssistFlavor",    receipt->lookAssistFlavor() );
     // LOOK-ASSIST-DYNAMIC-1: omit tags when Static so Static receipts remain byte-identical.
     if( receipt->lookAssistDynamic() )
@@ -38055,13 +38055,33 @@ void MainWindow::setDefaultLookAssistFlavor( const QString &rawFlavor )
         set.setValue( QLatin1String( look_assist_lifecycle::kDefaultLookAssistFlavorSettingsKey ),
                       m_defaultLookAssistFlavor );
     }
-    if( !m_fileLoaded && ui->comboBoxLookAssistFlavor )
+    const bool hasEnvOverride = !lookAssistFlavorEnvironmentValue().trimmed().isEmpty();
+    const bool untouchedOpenClip =
+        m_fileLoaded
+        && SESSION_CLIP_COUNT > 0
+        && SESSION_ACTIVE_CLIP_ROW >= 0
+        && ACTIVE_RECEIPT != nullptr
+        && !m_slidersDetachedFromReceipt
+        && receiptOwnedByLoadedClip( "look-assist-default-flavor" )
+        && look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+               ACTIVE_RECEIPT->lookAssistFlavor(),
+               ui->checkBoxLookAssistEnable->isChecked(),
+               ACTIVE_RECEIPT->lookAssistBaselineValid(),
+               ACTIVE_RECEIPT->lookAssistGradeLanded(),
+               hasEnvOverride );
+    if( ( ( !m_fileLoaded && !hasEnvOverride ) || untouchedOpenClip ) && ui->comboBoxLookAssistFlavor )
     {
         const int idx = ui->comboBoxLookAssistFlavor->findData( m_defaultLookAssistFlavor );
         if( idx >= 0 && ui->comboBoxLookAssistFlavor->currentIndex() != idx )
         {
-            // No clip loaded: currentIndexChanged syncs label, summary, and default button, then returns early.
+            QSignalBlocker comboBlocker( ui->comboBoxLookAssistFlavor );
             ui->comboBoxLookAssistFlavor->setCurrentIndex( idx );
+            if( ui->labelLookAssistFlavorSummary )
+            {
+                ui->labelLookAssistFlavorSummary->setText(
+                    lookassist_ui::summarySubtitleForFlavorId( m_defaultLookAssistFlavor ) );
+            }
+            updateLookLabel();
         }
     }
     updateDefaultLookAssistFlavorUi();
@@ -38534,6 +38554,20 @@ void MainWindow::on_comboBoxLookAssistFlavor_currentIndexChanged( int )
     {
         m_lookAssistFlavorOutcome.clear();   // nothing of the old grade is applied once the baseline is back
         on_checkBoxLookAssistEnable_clicked( true );
+    }
+}
+
+void MainWindow::on_comboBoxLookAssistFlavor_activated( int )
+{
+    // Explicit user selection in the dropdown (including re-picking the already-displayed inherited
+    // default flavor, which emits activated without currentIndexChanged) pins the flavor to this clip.
+    if( !m_fileLoaded || !ACTIVE_RECEIPT || !receiptOwnedByLoadedClip( "look-assist-flavor" ) ) return;
+    if( ACTIVE_RECEIPT->lookAssistFlavor().trimmed().isEmpty() )
+    {
+        ACTIVE_RECEIPT->setLookAssistFlavor(
+            look_assist_lifecycle::flavorAfterUserActivation(
+                ACTIVE_RECEIPT->lookAssistFlavor(),
+                lookAssistFlavorName( currentLookAssistFlavor() ) ) );
     }
 }
 

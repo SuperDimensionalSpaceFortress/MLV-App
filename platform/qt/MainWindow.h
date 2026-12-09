@@ -409,6 +409,7 @@ private slots:
     void on_checkBoxLookAssistEnable_clicked(bool checked);
     void on_checkBoxLookAssistDynamic_clicked(bool checked);
     void on_comboBoxLookAssistFlavor_currentIndexChanged(int index);
+    void on_comboBoxLookAssistFlavor_activated(int index);
     void on_toolButtonLookAssistSetDefault_clicked();
     void on_comboBoxUseCameraMatrix_currentIndexChanged(int index);
     void on_checkBoxCreativeAdjustments_toggled(bool checked);
