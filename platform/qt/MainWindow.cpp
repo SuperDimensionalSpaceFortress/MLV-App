@@ -16745,8 +16745,11 @@ void MainWindow::startExportMlv(QString fileName)
     //Allocate buffer for averaging
     uint64_t * averagedImage = NULL;
     if( m_codecOption == CODEC_MLV_AVERAGED ) averagedImage = (uint64_t *)calloc( m_pMlvObject->RAWI.xRes * m_pMlvObject->RAWI.yRes * sizeof( uint64_t ), 1 );
-    //Check if MLV has audio and it is requested to be exported
-    int exportAudio = (doesMlvHaveAudio( m_pMlvObject ) && m_audioExportEnabled);
+    //Check if MLV has usable loaded audio and it is requested to be exported
+    int exportAudio = (doesMlvHaveAudio( m_pMlvObject )
+                    && getMlvAudioData( m_pMlvObject ) != nullptr
+                    && getMlvAudioSize( m_pMlvObject ) > 0
+                    && m_audioExportEnabled);
     //Error message string passed from backend
     char errorMessage[256] = { 0 };
     //Save MLV block headers

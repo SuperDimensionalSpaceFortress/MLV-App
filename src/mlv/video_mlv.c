@@ -11380,7 +11380,11 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
 
     strcat(export_mode_str, export_mode_strings[export_mode]);
 
-    if(video->WAVI.blockType[0] && export_audio && (export_mode < MLV_AVERAGED_FRAME)) strcat(export_audio_str, "ON");
+    const int has_exportable_audio = export_audio
+                                  && !(export_mode == MLV_AVERAGED_FRAME || export_mode == MLV_DF_INT)
+                                  && video->WAVI.blockType[0]
+                                  && computeMlvTrimAudioSlice(video, frame_start, frame_end, NULL, NULL);
+    if(has_exportable_audio) strcat(export_audio_str, "ON");
     else strcat(export_audio_str, "OFF");
 
     sprintf(version_info, "exported by MLV App version %s on %s; export mode: %s (audio: %s) ", version, tms, export_mode_str, export_audio_str);
@@ -11401,7 +11405,7 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
     if(video->RAWC.blockType[0]) mlv_headers_size += video->RAWC.blockSize;
     if(video->STYL.blockType[0]) mlv_headers_size += video->STYL.blockSize;
     if(video->DISO.blockType[0]) mlv_headers_size += video->DISO.blockSize;
-    if(video->WAVI.blockType[0] && export_audio && !(export_mode == MLV_AVERAGED_FRAME || export_mode == MLV_DF_INT)) mlv_headers_size += video->WAVI.blockSize;
+    if(has_exportable_audio) mlv_headers_size += video->WAVI.blockSize;
     if(video->INFO.blockType[0] && video->INFO_STRING[0]) mlv_headers_size += video->INFO.blockSize;
     if(video->llrawproc->dark_frame && export_mode < MLV_AVERAGED_FRAME) // if normal MLV export specified and dark frame exists
     {
@@ -11429,12 +11433,12 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
     output_mlvi.fileNum = 0;
     output_mlvi.fileCount = 1;
     output_mlvi.videoFrameCount = (export_mode == MLV_AVERAGED_FRAME || export_mode == MLV_DF_INT) ? 1 : frame_end - frame_start + 1;
-    output_mlvi.audioFrameCount = (!export_audio || (export_mode == MLV_AVERAGED_FRAME || export_mode == MLV_DF_INT)) ? 0 : 1;
+    output_mlvi.audioFrameCount = has_exportable_audio ? 1 : 0;
     output_mlvi.videoClass = MLV_VIDEO_CLASS_RAW;
     if (export_mode == MLV_FAST_PASS) output_mlvi.videoClass = video->MLVI.videoClass;
     if (export_mode == MLV_LJ92) output_mlvi.videoClass |= MLV_VIDEO_CLASS_FLAG_LJ92;
     if (is_jp2k) output_mlvi.videoClass |= MLV_VIDEO_CLASS_FLAG_JPEG2K;
-    output_mlvi.audioClass = (!export_audio || (export_mode == MLV_AVERAGED_FRAME || export_mode == MLV_DF_INT)) ? 0 : 1;
+    output_mlvi.audioClass = has_exportable_audio ? 1 : 0;
     if(export_mode == MLV_DF_INT)
     {
         output_mlvi.sourceFpsNom = video->DARK.sourceFpsNom;
@@ -11546,7 +11550,7 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
         ptr += video->DISO.blockSize;
     }
 
-    if(video->WAVI.blockType[0] && export_audio && !(export_mode == MLV_AVERAGED_FRAME || export_mode == MLV_DF_INT))
+    if(has_exportable_audio)
     {
         memcpy(ptr, (uint8_t*)&(video->WAVI), sizeof(mlv_wavi_hdr_t));
         ptr += video->WAVI.blockSize;
@@ -12044,32 +12048,18 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
         }
     }
 
-    /* if audio export is enabled */
-    if(!(frame_start - frame_index - 1) && export_audio && !(export_mode == MLV_AVERAGED_FRAME || export_mode == MLV_DF_INT))
+    /* if audio export is enabled and loaded audio has a valid non-empty slice for this trim range */
+    uint64_t audio_start_offset_aligned = 0;
+    uint64_t cut_audio_size_aligned = 0;
+    if(!(frame_start - frame_index - 1) && export_audio && !(export_mode == MLV_AVERAGED_FRAME || export_mode == MLV_DF_INT)
+     && video->WAVI.blockType[0]
+     && computeMlvTrimAudioSlice(video, frame_start, frame_end, &audio_start_offset_aligned, &cut_audio_size_aligned))
     {
         /* initialize AUDF header */
         mlv_audf_hdr_t audf_hdr = { { 'A','U','D','F' }, 0, 0, 0, 0 };
 
-        /* Calculate the sum of audio sample sizes for all audio channels */
-        uint64_t audio_sample_size = (uint64_t)getMlvAudioChannels(video)
-            * (uint64_t)(getMlvAudioBitsPerSample(video) / 8);
-        /* Calculate the audio alignement block size in bytes */
-        uint16_t block_align = audio_sample_size * 1024;
-        /* Calculate audio starting offset */
-        uint64_t audio_start_offset = ( (uint64_t)( (double)(getMlvSampleRate(video) * audio_sample_size * (frame_start - 1)) / (double)getMlvFramerate(video) ) );
-        /* Make sure start offset value is multiple of sum of all channel sample sizes */
-        uint64_t audio_start_offset_aligned = audio_start_offset - (audio_start_offset % audio_sample_size);
-        /* Calculate cut audio size */
-        uint64_t cut_audio_size = (uint64_t)( (double)(getMlvSampleRate(video) * audio_sample_size * (frame_end - frame_start + 1)) / (double)getMlvFramerate(video) );
-        /* check if cut_audio_size is multiple of 'block_align' bytes and not more than original audio data size */
-        uint64_t cut_audio_size_aligned = MIN( (cut_audio_size - (cut_audio_size % block_align) + block_align), video->audio_size );
-        /* make max audio size (uint32_t max value - 1) multiple of 'block_align' bytes */
-        uint32_t max_audio_size = 0xFFFFFFFF - (0xFFFFFFFF % block_align);
-        /* Not likely that audio size exeeds the 4.3gb but anyway check if cut_audio_size is more than uint32_t max value to not overflow blockSize variable */
-        if(cut_audio_size_aligned > max_audio_size) cut_audio_size_aligned = max_audio_size;
-
         /* fill AUDF block header */
-        audf_hdr.blockSize = sizeof(mlv_audf_hdr_t) + cut_audio_size_aligned;
+        audf_hdr.blockSize = (uint32_t)(sizeof(mlv_audf_hdr_t) + cut_audio_size_aligned);
         audf_hdr.timestamp = vidf_hdr.timestamp;
 
         /* write AUDF block header */
@@ -12082,8 +12072,8 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
             return 1;
         }
 
-        /* write audio data */
-        if(fwrite(video->audio_data + audio_start_offset_aligned, cut_audio_size_aligned, 1, output_mlv) != 1)
+        /* write audio data (guaranteed audio_start_offset_aligned + cut_audio_size_aligned <= video->audio_size) */
+        if(fwrite(video->audio_data + audio_start_offset_aligned, (size_t)cut_audio_size_aligned, 1, output_mlv) != 1)
         {
             sprintf(error_message, "Could not write AUDF block audio data");
             DEBUG( printf("\n%s\n", error_message); )

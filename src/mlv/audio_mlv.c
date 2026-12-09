@@ -145,6 +145,52 @@ static int mlv_audio_header_usable(const mlvObject_t *video, uint64_t *sample_si
     return 1;
 }
 
+int computeMlvTrimAudioSlice(const mlvObject_t * video,
+                             uint32_t frame_start,
+                             uint32_t frame_end,
+                             uint64_t * start_offset_out,
+                             uint64_t * write_size_out)
+{
+    uint64_t audio_sample_size = 0;
+    uint64_t block_align = 0;
+    if (!mlv_audio_header_usable(video, &audio_sample_size, &block_align)) return 0;
+    if (!video->audio_data || video->audio_size == 0) return 0;
+    if (frame_start < 1 || frame_end < frame_start) return 0;
+
+    const double fps = (double)getMlvFramerate(video);
+    if (!(fps > 0.0) || !isfinite(fps)) return 0;
+
+    const double start_raw = ((double)getMlvSampleRate(video) * (double)audio_sample_size * (double)(frame_start - 1)) / fps;
+    if (!isfinite(start_raw) || start_raw < 0.0 || start_raw >= (double)video->audio_size) return 0;
+    uint64_t start_offset = (uint64_t)start_raw;
+    start_offset -= (start_offset % audio_sample_size);
+    if (start_offset >= video->audio_size) return 0;
+
+    /* Always cap write length against REMAINING bytes from start_offset, never total audio_size */
+    const uint64_t remaining = video->audio_size - start_offset;
+    const double cut_raw = ((double)getMlvSampleRate(video) * (double)audio_sample_size * (double)(frame_end - frame_start + 1)) / fps;
+    if (!isfinite(cut_raw) || !(cut_raw > 0.0)) return 0;
+
+    uint64_t write_size = remaining;
+    if (cut_raw < (double)remaining)
+    {
+        const uint64_t cut_size = (uint64_t)cut_raw;
+        const uint64_t aligned = (cut_size <= UINT64_MAX - block_align)
+            ? (cut_size - (cut_size % block_align) + block_align)
+            : remaining;
+        write_size = MIN(aligned, remaining);
+    }
+
+    const uint64_t max_payload = (uint64_t)UINT32_MAX - (uint64_t)sizeof(mlv_audf_hdr_t);
+    const uint64_t max_audio_size = max_payload - (max_payload % block_align);
+    if (write_size > max_audio_size) write_size = max_audio_size;
+    if (write_size == 0) return 0;
+
+    if (start_offset_out) *start_offset_out = start_offset;
+    if (write_size_out) *write_size_out = write_size;
+    return 1;
+}
+
 /* Generate the header for the audio wave file */
 static wave_header_t generateMlvAudioToWaveHeader(mlvObject_t * video, uint64_t wave_data_size, uint32_t frame_offset)
 {
@@ -396,7 +442,11 @@ void readMlvAudioData(mlvObject_t * video)
     uint64_t positive_offset = 0;
     const double raw_sync = ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time )
                           * ( (double)getMlvSampleRate(video) * (double)audio_sample_size / 1000000.0 );
-    if (!isfinite(raw_sync) || fabs(raw_sync) >= (double)SIZE_MAX)
+    /* Bound magnitude strictly below 2^53 (exact in IEEE-754 double, well below INT64_MAX and 64-bit SIZE_MAX)
+     * and below SIZE_MAX before converting to unsigned uint64_t so +/-2^63 can never invoke UB or INT64_MIN negation. */
+    const double max_sync_mag = 9007199254740992.0; /* 2^53 */
+    const double raw_mag = fabs(raw_sync);
+    if (!isfinite(raw_sync) || raw_mag >= max_sync_mag || raw_mag >= (double)SIZE_MAX)
     {
         free(mlv_audio_buffer);
         video->audio_data = NULL;
@@ -404,9 +454,10 @@ void readMlvAudioData(mlvObject_t * video)
         video->audio_buffer_size = 0;
         return;
     }
-    int64_t sync_offset = (int64_t)raw_sync;
-    if(sync_offset >= 0) negative_offset = (uint64_t)sync_offset - ((uint64_t)sync_offset % audio_sample_size); // Make sure value is multiple of sum of all channel sample sizes
-    else positive_offset = (uint64_t)(-sync_offset) - ((uint64_t)(-sync_offset) % audio_sample_size);
+    const uint64_t sync_mag = (uint64_t)raw_mag;
+    const uint64_t aligned_mag = sync_mag - (sync_mag % audio_sample_size);
+    if (raw_sync >= 0.0) negative_offset = aligned_mag;
+    else positive_offset = aligned_mag;
 
     if (negative_offset >= mlv_audio_size || positive_offset > (uint64_t)SIZE_MAX - mlv_audio_size)
     {

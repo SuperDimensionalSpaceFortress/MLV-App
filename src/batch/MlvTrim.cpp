@@ -204,7 +204,10 @@ int MlvTrim::run(QCoreApplication &app)
         return 5;
     }
 
-    const int export_audio = with_audio && doesMlvHaveAudio(video);
+    const int export_audio = with_audio
+                          && doesMlvHaveAudio(video)
+                          && getMlvAudioData(video) != nullptr
+                          && getMlvAudioSize(video) > 0;
     char save_error_message[256] = {0};
     int save_error = saveMlvHeaders(video,
                                     output_mlv,
