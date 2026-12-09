@@ -7149,8 +7149,11 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
 
     ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &emptyEnv );
     int appliedSignalCount = 0;
-    QObject::connect( &dialog, &ToggleSettingsDialog::settingsApplied, [&appliedSignalCount]( bool ) {
+    int partialWarningSignalCount = 0;
+    QObject::connect( &dialog, &ToggleSettingsDialog::settingsApplied,
+                      [&appliedSignalCount, &partialWarningSignalCount]( bool, bool partialWriteWarning ) {
         ++appliedSignalCount;
+        if( partialWriteWarning ) ++partialWarningSignalCount;
     } );
 
     QCheckBox * conformCheck = qobject_cast<QCheckBox *>(
@@ -7178,6 +7181,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
 
     QVERIFY( dialog.result() != QDialog::Accepted );
     QCOMPARE( appliedSignalCount, 0 );
+    QCOMPARE( partialWarningSignalCount, 0 );
     QVERIFY( !dialog.anyChangesApplied() );
     QVERIFY( dialog.hasPendingChanges() );
     QVERIFY( !errorBanner->isHidden() );
@@ -7190,18 +7194,43 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
     }
 
     // Case 2: Sync fails AND rollback also fails (or Windows native registry partial-write risk).
-    // Dialog stays open, emits settingsApplied(false) so MainWindow re-syncs immediate state from
-    // whatever is actually persisted, and displays the honest partial-write warning banner!
+    // Dialog stays open, emits settingsApplied(false, /*partialWriteWarning*/true) so MainWindow
+    // re-syncs immediate state from whatever is actually persisted, and shows partial-write warning!
     dialog.setSimulateRollbackFailureForTesting( true );
     okBtn->click();
 
     QVERIFY( dialog.result() != QDialog::Accepted );
     QCOMPARE( appliedSignalCount, 1 );
+    QCOMPARE( partialWarningSignalCount, 1 );
     QVERIFY( !dialog.anyChangesApplied() );
     QVERIFY( dialog.hasPendingChanges() );
     QVERIFY( !errorBanner->isHidden() );
     QCOMPARE( errorBanner->text(),
               QStringLiteral( "Failed to save all settings cleanly (some changes may have been partially written) — please verify settings." ) );
+
+    // Case 3: Simulate that ConformEnabled=false WAS partially persisted during Case 2, and now
+    // the user switches ConformEnabled back to its ORIGINAL value (true), clears failure, and clicks OK.
+    // Even though true == the original dialog-open value, the dialog MUST write ConformEnabled=true back!
+    {
+        auto setStore = automation_settings::openAppSettings();
+        app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::ConformEnabled, false, *setStore );
+    }
+    conformCheck->setChecked( true );
+    clockKickCheck->setChecked( false );
+    dialog.setSimulateSaveFailureForTesting( false );
+    dialog.setSimulateRollbackFailureForTesting( false );
+    QVERIFY( dialog.hasPendingChanges() );
+    okBtn->click();
+
+    QCOMPARE( dialog.result(), static_cast<int>( QDialog::Accepted ) );
+    QCOMPARE( appliedSignalCount, 2 );
+    QCOMPARE( partialWarningSignalCount, 1 );
+    QVERIFY( errorBanner->isHidden() );
+    {
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+    }
 }
 
 int main(int argc, char ** argv)

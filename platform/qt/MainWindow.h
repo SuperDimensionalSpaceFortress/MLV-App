@@ -2461,7 +2461,7 @@ private:
     void initGui( void );
     void showPerformanceProfilingDialog( void );
     void showToggleSettingsDialog( void );
-    void applyToggleSettingsToMainWindow( bool anyRestartRequired );
+    void applyToggleSettingsToMainWindow( bool anyRestartRequired, bool partialWriteWarning );
     void initLib( void );
     void readSettings( void );
     void writeSettings( void );

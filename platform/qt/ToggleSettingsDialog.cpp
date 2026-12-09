@@ -152,7 +152,7 @@ void ToggleSettingsDialog::buildUi()
     }
     connect( m_buttonBox, &QDialogButtonBox::accepted, this, [this]()
     {
-        if( hasPendingChanges() || m_pendingResetToDefaults )
+        if( hasPendingChanges() || m_pendingResetToDefaults || m_forceWriteAllOnNextApply )
         {
             if( !applyPendingChanges() )
             {
@@ -393,6 +393,7 @@ void ToggleSettingsDialog::populateFromSettings()
     }
 
     m_pendingResetToDefaults = false;
+    m_forceWriteAllOnNextApply = false;
     m_populating = false;
     updatePendingStatusLabel();
 }
@@ -432,6 +433,7 @@ QVariant ToggleSettingsDialog::defaultUiValue( const ToggleDescriptor & d ) cons
 
 bool ToggleSettingsDialog::hasPendingChanges() const
 {
+    if( m_forceWriteAllOnNextApply ) return true;
     for( int i = 0; i < m_rows.size(); ++i )
     {
         const RowWidgets & row = m_rows[i];
@@ -495,11 +497,11 @@ void ToggleSettingsDialog::updatePendingStatusLabel()
 
     if( QPushButton * applyBtn = m_buttonBox ? m_buttonBox->button( QDialogButtonBox::Apply ) : nullptr )
     {
-        applyBtn->setEnabled( anyChanged || m_pendingResetToDefaults );
+        applyBtn->setEnabled( anyChanged || m_pendingResetToDefaults || m_forceWriteAllOnNextApply );
     }
 
     QString msg;
-    if( !anyChanged && !m_pendingResetToDefaults )
+    if( !anyChanged && !m_pendingResetToDefaults && !m_forceWriteAllOnNextApply )
     {
         msg = envOverrideCount > 0
             ? tr( "No unsaved changes. %1 toggle(s) currently overridden by environment variables." ).arg( envOverrideCount )
@@ -571,6 +573,7 @@ bool ToggleSettingsDialog::applyPendingChanges()
     };
 
     const bool hadReset = m_pendingResetToDefaults;
+    const bool forceWriteAll = m_forceWriteAllOnNextApply;
     bool anyStaged = false;
     bool anyRestart = false;
 
@@ -590,12 +593,12 @@ bool ToggleSettingsDialog::applyPendingChanges()
         const bool changed = ( current != row.initialUiValue );
         const bool differsFromDefault = ( current != defaultUiValue( d ) );
 
-        if( changed && d.timing == ApplyTiming::RestartRequired )
+        if( ( changed || forceWriteAll ) && d.timing == ApplyTiming::RestartRequired )
         {
             anyRestart = true;
         }
 
-        if( ( hadReset && differsFromDefault ) || ( !hadReset && changed ) )
+        if( ( hadReset && differsFromDefault ) || ( !hadReset && ( forceWriteAll || changed ) ) )
         {
             if( d.kind == ValueKind::Bool )
             {
@@ -636,24 +639,40 @@ bool ToggleSettingsDialog::applyPendingChanges()
         const bool nativeRegistry = false;
 #endif
         rollbackCache();
+        setStore.reset();
 
+        // Use a fresh QSettings instance for rollback sync() because QSettings::status()
+        // latches the first error on an instance.
         bool rollbackClean = false;
         if( !nativeRegistry && !m_simulateRollbackFailureForTesting )
         {
             if( m_simulateSaveFailureForTesting )
             {
-                // Simulated file-store sync refusal where rollback cleanly restores previous state.
                 rollbackClean = true;
             }
             else
             {
-                settings.sync();
-                rollbackClean = ( settings.status() == QSettings::NoError );
+                auto rollbackStore = automation_settings::openAppSettings();
+                QSettings & rollbackSettings = *rollbackStore;
+                for( int i = 0; i < backup.size(); ++i )
+                {
+                    if( backup[i].had ) rollbackSettings.setValue( backup[i].key, backup[i].value );
+                    else rollbackSettings.remove( backup[i].key );
+                }
+                rollbackSettings.sync();
+                rollbackClean = ( rollbackSettings.status() == QSettings::NoError );
             }
         }
         else if( nativeRegistry && !m_simulateSaveFailureForTesting )
         {
-            settings.sync();
+            auto rollbackStore = automation_settings::openAppSettings();
+            QSettings & rollbackSettings = *rollbackStore;
+            for( int i = 0; i < backup.size(); ++i )
+            {
+                if( backup[i].had ) rollbackSettings.setValue( backup[i].key, backup[i].value );
+                else rollbackSettings.remove( backup[i].key );
+            }
+            rollbackSettings.sync();
         }
 
         if( rollbackClean )
@@ -662,19 +681,39 @@ bool ToggleSettingsDialog::applyPendingChanges()
         }
         else
         {
+            // Refresh each row's baseline from whatever is actually persisted AND force a full write
+            // on the next Apply/OK so switching a partially-written control back to its original value
+            // still writes that original value back cleanly!
+            const EnvLookup env = m_hasCustomEnv ? m_customEnv : processEnvLookup();
+            auto actualStore = automation_settings::openAppSettings();
+            QSettings & actualSettings = *actualStore;
+            for( int i = 0; i < m_rows.size(); ++i )
+            {
+                RowWidgets & row = m_rows[i];
+                if( row.resolved.isOverriddenByEnv ) continue;
+                const ToggleDescriptor & d = descriptor( row.id );
+                const ResolvedToggle actual = resolve( row.id, actualSettings, env );
+                if( d.kind == ValueKind::Bool ) row.initialUiValue = actual.effectiveBool;
+                else if( d.kind == ValueKind::Enum ) row.initialUiValue = actual.effectiveToken;
+                else row.initialUiValue = actual.effectiveInt;
+            }
+            m_forceWriteAllOnNextApply = true;
+            updatePendingStatusLabel();
+
             // Native Windows registry writes immediately per key, or rollback itself failed:
-            // inform the user honestly and emit settingsApplied(false) so MainWindow re-syncs
-            // immediate state from whatever is actually persisted in QSettings.
+            // inform the user honestly and emit settingsApplied(false, /*partialWriteWarning*/true)
+            // so MainWindow re-syncs immediate state from whatever is actually persisted in QSettings.
             showSaveError( tr( "Failed to save all settings cleanly (some changes may have been partially written) — please verify settings." ) );
-            emit settingsApplied( false );
+            emit settingsApplied( false, true );
         }
         return false;
     }
 
+    m_forceWriteAllOnNextApply = false;
     m_anyChangesApplied = true;
     if( anyRestart ) m_anyRestartRequiredApplied = true;
     populateFromSettings();
-    emit settingsApplied( anyRestart );
+    emit settingsApplied( anyRestart, false );
     return true;
 }
 

@@ -14704,7 +14704,7 @@ void MainWindow::showToggleSettingsDialog( void )
     dialog.exec();
 }
 
-void MainWindow::applyToggleSettingsToMainWindow( bool anyRestartRequired )
+void MainWindow::applyToggleSettingsToMainWindow( bool anyRestartRequired, bool partialWriteWarning )
 {
     if( ui->actionPlaybackVSync )
     {
@@ -14753,9 +14753,11 @@ void MainWindow::applyToggleSettingsToMainWindow( bool anyRestartRequired )
     }
 
     statusBar()->showMessage(
-        anyRestartRequired
-            ? tr( "Playback & GPU toggle settings saved; restart MLVApp for restart-required changes to take effect" )
-            : tr( "Playback & GPU toggle settings applied" ),
+        partialWriteWarning
+            ? tr( "Playback & GPU toggle settings could not be saved cleanly; active UI re-synced to stored values" )
+            : ( anyRestartRequired
+                    ? tr( "Playback & GPU toggle settings saved; restart MLVApp for restart-required changes to take effect" )
+                    : tr( "Playback & GPU toggle settings applied" ) ),
         6000 );
 }
 
