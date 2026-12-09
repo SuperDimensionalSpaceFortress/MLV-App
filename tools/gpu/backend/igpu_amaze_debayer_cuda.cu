@@ -120,6 +120,9 @@ struct igpu_amaze_debayer_backend
     int liveWidth = 0;
     int liveHeight = 0;
     bool liveDeviceBuffersAllocated = false;
+    /* Quarantine flag set when an inline error-path stream drain fails so live
+     * buffers are never reused or freed while tile/handoff work may still run. */
+    bool liveInlineDrainBroken = false;
     /* Split live-playback offload state (ABI v2, CUDA-DUALISO-1457-60P-FULLRES-GAP-1). */
     uint16_t * liveSlotRgba16[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
     cudaStream_t liveSlotStream[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
@@ -965,6 +968,10 @@ cudaError_t drain_broken_launch_fence_slot(igpu_amaze_debayer_backend * backend,
 void sync_live_offload_slots_before_realloc(igpu_amaze_debayer_backend * backend)
 {
     if (!backend) return;
+    if (backend->liveInlineDrainBroken)
+    {
+        throw CudaStageProbeError("live inline drain fence broken before realloc");
+    }
     for (int slot = 0; slot < IGPU_AMAZE_OFFLOAD_SLOTS; ++slot)
     {
         if (backend->liveSlotLaunchFenceBroken[slot])
@@ -1355,9 +1362,12 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
             {(int)unregisterRc, "gl_r16_in:unregister"},
         };
         IGPU_CUDA_ERROR_NOTE_EVALUATED(evaluated);
+        bool errorDrainOk = true;
         if (copyEnqueued)
         {
-            (void)IGPU_LT_SYNC_CALL("gl_r16_in:error_drain_sync", cudaStreamSynchronize(stream));
+            const cudaError_t drainRc =
+                IGPU_LT_SYNC_CALL("gl_r16_in:error_drain_sync", cudaStreamSynchronize(stream));
+            if (drainRc != cudaSuccess) errorDrainOk = false;
         }
         if (arrayRc != cudaSuccess)
             std::fprintf(stderr,
@@ -1377,27 +1387,33 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
                          cudaGetErrorString(unregisterRc));
         /* unregisterRc fails only uncached, so this resets as before. */
         if (cached) reset_cached_gl_resource(cache, false);
-        return 2;
+        return errorDrainOk ? 2 : -3;
     }
     return 0;
 }
 
-void drain_live_tile_and_handoff_streams_on_error(igpu_amaze_debayer_backend * backend)
+bool drain_live_tile_and_handoff_streams_on_error(igpu_amaze_debayer_backend * backend)
 {
-    if (!backend) return;
+    if (!backend) return true;
+    bool drainOk = true;
     for (std::size_t i = 0; i < backend->liveTileStreams.size(); ++i)
     {
         if (backend->liveTileStreams[i])
         {
-            (void)IGPU_LT_SYNC_CALL("live:error_tile_drain",
-                                    cudaStreamSynchronize(backend->liveTileStreams[i]));
+            const cudaError_t sRc = IGPU_LT_SYNC_CALL(
+                "live:error_tile_drain",
+                cudaStreamSynchronize(backend->liveTileStreams[i]));
+            if (sRc != cudaSuccess) drainOk = false;
         }
     }
     if (backend->liveGlHandoffStream)
     {
-        (void)IGPU_LT_SYNC_CALL("live:handoff_error_drain_sync",
-                                cudaStreamSynchronize(backend->liveGlHandoffStream));
+        const cudaError_t hRc = IGPU_LT_SYNC_CALL(
+            "live:handoff_error_drain_sync",
+            cudaStreamSynchronize(backend->liveGlHandoffStream));
+        if (hRc != cudaSuccess) drainOk = false;
     }
+    return drainOk;
 }
 
 void clear_nyquist_dependent_scratch(const DeviceBuffers & d,
@@ -2753,6 +2769,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
     {
         return -1;
     }
+    if (backend->liveInlineDrainBroken) return -3;
 
     if (black_level < 1000) black_level = -1000;
 
@@ -2772,7 +2789,11 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
                                                           height,
                                                           &backend->liveInputR16Resource,
                                                           backend->liveGlHandoffStream);
-        if (copyRc != 0) return copyRc;
+        if (copyRc != 0)
+        {
+            if (copyRc == -3) backend->liveInlineDrainBroken = true;
+            return copyRc;
+        }
         CK(IGPU_LT_SYNC_CALL("gl_r16_in:copy_sync", cudaStreamSynchronize(backend->liveGlHandoffStream)));
         backend->lastTiming.upload_ms = now_ms() - uploadStart;
 
@@ -2840,8 +2861,16 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
         }
         else
         {
-            (void)IGPU_LT_SYNC_CALL("live:handoff_error_drain_sync",
-                                    cudaStreamSynchronize(backend->liveGlHandoffStream));
+            const cudaError_t drainRc = IGPU_LT_SYNC_CALL(
+                "live:handoff_error_drain_sync",
+                cudaStreamSynchronize(backend->liveGlHandoffStream));
+            if (drainRc != cudaSuccess)
+            {
+                backend->liveInlineDrainBroken = true;
+                backend->lastTiming.download_ms = now_ms() - handoffStart;
+                backend->lastTiming.total_ms = now_ms() - totalStart;
+                return -3;
+            }
         }
         backend->lastTiming.download_ms = now_ms() - handoffStart;
         backend->lastTiming.total_ms = now_ms() - totalStart;
@@ -2852,10 +2881,11 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
     }
     catch (const CudaStageProbeError & error)
     {
-        drain_live_tile_and_handoff_streams_on_error(backend);
+        const bool drainOk = drain_live_tile_and_handoff_streams_on_error(backend);
+        if (!drainOk) backend->liveInlineDrainBroken = true;
         std::fprintf(stderr, "[igpu_amaze_debayer_cuda] %s\n", error.what());
         backend->lastTiming.total_ms = now_ms() - totalStart;
-        return -2;
+        return drainOk ? -2 : -3;
     }
 }
 
@@ -2876,6 +2906,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
     {
         return -1;
     }
+    if (backend->liveInlineDrainBroken) return -3;
 
     if (black_level < 1000) black_level = -1000;
 
@@ -2954,8 +2985,16 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
         }
         else
         {
-            (void)IGPU_LT_SYNC_CALL("live:handoff_error_drain_sync",
-                                    cudaStreamSynchronize(backend->liveGlHandoffStream));
+            const cudaError_t drainRc = IGPU_LT_SYNC_CALL(
+                "live:handoff_error_drain_sync",
+                cudaStreamSynchronize(backend->liveGlHandoffStream));
+            if (drainRc != cudaSuccess)
+            {
+                backend->liveInlineDrainBroken = true;
+                backend->lastTiming.download_ms = now_ms() - handoffStart;
+                backend->lastTiming.total_ms = now_ms() - totalStart;
+                return -3;
+            }
         }
         backend->lastTiming.download_ms = now_ms() - handoffStart;
         backend->lastTiming.total_ms = now_ms() - totalStart;
@@ -2966,10 +3005,11 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
     }
     catch (const CudaStageProbeError & error)
     {
-        drain_live_tile_and_handoff_streams_on_error(backend);
+        const bool drainOk = drain_live_tile_and_handoff_streams_on_error(backend);
+        if (!drainOk) backend->liveInlineDrainBroken = true;
         std::fprintf(stderr, "[igpu_amaze_debayer_cuda] %s\n", error.what());
         backend->lastTiming.total_ms = now_ms() - totalStart;
-        return -2;
+        return drainOk ? -2 : -3;
     }
 }
 
@@ -2991,6 +3031,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_to_device_slot(
         return -1;
     }
     if (wb_multiplier_r <= 0.0 || wb_multiplier_g <= 0.0 || wb_multiplier_b <= 0.0) return -1;
+    if (backend->liveInlineDrainBroken) return -3;
     if (backend->liveSlotCopyFenceBroken[slot] || backend->liveSlotLaunchFenceBroken[slot]) return -2;
 
     if (black_level < 1000) black_level = -1000;

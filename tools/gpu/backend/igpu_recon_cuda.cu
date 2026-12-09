@@ -1387,29 +1387,37 @@ struct ReconStreamDrainGuard {
     cudaStream_t stream;
     const char* stage;
     int armed;
-    ReconStreamDrainGuard(cudaStream_t s, const char* st) : stream(s), stage(st), armed(0) {}
+    bool* drain_succeeded;
+    ReconStreamDrainGuard(cudaStream_t s, const char* st, bool* ok = nullptr)
+        : stream(s), stage(st), armed(0), drain_succeeded(ok) {}
     void arm() { armed = 1; }
     void disarm() { armed = 0; }
     ~ReconStreamDrainGuard() {
         if (armed && stream) {
-            (void)IGPU_LT_SYNC_CALL(stage, cudaStreamSynchronize(stream));
+            const cudaError_t sync_rc = IGPU_LT_SYNC_CALL(stage, cudaStreamSynchronize(stream));
+            if (drain_succeeded) *drain_succeeded = (sync_rc == cudaSuccess);
+        } else if (drain_succeeded && !armed) {
+            *drain_succeeded = true;
         }
     }
 };
 
-/* Releases a claimed preupload slot (state = 2 -> 0) on error exits. Declared
- * BEFORE ReconStreamDrainGuard so C++ reverse-destruction order drains
- * b->recon_stream FIRST and then releases the slot back to the ring. */
+/* Releases a claimed preupload slot (state = 2 -> 0) on error exits ONLY when
+ * b->recon_stream drained cleanly. Declared BEFORE ReconStreamDrainGuard so
+ * C++ reverse-destruction order drains b->recon_stream FIRST and then either
+ * releases the slot back to the ring or leaves it quarantined if drain failed. */
 struct PreuploadSlotReleaseGuard {
     igpu_recon_backend* b;
     int* slot_index;
     int allow_preupload;
+    const bool* drain_succeeded;
     int armed;
-    PreuploadSlotReleaseGuard(igpu_recon_backend* backend, int* idx, int allow)
-        : b(backend), slot_index(idx), allow_preupload(allow), armed(1) {}
+    PreuploadSlotReleaseGuard(igpu_recon_backend* backend, int* idx, int allow, const bool* ok)
+        : b(backend), slot_index(idx), allow_preupload(allow), drain_succeeded(ok), armed(1) {}
     void disarm() { armed = 0; }
     ~PreuploadSlotReleaseGuard() {
-        if (armed && b && allow_preupload && slot_index && *slot_index >= 0) {
+        if (armed && b && allow_preupload && slot_index && *slot_index >= 0
+            && drain_succeeded && *drain_succeeded) {
             EnterCriticalSection(&b->preupload_lock);
             b->preupload[*slot_index].state = 0;
             LeaveCriticalSection(&b->preupload_lock);
@@ -2415,9 +2423,12 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
 
     /* PreuploadSlotReleaseGuard is declared BEFORE ReconStreamDrainGuard so
      * C++ reverse-destruction order drains b->recon_stream FIRST and only then
-     * returns any claimed preupload slot to the ring on error exits. */
-    PreuploadSlotReleaseGuard preupload_release_guard(b, &preupload_slot_index, allow_preupload);
-    ReconStreamDrainGuard drain_guard(b->recon_stream, "run:error_drain_sync");
+     * returns any claimed preupload slot to the ring if error_drain_succeeded. */
+    bool error_drain_succeeded = false;
+    PreuploadSlotReleaseGuard preupload_release_guard(
+        b, &preupload_slot_index, allow_preupload, &error_drain_succeeded);
+    ReconStreamDrainGuard drain_guard(
+        b->recon_stream, "run:error_drain_sync", &error_drain_succeeded);
     drain_guard.arm();
 
     /* scratch buffers that the recon pre-zeroes */

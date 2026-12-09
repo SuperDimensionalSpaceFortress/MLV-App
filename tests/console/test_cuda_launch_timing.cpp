@@ -930,12 +930,16 @@ TEST(CudaLaunchTiming, ReconAndAmazeLiveHandoffUseNonBlockingStreamsWithNoStream
 
     // Recon run_internal has zero stream-0 ops: async memsets/memcpys/events, all kernel launches
     // execute on b->recon_stream, PreuploadSlotReleaseGuard is declared before ReconStreamDrainGuard
-    // so stream drain runs before slot release on error exits.
+    // and only releases the claimed slot when error_drain_succeeded is true.
+    ASSERT_TRUE(recon.contains(QStringLiteral("if (drain_succeeded) *drain_succeeded = (sync_rc == cudaSuccess);")));
+    ASSERT_TRUE(recon.contains(QStringLiteral("&& drain_succeeded && *drain_succeeded)")));
     const QString reconRun = functionBody(recon, QStringLiteral("static int igpu_recon_run_internal("));
     ASSERT_TRUE(reconRun.contains(QStringLiteral("const ReconConstants rc = b->h_const;")));
+    ASSERT_TRUE(reconRun.contains(QStringLiteral("bool error_drain_succeeded = false;")));
     const int preuploadGuardPos = reconRun.indexOf(QStringLiteral("PreuploadSlotReleaseGuard preupload_release_guard("));
-    const int runDrainGuardPos = reconRun.indexOf(QStringLiteral("ReconStreamDrainGuard drain_guard(b->recon_stream, \"run:error_drain_sync\");"));
+    const int runDrainGuardPos = reconRun.indexOf(QStringLiteral("ReconStreamDrainGuard drain_guard("));
     ASSERT_TRUE(preuploadGuardPos >= 0 && runDrainGuardPos > preuploadGuardPos);
+    ASSERT_TRUE(reconRun.contains(QStringLiteral("&error_drain_succeeded")));
     ASSERT_TRUE(reconRun.contains(QStringLiteral("drain_guard.arm();")));
     ASSERT_TRUE(reconRun.contains(QStringLiteral("drain_guard.disarm();")));
     ASSERT_TRUE(reconRun.contains(QStringLiteral("preupload_release_guard.disarm();")));
@@ -995,13 +999,22 @@ TEST(CudaLaunchTiming, ReconAndAmazeLiveHandoffUseNonBlockingStreamsWithNoStream
     ASSERT_TRUE(amazePostWbCopy.contains(QStringLiteral("drainPackIfLaunched();")));
 
     // R16 GL input copy drains stream on error if async copy was enqueued, and both inline live
-    // paths drain all live tile streams + liveGlHandoffStream on exception exits.
+    // paths propagate failed tile/handoff drains via liveInlineDrainBroken quarantine and return -3.
+    ASSERT_TRUE(amaze.contains(QStringLiteral("bool liveInlineDrainBroken = false;")));
+    ASSERT_TRUE(amaze.contains(QStringLiteral("bool drain_live_tile_and_handoff_streams_on_error(")));
     const QString amazeR16InCopy = functionBody(amaze, QStringLiteral("int copy_gl_r16_texture_to_bayer16("));
     ASSERT_TRUE(amazeR16InCopy.contains(QStringLiteral("gl_r16_in:error_drain_sync")));
+    ASSERT_TRUE(amazeR16InCopy.contains(QStringLiteral("return errorDrainOk ? 2 : -3;")));
     const QString amazeDevRun = functionBody(amaze, QStringLiteral("extern \"C\" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16("));
-    ASSERT_TRUE(amazeDevRun.contains(QStringLiteral("drain_live_tile_and_handoff_streams_on_error(backend);")));
+    ASSERT_TRUE(amazeDevRun.contains(QStringLiteral("if (backend->liveInlineDrainBroken) return -3;")));
+    ASSERT_TRUE(amazeDevRun.contains(QStringLiteral("const bool drainOk = drain_live_tile_and_handoff_streams_on_error(backend);")));
+    ASSERT_TRUE(amazeDevRun.contains(QStringLiteral("if (!drainOk) backend->liveInlineDrainBroken = true;")));
+    ASSERT_TRUE(amazeDevRun.contains(QStringLiteral("return drainOk ? -2 : -3;")));
     const QString amazeR16Run = functionBody(amaze, QStringLiteral("extern \"C\" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture("));
-    ASSERT_TRUE(amazeR16Run.contains(QStringLiteral("drain_live_tile_and_handoff_streams_on_error(backend);")));
+    ASSERT_TRUE(amazeR16Run.contains(QStringLiteral("if (backend->liveInlineDrainBroken) return -3;")));
+    ASSERT_TRUE(amazeR16Run.contains(QStringLiteral("const bool drainOk = drain_live_tile_and_handoff_streams_on_error(backend);")));
+    ASSERT_TRUE(amazeR16Run.contains(QStringLiteral("if (!drainOk) backend->liveInlineDrainBroken = true;")));
+    ASSERT_TRUE(amazeR16Run.contains(QStringLiteral("return drainOk ? -2 : -3;")));
 
     const QString amazeSlotCopy = functionBody(amaze, QStringLiteral("extern \"C\" int igpu_amaze_debayer_copy_device_slot_to_gl_texture("));
     ASSERT_TRUE(amazeSlotCopy.contains(QStringLiteral("cudaStream_t handoffStream = backend->liveGlHandoffStream;")));
