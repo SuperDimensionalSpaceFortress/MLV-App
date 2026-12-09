@@ -1713,9 +1713,15 @@ static void free_clip_buffers(igpu_recon_backend* b) {
 
 static void reset_preupload_slots(igpu_recon_backend* b, int release_storage)
 {
-    if (!b) return;
-    if (b->preupload_stream)
-        (void)IGPU_LT_SYNC_CALL("preupload:stream_sync", cudaStreamSynchronize(b->preupload_stream));
+    if (!b || b->recon_drain_broken) return;
+    if (b->preupload_stream) {
+        const cudaError_t sync_rc =
+            IGPU_LT_SYNC_CALL("preupload:stream_sync", cudaStreamSynchronize(b->preupload_stream));
+        if (sync_rc != cudaSuccess) {
+            b->recon_drain_broken = true;
+            return;
+        }
+    }
     if (b->preupload_lock_initialized) EnterCriticalSection(&b->preupload_lock);
     for (int i = 0; i < PREUPLOAD_SLOTS; ++i) {
         PreuploadSlot* slot = &b->preupload[i];
@@ -1897,6 +1903,8 @@ void igpu_recon_destroy(igpu_recon_backend* b)
     cudaSetDevice(b->device);
     if (!b->recon_drain_broken) {
         reset_preupload_slots(b, 1);
+    }
+    if (!b->recon_drain_broken) {
         for (int i = 0; i < PREUPLOAD_SLOTS; ++i) {
             if (b->preupload[i].upload_start)
                 cudaEventDestroy(b->preupload[i].upload_start);
@@ -1926,6 +1934,7 @@ IGPU_API
 int igpu_recon_reset_gl_texture_resources(igpu_recon_backend* b)
 {
     if (!b) return -1;
+    if (b->recon_drain_broken) return -3;
     const cudaError_t e = cudaSetDevice(b->device);
     if (e != cudaSuccess) {
         IGPU_CUDA_ERROR_NOTE(e, "reset_gl:set_device");
@@ -1984,6 +1993,7 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
             }
         }
         reset_preupload_slots(b, 1);
+        if (b->recon_drain_broken) return -3;
         free_retained_device_outputs(b);
         free_clip_buffers(b);
     }
@@ -2229,15 +2239,25 @@ int igpu_recon_preupload_frame(igpu_recon_backend* b,
     memcpy(slot->host_input, in_bayer14, input_bytes);
     const double host_staging_ms = qpc_now_ms() - staging_start_ms;
     cudaError_t e = cudaEventRecord(slot->upload_start, b->preupload_stream);
+    bool copy_enqueued = false;
     if (e == cudaSuccess) {
         e = cudaMemcpyAsync(slot->device_input,
                             slot->host_input,
                             input_bytes,
                             cudaMemcpyHostToDevice,
                             b->preupload_stream);
+        copy_enqueued = (e == cudaSuccess);
     }
     if (e == cudaSuccess) {
         e = cudaEventRecord(slot->upload_ready, b->preupload_stream);
+    }
+    bool slot_reusable_on_error = true;
+    if (e != cudaSuccess && copy_enqueued) {
+        const cudaError_t drain_rc =
+            IGPU_LT_SYNC_CALL("preupload:error_drain_sync", cudaStreamSynchronize(b->preupload_stream));
+        if (drain_rc != cudaSuccess) {
+            slot_reusable_on_error = false;
+        }
     }
     EnterCriticalSection(&b->preupload_lock);
     if (e == cudaSuccess) {
@@ -2250,10 +2270,14 @@ int igpu_recon_preupload_frame(igpu_recon_backend* b,
         slot->state = 1;
     } else {
         IGPU_CUDA_ERROR_NOTE(e, "preupload:submit");
-        slot->state = 0;
+        if (slot_reusable_on_error) {
+            slot->state = 0;
+        } else {
+            b->recon_drain_broken = true;
+        }
     }
     LeaveCriticalSection(&b->preupload_lock);
-    return e == cudaSuccess ? 0 : -1;
+    return e == cudaSuccess ? 0 : (slot_reusable_on_error ? -1 : -3);
 }
 
 static int take_exact_preupload(igpu_recon_backend* b,

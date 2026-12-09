@@ -950,10 +950,13 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
     }
     else
     {
-        // unregister the temporaries from CUDA before their GL names are freed
-        gpuAmazeDebayerResetR16TextureBackendResources();
-        delete warmInput;
-        delete warmOutput;
+        if ( !gpuAmazeDebayerInlineDrainBroken() )
+        {
+            // unregister the temporaries from CUDA before their GL names are freed
+            gpuAmazeDebayerResetR16TextureBackendResources();
+            delete warmInput;
+            delete warmOutput;
+        }
     }
     if ( needsCurrent ) doneCurrent();
 
@@ -2318,19 +2321,20 @@ void GpuDisplayWindow::ensurePreviewProcessingProgram()
 
 void GpuDisplayWindow::destroyTexture()
 {
-    if ( m_texture || m_gpuReconSourceTexture )
+    const bool drainQuarantined = gpuAmazeDebayerInlineDrainBroken();
+    if ( !drainQuarantined && ( m_texture || m_gpuReconSourceTexture ) )
     {
         gpuAmazeDebayerResetR16TextureBackendResources();
         llrpGpuPlaybackReconResetGlTextureResources();
     }
     if ( m_texture )
     {
-        delete m_texture;
+        if ( !drainQuarantined ) delete m_texture;
         m_texture = nullptr;
     }
     if ( m_gpuReconSourceTexture )
     {
-        delete m_gpuReconSourceTexture;
+        if ( !drainQuarantined ) delete m_gpuReconSourceTexture;
         m_gpuReconSourceTexture = nullptr;
     }
     m_pendingTextureFromGpuRecon = false;
@@ -2360,11 +2364,15 @@ void GpuDisplayWindow::releaseStagedReconSlot()
     QOpenGLContext *glContext = context();
     const bool needsCurrent = glContext && QOpenGLContext::currentContext() != glContext;
     const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    const bool drainQuarantined = gpuAmazeDebayerInlineDrainBroken();
     // unregister the staged pair from both runtimes' CUDA-GL caches before its GL names are freed
-    gpuAmazeDebayerResetR16TextureBackendResources();
-    llrpGpuPlaybackReconResetGlTextureResources();
-    delete m_stagedReconOutput;
-    delete m_stagedReconSource;
+    if ( !drainQuarantined )
+    {
+        gpuAmazeDebayerResetR16TextureBackendResources();
+        llrpGpuPlaybackReconResetGlTextureResources();
+        delete m_stagedReconOutput;
+        delete m_stagedReconSource;
+    }
     m_stagedReconOutput = nullptr;
     m_stagedReconSource = nullptr;
     m_stagedReconWidth = 0;

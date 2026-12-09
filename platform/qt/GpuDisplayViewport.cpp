@@ -2188,19 +2188,20 @@ void GpuDisplayViewport::ensureProgram()
 
 void GpuDisplayViewport::destroyTexture()
 {
-    if ( m_texture || m_gpuReconSourceTexture )
+    const bool drainQuarantined = gpuAmazeDebayerInlineDrainBroken();
+    if ( !drainQuarantined && ( m_texture || m_gpuReconSourceTexture ) )
     {
         gpuAmazeDebayerResetR16TextureBackendResources();
         llrpGpuPlaybackReconResetGlTextureResources();
     }
     if ( m_texture )
     {
-        delete m_texture;
+        if ( !drainQuarantined ) delete m_texture;
         m_texture = nullptr;
     }
     if ( m_gpuReconSourceTexture )
     {
-        delete m_gpuReconSourceTexture;
+        if ( !drainQuarantined ) delete m_gpuReconSourceTexture;
         m_gpuReconSourceTexture = nullptr;
     }
     m_gpuReconSourceTextureCurrent = false;

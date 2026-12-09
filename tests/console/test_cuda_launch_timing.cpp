@@ -1054,20 +1054,38 @@ TEST(CudaLaunchTiming, ReconAndAmazeLiveHandoffUseNonBlockingStreamsWithNoStream
     const QString amazeResetGl = functionBody(amaze, QStringLiteral("extern \"C\" int igpu_amaze_debayer_reset_live_gl_texture_resources("));
     ASSERT_TRUE(amazeResetGl.contains(QStringLiteral("if (live_buffers_quarantined(backend)) return -3;")));
 
-    // Qt host propagation (r5): GpuDebayer latches rc == -3 into gpuAmazeDebayerInlineDrainBroken(),
-    // and both GpuDisplayWindow and GpuDisplayViewport refuse to overwrite recon's d_out via the
-    // bridge fallback or subsequent GPU presents once inline drain quarantine is active.
+    // Qt host propagation (r5/r6): GpuDebayer latches rc == -3 into gpuAmazeDebayerInlineDrainBroken(),
+    // MainWindow skips recon-only presenter fallback, and both GpuDisplayWindow and GpuDisplayViewport
+    // refuse to overwrite recon's d_out or delete quarantined GL textures once inline drain quarantine is active.
     const QString debayerH = readRepoFile(QStringLiteral("platform/qt/GpuDebayer.h"));
     const QString debayerCpp = readRepoFile(QStringLiteral("platform/qt/GpuDebayer.cpp"));
     const QString dispWin = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
     const QString dispVp = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
+    const QString mainWin = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     ASSERT_TRUE(debayerH.contains(QStringLiteral("bool gpuAmazeDebayerInlineDrainBroken(void);")));
     ASSERT_TRUE(debayerCpp.contains(QStringLiteral("const bool drainBroken = (rc == -3);")));
     ASSERT_TRUE(debayerCpp.contains(QStringLiteral("g_liveInlineDrainBroken.store(true, std::memory_order_release);")));
     ASSERT_TRUE(dispWin.contains(QStringLiteral("if ( gpuAmazeDebayerInlineDrainBroken() )")));
     ASSERT_TRUE(dispWin.contains(QStringLiteral("if ( !drainBroken && ( !reconOk || !amazeOk ) )")));
     ASSERT_TRUE(dispWin.contains(QStringLiteral("if ( !ok && anyDrainBroken )")));
+    ASSERT_TRUE(dispWin.contains(QStringLiteral("if ( !gpuAmazeDebayerInlineDrainBroken() )")));
+    ASSERT_TRUE(dispWin.contains(QStringLiteral("if ( !drainQuarantined ) delete m_texture;")));
     ASSERT_TRUE(dispVp.contains(QStringLiteral("if ( gpuAmazeDebayerInlineDrainBroken() )")));
     ASSERT_TRUE(dispVp.contains(QStringLiteral("if ( !drainBroken && ( !reconOk || !amazeOk ) )")));
     ASSERT_TRUE(dispVp.contains(QStringLiteral("if ( !ok && anyDrainBroken )")));
+    ASSERT_TRUE(dispVp.contains(QStringLiteral("if ( !drainQuarantined ) delete m_texture;")));
+    ASSERT_TRUE(mainWin.contains(QStringLiteral("&& !gpuAmazeDebayerInlineDrainBroken()")));
+
+    // Recon GL reset & preupload quarantine (r6): public GL reset fails closed on recon_drain_broken,
+    // reset_preupload_slots latches recon_drain_broken on sync failure before freeing storage, and
+    // igpu_recon_preupload_frame drains/quarantines on post-memcpy submit failure.
+    const QString reconResetGl = functionBody(recon, QStringLiteral("int igpu_recon_reset_gl_texture_resources("));
+    ASSERT_TRUE(reconResetGl.contains(QStringLiteral("if (b->recon_drain_broken) return -3;")));
+    const QString reconResetPreupload = functionBody(recon, QStringLiteral("static void reset_preupload_slots("));
+    ASSERT_TRUE(reconResetPreupload.contains(QStringLiteral("if (!b || b->recon_drain_broken) return;")));
+    ASSERT_TRUE(reconResetPreupload.contains(QStringLiteral("b->recon_drain_broken = true;")));
+    const QString reconPreupload = functionBody(recon, QStringLiteral("int igpu_recon_preupload_frame("));
+    ASSERT_TRUE(reconPreupload.contains(QStringLiteral("if (b->recon_drain_broken) return -3;")));
+    ASSERT_TRUE(reconPreupload.contains(QStringLiteral("preupload:error_drain_sync")));
+    ASSERT_TRUE(reconPreupload.contains(QStringLiteral("b->recon_drain_broken = true;")));
 }
