@@ -118,7 +118,8 @@ struct GpuExportProof
      * Holds anchored root handles/fds for the duration, refusing any symlink, NTFS junction or reparse
      * point at any ancestor or leaf. Preserves any pre-existing receipt/comparison error. */
     bool compareTrees( const QString &cpuRoot, const QString &gpuRoot, QString *error,
-                       const std::atomic<bool> *cancelFlag = nullptr );
+                       const std::atomic<bool> *cancelFlag = nullptr,
+                       bool *cancelledOut = nullptr );
     /* Fold one --progress-json event of the CPU reference run ("done") into clips. */
     void addCpuEvent( const QJsonObject &event );
     /* Fold one --progress-json event of the GPU run ("done" or "gpu") into clips. */

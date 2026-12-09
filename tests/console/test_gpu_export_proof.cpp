@@ -46,6 +46,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
 namespace {
@@ -1305,6 +1307,9 @@ TEST(GpuExportProof, VerifyGpuExportUsesRunOwnedJobDocsPreservesScratchParentAnd
         const QString scratchBase = QDir(siblingScratch.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"));
         const QString siblingFile = QDir(scratchBase).filePath(QStringLiteral("preexisting_sibling/keep_me.txt"));
         writeFile(siblingFile, QByteArray("untouched-sibling"));
+#ifndef Q_OS_WIN
+        ASSERT_EQ(0, ::chmod(QFile::encodeName(scratchBase).constData(), 0700));
+#endif
 
         const QString sentinelCpu = QDir(siblingStore.path()).filePath(QStringLiteral("jobs/gpu-proof-cpu.json"));
         const QString sentinelGpu = QDir(siblingStore.path()).filePath(QStringLiteral("jobs/gpu-proof-gpu.json"));
@@ -1340,6 +1345,9 @@ TEST(GpuExportProof, VerifyGpuExportUsesRunOwnedJobDocsPreservesScratchParentAnd
         ASSERT_TRUE(emptyStore.isValid() && emptyScratch.isValid());
         const QString scratchBase = QDir(emptyScratch.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"));
         ASSERT_TRUE(QDir(emptyScratch.path()).mkdir(QStringLiteral(".mlvapp-gpu-proof")));
+#ifndef Q_OS_WIN
+        ASSERT_EQ(0, ::chmod(QFile::encodeName(scratchBase).constData(), 0700));
+#endif
 
         BatchManager m(emptyStore.path());
         m.setGpuIdentityForTest(identity());

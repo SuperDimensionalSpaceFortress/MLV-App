@@ -124,10 +124,11 @@ struct ScopedFd
 
 /* Walk subdirectories relative to an opened root dirfd using O_NOFOLLOW at every component. */
 bool collectTreeFilesPosix( int dirFd, const QString &relPrefix, QStringList *filesOut,
-                            QString *error, const std::atomic<bool> *cancelFlag )
+                            QString *error, const std::atomic<bool> *cancelFlag, bool *cancelledOut )
 {
     if( isCancelled( cancelFlag ) )
     {
+        if( cancelledOut ) *cancelledOut = true;
         if( error ) *error = QStringLiteral("verification cancelled");
         return false;
     }
@@ -149,6 +150,7 @@ bool collectTreeFilesPosix( int dirFd, const QString &relPrefix, QStringList *fi
     {
         if( isCancelled( cancelFlag ) )
         {
+            if( cancelledOut ) *cancelledOut = true;
             if( error ) *error = QStringLiteral("verification cancelled");
             ok = false;
             break;
@@ -198,7 +200,7 @@ bool collectTreeFilesPosix( int dirFd, const QString &relPrefix, QStringList *fi
                 ok = false;
                 break;
             }
-            if( !collectTreeFilesPosix( subFd.fd, rel, filesOut, error, cancelFlag ) )
+            if( !collectTreeFilesPosix( subFd.fd, rel, filesOut, error, cancelFlag, cancelledOut ) )
             {
                 ok = false;
                 break;
@@ -363,10 +365,11 @@ bool identityFromJson( const QJsonObject &o, GpuExportIdentity *out )
 /* Recursively collect all regular files under root on Windows, explicitly refusing any symlink, NTFS junction
  * or reparse point at the root or anywhere beneath it, and checking cancelFlag on every entry. */
 bool collectTreeFilesWin( const QString &dirPath, const QString &relPrefix, QStringList *filesOut,
-                          QString *error, const std::atomic<bool> *cancelFlag )
+                          QString *error, const std::atomic<bool> *cancelFlag, bool *cancelledOut )
 {
     if( isCancelled( cancelFlag ) )
     {
+        if( cancelledOut ) *cancelledOut = true;
         if( error ) *error = QStringLiteral("verification cancelled");
         return false;
     }
@@ -389,6 +392,7 @@ bool collectTreeFilesWin( const QString &dirPath, const QString &relPrefix, QStr
     {
         if( isCancelled( cancelFlag ) )
         {
+            if( cancelledOut ) *cancelledOut = true;
             if( error ) *error = QStringLiteral("verification cancelled");
             return false;
         }
@@ -401,7 +405,7 @@ bool collectTreeFilesWin( const QString &dirPath, const QString &relPrefix, QStr
         }
         if( entry.isDir() )
         {
-            if( !collectTreeFilesWin( entryPath, rel, filesOut, error, cancelFlag ) ) return false;
+            if( !collectTreeFilesWin( entryPath, rel, filesOut, error, cancelFlag, cancelledOut ) ) return false;
         }
         else if( entry.isFile() )
         {
@@ -418,10 +422,11 @@ bool collectTreeFilesWin( const QString &dirPath, const QString &relPrefix, QStr
 
 bool sameBytesWin( const QString &a, HANDLE rootHandleA, const QString &expectedRootFinalA,
                    const QString &b, HANDLE rootHandleB, const QString &expectedRootFinalB,
-                   bool *same, QString *error, const std::atomic<bool> *cancelFlag )
+                   bool *same, QString *error, const std::atomic<bool> *cancelFlag, bool *cancelledOut )
 {
     if( isCancelled( cancelFlag ) )
     {
+        if( cancelledOut ) *cancelledOut = true;
         if( error ) *error = QStringLiteral("verification cancelled");
         return false;
     }
@@ -493,6 +498,7 @@ bool sameBytesWin( const QString &a, HANDLE rootHandleA, const QString &expected
     {
         if( isCancelled( cancelFlag ) )
         {
+            if( cancelledOut ) *cancelledOut = true;
             if( error ) *error = QStringLiteral("verification cancelled");
             return false;
         }
@@ -517,10 +523,11 @@ bool sameBytesWin( const QString &a, HANDLE rootHandleA, const QString &expected
 }
 #else
 bool sameBytesPosix( int cpuRootFd, int gpuRootFd, const QString &rel,
-                     bool *same, QString *error, const std::atomic<bool> *cancelFlag )
+                     bool *same, QString *error, const std::atomic<bool> *cancelFlag, bool *cancelledOut )
 {
     if( isCancelled( cancelFlag ) )
     {
+        if( cancelledOut ) *cancelledOut = true;
         if( error ) *error = QStringLiteral("verification cancelled");
         return false;
     }
@@ -544,6 +551,7 @@ bool sameBytesPosix( int cpuRootFd, int gpuRootFd, const QString &rel,
     {
         if( isCancelled( cancelFlag ) )
         {
+            if( cancelledOut ) *cancelledOut = true;
             if( error ) *error = QStringLiteral("verification cancelled");
             return false;
         }
@@ -978,8 +986,9 @@ bool GpuExportProof::load( const QString &path, GpuExportProof *out, QString *er
 }
 
 bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoot, QString *error,
-                                   const std::atomic<bool> *cancelFlag )
+                                   const std::atomic<bool> *cancelFlag, bool *cancelledOut )
 {
+    if( cancelledOut ) *cancelledOut = false;
     /* Never clear an already-recorded receipt error; preserve it across comparison. */
     const QString priorError = comparisonError;
     filesCompared = 0;
@@ -992,7 +1001,8 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     extraInGpu.clear();
     for( int i = 0; i < clips.size(); ++i ) clips[i].dngFiles = 0;
 
-    auto failCompare = [&]( const QString &msg ) {
+    auto failCompare = [&]( const QString &msg, bool wasCancelled = false ) {
+        if( wasCancelled && cancelledOut ) *cancelledOut = true;
         comparisonError = priorError;
         appendError( &comparisonError, msg );
         if( error ) *error = msg;
@@ -1000,13 +1010,14 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     };
 
     if( isCancelled( cancelFlag ) )
-        return failCompare( QStringLiteral("verification cancelled") );
+        return failCompare( QStringLiteral("verification cancelled"), true );
     if( gpu_export_proof::hasLinkedAncestorOrSelf( cpuRoot ) || gpu_export_proof::hasLinkedAncestorOrSelf( gpuRoot ) )
         return failCompare( QStringLiteral("refused symlink or reparse point in export root or ancestor") );
 
     QStringList cpuFiles;
     QStringList gpuFiles;
     QString walkError;
+    bool subCancelled = false;
 #ifdef Q_OS_WIN
     QString cpuFinalRoot;
     QString gpuFinalRoot;
@@ -1014,17 +1025,17 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     ScopedWinHandle gpuRootHandle( openAnchoredRootDir( gpuRoot, &gpuFinalRoot ) );
     if( cpuRootHandle.h == INVALID_HANDLE_VALUE || gpuRootHandle.h == INVALID_HANDLE_VALUE )
         return failCompare( QStringLiteral("export root directory cannot be anchored safely") );
-    if( !collectTreeFilesWin( cpuRoot, QString(), &cpuFiles, &walkError, cancelFlag )
-     || !collectTreeFilesWin( gpuRoot, QString(), &gpuFiles, &walkError, cancelFlag ) )
-        return failCompare( walkError );
+    if( !collectTreeFilesWin( cpuRoot, QString(), &cpuFiles, &walkError, cancelFlag, &subCancelled )
+     || !collectTreeFilesWin( gpuRoot, QString(), &gpuFiles, &walkError, cancelFlag, &subCancelled ) )
+        return failCompare( walkError, subCancelled );
 #else
     ScopedFd cpuRootFd( ::open( QFile::encodeName( cpuRoot ).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW ) );
     ScopedFd gpuRootFd( ::open( QFile::encodeName( gpuRoot ).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW ) );
     if( cpuRootFd.fd < 0 || gpuRootFd.fd < 0 )
         return failCompare( QStringLiteral("export root directory cannot be anchored safely") );
-    if( !collectTreeFilesPosix( cpuRootFd.fd, QString(), &cpuFiles, &walkError, cancelFlag )
-     || !collectTreeFilesPosix( gpuRootFd.fd, QString(), &gpuFiles, &walkError, cancelFlag ) )
-        return failCompare( walkError );
+    if( !collectTreeFilesPosix( cpuRootFd.fd, QString(), &cpuFiles, &walkError, cancelFlag, &subCancelled )
+     || !collectTreeFilesPosix( gpuRootFd.fd, QString(), &gpuFiles, &walkError, cancelFlag, &subCancelled ) )
+        return failCompare( walkError, subCancelled );
 #endif
 
     cpuFiles.sort();
@@ -1040,7 +1051,7 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     for( const QString &rel : cpuFiles )
     {
         if( isCancelled( cancelFlag ) )
-            return failCompare( QStringLiteral("verification cancelled") );
+            return failCompare( QStringLiteral("verification cancelled"), true );
         if( !gpuSet.contains( rel ) )
         {
             ++missingInGpuCount;
@@ -1049,15 +1060,17 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
         }
         bool same = false;
         QString readError;
+        bool readCancelled = false;
 #ifdef Q_OS_WIN
         const bool readOk = sameBytesWin( QDir( cpuRoot ).filePath( rel ), cpuRootHandle.h, cpuFinalRoot,
                                           QDir( gpuRoot ).filePath( rel ), gpuRootHandle.h, gpuFinalRoot,
-                                          &same, &readError, cancelFlag );
+                                          &same, &readError, cancelFlag, &readCancelled );
 #else
-        const bool readOk = sameBytesPosix( cpuRootFd.fd, gpuRootFd.fd, rel, &same, &readError, cancelFlag );
+        const bool readOk = sameBytesPosix( cpuRootFd.fd, gpuRootFd.fd, rel, &same, &readError, cancelFlag, &readCancelled );
 #endif
         if( !readOk )
-            return failCompare( readError.isEmpty() ? QStringLiteral("cannot read %1").arg( rel ) : readError );
+            return failCompare( readError.isEmpty() ? QStringLiteral("cannot read %1").arg( rel ) : readError,
+                                readCancelled );
 
         ++filesCompared;
         if( rel.endsWith( QLatin1String(".dng"), Qt::CaseInsensitive ) )
@@ -1079,7 +1092,7 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     for( const QString &rel : gpuFiles )
     {
         if( isCancelled( cancelFlag ) )
-            return failCompare( QStringLiteral("verification cancelled") );
+            return failCompare( QStringLiteral("verification cancelled"), true );
         if( cpuSet.contains( rel ) ) continue;
         ++extraInGpuCount;
         if( extraInGpu.size() < kListCap ) extraInGpu << rel;

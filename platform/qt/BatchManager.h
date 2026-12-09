@@ -193,6 +193,7 @@ private:
         bool cleaning = false;
         bool cleaned = false;
         bool createdScratchParent = false;
+        bool confirmedReceiptFailure = false;
         QString base;
         QString root;
         QString cpuJobFile;
@@ -213,7 +214,7 @@ private:
                  const QString &pinnedDllSha256 = QString() );
     void onProofStageFinished( const QString &id, int exitCode, bool stopped );
     void compareProof();
-    void finishProof( bool record );
+    void finishProof( bool record, bool confirmedFailure = false );
     void finalizeProofCleanupDone();
     void invalidateGpuProofOnFailure( const QString &reason );
     ProofProbeConfig currentProbeConfig() const;
