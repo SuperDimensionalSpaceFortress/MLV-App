@@ -314,7 +314,9 @@ TEST(GpuExportProof, RefusesSymlinksAndJunctionsInExportTreesAndAncestors)
     p.gpuExitCode = 0;
     addMatchingClipReceipts(&p, 1, 1);
     QString error;
-    ASSERT_TRUE(!p.compareTrees(cpu, gpu, &error));
+    bool cancelledOut = true;
+    ASSERT_TRUE(!p.compareTrees(cpu, gpu, &error, nullptr, &cancelledOut));
+    ASSERT_TRUE(!cancelledOut);
     ASSERT_TRUE(error.contains(QStringLiteral("symlink")) || error.contains(QStringLiteral("reparse")));
     QString why;
     ASSERT_TRUE(!p.passed(&why));
@@ -718,7 +720,9 @@ TEST(GpuExportProof, CompareTreesIsInterruptibleViaCancelFlag)
     p.gpuExitCode = 0;
     addMatchingClipReceipts(&p, 1, 1);
     QString error;
-    ASSERT_TRUE(!p.compareTrees(cpu, gpu, &error, &cancel));
+    bool compareCancelled = false;
+    ASSERT_TRUE(!p.compareTrees(cpu, gpu, &error, &cancel, &compareCancelled));
+    ASSERT_TRUE(compareCancelled);
     ASSERT_TRUE(error.contains(QStringLiteral("cancelled")));
     ASSERT_EQ(0, static_cast<int>(p.filesCompared));
 
@@ -730,10 +734,11 @@ TEST(GpuExportProof, CompareTreesIsInterruptibleViaCancelFlag)
     }
     std::atomic<bool> liveCancel{ false };
     bool compareResult = true;
+    bool liveCancelled = false;
     QString liveError;
     GpuExportProof p2;
     QThread *t = QThread::create([&]() {
-        compareResult = p2.compareTrees(cpu, gpu, &liveError, &liveCancel);
+        compareResult = p2.compareTrees(cpu, gpu, &liveError, &liveCancel, &liveCancelled);
     });
     QElapsedTimer timer;
     timer.start();
@@ -742,8 +747,23 @@ TEST(GpuExportProof, CompareTreesIsInterruptibleViaCancelFlag)
     ASSERT_TRUE(t->wait(5000));
     delete t;
     ASSERT_TRUE(!compareResult);
+    ASSERT_TRUE(liveCancelled);
     ASSERT_TRUE(liveError.contains(QStringLiteral("cancelled")));
     ASSERT_TRUE(timer.elapsed() < 5000);
+
+    /* Explicit link/symlink refusal must reset cancelledOut to false even if previously true. */
+    const QString outside = QDir(dir.path()).filePath(QStringLiteral("outside_cancel_check"));
+    writeFile(outside + QStringLiteral("/x.dng"), QByteArray(16, 'z'));
+    const QString linkInGpu = QDir(gpu).filePath(QStringLiteral("linked_dir_cancel_check"));
+    ASSERT_TRUE(createDirectoryLink(linkInGpu, outside));
+    std::atomic<bool> notCancelled{ false };
+    bool linkCancelled = true;
+    QString linkErr;
+    GpuExportProof p3;
+    ASSERT_TRUE(!p3.compareTrees(cpu, gpu, &linkErr, &notCancelled, &linkCancelled));
+    ASSERT_TRUE(!linkCancelled);
+    ASSERT_TRUE(linkErr.contains(QStringLiteral("symlink")) || linkErr.contains(QStringLiteral("reparse")));
+    QDir().rmdir(linkInGpu);
 }
 
 TEST(GpuExportProof, RelativeDllOverrideResolvesAgainstExeDirAndPinsChildDllAndGpuUuid)
@@ -1734,4 +1754,75 @@ TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclus
         ASSERT_TRUE(!QFileInfo::exists(absentMarker));
         ASSERT_TRUE(gpu_export_proof::isRevoked(am.gpuProofPath()));
     }
+}
+
+TEST(GpuExportProof, ZeroGpuFramesTelemetryRevokesOlderProofEvenIfCancelledBeforeStageExit)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    ScopedEnvVar zeroGpu("MLVAPP_TEST_PROOF_ZERO_GPU", QByteArrayLiteral("1"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+
+    /* Direct unit checks: addCpuEvent / addGpuEvent immediately record definitive receipt errors. */
+    {
+        GpuExportProof p;
+        p.addGpuEvent(gpuEvent(0, 10, QStringLiteral("A")));
+        ASSERT_TRUE(!p.comparisonError.isEmpty());
+        ASSERT_TRUE(p.comparisonError.contains(QStringLiteral("0 frames")));
+
+        GpuExportProof p2;
+        p2.addCpuEvent(doneEvent(0, 0, QStringLiteral("A")));
+        ASSERT_TRUE(!p2.comparisonError.isEmpty());
+
+        GpuExportProof p3;
+        p3.addCpuEvent(doneEvent(2, 0, QStringLiteral("A")));
+        p3.addGpuEvent(doneEvent(3, 0, QStringLiteral("A")));
+        ASSERT_TRUE(!p3.comparisonError.isEmpty());
+        ASSERT_TRUE(p3.comparisonError.contains(QStringLiteral("disagrees")));
+
+        GpuExportProof p4;
+        p4.addGpuEvent(gpuEvent(5, 3, QStringLiteral("A")));
+        ASSERT_TRUE(!p4.comparisonError.isEmpty());
+    }
+
+    /* End-to-end: start with an existing passing proof on disk, receive GPU telemetry with
+     * frames=10, gpuFrames=0, cancel BEFORE stage completion, and confirm the gate stays closed
+     * both immediately and across restart! */
+    QString error;
+    const QString proofPath = QDir(store.path()).filePath(QStringLiteral("gpu-export-proof.json"));
+    ASSERT_TRUE(passingProof().save(proofPath, &error));
+
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.gpuExportAllowed());
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j_zero_gpu"), outDir.path()), 2, &error, false));
+
+    bool sawZeroGpuEvent = false;
+    QMetaObject::Connection conn = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &id, const QJsonObject &ev) {
+            if( id == QLatin1String(BatchManager::kProofGpuId)
+             && ev.value(QStringLiteral("event")).toString() == QStringLiteral("gpu") )
+            {
+                sawZeroGpuEvent = true;
+                m.cancelGpuVerification();
+            }
+        });
+
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j_zero_gpu"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(conn);
+
+    ASSERT_TRUE(sawZeroGpuEvent);
+    ASSERT_TRUE(!m.gpuExportAllowed());
+    ASSERT_TRUE(!m.lastGpuVerificationError().isEmpty());
+
+    /* Fresh BatchManager (simulated app restart) MUST stay locked out! */
+    BatchManager restarted(store.path());
+    restarted.setGpuIdentityForTest(identity());
+    ASSERT_TRUE(!restarted.gpuExportAllowed());
 }

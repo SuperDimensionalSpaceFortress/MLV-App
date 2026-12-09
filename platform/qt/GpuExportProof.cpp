@@ -1148,6 +1148,14 @@ void GpuExportProof::addCpuEvent( const QJsonObject &event )
     }
     c->hasCpuDone = true;
     c->cpuFrames = exported;
+    if( exported <= 0 )
+        appendError( &comparisonError, QStringLiteral("CPU verification exported 0 frames for clip '%1'").arg( clip ) );
+    if( c->hasGpuDone && c->cpuFrames != c->frames )
+        appendError( &comparisonError, QStringLiteral("CPU done exported=%1 disagrees with GPU done exported=%2 for clip '%3'")
+                                           .arg( exported ).arg( c->frames ).arg( clip ) );
+    if( c->hasGpuTelemetry && c->cpuFrames != c->gpuTelemetryFrames )
+        appendError( &comparisonError, QStringLiteral("CPU done exported=%1 disagrees with GPU_EXPORT frames=%2 for clip '%3'")
+                                           .arg( exported ).arg( c->gpuTelemetryFrames ).arg( clip ) );
 }
 
 void GpuExportProof::addGpuEvent( const QJsonObject &event )
@@ -1179,6 +1187,11 @@ void GpuExportProof::addGpuEvent( const QJsonObject &event )
         }
         c->hasGpuDone = true;
         c->frames = exported;
+        if( exported <= 0 )
+            appendError( &comparisonError, QStringLiteral("GPU verification exported 0 frames for clip '%1'").arg( clip ) );
+        if( c->hasCpuDone && c->cpuFrames != exported )
+            appendError( &comparisonError, QStringLiteral("GPU done exported=%1 disagrees with CPU done exported=%2 for clip '%3'")
+                                               .arg( exported ).arg( c->cpuFrames ).arg( clip ) );
         if( c->hasGpuTelemetry && c->gpuTelemetryFrames != exported )
             appendError( &comparisonError, QStringLiteral("GPU done exported=%1 disagrees with GPU_EXPORT frames=%2 for clip '%3'")
                                                .arg( exported ).arg( c->gpuTelemetryFrames ).arg( clip ) );
@@ -1206,6 +1219,16 @@ void GpuExportProof::addGpuEvent( const QJsonObject &event )
     c->hasGpuTelemetry = true;
     c->gpuTelemetryFrames = frames;
     c->gpuFrames = gpuFrames;
+    if( frames <= 0 )
+        appendError( &comparisonError, QStringLiteral("GPU verification reported 0 frames for clip '%1'").arg( clip ) );
+    if( gpuFrames <= 0 )
+        appendError( &comparisonError, QStringLiteral("GPU verification processed 0 frames on the GPU for clip '%1'").arg( clip ) );
+    if( gpuFrames > frames )
+        appendError( &comparisonError, QStringLiteral("GPU verification reported gpuFrames=%1 > frames=%2 for clip '%3'")
+                                           .arg( gpuFrames ).arg( frames ).arg( clip ) );
+    if( c->hasCpuDone && c->cpuFrames != frames )
+        appendError( &comparisonError, QStringLiteral("GPU_EXPORT frames=%1 disagrees with CPU done exported=%2 for clip '%3'")
+                                           .arg( frames ).arg( c->cpuFrames ).arg( clip ) );
     if( c->hasGpuDone && c->frames != frames )
         appendError( &comparisonError, QStringLiteral("GPU_EXPORT frames=%1 disagrees with GPU done exported=%2 for clip '%3'")
                                            .arg( frames ).arg( c->frames ).arg( clip ) );

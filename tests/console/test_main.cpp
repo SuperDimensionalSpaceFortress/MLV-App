@@ -115,6 +115,11 @@ static int run_batch_sleeper()
             std::cout << "{\"event\":\"file\",\"clip\":\"" << cname << "\",\"frames\":2}" << std::endl;
             std::cout << "{\"event\":\"frame\",\"clip\":\"" << cname << "\",\"frame\":2,\"total\":2}" << std::endl;
             if (isGpu) {
+                if (qgetenv("MLVAPP_TEST_PROOF_ZERO_GPU") == "1") {
+                    std::cout << "{\"event\":\"gpu\",\"clip\":\"" << cname << "\",\"gpuFrames\":0,\"frames\":10}" << std::endl;
+                    QThread::sleep(120);
+                    return 0;
+                }
                 std::cout << "{\"event\":\"gpu\",\"clip\":\"" << cname << "\",\"gpuFrames\":2,\"frames\":2}" << std::endl;
             }
             std::cout << "{\"event\":\"done\",\"clip\":\"" << cname << "\",\"exported\":2,\"skipped\":0}" << std::endl;
