@@ -5287,6 +5287,7 @@ TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsPar
     const QString headlessBody = applier.mid( headlessAt, headlessEnd - headlessAt );
     ASSERT_TRUE( headlessBody.contains( QStringLiteral("postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;") ) );
     ASSERT_TRUE( headlessBody.contains( QStringLiteral("clone, &postSettings,") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("if( canAnalyzeProcessedColor && !masterScenePass )") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.allowGreenCastEscalation =") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("colorAnalysisExposureLiftStops > 0.0") ) );
     const int rungWarnAt = applier.indexOf( QStringLiteral("m.warning = lookAssistColorCastWarning(") );

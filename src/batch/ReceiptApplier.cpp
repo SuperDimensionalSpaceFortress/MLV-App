@@ -317,16 +317,6 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
      * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
      * clip grades as the slider's end there; batch applies the same range to explicit overrides only (never to header
      * defaults restored from Raw Fix OFF or sentinel -1). */
-    const int shift = ( bppNative >= 1 && bppNative <= 16 ) ? ( 16 - bppNative ) : 0;
-    const double blackScale = static_cast<double>( 1 << shift );
-    auto scaledWhite = [shift]( int w ) -> int
-    {
-        return static_cast<int>( static_cast<double>( w << shift ) * 0.993 );
-    };
-    auto scaledBlack = [blackScale]( double b ) -> float
-    {
-        return b > 0.0 ? static_cast<float>( b * blackScale ) : 0.0f;
-    };
     int whiteMax = -1;
     if( !rawFixOff )
     {
@@ -344,53 +334,29 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
     int finalWhite = applyWhite ? receiptRawWhite : getMlvWhiteLevel( mlvObject );
     if( applyWhite && explicitWhite )
     {
-        const double bl = applyBlack
-                        ? ( receiptRawBlackX10 / 10.0 )
-                        : std::max( static_cast<double>( getMlvBlackLevel( mlvObject ) ),
-                                    static_cast<double>( processingObject->black_level ) / blackScale );
+        /* Clamp: white must be above black.
+         * r6 (pass 6 A5, 877fb79e): the SAME clamp as the GUI's white handler (white >= black + 1, none with Raw Fix
+         * off), so the literal header pair 2048/2049 reaches the runtime unchanged in both. */
+        const double bl = applyBlack ? ( receiptRawBlackX10 / 10.0 )
+                                     : static_cast<double>( getMlvBlackLevel( mlvObject ) );
         if( finalWhite <= bl + 1 ) finalWhite = static_cast<int>( bl + 1 );
-        // Match raw_processing.c:5585's 0.993 white scaling and enforce white_level - black_level >= 2.0f
-        // so stretch <= 32767.5 (zero divide-by-zero and zero INT_MAX LUT overflow across all 1..16-bit pairs).
-        const float minScaledWhite = scaledBlack( bl ) + 2.0f;
-        const int maxSafeNativeWhite = ( shift < 30 ) ? ( INT_MAX >> shift ) : INT_MAX;
-        // When black is also explicit it can be lowered in step 2, so cap explicit white at whiteMax;
-        // when black is an unclamped inherited header level (e.g. 12-bit black=4080), allow white to rise
-        // just enough above whiteMax so white_level - black_level >= 2.0f still holds.
-        const int upperWhite = ( !explicitBlack || whiteMax <= 0 ) ? maxSafeNativeWhite : whiteMax;
-        if( scaledWhite( finalWhite ) < minScaledWhite )
-        {
-            const int jump = static_cast<int>( std::ceil( static_cast<double>( minScaledWhite )
-                                                          / ( 0.993 * blackScale ) ) );
-            if( jump > finalWhite ) finalWhite = jump;
-            while( scaledWhite( finalWhite ) < minScaledWhite && finalWhite < upperWhite )
-                ++finalWhite;
-        }
-        if( finalWhite > upperWhite ) finalWhite = upperWhite;
+        /* r6 pass 7 (b6d19a48 A2): the GUI's white slider then caps the raised white at its maximum (setValue clamps),
+         * and the black handler lowers black below it: 1023.0 / 1023 on a 10-bit clip ends as 1022 / 1023 in both. */
+        if( whiteMax > 0 && finalWhite > whiteMax ) finalWhite = whiteMax;
     }
 
     double finalBlack = applyBlack ? ( receiptRawBlackX10 / 10.0 )
                                    : static_cast<double>( getMlvBlackLevel( mlvObject ) );
     if( applyBlack && explicitBlack )
     {
-        // Keep explicit black strictly below native white and at least 2.0f below processingSetWhiteLevel's
-        // 0.993-scaled white so white_level - black_level >= 2.0f always holds.
+        /* Clamp: black must be below white.
+         * r6 (pass 6 A5): the GUI black handler's clamp (black <= white - 1, none with Raw Fix off). */
         if( finalBlack >= finalWhite - 1 )
             finalBlack = std::max( 0.0, static_cast<double>( finalWhite - 1 ) );
-        const float maxScaledBlack = static_cast<float>( scaledWhite( finalWhite ) ) - 2.0f;
-        if( maxScaledBlack <= 0.0f )
-        {
-            finalBlack = 0.0;
-        }
-        else if( scaledBlack( finalBlack ) > maxScaledBlack )
-        {
-            finalBlack = std::min( finalBlack,
-                                   std::max( 0.0, std::floor( static_cast<double>( maxScaledBlack ) / blackScale ) ) );
-            while( finalBlack > 0.0 && scaledBlack( finalBlack ) > maxScaledBlack )
-                finalBlack = std::max( 0.0, finalBlack - 1.0 );
-        }
     }
 
-    // Apply both levels to mlvObject, then rebuild the processing LUT ONCE atomically (no mid-update div-by-zero).
+    // Apply both levels to mlvObject, then rebuild the processing LUT ONCE atomically (processingSetBlackAndWhiteLevel
+    // guards span <= 0 and clamps in double so degenerate/tight native pairs stay safe without mutating native levels).
     if( applyWhite ) setMlvWhiteLevel( mlvObject, finalWhite );
     if( applyBlack ) setMlvBlackLevel( mlvObject, finalBlack );
     processingSetBlackAndWhiteLevel( processingObject,
@@ -1475,8 +1441,10 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     QString filmGrade = applyHeadlessLookAssistFilmGrade( receipt, scene, flavor );
 
     // Unified post-apply safety & exposure retreat (matches GUI sync & async via lookAssistResolvePostSafety).
+    // Skip during masterScenePass, which reproduces fork/master's legacy pass (and preserves Look Assist's canonical
+    // raw-level auto-fix when an abstaining validator leaves ownership to Look Assist).
     bool headlessSafetyFallback = false;
-    if( canAnalyzeProcessedColor )
+    if( canAnalyzeProcessedColor && !masterScenePass )
     {
         const int minColorBalanceSamples = qMax( 32, ( colorWidth * colorHeight ) / 100 );
         const bool floorLiftedNight = lookAssistIsFloorLiftedNightThumbnail( scene, stats );
