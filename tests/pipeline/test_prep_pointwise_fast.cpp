@@ -1391,10 +1391,16 @@ TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
     MlvPipelineFixture offFixture;
     openFixture(offFixture);
 
+    const bool hostHasAvx2 = gpuPreviewProcessingPointwiseAvx2Supported();
+    bool provedAvx2BulkAndScalarTail = false;
+
     struct Dim { int w; int h; };
     const Dim dims[] = { { 7, 3 }, { 8, 2 }, { 15, 5 }, { 129, 73 } };
     for (const Dim dim : dims)
     {
+        const int totalPixels = dim.w * dim.h;
+        const int expectedAvx2Pixels = (totalPixels / 8) * 8;
+        const int expectedTailPixels = totalPixels - expectedAvx2Pixels;
         const std::vector<uint16_t> frame = makeSyntheticFrame(dim.w, dim.h, 0xA0B0u + dim.w * 17u);
         const std::vector<uint16_t> blur = makeBlockBlur(frame, dim.w, dim.h);
 
@@ -1429,13 +1435,33 @@ TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
                 EnvScope avxOn("MLVAPP_DISABLE_AVX2", nullptr);
                 EnvScope t1On(gpuPreviewProcessingTier1SwitchName(), "1");
                 gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), avx16.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats stats16 = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_EQ(hostHasAvx2, stats16.usedAvx2);
+                ASSERT_EQ(hostHasAvx2 ? expectedAvx2Pixels : 0, stats16.avx2Pixels);
+                ASSERT_EQ(hostHasAvx2 ? expectedTailPixels : totalPixels, stats16.scalarTailPixels);
+                if (hostHasAvx2 && stats16.avx2Pixels > 0 && stats16.scalarTailPixels > 0)
+                    provedAvx2BulkAndScalarTail = true;
+
                 gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, avx8.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats stats8 = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_EQ(hostHasAvx2, stats8.usedAvx2);
+                ASSERT_EQ(hostHasAvx2 ? expectedAvx2Pixels : 0, stats8.avx2Pixels);
+                ASSERT_EQ(hostHasAvx2 ? expectedTailPixels : totalPixels, stats8.scalarTailPixels);
             }
             {
                 EnvScope avxOff("MLVAPP_DISABLE_AVX2", "1");
                 EnvScope t1On(gpuPreviewProcessingTier1SwitchName(), "1");
                 gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), scalar16.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats stats16 = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_FALSE(stats16.usedAvx2);
+                ASSERT_EQ(0, stats16.avx2Pixels);
+                ASSERT_EQ(totalPixels, stats16.scalarTailPixels);
+
                 gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, scalar8.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats stats8 = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_FALSE(stats8.usedAvx2);
+                ASSERT_EQ(0, stats8.avx2Pixels);
+                ASSERT_EQ(totalPixels, stats8.scalarTailPixels);
             }
             int first = -1;
             ASSERT_EQ(0, maxAbsDiff16(avx16, oracle, &first));
@@ -1443,6 +1469,10 @@ TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
             ASSERT_EQ(0, maxAbsDiff8(avx8, oracle, &first));
             ASSERT_EQ(0, maxAbsDiff8(scalar8, oracle, &first));
         }
+    }
+    if (hostHasAvx2)
+    {
+        ASSERT_TRUE(provedAvx2BulkAndScalarTail);
     }
 }
 
@@ -1456,34 +1486,70 @@ TEST(PrepPointwiseFast, TablesCacheRebuildsOnMutatedConfigAndStaysBitExact)
     GpuPreviewProcessingConfig cfg = buildLookAssistOnConfig(
         fixture, blur, w, h, applyM16LookAssistPreset, true);
 
-    auto verify = [&](const GpuPreviewProcessingConfig & c) {
-        std::vector<uint16_t> oracle(frame.size(), 0);
-        std::vector<uint16_t> fast(frame.size(), 0);
-        gpuPreviewProcessingApplyCpuReference(c, frame.data(), oracle.data(), w, h);
-        gpuPreviewProcessingApplyCpuReferenceTimed(c, frame.data(), fast.data(), w, h, nullptr);
-        int first = -1;
-        ASSERT_EQ(0, maxAbsDiff16(fast, oracle, &first));
-    };
+    /* Run on a fresh std::thread so the thread-local PointwiseFastTables cache
+     * starts cold regardless of what previous tests ran on the main thread. */
+    std::string threadFailure;
+    std::thread worker([&]() {
+        try
+        {
+            auto verify = [&](const GpuPreviewProcessingConfig & c, bool expectRebuild) {
+                std::vector<uint16_t> oracle(frame.size(), 0);
+                std::vector<uint16_t> fast(frame.size(), 0);
+                gpuPreviewProcessingApplyCpuReference(c, frame.data(), oracle.data(), w, h);
+                gpuPreviewProcessingApplyCpuReferenceTimed(c, frame.data(), fast.data(), w, h, nullptr);
+                ASSERT_EQ(expectRebuild, gpuPreviewProcessingPointwiseLastDispatch().tablesRebuilt);
+                int first = -1;
+                ASSERT_EQ(0, maxAbsDiff16(fast, oracle, &first));
+            };
 
-    /* Two calls with identical config (table cache hit on second call). */
-    verify(cfg);
-    verify(cfg);
+            /* First call builds tables; second call with identical config hits cache. */
+            verify(cfg, true);
+            verify(cfg, false);
 
-    /* Mutate toningGain without updating signature -> cache MUST detect and rebuild. */
-    cfg.applyToning = true;
-    cfg.toningGain[0] = 0.5f;
-    cfg.toningGain[1] = 0.75f;
-    cfg.toningGain[2] = 0.9f;
-    verify(cfg);
+            /* Mutate toningGain without updating signature -> cache MUST detect and rebuild. */
+            cfg.applyToning = true;
+            cfg.toningGain[0] = 0.5f;
+            cfg.toningGain[1] = 0.75f;
+            cfg.toningGain[2] = 0.9f;
+            verify(cfg, true);
+            verify(cfg, false);
 
-    /* Mutate levelsLut in place (triggers QByteArray COW detach) -> cache MUST rebuild. */
-    uint16_t * levels = reinterpret_cast<uint16_t *>(cfg.levelsLut.data());
-    for (int i = 0; i < 65536; ++i) levels[i] = static_cast<uint16_t>((i * 3) & 0xFFFF);
-    verify(cfg);
+            /* Mutate through a QByteArray::fromRawData() buffer in place (same pointer,
+             * mutated bytes) -> owned key copy MUST detect the change and rebuild! */
+            std::vector<uint16_t> rawLevels(65536u);
+            std::memcpy(rawLevels.data(), cfg.levelsLut.constData(), 65536u * sizeof(uint16_t));
+            cfg.levelsLut = QByteArray::fromRawData(
+                reinterpret_cast<const char *>(rawLevels.data()),
+                static_cast<int>(rawLevels.size() * sizeof(uint16_t)));
+            verify(cfg, false); /* identical bytes -> still cache hit */
+            for (int i = 0; i < 65536; ++i) rawLevels[static_cast<size_t>(i)] = static_cast<uint16_t>((i * 3) & 0xFFFF);
+            verify(cfg, true);  /* mutated in place at same address -> MUST rebuild */
+            verify(cfg, false);
 
-    /* Clear matrixLutRawR to exercise the fallback clamped matrix table path. */
-    cfg.matrixLutRawR.clear();
-    verify(cfg);
+            /* Mutate through a pre-retained writable QByteArray::data() pointer in place
+             * after caching -> owned key copy MUST detect the change and rebuild! */
+            cfg.levelsLut = QByteArray(reinterpret_cast<const char *>(rawLevels.data()),
+                                       static_cast<int>(rawLevels.size() * sizeof(uint16_t)));
+            uint16_t * retainedWritable = reinterpret_cast<uint16_t *>(cfg.levelsLut.data());
+            verify(cfg, false); /* identical bytes */
+            for (int i = 0; i < 65536; ++i) retainedWritable[i] = static_cast<uint16_t>(65535 - i);
+            verify(cfg, true);  /* mutated through pre-retained pointer -> MUST rebuild */
+
+            /* Clear matrixLutRawR to exercise the fallback clamped matrix table path. */
+            cfg.matrixLutRawR.clear();
+            verify(cfg, true);
+            verify(cfg, false);
+        }
+        catch (const std::exception & ex)
+        {
+            threadFailure = ex.what();
+        }
+    });
+    worker.join();
+    if (!threadFailure.empty())
+    {
+        ::minitest::fail(__FILE__, __LINE__, "worker cache checks passed", threadFailure);
+    }
 }
 
 TEST(PrepPointwiseFast, AttachFrameStateSharesUnchangedBlurAndRefreshesOnRecompute)

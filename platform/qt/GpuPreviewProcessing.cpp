@@ -4154,7 +4154,11 @@ namespace
  * blur per thread, keyed by the monotonic blur_generation bumped whenever the engine
  * recomputes the blur. On CPU OutputDebayered16 playback where the blur is unchanged
  * between frames, this avoids allocating and copying 24.6 MB on every frame while
- * staying 100% copy-on-write isolated from later engine mutations or clip frees. */
+ * staying 100% copy-on-write isolated from later engine mutations or clip frees.
+ *
+ * Serialization contract: callers of gpuPreviewProcessingAttachFrameState() MUST
+ * serialize against blur recomputation on the same processingObject_t (in production
+ * both blur recomputation and attach run sequentially on RenderFrameThread). */
 struct ShBlurAttachCache
 {
     const processingObject_t * processing = nullptr;
@@ -4421,11 +4425,23 @@ const char * gpuPreviewProcessingPointwiseFastRefusal(const GpuPreviewProcessing
 namespace
 {
 
-bool byteArrayEqualFast(const QByteArray & a, const QByteArray & b)
+/* Wave F4a r2: own independent byte copies inside PointwiseFastTablesKey and
+ * compare contents via memcmp (never pointer identity). That guarantees cache
+ * invalidation even if a caller constructs a QByteArray via fromRawData() or
+ * mutates bytes through a pre-retained writable pointer. */
+bool bytesEqualExact(const std::vector<uint8_t> & cached, const QByteArray & incoming)
 {
-    if ( a.size() != b.size() ) return false;
-    if ( a.isEmpty() || a.constData() == b.constData() ) return true;
-    return std::memcmp(a.constData(), b.constData(), static_cast<size_t>(a.size())) == 0;
+    const size_t size = static_cast<size_t>(std::max<qsizetype>(0, incoming.size()));
+    if ( cached.size() != size ) return false;
+    if ( size == 0 ) return true;
+    return std::memcmp(cached.data(), incoming.constData(), size) == 0;
+}
+
+void copyBytesOwned(std::vector<uint8_t> & dst, const QByteArray & src)
+{
+    const size_t size = static_cast<size_t>(std::max<qsizetype>(0, src.size()));
+    dst.resize(size);
+    if ( size > 0 ) std::memcpy(dst.data(), src.constData(), size);
 }
 
 struct PointwiseFastTablesKey
@@ -4436,31 +4452,31 @@ struct PointwiseFastTablesKey
     bool applyToning = false;
     bool applyCreativeCurves = false;
     float toningGain[3] = { 0.0f, 0.0f, 0.0f };
-    QByteArray levelsLut;
-    QByteArray matrixLutRawR;
-    QByteArray matrixLutRawG;
-    QByteArray matrixLutRawB;
-    QByteArray matrixLutR;
-    QByteArray matrixLutG;
-    QByteArray matrixLutB;
-    QByteArray contrastCurveLut;
-    QByteArray gradationLutY;
-    QByteArray gradationLutR;
-    QByteArray gradationLutG;
-    QByteArray gradationLutB;
+    std::vector<uint8_t> levelsLut;
+    std::vector<uint8_t> matrixLutRawR;
+    std::vector<uint8_t> matrixLutRawG;
+    std::vector<uint8_t> matrixLutRawB;
+    std::vector<uint8_t> matrixLutR;
+    std::vector<uint8_t> matrixLutG;
+    std::vector<uint8_t> matrixLutB;
+    std::vector<uint8_t> contrastCurveLut;
+    std::vector<uint8_t> gradationLutY;
+    std::vector<uint8_t> gradationLutR;
+    std::vector<uint8_t> gradationLutG;
+    std::vector<uint8_t> gradationLutB;
 
     bool matches(const GpuPreviewProcessingConfig & config, bool rawComp, bool tailNeeded) const
     {
         if ( !valid || rawComplete != rawComp || hasTail != tailNeeded ) return false;
-        if ( !byteArrayEqualFast(levelsLut, config.levelsLut) ) return false;
-        if ( !byteArrayEqualFast(matrixLutRawR, config.matrixLutRawR)
-          || !byteArrayEqualFast(matrixLutRawG, config.matrixLutRawG)
-          || !byteArrayEqualFast(matrixLutRawB, config.matrixLutRawB) ) return false;
+        if ( !bytesEqualExact(levelsLut, config.levelsLut) ) return false;
+        if ( !bytesEqualExact(matrixLutRawR, config.matrixLutRawR)
+          || !bytesEqualExact(matrixLutRawG, config.matrixLutRawG)
+          || !bytesEqualExact(matrixLutRawB, config.matrixLutRawB) ) return false;
         if ( !rawComp )
         {
-            if ( !byteArrayEqualFast(matrixLutR, config.matrixLutR)
-              || !byteArrayEqualFast(matrixLutG, config.matrixLutG)
-              || !byteArrayEqualFast(matrixLutB, config.matrixLutB) ) return false;
+            if ( !bytesEqualExact(matrixLutR, config.matrixLutR)
+              || !bytesEqualExact(matrixLutG, config.matrixLutG)
+              || !bytesEqualExact(matrixLutB, config.matrixLutB) ) return false;
         }
         if ( tailNeeded )
         {
@@ -4469,11 +4485,11 @@ struct PointwiseFastTablesKey
             if ( applyToning && std::memcmp(toningGain, config.toningGain, sizeof(toningGain)) != 0 ) return false;
             if ( applyCreativeCurves )
             {
-                if ( !byteArrayEqualFast(contrastCurveLut, config.contrastCurveLut)
-                  || !byteArrayEqualFast(gradationLutY, config.gradationLutY)
-                  || !byteArrayEqualFast(gradationLutR, config.gradationLutR)
-                  || !byteArrayEqualFast(gradationLutG, config.gradationLutG)
-                  || !byteArrayEqualFast(gradationLutB, config.gradationLutB) ) return false;
+                if ( !bytesEqualExact(contrastCurveLut, config.contrastCurveLut)
+                  || !bytesEqualExact(gradationLutY, config.gradationLutY)
+                  || !bytesEqualExact(gradationLutR, config.gradationLutR)
+                  || !bytesEqualExact(gradationLutG, config.gradationLutG)
+                  || !bytesEqualExact(gradationLutB, config.gradationLutB) ) return false;
             }
         }
         return true;
@@ -4487,15 +4503,15 @@ struct PointwiseFastTablesKey
         applyToning = config.applyToning;
         applyCreativeCurves = config.applyCreativeCurves;
         std::memcpy(toningGain, config.toningGain, sizeof(toningGain));
-        levelsLut = config.levelsLut;
-        matrixLutRawR = config.matrixLutRawR;
-        matrixLutRawG = config.matrixLutRawG;
-        matrixLutRawB = config.matrixLutRawB;
+        copyBytesOwned(levelsLut, config.levelsLut);
+        copyBytesOwned(matrixLutRawR, config.matrixLutRawR);
+        copyBytesOwned(matrixLutRawG, config.matrixLutRawG);
+        copyBytesOwned(matrixLutRawB, config.matrixLutRawB);
         if ( !rawComp )
         {
-            matrixLutR = config.matrixLutR;
-            matrixLutG = config.matrixLutG;
-            matrixLutB = config.matrixLutB;
+            copyBytesOwned(matrixLutR, config.matrixLutR);
+            copyBytesOwned(matrixLutG, config.matrixLutG);
+            copyBytesOwned(matrixLutB, config.matrixLutB);
         }
         else
         {
@@ -4505,11 +4521,11 @@ struct PointwiseFastTablesKey
         }
         if ( tailNeeded && config.applyCreativeCurves )
         {
-            contrastCurveLut = config.contrastCurveLut;
-            gradationLutY = config.gradationLutY;
-            gradationLutR = config.gradationLutR;
-            gradationLutG = config.gradationLutG;
-            gradationLutB = config.gradationLutB;
+            copyBytesOwned(contrastCurveLut, config.contrastCurveLut);
+            copyBytesOwned(gradationLutY, config.gradationLutY);
+            copyBytesOwned(gradationLutR, config.gradationLutR);
+            copyBytesOwned(gradationLutG, config.gradationLutG);
+            copyBytesOwned(gradationLutB, config.gradationLutB);
         }
         else
         {
@@ -4525,8 +4541,8 @@ struct PointwiseFastTablesKey
 /* CPU-LOOKASSIST-PLAYBACK-COST-1 / Wave F4a: the per-thread cached tables of
  * the fast path. Each entry is computed by the same helper calls the reference
  * pixel makes (sampleLut, levelIndexFromNormalized, matrixRawValue), and the
- * built tables are reused across frames while `key` matches (O(1) pointer check
- * on playback's COW-shared LUT QByteArrays, with memcmp fallback). */
+ * built tables are reused across frames while `key` byte-matches owned snapshots
+ * of the input LUTs (immune to fromRawData / retained writable pointers). */
 struct PointwiseFastTables
 {
     std::vector<int32_t> diagonal;   /* 3 x 65536: input sample -> unclamped diagonal-matrix value */
@@ -5456,6 +5472,18 @@ int pointwiseFastRun(const GpuPreviewProcessingConfig & config,
     {
         tables.key.store(config, rawComplete, tailNeeded);
     }
+    GpuPreviewProcessingPointwiseDispatchStats & stats =
+        mlvThreadExitCache<GpuPreviewProcessingPointwiseDispatchStats>();
+#if MLVAPP_HAVE_POINTWISE_AVX2
+    stats.usedAvx2 = useAvx2;
+    stats.avx2Pixels = useAvx2 ? tailStart : 0;
+    stats.scalarTailPixels = useAvx2 ? (pixelCount - tailStart) : pixelCount;
+#else
+    stats.usedAvx2 = false;
+    stats.avx2Pixels = 0;
+    stats.scalarTailPixels = pixelCount;
+#endif
+    stats.tablesRebuilt = needsFill;
     return team;
 }
 
@@ -5551,6 +5579,21 @@ void applyCpuReferenceTimedImpl(const GpuPreviewProcessingConfig & configIn,
 }
 
 } // namespace
+
+bool gpuPreviewProcessingPointwiseAvx2Supported(void)
+{
+#if MLVAPP_HAVE_POINTWISE_AVX2
+    static const bool supported = __builtin_cpu_supports("avx2") != 0;
+    return supported;
+#else
+    return false;
+#endif
+}
+
+GpuPreviewProcessingPointwiseDispatchStats gpuPreviewProcessingPointwiseLastDispatch(void)
+{
+    return mlvThreadExitCache<GpuPreviewProcessingPointwiseDispatchStats>();
+}
 
 void gpuPreviewProcessingApplyCpuReferenceTimed(const GpuPreviewProcessingConfig & configIn,
                                                 const uint16_t * inputRgb16,

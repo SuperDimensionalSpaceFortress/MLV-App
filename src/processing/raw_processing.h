@@ -46,6 +46,10 @@ int processingGetShadowsHighlightsBlurData(const processingObject_t * processing
                                            int * width,
                                            int * height,
                                            int * curveIndexMask);
+/* Monotonic globally-unique generation bumped atomically whenever this
+ * processingObject_t's S/H blur (full-res or quarter-res) is recomputed.
+ * Callers reading blur data and generation (e.g., gpuPreviewProcessingAttachFrameState)
+ * must serialize with blur recomputation on the same processingObject_t. */
 uint64_t processingGetShadowsHighlightsBlurGeneration(const processingObject_t * processing);
 int processingRefreshShadowsHighlightsBlurFromRgb16(processingObject_t * processing,
                                                     uint16_t * inputImage,

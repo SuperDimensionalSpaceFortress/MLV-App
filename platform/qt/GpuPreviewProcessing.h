@@ -351,6 +351,18 @@ const char * gpuPreviewProcessingPointwiseFastKillSwitchName(void);
 /* "" when the fast path covers every pointwise stage the config enables, else a
  * stable token naming the first reason it does not. Reads the kill switch. */
 const char * gpuPreviewProcessingPointwiseFastRefusal(const GpuPreviewProcessingConfig & config);
+/* Wave F4a r2: runtime AVX2 capability and per-thread last-dispatch telemetry
+ * for pointwiseFastRun (used by parity tests to prove both the 8-pixel AVX2
+ * loop and the scalar tail actually executed). */
+bool gpuPreviewProcessingPointwiseAvx2Supported(void);
+struct GpuPreviewProcessingPointwiseDispatchStats
+{
+    bool usedAvx2 = false;
+    int avx2Pixels = 0;
+    int scalarTailPixels = 0;
+    bool tablesRebuilt = false;
+};
+GpuPreviewProcessingPointwiseDispatchStats gpuPreviewProcessingPointwiseLastDispatch(void);
 uint32_t gpuPreviewProcessingCpuStageMask(const GpuPreviewProcessingConfig & config);
 /* Chroma, sharpen or median: the stages that read neighbouring pixels after
  * the pointwise pass. */

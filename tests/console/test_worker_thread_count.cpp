@@ -288,3 +288,82 @@ TEST(WorkerThreadCount, PlaybackTeamKnobsAreInertUnderAnyTruthySingleThreadValue
     ASSERT_EQ(1, mlvappPlaybackReconTeamRequest());
     ASSERT_TRUE(unsetCount >= 1);
 }
+
+TEST(WorkerThreadCount, OneSidedPlaybackTeamOverrideRespectsLogicalCpuBudget)
+{
+    /* Verify pure shared-budget resolution on 4, 8, 16, and 20 logical CPUs. */
+    const struct {
+        int cpus;
+        int cap;
+        int reconReq;
+        int prepReq;
+        int expectedRecon;
+        int expectedPrep;
+    } cases[] = {
+        /* One-sided recon overrides: default prep shrinks to max(1, cpus - recon). */
+        {  4,  4,  4, 0,  4, 1 },
+        {  4,  4,  2, 0,  2, 1 },
+        {  8,  8,  7, 0,  7, 1 },
+        {  8,  8,  6, 0,  6, 2 },
+        { 16, 16, 14, 0, 14, 2 },
+        { 16, 16, 16, 0, 16, 1 },
+        { 20, 16, 16, 0, 16, 4 },
+        { 20, 16, 12, 0, 12, 6 },
+        /* One-sided prep overrides: default recon shrinks to max(1, cpus - prep). */
+        {  4,  4, 0,  4,  1, 4 },
+        {  4,  4, 0,  3,  1, 3 },
+        {  8,  8, 0,  6,  2, 6 },
+        {  8,  8, 0,  8,  1, 8 },
+        { 16, 16, 0, 12,  4, 12 },
+        { 16, 16, 0, 16,  1, 16 },
+        { 20, 16, 0, 16,  4, 16 },
+        { 20, 16, 0, 10, 10, 10 },
+        /* Both sides set explicitly: exact clamped requests honoured. */
+        { 20, 16, 12, 6, 12, 6 },
+        { 20, 16, 16, 16, 16, 16 },
+    };
+    for (const auto & c : cases) {
+        int recon = 0, prep = 0;
+        mlvappResolvePlaybackTeamPartition(c.cpus, c.cap, c.reconReq, c.prepReq, &recon, &prep);
+        ASSERT_EQ(c.expectedRecon, recon);
+        ASSERT_EQ(c.expectedPrep, prep);
+        ASSERT_TRUE(recon >= 1 && recon <= c.cap);
+        ASSERT_TRUE(prep >= 1 && prep <= c.cap);
+        if ((c.reconReq == 0) != (c.prepReq == 0)) {
+            if (c.reconReq > 0 && c.reconReq < c.cpus) {
+                ASSERT_TRUE(recon + prep <= c.cpus);
+            }
+            if (c.prepReq > 0 && c.prepReq < c.cpus) {
+                ASSERT_TRUE(recon + prep <= c.cpus);
+            }
+        }
+    }
+
+    /* Live env check on host CPU count: one-sided recon or prep override bounds the unset peer. */
+    EnvGuard forceThreads("MLVAPP_FORCE_THREADS");
+    EnvGuard forceSingle("MLVAPP_FORCE_SINGLETHREAD");
+    EnvGuard disableCap("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP");
+    EnvGuard playbackCap("MLVAPP_PLAYBACK_MAX_THREADS");
+    EnvGuard reconEnv("MLVAPP_PLAYBACK_RECON_OMP_THREADS");
+    EnvGuard prepEnv("MLVAPP_PLAYBACK_PREP_OMP_THREADS");
+    qunsetenv("MLVAPP_FORCE_THREADS");
+    qunsetenv("MLVAPP_FORCE_SINGLETHREAD");
+    qunsetenv("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP");
+    qunsetenv("MLVAPP_PLAYBACK_MAX_THREADS");
+
+    const int cpus = QThread::idealThreadCount();
+    const int cap = mlvappEffectivePlaybackWorkerThreadCount();
+
+    qputenv("MLVAPP_PLAYBACK_RECON_OMP_THREADS", QByteArray::number(cap));
+    qunsetenv("MLVAPP_PLAYBACK_PREP_OMP_THREADS");
+    int expectedRecon = 0, expectedPrep = 0;
+    mlvappResolvePlaybackTeamPartition(cpus, cap, cap, 0, &expectedRecon, &expectedPrep);
+    ASSERT_EQ(expectedRecon, mlvappPlaybackReconWorkerThreadCount());
+    ASSERT_EQ(expectedPrep, mlvappPlaybackPrepWorkerThreadCount());
+
+    qunsetenv("MLVAPP_PLAYBACK_RECON_OMP_THREADS");
+    qputenv("MLVAPP_PLAYBACK_PREP_OMP_THREADS", QByteArray::number(cap));
+    mlvappResolvePlaybackTeamPartition(cpus, cap, 0, cap, &expectedRecon, &expectedPrep);
+    ASSERT_EQ(expectedRecon, mlvappPlaybackReconWorkerThreadCount());
+    ASSERT_EQ(expectedPrep, mlvappPlaybackPrepWorkerThreadCount());
+}

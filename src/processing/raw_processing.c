@@ -12,6 +12,11 @@
 #if defined(__linux) || defined(__APPLE__)
 #include <locale.h>
 #endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif !defined(__GNUC__) && !defined(__clang__)
+#include <stdatomic.h>
+#endif
 
 #ifdef __SSE2__
   #include <emmintrin.h>
@@ -1544,11 +1549,15 @@ static void processing_shadows_highlights_quarterres_rbf(processingObject_t * pr
 
 static uint64_t processing_next_shadows_highlights_blur_generation(void)
 {
-    static volatile uint64_t g_sh_blur_generation = 0;
 #if defined(__GNUC__) || defined(__clang__)
+    static volatile uint64_t g_sh_blur_generation = 0;
     return __atomic_add_fetch(&g_sh_blur_generation, 1ull, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+    static volatile __int64 g_sh_blur_generation = 0;
+    return (uint64_t)_InterlockedIncrement64(&g_sh_blur_generation);
 #else
-    return ++g_sh_blur_generation;
+    static _Atomic uint64_t g_sh_blur_generation = 0;
+    return atomic_fetch_add_explicit(&g_sh_blur_generation, 1ull, memory_order_relaxed) + 1ull;
 #endif
 }
 

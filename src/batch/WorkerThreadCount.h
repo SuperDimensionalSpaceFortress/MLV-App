@@ -177,38 +177,96 @@ inline void mlvappDefaultPlaybackTeamPartition(int logicalCpus,
     }
 }
 
+/* Resolve both recon and prep teams against a shared logicalCpus budget.
+ * - Explicit requests are honoured on the requested side.
+ * - When only one side is explicitly requested, the unset side's default is
+ *   bounded to the remaining logical CPUs (at least 1) so a one-sided override
+ *   does not oversubscribe the host. */
+inline void mlvappResolvePlaybackTeamPartition(int logicalCpus,
+                                               int playbackCap,
+                                               int reconRequest,
+                                               int prepRequest,
+                                               int *reconOut,
+                                               int *prepOut)
+{
+    const int cap = qMax(1, playbackCap);
+    const int cpus = logicalCpus > 0 ? logicalCpus : cap;
+    int defaultRecon = cap;
+    int defaultPrep = cap;
+    mlvappDefaultPlaybackTeamPartition(cpus, cap, &defaultRecon, &defaultPrep);
+
+    int recon = defaultRecon;
+    int prep = defaultPrep;
+    if (reconRequest > 0 && prepRequest > 0) {
+        recon = qBound(1, reconRequest, cap);
+        prep = qBound(1, prepRequest, cap);
+    } else if (reconRequest > 0) {
+        recon = qBound(1, reconRequest, cap);
+        const int remaining = qMax(1, cpus - recon);
+        prep = qBound(1, qMin(defaultPrep, remaining), cap);
+    } else if (prepRequest > 0) {
+        prep = qBound(1, prepRequest, cap);
+        const int remaining = qMax(1, cpus - prep);
+        recon = qBound(1, qMin(defaultRecon, remaining), cap);
+    }
+
+    if (reconOut) {
+        *reconOut = recon;
+    }
+    if (prepOut) {
+        *prepOut = prep;
+    }
+}
+
 /* The recon / prep team size: the explicit knob request when set, the exact
  * playback count under a forced thread override or disabled cap, and otherwise
- * the non-oversubscribed auto partition. */
+ * the non-oversubscribed auto partition (also bounded when only the peer knob
+ * is explicitly set). */
 inline int mlvappPlaybackReconWorkerThreadCount()
 {
-    const int requested = mlvappPlaybackReconTeamRequest();
-    if (requested > 0) {
-        return requested;
-    }
     const int cap = mlvappEffectivePlaybackWorkerThreadCount();
-    if (mlvappPlaybackTeamOverrideActive()
-        || mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
+    if (mlvappPlaybackTeamOverrideActive()) {
+        return cap;
+    }
+    const int reconReq = mlvappPlaybackReconTeamRequest();
+    const int prepReq = mlvappPlaybackPrepTeamRequest();
+    if (reconReq > 0) {
+        return reconReq;
+    }
+    if (mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
         return cap;
     }
     int recon = cap;
-    mlvappDefaultPlaybackTeamPartition(QThread::idealThreadCount(), cap, &recon, nullptr);
+    mlvappResolvePlaybackTeamPartition(QThread::idealThreadCount(),
+                                       cap,
+                                       reconReq,
+                                       prepReq,
+                                       &recon,
+                                       nullptr);
     return recon;
 }
 
 inline int mlvappPlaybackPrepWorkerThreadCount()
 {
-    const int requested = mlvappPlaybackPrepTeamRequest();
-    if (requested > 0) {
-        return requested;
-    }
     const int cap = mlvappEffectivePlaybackWorkerThreadCount();
-    if (mlvappPlaybackTeamOverrideActive()
-        || mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
+    if (mlvappPlaybackTeamOverrideActive()) {
+        return cap;
+    }
+    const int reconReq = mlvappPlaybackReconTeamRequest();
+    const int prepReq = mlvappPlaybackPrepTeamRequest();
+    if (prepReq > 0) {
+        return prepReq;
+    }
+    if (mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
         return cap;
     }
     int prep = cap;
-    mlvappDefaultPlaybackTeamPartition(QThread::idealThreadCount(), cap, nullptr, &prep);
+    mlvappResolvePlaybackTeamPartition(QThread::idealThreadCount(),
+                                       cap,
+                                       reconReq,
+                                       prepReq,
+                                       nullptr,
+                                       &prep);
     return prep;
 }
 
