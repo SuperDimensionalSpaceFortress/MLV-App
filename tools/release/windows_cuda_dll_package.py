@@ -685,8 +685,12 @@ def _verify_arch_sidecar(sidecar_path: Path, dll_name: str, expected_sha256: str
         raise PackageError("arch-sidecar-malformed", f"{sidecar_path} tokens must be a list of strings")
     elf_tokens = data.get("elfTokens")
     ptx_tokens = data.get("ptxTokens")
-    elf_set = set(elf_tokens) if isinstance(elf_tokens, list) else set(tokens)
-    ptx_set = set(ptx_tokens) if isinstance(ptx_tokens, list) else set(tokens)
+    if not isinstance(elf_tokens, list) or not all(isinstance(t, str) for t in elf_tokens):
+        raise PackageError("arch-sidecar-malformed", f"{sidecar_path} elfTokens must be a list of strings (cubin evidence must stay distinct from PTX)")
+    if not isinstance(ptx_tokens, list) or not all(isinstance(t, str) for t in ptx_tokens):
+        raise PackageError("arch-sidecar-malformed", f"{sidecar_path} ptxTokens must be a list of strings (PTX evidence must stay distinct from cubins)")
+    elf_set = set(elf_tokens)
+    ptx_set = set(ptx_tokens)
     missing: list[str] = []
     for arch in required_arches:
         if arch.startswith("compute_"):
@@ -699,8 +703,8 @@ def _verify_arch_sidecar(sidecar_path: Path, dll_name: str, expected_sha256: str
             if arch not in tokens:
                 missing.append(arch)
     if missing:
-        raise PackageError("arch-missing", f"{dll_name} sidecar {sidecar_path.name} is missing required CUDA architecture(s): {', '.join(missing)} (observed: {', '.join(tokens)})")
-    return sorted(set(tokens))
+        raise PackageError("arch-missing", f"{dll_name} sidecar {sidecar_path.name} is missing required CUDA architecture(s): {', '.join(missing)} (elf={','.join(sorted(elf_set))} ptx={','.join(sorted(ptx_set))})")
+    return sorted(elf_set | ptx_set)
 
 
 def check_staged(

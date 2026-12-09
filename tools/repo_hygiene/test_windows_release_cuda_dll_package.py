@@ -1233,6 +1233,18 @@ class AmazeDebayerPackagingTests(_Tmp):
         self.assertEqual(c4.exception.tag, "arch-missing")
         self.assertIn("compute_89", c4.exception.detail)
 
+        # Combined tokens without separate elfTokens/ptxTokens -> refused (no cubin vs PTX conflation)
+        sidecar.write_text(json.dumps({
+            "schema": "mlvapp.cuda-backend-architecture-sidecar.v1",
+            "detector": "cuobjdump",
+            "detectionReliable": True,
+            "backend": {"fileName": pkg.AMAZE_DLL_NAME, "length": len(data), "sha256": sha},
+            "tokens": ["compute_89", "sm_61", "sm_75", "sm_86", "sm_89"],
+        }), encoding="utf-8")
+        with self.assertRaises(pkg.PackageError) as c5:
+            pkg.check_staged(self.staged, AMAZE_DEF_PATH, dll_name=pkg.AMAZE_DLL_NAME, arch_sidecar=sidecar, required_arches=req)
+        self.assertEqual(c5.exception.tag, "arch-sidecar-malformed")
+
         # Good hash + all 5 portable arches -> PASS
         write_sidecar()
         report = pkg.check_staged(self.staged, AMAZE_DEF_PATH, dll_name=pkg.AMAZE_DLL_NAME, arch_sidecar=sidecar, required_arches=req)
@@ -1299,6 +1311,47 @@ class AmazeBuildScriptCudaRootGuardTests(unittest.TestCase):
                     result = self.run_script("-Dir", str(d))
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("-Dir must not contain", result.stdout + result.stderr)
+
+    def test_realistic_cuda126_cuobjdump_ptx_target_sm89_normalizes_to_compute89(self) -> None:
+        # Real CUDA 12.6 cuobjdump --dump-ptx prints `arch = sm_89` and `.target sm_89` for compute_89 PTX.
+        # Verify BOTH build-backend-dll.ps1 and amaze-debayer-dll.ps1 normalize PTX `.target sm_89` to `compute_89`
+        # while keeping ELF cubin `sm_*` strictly separate from PTX `compute_*`.
+        for script_name, fn_elf, fn_ptx in (
+            ("amaze-debayer-dll.ps1", "Get-AmazeCudaArchTokensFromText", "Get-AmazeCudaPtxTokensFromText"),
+            ("build-backend-dll.ps1", "Get-CudaArchitectureTokensFromText", "Get-CudaPtxArchitectureTokensFromText"),
+        ):
+            with self.subTest(script=script_name):
+                text = (ROOT / "tools" / "gpu" / "backend" / script_name).read_text(encoding="utf-8")
+                m_elf = re.search(rf"function {fn_elf}\s*\{{.*?\n\}}", text, re.S)
+                m_ptx = re.search(rf"function {fn_ptx}\s*\{{.*?\n\}}", text, re.S)
+                self.assertIsNotNone(m_elf)
+                self.assertIsNotNone(m_ptx)
+                ps = (
+                    m_elf.group(0) + "\n" + m_ptx.group(0) + "\n"
+                    "$elf = @(\n"
+                    "  'ELF file    1: igpu_amaze_debayer_cuda.1.sm_61.cubin',\n"
+                    "  'ELF file    2: igpu_amaze_debayer_cuda.2.sm_75.cubin',\n"
+                    "  'ELF file    3: igpu_amaze_debayer_cuda.3.sm_86.cubin',\n"
+                    "  'ELF file    4: igpu_amaze_debayer_cuda.4.sm_89.cubin'\n"
+                    ")\n"
+                    "$ptx = @(\n"
+                    "  'Fatbin ptx code:',\n"
+                    "  '================',\n"
+                    "  'arch = sm_89',\n"
+                    "  'code version = [8,5]',\n"
+                    "  '.version 8.5',\n"
+                    "  '.target sm_89',\n"
+                    "  '.address_size 64'\n"
+                    ")\n"
+                    f"$e = @(({fn_elf} -Text $elf) | Where-Object {{ $_ -like 'sm_*' }})\n"
+                    f"$p = @({fn_ptx} -Text $ptx)\n"
+                    "Write-Output ('ELF=' + ($e -join ','))\n"
+                    "Write-Output ('PTX=' + ($p -join ','))\n"
+                )
+                res = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("ELF=sm_61,sm_75,sm_86,sm_89", res.stdout)
+                self.assertIn("PTX=compute_89", res.stdout)
 
 
 if __name__ == "__main__":

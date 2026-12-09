@@ -165,6 +165,18 @@ function Get-AmazeCudaArchTokensFromText {
         Sort-Object -Unique)
 }
 
+function Get-AmazeCudaPtxTokensFromText {
+    param([AllowNull()][string[]]$Text)
+    # cuobjdump --dump-ptx prints PTX targets as `.target sm_89` / `arch = sm_89` (as well as compute_89);
+    # every target emitted from a PTX module is virtual PTX architecture `compute_XX`.
+    @($Text |
+        ForEach-Object { [string]$_ } |
+        Where-Object { $_ -match "\.target\s+(?:sm|compute)_[0-9]{2,3}|arch\s*=\s*(?:sm|compute)_[0-9]{2,3}" } |
+        ForEach-Object { [regex]::Matches($_, "(?:sm|compute)_([0-9]{2,3})") } |
+        ForEach-Object { "compute_$($_.Groups[1].Value)" } |
+        Sort-Object -Unique)
+}
+
 Write-Host '--- writing architecture sidecar (cuobjdump, hash-bound) ---'
 if (-not (Test-Path -LiteralPath $cuobjdump -PathType Leaf)) {
     throw "cuobjdump not found: $cuobjdump"
@@ -176,8 +188,8 @@ $dumpPtxExit = $LASTEXITCODE
 $ptxArchLines = @($ptx |
     Where-Object { $_ -match "\.(version|target)|arch\s*=\s*(?:sm|compute)_[0-9]{2,3}|(?:sm|compute)_[0-9]{2,3}" } |
     Select-Object -First 120)
-$elfTokens = Get-AmazeCudaArchTokensFromText -Text $listElf
-$ptxTokens = Get-AmazeCudaArchTokensFromText -Text $ptxArchLines
+$elfTokens = @((Get-AmazeCudaArchTokensFromText -Text $listElf) | Where-Object { $_ -like 'sm_*' })
+$ptxTokens = @(Get-AmazeCudaPtxTokensFromText -Text $ptxArchLines)
 $tokens = @((@($elfTokens) + @($ptxTokens)) | Sort-Object -Unique)
 if ($listElfExit -ne 0 -or $dumpPtxExit -ne 0 -or $tokens.Count -eq 0) {
     throw "cuobjdump architecture inspection failed; list-elf exit=$listElfExit dump-ptx exit=$dumpPtxExit tokens=$($tokens.Count)"
