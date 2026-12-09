@@ -962,6 +962,20 @@ TEST(PlaybackPrepPreparedImagePool, EveryDropClearAndPresentUsesGeneration)
                          "clears=" + std::to_string(clears) + " keyed=" + std::to_string(keyedClears));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackPrepPreparedImagePool.open("))));
     ASSERT_TRUE(source.count(QStringLiteral("m_playbackPrepPreparedImagePool.take()")) >= 2);
+
+    // Wave F4a r4: buildPlaybackPrepResult sizes AVIR pools to mlvappPlaybackPrepWorkerThreadCount()
+    // (never bare default-sized avir_scale_thread_pool()) and wraps packed AVIR stretch output
+    // with explicit packed stride + row-by-row aligned copy.
+    const QString prepBuild = functionBody(
+        source,
+        QStringLiteral("struct MainWindow::PlaybackPrepThreadState"),
+        QStringLiteral("void MainWindow::presentPlaybackPreparedFrame("));
+    ASSERT_FALSE(prepBuild.isEmpty());
+    ASSERT_EQ(0, prepBuild.count(QStringLiteral("new avir_scale_thread_pool()")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("PlaybackPrepAvirPool avirPool;")));
+    ASSERT_EQ(2, prepBuild.count(QStringLiteral("const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("displayImage = playbackWrapRgb8Image( backing.data(),")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("playbackCopyRgb8ImageToAlignedBuffer( displayImage, result.preparedImage );")));
 }
 TEST(GuiOtherBusySplit, HandlersOpenTheirSpanFirstAndTheSummaryAppendsTheSplit)
 {

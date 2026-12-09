@@ -36,7 +36,7 @@ freely, subject to the following restrictions:
 
 class ThreadPool {
 public:
-    ThreadPool();
+    explicit ThreadPool(size_t threadCount = 0);
     template<class F, class... Args>
     auto enqueue(F&& f, Args&&... args)
         -> std::future<typename std::result_of<F(Args...)>::type>;
@@ -56,10 +56,12 @@ private:
 };
 
 // the constructor just launches some amount of workers
-inline ThreadPool::ThreadPool()
+inline ThreadPool::ThreadPool(size_t threadCount)
     :   stop(false)
 {
-    threads = std::max(std::thread::hardware_concurrency(), 2u);// - 1u;
+    threads = (threadCount > 0)
+        ? threadCount
+        : std::max(std::thread::hardware_concurrency(), 2u);// - 1u;
     for(size_t i = 0;i<threads;++i)
         workers.emplace_back(
             [this]

@@ -25,6 +25,8 @@
 
 #include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../platform/qt/PlaybackPrepCpuRoute.h"
+#include "../../platform/qt/PlaybackScaling.h"
+#include "../../platform/qt/avir/avirthreadpool.h"
 #include "../../src/processing/raw_processing.h"
 #include "../../src/batch/WorkerThreadCount.h"
 
@@ -1434,7 +1436,17 @@ TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
             gpuPreviewProcessingApplyCpuReference(cfg, frame.data(), oracle.data(), dim.w, dim.h);
 
             std::vector<uint16_t> avx16(frame.size(), 0), scalar16(frame.size(), 0);
+            std::vector<uint16_t> avxInPlace16 = frame;
+            std::vector<uint16_t> scalarInPlace16 = frame;
             std::vector<uint8_t> avx8(frame.size(), 0), scalar8(frame.size(), 0);
+            auto assertDispatchZeroed = []() {
+                const GpuPreviewProcessingPointwiseDispatchStats z =
+                    gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_FALSE(z.usedAvx2);
+                ASSERT_EQ(0, z.avx2Pixels);
+                ASSERT_EQ(0, z.scalarTailPixels);
+                ASSERT_FALSE(z.tablesRebuilt);
+            };
             {
                 EnvScope avxOn("MLVAPP_DISABLE_AVX2", nullptr);
                 EnvScope t1On(gpuPreviewProcessingTier1SwitchName(), "1");
@@ -1446,11 +1458,49 @@ TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
                 if (hostHasAvx2 && stats16.avx2Pixels > 0 && stats16.scalarTailPixels > 0)
                     provedAvx2BulkAndScalarTail = true;
 
+                /* In-place RGB16 (src == dst) must stay 0-LSB bit-exact with no aliasing UB. */
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, avxInPlace16.data(), avxInPlace16.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats statsInPlace = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_EQ(hostHasAvx2, statsInPlace.usedAvx2);
+                ASSERT_EQ(hostHasAvx2 ? expectedAvx2Pixels : 0, statsInPlace.avx2Pixels);
+                ASSERT_EQ(hostHasAvx2 ? expectedTailPixels : totalPixels, statsInPlace.scalarTailPixels);
+
                 gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, avx8.data(), dim.w, dim.h, nullptr);
                 const GpuPreviewProcessingPointwiseDispatchStats stats8 = gpuPreviewProcessingPointwiseLastDispatch();
                 ASSERT_EQ(hostHasAvx2, stats8.usedAvx2);
                 ASSERT_EQ(hostHasAvx2 ? expectedAvx2Pixels : 0, stats8.avx2Pixels);
                 ASSERT_EQ(hostHasAvx2 ? expectedTailPixels : totalPixels, stats8.scalarTailPixels);
+
+                /* Refused and early-return calls must zero stale dispatch stats for both RGB16 and RGB8. */
+                {
+                    EnvScope killSwitch(gpuPreviewProcessingPointwiseFastKillSwitchName(), "1");
+                    std::vector<uint16_t> refused16(frame.size(), 0);
+                    gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), refused16.data(), dim.w, dim.h, nullptr);
+                    assertDispatchZeroed();
+
+                    /* Re-populate, then verify refused RGB8 zeroes stats. */
+                    {
+                        EnvScope killOff(gpuPreviewProcessingPointwiseFastKillSwitchName(), nullptr);
+                        gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), avx16.data(), dim.w, dim.h, nullptr);
+                        ASSERT_EQ(totalPixels, gpuPreviewProcessingPointwiseLastDispatch().avx2Pixels
+                                               + gpuPreviewProcessingPointwiseLastDispatch().scalarTailPixels);
+                    }
+                    std::vector<uint8_t> refused8(frame.size(), 0);
+                    gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, refused8.data(), dim.w, dim.h, nullptr);
+                    assertDispatchZeroed();
+                }
+                /* Early-return calls (width == 0 / null output) must also zero stale dispatch stats. */
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), avx16.data(), dim.w, dim.h, nullptr);
+                ASSERT_EQ(totalPixels, gpuPreviewProcessingPointwiseLastDispatch().avx2Pixels
+                                       + gpuPreviewProcessingPointwiseLastDispatch().scalarTailPixels);
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), nullptr, 0, dim.h, nullptr);
+                assertDispatchZeroed();
+
+                gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, avx8.data(), dim.w, dim.h, nullptr);
+                ASSERT_EQ(totalPixels, gpuPreviewProcessingPointwiseLastDispatch().avx2Pixels
+                                       + gpuPreviewProcessingPointwiseLastDispatch().scalarTailPixels);
+                gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, nullptr, 0, dim.h, nullptr);
+                assertDispatchZeroed();
             }
             {
                 EnvScope avxOff("MLVAPP_DISABLE_AVX2", "1");
@@ -1461,6 +1511,12 @@ TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
                 ASSERT_EQ(0, stats16.avx2Pixels);
                 ASSERT_EQ(totalPixels, stats16.scalarTailPixels);
 
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, scalarInPlace16.data(), scalarInPlace16.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats statsInPlace = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_FALSE(statsInPlace.usedAvx2);
+                ASSERT_EQ(0, statsInPlace.avx2Pixels);
+                ASSERT_EQ(totalPixels, statsInPlace.scalarTailPixels);
+
                 gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, scalar8.data(), dim.w, dim.h, nullptr);
                 const GpuPreviewProcessingPointwiseDispatchStats stats8 = gpuPreviewProcessingPointwiseLastDispatch();
                 ASSERT_FALSE(stats8.usedAvx2);
@@ -1469,7 +1525,9 @@ TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
             }
             int first = -1;
             ASSERT_EQ(0, maxAbsDiff16(avx16, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff16(avxInPlace16, oracle, &first));
             ASSERT_EQ(0, maxAbsDiff16(scalar16, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff16(scalarInPlace16, oracle, &first));
             ASSERT_EQ(0, maxAbsDiff8(avx8, oracle, &first));
             ASSERT_EQ(0, maxAbsDiff8(scalar8, oracle, &first));
         }
@@ -1597,4 +1655,67 @@ TEST(PrepPointwiseFast, AttachFrameStateSharesUnchangedBlurAndRefreshesOnRecompu
     ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&c, p, w, h, &reason));
     ASSERT_TRUE(c.shadowsHighlightsBlur.constData() != a.shadowsHighlightsBlur.constData());
     ASSERT_EQ(a.shadowsHighlightsBlur.size(), c.shadowsHighlightsBlur.size());
+}
+
+TEST(PrepPointwiseFast, StretchAvirPackedRgb8StrideCopiesExactRowsAtNonMultipleOf4Widths)
+{
+    const int srcW = 27;
+    const int srcH = 19;
+    std::vector<uint8_t> src(static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 3u);
+    for (int y = 0; y < srcH; ++y)
+    {
+        for (int x = 0; x < srcW; ++x)
+        {
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(srcW) + static_cast<size_t>(x)) * 3u;
+            src[idx + 0] = static_cast<uint8_t>((x * 9 + y * 5 + 11) & 0xFF);
+            src[idx + 1] = static_cast<uint8_t>((x * 3 + y * 13 + 71) & 0xFF);
+            src[idx + 2] = static_cast<uint8_t>((x * 17 + y * 7 + 149) & 0xFF);
+        }
+    }
+
+    const struct { int outW; int outH; } cases[] = {
+        { 13, 9 },
+        { 101, 17 },
+    };
+    avir::CImageResizerParamsUltra roptions;
+    avir::CImageResizer<> resizer(8, 0, roptions);
+    for (const auto & c : cases)
+    {
+        const int packedBpl = c.outW * 3;
+        const int expectedAlignedBpl = (packedBpl + 3) & ~3;
+        ASSERT_TRUE(expectedAlignedBpl > packedBpl);
+
+        /* Pre-poison a larger pooled backing buffer so stale 0xA5 bytes sit right
+         * past backing.size() in its capacity (reproducing the pooled-vector hazard). */
+        const size_t packedBytes = static_cast<size_t>(packedBpl) * static_cast<size_t>(c.outH);
+        std::vector<uint8_t> backing(packedBytes + 256u, 0xA5u);
+        backing.resize(packedBytes);
+
+        avir::CImageResizerVars vars; /* nullptr ThreadPool: single-threaded deterministic run */
+        resizer.resizeImage(src.data(), srcW, srcH, 0,
+                            backing.data(), c.outW, c.outH, 3, 0, &vars);
+
+        const QImage displayImage = playbackWrapRgb8Image(backing.data(), c.outW, c.outH);
+        ASSERT_FALSE(displayImage.isNull());
+        ASSERT_EQ(packedBpl, displayImage.bytesPerLine());
+
+        /* Copy into a pre-poisoned pooled preparedImage buffer. */
+        const size_t alignedBytes = static_cast<size_t>(expectedAlignedBpl) * static_cast<size_t>(c.outH);
+        std::vector<uint8_t> prepared(alignedBytes + 128u, 0x5Au);
+        int actualBpl = 0;
+        ASSERT_TRUE(playbackCopyRgb8ImageToAlignedBuffer(displayImage, prepared, &actualBpl));
+        ASSERT_EQ(expectedAlignedBpl, actualBpl);
+        ASSERT_EQ(alignedBytes, prepared.size());
+
+        for (int y = 0; y < c.outH; ++y)
+        {
+            const uint8_t * expectedRow = backing.data() + static_cast<size_t>(y) * static_cast<size_t>(packedBpl);
+            const uint8_t * actualRow = prepared.data() + static_cast<size_t>(y) * static_cast<size_t>(expectedAlignedBpl);
+            ASSERT_EQ(0, std::memcmp(actualRow, expectedRow, static_cast<size_t>(packedBpl)));
+            for (int p = packedBpl; p < expectedAlignedBpl; ++p)
+            {
+                ASSERT_EQ(0u, static_cast<unsigned>(actualRow[p]));
+            }
+        }
+    }
 }

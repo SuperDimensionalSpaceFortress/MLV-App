@@ -5136,11 +5136,10 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
 struct MainWindow::PlaybackPrepThreadState
 {
     PlaybackPrepCpuWorkspace cpu;
-    std::unique_ptr<avir_scale_thread_pool> avirPool;
-    avir_scale_thread_pool &scalingPool()
+    PlaybackPrepAvirPool avirPool;
+    avir_scale_thread_pool *scalingPool( int requestedThreads )
     {
-        if( !avirPool ) avirPool.reset( new avir_scale_thread_pool() );
-        return *avirPool;
+        return avirPool.acquire( requestedThreads );
     }
 };
 
@@ -5501,14 +5500,21 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             const int alignedBpl = ( ( hqTargetWidth * 3 ) + 3 ) & ~3;
             std::vector<uint8_t> packed(
                 static_cast<size_t>(hqTargetWidth) * static_cast<size_t>(hqTargetHeight) * 3u );
-            const bool sharedPool = threadState && prepTier1;
+            const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
             std::unique_ptr<avir_scale_thread_pool> frameScalingPool;
-            if( !sharedPool ) frameScalingPool.reset( new avir_scale_thread_pool() );
-            avir_scale_thread_pool &scaling_pool =
-                sharedPool ? threadState->scalingPool() : *frameScalingPool;
+            avir::CImageResizerVars vars;
+            if( threadState && prepTier1 )
+            {
+                vars.ThreadPool = threadState->scalingPool( avirThreads );
+            }
+            else if( avirThreads > 1 )
+            {
+                frameScalingPool.reset(
+                    new avir_scale_thread_pool( static_cast<size_t>( avirThreads ) ) );
+                vars.ThreadPool = frameScalingPool.get();
+            }
             avir::CImageResizerParamsUltra roptions;
             avir::CImageResizer<> image_resizer( 8, 0, roptions );
-            avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
             image_resizer.resizeImage( rgb8DisplaySource,
                                        displaySourceWidth,
                                        displaySourceHeight, 0,
@@ -5576,16 +5582,23 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         else if( mode == Qt::SmoothTransformation && betterResizerEnabled )
         {
             downscaleBranch = "stretch_avir";
-            const bool sharedPool = threadState && prepTier1;
+            const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
             std::unique_ptr<avir_scale_thread_pool> frameScalingPool;
-            if( !sharedPool ) frameScalingPool.reset( new avir_scale_thread_pool() );
-            avir_scale_thread_pool &scaling_pool =
-                sharedPool ? threadState->scalingPool() : *frameScalingPool;
+            avir::CImageResizerVars vars;
+            if( threadState && prepTier1 )
+            {
+                vars.ThreadPool = threadState->scalingPool( avirThreads );
+            }
+            else if( avirThreads > 1 )
+            {
+                frameScalingPool.reset(
+                    new avir_scale_thread_pool( static_cast<size_t>( avirThreads ) ) );
+                vars.ThreadPool = frameScalingPool.get();
+            }
             avir::CImageResizerParamsUltra roptions;
             avir::CImageResizer<> image_resizer( 8, 0, roptions );
             std::vector<uint8_t> &backing = takeDisplayImageBacking();
             backing.resize( static_cast<size_t>(sceneWidth) * static_cast<size_t>(sceneHeight) * 3u );
-            avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
             image_resizer.resizeImage( rgb8DisplaySource,
                                        displaySourceWidth,
                                        displaySourceHeight, 0,
@@ -5593,10 +5606,12 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
                                        sceneWidth,
                                        sceneHeight,
                                        3, 0, &vars );
-            displayImage = QImage( backing.data(),
-                                   sceneWidth,
-                                   sceneHeight,
-                                   QImage::Format_RGB888 );
+            // avir::resizeImage writes tightly packed RGB888 (sceneWidth * 3 bytes/row).
+            // Wrap with the explicit packed stride so widths not divisible by 4 never
+            // claim 4-byte-aligned scanlines or read past backing into stale pooled bytes.
+            displayImage = playbackWrapRgb8Image( backing.data(),
+                                                  sceneWidth,
+                                                  sceneHeight );
             displayImageOwnsData = false;
         }
         else
@@ -5660,7 +5675,6 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         result.preparedBytesPerLine = alignedBytesPerLine;
         const size_t preparedSize = static_cast<size_t>( alignedBytesPerLine )
             * static_cast<size_t>( result.preparedHeight );
-        const uint8_t *displayBits = displayImage.constBits();
         const bool canBorrowPinnedPlaybackScaledImage =
             preScaledPlaybackImageAvailable
             && !displayImageOwnsData
@@ -5690,28 +5704,7 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             {
                 result.preparedImage = m_playbackPrepPreparedImagePool.take();
             }
-            result.preparedImage.resize( preparedSize );
-            if( displayImage.bytesPerLine() == alignedBytesPerLine )
-            {
-                memcpy( result.preparedImage.data(), displayBits, preparedSize );
-            }
-            else
-            {
-                for( int y = 0; y < result.preparedHeight; ++y )
-                {
-                    uint8_t *dstRow =
-                        result.preparedImage.data() + static_cast<size_t>( y ) * alignedBytesPerLine;
-                    memcpy( dstRow,
-                            displayImage.constScanLine( y ),
-                            static_cast<size_t>( rowContentBytes ) );
-                    if( alignedBytesPerLine > rowContentBytes )
-                    {
-                        memset( dstRow + rowContentBytes,
-                                0,
-                                static_cast<size_t>( alignedBytesPerLine - rowContentBytes ) );
-                    }
-                }
-            }
+            playbackCopyRgb8ImageToAlignedBuffer( displayImage, result.preparedImage );
         }
         if( threadState && !displayImageBacking.empty() )
         {

@@ -5050,13 +5050,15 @@ void avx2AgxInvHalf(int32_t * p0, int32_t * p1, int32_t * p2,
 /* Wave F4a: 8-pixel-wide AVX2 kernel for pointwiseFastRun. Compiled with
  * target("avx2") (deliberately without FMA contraction) so every floating-point
  * op preserves the exact IEEE-754 rounding order of pointwiseFastPixel (0 LSB
- * vs gpuPreviewProcessingApplyCpuReference). */
+ * vs gpuPreviewProcessingApplyCpuReference). All 8 input pixels are loaded into
+ * local registers/arrays before any output store, so in-place inputRgb16 == output16
+ * is safe without restrict aliasing assumptions. */
 template <bool kLookAssist, bool kOut8>
 __attribute__((target("avx2")))
 void pointwiseFastBlockAvx2(const PointwiseFastView & v,
-                            const uint16_t * __restrict inputRgb16,
-                            uint16_t * __restrict output16,
-                            uint8_t * __restrict output8,
+                            const uint16_t * inputRgb16,
+                            uint16_t * output16,
+                            uint8_t * output8,
                             int pixelIndex)
 {
     const bool shadowsHighlights = kLookAssist || v.shadowsHighlights;

@@ -1,5 +1,6 @@
 #include "../common/minitest.h"
 #include "../../src/batch/WorkerThreadCount.h"
+#include "../../platform/qt/avir/avirthreadpool.h"
 
 namespace {
 
@@ -381,5 +382,59 @@ TEST(WorkerThreadCount, OneSidedPlaybackTeamOverrideRespectsLogicalCpuBudget)
         if (cpus >= 2) {
             ASSERT_TRUE(liveRecon2 + livePrep2 <= cpus);
         }
+    }
+}
+
+TEST(WorkerThreadCount, PlaybackPrepAvirPoolMatchesPrepThreadBudget)
+{
+    PlaybackPrepAvirPool holder;
+    /* Single-threaded budget (<= 1): no worker threads spawned (AVIR runs inline). */
+    ASSERT_TRUE(holder.acquire(0) == nullptr);
+    ASSERT_TRUE(holder.acquire(1) == nullptr);
+    ASSERT_TRUE(!holder.pool);
+
+    /* Multi-threaded budget (> 1): exact worker count and reuse on unchanged budget. */
+    avir_scale_thread_pool * pool3 = holder.acquire(3);
+    ASSERT_TRUE(pool3 != nullptr);
+    ASSERT_EQ(3u, pool3->size());
+    ASSERT_EQ(3, pool3->getSuggestedWorkloadCount());
+    ASSERT_TRUE(holder.acquire(3) == pool3);
+
+    /* Budget change rebuilds to the new exact worker count; dropping to 1 releases it. */
+    avir_scale_thread_pool * pool2 = holder.acquire(2);
+    ASSERT_TRUE(pool2 != nullptr);
+    ASSERT_EQ(2u, pool2->size());
+    ASSERT_EQ(2, pool2->getSuggestedWorkloadCount());
+    ASSERT_TRUE(holder.acquire(1) == nullptr);
+    ASSERT_TRUE(!holder.pool);
+
+    /* Live prep budget integration with mlvappPlaybackPrepWorkerThreadCount(). */
+    EnvGuard forceThreads("MLVAPP_FORCE_THREADS");
+    EnvGuard forceSingle("MLVAPP_FORCE_SINGLETHREAD");
+    EnvGuard disableCap("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP");
+    EnvGuard playbackCap("MLVAPP_PLAYBACK_MAX_THREADS");
+    EnvGuard reconEnv("MLVAPP_PLAYBACK_RECON_OMP_THREADS");
+    EnvGuard prepEnv("MLVAPP_PLAYBACK_PREP_OMP_THREADS");
+    qunsetenv("MLVAPP_FORCE_THREADS");
+    qunsetenv("MLVAPP_FORCE_SINGLETHREAD");
+    qunsetenv("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP");
+    qunsetenv("MLVAPP_PLAYBACK_MAX_THREADS");
+    qunsetenv("MLVAPP_PLAYBACK_RECON_OMP_THREADS");
+
+    qputenv("MLVAPP_PLAYBACK_PREP_OMP_THREADS", "1");
+    ASSERT_EQ(1, mlvappPlaybackPrepWorkerThreadCount());
+    ASSERT_TRUE(holder.acquire(mlvappPlaybackPrepWorkerThreadCount()) == nullptr);
+
+    const int cpus = QThread::idealThreadCount();
+    if (cpus >= 4) {
+        qputenv("MLVAPP_PLAYBACK_PREP_OMP_THREADS", "3");
+        const int prepBudget = mlvappPlaybackPrepWorkerThreadCount();
+        const int reconBudget = mlvappPlaybackReconWorkerThreadCount();
+        ASSERT_EQ(3, prepBudget);
+        ASSERT_TRUE(reconBudget + prepBudget <= cpus);
+        avir_scale_thread_pool * livePool = holder.acquire(prepBudget);
+        ASSERT_TRUE(livePool != nullptr);
+        ASSERT_EQ(static_cast<size_t>(prepBudget), livePool->size());
+        ASSERT_EQ(prepBudget, livePool->getSuggestedWorkloadCount());
     }
 }
