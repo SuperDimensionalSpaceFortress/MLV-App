@@ -1,5 +1,6 @@
 #include "BatchManager.h"
 
+#include "AtomicFileReplace.h"
 #include "AutomationSettings.h"
 #include "../../src/batch/BatchJob.h"
 #include "../../src/batch/BatchRenderedVideoPlan.h"
@@ -20,6 +21,15 @@
 #include <vector>
 
 #include "OutputDirIdentity.h" /* last: it pulls in <windows.h> */
+
+#ifndef Q_OS_WIN
+#include <cerrno>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -103,9 +113,8 @@ std::wstring extendedPath( const QString &path )
     return native;
 }
 
-QString handleFinalPath( void *rawHandle )
+QString handleFinalPath( HANDLE h )
 {
-    HANDLE h = static_cast<HANDLE>( rawHandle );
     if( !h || h == INVALID_HANDLE_VALUE ) return QString();
     const DWORD needed = GetFinalPathNameByHandleW( h, nullptr, 0, FILE_NAME_NORMALIZED );
     if( needed == 0 ) return QString();
@@ -114,48 +123,74 @@ QString handleFinalPath( void *rawHandle )
     if( written == 0 || written >= needed ) return QString();
     return QString::fromWCharArray( buf.data(), static_cast<int>( written ) );
 }
-
-/* Open an exclusive verification run dir without FILE_SHARE_DELETE so it cannot be renamed/replaced while in use. */
-void *pinRunDirectory( const QString &path, QString *finalPathOut )
-{
-    HANDLE h = CreateFileW( extendedPath( path ).c_str(), FILE_READ_ATTRIBUTES,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr );
-    if( h == INVALID_HANDLE_VALUE ) return nullptr;
-    BY_HANDLE_FILE_INFORMATION info;
-    if( !GetFileInformationByHandle( h, &info )
-     || ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) == 0
-     || ( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) != 0 )
-    {
-        CloseHandle( h );
-        return nullptr;
-    }
-    const QString fp = handleFinalPath( h );
-    if( fp.isEmpty() )
-    {
-        CloseHandle( h );
-        return nullptr;
-    }
-    if( finalPathOut ) *finalPathOut = fp;
-    return h;
-}
-
-void releaseRunDirectoryPin( void *&rawHandle )
-{
-    if( rawHandle )
-    {
-        CloseHandle( static_cast<HANDLE>( rawHandle ) );
-        rawHandle = nullptr;
-    }
-}
 #else
-void *pinRunDirectory( const QString &path, QString *finalPathOut )
+bool removeChildrenPosixFd( int dirFd, const QString &relPrefix, QString *refused )
 {
-    if( finalPathOut ) *finalPathOut = QFileInfo( path ).canonicalFilePath();
-    return nullptr;
+    int dupFd = ::dup( dirFd );
+    if( dupFd < 0 )
+    {
+        if( refused && refused->isEmpty() ) *refused = relPrefix;
+        return false;
+    }
+    DIR *dir = ::fdopendir( dupFd );
+    if( !dir )
+    {
+        ::close( dupFd );
+        if( refused && refused->isEmpty() ) *refused = relPrefix;
+        return false;
+    }
+    bool whole = true;
+    for( ;; )
+    {
+        errno = 0;
+        struct dirent *ent = ::readdir( dir );
+        if( !ent )
+        {
+            if( errno != 0 ) whole = false;
+            break;
+        }
+        if( std::strcmp( ent->d_name, "." ) == 0 || std::strcmp( ent->d_name, ".." ) == 0 ) continue;
+        const QString name = QFile::decodeName( ent->d_name );
+        const QString rel = relPrefix.isEmpty() ? name : ( relPrefix + QLatin1Char('/') + name );
+        struct stat st;
+        if( ::fstatat( dirFd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW ) != 0 || S_ISLNK( st.st_mode ) )
+        {
+            if( refused && refused->isEmpty() ) *refused = rel;
+            whole = false;
+            continue;
+        }
+        if( S_ISDIR( st.st_mode ) )
+        {
+            int subFd = ::openat( dirFd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW );
+            if( subFd < 0 )
+            {
+                if( refused && refused->isEmpty() ) *refused = rel;
+                whole = false;
+                continue;
+            }
+            const bool subOk = removeChildrenPosixFd( subFd, rel, refused );
+            ::close( subFd );
+            if( !subOk || ::unlinkat( dirFd, ent->d_name, AT_REMOVEDIR ) != 0 )
+            {
+                if( refused && refused->isEmpty() ) *refused = rel;
+                whole = false;
+            }
+        }
+        else if( ::unlinkat( dirFd, ent->d_name, 0 ) != 0 )
+        {
+            if( refused && refused->isEmpty() ) *refused = rel;
+            whole = false;
+        }
+    }
+    ::closedir( dir );
+    return whole;
 }
-void releaseRunDirectoryPin( void *&rawHandle ) { rawHandle = nullptr; }
 #endif
+
+bool isUncPath( const QString &path )
+{
+    return QDir::fromNativeSeparators( path ).startsWith( QStringLiteral("//") );
+}
 
 /* r12 (adversary 43d3a7f3 A2): a folder held while its entries are listed and deleted, so it cannot become a link
  * between a check and the walk. ONLY WINDOWS PINS THE FOLDER: the folder itself is opened (FILE_FLAG_OPEN_REPARSE_POINT:
@@ -257,6 +292,168 @@ BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
     } );
 }
 
+struct BatchManager::ProofRunPin
+{
+#ifdef Q_OS_WIN
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    QString finalPath;
+    bool open( const QString &path )
+    {
+        close();
+        handle = CreateFileW( extendedPath( path ).c_str(), FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr );
+        if( handle == INVALID_HANDLE_VALUE ) return false;
+        BY_HANDLE_FILE_INFORMATION info;
+        if( !GetFileInformationByHandle( handle, &info )
+         || ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) == 0
+         || ( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) != 0 )
+        {
+            close();
+            return false;
+        }
+        finalPath = handleFinalPath( handle );
+        if( finalPath.isEmpty() )
+        {
+            close();
+            return false;
+        }
+        return true;
+    }
+    bool stillMatches( const QString & /*path*/ ) const
+    {
+        return handle != INVALID_HANDLE_VALUE
+            && handleFinalPath( handle ).compare( finalPath, Qt::CaseInsensitive ) == 0;
+    }
+    void close()
+    {
+        if( handle != INVALID_HANDLE_VALUE )
+        {
+            CloseHandle( handle );
+            handle = INVALID_HANDLE_VALUE;
+        }
+    }
+    ~ProofRunPin() { close(); }
+#else
+    int fd = -1;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    bool open( const QString &path )
+    {
+        close();
+        fd = ::open( QFile::encodeName( path ).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW );
+        if( fd < 0 ) return false;
+        struct stat st;
+        if( ::fstat( fd, &st ) != 0 || !S_ISDIR( st.st_mode ) )
+        {
+            close();
+            return false;
+        }
+        dev = st.st_dev;
+        ino = st.st_ino;
+        return true;
+    }
+    bool stillMatches( const QString &path ) const
+    {
+        if( fd < 0 ) return false;
+        struct stat fst, lst;
+        return ::fstat( fd, &fst ) == 0 && ::lstat( QFile::encodeName( path ).constData(), &lst ) == 0
+            && fst.st_dev == dev && fst.st_ino == ino && lst.st_dev == dev && lst.st_ino == ino
+            && !S_ISLNK( lst.st_mode );
+    }
+    void close()
+    {
+        if( fd >= 0 )
+        {
+            ::close( fd );
+            fd = -1;
+        }
+    }
+    ~ProofRunPin() { close(); }
+#endif
+};
+
+/* Delete ONLY the contents of our exclusive runDir while holding its pin, then release the pin and remove
+ * the now-empty runDir itself. Only removes `.mlvapp-gpu-proof` if WE created it and it is empty. */
+void BatchManager::cleanupExclusiveProofRunDir( const QString &base, const QString &runRoot,
+                                                const std::shared_ptr<ProofRunPin> &pin,
+                                                bool createdScratchParent, QString *refusedOut )
+{
+    if( runRoot.isEmpty() ) return;
+    if( !pin || !pin->stillMatches( runRoot )
+     || gpu_export_proof::hasLinkedAncestorOrSelf( base )
+     || gpu_export_proof::hasLinkedAncestorOrSelf( runRoot ) )
+    {
+        if( refusedOut ) *refusedOut = gpu_export_proof::hasLinkedAncestorOrSelf( base ) ? base : runRoot;
+        if( pin ) pin->close();
+        return;
+    }
+
+    QString refused;
+    bool childrenRemoved = true;
+#ifdef Q_OS_WIN
+    /* Delete all children inside runRoot WHILE pin->handle stays open (preventing runRoot rename/replace). */
+    const QFileInfoList entries = QDir( runRoot ).entryInfoList(
+        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
+    for( const QFileInfo &entry : entries )
+    {
+        const QString ep = entry.filePath();
+        if( gpu_export_proof::isLinkOrReparsePoint( ep ) )
+        {
+            if( refused.isEmpty() ) refused = ep;
+            childrenRemoved = false;
+        }
+        else if( entry.isDir() )
+        {
+            if( !BatchManager::removeFolderKeepingLinks( ep, &refused ) ) childrenRemoved = false;
+        }
+        else if( !DeleteFileW( extendedPath( ep ).c_str() ) && QFileInfo::exists( ep ) )
+        {
+            if( refused.isEmpty() ) refused = ep;
+            childrenRemoved = false;
+        }
+    }
+    const bool stillAnchored = pin->stillMatches( runRoot );
+    pin->close();
+    if( childrenRemoved && stillAnchored && !gpu_export_proof::hasLinkedAncestorOrSelf( runRoot ) )
+    {
+        if( !RemoveDirectoryW( extendedPath( runRoot ).c_str() ) && QFileInfo::exists( runRoot ) )
+        {
+            if( refused.isEmpty() ) refused = runRoot;
+            childrenRemoved = false;
+        }
+    }
+    else if( !stillAnchored )
+    {
+        if( refused.isEmpty() ) refused = runRoot;
+        childrenRemoved = false;
+    }
+#else
+    childrenRemoved = removeChildrenPosixFd( pin->fd, runRoot, &refused );
+    const bool stillAnchored = pin->stillMatches( runRoot );
+    pin->close();
+    if( childrenRemoved && stillAnchored && !gpu_export_proof::hasLinkedAncestorOrSelf( runRoot ) )
+    {
+        if( ::rmdir( QFile::encodeName( runRoot ).constData() ) != 0 && QFileInfo::exists( runRoot ) )
+        {
+            if( refused.isEmpty() ) refused = runRoot;
+            childrenRemoved = false;
+        }
+    }
+    else if( !stillAnchored )
+    {
+        if( refused.isEmpty() ) refused = runRoot;
+        childrenRemoved = false;
+    }
+#endif
+
+    if( childrenRemoved && createdScratchParent && !base.isEmpty()
+     && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) )
+        QDir().rmdir( base ); /* only succeeds if empty and only when we created it */
+
+    if( refusedOut && !refused.isEmpty() ) *refusedOut = refused;
+}
+
 BatchManager::~BatchManager()
 {
     if( m_verifyCancelled ) m_verifyCancelled->store( true, std::memory_order_release );
@@ -270,7 +467,7 @@ BatchManager::~BatchManager()
         connect( thread, &QThread::finished, thread, &QObject::deleteLater );
         if( thread->wait( 3000 ) ) delete thread;
     }
-    releaseRunDirectoryPin( m_proofRun.runDirPinHandle );
+    if( m_proofRun.runDirPin ) m_proofRun.runDirPin->close();
 }
 
 /* Deletes a folder and its contents but never through a link: a link inside stays, and so does its folder.
@@ -836,7 +1033,7 @@ bool BatchManager::launch( QueuedJob *job )
     bool gpu = wantsGpu && gpuExportAllowed( &why, true );
     const GpuExportIdentity launchIdentity = gpu ? m_identity : GpuExportIdentity();
     QString pinnedDll = gpu ? launchIdentity.reconDllPath : QString();
-    QString pinnedGpuUuid = gpu ? launchIdentity.gpuUuid : QString();
+    QString pinnedGpuUuid = gpu ? launchIdentity.singlePinnedGpuUuid() : QString();
     if( wantsGpu && !gpu )
     {
         job->gpuFallbackReason = why;
@@ -1018,10 +1215,38 @@ const GpuExportIdentity &BatchManager::gpuIdentity( bool forceHardwareProbe )
         m_identity.gpuUuid.clear();
         m_identity.gpuName.clear();
         m_identity.driverVersion.clear();
-        gpu_export_proof::queryNvidiaSmi( &m_identity.gpuUuid, &m_identity.gpuName, &m_identity.driverVersion, firstDevice );
+        gpu_export_proof::queryNvidiaSmiIdentity( &m_identity );
     }
     m_identityKnown = true;
     return m_identity;
+}
+
+QString BatchManager::chooseGpuProofScratchParent( QString *error ) const
+{
+    if( !m_scratchParentForTest.isEmpty() )
+    {
+        if( isUncPath( m_scratchParentForTest ) || gpu_export_proof::hasLinkedAncestorOrSelf( m_scratchParentForTest ) )
+        {
+            if( error )
+                *error = tr( "Scratch parent directory (%1) is a network path, link, or reparse point." )
+                             .arg( QDir::toNativeSeparators( m_scratchParentForTest ) );
+            return QString();
+        }
+        return m_scratchParentForTest;
+    }
+    /* Prefer local QDir::tempPath() (refusing UNC paths), falling back to m_store.directory() only when local. */
+    const QString tempDir = QDir::cleanPath( QDir::tempPath() );
+    if( !tempDir.isEmpty() && !isUncPath( tempDir )
+     && !gpu_export_proof::hasLinkedAncestorOrSelf( tempDir )
+     && QFileInfo( tempDir ).isDir() )
+        return tempDir;
+    const QString storeDir = m_store.directory();
+    if( !storeDir.isEmpty() && !isUncPath( storeDir )
+     && !gpu_export_proof::hasLinkedAncestorOrSelf( storeDir ) )
+        return storeDir;
+    if( error )
+        *error = tr( "No local non-network scratch directory is available for GPU verification." );
+    return QString();
 }
 
 void BatchManager::setGpuIdentityForTest( const GpuExportIdentity &identity )
@@ -1114,31 +1339,31 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         return false;
     }
 
-    /* Scratch lives under the local batch-queue store directory (avoiding remote network-share stalls).
-     * Never recursively delete a pre-existing .mlvapp-gpu-proof directory: create it only if missing,
-     * create our own exclusive run-<ts>-<uuid> subdirectory, pin it, and only ever delete our own run dir. */
-    const QString storeDir = m_store.directory();
-    const QString jobsDir = QDir( storeDir ).filePath( QStringLiteral("jobs") );
-    const QString base = QDir( storeDir ).filePath( QStringLiteral(".mlvapp-gpu-proof") );
-    if( gpu_export_proof::hasLinkedAncestorOrSelf( storeDir )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( jobsDir )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( base )
-     || jobFilesCrossALink( storeDir, QLatin1String( kProofCpuId ) )
-     || jobFilesCrossALink( storeDir, QLatin1String( kProofGpuId ) ) )
+    /* Scratch lives under local temp (falling back to local store dir if needed, refusing UNC paths).
+     * Never recursively delete a pre-existing .mlvapp-gpu-proof directory, and never remove it on exit
+     * unless WE created it. Proof job JSON files live inside our exclusive run-<ts>-<uuid> directory
+     * so setup/cleanup never collides with jobs/. */
+    const QString scratchParent = chooseGpuProofScratchParent( error );
+    if( scratchParent.isEmpty() ) return false;
+
+    const QString base = QDir( scratchParent ).filePath( QStringLiteral(".mlvapp-gpu-proof") );
+    if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) )
     {
         if( error )
-            *error = tr( "The batch queue or scratch directory (%1) or an ancestor is a link or cannot be accessed safely." )
+            *error = tr( "The scratch directory (%1) or an ancestor is a link or reparse point." )
                          .arg( QDir::toNativeSeparators( base ) );
         return false;
     }
+    bool createdScratchParent = false;
     if( !QFileInfo::exists( base ) )
     {
-        if( !QDir( storeDir ).mkdir( QStringLiteral(".mlvapp-gpu-proof") ) )
+        if( !QDir( scratchParent ).mkdir( QStringLiteral(".mlvapp-gpu-proof") ) )
         {
             if( error )
                 *error = tr( "Could not create scratch folder %1." ).arg( QDir::toNativeSeparators( base ) );
             return false;
         }
+        createdScratchParent = true;
     }
     if( gpu_export_proof::hasLinkedAncestorOrSelf( base ) || !QFileInfo( base ).isDir() )
     {
@@ -1155,31 +1380,32 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     if( QFileInfo::exists( runRoot ) || !QDir( base ).mkdir( runName )
      || gpu_export_proof::hasLinkedAncestorOrSelf( runRoot ) )
     {
+        if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
         if( error )
             *error = tr( "Could not create exclusive verification folder %1." )
                          .arg( QDir::toNativeSeparators( runRoot ) );
         return false;
     }
 
-    QString runFinalPath;
-    void *pinHandle = pinRunDirectory( runRoot, &runFinalPath );
-#ifdef Q_OS_WIN
-    if( !pinHandle || runFinalPath.isEmpty() )
+    std::shared_ptr<ProofRunPin> pin = std::make_shared<ProofRunPin>();
+    if( !pin->open( runRoot ) )
     {
         QDir().rmdir( runRoot );
+        if( createdScratchParent && !gpu_export_proof::hasLinkedAncestorOrSelf( base ) ) QDir().rmdir( base );
         if( error )
             *error = tr( "Could not pin exclusive verification folder %1 safely." )
                          .arg( QDir::toNativeSeparators( runRoot ) );
         return false;
     }
-#endif
 
     m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     m_proofRun = ProofRun();
     m_proofRun.base = base;
     m_proofRun.root = runRoot;
-    m_proofRun.runDirPinHandle = pinHandle;
-    m_proofRun.runDirFinalPath = runFinalPath;
+    m_proofRun.createdScratchParent = createdScratchParent;
+    m_proofRun.runDirPin = pin;
+    m_proofRun.cpuJobFile = QDir( runRoot ).filePath( QStringLiteral("proof-cpu.job.json") );
+    m_proofRun.gpuJobFile = QDir( runRoot ).filePath( QStringLiteral("proof-gpu.job.json") );
     m_proofRun.proof.identity = id;
     m_proofRun.proof.expectedClips = expectedClips;
     m_proofRun.proof.createdUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODate );
@@ -1188,27 +1414,8 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     m_proofRun.proof.jobName = names.join( QStringLiteral(", ") );
 
     auto cleanupSetupFailure = [&]() {
-        if( !gpu_export_proof::hasLinkedAncestorOrSelf( storeDir )
-         && !jobFilesCrossALink( storeDir, QLatin1String( kProofCpuId ) ) )
-            QFile::remove( m_store.jobFilePath( QLatin1String( kProofCpuId ) ) );
-        if( !gpu_export_proof::hasLinkedAncestorOrSelf( storeDir )
-         && !jobFilesCrossALink( storeDir, QLatin1String( kProofGpuId ) ) )
-            QFile::remove( m_store.jobFilePath( QLatin1String( kProofGpuId ) ) );
-        bool sameFinal = true;
-#ifdef Q_OS_WIN
-        if( m_proofRun.runDirPinHandle )
-            sameFinal = handleFinalPath( m_proofRun.runDirPinHandle ).compare( m_proofRun.runDirFinalPath, Qt::CaseInsensitive ) == 0;
-#endif
-        releaseRunDirectoryPin( m_proofRun.runDirPinHandle );
-        if( sameFinal
-         && !gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
-         && !gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.root ) )
-        {
-            QString refused;
-            if( removeFolderKeepingLinks( m_proofRun.root, &refused )
-             && !gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base ) )
-                QDir().rmdir( m_proofRun.base );
-        }
+        cleanupExclusiveProofRunDir( m_proofRun.base, m_proofRun.root, m_proofRun.runDirPin,
+                                     m_proofRun.createdScratchParent, nullptr );
         m_proofRun = ProofRun();
     };
 
@@ -1232,18 +1439,21 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         run.job.resume = false;
         run.job.skipErrors = false; /* a skipped frame would hide a failure */
         run.framesTotal = q->estimateTotal > 0 ? q->estimateTotal : q->framesTotal;
-        if( !m_store.writeJobFile( run, error ) )
+        const QString &jobPath = side == 0 ? m_proofRun.cpuJobFile : m_proofRun.gpuJobFile;
+        if( gpu_export_proof::hasLinkedAncestorOrSelf( jobPath )
+         || !writeAtomically( jobPath, batch_job::toJson( run.job ) ) )
         {
+            if( error ) *error = tr( "Could not write verification job file %1." ).arg( QDir::toNativeSeparators( jobPath ) );
             cleanupSetupFailure();
             return false;
         }
     }
-    /* Re-verify scratch and job-document ancestor link safety right before launching the CPU stage. */
-    const QString cpuJobFile = m_store.jobFilePath( QLatin1String( kProofCpuId ) );
-    if( gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
+    /* Re-verify scratch and run-owned job-document ancestor link safety right before launching the CPU stage. */
+    if( !m_proofRun.runDirPin->stillMatches( m_proofRun.root )
+     || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
      || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.root )
      || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.cpuJob.job.outputPath )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( cpuJobFile ) )
+     || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.cpuJobFile ) )
     {
         if( error )
             *error = tr( "Scratch or job document path (%1) became a link or reparse point before CPU launch." )
@@ -1254,7 +1464,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
 
     m_proofRun.active = true;
     QString startError;
-    if( !m_pool.start( QLatin1String( kProofCpuId ), cpuJobFile, false, QString(), QString(), &startError ) )
+    if( !m_pool.start( QLatin1String( kProofCpuId ), m_proofRun.cpuJobFile, false, QString(), QString(), &startError ) )
     {
         if( error ) *error = startError;
         finishProof( false );
@@ -1293,7 +1503,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             finishProof( true );
             return;
         }
-        /* Run the hardware/binary identity probe FIRST, then check scratch + job-document ancestors
+        /* Run the hardware/binary identity probe FIRST, then check scratch + run-owned job-document ancestors
          * and binary hashes immediately before launching the GPU stage. */
         const GpuExportIdentity &now = gpuIdentity( true );
         if( !now.complete() || now != m_proofRun.proof.identity )
@@ -1302,11 +1512,11 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             finishProof( true );
             return;
         }
-        const QString gpuJobFile = m_store.jobFilePath( QLatin1String( kProofGpuId ) );
-        if( gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
+        if( !m_proofRun.runDirPin || !m_proofRun.runDirPin->stillMatches( m_proofRun.root )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
          || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.root )
          || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.gpuJob.job.outputPath )
-         || gpu_export_proof::hasLinkedAncestorOrSelf( gpuJobFile ) )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.gpuJobFile ) )
         {
             m_proofRun.proof.comparisonError = tr( "verification scratch or job document path became a link or reparse point before GPU launch" );
             finishProof( true );
@@ -1321,8 +1531,9 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             return;
         }
         QString error;
-        if( !m_pool.start( QLatin1String( kProofGpuId ), gpuJobFile, true,
-                           m_proofRun.proof.identity.reconDllPath, m_proofRun.proof.identity.gpuUuid, &error ) )
+        if( !m_pool.start( QLatin1String( kProofGpuId ), m_proofRun.gpuJobFile, true,
+                           m_proofRun.proof.identity.reconDllPath,
+                           m_proofRun.proof.identity.singlePinnedGpuUuid(), &error ) )
         {
             m_proofRun.proof.gpuExitCode = -1;
             finishProof( true );
@@ -1348,19 +1559,8 @@ void BatchManager::compareProof()
         finishProof( false );
         return;
     }
-    const QString cpuRoot = m_proofRun.cpuJob.job.outputPath;
-    const QString gpuRoot = m_proofRun.gpuJob.job.outputPath;
-    if( gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.root )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( cpuRoot )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( gpuRoot ) )
-    {
-        m_proofRun.proof.comparisonError = tr( "verification scratch folder or an ancestor became a link or reparse point" );
-        finishProof( true );
-        return;
-    }
-    /* Reading two full frame sequences runs off the UI thread on shared_ptrs so a bounded shutdown wait
-     * can safely detach without UAF, and checks cancelFlag on every entry and 64 KiB read chunk. */
+    /* Preflight link checks, byte-for-byte comparison, AND recursive cleanup of our exclusive runDir
+     * all execute OFF the GUI thread on shared_ptrs so the UI never blocks and shutdown can detach safely. */
     m_proofRun.comparing = true;
     emit gpuProofStatus( tr( "Verifying GPU export: comparing every file byte for byte" ) );
     if( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) )
@@ -1370,20 +1570,43 @@ void BatchManager::compareProof()
         finishProof( false );
         return;
     }
+    const QString base = m_proofRun.base;
+    const QString root = m_proofRun.root;
+    const QString cpuRoot = m_proofRun.cpuJob.job.outputPath;
+    const QString gpuRoot = m_proofRun.gpuJob.job.outputPath;
+    const bool createdParent = m_proofRun.createdScratchParent;
+    std::shared_ptr<ProofRunPin> pin = m_proofRun.runDirPin;
     std::shared_ptr<GpuExportProof> work = std::make_shared<GpuExportProof>( m_proofRun.proof );
     std::shared_ptr<std::atomic<bool>> cancelFlag = m_verifyCancelled;
-    QThread *thread = QThread::create( [work, cpuRoot, gpuRoot, cancelFlag]() {
-        QString error;
-        if( !work->compareTrees( cpuRoot, gpuRoot, &error, cancelFlag.get() ) )
+    std::shared_ptr<QString> cleanupRefused = std::make_shared<QString>();
+
+    QThread *thread = QThread::create( [work, base, root, cpuRoot, gpuRoot, createdParent, pin, cancelFlag, cleanupRefused]() {
+        if( !pin || !pin->stillMatches( root )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( base )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( root )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( cpuRoot )
+         || gpu_export_proof::hasLinkedAncestorOrSelf( gpuRoot ) )
         {
             if( work->comparisonError.isEmpty() )
-                work->comparisonError = error.isEmpty() ? QStringLiteral("comparison failed") : error;
+                work->comparisonError = QStringLiteral("verification scratch folder or an ancestor became a link or reparse point");
         }
+        else
+        {
+            QString error;
+            if( !work->compareTrees( cpuRoot, gpuRoot, &error, cancelFlag.get() ) )
+            {
+                if( work->comparisonError.isEmpty() )
+                    work->comparisonError = error.isEmpty() ? QStringLiteral("comparison failed") : error;
+            }
+        }
+        cleanupExclusiveProofRunDir( base, root, pin, createdParent, cleanupRefused.get() );
     } );
     m_proofRun.compareThread = thread;
-    connect( thread, &QThread::finished, this, [this, work, thread]() {
+    connect( thread, &QThread::finished, this, [this, work, cleanupRefused, thread]() {
         m_proofRun.compareThread = nullptr;
         m_proofRun.proof = *work;
+        m_proofRun.cleaned = true;
+        m_proofRun.cleanupRefused = *cleanupRefused;
         thread->deleteLater();
         m_proofRun.comparing = false;
         if( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) )
@@ -1440,49 +1663,46 @@ void BatchManager::finishProof( bool record )
             }
         }
     }
-    if( !gpu_export_proof::hasLinkedAncestorOrSelf( m_store.directory() )
-     && !jobFilesCrossALink( m_store.directory(), QLatin1String( kProofCpuId ) ) )
-        QFile::remove( m_store.jobFilePath( QLatin1String( kProofCpuId ) ) );
-    if( !gpu_export_proof::hasLinkedAncestorOrSelf( m_store.directory() )
-     && !jobFilesCrossALink( m_store.directory(), QLatin1String( kProofGpuId ) ) )
-        QFile::remove( m_store.jobFilePath( QLatin1String( kProofGpuId ) ) );
 
-    if( !m_proofRun.root.isEmpty() )
+    if( !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && !m_proofRun.cleaning )
     {
-        QString refused;
-        bool sameFinal = true;
-#ifdef Q_OS_WIN
-        if( m_proofRun.runDirPinHandle )
-            sameFinal = handleFinalPath( m_proofRun.runDirPinHandle ).compare( m_proofRun.runDirFinalPath, Qt::CaseInsensitive ) == 0;
-#endif
-        releaseRunDirectoryPin( m_proofRun.runDirPinHandle );
-        if( !sameFinal
-         || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base )
-         || gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.root ) )
-        {
-            refused = gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base ) ? m_proofRun.base : m_proofRun.root;
-            qWarning().noquote() << "BatchManager: GPU verification scratch cleanup refused (link, reparse point, or moved ancestor):"
-                                 << QDir::toNativeSeparators( refused );
-        }
-        else if( !removeFolderKeepingLinks( m_proofRun.root, &refused ) )
-        {
-            qWarning().noquote() << "BatchManager: GPU verification scratch cleanup kept:"
-                                 << QDir::toNativeSeparators( refused.isEmpty() ? m_proofRun.root : refused );
-        }
-        else if( !m_proofRun.base.isEmpty() && !gpu_export_proof::hasLinkedAncestorOrSelf( m_proofRun.base ) )
-        {
-            /* Only removes .mlvapp-gpu-proof if completely empty, preserving any pre-existing siblings. */
-            QDir().rmdir( m_proofRun.base );
-        }
-        if( !refused.isEmpty() )
-            emit jobFilesKept( QLatin1String( kProofGpuId ),
-                               tr( "GPU verification scratch files were kept at %1 (link, reparse point, or in use)." )
-                                   .arg( QDir::toNativeSeparators( refused ) ) );
+        /* Run recursive cleanup off the GUI thread (early-exit path before compareProof). */
+        m_proofRun.cleaning = true;
+        const QString base = m_proofRun.base;
+        const QString root = m_proofRun.root;
+        const bool createdParent = m_proofRun.createdScratchParent;
+        std::shared_ptr<ProofRunPin> pin = m_proofRun.runDirPin;
+        std::shared_ptr<QString> cleanupRefused = std::make_shared<QString>();
+        QThread *thread = QThread::create( [base, root, createdParent, pin, cleanupRefused]() {
+            cleanupExclusiveProofRunDir( base, root, pin, createdParent, cleanupRefused.get() );
+        } );
+        m_proofRun.compareThread = thread;
+        connect( thread, &QThread::finished, this, [this, cleanupRefused, thread]() {
+            m_proofRun.compareThread = nullptr;
+            m_proofRun.cleaned = true;
+            m_proofRun.cleaning = false;
+            m_proofRun.cleanupRefused = *cleanupRefused;
+            thread->deleteLater();
+            finalizeProofCleanupDone();
+        } );
+        thread->start();
+        return;
     }
-    else
+
+    finalizeProofCleanupDone();
+}
+
+void BatchManager::finalizeProofCleanupDone()
+{
+    if( !m_proofRun.cleanupRefused.isEmpty() )
     {
-        releaseRunDirectoryPin( m_proofRun.runDirPinHandle );
+        qWarning().noquote() << "BatchManager: GPU verification scratch cleanup kept:"
+                             << QDir::toNativeSeparators( m_proofRun.cleanupRefused );
+        emit jobFilesKept( QLatin1String( kProofGpuId ),
+                           tr( "GPU verification scratch files were kept at %1 (link, reparse point, or in use)." )
+                               .arg( QDir::toNativeSeparators( m_proofRun.cleanupRefused ) ) );
     }
+    if( m_proofRun.runDirPin ) m_proofRun.runDirPin->close();
     m_proofRun = ProofRun();
     emit gpuProofChanged();
     schedule();

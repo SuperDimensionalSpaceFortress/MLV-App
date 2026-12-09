@@ -14,6 +14,7 @@
 #include <QProcess>
 #include <QSet>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -26,6 +27,7 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -75,22 +77,6 @@ QString finalPathOfHandle( HANDLE h )
     return QString::fromWCharArray( buf.data(), static_cast<int>( written ) );
 }
 
-QString finalPathOfDirectory( const QString &dirPath )
-{
-    HANDLE h = CreateFileW( extendedWinPath( dirPath ).c_str(), FILE_READ_ATTRIBUTES,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr );
-    if( h == INVALID_HANDLE_VALUE ) return QString();
-    BY_HANDLE_FILE_INFORMATION info;
-    QString finalPath;
-    if( GetFileInformationByHandle( h, &info )
-     && ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) != 0
-     && ( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) == 0 )
-        finalPath = finalPathOfHandle( h );
-    CloseHandle( h );
-    return finalPath;
-}
-
 struct ScopedWinHandle
 {
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -99,6 +85,32 @@ struct ScopedWinHandle
     ScopedWinHandle( const ScopedWinHandle & ) = delete;
     ScopedWinHandle &operator=( const ScopedWinHandle & ) = delete;
 };
+
+/* Anchor an export root directory for the entire duration of compareTrees (no FILE_SHARE_DELETE,
+ * non-reparse directory verified on handle, canonical final path captured). */
+HANDLE openAnchoredRootDir( const QString &dirPath, QString *finalPathOut )
+{
+    HANDLE h = CreateFileW( extendedWinPath( dirPath ).c_str(), FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr );
+    if( h == INVALID_HANDLE_VALUE ) return INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION info;
+    if( !GetFileInformationByHandle( h, &info )
+     || ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) == 0
+     || ( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) != 0 )
+    {
+        CloseHandle( h );
+        return INVALID_HANDLE_VALUE;
+    }
+    const QString fp = finalPathOfHandle( h );
+    if( fp.isEmpty() )
+    {
+        CloseHandle( h );
+        return INVALID_HANDLE_VALUE;
+    }
+    if( finalPathOut ) *finalPathOut = fp;
+    return h;
+}
 #else
 struct ScopedFd
 {
@@ -108,6 +120,125 @@ struct ScopedFd
     ScopedFd( const ScopedFd & ) = delete;
     ScopedFd &operator=( const ScopedFd & ) = delete;
 };
+
+/* Walk subdirectories relative to an opened root dirfd using O_NOFOLLOW at every component. */
+bool collectTreeFilesPosix( int dirFd, const QString &relPrefix, QStringList *filesOut,
+                            QString *error, const std::atomic<bool> *cancelFlag )
+{
+    if( isCancelled( cancelFlag ) )
+    {
+        if( error ) *error = QStringLiteral("verification cancelled");
+        return false;
+    }
+    int dupFd = ::dup( dirFd );
+    if( dupFd < 0 )
+    {
+        if( error ) *error = QStringLiteral("cannot duplicate directory descriptor");
+        return false;
+    }
+    DIR *dir = ::fdopendir( dupFd );
+    if( !dir )
+    {
+        ::close( dupFd );
+        if( error ) *error = QStringLiteral("cannot enumerate directory descriptor");
+        return false;
+    }
+    bool ok = true;
+    for( ;; )
+    {
+        if( isCancelled( cancelFlag ) )
+        {
+            if( error ) *error = QStringLiteral("verification cancelled");
+            ok = false;
+            break;
+        }
+        errno = 0;
+        struct dirent *ent = ::readdir( dir );
+        if( !ent )
+        {
+            if( errno != 0 )
+            {
+                if( error ) *error = QStringLiteral("directory read error");
+                ok = false;
+            }
+            break;
+        }
+        if( std::strcmp( ent->d_name, "." ) == 0 || std::strcmp( ent->d_name, ".." ) == 0 ) continue;
+        const QString name = QFile::decodeName( ent->d_name );
+        const QString rel = relPrefix.isEmpty() ? name : ( relPrefix + QLatin1Char('/') + name );
+        struct stat st;
+        if( ::fstatat( dirFd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW ) != 0 )
+        {
+            if( error ) *error = QStringLiteral("cannot stat entry in export tree: %1").arg( rel );
+            ok = false;
+            break;
+        }
+        if( S_ISLNK( st.st_mode ) )
+        {
+            if( error ) *error = QStringLiteral("refused symlink in export tree: %1").arg( rel );
+            ok = false;
+            break;
+        }
+        if( S_ISDIR( st.st_mode ) )
+        {
+            ScopedFd subFd( ::openat( dirFd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW ) );
+            if( subFd.fd < 0 )
+            {
+                if( error ) *error = QStringLiteral("refused symlink or unreadable directory in export tree: %1").arg( rel );
+                ok = false;
+                break;
+            }
+            if( !collectTreeFilesPosix( subFd.fd, rel, filesOut, error, cancelFlag ) )
+            {
+                ok = false;
+                break;
+            }
+        }
+        else if( S_ISREG( st.st_mode ) )
+        {
+            filesOut->append( rel );
+        }
+        else
+        {
+            if( error ) *error = QStringLiteral("refused non-regular entry in export tree: %1").arg( rel );
+            ok = false;
+            break;
+        }
+    }
+    ::closedir( dir );
+    return ok;
+}
+
+/* Open a relative path strictly beneath an anchored root dirfd, stepping component-by-component with O_NOFOLLOW. */
+int openRelativeNoFollowPosix( int rootFd, const QString &relPath, qint64 *sizeOut )
+{
+    const QStringList parts = relPath.split( QLatin1Char('/') );
+    if( parts.isEmpty() ) return -1;
+    int curFd = rootFd;
+    ScopedFd ownedDir( -1 );
+    for( int i = 0; i + 1 < parts.size(); ++i )
+    {
+        const QByteArray comp = QFile::encodeName( parts.at( i ) );
+        if( comp.isEmpty() || comp == "." || comp == ".." ) return -1;
+        int nextFd = ::openat( curFd, comp.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW );
+        if( nextFd < 0 ) return -1;
+        if( ownedDir.fd >= 0 ) ::close( ownedDir.fd );
+        ownedDir.fd = nextFd;
+        curFd = nextFd;
+    }
+    const QByteArray leaf = QFile::encodeName( parts.last() );
+    if( leaf.isEmpty() || leaf == "." || leaf == ".." ) return -1;
+    int fd = ::openat( curFd, leaf.constData(), O_RDONLY | O_NOFOLLOW );
+    if( fd < 0 ) return -1;
+    struct stat st;
+    if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) )
+    {
+        ::close( fd );
+        return -1;
+    }
+    *sizeOut = static_cast<qint64>( st.st_size );
+    return fd;
+}
 #endif
 
 bool readExactInt64( const QJsonObject &o, const QString &key, qint64 *out )
@@ -162,7 +293,7 @@ bool diagnosticConsistent( qint64 count, const QStringList &list )
     return static_cast<qint64>( list.size() ) == expected;
 }
 
-bool isValidGpuUuidToken( const QString &uuid )
+bool isValidSingleGpuUuid( const QString &uuid )
 {
     const QString t = uuid.trimmed();
     if( t.isEmpty() ) return false;
@@ -176,6 +307,17 @@ bool isValidGpuUuidToken( const QString &uuid )
                      || ( u >= 'A' && u <= 'Z' ) || u == '-' || u == '_';
         if( !ok ) return false;
     }
+    return true;
+}
+
+bool isValidGpuUuidList( const QString &uuids )
+{
+    const QString trimmed = uuids.trimmed();
+    if( trimmed.isEmpty() ) return false;
+    const QStringList parts = trimmed.split( QLatin1Char(',') );
+    if( parts.isEmpty() ) return false;
+    for( const QString &part : parts )
+        if( !isValidSingleGpuUuid( part ) ) return false;
     return true;
 }
 
@@ -218,10 +360,11 @@ bool identityFromJson( const QJsonObject &o, GpuExportIdentity *out )
     return true;
 }
 
-/* Recursively collect all regular files under root, explicitly refusing any symlink, NTFS junction
+#ifdef Q_OS_WIN
+/* Recursively collect all regular files under root on Windows, explicitly refusing any symlink, NTFS junction
  * or reparse point at the root or anywhere beneath it, and checking cancelFlag on every entry. */
-bool collectTreeFiles( const QString &dirPath, const QString &relPrefix, QStringList *filesOut,
-                       QString *error, const std::atomic<bool> *cancelFlag )
+bool collectTreeFilesWin( const QString &dirPath, const QString &relPrefix, QStringList *filesOut,
+                          QString *error, const std::atomic<bool> *cancelFlag )
 {
     if( isCancelled( cancelFlag ) )
     {
@@ -259,7 +402,7 @@ bool collectTreeFiles( const QString &dirPath, const QString &relPrefix, QString
         }
         if( entry.isDir() )
         {
-            if( !collectTreeFiles( entryPath, rel, filesOut, error, cancelFlag ) ) return false;
+            if( !collectTreeFilesWin( entryPath, rel, filesOut, error, cancelFlag ) ) return false;
         }
         else if( entry.isFile() )
         {
@@ -274,13 +417,9 @@ bool collectTreeFiles( const QString &dirPath, const QString &relPrefix, QString
     return true;
 }
 
-/* Byte-for-byte in 64 KiB chunks.
- * On Windows, opens via CreateFileW with FILE_FLAG_OPEN_REPARSE_POINT, verifies the opened handle is a
- * regular non-reparse file AND that GetFinalPathNameByHandleW starts with the canonical expected root prefix
- * (eliminating TOCTOU between path check and open). Checks cancelFlag on every 64 KiB chunk read. */
-bool sameBytes( const QString &a, const QString &expectedRootFinalA,
-                const QString &b, const QString &expectedRootFinalB,
-                bool *same, QString *error, const std::atomic<bool> *cancelFlag )
+bool sameBytesWin( const QString &a, HANDLE rootHandleA, const QString &expectedRootFinalA,
+                   const QString &b, HANDLE rootHandleB, const QString &expectedRootFinalB,
+                   bool *same, QString *error, const std::atomic<bool> *cancelFlag )
 {
     if( isCancelled( cancelFlag ) )
     {
@@ -292,7 +431,12 @@ bool sameBytes( const QString &a, const QString &expectedRootFinalA,
         if( error ) *error = QStringLiteral("refused symlink or reparse point while opening export file");
         return false;
     }
-#ifdef Q_OS_WIN
+    if( finalPathOfHandle( rootHandleA ).compare( expectedRootFinalA, Qt::CaseInsensitive ) != 0
+     || finalPathOfHandle( rootHandleB ).compare( expectedRootFinalB, Qt::CaseInsensitive ) != 0 )
+    {
+        if( error ) *error = QStringLiteral("verification root directory moved or changed during comparison");
+        return false;
+    }
     auto openVerified = [&]( const QString &path, const QString &rootFinal, qint64 *sizeOut ) -> HANDLE {
         HANDLE h = CreateFileW( extendedWinPath( path ).c_str(), GENERIC_READ, FILE_SHARE_READ,
                                 nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr );
@@ -371,28 +515,22 @@ bool sameBytes( const QString &a, const QString &expectedRootFinalA,
     }
     *same = true;
     return true;
+}
 #else
-    Q_UNUSED( expectedRootFinalA );
-    Q_UNUSED( expectedRootFinalB );
-    auto openNoFollow = [&]( const QString &path, qint64 *sizeOut ) -> int {
-        const QByteArray enc = QFile::encodeName( path );
-        int fd = ::open( enc.constData(), O_RDONLY | O_NOFOLLOW );
-        if( fd < 0 ) return -1;
-        struct stat st;
-        if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) )
-        {
-            ::close( fd );
-            return -1;
-        }
-        *sizeOut = static_cast<qint64>( st.st_size );
-        return fd;
-    };
+bool sameBytesPosix( int cpuRootFd, int gpuRootFd, const QString &rel,
+                     bool *same, QString *error, const std::atomic<bool> *cancelFlag )
+{
+    if( isCancelled( cancelFlag ) )
+    {
+        if( error ) *error = QStringLiteral("verification cancelled");
+        return false;
+    }
     qint64 sizeA = 0, sizeB = 0;
-    ScopedFd fa( openNoFollow( a, &sizeA ) );
-    ScopedFd fb( openNoFollow( b, &sizeB ) );
+    ScopedFd fa( openRelativeNoFollowPosix( cpuRootFd, rel, &sizeA ) );
+    ScopedFd fb( openRelativeNoFollowPosix( gpuRootFd, rel, &sizeB ) );
     if( fa.fd < 0 || fb.fd < 0 )
     {
-        if( error ) *error = QStringLiteral("cannot open export file safely for byte comparison");
+        if( error ) *error = QStringLiteral("cannot open export file safely beneath anchored root: %1").arg( rel );
         return false;
     }
     if( sizeA != sizeB )
@@ -427,8 +565,8 @@ bool sameBytes( const QString &a, const QString &expectedRootFinalA,
     }
     *same = true;
     return true;
-#endif
 }
+#endif
 
 GpuExportProofClip *findOrAppendClip( QList<GpuExportProofClip> *clips, const QString &clipName )
 {
@@ -446,14 +584,21 @@ bool GpuExportIdentity::complete() const
 {
     return gpu_export_proof::isValidSha256Hex( appSha256 )
         && gpu_export_proof::isValidSha256Hex( reconDllSha256 )
-        && isValidGpuUuidToken( gpuUuid )
+        && isValidGpuUuidList( gpuUuid )
         && !gpuName.trimmed().isEmpty()
         && !driverVersion.trimmed().isEmpty();
 }
 
+QString GpuExportIdentity::singlePinnedGpuUuid() const
+{
+    const QString t = gpuUuid.trimmed();
+    if( t.contains( QLatin1Char(',') ) ) return QString();
+    return isValidSingleGpuUuid( t ) ? t : QString();
+}
+
 bool GpuExportIdentity::operator==( const GpuExportIdentity &other ) const
 {
-    /* The DLL's path is informational: its bytes, app hash, GPU UUID/name, driver, and CUDA device env count. */
+    /* The DLL's path is informational: its bytes, app hash, GPU UUID(s)/name, driver, and CUDA device env count. */
     return appSha256 == other.appSha256
         && reconDllSha256 == other.reconDllSha256
         && gpuUuid == other.gpuUuid
@@ -845,21 +990,28 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
     if( gpu_export_proof::hasLinkedAncestorOrSelf( cpuRoot ) || gpu_export_proof::hasLinkedAncestorOrSelf( gpuRoot ) )
         return failCompare( QStringLiteral("refused symlink or reparse point in export root or ancestor") );
 
-    QString cpuFinalRoot;
-    QString gpuFinalRoot;
-#ifdef Q_OS_WIN
-    cpuFinalRoot = finalPathOfDirectory( cpuRoot );
-    gpuFinalRoot = finalPathOfDirectory( gpuRoot );
-    if( cpuFinalRoot.isEmpty() || gpuFinalRoot.isEmpty() )
-        return failCompare( QStringLiteral("export root directory cannot be opened safely") );
-#endif
-
     QStringList cpuFiles;
     QStringList gpuFiles;
     QString walkError;
-    if( !collectTreeFiles( cpuRoot, QString(), &cpuFiles, &walkError, cancelFlag )
-     || !collectTreeFiles( gpuRoot, QString(), &gpuFiles, &walkError, cancelFlag ) )
+#ifdef Q_OS_WIN
+    QString cpuFinalRoot;
+    QString gpuFinalRoot;
+    ScopedWinHandle cpuRootHandle( openAnchoredRootDir( cpuRoot, &cpuFinalRoot ) );
+    ScopedWinHandle gpuRootHandle( openAnchoredRootDir( gpuRoot, &gpuFinalRoot ) );
+    if( cpuRootHandle.h == INVALID_HANDLE_VALUE || gpuRootHandle.h == INVALID_HANDLE_VALUE )
+        return failCompare( QStringLiteral("export root directory cannot be anchored safely") );
+    if( !collectTreeFilesWin( cpuRoot, QString(), &cpuFiles, &walkError, cancelFlag )
+     || !collectTreeFilesWin( gpuRoot, QString(), &gpuFiles, &walkError, cancelFlag ) )
         return failCompare( walkError );
+#else
+    ScopedFd cpuRootFd( ::open( QFile::encodeName( cpuRoot ).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW ) );
+    ScopedFd gpuRootFd( ::open( QFile::encodeName( gpuRoot ).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW ) );
+    if( cpuRootFd.fd < 0 || gpuRootFd.fd < 0 )
+        return failCompare( QStringLiteral("export root directory cannot be anchored safely") );
+    if( !collectTreeFilesPosix( cpuRootFd.fd, QString(), &cpuFiles, &walkError, cancelFlag )
+     || !collectTreeFilesPosix( gpuRootFd.fd, QString(), &gpuFiles, &walkError, cancelFlag ) )
+        return failCompare( walkError );
+#endif
 
     cpuFiles.sort();
     gpuFiles.sort();
@@ -883,9 +1035,14 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
         }
         bool same = false;
         QString readError;
-        if( !sameBytes( QDir( cpuRoot ).filePath( rel ), cpuFinalRoot,
-                        QDir( gpuRoot ).filePath( rel ), gpuFinalRoot,
-                        &same, &readError, cancelFlag ) )
+#ifdef Q_OS_WIN
+        const bool readOk = sameBytesWin( QDir( cpuRoot ).filePath( rel ), cpuRootHandle.h, cpuFinalRoot,
+                                          QDir( gpuRoot ).filePath( rel ), gpuRootHandle.h, gpuFinalRoot,
+                                          &same, &readError, cancelFlag );
+#else
+        const bool readOk = sameBytesPosix( cpuRootFd.fd, gpuRootFd.fd, rel, &same, &readError, cancelFlag );
+#endif
+        if( !readOk )
             return failCompare( readError.isEmpty() ? QStringLiteral("cannot read %1").arg( rel ) : readError );
 
         ++filesCompared;
@@ -933,7 +1090,6 @@ bool GpuExportProof::compareTrees( const QString &cpuRoot, const QString &gpuRoo
 #endif
         clips[i].dngFiles = count > 0 ? count : 0;
     }
-    /* Restore prior receipt error if one was already recorded. */
     comparisonError = priorError;
     return true;
 }
@@ -1123,7 +1279,6 @@ bool resolveCudaVisibleDevice( bool isSet, const QString &rawValue,
      || first.compare( QLatin1String("NoDevFiles"), Qt::CaseInsensitive ) == 0 )
         return false;
 
-    /* Accept either a non-negative GPU index ("0", "1", ...) or a GPU-/MIG- UUID token. */
     bool allDigits = true;
     for( const QChar c : first )
     {
@@ -1143,26 +1298,118 @@ bool resolveCudaVisibleDevice( bool isSet, const QString &rawValue,
     return true;
 }
 
-bool parseNvidiaSmi( const QByteArray &output, QString *uuid, QString *name, QString *driver )
+bool parseNvidiaSmiDevices( const QByteArray &output, QList<GpuSmiDevice> *devicesOut )
 {
+    QList<GpuSmiDevice> list;
     const QList<QByteArray> lines = output.split( '\n' );
     for( const QByteArray &raw : lines )
     {
         const QString line = QString::fromUtf8( raw ).trimmed();
         if( line.isEmpty() ) continue;
-        const int firstComma = line.indexOf( QLatin1Char(',') );
-        const int lastComma = line.lastIndexOf( QLatin1Char(',') );
-        if( firstComma <= 0 || lastComma <= firstComma ) return false;
-        const QString u = line.left( firstComma ).trimmed();
-        const QString n = line.mid( firstComma + 1, lastComma - firstComma - 1 ).trimmed();
-        const QString d = line.mid( lastComma + 1 ).trimmed();
-        if( !isValidGpuUuidToken( u ) || n.isEmpty() || d.isEmpty() ) return false;
-        if( uuid ) *uuid = u;
-        if( name ) *name = n;
-        if( driver ) *driver = d;
-        return true;
+        /* Format: index, pci.bus_id, uuid, name (may contain commas), driver_version */
+        const int c1 = line.indexOf( QLatin1Char(',') );
+        if( c1 <= 0 ) return false;
+        const int c2 = line.indexOf( QLatin1Char(','), c1 + 1 );
+        if( c2 <= c1 ) return false;
+        const int c3 = line.indexOf( QLatin1Char(','), c2 + 1 );
+        if( c3 <= c2 ) return false;
+        const int cLast = line.lastIndexOf( QLatin1Char(',') );
+        if( cLast <= c3 ) return false;
+
+        bool idxOk = false;
+        const int idx = line.left( c1 ).trimmed().toInt( &idxOk );
+        const QString busId = line.mid( c1 + 1, c2 - c1 - 1 ).trimmed();
+        const QString uuid = line.mid( c2 + 1, c3 - c2 - 1 ).trimmed();
+        const QString name = line.mid( c3 + 1, cLast - c3 - 1 ).trimmed();
+        const QString driver = line.mid( cLast + 1 ).trimmed();
+        if( !idxOk || idx < 0 || busId.isEmpty() || !isValidSingleGpuUuid( uuid ) || name.isEmpty() || driver.isEmpty() )
+            return false;
+        GpuSmiDevice d;
+        d.index = idx;
+        d.pciBusId = busId;
+        d.uuid = uuid;
+        d.name = name;
+        d.driverVersion = driver;
+        list.append( d );
     }
-    return false;
+    if( list.isEmpty() ) return false;
+    if( devicesOut ) *devicesOut = list;
+    return true;
+}
+
+bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
+                                   bool cvdSet, const QString &cvdRaw,
+                                   const QString &deviceOrder,
+                                   GpuExportIdentity *idOut )
+{
+    if( !idOut || devices.isEmpty() ) return false;
+    QString firstToken;
+    QString normalizedCvd;
+    if( !resolveCudaVisibleDevice( cvdSet, cvdRaw, &firstToken, &normalizedCvd ) )
+        return false;
+
+    const QString normOrder = deviceOrder.trimmed();
+    idOut->cudaVisibleDevices = normalizedCvd;
+    idOut->cudaDeviceOrder = normOrder;
+
+    /* Helper to stamp a single unambiguously selected device (pinnable via singlePinnedGpuUuid()). */
+    auto stampSingle = [idOut]( const GpuSmiDevice &d ) {
+        idOut->gpuUuid = d.uuid;
+        idOut->gpuName = d.name;
+        idOut->driverVersion = d.driverVersion;
+        return true;
+    };
+
+    /* Case 1: Explicit GPU-/MIG- UUID token in CUDA_VISIBLE_DEVICES -> unambiguous on any GPU count. */
+    if( cvdSet && ( firstToken.startsWith( QLatin1String("GPU-"), Qt::CaseInsensitive )
+                 || firstToken.startsWith( QLatin1String("MIG-"), Qt::CaseInsensitive ) ) )
+    {
+        int matchIdx = -1;
+        for( int i = 0; i < devices.size(); ++i )
+        {
+            if( devices.at( i ).uuid.startsWith( firstToken, Qt::CaseInsensitive ) )
+            {
+                if( matchIdx >= 0 ) return false; /* ambiguous UUID prefix */
+                matchIdx = i;
+            }
+        }
+        return matchIdx >= 0 ? stampSingle( devices.at( matchIdx ) ) : false;
+    }
+
+    /* Numeric selector (or unset -> 0). */
+    bool idxOk = true;
+    const int numericIdx = cvdSet ? firstToken.toInt( &idxOk ) : 0;
+    if( !idxOk || numericIdx < 0 || numericIdx >= devices.size() )
+        return false;
+
+    /* Case 2: Single-GPU system -> index 0 is unambiguous regardless of CUDA_DEVICE_ORDER. */
+    if( devices.size() == 1 )
+        return stampSingle( devices.at( 0 ) );
+
+    /* Case 3: Multi-GPU with CUDA_DEVICE_ORDER=PCI_BUS_ID -> sort by pciBusId ascending (exact CUDA order). */
+    QList<GpuSmiDevice> sorted = devices;
+    std::sort( sorted.begin(), sorted.end(), []( const GpuSmiDevice &a, const GpuSmiDevice &b ) {
+        return a.pciBusId.compare( b.pciBusId, Qt::CaseInsensitive ) < 0;
+    } );
+    if( normOrder.compare( QLatin1String("PCI_BUS_ID"), Qt::CaseInsensitive ) == 0 )
+        return stampSingle( sorted.at( numericIdx ) );
+
+    /* Case 4: Multi-GPU with default FASTEST_FIRST and numeric/unset CUDA_VISIBLE_DEVICES.
+     * Do NOT silently override CUDA_VISIBLE_DEVICES to a guessed GPU: bind ALL visible GPUs'
+     * (uuid, name, driver) in deterministic PCI-bus order into the proof identity so singlePinnedGpuUuid()
+     * returns empty (preserving user's CUDA_VISIBLE_DEVICES + CUDA_DEVICE_ORDER verbatim) while any GPU
+     * or driver change invalidates the proof. */
+    QStringList uuids, names, drivers;
+    for( const GpuSmiDevice &d : sorted )
+    {
+        uuids << d.uuid;
+        names << d.name;
+        if( !drivers.contains( d.driverVersion ) ) drivers << d.driverVersion;
+    }
+    idOut->gpuUuid = uuids.join( QLatin1Char(',') );
+    idOut->gpuName = names.join( QStringLiteral(" | ") );
+    idOut->driverVersion = drivers.join( QLatin1Char(',') );
+    return true;
 }
 
 QString reconDllPath( const QString &appPath )
@@ -1190,8 +1437,9 @@ QString fileSha256( const QString &path )
     return QString::fromLatin1( hash.result().toHex() );
 }
 
-bool queryNvidiaSmi( QString *gpuUuid, QString *gpuName, QString *driverVersion, const QString &deviceSelector )
+bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut )
 {
+    if( !idOut ) return false;
     QProcess smi;
 #ifdef Q_OS_WIN
     smi.setCreateProcessArgumentsModifier( []( QProcess::CreateProcessArguments *args ) {
@@ -1199,15 +1447,23 @@ bool queryNvidiaSmi( QString *gpuUuid, QString *gpuName, QString *driverVersion,
     } );
 #endif
     QStringList args;
-    args << QStringLiteral("--query-gpu=uuid,name,driver_version") << QStringLiteral("--format=csv,noheader");
-    if( !deviceSelector.isEmpty() )
-        args << QStringLiteral("-i") << deviceSelector;
+    args << QStringLiteral("--query-gpu=index,pci.bus_id,uuid,name,driver_version")
+         << QStringLiteral("--format=csv,noheader");
     smi.start( QStringLiteral("nvidia-smi"), args );
-    if( smi.waitForFinished( 10000 ) && smi.exitStatus() == QProcess::NormalExit && smi.exitCode() == 0 )
-        return parseNvidiaSmi( smi.readAllStandardOutput(), gpuUuid, gpuName, driverVersion );
-    smi.kill();
-    smi.waitForFinished( 1000 );
-    return false;
+    if( !( smi.waitForFinished( 10000 ) && smi.exitStatus() == QProcess::NormalExit && smi.exitCode() == 0 ) )
+    {
+        smi.kill();
+        smi.waitForFinished( 1000 );
+        return false;
+    }
+    QList<GpuSmiDevice> devices;
+    if( !parseNvidiaSmiDevices( smi.readAllStandardOutput(), &devices ) )
+        return false;
+    return selectGpuIdentityFromDevices( devices,
+                                         qEnvironmentVariableIsSet( "CUDA_VISIBLE_DEVICES" ),
+                                         qEnvironmentVariable( "CUDA_VISIBLE_DEVICES" ),
+                                         qEnvironmentVariable( "CUDA_DEVICE_ORDER" ),
+                                         idOut );
 }
 
 GpuExportIdentity currentIdentity( const QString &appPath )
@@ -1216,13 +1472,12 @@ GpuExportIdentity currentIdentity( const QString &appPath )
     id.appSha256 = fileSha256( appPath );
     id.reconDllPath = reconDllPath( appPath );
     id.reconDllSha256 = fileSha256( id.reconDllPath );
-    id.cudaDeviceOrder = qEnvironmentVariable( "CUDA_DEVICE_ORDER" ).trimmed();
-    QString firstDevice;
-    if( !resolveCudaVisibleDevice( qEnvironmentVariableIsSet( "CUDA_VISIBLE_DEVICES" ),
-                                   qEnvironmentVariable( "CUDA_VISIBLE_DEVICES" ),
-                                   &firstDevice, &id.cudaVisibleDevices ) )
-        return id; /* fail closed: gpuUuid, gpuName and driverVersion stay empty */
-    queryNvidiaSmi( &id.gpuUuid, &id.gpuName, &id.driverVersion, firstDevice );
+    if( !queryNvidiaSmiIdentity( &id ) )
+    {
+        id.gpuUuid.clear();
+        id.gpuName.clear();
+        id.driverVersion.clear();
+    }
     return id;
 }
 

@@ -1256,8 +1256,8 @@ never takes the window down.
   1. Pause the queue, select a CinemaDNG job with a Dual ISO clip, and
      press **Verify GPU export**.
   2. The job is exported twice, once on the CPU and once on the GPU,
-     into a local scratch folder (`.mlvapp-gpu-proof`) in the app data
-     batch directory. Every file is then compared byte for byte, and the
+     into a local scratch folder (`.mlvapp-gpu-proof`) in the local temp
+     directory. Every file is then compared byte for byte, and the
      verification run folder is deleted.
   3. The option unlocks only if every file is identical and the GPU
      really produced frames.

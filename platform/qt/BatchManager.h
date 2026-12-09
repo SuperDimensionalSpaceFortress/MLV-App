@@ -94,6 +94,7 @@ public:
     void setGpuIdentityForTest( const GpuExportIdentity &identity );
     void setGpuHardwareProbeForTest( const QString &gpuName, const QString &driverVersion,
                                      const QString &gpuUuid = QStringLiteral("GPU-00000000-0000-0000-0000-000000000001") );
+    void setGpuProofScratchParentForTest( const QString &dir ) { m_scratchParentForTest = dir; }
     /* True only while the latest proof passed for exactly gpuIdentity(); *why says what is missing. */
     bool gpuExportAllowed( QString *why = nullptr, bool forceHardwareProbe = false );
     /* The latest proof (passed or not), if one was recorded. */
@@ -135,14 +136,21 @@ private slots:
 private:
     enum class StopIntent { None, Pause, Cancel };
 
+    struct ProofRunPin;
+
     struct ProofRun
     {
         bool active = false;
         bool comparing = false;
+        bool cleaning = false;
+        bool cleaned = false;
+        bool createdScratchParent = false;
         QString base;
         QString root;
-        void *runDirPinHandle = nullptr; /* Windows HANDLE pinning exclusive run dir against delete/rename */
-        QString runDirFinalPath;         /* canonical final path captured when runDirPinHandle was opened */
+        QString cpuJobFile;
+        QString gpuJobFile;
+        QString cleanupRefused;
+        std::shared_ptr<ProofRunPin> runDirPin;
         QueuedJob cpuJob;
         QueuedJob gpuJob;
         GpuExportProof proof;
@@ -154,6 +162,11 @@ private:
     void onProofStageFinished( const QString &id, int exitCode, bool stopped );
     void compareProof();
     void finishProof( bool record );
+    void finalizeProofCleanupDone();
+    QString chooseGpuProofScratchParent( QString *error ) const;
+    static void cleanupExclusiveProofRunDir( const QString &base, const QString &runRoot,
+                                             const std::shared_ptr<ProofRunPin> &pin,
+                                             bool createdScratchParent, QString *refusedOut );
     bool persist( QString *error = nullptr );
     /* r4 B1: save queue.json without emitting persistFailed; *message gets the warning text on failure. A change
      * whose save fails is undone first and only then announced, so no listener sees tentative state. */
@@ -193,6 +206,7 @@ private:
     QString m_testGpuName;
     QString m_testDriverVersion;
     QString m_testGpuUuid;
+    QString m_scratchParentForTest;
     std::shared_ptr<std::atomic<bool>> m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     QString m_lastVerifyError;
     bool m_lastVerifySaveFailed = false;

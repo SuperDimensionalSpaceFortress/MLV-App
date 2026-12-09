@@ -9,16 +9,19 @@
  *
  * A proof is one verification run: the same job exported twice, once with the GPU switches removed
  * from the child's environment (the reference) and once with them set, then every output file compared
- * byte for byte (refusing any symlink, NTFS junction or reparse point at any ancestor or leaf, verified
- * against the opened file handle on Windows). It passes only when both runs succeeded, every file matches,
- * nothing is missing or extra on either side, expected clips match all three receipts (CPU done, GPU done,
- * GPU telemetry) 1-to-1 with CPU frames == GPU done frames == GPU telemetry frames, actual CinemaDNG (.dng)
- * files reconcile exactly with per-clip and total exported frames, and the GPU really produced frames.
+ * byte for byte (anchored to opened root handles/fds on Windows and POSIX, refusing any symlink, NTFS
+ * junction or reparse point at any ancestor or leaf). It passes only when both runs succeeded, every file
+ * matches, nothing is missing or extra on either side, expected clips match all three receipts (CPU done,
+ * GPU done, GPU telemetry) 1-to-1 with CPU frames == GPU done frames == GPU telemetry frames, actual
+ * CinemaDNG (.dng) files reconcile exactly with per-clip and total exported frames, and the GPU really
+ * produced frames.
  *
  * A proof is bound to what produced it: the MLVApp executable, the CUDA backend DLL (both by 64-char
- * lowercase SHA-256 hex), the GPU UUID, GPU model, driver version, CUDA_VISIBLE_DEVICES, and
- * CUDA_DEVICE_ORDER. Verified GPU workers are pinned to CUDA_VISIBLE_DEVICES=<gpuUuid> and
- * MLVAPP_GPU_EXPORT_DLL=<canonicalDllPath>. Change any of them and the proof no longer counts.
+ * lowercase SHA-256 hex), the GPU UUID(s), GPU model(s), driver version, CUDA_VISIBLE_DEVICES, and
+ * CUDA_DEVICE_ORDER. When a single physical GPU is unambiguously resolved (1-GPU host, explicit GPU UUID,
+ * or CUDA_DEVICE_ORDER=PCI_BUS_ID), GPU workers pin CUDA_VISIBLE_DEVICES=<gpuUuid>; on multi-GPU hosts
+ * with FASTEST_FIRST numeric selection, the user's CUDA env is preserved verbatim while all visible GPUs
+ * are bound into the proof identity so no silent device rerouting occurs.
  *
  * Trust boundary: gpu-export-proof.json is an accidental-mismatch / staleness gate stored in the
  * user-owned batch directory (the same trust boundary as QSettings and MLVAPP_GPU_EXPORT_TRUSTED), while
@@ -36,19 +39,31 @@
 
 #include <atomic>
 
+struct GpuSmiDevice
+{
+    int index = -1;
+    QString pciBusId;
+    QString uuid;
+    QString name;
+    QString driverVersion;
+};
+
 struct GpuExportIdentity
 {
     QString appSha256;
     QString reconDllPath;
     QString reconDllSha256;
-    QString gpuUuid;            /* NVIDIA GPU UUID (e.g. GPU-...) used to pin worker device selection */
+    QString gpuUuid;            /* single GPU UUID when unambiguous, or comma-joined visible UUIDs on multi-GPU FASTEST_FIRST */
     QString gpuName;
     QString driverVersion;
     QString cudaVisibleDevices; /* empty when CUDA_VISIBLE_DEVICES is unset; trimmed value when set */
     QString cudaDeviceOrder;    /* empty when CUDA_DEVICE_ORDER is unset; trimmed value when set */
 
-    /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, non-empty GPU UUID/name/driver). */
+    /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, valid GPU UUID(s), non-empty name & driver). */
     bool complete() const;
+    /* Returns gpuUuid if it names a single unambiguous GPU (no comma) suitable for CUDA_VISIBLE_DEVICES pinning,
+     * else empty (preserve user's CUDA_VISIBLE_DEVICES / CUDA_DEVICE_ORDER verbatim). */
+    QString singlePinnedGpuUuid() const;
     bool operator==( const GpuExportIdentity &other ) const;
     bool operator!=( const GpuExportIdentity &other ) const { return !( *this == other ); }
 };
@@ -101,8 +116,8 @@ struct GpuExportProof
     static bool load( const QString &path, GpuExportProof *out, QString *error );
 
     /* Compare two output trees file by file (relative paths, raw bytes) into this proof's counters.
-     * Refuses any symlink, NTFS junction or reparse point at any ancestor or leaf in either tree.
-     * Preserves any pre-existing receipt/comparison error. Aborts promptly when cancelFlag becomes true. */
+     * Holds anchored root handles/fds for the duration, refusing any symlink, NTFS junction or reparse
+     * point at any ancestor or leaf. Preserves any pre-existing receipt/comparison error. */
     bool compareTrees( const QString &cpuRoot, const QString &gpuRoot, QString *error,
                        const std::atomic<bool> *cancelFlag = nullptr );
     /* Fold one --progress-json event of the CPU reference run ("done") into clips. */
@@ -120,22 +135,27 @@ bool isLinkOrReparsePoint( const QString &path );
  * NTFS junction, or reparse point (or cannot be stat'd safely). */
 bool hasLinkedAncestorOrSelf( const QString &path );
 /* Parse CUDA_VISIBLE_DEVICES: unset -> ok with empty selector (default GPU 0); set & valid -> ok with
- * first visible device token for `nvidia-smi -i <token>` and normalized selector string; set & empty/
- * "-1"/"NoDevFiles"/invalid -> false (fail closed). */
+ * first visible device token and normalized selector string; set & empty/"-1"/"NoDevFiles"/invalid -> false. */
 bool resolveCudaVisibleDevice( bool isSet, const QString &rawValue,
                                QString *firstDeviceOut, QString *normalizedSelectorOut );
-/* UUID, name and driver of the first GPU in
- * `nvidia-smi --query-gpu=uuid,name,driver_version --format=csv,noheader`. */
-bool parseNvidiaSmi( const QByteArray &output, QString *uuid, QString *name, QString *driver );
+/* Parse all rows of `nvidia-smi --query-gpu=index,pci.bus_id,uuid,name,driver_version --format=csv,noheader`. */
+bool parseNvidiaSmiDevices( const QByteArray &output, QList<GpuSmiDevice> *devicesOut );
+/* Resolve GPU identity fields (gpuUuid, gpuName, driverVersion, cudaVisibleDevices, cudaDeviceOrder)
+ * from the enumerated nvidia-smi device list and CUDA environment. Single GPU, explicit UUID, or
+ * CUDA_DEVICE_ORDER=PCI_BUS_ID resolves to a single pinnable UUID; multi-GPU FASTEST_FIRST binds all
+ * visible GPUs without silent device rerouting. */
+bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
+                                   bool cvdSet, const QString &cvdRaw,
+                                   const QString &deviceOrder,
+                                   GpuExportIdentity *idOut );
 /* The backend DLL a child export loads: MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL, else
  * igpu_recon_cuda.dll next to the executable (the loader's own order, llrawproc.c).
  * Relative override paths resolve against the executable's directory (matching BatchWorkerPool's child CWD). */
 QString reconDllPath( const QString &appPath );
 QString fileSha256( const QString &path );
-/* Query GPU UUID, name and driver via nvidia-smi (CREATE_NO_WINDOW on Windows), passing `-i <deviceSelector>`
- * when deviceSelector is non-empty. */
-bool queryNvidiaSmi( QString *gpuUuid, QString *gpuName, QString *driverVersion,
-                     const QString &deviceSelector = QString() );
+/* Query nvidia-smi (CREATE_NO_WINDOW on Windows) for all GPUs and resolve against CUDA_VISIBLE_DEVICES
+ * and CUDA_DEVICE_ORDER into idOut (gpuUuid, gpuName, driverVersion, cudaVisibleDevices, cudaDeviceOrder). */
+bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut );
 /* The identity of this machine and build (respecting CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER). */
 GpuExportIdentity currentIdentity( const QString &appPath );
 
