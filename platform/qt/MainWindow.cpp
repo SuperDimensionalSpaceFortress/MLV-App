@@ -42017,7 +42017,7 @@ void MainWindow::batchQueueAddClips( const QStringList &paths )
         clip.outputName = batch_job::expandNamingRule( job.namingRule, QFileInfo( path ).completeBaseName(),
                                                        m_pBatchManager->store().jobs().size() + 1, job.name ).trimmed();
         job.clips << clip;
-        if( !m_pBatchManager->addJob( job, frames, &error ) )
+        if( !m_pBatchManager->addJob( job, frames, &error, m_pBatchPanel->gpuExportChecked() ) )
         {
             problems << QStringLiteral( "%1: %2" ).arg( job.name, error );
             if( problems.size() == 1 && error.contains( QStringLiteral("parity") ) ) break; //same reason for every clip

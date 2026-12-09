@@ -149,6 +149,7 @@ bool BatchJobStore::load( QString *error )
         q.message = o.value( QStringLiteral("message") ).toString();
         /* sol r8b A3: a queue written before the flag existed still says a job wrote when it has frames done */
         q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0 || wasRunning;
+        q.gpuExport = o.value( QStringLiteral("gpuExport") ).toBool( false );
         readable.append( qMakePair( q, value ) );
     }
     QHash<QString, int> uses; /* r8 pass 8 A1: an id two entries share names one document, so neither is listed */
@@ -185,6 +186,7 @@ bool BatchJobStore::save( QString *error ) const
         o.insert( QStringLiteral("exitCode"), q.exitCode );
         o.insert( QStringLiteral("message"), q.message );
         o.insert( QStringLiteral("outputClaimed"), q.outputClaimed ); /* sol r8b A3 */
+        o.insert( QStringLiteral("gpuExport"), q.gpuExport );
         jobs.append( o );
     }
     for( const QJsonValue &kept : m_unreadable ) jobs.append( kept ); /* sol r6 A4 */
@@ -332,6 +334,7 @@ void BatchJobStore::resetRun( QueuedJob *job )
     job->rateStartFrames = 0;
     job->exitCode = -1;
     job->message.clear();
+    job->gpuFallbackReason.clear();
 }
 
 namespace {

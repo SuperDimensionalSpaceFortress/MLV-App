@@ -13,10 +13,17 @@
  *          cancel all
  *
  * Rendered-video jobs are refused until the receipt parity check (`MLVApp --receipt-parity`) has passed on
- * a real venue and someone turns them on (setting "batchQueue/renderedJobsAllowed"); CDNG jobs run now. */
+ * a real venue and someone turns them on (setting "batchQueue/renderedJobsAllowed"); CDNG jobs run now.
+ *
+ * GPU CDNG export (IN-APP-BATCH-GPU-EXPORT-GATE-1) is locked until this machine has proved it: Verify GPU
+ * export runs a queued CDNG job once on the CPU and once on the GPU and compares every output file byte for
+ * byte (GpuExportProof). Only a passing proof for this exact build, CUDA backend, GPU and driver unlocks
+ * it; a job that asked for the GPU while no valid proof exists runs on the CPU and says so. At most one GPU
+ * export job runs at a time. */
 
 #include "BatchJobStore.h"
 #include "BatchWorkerPool.h"
+#include "GpuExportProof.h"
 
 #include <QJsonObject>
 #include <QLockFile>
@@ -25,11 +32,14 @@
 
 #include <memory>
 
+class QThread;
+
 class BatchManager : public QObject
 {
     Q_OBJECT
 public:
     explicit BatchManager( const QString &storeDirectory, QObject *parent = nullptr );
+    ~BatchManager() override;
 
     /* The default store directory: <app data>/batch-queue. */
     static QString defaultStoreDirectory();
@@ -57,7 +67,7 @@ public:
 
     QString newJobId() { return m_store.newJobId(); }
     /* Validate, write the job file and queue the job. */
-    bool addJob( const BatchJob &job, qint64 estimatedFrames, QString *error );
+    bool addJob( const BatchJob &job, qint64 estimatedFrames, QString *error, bool gpuExport = false );
     void removeJob( const QString &id );
     void moveJob( const QString &id, int delta );
 
@@ -74,10 +84,31 @@ public:
     bool queueRunning() const { return m_queueRunning; }
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
 
+    /* GPU export gate (IN-APP-BATCH-GPU-EXPORT-GATE-1). */
+    QString gpuProofPath() const;
+    /* This machine's build/backend/GPU/driver, computed once per app run. */
+    const GpuExportIdentity &gpuIdentity();
+    /* Test hook: inject a fixed machine identity so unit tests exercise the gate without nvidia-smi. */
+    void setGpuIdentityForTest( const GpuExportIdentity &identity );
+    /* True only while the latest proof passed for exactly gpuIdentity(); *why says what is missing. */
+    bool gpuExportAllowed( QString *why = nullptr );
+    /* The latest proof (passed or not), if one was recorded. */
+    bool latestGpuProof( GpuExportProof *out );
+    /* Export the job once on the CPU and once on the GPU into a scratch folder, compare, record the proof.
+     * Needs the queue idle. */
+    bool verifyGpuExport( const QString &jobId, QString *error );
+    void cancelGpuVerification();
+    bool gpuVerificationRunning() const { return m_proofRun.active; }
+
+    static constexpr const char *kProofCpuId = "gpu-proof-cpu";
+    static constexpr const char *kProofGpuId = "gpu-proof-gpu";
+
 signals:
     void queueChanged();                 /* rows added, removed, moved, or queue state changed */
     void jobChanged( const QString &id ); /* one job's state or progress changed */
     void jobLog( const QString &id, const QString &line );
+    void gpuProofChanged();              /* a verification started, finished or was cancelled */
+    void gpuProofStatus( const QString &text );
     /* sol A4: queue.json could not be written; the change is live in this window but would not survive a
      * restart. */
     void persistFailed( const QString &error );
@@ -94,14 +125,30 @@ private slots:
 private:
     enum class StopIntent { None, Pause, Cancel };
 
+    struct ProofRun
+    {
+        bool active = false;
+        bool comparing = false;
+        QString base;
+        QString root;
+        QueuedJob cpuJob;
+        QueuedJob gpuJob;
+        GpuExportProof proof;
+        QThread *compareThread = nullptr;
+        GpuExportProof *compareWork = nullptr;
+    };
+
     void schedule();
     bool launch( QueuedJob *job );
+    void onProofStageFinished( const QString &id, int exitCode, bool stopped );
+    void compareProof();
+    void finishProof( bool record );
     bool persist( QString *error = nullptr );
     /* r4 B1: save queue.json without emitting persistFailed; *message gets the warning text on failure. A change
      * whose save fails is undone first and only then announced, so no listener sees tentative state. */
     bool trySave( QString *message );
     bool refuseIfReadOnly( QString *error ) const;
-    bool addJobChecked( const BatchJob &job, qint64 estimatedFrames, QString *error );
+    bool addJobChecked( const BatchJob &job, qint64 estimatedFrames, QString *error, bool gpuExport );
     /* sol A2: the output name of `job` that another queued job already writes into the same destination, or
      * empty; *otherJobName names that job. atLaunch: compare with the jobs queued before it, and with any later
      * job that has already claimed its output (sol r6 A2: queue order is not proof of who wrote first). */
@@ -128,6 +175,10 @@ private:
     bool m_queueRunning = false;
     QHash<QString, StopIntent> m_stopIntent;
     QHash<QString, QString> m_lastLog;
+    GpuExportIdentity m_identity;
+    bool m_identityKnown = false;
+    bool m_identityOverriddenForTest = false;
+    ProofRun m_proofRun;
 };
 
 #endif // BATCHMANAGER_H

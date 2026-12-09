@@ -61,9 +61,21 @@ static int run_pipeline_match_helper()
  * (--batch --job ... --progress-json) with MLVAPP_TEST_BATCH_SLEEPER set, and only sleeps. */
 static int run_batch_sleeper()
 {
+    const QByteArray mode = qgetenv("MLVAPP_TEST_BATCH_SLEEPER");
+    if (mode == "env_exit" || mode == "env_hold") {
+        const QByteArray gpu = qgetenv("MLVAPP_GPU_EXPORT");
+        const QByteArray trusted = qgetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+        std::cout << "{\"event\":\"test_env\",\"gpuExport\":\"" << gpu.toStdString()
+                  << "\",\"gpuTrusted\":\"" << trusted.toStdString() << "\"}" << std::endl;
+        if (mode == "env_exit") {
+            return 0;
+        }
+        QThread::sleep(120);
+        return 0;
+    }
     /* r6 (adversary b5b3d699 A3): "tree" stands for a rendered export. This child starts its own child (the encoder),
      * says its pid as a progress event, and sleeps; the encoder only sleeps. */
-    if (qgetenv("MLVAPP_TEST_BATCH_SLEEPER") == "tree") {
+    if (mode == "tree") {
         qputenv("MLVAPP_TEST_BATCH_SLEEPER", "1");
         QProcess *encoder = new QProcess;
         encoder->start(QString::fromLocal8Bit(qgetenv("MLVAPP_TEST_BATCH_EXE")), QStringList() << QStringLiteral("--batch"));

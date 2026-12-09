@@ -29,19 +29,28 @@ public:
     void setMaxConcurrent( int n ) { m_maxConcurrent = n < 1 ? 1 : n; }
     int maxConcurrent() const { return m_maxConcurrent; }
     int runningCount() const { return m_children.size(); }
+    int runningGpuCount() const;
+    bool hasRunningGpuJob() const { return runningGpuCount() > 0; }
     bool hasFreeSlot() const { return m_children.size() < m_maxConcurrent; }
     bool isRunning( const QString &jobId ) const { return m_children.contains( jobId ); }
+    bool isRunningGpu( const QString &jobId ) const;
 
     /* The child arguments for a job file (public for tests and for the log). */
     static QStringList childArguments( const QString &jobFile );
-    /* INAPP-BATCH-SPLIT-C-GUI-1: the child's environment is this process's, whole and unchanged, so the switches the
-     * CLI reads from its environment (MLVAPP_GPU_EXPORT, MLVAPP_GPU_EXPORT_TRUSTED, MLVAPP_CDNG_EXPORT_ASYNC_WRITER,
-     * ...) reach an in-app job exactly as they reach a typed `MLVApp --batch` run. No eligibility rule of its own. */
-    static QProcessEnvironment childEnvironment();
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: the child's environment. gpuExport sets MLVAPP_GPU_EXPORT=1 and
+     * MLVAPP_GPU_EXPORT_TRUSTED=1; without it both are removed, so a CPU job (and a GPU proof's CPU reference)
+     * never inherits them from the shell that started the app. Other CLI switches (such as
+     * MLVAPP_CDNG_EXPORT_ASYNC_WRITER) pass through unchanged. */
+    static QProcessEnvironment childEnvironment( const QProcessEnvironment &base, bool gpuExport );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
-     * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started. */
-    bool start( const QString &jobId, const QString &jobFile, QString *error );
+     * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
+     * IN-APP-BATCH-GPU-EXPORT-GATE-1: at most one GPU child runs at a time. */
+    bool start( const QString &jobId, const QString &jobFile, QString *error )
+    {
+        return start( jobId, jobFile, false, error );
+    }
+    bool start( const QString &jobId, const QString &jobFile, bool gpuExport, QString *error );
     /* Kill the job's child and everything it started. jobFinished follows with stopped = true once all of it is gone
      * (r6, adversary b5b3d699 A3); until then the job still holds its slot. */
     void stop( const QString &jobId );
@@ -60,6 +69,7 @@ private:
         QByteArray stdoutBuffer;
         QByteArray stderrBuffer;
         bool stopping = false;
+        bool gpuExport = false;
         /* r6 (adversary b5b3d699 A3): the child and everything it started (a rendered export's encoder). Windows: a job
          * object (HANDLE) of its own, kill-on-close. Elsewhere: the process group the child leads (its pid). */
         void *job = nullptr;

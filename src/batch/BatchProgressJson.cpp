@@ -135,6 +135,7 @@ static const QRegularExpression *recordGrammar( const QString &tag )
     static const QHash<QString, QRegularExpression> grammar = {
         { QStringLiteral("FILE"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+)$"), dot ) },
         { QStringLiteral("DONE"), QRegularExpression( QStringLiteral("^(.+) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$"), dot ) },
+        { QStringLiteral("GPU_EXPORT"), QRegularExpression( QStringLiteral("^(.+) gpuFrames=(\\S+) frames=(\\S+)$"), dot ) },
         { QStringLiteral("FRAME"), QRegularExpression( QStringLiteral("^(.+) (\\S+/\\S+)$"), dot ) },
         { QStringLiteral("RENDER_PROGRESS"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) elapsed=(\\S+)$"), dot ) },
         /* r5 (fable r4 B1): partial_removed is the partial file's path, <output dir>/<clip>.mlvapp-partial.<ext>
@@ -315,8 +316,9 @@ static void addKeyValues( QJsonObject *o, const QString &rest, const QString &ta
  * tag whose record has a fixed tail, everything before that tail, whole; else the text before the first key. */
 static QString clipOf( const QString &tag, const QString &rest, bool restStartsWithClip, QString *afterOut )
 {
-    static const QStringList fixedTail = { QStringLiteral("FILE"), QStringLiteral("DONE"), QStringLiteral("RENDER_PROGRESS"),
-                                           QStringLiteral("RENDER_CANCELLED"), QStringLiteral("RENDER_VERIFIED") };
+    static const QStringList fixedTail = { QStringLiteral("FILE"), QStringLiteral("DONE"), QStringLiteral("GPU_EXPORT"),
+                                           QStringLiteral("RENDER_PROGRESS"), QStringLiteral("RENDER_CANCELLED"),
+                                           QStringLiteral("RENDER_VERIFIED") };
     if( !restStartsWithClip && fixedTail.contains( tag ) )
     {
         const QRegularExpressionMatch m = recordGrammar( tag )->match( rest );
@@ -532,6 +534,12 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         {
             o.insert( QStringLiteral("error"), failRest.startsWith( QStringLiteral("error=") ) ? failRest.mid( 6 ) : failRest );
         }
+    }
+    else if( tag == QStringLiteral("GPU_EXPORT") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("gpu") );
+        o.insert( QStringLiteral("clip"), clip );
+        addKeyValues( &o, afterClip );
     }
     else if( tag == QStringLiteral("COMPLETE") )
     {

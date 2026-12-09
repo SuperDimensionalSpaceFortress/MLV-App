@@ -39,8 +39,12 @@ struct QueuedJob
      * started, or it was read back with frames done). Persisted, and kept through resume, retry and reorder, so
      * the job stays the owner of that output name until it is removed. */
     bool outputClaimed = false;
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: asked for GPU export. It is used only while a GPU export proof is valid
+     * for this machine (BatchManager::gpuExportAllowed); otherwise the job runs on the CPU. */
+    bool gpuExport = false;
 
-    /* Run-local (not persisted): per-clip counts and the rate window of the current child. */
+    /* Run-local (not persisted): per-clip counts, the rate window, and any CPU fallback reason of the current child. */
+    QString gpuFallbackReason;
     QMap<QString, qint64> clipDone;
     QMap<QString, qint64> clipTotal;
     int clipOccurrence = 0; /* sol r4b A7: FILE events seen in this run; keys clipDone/clipTotal */

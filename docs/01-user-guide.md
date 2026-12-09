@@ -1248,13 +1248,27 @@ never takes the window down.
   stays, with its receipt. Two jobs that would write the same output into one folder
   are refused (a relative destination means the folder next to
   MLVApp).
-- **GPU**: each job's process gets MLV App's own environment, so the
-  CLI's GPU switches apply unchanged. Start MLV App with
-  `MLVAPP_GPU_EXPORT=1` (plus `MLVAPP_GPU_EXPORT_TRUSTED=1` where you
-  use it with the CLI) and the queue exports CinemaDNG the way
-  `MLVApp --batch` does with those variables (Dual ISO clips reconstruct
-  on the GPU when they are eligible). The panel has no GPU switch of its
-  own.
+- **Use GPU for Dual ISO (CUDA)** runs the Dual ISO reconstruction of a
+  CinemaDNG job on an NVIDIA GPU instead of the CPU. Other clips are
+  not affected. The option stays locked until **Verify GPU export** has
+  proved, on this machine, that the GPU writes the same files as the
+  CPU:
+  1. Pause the queue, select a CinemaDNG job with a Dual ISO clip, and
+     press **Verify GPU export**.
+  2. The job is exported twice, once on the CPU and once on the GPU,
+     into a scratch folder (`.mlvapp-gpu-proof`) under its destination.
+     Every file is then compared byte for byte, and the scratch folder
+     is deleted.
+  3. The option unlocks only if every file is identical and the GPU
+     really produced frames.
+
+  The proof holds only for the MLV App build, CUDA backend
+  (`igpu_recon_cuda.dll`), GPU model and driver version that produced
+  it. If any of them changes, the option locks again until you verify
+  again. A failed verification also locks it. A job queued with the GPU
+  while no valid proof exists runs on the CPU, and its row says why. At
+  most one GPU job runs at a time. The proof covers the clips it was run
+  on, so verify with the kind of footage you export.
 - **Rendered video** presets (ProRes, H.264) stay greyed out until the
   receipt parity check (`MLVApp --receipt-parity`) has passed on a real
   machine. Until then, use **File → Export** for rendered video. The

@@ -16,6 +16,7 @@
 #include <QStringList>
 
 class BatchManager;
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -34,6 +35,8 @@ public:
     /* A job carrying the current preset, destination and naming rule, without clips or id.
      * False with *error when no destination is set. */
     bool jobTemplate( BatchJob *job, QString *error ) const;
+    /* "Use GPU" is ticked and unlocked (a valid GPU export proof exists for this machine). */
+    bool gpuExportChecked() const;
 
     static QString formatDuration( qint64 ms );
 
@@ -52,6 +55,8 @@ private slots:
     void updateButtons();
     void browseDestination();
     void saveChoices();
+    void updateGpuGate();
+    void verifyGpuExport();
 
 private:
     struct Preset
@@ -85,6 +90,9 @@ private:
     QPushButton *m_pauseQueue;
     QPushButton *m_cancelAll;
     QPushButton *m_clearFinished;
+    QCheckBox *m_gpu;
+    QPushButton *m_verifyGpu;
+    QLabel *m_gpuStatus;
     QHash<QString, QTreeWidgetItem *> m_rows;
 };
 

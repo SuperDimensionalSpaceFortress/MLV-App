@@ -326,6 +326,7 @@ SOURCES += \
     ../../src/batch/BatchLogger.cpp \
     ../../src/batch/BatchProgressJson.cpp \
     BatchJobStore.cpp \
+    GpuExportProof.cpp \
     BatchWorkerPool.cpp \
     BatchManager.cpp \
     BatchPanel.cpp \
@@ -622,6 +623,7 @@ HEADERS += MainWindow.h \
     ../../src/batch/ReceiptGradeApplier.h \
     ../../src/batch/ReceiptGradeMapping.h \
     BatchJobStore.h \
+    GpuExportProof.h \
     BatchWorkerPool.h \
     BatchManager.h \
     BatchPanel.h \
