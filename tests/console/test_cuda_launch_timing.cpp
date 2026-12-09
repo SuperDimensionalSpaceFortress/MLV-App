@@ -909,31 +909,46 @@ TEST(CudaLaunchTiming, DeviceSpansSitOnTheirOwnStreamAfterTheExistingWaits)
 
 TEST(CudaLaunchTiming, ReconAndAmazeLiveHandoffUseNonBlockingStreamsWithNoStreamZeroOps)
 {
-    // CUDA-RECON-AMAZE-KERNEL-OVERLAP-1: both recon and AMaZE live GL handoffs run on dedicated
-    // cudaStreamNonBlocking streams with zero legacy stream-0 operations on the per-frame path.
+    // CUDA-RECON-AMAZE-KERNEL-OVERLAP-1 (r2): both recon and AMaZE live GL handoffs run on
+    // dedicated cudaStreamNonBlocking streams with zero legacy stream-0 operations on the
+    // per-frame path, per-instance by-value ReconConstants (no global __constant__ mutation),
+    // and stream drain on every success and error exit.
     const QString recon = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_recon_cuda.cu"));
     const QString amaze = readRepoFile(QStringLiteral("tools/gpu/backend/igpu_amaze_debayer_cuda.cu"));
 
-    // Recon creates recon_stream (cudaStreamNonBlocking) and pinned ReconConstants storage.
+    // Recon creates recon_stream (cudaStreamNonBlocking) and holds per-instance ReconConstants by
+    // value with zero mutable module-global __constant__ symbol or cudaMemcpyToSymbol*.
     const QString reconCreate = functionBody(recon, QStringLiteral("igpu_recon_backend* igpu_recon_create("));
     ASSERT_TRUE(reconCreate.contains(QStringLiteral(
         "cudaStreamCreateWithPriority(&b->recon_stream, cudaStreamNonBlocking, greatest_prio)")));
     ASSERT_TRUE(reconCreate.contains(QStringLiteral(
         "cudaStreamCreateWithFlags(&b->recon_stream, cudaStreamNonBlocking)")));
-    ASSERT_TRUE(reconCreate.contains(QStringLiteral(
-        "cudaMallocHost((void**)&b->h_const_pinned, sizeof(ReconConstants))")));
+    ASSERT_TRUE(recon.contains(QStringLiteral("ReconConstants h_const;")));
+    ASSERT_FALSE(recon.contains(QStringLiteral("__constant__ ReconConstants")));
+    ASSERT_FALSE(recon.contains(QStringLiteral("h_const_pinned")));
+    ASSERT_FALSE(recon.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpyToSymbol(Async)?\\s*\\("))));
 
-    // Recon run_internal has zero stream-0 ops: async constants/memsets/memcpys/events and all
-    // kernel launches execute on b->recon_stream.
+    // Recon run_internal has zero stream-0 ops: async memsets/memcpys/events, all kernel launches
+    // execute on b->recon_stream, and ReconStreamDrainGuard drains on error exits.
     const QString reconRun = functionBody(recon, QStringLiteral("static int igpu_recon_run_internal("));
-    ASSERT_TRUE(reconRun.contains(QStringLiteral("cudaMemcpyToSymbolAsync(d_const,")));
-    ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpyToSymbol\\s*\\("))));
+    ASSERT_TRUE(reconRun.contains(QStringLiteral("const ReconConstants rc = b->h_const;")));
+    ASSERT_TRUE(reconRun.contains(QStringLiteral("ReconStreamDrainGuard drain_guard(b->recon_stream, \"run:error_drain_sync\");")));
+    ASSERT_TRUE(reconRun.contains(QStringLiteral("drain_guard.arm();")));
+    ASSERT_TRUE(reconRun.contains(QStringLiteral("drain_guard.disarm();")));
     ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaMemset\\s*\\("))));
     ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpy\\s*\\("))));
     ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaEventRecord\\s*\\([^,]+,\\s*0\\s*\\)"))));
     ASSERT_FALSE(reconRun.contains(QRegularExpression(QStringLiteral("\\bcudaStreamSynchronize\\s*\\(\\s*0\\s*\\)"))));
     ASSERT_TRUE(reconRun.count(QStringLiteral("<<<")) >= 25);
     ASSERT_EQ(reconRun.count(QStringLiteral("<<<")), reconRun.count(QStringLiteral(",b->recon_stream>>>")));
+
+    // Recon set_luts and set_amaze_frame drain b->recon_stream on both success and partial failure.
+    const QString reconSetLuts = functionBody(recon, QStringLiteral("int igpu_recon_set_luts("));
+    ASSERT_TRUE(reconSetLuts.contains(QStringLiteral("ReconStreamDrainGuard drain_guard(b->recon_stream, \"set_luts:drain_sync\");")));
+    ASSERT_TRUE(reconSetLuts.contains(QStringLiteral("IGPU_LT_SYNC_CALL(\"set_luts:sync\", cudaStreamSynchronize(b->recon_stream))")));
+    const QString reconSetAmaze = functionBody(recon, QStringLiteral("int igpu_recon_set_amaze_frame("));
+    ASSERT_TRUE(reconSetAmaze.contains(QStringLiteral("ReconStreamDrainGuard drain_guard(b->recon_stream, \"set_amaze_frame:drain_sync\");")));
+    ASSERT_TRUE(reconSetAmaze.contains(QStringLiteral("IGPU_LT_SYNC_CALL(\"set_amaze_frame:sync\", cudaStreamSynchronize(b->recon_stream))")));
 
     // Recon retain_last_device_output copies and syncs on b->recon_stream (zero stream-0 ops).
     const QString reconRetain = functionBody(recon, QStringLiteral("int igpu_recon_retain_last_device_output("));
@@ -950,7 +965,9 @@ TEST(CudaLaunchTiming, ReconAndAmazeLiveHandoffUseNonBlockingStreamsWithNoStream
     ASSERT_TRUE(reconGlCopy.contains(QStringLiteral("cudaGraphicsUnmapResources(1, &resource, b->recon_stream)")));
 
     // AMaZE creates liveGlHandoffStream (cudaStreamNonBlocking), uses cudaMemcpy2DToArrayAsync in
-    // copy_rgba16_to_gl_rgba16_texture, and has zero stream-0 waits/records/syncs in the offload copy.
+    // copy_rgba16_to_gl_rgba16_texture, registers GL resource before launching pack in
+    // copy_rgb16_to_gl_rgba16_texture_post_wb_undo (draining stream on error), and has zero
+    // stream-0 waits/records/syncs in the offload copy.
     const QString amazeEnsure = functionBody(amaze, QStringLiteral("void ensure_live_compute_buffers("));
     ASSERT_TRUE(amazeEnsure.contains(QStringLiteral(
         "cudaStreamCreateWithPriority(&backend->liveGlHandoffStream, cudaStreamNonBlocking, greatestPrio)")));
@@ -960,6 +977,12 @@ TEST(CudaLaunchTiming, ReconAndAmazeLiveHandoffUseNonBlockingStreamsWithNoStream
     const QString amazeDirectCopy = functionBody(amaze, QStringLiteral("int copy_rgba16_to_gl_rgba16_texture("));
     ASSERT_TRUE(amazeDirectCopy.contains(QStringLiteral("cudaMemcpy2DToArrayAsync(")));
     ASSERT_FALSE(amazeDirectCopy.contains(QRegularExpression(QStringLiteral("\\bcudaMemcpy2DToArray\\s*\\("))));
+
+    const QString amazePostWbCopy = functionBody(amaze, QStringLiteral("int copy_rgb16_to_gl_rgba16_texture_post_wb_undo("));
+    const int regPos = amazePostWbCopy.indexOf(QStringLiteral("cudaGraphicsGLRegisterImage(&resource,"));
+    const int packPos = amazePostWbCopy.indexOf(QStringLiteral("launch_pack_rgb16_to_rgba16_post_wb_undo("));
+    ASSERT_TRUE(regPos >= 0 && packPos > regPos);
+    ASSERT_TRUE(amazePostWbCopy.contains(QStringLiteral("drainPackIfLaunched();")));
 
     const QString amazeSlotCopy = functionBody(amaze, QStringLiteral("extern \"C\" int igpu_amaze_debayer_copy_device_slot_to_gl_texture("));
     ASSERT_TRUE(amazeSlotCopy.contains(QStringLiteral("cudaStream_t handoffStream = backend->liveGlHandoffStream;")));
