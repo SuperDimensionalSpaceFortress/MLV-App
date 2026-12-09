@@ -3,6 +3,8 @@
 
 #include <deque>
 #include <memory>
+#include <new>
+#include <system_error>
 
 #include "ThreadPool.h"
 #include "avir.h"
@@ -11,14 +13,16 @@ using thread_pool_base = ThreadPool;
 class avir_scale_thread_pool : public avir::CImageResizerThreadPool, public thread_pool_base
 {
 public:
-    explicit avir_scale_thread_pool(size_t threadCount = 0)
-        : thread_pool_base(threadCount)
+    explicit avir_scale_thread_pool(size_t workerCount = 0)
+        : thread_pool_base(workerCount)
     {
     }
 
+    /* avir::CImageResizer counts the calling thread as workload 0 and enqueues
+     * the remaining (getSuggestedWorkloadCount() - 1) workloads onto the pool. */
     virtual int getSuggestedWorkloadCount() const override
     {
-        return static_cast<int>(thread_pool_base::size());
+        return static_cast<int>(thread_pool_base::size()) + 1;
     }
 
     virtual void addWorkload(CWorkload *const workload) override
@@ -50,8 +54,11 @@ private:
 /* Budget-respecting AVIR thread pool holder for playback prep.
  * - requestedThreads <= 1: releases any pool and returns nullptr so AVIR runs
  *   synchronously on the calling prep thread (zero extra worker threads).
- * - requestedThreads > 1: lazily allocates (or resizes) an avir_scale_thread_pool
- *   with exact worker count = requestedThreads so recon + prep <= logicalCpus. */
+ * - requestedThreads >= 2: allocates (requestedThreads - 1) background workers
+ *   so 1 calling thread + (requestedThreads - 1) workers == requestedThreads
+ *   strictly (getSuggestedWorkloadCount() == requestedThreads).
+ * - Resets any existing pool before spawning its replacement, and falls back to
+ *   nullptr on thread-creation/allocation exhaustion instead of terminating. */
 struct PlaybackPrepAvirPool
 {
     std::unique_ptr<avir_scale_thread_pool> pool;
@@ -63,10 +70,24 @@ struct PlaybackPrepAvirPool
             pool.reset();
             return nullptr;
         }
-        const size_t desired = static_cast<size_t>(requestedThreads);
-        if (!pool || pool->size() != desired)
+        const size_t desiredWorkers = static_cast<size_t>(requestedThreads - 1);
+        if (!pool || pool->size() != desiredWorkers)
         {
-            pool.reset(new avir_scale_thread_pool(desired));
+            pool.reset();
+            try
+            {
+                pool.reset(new avir_scale_thread_pool(desiredWorkers));
+            }
+            catch (const std::system_error &)
+            {
+                pool.reset();
+                return nullptr;
+            }
+            catch (const std::bad_alloc &)
+            {
+                pool.reset();
+                return nullptr;
+            }
         }
         return pool.get();
     }

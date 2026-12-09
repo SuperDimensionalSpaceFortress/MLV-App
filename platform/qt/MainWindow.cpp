@@ -5501,18 +5501,11 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             std::vector<uint8_t> packed(
                 static_cast<size_t>(hqTargetWidth) * static_cast<size_t>(hqTargetHeight) * 3u );
             const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
-            std::unique_ptr<avir_scale_thread_pool> frameScalingPool;
+            PlaybackPrepAvirPool frameScalingPool;
             avir::CImageResizerVars vars;
-            if( threadState && prepTier1 )
-            {
-                vars.ThreadPool = threadState->scalingPool( avirThreads );
-            }
-            else if( avirThreads > 1 )
-            {
-                frameScalingPool.reset(
-                    new avir_scale_thread_pool( static_cast<size_t>( avirThreads ) ) );
-                vars.ThreadPool = frameScalingPool.get();
-            }
+            vars.ThreadPool = ( threadState && prepTier1 )
+                ? threadState->scalingPool( avirThreads )
+                : frameScalingPool.acquire( avirThreads );
             avir::CImageResizerParamsUltra roptions;
             avir::CImageResizer<> image_resizer( 8, 0, roptions );
             image_resizer.resizeImage( rgb8DisplaySource,
@@ -5583,18 +5576,11 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         {
             downscaleBranch = "stretch_avir";
             const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
-            std::unique_ptr<avir_scale_thread_pool> frameScalingPool;
+            PlaybackPrepAvirPool frameScalingPool;
             avir::CImageResizerVars vars;
-            if( threadState && prepTier1 )
-            {
-                vars.ThreadPool = threadState->scalingPool( avirThreads );
-            }
-            else if( avirThreads > 1 )
-            {
-                frameScalingPool.reset(
-                    new avir_scale_thread_pool( static_cast<size_t>( avirThreads ) ) );
-                vars.ThreadPool = frameScalingPool.get();
-            }
+            vars.ThreadPool = ( threadState && prepTier1 )
+                ? threadState->scalingPool( avirThreads )
+                : frameScalingPool.acquire( avirThreads );
             avir::CImageResizerParamsUltra roptions;
             avir::CImageResizer<> image_resizer( 8, 0, roptions );
             std::vector<uint8_t> &backing = takeDisplayImageBacking();

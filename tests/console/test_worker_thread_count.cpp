@@ -393,17 +393,18 @@ TEST(WorkerThreadCount, PlaybackPrepAvirPoolMatchesPrepThreadBudget)
     ASSERT_TRUE(holder.acquire(1) == nullptr);
     ASSERT_TRUE(!holder.pool);
 
-    /* Multi-threaded budget (> 1): exact worker count and reuse on unchanged budget. */
+    /* Multi-threaded budget (N >= 2): AVIR counts the calling thread as workload 0,
+     * so pool spawns strictly N - 1 background workers and reports N workloads total. */
     avir_scale_thread_pool * pool3 = holder.acquire(3);
     ASSERT_TRUE(pool3 != nullptr);
-    ASSERT_EQ(3u, pool3->size());
+    ASSERT_EQ(2u, pool3->size());
     ASSERT_EQ(3, pool3->getSuggestedWorkloadCount());
     ASSERT_TRUE(holder.acquire(3) == pool3);
 
-    /* Budget change rebuilds to the new exact worker count; dropping to 1 releases it. */
+    /* Budget change replaces with exact (N - 1) workers; dropping to 1 releases it. */
     avir_scale_thread_pool * pool2 = holder.acquire(2);
     ASSERT_TRUE(pool2 != nullptr);
-    ASSERT_EQ(2u, pool2->size());
+    ASSERT_EQ(1u, pool2->size());
     ASSERT_EQ(2, pool2->getSuggestedWorkloadCount());
     ASSERT_TRUE(holder.acquire(1) == nullptr);
     ASSERT_TRUE(!holder.pool);
@@ -434,7 +435,7 @@ TEST(WorkerThreadCount, PlaybackPrepAvirPoolMatchesPrepThreadBudget)
         ASSERT_TRUE(reconBudget + prepBudget <= cpus);
         avir_scale_thread_pool * livePool = holder.acquire(prepBudget);
         ASSERT_TRUE(livePool != nullptr);
-        ASSERT_EQ(static_cast<size_t>(prepBudget), livePool->size());
+        ASSERT_EQ(static_cast<size_t>(prepBudget - 1), livePool->size());
         ASSERT_EQ(prepBudget, livePool->getSuggestedWorkloadCount());
     }
 }
