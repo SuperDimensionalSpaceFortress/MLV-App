@@ -1603,6 +1603,10 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         return fail(QStringLiteral("GPU playback recon AMaZE texture-present Bayer input is incomplete"));
     }
     if ( handoffMode ) handoffMode->clear();
+    if ( gpuAmazeDebayerInlineDrainBroken() )
+    {
+        return fail(QStringLiteral("GPU playback recon AMaZE inline drain quarantine active; falling back to CPU"));
+    }
 
     QElapsedTimer wallTimer;
     wallTimer.start();
@@ -1719,6 +1723,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
     QString directFailureReason;
     bool reconOk = false;
     bool amazeOk = false;
+    bool directAmazeDrainBroken = false;
 
     {
         llrpGpuPlaybackReconTiming_t directReconTiming;
@@ -1775,7 +1780,8 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
                     &directAmazeRenderer,
                     &directAmazeTiming,
                     reducedHnyquist,
-                    &directAmazeRoute);
+                    &directAmazeRoute,
+                    &directAmazeDrainBroken);
             const double directAmazeWallMs = elapsedMs() - directAmazeStartMs;
             if ( directAmazeOk )
             {
@@ -1831,7 +1837,8 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         }
     }
 
-    if ( !reconOk || !amazeOk )
+    const bool drainBroken = directAmazeDrainBroken || gpuAmazeDebayerInlineDrainBroken();
+    if ( !drainBroken && ( !reconOk || !amazeOk ) )
     {
         setupTiming.amaze_route = "none";
         const double reconStartMs = elapsedMs();
@@ -1869,7 +1876,16 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
             amazeReason = directFailureReason;
         }
     }
+    else if ( drainBroken && ( !reconOk || !amazeOk ) )
+    {
+        setupTiming.amaze_route = "none";
+        if ( !directFailureReason.isEmpty() && amazeReason.isEmpty() )
+        {
+            amazeReason = directFailureReason;
+        }
+    }
     const bool ok = reconOk && amazeOk;
+    const bool anyDrainBroken = drainBroken || gpuAmazeDebayerInlineDrainBroken();
     // HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1 (adversary A1): the AMaZE-only parts, as
     // GpuDisplayWindow records them, so the viewport path's split is not zero
     if ( amazeTiming.available )
@@ -1882,6 +1898,16 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         *timing = llrpGpuPlaybackReconCombineTiming(
             &reconTiming, amazeTiming.available, amazeTiming.uploadMs,
             amazeTiming.kernelMs, amazeTiming.downloadMs, amazeTiming.totalMs);
+    }
+    if ( !ok && anyDrainBroken )
+    {
+        m_pendingTextureFromGpuAmaze = false;
+        m_pendingTextureFromGpuRecon = false;
+        m_pendingTextureIsBayer16 = false;
+        if ( madeCurrent ) doneCurrent();
+        return fail(amazeReason.isEmpty()
+            ? QStringLiteral("GPU playback recon AMaZE inline drain quarantine active; falling back to CPU")
+            : amazeReason);
     }
     if ( !ok )
     {
@@ -2162,19 +2188,23 @@ void GpuDisplayViewport::ensureProgram()
 
 void GpuDisplayViewport::destroyTexture()
 {
-    if ( m_texture || m_gpuReconSourceTexture )
+    const bool drainQuarantined =
+        gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
+    if ( !drainQuarantined && ( m_texture || m_gpuReconSourceTexture ) )
     {
         gpuAmazeDebayerResetR16TextureBackendResources();
         llrpGpuPlaybackReconResetGlTextureResources();
     }
+    const bool textureDeleteQuarantined =
+        drainQuarantined || gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     if ( m_texture )
     {
-        delete m_texture;
+        if ( !textureDeleteQuarantined ) delete m_texture;
         m_texture = nullptr;
     }
     if ( m_gpuReconSourceTexture )
     {
-        delete m_gpuReconSourceTexture;
+        if ( !textureDeleteQuarantined ) delete m_gpuReconSourceTexture;
         m_gpuReconSourceTexture = nullptr;
     }
     m_gpuReconSourceTextureCurrent = false;

@@ -110,12 +110,19 @@ struct igpu_amaze_debayer_backend
     DeviceBuffers liveDeviceBuffers;
     std::vector<DeviceBuffers> liveTileDeviceBuffers;
     std::vector<cudaStream_t> liveTileStreams;
+    /* Dedicated high-priority non-blocking stream for live CUDA-GL handoffs
+     * (CUDA-RECON-AMAZE-KERNEL-OVERLAP-1) so GL copies never serialize on
+     * legacy stream 0 against recon or other tile streams. */
+    cudaStream_t liveGlHandoffStream = nullptr;
     CachedGlImageResource liveInputR16Resource;
     CachedGlImageResource liveOutputRgba16Resource;
     std::size_t livePixelCount = 0;
     int liveWidth = 0;
     int liveHeight = 0;
     bool liveDeviceBuffersAllocated = false;
+    /* Quarantine flag set when an inline error-path stream drain fails so live
+     * buffers are never reused or freed while tile/handoff work may still run. */
+    bool liveInlineDrainBroken = false;
     /* Split live-playback offload state (ABI v2, CUDA-DUALISO-1457-60P-FULLRES-GAP-1). */
     uint16_t * liveSlotRgba16[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
     cudaStream_t liveSlotStream[IGPU_AMAZE_OFFLOAD_SLOTS] = {};
@@ -961,6 +968,10 @@ cudaError_t drain_broken_launch_fence_slot(igpu_amaze_debayer_backend * backend,
 void sync_live_offload_slots_before_realloc(igpu_amaze_debayer_backend * backend)
 {
     if (!backend) return;
+    if (backend->liveInlineDrainBroken)
+    {
+        throw CudaStageProbeError("live inline drain fence broken before realloc");
+    }
     for (int slot = 0; slot < IGPU_AMAZE_OFFLOAD_SLOTS; ++slot)
     {
         if (backend->liveSlotLaunchFenceBroken[slot])
@@ -984,9 +995,11 @@ void sync_live_offload_slots_before_realloc(igpu_amaze_debayer_backend * backend
         }
         if (backend->liveSlotCopyFenceBroken[slot])
         {
+            const cudaStream_t copyStream =
+                backend->liveGlHandoffStream ? backend->liveGlHandoffStream : static_cast<cudaStream_t>(0);
             const cudaError_t rc = IGPU_LT_SYNC_CALL(
                 "offload:realloc_broken_copy_wait",
-                cudaStreamSynchronize(0));
+                cudaStreamSynchronize(copyStream));
             if (rc != cudaSuccess)
             {
                 IGPU_CUDA_ERROR_NOTE(rc, "offload:realloc_broken_copy_wait");
@@ -1081,9 +1094,23 @@ void free_live_offload_slots(igpu_amaze_debayer_backend * backend)
     backend->liveTileJoinEvents.clear();
 }
 
+bool live_buffers_quarantined(const igpu_amaze_debayer_backend * backend)
+{
+    if (!backend) return false;
+    if (backend->liveInlineDrainBroken) return true;
+    for (int slot = 0; slot < IGPU_AMAZE_OFFLOAD_SLOTS; ++slot)
+    {
+        if (backend->liveSlotCopyFenceBroken[slot] || backend->liveSlotLaunchFenceBroken[slot])
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void free_live_compute_buffers(igpu_amaze_debayer_backend * backend)
 {
-    if (!backend) return;
+    if (!backend || live_buffers_quarantined(backend)) return;
     free_live_offload_slots(backend);
     cudaFree(backend->liveReconBayer16);
     cudaFree(backend->liveRawFloat);
@@ -1110,6 +1137,11 @@ void free_live_compute_buffers(igpu_amaze_debayer_backend * backend)
         }
     }
     backend->liveTileStreams.clear();
+    if (backend->liveGlHandoffStream)
+    {
+        cudaStreamDestroy(backend->liveGlHandoffStream);
+        backend->liveGlHandoffStream = nullptr;
+    }
     backend->liveDeviceBuffersAllocated = false;
     backend->livePixelCount = 0;
     backend->liveWidth = 0;
@@ -1118,7 +1150,7 @@ void free_live_compute_buffers(igpu_amaze_debayer_backend * backend)
 
 void free_live_texture_buffers(igpu_amaze_debayer_backend * backend)
 {
-    if (!backend) return;
+    if (!backend || live_buffers_quarantined(backend)) return;
     reset_live_gl_resources(backend);
     free_live_compute_buffers(backend);
 }
@@ -1144,7 +1176,8 @@ void ensure_live_compute_buffers(igpu_amaze_debayer_backend * backend,
         && backend->livePixelCount == pixelCount
         && backend->liveWidth == width
         && backend->liveHeight == height
-        && backend->liveTileStreams.size() == static_cast<std::size_t>(streamCount))
+        && backend->liveTileStreams.size() == static_cast<std::size_t>(streamCount)
+        && backend->liveGlHandoffStream)
     {
         return;
     }
@@ -1168,6 +1201,17 @@ void ensure_live_compute_buffers(igpu_amaze_debayer_backend * backend,
                 &backend->liveTileStreams[static_cast<std::size_t>(index)],
                 cudaStreamNonBlocking));
         }
+        int leastPrio = 0;
+        int greatestPrio = 0;
+        const cudaError_t prioRc = cudaDeviceGetStreamPriorityRange(&leastPrio, &greatestPrio);
+        cudaError_t handoffRc = (prioRc == cudaSuccess)
+            ? cudaStreamCreateWithPriority(&backend->liveGlHandoffStream, cudaStreamNonBlocking, greatestPrio)
+            : cudaStreamCreateWithFlags(&backend->liveGlHandoffStream, cudaStreamNonBlocking);
+        if (handoffRc != cudaSuccess && prioRc == cudaSuccess)
+        {
+            handoffRc = cudaStreamCreateWithFlags(&backend->liveGlHandoffStream, cudaStreamNonBlocking);
+        }
+        CK(handoffRc);
         backend->liveDeviceBuffersAllocated = true;
         backend->livePixelCount = pixelCount;
         backend->liveWidth = width;
@@ -1241,7 +1285,8 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
                                    uint16_t * dBayer16,
                                    int width,
                                    int height,
-                                   CachedGlImageResource * cache = nullptr)
+                                   CachedGlImageResource * cache = nullptr,
+                                   cudaStream_t stream = 0)
 {
     if (glTexture == 0 || !dBayer16 || width <= 0 || height <= 0) return -1;
 
@@ -1274,7 +1319,7 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
         }
     }
 
-    cudaError_t rc = IGPU_LT_SYNC_CALL("gl_r16_in:map", cudaGraphicsMapResources(1, &resource, 0));
+    cudaError_t rc = IGPU_LT_SYNC_CALL("gl_r16_in:map", cudaGraphicsMapResources(1, &resource, stream));
     if (rc != cudaSuccess)
     {
         /* r8 (sol r7 blocker): an uncached resource's unregister code is noted too, at its own
@@ -1300,22 +1345,25 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
     cudaArray_t mappedArray = nullptr;
     /* r8 class sweep: the mapped-array code keeps its own site (it was noted as the copy's). */
     const cudaError_t arrayRc = cudaGraphicsSubResourceGetMappedArray(&mappedArray, resource, 0, 0);
+    bool copyEnqueued = false;
     if (arrayRc == cudaSuccess)
     {
         const std::size_t rowBytes = static_cast<std::size_t>(width) * sizeof(uint16_t);
         rc = IGPU_LT_SYNC_CALL("gl_r16_in:copy_from_array",
-                               cudaMemcpy2DFromArray(dBayer16,
-                                                     rowBytes,
-                                                     mappedArray,
-                                                     0,
-                                                     0,
-                                                     rowBytes,
-                                                     static_cast<std::size_t>(height),
-                                                     cudaMemcpyDeviceToDevice));
+                               cudaMemcpy2DFromArrayAsync(dBayer16,
+                                                          rowBytes,
+                                                          mappedArray,
+                                                          0,
+                                                          0,
+                                                          rowBytes,
+                                                          static_cast<std::size_t>(height),
+                                                          cudaMemcpyDeviceToDevice,
+                                                          stream));
+        copyEnqueued = (rc == cudaSuccess);
     }
 
     const cudaError_t unmapRc =
-        IGPU_LT_SYNC_CALL("gl_r16_in:unmap", cudaGraphicsUnmapResources(1, &resource, 0));
+        IGPU_LT_SYNC_CALL("gl_r16_in:unmap", cudaGraphicsUnmapResources(1, &resource, stream));
     const cudaError_t unregisterRc =
         cached ? cudaSuccess : cudaGraphicsUnregisterResource(resource);
     if (arrayRc != cudaSuccess || rc != cudaSuccess || unmapRc != cudaSuccess || unregisterRc != cudaSuccess)
@@ -1328,6 +1376,13 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
             {(int)unregisterRc, "gl_r16_in:unregister"},
         };
         IGPU_CUDA_ERROR_NOTE_EVALUATED(evaluated);
+        bool errorDrainOk = true;
+        if (copyEnqueued)
+        {
+            const cudaError_t drainRc =
+                IGPU_LT_SYNC_CALL("gl_r16_in:error_drain_sync", cudaStreamSynchronize(stream));
+            if (drainRc != cudaSuccess) errorDrainOk = false;
+        }
         if (arrayRc != cudaSuccess)
             std::fprintf(stderr,
                          "[igpu_amaze_debayer_cuda] cudaGraphicsSubResourceGetMappedArray(GL_R16 source texture) failed: %s\n",
@@ -1346,9 +1401,33 @@ int copy_gl_r16_texture_to_bayer16(unsigned int glTexture,
                          cudaGetErrorString(unregisterRc));
         /* unregisterRc fails only uncached, so this resets as before. */
         if (cached) reset_cached_gl_resource(cache, false);
-        return 2;
+        return errorDrainOk ? 2 : -3;
     }
     return 0;
+}
+
+bool drain_live_tile_and_handoff_streams_on_error(igpu_amaze_debayer_backend * backend)
+{
+    if (!backend) return true;
+    bool drainOk = true;
+    for (std::size_t i = 0; i < backend->liveTileStreams.size(); ++i)
+    {
+        if (backend->liveTileStreams[i])
+        {
+            const cudaError_t sRc = IGPU_LT_SYNC_CALL(
+                "live:error_tile_drain",
+                cudaStreamSynchronize(backend->liveTileStreams[i]));
+            if (sRc != cudaSuccess) drainOk = false;
+        }
+    }
+    if (backend->liveGlHandoffStream)
+    {
+        const cudaError_t hRc = IGPU_LT_SYNC_CALL(
+            "live:handoff_error_drain_sync",
+            cudaStreamSynchronize(backend->liveGlHandoffStream));
+        if (hRc != cudaSuccess) drainOk = false;
+    }
+    return drainOk;
 }
 
 void clear_nyquist_dependent_scratch(const DeviceBuffers & d,
@@ -1819,7 +1898,7 @@ void run_frame_to_device_rgb16_bayer16_post_wb_batched(
                     CK(cudaEventRecord(slotStartEvent, streams[0]));
                 }
             }
-            if (inFlight >= batchSize)
+            if (inFlight >= batchSize && drainTiles)
             {
                 CK(IGPU_LT_SYNC_CALL("tiles:slot_reuse_sync", cudaStreamSynchronize(streams[slot])));
             }
@@ -2057,7 +2136,8 @@ int copy_rgba16_to_gl_rgba16_texture(const uint16_t * dRgba16,
                                      int width,
                                      int height,
                                      unsigned int glTexture,
-                                     CachedGlImageResource * cache = nullptr)
+                                     CachedGlImageResource * cache = nullptr,
+                                     cudaStream_t stream = 0)
 {
     if (!dRgba16 || width <= 0 || height <= 0 || glTexture == 0) return -1;
 
@@ -2096,10 +2176,10 @@ int copy_rgba16_to_gl_rgba16_texture(const uint16_t * dRgba16,
             }
         }
 
-        /* CUDA-RECON-PRESENT-OVERLAP-TIMELINE-1: the stream-0 GL handoff (map, copy, unmap) on
-         * the device clock (env-gated). */
-        igpu_lt::SpanScope handoff("gl_rgba16_direct:handoff", 0);
-        cudaError_t rc = IGPU_LT_SYNC_CALL("gl_rgba16_direct:map", cudaGraphicsMapResources(1, &resource, 0));
+        /* CUDA-RECON-PRESENT-OVERLAP-TIMELINE-1 / CUDA-RECON-AMAZE-KERNEL-OVERLAP-1:
+         * the GL handoff (map, async copy, unmap) on `stream` on the device clock (env-gated). */
+        igpu_lt::SpanScope handoff("gl_rgba16_direct:handoff", stream);
+        cudaError_t rc = IGPU_LT_SYNC_CALL("gl_rgba16_direct:map", cudaGraphicsMapResources(1, &resource, stream));
         if (rc != cudaSuccess)
         {
             /* r8 (sol r7 blocker): an uncached resource's unregister code is noted too, at its
@@ -2130,18 +2210,19 @@ int copy_rgba16_to_gl_rgba16_texture(const uint16_t * dRgba16,
             const std::size_t rowBytes =
                 static_cast<std::size_t>(width) * 4u * sizeof(uint16_t);
             rc = IGPU_LT_SYNC_CALL("gl_rgba16_direct:copy_to_array",
-                                   cudaMemcpy2DToArray(mappedArray,
-                                                       0,
-                                                       0,
-                                                       dRgba16,
-                                                       rowBytes,
-                                                       rowBytes,
-                                                       static_cast<std::size_t>(height),
-                                                       cudaMemcpyDeviceToDevice));
+                                   cudaMemcpy2DToArrayAsync(mappedArray,
+                                                            0,
+                                                            0,
+                                                            dRgba16,
+                                                            rowBytes,
+                                                            rowBytes,
+                                                            static_cast<std::size_t>(height),
+                                                            cudaMemcpyDeviceToDevice,
+                                                            stream));
         }
 
         const cudaError_t unmapRc =
-            IGPU_LT_SYNC_CALL("gl_rgba16_direct:unmap", cudaGraphicsUnmapResources(1, &resource, 0));
+            IGPU_LT_SYNC_CALL("gl_rgba16_direct:unmap", cudaGraphicsUnmapResources(1, &resource, stream));
         handoff.end();
         const cudaError_t unregisterRc =
             cached ? cudaSuccess : cudaGraphicsUnregisterResource(resource);
@@ -2254,7 +2335,8 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
                                                  double wbMultiplierG,
                                                  double wbMultiplierB,
                                                  uint16_t * dRgba16Scratch = nullptr,
-                                                 CachedGlImageResource * cache = nullptr)
+                                                 CachedGlImageResource * cache = nullptr,
+                                                 cudaStream_t stream = 0)
 {
     if (!dRgb16 || width <= 0 || height <= 0 || glTexture == 0) return -1;
     if (wbMultiplierR <= 0.0 || wbMultiplierG <= 0.0 || wbMultiplierB <= 0.0) return -1;
@@ -2268,6 +2350,16 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
     const bool ownsScratch = dRgba16 == nullptr;
     cudaGraphicsResource * resource = nullptr;
     const bool cached = cache != nullptr;
+    bool packLaunched = false;
+    auto drainPackIfLaunched = [&]()
+    {
+        if (packLaunched)
+        {
+            packLaunched = false;
+            (void)IGPU_LT_SYNC_CALL("gl_rgba16_post_wb:error_drain_sync",
+                                    cudaStreamSynchronize(stream));
+        }
+    };
     auto releaseScratch = [&]()
     {
         if (ownsScratch && dRgba16)
@@ -2284,17 +2376,9 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
 
     try
     {
-        if (ownsScratch) CK(cudaMalloc(&dRgba16, rgbaBytes));
-        launch_pack_rgb16_to_rgba16_post_wb_undo(dRgb16,
-                                                 dRgba16,
-                                                 pixelCount,
-                                                 blackLevel,
-                                                 wbMultiplierR,
-                                                 wbMultiplierG,
-                                                 wbMultiplierB,
-                                                 0);
-        CK(cudaGetLastError());
-
+        /* Register/validate the GL texture resource BEFORE allocating scratch or
+         * launching the pack kernel so a registration failure never leaves
+         * k_pack_rgb16_to_rgba16_post_wb_undo reading dRgb16 on `stream`. */
         if (cached)
         {
             const int cacheRc = ensure_cached_gl_resource(cache,
@@ -2305,7 +2389,6 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
                                                           "cached GL_RGBA16 post-WB texture");
             if (cacheRc != 0)
             {
-                releaseScratch();
                 return cacheRc;
             }
             resource = cache->resource;
@@ -2322,12 +2405,23 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
                 std::fprintf(stderr,
                              "[igpu_amaze_debayer_cuda] cudaGraphicsGLRegisterImage(GL_RGBA16 post-WB texture) failed: %s\n",
                              cudaGetErrorString(rc));
-                releaseScratch();
                 return 2;
             }
         }
 
-        cudaError_t rc = IGPU_LT_SYNC_CALL("gl_rgba16_post_wb:map", cudaGraphicsMapResources(1, &resource, 0));
+        if (ownsScratch) CK(cudaMalloc(&dRgba16, rgbaBytes));
+        packLaunched = true;
+        launch_pack_rgb16_to_rgba16_post_wb_undo(dRgb16,
+                                                 dRgba16,
+                                                 pixelCount,
+                                                 blackLevel,
+                                                 wbMultiplierR,
+                                                 wbMultiplierG,
+                                                 wbMultiplierB,
+                                                 stream);
+        CK(cudaGetLastError());
+
+        cudaError_t rc = IGPU_LT_SYNC_CALL("gl_rgba16_post_wb:map", cudaGraphicsMapResources(1, &resource, stream));
         if (rc != cudaSuccess)
         {
             /* r8 (sol r7 blocker): an uncached resource's unregister code is noted too, at its
@@ -2347,6 +2441,7 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
                              "[igpu_amaze_debayer_cuda] cudaGraphicsUnregisterResource(GL_RGBA16 post-WB texture) failed: %s\n",
                              cudaGetErrorString(unregisterRc));
             if (cached) reset_cached_gl_resource(cache, false);
+            drainPackIfLaunched();
             releaseScratch();
             return 2;
         }
@@ -2358,18 +2453,19 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
         {
             const std::size_t rowBytes = static_cast<std::size_t>(width) * 4u * sizeof(uint16_t);
             rc = IGPU_LT_SYNC_CALL("gl_rgba16_post_wb:copy_to_array",
-                                   cudaMemcpy2DToArray(mappedArray,
-                                                       0,
-                                                       0,
-                                                       dRgba16,
-                                                       rowBytes,
-                                                       rowBytes,
-                                                       static_cast<std::size_t>(height),
-                                                       cudaMemcpyDeviceToDevice));
+                                   cudaMemcpy2DToArrayAsync(mappedArray,
+                                                            0,
+                                                            0,
+                                                            dRgba16,
+                                                            rowBytes,
+                                                            rowBytes,
+                                                            static_cast<std::size_t>(height),
+                                                            cudaMemcpyDeviceToDevice,
+                                                            stream));
         }
 
         const cudaError_t unmapRc =
-            IGPU_LT_SYNC_CALL("gl_rgba16_post_wb:unmap", cudaGraphicsUnmapResources(1, &resource, 0));
+            IGPU_LT_SYNC_CALL("gl_rgba16_post_wb:unmap", cudaGraphicsUnmapResources(1, &resource, stream));
         const cudaError_t unregisterRc =
             cached ? cudaSuccess : cudaGraphicsUnregisterResource(resource);
         if (arrayRc != cudaSuccess || rc != cudaSuccess || unmapRc != cudaSuccess || unregisterRc != cudaSuccess)
@@ -2382,6 +2478,7 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
                 {(int)unregisterRc, "gl_rgba16_post_wb:unregister"},
             };
             IGPU_CUDA_ERROR_NOTE_EVALUATED(evaluated);
+            drainPackIfLaunched();
             /* r8: the scratch free (it notes its own code) now follows these notes. */
             releaseScratch();
             if (arrayRc != cudaSuccess)
@@ -2421,6 +2518,7 @@ int copy_rgb16_to_gl_rgba16_texture_post_wb_undo(const uint16_t * dRgb16,
             };
             IGPU_CUDA_ERROR_NOTE_EVALUATED(catchCleanup);
         }
+        drainPackIfLaunched();
         releaseScratch();
         return 2;
     }
@@ -2685,6 +2783,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
     {
         return -1;
     }
+    if (backend->liveInlineDrainBroken) return -3;
 
     if (black_level < 1000) black_level = -1000;
 
@@ -2702,8 +2801,14 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
                                                           backend->liveReconBayer16,
                                                           width,
                                                           height,
-                                                          &backend->liveInputR16Resource);
-        if (copyRc != 0) return copyRc;
+                                                          &backend->liveInputR16Resource,
+                                                          backend->liveGlHandoffStream);
+        if (copyRc != 0)
+        {
+            if (copyRc == -3) backend->liveInlineDrainBroken = true;
+            return copyRc;
+        }
+        CK(IGPU_LT_SYNC_CALL("gl_r16_in:copy_sync", cudaStreamSynchronize(backend->liveGlHandoffStream)));
         backend->lastTiming.upload_ms = now_ms() - uploadStart;
 
         /* PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row 0: armed runs only, outside kernel_ms. */
@@ -2735,7 +2840,8 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
             launch_reduced_hnyquist121(backend->liveRgb16,
                                        backend->liveRgb16Hnyquist,
                                        width,
-                                       height);
+                                       height,
+                                       backend->liveGlHandoffStream);
             CK(cudaGetLastError());
             packRgb16 = backend->liveRgb16Hnyquist;
         }
@@ -2749,7 +2855,8 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
                     width,
                     height,
                     out_rgba16_gl_texture,
-                    &backend->liveOutputRgba16Resource)
+                    &backend->liveOutputRgba16Resource,
+                    backend->liveGlHandoffStream)
                 : copy_rgb16_to_gl_rgba16_texture_post_wb_undo(
                     packRgb16,
                     width,
@@ -2760,7 +2867,25 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
                     wb_multiplier_g,
                     wb_multiplier_b,
                     backend->liveRgba16,
-                    &backend->liveOutputRgba16Resource);
+                    &backend->liveOutputRgba16Resource,
+                    backend->liveGlHandoffStream);
+        if (rc == 0)
+        {
+            CK(IGPU_LT_SYNC_CALL("live:handoff_sync", cudaStreamSynchronize(backend->liveGlHandoffStream)));
+        }
+        else
+        {
+            const cudaError_t drainRc = IGPU_LT_SYNC_CALL(
+                "live:handoff_error_drain_sync",
+                cudaStreamSynchronize(backend->liveGlHandoffStream));
+            if (drainRc != cudaSuccess)
+            {
+                backend->liveInlineDrainBroken = true;
+                backend->lastTiming.download_ms = now_ms() - handoffStart;
+                backend->lastTiming.total_ms = now_ms() - totalStart;
+                return -3;
+            }
+        }
         backend->lastTiming.download_ms = now_ms() - handoffStart;
         backend->lastTiming.total_ms = now_ms() - totalStart;
         /* Row 0: device_ms and mhz_after, after every timing field (armed runs only) */
@@ -2770,9 +2895,11 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_r16_gl_texture(
     }
     catch (const CudaStageProbeError & error)
     {
+        const bool drainOk = drain_live_tile_and_handoff_streams_on_error(backend);
+        if (!drainOk) backend->liveInlineDrainBroken = true;
         std::fprintf(stderr, "[igpu_amaze_debayer_cuda] %s\n", error.what());
         backend->lastTiming.total_ms = now_ms() - totalStart;
-        return -2;
+        return drainOk ? -2 : -3;
     }
 }
 
@@ -2793,6 +2920,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
     {
         return -1;
     }
+    if (backend->liveInlineDrainBroken) return -3;
 
     if (black_level < 1000) black_level = -1000;
 
@@ -2836,7 +2964,8 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
             launch_reduced_hnyquist121(backend->liveRgb16,
                                        backend->liveRgb16Hnyquist,
                                        width,
-                                       height);
+                                       height,
+                                       backend->liveGlHandoffStream);
             CK(cudaGetLastError());
             packRgb16 = backend->liveRgb16Hnyquist;
         }
@@ -2850,7 +2979,8 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
                     width,
                     height,
                     out_rgba16_gl_texture,
-                    &backend->liveOutputRgba16Resource)
+                    &backend->liveOutputRgba16Resource,
+                    backend->liveGlHandoffStream)
                 : copy_rgb16_to_gl_rgba16_texture_post_wb_undo(
                     packRgb16,
                     width,
@@ -2861,7 +2991,25 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
                     wb_multiplier_g,
                     wb_multiplier_b,
                     backend->liveRgba16,
-                    &backend->liveOutputRgba16Resource);
+                    &backend->liveOutputRgba16Resource,
+                    backend->liveGlHandoffStream);
+        if (rc == 0)
+        {
+            CK(IGPU_LT_SYNC_CALL("live:handoff_sync", cudaStreamSynchronize(backend->liveGlHandoffStream)));
+        }
+        else
+        {
+            const cudaError_t drainRc = IGPU_LT_SYNC_CALL(
+                "live:handoff_error_drain_sync",
+                cudaStreamSynchronize(backend->liveGlHandoffStream));
+            if (drainRc != cudaSuccess)
+            {
+                backend->liveInlineDrainBroken = true;
+                backend->lastTiming.download_ms = now_ms() - handoffStart;
+                backend->lastTiming.total_ms = now_ms() - totalStart;
+                return -3;
+            }
+        }
         backend->lastTiming.download_ms = now_ms() - handoffStart;
         backend->lastTiming.total_ms = now_ms() - totalStart;
         /* Row 0: device_ms and mhz_after, after every timing field (armed runs only) */
@@ -2871,9 +3019,11 @@ extern "C" int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
     }
     catch (const CudaStageProbeError & error)
     {
+        const bool drainOk = drain_live_tile_and_handoff_streams_on_error(backend);
+        if (!drainOk) backend->liveInlineDrainBroken = true;
         std::fprintf(stderr, "[igpu_amaze_debayer_cuda] %s\n", error.what());
         backend->lastTiming.total_ms = now_ms() - totalStart;
-        return -2;
+        return drainOk ? -2 : -3;
     }
 }
 
@@ -2895,6 +3045,7 @@ extern "C" int igpu_amaze_debayer_run_post_wb_to_device_slot(
         return -1;
     }
     if (wb_multiplier_r <= 0.0 || wb_multiplier_g <= 0.0 || wb_multiplier_b <= 0.0) return -1;
+    if (backend->liveInlineDrainBroken) return -3;
     if (backend->liveSlotCopyFenceBroken[slot] || backend->liveSlotLaunchFenceBroken[slot]) return -2;
 
     if (black_level < 1000) black_level = -1000;
@@ -3051,6 +3202,7 @@ extern "C" int igpu_amaze_debayer_copy_device_slot_to_gl_texture(
         || !backend->liveSlotRgba16[slot]
         || !backend->liveSlotReadyEvent[slot]
         || !backend->liveSlotCopyDoneEvent[slot]
+        || !backend->liveGlHandoffStream
         || backend->liveWidth <= 0
         || backend->liveHeight <= 0)
     {
@@ -3075,20 +3227,22 @@ extern "C" int igpu_amaze_debayer_copy_device_slot_to_gl_texture(
                 measuredKernelMs = static_cast<double>(elapsedMs);
             }
         }
-        CK(cudaStreamWaitEvent(0, backend->liveSlotReadyEvent[slot], 0));
+        cudaStream_t handoffStream = backend->liveGlHandoffStream;
+        CK(cudaStreamWaitEvent(handoffStream, backend->liveSlotReadyEvent[slot], 0));
         const int rc = copy_rgba16_to_gl_rgba16_texture(
             backend->liveSlotRgba16[slot],
             backend->liveWidth,
             backend->liveHeight,
             out_rgba16_gl_texture,
-            &backend->liveOutputRgba16Resource);
-        const cudaError_t doneRc = cudaEventRecord(backend->liveSlotCopyDoneEvent[slot], 0);
+            &backend->liveOutputRgba16Resource,
+            handoffStream);
+        const cudaError_t doneRc = cudaEventRecord(backend->liveSlotCopyDoneEvent[slot], handoffStream);
         if (doneRc != cudaSuccess)
         {
             IGPU_CUDA_ERROR_NOTE(doneRc, "offload:copy_done_record");
             const cudaError_t syncRc = IGPU_LT_SYNC_CALL(
                 "offload:copy_done_fallback_sync",
-                cudaStreamSynchronize(0));
+                cudaStreamSynchronize(handoffStream));
             if (syncRc != cudaSuccess)
             {
                 IGPU_CUDA_ERROR_NOTE(syncRc, "offload:copy_done_fallback_sync");
@@ -3182,6 +3336,7 @@ extern "C" int igpu_amaze_debayer_set_reduced_hnyquist(igpu_amaze_debayer_backen
 extern "C" int igpu_amaze_debayer_reset_live_gl_texture_resources(igpu_amaze_debayer_backend * backend)
 {
     if (!backend) return -1;
+    if (live_buffers_quarantined(backend)) return -3;
     reset_live_gl_resources(backend);
     return 0;
 }

@@ -443,6 +443,7 @@ GpuAmazeCudaErrorSource resolveAmazeCudaErrorSource(GpuAmazeLastCudaErrorFn last
 
 std::atomic<GpuAmazeStageTelemetrySink> g_amazeStageTelemetrySink{nullptr};
 std::atomic<const GpuAmazeCudaErrorSource *> g_amazeCudaErrorSourceForTesting{nullptr};
+std::atomic<bool> g_liveInlineDrainBroken{false};
 
 /* r6: one drain of `channel` (failure / non-empty path only). Returns n. */
 int drainAmazeCudaErrors(const GpuAmazeCudaErrorSource & source, int channel,
@@ -677,6 +678,7 @@ struct GpuAmazeDebayerLiveTextureRuntime
     igpu_amaze_debayer_backend *backend = nullptr;
     bool attempted = false;
     bool available = false;
+    bool inlineDrainBroken = false;
     QString reason;
     QString rendererDescription;
     playback_amaze_offload::OutputRing offloadRing;
@@ -1112,6 +1114,11 @@ GpuAmazeDebayerBackendAvailability gpuAmazeDebayerProbeBackend(void)
         availability.reason = cudaSuppressedReason();
         return availability;
     }
+    if ( g_liveInlineDrainBroken.load(std::memory_order_acquire) )
+    {
+        availability.reason = QStringLiteral("GPU AMaZE inline drain quarantine active");
+        return availability;
+    }
     if ( llrpGpuPlaybackReconWedged() )   // r11 (adversary A4)
     {
         availability.reason = cudaProbeTimedOutReason();
@@ -1328,6 +1335,11 @@ GpuAmazeDebayerBackendAvailability gpuAmazeDebayerProbeR16TextureBackend(void)
         availability.reason = cudaSuppressedReason();
         return availability;
     }
+    if ( g_liveInlineDrainBroken.load(std::memory_order_acquire) )
+    {
+        availability.reason = QStringLiteral("GPU AMaZE inline drain quarantine active");
+        return availability;
+    }
     QString reason;
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
     if ( !live.ensure(&reason) )
@@ -1347,7 +1359,7 @@ void gpuAmazeDebayerResetR16TextureBackendResources(void)
 {
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
     QMutexLocker locker(&live.mutex);
-    if ( live.backend && live.runtime.resetLiveGlTextureResources )
+    if ( !live.inlineDrainBroken && live.backend && live.runtime.resetLiveGlTextureResources )
     {
         live.runtime.resetLiveGlTextureResources(live.backend);
     }
@@ -1362,6 +1374,11 @@ void gpuAmazeDebayerResetR16TextureBackendResources(void)
     }
 }
 
+bool gpuAmazeDebayerInlineDrainBroken(void)
+{
+    return g_liveInlineDrainBroken.load(std::memory_order_acquire);
+}
+
 bool gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(
     unsigned int inputR16GlTexture,
     unsigned int outputRgba16GlTexture,
@@ -1372,17 +1389,24 @@ bool gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(
     QString * reason,
     QString * rendererDescription,
     GpuAmazeDebayerBackendTiming * timing,
-    bool reducedHnyquist)
+    bool reducedHnyquist,
+    bool * outDrainBroken)
 {
-    auto fail = [&](const QString & why) -> bool
+    auto fail = [&](const QString & why, bool drainBroken = false) -> bool
     {
         if ( reason ) *reason = why;
         if ( rendererDescription ) rendererDescription->clear();
         if ( timing ) *timing = GpuAmazeDebayerBackendTiming();
+        if ( outDrainBroken ) *outDrainBroken = drainBroken;
         return false;
     };
 
+    if ( outDrainBroken ) *outDrainBroken = false;
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( g_liveInlineDrainBroken.load(std::memory_order_acquire) )
+    {
+        return fail(QStringLiteral("GPU AMaZE inline drain quarantine active"), true);
+    }
     if ( inputR16GlTexture == 0 || outputRgba16GlTexture == 0 || width <= 32 || height <= 32 )
     {
         return fail(QStringLiteral("GPU AMaZE R16 texture-present input/output GL texture is invalid"));
@@ -1404,6 +1428,10 @@ bool gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(
     QMutexLocker locker(&live.mutex);
     /* r6: read again under the lock: a caller queued here through a loss must not reach CUDA. */
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( live.inlineDrainBroken )
+    {
+        return fail(QStringLiteral("GPU AMaZE inline drain quarantine active"), true);
+    }
     QString hnyquistReason;
     if ( !setLiveReducedHnyquist(live, reducedHnyquist, &hnyquistReason) )
     {
@@ -1427,11 +1455,18 @@ bool gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(
     if ( GpuFieldTelemetry::enabled() ) noteAmazeStageTelemetry(&live.runtime, live.backend, "amaze:r16_gl", rc);
     if ( rc != 0 )
     {
+        const bool drainBroken = (rc == -3);
+        if ( drainBroken )
+        {
+            live.inlineDrainBroken = true;
+            g_liveInlineDrainBroken.store(true, std::memory_order_release);
+        }
         return fail(QStringLiteral("GPU AMaZE R16 texture-present run failed rc=%1 renderer=%2")
             .arg(rc)
             .arg(live.rendererDescription.isEmpty()
                 ? QStringLiteral("unknown")
-                : live.rendererDescription));
+                : live.rendererDescription),
+            drainBroken);
     }
 
     if ( rendererDescription ) *rendererDescription = live.rendererDescription;
@@ -1460,17 +1495,24 @@ bool runPostWbFromDeviceBayer16Locked(GpuAmazeDebayerLiveTextureRuntime & live,
                                       bool reducedHnyquist,
                                       QString * reason,
                                       QString * rendererDescription,
-                                      GpuAmazeDebayerBackendTiming * timing)
+                                      GpuAmazeDebayerBackendTiming * timing,
+                                      bool * outDrainBroken = nullptr)
 {
-    auto fail = [&](const QString & why) -> bool
+    auto fail = [&](const QString & why, bool drainBroken = false) -> bool
     {
         if ( reason ) *reason = why;
         if ( rendererDescription ) rendererDescription->clear();
         if ( timing ) *timing = GpuAmazeDebayerBackendTiming();
+        if ( outDrainBroken ) *outDrainBroken = drainBroken;
         return false;
     };
 
+    if ( outDrainBroken ) *outDrainBroken = false;
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( live.inlineDrainBroken )
+    {
+        return fail(QStringLiteral("GPU AMaZE inline drain quarantine active"), true);
+    }
     if ( !live.runtime.runPostWbGlTextureFromDeviceBayer16 )
     {
         return fail(QStringLiteral("GPU AMaZE direct device texture-present symbol is unavailable"));
@@ -1499,11 +1541,18 @@ bool runPostWbFromDeviceBayer16Locked(GpuAmazeDebayerLiveTextureRuntime & live,
     if ( GpuFieldTelemetry::enabled() ) noteAmazeStageTelemetry(&live.runtime, live.backend, "amaze:device_bayer16", rc);
     if ( rc != 0 )
     {
+        const bool drainBroken = (rc == -3);
+        if ( drainBroken )
+        {
+            live.inlineDrainBroken = true;
+            g_liveInlineDrainBroken.store(true, std::memory_order_release);
+        }
         return fail(QStringLiteral("GPU AMaZE direct device texture-present run failed rc=%1 renderer=%2")
             .arg(rc)
             .arg(live.rendererDescription.isEmpty()
                 ? QStringLiteral("unknown")
-                : live.rendererDescription));
+                : live.rendererDescription),
+            drainBroken);
     }
 
     if ( rendererDescription ) *rendererDescription = live.rendererDescription;
@@ -1524,17 +1573,24 @@ bool gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(
     QString * reason,
     QString * rendererDescription,
     GpuAmazeDebayerBackendTiming * timing,
-    bool reducedHnyquist)
+    bool reducedHnyquist,
+    bool * outDrainBroken)
 {
-    auto fail = [&](const QString & why) -> bool
+    auto fail = [&](const QString & why, bool drainBroken = false) -> bool
     {
         if ( reason ) *reason = why;
         if ( rendererDescription ) rendererDescription->clear();
         if ( timing ) *timing = GpuAmazeDebayerBackendTiming();
+        if ( outDrainBroken ) *outDrainBroken = drainBroken;
         return false;
     };
 
+    if ( outDrainBroken ) *outDrainBroken = false;
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( g_liveInlineDrainBroken.load(std::memory_order_acquire) )
+    {
+        return fail(QStringLiteral("GPU AMaZE inline drain quarantine active"), true);
+    }
     if ( !deviceBayer16 || outputRgba16GlTexture == 0 || width <= 32 || height <= 32 )
     {
         return fail(QStringLiteral("GPU AMaZE direct device texture-present input/output is invalid"));
@@ -1566,7 +1622,8 @@ bool gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(
                                             reducedHnyquist,
                                             reason,
                                             rendererDescription,
-                                            timing);
+                                            timing,
+                                            outDrainBroken);
 }
 
 bool gpuAmazeDebayerOffloadEnabledByEnvironment(void)
@@ -1623,6 +1680,10 @@ bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
     QMutexLocker locker(&live.mutex);
     /* offload r6: re-check suppression under live.mutex before touching CUDA. */
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( live.inlineDrainBroken )
+    {
+        return fail(QStringLiteral("inline_drain_quarantined"), false);
+    }
     if ( !offloadApiAvailable(live.runtime) )
     {
         return fail(QStringLiteral("offload_symbol_missing"));
@@ -1799,18 +1860,21 @@ bool gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
     QString * rendererDescription,
     GpuAmazeDebayerBackendTiming * timing,
     bool reducedHnyquist,
-    GpuAmazePresentRoute * outRoute)
+    GpuAmazePresentRoute * outRoute,
+    bool * outDrainBroken)
 {
-    auto fail = [&](const QString & why) -> bool
+    auto fail = [&](const QString & why, bool drainBroken = false) -> bool
     {
         if ( reason ) *reason = why;
         if ( rendererDescription ) rendererDescription->clear();
         if ( timing ) *timing = GpuAmazeDebayerBackendTiming();
         if ( outRoute ) *outRoute = GpuAmazePresentRoute::Inline;
+        if ( outDrainBroken ) *outDrainBroken = drainBroken;
         return false;
     };
 
     if ( outRoute ) *outRoute = GpuAmazePresentRoute::Inline;
+    if ( outDrainBroken ) *outDrainBroken = false;
     if ( warmOutputReused )
     {
         GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
@@ -1822,6 +1886,10 @@ bool gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
     }
 
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( g_liveInlineDrainBroken.load(std::memory_order_acquire) )
+    {
+        return fail(QStringLiteral("GPU AMaZE inline drain quarantine active"), true);
+    }
     if ( !deviceBayer16 || outputRgba16GlTexture == 0 || width <= 32 || height <= 32 )
     {
         return fail(QStringLiteral("GPU AMaZE direct device texture-present input/output is invalid"));
@@ -1843,6 +1911,10 @@ bool gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
     QMutexLocker locker(&live.mutex);
     /* offload r6: re-check suppression under live.mutex before touching CUDA. */
     if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());
+    if ( live.inlineDrainBroken )
+    {
+        return fail(QStringLiteral("GPU AMaZE inline drain quarantine active"), true);
+    }
 
     const bool offloadEnabled = gpuAmazeDebayerOffloadEnabledByEnvironment() && offloadApiAvailable(live.runtime);
     int readySlot = -1;
@@ -1887,7 +1959,8 @@ bool gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
                                                 reducedHnyquist,
                                                 reason,
                                                 rendererDescription,
-                                                timing);
+                                                timing,
+                                                outDrainBroken);
     };
 
     auto presentSlot = [&]() -> bool

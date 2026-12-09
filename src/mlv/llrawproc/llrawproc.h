@@ -362,6 +362,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
 typedef void (*llrpGpuPlaybackPreuploadObserver_t)(uint64_t, const uint16_t *, size_t);
 void llrpSetGpuPlaybackPreuploadObserverForTesting(llrpGpuPlaybackPreuploadObserver_t observer);
 int llrpGpuPlaybackReconResetGlTextureResources(void);
+int llrpGpuPlaybackReconDrainBroken(void);
 int llrpGpuPlaybackReconRunGlTexture(const llrpGpuPlaybackReconState_t * state,
                                      const uint16_t * raw_input_bayer14,
                                      size_t raw_image_size,

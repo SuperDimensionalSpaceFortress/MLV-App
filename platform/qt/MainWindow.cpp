@@ -6741,6 +6741,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         if( hasGpuReconState
          && !framePresentedByViewport
          && !gpuWindowTexturePresentActive
+         && !gpuAmazeDebayerInlineDrainBroken()
          && !cpuAmazeSkippedForGpuTextureNoReadback )
         {
             // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): the AMaZE attempt above ran its own setup

@@ -950,10 +950,13 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
     }
     else
     {
-        // unregister the temporaries from CUDA before their GL names are freed
-        gpuAmazeDebayerResetR16TextureBackendResources();
-        delete warmInput;
-        delete warmOutput;
+        if ( !gpuAmazeDebayerInlineDrainBroken() )
+        {
+            // unregister the temporaries from CUDA before their GL names are freed
+            gpuAmazeDebayerResetR16TextureBackendResources();
+            delete warmInput;
+            delete warmOutput;
+        }
     }
     if ( needsCurrent ) doneCurrent();
 
@@ -1298,6 +1301,10 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         return fail(QStringLiteral("GPU window playback recon texture-present Bayer input is incomplete"));
     }
     if ( handoffMode ) handoffMode->clear();
+    if ( gpuAmazeDebayerInlineDrainBroken() )
+    {
+        return fail(QStringLiteral("GPU window playback recon AMaZE inline drain quarantine active; falling back to CPU"));
+    }
 
     QElapsedTimer wallTimer;
     wallTimer.start();
@@ -1466,6 +1473,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     bool reconOk = false;
     bool amazeOk = false;
     bool sourceTextureCurrent = false;
+    bool directAmazeDrainBroken = false;
     // R2: until the direct device branch decides, no reuse (the r16 bridge and a failed direct recon never reuse)
     setupTiming.warm_output_reuse = "skip";
     setupTiming.reuse_reason = !stagedAdopted ? "not_adopted" : ( warmKey.valid ? "no_device_input" : "no_warm_key" );
@@ -1580,7 +1588,8 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
                     &directAmazeRenderer,
                     &directAmazeTiming,
                     reducedHnyquist,
-                    &directAmazeRoute);
+                    &directAmazeRoute,
+                    &directAmazeDrainBroken);
             const double directAmazeWallMs = elapsedMs() - directAmazeStartMs;
             if ( warmOutputReused ) reusedDeviceBayer16 = deviceBayer16;
             if ( directAmazeOk )
@@ -1641,7 +1650,8 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     // R2: the capture is consumed on the paths that never reached the compare too (no CUDA call; idempotent)
     if ( warmKey.valid ) gpuAmazeDebayerReleaseInputCapture();
 
-    if ( !reconOk || !amazeOk )
+    const bool drainBroken = directAmazeDrainBroken || gpuAmazeDebayerInlineDrainBroken();
+    if ( !drainBroken && ( !reconOk || !amazeOk ) )
     {
         setupTiming.amaze_route = "none";
         const double reconStartMs = elapsedMs();
@@ -1679,8 +1689,17 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             amazeReason = directFailureReason;
         }
     }
+    else if ( drainBroken && ( !reconOk || !amazeOk ) )
+    {
+        setupTiming.amaze_route = "none";
+        if ( !directFailureReason.isEmpty() && amazeReason.isEmpty() )
+        {
+            amazeReason = directFailureReason;
+        }
+    }
 
     const bool ok = reconOk && amazeOk;
+    const bool anyDrainBroken = drainBroken || gpuAmazeDebayerInlineDrainBroken();
     if ( amazeTiming.available )
     {
         setupTiming.amaze_kernel_ms = amazeTiming.kernelMs;
@@ -1691,6 +1710,13 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         *timing = llrpGpuPlaybackReconCombineTiming(
             &reconTiming, amazeTiming.available, amazeTiming.uploadMs,
             amazeTiming.kernelMs, amazeTiming.downloadMs, amazeTiming.totalMs);
+    }
+    if ( !ok && anyDrainBroken )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return fail(amazeReason.isEmpty()
+            ? QStringLiteral("GPU window playback recon AMaZE inline drain quarantine active; falling back to CPU")
+            : amazeReason);
     }
     if ( !ok )
     {
@@ -1852,6 +1878,7 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
     scratch->setMipLevels(1);
     scratch->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
     QString amazeReason;
+    bool freshDrainBroken = false;
     const bool fresh = gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(deviceBayer16,
                                                                              scratch->textureId(),
                                                                              width,
@@ -1861,7 +1888,15 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
                                                                              &amazeReason,
                                                                              nullptr,
                                                                              nullptr,
-                                                                             reducedHnyquist);
+                                                                             reducedHnyquist,
+                                                                             &freshDrainBroken);
+    if ( freshDrainBroken || gpuAmazeDebayerInlineDrainBroken() )
+    {
+        line(0, -1, -1, amazeReason.isEmpty()
+            ? QStringLiteral("GPU AMaZE inline drain quarantine active")
+            : amazeReason);
+        return static_cast<double>(clock.nsecsElapsed()) / 1000000.0;
+    }
     const size_t words = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     std::vector<uint16_t> kept(words, 0);
     std::vector<uint16_t> again(words, 0);
@@ -2295,19 +2330,23 @@ void GpuDisplayWindow::ensurePreviewProcessingProgram()
 
 void GpuDisplayWindow::destroyTexture()
 {
-    if ( m_texture || m_gpuReconSourceTexture )
+    const bool drainQuarantined =
+        gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
+    if ( !drainQuarantined && ( m_texture || m_gpuReconSourceTexture ) )
     {
         gpuAmazeDebayerResetR16TextureBackendResources();
         llrpGpuPlaybackReconResetGlTextureResources();
     }
+    const bool textureDeleteQuarantined =
+        drainQuarantined || gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     if ( m_texture )
     {
-        delete m_texture;
+        if ( !textureDeleteQuarantined ) delete m_texture;
         m_texture = nullptr;
     }
     if ( m_gpuReconSourceTexture )
     {
-        delete m_gpuReconSourceTexture;
+        if ( !textureDeleteQuarantined ) delete m_gpuReconSourceTexture;
         m_gpuReconSourceTexture = nullptr;
     }
     m_pendingTextureFromGpuRecon = false;
@@ -2337,11 +2376,21 @@ void GpuDisplayWindow::releaseStagedReconSlot()
     QOpenGLContext *glContext = context();
     const bool needsCurrent = glContext && QOpenGLContext::currentContext() != glContext;
     const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    const bool drainQuarantined =
+        gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     // unregister the staged pair from both runtimes' CUDA-GL caches before its GL names are freed
-    gpuAmazeDebayerResetR16TextureBackendResources();
-    llrpGpuPlaybackReconResetGlTextureResources();
-    delete m_stagedReconOutput;
-    delete m_stagedReconSource;
+    if ( !drainQuarantined )
+    {
+        gpuAmazeDebayerResetR16TextureBackendResources();
+        llrpGpuPlaybackReconResetGlTextureResources();
+    }
+    const bool textureDeleteQuarantined =
+        drainQuarantined || gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
+    if ( !textureDeleteQuarantined )
+    {
+        delete m_stagedReconOutput;
+        delete m_stagedReconSource;
+    }
     m_stagedReconOutput = nullptr;
     m_stagedReconSource = nullptr;
     m_stagedReconWidth = 0;
