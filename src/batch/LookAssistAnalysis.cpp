@@ -3021,20 +3021,24 @@ LookAssistWhiteBalanceResolution resolveLookAssistWhiteBalance( const LookAssist
         refineCoolDaylightFromRenderedPicture( request, solve, preset, &out );
     }
 
-    const bool canRefineFluorescent = !request.masterScenePass
-                                   && ( !out.autoValid || initialTintClampedAtPositiveRail )
-                                   && !daylightWithoutPatch
-                                   && !out.coolDaylightRescued
-                                   && !out.tungstenRefined
-                                   && !lookAssistIsDaylightScene( stats, request.scene )
-                                   && request.scene != LookAssistScene::BrightSun
-                                   && !( stats.hasSceneEv100 && stats.sceneEv100 >= kLookAssistDaylightEv100 )
-                                   && hasAnyRenderer
-                                   && static_cast<bool>( solve )
-                                   && request.rawWidth > 0
-                                   && request.rawHeight > 0
-                                   && ( initialTintClampedAtPositiveRail
-                                     || lookAssistIsFluorescentRefineCandidate( stats, request.colorStats, request.scene ) );
+    const bool fluorescentCandidatePostSolve = !request.masterScenePass
+                                            && ( !out.autoValid || initialTintClampedAtPositiveRail )
+                                            && !daylightWithoutPatch
+                                            && !out.coolDaylightRescued
+                                            && !out.tungstenRefined
+                                            && !lookAssistIsDaylightScene( stats, request.scene )
+                                            && request.scene != LookAssistScene::BrightSun
+                                            && !( stats.hasSceneEv100 && stats.sceneEv100 >= kLookAssistDaylightEv100 )
+                                            && static_cast<bool>( solve )
+                                            && request.rawWidth > 0
+                                            && request.rawHeight > 0
+                                            && ( initialTintClampedAtPositiveRail
+                                              || lookAssistIsFluorescentRefineCandidate( stats, request.colorStats, request.scene ) );
+    if( fluorescentCandidatePostSolve && !hasAnyRenderer )
+    {
+        out.fluorescentNeedsRenderRefinement = true;
+    }
+    const bool canRefineFluorescent = fluorescentCandidatePostSolve && hasAnyRenderer;
     if( canRefineFluorescent )
     {
         refineFluorescentFromRenderedPicture( request, solve, preset, &out );

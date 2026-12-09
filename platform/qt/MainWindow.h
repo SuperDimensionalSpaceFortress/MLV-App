@@ -1182,6 +1182,7 @@ private:
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
     int m_lookAssistProgrammaticSliderUpdateDepth = 0;
+    int m_lookAssistForceSyncDepth = 0;
     uint64_t m_lookAssistManualEditSerial = 0;
     uint64_t m_lookAssistDeferredGeneration = 0;
     ReceiptSettings *m_lookAssistPendingAfterPlayReceipt = nullptr;

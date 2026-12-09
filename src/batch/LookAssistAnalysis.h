@@ -553,6 +553,7 @@ struct LookAssistWhiteBalanceResolution
     // Render-based indoor fluorescent WB refinement (greenish indoor lighting with verified magenta headroom).
     bool fluorescentRefineAttempted = false;
     bool fluorescentRefined = false;
+    bool fluorescentNeedsRenderRefinement = false;
     int fluorescentRefineRenders = 0;
     QString fluorescentRefineReason = QStringLiteral("not-run");
     LookAssistAutoWhiteBalancePatch fluorescentPatch;

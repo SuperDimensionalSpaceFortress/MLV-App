@@ -19452,6 +19452,8 @@ struct LookAssistAsyncResult
     // Chroma smooth auto-set
     bool   chromaSmoothAutoApplied   = false;
     int    chromaSmoothValue         = 0;
+    // Post-solve fluorescent render refinement handoff (async -> sync)
+    bool   fluorescentNeedsRenderRefinement = false;
     // Color-cast warning
     QString colorCastWarning;
 };
@@ -20304,7 +20306,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                  stats,
                                                  useProcessedColorStats ? &processedColorStats : nullptr,
                                                  scene );
-    const bool allowAsyncLookAssist = !coolDaylightNeedsLivePicture && !fluorescentNeedsLivePicture;
+    const bool allowAsyncLookAssist = !coolDaylightNeedsLivePicture
+                                   && !fluorescentNeedsLivePicture
+                                   && ( m_lookAssistForceSyncDepth == 0 );
     if( allowAsyncLookAssist )
     if( !s_syncMode && !daylightNeedsLivePicture && !tungstenNeedsLivePicture )
     {
@@ -20657,6 +20661,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             r.autoWhiteBalanceTint              = autoWhiteBalanceTint;
             r.autoWhiteBalanceCandidateTemperature = autoWhiteBalanceCandidateTemperature;
             r.autoWhiteBalanceCandidateTint        = autoWhiteBalanceCandidateTint;
+            r.fluorescentNeedsRenderRefinement     = wb.fluorescentNeedsRenderRefinement;
 
             // Marshal results back to the UI thread. An analysis may be pumping when this is delivered: the result waits for
             // its landing, then the generation check below decides, as it would have with no pump.
@@ -20778,6 +20783,31 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     scheduleLookAssistAfterPlay( activeReceipt, m_lookAssistManualEditSerial );
                     logInteractionEvent( QStringLiteral("look_assist.apply.async_dropped"),
                                          QStringLiteral("reason=playing_at_delivery generation=%1").arg( dispatchGeneration ) );
+                    return;
+                }
+                if( r.fluorescentNeedsRenderRefinement )
+                {
+                    struct ForceSyncLookAssistScope
+                    {
+                        int &depth;
+                        explicit ForceSyncLookAssistScope( int &d ) : depth( d ) { ++depth; }
+                        ~ForceSyncLookAssistScope() { --depth; }
+                    } forceSyncScope( m_lookAssistForceSyncDepth );
+                    m_lastLookAssistDiagnosticsValid = false;
+                    m_lookAssistApplied.clearIf( activeReceipt );
+                    logInteractionEvent(
+                        QStringLiteral("look_assist.apply.async_fluorescent_sync_fallback"),
+                        QStringLiteral("generation=%1 frame=%2")
+                            .arg( dispatchGeneration )
+                            .arg( r.analysisFrame ) );
+                    applyLookAssistFromFrameReady( activeReceipt, r.analysisFrame );
+                    if( !m_lastLookAssistFrameReadyAborted )
+                    {
+                        m_lookAssistApplied.markApplied( activeReceipt );
+                        syncLookAssistDerivedUiToReceipt( activeReceipt );
+                        setReceipt( activeReceipt );
+                        requestFrameRefresh( true, "look-assist-fluorescent-sync-fallback" );
+                    }
                     return;
                 }
                 // LOOK-FULLSCREEN-PARITY-1 r14 (adversary r14 0d87c82e A1): this result lands on activeReceipt and grades its sliders, so

@@ -7818,3 +7818,108 @@ TEST(LookAssistScene, P1_6_Rotated180MapsProcessedPatchCoordsWithoutDoubleFlipAc
     ASSERT_TRUE( applier.contains( QStringLiteral("wbRequest.masterScenePass = masterScenePass;") ) );
     ASSERT_TRUE( analysis.count( QStringLiteral("lookAssistMapPatchToRawSolveCoords(") ) >= 5 );
 }
+
+TEST(LookAssistScene, FluorescentPostSolveRenderHandoffSetsFlagWithoutRendererAndHandsOffToSync)
+{
+    // Build a fluorescent indoor scene whose initial patch solves to +46 tint (clamped at +18 rail
+    // when no renderer is available to verify extended headroom or run rendered fluorescent refinement).
+    LookAssistStats flRaw;
+    flRaw.median = 62.0;
+    flRaw.p95 = 165.0;
+    flRaw.p99 = 195.0;
+    flRaw.visibleSamples = 4000;
+    flRaw.visibleMeanR = 96.0;
+    flRaw.visibleMeanG = 114.0;
+    flRaw.visibleMeanB = 98.0;
+    flRaw.balanceSamples = 800;
+    flRaw.balanceR = 112.0;
+    flRaw.balanceG = 128.0;
+    flRaw.balanceB = 114.0;
+    flRaw.hasSceneEv100 = true;
+    flRaw.sceneEv100 = 7.5;
+
+    LookAssistWhiteBalanceRequest baseReq;
+    baseReq.stats = &flRaw;
+    baseReq.colorStats = &flRaw;
+    baseReq.scene = LookAssistScene::ArtificialLights;
+    baseReq.solvedOnProcessedPicture = true;
+    baseReq.baseTemperature = 4400;
+    baseReq.baseTint = 0;
+    baseReq.minTemperature = 2000;
+    baseReq.maxTemperature = 12000;
+    baseReq.minTint = -100;
+    baseReq.maxTint = 100;
+    baseReq.rawWidth = 1920;
+    baseReq.rawHeight = 1080;
+    baseReq.patch.valid = true;
+    baseReq.patch.rawX = 960;
+    baseReq.patch.rawY = 540;
+    baseReq.patch.thumbnailX = 30;
+    baseReq.patch.thumbnailY = 20;
+    baseReq.patch.downscaleFactor = 16;
+    baseReq.patch.luma = 140.0;
+    baseReq.patch.chroma = 14.0;
+    baseReq.patch.greenAxis = 12.0;
+
+    auto solveToHighMagenta = []( int, int, int *t, int *tint ) {
+        *t = 4400;
+        *tint = 46;
+    };
+
+    // 1) Without a renderer (e.g. async worker): initialTintClampedAtPositiveRail triggers and
+    //    signals fluorescentNeedsRenderRefinement so the UI thread hands off to synchronous analysis.
+    {
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, flRaw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( baseReq, solveToHighMagenta, &preset );
+        ASSERT_TRUE( wb.fluorescentNeedsRenderRefinement );
+        ASSERT_FALSE( wb.fluorescentRefined );
+        ASSERT_EQ( 18, wb.candidateTint );
+    }
+
+    // 2) With a renderer attached (sync / headless): fluorescentNeedsRenderRefinement stays false.
+    {
+        LookAssistWhiteBalanceRequest withRenderer = baseReq;
+        withRenderer.renderTungstenBalance = []( double, int, int, LookAssistRenderedPicture *out ) -> bool {
+            const int w = 60, h = 40;
+            out->width = w;
+            out->height = h;
+            out->downscaleFactor = 16;
+            out->rgb.assign( static_cast<size_t>( w * h * 3 ), 135u );
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            out->stats.aboveVideoWhite = 0.0;
+            return true;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, flRaw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( withRenderer, solveToHighMagenta, &preset );
+        ASSERT_FALSE( wb.fluorescentNeedsRenderRefinement );
+        ASSERT_EQ( 46, wb.tint );
+    }
+
+    // 3) Under masterScenePass without a renderer: fluorescent refinement is gated off, flag stays false.
+    {
+        LookAssistWhiteBalanceRequest masterReq = baseReq;
+        masterReq.masterScenePass = true;
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::ArtificialLights, flRaw );
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( masterReq, solveToHighMagenta, &preset );
+        ASSERT_FALSE( wb.fluorescentNeedsRenderRefinement );
+    }
+
+    // 4) Source-wiring pin in MainWindow.cpp: async worker propagates flag, landAsyncResult checks it
+    //    after staleness/enabled/playing guards and before hardPreApplyStop, and re-runs sync via RAII depth.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_FALSE( window.isEmpty() );
+    ASSERT_TRUE( window.contains( QStringLiteral("r.fluorescentNeedsRenderRefinement     = wb.fluorescentNeedsRenderRefinement;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("&& ( m_lookAssistForceSyncDepth == 0 );") ) );
+    const int playGuardPos = window.indexOf( QStringLiteral("reason=playing_at_delivery generation=%1") );
+    const int handoffPos = window.indexOf( QStringLiteral("if( r.fluorescentNeedsRenderRefinement )") );
+    const int hardStopPos = window.indexOf( QStringLiteral("const bool hardPreApplyStop =") );
+    ASSERT_TRUE( playGuardPos > 0 );
+    ASSERT_TRUE( handoffPos > playGuardPos );
+    ASSERT_TRUE( hardStopPos > handoffPos );
+    const QString handoffSlice = window.mid( handoffPos, hardStopPos - handoffPos );
+    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("ForceSyncLookAssistScope") ) );
+    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("m_lookAssistForceSyncDepth") ) );
+    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("m_lookAssistApplied.clearIf( activeReceipt );") ) );
+    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("applyLookAssistFromFrameReady( activeReceipt, r.analysisFrame );") ) );
+    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("if( !m_lastLookAssistFrameReadyAborted )") ) );
+}
