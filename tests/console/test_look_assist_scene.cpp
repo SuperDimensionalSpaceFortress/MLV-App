@@ -5297,3 +5297,155 @@ TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsPar
     const QString rungWarnCall = applier.mid( rungWarnAt, rungWarnEnd - rungWarnAt );
     ASSERT_TRUE( rungWarnCall.contains( QStringLiteral("safetyInput.allowGreenCastEscalation") ) );
 }
+
+TEST(LookAssistScene, Vision50dVibranceContentDoesNotFalseFallbackWhileRealCastsStillFailClosed)
+{
+    // LOOK-ASSIST-VISION50D-FALLBACK-1: warm sunlit scenes with Vision50d's +43..+65 vibrance amplify
+    // visibleMeanG - (R+B)/2 from ~-3.9 (Classic) to -8.4..-11.2 while neutral balanceG stays cleanly
+    // around -4.5..-5.0. Vision50d must apply cleanly without false global-magenta-cast fallback.
+    LookAssistStats warmSunlitVision50d;
+    warmSunlitVision50d.median = 110.0;
+    warmSunlitVision50d.balanceSamples = 1200;
+    warmSunlitVision50d.balanceR = 112.0;
+    warmSunlitVision50d.balanceG = 104.5;
+    warmSunlitVision50d.balanceB = 107.0; // neutral green axis = 104.5 - 109.5 = -5.0 (clean neutral)
+
+    ASSERT_EQ( std::string("none"),
+               lookAssistColorCastWarning( true, warmSunlitVision50d, -8.37, 5500, -5.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    ASSERT_EQ( std::string("none"),
+               lookAssistColorCastWarning( true, warmSunlitVision50d, -11.18, 5500, -5.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    ASSERT_EQ( std::string("none"),
+               lookAssistColorCastWarning( true, warmSunlitVision50d, -15.99, 5500, -5.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    // Lush sunlit foliage with Vision50d (+10.5 visible green, clean neutrals +2.5) also stays clean.
+    LookAssistStats parkVision50d;
+    parkVision50d.median = 110.0;
+    parkVision50d.balanceSamples = 1500;
+    parkVision50d.balanceR = 100.0;
+    parkVision50d.balanceG = 102.5;
+    parkVision50d.balanceB = 100.0; // neutral green axis = +2.5
+    ASSERT_EQ( std::string("none"),
+               lookAssistColorCastWarning( true, parkVision50d, 10.5, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    // Real magenta/green cast shifting neutrals (|neutralGreenAxis| >= 6.5) STILL fails closed on Vision50d.
+    LookAssistStats realMagentaCast;
+    realMagentaCast.median = 100.0;
+    realMagentaCast.balanceSamples = 1200;
+    realMagentaCast.balanceR = 110.0;
+    realMagentaCast.balanceG = 103.5;
+    realMagentaCast.balanceB = 110.0; // neutral green axis = -6.5
+    ASSERT_EQ( std::string("global-magenta-cast"),
+               lookAssistColorCastWarning( true, realMagentaCast, -8.5, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    LookAssistStats realGreenCast;
+    realGreenCast.median = 100.0;
+    realGreenCast.balanceSamples = 1200;
+    realGreenCast.balanceR = 100.0;
+    realGreenCast.balanceG = 106.5;
+    realGreenCast.balanceB = 100.0; // neutral green axis = +6.5
+    ASSERT_EQ( std::string("global-green-cast"),
+               lookAssistColorCastWarning( true, realGreenCast, 8.5, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    // Catastrophic visible cast / solarization (|visibleGreenAxis| >= 16.0) ALWAYS fails closed even with clean neutrals.
+    ASSERT_EQ( std::string("global-magenta-cast"),
+               lookAssistColorCastWarning( true, warmSunlitVision50d, -16.0, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    ASSERT_EQ( std::string("global-green-cast"),
+               lookAssistColorCastWarning( true, parkVision50d, 16.0, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    // Missing neutral samples (< 32) falls back to strict +-8.0 fail-closed even on Vision50d.
+    // Pin exact 31 / 32 balanceSamples boundary.
+    LookAssistStats noNeutrals;
+    noNeutrals.balanceSamples = 0;
+    ASSERT_EQ( std::string("global-magenta-cast"),
+               lookAssistColorCastWarning( true, noNeutrals, -8.0, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    ASSERT_EQ( std::string("global-green-cast"),
+               lookAssistColorCastWarning( true, noNeutrals, 8.0, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    LookAssistStats boundarySamples = warmSunlitVision50d;
+    boundarySamples.balanceR = 110.0;
+    boundarySamples.balanceG = 105.5;
+    boundarySamples.balanceB = 110.0; // neutralG = -4.5 (clean neutral)
+    boundarySamples.balanceSamples = 31;
+    ASSERT_EQ( std::string("global-magenta-cast"),
+               lookAssistColorCastWarning( true, boundarySamples, -10.0, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+    boundarySamples.balanceSamples = 32;
+    ASSERT_EQ( std::string("none"),
+               lookAssistColorCastWarning( true, boundarySamples, -10.0, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    // Opposite-sign neutral evidence does not cross-trigger the opposite global cast warning.
+    LookAssistStats oppositeMagentaNeutral;
+    oppositeMagentaNeutral.balanceSamples = 1200;
+    oppositeMagentaNeutral.balanceR = 110.0;
+    oppositeMagentaNeutral.balanceG = 103.0;
+    oppositeMagentaNeutral.balanceB = 110.0; // neutralG = -7.0
+    ASSERT_EQ( std::string("none"),
+               lookAssistColorCastWarning( true, oppositeMagentaNeutral, 10.0, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    LookAssistStats oppositeGreenNeutral;
+    oppositeGreenNeutral.balanceSamples = 1200;
+    oppositeGreenNeutral.balanceR = 100.0;
+    oppositeGreenNeutral.balanceG = 107.0;
+    oppositeGreenNeutral.balanceB = 100.0; // neutralG = +7.0
+    ASSERT_EQ( std::string("none"),
+               lookAssistColorCastWarning( true, oppositeGreenNeutral, -10.0, 5500, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+
+    // Non-Vision50d flavors keep the exact +-8.0 rule unchanged.
+    for( LookAssistFlavor f : { LookAssistFlavor::Classic, LookAssistFlavor::Cinematic,
+                                LookAssistFlavor::Film, LookAssistFlavor::Alexa } )
+    {
+        ASSERT_EQ( std::string("global-magenta-cast"),
+                   lookAssistColorCastWarning( true, warmSunlitVision50d, -8.0, 5500, 0.0, true, f ).toStdString() );
+        ASSERT_EQ( std::string("global-green-cast"),
+                   lookAssistColorCastWarning( true, parkVision50d, 8.0, 5500, 0.0, true, f ).toStdString() );
+    }
+
+    // Unified LookAssistPostSafetyInput::flavor propagation through evaluateLookAssistPostSafety &
+    // lookAssistResolvePostSafety (GUI sync, GUI async, and Headless ReceiptApplier parity).
+    {
+        LookAssistPostSafetyInput safetyIn;
+        safetyIn.canAnalyzeProcessedColor = true;
+        safetyIn.postStatsValid = true;
+        safetyIn.finalTemperature = 5500;
+        safetyIn.postStats = warmSunlitVision50d;
+        safetyIn.postStats.visibleMeanR = 120.0;
+        safetyIn.postStats.visibleMeanG = 109.0; // visG = 109 - 120 = -11.0 (clean neutralG = -5.0)
+        safetyIn.postStats.visibleMeanB = 120.0;
+
+        safetyIn.flavor = LookAssistFlavor::Classic;
+        const LookAssistPostSafetyDecision classicDec = evaluateLookAssistPostSafety( safetyIn, 120, 0 );
+        ASSERT_EQ( std::string("global-magenta-cast"), classicDec.warning.toStdString() );
+        ASSERT_TRUE( classicDec.action == LookAssistSafetyAction::RevertBaseline );
+
+        safetyIn.flavor = LookAssistFlavor::Vision50d;
+        const LookAssistPostSafetyDecision visionDec = evaluateLookAssistPostSafety( safetyIn, 120, 0 );
+        ASSERT_EQ( std::string("none"), visionDec.warning.toStdString() );
+        ASSERT_TRUE( visionDec.action == LookAssistSafetyAction::Keep );
+
+        // With green warnings suppressed (headless non-lifted) + mixed localized green + real Vision50d magenta cast,
+        // global-magenta-cast still fires and reverts.
+        safetyIn.allowGreenCastEscalation = false;
+        safetyIn.postStats = realMagentaCast;
+        safetyIn.postStats.visibleMeanR = 120.0;
+        safetyIn.postStats.visibleMeanG = 109.0; // visG = -11.0, neutralG = -6.5
+        safetyIn.postStats.visibleMeanB = 120.0;
+        safetyIn.postStats.greenArtifactRatio = 0.13;
+        safetyIn.postStats.greenArtifactMeanAxis = 26.3;
+        const LookAssistPostSafetyDecision realVisionMagenta = evaluateLookAssistPostSafety( safetyIn, 120, 0 );
+        ASSERT_EQ( std::string("global-magenta-cast"), realVisionMagenta.warning.toStdString() );
+        ASSERT_TRUE( realVisionMagenta.action == LookAssistSafetyAction::RevertBaseline );
+    }
+
+    // 3-way caller wiring parity: GUI sync, GUI async, and Headless ReceiptApplier all propagate flavor into
+    // LookAssistPostSafetyInput and dark-visible retreat rung lookAssistColorCastWarning calls.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    ASSERT_FALSE( window.isEmpty() );
+    ASSERT_FALSE( applier.isEmpty() );
+    ASSERT_TRUE( window.contains( QStringLiteral("asyncPostBlueAmberAxis,\n                                true,\n                                r.flavor );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("asyncSafetyInput.flavor = r.flavor;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("true, rungStats, m.visibleGreenAxis, r.temperature, 0.0, true, r.flavor );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("safetyInput.flavor = flavor;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0, true, flavor );") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.flavor = flavor;") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.allowGreenCastEscalation, flavor );") ) );
+}

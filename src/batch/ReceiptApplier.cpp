@@ -1505,6 +1505,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         safetyInput.allowGreenCastEscalation =
             ( colorAnalysisExposureLiftStops > 0.0
               || autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") );
+        safetyInput.flavor = flavor;
 
         int currentProbeExposure = preset.exposure;
         const LookAssistPostSafetyOutcome safetyOutcome = lookAssistResolvePostSafety(
@@ -1537,7 +1538,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                         rungStats.visibleMeanG - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
                     m.warning = lookAssistColorCastWarning(
                         true, rungStats, m.visibleGreenAxis, finalTemperature, 0.0,
-                        safetyInput.allowGreenCastEscalation );
+                        safetyInput.allowGreenCastEscalation, flavor );
                     if( m.warning == QStringLiteral("none")
                      && lookAssistProcessedFloorLiftedAwbRisk( floorLiftedNight, useProcessedColorStats,
                                                                autoWhiteBalanceValid, baseTemperature, baseTint,

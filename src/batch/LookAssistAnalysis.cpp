@@ -2759,7 +2759,8 @@ QString lookAssistColorCastWarning(
         double postVisibleGreenAxis,
         int finalTemperature,
         double postBlueAmberAxis,
-        bool includeGreenWarnings )
+        bool includeGreenWarnings,
+        LookAssistFlavor flavor )
 {
     if( postColorStatsValid )
     {
@@ -2769,11 +2770,30 @@ QString lookAssistColorCastWarning(
         {
             return QStringLiteral("localized-green-artifact");
         }
-        if( includeGreenWarnings && postVisibleGreenAxis >= 8.0 )
+        // High-vibrance flavors (Kodak Vision3 50D: +43 daylight / +65 night vibrance, ~2.0-2.6x chroma gain)
+        // amplify existing warm/skin/wood or foliage subject content across visibleMeanG - (R+B)/2 while leaving
+        // true neutrals unchanged (docs/look-assist-vision50d.md). Require either corroborating neutral cast
+        // (|balanceG - (balanceR + balanceB)/2| >= 6.5, or missing neutral samples) or a catastrophic visible cast
+        // (|postVisibleGreenAxis| >= 16.0) before flagging global-green-cast / global-magenta-cast on Vision50d.
+        const bool highVibranceFlavor = ( flavor == LookAssistFlavor::Vision50d );
+        const bool hasNeutralBalance = lookAssistHasNeutralBalanceSamples( postColorStats );
+        const double neutralGreenAxis = hasNeutralBalance
+            ? postColorStats.balanceG - ( ( postColorStats.balanceR + postColorStats.balanceB ) * 0.5 )
+            : 0.0;
+        const bool globalGreenCast = includeGreenWarnings
+            && ( highVibranceFlavor
+                ? ( postVisibleGreenAxis >= 16.0
+                    || ( postVisibleGreenAxis >= 8.0 && ( !hasNeutralBalance || neutralGreenAxis >= 6.5 ) ) )
+                : ( postVisibleGreenAxis >= 8.0 ) );
+        if( globalGreenCast )
         {
             return QStringLiteral("global-green-cast");
         }
-        if( postVisibleGreenAxis <= -8.0 )
+        const bool globalMagentaCast = highVibranceFlavor
+            ? ( postVisibleGreenAxis <= -16.0
+                || ( postVisibleGreenAxis <= -8.0 && ( !hasNeutralBalance || neutralGreenAxis <= -6.5 ) ) )
+            : ( postVisibleGreenAxis <= -8.0 );
+        if( globalMagentaCast )
         {
             return QStringLiteral("global-magenta-cast");
         }
@@ -2907,7 +2927,8 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                                                        decision.visibleGreenAxis,
                                                        input.finalTemperature,
                                                        shownBlueAmberAxis,
-                                                       input.allowGreenCastEscalation );
+                                                       input.allowGreenCastEscalation,
+                                                       input.flavor );
         if( decision.warning == QStringLiteral("none")
          && lookAssistProcessedFloorLiftedAwbRisk( input.floorLiftedNight,
                                                    input.useProcessedColorStats,

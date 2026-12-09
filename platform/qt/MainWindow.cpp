@@ -20265,12 +20265,15 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             r.postBlueAmberAxis = useProcessedColorStatsCopy
                                 ? postBlueAmberAxis
                                 : 0.0;
+            // Pre-flavor proxy stats (captured before flavor deltas or applyLookAssistFilmGrade run).
             r.colorCastWarning = lookAssistColorCastWarning(
                 useProcessedColorStatsCopy,
                 processedColorStatsCopy,
                 postVisibleGreenAxis,
                 temperature,
-                postBlueAmberAxis );
+                postBlueAmberAxis,
+                true,
+                LookAssistFlavor::Classic );
             if( floorLiftedCopy
              && !autoWhiteBalanceValid
              && autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") )
@@ -20550,7 +20553,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                 asyncPostColorStats,
                                 asyncPostVisibleGreenAxis,
                                 r.temperature,
-                                asyncPostBlueAmberAxis );
+                                asyncPostBlueAmberAxis,
+                                true,
+                                r.flavor );
                         // We are inside the valid real-post-stats branch, so
                         // trust the measured image: processed-floor-lifted-awb-risk
                         // is a pre-apply PROXY guess and is intentionally NOT
@@ -20657,6 +20662,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 asyncSafetyInput.originalRawWhite = asyncOriginalRawWhite;
                 asyncSafetyInput.postStatsValid = asyncPostColorStatsValid;
                 asyncSafetyInput.postStats = asyncPostColorStats;
+                asyncSafetyInput.flavor = r.flavor;
                 const int asyncBaselineExposure = activeReceipt->lookAssistBaselineValid()
                                                 ? activeReceipt->lookAssistBaselineExposure()
                                                 : r.preset.exposure;
@@ -20706,7 +20712,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                 m.visibleGreenAxis =
                                     rungStats.visibleMeanG
                                     - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
-                                m.warning = lookAssistColorCastWarning( true, rungStats, m.visibleGreenAxis, r.temperature, 0.0 );
+                                m.warning = lookAssistColorCastWarning(
+                                    true, rungStats, m.visibleGreenAxis, r.temperature, 0.0, true, r.flavor );
                                 if( m.warning == QStringLiteral("none")
                                  && lookAssistProcessedFloorLiftedAwbRisk(
                                         r.floorLifted, r.useProcessedColorStats, r.autoWhiteBalanceValid,
@@ -21323,7 +21330,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                 postColorStats,
                                                 postVisibleGreenAxis,
                                                 temperature,
-                                                postBlueAmberAxis );
+                                                postBlueAmberAxis,
+                                                true,
+                                                flavorForTheWalk );
                 const bool dualIsoGreenArtifact =
                     postWarning == QStringLiteral("localized-green-artifact")
                     || postWarning == QStringLiteral("global-green-cast")
@@ -21353,7 +21362,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                 postColorStats,
                                                 postVisibleGreenAxis,
                                                 temperature,
-                                                postBlueAmberAxis );
+                                                postBlueAmberAxis,
+                                                true,
+                                                flavorForTheWalk );
                 if( postWarning != QStringLiteral("none") )
                 {
                     auto warningAwarePostBalanceScore =
@@ -21370,7 +21381,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                         candidate,
                                                         visibleGreenAxis,
                                                         temperature,
-                                                        blueAmberAxis );
+                                                        blueAmberAxis,
+                                                        true,
+                                                        flavorForTheWalk );
                         return postBalanceScore( candidate )
                             + ( warning == QStringLiteral("none") ? 0.0 : 1000.0 );
                     };
@@ -21640,6 +21653,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         safetyInput.originalRawWhite = m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
         safetyInput.postStatsValid = statsValid;
         safetyInput.postStats = shown;
+        safetyInput.flavor = flavor;
         return evaluateLookAssistPostSafety( safetyInput, preset.exposure, preset.exposure ).warning;
     };
     m_lastLookAssistPostVisibleGreenAxis = postVisibleGreenAxisOf( postColorStatsValid, postColorStats );
@@ -21771,7 +21785,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 }
                 else if( hasVisibleCoverage )
                 {
-                    m.warning = lookAssistColorCastWarning( m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0 );
+                    m.warning = lookAssistColorCastWarning(
+                        m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0, true, flavor );
                     if( m.warning == QStringLiteral("none")
                      && lookAssistProcessedFloorLiftedAwbRisk(
                             floorLiftedNightThumbnail, useProcessedColorStats, autoWhiteBalanceValid,

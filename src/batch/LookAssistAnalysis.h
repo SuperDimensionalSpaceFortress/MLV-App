@@ -1024,13 +1024,16 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
 /* ---- The GUI's post-applied colour-cast safety (moved verbatim from platform/qt/MainWindow.cpp,
  * LOOK-ASSIST-GREEN-ARTIFACT-FALLBACK-AT-LIFTED-EXPOSURE-1). ----
  * The warning the post-applied picture carries ("none" when the stats are invalid). Every threshold is an absolute 8-bit
- * code-value distance. */
+ * code-value distance. High-vibrance flavors (Vision50d: +43..+65 vibrance) amplify non-neutral subject content without
+ * shifting true neutrals, so global green/magenta cast checks corroborate against neutral balance samples unless the
+ * visible cast is extreme (|postVisibleGreenAxis| >= 16.0). */
 QString lookAssistColorCastWarning( bool postColorStatsValid,
                                     const LookAssistStats &postColorStats,
                                     double postVisibleGreenAxis,
                                     int finalTemperature,
                                     double postBlueAmberAxis,
-                                    bool includeGreenWarnings = true );
+                                    bool includeGreenWarnings = true,
+                                    LookAssistFlavor flavor = LookAssistFlavor::Classic );
 
 /* True when the warning must not be shown over the applied look. */
 bool lookAssistColorCastShouldFailClosed( const QString &warning,
@@ -1148,6 +1151,8 @@ struct LookAssistPostSafetyInput
     // sunlit turquoise/foliage scenes are not falsely reverted while magenta, unstable-AWB, and floor-lifted guards
     // remain strictly active.
     bool allowGreenCastEscalation = true;
+    // Flavor whose rendered pixels are being evaluated (Vision50d uses neutral-corroborated global cast thresholds).
+    LookAssistFlavor flavor = LookAssistFlavor::Classic;
 };
 
 struct LookAssistPostSafetyDecision
