@@ -388,6 +388,15 @@ void profilingPresetChanged( bool presetOn )
         qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=opengl" );
         return;
     }
+    if( s.start.managed && s.start.fellBack && s.start.effective == Backend::Cpu
+     && s.start.label.startsWith( QLatin1String( "CPU (OpenGL:" ) )
+     && !externalGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } ) )
+    {
+        s.decision = s.start;
+        liftPresetPins();
+        qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=none" );
+        return;
+    }
     if( s.decision.applyProfilingPreset && s.decision.managed )
     {
         Decision d = s.decision;
@@ -422,18 +431,23 @@ const Probe &sessionProbe()
 void noteOpenGlDisplayFallbackToCpu( const QString &reason )
 {
     Session &s = session();
-    if( !s.decision.managed || s.decision.effective != Backend::OpenGl ) return;
+    const bool activeIsOpenGl = s.decision.managed && s.decision.effective == Backend::OpenGl;
+    const bool startIsOpenGl = s.start.managed && ( s.start.effective == Backend::OpenGl || s.start.applyOpenGlBackendEnv );
+    if( !activeIsOpenGl && !startIsOpenGl ) return;
     QString cleanReason = reason.trimmed();
     if( cleanReason.isEmpty() ) cleanReason = QStringLiteral( "OpenGL unavailable" );
-    s.decision.effective = Backend::Cpu;
-    s.decision.applyOpenGlBackendEnv = false;
-    s.decision.fellBack = true;
-    s.decision.label = QStringLiteral( "CPU (OpenGL: " ) + cleanReason + QStringLiteral( ")" );
-    s.decision.reason = QStringLiteral( "opengl display failed closed: " ) + cleanReason;
-    if( s.start.managed && s.start.effective == Backend::OpenGl )
+    s.probe.opengl = Probe::OpenGl::Unavailable;
+    s.probe.openglReason = cleanReason;
+    auto applyFallback = [&]( Decision &d )
     {
-        s.start = s.decision;
-    }
+        d.effective = Backend::Cpu;
+        d.applyOpenGlBackendEnv = false;
+        d.fellBack = true;
+        d.label = QStringLiteral( "CPU (OpenGL: " ) + cleanReason + QStringLiteral( ")" );
+        d.reason = QStringLiteral( "opengl display failed closed: " ) + cleanReason;
+    };
+    if( startIsOpenGl ) applyFallback( s.start );
+    if( activeIsOpenGl ) applyFallback( s.decision );
     QString logReason = cleanReason;
     logReason.replace( QLatin1Char( '"' ), QLatin1Char( '\'' ) );
     logReason.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );

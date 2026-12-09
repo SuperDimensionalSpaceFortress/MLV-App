@@ -680,13 +680,11 @@ void GpuDisplayWindow::scheduleFailClosedToCpuView()
 {
     if ( m_restoreScheduled || m_restoredToCpuView ) return;
     m_restoreScheduled = true;
-    {
-        QMutexLocker lock(&g_activeMutex);
-        if ( g_activeWindow.load(std::memory_order_acquire) == this )
-        {
-            g_activeWindow.store(nullptr, std::memory_order_release);
-        }
-    }
+    // Lock-free clear: scheduleFailClosedToCpuView() can run inside paintGL() -> ensureProgram(),
+    // which may already be invoked while g_activeMutex is held (grabPresentedFramebufferIfActive /
+    // paintPendingNowIfActive). Using compare_exchange_strong avoids any re-entrant mutex deadlock.
+    GpuDisplayWindow *expected = this;
+    g_activeWindow.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
     QMetaObject::invokeMethod(this, [this]() {
         restoreReplacedView();
     }, Qt::QueuedConnection);
@@ -696,13 +694,8 @@ void GpuDisplayWindow::restoreReplacedView()
 {
     if ( m_restoredToCpuView ) return;
     m_restoredToCpuView = true;
-    {
-        QMutexLocker lock(&g_activeMutex);
-        if ( g_activeWindow.load(std::memory_order_acquire) == this )
-        {
-            g_activeWindow.store(nullptr, std::memory_order_release);
-        }
-    }
+    GpuDisplayWindow *expected = this;
+    g_activeWindow.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
     const QString reason = failClosedReason();
     qWarning().nospace()
         << "gpu_window failing closed to CPU QGraphicsView (reason=\"" << reason << "\""

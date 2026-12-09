@@ -599,8 +599,8 @@ inline QSize cpuFallbackDisplayTargetSize( int sourceWidth,
     if( zoomFitEnabled && sceneWidth > 0 && sceneHeight > 0 )
     {
         const double dpr = devicePixelRatio > 0.0 ? devicePixelRatio : 1.0;
-        return QSize( std::max( 1, qRound( sceneWidth * dpr ) ),
-                      std::max( 1, qRound( sceneHeight * dpr ) ) );
+        return QSize( std::max( 1, static_cast<int>( sceneWidth * dpr ) ),
+                      std::max( 1, static_cast<int>( sceneHeight * dpr ) ) );
     }
     if( ( stretchX != 1.0 || stretchY != 1.0 ) && sceneWidth > 0 && sceneHeight > 0 )
     {

@@ -3208,3 +3208,29 @@ TEST(PlaybackBackendApply, NoteOpenGlDisplayFallbackToCpuUpdatesSessionDecisionA
     playback_backend::noteOpenGlDisplayFallbackToCpu(QStringLiteral("ignored"));
     ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: OpenGL context unavailable)"), labelNow());
 }
+
+TEST(PlaybackBackendApply, OpenGlFallbackRecordedWhileProfilingPresetIsOnPersistsAfterPresetTurnsOff)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+        if (reason) reason->clear();
+        return playback_backend::Probe::OpenGl::Usable;
+    });
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL (Auto)"), labelNow());
+
+    // Turn profiling preset ON mid-session, then OpenGL display fails closed while preset is active.
+    playback_backend::profilingPresetChanged(true);
+    playback_backend::noteOpenGlDisplayFallbackToCpu(QStringLiteral("software OpenGL renderer"));
+    ASSERT_TRUE(playback_backend::sessionProbe().opengl == playback_backend::Probe::OpenGl::Unavailable);
+
+    // Turning the profiling preset OFF must stay on CPU fallback and NEVER re-enable OpenGL.
+    playback_backend::profilingPresetChanged(false);
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::Cpu),
+              static_cast<int>(playback_backend::sessionDecision().effective));
+    ASSERT_FALSE(playback_backend::sessionDecision().applyOpenGlBackendEnv);
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT"));
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GPU_PROCESSING"));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: software OpenGL renderer)"), labelNow());
+}

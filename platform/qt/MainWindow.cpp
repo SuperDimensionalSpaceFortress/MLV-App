@@ -5651,7 +5651,7 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         displayImageOwnsData = true;
         underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
     }
-    else if( !useGpuImagePresentation )
+    else if( !useGpuImagePresentation || ( zebrasEnabled && !displayImage.isNull() ) )
     {
         underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
     }
@@ -15008,11 +15008,8 @@ void MainWindow::initGui( void )
         if ( GpuDisplayWindow *glWin = qobject_cast<GpuDisplayWindow *>( GpuDisplayWindow::activeWindow() ) )
         {
             connect( glWin, &GpuDisplayWindow::cpuViewRestored, this, [this]( const QString &reason ) {
-                if ( openGlHybridDisplaySessionActive() )
-                {
-                    playback_backend::noteOpenGlDisplayFallbackToCpu( reason );
-                    updatePlaybackInfoLabel();
-                }
+                playback_backend::noteOpenGlDisplayFallbackToCpu( reason );
+                updatePlaybackInfoLabel();
                 if ( m_fileLoaded && !ui->actionPlay->isChecked() )
                 {
                     drawFrame();
@@ -39926,7 +39923,10 @@ void MainWindow::drawFrameReady()
         requestContext.renderThreadUsingCpuPreviewProcessing
         && requestContext.gpuPreviewProcessingConfig.enabled;
     const bool useGpuImagePresentation = mainWindowUsesGpuImagePresentation( gpuPreviewPolicy );
-    const bool useGpuShaderZebras = mainWindowUsesGpuShaderZebraProcessing( gpuPreviewPolicy );
+    // GpuDisplayWindow's RGB8 passthrough shader does not render zebras, so RGB8 frames targeting
+    // GpuDisplayWindow (e.g. scopes visible or refused shader stage) must apply CPU zebras in prep.
+    const bool useGpuShaderZebras =
+        mainWindowUsesGpuShaderZebraProcessing( gpuPreviewPolicy ) && !GpuDisplayWindow::isActive();
     GpuPreviewProcessingConfig gpuPreviewProcessingConfig =
         (gpuPreviewProcessingActive || cpuPreviewProcessingActive)
             ? requestContext.gpuPreviewProcessingConfig

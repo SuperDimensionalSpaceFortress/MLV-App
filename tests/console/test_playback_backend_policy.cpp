@@ -943,8 +943,9 @@ TEST(PlaybackBackendPolicy, CpuFallbackDisplayTargetSizeMatchesZoomFitAnamorphic
         ASSERT_EQ(w, actual.width());
         ASSERT_EQ(h, actual.height());
     };
-    // Zoom-to-fit scales to sceneWidth x sceneHeight * DPR.
+    // Zoom-to-fit scales to sceneWidth x sceneHeight * DPR (truncated to match MainWindow::buildPlaybackPrepResult).
     assertSize(1920, 1080, playback_backend::cpuFallbackDisplayTargetSize(3840, 2160, 1280, 720, true, 1.5, 1.0, 1.0));
+    assertSize(1921, 1081, playback_backend::cpuFallbackDisplayTargetSize(3840, 2160, 1281, 721, true, 1.5, 1.0, 1.0));
     assertSize(1280, 720, playback_backend::cpuFallbackDisplayTargetSize(3840, 2160, 1280, 720, true, 1.0, 2.0, 1.0));
     // Non-zoom-fit with anamorphic stretch scales to de-squeezed sceneWidth x sceneHeight.
     assertSize(2880, 1080, playback_backend::cpuFallbackDisplayTargetSize(1440, 1080, 2880, 1080, false, 1.0, 2.0, 1.0));
@@ -980,10 +981,18 @@ TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
     ASSERT_TRUE(win.contains(QStringLiteral("gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing)")));
     ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::shouldFailClosedToCpuView() const")));
     ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::scheduleFailClosedToCpuView()")));
+    ASSERT_TRUE(win.contains(QStringLiteral("g_activeWindow.compare_exchange_strong(expected, nullptr")));
     ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::exposeEvent(QExposeEvent *event)")));
     ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::restoreReplacedView()")));
     ASSERT_TRUE(win.contains(QStringLiteral("emit cpuViewRestored(reason);")));
     ASSERT_TRUE(win.contains(QStringLiteral("playback_backend::gpuWindowMustRestoreCpuView(")));
+    // Deadlock pin: scheduleFailClosedToCpuView() must NEVER lock g_activeMutex (can be called from paintGL).
+    const int schedStart = win.indexOf(QStringLiteral("void GpuDisplayWindow::scheduleFailClosedToCpuView()"));
+    const int schedEnd = win.indexOf(QStringLiteral("void GpuDisplayWindow::restoreReplacedView()"), schedStart);
+    ASSERT_TRUE(schedStart > 0 && schedEnd > schedStart);
+    const QString schedBody = win.mid(schedStart, schedEnd - schedStart);
+    ASSERT_FALSE(schedBody.contains(QStringLiteral("QMutexLocker")));
+    ASSERT_FALSE(schedBody.contains(QStringLiteral("g_activeMutex.lock")));
 
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::canSkipCpuPrepForOpenGlRgb16Display(")));
