@@ -765,7 +765,12 @@ TEST(LookAssistFlavorDistinctness, AlexaSceneMatchedPresetsMatchGpuDisplayParity
             if( availability.available || qEnvironmentVariableIntValue( "MLVAPP_REQUIRE_DISPLAY_PARITY_GL" ) != 0 )
                 ::minitest::fail( __FILE__, __LINE__, "display shader offscreen render failed for scene-matched Alexa",
                                   reason.toStdString() );
-            gpuPreviewProcessingApplyCpuReference( config, debayered.data(), display.data(), fixture.width(), fixture.height() );
+            // Match test_gpu_preview_processing.cpp::render_display_for_parity():
+            // headless runners without GL dispatch (e.g. missing glActiveTexture) skip the
+            // GPU display-shader comparison; gpuPreviewProcessingApplyCpuReference does not
+            // implement all display-shader stages. Dedicated GL parity CI sets
+            // MLVAPP_REQUIRE_DISPLAY_PARITY_GL=1 so real GL parity always runs and is enforced.
+            SKIP_TEST( "probe: " + availability.reason.toStdString() + "; display render: " + reason.toStdString() );
         }
         const frame_compare_result_t res16 =
             compare_frames_u16( engine.data(), display.data(), fixture.width(), fixture.height(), 3, /*tol=*/4 );
@@ -783,16 +788,8 @@ TEST(LookAssistFlavorDistinctness, AlexaSceneMatchedPresetsMatchGpuDisplayParity
         ASSERT_TRUE( gpuPreviewProcessingAttachFrameState( &direct8Config, processing, fixture.width(), fixture.height(), &reason ) );
         gpuPreviewProcessingApplyCpuRoute( &direct8Config, processing, /*direct8Route=*/true );
         std::vector<uint16_t> displayDirect8( debayered.size(), 0 );
-        if( gpuRan )
-        {
-            ASSERT_TRUE( gpuPreviewProcessingApplyDisplayGpuOffscreen(
-                direct8Config, debayered.data(), displayDirect8.data(), fixture.width(), fixture.height(), &reason, &renderer ) );
-        }
-        else
-        {
-            gpuPreviewProcessingApplyCpuReference(
-                direct8Config, debayered.data(), displayDirect8.data(), fixture.width(), fixture.height() );
-        }
+        ASSERT_TRUE( gpuPreviewProcessingApplyDisplayGpuOffscreen(
+            direct8Config, debayered.data(), displayDirect8.data(), fixture.width(), fixture.height(), &reason, &renderer ) );
         int maxDiff8 = 0;
         for( size_t i = 0; i < engine8.size(); ++i )
         {
