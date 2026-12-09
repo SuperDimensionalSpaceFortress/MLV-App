@@ -73,23 +73,75 @@ inline bool shouldInvalidateAsyncOnManualEdit( bool inSetSliders,
         && receiptMatchesAsyncTarget;
 }
 
+/*! Persisted QSettings key for the user's Default Look Profile (applied to all
+ *  newly opened / ungraded clips that carry no explicit saved flavor). */
+inline constexpr const char *kDefaultLookAssistFlavorSettingsKey = "LookAssist/DefaultFlavor";
+
+/*! Normalize a persisted Default Look Profile flavor ID to one of the five known
+ *  machine IDs ("classic", "cinematic", "film", "vision50d", "alexa"), falling
+ *  back safely to "classic" for empty or unknown values. */
+inline QString normalizeDefaultLookAssistFlavor( const QString &rawFlavor )
+{
+    const QString key = rawFlavor.trimmed().toLower();
+    if( key == QLatin1String( "classic" )
+     || key == QLatin1String( "cinematic" )
+     || key == QLatin1String( "film" )
+     || key == QLatin1String( "vision50d" )
+     || key == QLatin1String( "alexa" ) )
+    {
+        return key;
+    }
+    return QStringLiteral( "classic" );
+}
+
 /*! Effective UI flavor selector value when setSliders() loads a receipt:
- *  - Explicit normalized flavor from the receipt always wins.
+ *  - If MLVAPP_LOOK_ASSIST_FLAVOR env override is active, return empty so the
+ *    environment override always wins (preserves automated smoke tests).
+ *  - Explicit normalized flavor from the receipt wins next (preserves clip's
+ *    saved flavor).
  *  - A previously graded receipt (lookAssistBaselineValid == true) whose
  *    lookAssistFlavor is empty (e.g. a Classic receipt that omitted the XML
- *    element) selects "classic" when no environment override is active so it
- *    never inherits another clip's Film/Alexa combo state.
- *  - A fresh ungraded receipt (including legacy ungraded Default Receipts with
- *    baselineValid == false) keeps the user's current UI selector / env override. */
+ *    element) selects "classic" so it never inherits another clip's flavor or
+ *    the user's new default.
+ *  - A fresh / ungraded receipt (baselineValid == false, empty flavor) selects
+ *    the normalized user-configured defaultFlavor (falling back safely to
+ *    "classic" for empty or unknown persisted values). */
 inline QString effectiveSelectorFlavorForLoadedReceipt( const QString &normalizedReceiptFlavor,
                                                         bool baselineValid,
-                                                        bool hasEnvOverride )
+                                                        bool hasEnvOverride,
+                                                        const QString &defaultFlavor )
 {
+    if( hasEnvOverride )
+    {
+        return QString();
+    }
     if( !normalizedReceiptFlavor.isEmpty() )
     {
         return normalizedReceiptFlavor;
     }
-    if( baselineValid && !hasEnvOverride )
+    if( baselineValid )
+    {
+        return QStringLiteral( "classic" );
+    }
+    return normalizeDefaultLookAssistFlavor( defaultFlavor );
+}
+
+/*! Legacy 3-argument overload kept for existing callers/tests without an
+ *  explicit default flavor preference: leaves ungraded clips with the current
+ *  UI selector (empty return). */
+inline QString effectiveSelectorFlavorForLoadedReceipt( const QString &normalizedReceiptFlavor,
+                                                        bool baselineValid,
+                                                        bool hasEnvOverride )
+{
+    if( hasEnvOverride )
+    {
+        return QString();
+    }
+    if( !normalizedReceiptFlavor.isEmpty() )
+    {
+        return normalizedReceiptFlavor;
+    }
+    if( baselineValid )
     {
         return QStringLiteral( "classic" );
     }

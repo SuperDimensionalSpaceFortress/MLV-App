@@ -12,6 +12,7 @@
 
 #include "look_assist_flavor_grid.h"
 
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptLoader.h"
@@ -2082,4 +2083,100 @@ TEST(LookAssistFlavors, Vision50dModeratesShadeIndoorAndNightWhilePreservingBrig
     LookAssistStats oppositeAxis2 = driftedShadeMagenta;
     ASSERT_EQ( std::string( "none" ),
                lookAssistColorCastWarning( true, oppositeAxis2, 9.0, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileAppliesToUngradedClipsAndPreservesGradedAndEnvOverrides)
+{
+    // Normalization covers all 5 known flavor IDs (trimmed/case-insensitive) and falls back safely to "classic".
+    for( LookAssistFlavor f : lookAssistFlavors() )
+    {
+        const QString id = lookAssistFlavorName( f );
+        ASSERT_EQ( id.toStdString(),
+                   look_assist_lifecycle::normalizeDefaultLookAssistFlavor( id ).toStdString() );
+        ASSERT_EQ( id.toStdString(),
+                   look_assist_lifecycle::normalizeDefaultLookAssistFlavor(
+                       QStringLiteral("  %1 ").arg( id.toUpper() ) ).toStdString() );
+    }
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::normalizeDefaultLookAssistFlavor( QString() ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::normalizeDefaultLookAssistFlavor( QStringLiteral("   ") ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::normalizeDefaultLookAssistFlavor( QStringLiteral("bogus_flavor") ).toStdString() );
+
+    // Ungraded clip (empty receipt flavor, baselineValid=false) receives the user's configured default flavor.
+    for( const char *def : { "classic", "cinematic", "film", "vision50d", "alexa" } )
+    {
+        ASSERT_EQ( std::string( def ),
+                   look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                       QString(), false, false, QLatin1String( def ) ).toStdString() );
+    }
+
+    // Clip with an explicit saved flavor keeps its own flavor even when default is Cinematic.
+    ASSERT_EQ( std::string("alexa"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QStringLiteral("alexa"), true, false, QStringLiteral("cinematic") ).toStdString() );
+    ASSERT_EQ( std::string("alexa"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QStringLiteral("alexa"), false, false, QStringLiteral("cinematic") ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QStringLiteral("classic"), true, false, QStringLiteral("cinematic") ).toStdString() );
+
+    // Previously graded Classic receipt (empty XML flavor, baselineValid=true) preserves Classic even when default is Cinematic.
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QString(), true, false, QStringLiteral("cinematic") ).toStdString() );
+
+    // Environment override (MLVAPP_LOOK_ASSIST_FLAVOR) always wins over receipt and user default.
+    ASSERT_TRUE( look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                     QString(), false, true, QStringLiteral("cinematic") ).isEmpty() );
+    ASSERT_TRUE( look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                     QString(), true, true, QStringLiteral("cinematic") ).isEmpty() );
+    ASSERT_TRUE( look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                     QStringLiteral("alexa"), true, true, QStringLiteral("cinematic") ).isEmpty() );
+
+    // Unknown or blank persisted default falls back safely to "classic".
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QString(), false, false, QStringLiteral("unknown_profile") ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QString(), false, false, QString() ).toStdString() );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileUiMenuAndSettingsWiring)
+{
+    ASSERT_EQ( std::string("LookAssist/DefaultFlavor"),
+               std::string( look_assist_lifecycle::kDefaultLookAssistFlavorSettingsKey ) );
+
+    const QString ui = readSource( QStringLiteral("platform/qt/MainWindow.ui") );
+    const QString header = readSource( QStringLiteral("platform/qt/MainWindow.h") );
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+
+    // Edit panel button sits right beside comboBoxLookAssistFlavor before labelLookAssistFlavorSummary.
+    const int comboAt = ui.indexOf( QStringLiteral("name=\"comboBoxLookAssistFlavor\"") );
+    const int buttonAt = ui.indexOf( QStringLiteral("name=\"toolButtonLookAssistSetDefault\"") );
+    const int summaryAt = ui.indexOf( QStringLiteral("name=\"labelLookAssistFlavorSummary\"") );
+    ASSERT_TRUE( comboAt >= 0 && buttonAt > comboAt && summaryAt > buttonAt );
+
+    // Header declares slot, helpers, and persisted state.
+    ASSERT_TRUE( header.contains( QStringLiteral("void on_toolButtonLookAssistSetDefault_clicked();") ) );
+    ASSERT_TRUE( header.contains( QStringLiteral("void setupDefaultLookAssistFlavorMenu( void );") ) );
+    ASSERT_TRUE( header.contains( QStringLiteral("void setDefaultLookAssistFlavor( const QString &rawFlavor );") ) );
+    ASSERT_TRUE( header.contains( QStringLiteral("void updateDefaultLookAssistFlavorUi( void );") ) );
+    ASSERT_TRUE( header.contains( QStringLiteral("m_defaultLookAssistFlavor") ) );
+
+    // Menu bar offers Default Look Profile radio submenu with all 5 flavors, and persistence uses openAppSettings().
+    ASSERT_TRUE( window.contains( QStringLiteral("QMenu *menu = new QMenu( tr( \"Default Look Profile\" ), ui->menuEdit );") ) );
+    for( const char *actionName : { "actionDefaultLookFlavorClassic",
+                                    "actionDefaultLookFlavorCinematic",
+                                    "actionDefaultLookFlavorFilm",
+                                    "actionDefaultLookFlavorVision50d",
+                                    "actionDefaultLookFlavorAlexa" } )
+    {
+        ASSERT_TRUE( window.contains( QLatin1String( actionName ) ) );
+    }
+    ASSERT_TRUE( window.contains( QStringLiteral("kDefaultLookAssistFlavorSettingsKey") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("m_defaultLookAssistFlavor );") ) );
 }
