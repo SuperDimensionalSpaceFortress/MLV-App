@@ -5721,9 +5721,12 @@ TEST(LookAssistScene, P0RawLevelPairReplayOrderPreventsIntermediateClamping)
     ASSERT_EQ( 5000, s.rawBlack10 );
     ASSERT_EQ( 2000, s.rawWhite );
 
-    // Wiring pin in MainWindow.cpp (setSliders + restoreLookAssistBaseline + restoreLookAssistSafetyBaseline)
+    // Wiring pin in MainWindow.cpp (setSliders + restoreLookAssistBaseline + restoreLookAssistSafetyBaseline
+    // all route through #1036's clamp-safe MainWindow::setRawLevelSliders helper).
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
-    ASSERT_EQ( 3, window.count( QStringLiteral("export_receipt::shouldSetRawWhiteBeforeRawBlack(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("void MainWindow::setRawLevelSliders( int blackX10, int white )") ) );
+    ASSERT_TRUE( window.count( QStringLiteral("setRawLevelSliders(") ) >= 3 );
+    ASSERT_TRUE( window.contains( QStringLiteral("rawlevels::copyRawLevels( receipt, GET_RECEIPT( row ) );") ) );
 }
 
 TEST(LookAssistScene, P0PostSafetyUpgradesNonFailClosedCastWarningsOnFloorLiftedAwbRisk)
@@ -6057,9 +6060,9 @@ TEST(LookAssistScene, P1ResetReceiptManualEditsFlavorImportPasteAndOwnershipPari
     }
     ASSERT_EQ( 15, baselineSetterCount );
 
-    // P1-12b: Both GUI restore paths check rawlevels::levelsOwnership; manual GUI RAW slider edits record SourceUser;
-    // async worker sets colorAnalysisExposureLiftStops.
-    ASSERT_EQ( 2, window.count( QStringLiteral("rawlevels::levelsOwnership(") ) );
+    // P1-12b: Both GUI restore paths + applyRawLevelsAutoFix (#1036) check rawlevels::levelsOwnership;
+    // manual GUI RAW slider edits record SourceUser; async worker sets colorAnalysisExposureLiftStops.
+    ASSERT_TRUE( window.count( QStringLiteral("rawlevels::levelsOwnership(") ) >= 3 );
     ASSERT_TRUE( window.contains( QStringLiteral("ACTIVE_RECEIPT->setRawLevelsSource( rawlevels::SourceUser );") ) );
     ASSERT_EQ( 2, window.count( QStringLiteral("markManualRawLevelsUserOwned();") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("wbRequest.colorAnalysisExposureLiftStops = colorAnalysisExposureLiftStopsCopy;") ) );
