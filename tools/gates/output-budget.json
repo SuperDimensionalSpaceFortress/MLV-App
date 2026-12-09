@@ -2,7 +2,7 @@
   "schema": "mlvapp.output-budget-spec.v1",
   "shippingDefaults": {
     "path": "tools/gates/shipping-defaults.json",
-    "sha256": "2BF90AB99BEBB8209072385696E7EEC9F8EED6800B9B1CE069E94C90751B528C"
+    "sha256": "EED0F6F33BCF79E7042E370D709E816BC03D1F56158F3663B83729AD373A5BDA"
   },
   "baseline": {
     "status": "pending_instrumented_known_good_bridge",
