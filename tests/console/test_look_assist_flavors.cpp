@@ -2398,6 +2398,18 @@ TEST(LookAssistFlavors, DefaultLookProfileExplicitReselectionPinsInheritedFlavor
     ASSERT_TRUE( body.contains( QStringLiteral("ACTIVE_RECEIPT->setLookAssistFlavor(") ) );
     ASSERT_FALSE( body.contains( QStringLiteral("currentLookAssistFlavor()") ) );
 
+    // Pass 4 (K6): on_comboBoxLookAssistFlavor_currentIndexChanged also pins the combo's itemData directly
+    // (never currentLookAssistFlavor()), so selecting a different item while MLVAPP_LOOK_ASSIST_FLAVOR is set
+    // does not stamp the env override onto the clip's receipt before activated() runs.
+    const int changedAt = window.indexOf( QStringLiteral("void MainWindow::on_comboBoxLookAssistFlavor_currentIndexChanged(") );
+    ASSERT_TRUE( changedAt >= 0 );
+    const int changedEnd = window.indexOf( QStringLiteral("\n}\n"), changedAt );
+    ASSERT_TRUE( changedEnd > changedAt );
+    const QString changedBody = window.mid( changedAt, changedEnd - changedAt );
+    ASSERT_TRUE( changedBody.contains( QStringLiteral("ui->comboBoxLookAssistFlavor->itemData(") ) );
+    ASSERT_TRUE( changedBody.contains( QStringLiteral("look_assist_lifecycle::normalizeDefaultLookAssistFlavor(") ) );
+    ASSERT_FALSE( changedBody.contains( QStringLiteral("currentLookAssistFlavor()") ) );
+
     // Pass 3 Finding #1 (K6): when Look Assist is OFF, setReceipt preserves an already-explicit receipt flavor
     // verbatim even when selectedFlavorName differs (e.g. MLVAPP_LOOK_ASSIST_FLAVOR env override is active).
     ASSERT_EQ( std::string("film"),

@@ -38545,7 +38545,8 @@ void MainWindow::on_comboBoxLookAssistFlavor_currentIndexChanged( int )
     updateDefaultLookAssistFlavorUi();
     // r5 (Dot 29eac4d5 A1): while the loaded clip is not the active row's, the selector writes nothing into it.
     if( !m_fileLoaded || !ACTIVE_RECEIPT || !receiptOwnedByLoadedClip( "look-assist-flavor" ) ) return;
-    ACTIVE_RECEIPT->setLookAssistFlavor( lookAssistFlavorName( currentLookAssistFlavor() ) );
+    const QString rawSelected = ui->comboBoxLookAssistFlavor ? ui->comboBoxLookAssistFlavor->itemData( ui->comboBoxLookAssistFlavor->currentIndex() ).toString() : QString();
+    if( !rawSelected.trimmed().isEmpty() ) ACTIVE_RECEIPT->setLookAssistFlavor( look_assist_lifecycle::normalizeDefaultLookAssistFlavor( rawSelected ) );
     // A different grade over the same clip: the marker forgets it (otherwise the toggle's frame-ready step would
     // dedup_skip the new analysis after the baseline is restored and leave the clip ungraded under a receipt that
     // names the new flavor), then the same path as switching Look Assist on restores the baseline and analyses
