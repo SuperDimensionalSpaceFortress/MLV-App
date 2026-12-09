@@ -73,6 +73,37 @@ static int run_batch_sleeper()
         QThread::sleep(120);
         return 0;
     }
+    if (mode == "proof_ok") {
+        const QStringList args = QCoreApplication::arguments();
+        QString jobPath;
+        for (int i = 1; i + 1 < args.size(); ++i) {
+            if (args.at(i) == QStringLiteral("--job")) {
+                jobPath = args.at(i + 1);
+                break;
+            }
+        }
+        QFile jf(jobPath);
+        if (!jf.open(QIODevice::ReadOnly)) return 20;
+        const QJsonDocument doc = QJsonDocument::fromJson(jf.readAll());
+        const QString outDir = doc.object().value(QStringLiteral("output")).toString();
+        if (outDir.isEmpty()) return 21;
+        const QString clipDir = QDir(outDir).filePath(QStringLiteral("clip"));
+        QDir().mkpath(clipDir);
+        const int fileBytes = qMax(64, qEnvironmentVariableIntValue("MLVAPP_TEST_PROOF_BYTES"));
+        for (int f = 1; f <= 2; ++f) {
+            QFile dng(QDir(clipDir).filePath(QStringLiteral("clip_%1.dng").arg(f, 6, 10, QLatin1Char('0'))));
+            if (!dng.open(QIODevice::WriteOnly)) return 22;
+            dng.write(QByteArray(fileBytes, static_cast<char>('A' + f)));
+        }
+        const bool isGpu = qgetenv("MLVAPP_GPU_EXPORT") == "1";
+        std::cout << "{\"event\":\"file\",\"clip\":\"clip\",\"frames\":2}" << std::endl;
+        std::cout << "{\"event\":\"frame\",\"clip\":\"clip\",\"frame\":2,\"total\":2}" << std::endl;
+        if (isGpu) {
+            std::cout << "{\"event\":\"gpu\",\"clip\":\"clip\",\"gpuFrames\":2,\"frames\":2}" << std::endl;
+        }
+        std::cout << "{\"event\":\"done\",\"clip\":\"clip\",\"exported\":2,\"skipped\":0}" << std::endl;
+        return 0;
+    }
     /* r6 (adversary b5b3d699 A3): "tree" stands for a rendered export. This child starts its own child (the encoder),
      * says its pid as a progress event, and sleeps; the encoder only sleeps. */
     if (mode == "tree") {

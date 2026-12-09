@@ -15,6 +15,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QThread>
+#include <QUuid>
 
 #include "OutputDirIdentity.h" /* last: it pulls in <windows.h> */
 
@@ -769,11 +770,12 @@ bool BatchManager::launch( QueuedJob *job )
                              "or pick another destination or name rule, then Retry." ).arg( QDir::toNativeSeparators( occupied ) ) );
     }
     if( !m_store.writeJobFile( *job, &error ) ) return fail( error );
-    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: re-check the gate at every launch so an app, DLL, GPU or driver change
-     * since the job was queued locks it and falls back to the CPU with a clear reason. */
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: re-check the gate at every launch (fresh binary/DLL hashes + GPU/driver
+     * probe) so an app, DLL, GPU or driver change since the job was queued locks it and falls back to the CPU
+     * with a clear reason. */
     const bool wantsGpu = job->gpuExport && !isRenderedFormat( job->job.exportFormat );
     QString why;
-    const bool gpu = wantsGpu && gpuExportAllowed( &why );
+    const bool gpu = wantsGpu && gpuExportAllowed( &why, true );
     if( wantsGpu && !gpu )
     {
         job->gpuFallbackReason = why;
@@ -886,13 +888,36 @@ QString BatchManager::gpuProofPath() const
     return QDir( m_store.directory() ).filePath( QStringLiteral("gpu-export-proof.json") );
 }
 
-const GpuExportIdentity &BatchManager::gpuIdentity()
+const GpuExportIdentity &BatchManager::gpuIdentity( bool forceHardwareProbe )
 {
-    if( !m_identityKnown )
+    if( m_identityOverriddenForTest ) return m_identity;
+
+    /* Always re-hash the executable and resolved CUDA backend DLL so an on-disk replacement immediately
+     * invalidates any prior proof. Re-probe nvidia-smi on first check, when forced, or when a hash changed. */
+    const QString appSha = gpu_export_proof::fileSha256( m_pool.program() );
+    const QString dllPath = gpu_export_proof::reconDllPath( m_pool.program() );
+    const QString dllSha = gpu_export_proof::fileSha256( dllPath );
+    const bool binariesChanged = !m_identityKnown
+        || appSha != m_identity.appSha256
+        || dllPath != m_identity.reconDllPath
+        || dllSha != m_identity.reconDllSha256;
+
+    m_identity.appSha256 = appSha;
+    m_identity.reconDllPath = dllPath;
+    m_identity.reconDllSha256 = dllSha;
+
+    if( m_gpuHardwareOverriddenForTest )
     {
-        m_identity = gpu_export_proof::currentIdentity( m_pool.program() );
-        m_identityKnown = true;
+        m_identity.gpuName = m_testGpuName;
+        m_identity.driverVersion = m_testDriverVersion;
     }
+    else if( forceHardwareProbe || binariesChanged || m_identity.gpuName.isEmpty() || m_identity.driverVersion.isEmpty() )
+    {
+        m_identity.gpuName.clear();
+        m_identity.driverVersion.clear();
+        gpu_export_proof::queryNvidiaSmi( &m_identity.gpuName, &m_identity.driverVersion );
+    }
+    m_identityKnown = true;
     return m_identity;
 }
 
@@ -901,6 +926,16 @@ void BatchManager::setGpuIdentityForTest( const GpuExportIdentity &identity )
     m_identity = identity;
     m_identityKnown = true;
     m_identityOverriddenForTest = true;
+    m_gpuHardwareOverriddenForTest = false;
+}
+
+void BatchManager::setGpuHardwareProbeForTest( const QString &gpuName, const QString &driverVersion )
+{
+    m_identityOverriddenForTest = false;
+    m_gpuHardwareOverriddenForTest = true;
+    m_testGpuName = gpuName;
+    m_testDriverVersion = driverVersion;
+    m_identityKnown = false;
 }
 
 bool BatchManager::latestGpuProof( GpuExportProof *out )
@@ -909,7 +944,7 @@ bool BatchManager::latestGpuProof( GpuExportProof *out )
     return GpuExportProof::load( gpuProofPath(), out, &error );
 }
 
-bool BatchManager::gpuExportAllowed( QString *why )
+bool BatchManager::gpuExportAllowed( QString *why, bool forceHardwareProbe )
 {
     GpuExportProof proof;
     if( !latestGpuProof( &proof ) )
@@ -917,7 +952,7 @@ bool BatchManager::gpuExportAllowed( QString *why )
         if( why ) *why = tr( "GPU export has not been verified on this machine" );
         return false;
     }
-    return proof.validFor( gpuIdentity(), why );
+    return proof.validFor( gpuIdentity( forceHardwareProbe ), why );
 }
 
 bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
@@ -939,8 +974,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         if( error ) *error = tr( "Select a CinemaDNG job with a Dual ISO clip to verify with." );
         return false;
     }
-    if( !m_identityOverriddenForTest ) m_identityKnown = false; /* re-read the GPU and driver for every verification */
-    const GpuExportIdentity &id = gpuIdentity();
+    const GpuExportIdentity &id = gpuIdentity( true );
     if( !id.complete() )
     {
         if( error )
@@ -950,34 +984,120 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         return false;
     }
 
-    /* Two full exports need the space a real export needs, so they go on the job's own destination drive. */
-    const QString base = QDir( absoluteDestination( q->job.outputPath ) ).filePath( QStringLiteral(".mlvapp-gpu-proof") );
-    removeFolderKeepingLinks( base ); /* frames of an earlier, interrupted verification */
+    /* Refuse to write or delete if the batch store, its jobs folder, or the proof job paths cross a link/reparse point. */
+    const QString jobsDir = QDir( m_store.directory() ).filePath( QStringLiteral("jobs") );
+    if( isLinkOrUnknown( m_store.directory() ) || isLinkOrUnknown( jobsDir )
+     || jobFilesCrossALink( m_store.directory(), QLatin1String( kProofCpuId ) )
+     || jobFilesCrossALink( m_store.directory(), QLatin1String( kProofGpuId ) ) )
+    {
+        if( error )
+            *error = tr( "The batch queue directory (%1) is a link or cannot be accessed safely." )
+                         .arg( QDir::toNativeSeparators( m_store.directory() ) );
+        return false;
+    }
+
+    /* Two full exports need the space a real export needs, so they go on the job's own destination drive.
+     * Guard .mlvapp-gpu-proof and the exclusive timestamped run subdirectory against symlinks/junctions. */
+    const QString dest = absoluteDestination( q->job.outputPath );
+    const QString base = QDir( dest ).filePath( QStringLiteral(".mlvapp-gpu-proof") );
+    if( isLinkOrUnknown( base ) )
+    {
+        if( error )
+            *error = tr( "Scratch folder %1 is a link or reparse point; remove it before verifying." )
+                         .arg( QDir::toNativeSeparators( base ) );
+        return false;
+    }
+    if( QFileInfo::exists( base ) )
+    {
+        QString refused;
+        if( !removeFolderKeepingLinks( base, &refused ) )
+        {
+            if( error )
+                *error = tr( "Could not clean previous GPU verification scratch folder (%1); remove it manually before verifying." )
+                             .arg( QDir::toNativeSeparators( refused.isEmpty() ? base : refused ) );
+            return false;
+        }
+    }
+    if( !QDir().mkpath( dest ) || isLinkOrUnknown( base ) )
+    {
+        if( error )
+            *error = tr( "Could not prepare destination folder %1 for GPU verification." )
+                         .arg( QDir::toNativeSeparators( dest ) );
+        return false;
+    }
+    if( !QDir( dest ).mkdir( QStringLiteral(".mlvapp-gpu-proof") )
+     && ( isLinkOrUnknown( base ) || !QFileInfo( base ).isDir() ) )
+    {
+        if( error )
+            *error = tr( "Could not create scratch folder %1 safely." )
+                         .arg( QDir::toNativeSeparators( base ) );
+        return false;
+    }
+    if( isLinkOrUnknown( base ) )
+    {
+        if( error )
+            *error = tr( "Scratch folder %1 is a link or reparse point; refusing verification." )
+                         .arg( QDir::toNativeSeparators( base ) );
+        return false;
+    }
+
+    const QString runName = QStringLiteral("%1-%2")
+                                .arg( QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmssZ") ),
+                                      QUuid::createUuid().toString( QUuid::Id128 ).left( 8 ) );
+    const QString runRoot = QDir( base ).filePath( runName );
+    if( QFileInfo::exists( runRoot ) || !QDir( base ).mkdir( runName ) || isLinkOrUnknown( runRoot ) )
+    {
+        if( error )
+            *error = tr( "Could not create exclusive verification folder %1." )
+                         .arg( QDir::toNativeSeparators( runRoot ) );
+        return false;
+    }
+
+    m_verifyCancelled = false;
     m_proofRun = ProofRun();
     m_proofRun.base = base;
-    m_proofRun.root = QDir( base ).filePath( QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmssZ") ) );
+    m_proofRun.root = runRoot;
     m_proofRun.proof.identity = id;
     m_proofRun.proof.createdUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODate );
     QStringList names;
     for( const BatchJobClip &clip : q->job.clips ) names << QFileInfo( clip.path ).completeBaseName();
     m_proofRun.proof.jobName = names.join( QStringLiteral(", ") );
 
+    auto cleanupSetupFailure = [&]() {
+        QFile::remove( m_store.jobFilePath( QLatin1String( kProofCpuId ) ) );
+        QFile::remove( m_store.jobFilePath( QLatin1String( kProofGpuId ) ) );
+        if( !isLinkOrUnknown( m_proofRun.base ) && !isLinkOrUnknown( m_proofRun.root ) )
+        {
+            QString refused;
+            if( removeFolderKeepingLinks( m_proofRun.root, &refused ) && !isLinkOrUnknown( m_proofRun.base ) )
+                QDir().rmdir( m_proofRun.base );
+        }
+        m_proofRun = ProofRun();
+    };
+
     for( int side = 0; side < 2; ++side )
     {
+        const QString subName = side == 0 ? QStringLiteral("cpu") : QStringLiteral("gpu");
+        const QString sideDir = QDir( m_proofRun.root ).filePath( subName );
+        if( !QDir( m_proofRun.root ).mkdir( subName ) || isLinkOrUnknown( sideDir ) )
+        {
+            if( error )
+                *error = tr( "Could not create verification output directory %1." )
+                             .arg( QDir::toNativeSeparators( sideDir ) );
+            cleanupSetupFailure();
+            return false;
+        }
         QueuedJob &run = side == 0 ? m_proofRun.cpuJob : m_proofRun.gpuJob;
         run = QueuedJob();
         run.job = q->job;
         run.job.id = QLatin1String( side == 0 ? kProofCpuId : kProofGpuId );
-        run.job.outputPath = QDir( m_proofRun.root ).filePath( side == 0 ? QStringLiteral("cpu") : QStringLiteral("gpu") );
+        run.job.outputPath = sideDir;
         run.job.resume = false;
         run.job.skipErrors = false; /* a skipped frame would hide a failure */
         run.framesTotal = q->estimateTotal > 0 ? q->estimateTotal : q->framesTotal;
-        QDir().mkpath( run.job.outputPath );
         if( !m_store.writeJobFile( run, error ) )
         {
-            removeFolderKeepingLinks( m_proofRun.root );
-            QDir().rmdir( m_proofRun.base );
-            m_proofRun = ProofRun();
+            cleanupSetupFailure();
             return false;
         }
     }
@@ -996,14 +1116,18 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
 
 void BatchManager::cancelGpuVerification()
 {
-    if( !m_proofRun.active || m_proofRun.comparing ) return;
+    if( !m_proofRun.active ) return;
+    /* Latch cancellation across every verification sub-state (RunningCpu, settling, RunningGpu, Comparing). */
+    m_verifyCancelled = true;
+    emit gpuProofStatus( tr( "Cancelling GPU verification..." ) );
     m_pool.stop( QLatin1String( kProofCpuId ) );
     m_pool.stop( QLatin1String( kProofGpuId ) );
+    emit gpuProofChanged();
 }
 
 void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool stopped )
 {
-    if( stopped )
+    if( stopped || m_verifyCancelled )
     {
         /* A cancelled verification proves nothing and must not replace the previous proof. */
         emit gpuProofStatus( tr( "GPU verification cancelled" ) );
@@ -1039,15 +1163,40 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
 
 void BatchManager::compareProof()
 {
+    if( m_verifyCancelled )
+    {
+        emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+        finishProof( false );
+        return;
+    }
+    const QString cpuRoot = m_proofRun.cpuJob.job.outputPath;
+    const QString gpuRoot = m_proofRun.gpuJob.job.outputPath;
+    if( isLinkOrUnknown( m_proofRun.base ) || isLinkOrUnknown( m_proofRun.root )
+     || isLinkOrUnknown( cpuRoot ) || isLinkOrUnknown( gpuRoot ) )
+    {
+        m_proofRun.proof.comparisonError = tr( "verification scratch folder became a link or reparse point" );
+        finishProof( true );
+        return;
+    }
     /* Reading two full frame sequences can take minutes: it runs off the UI thread, on a copy. */
     m_proofRun.comparing = true;
     emit gpuProofStatus( tr( "Verifying GPU export: comparing every file byte for byte" ) );
+    if( m_verifyCancelled )
+    {
+        m_proofRun.comparing = false;
+        emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+        finishProof( false );
+        return;
+    }
     GpuExportProof *work = new GpuExportProof( m_proofRun.proof );
-    const QString cpuRoot = m_proofRun.cpuJob.job.outputPath;
-    const QString gpuRoot = m_proofRun.gpuJob.job.outputPath;
     QThread *thread = QThread::create( [work, cpuRoot, gpuRoot]() {
         QString error;
-        if( !work->compareTrees( cpuRoot, gpuRoot, &error ) ) work->mismatchedCount = qMax<qint64>( work->mismatchedCount, 1 );
+        if( !work->compareTrees( cpuRoot, gpuRoot, &error ) )
+        {
+            if( work->comparisonError.isEmpty() )
+                work->comparisonError = error.isEmpty() ? QStringLiteral("comparison failed") : error;
+            work->mismatchedCount = qMax<qint64>( work->mismatchedCount, 1 );
+        }
     } );
     m_proofRun.compareThread = thread;
     m_proofRun.compareWork = work;
@@ -1058,6 +1207,12 @@ void BatchManager::compareProof()
         delete work;
         thread->deleteLater();
         m_proofRun.comparing = false;
+        if( m_verifyCancelled )
+        {
+            emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+            finishProof( false );
+            return;
+        }
         finishProof( true );
     } );
     thread->start();
@@ -1065,8 +1220,13 @@ void BatchManager::compareProof()
 
 void BatchManager::finishProof( bool record )
 {
-    if( record )
+    if( record && !m_verifyCancelled )
     {
+        /* Re-verify binaries/identity before recording so an update mid-verification cannot stamp a stale proof. */
+        const GpuExportIdentity &now = gpuIdentity( true );
+        if( !now.complete() || now != m_proofRun.proof.identity )
+            m_proofRun.proof.comparisonError = tr( "the app, CUDA backend, GPU or driver changed during verification" );
+
         QString error;
         m_proofRun.proof.save( gpuProofPath(), &error );
         QString why;
@@ -1075,10 +1235,34 @@ void BatchManager::finishProof( bool record )
                                       .arg( m_proofRun.proof.filesCompared ).arg( m_proofRun.proof.gpuFramesTotal() )
                                 : tr( "GPU export NOT verified: %1" ).arg( why ) );
     }
-    QFile::remove( m_store.jobFilePath( QLatin1String( kProofCpuId ) ) );
-    QFile::remove( m_store.jobFilePath( QLatin1String( kProofGpuId ) ) );
-    if( !m_proofRun.root.isEmpty() ) removeFolderKeepingLinks( m_proofRun.root );
-    if( !m_proofRun.base.isEmpty() ) QDir().rmdir( m_proofRun.base );
+    if( !jobFilesCrossALink( m_store.directory(), QLatin1String( kProofCpuId ) ) )
+        QFile::remove( m_store.jobFilePath( QLatin1String( kProofCpuId ) ) );
+    if( !jobFilesCrossALink( m_store.directory(), QLatin1String( kProofGpuId ) ) )
+        QFile::remove( m_store.jobFilePath( QLatin1String( kProofGpuId ) ) );
+
+    if( !m_proofRun.root.isEmpty() )
+    {
+        QString refused;
+        if( isLinkOrUnknown( m_proofRun.base ) || isLinkOrUnknown( m_proofRun.root ) )
+        {
+            refused = isLinkOrUnknown( m_proofRun.base ) ? m_proofRun.base : m_proofRun.root;
+            qWarning().noquote() << "BatchManager: GPU verification scratch cleanup refused (link or reparse point):"
+                                 << QDir::toNativeSeparators( refused );
+        }
+        else if( !removeFolderKeepingLinks( m_proofRun.root, &refused ) )
+        {
+            qWarning().noquote() << "BatchManager: GPU verification scratch cleanup kept:"
+                                 << QDir::toNativeSeparators( refused.isEmpty() ? m_proofRun.root : refused );
+        }
+        else if( !m_proofRun.base.isEmpty() && !isLinkOrUnknown( m_proofRun.base ) )
+        {
+            QDir().rmdir( m_proofRun.base );
+        }
+        if( !refused.isEmpty() )
+            emit jobFilesKept( QLatin1String( kProofGpuId ),
+                               tr( "GPU verification scratch files were kept at %1 (link, reparse point, or in use)." )
+                                   .arg( QDir::toNativeSeparators( refused ) ) );
+    }
     m_proofRun = ProofRun();
     emit gpuProofChanged();
     schedule();

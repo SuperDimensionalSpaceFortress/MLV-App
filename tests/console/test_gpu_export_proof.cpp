@@ -1,16 +1,21 @@
 /* IN-APP-BATCH-GPU-EXPORT-GATE-1: the proof that unlocks GPU CDNG export in the batch queue.
  *
- *  - two identical trees pass; one differing byte, or a file on one side only, fails;
+ *  - two identical DNG trees pass; one differing byte, or a file on one side only, fails;
+ *  - symlinks / NTFS junctions / reparse points in cpuDir, gpuDir, or scratch parent are refused;
+ *  - non-DNG-only identical sidecars (dngFilesCompared == 0) or mismatched frame/DNG counts fail;
  *  - a run where the GPU produced no frames proves nothing and fails;
- *  - a proof is valid only for the identity that produced it (app, backend, GPU, driver);
- *  - a proof file without its counters (or with negative counters) reads back as failed, never clean;
+ *  - a proof is valid only for the exact 64-char SHA-256 + GPU + driver identity that produced it;
+ *  - malformed/incomplete JSON proofs are rejected strictly;
+ *  - relative DLL overrides resolve against the executable directory (never the GUI's CWD),
+ *    and replacing the DLL on disk after verification immediately invalidates the proof on launch;
  *  - nvidia-smi output parses, including names with commas;
  *  - the CPU reference child never inherits the GPU switches; the GPU child gets both;
  *  - the engine's GPU_EXPORT line becomes a "gpu" event;
  *  - BatchManager falls back to CPU with a clear reason when no valid proof exists or scope is invalidated;
  *  - BatchManager schedules at most 1 GPU job at a time (while non-GPU jobs can use other free slots)
  *    and BatchWorkerPool refuses a second concurrent GPU child;
- *  - BatchManager::verifyGpuExport enforces idle-queue, CDNG-only, complete-identity and read-only guards. */
+ *  - cancelGpuVerification() latches across RunningCpu, settling, RunningGpu, and Comparing so GPU is
+ *    never launched after cancel and no proof is saved. */
 
 #include "../common/minitest.h"
 
@@ -26,9 +31,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonObject>
+#include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #include <string>
 
@@ -41,12 +49,17 @@ void writeFile(const QString &path, const QByteArray &bytes)
     if( f.open(QIODevice::WriteOnly) ) f.write(bytes);
 }
 
+QString hex64(char ch)
+{
+    return QString(64, QLatin1Char(ch));
+}
+
 GpuExportIdentity identity()
 {
     GpuExportIdentity id;
-    id.appSha256 = QStringLiteral("aa");
+    id.appSha256 = hex64('a');
     id.reconDllPath = QStringLiteral("C:/MLVApp/igpu_recon_cuda.dll");
-    id.reconDllSha256 = QStringLiteral("bb");
+    id.reconDllSha256 = hex64('b');
     id.gpuName = QStringLiteral("NVIDIA GeForce RTX 4090");
     id.driverVersion = QStringLiteral("566.36");
     return id;
@@ -59,8 +72,10 @@ GpuExportProof passingProof()
     p.cpuExitCode = 0;
     p.gpuExitCode = 0;
     p.filesCompared = 24;
+    p.dngFilesCompared = 24;
     p.mismatchedCount = 0;
-    p.missingCount = 0;
+    p.missingInGpuCount = 0;
+    p.extraInGpuCount = 0;
     GpuExportProofClip c;
     c.clip = QStringLiteral("M16-1327");
     c.frames = 24;
@@ -69,11 +84,11 @@ GpuExportProof passingProof()
     return p;
 }
 
-QJsonObject gpuEvent(qint64 gpuFrames, qint64 frames)
+QJsonObject gpuEvent(qint64 gpuFrames, qint64 frames, const QString &clip = QStringLiteral("A"))
 {
     QJsonObject o;
     o.insert(QStringLiteral("event"), QStringLiteral("gpu"));
-    o.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    o.insert(QStringLiteral("clip"), clip);
     o.insert(QStringLiteral("gpuFrames"), static_cast<double>(gpuFrames));
     o.insert(QStringLiteral("frames"), static_cast<double>(frames));
     return o;
@@ -94,6 +109,27 @@ struct ScopedEnvVar
     }
 
     ~ScopedEnvVar()
+    {
+        if( had ) qputenv(name.constData(), prev);
+        else qunsetenv(name.constData());
+    }
+};
+
+struct ScopedUnsetEnvVar
+{
+    QByteArray name;
+    bool had = false;
+    QByteArray prev;
+
+    explicit ScopedUnsetEnvVar(const char *varName)
+        : name(varName)
+        , had(qEnvironmentVariableIsSet(varName))
+        , prev(qgetenv(varName))
+    {
+        qunsetenv(name.constData());
+    }
+
+    ~ScopedUnsetEnvVar()
     {
         if( had ) qputenv(name.constData(), prev);
         else qunsetenv(name.constData());
@@ -138,6 +174,19 @@ bool waitUntil(Predicate pred, int timeoutMs = 15000)
     return pred();
 }
 
+bool createDirectoryLink(const QString &linkPath, const QString &targetPath)
+{
+#ifdef Q_OS_WIN
+    QProcess p;
+    p.start(QStringLiteral("cmd.exe"),
+            QStringList() << QStringLiteral("/c") << QStringLiteral("mklink") << QStringLiteral("/J")
+                          << QDir::toNativeSeparators(linkPath) << QDir::toNativeSeparators(targetPath));
+    return p.waitForFinished(10000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+#else
+    return QFile::link(targetPath, linkPath);
+#endif
+}
+
 } // namespace
 
 TEST(GpuExportProof, IdenticalTreesPassAndOneByteFails)
@@ -160,6 +209,7 @@ TEST(GpuExportProof, IdenticalTreesPassAndOneByteFails)
     QString error;
     ASSERT_TRUE(p.compareTrees(cpu, gpu, &error));
     ASSERT_EQ(2, static_cast<int>(p.filesCompared));
+    ASSERT_EQ(2, static_cast<int>(p.dngFilesCompared));
     ASSERT_EQ(1, static_cast<int>(p.mismatchedCount));
     ASSERT_EQ(std::string("A/A_000002.dng"), p.mismatched.value(0).toStdString());
     ASSERT_TRUE(!p.passed());
@@ -171,6 +221,7 @@ TEST(GpuExportProof, IdenticalTreesPassAndOneByteFails)
     again.addGpuEvent(gpuEvent(2, 2));
     ASSERT_TRUE(again.compareTrees(cpu, gpu, &error));
     ASSERT_EQ(0, static_cast<int>(again.mismatchedCount));
+    ASSERT_EQ(2, static_cast<int>(again.dngFilesCompared));
     QString why;
     ASSERT_TRUE(again.passed(&why));
 }
@@ -187,11 +238,104 @@ TEST(GpuExportProof, AFileOnOneSideOnlyFails)
     GpuExportProof p;
     p.cpuExitCode = 0;
     p.gpuExitCode = 0;
-    p.addGpuEvent(gpuEvent(2, 2));
+    p.addGpuEvent(gpuEvent(1, 1));
     QString error;
     ASSERT_TRUE(p.compareTrees(cpu, gpu, &error));
-    ASSERT_EQ(1, static_cast<int>(p.missingCount));
+    ASSERT_EQ(0, static_cast<int>(p.missingInGpuCount));
+    ASSERT_EQ(1, static_cast<int>(p.extraInGpuCount));
+    ASSERT_EQ(1, static_cast<int>(p.missingTotal()));
     ASSERT_TRUE(!p.passed());
+
+    /* Also test missing-in-GPU (file present only in CPU). */
+    writeFile(cpu + QStringLiteral("/A/A_000003.dng"), QByteArray(10, 'x'));
+    GpuExportProof p2;
+    p2.cpuExitCode = 0;
+    p2.gpuExitCode = 0;
+    p2.addGpuEvent(gpuEvent(1, 1));
+    ASSERT_TRUE(p2.compareTrees(cpu, gpu, &error));
+    ASSERT_EQ(1, static_cast<int>(p2.missingInGpuCount));
+    ASSERT_EQ(1, static_cast<int>(p2.extraInGpuCount));
+    ASSERT_TRUE(!p2.passed());
+}
+
+TEST(GpuExportProof, RefusesSymlinksAndJunctionsInExportTrees)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString cpu = QDir(dir.path()).filePath(QStringLiteral("cpu"));
+    const QString gpu = QDir(dir.path()).filePath(QStringLiteral("gpu"));
+    const QString outside = QDir(dir.path()).filePath(QStringLiteral("outside"));
+    writeFile(cpu + QStringLiteral("/A/A_000001.dng"), QByteArray(16, 'x'));
+    writeFile(gpu + QStringLiteral("/A/A_000001.dng"), QByteArray(16, 'x'));
+    writeFile(outside + QStringLiteral("/secret.dng"), QByteArray(16, 's'));
+
+    const QString linkInGpu = QDir(gpu).filePath(QStringLiteral("linked_dir"));
+    ASSERT_TRUE(createDirectoryLink(linkInGpu, outside));
+    ASSERT_TRUE(gpu_export_proof::isLinkOrReparsePoint(linkInGpu));
+
+    GpuExportProof p;
+    p.cpuExitCode = 0;
+    p.gpuExitCode = 0;
+    p.addGpuEvent(gpuEvent(1, 1));
+    QString error;
+    ASSERT_TRUE(!p.compareTrees(cpu, gpu, &error));
+    ASSERT_TRUE(error.contains(QStringLiteral("symlink")) || error.contains(QStringLiteral("reparse")));
+    QString why;
+    ASSERT_TRUE(!p.passed(&why));
+    ASSERT_TRUE(!why.isEmpty());
+
+    /* Clean up junction before QTemporaryDir tears down. */
+    QDir().rmdir(linkInGpu);
+}
+
+TEST(GpuExportProof, SidecarsOnlyOrDngFrameCountMismatchAreRejected)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString cpu = QDir(dir.path()).filePath(QStringLiteral("cpu"));
+    const QString gpu = QDir(dir.path()).filePath(QStringLiteral("gpu"));
+    /* Identical sidecars only (0 .dng files): must fail even if filesCompared > 0. */
+    writeFile(cpu + QStringLiteral("/A/A.wav"), QByteArray(128, 'w'));
+    writeFile(gpu + QStringLiteral("/A/A.wav"), QByteArray(128, 'w'));
+    writeFile(cpu + QStringLiteral("/A/sidecar.txt"), QByteArray("ok"));
+    writeFile(gpu + QStringLiteral("/A/sidecar.txt"), QByteArray("ok"));
+
+    GpuExportProof sidecarOnly;
+    sidecarOnly.cpuExitCode = 0;
+    sidecarOnly.gpuExitCode = 0;
+    sidecarOnly.addGpuEvent(gpuEvent(2, 2));
+    QString error;
+    ASSERT_TRUE(sidecarOnly.compareTrees(cpu, gpu, &error));
+    ASSERT_EQ(2, static_cast<int>(sidecarOnly.filesCompared));
+    ASSERT_EQ(0, static_cast<int>(sidecarOnly.dngFilesCompared));
+    QString why;
+    ASSERT_TRUE(!sidecarOnly.passed(&why));
+    ASSERT_TRUE(why.contains(QStringLiteral(".dng")));
+
+    /* 1 DNG compared when clip reported 2 frames: must fail reconciliation. */
+    writeFile(cpu + QStringLiteral("/A/A_000001.dng"), QByteArray(128, 'd'));
+    writeFile(gpu + QStringLiteral("/A/A_000001.dng"), QByteArray(128, 'd'));
+    GpuExportProof shortDngs;
+    shortDngs.cpuExitCode = 0;
+    shortDngs.gpuExitCode = 0;
+    shortDngs.addGpuEvent(gpuEvent(2, 2));
+    ASSERT_TRUE(shortDngs.compareTrees(cpu, gpu, &error));
+    ASSERT_EQ(3, static_cast<int>(shortDngs.filesCompared));
+    ASSERT_EQ(1, static_cast<int>(shortDngs.dngFilesCompared));
+    ASSERT_TRUE(!shortDngs.passed(&why));
+    ASSERT_TRUE(why.contains(QStringLiteral("fewer")));
+
+    /* 2 DNGs + 2 sidecars compared for 2 frames: passes. */
+    writeFile(cpu + QStringLiteral("/A/A_000002.DNG"), QByteArray(128, 'e'));
+    writeFile(gpu + QStringLiteral("/A/A_000002.DNG"), QByteArray(128, 'e'));
+    GpuExportProof reconciled;
+    reconciled.cpuExitCode = 0;
+    reconciled.gpuExitCode = 0;
+    reconciled.addGpuEvent(gpuEvent(2, 2));
+    ASSERT_TRUE(reconciled.compareTrees(cpu, gpu, &error));
+    ASSERT_EQ(4, static_cast<int>(reconciled.filesCompared));
+    ASSERT_EQ(2, static_cast<int>(reconciled.dngFilesCompared));
+    ASSERT_TRUE(reconciled.passed(&why));
 }
 
 TEST(GpuExportProof, NoGpuFramesOrAFailedRunProvesNothing)
@@ -203,6 +347,22 @@ TEST(GpuExportProof, NoGpuFramesOrAFailedRunProvesNothing)
     ASSERT_TRUE(!p.passed(&why));
     ASSERT_TRUE(why.contains(QStringLiteral("no frames")));
 
+    GpuExportProof moreGpuThanFrames = passingProof();
+    moreGpuThanFrames.clips.first().gpuFrames = 25;
+    ASSERT_TRUE(!moreGpuThanFrames.passed());
+
+    GpuExportProof emptyClipName = passingProof();
+    emptyClipName.clips.first().clip.clear();
+    ASSERT_TRUE(!emptyClipName.passed());
+
+    GpuExportProof zeroFrames = passingProof();
+    zeroFrames.clips.first().frames = 0;
+    ASSERT_TRUE(!zeroFrames.passed());
+
+    GpuExportProof noClips = passingProof();
+    noClips.clips.clear();
+    ASSERT_TRUE(!noClips.passed());
+
     GpuExportProof failedGpu = passingProof();
     failedGpu.gpuExitCode = 4;
     ASSERT_TRUE(!failedGpu.passed());
@@ -211,7 +371,12 @@ TEST(GpuExportProof, NoGpuFramesOrAFailedRunProvesNothing)
     ASSERT_TRUE(!failedCpu.passed());
     GpuExportProof empty = passingProof();
     empty.filesCompared = 0;
+    empty.dngFilesCompared = 0;
     ASSERT_TRUE(!empty.passed());
+    GpuExportProof inconsistentCounts = passingProof();
+    inconsistentCounts.filesCompared = 10;
+    inconsistentCounts.dngFilesCompared = 24;
+    ASSERT_TRUE(!inconsistentCounts.passed());
 }
 
 TEST(GpuExportProof, ValidOnlyForTheIdentityThatProducedIt)
@@ -221,7 +386,7 @@ TEST(GpuExportProof, ValidOnlyForTheIdentityThatProducedIt)
     ASSERT_TRUE(p.validFor(identity(), &why));
 
     GpuExportIdentity newApp = identity();
-    newApp.appSha256 = QStringLiteral("cc");
+    newApp.appSha256 = hex64('c');
     ASSERT_TRUE(!p.validFor(newApp, &why));
     ASSERT_TRUE(why.contains(QStringLiteral("updated")));
 
@@ -236,7 +401,7 @@ TEST(GpuExportProof, ValidOnlyForTheIdentityThatProducedIt)
     ASSERT_TRUE(why.contains(QStringLiteral("GPU changed")));
 
     GpuExportIdentity newDll = identity();
-    newDll.reconDllSha256 = QStringLiteral("dd");
+    newDll.reconDllSha256 = hex64('d');
     ASSERT_TRUE(!p.validFor(newDll, &why));
     ASSERT_TRUE(why.contains(QStringLiteral("CUDA backend")));
 
@@ -244,12 +409,26 @@ TEST(GpuExportProof, ValidOnlyForTheIdentityThatProducedIt)
     noGpu.gpuName.clear();
     ASSERT_TRUE(!p.validFor(noGpu, &why));
 
+    /* Short, uppercase, or non-hex SHA-256 hashes are invalid and refused. */
+    GpuExportIdentity shortSha = identity();
+    shortSha.appSha256 = QStringLiteral("aa");
+    ASSERT_TRUE(!shortSha.complete());
+    ASSERT_TRUE(!p.validFor(shortSha, &why));
+
+    GpuExportIdentity upperSha = identity();
+    upperSha.reconDllSha256 = QString(64, QLatin1Char('A'));
+    ASSERT_TRUE(!upperSha.complete());
+
+    GpuExportIdentity nonHexSha = identity();
+    nonHexSha.appSha256 = QString(64, QLatin1Char('g'));
+    ASSERT_TRUE(!nonHexSha.complete());
+
     GpuExportIdentity movedDll = identity();
     movedDll.reconDllPath = QStringLiteral("D:/elsewhere/igpu_recon_cuda.dll");
     ASSERT_TRUE(p.validFor(movedDll, &why));
 }
 
-TEST(GpuExportProof, RoundTripsAndAProofWithoutCountersIsFailed)
+TEST(GpuExportProof, RoundTripsAndRejectsMalformedOrIncompleteJson)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -260,22 +439,83 @@ TEST(GpuExportProof, RoundTripsAndAProofWithoutCountersIsFailed)
     ASSERT_TRUE(GpuExportProof::load(path, &back, &error));
     ASSERT_TRUE(back.validFor(identity()));
     ASSERT_EQ(24, static_cast<int>(back.gpuFramesTotal()));
+    ASSERT_EQ(24, static_cast<int>(back.dngFilesCompared));
 
-    QJsonObject stripped = passingProof().toJson();
-    stripped.remove(QStringLiteral("mismatchedCount"));
-    GpuExportProof partial;
-    ASSERT_TRUE(GpuExportProof::fromJson(stripped, &partial, &error));
-    ASSERT_TRUE(!partial.passed());
+    /* Missing any required counter fails fromJson strictly. */
+    for( const char *key : { "cpuExitCode", "gpuExitCode", "filesCompared", "dngFilesCompared",
+                             "mismatchedCount", "missingInGpuCount", "extraInGpuCount", "clips", "identity" } )
+    {
+        QJsonObject stripped = passingProof().toJson();
+        stripped.remove(QString::fromLatin1(key));
+        GpuExportProof partial;
+        ASSERT_TRUE(!GpuExportProof::fromJson(stripped, &partial, &error));
+    }
 
+    /* Wrong value type (string or fractional number) fails fromJson strictly. */
+    {
+        QJsonObject badType = passingProof().toJson();
+        badType.insert(QStringLiteral("dngFilesCompared"), QStringLiteral("24"));
+        GpuExportProof partial;
+        ASSERT_TRUE(!GpuExportProof::fromJson(badType, &partial, &error));
+    }
+    {
+        QJsonObject frac = passingProof().toJson();
+        frac.insert(QStringLiteral("filesCompared"), 24.5);
+        GpuExportProof partial;
+        ASSERT_TRUE(!GpuExportProof::fromJson(frac, &partial, &error));
+    }
+
+    /* Negative counter fails passed(). */
     QJsonObject negative = passingProof().toJson();
     negative.insert(QStringLiteral("mismatchedCount"), -1);
     GpuExportProof tampered;
     ASSERT_TRUE(GpuExportProof::fromJson(negative, &tampered, &error));
     ASSERT_TRUE(!tampered.passed());
 
+    /* Malformed clip entry fails fromJson. */
+    {
+        QJsonObject badClip = passingProof().toJson();
+        QJsonArray arr;
+        arr.append(QStringLiteral("not-an-object"));
+        badClip.insert(QStringLiteral("clips"), arr);
+        GpuExportProof partial;
+        ASSERT_TRUE(!GpuExportProof::fromJson(badClip, &partial, &error));
+    }
+
+    /* Wrong schema fails fromJson. */
     QJsonObject wrongSchema = passingProof().toJson();
     wrongSchema.insert(QStringLiteral("schema"), QStringLiteral("something-else/1"));
+    GpuExportProof partial;
     ASSERT_TRUE(!GpuExportProof::fromJson(wrongSchema, &partial, &error));
+}
+
+TEST(GpuExportProof, RelativeDllOverrideResolvesAgainstExecutableDirectoryNotCwd)
+{
+    QTemporaryDir appDir;
+    QTemporaryDir otherCwd;
+    ASSERT_TRUE(appDir.isValid() && otherCwd.isValid());
+    const QString fakeApp = QDir(appDir.path()).filePath(QStringLiteral("MLVApp.exe"));
+    const QString relDll = QStringLiteral("cuda/igpu_recon_cuda.dll");
+    const QString expectedDll = QDir(appDir.path()).filePath(relDll);
+    writeFile(fakeApp, QByteArray("app"));
+    writeFile(expectedDll, QByteArray("dll-next-to-exe"));
+    /* Also plant a decoy at the same relative path under otherCwd to prove CWD is NOT used. */
+    writeFile(QDir(otherCwd.path()).filePath(relDll), QByteArray("decoy-in-cwd"));
+
+    const QString savedCwd = QDir::currentPath();
+    ASSERT_TRUE(QDir::setCurrent(otherCwd.path()));
+    ScopedUnsetEnvVar unsetRecon("MLVAPP_GPU_RECON_DLL");
+    ScopedEnvVar relOverride("MLVAPP_GPU_EXPORT_DLL", relDll.toUtf8());
+
+    const QString resolved = gpu_export_proof::reconDllPath(fakeApp);
+    const QProcessEnvironment base = QProcessEnvironment::systemEnvironment();
+    const QProcessEnvironment childEnv = BatchWorkerPool::childEnvironment(base, true, fakeApp);
+
+    QDir::setCurrent(savedCwd);
+
+    ASSERT_EQ(QFileInfo(expectedDll).canonicalFilePath().toStdString(), resolved.toStdString());
+    ASSERT_EQ(QFileInfo(expectedDll).canonicalFilePath().toStdString(),
+              childEnv.value(QStringLiteral("MLVAPP_GPU_EXPORT_DLL")).toStdString());
 }
 
 TEST(GpuExportProof, ParsesNvidiaSmi)
@@ -390,6 +630,59 @@ TEST(GpuExportProof, BatchManagerFallsBackToCpuWithClearReasonWhenProofMissingOr
     ASSERT_TRUE(doneStale->message.contains(QStringLiteral("driver")));
 }
 
+TEST(GpuExportProof, ModifyingDllAfterVerificationInvalidatesProofOnNextLaunch)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("env_exit"));
+    QTemporaryDir dllDir;
+    QTemporaryDir store;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(dllDir.isValid() && store.isValid() && outDir.isValid());
+
+    const QString dllPath = QDir(dllDir.path()).filePath(QStringLiteral("igpu_recon_cuda.dll"));
+    writeFile(dllPath, QByteArray("cuda-backend-v1"));
+    ScopedEnvVar dllOverride("MLVAPP_GPU_EXPORT_DLL", dllPath.toUtf8());
+
+    BatchManager m(store.path());
+    /* Only stub nvidia-smi hardware probe; app exe and DLL are hashed freshly from disk. */
+    m.setGpuHardwareProbeForTest(QStringLiteral("NVIDIA GeForce RTX 4090"), QStringLiteral("566.36"));
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+
+    GpuExportProof proof = passingProof();
+    proof.identity = m.gpuIdentity(true);
+    ASSERT_TRUE(proof.identity.complete());
+    ASSERT_TRUE(proof.save(m.gpuProofPath(), &error));
+    ASSERT_TRUE(m.gpuExportAllowed());
+
+    QHash<QString, QString> observedGpuEnv;
+    QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent, [&](const QString &id, const QJsonObject &ev) {
+        if( ev.value(QStringLiteral("event")).toString() == QStringLiteral("test_env") )
+            observedGpuEnv.insert(id, ev.value(QStringLiteral("gpuExport")).toString()
+                                      + QStringLiteral("|")
+                                      + ev.value(QStringLiteral("gpuTrusted")).toString());
+    });
+
+    /* Replace the DLL bytes on disk AFTER verification (while BatchManager stays alive). */
+    writeFile(dllPath, QByteArray("cuda-backend-v2-modified"));
+    QString why;
+    ASSERT_TRUE(!m.gpuExportAllowed(&why));
+    ASSERT_TRUE(why.contains(QStringLiteral("CUDA backend")));
+
+    /* Launching a queued GPU job must immediately fall back to CPU with the CUDA backend reason. */
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("after_dll_swap"), outDir.path()), 10, &error, true));
+    m.startQueue();
+    ASSERT_TRUE(waitUntil([&]() {
+        const QueuedJob *q = findQueuedJob(m, QStringLiteral("after_dll_swap"));
+        return q && q->state == QueuedJobState::Done;
+    }));
+    ASSERT_EQ(std::string("|"), observedGpuEnv.value(QStringLiteral("after_dll_swap")).toStdString());
+    const QueuedJob *q = findQueuedJob(m, QStringLiteral("after_dll_swap"));
+    ASSERT_TRUE(q != nullptr);
+    ASSERT_TRUE(q->message.contains(QStringLiteral("Ran on CPU")));
+    ASSERT_TRUE(q->message.contains(QStringLiteral("CUDA backend")));
+}
+
 TEST(GpuExportProof, BatchManagerSchedulesAtMostOneGpuJobAtATime)
 {
     ScopedSettings settings;
@@ -455,6 +748,146 @@ TEST(GpuExportProof, BatchManagerSchedulesAtMostOneGpuJobAtATime)
 
     m.cancelAll();
     ASSERT_TRUE(waitUntil([&]() { return m.pool().runningCount() == 0; }));
+}
+
+TEST(GpuExportProof, VerifyGpuExportRefusesScratchJunctionAndLeavesTargetIntact)
+{
+    ScopedSettings settings;
+    QTemporaryDir store;
+    QTemporaryDir outDir;
+    QTemporaryDir victimDir;
+    ASSERT_TRUE(store.isValid() && outDir.isValid() && victimDir.isValid());
+    const QString victimFile = QDir(victimDir.path()).filePath(QStringLiteral("keep.txt"));
+    writeFile(victimFile, QByteArray("do-not-delete"));
+
+    const QString scratchBase = QDir(outDir.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"));
+    ASSERT_TRUE(createDirectoryLink(scratchBase, victimDir.path()));
+
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+
+    /* Refused cleanly; victim target file untouched. */
+    ASSERT_TRUE(!m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(error.contains(QStringLiteral("link")) || error.contains(QStringLiteral("reparse")));
+    ASSERT_TRUE(QFileInfo::exists(victimFile));
+
+    QDir().rmdir(scratchBase);
+
+    /* Also test an internal junction inside an existing .mlvapp-gpu-proof folder:
+     * removeFolderKeepingLinks returns false and verifyGpuExport MUST refuse cleanly. */
+    ASSERT_TRUE(QDir(outDir.path()).mkdir(QStringLiteral(".mlvapp-gpu-proof")));
+    const QString innerLink = QDir(scratchBase).filePath(QStringLiteral("old_run"));
+    ASSERT_TRUE(createDirectoryLink(innerLink, victimDir.path()));
+    error.clear();
+    ASSERT_TRUE(!m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(error.contains(QStringLiteral("clean")) || error.contains(QStringLiteral("scratch")));
+    ASSERT_TRUE(QFileInfo::exists(victimFile));
+
+    QDir().rmdir(innerLink);
+}
+
+TEST(GpuExportProof, VerifyGpuExportEndToEndAndCancelLatchesAcrossStagesAndCompare)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && outDir.isValid());
+
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+
+    /* 1) Cancel during CPU stage (on CPU's done event, right as it finishes/settles):
+     *    GPU stage must NEVER launch and no proof file may be written. */
+    bool gpuStageStarted = false;
+    QString lastStatus;
+    QMetaObject::Connection c1 = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &id, const QJsonObject &ev) {
+            if( id == QLatin1String(BatchManager::kProofCpuId)
+             && ev.value(QStringLiteral("event")).toString() == QStringLiteral("done") )
+                m.cancelGpuVerification();
+            if( id == QLatin1String(BatchManager::kProofGpuId) )
+                gpuStageStarted = true;
+        });
+    QMetaObject::Connection c2 = QObject::connect(&m, &BatchManager::gpuProofStatus,
+        [&](const QString &s) {
+            lastStatus = s;
+            if( s.contains(QStringLiteral("GPU run")) ) gpuStageStarted = true;
+        });
+
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(c1);
+    QObject::disconnect(c2);
+
+    ASSERT_TRUE(!gpuStageStarted);
+    ASSERT_TRUE(lastStatus.contains(QStringLiteral("cancelled")));
+    ASSERT_TRUE(!QFileInfo::exists(m.gpuProofPath()));
+    ASSERT_TRUE(!QFileInfo::exists(QDir(outDir.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"))));
+
+    /* 2) Cancel during Comparing stage:
+     *    Must NOT save a proof file and must clean up scratch dir once compare finishes. */
+    lastStatus.clear();
+    bool sawComparing = false;
+    QMetaObject::Connection c3 = QObject::connect(&m, &BatchManager::gpuProofStatus,
+        [&](const QString &s) {
+            lastStatus = s;
+            if( s.contains(QStringLiteral("comparing every file")) )
+            {
+                sawComparing = true;
+                m.cancelGpuVerification();
+            }
+        });
+
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(c3);
+
+    ASSERT_TRUE(sawComparing);
+    ASSERT_TRUE(lastStatus.contains(QStringLiteral("cancelled")));
+    ASSERT_TRUE(!QFileInfo::exists(m.gpuProofPath()));
+    ASSERT_TRUE(!QFileInfo::exists(QDir(outDir.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"))));
+
+    /* 2b) Cancel asynchronously AFTER compareProof() has started its worker thread (hits QThread::finished
+     *     completion slot with m_verifyCancelled latched): must still NOT save a proof and must clean scratch. */
+    {
+        ScopedEnvVar bigProof("MLVAPP_TEST_PROOF_BYTES", QByteArrayLiteral("4194304"));
+        lastStatus.clear();
+        bool queuedCancel = false;
+        QMetaObject::Connection c3b = QObject::connect(&m, &BatchManager::gpuProofStatus,
+            [&](const QString &s) {
+                lastStatus = s;
+                if( s.contains(QStringLiteral("comparing every file")) && !queuedCancel )
+                {
+                    queuedCancel = true;
+                    QTimer::singleShot(0, &m, &BatchManager::cancelGpuVerification);
+                }
+            });
+        ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+        ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+        QObject::disconnect(c3b);
+
+        ASSERT_TRUE(queuedCancel);
+        ASSERT_TRUE(lastStatus.contains(QStringLiteral("cancelled")));
+        ASSERT_TRUE(!QFileInfo::exists(m.gpuProofPath()));
+        ASSERT_TRUE(!QFileInfo::exists(QDir(outDir.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"))));
+    }
+
+    /* 3) Full uncancelled verification succeeds, writes valid proof, unlocks GPU, cleans scratch dir. */
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.gpuExportAllowed());
+    GpuExportProof saved;
+    ASSERT_TRUE(m.latestGpuProof(&saved));
+    ASSERT_EQ(2, static_cast<int>(saved.dngFilesCompared));
+    ASSERT_EQ(2, static_cast<int>(saved.gpuFramesTotal()));
+    ASSERT_TRUE(!QFileInfo::exists(QDir(outDir.path()).filePath(QStringLiteral(".mlvapp-gpu-proof"))));
 }
 
 TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditions)

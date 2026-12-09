@@ -86,12 +86,14 @@ public:
 
     /* GPU export gate (IN-APP-BATCH-GPU-EXPORT-GATE-1). */
     QString gpuProofPath() const;
-    /* This machine's build/backend/GPU/driver, computed once per app run. */
-    const GpuExportIdentity &gpuIdentity();
-    /* Test hook: inject a fixed machine identity so unit tests exercise the gate without nvidia-smi. */
+    /* This machine's build/backend/GPU/driver; re-hashes binaries and re-probes GPU/driver as needed. */
+    const GpuExportIdentity &gpuIdentity( bool forceHardwareProbe = false );
+    /* Test hooks: inject either a full fixed identity or just the nvidia-smi (gpuName, driverVersion)
+     * pair while still hashing the real executable and CUDA backend DLL on disk. */
     void setGpuIdentityForTest( const GpuExportIdentity &identity );
+    void setGpuHardwareProbeForTest( const QString &gpuName, const QString &driverVersion );
     /* True only while the latest proof passed for exactly gpuIdentity(); *why says what is missing. */
-    bool gpuExportAllowed( QString *why = nullptr );
+    bool gpuExportAllowed( QString *why = nullptr, bool forceHardwareProbe = false );
     /* The latest proof (passed or not), if one was recorded. */
     bool latestGpuProof( GpuExportProof *out );
     /* Export the job once on the CPU and once on the GPU into a scratch folder, compare, record the proof.
@@ -99,6 +101,7 @@ public:
     bool verifyGpuExport( const QString &jobId, QString *error );
     void cancelGpuVerification();
     bool gpuVerificationRunning() const { return m_proofRun.active; }
+    bool gpuVerificationCancelling() const { return m_proofRun.active && m_verifyCancelled; }
 
     static constexpr const char *kProofCpuId = "gpu-proof-cpu";
     static constexpr const char *kProofGpuId = "gpu-proof-gpu";
@@ -178,6 +181,10 @@ private:
     GpuExportIdentity m_identity;
     bool m_identityKnown = false;
     bool m_identityOverriddenForTest = false;
+    bool m_gpuHardwareOverriddenForTest = false;
+    QString m_testGpuName;
+    QString m_testDriverVersion;
+    bool m_verifyCancelled = false;
     ProofRun m_proofRun;
 };
 

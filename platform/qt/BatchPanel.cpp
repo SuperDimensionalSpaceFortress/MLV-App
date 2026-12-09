@@ -222,10 +222,13 @@ void BatchPanel::updateGpuGate()
     QString why;
     const bool allowed = m_manager->gpuExportAllowed( &why );
     const bool verifying = m_manager->gpuVerificationRunning();
+    const bool cancelling = m_manager->gpuVerificationCancelling();
     m_gpu->setEnabled( allowed && !verifying );
     m_gpu->setToolTip( allowed ? tr( "Dual ISO reconstruction runs on the GPU. Verified identical to the CPU export on this machine." )
                                : tr( "Locked: %1. Use Verify GPU export." ).arg( why ) );
-    m_verifyGpu->setText( verifying ? tr( "Cancel verification" ) : tr( "Verify GPU export" ) );
+    m_verifyGpu->setEnabled( !cancelling );
+    m_verifyGpu->setText( cancelling ? tr( "Cancelling..." )
+                                     : ( verifying ? tr( "Cancel verification" ) : tr( "Verify GPU export" ) ) );
     if( verifying ) return; /* the manager's status line is showing progress */
     GpuExportProof proof;
     if( allowed && m_manager->latestGpuProof( &proof ) )

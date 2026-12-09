@@ -1,6 +1,7 @@
 #include "BatchWorkerPool.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -155,7 +156,8 @@ QStringList BatchWorkerPool::childArguments( const QString &jobFile )
                          << QStringLiteral("--progress-json");
 }
 
-QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment &base, bool gpuExport )
+QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment &base, bool gpuExport,
+                                                       const QString &appPath )
 {
     QProcessEnvironment env = base;
     env.remove( QStringLiteral("MLVAPP_GPU_EXPORT") );
@@ -164,6 +166,19 @@ QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment
     {
         env.insert( QStringLiteral("MLVAPP_GPU_EXPORT"), QStringLiteral("1") );
         env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_TRUSTED"), QStringLiteral("1") );
+        if( !appPath.isEmpty() )
+        {
+            const QString appDir = QFileInfo( appPath ).absolutePath();
+            for( const QString &key : { QStringLiteral("MLVAPP_GPU_EXPORT_DLL"), QStringLiteral("MLVAPP_GPU_RECON_DLL") } )
+            {
+                const QString raw = env.value( key ).trimmed();
+                if( raw.isEmpty() ) continue;
+                const QString resolved = QFileInfo( raw ).isRelative() ? QDir( appDir ).absoluteFilePath( raw ) : raw;
+                const QFileInfo fi( resolved );
+                const QString canonical = fi.canonicalFilePath();
+                env.insert( key, canonical.isEmpty() ? QDir::cleanPath( fi.absoluteFilePath() ) : canonical );
+            }
+        }
     }
     return env;
 }
@@ -219,7 +234,7 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool 
 #endif
     process->setProgram( m_program );
     process->setArguments( childArguments( jobFile ) );
-    QProcessEnvironment environment = childEnvironment( QProcessEnvironment::systemEnvironment(), gpuExport );
+    QProcessEnvironment environment = childEnvironment( QProcessEnvironment::systemEnvironment(), gpuExport, m_program );
 #ifndef Q_OS_WIN
     /* r5 A3 (adversary f8b017a7 A3): no job object here, so the child watches this process itself (main.cpp
      * exitWithBatchParent) and exits once it is gone, on macOS as on Linux. */

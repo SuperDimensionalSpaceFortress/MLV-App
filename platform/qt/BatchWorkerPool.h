@@ -39,9 +39,12 @@ public:
     static QStringList childArguments( const QString &jobFile );
     /* IN-APP-BATCH-GPU-EXPORT-GATE-1: the child's environment. gpuExport sets MLVAPP_GPU_EXPORT=1 and
      * MLVAPP_GPU_EXPORT_TRUSTED=1; without it both are removed, so a CPU job (and a GPU proof's CPU reference)
-     * never inherits them from the shell that started the app. Other CLI switches (such as
+     * never inherits them from the shell that started the app. When appPath is given and gpuExport is true,
+     * any relative MLVAPP_GPU_EXPORT_DLL / MLVAPP_GPU_RECON_DLL override is normalized against appPath's
+     * directory so the child loads the exact DLL that GpuExportProof hashed. Other CLI switches (such as
      * MLVAPP_CDNG_EXPORT_ASYNC_WRITER) pass through unchanged. */
-    static QProcessEnvironment childEnvironment( const QProcessEnvironment &base, bool gpuExport );
+    static QProcessEnvironment childEnvironment( const QProcessEnvironment &base, bool gpuExport,
+                                                 const QString &appPath = QString() );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.

@@ -9,13 +9,20 @@
  *
  * A proof is one verification run: the same job exported twice, once with the GPU switches removed
  * from the child's environment (the reference) and once with them set, then every output file compared
- * byte for byte. It passes only when both runs succeeded, every file matches, nothing is missing on either
- * side, and the GPU really produced frames (a run where the backend never loaded proves nothing).
+ * byte for byte (refusing any symlink, NTFS junction or reparse point). It passes only when both runs
+ * succeeded, every file matches, nothing is missing or extra on either side, actual CinemaDNG (.dng)
+ * files were compared and reconcile with the exported and GPU frame counts, and the GPU really produced
+ * frames (a run where the backend never loaded proves nothing).
  *
- * A proof is bound to what produced it: the MLVApp executable, the CUDA backend DLL (both by SHA-256), the
- * GPU model and its driver version. Change any of them and the proof no longer counts, so the option locks
- * again until the new combination is verified. The latest verification is the only one kept, so a failed
- * one locks the option too.
+ * A proof is bound to what produced it: the MLVApp executable, the CUDA backend DLL (both by 64-char
+ * lowercase SHA-256 hex), the GPU model and its driver version. Change any of them and the proof no
+ * longer counts, so the option locks again until the new combination is verified. The latest verification
+ * is the only one kept, so a failed one locks the option too.
+ *
+ * Trust boundary: gpu-export-proof.json is an accidental-mismatch / staleness gate stored in the
+ * user-owned batch directory (the same trust boundary as QSettings and MLVAPP_GPU_EXPORT_TRUSTED), while
+ * enforcing strict structural, SHA-256 format, and frame/DNG count invariants so malformed or incomplete
+ * records are always rejected.
  *
  * QtCore only (no widgets), so the console suite tests the rules without a window or a GPU. */
 
@@ -33,7 +40,7 @@ struct GpuExportIdentity
     QString gpuName;
     QString driverVersion;
 
-    /* Every field is known (an empty one means "no GPU", "no backend" or "could not hash"). */
+    /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, non-empty GPU name & driver). */
     bool complete() const;
     bool operator==( const GpuExportIdentity &other ) const;
     bool operator!=( const GpuExportIdentity &other ) const { return !( *this == other ); }
@@ -56,13 +63,19 @@ struct GpuExportProof
     int cpuExitCode = -1;
     int gpuExitCode = -1;
     qint64 filesCompared = 0;
+    qint64 dngFilesCompared = 0;
     QStringList mismatched;     /* relative paths whose bytes differ (capped) */
-    QStringList missing;        /* relative paths present on one side only (capped) */
+    QStringList missingInGpu;   /* relative paths present only in CPU export (capped) */
+    QStringList extraInGpu;     /* relative paths present only in GPU export (capped) */
     qint64 mismatchedCount = 0;
-    qint64 missingCount = 0;
+    qint64 missingInGpuCount = 0;
+    qint64 extraInGpuCount = 0;
+    QString comparisonError;    /* non-empty when compareTrees refused a link/reparse point or I/O failed */
     QList<GpuExportProofClip> clips;
 
+    qint64 framesTotal() const;
     qint64 gpuFramesTotal() const;
+    qint64 missingTotal() const { return missingInGpuCount + extraInGpuCount; }
     /* The run itself proved bit-exact GPU output (independent of the machine it is checked on). */
     bool passed( QString *why = nullptr ) const;
     /* passed() and produced by exactly this identity. */
@@ -73,7 +86,8 @@ struct GpuExportProof
     bool save( const QString &path, QString *error ) const;
     static bool load( const QString &path, GpuExportProof *out, QString *error );
 
-    /* Compare two output trees file by file (relative paths, raw bytes) into this proof's counters. */
+    /* Compare two output trees file by file (relative paths, raw bytes) into this proof's counters.
+     * Refuses any symlink, NTFS junction or reparse point in either tree. */
     bool compareTrees( const QString &cpuRoot, const QString &gpuRoot, QString *error );
     /* Fold one --progress-json "gpu" event of the GPU run into clips. */
     void addGpuEvent( const QJsonObject &event );
@@ -81,13 +95,19 @@ struct GpuExportProof
 
 namespace gpu_export_proof {
 
+bool isValidSha256Hex( const QString &hex );
+/* True if path is a symlink, NTFS junction/reparse point, or cannot be stat'd safely (missing path = false). */
+bool isLinkOrReparsePoint( const QString &path );
 /* Name and driver of the first GPU in `nvidia-smi --query-gpu=name,driver_version --format=csv,noheader`. */
 bool parseNvidiaSmi( const QByteArray &output, QString *name, QString *driver );
 /* The backend DLL a child export loads: MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL, else
- * igpu_recon_cuda.dll next to the executable (the loader's own order, llrawproc.c). */
+ * igpu_recon_cuda.dll next to the executable (the loader's own order, llrawproc.c).
+ * Relative override paths resolve against the executable's directory (matching BatchWorkerPool's child CWD). */
 QString reconDllPath( const QString &appPath );
 QString fileSha256( const QString &path );
-/* The identity of this machine and build. Runs nvidia-smi (a few hundred ms); callers cache it. */
+/* Query GPU name and driver via nvidia-smi (CREATE_NO_WINDOW on Windows). */
+bool queryNvidiaSmi( QString *gpuName, QString *driverVersion );
+/* The identity of this machine and build. Runs nvidia-smi (a few hundred ms). */
 GpuExportIdentity currentIdentity( const QString &appPath );
 
 } // namespace gpu_export_proof
