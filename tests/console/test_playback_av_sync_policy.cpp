@@ -558,10 +558,12 @@ TEST( PlaybackAvSyncPolicy, R7_ResyncStormIsRateLimitedAndIneffectiveCatchUpsEsc
                       std::string( "first act=" ) + playback_av_sync::actionName( acts[0]->decision.action ) );
             AV_CHECK( acts[0]->decision.cause == Cause::Ineffective,
                       std::string( "cause=" ) + playback_av_sync::causeName( acts[0]->decision.cause ) );
+            AV_CHECK( acts[0]->decision.driftMs >= playback_av_sync::kMinIneffectiveAudioResyncDriftMs,
+                      "ineffective resync fired below emergency floor: drift=" + fmt( acts[0]->decision.driftMs ) );
             int before = 0;
             for( double at : r.catchUpTimesMs )
                 if( at < acts[0]->nowMs ) ++before;
-            AV_CHECK( before == playback_av_sync::kMaxIneffectiveCatchUps, "catch-ups before the first resync=" + fmt( before ) );
+            AV_CHECK( before >= playback_av_sync::kMaxIneffectiveCatchUps, "catch-ups before the first resync=" + fmt( before ) );
         }
         if( acts.size() >= 2 )
             AV_CHECK( acts[1]->decision.action != Action::ResyncAudio || acts[1]->nowMs - acts[0]->nowMs >= playback_av_sync::kMinAudioResyncIntervalMs,
@@ -2318,5 +2320,130 @@ TEST( PlaybackAvSyncPolicy, R11B4_TheHandOffStampIsTakenAtThePresenter )
         const double handOffMs = swapMs;                // stamped when the presenter returned
         const double endMs = swapMs + stallMs;          // the old stamp, after the release
         AV_CHECK( playback_av_sync::presentAnchorMs( handOffMs, endMs + 10.0 ) == swapMs, "stall=" + fmt( stallMs ) );
+    }
+}
+
+/* AUDIO-SYNC-ANTI-DOUBLING-1: modest under-pace drift (< kMinIneffectiveAudioResyncDriftMs = 500 ms) must NEVER trigger
+ * a jarring backward Cause::Ineffective audio resync (audio stays continuous and m_ineffective resets so Drop Frame
+ * video catch-ups keep working), while emergency drift (>= 500 ms) still escalates and respects the 4 s rate limit. */
+TEST( PlaybackAvSyncPolicy, AntiDoubling_ModestIneffectiveDriftKeepsAudioContinuousAndEmergencyDriftRepairs )
+{
+    const double fps = 25.0; // 40 ms/frame, T = 60 ms
+    const Eligibility e = allEligible();
+
+    // 1. Sustained modest ineffective drift (~200 ms < 500 ms): catch-ups keep running, zero backward audio resyncs!
+    {
+        Controller c;
+        c.anchor( 0, 0.0 );
+        int catchUps = 0;
+        int resyncs = 0;
+        double t = 200.0;
+        for( int step = 0; step < 12; ++step )
+        {
+            // Keep video 200 ms behind audio (5 frames behind): drift is always 200 ms (< 500 ms)
+            const int displayFrame = static_cast<int>( std::floor( ( t - 200.0 ) / 40.0 ) );
+            const Decision tick = c.onTick( e, static_cast<double>( displayFrame ), t, fps );
+            if( tick.action == Action::CatchUpVideo )
+            {
+                ++catchUps;
+                c.takeCatchUpFrames();
+                c.noteCatchUpApplied( static_cast<double>( displayFrame ) + 5.0, t );
+            }
+            t += 200.0; // settle times out (200 ms >= 4 * 40 ms)
+            const int presentFrame = static_cast<int>( std::floor( ( t - 200.0 ) / 40.0 ) );
+            const Decision pres = c.onPresent( e, presentFrame, static_cast<double>( presentFrame ), t, fps );
+            if( pres.action == Action::ResyncAudio ) ++resyncs;
+        }
+        AV_CHECK( resyncs == 0, "modest 200 ms drift triggered " + fmt( resyncs ) + " backward audio resyncs" );
+        AV_CHECK( catchUps >= 9, "video catch-ups stopped after 3 ineffective attempts: catchUps=" + fmt( catchUps ) );
+        // resyncStillWanted also rejects sub-500 ms Ineffective drift
+        AV_CHECK( !c.resyncStillWanted( Cause::Ineffective, e, static_cast<int>( ( t - 450.0 ) / 40.0 ), t, fps ),
+                  "450 ms drift is below emergency floor" );
+        AV_CHECK( c.resyncStillWanted( Cause::Ineffective, e, static_cast<int>( ( t - 520.0 ) / 40.0 ), t, fps ),
+                  "520 ms drift is at/above emergency floor" );
+    }
+
+    // 2. Emergency drift (>= 500 ms) after 3 ineffective catch-ups still escalates to Cause::Ineffective & respects 4 s limit
+    {
+        Controller c;
+        c.anchor( 0, 1000.0 );
+        double t = 1100.0;
+        const Decision asked = escalateToIneffective( c, e, &t ); // at t = 1700, drift = 700 ms >= 500 ms
+        AV_CHECK( asked.action == Action::ResyncAudio && asked.cause == Cause::Ineffective, "emergency drift repairs" );
+        AV_CHECK( asked.driftMs >= playback_av_sync::kMinIneffectiveAudioResyncDriftMs, "drift=" + fmt( asked.driftMs ) );
+    }
+
+    // 3. Cause::AudioBehind (video ahead) and Cause::Lap (loop wrap) still fire cleanly
+    {
+        Controller c;
+        c.anchor( 50, 1000.0 );
+        const Decision ahead = c.onPresent( e, 53, 53.0, 1040.0, fps ); // audio at 2040, video at 2120 -> drift = -80 <= -60
+        AV_CHECK( ahead.action == Action::ResyncAudio && ahead.cause == Cause::AudioBehind, "AudioBehind still works" );
+        const Decision lap = c.onPresent( e, 2, 2.0, 1600.0, fps );
+        AV_CHECK( lap.action == Action::ResyncAudio && lap.cause == Cause::Lap, "Lap still works" );
+    }
+}
+
+/* AUDIO-SYNC-ANTI-DOUBLING-1 (owner addition): missing audio, zero-length/all-silent audio, audio shorter than video
+ * once past EOF, and errored/stalled audio clocks MUST cleanly disengage AV-sync without stalling, dragging, or
+ * issuing invalid resyncs during video playback. */
+TEST( PlaybackAvSyncPolicy, CorruptedAndMissingAudio_DisengagesAvSyncWithoutDisruptingVideoPacing )
+{
+    const double fps = 25.0; // 40 ms/frame
+
+    // 1. Missing / rejected clip audio (clipHasAudio = false): neither drift nor loop wrap acts
+    {
+        Controller c;
+        c.anchor( 100, 1000.0 );
+        Eligibility noAudio = allEligible();
+        noAudio.clipHasAudio = false;
+        AV_CHECK( c.onTick( noAudio, 100.0, 3000.0, fps ).action == Action::None, "no audio tick" );
+        AV_CHECK( c.onPresent( noAudio, 100, 100.0, 3000.0, fps ).action == Action::None, "no audio present" );
+        AV_CHECK( c.onPresent( noAudio, 0, 0.0, 3040.0, fps ).action == Action::None, "no audio lap" );
+        AV_CHECK( !c.resyncStillWanted( Cause::Lap, noAudio, 0, 3040.0, fps ), "no audio resyncStillWanted" );
+    }
+
+    // 2. Empty / zero-audible-frame audio (audioEndMs = 0.0): completely disengaged, even on loop wrap
+    {
+        Controller c;
+        c.anchor( 50, 1000.0 );
+        Eligibility emptyAudio = allEligible();
+        emptyAudio.audioEndMs = 0.0;
+        AV_CHECK( c.onTick( emptyAudio, 50.0, 2000.0, fps ).action == Action::None, "empty audio tick" );
+        AV_CHECK( c.onPresent( emptyAudio, 50, 50.0, 2000.0, fps ).action == Action::None, "empty audio present" );
+        AV_CHECK( c.onPresent( emptyAudio, 0, 0.0, 2040.0, fps ).action == Action::None, "empty audio lap" );
+    }
+
+    // 3. Audio shorter than video (ends at 1000 ms while video plays to 5000 ms): active before EOF, disengaged past EOF
+    {
+        Controller c;
+        c.anchor( 0, 0.0 );
+        Eligibility shortAudio = allEligible();
+        shortAudio.audioEndMs = 1000.0;
+        // Before EOF (t = 500 ms, video lagging at frame 5 = 200 ms -> drift 300 ms): normal video catch-up
+        AV_CHECK( c.onTick( shortAudio, 5.0, 500.0, fps ).action == Action::CatchUpVideo, "active before audio EOF" );
+        c.takeCatchUpFrames();
+        c.noteCatchUpApplied( 12.5, 500.0 );
+        // Past audio EOF (t = 1200..4000 ms): AV-sync cleanly disengages (no catch-ups, no resyncs)
+        for( double now = 1200.0; now <= 4000.0; now += 200.0 )
+        {
+            const Decision tk = c.onTick( shortAudio, 15.0, now, fps );
+            const Decision pr = c.onPresent( shortAudio, 15, 15.0, now, fps );
+            AV_CHECK( tk.action == Action::None, "past EOF tick at " + fmt( now ) );
+            AV_CHECK( pr.action == Action::None, "past EOF present at " + fmt( now ) );
+        }
+    }
+
+    // 4. Stalled / failed audio device (audioStarted = false): never drags video or asks for resyncs
+    {
+        Controller c;
+        c.anchor( 10, 0.0 );
+        Eligibility errored = allEligible();
+        errored.audioStarted = false;
+        AV_CHECK( c.onTick( errored, 10.0, 2500.0, fps ).action == Action::None, "errored tick" );
+        AV_CHECK( c.onPresent( errored, 10, 10.0, 2500.0, fps ).action == Action::None, "errored present" );
+        AV_CHECK( c.onPresent( errored, 0, 0.0, 2540.0, fps ).action == Action::None, "errored lap" );
+        AV_CHECK( !c.resyncStillWanted( Cause::Ineffective, errored, 10, 2500.0, fps ), "errored withdraw" );
+        AV_CHECK( !c.resyncStillWanted( Cause::AudioBehind, errored, 100, 2500.0, fps ), "errored withdraw behind" );
     }
 }

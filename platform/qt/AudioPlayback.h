@@ -107,6 +107,8 @@ public:
     /*! r3 fix iteration 2 (adversary pass 8 A4): any thread. The sink underran with the gate open and content left since the
      *  newest handover: the landed sync is no clock until the next one. */
     bool sinkStalled( void ) const { return m_sinkStalled.load(); }
+    /*! AUDIO-SYNC-ANTI-DOUBLING-1: any thread. True only when the loaded clip's audio passed format & buffer validation. */
+    bool hasValidAudio( void ) const { return m_hasValidAudio.load(); }
 
 private:
     void initEngineFromBytes( const QByteArray &audio, uint32_t sampleRate, uint16_t channels, double frameRate );
@@ -121,6 +123,9 @@ private:
     void noteSyncOutcome( quint64 ticket, bool watch, quint64 session, StartReport report );
     void stopHeldNow( void );
     void armHoldTimer( void );
+    void startStallWatchTimer( void );
+    void stopStallWatchTimer( void );
+    void pollStallWatchdogNow( void );
     void storeReport( const StartReport &report );
     template <typename F> void post( F &&work );
     // r13 (sol r12 key B1): the GUI's report-lock waits (playback_audio_start::tryLockBy / readBy on one steady deadline)
@@ -152,11 +157,14 @@ private:
     std::unique_ptr<HeldSink> m_pHeldSink;              // QAudioSink + the gate it pulls from, as the engine's SinkPort
     std::unique_ptr<playback_audio_start::StartEngine> m_pEngine;
     QTimer *m_pHoldTimer = nullptr;                     // suspends a held sink after kAudioHeldRunningMs
+    QTimer *m_pStallWatchTimer = nullptr;               // AUDIO-SYNC-ANTI-DOUBLING-1 r2: polls processedUSecs() progress on audio thread
+    playback_audio_start::SinkProgressWatchdog m_stallWatchdog;   // audio thread only
     std::atomic<quint64> m_prepareTicket { 0 };         // GUI thread bumps it per prepare(); only the newest runs
     std::atomic<quint64> m_syncPostedTicket { 0 };      // PLAYBACK-AV-SYNC-CONTINUOUS-1: GUI thread, per syncAndPlay()
     std::atomic<quint64> m_syncLandedTicket { 0 };      // audio thread: the newest ticket whose content was handed over
     std::atomic<bool> m_sinkFailed { false };           // r2 (A6 pass 4): the sink's stream failed since its newest open
     std::atomic<bool> m_sinkStalled { false };          // r3 (pass 8 A4): underran with content left since the newest handover
+    std::atomic<bool> m_hasValidAudio { false };        // AUDIO-SYNC-ANTI-DOUBLING-1: loaded clip passed audio format validation
     playback_audio_start::SessionStamp m_session;      // stop() invalidates syncs posted before it
     playback_audio_start::SyncFinishGate m_syncFinish; // r11 (pass 24 A5): a committed sync until its outcome is final
     mutable QMutex m_reportMutex;
