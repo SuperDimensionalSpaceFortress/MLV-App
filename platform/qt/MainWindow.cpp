@@ -29247,11 +29247,8 @@ void MainWindow::on_actionResetReceipt_triggered()
     updateLookLabel();
     setReceipt( ACTIVE_RECEIPT );
     ACTIVE_RECEIPT->setLookAssistEnabled( resetLookAssistEnabled );
-    invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "disabled_default_reset" );   // r15 (sol r14 B1): no-op unless the default is off
-    if( resetLookAssistEnabled )
-    {
-        setSliders( ACTIVE_RECEIPT, false );
-    }
+    invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "disabled_default_reset" );
+    if( resetLookAssistEnabled ) setSliders( ACTIVE_RECEIPT, false );
     delete receipt;
 }
 
