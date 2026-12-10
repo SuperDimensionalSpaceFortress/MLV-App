@@ -685,7 +685,7 @@ function Invoke-MlvSmokeLeg {
     [void](New-Item -ItemType Directory -Path $settingsDir -Force)
     $iniPath = Join-Path $settingsDir 'MLVApp.ini'
     $iniBody = if ($UseLookAssist -and -not [string]::IsNullOrWhiteSpace($Flavor)) {
-        "[General]`r`nlookAssistFlavor=$Flavor`r`n"
+        "[General]`r`nlookAssistFlavor=$Flavor`r`n`r`n[LookAssist]`r`nDefaultFlavor=$Flavor`r`n"
     } else {
         "[General]`r`n"
     }

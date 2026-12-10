@@ -1288,6 +1288,7 @@ private:
     // re-freezes the UI). Keyed on the receipt pointer so different clips re-analyze naturally.
     // A flavor change forgets the clip (LookAssistAppliedMarker::flavorChanged), so the next analysis is not de-duped away.
     lookassist::LookAssistAppliedMarker m_lookAssistApplied;
+    QSet<const ReceiptSettings *> m_sessionCapturedBaselineReceipts;
     // User-persisted default Look Assist flavor ID (LookAssist/DefaultFlavor, default "classic")
     // applied to all newly opened / ungraded clips that carry no explicit saved flavor.
     QString m_defaultLookAssistFlavor = QStringLiteral( "classic" );
