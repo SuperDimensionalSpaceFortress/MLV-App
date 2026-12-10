@@ -300,6 +300,11 @@ TEST(AppToggleSettings, StoredQSettingsReachesExactRuntimeDecisionPathForEveryTo
     ASSERT_TRUE(playback_backend::writeSetting(playback_backend::Backend::Cuda));
     set.sync();
     ASSERT_QSTR_EQ(QStringLiteral("cuda"), resolve(ToggleId::PlaybackBackend).effectiveToken);
+    ASSERT_TRUE(writeTokenSetting(ToggleId::PlaybackBackend, QStringLiteral("opengl"), set));
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::OpenGl),
+              static_cast<int>(playback_backend::readSetting(&stale)));
+    ASSERT_FALSE(stale);
+    ASSERT_QSTR_EQ(QStringLiteral("opengl"), resolve(ToggleId::PlaybackBackend).effectiveToken);
 
     // 2. Direct QSettings-backed toggles
     ASSERT_TRUE(writeBoolSetting(ToggleId::VSync, false, set));
@@ -417,12 +422,21 @@ TEST(AppToggleSettings, StripGuiManagedEnvVarsRemovesOnlyProcessManagedVars)
     ASSERT_QSTR_EQ(QStringLiteral("1"), childEnv.value(QStringLiteral("MLVAPP_GPU_EXPORT")));
     ASSERT_QSTR_EQ(QStringLiteral("1"), childEnv.value(QStringLiteral("MLVAPP_DISABLE_PLAY_START_PREROLL")));
 
-    // End-to-end BatchWorkerPool::childEnvironment() check
-    const QProcessEnvironment poolEnv = BatchWorkerPool::childEnvironment();
-    ASSERT_FALSE(poolEnv.contains(QStringLiteral("MLVAPP_DISABLE_AVX2")));
-    ASSERT_FALSE(poolEnv.contains(QStringLiteral("MLVAPP_PLAYBACK_MAX_THREADS")));
-    ASSERT_QSTR_EQ(QStringLiteral("1"), poolEnv.value(QStringLiteral("MLVAPP_GPU_EXPORT")));
-    ASSERT_QSTR_EQ(QStringLiteral("1"), poolEnv.value(QStringLiteral("MLVAPP_DISABLE_PLAY_START_PREROLL")));
+    // End-to-end BatchWorkerPool::childEnvironment() check (both CPU and GPU batch export paths)
+    const QProcessEnvironment poolCpuEnv =
+        BatchWorkerPool::childEnvironment(QProcessEnvironment::systemEnvironment(), false);
+    ASSERT_FALSE(poolCpuEnv.contains(QStringLiteral("MLVAPP_DISABLE_AVX2")));
+    ASSERT_FALSE(poolCpuEnv.contains(QStringLiteral("MLVAPP_PLAYBACK_MAX_THREADS")));
+    ASSERT_FALSE(poolCpuEnv.contains(QStringLiteral("MLVAPP_GPU_EXPORT")));
+    ASSERT_QSTR_EQ(QStringLiteral("1"), poolCpuEnv.value(QStringLiteral("MLVAPP_DISABLE_PLAY_START_PREROLL")));
+
+    const QProcessEnvironment poolGpuEnv =
+        BatchWorkerPool::childEnvironment(QProcessEnvironment::systemEnvironment(), true);
+    ASSERT_FALSE(poolGpuEnv.contains(QStringLiteral("MLVAPP_DISABLE_AVX2")));
+    ASSERT_FALSE(poolGpuEnv.contains(QStringLiteral("MLVAPP_PLAYBACK_MAX_THREADS")));
+    ASSERT_QSTR_EQ(QStringLiteral("1"), poolGpuEnv.value(QStringLiteral("MLVAPP_GPU_EXPORT")));
+    ASSERT_QSTR_EQ(QStringLiteral("1"), poolGpuEnv.value(QStringLiteral("MLVAPP_GPU_EXPORT_TRUSTED")));
+    ASSERT_QSTR_EQ(QStringLiteral("1"), poolGpuEnv.value(QStringLiteral("MLVAPP_DISABLE_PLAY_START_PREROLL")));
 }
 
 TEST(AppToggleSettings, InheritedGuiManagedMarkerIsNeverTrustedAndExternalEnvNeverOverwritten)

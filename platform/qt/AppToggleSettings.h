@@ -157,11 +157,14 @@ struct EnumOption
 };
 
 constexpr EnumOption kBackendOptions[] = {
-    { "auto", "Auto (use CUDA when detected, otherwise CPU)", static_cast<int>( playback_backend::Backend::Auto ) },
-    { "cuda", "CUDA (GPU acceleration)", static_cast<int>( playback_backend::Backend::Cuda ) },
-    { "cpu",  "CPU (software pipeline)", static_cast<int>( playback_backend::Backend::Cpu ) },
+    { "auto",   "Auto (CUDA, then OpenGL, otherwise CPU)", static_cast<int>( playback_backend::Backend::Auto ) },
+    { "cuda",   "CUDA (GPU acceleration)",                 static_cast<int>( playback_backend::Backend::Cuda ) },
+    { "opengl", "OpenGL (CPU Decode + GPU Display)",       static_cast<int>( playback_backend::Backend::OpenGl ) },
+    { "cpu",    "CPU (software pipeline)",                 static_cast<int>( playback_backend::Backend::Cpu ) },
 };
 constexpr int kBackendOptionCount = static_cast<int>( sizeof( kBackendOptions ) / sizeof( kBackendOptions[0] ) );
+static_assert( kBackendOptionCount == playback_backend::kRowCount,
+               "kBackendOptions must stay in lockstep with playback_backend::kRows" );
 
 constexpr EnumOption kScopesOptions[] = {
     { "hide",      "Hide during playback (best GPU fps)", static_cast<int>( PlaybackScopesMode::Hide ) },
