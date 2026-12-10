@@ -62,6 +62,16 @@ QString expandNamingRule(const QString &rule, const QString &clipBaseName, int i
  * job without clips (fromJson never returns one). */
 QStringList toBatchArguments(const BatchJob &job);
 
+/* IN-APP-BATCH-GPU-EXPORT-GATE-1: when MLVAPP_GPU_EXPORT is enabled and
+ * MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256 is set, open the resolved CUDA backend DLL with an exclusive
+ * non-writable/non-deletable share lock (Windows) or O_NOFOLLOW fd (POSIX), verify its exact SHA-256
+ * directly from that handle/fd, and keep the handle pinned for the worker's lifetime so the DLL cannot
+ * be replaced between verification and LoadLibrary. On missing/mismatched/malformed hash, unset
+ * MLVAPP_GPU_EXPORT and MLVAPP_GPU_EXPORT_TRUSTED so the worker fails closed safely to CPU. */
+bool verifyPinnedGpuExportDllBeforeRun(QString *reasonOut = nullptr);
+/* Test-only: release the process-lifetime pinned DLL handle so temporary test directories can be cleaned. */
+void releasePinnedGpuExportDllForTests();
+
 } // namespace batch_job
 
 #endif // BATCHJOB_H

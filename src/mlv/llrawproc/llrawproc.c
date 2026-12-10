@@ -2928,8 +2928,8 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     }
     else
     {
-        /* MLVAPP_GPU_PLAYBACK_RECON_DLL / _RECON_DLL / _EXPORT_DLL: the user's own choice, searched as Windows searches it */
-        if(llrpGpuPlaybackReconWedged()) { return 0; } g->dll = LoadLibraryA(dll_path);   /* r16 (aa73021f:A2): the wedge again, after the metadata read */
+        /* MLVAPP_GPU_EXPORT_DLL (pinned worker): UTF-8->UTF-16 full path + restricted LoadLibraryExW; standalone legacy overrides keep LoadLibraryA */
+        if(llrpGpuPlaybackReconWedged()) { return 0; } { const char *exp_sha = getenv("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256"); if(!prefer_playback_dll && exp_sha && exp_sha[0] != '\0') { wchar_t wd[4096], wf[4096]; int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dll_path, -1, wd, 4096); DWORD fl = (wn > 0) ? GetFullPathNameW(wd, 4096, wf, NULL) : 0; g->dll = (fl > 0 && fl < 4096) ? LoadLibraryExW(wf, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) : NULL; } else { g->dll = LoadLibraryA(dll_path); } } /* r16 (aa73021f:A2) + IN-APP-BATCH-GPU-EXPORT-GATE-1 r17 */
     }
     if(!g->dll)
     {

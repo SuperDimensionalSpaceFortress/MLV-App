@@ -5,6 +5,7 @@
 #include <QByteArray>
 #include <QString>
 #include <QStringList>
+#include "BatchJob.h"
 #include "BatchRenderedVideoPlan.h"
 #include "RawAspectStretchPolicy.h"
 #include "CdngSequenceExport.h"
@@ -109,6 +110,15 @@ public:
                                       int expectedBlack,
                                       int expectedWhite,
                                       int maxAllowedMissing = 0);
+
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: when MLVAPP_GPU_EXPORT is enabled and
+     * MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256 is set, verify the exact SHA-256 of the resolved CUDA
+     * backend DLL before any clip export loads it. On missing/mismatched/malformed hash, unset
+     * MLVAPP_GPU_EXPORT and MLVAPP_GPU_EXPORT_TRUSTED so the worker fails closed safely to CPU
+     * without loading an unverified or swapped DLL. Returns true if GPU remains allowed (or was not
+     * requested / no expected hash pinned), false if refused and disabled. */
+    static bool verifyPinnedGpuExportDllBeforeRun( QString *reasonOut = nullptr )
+    { return batch_job::verifyPinnedGpuExportDllBeforeRun( reasonOut ); }
 
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)

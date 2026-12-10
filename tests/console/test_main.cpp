@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QFile>
 #include <QThread>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
@@ -61,9 +62,73 @@ static int run_pipeline_match_helper()
  * (--batch --job ... --progress-json) with MLVAPP_TEST_BATCH_SLEEPER set, and only sleeps. */
 static int run_batch_sleeper()
 {
+    const QByteArray mode = qgetenv("MLVAPP_TEST_BATCH_SLEEPER");
+    if (mode == "env_exit" || mode == "env_hold") {
+        const QByteArray gpu = qgetenv("MLVAPP_GPU_EXPORT");
+        const QByteArray trusted = qgetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+        const QByteArray cvd = qgetenv("CUDA_VISIBLE_DEVICES");
+        std::cout << "{\"event\":\"test_env\",\"gpuExport\":\"" << gpu.toStdString()
+                  << "\",\"gpuTrusted\":\"" << trusted.toStdString()
+                  << "\",\"cudaVisible\":\"" << cvd.toStdString() << "\"}" << std::endl;
+        if (mode == "env_exit") {
+            return 0;
+        }
+        QThread::sleep(120);
+        return 0;
+    }
+    if (mode == "proof_ok") {
+        const QStringList args = QCoreApplication::arguments();
+        QString jobPath;
+        for (int i = 1; i + 1 < args.size(); ++i) {
+            if (args.at(i) == QStringLiteral("--job")) {
+                jobPath = args.at(i + 1);
+                break;
+            }
+        }
+        QFile jf(jobPath);
+        if (!jf.open(QIODevice::ReadOnly)) return 20;
+        const QJsonDocument doc = QJsonDocument::fromJson(jf.readAll());
+        const QJsonObject root = doc.object();
+        const QString outDir = root.value(QStringLiteral("output")).toString();
+        if (outDir.isEmpty()) return 21;
+        const QJsonArray clips = root.value(QStringLiteral("clips")).toArray();
+        const int fileBytes = qMax(64, qEnvironmentVariableIntValue("MLVAPP_TEST_PROOF_BYTES"));
+        const bool isGpu = qgetenv("MLVAPP_GPU_EXPORT") == "1";
+        for (const QJsonValue &cv : clips) {
+            QString clipName;
+            if (cv.isObject()) {
+                clipName = cv.toObject().value(QStringLiteral("outputName")).toString();
+                if (clipName.isEmpty())
+                    clipName = QFileInfo(cv.toObject().value(QStringLiteral("path")).toString()).completeBaseName();
+            } else if (cv.isString()) {
+                clipName = QFileInfo(cv.toString()).completeBaseName();
+            }
+            if (clipName.isEmpty()) clipName = QStringLiteral("clip");
+            const QString clipDir = QDir(outDir).filePath(clipName);
+            QDir().mkpath(clipDir);
+            for (int f = 1; f <= 2; ++f) {
+                QFile dng(QDir(clipDir).filePath(QStringLiteral("%1_%2.dng").arg(clipName).arg(f, 6, 10, QLatin1Char('0'))));
+                if (!dng.open(QIODevice::WriteOnly)) return 22;
+                dng.write(QByteArray(fileBytes, static_cast<char>('A' + f)));
+            }
+            const std::string cname = clipName.toStdString();
+            std::cout << "{\"event\":\"file\",\"clip\":\"" << cname << "\",\"frames\":2}" << std::endl;
+            std::cout << "{\"event\":\"frame\",\"clip\":\"" << cname << "\",\"frame\":2,\"total\":2}" << std::endl;
+            if (isGpu) {
+                if (qgetenv("MLVAPP_TEST_PROOF_ZERO_GPU") == "1") {
+                    std::cout << "{\"event\":\"gpu\",\"clip\":\"" << cname << "\",\"gpuFrames\":0,\"frames\":2}" << std::endl;
+                    QThread::sleep(120);
+                    return 0;
+                }
+                std::cout << "{\"event\":\"gpu\",\"clip\":\"" << cname << "\",\"gpuFrames\":2,\"frames\":2}" << std::endl;
+            }
+            std::cout << "{\"event\":\"done\",\"clip\":\"" << cname << "\",\"exported\":2,\"skipped\":0}" << std::endl;
+        }
+        return 0;
+    }
     /* r6 (adversary b5b3d699 A3): "tree" stands for a rendered export. This child starts its own child (the encoder),
      * says its pid as a progress event, and sleeps; the encoder only sleeps. */
-    if (qgetenv("MLVAPP_TEST_BATCH_SLEEPER") == "tree") {
+    if (mode == "tree") {
         qputenv("MLVAPP_TEST_BATCH_SLEEPER", "1");
         QProcess *encoder = new QProcess;
         encoder->start(QString::fromLocal8Bit(qgetenv("MLVAPP_TEST_BATCH_EXE")), QStringList() << QStringLiteral("--batch"));

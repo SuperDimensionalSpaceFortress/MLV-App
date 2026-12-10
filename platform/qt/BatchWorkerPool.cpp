@@ -1,6 +1,7 @@
 #include "BatchWorkerPool.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -18,6 +19,7 @@
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D /* ProcThreadAttributeValue( 13, FALSE, TRUE, FALSE ), Windows 10 */
 #endif
 #else
+#include <cerrno>
 #include <signal.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -85,6 +87,14 @@ BatchWorkerPool::~BatchWorkerPool()
 {
     /* The window is closing: no child may outlive it holding a half-written frame. r6 (adversary b5b3d699 A3): nor may
      * its encoder, so the wait is for the whole tree. */
+    stopAndWaitAll( 3000 );
+}
+
+bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
+{
+    bool allExited = true;
+    const int waitMs = timeoutMs < 100 ? 100 : timeoutMs;
+    const int polls = waitMs / 10;
     for( auto it = m_children.begin(); it != m_children.end(); ++it )
     {
         Child &child = it.value();
@@ -93,12 +103,28 @@ BatchWorkerPool::~BatchWorkerPool()
         process->disconnect( this );
         killTree( child );
         process->kill();
-        process->waitForFinished( 3000 );
-        for( int i = 0; i < 300 && treeAlive( child ); ++i ) QThread::msleep( 10 );
+        const bool procFinished = process->state() == QProcess::NotRunning
+                               || process->waitForFinished( waitMs );
+        for( int i = 0; i < polls && treeAlive( child ); ++i ) QThread::msleep( 10 );
+        const bool treeGone = !treeAlive( child );
         closeTree( child );
+        if( !procFinished || !treeGone )
+        {
+            allExited = false;
+            if( !procFinished && process->state() != QProcess::NotRunning )
+            {
+                /* ~QProcess() calls kill()+waitForFinished(-1), which would hang shutdown unboundedly
+                 * on a wedged child. Detach it so it self-deletes if it exits later. */
+                process->setParent( nullptr );
+                connect( process, QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished ),
+                         process, &QObject::deleteLater );
+                continue;
+            }
+        }
         delete process;
     }
     m_children.clear();
+    return allExited;
 }
 
 void BatchWorkerPool::killTree( const Child &child )
@@ -119,10 +145,14 @@ bool BatchWorkerPool::treeAlive( const Child &child )
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
     ZeroMemory( &info, sizeof( info ) );
     if( !QueryInformationJobObject( static_cast<HANDLE>( child.job ), JobObjectBasicAccountingInformation,
-                                    &info, sizeof( info ), nullptr ) ) return false;
+                                    &info, sizeof( info ), nullptr ) )
+        return true; /* fail closed: cannot confirm process tree exited */
     return info.ActiveProcesses > 0;
 #else
-    return child.pid > 1 && ::kill( -child.pid, 0 ) == 0;
+    if( child.pid <= 1 ) return false;
+    if( ::kill( -child.pid, 0 ) == 0 ) return true;
+    /* Only ESRCH confirms the process group is gone; EPERM or other errors fail closed as still alive. */
+    return errno != ESRCH;
 #endif
 }
 
@@ -135,22 +165,81 @@ void BatchWorkerPool::closeTree( Child &child )
     child.pid = 0;
 }
 
+int BatchWorkerPool::runningGpuCount() const
+{
+    int n = 0;
+    for( auto it = m_children.constBegin(); it != m_children.constEnd(); ++it )
+        if( it.value().gpuExport ) ++n;
+    return n;
+}
+
+bool BatchWorkerPool::isRunningGpu( const QString &jobId ) const
+{
+    const auto it = m_children.constFind( jobId );
+    return it != m_children.constEnd() && it.value().gpuExport;
+}
+
 QStringList BatchWorkerPool::childArguments( const QString &jobFile )
 {
     return QStringList() << QStringLiteral("--batch") << QStringLiteral("--job") << jobFile
                          << QStringLiteral("--progress-json");
 }
 
-QProcessEnvironment BatchWorkerPool::childEnvironment()
+QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment &base, bool gpuExport,
+                                                       const QString &appPath,
+                                                       const QString &pinnedReconDllPath,
+                                                       const QString &pinnedGpuUuid,
+                                                       const QString &pinnedReconDllSha256 )
 {
-    return QProcessEnvironment::systemEnvironment();
+    QProcessEnvironment env = base;
+    env.remove( QStringLiteral("MLVAPP_GPU_EXPORT") );
+    env.remove( QStringLiteral("MLVAPP_GPU_EXPORT_TRUSTED") );
+    env.remove( QStringLiteral("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256") );
+    if( gpuExport )
+    {
+        env.insert( QStringLiteral("MLVAPP_GPU_EXPORT"), QStringLiteral("1") );
+        env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_TRUSTED"), QStringLiteral("1") );
+        if( !pinnedGpuUuid.isEmpty() )
+            env.insert( QStringLiteral("CUDA_VISIBLE_DEVICES"), pinnedGpuUuid );
+        if( !pinnedReconDllPath.isEmpty() )
+        {
+            const QFileInfo fi( pinnedReconDllPath );
+            const QString canonical = fi.canonicalFilePath();
+            const QString normalized = canonical.isEmpty() ? QDir::cleanPath( fi.absoluteFilePath() ) : canonical;
+            env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_DLL"), normalized );
+            env.remove( QStringLiteral("MLVAPP_GPU_RECON_DLL") );
+        }
+        else if( !appPath.isEmpty() )
+        {
+            const QString appDir = QFileInfo( appPath ).absolutePath();
+            for( const QString &key : { QStringLiteral("MLVAPP_GPU_EXPORT_DLL"), QStringLiteral("MLVAPP_GPU_RECON_DLL") } )
+            {
+                const QString raw = env.value( key ).trimmed();
+                if( raw.isEmpty() ) continue;
+                const QString resolved = QFileInfo( raw ).isRelative() ? QDir( appDir ).absoluteFilePath( raw ) : raw;
+                const QFileInfo fi( resolved );
+                const QString canonical = fi.canonicalFilePath();
+                env.insert( key, canonical.isEmpty() ? QDir::cleanPath( fi.absoluteFilePath() ) : canonical );
+            }
+        }
+        if( !pinnedReconDllSha256.isEmpty() )
+            env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256"), pinnedReconDllSha256 );
+    }
+    return env;
 }
 
-bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QString *error )
+bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool gpuExport,
+                             const QString &pinnedReconDllPath, const QString &pinnedGpuUuid,
+                             const QString &pinnedReconDllSha256, QString *error )
 {
     if( m_children.contains( jobId ) )
     {
         if( error ) *error = QStringLiteral("job is already running");
+        return false;
+    }
+    if( gpuExport && hasRunningGpuJob() )
+    {
+        if( error ) *error = QStringLiteral("a GPU export job is already running");
         return false;
     }
     if( !QFileInfo( jobFile ).isFile() )
@@ -192,7 +281,8 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
 #endif
     process->setProgram( m_program );
     process->setArguments( childArguments( jobFile ) );
-    QProcessEnvironment environment = childEnvironment(); /* the GPU export switches included, as the CLI reads them */
+    QProcessEnvironment environment = childEnvironment( QProcessEnvironment::systemEnvironment(), gpuExport,
+                                                        m_program, pinnedReconDllPath, pinnedGpuUuid, pinnedReconDllSha256 );
 #ifndef Q_OS_WIN
     /* r5 A3 (adversary f8b017a7 A3): no job object here, so the child watches this process itself (main.cpp
      * exitWithBatchParent) and exits once it is gone, on macOS as on Linux. */
@@ -229,6 +319,7 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
 
     Child child;
     child.process = process;
+    child.gpuExport = gpuExport;
 #ifdef Q_OS_WIN
     child.job = job;
 #endif

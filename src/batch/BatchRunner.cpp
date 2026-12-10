@@ -1963,6 +1963,19 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         return 2;
     }
 
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: verify pinned CUDA backend DLL SHA-256 before any clip opens
+     * or loads llrawproc GPU recon, failing closed to CPU on any missing or swapped DLL. */
+    {
+        QString gpuDllRefusal;
+        if( !BatchRunner::verifyPinnedGpuExportDllBeforeRun( &gpuDllRefusal ) )
+        {
+            BatchLogger::err( QStringLiteral("[BATCH] WARNING: GPU export disabled (%1); falling back to CPU.\n")
+                                  .arg( gpuDllRefusal ) );
+            /* Also emit on the structured progress channel so the queue UI retains the CPU fallback reason. */
+            BatchLogger::out( QStringLiteral("[BATCH] GPU_FALLBACK reason=%1\n").arg( gpuDllRefusal ) );
+        }
+    }
+
     /* --- Receipt resolution (4-way priority) ---
      * 1. --receipt <file>       → explicit, exit 5 on failure
      * 2. --default-receipt      → GUI default, exit 5 if not configured/missing
@@ -2382,6 +2395,12 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                              QString::number( res.framesExported ),
                              QString::number( res.framesSkipped ),
                              QString::number( res.elapsedSeconds, 'f', 1 ) ));
+            /* IN-APP-BATCH-GPU-EXPORT-GATE-1: with GPU export requested, say how many frames it produced. */
+            if( !qEnvironmentVariableIsEmpty( "MLVAPP_GPU_EXPORT" ) )
+                BatchLogger::out(QStringLiteral("[BATCH] GPU_EXPORT %1 gpuFrames=%2 frames=%3\n")
+                           .arg( baseName,
+                                 QString::number( res.gpuFrames ),
+                                 QString::number( res.framesExported ) ));
             succeeded++;
         }
         else

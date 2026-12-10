@@ -1,13 +1,30 @@
 #include "BatchJob.h"
 
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
 #include <QHash>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 
 #include <cmath>
+#include <vector>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace batch_job {
 
@@ -347,6 +364,190 @@ QString folderOutputClash(const QStringList &clipPaths)
         seen.insert( key, path );
     }
     return QString();
+}
+
+namespace {
+
+struct PinnedGpuDllGuard
+{
+    QMutex mutex;
+#ifdef Q_OS_WIN
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    void resetLocked( HANDLE next = INVALID_HANDLE_VALUE )
+    {
+        if( handle != INVALID_HANDLE_VALUE ) CloseHandle( handle );
+        handle = next;
+    }
+    ~PinnedGpuDllGuard() { resetLocked(); }
+#else
+    int fd = -1;
+    void resetLocked( int next = -1 )
+    {
+        if( fd >= 0 ) ::close( fd );
+        fd = next;
+    }
+    ~PinnedGpuDllGuard() { resetLocked(); }
+#endif
+};
+
+PinnedGpuDllGuard &pinnedGpuDllGuard()
+{
+    static PinnedGpuDllGuard guard;
+    return guard;
+}
+
+} // namespace
+
+void releasePinnedGpuExportDllForTests()
+{
+    PinnedGpuDllGuard &guard = pinnedGpuDllGuard();
+    QMutexLocker locker( &guard.mutex );
+    guard.resetLocked();
+}
+
+bool verifyPinnedGpuExportDllBeforeRun( QString *reasonOut )
+{
+    const QString gpuSwitch = qEnvironmentVariable( "MLVAPP_GPU_EXPORT" ).trimmed();
+    if( gpuSwitch.isEmpty() || gpuSwitch == QLatin1String("0")
+     || gpuSwitch.compare( QLatin1String("false"), Qt::CaseInsensitive ) == 0 )
+        return true;
+
+    const QString expected = qEnvironmentVariable( "MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256" ).trimmed().toLower();
+    if( expected.isEmpty() )
+        return true;
+
+    auto disableGpu = [&]( const QString &reason ) {
+        qunsetenv( "MLVAPP_GPU_EXPORT" );
+        qunsetenv( "MLVAPP_GPU_EXPORT_TRUSTED" );
+        if( reasonOut ) *reasonOut = reason;
+        return false;
+    };
+
+    if( expected.size() != 64 )
+        return disableGpu( QStringLiteral("expected CUDA backend SHA-256 is malformed") );
+    for( const QChar c : expected )
+    {
+        const ushort u = c.unicode();
+        if( !( ( u >= '0' && u <= '9' ) || ( u >= 'a' && u <= 'f' ) ) )
+            return disableGpu( QStringLiteral("expected CUDA backend SHA-256 is malformed") );
+    }
+
+    /* Match llrawproc_gpu_recon_backend_dll_env(0): MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL,
+     * else igpu_recon_cuda.dll next to the executable. */
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QString dllPath = qEnvironmentVariable( "MLVAPP_GPU_EXPORT_DLL" ).trimmed();
+    if( dllPath.isEmpty() ) dllPath = qEnvironmentVariable( "MLVAPP_GPU_RECON_DLL" ).trimmed();
+    if( dllPath.isEmpty() )
+        dllPath = QDir( appDir ).filePath( QStringLiteral("igpu_recon_cuda.dll") );
+    else if( QFileInfo( dllPath ).isRelative() )
+        dllPath = QDir( appDir ).absoluteFilePath( dllPath );
+
+    QCryptographicHash hash( QCryptographicHash::Sha256 );
+    std::vector<char> buf( 64 * 1024 );
+
+#ifdef Q_OS_WIN
+    /* Open with FILE_SHARE_READ ONLY (no FILE_SHARE_WRITE, no FILE_SHARE_DELETE) and keep the handle open
+     * for the worker's lifetime so nothing can modify, rename, or replace the DLL between hash verification
+     * and LoadLibraryW! */
+    const std::wstring wpath = QDir::toNativeSeparators( QDir::cleanPath( dllPath ) ).toStdWString();
+    HANDLE h = CreateFileW( wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr );
+    if( h == INVALID_HANDLE_VALUE )
+        return disableGpu( QStringLiteral("pinned CUDA backend DLL could not be opened safely: %1").arg( dllPath ) );
+    BY_HANDLE_FILE_INFORMATION info;
+    if( !GetFileInformationByHandle( h, &info )
+     || ( info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ) != 0
+     || ( info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ) != 0 )
+    {
+        CloseHandle( h );
+        return disableGpu( QStringLiteral("pinned CUDA backend DLL is a directory or reparse point: %1").arg( dllPath ) );
+    }
+    for( ;; )
+    {
+        DWORD got = 0;
+        if( !ReadFile( h, buf.data(), static_cast<DWORD>( buf.size() ), &got, nullptr ) )
+        {
+            CloseHandle( h );
+            return disableGpu( QStringLiteral("pinned CUDA backend DLL could not be read: %1").arg( dllPath ) );
+        }
+        if( got == 0 ) break;
+        hash.addData( QByteArray::fromRawData( buf.data(), static_cast<int>( got ) ) );
+    }
+    const QString actual = QString::fromLatin1( hash.result().toHex() );
+    if( actual != expected )
+    {
+        CloseHandle( h );
+        return disableGpu( QStringLiteral("CUDA backend DLL SHA-256 mismatch at %1 (expected %2, got %3)")
+                               .arg( dllPath, expected, actual ) );
+    }
+    /* Normalize MLVAPP_GPU_EXPORT_DLL to the pinned handle's exact canonical absolute UTF-8 Windows path
+     * so llrawproc.c LoadLibraryExW loads the exact verified DLL we hold open. */
+    QString pinnedPath = QDir::toNativeSeparators( QDir::cleanPath( QFileInfo( dllPath ).absoluteFilePath() ) );
+    const DWORD needed = GetFinalPathNameByHandleW( h, nullptr, 0, FILE_NAME_NORMALIZED );
+    if( needed > 0 && needed < 4096 )
+    {
+        std::vector<wchar_t> finalBuf( needed + 1, L'\0' );
+        const DWORD written = GetFinalPathNameByHandleW( h, finalBuf.data(), needed, FILE_NAME_NORMALIZED );
+        if( written > 0 && written < needed )
+        {
+            QString fp = QString::fromWCharArray( finalBuf.data(), static_cast<int>( written ) );
+            if( fp.startsWith( QStringLiteral("\\\\?\\") ) && !fp.startsWith( QStringLiteral("\\\\?\\UNC\\") ) )
+                fp = fp.mid( 4 );
+            if( !fp.isEmpty() ) pinnedPath = fp;
+        }
+    }
+    qputenv( "MLVAPP_GPU_EXPORT_DLL", pinnedPath.toUtf8() );
+    qunsetenv( "MLVAPP_GPU_RECON_DLL" );
+    {
+        PinnedGpuDllGuard &guard = pinnedGpuDllGuard();
+        QMutexLocker locker( &guard.mutex );
+        guard.resetLocked( h );
+    }
+    return true;
+#else
+    const QByteArray encPath = QFile::encodeName( QDir::cleanPath( dllPath ) );
+    int fd = ::open( encPath.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK );
+    if( fd < 0 )
+        return disableGpu( QStringLiteral("pinned CUDA backend DLL could not be opened safely: %1").arg( dllPath ) );
+    struct stat st;
+    if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) )
+    {
+        ::close( fd );
+        return disableGpu( QStringLiteral("pinned CUDA backend DLL is not a regular file: %1").arg( dllPath ) );
+    }
+    for( ;; )
+    {
+        const ssize_t got = ::read( fd, buf.data(), buf.size() );
+        if( got < 0 )
+        {
+            ::close( fd );
+            return disableGpu( QStringLiteral("pinned CUDA backend DLL could not be read: %1").arg( dllPath ) );
+        }
+        if( got == 0 ) break;
+        hash.addData( QByteArray::fromRawData( buf.data(), static_cast<int>( got ) ) );
+    }
+    struct stat pathSt;
+    if( ::lstat( encPath.constData(), &pathSt ) != 0
+     || !S_ISREG( pathSt.st_mode )
+     || pathSt.st_dev != st.st_dev || pathSt.st_ino != st.st_ino )
+    {
+        ::close( fd );
+        return disableGpu( QStringLiteral("pinned CUDA backend DLL changed during verification: %1").arg( dllPath ) );
+    }
+    const QString actual = QString::fromLatin1( hash.result().toHex() );
+    if( actual != expected )
+    {
+        ::close( fd );
+        return disableGpu( QStringLiteral("CUDA backend DLL SHA-256 mismatch at %1 (expected %2, got %3)")
+                               .arg( dllPath, expected, actual ) );
+    }
+    {
+        PinnedGpuDllGuard &guard = pinnedGpuDllGuard();
+        QMutexLocker locker( &guard.mutex );
+        guard.resetLocked( fd );
+    }
+    return true;
+#endif
 }
 
 } // namespace batch_job

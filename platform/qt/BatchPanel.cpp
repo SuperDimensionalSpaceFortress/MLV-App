@@ -3,6 +3,7 @@
 #include "AutomationSettings.h"
 #include "BatchManager.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -12,9 +13,11 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QStandardItemModel>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -96,6 +99,21 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     choices->addWidget( m_naming, 1 );
     layout->addLayout( choices );
 
+    /* GPU export (IN-APP-BATCH-GPU-EXPORT-GATE-1): locked until verified bit-exact on this machine. */
+    QHBoxLayout *gpuRow = new QHBoxLayout();
+    m_gpu = new QCheckBox( tr( "Use GPU for Dual ISO (CUDA)" ), body );
+    m_verifyGpu = new QPushButton( tr( "Verify GPU export" ), body );
+    m_verifyGpu->setToolTip( tr( "Exports the selected CinemaDNG job once on the CPU and once on the GPU, in a local "
+                                 "scratch folder (.mlvapp-gpu-proof), and compares every file byte for byte. The GPU "
+                                 "option unlocks only if they are identical, and only for this MLV App build, CUDA "
+                                 "backend, GPU and driver." ) );
+    m_gpuStatus = new QLabel( body );
+    m_gpuStatus->setWordWrap( true );
+    gpuRow->addWidget( m_gpu );
+    gpuRow->addWidget( m_verifyGpu );
+    gpuRow->addWidget( m_gpuStatus, 1 );
+    layout->addLayout( gpuRow );
+
     /* Job controls. */
     QHBoxLayout *jobButtons = new QHBoxLayout();
     m_add = new QPushButton( tr( "Add selected clips" ), body );
@@ -151,6 +169,7 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
         m_preset->setCurrentIndex( ( preset >= 0 && preset < list.size() && ( list.at( preset ).format == QLatin1String("cdng") || renderedAllowed ) ) ? preset : 0 );
         m_destination->setText( store->value( QStringLiteral("batchQueue/destination") ).toString() );
         m_naming->setText( store->value( QStringLiteral("batchQueue/naming"), QStringLiteral("{clip}") ).toString() );
+        m_gpu->setChecked( store->value( QStringLiteral("batchQueue/gpuExport"), false ).toBool() );
     }
 
     connect( browse, &QToolButton::clicked, this, &BatchPanel::browseDestination );
@@ -176,6 +195,15 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     connect( m_cancelAll, &QPushButton::clicked, m_manager, &BatchManager::cancelAll );
     connect( m_clearFinished, &QPushButton::clicked, m_manager, &BatchManager::clearFinished );
     connect( m_tree, &QTreeWidget::itemSelectionChanged, this, &BatchPanel::updateButtons );
+    connect( m_gpu, &QCheckBox::toggled, this, &BatchPanel::saveChoices );
+    connect( m_verifyGpu, &QPushButton::clicked, this, &BatchPanel::verifyGpuExport );
+    connect( m_manager, &BatchManager::gpuProofChanged, this, &BatchPanel::updateGpuGate );
+    connect( m_manager, &BatchManager::gpuProofChanged, this, &BatchPanel::updateButtons );
+    connect( m_manager, &BatchManager::gpuProofStatus, m_gpuStatus, &QLabel::setText );
+    connect( m_manager, &BatchManager::queueChanged, this, [this]() {
+        updateGpuGate();
+        m_manager->refreshGpuGateAsync( false );
+    } );
 
     connect( m_manager, &BatchManager::queueChanged, this, &BatchPanel::rebuildRows );
     connect( m_manager, &BatchManager::jobChanged, this, [this]( const QString &id ) {
@@ -185,6 +213,65 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     } );
 
     rebuildRows();
+    updateGpuGate();
+    m_manager->refreshGpuGateAsync( false );
+}
+
+void BatchPanel::showEvent( QShowEvent *event )
+{
+    QDockWidget::showEvent( event );
+    m_manager->refreshGpuGateAsync( false );
+}
+
+bool BatchPanel::gpuExportChecked() const
+{
+    return m_gpu->isEnabled() && m_gpu->isChecked() && m_manager->cachedGpuGateSnapshot().allowed;
+}
+
+void BatchPanel::updateGpuGate()
+{
+    const bool verifying = m_manager->gpuVerificationRunning();
+    const bool cancelling = m_manager->gpuVerificationCancelling();
+    m_verifyGpu->setEnabled( !cancelling );
+    m_verifyGpu->setText( cancelling ? tr( "Cancelling..." )
+                                     : ( verifying ? tr( "Cancel verification" ) : tr( "Verify GPU export" ) ) );
+    if( verifying )
+    {
+        /* Keep UI strictly non-blocking while verification runs; gpuProofStatus() drives m_gpuStatus. */
+        m_gpu->setEnabled( false );
+        return;
+    }
+    /* Read ONLY the off-thread cached gate snapshot: zero binary hashing, disk reads, or nvidia-smi
+     * calls ever execute on the GUI thread during gpuProofChanged / queueChanged / verifyGpuExport. */
+    const BatchManager::GpuGateSnapshot snap = m_manager->cachedGpuGateSnapshot();
+    const bool allowed = snap.allowed;
+    m_gpu->setEnabled( allowed );
+    m_gpu->setToolTip( allowed ? tr( "Dual ISO reconstruction runs on the GPU. Verified identical to the CPU export on this machine." )
+                               : tr( "Locked: %1. Use Verify GPU export." ).arg( snap.reason ) );
+    const QString lastErr = m_manager->lastGpuVerificationError();
+    if( !lastErr.isEmpty() )
+    {
+        m_gpuStatus->setText( lastErr );
+        return;
+    }
+    if( allowed && snap.hasProof )
+        m_gpuStatus->setText( tr( "GPU verified %1: %2 files identical to the CPU export (%3 frames from the GPU)." )
+                              .arg( snap.proofDate ).arg( snap.filesCompared ).arg( snap.gpuFramesTotal ) );
+    else
+        m_gpuStatus->setText( tr( "GPU locked: %1." ).arg( snap.reason ) );
+}
+
+void BatchPanel::verifyGpuExport()
+{
+    if( m_manager->gpuVerificationRunning() )
+    {
+        m_manager->cancelGpuVerification();
+        return;
+    }
+    QString error;
+    if( !m_manager->verifyGpuExport( currentJobId(), &error ) )
+        QMessageBox::information( this, tr( "Verify GPU export" ), error );
+    updateGpuGate();
 }
 
 bool BatchPanel::jobTemplate( BatchJob *job, QString *error ) const
@@ -232,7 +319,7 @@ void BatchPanel::rebuildRows()
         for( const BatchJobClip &clip : q.job.clips ) names << QFileInfo( clip.path ).completeBaseName();
         item->setText( ColClip, names.join( QStringLiteral(", ") ) );
         item->setToolTip( ColClip, q.job.clips.isEmpty() ? QString() : q.job.clips.first().path );
-        item->setText( ColFormat, formatLabel( q.job ) );
+        item->setText( ColFormat, q.gpuExport ? tr( "%1 (GPU)" ).arg( formatLabel( q.job ) ) : formatLabel( q.job ) );
         QProgressBar *bar = new QProgressBar( m_tree );
         bar->setRange( 0, 1000 );
         bar->setTextVisible( true );
@@ -300,7 +387,7 @@ void BatchPanel::updateButtons()
     m_pauseResume->setText( q && q->state == QueuedJobState::Paused ? tr( "Resume" ) : tr( "Pause" ) );
     m_cancel->setEnabled( q && !BatchJobStore::isFinished( q->state ) );
     m_retry->setEnabled( q && ( q->state == QueuedJobState::Failed || q->state == QueuedJobState::Cancelled ) );
-    m_startQueue->setEnabled( !m_manager->queueRunning() );
+    m_startQueue->setEnabled( !m_manager->queueRunning() && !m_manager->gpuVerificationRunning() );
     m_pauseQueue->setEnabled( m_manager->queueRunning() );
 }
 
@@ -318,6 +405,7 @@ void BatchPanel::saveChoices()
     store->setValue( QStringLiteral("batchQueue/preset"), m_preset->currentIndex() );
     store->setValue( QStringLiteral("batchQueue/destination"), m_destination->text().trimmed() );
     store->setValue( QStringLiteral("batchQueue/naming"), m_naming->text().trimmed() );
+    store->setValue( QStringLiteral("batchQueue/gpuExport"), m_gpu->isChecked() );
 }
 
 QStringList BatchPanel::droppedClipPaths( const QMimeData *mime )
