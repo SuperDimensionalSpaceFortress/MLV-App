@@ -2,6 +2,7 @@
 #define EXPORTRECEIPTCLONE_H
 
 #include "ReceiptSettings.h"
+#include "../../src/batch/LookAssistAnalysis.h"
 
 namespace export_receipt
 {
@@ -32,6 +33,154 @@ inline bool shouldFreezeLookAssistForExport( bool lookAssistEnabled,
         return false;
     }
     return lookAssistGradeLanded;
+}
+
+/*! LOOK-ASSIST-DYNAMIC-1: dynamic readiness gate layered over shouldFreezeLookAssistForExport.
+ *  When Dynamic Look Assist is enabled and no valid curve has landed yet (e.g. background
+ *  sampling is still pending or never ran), do not freeze an empty curve so export runs
+ *  synchronously and builds the dynamic curve before exporting frames — UNLESS the receipt
+ *  already landed in a safety fallback (reverted to baseline), in which case Dynamic is
+ *  settled and the reverted baseline receipt should be frozen verbatim. */
+inline bool shouldFreezeLookAssistWithDynamicReadiness( bool baseFreezeLookAssist,
+                                                        bool lookAssistEnabled,
+                                                        bool lookAssistDynamic,
+                                                        const QString &lookAssistKeyframes,
+                                                        bool safetyFallbackLanded = false )
+{
+    if( !baseFreezeLookAssist )
+    {
+        return false;
+    }
+    if( safetyFallbackLanded )
+    {
+        return true;
+    }
+    if( lookAssistEnabled
+     && lookAssistDynamic
+     && lookassist::canonicalizeLookAssistKeyframes( lookAssistKeyframes ).isEmpty() )
+    {
+        return false;
+    }
+    return true;
+}
+
+/*! LOOK-ASSIST-DYNAMIC-1 (r8): shared environment diagnostic gate matching
+ *  ReceiptApplier::applyHeadlessLookAssist and MainWindow Look Assist apply. */
+inline bool isLookAssistDisabledByEnv()
+{
+    return qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
+}
+
+/*! LOOK-ASSIST-DYNAMIC-1 (r7/r8): toggling Dynamic on a clip whose Look Assist
+ *  reverted to baseline via safety fallback (or when MLVAPP_NO_LOOK_ASSIST=1)
+ *  must NOT erase the fallback marker or start sampling from the baseline;
+ *  Dynamic only samples once Look Assist itself is enabled and active. */
+inline bool shouldStartDynamicLookAssistOnToggle( bool dynamicChecked,
+                                                  bool lookAssistEnabled,
+                                                  bool safetyFallbackLanded,
+                                                  bool lookAssistDisabledByEnv = false )
+{
+    return dynamicChecked && lookAssistEnabled && !safetyFallbackLanded && !lookAssistDisabledByEnv;
+}
+
+/*! LOOK-ASSIST-DYNAMIC-1 (r7): setReceipt() persists an active dynamic curve
+ *  only when Look Assist and Dynamic are enabled and the active curve belongs
+ *  to the target receipt; otherwise stored keyframes are cleared so reset or
+ *  replace cannot resurrect stale pre-reset keyframes. */
+inline QString serializedDynamicKeyframesForSetReceipt( bool lookAssistChecked,
+                                                        bool dynamicChecked,
+                                                        bool activeCurveMatchesReceipt,
+                                                        const QString &serializedActiveCurve )
+{
+    if( lookAssistChecked && dynamicChecked && activeCurveMatchesReceipt && !serializedActiveCurve.isEmpty() )
+    {
+        return serializedActiveCurve;
+    }
+    return QString();
+}
+
+/*! LOOK-ASSIST-DYNAMIC-1 (r12/r13): resolves a playback lookahead frame's preview
+ *  processing config so a future un-overridden base-grade frame never inherits the
+ *  current frame's dynamic/DNG override config (both GPU and CPU preview modes). */
+template <typename ConfigT, typename BuildDynamicFn, typename BuildBaseFn>
+inline void applyDynamicLookaheadPreviewConfig( bool renderThreadUsingGpuPreviewProcessing,
+                                                bool renderThreadUsingCpuPreviewProcessing,
+                                                bool baseFrameOverrideActive,
+                                                bool lookaheadOverrideActive,
+                                                ConfigT *lookaheadGpuPreviewConfig,
+                                                ConfigT *lookaheadGpuPresentationPreviewConfig,
+                                                BuildDynamicFn &&buildDynamicConfig,
+                                                BuildBaseFn &&buildBaseConfig )
+{
+    if( !renderThreadUsingGpuPreviewProcessing && !renderThreadUsingCpuPreviewProcessing )
+    {
+        return;
+    }
+    if( lookaheadOverrideActive )
+    {
+        const ConfigT dynCfg = buildDynamicConfig();
+        if( lookaheadGpuPreviewConfig )
+        {
+            *lookaheadGpuPreviewConfig = dynCfg;
+        }
+        if( renderThreadUsingGpuPreviewProcessing && lookaheadGpuPresentationPreviewConfig )
+        {
+            *lookaheadGpuPresentationPreviewConfig = dynCfg;
+        }
+    }
+    else if( baseFrameOverrideActive )
+    {
+        const ConfigT baseCfg = buildBaseConfig();
+        if( lookaheadGpuPreviewConfig )
+        {
+            *lookaheadGpuPreviewConfig = baseCfg;
+        }
+        if( renderThreadUsingGpuPreviewProcessing && lookaheadGpuPresentationPreviewConfig )
+        {
+            *lookaheadGpuPresentationPreviewConfig = baseCfg;
+        }
+    }
+}
+
+/*! Manual exposure/WB trim delta accumulated while Dynamic Look Assist sampling is
+ *  still in flight, so queuing export before the curve lands never drops user trims. */
+struct DynamicPendingTrimDelta
+{
+    int dExp = 0;
+    int dTemp = 0;
+    int dTint = 0;
+    bool active = false;
+};
+
+inline DynamicPendingTrimDelta computeDynamicPendingTrimDelta( int currentExp,
+                                                               int currentTemp,
+                                                               int currentTint,
+                                                               int launchExp,
+                                                               int launchTemp,
+                                                               int launchTint )
+{
+    DynamicPendingTrimDelta delta;
+    delta.dExp = currentExp - launchExp;
+    delta.dTemp = currentTemp - launchTemp;
+    delta.dTint = currentTint - launchTint;
+    delta.active = ( delta.dExp != 0 || delta.dTemp != 0 || delta.dTint != 0 );
+    return delta;
+}
+
+/*! Applies a pending manual exposure/WB trim directly onto a receipt (clamped to slider
+ *  bounds) when a sampled Dynamic export curve has <= 1 keyframe (constant lighting or
+ *  1-frame cut) so FFmpeg, AVFoundation, and CinemaDNG exports preserve the trim. */
+inline void applyDynamicPendingTrimToReceipt( ReceiptSettings *receipt,
+                                              const DynamicPendingTrimDelta &trim )
+{
+    if( !receipt || !trim.active )
+    {
+        return;
+    }
+    const int baseTemp = ( receipt->temperature() < 0 ) ? 6000 : receipt->temperature();
+    receipt->setExposure( qBound( -400, receipt->exposure() + trim.dExp, 400 ) );
+    receipt->setTemperature( qBound( 2000, baseTemp + trim.dTemp, 10000 ) );
+    receipt->setTint( qBound( -100, receipt->tint() + trim.dTint, 100 ) );
 }
 
 /*! Copy-mask bits for the slider/setting groups owned by Look Assist during
@@ -114,6 +263,8 @@ inline void copyLookAssistAndRawLevelsForExport( ReceiptSettings *dst,
 
     dst->setLookAssistEnabled( src->lookAssistEnabled() );
     dst->setLookAssistFlavor( src->lookAssistFlavor() );
+    dst->setLookAssistDynamic( src->lookAssistDynamic() );
+    dst->setLookAssistKeyframes( src->lookAssistKeyframes() );
     dst->setLookAssistBaselineValid( src->lookAssistBaselineValid() );
     dst->setLookAssistBaselineExposure( src->lookAssistBaselineExposure() );
     dst->setLookAssistBaselineContrast( src->lookAssistBaselineContrast() );

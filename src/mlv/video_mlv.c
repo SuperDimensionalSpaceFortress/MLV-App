@@ -89,6 +89,25 @@ static MLV_STAGE_THREAD_LOCAL int g_mlv_last_raw_uint16_source = 0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_frame_lj92_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_inflight_wait_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_llrawproc_ms = 0.0;
+/* LOOK-ASSIST-DYNAMIC-1: thread-local processing override (non-NULL only during a
+ * dynamic Look Assist frame render on the render thread). Never mutates video->processing. */
+static MLV_STAGE_THREAD_LOCAL processingObject_t * g_mlv_thread_processing_override = NULL;
+
+static inline processingObject_t * mlv_effective_processing(const mlvObject_t * video)
+{
+    if (g_mlv_thread_processing_override)
+    {
+        return g_mlv_thread_processing_override;
+    }
+    return video ? video->processing : NULL;
+}
+
+processingObject_t * mlvSetThreadLocalProcessingOverride(processingObject_t * processing)
+{
+    processingObject_t * prev = g_mlv_thread_processing_override;
+    g_mlv_thread_processing_override = processing;
+    return prev;
+}
 
 /* EXPORT-RENDER-PIPE-TIMING-1: the llrawproc run that just finished on THIS thread, its dual-ISO share, by the CDNG
  * export profile's name (dng.c export_profile_note_llrawproc_breakdown reads the same getter; llrawproc.c resets
@@ -632,6 +651,10 @@ uint32_t mlvRawUint16PrefetchLookaheadForTesting(const mlvObject_t * video)
 
 static int mlv_processed8_prefetch_enabled(const mlvObject_t * video)
 {
+    if (g_mlv_thread_processing_override)
+    {
+        return 0;
+    }
     /* Keep the env override for experimentation, but let the x2/x4 aggressive
      * paths benefit by default when the runtime is already in that preview
      * mode. The prefetch worker does not change pixels; it only tries to
@@ -1054,7 +1077,7 @@ static uint64_t mlv_processed_frame_state_signature_with_scale(mlvObject_t * vid
                                                                int scaleFactor)
 {
     uint64_t hash = MLV_FNV1A_OFFSET_BASIS;
-    processingObject_t * processing = video ? video->processing : NULL;
+    processingObject_t * processing = mlv_effective_processing(video);
 
     /* Phase 4A: hash the normalised scale factor so a scale=1 entry never
      * collides with a scale=2 lookup once Phase 4B starts producing scaled
@@ -1282,7 +1305,7 @@ static uint64_t mlv_render_mutable_state_fingerprint(mlvObject_t * video)
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.black_level, sizeof(video->RAWI.raw_info.black_level));
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.white_level, sizeof(video->RAWI.raw_info.white_level));
     hash = mlv_hash_llrawproc_state(hash, video->llrawproc);
-    processingObject_t * processing = video->processing;
+    processingObject_t * processing = mlv_effective_processing(video);
     if (processing)
     {
         hash = mlv_hash_bytes(hash, &processing->black_level, sizeof(processing->black_level));
@@ -2563,8 +2586,8 @@ static void mlv_store_processed_frame_8bit_cache_with_scale(mlvObject_t * video,
         && mlvPlaybackAggressivePreviewMode()
         && (scaleFactor == 1
             || !video
-            || !video->processing
-            || !processingCanUseDirect8BitOutput(video->processing)))
+            || !mlv_effective_processing(video)
+            || !processingCanUseDirect8BitOutput(mlv_effective_processing(video))))
     {
         return;
     }
@@ -4112,6 +4135,480 @@ int mlvDngBaselineExposureToBias(const int32_t baseline[2],
     return 1;
 }
 
+int mlvDngCombineBaselineExposure(const int32_t baseline[2],
+                                  const int32_t offset[2],
+                                  double * outStops,
+                                  int32_t outBias[2])
+{
+    if (!baseline || !offset || !outStops || !outBias) return 0;
+    if (baseline[1] == 0 || offset[1] == 0) return 0;
+
+    const double stops = ((double)baseline[0] / (double)baseline[1])
+                       + ((double)offset[0] / (double)offset[1]);
+    if (!isfinite(stops)) return 0;
+    *outStops = stops;
+
+    if (mlvDngBaselineExposureToBias(baseline, offset, outBias))
+    {
+        return 1;
+    }
+
+    /* Exact rational sum exceeded INT32_MAX (e.g. 1/50000 + 1/50001): encode as a
+     * bounded 1e-6-precision signed 32-bit rational so valid DNG tags never fail. */
+    const double maxRepresentableEv = (double)INT32_MAX / 1000000.0;
+    double clamped = stops;
+    if (clamped < -maxRepresentableEv) clamped = -maxRepresentableEv;
+    if (clamped >  maxRepresentableEv) clamped =  maxRepresentableEv;
+    int64_t scaledNum = llround(clamped * 1000000.0);
+    if (scaledNum < INT32_MIN) scaledNum = INT32_MIN;
+    if (scaledNum > INT32_MAX) scaledNum = INT32_MAX;
+    outBias[0] = (int32_t)scaledNum;
+    outBias[1] = 1000000;
+    return 1;
+}
+
+int mlvDngDecodeAsShotNeutral(const int32_t neutralRational[6],
+                              double outNeutral[3],
+                              uint32_t outWbGains[3])
+{
+    if (!neutralRational || !outNeutral || !outWbGains) return 0;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (neutralRational[i * 2] <= 0 || neutralRational[i * 2 + 1] <= 0)
+            return 0;
+        const double ratio = (double)neutralRational[i * 2] / (double)neutralRational[i * 2 + 1];
+        if (!isfinite(ratio) || ratio <= 0.0)
+            return 0;
+        outNeutral[i] = ratio;
+    }
+
+    /* Best-effort legacy 1/1024 wb_gains: valid small/large ratios like 1/2048
+     * must succeed and preserve exact double neutral / rationals. */
+    if (!mlvDngAsShotNeutralToWbGains(neutralRational, outWbGains))
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            double scaled = outNeutral[i] * 1024.0;
+            if (scaled < 1.0) scaled = 1.0;
+            if (scaled > (double)UINT32_MAX) scaled = (double)UINT32_MAX;
+            outWbGains[i] = (uint32_t)llround(scaled);
+        }
+    }
+    return 1;
+}
+
+static void mlv_dng_store_frame_wb_cache_locked(dng_sequence_t * seq,
+                                                uint32_t frameIndex,
+                                                const double neutral[3],
+                                                int ok,
+                                                int temp,
+                                                int tint)
+{
+    if (!seq || !neutral || frameIndex >= seq->count) return;
+    if (!seq->frame_wb_cache)
+    {
+        if (seq->count == 0 || seq->count > SIZE_MAX / sizeof(dng_frame_wb_cache_entry_t))
+            return;
+        seq->frame_wb_cache =
+            (dng_frame_wb_cache_entry_t *)calloc(seq->count, sizeof(dng_frame_wb_cache_entry_t));
+        if (!seq->frame_wb_cache) return;
+    }
+    seq->frame_wb_cache[frameIndex].valid = 1;
+    seq->frame_wb_cache[frameIndex].ok = ok ? 1 : 0;
+    seq->frame_wb_cache[frameIndex].temp = (int16_t)temp;
+    seq->frame_wb_cache[frameIndex].tint = (int16_t)tint;
+    seq->frame_wb_cache[frameIndex].neutral[0] = neutral[0];
+    seq->frame_wb_cache[frameIndex].neutral[1] = neutral[1];
+    seq->frame_wb_cache[frameIndex].neutral[2] = neutral[2];
+}
+
+static int mlv_dng_fit_wb_locked(dng_sequence_t * seq,
+                                 uint32_t frameIndex,
+                                 const double neutral[3],
+                                 int * outTemp,
+                                 int * outTint)
+{
+    if (outTemp) *outTemp = 6000;
+    if (outTint) *outTint = 0;
+    if (!seq || !neutral) return 0;
+
+    /* Tier 1: O(1) unbounded per-frame cache (never evicts any frame), validating exact neutral[3]
+     * so an on-disk AsShotNeutral edit never returns a stale cached entry. */
+    if (seq->frame_wb_cache && frameIndex < seq->count
+        && seq->frame_wb_cache[frameIndex].valid
+        && seq->frame_wb_cache[frameIndex].neutral[0] == neutral[0]
+        && seq->frame_wb_cache[frameIndex].neutral[1] == neutral[1]
+        && seq->frame_wb_cache[frameIndex].neutral[2] == neutral[2])
+    {
+        ++seq->wb_fit_cache_hits;
+        const int ok = seq->frame_wb_cache[frameIndex].ok ? 1 : 0;
+        if (ok)
+        {
+            if (outTemp) *outTemp = seq->frame_wb_cache[frameIndex].temp;
+            if (outTint) *outTint = seq->frame_wb_cache[frameIndex].tint;
+        }
+        return ok;
+    }
+
+    /* Tier 2: neutral dedup ring across distinct frames sharing the same AsShotNeutral. */
+    for (int i = 0; i < DNG_WB_FIT_CACHE_SLOTS; ++i)
+    {
+        if (seq->wb_fit_cache[i].valid
+            && seq->wb_fit_cache[i].neutral[0] == neutral[0]
+            && seq->wb_fit_cache[i].neutral[1] == neutral[1]
+            && seq->wb_fit_cache[i].neutral[2] == neutral[2])
+        {
+            ++seq->wb_fit_cache_hits;
+            const int ok = seq->wb_fit_cache[i].ok ? 1 : 0;
+            const int temp = seq->wb_fit_cache[i].temp;
+            const int tint = seq->wb_fit_cache[i].tint;
+            mlv_dng_store_frame_wb_cache_locked(seq, frameIndex, neutral, ok, temp, tint);
+            if (ok)
+            {
+                if (outTemp) *outTemp = temp;
+                if (outTint) *outTint = tint;
+            }
+            return ok;
+        }
+    }
+
+    /* Single-flight miss under dedicated wb_fit_mutex (never blocks main_file_mutex). */
+    int fittedTemp = 6000;
+    int fittedTint = 0;
+    const int ok = processingWhiteBalanceControlsForAsShotNeutral(neutral, &fittedTemp, &fittedTint) ? 1 : 0;
+
+    const uint32_t slot = seq->wb_fit_cache_next % DNG_WB_FIT_CACHE_SLOTS;
+    seq->wb_fit_cache[slot].valid = 1;
+    seq->wb_fit_cache[slot].ok = ok;
+    seq->wb_fit_cache[slot].neutral[0] = neutral[0];
+    seq->wb_fit_cache[slot].neutral[1] = neutral[1];
+    seq->wb_fit_cache[slot].neutral[2] = neutral[2];
+    seq->wb_fit_cache[slot].temp = fittedTemp;
+    seq->wb_fit_cache[slot].tint = fittedTint;
+    seq->wb_fit_cache_next = (slot + 1u) % DNG_WB_FIT_CACHE_SLOTS;
+    ++seq->wb_fit_cache_misses;
+    mlv_dng_store_frame_wb_cache_locked(seq, frameIndex, neutral, ok, fittedTemp, fittedTint);
+
+    if (ok)
+    {
+        if (outTemp) *outTemp = fittedTemp;
+        if (outTint) *outTint = fittedTint;
+    }
+    return ok;
+}
+
+static int mlv_dng_get_cached_frame0_wb_locked(const mlvObject_t * video,
+                                               dng_sequence_t * seq,
+                                               int * outTemp0,
+                                               int * outTint0)
+{
+    if (outTemp0) *outTemp0 = 6000;
+    if (outTint0) *outTint0 = 0;
+    if (!video || !seq) return 0;
+
+    if (!seq->frame0_wb_fitted)
+    {
+        if (!seq->info.has_as_shot_neutral)
+        {
+            /* Untagged frame 0 initializes clip WB to base (6000 K, 0); treat that as a valid
+             * anchor so later frames with valid AsShotNeutral can apply their delta cleanly. */
+            seq->frame0_wb_ok = 1;
+            seq->frame0_wb_temp = 6000;
+            seq->frame0_wb_tint = 0;
+            seq->frame0_wb_fitted = 1;
+        }
+        else
+        {
+            double f0Neutral[3] = { 1.0, 1.0, 1.0 };
+            uint32_t f0Gains[3] = { 1024u, 1024u, 1024u };
+            if (!mlvDngDecodeAsShotNeutral(seq->info.as_shot_neutral, f0Neutral, f0Gains))
+            {
+                seq->frame0_wb_ok = 0;
+                seq->frame0_wb_temp = 6000;
+                seq->frame0_wb_tint = 0;
+                seq->frame0_wb_fitted = 1;
+            }
+            else
+            {
+                int t0 = 6000;
+                int ti0 = 0;
+                const int ok = mlv_dng_fit_wb_locked(seq, 0u, f0Neutral, &t0, &ti0);
+                seq->frame0_wb_ok = ok;
+                seq->frame0_wb_temp = t0;
+                seq->frame0_wb_tint = ti0;
+                seq->frame0_wb_fitted = 1;
+            }
+        }
+    }
+
+    if (seq->frame0_wb_ok)
+    {
+        if (outTemp0) *outTemp0 = seq->frame0_wb_temp;
+        if (outTint0) *outTint0 = seq->frame0_wb_tint;
+    }
+    return seq->frame0_wb_ok;
+}
+
+void getMlvDngWbFitCacheStats(const mlvObject_t * video,
+                              uint64_t * hits,
+                              uint64_t * misses)
+{
+    if (hits) *hits = 0;
+    if (misses) *misses = 0;
+    if (!video || !isDngFolderLoaded(video) || !video->dng_sequence) return;
+    dng_sequence_t * seq = (dng_sequence_t *)video->dng_sequence;
+    pthread_mutex_t * mtx = (pthread_mutex_t *)seq->wb_fit_mutex;
+    if (mtx) pthread_mutex_lock(mtx);
+    if (hits) *hits = seq->wb_fit_cache_hits;
+    if (misses) *misses = seq->wb_fit_cache_misses;
+    if (mtx) pthread_mutex_unlock(mtx);
+}
+
+int getMlvDngOpenTimeWbAnchor(const mlvObject_t * video,
+                              int * outTemp,
+                              int * outTint)
+{
+    if (outTemp) *outTemp = 6000;
+    if (outTint) *outTint = 0;
+    if (!video || !isDngFolderLoaded(video) || !video->dng_sequence) return 0;
+    dng_sequence_t * seq = (dng_sequence_t *)video->dng_sequence;
+    pthread_mutex_t * mtx = (pthread_mutex_t *)seq->wb_fit_mutex;
+    if (mtx) pthread_mutex_lock(mtx);
+    const int ok = mlv_dng_get_cached_frame0_wb_locked(video, seq, outTemp, outTint);
+    if (mtx) pthread_mutex_unlock(mtx);
+    return ok ? 1 : 0;
+}
+
+int getMlvDngFrameGradeEx(const mlvObject_t * video,
+                          uint64_t frameIndex,
+                          int fitWbMode,
+                          mlv_dng_frame_grade_t * out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!video || !out || !isDngFolderLoaded(video) || !video->dng_sequence
+        || frameIndex >= (uint64_t)video->frames)
+    {
+        return 0;
+    }
+
+    dng_sequence_t * seq = (dng_sequence_t *)video->dng_sequence;
+    dng_frame_dynamic_meta_t meta;
+    if (dng_sequence_get_frame_meta(seq, (uint32_t)frameIndex, &meta) != 0
+        || !meta.valid)
+    {
+        return 0;
+    }
+
+    double neutral[3] = { 1.0, 1.0, 1.0 };
+    uint32_t wb_gains[3] = { 1024u, 1024u, 1024u };
+    if (meta.has_as_shot_neutral
+        && !mlvDngDecodeAsShotNeutral(meta.as_shot_neutral, neutral, wb_gains))
+    {
+        return 0;
+    }
+
+    const int32_t zero_exposure[2] = { 0, 1 };
+    const int32_t * baseline_exposure = meta.has_baseline_exposure
+        ? meta.baseline_exposure : zero_exposure;
+    const int32_t * baseline_offset = meta.has_baseline_exposure_offset
+        ? meta.baseline_exposure_offset : zero_exposure;
+    double exposure_stops = 0.0;
+    int32_t exposure_bias[2] = { 0, 1 };
+    if (!mlvDngCombineBaselineExposure(baseline_exposure, baseline_offset,
+                                       &exposure_stops, exposure_bias))
+    {
+        return 0;
+    }
+
+    const int32_t f0_exp_num = video->RAWI.raw_info.exposure_bias[0];
+    const int32_t f0_exp_den = (video->RAWI.raw_info.exposure_bias[1] != 0)
+        ? video->RAWI.raw_info.exposure_bias[1] : 1;
+    const double f0_stops = (double)f0_exp_num / (double)f0_exp_den;
+    const int exp_differs =
+        (((int64_t)exposure_bias[0] * (int64_t)f0_exp_den)
+         != ((int64_t)f0_exp_num * (int64_t)exposure_bias[1]))
+        || (fabs(exposure_stops - f0_stops) > 1e-9);
+
+    int wb_differs = 0;
+    if (meta.has_as_shot_neutral != seq->info.has_as_shot_neutral)
+    {
+        wb_differs = 1;
+    }
+    else if (meta.has_as_shot_neutral)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            const int64_t lhs = (int64_t)meta.as_shot_neutral[i * 2] * (int64_t)seq->info.as_shot_neutral[i * 2 + 1];
+            const int64_t rhs = (int64_t)seq->info.as_shot_neutral[i * 2] * (int64_t)meta.as_shot_neutral[i * 2 + 1];
+            if (lhs != rhs)
+            {
+                wb_differs = 1;
+                break;
+            }
+        }
+    }
+    else
+    {
+        wb_differs =
+            (wb_gains[0] != video->WBAL.wbgain_r)
+            || (wb_gains[1] != video->WBAL.wbgain_g)
+            || (wb_gains[2] != video->WBAL.wbgain_b);
+    }
+
+    int wb_controls_fitted = 0;
+    int wb_temp = 6000;
+    int wb_tint = 0;
+    int temp0 = 6000;
+    int tint0 = 0;
+    /* r14: single-flight WB fit under dedicated wb_fit_mutex with unbounded per-frame
+     * caching and strict propagation of fitter failure (ok == 0 -> wb_controls_fitted == 0). */
+    if (fitWbMode >= 2 || (fitWbMode == 1 && wb_differs))
+    {
+        pthread_mutex_t * mtx = (pthread_mutex_t *)seq->wb_fit_mutex;
+        if (mtx) pthread_mutex_lock(mtx);
+        const int f0Ok = mlv_dng_get_cached_frame0_wb_locked(video, seq, &temp0, &tint0);
+        if (wb_differs)
+        {
+            const int frameOk = mlv_dng_fit_wb_locked(seq, (uint32_t)frameIndex, neutral, &wb_temp, &wb_tint);
+            if (f0Ok && frameOk)
+            {
+                wb_controls_fitted = 1;
+            }
+        }
+        else if (f0Ok)
+        {
+            wb_temp = temp0;
+            wb_tint = tint0;
+            wb_controls_fitted = 1;
+        }
+        if (mtx) pthread_mutex_unlock(mtx);
+    }
+
+    out->valid = 1;
+    out->has_as_shot_neutral = meta.has_as_shot_neutral;
+    if (meta.has_as_shot_neutral)
+    {
+        memcpy(out->as_shot_neutral, meta.as_shot_neutral, sizeof(out->as_shot_neutral));
+    }
+    out->wb_gains[0] = wb_gains[0];
+    out->wb_gains[1] = wb_gains[1];
+    out->wb_gains[2] = wb_gains[2];
+    out->wb_controls_fitted = wb_controls_fitted;
+    out->wb_temperature = wb_temp;
+    out->wb_tint = wb_tint;
+    out->frame0_wb_temperature = temp0;
+    out->frame0_wb_tint = tint0;
+    out->has_baseline_exposure = meta.has_baseline_exposure || meta.has_baseline_exposure_offset;
+    out->exposure_bias[0] = exposure_bias[0];
+    out->exposure_bias[1] = exposure_bias[1];
+    out->exposure_stops = exposure_stops;
+    out->wb_differs_from_frame0 = wb_differs ? 1 : 0;
+    out->differs_from_frame0 = (exp_differs || wb_differs) ? 1 : 0;
+    return 1;
+}
+
+int getMlvDngFrameGrade(const mlvObject_t * video,
+                        uint64_t frameIndex,
+                        mlv_dng_frame_grade_t * out)
+{
+    return getMlvDngFrameGradeEx(video, frameIndex, 2, out);
+}
+
+int mlvDngClampBaselineExposureSliderUnits(int baseSliderUnits, double dngBaselineEv)
+{
+    int clampedBase = baseSliderUnits;
+    if (clampedBase < -400) clampedBase = -400;
+    if (clampedBase >  400) clampedBase =  400;
+    if (!isfinite(dngBaselineEv))
+    {
+        return clampedBase;
+    }
+    double clampedEv = dngBaselineEv;
+    if (clampedEv < -8.0) clampedEv = -8.0;
+    if (clampedEv >  8.0) clampedEv =  8.0;
+    double combinedUnits = (double)clampedBase + clampedEv * 100.0;
+    if (combinedUnits < -400.0) combinedUnits = -400.0;
+    if (combinedUnits >  400.0) combinedUnits =  400.0;
+    return (int)llround(combinedUnits);
+}
+
+double mlvDngApplyBaselineExposureStops(double baseExposureStops, double dngBaselineEv)
+{
+    double baseUnitsF = (baseExposureStops - 1.2) * 100.0;
+    if (!isfinite(baseUnitsF)) baseUnitsF = 0.0;
+    if (baseUnitsF < -400.0) baseUnitsF = -400.0;
+    if (baseUnitsF >  400.0) baseUnitsF =  400.0;
+    const int clampedUnits =
+        mlvDngClampBaselineExposureSliderUnits((int)llround(baseUnitsF), dngBaselineEv);
+    return (double)clampedUnits / 100.0 + 1.2;
+}
+
+static processingObject_t * mlv_create_dng_frame_processing_override(const mlvObject_t * video,
+                                                                     uint64_t frameIndex)
+{
+    if (!video || !isDngFolderLoaded(video) || g_mlv_thread_processing_override || !video->processing)
+    {
+        return NULL;
+    }
+    mlv_dng_frame_grade_t grade;
+    if (!getMlvDngFrameGradeEx(video, frameIndex, 1, &grade))
+    {
+        return NULL;
+    }
+
+    const int has_nonzero_baseline_ev =
+        grade.has_baseline_exposure
+        && isfinite(grade.exposure_stops)
+        && fabs(grade.exposure_stops) > 1e-6;
+    if (!grade.differs_from_frame0 && !has_nonzero_baseline_ev)
+    {
+        return NULL;
+    }
+
+    processingObject_t * clone = processingCloneForRenderOverride(video->processing);
+    if (!clone)
+    {
+        return NULL;
+    }
+
+    if (has_nonzero_baseline_ev)
+    {
+        const double target_stops =
+            mlvDngApplyBaselineExposureStops(clone->exposure_stops, grade.exposure_stops);
+        processingSetExposureStops(clone, target_stops);
+    }
+
+    if (grade.wb_differs_from_frame0 && grade.wb_controls_fitted
+        && (grade.wb_temperature != grade.frame0_wb_temperature
+            || grade.wb_tint != grade.frame0_wb_tint))
+    {
+        double target_kelvin = clone->kelvin + (double)(grade.wb_temperature - grade.frame0_wb_temperature);
+        if (target_kelvin < 2000.0) target_kelvin = 2000.0;
+        if (target_kelvin > 10000.0) target_kelvin = 10000.0;
+        if (grade.wb_tint != grade.frame0_wb_tint)
+        {
+            /* clone->wb_tint stores the nonlinear render tint; invert back to linear
+             * input tint [-10..+10] before adding the receipt-space delta so
+             * processingSetWhiteBalance() applies the nonlinear curve exactly once. */
+            const double base_tint_input = processingRenderTintToInputTint(clone->wb_tint);
+            double target_tint_input = base_tint_input + (double)(grade.wb_tint - grade.frame0_wb_tint) / 10.0;
+            if (target_tint_input < -10.0) target_tint_input = -10.0;
+            if (target_tint_input > 10.0) target_tint_input = 10.0;
+            /* Clear stored render tint so processingSetWhiteBalance() never skips
+             * conversion when target_tint_input happens to equal old clone->wb_tint. */
+            clone->wb_tint = NAN;
+            processingSetWhiteBalance(clone, target_kelvin, target_tint_input);
+        }
+        else
+        {
+            processingSetWhiteBalance(clone, target_kelvin, clone->wb_tint);
+        }
+    }
+
+    return clone;
+}
+
 /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: the decode's internal status. A DATA failure is a property of the frame's
  * bytes (read, open, decode, size mismatch, placeholder entry) and marks the frame BAD; a RESOURCE failure (malloc,
  * clip geometry) does not. Callers of getMlvRawFrameUint16Direct still see 0 / 1. */
@@ -4197,8 +4694,8 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
     if (isDngFolderLoaded(video))
     {
         const double disk_read_start = mlv_stage_timing_now();
-        int ret = dng_sequence_get_bayer16((const dng_sequence_t *)video->dng_sequence,
-                                            (uint32_t)frameIndex, unpackedFrame);
+        int ret = dng_sequence_get_bayer16_with_meta((const dng_sequence_t *)video->dng_sequence,
+                                                     (uint32_t)frameIndex, unpackedFrame, NULL);
         g_mlv_last_raw_uint16_disk_read_ms = (mlv_stage_timing_now() - disk_read_start) * 1000.0;
         g_mlv_last_raw_uint16_decompress_ms = 0.0;
         g_mlv_last_raw_uint16_unpack_ms = 0.0;
@@ -5431,9 +5928,12 @@ void setMlvProcessing(mlvObject_t * video, processingObject_t * processing)
         : NULL;
     if (vignette_mask) {
         video->processing->vignette_mask = vignette_mask;
+        video->processing->vignette_mask_pixels = processing_pixels;
     } else {
         free(video->processing->vignette_mask);
         video->processing->vignette_mask = NULL;
+        video->processing->vignette_end = NULL;
+        video->processing->vignette_mask_pixels = 0;
         video->processing->vignette_strength = 0;
     }
 
@@ -5445,9 +5945,11 @@ void setMlvProcessing(mlvObject_t * video, processingObject_t * processing)
         : NULL;
     if (gradient_mask) {
         video->processing->gradient_mask = gradient_mask;
+        video->processing->gradient_mask_pixels = processing_pixels;
     } else {
         free(video->processing->gradient_mask);
         video->processing->gradient_mask = NULL;
+        video->processing->gradient_mask_pixels = 0;
         video->processing->gradient_enable = 0;
     }
 
@@ -7822,7 +8324,7 @@ static void mlv_sync_black_white_levels_into(mlvObject_t * video, processingObje
 
 static void mlv_sync_processing_black_white_levels(mlvObject_t * video)
 {
-    mlv_sync_black_white_levels_into(video, video->processing);
+    mlv_sync_black_white_levels_into(video, mlv_effective_processing(video));
 }
 
 /* The fast/subset playback-preview path renders through the GPU-preview
@@ -7936,9 +8438,10 @@ int mlvSetAnalysisProcessingDisplayLevels(mlvObject_t * video, processingObject_
 
 static int mlv_can_use_direct_processed_frame8_path(mlvObject_t * video)
 {
+    processingObject_t * processing = mlv_effective_processing(video);
     return video
-        && video->processing
-        && processingCanUseDirect8BitOutput(video->processing);
+        && processing
+        && processingCanUseDirect8BitOutput(processing);
 }
 
 /* Round-4 item 2 (x1 scope guard): the direct8 fused path renders at FULL
@@ -8041,8 +8544,9 @@ int mlvPreviewPlaybackCpuRoute(mlvObject_t * video,
         : mlv_dispatch_uses_direct8(video, normalizedScale);
     if (preCameraClamp)
     {
-        *preCameraClamp = (video && video->processing)
-            ? processingCpuRoutePreCameraClamps(video->processing, direct8Route)
+        processingObject_t * processing = mlv_effective_processing(video);
+        *preCameraClamp = (video && processing)
+            ? processingCpuRoutePreCameraClamps(processing, direct8Route)
             : 1;
     }
 
@@ -8548,13 +9052,13 @@ static int mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(
 
 /* Get a processed frame in 16 bit, only use more than one thread for preview as
  * it may have minor artifacts (though I haven't found them yet) */
-static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
-                                              uint64_t frameIndex,
-                                              uint16_t * outputFrame,
-                                              int threads,
-                                              int scaleFactor,
-                                              int store_processed16_cache,
-                                              uint64_t precomputed_signature)
+static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
+                                                   uint64_t frameIndex,
+                                                   uint16_t * outputFrame,
+                                                   int threads,
+                                                   int scaleFactor,
+                                                   int store_processed16_cache,
+                                                   uint64_t precomputed_signature)
 {
     const double total_start = mlv_stage_timing_now();
     g_mlv_phase4bv2_path_taken = 0;
@@ -8719,7 +9223,7 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
                     const int previous_preview_scale_factor =
                         processingPlaybackPreviewScaleFactor();
                     processingSetPlaybackPreviewScaleFactor(4);
-                    applyProcessingObject( video->processing,
+                    applyProcessingObject( mlv_effective_processing(video),
                                            q_w, q_h,
                                            unprocessed_frame,
                                            processed_q,
@@ -8795,7 +9299,7 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
                 const int previous_preview_scale_factor =
                     processingPlaybackPreviewScaleFactor();
                 processingSetPlaybackPreviewScaleFactor(normalizedScale << usedHalvings);
-                applyProcessingObject( video->processing,
+                applyProcessingObject( mlv_effective_processing(video),
                                        mid_w, mid_h,
                                        unprocessed_frame,
                                        processed_mid,
@@ -8866,7 +9370,7 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
     const int previous_preview_scale_factor =
         processingPlaybackPreviewScaleFactor();
     processingSetPlaybackPreviewScaleFactor(normalizedScale);
-    applyProcessingObject( video->processing,
+    applyProcessingObject( mlv_effective_processing(video),
                            width, height,
                            unprocessed_frame,
                            outputFrame,
@@ -8929,6 +9433,30 @@ processed16_store:
     mlv_stage_timing_note("processed16_total", frameIndex, total_start);
 }
 
+static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
+                                              uint64_t frameIndex,
+                                              uint16_t * outputFrame,
+                                              int threads,
+                                              int scaleFactor,
+                                              int store_processed16_cache,
+                                              uint64_t precomputed_signature)
+{
+    processingObject_t * dng_override = mlv_create_dng_frame_processing_override(video, frameIndex);
+    processingObject_t * prev_override = NULL;
+    if (dng_override)
+    {
+        prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
+        precomputed_signature = 0;
+    }
+    getMlvProcessedFrame16_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
+                                           store_processed16_cache, precomputed_signature);
+    if (dng_override)
+    {
+        mlvSetThreadLocalProcessingOverride(prev_override);
+        processingFreeClone(dng_override);
+    }
+}
+
 /* Phase 4A: scale-1 entrypoint preserves the original public API. */
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)
 {
@@ -8958,6 +9486,12 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
                                              int scaleFactor,
                                              int playbackPreview)
 {
+    processingObject_t * dng_override = mlv_create_dng_frame_processing_override(video, frameIndex);
+    processingObject_t * prev_override = NULL;
+    if (dng_override)
+    {
+        prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
+    }
     const double total_start = mlv_stage_timing_now();
     const int previous_preview_mode = processingPlaybackPreviewModeEnabled();
     const int previous_aggressive_preview_mode =
@@ -9131,7 +9665,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
     if (direct8PathActive)
     {
         if (!mlv_render_processed_frame8_direct_with_processing(video,
-                                                                video->processing,
+                                                                mlv_effective_processing(video),
                                                                 1,
                                                                 frameIndex,
                                                                 outputFrame,
@@ -9313,6 +9847,11 @@ cleanup:
     processingSetPlaybackPreviewScaleFactor(previous_preview_scale_factor);
     processingSetPlaybackAggressivePreviewMode(previous_aggressive_preview_mode);
     processingSetPlaybackPreviewMode(previous_preview_mode);
+    if (dng_override)
+    {
+        mlvSetThreadLocalProcessingOverride(prev_override);
+        processingFreeClone(dng_override);
+    }
 }
 
 /* Phase 4A: scale-1 entrypoint preserves the original public API. */
@@ -9424,7 +9963,7 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
         mlvPlaybackAggressivePreviewMode() && normalizedScale >= 2;
 
     if (!mlv_render_processed_frame8_direct_with_processing_from_raw(video,
-                                                                      video->processing,
+                                                                      mlv_effective_processing(video),
                                                                       0,
                                                                       frameIndex,
                                                                       decodedRawFrame,
@@ -9538,7 +10077,7 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
         mlvPlaybackAggressivePreviewMode() && normalizedScale >= 2;
 
     if (!mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(video,
-                                                                              video->processing,
+                                                                              mlv_effective_processing(video),
                                                                               1,
                                                                               frameIndex,
                                                                               reconnedRawFrame,
@@ -9971,7 +10510,8 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
     /* Same reason as ...FromReconnedRaw16: the recon ran on the worker thread. */
     llrpResetLastPreDualIsoFixTelemetry();
 
-    if (!video || !reducedReconnedRaw || !outputFrame || !video->processing) return 0;
+    processingObject_t * effective_processing = mlv_effective_processing(video);
+    if (!video || !reducedReconnedRaw || !outputFrame || !effective_processing) return 0;
     processingSetPlaybackAggressivePreviewMode(mlvPlaybackAggressivePreviewMode());
 
     const int normalizedScale = mlv_effective_playback_scale_factor(video, scaleFactor);
@@ -9988,7 +10528,7 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
      || reducedHeight <= 0
      || reducedHeight > out_h
      || !mlv_can_use_direct_processed_frame8_path(video)
-     || !processingCanUseDirect8BitOutput(video->processing))
+     || !processingCanUseDirect8BitOutput(effective_processing))
     {
         processingSetPlaybackAggressivePreviewMode(previous_aggressive_preview_mode);
         processingSetPlaybackPreviewMode(previous_preview_mode);
@@ -10011,7 +10551,7 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
 
     mlv_sync_processing_black_white_levels(video);
     const double processing_start = mlv_stage_timing_now();
-    mlv_apply_processing_object8_published(video->processing,
+    mlv_apply_processing_object8_published(effective_processing,
                                            out_w,
                                            out_h,
                                            rgb,
@@ -12454,9 +12994,10 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
         snprintf(error_message, 256, "Invalid CinemaDNG sample range in folder:  %.188s", video->path);
         return MLV_ERR_INVALID;
     }
+    double dng_neutral[3] = { 1.0, 1.0, 1.0 };
     uint32_t dng_wb_gains[3] = { 1024, 1024, 1024 };
     if (fi->has_as_shot_neutral
-        && !mlvDngAsShotNeutralToWbGains(fi->as_shot_neutral, dng_wb_gains))
+        && !mlvDngDecodeAsShotNeutral(fi->as_shot_neutral, dng_neutral, dng_wb_gains))
     {
         dng_sequence_free(seq);
         free(seq);
@@ -12490,10 +13031,12 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
         ? fi->baseline_exposure : zero_exposure;
     const int32_t * baseline_offset = fi->has_baseline_exposure_offset
         ? fi->baseline_exposure_offset : zero_exposure;
+    double dng_exposure_stops = 0.0;
     int32_t dng_exposure_bias[2] = { 0, 1 };
-    if (!mlvDngBaselineExposureToBias(baseline_exposure,
-                                      baseline_offset,
-                                      dng_exposure_bias))
+    if (!mlvDngCombineBaselineExposure(baseline_exposure,
+                                       baseline_offset,
+                                       &dng_exposure_stops,
+                                       dng_exposure_bias))
     {
         dng_sequence_free(seq);
         free(seq);

@@ -120,6 +120,8 @@ ReceiptSettings::ReceiptSettings()
     m_rawLevelsClipKey = QString( "" );
     m_lookAssistEnabled = true;
     m_lookAssistFlavor = QString( "" );
+    m_lookAssistDynamic = false;
+    m_lookAssistKeyframes = QString( "" );
     m_lookAssistBaselineValid = false;
     m_lookAssistBaselineExposure = 0;
     m_lookAssistBaselineContrast = 0;

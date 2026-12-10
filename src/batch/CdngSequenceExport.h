@@ -10,6 +10,8 @@
 #include <functional>
 #include <cmath>
 
+namespace lookassist { struct LookAssistKeyframeCurve; }
+
 class CdngSequenceExport
 {
 public:
@@ -33,7 +35,8 @@ public:
         bool applyLookAssistDngDefaults = false,
         int lookAssistExposure = 0,
         int *frozenBlackLevel = nullptr,
-        int *frozenWhiteLevel = nullptr);
+        int *frozenWhiteLevel = nullptr,
+        const lookassist::LookAssistKeyframeCurve *dynamicCurve = nullptr);
 
     /* Pick the 0-based frame that headless Look Assist analyzes to generate the
      * clip-wide DNG look defaults (BaselineExposure / AsShotNeutral / raw black

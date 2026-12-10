@@ -164,6 +164,70 @@ public:
                                                                                 int thumbHeight,
                                                                                 int cpuCores);
 
+    /* ---- LOOK-ASSIST-DYNAMIC-1: Dynamic / Time-Keyframed Look Assist ---- */
+    struct DynamicLookAssistFrameState
+    {
+        bool initialized = false;
+        int lastExposure = 0;
+        int lastTemperature = 6000;
+        int lastTint = 0;
+    };
+
+    /* Samples a clip across [cutIn0, cutOut0] using one cache-free processed thumbnail per sample
+     * frame (read-only on llrawproc), estimating highlight-protected exposure deltas and neutral-patch /
+     * balance WB updates, then builds a smooth anti-pump keyframe curve via buildLookAssistKeyframeCurve.
+     * Safe to run on a background worker thread with a private mlvObject_t / processingObject_t. */
+    static bool sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
+                                             const processingObject_t *baseProcessing,
+                                             int cutIn0,
+                                             int cutOut0,
+                                             const lookassist::LookAssistKeyframe &anchorKeyframe,
+                                             const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
+                                             int downscaleFactor,
+                                             int cpuCores,
+                                             const lookassist::LookAssistDynamicConfig &cfg,
+                                             lookassist::LookAssistKeyframeCurve *outCurve,
+                                             const std::function<bool()> &isCancelled = nullptr);
+
+    /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
+     * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff
+     * processingObject was updated. */
+    static bool applyDynamicLookAssistForFrame(const lookassist::LookAssistKeyframeCurve &curve,
+                                               processingObject_t *processingObject,
+                                               int frameIndex,
+                                               DynamicLookAssistFrameState *state);
+
+    /* Shared batch-export gate for Dynamic Look Assist (used by both rendered video and CinemaDNG
+     * export): returns true and populates *outCurve only when headless Look Assist actually applied
+     * (so MLVAPP_NO_LOOK_ASSIST=1 or safety fallback disables Dynamic keyframes consistently in both
+     * export paths), Look Assist + Dynamic are enabled on receipt, and the receipt holds a valid
+     * multi-keyframe dynamic curve. */
+    static bool resolveBatchDynamicLookAssistCurve(bool lookAssistApplied,
+                                                   ReceiptSettings *receipt,
+                                                   lookassist::LookAssistKeyframeCurve *outCurve);
+
+    /* RAII guard that binds an explicit Dynamic Look Assist processingObject_t as the
+     * active thread-local processing override during rendered export frame decode, so
+     * reopened Dynamic CinemaDNG sequences do not double-apply their embedded DNG
+     * BaselineExposure/AsShotNeutral on top of the active Dynamic Look Assist curve
+     * (1:1 parity with GUI preview). */
+    struct ScopedDynamicExportOverride
+    {
+        processingObject_t *prev = nullptr;
+        bool active = false;
+        ScopedDynamicExportOverride(bool enable, processingObject_t *proc)
+            : active(enable && proc != nullptr)
+        {
+            if( active ) prev = mlvSetThreadLocalProcessingOverride( proc );
+        }
+        ~ScopedDynamicExportOverride()
+        {
+            if( active ) mlvSetThreadLocalProcessingOverride( prev );
+        }
+        ScopedDynamicExportOverride(const ScopedDynamicExportOverride &) = delete;
+        ScopedDynamicExportOverride &operator=(const ScopedDynamicExportOverride &) = delete;
+    };
+
 private:
     ReceiptApplier() = delete; /* Pure static — no instances */
 };

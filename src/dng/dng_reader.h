@@ -90,12 +90,42 @@ typedef struct
     char     unique_camera_model[64]; /* tcUniqueCameraModel                  */
 } dng_frame_info_t;
 
+#define DNG_WB_FIT_CACHE_SLOTS 64
+
+typedef struct
+{
+    uint8_t valid;     /* 1 once populated */
+    uint8_t ok;        /* 1 iff WB fit succeeded */
+    int16_t temp;      /* Kelvin [2000..10000] */
+    int16_t tint;      /* receipt tint [-100..100] */
+    double neutral[3]; /* exact AsShotNeutral key validated on hit */
+} dng_frame_wb_cache_entry_t;
+
+typedef struct
+{
+    int    valid;
+    int    ok;
+    double neutral[3];
+    int    temp;
+    int    tint;
+} dng_wb_fit_cache_entry_t;
+
 /* A whole enumerated folder of DNG frames. */
 typedef struct
 {
     char **  paths;     /* paths[i] = absolute/relative path to frame i     */
     uint32_t count;     /* number of frames                                 */
     dng_frame_info_t info; /* metadata from frame 0 (assumed homogeneous)   */
+    void *   wb_fit_mutex; /* dedicated pthread_mutex_t* for single-flight WB fits */
+    int      frame0_wb_fitted;  /* 1 once frame 0's (kelvin, tint) are cached */
+    int      frame0_wb_ok;      /* 1 iff frame 0's WB fit succeeded           */
+    int      frame0_wb_temp;    /* cached Kelvin [2000..10000] for frame 0    */
+    int      frame0_wb_tint;    /* cached receipt tint [-100..100] for frame 0 */
+    dng_frame_wb_cache_entry_t * frame_wb_cache; /* lazy [count] cache, never evicts */
+    dng_wb_fit_cache_entry_t wb_fit_cache[DNG_WB_FIT_CACHE_SLOTS];
+    uint32_t wb_fit_cache_next;   /* round-robin eviction cursor              */
+    uint64_t wb_fit_cache_hits;   /* cache hits (telemetry / test verification) */
+    uint64_t wb_fit_cache_misses; /* cache misses (actual WB fits run)        */
 } dng_sequence_t;
 
 /* Parse a single DNG file's IFD0 into *out. Returns 0 on success, non-zero on
@@ -116,11 +146,37 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq);
 /* Free the path list held by a sequence (does not free seq itself). */
 void dng_sequence_free(dng_sequence_t * seq);
 
+/* Per-frame dynamic metadata tags carried by CinemaDNG sequences (e.g. Dynamic
+ * Look Assist exports) that may legitimately vary from frame 0. */
+typedef struct
+{
+    int     valid;
+    int     has_as_shot_neutral;
+    int32_t as_shot_neutral[6];
+    int     has_baseline_exposure;
+    int32_t baseline_exposure[2];
+    int     has_baseline_exposure_offset;
+    int32_t baseline_exposure_offset[2];
+} dng_frame_dynamic_meta_t;
+
 /* Decode frame `index` of an opened sequence into `out16` (caller-allocated,
  * must hold width*height uint16). Returns 0 on success, non-zero on error.
  * The output is a row-major uint16 bayer frame (values in the low bits at
  * bits_per_sample), identical in layout to getMlvRawFrameUint16's output. */
 int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_t * out16);
+
+/* Decode frame `index` into `out16` and optionally populate *metaOut with that
+ * frame's validated per-frame dynamic tags (AsShotNeutral / BaselineExposure). */
+int dng_sequence_get_bayer16_with_meta(const dng_sequence_t * seq,
+                                       uint32_t index,
+                                       uint16_t * out16,
+                                       dng_frame_dynamic_meta_t * metaOut);
+
+/* Parse and validate frame `index`'s per-frame dynamic tags against seq->info
+ * without decoding the pixel strip. Returns 0 on success, non-zero on error. */
+int dng_sequence_get_frame_meta(const dng_sequence_t * seq,
+                                uint32_t index,
+                                dng_frame_dynamic_meta_t * out);
 
 /* Lower-level: decode an already-read strip blob. `info` describes geometry /
  * compression. `strip` / `strip_size` are the raw bytes read from the file at
@@ -140,6 +196,14 @@ int dng_reader_strip_allocation_size(const dng_frame_info_t * info,
  * byte counts and compression may vary per frame; geometry/CFA/range may not. */
 int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
                                            const dng_frame_info_t * candidate);
+
+/* Sequence-frame compatibility check used when reading per-frame Bayer data
+ * from a CinemaDNG folder (dng_sequence_get_bayer16). Keeps all geometry,
+ * bit-depth, CFA, black/white level, color-matrix, crop, scale, frame-rate,
+ * ISO, and camera checks strict while permitting per-frame AsShotNeutral and
+ * BaselineExposure / BaselineExposureOffset differences per the CinemaDNG spec. */
+int dng_reader_sequence_frame_compatible(const dng_frame_info_t * expected,
+                                         const dng_frame_info_t * candidate);
 
 #ifdef __cplusplus
 }

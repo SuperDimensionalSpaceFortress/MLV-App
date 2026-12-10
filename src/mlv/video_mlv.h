@@ -32,6 +32,82 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
 int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * error_message);
 int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char * error_message);
 
+/* LOOK-ASSIST-DYNAMIC-1 (r8): Per-frame dynamic exposure & white balance
+ * recovered from a CinemaDNG sequence's BaselineExposure / AsShotNeutral tags
+ * so reopened Dynamic CinemaDNG folders preserve per-frame grades across
+ * playback, rendering, and CinemaDNG re-export. */
+typedef struct
+{
+    int      valid;
+    int      has_as_shot_neutral;
+    int32_t  as_shot_neutral[6];  /* exact DNG rational pairs [rN,rD, gN,gD, bN,bD] */
+    uint32_t wb_gains[3];         /* scaled by 1024, same convention as WBAL.wbgain_{r,g,b} */
+    int      wb_controls_fitted;  /* 1 iff wb_temperature/wb_tint were fitted/resolved */
+    int      wb_temperature;      /* Kelvin [2000..10000] fitted from AsShotNeutral */
+    int      wb_tint;             /* receipt tint [-100..100] fitted from AsShotNeutral */
+    int      frame0_wb_temperature; /* cached frame-0 Kelvin when wb_controls_fitted == 1 */
+    int      frame0_wb_tint;        /* cached frame-0 tint when wb_controls_fitted == 1 */
+    int      has_baseline_exposure;
+    int32_t  exposure_bias[2];    /* signed rational EV, same convention as RAWI.raw_info.exposure_bias */
+    double   exposure_stops;      /* (double)exposure_bias[0] / (double)exposure_bias[1] */
+    int      wb_differs_from_frame0; /* 1 iff AsShotNeutral differs from frame 0 */
+    int      differs_from_frame0; /* 1 iff BaselineExposure or AsShotNeutral differs from frame 0 */
+} mlv_dng_frame_grade_t;
+
+/* Query frameIndex's validated per-frame BaselineExposure and AsShotNeutral
+ * from an opened CinemaDNG sequence. Read-only on video pixels/headers (thread-safe).
+ * fitWbMode:
+ *   0 = raw tags only (skip WB fit completely; used by DNG re-export)
+ *   1 = fit WB controls whenever the frame's effective neutral differs from frame 0
+ *       (including when frame 0 has AsShotNeutral and a later frame omits it,
+ *       yielding effective unity neutral {1.0, 1.0, 1.0}); caches results per frame
+ *       without eviction so seek/loop/lookahead never repeat fits
+ *   2 = always populate wb_temperature/wb_tint (using cached per-frame/frame-0 fit)
+ * Returns 1 and populates *out on success; 0 otherwise. */
+int getMlvDngFrameGradeEx(const mlvObject_t * video,
+                          uint64_t frameIndex,
+                          int fitWbMode,
+                          mlv_dng_frame_grade_t * out);
+
+/* Convenience wrapper calling getMlvDngFrameGradeEx(video, frameIndex, 2, out). */
+int getMlvDngFrameGrade(const mlvObject_t * video,
+                        uint64_t frameIndex,
+                        mlv_dng_frame_grade_t * out);
+
+/* Read-only cache statistics for the per-sequence DNG AsShotNeutral WB fit cache. */
+void getMlvDngWbFitCacheStats(const mlvObject_t * video,
+                              uint64_t * hits,
+                              uint64_t * misses);
+
+/* Return the immutable open-time AsShotNeutral WB fit (Kelvin [2000..10000],
+ * receipt tint [-100..100]) for an opened CinemaDNG sequence, matching the
+ * exact anchor used by per-frame dynamic WB deltas without 1/1024 WBAL truncation.
+ * Returns 1 on success, 0 if not an opened CinemaDNG sequence or fit failed. */
+int getMlvDngOpenTimeWbAnchor(const mlvObject_t * video,
+                              int * outTemp,
+                              int * outTint);
+
+/* Shared exposure clamping for reopened CinemaDNG BaselineExposure across CPU
+ * render (video_mlv.c) and GPU preview (MainWindow.cpp). Clamps dngBaselineEv
+ * in double before narrowing so extreme DNG rationals cannot overflow int, and
+ * uses the exact same slider-unit domain [-400..400] <-> [-2.8..+5.2] stops. */
+int mlvDngClampBaselineExposureSliderUnits(int baseSliderUnits, double dngBaselineEv);
+double mlvDngApplyBaselineExposureStops(double baseExposureStops, double dngBaselineEv);
+
+/* Overflow-resilient per-frame CinemaDNG tag decoders (r10):
+ * - mlvDngCombineBaselineExposure combines BaselineExposure + BaselineExposureOffset
+ *   in double and falls back to a bounded 1e-6 signed rational when exact rational
+ *   addition overflows INT32_MAX (e.g. 1/50000 + 1/50001).
+ * - mlvDngDecodeAsShotNeutral validates positive finite AsShotNeutral rationals
+ *   independently of legacy 1/1024 gain quantization (e.g. 1/2048). */
+int mlvDngCombineBaselineExposure(const int32_t baseline[2],
+                                  const int32_t offset[2],
+                                  double * outStops,
+                                  int32_t outBias[2]);
+int mlvDngDecodeAsShotNeutral(const int32_t neutralRational[6],
+                              double outNeutral[3],
+                              uint32_t outWbGains[3]);
+
 /* Validate hostile frame metadata before allocating/reading compressed or
  * packed RAW bytes. Exposed for sizing regression tests. */
 int mlvRawFrameInputCapacity(int width, int height, int bitdepth,
@@ -223,6 +299,13 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
                                                  int threads,
                                                  int scaleFactor,
                                                  int allowScale1StateDebayer);
+
+/* LOOK-ASSIST-DYNAMIC-1: thread-local processing override for single-frame dynamic
+ * Look Assist renders. When non-NULL on the calling thread, getMlvProcessedFrame8*
+ * and getMlvProcessedFrame16* read this render-owned clone instead of video->processing
+ * so the shared GUI processingObject_t is never mutated from a render worker thread.
+ * Returns the previous override pointer for RAII restoration. */
+processingObject_t * mlvSetThreadLocalProcessingOverride(processingObject_t * processing);
 
 /* CPU-DEBAYERED16-REUSE-PHASE3-RECON-1: the debayered-16 render of a frame whose
  * full-resolution llrawproc (dual-ISO recon included) the phase-3 recon worker

@@ -1,0 +1,1313 @@
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include "../../platform/qt/DynamicLookAssistSampler.h"
+#include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/CdngSequenceExport.h"
+#include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/batch/ReceiptApplier.h"
+#include "../../src/dng/dng_reader.h"
+#include "../../src/mlv_include.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QObject>
+#include <QTemporaryDir>
+
+#include <atomic>
+#include <cstring>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+using namespace lookassist;
+
+TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    // Blocker #1 proof: openPrivateClipForSampling must open with full frame index (> 1 frame),
+    // NOT MLV_OPEN_PREVIEW (which exposes only frame 0).
+    mlvObject_t *opened = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(opened != nullptr);
+    const int totalFrames = static_cast<int>(getMlvFrames(opened));
+    const double fps = getMlvFramerate(opened);
+    freeMlvObject(opened);
+    ASSERT_TRUE(totalFrames > 1);
+
+    // Verify sample schedule spans frames > 0 with short interval.
+    LookAssistDynamicConfig cfg;
+    cfg.sampleIntervalSeconds = 0.01;
+    const std::vector<int> schedule = lookAssistDynamicSampleFrames(0, totalFrames - 1, fps > 0.0 ? fps : 24.0, cfg);
+    ASSERT_TRUE(schedule.size() >= 2);
+    ASSERT_TRUE(schedule.back() > 0);
+
+    // Run DynamicLookAssistSampler end-to-end across frames 0 .. totalFrames-1, then verify clean stopAndJoin().
+    DynamicLookAssistSampler sampler;
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = clipPath;
+    job.receipt.setLookAssistEnabled(true);
+    job.receipt.setLookAssistDynamic(true);
+    job.receiptIdentity = &job.receipt;
+    job.cutIn0 = 0;
+    job.cutOut0 = totalFrames - 1;
+    job.anchorKeyframe = LookAssistKeyframe{ 0, 0, 5600, 0 };
+    job.config = cfg;
+    job.downscaleFactor = 6;
+
+    std::atomic<bool> completed{ false };
+    DynamicLookAssistSampler::Result captured;
+    QObject receiver;
+    const uint64_t gen = sampler.start(
+        job,
+        &receiver,
+        [&](const DynamicLookAssistSampler::Result &res)
+        {
+            captured = res;
+            completed.store(true, std::memory_order_release);
+        });
+    ASSERT_TRUE(sampler.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(completed.load(std::memory_order_acquire));
+    ASSERT_EQ(gen, captured.generation);
+    ASSERT_TRUE(captured.success);
+    ASSERT_FALSE(captured.cancelled);
+    ASSERT_FALSE(captured.curve.isEmpty());
+
+    // Rapid start -> cancel -> stopAndJoin lifecycle must never hang or deliver stale callbacks.
+    std::atomic<int> cancelledHits{ 0 };
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &) {
+        cancelledHits.fetch_add(1, std::memory_order_relaxed);
+    });
+    sampler.cancel();
+    sampler.stopAndJoin();
+    QCoreApplication::processEvents();
+    ASSERT_EQ(0, cancelledHits.load(std::memory_order_relaxed));
+}
+
+TEST(LookAssistDynamicPipeline, ThreadLocalProcessingOverrideIsolatesSharedProcessing)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    processingObject_t *sharedProc = initProcessingObject();
+    ASSERT_TRUE(sharedProc != nullptr);
+    setMlvProcessing(mlv, sharedProc);
+    disableMlvCaching(mlv);
+    setMlvCpuCores(mlv, 1);
+
+    processingSetExposureStops(sharedProc, 0.0);
+    processingSetWhiteBalance(sharedProc, 5500, 0.0);
+
+    const int w = static_cast<int>(getMlvWidth(mlv));
+    const int h = static_cast<int>(getMlvHeight(mlv));
+    ASSERT_TRUE(w > 0 && h > 0);
+    const size_t rgbBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    std::vector<uint8_t> baseFrame(rgbBytes, 0);
+    std::vector<uint8_t> overrideFrame(rgbBytes, 0);
+    std::vector<uint8_t> afterFrame(rgbBytes, 0);
+
+    getMlvProcessedFrame8(mlv, 0, baseFrame.data(), 1);
+
+    processingObject_t *clone = processingCloneForAnalysis(sharedProc);
+    ASSERT_TRUE(clone != nullptr);
+    processingSetExposureStops(clone, 2.0);
+    processingSetWhiteBalance(clone, 7500, 0.5);
+
+    processingObject_t *prev = mlvSetThreadLocalProcessingOverride(clone);
+    ASSERT_TRUE(prev == nullptr);
+    getMlvProcessedFrame8(mlv, 0, overrideFrame.data(), 1);
+    mlvSetThreadLocalProcessingOverride(prev);
+
+    // Shared processingObject_t must remain 100% untouched.
+    ASSERT_NEAR(0.0, sharedProc->exposure_stops, 1e-9);
+    ASSERT_NEAR(5500.0, processingGetWhiteBalanceKelvin(sharedProc), 1e-6);
+    ASSERT_NEAR(0.0, processingGetWhiteBalanceTint(sharedProc), 1e-6);
+
+    // Override frame must differ from base frame (brighter due to +2 stops).
+    uint64_t baseSum = 0, overrideSum = 0;
+    for (size_t i = 0; i < rgbBytes; ++i)
+    {
+        baseSum += baseFrame[i];
+        overrideSum += overrideFrame[i];
+    }
+    ASSERT_TRUE(overrideSum > baseSum);
+
+    // Subsequent frame after clearing override must match base frame bit-for-bit (zero state bleed).
+    getMlvProcessedFrame8(mlv, 0, afterFrame.data(), 1);
+    ASSERT_TRUE(baseFrame == afterFrame);
+
+    processingFreeClone(clone);
+    freeMlvObject(mlv);
+    freeProcessingObject(sharedProc);
+}
+
+TEST(LookAssistDynamicPipeline, HeadlessApplyPreservesSavedCurveAndCoversMasterFallback)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(mlv, proc);
+    disableMlvCaching(mlv);
+    setMlvCpuCores(mlv, 1);
+
+    // 1. Saved dynamic curve (including manual trims) must be preserved verbatim by applyHeadlessLookAssist.
+    const QString savedCurveStr = QStringLiteral("0:45:5250:-6;2:115:6350:8");
+    ReceiptSettings savedReceipt;
+    savedReceipt.setLookAssistEnabled(true);
+    savedReceipt.setLookAssistDynamic(true);
+    savedReceipt.setLookAssistKeyframes(savedCurveStr);
+    ReceiptApplier::applyToMlv(&savedReceipt, mlv, proc);
+    ASSERT_TRUE(ReceiptApplier::applyHeadlessLookAssist(&savedReceipt, mlv, proc, 0, false));
+    ASSERT_EQ(savedCurveStr.toStdString(), savedReceipt.lookAssistKeyframes().toStdString());
+
+    // 2. Empty dynamic curve on masterScenePass=true (daylight fallback path) must still sample a valid curve.
+    ReceiptSettings fallbackReceipt;
+    fallbackReceipt.setLookAssistEnabled(true);
+    fallbackReceipt.setLookAssistDynamic(true);
+    fallbackReceipt.setLookAssistKeyframes(QString());
+    ReceiptApplier::applyToMlv(&fallbackReceipt, mlv, proc);
+    ASSERT_TRUE(ReceiptApplier::applyHeadlessLookAssist(&fallbackReceipt, mlv, proc, 0, true));
+    LookAssistKeyframeCurve parsedFallback;
+    ASSERT_TRUE(LookAssistKeyframeCurve::parse(fallbackReceipt.lookAssistKeyframes(), &parsedFallback));
+    ASSERT_FALSE(parsedFallback.isEmpty());
+
+    freeMlvObject(mlv);
+    freeProcessingObject(proc);
+}
+
+TEST(LookAssistDynamicPipeline, DynamicCinemaDngExportsReopenAndDecodeEveryFrame)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    const uint32_t totalFrames = getMlvFrames(mlv);
+    ASSERT_TRUE(totalFrames >= 2u);
+    const uint32_t exportCount = totalFrames > 4u ? 4u : totalFrames;
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(mlv, proc);
+    disableMlvCaching(mlv);
+    setMlvCpuCores(mlv, 1);
+
+    LookAssistKeyframeCurve dynamicCurve;
+    dynamicCurve.keyframes = {
+        { 0, 100, 5000, -4 },
+        { static_cast<int>(exportCount - 1u), 250, 6800,  6 }
+    };
+    ASSERT_TRUE(dynamicCurve.isDynamic());
+
+    QTemporaryDir tempDir;
+    ASSERT_TRUE(tempDir.isValid());
+    const QString outDir = tempDir.path();
+    const QString clipBase = QStringLiteral("dyn_cdng_test");
+
+    const ProcessResult exportRes = CdngSequenceExport::exportCdngSequence(
+        mlv,
+        outDir,
+        clipBase,
+        CODEC_CDNG_LOSSLESS,
+        CODEC_CNDG_DEFAULT,
+        1,
+        exportCount,
+        1.0,
+        1.0,
+        false,
+        false,
+        nullptr,
+        true,
+        0,
+        nullptr,
+        nullptr,
+        &dynamicCurve);
+    ASSERT_TRUE(exportRes.success);
+    ASSERT_EQ(static_cast<int>(exportCount), exportRes.framesExported);
+
+    const QString seqDir = QDir(outDir).filePath(clipBase);
+    QStringList dngFiles = QDir(seqDir).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(static_cast<int>(exportCount), dngFiles.size());
+
+    // Confirm first and last frame actually carry distinct dynamic BaselineExposure & AsShotNeutral tags.
+    dng_frame_info_t info0{};
+    dng_frame_info_t infoLast{};
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(seqDir).filePath(dngFiles.first()).toLocal8Bit().constData(), &info0));
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(seqDir).filePath(dngFiles.last()).toLocal8Bit().constData(), &infoLast));
+    ASSERT_TRUE(info0.has_baseline_exposure && infoLast.has_baseline_exposure);
+    ASSERT_TRUE(info0.has_as_shot_neutral && infoLast.has_as_shot_neutral);
+    ASSERT_TRUE(std::memcmp(info0.baseline_exposure, infoLast.baseline_exposure, sizeof(info0.baseline_exposure)) != 0);
+    ASSERT_TRUE(std::memcmp(info0.as_shot_neutral, infoLast.as_shot_neutral, sizeof(info0.as_shot_neutral)) != 0);
+
+    // Sequence-frame compatibility must allow dynamic AsShotNeutral & BaselineExposure while staying strict on geometry/CFA/denominators.
+    ASSERT_TRUE(dng_reader_sequence_frame_compatible(&info0, &infoLast));
+    dng_frame_info_t badGeom = infoLast;
+    badGeom.width += 2;
+    ASSERT_FALSE(dng_reader_sequence_frame_compatible(&info0, &badGeom));
+    dng_frame_info_t badCfa = infoLast;
+    badCfa.cfa_pattern ^= 1u;
+    ASSERT_FALSE(dng_reader_sequence_frame_compatible(&info0, &badCfa));
+    dng_frame_info_t badDenom = infoLast;
+    badDenom.baseline_exposure[1] = 0;
+    ASSERT_FALSE(dng_reader_sequence_frame_compatible(&info0, &badDenom));
+
+    // Reopen the exported dynamic CinemaDNG folder via openDngFolderClip and decode EVERY frame cleanly!
+    mlvObject_t *reopened = initMlvObject();
+    ASSERT_TRUE(reopened != nullptr);
+    disableMlvCaching(reopened);
+    setMlvCpuCores(reopened, 1);
+    char errMsg[256] = { 0 };
+    QByteArray seqDirBytes = seqDir.toLocal8Bit();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(reopened, seqDirBytes.data(), MLV_OPEN_FULL, errMsg));
+    ASSERT_EQ(exportCount, getMlvFrames(reopened));
+
+    processingObject_t *reopenProc = initProcessingObject();
+    ASSERT_TRUE(reopenProc != nullptr);
+    setMlvProcessing(reopened, reopenProc);
+
+    const uint32_t w = getMlvWidth(reopened);
+    const uint32_t h = getMlvHeight(reopened);
+    ASSERT_TRUE(w > 0 && h > 0);
+
+    // r12/r13 #2: verify getMlvDngFrameGradeEx skips the 161k-candidate WB fit when fitWbMode=0 (DNG re-export)
+    // and when fitWbMode=1 on a frame matching frame 0's WB, while caching frame-0 AND every differing frame's WB.
+    uint64_t cacheHits = 0;
+    uint64_t cacheMisses = 0;
+    mlv_dng_frame_grade_t rawOnlyGrade{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, exportCount - 1u, 0, &rawOnlyGrade));
+    ASSERT_EQ(0, rawOnlyGrade.wb_controls_fitted);
+    ASSERT_EQ(1, rawOnlyGrade.wb_differs_from_frame0);
+    ASSERT_EQ(0, std::memcmp(infoLast.as_shot_neutral, rawOnlyGrade.as_shot_neutral, sizeof(infoLast.as_shot_neutral)));
+
+    mlv_dng_frame_grade_t f0FastGrade{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, 0, 1, &f0FastGrade));
+    ASSERT_EQ(0, f0FastGrade.wb_controls_fitted);
+    ASSERT_EQ(0, f0FastGrade.wb_differs_from_frame0);
+    getMlvDngWbFitCacheStats(reopened, &cacheHits, &cacheMisses);
+    ASSERT_EQ(static_cast<uint64_t>(0), cacheHits);
+    ASSERT_EQ(static_cast<uint64_t>(0), cacheMisses);
+
+    mlv_dng_frame_grade_t lastFastGrade{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, exportCount - 1u, 1, &lastFastGrade));
+    ASSERT_EQ(1, lastFastGrade.wb_controls_fitted);
+    ASSERT_EQ(1, lastFastGrade.wb_differs_from_frame0);
+    ASSERT_TRUE(lastFastGrade.wb_temperature > lastFastGrade.frame0_wb_temperature + 800);
+    // Verify coarse-to-fine fitter matches an independent direct call on the last frame's AsShotNeutral.
+    double lastNeutralDirect[3] = { 1.0, 1.0, 1.0 };
+    uint32_t lastGainsDirect[3] = { 1024u, 1024u, 1024u };
+    ASSERT_EQ(1, mlvDngDecodeAsShotNeutral(infoLast.as_shot_neutral, lastNeutralDirect, lastGainsDirect));
+    int expectedLastTemp = 0;
+    int expectedLastTint = 0;
+    ASSERT_EQ(1, processingWhiteBalanceControlsForAsShotNeutral(lastNeutralDirect, &expectedLastTemp, &expectedLastTint));
+    ASSERT_EQ(expectedLastTemp, lastFastGrade.wb_temperature);
+    ASSERT_EQ(expectedLastTint, lastFastGrade.wb_tint);
+    uint64_t hitsAfterFirst = 0;
+    uint64_t missesAfterFirst = 0;
+    getMlvDngWbFitCacheStats(reopened, &hitsAfterFirst, &missesAfterFirst);
+    ASSERT_EQ(static_cast<uint64_t>(2), missesAfterFirst);
+
+    // Second query for the same differing frame must hit the per-sequence WB fit cache (zero new misses!).
+    mlv_dng_frame_grade_t lastFastGradeRepeat{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(reopened, exportCount - 1u, 1, &lastFastGradeRepeat));
+    ASSERT_EQ(lastFastGrade.wb_temperature, lastFastGradeRepeat.wb_temperature);
+    ASSERT_EQ(lastFastGrade.wb_tint, lastFastGradeRepeat.wb_tint);
+    uint64_t hitsAfterRepeat = 0;
+    uint64_t missesAfterRepeat = 0;
+    getMlvDngWbFitCacheStats(reopened, &hitsAfterRepeat, &missesAfterRepeat);
+    ASSERT_EQ(missesAfterFirst, missesAfterRepeat);
+    ASSERT_TRUE(hitsAfterRepeat > hitsAfterFirst);
+
+    // r8/r9 #2: verify absolute per-frame BaselineExposure (+1.0 EV on frame 0, +2.5 EV on last)
+    // and AsShotNeutral are recovered on reopen (not dropped to 0 / frame 0).
+    mlv_dng_frame_grade_t grade0{};
+    mlv_dng_frame_grade_t gradeLast{};
+    ASSERT_EQ(1, getMlvDngFrameGrade(reopened, 0, &grade0));
+    ASSERT_EQ(1, getMlvDngFrameGrade(reopened, exportCount - 1u, &gradeLast));
+    ASSERT_TRUE(grade0.valid && gradeLast.valid);
+    ASSERT_EQ(0, grade0.differs_from_frame0);
+    ASSERT_EQ(1, gradeLast.differs_from_frame0);
+    ASSERT_NEAR(1.0, grade0.exposure_stops, 0.05);
+    ASSERT_NEAR(2.5, gradeLast.exposure_stops, 0.05);
+    ASSERT_NEAR(1.5, gradeLast.exposure_stops - grade0.exposure_stops, 0.1);
+    ASSERT_TRUE(gradeLast.wb_temperature > grade0.wb_temperature + 800);
+    ASSERT_TRUE(gradeLast.wb_gains[0] != grade0.wb_gains[0]
+             || gradeLast.wb_gains[2] != grade0.wb_gains[2]);
+    ASSERT_EQ(0, std::memcmp(info0.as_shot_neutral, grade0.as_shot_neutral, sizeof(info0.as_shot_neutral)));
+    ASSERT_EQ(0, std::memcmp(infoLast.as_shot_neutral, gradeLast.as_shot_neutral, sizeof(infoLast.as_shot_neutral)));
+
+    // r9 #1 & #3: shared CPU/GPU clamping parity at slider +350 + +0.5 EV, plus extreme rational overflow safety.
+    ASSERT_EQ(400, mlvDngClampBaselineExposureSliderUnits(350, 0.5));
+    ASSERT_NEAR(receipt_grade::exposureStops(400),
+                mlvDngApplyBaselineExposureStops(receipt_grade::exposureStops(350), 0.5),
+                1e-9);
+    ASSERT_EQ(400, mlvDngClampBaselineExposureSliderUnits(0, 21474836.0));
+    ASSERT_EQ(-400, mlvDngClampBaselineExposureSliderUnits(0, -21474836.0));
+    ASSERT_NEAR(5.2, mlvDngApplyBaselineExposureStops(1.2, 21474836.0), 1e-9);
+    ASSERT_NEAR(-2.8, mlvDngApplyBaselineExposureStops(1.2, -21474836.0), 1e-9);
+    ASSERT_EQ(50, mlvDngClampBaselineExposureSliderUnits(50, std::numeric_limits<double>::quiet_NaN()));
+    ASSERT_EQ(50, mlvDngClampBaselineExposureSliderUnits(50, std::numeric_limits<double>::infinity()));
+
+    std::vector<uint16_t> bayer(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    std::vector<uint8_t> rgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    uint64_t frame0DynamicSum = 0;
+    uint64_t lastFrameDynamicSum = 0;
+    const double entryExp = reopenProc->exposure_stops;
+    const double entryKelvin = processingGetWhiteBalanceKelvin(reopenProc);
+    for (uint32_t f = 0; f < exportCount; ++f)
+    {
+        std::fill(bayer.begin(), bayer.end(), 0);
+        ASSERT_EQ(0, getMlvRawFrameUint16(reopened, f, bayer.data()));
+        uint64_t bayerSum = 0;
+        for (uint16_t v : bayer) bayerSum += v;
+        ASSERT_TRUE(bayerSum > 0);
+
+        std::fill(rgb8.begin(), rgb8.end(), 0);
+        getMlvProcessedFrame8(reopened, f, rgb8.data(), 1);
+        uint64_t rgbSum = 0;
+        for (uint8_t v : rgb8) rgbSum += v;
+        ASSERT_TRUE(rgbSum > 0);
+        if (f == 0) frame0DynamicSum = rgbSum;
+        if (f == exportCount - 1u) lastFrameDynamicSum = rgbSum;
+    }
+
+    // Shared processingObject_t must never be mutated by per-frame DNG overrides.
+    ASSERT_NEAR(entryExp, reopenProc->exposure_stops, 1e-9);
+    ASSERT_NEAR(entryKelvin, processingGetWhiteBalanceKelvin(reopenProc), 1e-9);
+
+    // r9 #2: Frame 0 itself (+1.0 EV absolute BaselineExposure) must render strictly brighter than
+    // forced un-biased static processing, AND last frame (+2.5 EV) must render strictly brighter than forced static.
+    std::vector<uint8_t> frame0StaticRgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    std::vector<uint8_t> lastFrameStaticRgb8(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    processingObject_t *prevOv = mlvSetThreadLocalProcessingOverride(reopenProc);
+    getMlvProcessedFrame8(reopened, 0, frame0StaticRgb8.data(), 1);
+    getMlvProcessedFrame8(reopened, exportCount - 1u, lastFrameStaticRgb8.data(), 1);
+    mlvSetThreadLocalProcessingOverride(prevOv);
+    uint64_t frame0StaticSum = 0;
+    for (uint8_t v : frame0StaticRgb8) frame0StaticSum += v;
+    uint64_t lastFrameStaticSum = 0;
+    for (uint8_t v : lastFrameStaticRgb8) lastFrameStaticSum += v;
+    ASSERT_TRUE(frame0DynamicSum > frame0StaticSum);
+    ASSERT_TRUE(lastFrameDynamicSum > lastFrameStaticSum);
+
+    // r9 #4: Re-exporting the reopened Dynamic CinemaDNG folder without overrides must preserve
+    // exact BaselineExposure and AsShotNeutral rationals per frame (zero 1/1024 truncation).
+    const QString reexportOutDir = QDir(tempDir.path()).filePath(QStringLiteral("reexport"));
+    const QString reexportBase = QStringLiteral("dyn_cdng_reexport");
+    const ProcessResult reexportRes = CdngSequenceExport::exportCdngSequence(
+        reopened,
+        reexportOutDir,
+        reexportBase,
+        CODEC_CDNG_LOSSLESS,
+        CODEC_CNDG_DEFAULT,
+        1,
+        exportCount,
+        1.0,
+        1.0,
+        false,
+        false,
+        nullptr,
+        false,
+        0);
+    ASSERT_TRUE(reexportRes.success);
+    const QString reexportSeqDir = QDir(reexportOutDir).filePath(reexportBase);
+    QStringList reexportDngs = QDir(reexportSeqDir).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(static_cast<int>(exportCount), reexportDngs.size());
+    // r10 #5: verify exact BaselineExposure & AsShotNeutral across ALL exported frames (including interior frames).
+    for (uint32_t f = 0; f < exportCount; ++f)
+    {
+        dng_frame_info_t origInfo{};
+        dng_frame_info_t reInfo{};
+        ASSERT_EQ(0, dng_reader_parse_file(QDir(seqDir).filePath(dngFiles[static_cast<int>(f)]).toLocal8Bit().constData(), &origInfo));
+        ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs[static_cast<int>(f)]).toLocal8Bit().constData(), &reInfo));
+        ASSERT_EQ(static_cast<int64_t>(origInfo.baseline_exposure[0]) * reInfo.baseline_exposure[1],
+                  static_cast<int64_t>(reInfo.baseline_exposure[0]) * origInfo.baseline_exposure[1]);
+        ASSERT_EQ(0, std::memcmp(origInfo.as_shot_neutral, reInfo.as_shot_neutral, sizeof(origInfo.as_shot_neutral)));
+    }
+    dng_frame_info_t reInfo0{};
+    dng_frame_info_t reInfoLast{};
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs.first()).toLocal8Bit().constData(), &reInfo0));
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(reexportSeqDir).filePath(reexportDngs.last()).toLocal8Bit().constData(), &reInfoLast));
+    ASSERT_TRUE(std::memcmp(reInfo0.baseline_exposure, reInfoLast.baseline_exposure, sizeof(reInfo0.baseline_exposure)) != 0);
+    ASSERT_TRUE(std::memcmp(reInfo0.as_shot_neutral, reInfoLast.as_shot_neutral, sizeof(reInfo0.as_shot_neutral)) != 0);
+
+    // r10 #2: Preview vs rendered export parity when a reopened Dynamic CinemaDNG ALSO has an active
+    // Dynamic Look Assist curve: ScopedDynamicExportOverride prevents double-applying the embedded DNG
+    // +2.5 EV grade on top of Look Assist's solved curve, matching render-thread preview clone byte-for-byte.
+    LookAssistKeyframeCurve lookAssistCurveOnDng;
+    lookAssistCurveOnDng.keyframes = {
+        { 0, -20, 5200, 0 },
+        { static_cast<int>(exportCount - 1u), 40, 6000, 2 }
+    };
+    const uint32_t lastIdx = exportCount - 1u;
+    const LookAssistKeyframe expectedLastKf = lookAssistCurveOnDng.evaluate(static_cast<int>(lastIdx));
+
+    // Preview route (RenderFrameThread): render-thread clone with Look Assist curve applied via TLS override.
+    processingObject_t *previewClone = processingCloneForRenderOverride(reopenProc);
+    ASSERT_TRUE(previewClone != nullptr);
+    processingSetExposureStops(previewClone, receipt_grade::exposureStops(expectedLastKf.exposure));
+    processingSetWhiteBalance(previewClone, expectedLastKf.temperature, receipt_grade::tint(expectedLastKf.tint));
+    std::vector<uint16_t> previewRgb16(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    {
+        ReceiptApplier::ScopedDynamicExportOverride previewGuard(true, previewClone);
+        getMlvProcessedFrame16(reopened, lastIdx, previewRgb16.data(), 1);
+    }
+    processingFreeClone(previewClone);
+
+    // Export route (BatchRunner / MainWindow): applyDynamicLookAssistForFrame + ScopedDynamicExportOverride.
+    ReceiptApplier::DynamicLookAssistFrameState exportDynState;
+    ASSERT_TRUE(ReceiptApplier::applyDynamicLookAssistForFrame(
+        lookAssistCurveOnDng, reopenProc, static_cast<int>(lastIdx), &exportDynState));
+    std::vector<uint16_t> exportRgb16(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 0);
+    {
+        ReceiptApplier::ScopedDynamicExportOverride exportGuard(true, reopenProc);
+        getMlvProcessedFrame16(reopened, lastIdx, exportRgb16.data(), 1);
+    }
+    ASSERT_EQ(0, std::memcmp(previewRgb16.data(), exportRgb16.data(), previewRgb16.size() * sizeof(uint16_t)));
+
+    // r10 #3 & #4: overflow-resilient BaselineExposure+Offset (1/50000 + 1/50001) and small AsShotNeutral (1/2048).
+    const int32_t bigDenBaseline[2] = { 1, 50000 };
+    const int32_t bigDenOffset[2]   = { 1, 50001 };
+    double combinedStops = 0.0;
+    int32_t combinedBias[2] = { 0, 0 };
+    ASSERT_EQ(1, mlvDngCombineBaselineExposure(bigDenBaseline, bigDenOffset, &combinedStops, combinedBias));
+    ASSERT_NEAR((1.0 / 50000.0) + (1.0 / 50001.0), combinedStops, 1e-12);
+    ASSERT_TRUE(combinedBias[1] > 0);
+    ASSERT_NEAR(combinedStops, static_cast<double>(combinedBias[0]) / static_cast<double>(combinedBias[1]), 1e-6);
+
+    const int32_t smallNeutralRat[6] = { 1, 2048, 1, 1, 1, 1 };
+    double decodedNeutral[3] = { 0.0, 0.0, 0.0 };
+    uint32_t decodedGains[3] = { 0, 0, 0 };
+    ASSERT_EQ(1, mlvDngDecodeAsShotNeutral(smallNeutralRat, decodedNeutral, decodedGains));
+    ASSERT_NEAR(1.0 / 2048.0, decodedNeutral[0], 1e-12);
+    ASSERT_NEAR(1.0, decodedNeutral[1], 1e-12);
+    ASSERT_NEAR(1.0, decodedNeutral[2], 1e-12);
+    ASSERT_TRUE(decodedGains[0] >= 1u);
+
+    // r11 #2: Re-exporting a reopened Dynamic CinemaDNG (+1.0 EV on frame 0, +2.5 EV on last) WITH an active
+    // Dynamic Look Assist curve (0.0 EV on frame 0, +1.0 EV on last) must REPLACE (not double-add) source
+    // DNG BaselineExposure, writing exact 0.0 EV and +1.0 EV instead of +1.0 EV and +3.5 EV!
+    LookAssistKeyframeCurve replaceCurve;
+    replaceCurve.keyframes = {
+        { 0, 0, 5200, 0 },
+        { static_cast<int>(lastIdx), 100, 6200, 2 }
+    };
+    const QString dynReexportOutDir = QDir(tempDir.path()).filePath(QStringLiteral("reexport_with_dyn_curve"));
+    const QString dynReexportBase = QStringLiteral("dyn_cdng_replaced");
+    const ProcessResult dynReexportRes = CdngSequenceExport::exportCdngSequence(
+        reopened,
+        dynReexportOutDir,
+        dynReexportBase,
+        CODEC_CDNG_LOSSLESS,
+        CODEC_CNDG_DEFAULT,
+        1,
+        exportCount,
+        1.0,
+        1.0,
+        false,
+        false,
+        nullptr,
+        true,
+        0,
+        nullptr,
+        nullptr,
+        &replaceCurve);
+    ASSERT_TRUE(dynReexportRes.success);
+    const QString dynReexportSeqDir = QDir(dynReexportOutDir).filePath(dynReexportBase);
+    QStringList dynReexportDngs = QDir(dynReexportSeqDir).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(static_cast<int>(exportCount), dynReexportDngs.size());
+    dng_frame_info_t dynReInfo0{};
+    dng_frame_info_t dynReInfoLast{};
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(dynReexportSeqDir).filePath(dynReexportDngs.first()).toLocal8Bit().constData(), &dynReInfo0));
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(dynReexportSeqDir).filePath(dynReexportDngs.last()).toLocal8Bit().constData(), &dynReInfoLast));
+    ASSERT_TRUE(dynReInfo0.has_baseline_exposure && dynReInfo0.baseline_exposure[1] != 0);
+    ASSERT_TRUE(dynReInfoLast.has_baseline_exposure && dynReInfoLast.baseline_exposure[1] != 0);
+    ASSERT_NEAR(0.0,
+                static_cast<double>(dynReInfo0.baseline_exposure[0]) / static_cast<double>(dynReInfo0.baseline_exposure[1]),
+                1e-6);
+    ASSERT_NEAR(1.0,
+                static_cast<double>(dynReInfoLast.baseline_exposure[0]) / static_cast<double>(dynReInfoLast.baseline_exposure[1]),
+                1e-6);
+
+    // r11 #1: Opening a CinemaDNG folder whose frame 0 has AsShotNeutral = 1/2048 and
+    // BaselineExposure = 1/50000 + BaselineExposureOffset = 1/50001 must open and decode cleanly!
+    const QString edgeFolder = QDir(tempDir.path()).filePath(QStringLiteral("edge_frame0_dng"));
+    ASSERT_TRUE(QDir().mkpath(edgeFolder));
+    const QString edgeDngPath = QDir(edgeFolder).filePath(QStringLiteral("edge_000000.dng"));
+    {
+        QFile srcDng(QDir(seqDir).filePath(dngFiles.first()));
+        ASSERT_TRUE(srcDng.open(QIODevice::ReadOnly));
+        QByteArray bytes = srcDng.readAll();
+        const size_t totalBytes = static_cast<size_t>(bytes.size());
+        ASSERT_TRUE(totalBytes > 64u);
+
+        auto readLe16 = [&](size_t off) -> uint16_t {
+            return static_cast<uint16_t>(static_cast<uint8_t>(bytes[static_cast<int>(off)]))
+                 | (static_cast<uint16_t>(static_cast<uint8_t>(bytes[static_cast<int>(off + 1u)])) << 8);
+        };
+        auto readLe32 = [&](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<int>(off)]))
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<int>(off + 1u)])) << 8)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<int>(off + 2u)])) << 16)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[static_cast<int>(off + 3u)])) << 24);
+        };
+        auto writeLe32 = [&](size_t off, uint32_t val) {
+            bytes[static_cast<int>(off + 0u)] = static_cast<char>(val & 0xffu);
+            bytes[static_cast<int>(off + 1u)] = static_cast<char>((val >> 8) & 0xffu);
+            bytes[static_cast<int>(off + 2u)] = static_cast<char>((val >> 16) & 0xffu);
+            bytes[static_cast<int>(off + 3u)] = static_cast<char>((val >> 24) & 0xffu);
+        };
+
+        const size_t ifdOffset = static_cast<size_t>(readLe32(4u));
+        ASSERT_TRUE(ifdOffset >= 8u && ifdOffset <= totalBytes && 2u <= totalBytes - ifdOffset);
+        const size_t entryCount = static_cast<size_t>(readLe16(ifdOffset));
+        const size_t entriesStart = ifdOffset + 2u;
+        ASSERT_TRUE(entryCount <= (totalBytes - entriesStart) / 12u);
+        bool patchedNeutral = false;
+        bool patchedBaseExp = false;
+        bool patchedBaseExpOff = false;
+        for (size_t e = 0; e < entryCount; ++e)
+        {
+            const size_t entryOff = entriesStart + e * 12u;
+            const uint16_t tag = readLe16(entryOff);
+            const size_t valOff = static_cast<size_t>(readLe32(entryOff + 8u));
+            if (tag == 50728 && valOff <= totalBytes && 24u <= totalBytes - valOff) // AsShotNeutral
+            {
+                writeLe32(valOff + 0u, 1u);
+                writeLe32(valOff + 4u, 2048u);
+                writeLe32(valOff + 8u, 1u);
+                writeLe32(valOff + 12u, 1u);
+                writeLe32(valOff + 16u, 1u);
+                writeLe32(valOff + 20u, 1u);
+                patchedNeutral = true;
+            }
+            else if (tag == 50730 && valOff <= totalBytes && 8u <= totalBytes - valOff) // BaselineExposure
+            {
+                writeLe32(valOff + 0u, 1u);
+                writeLe32(valOff + 4u, 50000u);
+                patchedBaseExp = true;
+            }
+            else if (tag == 51109 && valOff <= totalBytes && 8u <= totalBytes - valOff) // BaselineExposureOffset
+            {
+                writeLe32(valOff + 0u, 1u);
+                writeLe32(valOff + 4u, 50001u);
+                patchedBaseExpOff = true;
+            }
+        }
+        ASSERT_TRUE(patchedNeutral && patchedBaseExp && patchedBaseExpOff);
+
+        QFile dstDng(edgeDngPath);
+        ASSERT_TRUE(dstDng.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(bytes.size(), dstDng.write(bytes));
+    }
+
+    mlvObject_t *edgeReopened = initMlvObject();
+    ASSERT_TRUE(edgeReopened != nullptr);
+    disableMlvCaching(edgeReopened);
+    setMlvCpuCores(edgeReopened, 1);
+    char edgeErr[256] = { 0 };
+    QByteArray edgeFolderBytes = edgeFolder.toLocal8Bit();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(edgeReopened, edgeFolderBytes.data(), MLV_OPEN_FULL, edgeErr));
+    ASSERT_EQ(1u, getMlvFrames(edgeReopened));
+    mlv_dng_frame_grade_t edgeGrade{};
+    ASSERT_EQ(1, getMlvDngFrameGrade(edgeReopened, 0, &edgeGrade));
+    ASSERT_TRUE(edgeGrade.valid && edgeGrade.has_as_shot_neutral && edgeGrade.has_baseline_exposure);
+    ASSERT_EQ(1, edgeGrade.as_shot_neutral[0]);
+    ASSERT_EQ(2048, edgeGrade.as_shot_neutral[1]);
+    ASSERT_NEAR((1.0 / 50000.0) + (1.0 / 50001.0), edgeGrade.exposure_stops, 1e-12);
+    // r14 #2: Unrepresentable neutral (1/2048) fails processingWhiteBalanceControlsForAsShotNeutral ->
+    // MUST NOT mark wb_controls_fitted = 1 with bogus 6000K/0, and repeated query hits cached failure.
+    ASSERT_EQ(0, edgeGrade.wb_controls_fitted);
+    uint64_t edgeHits1 = 0, edgeMisses1 = 0;
+    getMlvDngWbFitCacheStats(edgeReopened, &edgeHits1, &edgeMisses1);
+    ASSERT_EQ(1u, edgeMisses1);
+    mlv_dng_frame_grade_t edgeGradeRepeat{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(edgeReopened, 0, 2, &edgeGradeRepeat));
+    ASSERT_EQ(0, edgeGradeRepeat.wb_controls_fitted);
+    uint64_t edgeHits2 = 0, edgeMisses2 = 0;
+    getMlvDngWbFitCacheStats(edgeReopened, &edgeHits2, &edgeMisses2);
+    ASSERT_EQ(edgeMisses1, edgeMisses2);
+    int rejTemp = -1, rejTint = -1;
+    ASSERT_EQ(0, processingWhiteBalanceControlsForAsShotNeutral(decodedNeutral, &rejTemp, &rejTint));
+    std::vector<uint16_t> edgeBayer(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    ASSERT_EQ(0, getMlvRawFrameUint16(edgeReopened, 0, edgeBayer.data()));
+    freeMlvObject(edgeReopened);
+
+    // r13 #1: Tagged frame 0 (AsShotNeutral present) -> untagged frame 1 (AsShotNeutral omitted):
+    // frame 1's effective neutral is unity {1.0, 1.0, 1.0} and MUST be fitted in both mode 1 and mode 2,
+    // matching rendered output and re-exported DNG unity AsShotNeutral.
+    const QString mixedTagFolder = QDir(tempDir.path()).filePath(QStringLiteral("tagged_f0_untagged_f1"));
+    ASSERT_TRUE(QDir().mkpath(mixedTagFolder));
+    {
+        QFile srcDng(QDir(seqDir).filePath(dngFiles.first()));
+        ASSERT_TRUE(srcDng.open(QIODevice::ReadOnly));
+        const QByteArray frame0Bytes = srcDng.readAll();
+        QByteArray frame1Bytes = frame0Bytes;
+        const size_t totalBytes = static_cast<size_t>(frame1Bytes.size());
+        ASSERT_TRUE(totalBytes > 64u);
+        auto readLe16 = [&](const QByteArray &buf, size_t off) -> uint16_t {
+            return static_cast<uint16_t>(static_cast<uint8_t>(buf[static_cast<int>(off)]))
+                 | (static_cast<uint16_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 1u)])) << 8);
+        };
+        auto readLe32 = [&](const QByteArray &buf, size_t off) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off)]))
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 1u)])) << 8)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 2u)])) << 16)
+                 | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 3u)])) << 24);
+        };
+        const size_t ifdOffset = static_cast<size_t>(readLe32(frame1Bytes, 4u));
+        ASSERT_TRUE(ifdOffset >= 8u && ifdOffset <= totalBytes && 2u <= totalBytes - ifdOffset);
+        const size_t entryCount = static_cast<size_t>(readLe16(frame1Bytes, ifdOffset));
+        const size_t entriesStart = ifdOffset + 2u;
+        ASSERT_TRUE(entryCount <= (totalBytes - entriesStart) / 12u);
+        bool strippedNeutralTag = false;
+        for (size_t e = 0; e < entryCount; ++e)
+        {
+            const size_t entryOff = entriesStart + e * 12u;
+            if (readLe16(frame1Bytes, entryOff) == 50728)
+            {
+                // Rewrite tag code to an unknown private tag (65000) so frame 1 omits AsShotNeutral cleanly.
+                frame1Bytes[static_cast<int>(entryOff + 0u)] = static_cast<char>(65000u & 0xffu);
+                frame1Bytes[static_cast<int>(entryOff + 1u)] = static_cast<char>((65000u >> 8) & 0xffu);
+                strippedNeutralTag = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(strippedNeutralTag);
+
+        QFile f0Out(QDir(mixedTagFolder).filePath(QStringLiteral("mix_000000.dng")));
+        ASSERT_TRUE(f0Out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(frame0Bytes.size(), f0Out.write(frame0Bytes));
+        QFile f1Out(QDir(mixedTagFolder).filePath(QStringLiteral("mix_000001.dng")));
+        ASSERT_TRUE(f1Out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(frame1Bytes.size(), f1Out.write(frame1Bytes));
+    }
+
+    mlvObject_t *mixedSeq = initMlvObject();
+    ASSERT_TRUE(mixedSeq != nullptr);
+    disableMlvCaching(mixedSeq);
+    setMlvCpuCores(mixedSeq, 1);
+    char mixedErr[256] = { 0 };
+    QByteArray mixedFolderBytes = mixedTagFolder.toLocal8Bit();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(mixedSeq, mixedFolderBytes.data(), MLV_OPEN_FULL, mixedErr));
+    ASSERT_EQ(2u, getMlvFrames(mixedSeq));
+    processingObject_t *mixedProc = initProcessingObject();
+    ASSERT_TRUE(mixedProc != nullptr);
+    setMlvProcessing(mixedSeq, mixedProc);
+
+    // r14 #2 & Minor #2: Compare frame 1's fitted outcome directly against an independent unity-neutral fit.
+    // Unity {1, 1, 1} is outside the Canon sensor WB locus (processingWhiteBalanceControlsForAsShotNeutral -> 0),
+    // so getMlvDngFrameGradeEx attempts the fit (caching the miss once) and accurately reports
+    // wb_controls_fitted == expectedUnityOk (0) instead of applying a bogus 6000K/0 fallback.
+    const double unityNeutral[3] = { 1.0, 1.0, 1.0 };
+    int expectedUnityTemp = 6000;
+    int expectedUnityTint = 0;
+    const int expectedUnityOk =
+        processingWhiteBalanceControlsForAsShotNeutral(unityNeutral, &expectedUnityTemp, &expectedUnityTint);
+
+    mlv_dng_frame_grade_t g1Mode1{};
+    mlv_dng_frame_grade_t g1Mode2{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(mixedSeq, 1, 1, &g1Mode1));
+    uint64_t mixHitsAfterFirst = 0, mixMissesAfterFirst = 0;
+    getMlvDngWbFitCacheStats(mixedSeq, &mixHitsAfterFirst, &mixMissesAfterFirst);
+    ASSERT_EQ(2u, mixMissesAfterFirst); // frame 0 + frame 1 both attempted (untagged frame 1 was NOT skipped!)
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(mixedSeq, 1, 2, &g1Mode2));
+    ASSERT_EQ(0, g1Mode1.has_as_shot_neutral);
+    ASSERT_EQ(1, g1Mode1.wb_differs_from_frame0);
+    ASSERT_EQ(expectedUnityOk, g1Mode1.wb_controls_fitted);
+    ASSERT_EQ(expectedUnityOk, g1Mode2.wb_controls_fitted);
+    ASSERT_EQ(g1Mode1.wb_temperature, g1Mode2.wb_temperature);
+    ASSERT_EQ(g1Mode1.wb_tint, g1Mode2.wb_tint);
+    if (expectedUnityOk)
+    {
+        ASSERT_EQ(expectedUnityTemp, g1Mode1.wb_temperature);
+        ASSERT_EQ(expectedUnityTint, g1Mode1.wb_tint);
+    }
+    // Verify Tier-1 per-frame cache serves repeated frame-1 query with zero new misses.
+    uint64_t mixHitsAfterSecond = 0, mixMissesAfterSecond = 0;
+    getMlvDngWbFitCacheStats(mixedSeq, &mixHitsAfterSecond, &mixMissesAfterSecond);
+    ASSERT_EQ(mixMissesAfterFirst, mixMissesAfterSecond);
+    ASSERT_TRUE(mixHitsAfterSecond > mixHitsAfterFirst);
+
+    // Re-exporting mixedSeq must preserve frame 0's AsShotNeutral and write unity AsShotNeutral on frame 1.
+    const QString mixedReOut = QDir(tempDir.path()).filePath(QStringLiteral("mixed_reexport"));
+    const ProcessResult mixedReRes = CdngSequenceExport::exportCdngSequence(
+        mixedSeq, mixedReOut, QStringLiteral("mix_re"), CODEC_CDNG_LOSSLESS, CODEC_CNDG_DEFAULT,
+        1, 2, 1.0, 1.0, false, false, nullptr, false, 0);
+    ASSERT_TRUE(mixedReRes.success);
+    const QString mixedReSeq = QDir(mixedReOut).filePath(QStringLiteral("mix_re"));
+    QStringList mixedReDngs = QDir(mixedReSeq).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(2, mixedReDngs.size());
+    dng_frame_info_t mixRe0{};
+    dng_frame_info_t mixRe1{};
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(mixedReSeq).filePath(mixedReDngs[0]).toLocal8Bit().constData(), &mixRe0));
+    ASSERT_EQ(0, dng_reader_parse_file(QDir(mixedReSeq).filePath(mixedReDngs[1]).toLocal8Bit().constData(), &mixRe1));
+    ASSERT_EQ(0, std::memcmp(info0.as_shot_neutral, mixRe0.as_shot_neutral, sizeof(info0.as_shot_neutral)));
+    ASSERT_TRUE(mixRe1.has_as_shot_neutral);
+    // Unity AsShotNeutral: R/G/B rationals all equal 1.0 (1024/1024).
+    ASSERT_EQ(mixRe1.as_shot_neutral[0], mixRe1.as_shot_neutral[1]);
+    ASSERT_EQ(mixRe1.as_shot_neutral[2], mixRe1.as_shot_neutral[3]);
+    ASSERT_EQ(mixRe1.as_shot_neutral[4], mixRe1.as_shot_neutral[5]);
+
+    freeMlvObject(mixedSeq);
+    processingFreeClone(mixedProc);
+
+    freeMlvObject(reopened);
+    processingFreeClone(reopenProc);
+    freeMlvObject(mlv);
+    processingFreeClone(proc);
+}
+
+TEST(LookAssistDynamicPipeline, RenderOverrideClonePreservesVignetteAndGradientMasks)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    processingObject_t *srcProc = initProcessingObject();
+    ASSERT_TRUE(srcProc != nullptr);
+    setMlvProcessing(mlv, srcProc);
+    disableMlvCaching(mlv);
+    setMlvCpuCores(mlv, 1);
+
+    const uint16_t w = static_cast<uint16_t>(getMlvWidth(mlv));
+    const uint16_t h = static_cast<uint16_t>(getMlvHeight(mlv));
+    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    ASSERT_TRUE(pixels > 0);
+
+    // Enable strong vignette and gradient masks on srcProc.
+    processingSetVignetteStrength(srcProc, -80);
+    processingSetVignetteMask(srcProc, w, h, 0.35f, 0.0f, 1.0f, 1.0f);
+    processingSetGradientEnable(srcProc, 1);
+    processingSetGradientExposure(srcProc, -2.0);
+    processingSetGradientMask(srcProc, w, h, 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
+
+    processingObject_t *overrideClone = processingCloneForRenderOverride(srcProc);
+    ASSERT_TRUE(overrideClone != nullptr);
+    ASSERT_TRUE(overrideClone->vignette_mask != nullptr);
+    ASSERT_TRUE(overrideClone->vignette_mask != srcProc->vignette_mask);
+    ASSERT_EQ(pixels, overrideClone->vignette_mask_pixels);
+    ASSERT_TRUE(overrideClone->vignette_end == overrideClone->vignette_mask + pixels);
+    ASSERT_EQ(0, std::memcmp(overrideClone->vignette_mask, srcProc->vignette_mask, pixels * sizeof(float)));
+
+    ASSERT_TRUE(overrideClone->gradient_mask != nullptr);
+    ASSERT_TRUE(overrideClone->gradient_mask != srcProc->gradient_mask);
+    ASSERT_EQ(pixels, overrideClone->gradient_mask_pixels);
+    ASSERT_EQ(0, std::memcmp(overrideClone->gradient_mask, srcProc->gradient_mask, pixels * sizeof(uint16_t)));
+
+    // Render with srcProc directly vs overrideClone under TLS override -> must be bit-for-bit identical!
+    std::vector<uint8_t> directFrame(pixels * 3u, 0);
+    std::vector<uint8_t> overrideFrame(pixels * 3u, 0);
+    getMlvProcessedFrame8(mlv, 0, directFrame.data(), 1);
+
+    processingObject_t *prev = mlvSetThreadLocalProcessingOverride(overrideClone);
+    getMlvProcessedFrame8(mlv, 0, overrideFrame.data(), 1);
+    mlvSetThreadLocalProcessingOverride(prev);
+    ASSERT_TRUE(directFrame == overrideFrame);
+
+    // Contrast with processingCloneForAnalysis (which intentionally strips masks): proves masks actually affected pixels.
+    processingObject_t *analysisClone = processingCloneForAnalysis(srcProc);
+    ASSERT_TRUE(analysisClone != nullptr);
+    ASSERT_TRUE(analysisClone->vignette_mask == nullptr);
+    ASSERT_TRUE(analysisClone->gradient_mask == nullptr);
+    std::vector<uint8_t> noMaskFrame(pixels * 3u, 0);
+    prev = mlvSetThreadLocalProcessingOverride(analysisClone);
+    getMlvProcessedFrame8(mlv, 0, noMaskFrame.data(), 1);
+    mlvSetThreadLocalProcessingOverride(prev);
+    ASSERT_TRUE(directFrame != noMaskFrame);
+
+    processingFreeClone(analysisClone);
+    // r10 #1: when vignette_strength == 0 and gradient_enable == 0, processingCloneForRenderOverride
+    // must SKIP deep-copying full-res masks (leaving both NULL so playback clones stay ~10 KB, not ~47 MiB).
+    processingSetVignetteStrength(srcProc, 0);
+    processingSetGradientEnable(srcProc, 0);
+    ASSERT_TRUE(srcProc->vignette_mask != nullptr);
+    ASSERT_TRUE(srcProc->gradient_mask != nullptr);
+    processingObject_t *disabledMasksClone = processingCloneForRenderOverride(srcProc);
+    ASSERT_TRUE(disabledMasksClone != nullptr);
+    ASSERT_TRUE(disabledMasksClone->vignette_mask == nullptr);
+    ASSERT_EQ(static_cast<size_t>(0), disabledMasksClone->vignette_mask_pixels);
+    ASSERT_TRUE(disabledMasksClone->gradient_mask == nullptr);
+    ASSERT_EQ(static_cast<size_t>(0), disabledMasksClone->gradient_mask_pixels);
+    processingFreeClone(disabledMasksClone);
+
+    processingFreeClone(overrideClone);
+    freeMlvObject(mlv);
+    processingFreeClone(srcProc);
+}
+
+TEST(LookAssistDynamicPipeline, SamplerQueuedCallbackBeforeStopAndJoinIsNoOp)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    std::atomic<int> callbackCount{ 0 };
+    QObject receiver;
+    {
+        DynamicLookAssistSampler sampler;
+        DynamicLookAssistSampler::Job job;
+        job.clipPath = clipPath;
+        job.receipt.setLookAssistEnabled(true);
+        job.receipt.setLookAssistDynamic(true);
+        job.receiptIdentity = &job.receipt;
+        job.cutIn0 = 0;
+        job.cutOut0 = 2;
+        job.anchorKeyframe = LookAssistKeyframe{ 0, 0, 5600, 0 };
+        job.config.sampleIntervalSeconds = 0.01;
+        job.downscaleFactor = 6;
+
+        sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &) {
+            callbackCount.fetch_add(1, std::memory_order_relaxed);
+        });
+        // Wait until the worker has finished and QUEUED its callback on Qt's event loop,
+        // WITHOUT calling processEvents().
+        ASSERT_TRUE(sampler.waitForIdle(30000));
+        // Now stop, join, and destroy the sampler BEFORE draining Qt's event loop!
+        sampler.stopAndJoin();
+    }
+    // Drain the queued callback after stopAndJoin() + sampler destruction: MUST be a safe no-op.
+    QCoreApplication::processEvents();
+    ASSERT_EQ(0, callbackCount.load(std::memory_order_relaxed));
+
+    // r4 #1: receiver destroyed BEFORE stopAndJoin() while worker is active must synchronize
+    // with m_deliveryMutex via DirectConnection destroyed signal and never crash or deliver.
+    std::atomic<int> destroyedCallbackCount{ 0 };
+    DynamicLookAssistSampler sampler2;
+    {
+        QObject transientReceiver;
+        DynamicLookAssistSampler::Job job;
+        job.clipPath = clipPath;
+        job.receipt.setLookAssistEnabled(true);
+        job.receipt.setLookAssistDynamic(true);
+        job.receiptIdentity = &job.receipt;
+        job.cutIn0 = 0;
+        job.cutOut0 = 2;
+        job.anchorKeyframe = LookAssistKeyframe{ 0, 0, 5600, 0 };
+        job.config.sampleIntervalSeconds = 0.01;
+        job.downscaleFactor = 6;
+        sampler2.start(job, &transientReceiver, [&](const DynamicLookAssistSampler::Result &) {
+            destroyedCallbackCount.fetch_add(1, std::memory_order_relaxed);
+        });
+        // Destroy transientReceiver immediately while worker is running / delivering.
+    }
+    ASSERT_TRUE(sampler2.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(0, destroyedCallbackCount.load(std::memory_order_relaxed));
+
+    // r5 #1: destroying a PREVIOUS receiver after a replacement job started on a NEW receiver
+    // must NOT cancel the replacement job's generation!
+    std::atomic<int> replacementHits{ 0 };
+    QObject newReceiver;
+    {
+        QObject oldReceiver;
+        DynamicLookAssistSampler::Job job;
+        job.clipPath = clipPath;
+        job.receipt.setLookAssistEnabled(true);
+        job.receipt.setLookAssistDynamic(true);
+        job.receiptIdentity = &job.receipt;
+        job.cutIn0 = 0;
+        job.cutOut0 = 2;
+        job.anchorKeyframe = LookAssistKeyframe{ 0, 0, 5600, 0 };
+        job.config.sampleIntervalSeconds = 0.01;
+        job.downscaleFactor = 6;
+        sampler2.start(job, &oldReceiver, [&](const DynamicLookAssistSampler::Result &) {});
+        sampler2.start(job, &newReceiver, [&](const DynamicLookAssistSampler::Result &res) {
+            if (res.success && !res.cancelled) replacementHits.fetch_add(1, std::memory_order_relaxed);
+        });
+        // oldReceiver is destroyed here while newReceiver's job is active.
+    }
+    ASSERT_TRUE(sampler2.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(1, replacementHits.load(std::memory_order_relaxed));
+    sampler2.stopAndJoin();
+}
+
+TEST(LookAssistDynamicPipeline, ExactWbFitterUnboundedCacheAndUntaggedFrame0)
+{
+    // r15 #1: Exact monotone branch-and-bound WB fitter must match the 161,001 exhaustive grid
+    // on both Pass-14 counterexamples where a 200 K coarse search failed:
+    // - Astra counterexample: {1.0, 0.9936077784264692, 0.25301119256692123} -> (2040 K, tint -7)
+    // - Sol counterexample:   {0.26389990, 0.72053023, 1.0}                  -> (10000 K, tint -75)
+    {
+        const double astraNeutral[3] = { 1.0, 0.9936077784264692, 0.25301119256692123 };
+        int aTemp = 0, aTint = 0;
+        ASSERT_EQ(1, processingWhiteBalanceControlsForAsShotNeutral(astraNeutral, &aTemp, &aTint));
+        ASSERT_EQ(2040, aTemp);
+        ASSERT_EQ(-7, aTint);
+
+        const double solNeutral[3] = { 0.26389990, 0.72053023, 1.0 };
+        int sTemp = 0, sTint = 0;
+        ASSERT_EQ(1, processingWhiteBalanceControlsForAsShotNeutral(solNeutral, &sTemp, &sTint));
+        ASSERT_EQ(10000, sTemp);
+        ASSERT_EQ(-75, sTint);
+    }
+
+    // Export a 1-frame template DNG from tiny_dual_iso.mlv to build synthetic multi-frame folders.
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(mlv, proc);
+    disableMlvCaching(mlv);
+    setMlvCpuCores(mlv, 1);
+
+    QTemporaryDir tempDir;
+    ASSERT_TRUE(tempDir.isValid());
+    const QString tmplOutDir = QDir(tempDir.path()).filePath(QStringLiteral("tmpl"));
+    const ProcessResult tmplRes = CdngSequenceExport::exportCdngSequence(
+        mlv, tmplOutDir, QStringLiteral("t"), CODEC_CDNG_LOSSLESS, CODEC_CNDG_DEFAULT,
+        1, 1, 1.0, 1.0, false, false, nullptr, false, 0);
+    ASSERT_TRUE(tmplRes.success);
+    freeMlvObject(mlv);
+    processingFreeClone(proc);
+
+    const QString tmplSeqDir = QDir(tmplOutDir).filePath(QStringLiteral("t"));
+    QStringList tmplFiles = QDir(tmplSeqDir).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_EQ(1, tmplFiles.size());
+    QFile tmplFile(QDir(tmplSeqDir).filePath(tmplFiles.first()));
+    ASSERT_TRUE(tmplFile.open(QIODevice::ReadOnly));
+    const QByteArray baseDng = tmplFile.readAll();
+    const size_t totalBytes = static_cast<size_t>(baseDng.size());
+    ASSERT_TRUE(totalBytes > 64u);
+
+    auto readLe16 = [&](const QByteArray &buf, size_t off) -> uint16_t {
+        return static_cast<uint16_t>(static_cast<uint8_t>(buf[static_cast<int>(off)]))
+             | (static_cast<uint16_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 1u)])) << 8);
+    };
+    auto readLe32 = [&](const QByteArray &buf, size_t off) -> uint32_t {
+        return static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off)]))
+             | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 1u)])) << 8)
+             | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 2u)])) << 16)
+             | (static_cast<uint32_t>(static_cast<uint8_t>(buf[static_cast<int>(off + 3u)])) << 24);
+    };
+    auto writeLe32 = [&](QByteArray &buf, size_t off, uint32_t v) {
+        buf[static_cast<int>(off + 0u)] = static_cast<char>(v & 0xffu);
+        buf[static_cast<int>(off + 1u)] = static_cast<char>((v >> 8) & 0xffu);
+        buf[static_cast<int>(off + 2u)] = static_cast<char>((v >> 16) & 0xffu);
+        buf[static_cast<int>(off + 3u)] = static_cast<char>((v >> 24) & 0xffu);
+    };
+
+    const size_t ifdOffset = static_cast<size_t>(readLe32(baseDng, 4u));
+    ASSERT_TRUE(ifdOffset >= 8u && ifdOffset <= totalBytes && 2u <= totalBytes - ifdOffset);
+    const size_t entryCount = static_cast<size_t>(readLe16(baseDng, ifdOffset));
+    const size_t entriesStart = ifdOffset + 2u;
+    ASSERT_TRUE(entryCount <= (totalBytes - entriesStart) / 12u);
+
+    size_t neutralEntryOff = 0;
+    size_t neutralValOff = 0;
+    bool foundNeutral = false;
+    for (size_t e = 0; e < entryCount; ++e)
+    {
+        const size_t entryOff = entriesStart + e * 12u;
+        if (readLe16(baseDng, entryOff) == 50728)
+        {
+            const size_t valOff = static_cast<size_t>(readLe32(baseDng, entryOff + 8u));
+            ASSERT_TRUE(valOff <= totalBytes && 24u <= totalBytes - valOff);
+            neutralEntryOff = entryOff;
+            neutralValOff = valOff;
+            foundNeutral = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(foundNeutral);
+
+    auto makePatchedNeutralDng = [&](uint32_t rNum, uint32_t rDen, uint32_t bNum, uint32_t bDen) -> QByteArray {
+        QByteArray out = baseDng;
+        writeLe32(out, neutralValOff + 0u, rNum);
+        writeLe32(out, neutralValOff + 4u, rDen);
+        writeLe32(out, neutralValOff + 8u, 1u);
+        writeLe32(out, neutralValOff + 12u, 1u);
+        writeLe32(out, neutralValOff + 16u, bNum);
+        writeLe32(out, neutralValOff + 20u, bDen);
+        return out;
+    };
+
+    // r15 #2 + eviction-resistance (> 64 distinct neutrals):
+    // Build a 70-frame DNG folder where every frame has a distinct valid AsShotNeutral.
+    const uint32_t kFrameCount = 70u;
+    const QString evictFolder = QDir(tempDir.path()).filePath(QStringLiteral("evict_70_frames"));
+    ASSERT_TRUE(QDir().mkpath(evictFolder));
+    for (uint32_t f = 0; f < kFrameCount; ++f)
+    {
+        const uint32_t rNum = 390u + f * 2u;
+        const uint32_t bNum = 560u + f * 2u;
+        const QByteArray bytes = makePatchedNeutralDng(rNum, 1000u, bNum, 1000u);
+        const QString path = QDir(evictFolder).filePath(QStringLiteral("ev_%1.dng").arg(f, 6, 10, QLatin1Char('0')));
+        QFile out(path);
+        ASSERT_TRUE(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(bytes.size(), out.write(bytes));
+    }
+
+    mlvObject_t *evictSeq = initMlvObject();
+    ASSERT_TRUE(evictSeq != nullptr);
+    disableMlvCaching(evictSeq);
+    setMlvCpuCores(evictSeq, 1);
+    char evictErr[256] = { 0 };
+    QByteArray evictFolderBytes = evictFolder.toLocal8Bit();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(evictSeq, evictFolderBytes.data(), MLV_OPEN_FULL, evictErr));
+    ASSERT_EQ(kFrameCount, getMlvFrames(evictSeq));
+
+    mlv_dng_frame_grade_t gFrame1Initial{};
+    for (uint32_t f = 1u; f < kFrameCount; ++f)
+    {
+        mlv_dng_frame_grade_t g{};
+        ASSERT_EQ(1, getMlvDngFrameGradeEx(evictSeq, f, 1, &g));
+        ASSERT_EQ(1, g.wb_controls_fitted);
+        if (f == 1u) gFrame1Initial = g;
+    }
+    uint64_t hitsBeforeRevisit = 0, missesBeforeRevisit = 0;
+    getMlvDngWbFitCacheStats(evictSeq, &hitsBeforeRevisit, &missesBeforeRevisit);
+    ASSERT_EQ(static_cast<uint64_t>(kFrameCount), missesBeforeRevisit); // frame 0 + frames 1..69
+
+    // Revisit frame 1 after > 64 distinct neutrals overflowed the 64-slot ring:
+    // Tier-1 per-frame cache must serve frame 1 with ZERO new misses!
+    mlv_dng_frame_grade_t gFrame1Revisit{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(evictSeq, 1u, 1, &gFrame1Revisit));
+    ASSERT_EQ(1, gFrame1Revisit.wb_controls_fitted);
+    ASSERT_EQ(gFrame1Initial.wb_temperature, gFrame1Revisit.wb_temperature);
+    ASSERT_EQ(gFrame1Initial.wb_tint, gFrame1Revisit.wb_tint);
+    uint64_t hitsAfterRevisit = 0, missesAfterRevisit = 0;
+    getMlvDngWbFitCacheStats(evictSeq, &hitsAfterRevisit, &missesAfterRevisit);
+    ASSERT_EQ(missesBeforeRevisit, missesAfterRevisit);
+    ASSERT_TRUE(hitsAfterRevisit > hitsBeforeRevisit);
+
+    // r15 #2: Mutate frame 1's AsShotNeutral on disk while sequence is open ->
+    // Tier-1 per-frame cache MUST validate neutral[3], miss, and refit the new neutral!
+    {
+        const QByteArray mutatedBytes = makePatchedNeutralDng(520u, 1000u, 480u, 1000u);
+        const QString f1Path = QDir(evictFolder).filePath(QStringLiteral("ev_000001.dng"));
+        QFile f1Out(f1Path);
+        ASSERT_TRUE(f1Out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(mutatedBytes.size(), f1Out.write(mutatedBytes));
+    }
+    const double mutatedNeutral[3] = { 0.520, 1.0, 0.480 };
+    int expectedMutTemp = 0, expectedMutTint = 0;
+    ASSERT_EQ(1, processingWhiteBalanceControlsForAsShotNeutral(mutatedNeutral, &expectedMutTemp, &expectedMutTint));
+    ASSERT_TRUE(expectedMutTemp != gFrame1Initial.wb_temperature || expectedMutTint != gFrame1Initial.wb_tint);
+
+    mlv_dng_frame_grade_t gFrame1Mutated{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(evictSeq, 1u, 1, &gFrame1Mutated));
+    ASSERT_EQ(1, gFrame1Mutated.wb_controls_fitted);
+    ASSERT_EQ(expectedMutTemp, gFrame1Mutated.wb_temperature);
+    ASSERT_EQ(expectedMutTint, gFrame1Mutated.wb_tint);
+    uint64_t hitsAfterMut = 0, missesAfterMut = 0;
+    getMlvDngWbFitCacheStats(evictSeq, &hitsAfterMut, &missesAfterMut);
+    ASSERT_EQ(missesAfterRevisit + 1u, missesAfterMut);
+
+    // r16 #2 (tagged frame 0 edited on disk): dng_sequence_get_frame_meta must reparse frame 0
+    // from disk instead of returning stale seq->info, and fit the live edited AsShotNeutral!
+    {
+        const QByteArray mutatedF0 = makePatchedNeutralDng(520u, 1000u, 480u, 1000u);
+        const QString f0Path = QDir(evictFolder).filePath(QStringLiteral("ev_000000.dng"));
+        QFile f0Out(f0Path);
+        ASSERT_TRUE(f0Out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(mutatedF0.size(), f0Out.write(mutatedF0));
+    }
+    mlv_dng_frame_grade_t g0EvictEdited{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(evictSeq, 0u, 2, &g0EvictEdited));
+    ASSERT_EQ(1, g0EvictEdited.has_as_shot_neutral);
+    ASSERT_EQ(1, g0EvictEdited.wb_differs_from_frame0);
+    ASSERT_EQ(1, g0EvictEdited.wb_controls_fitted);
+    ASSERT_EQ(expectedMutTemp, g0EvictEdited.wb_temperature);
+    ASSERT_EQ(expectedMutTint, g0EvictEdited.wb_tint);
+    freeMlvObject(evictSeq);
+
+    // r15 #3: Untagged frame 0 (no AsShotNeutral -> base 6000 K / 0) -> tagged frame 1 (valid AsShotNeutral):
+    // frame 1 MUST return wb_controls_fitted == 1 anchored at frame0=(6000, 0)!
+    const QString untaggedF0Folder = QDir(tempDir.path()).filePath(QStringLiteral("untagged_f0_tagged_f1"));
+    ASSERT_TRUE(QDir().mkpath(untaggedF0Folder));
+    {
+        QByteArray untaggedF0 = baseDng;
+        untaggedF0[static_cast<int>(neutralEntryOff + 0u)] = static_cast<char>(65000u & 0xffu);
+        untaggedF0[static_cast<int>(neutralEntryOff + 1u)] = static_cast<char>((65000u >> 8) & 0xffu);
+        const QByteArray taggedF1 = makePatchedNeutralDng(420u, 1000u, 720u, 1000u);
+
+        QFile f0(QDir(untaggedF0Folder).filePath(QStringLiteral("u_000000.dng")));
+        ASSERT_TRUE(f0.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(untaggedF0.size(), f0.write(untaggedF0));
+        QFile f1(QDir(untaggedF0Folder).filePath(QStringLiteral("u_000001.dng")));
+        ASSERT_TRUE(f1.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(taggedF1.size(), f1.write(taggedF1));
+    }
+    const double taggedF1Neutral[3] = { 0.420, 1.0, 0.720 };
+    int expectedTaggedTemp = 0, expectedTaggedTint = 0;
+    ASSERT_EQ(1, processingWhiteBalanceControlsForAsShotNeutral(taggedF1Neutral, &expectedTaggedTemp, &expectedTaggedTint));
+
+    mlvObject_t *untaggedSeq = initMlvObject();
+    ASSERT_TRUE(untaggedSeq != nullptr);
+    disableMlvCaching(untaggedSeq);
+    setMlvCpuCores(untaggedSeq, 1);
+    char untaggedErr[256] = { 0 };
+    QByteArray untaggedBytes = untaggedF0Folder.toLocal8Bit();
+    ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(untaggedSeq, untaggedBytes.data(), MLV_OPEN_FULL, untaggedErr));
+    ASSERT_EQ(2u, getMlvFrames(untaggedSeq));
+
+    mlv_dng_frame_grade_t gTagged1{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(untaggedSeq, 1u, 1, &gTagged1));
+    ASSERT_EQ(1, gTagged1.has_as_shot_neutral);
+    ASSERT_EQ(1, gTagged1.wb_differs_from_frame0);
+    ASSERT_EQ(1, gTagged1.wb_controls_fitted);
+    ASSERT_EQ(6000, gTagged1.frame0_wb_temperature);
+    ASSERT_EQ(0, gTagged1.frame0_wb_tint);
+    ASSERT_EQ(expectedTaggedTemp, gTagged1.wb_temperature);
+    ASSERT_EQ(expectedTaggedTint, gTagged1.wb_tint);
+
+    // r16 #1: Non-zero base receipt tint (+50 -> 5.0 input, ~2.973 nonlinear render tint) +
+    // dynamic frame tint delta must invert clone->wb_tint back to linear input space before adding
+    // the delta, matching a direct processingSetWhiteBalance(ref, targetKelvin, 5.0 + deltaTint/10.0)
+    // pixel-for-pixel (and strictly differing from double-converting the nonlinear render tint).
+    ASSERT_TRUE(gTagged1.wb_tint != gTagged1.frame0_wb_tint);
+    processingObject_t *tintBaseProc = initProcessingObject();
+    ASSERT_TRUE(tintBaseProc != nullptr);
+    processingSetWhiteBalance(tintBaseProc, 5500.0, 5.0);
+    ASSERT_NEAR(5.0, processingRenderTintToInputTint(tintBaseProc->wb_tint), 1e-12);
+    setMlvProcessing(untaggedSeq, tintBaseProc);
+
+    const uint32_t uw = getMlvWidth(untaggedSeq);
+    const uint32_t uh = getMlvHeight(untaggedSeq);
+    ASSERT_TRUE(uw > 0 && uh > 0);
+    std::vector<uint16_t> actualRgb16(static_cast<size_t>(uw) * static_cast<size_t>(uh) * 3u, 0);
+    getMlvProcessedFrame16(untaggedSeq, 1u, actualRgb16.data(), 1);
+
+    const double expectedTargetKelvin = std::clamp(
+        5500.0 + static_cast<double>(gTagged1.wb_temperature - gTagged1.frame0_wb_temperature),
+        2000.0, 10000.0);
+    const double expectedTargetTintInput = std::clamp(
+        5.0 + static_cast<double>(gTagged1.wb_tint - gTagged1.frame0_wb_tint) / 10.0,
+        -10.0, 10.0);
+    processingObject_t *refTintProc = processingCloneForRenderOverride(tintBaseProc);
+    ASSERT_TRUE(refTintProc != nullptr);
+    refTintProc->wb_tint = std::numeric_limits<double>::quiet_NaN();
+    processingSetWhiteBalance(refTintProc, expectedTargetKelvin, expectedTargetTintInput);
+    std::vector<uint16_t> refRgb16(actualRgb16.size(), 0);
+    {
+        processingObject_t *prevOv = mlvSetThreadLocalProcessingOverride(refTintProc);
+        getMlvProcessedFrame16(untaggedSeq, 1u, refRgb16.data(), 1);
+        mlvSetThreadLocalProcessingOverride(prevOv);
+    }
+    ASSERT_EQ(0, std::memcmp(actualRgb16.data(), refRgb16.data(), actualRgb16.size() * sizeof(uint16_t)));
+
+    // Verify the old buggy double-nonlinear-tint path would have produced different wb_tint AND pixels.
+    processingObject_t *buggyTintProc = processingCloneForRenderOverride(tintBaseProc);
+    ASSERT_TRUE(buggyTintProc != nullptr);
+    const double buggyTintArg = std::clamp(
+        tintBaseProc->wb_tint + static_cast<double>(gTagged1.wb_tint - gTagged1.frame0_wb_tint) / 10.0,
+        -10.0, 10.0);
+    processingSetWhiteBalance(buggyTintProc, expectedTargetKelvin, buggyTintArg);
+    ASSERT_TRUE(std::abs(refTintProc->wb_tint - buggyTintProc->wb_tint) > 0.5);
+    std::vector<uint16_t> buggyRgb16(actualRgb16.size(), 0);
+    {
+        processingObject_t *prevOv = mlvSetThreadLocalProcessingOverride(buggyTintProc);
+        getMlvProcessedFrame16(untaggedSeq, 1u, buggyRgb16.data(), 1);
+        mlvSetThreadLocalProcessingOverride(prevOv);
+    }
+    ASSERT_TRUE(std::memcmp(buggyRgb16.data(), refRgb16.data(), refRgb16.size() * sizeof(uint16_t)) != 0);
+    processingFreeClone(buggyTintProc);
+    processingFreeClone(refTintProc);
+
+    // r16 #2 (untagged frame 0 edited on disk to tagged): reparsing frame 0 from disk must pick up
+    // the new AsShotNeutral and fit it (not return stale (6000, 0) from open-time seq->info)!
+    {
+        const QByteArray liveTaggedF0 = makePatchedNeutralDng(420u, 1000u, 720u, 1000u);
+        QFile f0(QDir(untaggedF0Folder).filePath(QStringLiteral("u_000000.dng")));
+        ASSERT_TRUE(f0.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(liveTaggedF0.size(), f0.write(liveTaggedF0));
+    }
+    mlv_dng_frame_grade_t g0LiveMode1{};
+    mlv_dng_frame_grade_t g0LiveMode2{};
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(untaggedSeq, 0u, 1, &g0LiveMode1));
+    ASSERT_EQ(1, getMlvDngFrameGradeEx(untaggedSeq, 0u, 2, &g0LiveMode2));
+    ASSERT_EQ(1, g0LiveMode1.has_as_shot_neutral);
+    ASSERT_EQ(1, g0LiveMode1.wb_differs_from_frame0);
+    ASSERT_EQ(1, g0LiveMode1.wb_controls_fitted);
+    ASSERT_EQ(1, g0LiveMode2.wb_controls_fitted);
+    ASSERT_EQ(expectedTaggedTemp, g0LiveMode1.wb_temperature);
+    ASSERT_EQ(expectedTaggedTint, g0LiveMode1.wb_tint);
+    ASSERT_EQ(expectedTaggedTemp, g0LiveMode2.wb_temperature);
+    ASSERT_EQ(expectedTaggedTint, g0LiveMode2.wb_tint);
+
+    freeMlvObject(untaggedSeq);
+    processingFreeClone(tintBaseProc);
+
+    // r17: Export a CinemaDNG at exact 6000 K / tint 0, reopen it, and initialize receipt WB
+    // through ReceiptApplier::asShotWhiteBalanceControls() -> must recover exact 6000 K / 0
+    // from the immutable open-time AsShotNeutral anchor (NOT 6010 K / 4 from 1/1024 WBAL truncation)!
+    {
+        mlvObject_t *src6k = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+        ASSERT_TRUE(src6k != nullptr);
+        processingObject_t *proc6k = initProcessingObject();
+        ASSERT_TRUE(proc6k != nullptr);
+        setMlvProcessing(src6k, proc6k);
+        disableMlvCaching(src6k);
+        setMlvCpuCores(src6k, 1);
+        processingSetWhiteBalance(proc6k, 6000.0, 0.0);
+
+        const QString out6kDir = QDir(tempDir.path()).filePath(QStringLiteral("exact_6000k_reopen"));
+        const ProcessResult res6k = CdngSequenceExport::exportCdngSequence(
+            src6k, out6kDir, QStringLiteral("wb6k"), CODEC_CDNG_LOSSLESS, CODEC_CNDG_DEFAULT,
+            1, 1, 1.0, 1.0, false, false, nullptr, true, 0);
+        ASSERT_TRUE(res6k.success);
+        freeMlvObject(src6k);
+        processingFreeClone(proc6k);
+
+        mlvObject_t *reopen6k = initMlvObject();
+        ASSERT_TRUE(reopen6k != nullptr);
+        disableMlvCaching(reopen6k);
+        setMlvCpuCores(reopen6k, 1);
+        char err6k[256] = { 0 };
+        QByteArray dir6kBytes = QDir(out6kDir).filePath(QStringLiteral("wb6k")).toLocal8Bit();
+        ASSERT_EQ(MLV_ERR_NONE, openDngFolderClip(reopen6k, dir6kBytes.data(), MLV_OPEN_FULL, err6k));
+
+        int recTemp = -1;
+        int recTint = -1;
+        ASSERT_TRUE(ReceiptApplier::asShotWhiteBalanceControls(reopen6k, &recTemp, &recTint));
+        ASSERT_EQ(6000, recTemp);
+        ASSERT_EQ(0, recTint);
+
+        int anchorTemp = -1;
+        int anchorTint = -1;
+        ASSERT_EQ(1, getMlvDngOpenTimeWbAnchor(reopen6k, &anchorTemp, &anchorTint));
+        ASSERT_EQ(6000, anchorTemp);
+        ASSERT_EQ(0, anchorTint);
+        freeMlvObject(reopen6k);
+    }
+}

@@ -44,6 +44,7 @@ typedef struct
     int white_level_enabled;
     int white_level;
     int baseline_exposure_enabled;
+    int baseline_exposure_replace;  /* 1 = replace source BaselineExposure instead of adding to it */
     int32_t baseline_exposure[2];
     int as_shot_neutral_enabled;
     int32_t as_shot_neutral[6];

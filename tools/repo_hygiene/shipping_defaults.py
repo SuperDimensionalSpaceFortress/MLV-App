@@ -32,6 +32,7 @@ STRING_RECEIPT_MEMBERS = {
     "m_lutName",
     "m_transferFunction",
     "m_lookAssistFlavor",
+    "m_lookAssistKeyframes",
     "m_lookAssistBaselineGradationCurve",
     "m_rawLevelsVerdict",
     "m_rawLevelsClipKey",
@@ -51,6 +52,7 @@ BOOL_RECEIPT_MEMBERS = {
     "m_exrMode",
     "m_agx",
     "m_lookAssistEnabled",
+    "m_lookAssistDynamic",
     "m_lookAssistBaselineValid",
     "m_lookAssistGradeLanded",
     "m_isExportSnapshot",
@@ -205,10 +207,17 @@ def validate_manifest(document: dict[str, Any], receipt_source: str) -> None:
     if processing["useDefaultReceipt"]:
         raise ShippingDefaultsError("fresh clips must not silently use a default receipt")
 
-    ui = _exact_keys(processing["uiMirrors"], {"lookAssistChecked"}, "processing.uiMirrors")
+    ui = _exact_keys(
+        processing["uiMirrors"],
+        {"lookAssistChecked", "lookAssistDynamicChecked"},
+        "processing.uiMirrors",
+    )
     _require_bool(ui["lookAssistChecked"], "processing.uiMirrors.lookAssistChecked")
     if not ui["lookAssistChecked"]:
         raise ShippingDefaultsError("Auto Look Assist UI mirror must default on")
+    _require_bool(ui["lookAssistDynamicChecked"], "processing.uiMirrors.lookAssistDynamicChecked")
+    if ui["lookAssistDynamicChecked"]:
+        raise ShippingDefaultsError("Dynamic Look Assist UI mirror must default off")
 
     receipt = processing["freshReceipt"]
     expected_members = _receipt_constructor_members(receipt_source)
@@ -241,6 +250,18 @@ def _verify_ui_mirrors(repo_root: Path, document: dict[str, Any]) -> None:
         raise ShippingDefaultsError("Auto Look Assist checked property is missing or invalid")
     if (checked.text == "true") != expected:
         raise ShippingDefaultsError("Auto Look Assist UI mirror differs from the manifest")
+
+    expected_dynamic = document["processing"]["uiMirrors"]["lookAssistDynamicChecked"]
+    dynamic_widgets = [
+        node for node in ui_root.iter("widget") if node.attrib.get("name") == "checkBoxLookAssistDynamic"
+    ]
+    if len(dynamic_widgets) != 1:
+        raise ShippingDefaultsError("Dynamic Look Assist checkbox is missing or ambiguous")
+    dynamic_checked = dynamic_widgets[0].find("./property[@name='checked']/bool")
+    if dynamic_checked is None or dynamic_checked.text not in {"true", "false"}:
+        raise ShippingDefaultsError("Dynamic Look Assist checked property is missing or invalid")
+    if (dynamic_checked.text == "true") != expected_dynamic:
+        raise ShippingDefaultsError("Dynamic Look Assist UI mirror differs from the manifest")
 
     main_window = (repo_root / MAIN_WINDOW_SOURCE).read_text(encoding="utf-8", errors="strict")
     matches = re.findall(

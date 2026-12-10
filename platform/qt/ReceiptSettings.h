@@ -84,6 +84,10 @@ public:
     // "classic" / "cinematic"; empty = not recorded (Classic). Written to the receipt only when non-empty AND not
     // "classic" (a Classic receipt stays byte-identical to master's; the compare is on the normalised lower-case name).
     void setLookAssistFlavor( const QString &value ) {m_lookAssistFlavor = value;}
+    // LOOK-ASSIST-DYNAMIC-1: opt-in dynamic keyframed Look Assist (off = static clip-wide look).
+    // Omitted from XML when false so static receipts remain byte-identical.
+    void setLookAssistDynamic( bool on )      {m_lookAssistDynamic = on;}
+    void setLookAssistKeyframes( const QString &value ) {m_lookAssistKeyframes = value;}
     void setLookAssistBaselineValid( bool on ){m_lookAssistBaselineValid = on;}
     void setLookAssistBaselineExposure( int value )   {m_lookAssistBaselineExposure = value;}
     void setLookAssistBaselineContrast( int value )    {m_lookAssistBaselineContrast = value;}
@@ -270,6 +274,8 @@ public:
     QString rawLevelsClipKey( void ) {return m_rawLevelsClipKey;}
     bool lookAssistEnabled( void ) {return m_lookAssistEnabled;}
     QString lookAssistFlavor( void ) {return m_lookAssistFlavor;}
+    bool lookAssistDynamic( void ) const {return m_lookAssistDynamic;}
+    QString lookAssistKeyframes( void ) const {return m_lookAssistKeyframes;}
     bool lookAssistBaselineValid( void ) {return m_lookAssistBaselineValid;}
     int lookAssistBaselineExposure( void ) {return m_lookAssistBaselineExposure;}
     int lookAssistBaselineContrast( void ) {return m_lookAssistBaselineContrast;}
@@ -409,6 +415,8 @@ private:
     QString m_rawLevelsClipKey;
     bool m_lookAssistEnabled;
     QString m_lookAssistFlavor;
+    bool m_lookAssistDynamic;
+    QString m_lookAssistKeyframes;
     bool m_lookAssistBaselineValid;
     int m_lookAssistBaselineExposure;
     int m_lookAssistBaselineContrast;

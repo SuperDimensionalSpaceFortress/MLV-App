@@ -162,6 +162,19 @@ public:
         std::shared_ptr<const LutSnapshot> luts;
     };
 
+    /* LOOK-ASSIST-DYNAMIC-1: per-frame exposure / white-balance override evaluated
+     * from a dynamic Look Assist keyframe curve. processingClone is a GUI-snapshotted
+     * immutable clone bound via thread-local override on the render thread before
+     * getMlvProcessedFrame8* / getMlvProcessedFrame16* (never mutating m_pMlvObject->processing). */
+    struct DynamicLookOverride
+    {
+        bool active = false;
+        int exposure = 0;
+        int temperature = 6000;
+        int tint = 0;
+        std::shared_ptr<processingObject_t> processingClone;
+    };
+
     struct ReadyFrame
     {
         struct PresentationContext
@@ -239,6 +252,7 @@ public:
             double playbackTimelineAdvanceIssueStageTime = 0.0;
             double playbackTimelineSourceFrameReadyEmitStageTime = 0.0;
             double playbackTimelineSourceDrawBeginStageTime = 0.0;
+            DynamicLookOverride dynamicLookOverride;
         };
 
         const uint8_t *rawImage8 = nullptr;
@@ -347,6 +361,7 @@ public:
         Phase3Mode phase3Mode = Phase3Mode::Disabled;
         ReadyFrame::PresentationContext presentationContext;
         PresentationPreparationOptions presentationPreparationOptions;
+        DynamicLookOverride dynamicLookOverride;
         int queuedPlaybackDropCount = 0;
         bool renderThreadBusyAtRequest = false;
         bool renderThreadRenderingAtRequest = false;

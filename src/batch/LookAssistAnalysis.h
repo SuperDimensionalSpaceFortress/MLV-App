@@ -1313,6 +1313,130 @@ QString lookAssistPictureDumpFields( int frame,
  * so it can never leave the directory or name another dump file (r2 adversary A1, pass 3). */
 bool lookAssistPictureDumpStateLabelValid( const QString &label );
 
+/* ---- LOOK-ASSIST-DYNAMIC-1: Dynamic / Time-Keyframed Look Assist ----
+ * Smooth, anti-pump, highlight-protected per-frame exposure and white-balance
+ * tracking. Pure functions of their arguments; shared by GUI, headless export,
+ * and unit tests. */
+enum class LookAssistMode
+{
+    Static = 0,
+    DynamicKeyframed = 1
+};
+
+struct LookAssistKeyframe
+{
+    int frameIndex = 0;
+    int exposure = 0;
+    int temperature = 6000;
+    int tint = 0;
+
+    bool operator==( const LookAssistKeyframe &other ) const
+    {
+        return frameIndex == other.frameIndex
+            && exposure == other.exposure
+            && temperature == other.temperature
+            && tint == other.tint;
+    }
+
+    bool operator!=( const LookAssistKeyframe &other ) const
+    {
+        return !( *this == other );
+    }
+};
+
+struct LookAssistDynamicConfig
+{
+    double sampleIntervalSeconds = 1.25;
+    int maxKeyframes = 48;
+    int exposureDeadbandUnits = 8;
+    double miredDeadband = 8.0;
+    int tintDeadbandUnits = 2;
+    double emaAlpha = 0.35;
+    int maxExposureExcursion = 200;
+    double maxMiredExcursion = 120.0;
+    int maxTintExcursion = 25;
+};
+
+struct LookAssistDynamicSample
+{
+    int frameIndex = 0;
+    bool valid = false;
+    int exposure = 0;
+    int temperature = 6000;
+    int tint = 0;
+};
+
+static const int kLookAssistExposureMin = -400;
+static const int kLookAssistExposureMax = 400;
+static const int kLookAssistDynamicMaxSerializedKeyframes = 256;
+
+struct LookAssistKeyframeCurve
+{
+    std::vector<LookAssistKeyframe> keyframes;
+
+    bool isEmpty() const { return keyframes.empty(); }
+    bool isDynamic() const { return keyframes.size() >= 2; }
+
+    /* Evaluates the curve at frameIndex using Fritsch-Carlson Monotone Cubic Hermite
+     * interpolation in (exposure, mired, tint) space. Temperature is quantized to 10 K
+     * steps in [2000, 10000], exposure to [-400, 400], tint to [-100, 100]. */
+    LookAssistKeyframe evaluate( int frameIndex ) const;
+
+    /* Shifts every keyframe by a manual trim offset and clamps to slider bounds. */
+    void applyManualOffset( int dExp, int dTemp, int dTint );
+
+    /* Strict compact serialization: "frame:exp:temp:tint;..." (max 256 keyframes). */
+    QString serialize() const;
+
+    /* Strict parser: requires non-empty valid entries, max 256 keyframes, strictly
+     * increasing frame indices >= 0, and values within slider ranges. */
+    static bool parse( const QString &text, LookAssistKeyframeCurve *out );
+};
+
+/* Computes the strictly increasing 0-based frame schedule in [cutIn0, cutOut0]
+ * for dynamic Look Assist sampling, capped to cfg.maxKeyframes. */
+std::vector<int> lookAssistDynamicSampleFrames(
+    int cutIn0,
+    int cutOut0,
+    double fps,
+    const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
+
+/* Builds a smooth, anti-pump keyframe curve from raw per-sample estimates:
+ * sort/dedup -> slider/wb/excursion clamp -> 3-tap median spike filter ->
+ * bidirectional zero-phase EMA (s[0] = anchor) -> per-channel hysteresis deadband
+ * + plateau-end knot emission -> constant-lighting collapse to 1 keyframe. */
+LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
+    const std::vector<LookAssistDynamicSample> &rawSamples,
+    const LookAssistKeyframe &anchorKeyframe,
+    const LookAssistWhiteBalanceBounds &wbBounds,
+    const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
+
+/* Resolves one dynamic sample's white balance from an optional neutral-patch solve
+ * (stability-checked against the anchor) with neutral-balance residual fallback,
+ * clamped to wbBounds. Lives in LookAssistAnalysis so consumers share one stability gate. */
+void lookAssistResolveDynamicSampleWhiteBalance(
+    const LookAssistStats &sampleStats,
+    const LookAssistAutoWhiteBalancePatch &patch,
+    bool hasPatchSolve,
+    int solvedTemperature,
+    int solvedTint,
+    const LookAssistKeyframe &anchorKeyframe,
+    const LookAssistWhiteBalanceBounds &wbBounds,
+    int *outTemperature,
+    int *outTint );
+
+/* Strict XML boundary parser for <lookAssistDynamic>: accepts only "1"/"true" (true)
+ * and "0"/"false" (false), case-insensitively after trimming; rejects garbage as false. */
+bool parseLookAssistDynamicXmlFlag( const QString &text, bool *validOut = nullptr );
+
+/* Strict XML boundary canonicalizer for <lookAssistKeyframes>: validates via
+ * LookAssistKeyframeCurve::parse and returns canonical serialize(), or empty string. */
+QString canonicalizeLookAssistKeyframes( const QString &raw );
+
+/* Deterministic 16-hex SHA-256 digest of a dynamic curve's canonical serialization
+ * (empty string when !curve.isDynamic()), used to key CinemaDNG resume records. */
+QString lookAssistDynamicCurveDigest( const LookAssistKeyframeCurve &curve );
+
 } // namespace lookassist
 
 #endif // LOOKASSISTANALYSIS_H

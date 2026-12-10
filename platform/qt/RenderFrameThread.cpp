@@ -20,6 +20,7 @@
 #include "ReconWorkerSplit.h"
 #include "ResizeStillDrawingWait.h"
 
+#include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/WorkerThreadCount.h"
 #include "../../src/debayer/debayer.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
@@ -36,6 +37,32 @@
 
 namespace
 {
+struct ScopedThreadProcessingOverride
+{
+    processingObject_t *prev = nullptr;
+    bool active = false;
+
+    explicit ScopedThreadProcessingOverride( processingObject_t *overrideProc )
+    {
+        if( overrideProc )
+        {
+            prev = mlvSetThreadLocalProcessingOverride( overrideProc );
+            active = true;
+        }
+    }
+
+    ~ScopedThreadProcessingOverride()
+    {
+        if( active )
+        {
+            mlvSetThreadLocalProcessingOverride( prev );
+        }
+    }
+
+    ScopedThreadProcessingOverride( const ScopedThreadProcessingOverride & ) = delete;
+    ScopedThreadProcessingOverride &operator=( const ScopedThreadProcessingOverride & ) = delete;
+};
+
 bool releaseSlotRetainedDeviceBayer(
     const uint16_t * &deviceBayer16,
     int &width,
@@ -1249,6 +1276,7 @@ void RenderFrameThread::renderFrame(uint32_t frameNumber,
     request.phase3Mode = phase3Mode();
     request.presentationContext = presentationContext;
     request.presentationPreparationOptions = presentationPreparation;
+    request.dynamicLookOverride = presentationContext.dynamicLookOverride;
     if( requestStateTelemetry )
     {
         request.renderThreadRenderingAtRequest = m_renderingFrame;
@@ -5541,6 +5569,10 @@ bad_frame_redraw:
     else if ( outputMode == OutputProcessed16 && !slot.rawImage16.empty() )
     {
         renderThreadProcessed16StageRan = true;
+        const ScopedThreadProcessingOverride dynamicOverrideGuard(
+            m_activeRenderRequest.dynamicLookOverride.active
+                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
+                : nullptr );
         getMlvProcessedFrame16Scaled( m_pMlvObject,
                                       frameNumber,
                                       slot.rawImage16.data(),
@@ -6023,6 +6055,10 @@ bad_frame_redraw:
     {
         // Every path below reaches one getMlvProcessedFrame8* entry.
         renderThreadProcessed8StageRan = true;
+        const ScopedThreadProcessingOverride dynamicOverrideGuard(
+            m_activeRenderRequest.dynamicLookOverride.active
+                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
+                : nullptr );
         bool renderedFromPhase3Raw = false;
         bool renderedFromReducedRecon = false;
         bool renderedFromGpuTextureNoReadbackStatePath = false;

@@ -3,6 +3,8 @@
 #include "BatchLogger.h"
 #include "BatchProgressJson.h"
 #include "BatchPrompts.h"
+#include "LookAssistAnalysis.h"
+#include "ReceiptApplier.h"
 #include "WorkerThreadCount.h"
 #include "../../platform/qt/ExportProcess.h"
 #include <QByteArray>
@@ -75,7 +77,8 @@ static void setDngAsShotNeutralFromProcessing( dngExportOverrides_t *overrides,
 }
 
 static dngExportOverrides_t makeLookAssistDngOverrides( mlvObject_t *mlvObject,
-                                                        int exposureSlider )
+                                                        int exposureSlider,
+                                                        bool replaceSourceDngExposure = false )
 {
     dngExportOverrides_t overrides = {};
     if( !mlvObject ) return overrides;
@@ -88,9 +91,10 @@ static dngExportOverrides_t makeLookAssistDngOverrides( mlvObject_t *mlvObject,
         overrides.white_level_enabled = 1;
         overrides.white_level = mlvObject->llrawproc->dng_white_level;
     }
-    if( exposureSlider != 0 )
+    if( replaceSourceDngExposure || exposureSlider != 0 )
     {
         overrides.baseline_exposure_enabled = 1;
+        overrides.baseline_exposure_replace = replaceSourceDngExposure ? 1 : 0;
         overrides.baseline_exposure[0] = exposureSlider;
         overrides.baseline_exposure[1] = 100;
     }
@@ -115,7 +119,8 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
     bool applyLookAssistDngDefaults,
     int lookAssistExposure,
     int *frozenBlackLevel,
-    int *frozenWhiteLevel)
+    int *frozenWhiteLevel,
+    const lookassist::LookAssistKeyframeCurve *dynamicCurve)
 {
     if( frozenBlackLevel ) *frozenBlackLevel = -1;
     if( frozenWhiteLevel ) *frozenWhiteLevel = -1;
@@ -277,8 +282,24 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         }
     }
 
+    const bool dynamicCurveActive =
+        applyLookAssistDngDefaults && dynamicCurve && dynamicCurve->isDynamic();
+    ReceiptApplier::DynamicLookAssistFrameState dynamicFrameState;
+
     for( uint32_t frame = cutIn - 1; frame < cutOut && !aborted; frame++ )
     {
+        if( dynamicCurveActive )
+        {
+            const bool changed = ReceiptApplier::applyDynamicLookAssistForFrame(
+                *dynamicCurve, mlvObject->processing, static_cast<int>( frame ), &dynamicFrameState );
+            if( changed )
+            {
+                const lookassist::LookAssistKeyframe kf = dynamicCurve->evaluate( static_cast<int>( frame ) );
+                const dngExportOverrides_t frameOverrides =
+                    makeLookAssistDngOverrides( mlvObject, kf.exposure, isDngFolderLoaded( mlvObject ) != 0 );
+                setDngExportOverrides( cinemaDng, &frameOverrides );
+            }
+        }
         /* Build frame filename */
         QString dngName;
         if( codecOption == CODEC_CNDG_DEFAULT )

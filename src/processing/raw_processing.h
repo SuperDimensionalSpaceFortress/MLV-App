@@ -13,6 +13,10 @@ processingObject_t * initProcessingObject();
 void freeProcessingObject(processingObject_t * processing);
 /* Clone enough processing state for isolated analysis routines that mutate WB/search tables. */
 processingObject_t * processingCloneForAnalysis(const processingObject_t * processing);
+/* Deep clone for per-frame CPU render overrides (e.g. Dynamic Look Assist):
+ * extends processingCloneForAnalysis by also cloning vignette_mask / vignette_end
+ * and gradient_mask so CPU preview matches rendered export 1:1. Free with processingFreeClone(). */
+processingObject_t * processingCloneForRenderOverride(const processingObject_t * processing);
 void processingFreeClone(processingObject_t * processing);
 
 
@@ -504,6 +508,9 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double neutral[3],
                                                     int * wbTint);
 #define processingGetWhiteBalanceKelvin(processing) (processing)->kelvin
 #define processingGetWhiteBalanceTint(processing) (processing)->wb_tint
+/* Invert the nonlinear render tint stored in processing->wb_tint back to the
+ * linear input tint scale [-10.0, +10.0] accepted by processingSetWhiteBalance(). */
+double processingRenderTintToInputTint(double renderTint);
 void processingFindWhiteBalance(processingObject_t * processing,
                                 int imageX, int imageY,
                                 uint16_t * __restrict inputImage,

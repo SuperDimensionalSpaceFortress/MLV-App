@@ -747,13 +747,24 @@ bool ReceiptApplier::asShotWhiteBalanceControls(mlvObject_t *mlvObject, int *tem
     {
         *temperature = 6000;
         if( ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_DNGSEQ ) == 0 ) break;
+        int fittedTemperature = 6000;
+        int fittedTint = 0;
+        // Prefer the exact immutable open-time AsShotNeutral fit from the opened DNG sequence
+        // so reopen WB matches per-frame delta anchoring without 1/1024 WBAL truncation drift.
+        if( mlvObject->dng_sequence != nullptr )
+        {
+            if( getMlvDngOpenTimeWbAnchor( mlvObject, &fittedTemperature, &fittedTint ) )
+            {
+                *temperature = fittedTemperature;
+                *tint = fittedTint;
+            }
+            break;
+        }
         const double neutral[3] = {
             static_cast<double>( getMlvWbRgain( mlvObject ) ) / 1024.0,
             static_cast<double>( getMlvWbGgain( mlvObject ) ) / 1024.0,
             static_cast<double>( getMlvWbBgain( mlvObject ) ) / 1024.0
         };
-        int fittedTemperature = 6000;
-        int fittedTint = 0;
         if( processingWhiteBalanceControlsForAsShotNeutral( neutral, &fittedTemperature, &fittedTint ) )
         {
             *temperature = fittedTemperature;
@@ -1652,11 +1663,65 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // in it.
     QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
     if( headlessSafetyFallback )
+    {
         filmGradeLogTail.clear();
+        receipt->setLookAssistKeyframes( QString() );
+    }
 
     processingSetWhiteBalance( processingObject, finalTemperature, finalTint / 10.0 );
     resetMlvCache( mlvObject );
     resetMlvCachedFrame( mlvObject );
+
+    if( !headlessSafetyFallback && receipt->lookAssistDynamic() )
+    {
+        LookAssistKeyframeCurve existingCurve;
+        if( LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
+            && !existingCurve.isEmpty() )
+        {
+            // Preserve user-saved / manually-trimmed dynamic curve verbatim (canonical form).
+            receipt->setLookAssistKeyframes( existingCurve.serialize() );
+            BatchLogger::out( QStringLiteral(
+                "[BATCH] LOOK_ASSIST dynamic_curve source=saved keyframes=%1 dynamic=%2\n" )
+                .arg( static_cast<int>( existingCurve.keyframes.size() ) )
+                .arg( existingCurve.isDynamic() ? QStringLiteral("true") : QStringLiteral("false") ) );
+        }
+        else
+        {
+            const int cutIn0 = qBound( 0,
+                                       receipt->cutIn() > 0 ? static_cast<int>( receipt->cutIn() - 1 ) : 0,
+                                       totalFrames - 1 );
+            const int cutOut0 = qBound( cutIn0,
+                                        ( receipt->cutOut() == 0 || receipt->cutOut() > static_cast<uint32_t>( totalFrames ) )
+                                            ? ( totalFrames - 1 )
+                                            : static_cast<int>( receipt->cutOut() - 1 ),
+                                        totalFrames - 1 );
+            LookAssistKeyframe anchorKeyframe;
+            anchorKeyframe.frameIndex = frameIndex;
+            anchorKeyframe.exposure = receipt->exposure();
+            anchorKeyframe.temperature = finalTemperature;
+            anchorKeyframe.tint = finalTint;
+            const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
+            LookAssistKeyframeCurve dynamicCurve;
+            if( sampleDynamicLookAssistCurve( mlvObject,
+                                              processingObject,
+                                              cutIn0,
+                                              cutOut0,
+                                              anchorKeyframe,
+                                              wbBounds,
+                                              colorDownscaleFactor,
+                                              1,
+                                              LookAssistDynamicConfig(),
+                                              &dynamicCurve )
+                && !dynamicCurve.isEmpty() )
+            {
+                receipt->setLookAssistKeyframes( dynamicCurve.serialize() );
+                BatchLogger::out( QStringLiteral(
+                    "[BATCH] LOOK_ASSIST dynamic_curve source=sampled keyframes=%1 dynamic=%2\n" )
+                    .arg( static_cast<int>( dynamicCurve.keyframes.size() ) )
+                    .arg( dynamicCurve.isDynamic() ? QStringLiteral("true") : QStringLiteral("false") ) );
+            }
+        }
+    }
 
     const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =
         ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;
@@ -1704,6 +1769,221 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( lookAssistDecisionLogFields( stats, decisionTrace ) )
         .arg( lookAssistFlavorName( flavor ) ) );
 
+    return true;
+}
+
+bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
+                                                  const processingObject_t *baseProcessing,
+                                                  int cutIn0,
+                                                  int cutOut0,
+                                                  const lookassist::LookAssistKeyframe &anchorKeyframe,
+                                                  const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
+                                                  int downscaleFactor,
+                                                  int cpuCores,
+                                                  const lookassist::LookAssistDynamicConfig &cfg,
+                                                  lookassist::LookAssistKeyframeCurve *outCurve,
+                                                  const std::function<bool()> &isCancelled)
+{
+    if( !mlvObject || !baseProcessing || !outCurve ) return false;
+    outCurve->keyframes.clear();
+
+    const int totalFrames = static_cast<int>( getMlvFrames( mlvObject ) );
+    if( totalFrames <= 0 ) return false;
+    const int clampedCutIn = qBound( 0, cutIn0, totalFrames - 1 );
+    const int clampedCutOut = qBound( clampedCutIn, cutOut0, totalFrames - 1 );
+
+    const int rawW = mlvObject->RAWI.xRes;
+    const int rawH = mlvObject->RAWI.yRes;
+    if( rawW <= 0 || rawH <= 0 ) return false;
+
+    int ds = downscaleFactor;
+    if( ds <= 0 )
+    {
+        if( rawW > 4000 || rawH > 2500 ) ds = 12;
+        else if( rawW > 2800 || rawH > 1900 ) ds = 10;
+        else if( rawW > 1800 || rawH > 1200 ) ds = 8;
+        else ds = 6;
+    }
+    const int width = rawW / ds;
+    const int height = rawH / ds;
+    if( width <= 0 || height <= 0 ) return false;
+
+    const std::vector<int> sampleFrames =
+        lookAssistDynamicSampleFrames( clampedCutIn, clampedCutOut, getMlvFramerate( mlvObject ), cfg );
+    if( sampleFrames.empty() ) return false;
+    if( sampleFrames.size() == 1 )
+    {
+        std::vector<LookAssistDynamicSample> single( 1 );
+        single[0].frameIndex = anchorKeyframe.frameIndex;
+        single[0].valid = true;
+        single[0].exposure = anchorKeyframe.exposure;
+        single[0].temperature = anchorKeyframe.temperature;
+        single[0].tint = anchorKeyframe.tint;
+        *outCurve = buildLookAssistKeyframeCurve( single, anchorKeyframe, wbBounds, cfg );
+        return !outCurve->isEmpty();
+    }
+
+    processingObject_t *clone = processingCloneForAnalysis( baseProcessing );
+    if( !clone ) return false;
+
+    mlv_processed_thumbnail_settings_t settings;
+    memset( &settings, 0, sizeof( settings ) );
+    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SIMPLE_CONTRAST
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SHADOWS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_HIGHLIGHTS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE
+                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+    settings.exposure_stops = receipt_grade::exposureStops( anchorKeyframe.exposure );
+    settings.white_balance_kelvin = anchorKeyframe.temperature;
+    settings.white_balance_tint = receipt_grade::tint( anchorKeyframe.tint );
+
+    std::vector<unsigned char> thumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
+    const int cores = qMax( 1, cpuCores );
+    const bool rotated180 = ( baseProcessing->transformation == TR_ROT180 );
+    const int prevReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+
+    // Render anchor frame once to establish the target midtone luminance.
+    const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
+    double anchorTargetMedian = 96.0;
+    if( get_area_average_downscale_thumnail_with_processing_cachefree(
+            mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
+    {
+        const LookAssistStats anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        if( anchorStats.median >= 8.0 )
+            anchorTargetMedian = anchorStats.median;
+    }
+
+    std::vector<LookAssistDynamicSample> samples;
+    samples.reserve( sampleFrames.size() );
+    bool cancelled = false;
+
+    for( const int frame : sampleFrames )
+    {
+        if( isCancelled && isCancelled() )
+        {
+            cancelled = true;
+            break;
+        }
+
+        LookAssistDynamicSample sample;
+        sample.frameIndex = frame;
+        sample.exposure = anchorKeyframe.exposure;
+        sample.temperature = anchorKeyframe.temperature;
+        sample.tint = anchorKeyframe.tint;
+
+        if( frame == anchorFrame )
+        {
+            sample.valid = true;
+            samples.push_back( sample );
+            continue;
+        }
+
+        if( !get_area_average_downscale_thumnail_with_processing_cachefree(
+                mlvObject, frame, ds, cores, clone, &settings, thumb.data() ) )
+        {
+            continue;
+        }
+
+        const LookAssistStats sStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        if( sStats.median <= 0.0 )
+        {
+            continue;
+        }
+
+        // Highlight-protected exposure delta toward anchorTargetMedian.
+        int dExp = lookAssistExposureForTarget( sStats.median, anchorTargetMedian, 0 );
+        if( dExp > 0 )
+        {
+            if( sStats.p99 >= 242.0 || sStats.aboveVideoWhite > 0.02 )
+            {
+                dExp = 0;
+            }
+            else
+            {
+                const int maxLiftP95 = ( sStats.p95 >= 1.0 )
+                    ? lookAssistExposureForTarget( sStats.p95, 235.0, dExp )
+                    : dExp;
+                const int maxLiftP99 = ( sStats.p99 >= 1.0 )
+                    ? lookAssistExposureForTarget( sStats.p99, 246.0, dExp )
+                    : dExp;
+                dExp = qMin( dExp, qMax( 0, qMin( maxLiftP95, maxLiftP99 ) ) );
+            }
+        }
+        sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
+
+        // Neutral WB patch (preferred) or neutral-balance residual fallback via shared LookAssistAnalysis helper.
+        const LookAssistAutoWhiteBalancePatch patch =
+            findLookAssistAutoWhiteBalancePatch( thumb.data(), width, height, ds, rawW, rawH );
+        bool hasPatchSolve = false;
+        int solvedTemp = anchorKeyframe.temperature;
+        int solvedTint = anchorKeyframe.tint;
+        if( patch.valid )
+        {
+            int solveX = patch.rawX;
+            int solveY = patch.rawY;
+            lookAssistMapPatchToRawSolveCoords( patch.rawX, patch.rawY, rawW, rawH, rotated180, &solveX, &solveY, ds );
+            findMlvWhiteBalanceIsolated( mlvObject,
+                                         static_cast<uint64_t>( frame ),
+                                         solveX,
+                                         solveY,
+                                         &solvedTemp,
+                                         &solvedTint,
+                                         0 );
+            hasPatchSolve = true;
+        }
+        lookAssistResolveDynamicSampleWhiteBalance(
+            sStats,
+            patch,
+            hasPatchSolve,
+            solvedTemp,
+            solvedTint,
+            anchorKeyframe,
+            wbBounds,
+            &sample.temperature,
+            &sample.tint );
+
+        sample.valid = true;
+        samples.push_back( sample );
+    }
+
+    llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
+    processingFreeClone( clone );
+
+    if( cancelled ) return false;
+
+    *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
+    return !outCurve->isEmpty();
+}
+
+bool ReceiptApplier::applyDynamicLookAssistForFrame(const lookassist::LookAssistKeyframeCurve &curve,
+                                                    processingObject_t *processingObject,
+                                                    int frameIndex,
+                                                    DynamicLookAssistFrameState *state)
+{
+    if( curve.isEmpty() || !processingObject ) return false;
+
+    const LookAssistKeyframe kf = curve.evaluate( frameIndex );
+    if( state
+     && state->initialized
+     && state->lastExposure == kf.exposure
+     && state->lastTemperature == kf.temperature
+     && state->lastTint == kf.tint )
+    {
+        return false;
+    }
+
+    processingSetExposureStops( processingObject, receipt_grade::exposureStops( kf.exposure ) );
+    processingSetWhiteBalance( processingObject, kf.temperature, receipt_grade::tint( kf.tint ) );
+
+    if( state )
+    {
+        state->initialized = true;
+        state->lastExposure = kf.exposure;
+        state->lastTemperature = kf.temperature;
+        state->lastTint = kf.tint;
+    }
     return true;
 }
 
@@ -1877,4 +2157,23 @@ void ReceiptApplier::printFingerprint(mlvObject_t *mlvObject,
         .arg( getMlvBlackLevel( mlvObject ) )
         .arg( getMlvWhiteLevel( mlvObject ) )
     );
+}
+
+bool ReceiptApplier::resolveBatchDynamicLookAssistCurve(bool lookAssistApplied,
+                                                        ReceiptSettings *receipt,
+                                                        lookassist::LookAssistKeyframeCurve *outCurve)
+{
+    if( outCurve ) outCurve->keyframes.clear();
+    if( !lookAssistApplied || !receipt || !receipt->lookAssistEnabled() || !receipt->lookAssistDynamic() )
+        return false;
+
+    lookassist::LookAssistKeyframeCurve parsed;
+    if( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &parsed )
+     || !parsed.isDynamic() )
+    {
+        return false;
+    }
+
+    if( outCurve ) *outCurve = std::move( parsed );
+    return true;
 }

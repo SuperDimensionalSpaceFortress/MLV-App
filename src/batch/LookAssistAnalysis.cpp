@@ -7,6 +7,7 @@
 
 #include "LookAssistAnalysis.h"
 
+#include <QCryptographicHash>
 #include <QtGlobal>
 #include <algorithm>
 #include <cmath>
@@ -5049,6 +5050,667 @@ bool lookAssistPictureDumpStateLabelValid( const QString &label )
         if( !ok ) return false;
     }
     return true;
+}
+
+namespace
+{
+
+double kelvinToMired( double kelvin )
+{
+    const double clampedK = qBound( static_cast<double>( kLookAssistTemperatureMin ),
+                                    kelvin,
+                                    static_cast<double>( kLookAssistTemperatureMax ) );
+    return 1000000.0 / clampedK;
+}
+
+int miredToQuantizedKelvin( double mired )
+{
+    const double minMired = 1000000.0 / static_cast<double>( kLookAssistTemperatureMax );
+    const double maxMired = 1000000.0 / static_cast<double>( kLookAssistTemperatureMin );
+    const double clampedM = qBound( minMired, mired, maxMired );
+    const double kelvin = 1000000.0 / clampedM;
+    const int quantized = static_cast<int>( std::llround( kelvin / 10.0 ) * 10 );
+    return qBound( kLookAssistTemperatureMin, quantized, kLookAssistTemperatureMax );
+}
+
+double medianOf3( double a, double b, double c )
+{
+    if( a > b ) std::swap( a, b );
+    if( b > c ) std::swap( b, c );
+    if( a > b ) std::swap( a, b );
+    return b;
+}
+
+double evalFritschCarlson( const std::vector<double> &xs,
+                           const std::vector<double> &ys,
+                           size_t seg,
+                           double x )
+{
+    const size_t n = xs.size();
+    if( n == 0 ) return 0.0;
+    if( n == 1 ) return ys[0];
+    if( seg >= n - 1 ) return ys[n - 1];
+
+    const size_t segCount = n - 1;
+    std::vector<double> h( segCount, 1.0 );
+    std::vector<double> d( segCount, 0.0 );
+    for( size_t k = 0; k < segCount; ++k )
+    {
+        h[k] = xs[k + 1] - xs[k];
+        if( h[k] <= 0.0 ) h[k] = 1.0;
+        d[k] = ( ys[k + 1] - ys[k] ) / h[k];
+    }
+
+    std::vector<double> m( n, 0.0 );
+    m[0] = d[0];
+    m[n - 1] = d[segCount - 1];
+    for( size_t k = 1; k + 1 < n; ++k )
+    {
+        if( d[k - 1] * d[k] <= 0.0 )
+        {
+            m[k] = 0.0;
+        }
+        else
+        {
+            const double w1 = 2.0 * h[k] + h[k - 1];
+            const double w2 = h[k] + 2.0 * h[k - 1];
+            m[k] = ( w1 + w2 ) / ( w1 / d[k - 1] + w2 / d[k] );
+        }
+    }
+
+    // Fritsch-Carlson monotonicity circle condition: alpha^2 + beta^2 <= 9
+    for( size_t k = 0; k < segCount; ++k )
+    {
+        if( std::fabs( d[k] ) < 1e-12 )
+        {
+            m[k] = 0.0;
+            m[k + 1] = 0.0;
+        }
+        else
+        {
+            const double alpha = m[k] / d[k];
+            const double beta = m[k + 1] / d[k];
+            const double normSq = alpha * alpha + beta * beta;
+            if( normSq > 9.0 )
+            {
+                const double tau = 3.0 / std::sqrt( normSq );
+                m[k] = tau * alpha * d[k];
+                m[k + 1] = tau * beta * d[k];
+            }
+        }
+    }
+
+    const double hi = h[seg];
+    const double t = qBound( 0.0, ( x - xs[seg] ) / hi, 1.0 );
+    const double t2 = t * t;
+    const double t3 = t2 * t;
+    const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    const double h10 = t3 - 2.0 * t2 + t;
+    const double h01 = -2.0 * t3 + 3.0 * t2;
+    const double h11 = t3 - t2;
+    return h00 * ys[seg] + h10 * hi * m[seg] + h01 * ys[seg + 1] + h11 * hi * m[seg + 1];
+}
+
+LookAssistKeyframe clampAndQuantizeKeyframe( const LookAssistKeyframe &kf,
+                                             const LookAssistWhiteBalanceBounds *wbBounds = nullptr )
+{
+    LookAssistKeyframe out;
+    out.frameIndex = qMax( 0, kf.frameIndex );
+    out.exposure = qBound( kLookAssistExposureMin, kf.exposure, kLookAssistExposureMax );
+    int temp = qBound( kLookAssistTemperatureMin,
+                       static_cast<int>( std::llround( kf.temperature / 10.0 ) * 10 ),
+                       kLookAssistTemperatureMax );
+    int tint = qBound( kLookAssistTintMin, kf.tint, kLookAssistTintMax );
+    if( wbBounds )
+    {
+        lookAssistClampWhiteBalance( *wbBounds, &temp, &tint );
+        temp = qBound( qMax( kLookAssistTemperatureMin, wbBounds->minTemperature ),
+                       static_cast<int>( std::llround( temp / 10.0 ) * 10 ),
+                       qMin( kLookAssistTemperatureMax, wbBounds->maxTemperature ) );
+        tint = qBound( qMax( kLookAssistTintMin, wbBounds->minTint ),
+                       tint,
+                       qMin( kLookAssistTintMax, wbBounds->maxTint ) );
+    }
+    out.temperature = temp;
+    out.tint = tint;
+    return out;
+}
+
+} // namespace
+
+LookAssistKeyframe LookAssistKeyframeCurve::evaluate( int frameIndex ) const
+{
+    LookAssistKeyframe result;
+    result.frameIndex = frameIndex;
+    if( keyframes.empty() )
+    {
+        return result;
+    }
+    if( keyframes.size() == 1 || frameIndex <= keyframes.front().frameIndex )
+    {
+        result = clampAndQuantizeKeyframe( keyframes.front() );
+        result.frameIndex = frameIndex;
+        return result;
+    }
+    if( frameIndex >= keyframes.back().frameIndex )
+    {
+        result = clampAndQuantizeKeyframe( keyframes.back() );
+        result.frameIndex = frameIndex;
+        return result;
+    }
+
+    auto upper = std::upper_bound(
+        keyframes.begin(),
+        keyframes.end(),
+        frameIndex,
+        []( int f, const LookAssistKeyframe &kf ) { return f < kf.frameIndex; } );
+    size_t seg = ( upper == keyframes.begin() )
+        ? 0
+        : static_cast<size_t>( std::distance( keyframes.begin(), upper ) - 1 );
+    if( seg + 1 >= keyframes.size() ) seg = keyframes.size() - 2;
+
+    if( keyframes[seg].frameIndex == frameIndex )
+    {
+        result = clampAndQuantizeKeyframe( keyframes[seg] );
+        result.frameIndex = frameIndex;
+        return result;
+    }
+
+    const size_t n = keyframes.size();
+    std::vector<double> xs( n );
+    std::vector<double> exps( n );
+    std::vector<double> mireds( n );
+    std::vector<double> tints( n );
+    for( size_t i = 0; i < n; ++i )
+    {
+        xs[i] = static_cast<double>( keyframes[i].frameIndex );
+        exps[i] = static_cast<double>( qBound( kLookAssistExposureMin, keyframes[i].exposure, kLookAssistExposureMax ) );
+        mireds[i] = kelvinToMired( static_cast<double>( keyframes[i].temperature ) );
+        tints[i] = static_cast<double>( qBound( kLookAssistTintMin, keyframes[i].tint, kLookAssistTintMax ) );
+    }
+
+    const double x = static_cast<double>( frameIndex );
+    const double expVal = evalFritschCarlson( xs, exps, seg, x );
+    const double miredVal = evalFritschCarlson( xs, mireds, seg, x );
+    const double tintVal = evalFritschCarlson( xs, tints, seg, x );
+
+    result.frameIndex = frameIndex;
+    result.exposure = qBound( kLookAssistExposureMin,
+                              static_cast<int>( std::llround( expVal ) ),
+                              kLookAssistExposureMax );
+    result.temperature = miredToQuantizedKelvin( miredVal );
+    result.tint = qBound( kLookAssistTintMin,
+                          static_cast<int>( std::llround( tintVal ) ),
+                          kLookAssistTintMax );
+    return result;
+}
+
+void LookAssistKeyframeCurve::applyManualOffset( int dExp, int dTemp, int dTint )
+{
+    for( LookAssistKeyframe &kf : keyframes )
+    {
+        kf.exposure = qBound( kLookAssistExposureMin, kf.exposure + dExp, kLookAssistExposureMax );
+        kf.temperature = qBound( kLookAssistTemperatureMin, kf.temperature + dTemp, kLookAssistTemperatureMax );
+        kf.tint = qBound( kLookAssistTintMin, kf.tint + dTint, kLookAssistTintMax );
+    }
+}
+
+QString LookAssistKeyframeCurve::serialize() const
+{
+    if( keyframes.empty() ) return QString();
+    const size_t count = std::min( keyframes.size(), static_cast<size_t>( kLookAssistDynamicMaxSerializedKeyframes ) );
+    QStringList parts;
+    parts.reserve( static_cast<int>( count ) );
+    for( size_t i = 0; i < count; ++i )
+    {
+        const LookAssistKeyframe &kf = keyframes[i];
+        const int f = qMax( 0, kf.frameIndex );
+        const int e = qBound( kLookAssistExposureMin, kf.exposure, kLookAssistExposureMax );
+        const int t = qBound( kLookAssistTemperatureMin, kf.temperature, kLookAssistTemperatureMax );
+        const int ti = qBound( kLookAssistTintMin, kf.tint, kLookAssistTintMax );
+        parts.append( QStringLiteral("%1:%2:%3:%4").arg( f ).arg( e ).arg( t ).arg( ti ) );
+    }
+    return parts.join( QLatin1Char(';') );
+}
+
+bool LookAssistKeyframeCurve::parse( const QString &text, LookAssistKeyframeCurve *out )
+{
+    if( !out ) return false;
+    out->keyframes.clear();
+
+    const QString trimmed = text.trimmed();
+    if( trimmed.isEmpty() ) return false;
+
+    const QStringList entries = trimmed.split( QLatin1Char(';') );
+    if( entries.isEmpty() || entries.size() > kLookAssistDynamicMaxSerializedKeyframes )
+        return false;
+
+    std::vector<LookAssistKeyframe> parsed;
+    parsed.reserve( static_cast<size_t>( entries.size() ) );
+    int lastFrame = -1;
+
+    for( const QString &entry : entries )
+    {
+        if( entry.isEmpty() ) return false;
+        const QStringList fields = entry.split( QLatin1Char(':') );
+        if( fields.size() != 4 ) return false;
+
+        bool okF = false, okE = false, okT = false, okTi = false;
+        const int f = fields[0].toInt( &okF );
+        const int e = fields[1].toInt( &okE );
+        const int t = fields[2].toInt( &okT );
+        const int ti = fields[3].toInt( &okTi );
+        if( !okF || !okE || !okT || !okTi ) return false;
+
+        // Reject whitespace padding or non-canonical tokens inside fields.
+        if( fields[0] != QString::number( f )
+         || fields[1] != QString::number( e )
+         || fields[2] != QString::number( t )
+         || fields[3] != QString::number( ti ) )
+        {
+            return false;
+        }
+
+        if( f < 0 || f <= lastFrame ) return false;
+        if( e < kLookAssistExposureMin || e > kLookAssistExposureMax ) return false;
+        if( t < kLookAssistTemperatureMin || t > kLookAssistTemperatureMax ) return false;
+        if( ti < kLookAssistTintMin || ti > kLookAssistTintMax ) return false;
+
+        LookAssistKeyframe kf;
+        kf.frameIndex = f;
+        kf.exposure = e;
+        kf.temperature = t;
+        kf.tint = ti;
+        parsed.push_back( kf );
+        lastFrame = f;
+    }
+
+    out->keyframes.swap( parsed );
+    return !out->keyframes.empty();
+}
+
+std::vector<int> lookAssistDynamicSampleFrames(
+    int cutIn0,
+    int cutOut0,
+    double fps,
+    const LookAssistDynamicConfig &cfg )
+{
+    std::vector<int> frames;
+    const int start = qMax( 0, cutIn0 );
+    if( cutOut0 < start ) return frames;
+    if( cutOut0 == start )
+    {
+        frames.push_back( start );
+        return frames;
+    }
+
+    const double safeFps = ( std::isfinite( fps ) && fps > 0.0 ) ? fps : 24.0;
+    const double intervalSec = ( std::isfinite( cfg.sampleIntervalSeconds ) && cfg.sampleIntervalSeconds > 0.05 )
+                             ? cfg.sampleIntervalSeconds
+                             : 1.25;
+    const int maxCount = qBound( 2, cfg.maxKeyframes, kLookAssistDynamicMaxSerializedKeyframes );
+    const int step = qMax( 1, static_cast<int>( std::llround( safeFps * intervalSec ) ) );
+    const int64_t step64 = static_cast<int64_t>( step );
+    const int64_t span64 = static_cast<int64_t>( cutOut0 ) - static_cast<int64_t>( start );
+
+    // Determine whether natural stepping stays within maxCount (including the cutOut0 endpoint).
+    const int64_t naturalCount = ( span64 / step64 ) + 1 + ( ( span64 % step64 ) != 0 ? 1 : 0 );
+    if( naturalCount <= static_cast<int64_t>( maxCount ) )
+    {
+        frames.reserve( static_cast<size_t>( naturalCount ) );
+        for( int64_t f = static_cast<int64_t>( start ); f < static_cast<int64_t>( cutOut0 ); f += step64 )
+        {
+            frames.push_back( static_cast<int>( f ) );
+        }
+        if( frames.empty() || frames.back() != cutOut0 )
+        {
+            frames.push_back( cutOut0 );
+        }
+        return frames;
+    }
+
+    frames.reserve( static_cast<size_t>( maxCount ) );
+    for( int i = 0; i < maxCount; ++i )
+    {
+        const double frac = static_cast<double>( i ) / static_cast<double>( maxCount - 1 );
+        const int64_t offset64 = std::llround( frac * static_cast<double>( span64 ) );
+        const int f = static_cast<int>( qBound<int64_t>(
+            static_cast<int64_t>( start ),
+            static_cast<int64_t>( start ) + offset64,
+            static_cast<int64_t>( cutOut0 ) ) );
+        if( frames.empty() || f > frames.back() )
+        {
+            frames.push_back( f );
+        }
+    }
+    if( frames.back() != cutOut0 )
+    {
+        if( static_cast<int>( frames.size() ) >= maxCount )
+            frames.back() = cutOut0;
+        else
+            frames.push_back( cutOut0 );
+    }
+    return frames;
+}
+
+LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
+    const std::vector<LookAssistDynamicSample> &rawSamples,
+    const LookAssistKeyframe &anchorKeyframe,
+    const LookAssistWhiteBalanceBounds &wbBounds,
+    const LookAssistDynamicConfig &cfg )
+{
+    LookAssistKeyframeCurve curve;
+    const LookAssistKeyframe clampedAnchor = clampAndQuantizeKeyframe( anchorKeyframe, &wbBounds );
+
+    std::vector<LookAssistDynamicSample> validSamples;
+    validSamples.reserve( rawSamples.size() );
+    for( const LookAssistDynamicSample &s : rawSamples )
+    {
+        if( s.valid && s.frameIndex >= 0 )
+            validSamples.push_back( s );
+    }
+    if( validSamples.empty() )
+    {
+        curve.keyframes.push_back( clampedAnchor );
+        return curve;
+    }
+
+    // 1. Sort & deduplicate by frameIndex (stable: first sample wins per frame).
+    std::stable_sort( validSamples.begin(), validSamples.end(),
+                      []( const LookAssistDynamicSample &a, const LookAssistDynamicSample &b ) {
+                          return a.frameIndex < b.frameIndex;
+                      } );
+    std::vector<LookAssistDynamicSample> dedup;
+    dedup.reserve( validSamples.size() );
+    for( const LookAssistDynamicSample &s : validSamples )
+    {
+        if( dedup.empty() || s.frameIndex > dedup.back().frameIndex )
+            dedup.push_back( s );
+    }
+
+    if( dedup.size() <= 1 )
+    {
+        curve.keyframes.push_back( clampedAnchor );
+        return curve;
+    }
+
+    // 2. Clamp to slider bounds + wbBounds + excursion caps around anchor in (exposure, mired, tint).
+    struct WorkPoint
+    {
+        int frameIndex = 0;
+        double exp = 0.0;
+        double mired = 0.0;
+        double tint = 0.0;
+    };
+
+    const double anchorExp = static_cast<double>( clampedAnchor.exposure );
+    const double anchorMired = kelvinToMired( static_cast<double>( clampedAnchor.temperature ) );
+    const double anchorTint = static_cast<double>( clampedAnchor.tint );
+
+    const int minTempBound = qMax( kLookAssistTemperatureMin, wbBounds.minTemperature );
+    const int maxTempBound = qMin( kLookAssistTemperatureMax, wbBounds.maxTemperature );
+    const double minMiredBound = kelvinToMired( static_cast<double>( maxTempBound ) );
+    const double maxMiredBound = kelvinToMired( static_cast<double>( minTempBound ) );
+    const int minTintBound = qMax( kLookAssistTintMin, wbBounds.minTint );
+    const int maxTintBound = qMin( kLookAssistTintMax, wbBounds.maxTint );
+
+    const double maxExpExc = static_cast<double>( qMax( 0, cfg.maxExposureExcursion ) );
+    const double maxMiredExc = std::isfinite( cfg.maxMiredExcursion ) ? qMax( 0.0, cfg.maxMiredExcursion ) : 120.0;
+    const double maxTintExc = static_cast<double>( qMax( 0, cfg.maxTintExcursion ) );
+
+    auto clampWorkPoint = [&]( WorkPoint p ) -> WorkPoint
+    {
+        p.exp = qBound( anchorExp - maxExpExc, p.exp, anchorExp + maxExpExc );
+        p.exp = qBound( static_cast<double>( kLookAssistExposureMin ), p.exp, static_cast<double>( kLookAssistExposureMax ) );
+
+        p.mired = qBound( anchorMired - maxMiredExc, p.mired, anchorMired + maxMiredExc );
+        p.mired = qBound( minMiredBound, p.mired, maxMiredBound );
+
+        p.tint = qBound( anchorTint - maxTintExc, p.tint, anchorTint + maxTintExc );
+        p.tint = qBound( static_cast<double>( minTintBound ), p.tint, static_cast<double>( maxTintBound ) );
+        return p;
+    };
+
+    const size_t n = dedup.size();
+    std::vector<WorkPoint> clamped( n );
+    for( size_t i = 0; i < n; ++i )
+    {
+        WorkPoint p;
+        p.frameIndex = dedup[i].frameIndex;
+        p.exp = static_cast<double>( dedup[i].exposure );
+        p.mired = kelvinToMired( static_cast<double>( dedup[i].temperature ) );
+        p.tint = static_cast<double>( dedup[i].tint );
+        clamped[i] = clampWorkPoint( p );
+    }
+
+    // 3. 3-tap median spike filter on interior points in (exposure, mired, tint) space.
+    std::vector<WorkPoint> med = clamped;
+    for( size_t i = 1; i + 1 < n; ++i )
+    {
+        med[i].exp = medianOf3( clamped[i - 1].exp, clamped[i].exp, clamped[i + 1].exp );
+        med[i].mired = medianOf3( clamped[i - 1].mired, clamped[i].mired, clamped[i + 1].mired );
+        med[i].tint = medianOf3( clamped[i - 1].tint, clamped[i].tint, clamped[i + 1].tint );
+    }
+
+    // 4. Bidirectional zero-phase EMA (s[0] = anchor).
+    const double alpha = ( std::isfinite( cfg.emaAlpha ) ) ? qBound( 0.01, cfg.emaAlpha, 1.0 ) : 0.35;
+    std::vector<WorkPoint> fwd( n );
+    fwd[0].frameIndex = med[0].frameIndex;
+    fwd[0].exp = anchorExp;
+    fwd[0].mired = anchorMired;
+    fwd[0].tint = anchorTint;
+    for( size_t i = 1; i < n; ++i )
+    {
+        fwd[i].frameIndex = med[i].frameIndex;
+        fwd[i].exp = alpha * med[i].exp + ( 1.0 - alpha ) * fwd[i - 1].exp;
+        fwd[i].mired = alpha * med[i].mired + ( 1.0 - alpha ) * fwd[i - 1].mired;
+        fwd[i].tint = alpha * med[i].tint + ( 1.0 - alpha ) * fwd[i - 1].tint;
+    }
+
+    std::vector<WorkPoint> smooth( n );
+    smooth[n - 1] = clampWorkPoint( fwd[n - 1] );
+    for( size_t i = n - 1; i-- > 0; )
+    {
+        WorkPoint p;
+        p.frameIndex = fwd[i].frameIndex;
+        p.exp = alpha * fwd[i].exp + ( 1.0 - alpha ) * smooth[i + 1].exp;
+        p.mired = alpha * fwd[i].mired + ( 1.0 - alpha ) * smooth[i + 1].mired;
+        p.tint = alpha * fwd[i].tint + ( 1.0 - alpha ) * smooth[i + 1].tint;
+        smooth[i] = clampWorkPoint( p );
+    }
+
+    // 5. Per-channel hysteresis deadband + plateau-end knot emission + constant-lighting collapse.
+    const double expDeadband = static_cast<double>( qMax( 0, cfg.exposureDeadbandUnits ) );
+    const double miredDeadband = std::isfinite( cfg.miredDeadband ) ? qMax( 0.0, cfg.miredDeadband ) : 8.0;
+    const double tintDeadband = static_cast<double>( qMax( 0, cfg.tintDeadbandUnits ) );
+
+    std::vector<WorkPoint> emitted;
+    emitted.reserve( n );
+    emitted.push_back( smooth[0] );
+    WorkPoint lastEmit = smooth[0];
+    size_t lastEmitIdx = 0;
+    size_t plateauLastIdx = 0;
+
+    for( size_t i = 1; i < n; ++i )
+    {
+        const bool moved = ( std::fabs( smooth[i].exp - lastEmit.exp ) >= expDeadband )
+                        || ( std::fabs( smooth[i].mired - lastEmit.mired ) >= miredDeadband )
+                        || ( std::fabs( smooth[i].tint - lastEmit.tint ) >= tintDeadband );
+        if( !moved )
+        {
+            plateauLastIdx = i;
+            continue;
+        }
+        if( plateauLastIdx > lastEmitIdx )
+        {
+            WorkPoint plateauKnot = lastEmit;
+            plateauKnot.frameIndex = smooth[plateauLastIdx].frameIndex;
+            emitted.push_back( plateauKnot );
+        }
+        emitted.push_back( smooth[i] );
+        lastEmit = smooth[i];
+        lastEmitIdx = i;
+        plateauLastIdx = i;
+    }
+
+    // Constant-lighting collapse: no sample crossed deadband -> collapse to 1 anchor keyframe.
+    if( emitted.size() <= 1 )
+    {
+        curve.keyframes.push_back( clampedAnchor );
+        return curve;
+    }
+
+    // Hold final plateau through the last sampled frame.
+    if( emitted.back().frameIndex < smooth.back().frameIndex )
+    {
+        WorkPoint tailKnot = lastEmit;
+        tailKnot.frameIndex = smooth.back().frameIndex;
+        emitted.push_back( tailKnot );
+    }
+
+    // Respect maxKeyframes cap (preserve first and last knots).
+    const size_t maxCap = static_cast<size_t>( qBound( 2, cfg.maxKeyframes, kLookAssistDynamicMaxSerializedKeyframes ) );
+    if( emitted.size() > maxCap )
+    {
+        std::vector<WorkPoint> thinned;
+        thinned.reserve( maxCap );
+        for( size_t i = 0; i < maxCap; ++i )
+        {
+            const size_t idx = ( i == maxCap - 1 )
+                ? ( emitted.size() - 1 )
+                : static_cast<size_t>( std::llround(
+                    static_cast<double>( i ) * static_cast<double>( emitted.size() - 1 )
+                    / static_cast<double>( maxCap - 1 ) ) );
+            if( thinned.empty() || emitted[idx].frameIndex > thinned.back().frameIndex )
+                thinned.push_back( emitted[idx] );
+        }
+        emitted.swap( thinned );
+    }
+
+    curve.keyframes.reserve( emitted.size() );
+    for( const WorkPoint &p : emitted )
+    {
+        LookAssistKeyframe kf;
+        kf.frameIndex = p.frameIndex;
+        kf.exposure = static_cast<int>( std::llround( p.exp ) );
+        kf.temperature = miredToQuantizedKelvin( p.mired );
+        kf.tint = static_cast<int>( std::llround( p.tint ) );
+        kf = clampAndQuantizeKeyframe( kf, &wbBounds );
+        if( curve.keyframes.empty() || kf.frameIndex > curve.keyframes.back().frameIndex )
+        {
+            curve.keyframes.push_back( kf );
+        }
+    }
+
+    // If quantization collapsed all knots to identical values, collapse to 1 keyframe.
+    if( curve.keyframes.size() >= 2 )
+    {
+        const LookAssistKeyframe &first = curve.keyframes.front();
+        bool allSame = true;
+        for( size_t i = 1; i < curve.keyframes.size(); ++i )
+        {
+            if( curve.keyframes[i].exposure != first.exposure
+             || curve.keyframes[i].temperature != first.temperature
+             || curve.keyframes[i].tint != first.tint )
+            {
+                allSame = false;
+                break;
+            }
+        }
+        if( allSame )
+        {
+            curve.keyframes.clear();
+            curve.keyframes.push_back( clampedAnchor );
+        }
+    }
+
+    return curve;
+}
+
+void lookAssistResolveDynamicSampleWhiteBalance(
+    const LookAssistStats &sampleStats,
+    const LookAssistAutoWhiteBalancePatch &patch,
+    bool hasPatchSolve,
+    int solvedTemperature,
+    int solvedTint,
+    const LookAssistKeyframe &anchorKeyframe,
+    const LookAssistWhiteBalanceBounds &wbBounds,
+    int *outTemperature,
+    int *outTint )
+{
+    int temp = anchorKeyframe.temperature;
+    int tint = anchorKeyframe.tint;
+    bool wbSolved = false;
+    if( hasPatchSolve && patch.valid )
+    {
+        const int clampedSolvedTemp = qBound( kLookAssistTemperatureMin, solvedTemperature, kLookAssistTemperatureMax );
+        const int clampedSolvedTint = qBound( kLookAssistTintMin, solvedTint, kLookAssistTintMax );
+        if( lookAssistAutoWhiteBalanceSolutionIsStable( patch,
+                                                        anchorKeyframe.temperature,
+                                                        anchorKeyframe.tint,
+                                                        clampedSolvedTemp,
+                                                        clampedSolvedTint,
+                                                        false ) )
+        {
+            temp = clampedSolvedTemp;
+            tint = clampedSolvedTint;
+            wbSolved = true;
+        }
+    }
+    if( !wbSolved && lookAssistHasNeutralBalanceSamples( sampleStats ) )
+    {
+        const double ba = sampleStats.balanceB - sampleStats.balanceR;
+        const double ga = sampleStats.balanceG - ( ( sampleStats.balanceR + sampleStats.balanceB ) * 0.5 );
+        const double anchorMired = kelvinToMired( static_cast<double>( anchorKeyframe.temperature ) );
+        const double dMired = qBound( -80.0, -ba * 1.6, 80.0 );
+        const double targetMired = qBound( 100.0, anchorMired + dMired, 500.0 );
+        temp = qBound( kLookAssistTemperatureMin,
+                       static_cast<int>( std::llround( 1000000.0 / targetMired ) ),
+                       kLookAssistTemperatureMax );
+        const int dTint = qBound( -20, static_cast<int>( std::llround( ga * 0.6 ) ), 20 );
+        tint = qBound( kLookAssistTintMin, anchorKeyframe.tint + dTint, kLookAssistTintMax );
+    }
+    lookAssistClampWhiteBalance( wbBounds, &temp, &tint );
+    if( outTemperature ) *outTemperature = temp;
+    if( outTint ) *outTint = tint;
+}
+
+bool parseLookAssistDynamicXmlFlag( const QString &text, bool *validOut )
+{
+    const QString trimmed = text.trimmed().toLower();
+    if( trimmed == QLatin1String("1") || trimmed == QLatin1String("true") )
+    {
+        if( validOut ) *validOut = true;
+        return true;
+    }
+    if( trimmed == QLatin1String("0") || trimmed == QLatin1String("false") )
+    {
+        if( validOut ) *validOut = true;
+        return false;
+    }
+    if( validOut ) *validOut = false;
+    return false;
+}
+
+QString canonicalizeLookAssistKeyframes( const QString &raw )
+{
+    LookAssistKeyframeCurve parsed;
+    if( !LookAssistKeyframeCurve::parse( raw, &parsed ) || parsed.isEmpty() )
+    {
+        return QString();
+    }
+    return parsed.serialize();
+}
+
+QString lookAssistDynamicCurveDigest( const LookAssistKeyframeCurve &curve )
+{
+    if( !curve.isDynamic() )
+    {
+        return QString();
+    }
+    const QByteArray canonical = curve.serialize().toUtf8();
+    const QByteArray hex = QCryptographicHash::hash( canonical, QCryptographicHash::Sha256 ).toHex();
+    return QString::fromLatin1( hex.left( 16 ) );
 }
 
 } // namespace lookassist
