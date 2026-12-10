@@ -409,6 +409,8 @@ private slots:
     void on_checkBoxLookAssistEnable_clicked(bool checked);
     void on_checkBoxLookAssistDynamic_clicked(bool checked);
     void on_comboBoxLookAssistFlavor_currentIndexChanged(int index);
+    void on_comboBoxLookAssistFlavor_activated(int index);
+    void on_toolButtonLookAssistSetDefault_clicked();
     void on_comboBoxUseCameraMatrix_currentIndexChanged(int index);
     void on_checkBoxCreativeAdjustments_toggled(bool checked);
     void on_checkBoxExrMode_toggled(bool checked);
@@ -1286,6 +1288,10 @@ private:
     // re-freezes the UI). Keyed on the receipt pointer so different clips re-analyze naturally.
     // A flavor change forgets the clip (LookAssistAppliedMarker::flavorChanged), so the next analysis is not de-duped away.
     lookassist::LookAssistAppliedMarker m_lookAssistApplied;
+    // User-persisted default Look Assist flavor ID (LookAssist/DefaultFlavor, default "classic")
+    // applied to all newly opened / ungraded clips that carry no explicit saved flavor.
+    QString m_defaultLookAssistFlavor = QStringLiteral( "classic" );
+    QList<QAction *> m_defaultLookFlavorActions;
     // Generation counter bumped on every clip open/close. The async look-assist
     // worker captures it at dispatch; the queued apply lambda re-checks before
     // touching any UI state, ensuring stale results from a previous clip are dropped.
@@ -2679,6 +2685,9 @@ private:
     void syncLookAssistDerivedUiToReceipt( ReceiptSettings *receipt );
     lookassist::LookAssistFlavor currentLookAssistFlavor();
     void updateLookAssistFlavorSummary( void );
+    void setupDefaultLookAssistFlavorMenu( void );
+    void setDefaultLookAssistFlavor( const QString &rawFlavor );
+    void updateDefaultLookAssistFlavorUi( void );
     // LOOK-FULLSCREEN-PARITY-1: re-derives the look label from the state the grade uses (Look Assist
     // on, the flavor in force) and pushes it to the status bar and, in fullscreen, to the preview
     // surface's corner. Does nothing when neither the text nor where it shows changed.

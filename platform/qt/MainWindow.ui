@@ -2842,36 +2842,98 @@ QGroupBox::indicator:checked:disabled {
                     </widget>
                    </item>
                    <item row="3" column="0" colspan="4">
-                    <widget class="QComboBox" name="comboBoxLookAssistFlavor">
-                     <property name="toolTip">
-                      <string>Look Assist flavor: the look laid over Look Assist's analysis. Classic, Cinematic, Film grade, Kodak Vision3 50D or ARRI Alexa: hover an item for what it does. Exposure and white balance are the same in every flavor; changing it re-runs Look Assist on the current clip.</string>
+                    <layout class="QHBoxLayout" name="horizontalLayoutLookAssistFlavor">
+                     <property name="spacing">
+                      <number>4</number>
+                     </property>
+                     <property name="leftMargin">
+                      <number>0</number>
+                     </property>
+                     <property name="topMargin">
+                      <number>0</number>
+                     </property>
+                     <property name="rightMargin">
+                      <number>0</number>
+                     </property>
+                     <property name="bottomMargin">
+                      <number>0</number>
                      </property>
                      <item>
-                      <property name="text">
-                       <string>Classic — Balanced Neutral</string>
-                      </property>
+                      <widget class="QComboBox" name="comboBoxLookAssistFlavor">
+                       <property name="sizePolicy">
+                        <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+                         <horstretch>1</horstretch>
+                         <verstretch>0</verstretch>
+                        </sizepolicy>
+                       </property>
+                       <property name="minimumSize">
+                        <size>
+                         <width>0</width>
+                         <height>0</height>
+                        </size>
+                       </property>
+                       <property name="sizeAdjustPolicy">
+                        <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+                       </property>
+                       <property name="minimumContentsLength">
+                        <number>8</number>
+                       </property>
+                       <property name="toolTip">
+                        <string>Look Assist flavor: the look laid over Look Assist's analysis. Classic, Cinematic, Film grade, Kodak Vision3 50D or ARRI Alexa: hover an item for what it does. Exposure and white balance are the same in every flavor; changing it re-runs Look Assist on the current clip.</string>
+                       </property>
+                       <item>
+                        <property name="text">
+                         <string>Classic — Balanced Neutral</string>
+                        </property>
+                       </item>
+                       <item>
+                        <property name="text">
+                         <string>Cinematic — Punchy Contrast</string>
+                        </property>
+                       </item>
+                       <item>
+                        <property name="text">
+                         <string>Film — Matte Teal / Warm</string>
+                        </property>
+                       </item>
+                       <item>
+                        <property name="text">
+                         <string>Vision3 50D — Vivid Daylight</string>
+                        </property>
+                       </item>
+                       <item>
+                        <property name="text">
+                         <string>ARRI Alexa — Soft Highlights</string>
+                        </property>
+                       </item>
+                      </widget>
                      </item>
                      <item>
-                      <property name="text">
-                       <string>Cinematic — Punchy Contrast</string>
-                      </property>
+                      <widget class="QToolButton" name="toolButtonLookAssistSetDefault">
+                       <property name="sizePolicy">
+                        <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
+                         <horstretch>0</horstretch>
+                         <verstretch>0</verstretch>
+                        </sizepolicy>
+                       </property>
+                       <property name="toolTip">
+                        <string>Set the currently selected Look Assist flavor as the default look profile for all newly opened and ungraded clips.</string>
+                       </property>
+                       <property name="text">
+                        <string>Default</string>
+                       </property>
+                       <property name="checkable">
+                        <bool>true</bool>
+                       </property>
+                       <property name="checked">
+                        <bool>true</bool>
+                       </property>
+                       <property name="autoRaise">
+                        <bool>false</bool>
+                       </property>
+                      </widget>
                      </item>
-                     <item>
-                      <property name="text">
-                       <string>Film — Matte Teal / Warm</string>
-                      </property>
-                     </item>
-                     <item>
-                      <property name="text">
-                       <string>Vision3 50D — Vivid Daylight</string>
-                      </property>
-                     </item>
-                     <item>
-                      <property name="text">
-                       <string>ARRI Alexa — Soft Highlights</string>
-                      </property>
-                     </item>
-                    </widget>
+                    </layout>
                    </item>
                    <item row="4" column="0" colspan="4">
                     <widget class="QLabel" name="labelLookAssistFlavorSummary">

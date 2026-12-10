@@ -12,6 +12,7 @@
 
 #include "look_assist_flavor_grid.h"
 
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptLoader.h"
@@ -624,9 +625,14 @@ TEST(LookAssistFlavors, ReceiptElementIsWrittenOnlyForANonClassicFlavor)
     const int at = window.indexOf( QStringLiteral("writeTextElement( \"lookAssistFlavor\"") );
     ASSERT_TRUE( at >= 0 );
     const QString guard = window.mid( qMax( 0, at - 260 ), 260 );
-    ASSERT_TRUE( guard.contains( QStringLiteral("!receipt->lookAssistFlavor().isEmpty()") ) );
-    ASSERT_TRUE( guard.contains( QStringLiteral("receipt->lookAssistFlavor() != QLatin1String( \"classic\" )") ) );
+    ASSERT_TRUE( guard.contains( QStringLiteral("look_assist_lifecycle::shouldWriteLookAssistFlavorElement(") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("writeTextElement( \"lookAssistFlavor\"") ) );
+    // Graded Classic receipts (baselineValid=true) and empty flavors omit <lookAssistFlavor>; non-Classic is written.
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QString(), false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QString(), true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("classic"), true ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("cinematic"), true ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("film"), false ) );
 }
 
 // ---- LOOK-ASSIST-FILM-FLAVOR-1: the Film grade ----
@@ -2082,4 +2088,340 @@ TEST(LookAssistFlavors, Vision50dModeratesShadeIndoorAndNightWhilePreservingBrig
     LookAssistStats oppositeAxis2 = driftedShadeMagenta;
     ASSERT_EQ( std::string( "none" ),
                lookAssistColorCastWarning( true, oppositeAxis2, 9.0, 5600, 0.0, true, LookAssistFlavor::Vision50d ).toStdString() );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileAppliesToUngradedClipsAndPreservesGradedAndEnvOverrides)
+{
+    // Normalization covers all 5 known flavor IDs (trimmed/case-insensitive) and falls back safely to "classic".
+    for( LookAssistFlavor f : lookAssistFlavors() )
+    {
+        const QString id = lookAssistFlavorName( f );
+        ASSERT_EQ( id.toStdString(),
+                   look_assist_lifecycle::normalizeDefaultLookAssistFlavor( id ).toStdString() );
+        ASSERT_EQ( id.toStdString(),
+                   look_assist_lifecycle::normalizeDefaultLookAssistFlavor(
+                       QStringLiteral("  %1 ").arg( id.toUpper() ) ).toStdString() );
+    }
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::normalizeDefaultLookAssistFlavor( QString() ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::normalizeDefaultLookAssistFlavor( QStringLiteral("   ") ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::normalizeDefaultLookAssistFlavor( QStringLiteral("bogus_flavor") ).toStdString() );
+
+    // Ungraded clip (empty receipt flavor, baselineValid=false) receives the user's configured default flavor.
+    for( const char *def : { "classic", "cinematic", "film", "vision50d", "alexa" } )
+    {
+        ASSERT_EQ( std::string( def ),
+                   look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                       QString(), false, false, QLatin1String( def ) ).toStdString() );
+    }
+
+    // Clip with an explicit saved flavor keeps its own flavor even when default is Cinematic.
+    ASSERT_EQ( std::string("alexa"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QStringLiteral("alexa"), true, false, QStringLiteral("cinematic") ).toStdString() );
+    ASSERT_EQ( std::string("alexa"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QStringLiteral("alexa"), false, false, QStringLiteral("cinematic") ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QStringLiteral("classic"), true, false, QStringLiteral("cinematic") ).toStdString() );
+
+    // Previously graded Classic receipt (empty XML flavor, baselineValid=true) preserves Classic even when default is Cinematic.
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QString(), true, false, QStringLiteral("cinematic") ).toStdString() );
+
+    // Environment override (MLVAPP_LOOK_ASSIST_FLAVOR) always wins over receipt and user default.
+    ASSERT_TRUE( look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                     QString(), false, true, QStringLiteral("cinematic") ).isEmpty() );
+    ASSERT_TRUE( look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                     QString(), true, true, QStringLiteral("cinematic") ).isEmpty() );
+    ASSERT_TRUE( look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                     QStringLiteral("alexa"), true, true, QStringLiteral("cinematic") ).isEmpty() );
+
+    // Unknown or blank persisted default falls back safely to "classic".
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QString(), false, false, QStringLiteral("unknown_profile") ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   QString(), false, false, QString() ).toStdString() );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileUiMenuAndSettingsWiring)
+{
+    ASSERT_EQ( std::string("LookAssist/DefaultFlavor"),
+               std::string( look_assist_lifecycle::kDefaultLookAssistFlavorSettingsKey ) );
+
+    const QString ui = readSource( QStringLiteral("platform/qt/MainWindow.ui") );
+    const QString header = readSource( QStringLiteral("platform/qt/MainWindow.h") );
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+
+    // Edit panel button sits right beside comboBoxLookAssistFlavor before labelLookAssistFlavorSummary.
+    const int comboAt = ui.indexOf( QStringLiteral("name=\"comboBoxLookAssistFlavor\"") );
+    const int buttonAt = ui.indexOf( QStringLiteral("name=\"toolButtonLookAssistSetDefault\"") );
+    const int summaryAt = ui.indexOf( QStringLiteral("name=\"labelLookAssistFlavorSummary\"") );
+    ASSERT_TRUE( comboAt >= 0 && buttonAt > comboAt && summaryAt > buttonAt );
+
+    // Header declares slot, helpers, and persisted state.
+    ASSERT_TRUE( header.contains( QStringLiteral("void on_toolButtonLookAssistSetDefault_clicked();") ) );
+    ASSERT_TRUE( header.contains( QStringLiteral("void setupDefaultLookAssistFlavorMenu( void );") ) );
+    ASSERT_TRUE( header.contains( QStringLiteral("void setDefaultLookAssistFlavor( const QString &rawFlavor );") ) );
+    ASSERT_TRUE( header.contains( QStringLiteral("void updateDefaultLookAssistFlavorUi( void );") ) );
+    ASSERT_TRUE( header.contains( QStringLiteral("m_defaultLookAssistFlavor") ) );
+
+    // Menu bar offers Default Look Profile radio submenu with all 5 flavors, and persistence uses openAppSettings().
+    ASSERT_TRUE( window.contains( QStringLiteral("QMenu *menu = new QMenu( tr( \"Default Look Profile\" ), ui->menuEdit );") ) );
+    for( const char *actionName : { "actionDefaultLookFlavorClassic",
+                                    "actionDefaultLookFlavorCinematic",
+                                    "actionDefaultLookFlavorFilm",
+                                    "actionDefaultLookFlavorVision50d",
+                                    "actionDefaultLookFlavorAlexa" } )
+    {
+        ASSERT_TRUE( window.contains( QLatin1String( actionName ) ) );
+    }
+    ASSERT_TRUE( window.contains( QStringLiteral("kDefaultLookAssistFlavorSettingsKey") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("m_defaultLookAssistFlavor );") ) );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileUntouchedUngradedClipTracksDefaultAcrossClipSwitches)
+{
+    // Finding #1 (K6): opening an ungraded clip with Look Assist OFF while Film is default, switching away
+    // (setReceipt), changing global default to Alexa, and returning must select Alexa, not freeze Film.
+    int clipA = 0;
+    LookAssistFlavorOutcome outcome;
+
+    // Step 1: clipA opens ungraded with Look Assist OFF under global default "film".
+    QString clipAFlavor;
+    const QString shownOnFirstOpen = look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+        clipAFlavor, /*baselineValid=*/false, /*hasEnvOverride=*/false, QStringLiteral("film") );
+    ASSERT_EQ( std::string("film"), shownOnFirstOpen.toStdString() );
+
+    // Step 2: user switches away without touching comboBoxLookAssistFlavor -> setReceipt saves outgoing receipt.
+    const QString fallbackForSetReceipt = look_assist_lifecycle::flavorToPersistInReceipt(
+        clipAFlavor, /*lookAssistEnabled=*/false, /*baselineValid=*/false, /*gradeLanded=*/false, shownOnFirstOpen );
+    clipAFlavor = outcome.receiptValue( &clipA, fallbackForSetReceipt );
+    ASSERT_TRUE( clipAFlavor.isEmpty() );
+
+    // Step 3: user changes global default to "alexa" and returns to clipA -> clipA tracks the new default.
+    const QString shownOnReturn = look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+        clipAFlavor, /*baselineValid=*/false, /*hasEnvOverride=*/false, QStringLiteral("alexa") );
+    ASSERT_EQ( std::string("alexa"), shownOnReturn.toStdString() );
+
+    // Contrast: once the user explicitly picks a flavor (e.g. "classic" or "cinematic"), or Look Assist is enabled
+    // / graded / landed, setReceipt persists that clip-specific flavor (while safety fallback still yields "classic").
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QStringLiteral("classic"), false, false, false, QStringLiteral("classic") ).toStdString() );
+    ASSERT_EQ( std::string("film"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QString(), true, false, false, QStringLiteral("film") ).toStdString() );
+    ASSERT_EQ( std::string("film"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QString(), false, true, false, QStringLiteral("film") ).toStdString() );
+    ASSERT_EQ( std::string("film"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QString(), false, false, true, QStringLiteral("film") ).toStdString() );
+    outcome.landed( &clipA, QStringLiteral("film"), /*safetyFallback=*/true );
+    ASSERT_EQ( std::string("classic"),
+               outcome.receiptValue(
+                   &clipA,
+                   look_assist_lifecycle::flavorToPersistInReceipt(
+                       QStringLiteral("film"), true, true, false, QStringLiteral("film") ) ).toStdString() );
+
+    // Wiring pin: setReceipt delegates to flavorToPersistInReceipt and Reset Receipt resets lookAssistFlavor.
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int setReceiptAt = window.indexOf( QStringLiteral("void MainWindow::setReceipt( ReceiptSettings *receipt )") );
+    ASSERT_TRUE( setReceiptAt >= 0 );
+    const int setReceiptEnd = window.indexOf( QStringLiteral("\n}\n"), setReceiptAt );
+    ASSERT_TRUE( setReceiptEnd > setReceiptAt );
+    const QString setReceiptBody = window.mid( setReceiptAt, setReceiptEnd - setReceiptAt );
+    ASSERT_TRUE( setReceiptBody.contains( QStringLiteral("look_assist_lifecycle::flavorToPersistInReceipt(") ) );
+    const int resetAt = window.indexOf( QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()") );
+    ASSERT_TRUE( resetAt >= 0 );
+    ASSERT_TRUE( window.mid( resetAt, 2000 ).contains(
+        QStringLiteral("ACTIVE_RECEIPT->setLookAssistFlavor( receipt->lookAssistFlavor() );") ) );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileExplicitClassicSurvivesSaveAndReopenUnderNonClassicDefault)
+{
+    // Finding #2 (K6): explicit Classic on an ungraded clip (baselineValid=false) must be serialized to XML so
+    // reopening under a non-Classic global default (e.g. "film") preserves Classic, while graded Classic receipts
+    // (baselineValid=true) and untouched ungraded clips (empty flavor) remain omitted (byte-identical to master).
+    ASSERT_TRUE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("classic"), false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("classic"), true ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QString(), false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QString(), true ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("film"), false ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( QStringLiteral("film"), true ) );
+
+    // Round-trip an explicit ungraded Classic receipt through ReceiptLoader and reopen under global default "film".
+    QTemporaryDir tempDir;
+    ASSERT_TRUE( tempDir.isValid() );
+    const QString path = tempDir.filePath( QStringLiteral("explicit-classic-ungraded.marxml") );
+    QFile file( path );
+    ASSERT_TRUE( file.open( QIODevice::WriteOnly | QIODevice::Text ) );
+    QTextStream out( &file );
+    out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        << "<receipt version=\"4\" mlvapp=\"test\">\n"
+        << "  <lookAssistEnabled>0</lookAssistEnabled>\n"
+        << "  <lookAssistFlavor>classic</lookAssistFlavor>\n"
+        << "  <lookAssistBaselineValid>0</lookAssistBaselineValid>\n"
+        << "</receipt>\n";
+    file.close();
+
+    ReceiptSettings loaded;
+    QString error;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( path, &loaded, &error ) );
+    ASSERT_FALSE( loaded.lookAssistEnabled() );
+    ASSERT_FALSE( loaded.lookAssistBaselineValid() );
+    ASSERT_EQ( std::string("classic"), loaded.lookAssistFlavor().toStdString() );
+    LookAssistFlavorSelection sel;
+    const QString normalized = lookAssistSelectorValueForReceipt( loaded.lookAssistFlavor(), &sel );
+    ASSERT_FALSE( sel.unknownValue );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   normalized, loaded.lookAssistBaselineValid(), /*hasEnvOverride=*/false, QStringLiteral("film") ).toStdString() );
+
+    // Wiring pin: writeXmlElementsToFile delegates directly to look_assist_lifecycle::shouldWriteLookAssistFlavorElement.
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int writeAt = window.indexOf( QStringLiteral("writeTextElement( \"lookAssistFlavor\"") );
+    ASSERT_TRUE( writeAt >= 0 );
+    const QString guard = window.mid( qMax( 0, writeAt - 260 ), 260 );
+    ASSERT_TRUE( guard.contains( QStringLiteral("look_assist_lifecycle::shouldWriteLookAssistFlavorElement(") ) );
+    ASSERT_TRUE( guard.contains( QStringLiteral("receipt->lookAssistBaselineValid()") ) );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfilePastingLegacyGradedClassicDoesNotFallBackToGlobalDefault)
+{
+    // Finding #3 (K6): a legacy graded Classic receipt carries lookAssistFlavor="" with baselineValid=true (or
+    // gradeLanded=true). Cross-clip paste intentionally drops clip-local baselineValid, so flavorForReceiptCopy
+    // resolves that implicit Classic to "classic" rather than letting an ungraded target adopt global default "film".
+    const QString copiedFromLegacyBaseline = look_assist_lifecycle::flavorForReceiptCopy(
+        QString(), /*sourceBaselineValid=*/true, /*sourceGradeLanded=*/false );
+    ASSERT_EQ( std::string("classic"), copiedFromLegacyBaseline.toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
+                   copiedFromLegacyBaseline, /*baselineValid=*/false, /*hasEnvOverride=*/false, QStringLiteral("film") ).toStdString() );
+
+    const QString copiedFromLegacyLanded = look_assist_lifecycle::flavorForReceiptCopy(
+        QString(), /*sourceBaselineValid=*/false, /*sourceGradeLanded=*/true );
+    ASSERT_EQ( std::string("classic"), copiedFromLegacyLanded.toStdString() );
+
+    // Explicit non-Classic flavor is preserved; untouched ungraded source remains empty (keeps tracking global default).
+    ASSERT_EQ( std::string("alexa"),
+               look_assist_lifecycle::flavorForReceiptCopy( QStringLiteral("alexa"), true, true ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::flavorForReceiptCopy( QStringLiteral("classic"), false, false ).toStdString() );
+    ASSERT_TRUE( look_assist_lifecycle::flavorForReceiptCopy( QString(), false, false ).isEmpty() );
+
+    // Wiring pin: replaceReceipt resolves source flavor through flavorForReceiptCopy.
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int replaceAt = window.indexOf( QStringLiteral("void MainWindow::replaceReceipt(") );
+    const int replaceEnd = window.indexOf( QStringLiteral("bool MainWindow::addClipToExportQueue("), replaceAt );
+    ASSERT_TRUE( replaceAt > 0 && replaceEnd > replaceAt );
+    const QString replaceBody = window.mid( replaceAt, replaceEnd - replaceAt );
+    ASSERT_TRUE( replaceBody.contains( QStringLiteral("look_assist_lifecycle::flavorForReceiptCopy(") ) );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileSyncsComboImmediatelyForUntouchedOpenClip)
+{
+    // Pass 2 Finding #1 (K6): changing global Default Look Profile while an untouched ungraded clip with
+    // Look Assist OFF is open syncs comboBoxLookAssistFlavor immediately (under QSignalBlocker) so enabling
+    // Look Assist right away grades with the new default.
+    ASSERT_TRUE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+        QString(), /*lookAssistEnabled=*/false, /*baselineValid=*/false, /*gradeLanded=*/false, /*hasEnvOverride=*/false ) );
+    ASSERT_TRUE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+        QStringLiteral("   "), false, false, false, false ) );
+
+    // Do NOT overwrite the combo if the clip has an explicit flavor, Look Assist is ON, already graded, or env wins.
+    ASSERT_FALSE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+        QStringLiteral("classic"), false, false, false, false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+        QStringLiteral("film"), false, false, false, false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+        QString(), /*lookAssistEnabled=*/true, false, false, false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+        QString(), false, /*baselineValid=*/true, false, false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+        QString(), false, false, /*gradeLanded=*/true, false ) );
+    ASSERT_FALSE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(
+        QString(), false, false, false, /*hasEnvOverride=*/true ) );
+
+    // Wiring pin: setDefaultLookAssistFlavor checks shouldSyncComboToNewDefaultFlavor and updates combo under QSignalBlocker.
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int at = window.indexOf( QStringLiteral("void MainWindow::setDefaultLookAssistFlavor(") );
+    ASSERT_TRUE( at >= 0 );
+    const int end = window.indexOf( QStringLiteral("\n}\n"), at );
+    ASSERT_TRUE( end > at );
+    const QString body = window.mid( at, end - at );
+    ASSERT_TRUE( body.contains( QStringLiteral("look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor(") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("QSignalBlocker comboBlocker( ui->comboBoxLookAssistFlavor );") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("ui->comboBoxLookAssistFlavor->setCurrentIndex( idx );") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("lookassist_ui::summarySubtitleForFlavorId( m_defaultLookAssistFlavor )") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("updateDefaultLookAssistFlavorUi();") ) );
+}
+
+TEST(LookAssistFlavors, DefaultLookProfileExplicitReselectionPinsInheritedFlavor)
+{
+    // Pass 2 Finding #2 (K6): explicitly re-picking the already-displayed inherited default flavor in
+    // comboBoxLookAssistFlavor fires QComboBox::activated (not currentIndexChanged) and pins that flavor
+    // to the clip so subsequent global default changes no longer move it.
+    ASSERT_EQ( std::string("film"),
+               look_assist_lifecycle::flavorAfterUserActivation( QString(), QStringLiteral("film") ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::flavorAfterUserActivation( QStringLiteral("   "), QStringLiteral("classic") ).toStdString() );
+    // Already-pinned clips keep their existing value (changes go through currentIndexChanged).
+    ASSERT_EQ( std::string("alexa"),
+               look_assist_lifecycle::flavorAfterUserActivation( QStringLiteral("alexa"), QStringLiteral("film") ).toStdString() );
+
+    // Once pinned via activated, changing global default to "alexa" does NOT resync the open clip's combo.
+    const QString pinned = look_assist_lifecycle::flavorAfterUserActivation( QString(), QStringLiteral("film") );
+    ASSERT_FALSE( look_assist_lifecycle::shouldSyncComboToNewDefaultFlavor( pinned, false, false, false, false ) );
+
+    // Wiring pin: MainWindow declares and implements on_comboBoxLookAssistFlavor_activated with ownership guard
+    // and reads itemData(index) directly (never currentLookAssistFlavor(), which would pin an env override).
+    const QString header = readSource( QStringLiteral("platform/qt/MainWindow.h") );
+    const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( header.contains( QStringLiteral("void on_comboBoxLookAssistFlavor_activated(int index);") ) );
+    const int at = window.indexOf( QStringLiteral("void MainWindow::on_comboBoxLookAssistFlavor_activated(") );
+    ASSERT_TRUE( at >= 0 );
+    const int end = window.indexOf( QStringLiteral("\n}\n"), at );
+    ASSERT_TRUE( end > at );
+    const QString body = window.mid( at, end - at );
+    ASSERT_TRUE( body.contains( QStringLiteral("receiptOwnedByLoadedClip( \"look-assist-flavor\" )") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("ui->comboBoxLookAssistFlavor->itemData( index ).toString()") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("look_assist_lifecycle::normalizeDefaultLookAssistFlavor(") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("look_assist_lifecycle::flavorAfterUserActivation(") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("ACTIVE_RECEIPT->setLookAssistFlavor(") ) );
+    ASSERT_FALSE( body.contains( QStringLiteral("currentLookAssistFlavor()") ) );
+
+    // Pass 4 (K6): on_comboBoxLookAssistFlavor_currentIndexChanged also pins the combo's itemData directly
+    // (never currentLookAssistFlavor()), so selecting a different item while MLVAPP_LOOK_ASSIST_FLAVOR is set
+    // does not stamp the env override onto the clip's receipt before activated() runs.
+    const int changedAt = window.indexOf( QStringLiteral("void MainWindow::on_comboBoxLookAssistFlavor_currentIndexChanged(") );
+    ASSERT_TRUE( changedAt >= 0 );
+    const int changedEnd = window.indexOf( QStringLiteral("\n}\n"), changedAt );
+    ASSERT_TRUE( changedEnd > changedAt );
+    const QString changedBody = window.mid( changedAt, changedEnd - changedAt );
+    ASSERT_TRUE( changedBody.contains( QStringLiteral("ui->comboBoxLookAssistFlavor->itemData(") ) );
+    ASSERT_TRUE( changedBody.contains( QStringLiteral("look_assist_lifecycle::normalizeDefaultLookAssistFlavor(") ) );
+    ASSERT_FALSE( changedBody.contains( QStringLiteral("currentLookAssistFlavor()") ) );
+
+    // Pass 3 Finding #1 (K6): when Look Assist is OFF, setReceipt preserves an already-explicit receipt flavor
+    // verbatim even when selectedFlavorName differs (e.g. MLVAPP_LOOK_ASSIST_FLAVOR env override is active).
+    ASSERT_EQ( std::string("film"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QStringLiteral("film"), /*lookAssistEnabled=*/false, /*baselineValid=*/false, /*gradeLanded=*/false,
+                   QStringLiteral("alexa") ).toStdString() );
+    ASSERT_EQ( std::string("classic"),
+               look_assist_lifecycle::flavorToPersistInReceipt(
+                   QStringLiteral("  Classic "), /*lookAssistEnabled=*/false, /*baselineValid=*/false, /*gradeLanded=*/false,
+                   QStringLiteral("cinematic") ).toStdString() );
+    // Untouched ungraded clip with Look Assist OFF still stays empty even when env override supplies a selected flavor.
+    ASSERT_TRUE( look_assist_lifecycle::flavorToPersistInReceipt(
+                     QString(), /*lookAssistEnabled=*/false, /*baselineValid=*/false, /*gradeLanded=*/false,
+                     QStringLiteral("alexa") ).isEmpty() );
 }

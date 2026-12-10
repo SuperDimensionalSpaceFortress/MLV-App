@@ -872,6 +872,7 @@ TEST(ClipOpenAbortR5Wiring, EveryDirectActiveReceiptWriteConsultsTheOwnershipPre
         {"applyLookAssistToReceipt", "receiptOwnedByLoadedClip( \"look-assist-async-apply\" )"},
         {"on_actionResetReceipt_triggered", "receiptOwnedByLoadedClip( \"reset-receipt\" )"},
         {"on_comboBoxLookAssistFlavor_currentIndexChanged", "receiptOwnedByLoadedClip( \"look-assist-flavor\" )"},
+        {"on_comboBoxLookAssistFlavor_activated", "receiptOwnedByLoadedClip( \"look-assist-flavor\" )"},
         {"on_checkBoxLookAssistEnable_clicked", "receiptOwnedByLoadedClip( \"look-assist-toggle\" )"},
         {"on_checkBoxLookAssistDynamic_clicked", "receiptOwnedByLoadedClip( \"look-assist-dynamic-toggle\" )"},
         {"startDynamicLookAssistSamplingForReceipt", "receiptOwnedByLoadedClip( \"look-assist-dynamic-apply\" )"},
