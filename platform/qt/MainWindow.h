@@ -1322,6 +1322,7 @@ private:
     QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
     QSet<const void *> m_lookAssistSafetyFallbackReceipts;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
+    QHash<const void *, QVector<int>> m_lookAssistFallbackRetryQueues;
     bool m_autoPlayNextWaitingForLookAssist = false;
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     QLabel *m_autoPlayNextFullscreenOverlay = nullptr;

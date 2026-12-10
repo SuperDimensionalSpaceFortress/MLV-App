@@ -5510,25 +5510,87 @@ int lookAssistSelectRepresentativeFrame( int currentFrame,
     return eligible[pickIndex].frame;
 }
 
-int lookAssistSelectFallbackRetryFrame( int failedFrame,
-                                        const QVector<LookAssistProcessedFrameCandidate> &candidates )
+QVector<int> lookAssistRankFallbackRetryFrames( int failedFrame,
+                                                const QVector<LookAssistProcessedFrameCandidate> &candidates,
+                                                int maxResults )
 {
-    int bestFrame = -1;
-    double bestScore = -1e9;
+    QVector<int> result;
+    if( maxResults <= 0 || candidates.isEmpty() ) return result;
+
+    struct ScoredCandidate
+    {
+        int frame = -1;
+        bool clean = false;
+        double score = -1e9;
+    };
+    QVector<ScoredCandidate> pool;
+    pool.reserve( candidates.size() );
+    int minFrame = INT_MAX;
+    int maxFrame = 0;
+
     for( const LookAssistProcessedFrameCandidate &c : candidates )
     {
         if( c.frame < 0 || c.frame == failedFrame ) continue;
         if( c.clipHigh > 0.08 || c.p95 > 240.0 ) continue;
         if( c.p95 < 4.0 ) continue;
-        const double artifactPenalty = 180.0 * ( c.greenArtifactRatio + c.magentaArtifactRatio );
+        minFrame = qMin( minFrame, c.frame );
+        maxFrame = qMax( maxFrame, c.frame );
+        const double totalArtifacts = c.greenArtifactRatio + c.magentaArtifactRatio;
+        const bool clean = c.greenArtifactRatio < 0.035
+                        && c.magentaArtifactRatio < 0.035
+                        && totalArtifacts < 0.045;
+        const double artifactPenalty = 900.0 * totalArtifacts;
         const double score = c.median + 0.55 * c.p95 - artifactPenalty;
-        if( score > bestScore )
+        pool.append( { c.frame, clean, score } );
+    }
+    if( pool.isEmpty() ) return result;
+
+    std::sort( pool.begin(), pool.end(),
+               []( const ScoredCandidate &a, const ScoredCandidate &b )
+               {
+                   if( a.clean != b.clean ) return a.clean > b.clean;
+                   if( a.score != b.score ) return a.score > b.score;
+                   return a.frame < b.frame;
+               } );
+
+    const int span = qMax( 0, maxFrame - minFrame );
+    const int minSpacing = qMax( 1, span / 15 );
+    for( const ScoredCandidate &sc : pool )
+    {
+        bool tooClose = false;
+        for( int chosen : result )
         {
-            bestScore = score;
-            bestFrame = c.frame;
+            if( qAbs( sc.frame - chosen ) < minSpacing )
+            {
+                tooClose = true;
+                break;
+            }
+        }
+        if( !tooClose )
+        {
+            result.append( sc.frame );
+            if( result.size() >= maxResults ) break;
         }
     }
-    return bestFrame;
+    if( result.size() < maxResults )
+    {
+        for( const ScoredCandidate &sc : pool )
+        {
+            if( !result.contains( sc.frame ) )
+            {
+                result.append( sc.frame );
+                if( result.size() >= maxResults ) break;
+            }
+        }
+    }
+    return result;
+}
+
+int lookAssistSelectFallbackRetryFrame( int failedFrame,
+                                        const QVector<LookAssistProcessedFrameCandidate> &candidates )
+{
+    const QVector<int> ranked = lookAssistRankFallbackRetryFrames( failedFrame, candidates, 1 );
+    return ranked.isEmpty() ? -1 : ranked.first();
 }
 
 LookAssistSafetyAction lookAssistSafetyAction( const QString &warning,

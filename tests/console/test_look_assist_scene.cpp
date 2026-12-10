@@ -9724,10 +9724,18 @@ TEST(LookAssistScene, RepresentativeFrameSkipsDarkAndOverexposedSections)
     // Processed-thumbnail fallback retry: skips blown-out, pitch-black, and heavy purple/green
     // reflection frames and selects the brightest clean processed section.
     const QVector<LookAssistProcessedFrameCandidate> retryCands = {
-        { 100, 4.0, 9.0, 0.0, 0.0, 0.0 },         // pitch black -> excluded
-        { 300, 12.0, 65.0, 0.0, 0.06, 0.14 },     // heavy green/magenta reflection -> penalized
-        { 600, 22.0, 92.0, 0.002, 0.001, 0.001 }, // clean lit section -> best!
-        { 900, 130.0, 248.0, 0.12, 0.0, 0.0 },    // blown out -> excluded
+        { 100, 4.0, 3.0, 0.0, 0.0, 0.0 },          // pitch black -> excluded
+        { 480, 66.0, 124.0, 0.0, 0.1391, 0.0280 }, // M12-1845 30%: bright but heavy Dual-ISO green/magenta corruption
+        { 686, 37.0, 103.0, 0.0, 0.0933, 0.0669 }, // M12-1845 40%: also heavy Dual-ISO artifacts
+        { 772, 33.0, 136.0, 0.0, 0.0012, 0.0034 }, // M12-1845 45%: clean lit section -> MUST win #1!
+        { 858, 21.0, 114.0, 0.0, 0.0109, 0.0334 }, // M12-1845 50%: clean lit section -> #2!
+        { 1115, 8.0, 70.0, 0.0, 0.0013, 0.0097 },  // M12-1845 65%: clean lit section -> #3!
+        { 1500, 130.0, 248.0, 0.12, 0.0, 0.0 },    // blown out -> excluded
     };
-    ASSERT_EQ( 600, lookAssistSelectFallbackRetryFrame( 0, retryCands ) );
+    ASSERT_EQ( 772, lookAssistSelectFallbackRetryFrame( 515, retryCands ) );
+    const QVector<int> ranked = lookAssistRankFallbackRetryFrames( 515, retryCands, 3 );
+    ASSERT_EQ( 3, ranked.size() );
+    ASSERT_EQ( 772, ranked[0] );
+    ASSERT_EQ( 858, ranked[1] );
+    ASSERT_EQ( 1115, ranked[2] );
 }

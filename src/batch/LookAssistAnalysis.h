@@ -1382,6 +1382,9 @@ struct LookAssistProcessedFrameCandidate
     double magentaArtifactRatio = 0.0;
 };
 
+QVector<int> lookAssistRankFallbackRetryFrames( int failedFrame,
+                                                const QVector<LookAssistProcessedFrameCandidate> &candidates,
+                                                int maxResults = 3 );
 int lookAssistSelectFallbackRetryFrame( int failedFrame,
                                         const QVector<LookAssistProcessedFrameCandidate> &candidates );
 
