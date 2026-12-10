@@ -5510,6 +5510,27 @@ int lookAssistSelectRepresentativeFrame( int currentFrame,
     return eligible[pickIndex].frame;
 }
 
+int lookAssistSelectFallbackRetryFrame( int failedFrame,
+                                        const QVector<LookAssistProcessedFrameCandidate> &candidates )
+{
+    int bestFrame = -1;
+    double bestScore = -1e9;
+    for( const LookAssistProcessedFrameCandidate &c : candidates )
+    {
+        if( c.frame < 0 || c.frame == failedFrame ) continue;
+        if( c.clipHigh > 0.08 || c.p95 > 240.0 ) continue;
+        if( c.p95 < 12.0 ) continue;
+        const double artifactPenalty = 180.0 * ( c.greenArtifactRatio + c.magentaArtifactRatio );
+        const double score = c.median + 0.55 * c.p95 - artifactPenalty;
+        if( score > bestScore )
+        {
+            bestScore = score;
+            bestFrame = c.frame;
+        }
+    }
+    return bestFrame;
+}
+
 LookAssistSafetyAction lookAssistSafetyAction( const QString &warning,
                                                double greenArtifactRatio,
                                                double greenArtifactMeanAxis,

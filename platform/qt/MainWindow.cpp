@@ -22406,6 +22406,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         activeReceipt,
                         r.chromaSmoothValue,
                         r.chromaSmoothAutoApplied );
+                    if( tryRetryLookAssistOnBrighterProcessedFrame( activeReceipt, r.analysisFrame ) )
+                    {
+                        return;
+                    }
                     m_lastLookAssistSafetyFallback = true;
                     m_lookAssistSafetyFallbackReceipts.insert( activeReceipt );
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
@@ -22501,6 +22505,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         activeReceipt,
                         r.chromaSmoothValue,
                         r.chromaSmoothAutoApplied );
+                    if( tryRetryLookAssistOnBrighterProcessedFrame( activeReceipt, r.analysisFrame ) )
+                    {
+                        return;
+                    }
                     m_lastLookAssistSafetyFallback = true;
                     m_lookAssistSafetyFallbackReceipts.insert( activeReceipt );
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
@@ -23737,6 +23745,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         const int safeChromaSmooth = m_lastLookAssistChromaSmooth;
         const bool safeChromaSmoothAuto = m_lastLookAssistChromaSmoothAutoApplied;
         restoreLookAssistSafetyBaseline( receipt, safeChromaSmooth, safeChromaSmoothAuto );
+        if( tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) )
+        {
+            return;
+        }
         logInteractionEvent(
             QStringLiteral("look_assist.apply.safety_fallback"),
             QStringLiteral("warning=%1 decision=%2 frame=%3 chroma_smooth=%4 chroma_auto=%5 green_ratio=%6 green_axis=%7 visible_green_axis=%8")
@@ -30861,6 +30873,78 @@ void MainWindow::on_actionSaveAsSession_triggered()
     m_lastSessionFileName = fileName;
 
     saveSession( fileName );
+}
+
+bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *receipt, int failedFrame )
+{
+    if( !receipt || !m_fileLoaded || !m_pMlvObject || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
+        return false;
+    if( receipt != ACTIVE_RECEIPT || !receipt->lookAssistEnabled() )
+        return false;
+    if( m_lookAssistFallbackRetryAttemptedReceipts.contains( receipt ) )
+        return false;
+    const int totalFrames = getMlvFrames( m_pMlvObject );
+    if( totalFrames <= 5 )
+        return false;
+
+    m_lookAssistFallbackRetryAttemptedReceipts.insert( receipt );
+
+    const int rawW = m_pMlvObject->RAWI.xRes;
+    const int rawH = m_pMlvObject->RAWI.yRes;
+    const int probeDownscale = qMax( 8, rawW / 120 );
+    const int probeW = rawW / probeDownscale;
+    const int probeH = rawH / probeDownscale;
+    if( probeW <= 0 || probeH <= 0 )
+        return false;
+
+    const double samplePcts[7] = { 0.15, 0.28, 0.40, 0.52, 0.65, 0.78, 0.90 };
+    QVector<LookAssistProcessedFrameCandidate> candidates;
+    candidates.reserve( 7 );
+    QByteArray probeThumb;
+    probeThumb.resize( probeW * probeH * 3 );
+    const int threads = qMax( 1, mlvappEffectiveWorkerThreadCount() );
+
+    for( int i = 0; i < 7; ++i )
+    {
+        int candFrame = qBound( 0, static_cast<int>( qRound( samplePcts[i] * ( totalFrames - 1 ) ) ), totalFrames - 1 );
+        const int64_t src = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( candFrame ) );
+        if( src >= 0 ) candFrame = static_cast<int>( src );
+        if( candFrame == failedFrame ) continue;
+        bool ok = false;
+        m_lookAssistPump.call( [&]()
+        {
+            ok = get_area_average_downscale_thumnail( m_pMlvObject,
+                                                      candFrame,
+                                                      probeDownscale,
+                                                      threads,
+                                                      reinterpret_cast<unsigned char *>( probeThumb.data() ) ) != 0;
+        } );
+        if( !ok ) continue;
+        const LookAssistStats s = analyzeLookAssistThumbnail(
+            reinterpret_cast<const unsigned char *>( probeThumb.constData() ),
+            probeW,
+            probeH );
+        candidates.append( { candFrame, s.median, s.p95, s.clipHigh, s.greenArtifactRatio, s.magentaArtifactRatio } );
+    }
+
+    const int bestFrame = lookAssistSelectFallbackRetryFrame( failedFrame, candidates );
+    if( bestFrame < 0 || bestFrame == failedFrame || bestFrame >= totalFrames )
+        return false;
+
+    logInteractionEvent(
+        QStringLiteral("look_assist.apply.fallback_retry_processed"),
+        QStringLiteral("failed_frame=%1 retry_frame=%2 candidates=%3")
+            .arg( failedFrame )
+            .arg( bestFrame )
+            .arg( candidates.size() ) );
+    m_lookAssistApplied.clearIf( receipt );
+    QTimer::singleShot( 0, this, [this, receipt, bestFrame]()
+    {
+        if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 ) return;
+        if( ACTIVE_RECEIPT != receipt || !receipt->lookAssistEnabled() ) return;
+        applyLookAssistToReceipt( receipt, bestFrame );
+    } );
+    return true;
 }
 
 void MainWindow::scheduleAutoPlayNextClip( void )

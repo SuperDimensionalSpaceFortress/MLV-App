@@ -9720,4 +9720,14 @@ TEST(LookAssistScene, RepresentativeFrameSkipsDarkAndOverexposedSections)
 
     // Well-lit current frame returns immediately without switching.
     ASSERT_EQ( 0, lookAssistSelectRepresentativeFrame( 0, wellLitCurrent, candidates ) );
+
+    // Processed-thumbnail fallback retry: skips blown-out, pitch-black, and heavy purple/green
+    // reflection frames and selects the brightest clean processed section.
+    const QVector<LookAssistProcessedFrameCandidate> retryCands = {
+        { 100, 4.0, 9.0, 0.0, 0.0, 0.0 },         // pitch black -> excluded
+        { 300, 12.0, 65.0, 0.0, 0.06, 0.14 },     // heavy green/magenta reflection -> penalized
+        { 600, 22.0, 92.0, 0.002, 0.001, 0.001 }, // clean lit section -> best!
+        { 900, 130.0, 248.0, 0.12, 0.0, 0.0 },    // blown out -> excluded
+    };
+    ASSERT_EQ( 600, lookAssistSelectFallbackRetryFrame( 0, retryCands ) );
 }

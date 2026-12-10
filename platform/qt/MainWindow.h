@@ -1321,6 +1321,7 @@ private:
     int m_dynamicPendingTrimLaunchTint = 0;
     QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
     QSet<const void *> m_lookAssistSafetyFallbackReceipts;
+    QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
     void clearDynamicPendingTrim()
     {
         m_dynamicPendingTrimReceipt = nullptr;
@@ -1336,6 +1337,7 @@ private:
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
+        m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
     }
     int m_lastSliderExposureValue = 0;
     int m_lastSliderTemperatureValue = 6000;
@@ -2536,6 +2538,7 @@ private:
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool hasNextVisibleClipInSession( void ) const;
     void scheduleAutoPlayNextClip( void );
+    bool tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *receipt, int failedFrame );
     Phase3Mode effectivePhase3ModeForPlayback( PlaybackQualityMode mode ) const;
     bool scopeDisplayConsumesPresentedPixels( bool editAreaVisible ) const;
     void applyPlaybackScopesMode( PlaybackScopesMode mode, bool persist );
