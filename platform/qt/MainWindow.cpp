@@ -11201,6 +11201,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         m_lastLookAssistDiagnosticsValid = false;
         m_lookAssistSafetyFallbackReceipts.clear();
         m_lookAssistApplied.clear();
+        m_sessionCapturedBaselineReceipts.clear();
         m_lookAssistFlavorOutcome.clear();
         ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): forced Off is a regrade, so the kept label is re-derived
         updateLookLabel();
@@ -19780,9 +19781,11 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             // Normalised either way ("Classic " -> "classic"), so the receipt only ever names a flavor that was applied.
             if( !receiptFlavorValue.isEmpty() )
                 receipt->setLookAssistFlavor( receiptFlavorValue );
+            const bool treatBaselineAsLegacyGraded =
+                receipt->lookAssistBaselineValid() && !m_sessionCapturedBaselineReceipts.contains( receipt );
             const QString selectorFlavorValue = look_assist_lifecycle::effectiveSelectorFlavorForLoadedReceipt(
                 receiptFlavorValue,
-                receipt->lookAssistBaselineValid(),
+                treatBaselineAsLegacyGraded,
                 !lookAssistFlavorEnvironmentValue().trimmed().isEmpty(),
                 m_defaultLookAssistFlavor );
             const int flavorIndex = selectorFlavorValue.isEmpty()
@@ -20108,6 +20111,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
 void MainWindow::captureLookAssistBaseline( ReceiptSettings *receipt )
 {
     if( !receipt || m_slidersDetachedFromReceipt ) return;
+    m_sessionCapturedBaselineReceipts.insert( receipt );
 
     // A fresh baseline starts with no Film curve on record (a recorded one is put back first, so it is never mistaken
     // for the user's curve).
