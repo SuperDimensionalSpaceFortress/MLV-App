@@ -29,6 +29,14 @@
 #include <vector>
 #include <omp.h>
 
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) \
+    && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define MLVAPP_HAVE_POINTWISE_AVX2 1
+#else
+#define MLVAPP_HAVE_POINTWISE_AVX2 0
+#endif
+
 namespace
 {
 constexpr float kRec709RgbToY[3] = {
@@ -4140,6 +4148,58 @@ void gpuPreviewProcessingApplyCpuRoute(GpuPreviewProcessingConfig * config,
         processingCpuRoutePreCameraClamps(processing, direct8Route ? 1 : 0) != 0;
 }
 
+namespace
+{
+/* Wave F4a: cache the immutable QByteArray snapshot of processing->shadows_highlights
+ * blur per thread, keyed by the monotonic blur_generation bumped whenever the engine
+ * recomputes the blur. On CPU OutputDebayered16 playback where the blur is unchanged
+ * between frames, this avoids allocating and copying 24.6 MB on every frame while
+ * staying 100% copy-on-write isolated from later engine mutations or clip frees.
+ *
+ * Serialization contract: callers of gpuPreviewProcessingAttachFrameState() MUST
+ * serialize against blur recomputation on the same processingObject_t (in production
+ * both blur recomputation and attach run sequentially on RenderFrameThread). */
+struct ShBlurAttachCache
+{
+    const processingObject_t * processing = nullptr;
+    const uint16_t * dataPtr = nullptr;
+    int byteCount = 0;
+    bool quarter = false;
+    uint64_t generation = 0;
+    QByteArray bytes;
+};
+
+QByteArray attachCachedShBlurBytes(const processingObject_t * processing,
+                                   const uint16_t * dataPtr,
+                                   int byteCount,
+                                   bool quarter)
+{
+    const uint64_t gen = processingGetShadowsHighlightsBlurGeneration(processing);
+    ShBlurAttachCache & cache = mlvThreadExitCache<ShBlurAttachCache>();
+    if ( gen != 0
+      && cache.generation == gen
+      && cache.processing == processing
+      && cache.dataPtr == dataPtr
+      && cache.byteCount == byteCount
+      && cache.quarter == quarter
+      && cache.bytes.size() == byteCount )
+    {
+        return cache.bytes;
+    }
+    QByteArray copy(reinterpret_cast<const char *>(dataPtr), byteCount);
+    if ( gen != 0 )
+    {
+        cache.processing = processing;
+        cache.dataPtr = dataPtr;
+        cache.byteCount = byteCount;
+        cache.quarter = quarter;
+        cache.generation = gen;
+        cache.bytes = copy;
+    }
+    return copy;
+}
+} // namespace
+
 bool gpuPreviewProcessingAttachFrameState(GpuPreviewProcessingConfig * config,
                                           const processingObject_t * processing,
                                           int width,
@@ -4201,10 +4261,12 @@ bool gpuPreviewProcessingAttachFrameState(GpuPreviewProcessingConfig * config,
         config->shadowsHighlightsFrameWidth = width;
         config->shadowsHighlightsFrameHeight = height;
         config->shadowsHighlightsBlurQuarter = true;
-        config->shadowsHighlightsBlur =
-            QByteArray(reinterpret_cast<const char *>(quarterData),
-                       static_cast<int>(static_cast<size_t>(quarterWidth) * quarterHeight
-                                        * 3u * sizeof(uint16_t)));
+        config->shadowsHighlightsBlur = attachCachedShBlurBytes(
+            processing,
+            quarterData,
+            static_cast<int>(static_cast<size_t>(quarterWidth) * quarterHeight
+                             * 3u * sizeof(uint16_t)),
+            true);
         config->shadowsHighlightsFrameStateReady = true;
         if ( reason ) reason->clear();
         return true;
@@ -4241,9 +4303,11 @@ bool gpuPreviewProcessingAttachFrameState(GpuPreviewProcessingConfig * config,
     config->shadowsHighlightsFrameWidth = width;
     config->shadowsHighlightsFrameHeight = height;
     config->shadowsHighlightsBlurQuarter = false;
-    config->shadowsHighlightsBlur =
-        QByteArray(reinterpret_cast<const char *>(blurData),
-                   static_cast<int>(byteCount));
+    config->shadowsHighlightsBlur = attachCachedShBlurBytes(
+        processing,
+        blurData,
+        static_cast<int>(byteCount),
+        false);
     config->shadowsHighlightsFrameStateReady = true;
     if ( reason ) reason->clear();
     return true;
@@ -4312,8 +4376,13 @@ const char * gpuPreviewProcessingTier1SwitchName(void)
 
 bool gpuPreviewProcessingTier1Enabled(void)
 {
-    /* Strict opt-in (PREP-WORKER-STRICT-TIER1-OPTIN-1): only the literal "1". */
-    return qgetenv( gpuPreviewProcessingTier1SwitchName() ) == QByteArrayLiteral("1");
+    /* Wave F4a: default ON unless explicitly disabled ("0", "off", "false", "no"). */
+    const QByteArray raw = qgetenv( gpuPreviewProcessingTier1SwitchName() ).trimmed();
+    if ( raw.isEmpty() ) return true;
+    return raw != "0"
+        && raw.compare("false", Qt::CaseInsensitive) != 0
+        && raw.compare("off", Qt::CaseInsensitive) != 0
+        && raw.compare("no", Qt::CaseInsensitive) != 0;
 }
 
 static double cpuReferenceSpanMs(const QElapsedTimer & clock, qint64 startNs)
@@ -4356,29 +4425,131 @@ const char * gpuPreviewProcessingPointwiseFastRefusal(const GpuPreviewProcessing
 namespace
 {
 
-/* CPU-LOOKASSIST-PLAYBACK-COST-1: the per-frame tables of the fast path. Each
- * entry is computed by the same helper calls the reference pixel makes
- * (sampleLut, levelIndexFromNormalized, matrixRawValue), so a table read is
- * that value, not an approximation of it. Contents are rebuilt every frame;
- * only the allocations persist (per calling thread). */
+/* Wave F4a r2: own independent byte copies inside PointwiseFastTablesKey and
+ * compare contents via memcmp (never pointer identity). That guarantees cache
+ * invalidation even if a caller constructs a QByteArray via fromRawData() or
+ * mutates bytes through a pre-retained writable pointer. */
+bool bytesEqualExact(const std::vector<uint8_t> & cached, const QByteArray & incoming)
+{
+    const size_t size = static_cast<size_t>(std::max<qsizetype>(0, incoming.size()));
+    if ( cached.size() != size ) return false;
+    if ( size == 0 ) return true;
+    return std::memcmp(cached.data(), incoming.constData(), size) == 0;
+}
+
+void copyBytesOwned(std::vector<uint8_t> & dst, const QByteArray & src)
+{
+    const size_t size = static_cast<size_t>(std::max<qsizetype>(0, src.size()));
+    dst.resize(size);
+    if ( size > 0 ) std::memcpy(dst.data(), src.constData(), size);
+}
+
+struct PointwiseFastTablesKey
+{
+    bool valid = false;
+    bool rawComplete = false;
+    bool hasTail = false;
+    bool applyToning = false;
+    bool applyCreativeCurves = false;
+    float toningGain[3] = { 0.0f, 0.0f, 0.0f };
+    std::vector<uint8_t> levelsLut;
+    std::vector<uint8_t> matrixLutRawR;
+    std::vector<uint8_t> matrixLutRawG;
+    std::vector<uint8_t> matrixLutRawB;
+    std::vector<uint8_t> matrixLutR;
+    std::vector<uint8_t> matrixLutG;
+    std::vector<uint8_t> matrixLutB;
+    std::vector<uint8_t> contrastCurveLut;
+    std::vector<uint8_t> gradationLutY;
+    std::vector<uint8_t> gradationLutR;
+    std::vector<uint8_t> gradationLutG;
+    std::vector<uint8_t> gradationLutB;
+
+    bool matches(const GpuPreviewProcessingConfig & config, bool rawComp, bool tailNeeded) const
+    {
+        if ( !valid || rawComplete != rawComp || hasTail != tailNeeded ) return false;
+        if ( !bytesEqualExact(levelsLut, config.levelsLut) ) return false;
+        if ( !bytesEqualExact(matrixLutRawR, config.matrixLutRawR)
+          || !bytesEqualExact(matrixLutRawG, config.matrixLutRawG)
+          || !bytesEqualExact(matrixLutRawB, config.matrixLutRawB) ) return false;
+        if ( !rawComp )
+        {
+            if ( !bytesEqualExact(matrixLutR, config.matrixLutR)
+              || !bytesEqualExact(matrixLutG, config.matrixLutG)
+              || !bytesEqualExact(matrixLutB, config.matrixLutB) ) return false;
+        }
+        if ( tailNeeded )
+        {
+            if ( applyToning != config.applyToning
+              || applyCreativeCurves != config.applyCreativeCurves ) return false;
+            if ( applyToning && std::memcmp(toningGain, config.toningGain, sizeof(toningGain)) != 0 ) return false;
+            if ( applyCreativeCurves )
+            {
+                if ( !bytesEqualExact(contrastCurveLut, config.contrastCurveLut)
+                  || !bytesEqualExact(gradationLutY, config.gradationLutY)
+                  || !bytesEqualExact(gradationLutR, config.gradationLutR)
+                  || !bytesEqualExact(gradationLutG, config.gradationLutG)
+                  || !bytesEqualExact(gradationLutB, config.gradationLutB) ) return false;
+            }
+        }
+        return true;
+    }
+
+    void store(const GpuPreviewProcessingConfig & config, bool rawComp, bool tailNeeded)
+    {
+        valid = true;
+        rawComplete = rawComp;
+        hasTail = tailNeeded;
+        applyToning = config.applyToning;
+        applyCreativeCurves = config.applyCreativeCurves;
+        std::memcpy(toningGain, config.toningGain, sizeof(toningGain));
+        copyBytesOwned(levelsLut, config.levelsLut);
+        copyBytesOwned(matrixLutRawR, config.matrixLutRawR);
+        copyBytesOwned(matrixLutRawG, config.matrixLutRawG);
+        copyBytesOwned(matrixLutRawB, config.matrixLutRawB);
+        if ( !rawComp )
+        {
+            copyBytesOwned(matrixLutR, config.matrixLutR);
+            copyBytesOwned(matrixLutG, config.matrixLutG);
+            copyBytesOwned(matrixLutB, config.matrixLutB);
+        }
+        else
+        {
+            matrixLutR.clear();
+            matrixLutG.clear();
+            matrixLutB.clear();
+        }
+        if ( tailNeeded && config.applyCreativeCurves )
+        {
+            copyBytesOwned(contrastCurveLut, config.contrastCurveLut);
+            copyBytesOwned(gradationLutY, config.gradationLutY);
+            copyBytesOwned(gradationLutR, config.gradationLutR);
+            copyBytesOwned(gradationLutG, config.gradationLutG);
+            copyBytesOwned(gradationLutB, config.gradationLutB);
+        }
+        else
+        {
+            contrastCurveLut.clear();
+            gradationLutY.clear();
+            gradationLutR.clear();
+            gradationLutG.clear();
+            gradationLutB.clear();
+        }
+    }
+};
+
+/* CPU-LOOKASSIST-PLAYBACK-COST-1 / Wave F4a: the per-thread cached tables of
+ * the fast path. Each entry is computed by the same helper calls the reference
+ * pixel makes (sampleLut, levelIndexFromNormalized, matrixRawValue), and the
+ * built tables are reused across frames while `key` byte-matches owned snapshots
+ * of the input LUTs (immune to fromRawData / retained writable pointers). */
 struct PointwiseFastTables
 {
     std::vector<int32_t> diagonal;   /* 3 x 65536: input sample -> unclamped diagonal-matrix value */
     std::vector<int32_t> matrix;     /* 3 x 65536: level -> matrixRawValue, only without the raw LUTs */
     std::vector<uint16_t> tail;      /* 3 x 65536: gamma-space value -> toning + creative curves */
+    PointwiseFastTablesKey key;
 };
-
-/* code[k] == static_cast<float>(k) / 65535.0f, the reference's
- * std::floor(clamp16(scaled)) / 65535.0f for the integral k it floors to. */
-const float * pointwiseFastCodeTable()
-{
-    static const std::vector<float> table = [] {
-        std::vector<float> values(65536u);
-        for (int k = 0; k < 65536; ++k) values[static_cast<size_t>(k)] = static_cast<float>(k) / 65535.0f;
-        return values;
-    }();
-    return table.data();
-}
 
 /* Everything the admitted stages read, as raw pointers and plain values. */
 struct PointwiseFastView
@@ -4391,7 +4562,6 @@ struct PointwiseFastView
     const float * contrastCurve;    /* null: factor 1 */
     const uint16_t * gamma;
     const uint16_t * tail[3];       /* null: no toning and no creative curves */
-    const float * code;
     bool shadowsHighlights;
     bool shIndexMask;
     bool inLoopContrast;
@@ -4421,19 +4591,39 @@ struct PointwiseFastFill
     uint16_t * tail;      /* null: no tail table */
 };
 
-void pointwiseFastPrepare(const GpuPreviewProcessingConfig & config,
+/* Returns true when the tables must be rebuilt (cache miss). */
+bool pointwiseFastPrepare(const GpuPreviewProcessingConfig & config,
                           PointwiseFastTables & tables,
                           PointwiseFastView * view,
-                          PointwiseFastFill * fill)
+                          PointwiseFastFill * fill,
+                          bool * rawCompleteOut,
+                          bool * tailNeededOut)
 {
-    tables.diagonal.resize(3u * 65536u);
-    fill->diagonal = tables.diagonal.data();
     const QByteArray * raw[3] = { &config.matrixLutRawR, &config.matrixLutRawG, &config.matrixLutRawB };
     bool rawComplete = true;
     for (int channel = 0; channel < 3; ++channel)
     {
         if ( raw[channel]->size() < kMatrixLutBytes ) rawComplete = false;
     }
+    const bool tail = config.applyToning || config.applyCreativeCurves;
+    *rawCompleteOut = rawComplete;
+    *tailNeededOut = tail;
+
+    const bool cacheHit =
+        tables.key.matches(config, rawComplete, tail)
+        && tables.diagonal.size() == 3u * 65536u
+        && (rawComplete || tables.matrix.size() == 3u * 65536u)
+        && (!tail || tables.tail.size() == 3u * 65536u);
+
+    if ( !cacheHit )
+    {
+        tables.key.valid = false;
+        tables.diagonal.resize(3u * 65536u);
+        if ( !rawComplete ) tables.matrix.resize(3u * 65536u);
+        if ( tail ) tables.tail.resize(3u * 65536u);
+    }
+
+    fill->diagonal = tables.diagonal.data();
     if ( rawComplete )
     {
         fill->matrix = nullptr;
@@ -4442,21 +4632,11 @@ void pointwiseFastPrepare(const GpuPreviewProcessingConfig & config,
     }
     else
     {
-        tables.matrix.resize(3u * 65536u);
         fill->matrix = tables.matrix.data();
         for (int channel = 0; channel < 3; ++channel)
             view->matrixRaw[channel] = fill->matrix + static_cast<size_t>(channel) * 65536u;
     }
-    const bool tail = config.applyToning || config.applyCreativeCurves;
-    if ( tail )
-    {
-        tables.tail.resize(3u * 65536u);
-        fill->tail = tables.tail.data();
-    }
-    else
-    {
-        fill->tail = nullptr;
-    }
+    fill->tail = tail ? tables.tail.data() : nullptr;
     for (int channel = 0; channel < 3; ++channel)
     {
         view->diagonal[channel] = fill->diagonal + static_cast<size_t>(channel) * 65536u;
@@ -4481,7 +4661,6 @@ void pointwiseFastPrepare(const GpuPreviewProcessingConfig & config,
     view->contrastCurve = config.inLoopContrastCurve.size() >= static_cast<int>(kInLoopContrastSamples * sizeof(float))
         ? reinterpret_cast<const float *>(config.inLoopContrastCurve.constData()) : nullptr;
     view->gamma = lutValues(config.gammaLut);
-    view->code = pointwiseFastCodeTable();
     view->highlightRecon = config.applyHighlightReconstruction;
     view->highlightReconDualIso = config.highlightReconDualIso;
     view->highestGreen = config.highestGreen;
@@ -4497,6 +4676,7 @@ void pointwiseFastPrepare(const GpuPreviewProcessingConfig & config,
     view->agx = config.applyAgx;
     std::memcpy(view->agxForward, config.agxForward, sizeof(view->agxForward));
     std::memcpy(view->agxInverse, config.agxInverse, sizeof(view->agxInverse));
+    return !cacheHit;
 }
 
 /* Entry `index` of every table, from the same calls applyPreviewProcessingPixel makes. */
@@ -4593,8 +4773,9 @@ inline void pointwiseFastPixel(const PointwiseFastView & v,
         const float scaled = static_cast<float>(
             static_cast<double>(static_cast<float>(diagonal[channel])) * expoCorrection);
         /* clamp16 returns a value in [0, 65535] (NaN included: it yields
-         * 65535), where the int cast's truncation IS std::floor. */
-        matrixApplied[channel] = v.code[static_cast<int>(clamp16(scaled))];
+         * 65535), where the int cast's truncation IS std::floor. Dividing
+         * directly eliminates the 256 KB code[] LUT while staying bit-exact. */
+        matrixApplied[channel] = static_cast<float>(static_cast<int>(clamp16(scaled))) / 65535.0f;
     }
 
     if ( highlightRecon )
@@ -4745,10 +4926,432 @@ inline void pointwiseFastPixel(const PointwiseFastView & v,
     }
 }
 
+bool pointwiseFastAvx2Enabled()
+{
+#if MLVAPP_HAVE_POINTWISE_AVX2
+    if ( mlvappEnvFlagEnabled("MLVAPP_DISABLE_AVX2") ) return false;
+    static const bool supported = __builtin_cpu_supports("avx2") != 0;
+    return supported;
+#else
+    return false;
+#endif
+}
+
+#if MLVAPP_HAVE_POINTWISE_AVX2
+static inline __attribute__((always_inline, target("avx2")))
+__m256 avx2ScaleAndNorm(__m256i vd, __m256d expoLo, __m256d expoHi, __m256 vZero, __m256 v65535)
+{
+    const __m256 vdf = _mm256_cvtepi32_ps(vd);
+    const __m256d dLo = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(vdf)), expoLo);
+    const __m256d dHi = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(vdf, 1)), expoHi);
+    const __m256 scaled = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm256_cvtpd_ps(dLo)), _mm256_cvtpd_ps(dHi), 1);
+    const __m256 clamped = _mm256_max_ps(vZero, _mm256_min_ps(scaled, v65535));
+    return _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_cvttps_epi32(clamped)), v65535);
+}
+
+static inline __attribute__((always_inline, target("avx2")))
+__m256 avx2GamutRef(__m256 w, __m256 y, __m256 yNe0, __m256 vOne, __m256 vHalf,
+                    __m256 v07, __m256 v03, __m256 vSign, bool isRed)
+{
+    const __m256 ratio = _mm256_and_ps(yNe0, _mm256_div_ps(_mm256_sub_ps(y, w), y));
+    __m256 tm;
+    if ( isRed )
+    {
+        const __m256 lt = _mm256_cmp_ps(ratio, vHalf, _CMP_LT_OQ);
+        const __m256 scaled = _mm256_div_ps(_mm256_sub_ps(ratio, vHalf), vHalf);
+        const __m256 mapped = _mm256_div_ps(scaled, _mm256_add_ps(vOne, scaled));
+        const __m256 hi = _mm256_add_ps(_mm256_mul_ps(mapped, vHalf), vHalf);
+        tm = _mm256_blendv_ps(hi, ratio, lt);
+    }
+    else
+    {
+        const __m256 lt = _mm256_cmp_ps(ratio, v07, _CMP_LT_OQ);
+        const __m256 scaled = _mm256_div_ps(_mm256_sub_ps(ratio, v07), v03);
+        const __m256 mapped = _mm256_div_ps(scaled, _mm256_add_ps(vOne, scaled));
+        const __m256 hi = _mm256_add_ps(_mm256_mul_ps(mapped, v03), v07);
+        tm = _mm256_blendv_ps(hi, ratio, lt);
+    }
+    return _mm256_add_ps(_mm256_xor_ps(_mm256_mul_ps(tm, y), vSign), y);
+}
+
+static inline __attribute__((always_inline, target("avx2")))
+void avx2AgxFwdHalf(__m128 h0, __m128 h1, __m128 h2,
+                    const float * fwd,
+                    __m256d vdZero, __m256d vd65535,
+                    __m128i * o0, __m128i * o1, __m128i * o2)
+{
+    const __m256d av0 = _mm256_max_pd(vdZero, _mm256_mul_pd(_mm256_cvtps_pd(h0), vd65535));
+    const __m256d av1 = _mm256_max_pd(vdZero, _mm256_mul_pd(_mm256_cvtps_pd(h1), vd65535));
+    const __m256d av2 = _mm256_max_pd(vdZero, _mm256_mul_pd(_mm256_cvtps_pd(h2), vd65535));
+    const __m256d a0 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(av0, _mm256_set1_pd(static_cast<double>(fwd[0]))),
+                      _mm256_mul_pd(av1, _mm256_set1_pd(static_cast<double>(fwd[1])))),
+        _mm256_mul_pd(av2, _mm256_set1_pd(static_cast<double>(fwd[2]))));
+    const __m256d a1 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(av0, _mm256_set1_pd(static_cast<double>(fwd[3]))),
+                      _mm256_mul_pd(av1, _mm256_set1_pd(static_cast<double>(fwd[4])))),
+        _mm256_mul_pd(av2, _mm256_set1_pd(static_cast<double>(fwd[5]))));
+    const __m256d a2 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(av0, _mm256_set1_pd(static_cast<double>(fwd[6]))),
+                      _mm256_mul_pd(av1, _mm256_set1_pd(static_cast<double>(fwd[7])))),
+        _mm256_mul_pd(av2, _mm256_set1_pd(static_cast<double>(fwd[8]))));
+    *o0 = _mm256_cvttpd_epi32(_mm256_min_pd(vd65535, _mm256_max_pd(vdZero, a0)));
+    *o1 = _mm256_cvttpd_epi32(_mm256_min_pd(vd65535, _mm256_max_pd(vdZero, a1)));
+    *o2 = _mm256_cvttpd_epi32(_mm256_min_pd(vd65535, _mm256_max_pd(vdZero, a2)));
+}
+
+static inline __attribute__((always_inline, target("avx2")))
+__m256i avx2GammaIdx(__m256 m, __m256 vZero, __m256 vOne, __m256 v65535, __m256 vHalf,
+                     __m256i viZero, __m256i vi65535)
+{
+    const __m256 c = _mm256_max_ps(vZero, _mm256_min_ps(m, vOne));
+    const __m256i idx = _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(c, v65535), vHalf));
+    return _mm256_min_epi32(vi65535, _mm256_max_epi32(viZero, idx));
+}
+
+static inline __attribute__((always_inline, target("avx2")))
+__m256i avx2VibBlendCh(__m256 fg, __m256i pix0, __m256 sat, __m256 invSat,
+                       __m256i viZero, __m256i vi65535)
+{
+    const __m256 b = _mm256_add_ps(_mm256_mul_ps(fg, sat),
+                                   _mm256_mul_ps(_mm256_cvtepi32_ps(pix0), invSat));
+    return _mm256_min_epi32(vi65535, _mm256_max_epi32(viZero, _mm256_cvttps_epi32(b)));
+}
+
+static inline __attribute__((always_inline, target("avx2")))
+void avx2AgxInvHalf(int32_t * p0, int32_t * p1, int32_t * p2,
+                    const float * inv,
+                    __m256d vdZero, __m256d vd65535)
+{
+    const __m256d f0 = _mm256_cvtepi32_pd(_mm_load_si128(reinterpret_cast<const __m128i *>(p0)));
+    const __m256d f1 = _mm256_cvtepi32_pd(_mm_load_si128(reinterpret_cast<const __m128i *>(p1)));
+    const __m256d f2 = _mm256_cvtepi32_pd(_mm_load_si128(reinterpret_cast<const __m128i *>(p2)));
+    const __m256d iv0 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(f0, _mm256_set1_pd(static_cast<double>(inv[0]))),
+                      _mm256_mul_pd(f1, _mm256_set1_pd(static_cast<double>(inv[1])))),
+        _mm256_mul_pd(f2, _mm256_set1_pd(static_cast<double>(inv[2]))));
+    const __m256d iv1 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(f0, _mm256_set1_pd(static_cast<double>(inv[3]))),
+                      _mm256_mul_pd(f1, _mm256_set1_pd(static_cast<double>(inv[4])))),
+        _mm256_mul_pd(f2, _mm256_set1_pd(static_cast<double>(inv[5]))));
+    const __m256d iv2 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(f0, _mm256_set1_pd(static_cast<double>(inv[6]))),
+                      _mm256_mul_pd(f1, _mm256_set1_pd(static_cast<double>(inv[7])))),
+        _mm256_mul_pd(f2, _mm256_set1_pd(static_cast<double>(inv[8]))));
+    _mm_store_si128(reinterpret_cast<__m128i *>(p0),
+                    _mm256_cvttpd_epi32(_mm256_min_pd(vd65535, _mm256_max_pd(vdZero, iv0))));
+    _mm_store_si128(reinterpret_cast<__m128i *>(p1),
+                    _mm256_cvttpd_epi32(_mm256_min_pd(vd65535, _mm256_max_pd(vdZero, iv1))));
+    _mm_store_si128(reinterpret_cast<__m128i *>(p2),
+                    _mm256_cvttpd_epi32(_mm256_min_pd(vd65535, _mm256_max_pd(vdZero, iv2))));
+}
+
+/* Wave F4a: 8-pixel-wide AVX2 kernel for pointwiseFastRun. Compiled with
+ * target("avx2") (deliberately without FMA contraction) so every floating-point
+ * op preserves the exact IEEE-754 rounding order of pointwiseFastPixel (0 LSB
+ * vs gpuPreviewProcessingApplyCpuReference). All 8 input pixels are loaded into
+ * local registers/arrays before any output store, so in-place inputRgb16 == output16
+ * is safe without restrict aliasing assumptions. */
+template <bool kLookAssist, bool kOut8>
+__attribute__((target("avx2")))
+void pointwiseFastBlockAvx2(const PointwiseFastView & v,
+                            const uint16_t * inputRgb16,
+                            uint16_t * output16,
+                            uint8_t * output8,
+                            int pixelIndex)
+{
+    const bool shadowsHighlights = kLookAssist || v.shadowsHighlights;
+    const bool inLoopContrast = kLookAssist || v.inLoopContrast;
+    const bool cameraMatrix = kLookAssist || v.cameraMatrix;
+    const bool gamutCompression = kLookAssist || v.gamutCompression;
+    const bool vibrance = kLookAssist || v.vibrance;
+    const bool saturation = !kLookAssist && v.saturation;
+
+    alignas(32) int32_t d0[8], d1[8], d2[8];
+    const uint16_t * pIn = inputRgb16 + static_cast<size_t>(pixelIndex) * 3u;
+    for (int k = 0; k < 8; ++k)
+    {
+        d0[k] = v.diagonal[0][pIn[k * 3 + 0]];
+        d1[k] = v.diagonal[1][pIn[k * 3 + 1]];
+        d2[k] = v.diagonal[2][pIn[k * 3 + 2]];
+    }
+    const __m256i vd0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(d0));
+    const __m256i vd1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(d1));
+    const __m256i vd2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(d2));
+    const __m256i viZero = _mm256_setzero_si256();
+    const __m256i vi65535 = _mm256_set1_epi32(65535);
+    const __m256i v11 = _mm256_set1_epi32(11);
+
+    __m256d expoLo = _mm256_set1_pd(1.0);
+    __m256d expoHi = _mm256_set1_pd(1.0);
+    if ( shadowsHighlights && v.blur && v.shCurve && pixelIndex < v.blurPixels )
+    {
+        alignas(32) float shFactors[8];
+        if ( pixelIndex + 8 <= v.blurPixels )
+        {
+            const uint16_t * bIn = v.blur + static_cast<size_t>(pixelIndex) * 3u;
+            if ( v.shIndexMask )
+            {
+                for (int k = 0; k < 8; ++k)
+                    shFactors[k] = v.shCurve[bIn[k * 3]];
+            }
+            else
+            {
+                alignas(32) int32_t br[8], bg[8], bb[8];
+                for (int k = 0; k < 8; ++k)
+                {
+                    br[k] = v.matrixRaw[0][bIn[k * 3 + 0]];
+                    bg[k] = v.matrixRaw[1][bIn[k * 3 + 1]];
+                    bb[k] = v.matrixRaw[2][bIn[k * 3 + 2]];
+                }
+                const __m256i vbr = _mm256_load_si256(reinterpret_cast<const __m256i *>(br));
+                const __m256i vbg = _mm256_load_si256(reinterpret_cast<const __m256i *>(bg));
+                const __m256i vbb = _mm256_load_si256(reinterpret_cast<const __m256i *>(bb));
+                const __m256i vsum = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_slli_epi32(vbr, 2), _mm256_mullo_epi32(vbg, v11)), vbb);
+                const __m256i vbval = _mm256_min_epi32(
+                    _mm256_max_epi32(_mm256_srai_epi32(vsum, 4), viZero),
+                    _mm256_set1_epi32(kInLoopContrastSamples - 1));
+                alignas(32) int32_t bval[8];
+                _mm256_store_si256(reinterpret_cast<__m256i *>(bval), vbval);
+                for (int k = 0; k < 8; ++k)
+                    shFactors[k] = v.shCurve[bval[k]];
+            }
+        }
+        else
+        {
+            for (int k = 0; k < 8; ++k)
+            {
+                if ( pixelIndex + k < v.blurPixels )
+                {
+                    const uint16_t * blur = v.blur + static_cast<size_t>(pixelIndex + k) * 3u;
+                    int bval = 0;
+                    if ( v.shIndexMask )
+                    {
+                        bval = blur[0];
+                    }
+                    else
+                    {
+                        const int32_t blurR = v.matrixRaw[0][blur[0]];
+                        const int32_t blurG = v.matrixRaw[1][blur[1]];
+                        const int32_t blurB = v.matrixRaw[2][blur[2]];
+                        bval = ((blurR << 2) + (blurG * 11) + blurB) >> 4;
+                    }
+                    shFactors[k] = v.shCurve[std::max(0, std::min(kInLoopContrastSamples - 1, bval))];
+                }
+                else
+                {
+                    shFactors[k] = 1.0f;
+                }
+            }
+        }
+        const __m256 vsh = _mm256_load_ps(shFactors);
+        expoLo = _mm256_mul_pd(expoLo, _mm256_cvtps_pd(_mm256_castps256_ps128(vsh)));
+        expoHi = _mm256_mul_pd(expoHi, _mm256_cvtps_pd(_mm256_extractf128_ps(vsh, 1)));
+    }
+    if ( inLoopContrast && v.contrastCurve )
+    {
+        const __m256i vsum = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_slli_epi32(vd0, 2), _mm256_mullo_epi32(vd1, v11)), vd2);
+        const __m256i vcval = _mm256_min_epi32(
+            _mm256_max_epi32(_mm256_srai_epi32(vsum, 4), viZero),
+            _mm256_set1_epi32(kInLoopContrastSamples - 1));
+        alignas(32) int32_t cval[8];
+        _mm256_store_si256(reinterpret_cast<__m256i *>(cval), vcval);
+        alignas(32) float cFactors[8];
+        for (int k = 0; k < 8; ++k)
+            cFactors[k] = v.contrastCurve[cval[k]];
+        const __m256 vc = _mm256_load_ps(cFactors);
+        expoLo = _mm256_mul_pd(expoLo, _mm256_cvtps_pd(_mm256_castps256_ps128(vc)));
+        expoHi = _mm256_mul_pd(expoHi, _mm256_cvtps_pd(_mm256_extractf128_ps(vc, 1)));
+    }
+
+    const __m256 vZero = _mm256_setzero_ps();
+    const __m256 vOne = _mm256_set1_ps(1.0f);
+    const __m256 vHalf = _mm256_set1_ps(0.5f);
+    const __m256 v65535 = _mm256_set1_ps(65535.0f);
+
+    __m256 m0 = avx2ScaleAndNorm(vd0, expoLo, expoHi, vZero, v65535);
+    __m256 m1 = avx2ScaleAndNorm(vd1, expoLo, expoHi, vZero, v65535);
+    __m256 m2 = avx2ScaleAndNorm(vd2, expoLo, expoHi, vZero, v65535);
+
+    if ( cameraMatrix )
+    {
+        const float * wb = v.properWbMatrix;
+        __m256 w0 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(wb[0]), m0),
+                          _mm256_mul_ps(_mm256_set1_ps(wb[1]), m1)),
+            _mm256_mul_ps(_mm256_set1_ps(wb[2]), m2));
+        __m256 w1 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(wb[3]), m0),
+                          _mm256_mul_ps(_mm256_set1_ps(wb[4]), m1)),
+            _mm256_mul_ps(_mm256_set1_ps(wb[5]), m2));
+        __m256 w2 = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(wb[6]), m0),
+                          _mm256_mul_ps(_mm256_set1_ps(wb[7]), m1)),
+            _mm256_mul_ps(_mm256_set1_ps(wb[8]), m2));
+        if ( gamutCompression )
+        {
+            const __m256 y = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(v.rgbToY[0]), w0),
+                              _mm256_mul_ps(_mm256_set1_ps(v.rgbToY[1]), w1)),
+                _mm256_mul_ps(_mm256_set1_ps(v.rgbToY[2]), w2));
+            const __m256 minCh = _mm256_min_ps(_mm256_min_ps(w0, w1), w2);
+            const __m256 yNe0 = _mm256_cmp_ps(y, vZero, _CMP_NEQ_OQ);
+            const __m256 v07 = _mm256_set1_ps(0.7f);
+            const __m256 v03 = _mm256_set1_ps(0.3f);
+            const __m256 vSign = _mm256_set1_ps(-0.0f);
+
+            const __m256 gr0 = avx2GamutRef(w0, y, yNe0, vOne, vHalf, v07, v03, vSign, true);
+            const __m256 gr1 = avx2GamutRef(w1, y, yNe0, vOne, vHalf, v07, v03, vSign, false);
+            const __m256 gr2 = avx2GamutRef(w2, y, yNe0, vOne, vHalf, v07, v03, vSign, false);
+            const __m256 gamutMin = _mm256_min_ps(_mm256_min_ps(gr0, gr1), gr2);
+            const __m256 denom = _mm256_sub_ps(y, minCh);
+            const __m256 absDenom = _mm256_andnot_ps(vSign, denom);
+            const __m256 cond = _mm256_and_ps(
+                _mm256_cmp_ps(y, vZero, _CMP_GT_OQ),
+                _mm256_cmp_ps(absDenom, _mm256_set1_ps(1e-8f), _CMP_GT_OQ));
+            const __m256 desat = _mm256_blendv_ps(
+                vOne, _mm256_div_ps(_mm256_sub_ps(y, gamutMin), denom), cond);
+            w0 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(w0, y), desat), y);
+            w1 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(w1, y), desat), y);
+            w2 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(w2, y), desat), y);
+        }
+        m0 = w0;
+        m1 = w1;
+        m2 = w2;
+    }
+
+    if ( v.agx )
+    {
+        const __m256d vdZero = _mm256_setzero_pd();
+        const __m256d vd65535 = _mm256_set1_pd(65535.0);
+        __m128i lo0, lo1, lo2, hi0, hi1, hi2;
+        avx2AgxFwdHalf(_mm256_castps256_ps128(m0), _mm256_castps256_ps128(m1), _mm256_castps256_ps128(m2),
+                       v.agxForward, vdZero, vd65535, &lo0, &lo1, &lo2);
+        avx2AgxFwdHalf(_mm256_extractf128_ps(m0, 1), _mm256_extractf128_ps(m1, 1), _mm256_extractf128_ps(m2, 1),
+                       v.agxForward, vdZero, vd65535, &hi0, &hi1, &hi2);
+        m0 = _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(lo0), hi0, 1)), v65535);
+        m1 = _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(lo1), hi1, 1)), v65535);
+        m2 = _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(lo2), hi2, 1)), v65535);
+    }
+
+    alignas(32) int32_t gi0[8], gi1[8], gi2[8];
+    _mm256_store_si256(reinterpret_cast<__m256i *>(gi0), avx2GammaIdx(m0, vZero, vOne, v65535, vHalf, viZero, vi65535));
+    _mm256_store_si256(reinterpret_cast<__m256i *>(gi1), avx2GammaIdx(m1, vZero, vOne, v65535, vHalf, viZero, vi65535));
+    _mm256_store_si256(reinterpret_cast<__m256i *>(gi2), avx2GammaIdx(m2, vZero, vOne, v65535, vHalf, viZero, vi65535));
+    alignas(32) int32_t g0[8], g1[8], g2[8];
+    for (int k = 0; k < 8; ++k)
+    {
+        g0[k] = v.gamma[gi0[k]];
+        g1[k] = v.gamma[gi1[k]];
+        g2[k] = v.gamma[gi2[k]];
+    }
+
+    if ( vibrance || saturation )
+    {
+        __m256i vg0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(g0));
+        __m256i vg1 = _mm256_load_si256(reinterpret_cast<const __m256i *>(g1));
+        __m256i vg2 = _mm256_load_si256(reinterpret_cast<const __m256i *>(g2));
+        if ( vibrance )
+        {
+            const __m256i vY1 = _mm256_srai_epi32(
+                _mm256_add_epi32(_mm256_add_epi32(_mm256_slli_epi32(vg0, 2), _mm256_mullo_epi32(vg1, v11)), vg2), 4);
+            const __m256 vY1f = _mm256_cvtepi32_ps(vY1);
+            const __m256 vVib = _mm256_set1_ps(v.vibranceValue);
+            const __m256 fg0 = _mm256_cvtepi32_ps(vg0);
+            const __m256 fg1 = _mm256_cvtepi32_ps(vg1);
+            const __m256 fg2 = _mm256_cvtepi32_ps(vg2);
+            const __m256i pix0_0 = _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(fg0, vY1f), vVib)), vY1);
+            const __m256i pix0_1 = _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(fg1, vY1f), vVib)), vY1);
+            const __m256i pix0_2 = _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(fg2, vY1f), vVib)), vY1);
+            if ( v.vibranceValue > 1.0f )
+            {
+                const __m256i vBig = _mm256_max_epi32(_mm256_max_epi32(vg0, vg1), vg2);
+                const __m256i vSmall = _mm256_min_epi32(_mm256_min_epi32(vg0, vg1), vg2);
+                const __m256 fBig = _mm256_cvtepi32_ps(vBig);
+                const __m256 fSmall = _mm256_cvtepi32_ps(vSmall);
+                const __m256 bigPos = _mm256_cmp_ps(fBig, vZero, _CMP_GT_OQ);
+                __m256 sat = _mm256_and_ps(bigPos, _mm256_div_ps(_mm256_sub_ps(fBig, fSmall), fBig));
+                sat = _mm256_div_ps(_mm256_mul_ps(_mm256_set1_ps(2.0f), sat),
+                                    _mm256_add_ps(_mm256_mul_ps(sat, sat), vOne));
+                sat = _mm256_min_ps(sat, vOne);
+                const __m256 invSat = _mm256_sub_ps(vOne, sat);
+                vg0 = avx2VibBlendCh(fg0, pix0_0, sat, invSat, viZero, vi65535);
+                vg1 = avx2VibBlendCh(fg1, pix0_1, sat, invSat, viZero, vi65535);
+                vg2 = avx2VibBlendCh(fg2, pix0_2, sat, invSat, viZero, vi65535);
+            }
+            else
+            {
+                vg0 = _mm256_min_epi32(vi65535, _mm256_max_epi32(viZero, pix0_0));
+                vg1 = _mm256_min_epi32(vi65535, _mm256_max_epi32(viZero, pix0_1));
+                vg2 = _mm256_min_epi32(vi65535, _mm256_max_epi32(viZero, pix0_2));
+            }
+        }
+        if ( saturation )
+        {
+            const __m256i vY1 = _mm256_srai_epi32(
+                _mm256_add_epi32(_mm256_add_epi32(_mm256_slli_epi32(vg0, 2), _mm256_mullo_epi32(vg1, v11)), vg2), 4);
+            const __m256 vY1f = _mm256_cvtepi32_ps(vY1);
+            const __m256 vSat = _mm256_set1_ps(v.saturationValue);
+            vg0 = _mm256_min_epi32(vi65535, _mm256_max_epi32(viZero,
+                _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(vg0), vY1f), vSat)), vY1)));
+            vg1 = _mm256_min_epi32(vi65535, _mm256_max_epi32(viZero,
+                _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(vg1), vY1f), vSat)), vY1)));
+            vg2 = _mm256_min_epi32(vi65535, _mm256_max_epi32(viZero,
+                _mm256_add_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(vg2), vY1f), vSat)), vY1)));
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i *>(g0), vg0);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(g1), vg1);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(g2), vg2);
+    }
+
+    if ( v.tail[0] )
+    {
+        for (int k = 0; k < 8; ++k)
+        {
+            g0[k] = v.tail[0][g0[k]];
+            g1[k] = v.tail[1][g1[k]];
+            g2[k] = v.tail[2][g2[k]];
+        }
+    }
+
+    if ( v.agx )
+    {
+        const __m256d vdZero = _mm256_setzero_pd();
+        const __m256d vd65535 = _mm256_set1_pd(65535.0);
+        avx2AgxInvHalf(g0, g1, g2, v.agxInverse, vdZero, vd65535);
+        avx2AgxInvHalf(g0 + 4, g1 + 4, g2 + 4, v.agxInverse, vdZero, vd65535);
+    }
+
+    if ( kOut8 )
+    {
+        uint8_t * out = output8 + static_cast<size_t>(pixelIndex) * 3u;
+        for (int k = 0; k < 8; ++k)
+        {
+            out[k * 3 + 0] = static_cast<uint8_t>(g0[k] >> 8);
+            out[k * 3 + 1] = static_cast<uint8_t>(g1[k] >> 8);
+            out[k * 3 + 2] = static_cast<uint8_t>(g2[k] >> 8);
+        }
+    }
+    else
+    {
+        uint16_t * out = output16 + static_cast<size_t>(pixelIndex) * 3u;
+        for (int k = 0; k < 8; ++k)
+        {
+            out[k * 3 + 0] = static_cast<uint16_t>(g0[k]);
+            out[k * 3 + 1] = static_cast<uint16_t>(g1[k]);
+            out[k * 3 + 2] = static_cast<uint16_t>(g2[k]);
+        }
+    }
+}
+#endif
+
 /* One frame through the fast path on an explicit team of
- * mlvappEffectivePlaybackWorkerThreadCount() threads: the table fill, then the
- * pixels (independent writes, so the team size cannot change a byte). Out8
- * stores the developed value >> 8. Returns the team size read inside the region. */
+ * mlvappPlaybackPrepWorkerThreadCount() threads: cached table fill on miss,
+ * then the pixels (independent writes, so the team size cannot change a byte).
+ * Out8 stores the developed value >> 8. Returns the team size read inside the region. */
 template <bool kOut8>
 int pointwiseFastRun(const GpuPreviewProcessingConfig & config,
                      const uint16_t * inputRgb16,
@@ -4759,24 +5362,76 @@ int pointwiseFastRun(const GpuPreviewProcessingConfig & config,
     PointwiseFastTables & tables = mlvThreadExitCache<PointwiseFastTables>();
     PointwiseFastView view;
     PointwiseFastFill fill;
-    pointwiseFastPrepare(config, tables, &view, &fill);
+    bool rawComplete = false;
+    bool tailNeeded = false;
+    const bool needsFill = pointwiseFastPrepare(config, tables, &view, &fill, &rawComplete, &tailNeeded);
     const bool lookAssist = view.shadowsHighlights && view.inLoopContrast && view.cameraMatrix
                          && view.gamutCompression && view.vibrance
                          && !view.highlightRecon && !view.saturation;
-    // CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the prep-side count (the playback count unless MLVAPP_PLAYBACK_PREP_OMP_THREADS is set).
+    const bool useAvx2 = pointwiseFastAvx2Enabled() && !view.highlightRecon;
+    // CPU-S1-FS-SPIKE-TEAM-PARTITION-1 / Wave F4a: prep-side team count.
     const int requested = std::max(1, mlvappPlaybackPrepWorkerThreadCount());
     int team = 1;
+    const int blockCount = pixelCount / 8;
+    const int tailStart = blockCount * 8;
     #pragma omp parallel num_threads(requested) if(pixelCount >= 2048)
     {
         if ( omp_get_thread_num() == 0 ) team = omp_get_num_threads();
-        #pragma omp for schedule(static)
-        for (int index = 0; index < 65536; ++index)
-        {
-            pointwiseFastFillEntry(config, fill, index);
-        }
-        if ( lookAssist )
+        if ( needsFill )
         {
             #pragma omp for schedule(static)
+            for (int index = 0; index < 65536; ++index)
+            {
+                pointwiseFastFillEntry(config, fill, index);
+            }
+        }
+#if MLVAPP_HAVE_POINTWISE_AVX2
+        if ( useAvx2 )
+        {
+            if ( lookAssist )
+            {
+                #pragma omp for schedule(guided, 512)
+                for (int block = 0; block < blockCount; ++block)
+                {
+                    pointwiseFastBlockAvx2<true, kOut8>(view, inputRgb16, output16, output8, block * 8);
+                }
+            }
+            else
+            {
+                #pragma omp for schedule(guided, 512)
+                for (int block = 0; block < blockCount; ++block)
+                {
+                    pointwiseFastBlockAvx2<false, kOut8>(view, inputRgb16, output16, output8, block * 8);
+                }
+            }
+            #pragma omp single nowait
+            {
+                for (int pixelIndex = tailStart; pixelIndex < pixelCount; ++pixelIndex)
+                {
+                    uint16_t developed[3];
+                    if ( lookAssist )
+                        pointwiseFastPixel<true>(view, inputRgb16 + pixelIndex * 3, developed, pixelIndex);
+                    else
+                        pointwiseFastPixel<false>(view, inputRgb16 + pixelIndex * 3, developed, pixelIndex);
+                    if ( kOut8 )
+                    {
+                        uint8_t * out = output8 + pixelIndex * 3;
+                        out[0] = static_cast<uint8_t>( developed[0] >> 8 );
+                        out[1] = static_cast<uint8_t>( developed[1] >> 8 );
+                        out[2] = static_cast<uint8_t>( developed[2] >> 8 );
+                    }
+                    else
+                    {
+                        std::memcpy(output16 + pixelIndex * 3, developed, sizeof(developed));
+                    }
+                }
+            }
+        }
+        else
+#endif
+        if ( lookAssist )
+        {
+            #pragma omp for schedule(guided, 4096)
             for (int pixelIndex = 0; pixelIndex < pixelCount; ++pixelIndex)
             {
                 uint16_t developed[3];
@@ -4796,7 +5451,7 @@ int pointwiseFastRun(const GpuPreviewProcessingConfig & config,
         }
         else
         {
-            #pragma omp for schedule(static)
+            #pragma omp for schedule(guided, 4096)
             for (int pixelIndex = 0; pixelIndex < pixelCount; ++pixelIndex)
             {
                 uint16_t developed[3];
@@ -4815,6 +5470,22 @@ int pointwiseFastRun(const GpuPreviewProcessingConfig & config,
             }
         }
     }
+    if ( needsFill )
+    {
+        tables.key.store(config, rawComplete, tailNeeded);
+    }
+    GpuPreviewProcessingPointwiseDispatchStats & stats =
+        mlvThreadExitCache<GpuPreviewProcessingPointwiseDispatchStats>();
+#if MLVAPP_HAVE_POINTWISE_AVX2
+    stats.usedAvx2 = useAvx2;
+    stats.avx2Pixels = useAvx2 ? tailStart : 0;
+    stats.scalarTailPixels = useAvx2 ? (pixelCount - tailStart) : pixelCount;
+#else
+    stats.usedAvx2 = false;
+    stats.avx2Pixels = 0;
+    stats.scalarTailPixels = pixelCount;
+#endif
+    stats.tablesRebuilt = needsFill;
     return team;
 }
 
@@ -4828,6 +5499,8 @@ void applyCpuReferenceTimedImpl(const GpuPreviewProcessingConfig & configIn,
                                 GpuPreviewProcessingCpuSpans * spans,
                                 bool allowFast)
 {
+    mlvThreadExitCache<GpuPreviewProcessingPointwiseDispatchStats>() =
+        GpuPreviewProcessingPointwiseDispatchStats();
     QElapsedTimer clock;
     clock.start();
     if ( spans )
@@ -4911,6 +5584,21 @@ void applyCpuReferenceTimedImpl(const GpuPreviewProcessingConfig & configIn,
 
 } // namespace
 
+bool gpuPreviewProcessingPointwiseAvx2Supported(void)
+{
+#if MLVAPP_HAVE_POINTWISE_AVX2
+    static const bool supported = __builtin_cpu_supports("avx2") != 0;
+    return supported;
+#else
+    return false;
+#endif
+}
+
+GpuPreviewProcessingPointwiseDispatchStats gpuPreviewProcessingPointwiseLastDispatch(void)
+{
+    return mlvThreadExitCache<GpuPreviewProcessingPointwiseDispatchStats>();
+}
+
 void gpuPreviewProcessingApplyCpuReferenceTimed(const GpuPreviewProcessingConfig & configIn,
                                                 const uint16_t * inputRgb16,
                                                 uint16_t * outputRgb16,
@@ -4938,6 +5626,8 @@ void gpuPreviewProcessingApplyCpuReferenceTo8(const GpuPreviewProcessingConfig &
                                               int height,
                                               GpuPreviewProcessingCpuSpans * spans)
 {
+    mlvThreadExitCache<GpuPreviewProcessingPointwiseDispatchStats>() =
+        GpuPreviewProcessingPointwiseDispatchStats();
     const int pixelCount = width * height;
     if ( !inputRgb16 || !outputRgb8 || pixelCount <= 0 )
     {

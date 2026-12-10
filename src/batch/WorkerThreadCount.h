@@ -147,18 +147,125 @@ inline int mlvappPlaybackPrepTeamRequest()
     return mlvappPlaybackTeamRequest("MLVAPP_PLAYBACK_PREP_OMP_THREADS");
 }
 
-/* The recon / prep team size: the request when it is set, otherwise exactly
- * mlvappEffectivePlaybackWorkerThreadCount() (so an unset knob changes nothing). */
+/* Wave F4a: default non-oversubscribed split of the concurrent playback OpenMP
+ * teams (ReconWorker + PlaybackPrepThread) when no explicit team knob or
+ * test/debug thread override is active. Leaves headroom for the GUI thread and
+ * prefetch decoders so recon_omp + prep_omp <= logicalCpus. */
+inline void mlvappDefaultPlaybackTeamPartition(int logicalCpus,
+                                               int playbackCap,
+                                               int *reconOut,
+                                               int *prepOut)
+{
+    const int cap = qMax(1, playbackCap);
+    const int cpus = logicalCpus > 0 ? logicalCpus : cap;
+    int recon = cap;
+    int prep = cap;
+    if (cpus >= 4) {
+        const int reserve = (cpus >= 8) ? 2 : 1;
+        const int budget = qMax(2, cpus - reserve);
+        recon = qBound(1, (budget * 2 + 1) / 3, cap);
+        prep = qBound(1, budget - recon, cap);
+    } else if (cpus >= 2) {
+        recon = qBound(1, cpus - 1, cap);
+        prep = qBound(1, cpus - recon, cap);
+    }
+    if (reconOut) {
+        *reconOut = recon;
+    }
+    if (prepOut) {
+        *prepOut = prep;
+    }
+}
+
+/* Resolve both recon and prep teams against a shared logicalCpus budget.
+ * - When both sides are explicitly requested, exact clamped requests are honoured.
+ * - When only one side is explicitly requested (and logicalCpus >= 2), cap that
+ *   side at logicalCpus - 1 and bound the unset peer to min(defaultPeer,
+ *   logicalCpus - explicitSide) so recon + prep <= logicalCpus always holds. */
+inline void mlvappResolvePlaybackTeamPartition(int logicalCpus,
+                                               int playbackCap,
+                                               int reconRequest,
+                                               int prepRequest,
+                                               int *reconOut,
+                                               int *prepOut)
+{
+    const int cap = qMax(1, playbackCap);
+    const int cpus = logicalCpus > 0 ? logicalCpus : cap;
+    int defaultRecon = cap;
+    int defaultPrep = cap;
+    mlvappDefaultPlaybackTeamPartition(cpus, cap, &defaultRecon, &defaultPrep);
+
+    int recon = defaultRecon;
+    int prep = defaultPrep;
+    if (reconRequest > 0 && prepRequest > 0) {
+        recon = qBound(1, reconRequest, cap);
+        prep = qBound(1, prepRequest, cap);
+    } else if (reconRequest > 0) {
+        const int maxOneSided = (cpus >= 2) ? qMin(cap, cpus - 1) : 1;
+        recon = qBound(1, reconRequest, maxOneSided);
+        const int remaining = qMax(1, cpus - recon);
+        prep = qBound(1, qMin(defaultPrep, remaining), cap);
+    } else if (prepRequest > 0) {
+        const int maxOneSided = (cpus >= 2) ? qMin(cap, cpus - 1) : 1;
+        prep = qBound(1, prepRequest, maxOneSided);
+        const int remaining = qMax(1, cpus - prep);
+        recon = qBound(1, qMin(defaultRecon, remaining), cap);
+    }
+
+    if (reconOut) {
+        *reconOut = recon;
+    }
+    if (prepOut) {
+        *prepOut = prep;
+    }
+}
+
+/* The recon / prep team size: exact override under MLVAPP_FORCE_THREADS /
+ * MLVAPP_FORCE_SINGLETHREAD; full playback count when neither knob is set and
+ * MLVAPP_DISABLE_PLAYBACK_THREAD_CAP is enabled; otherwise resolved through
+ * mlvappResolvePlaybackTeamPartition against logicalCpus. */
 inline int mlvappPlaybackReconWorkerThreadCount()
 {
-    const int requested = mlvappPlaybackReconTeamRequest();
-    return requested > 0 ? requested : mlvappEffectivePlaybackWorkerThreadCount();
+    const int cap = mlvappEffectivePlaybackWorkerThreadCount();
+    if (mlvappPlaybackTeamOverrideActive()) {
+        return cap;
+    }
+    const int reconReq = mlvappPlaybackReconTeamRequest();
+    const int prepReq = mlvappPlaybackPrepTeamRequest();
+    if (reconReq == 0 && prepReq == 0
+        && mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
+        return cap;
+    }
+    int recon = cap;
+    mlvappResolvePlaybackTeamPartition(QThread::idealThreadCount(),
+                                       cap,
+                                       reconReq,
+                                       prepReq,
+                                       &recon,
+                                       nullptr);
+    return recon;
 }
 
 inline int mlvappPlaybackPrepWorkerThreadCount()
 {
-    const int requested = mlvappPlaybackPrepTeamRequest();
-    return requested > 0 ? requested : mlvappEffectivePlaybackWorkerThreadCount();
+    const int cap = mlvappEffectivePlaybackWorkerThreadCount();
+    if (mlvappPlaybackTeamOverrideActive()) {
+        return cap;
+    }
+    const int reconReq = mlvappPlaybackReconTeamRequest();
+    const int prepReq = mlvappPlaybackPrepTeamRequest();
+    if (reconReq == 0 && prepReq == 0
+        && mlvappEnvFlagEnabled("MLVAPP_DISABLE_PLAYBACK_THREAD_CAP")) {
+        return cap;
+    }
+    int prep = cap;
+    mlvappResolvePlaybackTeamPartition(QThread::idealThreadCount(),
+                                       cap,
+                                       reconReq,
+                                       prepReq,
+                                       nullptr,
+                                       &prep);
+    return prep;
 }
 
 inline int mlvappPlaybackOpenMpThreadTargetFor(int workerThreads, int currentOpenMpMaxThreads)

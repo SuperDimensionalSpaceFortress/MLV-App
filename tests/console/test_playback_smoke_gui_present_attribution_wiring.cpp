@@ -940,6 +940,43 @@ TEST(PlaybackPrepRgb8Pool, EveryGivePassesItsTaskGenerationAndEveryClearTheCurre
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackPrepRgb8Pool.open("))));
     ASSERT_FALSE(h.contains(QStringLiteral("m_closed")));
 }
+
+TEST(PlaybackPrepPreparedImagePool, EveryDropClearAndPresentUsesGeneration)
+{
+    const QString source = mainWindowSource();
+    const QRegularExpression anyGive(QStringLiteral("m_playbackPrepPreparedImagePool\\.give\\("));
+    const QRegularExpression keyedGive(QStringLiteral(
+        "m_playbackPrepPreparedImagePool\\.give\\( std::move\\( (?:(\\w+)\\.preparedImage \\), \\1\\.task\\.presentationGeneration|displayImageBacking \\), task\\.presentationGeneration) \\);"));
+    int gives = 0;
+    for (auto it = anyGive.globalMatch(source); it.hasNext(); it.next()) ++gives;
+    int keyed = 0;
+    for (auto it = keyedGive.globalMatch(source); it.hasNext(); it.next()) ++keyed;
+    if (gives < 7 || keyed != gives)
+        ::minitest::fail(__FILE__, __LINE__, "every preparedImage pool give passes its task generation",
+                         "gives=" + std::to_string(gives) + " keyed=" + std::to_string(keyed));
+    const QString keyedClear = QStringLiteral("m_playbackPrepPreparedImagePool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );");
+    const int clears = static_cast<int>(source.count(QStringLiteral("m_playbackPrepPreparedImagePool.clear(")));
+    const int keyedClears = static_cast<int>(source.count(keyedClear));
+    if (clears < 4 || keyedClears != clears)
+        ::minitest::fail(__FILE__, __LINE__, "every preparedImage pool clear passes the current generation",
+                         "clears=" + std::to_string(clears) + " keyed=" + std::to_string(keyedClears));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackPrepPreparedImagePool.open("))));
+    ASSERT_TRUE(source.count(QStringLiteral("m_playbackPrepPreparedImagePool.take()")) >= 2);
+
+    // Wave F4a r4: buildPlaybackPrepResult sizes AVIR pools to mlvappPlaybackPrepWorkerThreadCount()
+    // (never bare default-sized avir_scale_thread_pool()) and wraps packed AVIR stretch output
+    // with explicit packed stride + row-by-row aligned copy.
+    const QString prepBuild = functionBody(
+        source,
+        QStringLiteral("struct MainWindow::PlaybackPrepThreadState"),
+        QStringLiteral("void MainWindow::presentPlaybackPreparedFrame("));
+    ASSERT_FALSE(prepBuild.isEmpty());
+    ASSERT_EQ(0, prepBuild.count(QStringLiteral("new avir_scale_thread_pool()")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("PlaybackPrepAvirPool avirPool;")));
+    ASSERT_EQ(2, prepBuild.count(QStringLiteral("const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("displayImage = playbackWrapRgb8Image( backing.data(),")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("playbackCopyRgb8ImageToAlignedBuffer( displayImage, result.preparedImage );")));
+}
 TEST(GuiOtherBusySplit, HandlersOpenTheirSpanFirstAndTheSummaryAppendsTheSplit)
 {
     const QString source = mainWindowSource();

@@ -4909,6 +4909,7 @@ void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )
             serialsToRelease.push_back( result.task.requestSerial );
             // r3 (adversary A1 on e7e5271e): a dropped result's 8-bit buffer is recycled too.
             m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );
+            m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
         }
         m_playbackPrepResults.clear();
     }
@@ -5001,6 +5002,7 @@ bool MainWindow::playbackPrepQuiescentBeforeClipReplacement( const char *reason 
     // r4 (Dot B1): no recycled 8-bit buffer outlives the clip. After the bump above, so every task
     // admitted before it is below the pool's floor and its late give() frees its buffer.
     m_playbackPrepRgb8Pool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
+    m_playbackPrepPreparedImagePool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
     const PlaybackPrepDrainOutcome outcome = drainPlaybackPrepInFlight( reason, 2000 );
     if( playbackPrepBorrowFreeingMutationAllowed( outcome ) ) return true;
     logInteractionEvent(
@@ -5087,6 +5089,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     if( !m_pMlvObject )
     {
         m_playbackPrepRgb8Pool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
+        m_playbackPrepPreparedImagePool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
         return playbackPrepBorrowFreeingMutationAllowed( drainPlaybackPrepInFlight( reason, 2000 ) );
     }
 
@@ -5100,6 +5103,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     clearPresentationForClipOpen( barrierReason );
     // r4: after clearPresentationForClipOpen's generation bump (and its queued-result give), before the drain.
     m_playbackPrepRgb8Pool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
+    m_playbackPrepPreparedImagePool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
     const bool prepMutationAllowed = waitForRenderThreadIdleBeforeCoreMutation( barrierReason );
     drainLookAssistWorkers( barrierReason );
     m_clipLifecycleBarrier.waitForNoBorrowers();
@@ -5132,11 +5136,10 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
 struct MainWindow::PlaybackPrepThreadState
 {
     PlaybackPrepCpuWorkspace cpu;
-    std::unique_ptr<avir_scale_thread_pool> avirPool;
-    avir_scale_thread_pool &scalingPool()
+    PlaybackPrepAvirPool avirPool;
+    avir_scale_thread_pool *scalingPool( int requestedThreads )
     {
-        if( !avirPool ) avirPool.reset( new avir_scale_thread_pool() );
-        return *avirPool;
+        return avirPool.acquire( requestedThreads );
     }
 };
 
@@ -5260,6 +5263,14 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
     QImage displayImage;
     bool displayImageOwnsData = false;
     std::vector<uint8_t> displayImageBacking;
+    auto takeDisplayImageBacking = [&]() -> std::vector<uint8_t> &
+    {
+        if( displayImageBacking.empty() && threadState )
+        {
+            displayImageBacking = m_playbackPrepPreparedImagePool.take();
+        }
+        return displayImageBacking;
+    };
     uint8_t underOver = 0;
     // Dims of rgb8DisplaySource: the source dims, or the reduced dims when the
     // CPU route processed a box-reduced frame. Everything below that reads
@@ -5489,14 +5500,14 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             const int alignedBpl = ( ( hqTargetWidth * 3 ) + 3 ) & ~3;
             std::vector<uint8_t> packed(
                 static_cast<size_t>(hqTargetWidth) * static_cast<size_t>(hqTargetHeight) * 3u );
-            const bool sharedPool = threadState && prepTier1;
-            std::unique_ptr<avir_scale_thread_pool> frameScalingPool;
-            if( !sharedPool ) frameScalingPool.reset( new avir_scale_thread_pool() );
-            avir_scale_thread_pool &scaling_pool =
-                sharedPool ? threadState->scalingPool() : *frameScalingPool;
+            const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
+            PlaybackPrepAvirPool frameScalingPool;
+            avir::CImageResizerVars vars;
+            vars.ThreadPool = ( threadState && prepTier1 )
+                ? threadState->scalingPool( avirThreads )
+                : frameScalingPool.acquire( avirThreads );
             avir::CImageResizerParamsUltra roptions;
             avir::CImageResizer<> image_resizer( 8, 0, roptions );
-            avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
             image_resizer.resizeImage( rgb8DisplaySource,
                                        displaySourceWidth,
                                        displaySourceHeight, 0,
@@ -5504,16 +5515,22 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
                                        hqTargetWidth,
                                        hqTargetHeight,
                                        3, 0, &vars );
-            displayImageBacking.assign(
-                static_cast<size_t>(alignedBpl) * static_cast<size_t>(hqTargetHeight), 0 );
+            std::vector<uint8_t> &backing = takeDisplayImageBacking();
+            backing.resize(
+                static_cast<size_t>(alignedBpl) * static_cast<size_t>(hqTargetHeight) );
             const size_t rowBytes = static_cast<size_t>(hqTargetWidth) * 3u;
             for( int row = 0; row < hqTargetHeight; ++row )
             {
-                memcpy( displayImageBacking.data() + static_cast<size_t>(row) * alignedBpl,
+                uint8_t *dstRow = backing.data() + static_cast<size_t>(row) * alignedBpl;
+                memcpy( dstRow,
                         packed.data() + static_cast<size_t>(row) * rowBytes,
                         rowBytes );
+                if( static_cast<size_t>(alignedBpl) > rowBytes )
+                {
+                    memset( dstRow + rowBytes, 0, static_cast<size_t>(alignedBpl) - rowBytes );
+                }
             }
-            displayImage = QImage( displayImageBacking.data(),
+            displayImage = QImage( backing.data(),
                                    hqTargetWidth,
                                    hqTargetHeight,
                                    alignedBpl,
@@ -5533,7 +5550,7 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
                                                              displaySourceHeight,
                                                              scaledWidth,
                                                              scaledHeight,
-                                                             displayImageBacking,
+                                                             takeDisplayImageBacking(),
                                                              scaledBytesPerLine );
             displayImageOwnsData = false;
         }
@@ -5558,26 +5575,29 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         else if( mode == Qt::SmoothTransformation && betterResizerEnabled )
         {
             downscaleBranch = "stretch_avir";
-            const bool sharedPool = threadState && prepTier1;
-            std::unique_ptr<avir_scale_thread_pool> frameScalingPool;
-            if( !sharedPool ) frameScalingPool.reset( new avir_scale_thread_pool() );
-            avir_scale_thread_pool &scaling_pool =
-                sharedPool ? threadState->scalingPool() : *frameScalingPool;
+            const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
+            PlaybackPrepAvirPool frameScalingPool;
+            avir::CImageResizerVars vars;
+            vars.ThreadPool = ( threadState && prepTier1 )
+                ? threadState->scalingPool( avirThreads )
+                : frameScalingPool.acquire( avirThreads );
             avir::CImageResizerParamsUltra roptions;
             avir::CImageResizer<> image_resizer( 8, 0, roptions );
-            displayImageBacking.resize( static_cast<size_t>(sceneWidth) * static_cast<size_t>(sceneHeight) * 3u );
-            avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
+            std::vector<uint8_t> &backing = takeDisplayImageBacking();
+            backing.resize( static_cast<size_t>(sceneWidth) * static_cast<size_t>(sceneHeight) * 3u );
             image_resizer.resizeImage( rgb8DisplaySource,
                                        displaySourceWidth,
                                        displaySourceHeight, 0,
-                                       displayImageBacking.data(),
+                                       backing.data(),
                                        sceneWidth,
                                        sceneHeight,
                                        3, 0, &vars );
-            displayImage = QImage( displayImageBacking.data(),
-                                   sceneWidth,
-                                   sceneHeight,
-                                   QImage::Format_RGB888 );
+            // avir::resizeImage writes tightly packed RGB888 (sceneWidth * 3 bytes/row).
+            // Wrap with the explicit packed stride so widths not divisible by 4 never
+            // claim 4-byte-aligned scanlines or read past backing into stale pooled bytes.
+            displayImage = playbackWrapRgb8Image( backing.data(),
+                                                  sceneWidth,
+                                                  sceneHeight );
             displayImageOwnsData = false;
         }
         else
@@ -5641,7 +5661,6 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         result.preparedBytesPerLine = alignedBytesPerLine;
         const size_t preparedSize = static_cast<size_t>( alignedBytesPerLine )
             * static_cast<size_t>( result.preparedHeight );
-        const uint8_t *displayBits = displayImage.constBits();
         const bool canBorrowPinnedPlaybackScaledImage =
             preScaledPlaybackImageAvailable
             && !displayImageOwnsData
@@ -5667,20 +5686,15 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         }
         else
         {
-            result.preparedImage.resize( preparedSize );
-            if( displayImage.bytesPerLine() == alignedBytesPerLine )
+            if( threadState && result.preparedImage.empty() )
             {
-                memcpy( result.preparedImage.data(), displayBits, preparedSize );
+                result.preparedImage = m_playbackPrepPreparedImagePool.take();
             }
-            else
-            {
-                for( int y = 0; y < result.preparedHeight; ++y )
-                {
-                    memcpy( result.preparedImage.data() + static_cast<size_t>( y ) * alignedBytesPerLine,
-                            displayImage.constScanLine( y ),
-                            static_cast<size_t>( rowContentBytes ) );
-                }
-            }
+            playbackCopyRgb8ImageToAlignedBuffer( displayImage, result.preparedImage );
+        }
+        if( threadState && !displayImageBacking.empty() )
+        {
+            m_playbackPrepPreparedImagePool.give( std::move( displayImageBacking ), task.presentationGeneration );
         }
         result.task.readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("playback_prep_borrowed_prepared_rgb8_bytes"),
@@ -5783,10 +5797,10 @@ void MainWindow::playbackPrepThreadLoop( void )
             continue;
         }
 
-        // CPU-S1-FS-SPIKE-TEAM-PARTITION-1: only when MLVAPP_PLAYBACK_PREP_OMP_THREADS is set is this thread's
-        // OpenMP team sized (lower-only; rgb16to8, the reference pointwise and the box downsample read it). Unset: no call.
-        const int prepTeamRequest = mlvappPlaybackPrepTeamRequest();
-        if( prepTeamRequest > 0 ) (void)mlvappApplyPlaybackOpenMpThreadCount( prepTeamRequest );
+        // CPU-S1-FS-SPIKE-TEAM-PARTITION-1 / Wave F4a: size this thread's OpenMP team to the
+        // prep-side count (lower-only; fast scaler, rgb16to8, pointwise and box downsample read it)
+        // so the prep thread does not oversubscribe against ReconWorker.
+        (void)mlvappApplyPlaybackOpenMpThreadCount( mlvappPlaybackPrepWorkerThreadCount() );
         PlaybackPrepResult result = buildPlaybackPrepResult( task, &threadState );
         result.workerQueueMs = task.workerQueueMs;
         result.workerTotalMs = ( mlv_stage_timing_now() - workerStart ) * 1000.0;
@@ -5813,6 +5827,7 @@ void MainWindow::playbackPrepThreadLoop( void )
             if( m_pRenderThread )
                 m_pRenderThread->releasePresentedFrameForRequestSerial( result.task.requestSerial );
             m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );   // r3 (adversary A1 on e7e5271e)
+            m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
             m_playbackPrepInFlight.endLocked();
             continue;
         }
@@ -5822,6 +5837,7 @@ void MainWindow::playbackPrepThreadLoop( void )
             if( m_pRenderThread )
                 m_pRenderThread->releasePresentedFrameForRequestSerial( result.task.requestSerial );
             m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );   // r3 (adversary A1 on e7e5271e)
+            m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
             m_playbackPrepInFlight.endLocked();
             continue;
         }
@@ -5840,6 +5856,7 @@ void MainWindow::playbackPrepThreadLoop( void )
                             staleResult.task.requestSerial );
                     // r3 (adversary A1 on e7e5271e): the replaced result's buffer is recycled, not freed.
                     m_playbackPrepRgb8Pool.give( std::move( staleResult.scopeSourceImage ), staleResult.task.presentationGeneration );
+                    m_playbackPrepPreparedImagePool.give( std::move( staleResult.preparedImage ), staleResult.task.presentationGeneration );
                 }
                 m_playbackPrepResults.clear();
             }
@@ -5891,6 +5908,7 @@ void MainWindow::onPlaybackPrepResultReady( void )
         if( m_pRenderThread )
             m_pRenderThread->releasePresentedFrameForRequestSerial( result.task.requestSerial );
         m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );   // r3 (adversary A1 on e7e5271e)
+        m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
         m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
         return;
     }
@@ -5910,6 +5928,7 @@ void MainWindow::onPlaybackPrepResultReady( void )
     // pointer into it past this point: it used to be freed right here), so its buffer goes back
     // to the prep worker's pool.
     m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );
+    m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
     openGuiPresentGap();
 }
 
@@ -36125,6 +36144,8 @@ void MainWindow::on_actionPlay_toggled(bool checked)
     // late give() (even from a task parked before its take()) and every paused-frame give are freed.
     if( checked ) m_playbackPrepRgb8Pool.open( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
     else m_playbackPrepRgb8Pool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
+    if( checked ) m_playbackPrepPreparedImagePool.open( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
+    else m_playbackPrepPreparedImagePool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
     // PLAYBACK-CUDA-NATIVE-PACE-1: the pace clock re-arms at this Play's first engine tick.
     m_playbackPaceGuard.reset();
     if( checked ) m_conformDropDebtFrames = 0.0;   // HFR-NATIVE-60FPS-FULLRES-1 r24: no held conform frame survives a Play start

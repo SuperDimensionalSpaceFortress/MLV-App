@@ -36,7 +36,7 @@ freely, subject to the following restrictions:
 
 class ThreadPool {
 public:
-    ThreadPool();
+    explicit ThreadPool(size_t threadCount = 0);
     template<class F, class... Args>
     auto enqueue(F&& f, Args&&... args)
         -> std::future<typename std::result_of<F(Args...)>::type>;
@@ -56,32 +56,51 @@ private:
 };
 
 // the constructor just launches some amount of workers
-inline ThreadPool::ThreadPool()
+inline ThreadPool::ThreadPool(size_t threadCount)
     :   stop(false)
 {
-    threads = std::max(std::thread::hardware_concurrency(), 2u);// - 1u;
-    for(size_t i = 0;i<threads;++i)
-        workers.emplace_back(
-            [this]
-            {
-                for(;;)
+    threads = (threadCount > 0)
+        ? threadCount
+        : std::max(std::thread::hardware_concurrency(), 2u);// - 1u;
+    try
+    {
+        for(size_t i = 0;i<threads;++i)
+            workers.emplace_back(
+                [this]
                 {
-                    std::function<void()> task;
-
+                    for(;;)
                     {
-                        std::unique_lock<std::mutex> lock(this->queue_mutex);
-                        this->condition.wait(lock,
-                            [this]{ return this->stop || !this->tasks.empty(); });
-                        if(this->stop && this->tasks.empty())
-                            return;
-                        task = std::move(this->tasks.front());
-                        this->tasks.pop();
-                    }
+                        std::function<void()> task;
 
-                    task();
+                        {
+                            std::unique_lock<std::mutex> lock(this->queue_mutex);
+                            this->condition.wait(lock,
+                                [this]{ return this->stop || !this->tasks.empty(); });
+                            if(this->stop && this->tasks.empty())
+                                return;
+                            task = std::move(this->tasks.front());
+                            this->tasks.pop();
+                        }
+
+                        task();
+                    }
                 }
-            }
-        );
+            );
+    }
+    catch(...)
+    {
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            stop = true;
+        }
+        condition.notify_all();
+        for(std::thread &worker: workers)
+        {
+            if(worker.joinable())
+                worker.join();
+        }
+        throw;
+    }
 }
 
 // add new work item to the pool
