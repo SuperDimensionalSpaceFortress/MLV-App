@@ -840,6 +840,43 @@ bool GpuDisplayWindow::clearIfActive()
     return true;
 }
 
+bool GpuDisplayWindow::presentAmazePostWbTextureIfActive(
+    const float *rawFrame,
+    int width,
+    int height,
+    int blackLevel,
+    const double wbMultipliers[3],
+    const GpuDisplayViewport::PresentationOptions &options,
+    const QSize &displaySize,
+    QString *reason,
+    QString *rendererDescription,
+    GpuAmazeDebayerBackendTiming *timing)
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win )
+    {
+        if ( reason ) *reason = QStringLiteral("GPU window AMaZE texture-present requires an active GPU display window");
+        return false;
+    }
+    if ( QThread::currentThread() != win->thread() )
+    {
+        if ( reason ) *reason = QStringLiteral("GPU window AMaZE texture-present must run on the GUI thread");
+        return false;
+    }
+    return win->setPresentedAmazePostWbTexture(
+        rawFrame,
+        width,
+        height,
+        blackLevel,
+        wbMultipliers,
+        options,
+        displaySize,
+        reason,
+        rendererDescription,
+        timing);
+}
+
 bool GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive(
     const uint16_t *rawInputBayer14,
     size_t rawInputBayer14Words,
@@ -1607,6 +1644,151 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
 
     if ( madeCurrent ) doneCurrent();
     update();
+    return true;
+}
+
+bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
+    const float *rawFrame,
+    int width,
+    int height,
+    int blackLevel,
+    const double wbMultipliers[3],
+    const GpuDisplayViewport::PresentationOptions &options,
+    const QSize &displaySize,
+    QString *reason,
+    QString *rendererDescription,
+    GpuAmazeDebayerBackendTiming *timing)
+{
+    auto fail = [&](const QString &why) -> bool
+    {
+        if ( reason ) *reason = why;
+        m_gpuReconSourceTextureCurrent = false;
+        m_pendingTextureFromGpuRecon = false;
+        m_texturePresentationActive = false;
+        if ( swapTelemetryEnabled() ) noteRefusedAtSubmit(options.presentationSerial);
+        return false;
+    };
+
+    if ( !rawFrame || width <= 0 || height <= 0 || !wbMultipliers )
+    {
+        return fail(QStringLiteral("GPU window AMaZE texture-present input is invalid"));
+    }
+
+    const GpuPreviewProcessingConfig &previewProcessing = options.previewProcessing;
+    const bool previewProcessingOptionsUsable =
+        previewProcessing.enabled
+        && previewProcessing.levelsLut.size() >= static_cast<int>(65536u * sizeof(uint16_t))
+        && previewProcessing.matrixLutR.size() >= static_cast<int>(65536u * sizeof(uint16_t))
+        && previewProcessing.matrixLutG.size() >= static_cast<int>(65536u * sizeof(uint16_t))
+        && previewProcessing.matrixLutB.size() >= static_cast<int>(65536u * sizeof(uint16_t))
+        && previewProcessing.gammaLut.size() >= static_cast<int>(65536u * sizeof(uint16_t));
+    if ( !previewProcessingOptionsUsable )
+    {
+        return fail(QStringLiteral(
+            "GPU window AMaZE texture-present refused: preview-processing options/LUTs "
+            "are not ready for a linear post-WB-undo texture"));
+    }
+
+    QOpenGLContext *glContext = context();
+    if ( !glContext )
+    {
+        return fail(QStringLiteral("GPU window AMaZE texture-present requires an initialized OpenGL context"));
+    }
+
+    const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
+    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+
+    ensurePreviewProcessingProgram();
+    if ( !m_previewProcessingProgram )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return fail(QStringLiteral("GPU window AMaZE texture-present shader setup failed"));
+    }
+
+    gpuPreviewProcessingUpdateLutTextureSet(m_lutSet, previewProcessing);
+    if ( !gpuPreviewProcessingLutTextureSetReady(m_lutSet, previewProcessing) )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return fail(QStringLiteral(
+            "GPU window AMaZE texture-present refused: LUT texture upload failed"));
+    }
+    gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
+        m_lutSet, previewProcessing, width, height);
+
+    if ( m_textureFromGpuRecon
+      || !m_texture
+      || m_texture->width() != width
+      || m_texture->height() != height
+      || m_texture->format() != QOpenGLTexture::RGBA16_UNorm )
+    {
+        destroyTexture();
+        m_texture = new QOpenGLTexture(QOpenGLTexture::Target2D);
+        m_texture->setFormat(QOpenGLTexture::RGBA16_UNorm);
+        m_texture->setSize(width, height);
+        m_texture->setMipLevels(1);
+        m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
+        m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
+    }
+    if ( !m_texture || !m_texture->isCreated() || m_texture->textureId() == 0 )
+    {
+        destroyTexture();
+        if ( madeCurrent ) doneCurrent();
+        return fail(QStringLiteral("GPU window AMaZE RGBA16 texture allocation failed"));
+    }
+    applySamplingMode(options.samplingMode);
+
+    const bool ok = gpuAmazeDebayerRenderPostWbGlTexture(
+        rawFrame,
+        m_texture->textureId(),
+        width,
+        height,
+        blackLevel,
+        wbMultipliers,
+        reason,
+        rendererDescription,
+        timing);
+    if ( !ok )
+    {
+        destroyTexture();
+        if ( madeCurrent ) doneCurrent();
+        m_gpuReconSourceTextureCurrent = false;
+        m_pendingTextureFromGpuRecon = false;
+        m_texturePresentationActive = false;
+        if ( swapTelemetryEnabled() ) noteRefusedAtSubmit(options.presentationSerial);
+        return false;
+    }
+
+    if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
+    m_pendingImage = QImage();
+    m_pendingTextureWidth = width;
+    m_pendingTextureHeight = height;
+    const QSize effectiveDisplaySize =
+        effectiveDisplaySizeForImage(QSize(width, height), displaySize);
+    m_pendingDisplayWidth = effectiveDisplaySize.width();
+    m_pendingDisplayHeight = effectiveDisplaySize.height();
+    m_gpuReconSourceTextureCurrent = false;
+    m_pendingTextureFromGpuRecon = false;
+    m_textureFromGpuRecon = false;
+    m_textureUsesPreviewProcessingShader = true;
+    m_textureDirty = false;
+    m_texturePresentationActive = false;
+    m_reconPresentationOptions = options;
+    m_pendingPresentationSerial = options.presentationSerial;
+    m_pendingPresentationSerialValid = options.presentationSerial != 0;
+
+    bool paintedSynchronously = false;
+    if ( paintPerSubmitEnabled() && isExposed() && isValid() )
+    {
+        paintGL();
+        glContext->swapBuffers(this);
+        if ( swapTelemetryEnabled() )
+        {
+            noteRealSwap();
+        }
+        paintedSynchronously = true;
+    }
+    if ( madeCurrent ) doneCurrent();
+    if ( !paintedSynchronously ) update();
     return true;
 }
 

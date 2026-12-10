@@ -6756,8 +6756,24 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         QString textureReason;
         QString textureRenderer;
         GpuAmazeDebayerBackendTiming textureTiming;
-        framePresentedByViewport = notePresentHandOff(
-            GpuDisplayViewport::presentAmazePostWbTexture(
+        bool presentedAmazeTexture = false;
+        if( GpuDisplayWindow::isActive() )
+        {
+            presentedAmazeTexture = GpuDisplayWindow::presentAmazePostWbTextureIfActive(
+                task.gpuAmazeTextureRawFrame,
+                sourceWidth,
+                sourceHeight,
+                readyFrame.gpuAmazeTextureBlackLevel,
+                readyFrame.gpuAmazeTextureWbMultipliers.data(),
+                task.gpuPresentationOptions,
+                QSize( sceneWidth, sceneHeight ),
+                &textureReason,
+                &textureRenderer,
+                &textureTiming );
+        }
+        if( !presentedAmazeTexture )
+        {
+            presentedAmazeTexture = GpuDisplayViewport::presentAmazePostWbTexture(
                 ui->graphicsView,
                 m_pGraphicsItem,
                 task.gpuAmazeTextureRawFrame,
@@ -6768,7 +6784,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 task.gpuPresentationOptions,
                 &textureReason,
                 &textureRenderer,
-                &textureTiming ) );
+                &textureTiming );
+        }
+        framePresentedByViewport = notePresentHandOff( presentedAmazeTexture );
         readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_amaze_texture_present_active"),
             framePresentedByViewport );
@@ -21051,7 +21069,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 width,
                 height );
 
-    if( lookAssistShouldScanRepresentativeFrame( stats ) && totalFrames > 5 )
+    if( !m_lookAssistFallbackRetryAttemptedReceipts.contains( receipt )
+     && lookAssistShouldScanRepresentativeFrame( stats )
+     && totalFrames > 5 )
     {
         const double samplePcts[9] = { 0.08, 0.18, 0.30, 0.42, 0.54, 0.66, 0.78, 0.88, 0.95 };
         QVector<LookAssistFrameCandidate> candidates;
@@ -22415,6 +22435,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
                     activeReceipt->setLookAssistGradeLanded( true );
+                    maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     clearLookAssistPendingAfterPlay();
                     activeReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( activeReceipt, r.flavorName ) );
                     updateLookLabel();   // L-04: the label names the applied look (the baseline), not the selected flavor
@@ -22514,6 +22535,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
                     activeReceipt->setLookAssistGradeLanded( true );
+                    maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     clearLookAssistPendingAfterPlay();
                     activeReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( activeReceipt, r.flavorName ) );
                     updateLookLabel();   // L-04: the label names the applied look (the baseline), not the selected flavor
@@ -22615,6 +22637,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, false );
                 labelFollowsLanding();
                 activeReceipt->setLookAssistGradeLanded( true );
+                maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                 clearLookAssistPendingAfterPlay();
                 updateLookLabel();   // the analysis landed: the label names the flavor applied
                 logInteractionEvent(
@@ -23766,6 +23789,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         // The baseline sliders are back: the receipt must not keep naming the selected (Cinematic) flavor over them.
         m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );
         receipt->setLookAssistGradeLanded( true );
+        maybeResumeAutoPlayNextAfterLookAssist( receipt );
         m_lastLookAssistSyncGradeApplied = true;
         clearLookAssistPendingAfterPlay();
         receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( receipt, lookAssistFlavorName( flavor ) ) );
@@ -23801,6 +23825,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
     receipt->setLookAssistGradeLanded( true );
+    maybeResumeAutoPlayNextAfterLookAssist( receipt );
     m_lastLookAssistSyncGradeApplied = true;
     clearLookAssistPendingAfterPlay();
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
@@ -30913,11 +30938,20 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
         bool ok = false;
         m_lookAssistPump.call( [&]()
         {
-            ok = get_area_average_downscale_thumnail( m_pMlvObject,
-                                                      candFrame,
-                                                      probeDownscale,
-                                                      threads,
-                                                      reinterpret_cast<unsigned char *>( probeThumb.data() ) ) != 0;
+            ok = ReceiptApplier::processedThumbnailAtExposure( m_pMlvObject,
+                                                               candFrame,
+                                                               probeDownscale,
+                                                               threads,
+                                                               2.0,
+                                                               reinterpret_cast<unsigned char *>( probeThumb.data() ) );
+            if( !ok )
+            {
+                ok = get_area_average_downscale_thumnail( m_pMlvObject,
+                                                          candFrame,
+                                                          probeDownscale,
+                                                          threads,
+                                                          reinterpret_cast<unsigned char *>( probeThumb.data() ) ) != 0;
+            }
         } );
         if( !ok ) continue;
         const LookAssistStats s = analyzeLookAssistThumbnail(
@@ -30947,13 +30981,49 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
     return true;
 }
 
+void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *receipt )
+{
+    if( !m_autoPlayNextWaitingForLookAssist || !receipt || m_autoPlayNextPendingReceipt != receipt )
+        return;
+    m_autoPlayNextWaitingForLookAssist = false;
+    m_autoPlayNextPendingReceipt = nullptr;
+    if( statusBar() ) statusBar()->clearMessage();
+    if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 ) return;
+    if( ACTIVE_RECEIPT != receipt ) return;
+    if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
+    if( ui->actionPlay && !ui->actionPlay->isChecked() )
+    {
+        ui->actionPlay->trigger();
+    }
+}
+
 void MainWindow::scheduleAutoPlayNextClip( void )
 {
     QTimer::singleShot( 0, this, [this]()
     {
         if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
         on_actionNext_Clip_triggered();
-        if( m_fileLoaded && ui->actionPlay && !ui->actionPlay->isChecked() )
+        if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
+            return;
+        if( ACTIVE_RECEIPT->lookAssistEnabled() && !ACTIVE_RECEIPT->lookAssistGradeLanded() )
+        {
+            const ReceiptSettings *pendingReceipt = ACTIVE_RECEIPT;
+            m_autoPlayNextWaitingForLookAssist = true;
+            m_autoPlayNextPendingReceipt = pendingReceipt;
+            if( statusBar() )
+            {
+                statusBar()->showMessage( tr( "Analyzing Look Assist for next clip..." ), 10000 );
+            }
+            QTimer::singleShot( 8000, this, [this, pendingReceipt]()
+            {
+                if( m_autoPlayNextWaitingForLookAssist && m_autoPlayNextPendingReceipt == pendingReceipt )
+                {
+                    maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
+                }
+            } );
+            return;
+        }
+        if( ui->actionPlay && !ui->actionPlay->isChecked() )
         {
             ui->actionPlay->trigger();
         }

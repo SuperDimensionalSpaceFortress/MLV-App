@@ -91,6 +91,17 @@ public:
     static void setSuspendedForZoom(bool suspended);
     static bool clearIfActive(void);
     static QString rendererDescription(void);
+    static bool presentAmazePostWbTextureIfActive(
+        const float *rawFrame,
+        int width,
+        int height,
+        int blackLevel,
+        const double wbMultipliers[3],
+        const GpuDisplayViewport::PresentationOptions &options,
+        const QSize &displaySize = QSize(),
+        QString *reason = nullptr,
+        QString *rendererDescription = nullptr,
+        GpuAmazeDebayerBackendTiming *timing = nullptr);
     static bool presentGpuPlaybackReconAmazePostWbTextureIfActive(
         const uint16_t *rawInputBayer14,
         size_t rawInputBayer14Words,
@@ -299,6 +310,17 @@ public:
                            const GpuDisplayViewport::PresentationOptions &options,
                            const QSize &displaySize = QSize());
     void clearPresented(void);
+    bool setPresentedAmazePostWbTexture(
+        const float *rawFrame,
+        int width,
+        int height,
+        int blackLevel,
+        const double wbMultipliers[3],
+        const GpuDisplayViewport::PresentationOptions &options,
+        const QSize &displaySize,
+        QString *reason,
+        QString *rendererDescription,
+        GpuAmazeDebayerBackendTiming *timing);
     bool setPresentedGpuPlaybackReconAmazePostWbTexture(
         const uint16_t *rawInputBayer14,
         size_t rawInputBayer14Words,

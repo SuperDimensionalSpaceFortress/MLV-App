@@ -1322,6 +1322,8 @@ private:
     QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
     QSet<const void *> m_lookAssistSafetyFallbackReceipts;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
+    bool m_autoPlayNextWaitingForLookAssist = false;
+    const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     void clearDynamicPendingTrim()
     {
         m_dynamicPendingTrimReceipt = nullptr;
@@ -2538,6 +2540,7 @@ private:
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool hasNextVisibleClipInSession( void ) const;
     void scheduleAutoPlayNextClip( void );
+    void maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *receipt );
     bool tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *receipt, int failedFrame );
     Phase3Mode effectivePhase3ModeForPlayback( PlaybackQualityMode mode ) const;
     bool scopeDisplayConsumesPresentedPixels( bool editAreaVisible ) const;

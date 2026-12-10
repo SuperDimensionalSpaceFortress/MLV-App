@@ -5519,7 +5519,7 @@ int lookAssistSelectFallbackRetryFrame( int failedFrame,
     {
         if( c.frame < 0 || c.frame == failedFrame ) continue;
         if( c.clipHigh > 0.08 || c.p95 > 240.0 ) continue;
-        if( c.p95 < 12.0 ) continue;
+        if( c.p95 < 4.0 ) continue;
         const double artifactPenalty = 180.0 * ( c.greenArtifactRatio + c.magentaArtifactRatio );
         const double score = c.median + 0.55 * c.p95 - artifactPenalty;
         if( score > bestScore )

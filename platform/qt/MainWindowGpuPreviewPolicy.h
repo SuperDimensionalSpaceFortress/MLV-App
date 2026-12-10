@@ -224,12 +224,12 @@ inline bool mainWindowUsesGpuAmazeDebayer(
 inline bool mainWindowAllowsGpuAmazeTexturePresentation(
     const MainWindowGpuPreviewPolicyState &state)
 {
-    // CUDA-SCALE4-ZERO-PRESENT-1: presentAmazePostWbTexture/presentRgb16 have no
-    // GpuDisplayWindow routing (see root cause), so the AMaZE-texture-present
-    // route requires the QOpenGLWidget viewport unconditionally.
+    // Both GpuDisplayWindow (presentAmazePostWbTextureIfActive) and GpuDisplayViewport
+    // (presentAmazePostWbTexture) support standalone GPU AMaZE zero-readback texture
+    // presentation through the shared preview-processing display shader.
     return mainWindowUsesGpuAmazeDebayer(state)
         && state.gpuAmazeTexturePresentationEnvironmentRequested
-        && state.gpuWidgetViewportInstalled
+        && state.gpuViewportInstalled
         && state.gpuPreviewProcessingDisplayShaderCompatible;
 }
 

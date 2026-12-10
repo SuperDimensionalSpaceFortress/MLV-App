@@ -2302,15 +2302,11 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyKeepsAmazeTexturePresentExplicitAnd
 
 void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTexturePresent()
 {
-    // CUDA-SCALE4-ZERO-PRESENT-1: GL-window mode (Optimus hybrid, no QOpenGLWidget
-    // viewport installed on the QGraphicsView) sets gpuViewportInstalled via
-    // GpuDisplayWindow::isActive(), but GpuDisplayViewport::presentAmazePostWbTexture
-    // and presentRgb16 can only present through the QOpenGLWidget viewport -- they have
-    // no GpuDisplayWindow routing. Without this gate the render thread took the
-    // AMaZE-texture branch, deferred debayer to a viewport that never receives the
-    // texture, and presented zero frames.
+    // Standalone GPU AMaZE texture presentation is routed through both GpuDisplayWindow
+    // (presentAmazePostWbTextureIfActive) and GpuDisplayViewport (presentAmazePostWbTexture),
+    // so gpuViewportInstalled (true for either backend) is sufficient.
     MainWindowGpuPreviewPolicyState state;
-    state.gpuViewportInstalled = true;
+    state.gpuViewportInstalled = false;
     state.gpuWidgetViewportInstalled = false;
     state.gpuPreviewProcessingBackendRequest = GpuPreviewProcessingBackendRequest::Gpu;
     state.gpuPreviewProcessingCompatible = true;
@@ -2322,9 +2318,13 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTextu
     state.gpuAmazeTexturePresentationEnvironmentRequested = true;
     state.renderThreadUsingGpuAmazeTexturePresentation = true;
 
-    QVERIFY(mainWindowUsesGpuAmazeDebayer(state));
     QVERIFY(!mainWindowAllowsGpuAmazeTexturePresentation(state));
     QVERIFY(!mainWindowUsesGpuAmazeTexturePresentation(state));
+
+    state.gpuViewportInstalled = true;
+    QVERIFY(mainWindowUsesGpuAmazeDebayer(state));
+    QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowUsesGpuAmazeTexturePresentation(state));
 
     state.gpuWidgetViewportInstalled = true;
     QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
@@ -2333,13 +2333,9 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTextu
 
 void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTexturePresentAtAllScales()
 {
-    // CUDA-SCALE4-ZERO-PRESENT-1 round 3: round 2 added a tex-nr-eligible carve-out
-    // to this gate, but the carve-out was dead at the only production call site
-    // (drawFrame evaluates this gate before gpuPlaybackReconTexturePresentationCompatible
-    // is computed for the frame), so it never ran and its "byte-for-byte" scale-1
-    // restoration claim was never shipped. The disjunct is removed; this test asserts
-    // the widget-viewport requirement applies unconditionally, at scale 1 exactly like
-    // at scale 4, regardless of whether the tex-nr route would otherwise be eligible.
+    // Both GpuDisplayWindow (gpuViewportInstalled=true, gpuWidgetViewportInstalled=false)
+    // and GpuDisplayViewport allow standalone GPU AMaZE texture presentation across scales
+    // as long as gpuPreviewProcessingDisplayShaderCompatible is true.
     MainWindowGpuPreviewPolicyState state;
     state.gpuViewportInstalled = true;
     state.gpuWidgetViewportInstalled = false;
@@ -2357,21 +2353,19 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTextu
     state.gpuPlaybackReconTexturePresentationCompatible = true;
     state.playbackScaleFactorActive = 1;
 
-    // Scale 1, window mode, no widget viewport, tex-nr route otherwise eligible:
-    // still not allowed -- the widget-viewport requirement is unconditional.
+    // Scale 1, window mode: allowed through GpuDisplayWindow::presentAmazePostWbTextureIfActive.
     QVERIFY(mainWindowAllowsGpuPlaybackReconTexturePresentation(state));
-    QVERIFY(!mainWindowAllowsGpuAmazeTexturePresentation(state));
-    QVERIFY(!mainWindowUsesGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowUsesGpuAmazeTexturePresentation(state));
 
-    // Scale 4, window mode, no widget viewport, tex-nr route not eligible:
-    // same result, same reason.
+    // Scale 4, window mode: playback recon texture-present is ineligible, standalone AMaZE is allowed.
     state.playbackScaleFactorActive = 4;
     state.gpuPlaybackReconTexturePresentationCompatible = false;
     QVERIFY(!mainWindowAllowsGpuPlaybackReconTexturePresentation(state));
-    QVERIFY(!mainWindowAllowsGpuAmazeTexturePresentation(state));
-    QVERIFY(!mainWindowUsesGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowUsesGpuAmazeTexturePresentation(state));
 
-    // With a widget viewport installed, both scales are allowed.
+    // With a widget viewport installed, both scales remain allowed.
     state.gpuWidgetViewportInstalled = true;
     QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
     QVERIFY(mainWindowUsesGpuAmazeTexturePresentation(state));
