@@ -4123,19 +4123,47 @@ const GpuPreviewProcessingConfig & gpuPreviewProcessingResolveFullResShadowsHigh
         expanded->shadowsHighlightsBlur.clear();
         return *expanded;
     }
-    QByteArray full(static_cast<int>(static_cast<size_t>(width) * height * 3u * sizeof(uint16_t)),
-                    Qt::Uninitialized);
+    const int requiredBytes = static_cast<int>(static_cast<size_t>(width) * height * 3u * sizeof(uint16_t));
+    // Reuse a thread-exit-safe cache across frames (avoids ~24.6 MB OS VirtualAlloc/VirtualFree churn per frame)
+    // and skip re-expansion when the quarter-res blur bytes & dimensions are unchanged.
+    struct ShBlurExpandTlsCache
+    {
+        QByteArray fullBuffer;
+        QByteArray quarterBytes;
+        int width = 0;
+        int height = 0;
+    };
+    ShBlurExpandTlsCache & cache = mlvThreadExitCache<ShBlurExpandTlsCache>();
+    const bool quarterMatchesCache =
+        cache.width == width
+        && cache.height == height
+        && cache.fullBuffer.size() == requiredBytes
+        && cache.quarterBytes == config.shadowsHighlightsBlur;
+    if ( quarterMatchesCache )
+    {
+        expanded->shadowsHighlightsBlur = cache.fullBuffer;
+        return *expanded;
+    }
+    if ( cache.fullBuffer.size() != requiredBytes || !cache.fullBuffer.isDetached() )
+    {
+        cache.fullBuffer = QByteArray(requiredBytes, Qt::Uninitialized);
+    }
     if ( !processingExpandShadowsHighlightsQuarterBlur(
              reinterpret_cast<const uint16_t *>(config.shadowsHighlightsBlur.constData()),
              width / 4, height / 4,
-             reinterpret_cast<uint16_t *>(full.data()),
+             reinterpret_cast<uint16_t *>(cache.fullBuffer.data()),
              width, height, gpuPreviewProcessingTier1Enabled() ? omp_get_max_threads() : 1) )
     {
+        cache.width = 0;
+        cache.height = 0;
         expanded->shadowsHighlightsFrameStateReady = false;
         expanded->shadowsHighlightsBlur.clear();
         return *expanded;
     }
-    expanded->shadowsHighlightsBlur = full;
+    cache.width = width;
+    cache.height = height;
+    cache.quarterBytes = config.shadowsHighlightsBlur;
+    expanded->shadowsHighlightsBlur = cache.fullBuffer;
     return *expanded;
 }
 

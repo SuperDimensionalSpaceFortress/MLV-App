@@ -1527,12 +1527,14 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
     m_rgb16UploadScratch.resize(pixelCount * 4u);
     uint16_t *rgba = m_rgb16UploadScratch.data();
-    for ( size_t i = 0; i < pixelCount; ++i )
+    const ptrdiff_t nPixels = static_cast<ptrdiff_t>(pixelCount);
+    #pragma omp parallel for if(nPixels >= 65536)
+    for ( ptrdiff_t i = 0; i < nPixels; ++i )
     {
-        rgba[i * 4u + 0u] = imageData[i * 3u + 0u];
-        rgba[i * 4u + 1u] = imageData[i * 3u + 1u];
-        rgba[i * 4u + 2u] = imageData[i * 3u + 2u];
-        rgba[i * 4u + 3u] = 65535u;
+        rgba[i * 4 + 0] = imageData[i * 3 + 0];
+        rgba[i * 4 + 1] = imageData[i * 3 + 1];
+        rgba[i * 4 + 2] = imageData[i * 3 + 2];
+        rgba[i * 4 + 3] = 65535u;
     }
 
     while ( glGetError() != GL_NO_ERROR ) {}
