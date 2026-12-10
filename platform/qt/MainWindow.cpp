@@ -2330,12 +2330,49 @@ static QString phase3ClipFingerprintForPath( const QString & path )
     return QString::fromLatin1( digest.left( 16 ) );
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+static void convert_rgb16_to_rgb8_avx2_chunk(const uint16_t * src, uint8_t * dst, int count)
+{
+    int i = 0;
+    for (; i + 32 <= count; i += 32)
+    {
+        const __m256i v0 = _mm256_srli_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i)), 8);
+        const __m256i v1 = _mm256_srli_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i + 16)), 8);
+        const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(v0, v1), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), packed);
+    }
+    for (; i < count; ++i)
+    {
+        dst[i] = static_cast<uint8_t>(src[i] >> 8);
+    }
+}
+#endif
+
 static void convert_rgb16_to_rgb8(const uint16_t * source, uint8_t * destination, int pixelCount)
 {
     if( !source || !destination || pixelCount <= 0 ) return;
-
+    const int totalSamples = pixelCount * 3;
+#if defined(__GNUC__) || defined(__clang__)
+    if ( __builtin_cpu_supports("avx2") && totalSamples >= 32 )
+    {
+        const int avxThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
+        const int chunk = ( ( totalSamples + avxThreads - 1 ) / avxThreads + 31 ) & ~31;
+        #pragma omp parallel num_threads(avxThreads) if(totalSamples >= 65536)
+        {
+            const int tid = omp_get_thread_num();
+            const int start = tid * chunk;
+            const int end = std::min( totalSamples, start + chunk );
+            if ( start < end )
+            {
+                convert_rgb16_to_rgb8_avx2_chunk( source + start, destination + start, end - start );
+            }
+        }
+        return;
+    }
+#endif
     #pragma omp parallel for
-    for( int i = 0; i < pixelCount * 3; ++i )
+    for( int i = 0; i < totalSamples; ++i )
     {
         destination[i] = static_cast<uint8_t>( source[i] >> 8 );
     }
@@ -5379,9 +5416,20 @@ struct MainWindow::PlaybackPrepThreadState
 {
     PlaybackPrepCpuWorkspace cpu;
     PlaybackPrepAvirPool avirPool;
+    std::vector<uint8_t> avirPacked;
+    std::unique_ptr<avir::CImageResizer<>> avirResizer;
     avir_scale_thread_pool *scalingPool( int requestedThreads )
     {
         return avirPool.acquire( requestedThreads );
+    }
+    avir::CImageResizer<> & resizer()
+    {
+        if ( !avirResizer )
+        {
+            avir::CImageResizerParamsUltra roptions;
+            avirResizer = std::make_unique<avir::CImageResizer<>>( 8, 0, roptions );
+        }
+        return *avirResizer;
     }
 };
 
@@ -5769,35 +5817,59 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
              * the fast path's scaledBytesPerLine convention) and hand QImage that
              * explicit stride. */
             const int alignedBpl = ( ( hqTargetWidth * 3 ) + 3 ) & ~3;
-            std::vector<uint8_t> packed(
-                static_cast<size_t>(hqTargetWidth) * static_cast<size_t>(hqTargetHeight) * 3u );
+            const size_t rowBytes = static_cast<size_t>(hqTargetWidth) * 3u;
             const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
             PlaybackPrepAvirPool frameScalingPool;
             avir::CImageResizerVars vars;
             vars.ThreadPool = ( threadState && prepTier1 )
                 ? threadState->scalingPool( avirThreads )
                 : frameScalingPool.acquire( avirThreads );
-            avir::CImageResizerParamsUltra roptions;
-            avir::CImageResizer<> image_resizer( 8, 0, roptions );
-            image_resizer.resizeImage( rgb8DisplaySource,
-                                       displaySourceWidth,
-                                       displaySourceHeight, 0,
-                                       packed.data(),
-                                       hqTargetWidth,
-                                       hqTargetHeight,
-                                       3, 0, &vars );
+            std::unique_ptr<avir::CImageResizer<>> localResizer;
+            avir::CImageResizer<> * resizerPtr = nullptr;
+            if ( threadState )
+            {
+                resizerPtr = &threadState->resizer();
+            }
+            else
+            {
+                avir::CImageResizerParamsUltra roptions;
+                localResizer = std::make_unique<avir::CImageResizer<>>( 8, 0, roptions );
+                resizerPtr = localResizer.get();
+            }
             std::vector<uint8_t> &backing = takeDisplayImageBacking();
             backing.resize(
                 static_cast<size_t>(alignedBpl) * static_cast<size_t>(hqTargetHeight) );
-            const size_t rowBytes = static_cast<size_t>(hqTargetWidth) * 3u;
-            for( int row = 0; row < hqTargetHeight; ++row )
+            if ( alignedBpl == static_cast<int>( rowBytes ) )
             {
-                uint8_t *dstRow = backing.data() + static_cast<size_t>(row) * alignedBpl;
-                memcpy( dstRow,
-                        packed.data() + static_cast<size_t>(row) * rowBytes,
-                        rowBytes );
-                if( static_cast<size_t>(alignedBpl) > rowBytes )
+                // Row bytes already 4-byte aligned: resize directly into backing (zero-copy).
+                resizerPtr->resizeImage( rgb8DisplaySource,
+                                         displaySourceWidth,
+                                         displaySourceHeight, 0,
+                                         backing.data(),
+                                         hqTargetWidth,
+                                         hqTargetHeight,
+                                         3, 0, &vars );
+            }
+            else
+            {
+                std::vector<uint8_t> localPacked;
+                std::vector<uint8_t> &packed = threadState ? threadState->avirPacked : localPacked;
+                const size_t packedSize = rowBytes * static_cast<size_t>(hqTargetHeight);
+                if ( packed.size() < packedSize ) packed.resize( packedSize );
+                resizerPtr->resizeImage( rgb8DisplaySource,
+                                         displaySourceWidth,
+                                         displaySourceHeight, 0,
+                                         packed.data(),
+                                         hqTargetWidth,
+                                         hqTargetHeight,
+                                         3, 0, &vars );
+                #pragma omp parallel for num_threads(avirThreads) if(hqTargetHeight >= 64)
+                for( int row = 0; row < hqTargetHeight; ++row )
                 {
+                    uint8_t *dstRow = backing.data() + static_cast<size_t>(row) * alignedBpl;
+                    memcpy( dstRow,
+                            packed.data() + static_cast<size_t>(row) * rowBytes,
+                            rowBytes );
                     memset( dstRow + rowBytes, 0, static_cast<size_t>(alignedBpl) - rowBytes );
                 }
             }
@@ -8118,10 +8190,17 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     double prepRegionImageReleaseMs = 0.0;
     const qint64 prepRegionImageMagentaStartNs = prepRegionClock.nsecsElapsed();
     int suppressedPresentedTopMagentaBandRows = 0;
-    if( !framePresentedByViewport
-     && playbackPolicyActive()
-     && !displayImage.isNull()
-     && displayImage.format() == QImage::Format_RGB888 )
+    if( readyFrame.stageTimingTelemetry.contains(
+            QStringLiteral("draw_frame_ready_top_magenta_band_rows") ) )
+    {
+        suppressedPresentedTopMagentaBandRows =
+            readyFrame.stageTimingTelemetry.value(
+                QStringLiteral("draw_frame_ready_top_magenta_band_rows") ).toInt();
+    }
+    else if( !framePresentedByViewport
+          && playbackPolicyActive()
+          && !displayImage.isNull()
+          && displayImage.format() == QImage::Format_RGB888 )
     {
         suppressedPresentedTopMagentaBandRows =
             playbackSuppressUniformTopMagentaBandRgb8(

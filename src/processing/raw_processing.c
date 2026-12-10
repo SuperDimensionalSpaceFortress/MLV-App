@@ -2112,14 +2112,30 @@ int processingExpandShadowsHighlightsQuarterBlur(const uint16_t * quarter,
     }
     const int half_w = frameWidth >> 1;
     const int half_h = frameHeight >> 1;
-    uint16_t * half = (uint16_t *)malloc((size_t)half_w * (size_t)half_h * 3u * sizeof(uint16_t));
+    const size_t half_bytes = (size_t)half_w * (size_t)half_h * 3u * sizeof(uint16_t);
+#if defined(__GNUC__) || defined(__clang__)
+    static __thread uint16_t * tls_half = NULL;
+    static __thread size_t tls_half_bytes = 0;
+    if( tls_half_bytes < half_bytes )
+    {
+        uint16_t * grown = (uint16_t *)realloc(tls_half, half_bytes);
+        if( !grown ) return 0;
+        tls_half = grown;
+        tls_half_bytes = half_bytes;
+    }
+    uint16_t * half = tls_half;
+#else
+    uint16_t * half = (uint16_t *)malloc(half_bytes);
     if( !half ) return 0;
+#endif
     /* The legacy quarterres lane's two upsample stages, verbatim. */
     rgb_u16_upsample_2x_bilinear_to_size(quarter, half, quarterWidth, quarterHeight,
                                          half_w, half_h, threads);
     rgb_u16_upsample_2x_bilinear_to_size(half, output, half_w, half_h,
                                          frameWidth, frameHeight, threads);
+#if !defined(__GNUC__) && !defined(__clang__)
     free(half);
+#endif
     return 1;
 }
 
