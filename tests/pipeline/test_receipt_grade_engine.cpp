@@ -1043,9 +1043,32 @@ TEST(ReceiptGradeEngine, ALutWithoutAUsableTableIsRefused)
     const QString swap = writeLut(QStringLiteral("swap.cube"),
                                   "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n");
     ASSERT_TRUE(!swap.isEmpty());
-    const QByteArray bodies[] = { QByteArray(), QByteArray("TITLE \"x\"\n"), QByteArray("# only a comment\n"),
-                                  QByteArray("LUT_3D_SIZE 0\n"), QByteArray("LUT_3D_SIZE 1\n0 0 0\n"),
-                                  QByteArray("LUT_1D_SIZE 1\n0 0 0\n") };
+    const QByteArray bodies[] = {
+        QByteArray(),
+        QByteArray("TITLE \"x\"\n"),
+        QByteArray("# only a comment\n"),
+        QByteArray("LUT_3D_SIZE 0\n"),
+        QByteArray("LUT_3D_SIZE 1\n0 0 0\n"),
+        QByteArray("LUT_1D_SIZE 1\n0 0 0\n"),
+        // Oversized 3D dimension must not wrap uint16_t (65538 % 65536 == 2).
+        QByteArray("LUT_3D_SIZE 65538\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        // Padded size line exceeding fgets() buffer with trailing data on the same physical line must fail.
+        QByteArray("LUT_3D_SIZE 2") + QByteArray(260, ' ') + QByteArray("0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        // Bare CR followed by trailing junk on a size directive must fail (buffered, boundary-split, and embedded NUL).
+        QByteArray("LUT_3D_SIZE 2\rjunk\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        QByteArray("LUT_3D_SIZE 2\rjunk") + QByteArray(260, ' ') + QByteArray("\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        QByteArray("LUT_3D_SIZE 2") + QByteArray(235, ' ') + QByteArray("\rjunk\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        QByteArray("LUT_3D_SIZE 2\r", 14) + QByteArray(1, '\0') + QByteArray("junk\n\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        // Overflow trailing junk on a table row and Ctrl-Z (0x1A) before an extra row must fail.
+        QByteArray("LUT_3D_SIZE 2\n0 0 0") + QByteArray(244, ' ') + QByteArray("junk\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        QByteArray("LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n# \x1a\n1 1 1\n"),
+        // Equal, inverted, or non-finite DOMAIN_MIN / DOMAIN_MAX endpoints and non-finite table rows must fail safely.
+        QByteArray("LUT_3D_SIZE 2\nDOMAIN_MIN 0.5 0.0 0.0\nDOMAIN_MAX 0.5 1.0 1.0\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        QByteArray("LUT_3D_SIZE 2\nDOMAIN_MIN 0.8 0.0 0.0\nDOMAIN_MAX 0.2 1.0 1.0\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        QByteArray("LUT_3D_SIZE 2\nDOMAIN_MIN nan 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        QByteArray("LUT_3D_SIZE 2\nnan 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"),
+        QByteArray("LUT_3D_SIZE 2\n1e100 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n")
+    };
     std::string wrong;
     int index = 0;
     for( const QByteArray &body : bodies )
@@ -1147,6 +1170,111 @@ TEST(ReceiptGradeEngine, ALutSizeLineAfterTableDataIsRefused)
     const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
     ASSERT_TRUE(!hasTokenPrefix(r, QStringLiteral("lut-")));
     ASSERT_EQ(2, (int)f.processing()->lut->dimension);
+
+    // A 199-byte CRLF TITLE after a valid table must stay bounded inside lut->title[200],
+    // strip '\r', and never overrun into lut->dimension.
+    const QByteArray title199(199, 'T');
+    const QString crlfTitle = writeLut(
+        QStringLiteral("crlf_title.cube"),
+        QByteArray("LUT_3D_SIZE 2\r\n0 0 0\r\n0 0 1\r\n0 1 0\r\n0 1 1\r\n1 0 0\r\n1 0 1\r\n1 1 0\r\n1 1 1\r\nTITLE ")
+            + title199 + QByteArray("\r\n"));
+    ASSERT_TRUE(!crlfTitle.isEmpty());
+    {
+        MlvPipelineFixture ft;
+        ASSERT_TRUE(openGraded(&ft));
+        ft.receipt().setLutEnabled(true);
+        ft.receipt().setLutStrength(100);
+        ft.receipt().setLutName(crlfTitle);
+        const ReceiptGradeResult rt = ReceiptGradeApplier::applyGrade(&ft.receipt(), ft.video(), ft.processing());
+        ASSERT_TRUE(!hasTokenPrefix(rt, QStringLiteral("lut-")));
+        ASSERT_EQ(2, (int)ft.processing()->lut->dimension);
+        ASSERT_EQ(199, (int)std::strlen(ft.processing()->lut->title));
+        ASSERT_TRUE(std::strchr(ft.processing()->lut->title, '\r') == nullptr);
+    }
+
+    // Valid shifted-domain LUT (DOMAIN_MIN 2 0 0, DOMAIN_MAX 3 1 1): R varies fastest in .cube layout,
+    // so even rows (r=0) output R=0.25 and odd rows (r=1) output R=0.75. Zero red input clamps to 0.0
+    // before uint16_t conversion (no negative-to-unsigned UB) and renders cleanly through apply_lut.
+    const QString shiftedDomain = writeLut(
+        QStringLiteral("shifted_domain.cube"),
+        "LUT_3D_SIZE 2\nDOMAIN_MIN 2.0 0.0 0.0\nDOMAIN_MAX 3.0 1.0 1.0\n"
+        "0.25 0.0 0.0\n0.75 0.0 0.0\n0.25 1.0 0.0\n0.75 1.0 0.0\n"
+        "0.25 0.0 1.0\n0.75 0.0 1.0\n0.25 1.0 1.0\n0.75 1.0 1.0\n");
+    ASSERT_TRUE(!shiftedDomain.isEmpty());
+    {
+        MlvPipelineFixture fs;
+        ASSERT_TRUE(openGraded(&fs));
+        fs.receipt().setLutEnabled(true);
+        fs.receipt().setLutStrength(100);
+        fs.receipt().setLutName(shiftedDomain);
+        const ReceiptGradeResult rs = ReceiptGradeApplier::applyGrade(&fs.receipt(), fs.video(), fs.processing());
+        ASSERT_TRUE(!hasTokenPrefix(rs, QStringLiteral("lut-")));
+        ASSERT_EQ(2, (int)fs.processing()->lut->dimension);
+        uint16_t px[3] = { 0, 32768, 65535 };
+        apply_lut(fs.processing()->lut, 1, 1, px);
+        // Red input 0.0 is below DOMAIN_MIN 2.0 -> clamped to grid 0 -> output red == 0.25 * 65535 (~16383).
+        ASSERT_TRUE(px[0] >= 16380 && px[0] <= 16388);
+    }
+
+    // Wide-domain 1D LUT (DOMAIN_MIN -2e38 0 0, DOMAIN_MAX 2e38 1 1, dim=8): span 4e38 > FLT_MAX overflows
+    // float32 unless normalized in double; input 0 lands at midpoint coordinate 3.5 -> average of entries 3 and 4.
+    const QString wideDomain = writeLut(
+        QStringLiteral("wide_domain.cube"),
+        "LUT_1D_SIZE 8\nDOMAIN_MIN -2e38 0.0 0.0\nDOMAIN_MAX 2e38 1.0 1.0\n"
+        "0.0 0.0 0.0\n0.1 0.1 0.1\n0.2 0.2 0.2\n0.4 0.4 0.4\n"
+        "0.6 0.6 0.6\n0.7 0.7 0.7\n0.8 0.8 0.8\n1.0 1.0 1.0\n");
+    ASSERT_TRUE(!wideDomain.isEmpty());
+    {
+        MlvPipelineFixture fw;
+        ASSERT_TRUE(openGraded(&fw));
+        fw.receipt().setLutEnabled(true);
+        fw.receipt().setLutStrength(100);
+        fw.receipt().setLutName(wideDomain);
+        const ReceiptGradeResult rw = ReceiptGradeApplier::applyGrade(&fw.receipt(), fw.video(), fw.processing());
+        ASSERT_TRUE(!hasTokenPrefix(rw, QStringLiteral("lut-")));
+        ASSERT_EQ(8, (int)fw.processing()->lut->dimension);
+        uint16_t px[3] = { 0, 0, 0 };
+        apply_lut(fw.processing()->lut, 1, 1, px);
+        // Coord 3.5 interpolates halfway between 0.4 and 0.6 -> 0.5 * 65535 (~32767).
+        ASSERT_TRUE(px[0] >= 32760 && px[0] <= 32775);
+    }
+
+    // Thread-safe genann_read parser accuracy on leading fractional zeros, negatives, exponents, zero, and subnormals.
+    {
+        char netBuf[] = "4 0 0 1 0.01 -0.0025 1.25e-3 0.0 1.2345678901234567e-310";
+        genann *ann = genann_read(netBuf);
+        ASSERT_TRUE(ann != nullptr);
+        ASSERT_EQ(5, ann->total_weights);
+        ASSERT_NEAR(0.01, ann->weight[0], 1e-12);
+        ASSERT_NEAR(-0.0025, ann->weight[1], 1e-12);
+        ASSERT_NEAR(0.00125, ann->weight[2], 1e-12);
+        ASSERT_NEAR(0.0, ann->weight[3], 1e-12);
+        ASSERT_TRUE(ann->weight[4] > 1.234e-310 && ann->weight[4] < 1.235e-310);
+        genann_free(ann);
+
+        // Overflowing weight (1e309), malformed token boundaries, incomplete exponent, LP64 int overflow,
+        // trailing junk, and extreme/NaN sigmoid inputs must never produce UB or non-finite output.
+        char overflowBuf[] = "1 0 0 1 1e309 0.0";
+        char badDoubleBuf[] = "1 0 0 1 0.1.2";
+        char badExpBuf[] = "1 0 0 1 0.0 1e";
+        char badIntBuf[] = "4294967297 0 0 1 0.0";
+        char trailingJunkBuf[] = "1 0 0 1 0.0 0.0 extra";
+        ASSERT_TRUE(genann_read(overflowBuf) == nullptr);
+        ASSERT_TRUE(genann_read(badDoubleBuf) == nullptr);
+        ASSERT_TRUE(genann_read(badExpBuf) == nullptr);
+        ASSERT_TRUE(genann_read(badIntBuf) == nullptr);
+        ASSERT_TRUE(genann_read(trailingJunkBuf) == nullptr);
+        // Very long leading fractional zero run compensated by large exponent must parse cleanly as 1.0.
+        std::string longExpStr = "1 0 0 1 0." + std::string(10000, '0') + "1e10001 0.0";
+        genann *longExpAnn = genann_read(&longExpStr[0]);
+        ASSERT_TRUE(longExpAnn != nullptr);
+        ASSERT_NEAR(1.0, longExpAnn->weight[0], 1e-12);
+        ASSERT_NEAR(0.0, longExpAnn->weight[1], 1e-12);
+        genann_free(longExpAnn);
+        ASSERT_NEAR(0.5, genann_act_sigmoid_cached(std::numeric_limits<double>::quiet_NaN()), 1e-12);
+        ASSERT_TRUE(genann_act_sigmoid_cached(1e20) > 0.99999);
+        ASSERT_TRUE(genann_act_sigmoid_cached(-1e20) < 0.00001);
+    }
 }
 
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a423ff7f A4 (ReceiptGradeApplier.cpp:96, minor; siblings :109 :253

@@ -456,6 +456,52 @@ void debayerNoneU16(uint16_t * __restrict debayerto,
     }
 }
 
+/* Single odd-row bilinear body (y = height - 2 on odd-height frames):
+ * reads only rows y-1, y, y+1 (all strictly in bounds for height >= 3) so
+ * odd-height frames write the penultimate row before copying it to height - 1. */
+static void debayer_basic_u16_single_odd_row(uint16_t * __restrict debayerto,
+                                             const uint16_t * __restrict bayerdata,
+                                             int width,
+                                             int Y)
+{
+    const int widthDB = width - 1;
+    for (int x = 1; x < widthDB; x += 2)
+    {
+        const int pix = Y + x;
+        const int pixm1 = pix - width;
+        const int pixp1 = pix + width;
+        const int r2 = (x + 2 < width) ? 2 : 0;
+
+        const int rgb0 = pix * 3;
+        const int rgb1 = (pix + 1) * 3;
+
+        debayerto[rgb0] = (uint16_t)(((uint32_t)bayerdata[pixm1 - 1]
+                                    + (uint32_t)bayerdata[pixm1 + 1]
+                                    + (uint32_t)bayerdata[pixp1 - 1]
+                                    + (uint32_t)bayerdata[pixp1 + 1]) >> 2);
+        debayerto[rgb0 + 1] = (uint16_t)(((uint32_t)bayerdata[pixm1]
+                                        + (uint32_t)bayerdata[pix + 1]
+                                        + (uint32_t)bayerdata[pix - 1]
+                                        + (uint32_t)bayerdata[pixp1]) >> 2);
+        debayerto[rgb0 + 2] = bayerdata[pix];
+
+        debayerto[rgb1] = (uint16_t)(((uint32_t)bayerdata[pixm1 + 1]
+                                    + (uint32_t)bayerdata[pixp1 + 1]) >> 1);
+        debayerto[rgb1 + 1] = bayerdata[pix + 1];
+        debayerto[rgb1 + 2] = (uint16_t)(((uint32_t)bayerdata[pix]
+                                        + (uint32_t)bayerdata[pix + r2]) >> 1);
+    }
+
+    uint16_t * row_rgb = debayerto + (size_t)Y * 3u;
+    row_rgb[0] = row_rgb[3];
+    row_rgb[1] = row_rgb[4];
+    row_rgb[2] = row_rgb[5];
+    uint16_t * right_rgb = row_rgb + (size_t)(width - 1) * 3u;
+    right_rgb[0] = right_rgb[-3];
+    right_rgb[1] = right_rgb[-2];
+    right_rgb[2] = right_rgb[-1];
+}
+
 void debayerBasicU16(uint16_t * __restrict debayerto,
                      uint16_t * __restrict bayerdata,
                      int width,
@@ -463,6 +509,11 @@ void debayerBasicU16(uint16_t * __restrict debayerto,
                      int threads,
                      int bit_shift)
 {
+    if (!debayerto || !bayerdata || width <= 0 || height <= 0)
+    {
+        return;
+    }
+
     if (bit_shift > 0)
     {
         const int pixel_count = width * height;
@@ -471,6 +522,19 @@ void debayerBasicU16(uint16_t * __restrict debayerto,
         {
             bayerdata[i] = (uint16_t)(bayerdata[i] << bit_shift);
         }
+    }
+
+    if (width < 3 || height < 3)
+    {
+        const int pixel_count = width * height;
+        for (int i = 0; i < pixel_count; ++i)
+        {
+            const uint16_t v = bayerdata[i];
+            debayerto[(size_t)i * 3u] = v;
+            debayerto[(size_t)i * 3u + 1u] = v;
+            debayerto[(size_t)i * 3u + 2u] = v;
+        }
+        return;
     }
 
     /* Debayer pixel size (limit with 1 pixel border). */
@@ -500,6 +564,11 @@ void debayerBasicU16(uint16_t * __restrict debayerto,
     for (int Y = width; Y < pixelsizeDB; Y += step)
     {
         row_fn(debayerto, bayerdata, width, Y);
+    }
+
+    if ((height & 1) != 0)
+    {
+        debayer_basic_u16_single_odd_row(debayerto, bayerdata, width, width * (height - 2));
     }
 
     memcpy(debayerto, debayerto + (width * 3), width * 3 * sizeof(uint16_t));
@@ -788,6 +857,23 @@ void debayerBasic(uint16_t * __restrict debayerto, float * __restrict bayerdata,
     /* Hide warning */
     (void)threads;
 
+    if (!debayerto || !bayerdata || width <= 0 || height <= 0)
+    {
+        return;
+    }
+    if (width < 3 || height < 3)
+    {
+        const int pixel_count = width * height;
+        for (int i = 0; i < pixel_count; ++i)
+        {
+            const uint16_t v = (uint16_t)LIMIT16((int)bayerdata[i]);
+            debayerto[(size_t)i * 3u] = v;
+            debayerto[(size_t)i * 3u + 1u] = v;
+            debayerto[(size_t)i * 3u + 2u] = v;
+        }
+        return;
+    }
+
     /* Debayer pixel size(limit with 1 pixel border to avoid seg fault, fix blank pixels L8ter) */
     int pixelsizeDB;
     /* when odd height, do less... */
@@ -912,6 +998,47 @@ void debayerBasic(uint16_t * __restrict debayerto, float * __restrict bayerdata,
         edgePixel[-2] = edgePixel[-5];
         edgePixel[-3] = edgePixel[-6];
 
+    }
+
+    if ((height & 1) != 0)
+    {
+        const int Y = width * (height - 2);
+        for (int x = 1; x < widthDB; x += 2)
+        {
+            const int pix = Y + x;
+            const int pixm1 = pix - width;
+            const int pixp1 = pix + width;
+            const int r2 = (x + 2 < width) ? 2 : 0;
+
+            const int rgb0 = pix * 3;
+            const int rgb1 = (pix + 1) * 3;
+
+            debayerto[rgb0] = (uint32_t)(
+                  bayerdata[pixm1 - 1] + bayerdata[pixm1 + 1]
+                + bayerdata[pixp1 - 1] + bayerdata[pixp1 + 1]
+            ) >> 2;
+            debayerto[rgb0 + 1] = (uint32_t)(
+                  bayerdata[pixm1] + bayerdata[pix + 1]
+                + bayerdata[pix - 1] + bayerdata[pixp1]
+            ) >> 2;
+            debayerto[rgb0 + 2] = (uint16_t)bayerdata[pix];
+
+            debayerto[rgb1] = (uint32_t)(
+                bayerdata[pixm1 + 1] + bayerdata[pixp1 + 1]
+            ) >> 1;
+            debayerto[rgb1 + 1] = (uint16_t)bayerdata[pix + 1];
+            debayerto[rgb1 + 2] = (uint32_t)(
+                bayerdata[pix] + bayerdata[pix + r2]
+            ) >> 1;
+        }
+        uint16_t * row_rgb = debayerto + (size_t)Y * 3u;
+        row_rgb[0] = row_rgb[3];
+        row_rgb[1] = row_rgb[4];
+        row_rgb[2] = row_rgb[5];
+        uint16_t * right_rgb = row_rgb + (size_t)(width - 1) * 3u;
+        right_rgb[0] = right_rgb[-3];
+        right_rgb[1] = right_rgb[-2];
+        right_rgb[2] = right_rgb[-1];
     }
 
     /* Copy to top/bottom rows */

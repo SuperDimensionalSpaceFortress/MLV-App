@@ -27,14 +27,13 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(__linux) || defined(__APPLE__)
-#include <locale.h>
-#endif
 
 #define LOOKUP_SIZE 4096
 
@@ -45,33 +44,34 @@ double genann_act_sigmoid(double a) {
 }
 
 
+static pthread_once_t g_genann_sigmoid_once = PTHREAD_ONCE_INIT;
+static const double g_genann_sigmoid_min = -15.0;
+static const double g_genann_sigmoid_max = 15.0;
+static double g_genann_sigmoid_interval = 0.0;
+static double g_genann_sigmoid_lookup[LOOKUP_SIZE];
+
+static void genann_init_sigmoid_lookup(void) {
+    g_genann_sigmoid_interval = (g_genann_sigmoid_max - g_genann_sigmoid_min) / LOOKUP_SIZE;
+    for (int i = 0; i < LOOKUP_SIZE; ++i) {
+        g_genann_sigmoid_lookup[i] = genann_act_sigmoid(g_genann_sigmoid_min + g_genann_sigmoid_interval * i);
+    }
+}
+
 double genann_act_sigmoid_cached(double a) {
     /* If you're optimizing for memory usage, just
      * delete this entire function and replace references
      * of genann_act_sigmoid_cached to genann_act_sigmoid
      */
-    const double min = -15.0;
-    const double max = 15.0;
-    static double interval;
-    static int initialized = 0;
-    static double lookup[LOOKUP_SIZE];
+    pthread_once(&g_genann_sigmoid_once, genann_init_sigmoid_lookup);
 
-    /* Calculate entire lookup table on first run. */
-    if (!initialized) {
-        interval = (max - min) / LOOKUP_SIZE;
-        int i;
-        for (i = 0; i < LOOKUP_SIZE; ++i) {
-            lookup[i] = genann_act_sigmoid(min + interval * i);
-        }
-        /* This is down here to make this thread safe. */
-        initialized = 1;
-    }
+    if (isnan(a)) return 0.5;
+    if (a <= g_genann_sigmoid_min) return g_genann_sigmoid_lookup[0];
+    if (a >= g_genann_sigmoid_max) return g_genann_sigmoid_lookup[LOOKUP_SIZE - 1];
 
-    int i;
-    i = (int)((a-min)/interval+0.5);
-    if (i <= 0) return lookup[0];
-    if (i >= LOOKUP_SIZE) return lookup[LOOKUP_SIZE-1];
-    return lookup[i];
+    int i = (int)((a - g_genann_sigmoid_min) / g_genann_sigmoid_interval + 0.5);
+    if (i <= 0) return g_genann_sigmoid_lookup[0];
+    if (i >= LOOKUP_SIZE) return g_genann_sigmoid_lookup[LOOKUP_SIZE - 1];
+    return g_genann_sigmoid_lookup[i];
 }
 
 
@@ -85,21 +85,35 @@ double genann_act_linear(double a) {
 }
 
 
-genann *genann_init(int inputs, int hidden_layers, int hidden, int outputs) {
-    if (hidden_layers < 0) return 0;
-    if (inputs < 1) return 0;
-    if (outputs < 1) return 0;
-    if (hidden_layers > 0 && hidden < 1) return 0;
+static genann *genann_alloc_uninitialized(int inputs, int hidden_layers, int hidden, int outputs) {
+    if (hidden_layers < 0 || hidden_layers > 1024) return 0;
+    if (inputs < 1 || inputs > 65536) return 0;
+    if (outputs < 1 || outputs > 65536) return 0;
+    if (hidden_layers > 0 && (hidden < 1 || hidden > 65536)) return 0;
+    if (hidden_layers == 0) hidden = 0;
 
+    const uint64_t hidden_weights_u64 = hidden_layers
+        ? ((uint64_t)inputs + 1u) * (uint64_t)hidden
+          + ((uint64_t)hidden_layers - 1u) * ((uint64_t)hidden + 1u) * (uint64_t)hidden
+        : 0u;
+    const uint64_t output_weights_u64 =
+        (hidden_layers ? ((uint64_t)hidden + 1u) : ((uint64_t)inputs + 1u)) * (uint64_t)outputs;
+    const uint64_t total_weights_u64 = hidden_weights_u64 + output_weights_u64;
+    const uint64_t total_neurons_u64 =
+        (uint64_t)inputs + (uint64_t)hidden * (uint64_t)hidden_layers + (uint64_t)outputs;
+    const uint64_t total_doubles_u64 =
+        total_weights_u64 + total_neurons_u64 + (total_neurons_u64 - (uint64_t)inputs);
+    if (total_weights_u64 > (uint64_t)INT_MAX
+     || total_neurons_u64 > (uint64_t)INT_MAX
+     || total_doubles_u64 > ((uint64_t)INT_MAX - (uint64_t)sizeof(genann)) / (uint64_t)sizeof(double)) {
+        return 0;
+    }
 
-    const int hidden_weights = hidden_layers ? (inputs+1) * hidden + (hidden_layers-1) * (hidden+1) * hidden : 0;
-    const int output_weights = (hidden_layers ? (hidden+1) : (inputs+1)) * outputs;
-    const int total_weights = (hidden_weights + output_weights);
-
-    const int total_neurons = (inputs + hidden * hidden_layers + outputs);
+    const int total_weights = (int)total_weights_u64;
+    const int total_neurons = (int)total_neurons_u64;
 
     /* Allocate extra size for weights, outputs, and deltas. */
-    const int size = sizeof(genann) + sizeof(double) * (total_weights + total_neurons + (total_neurons - inputs));
+    const size_t size = sizeof(genann) + sizeof(double) * (size_t)total_doubles_u64;
     genann *ret = malloc(size);
     if (!ret) return 0;
 
@@ -116,8 +130,6 @@ genann *genann_init(int inputs, int hidden_layers, int hidden, int outputs) {
     ret->output = ret->weight + ret->total_weights;
     ret->delta = ret->output + ret->total_neurons;
 
-    genann_randomize(ret);
-
     ret->activation_hidden = genann_act_sigmoid_cached;
     ret->activation_output = genann_act_sigmoid_cached;
 
@@ -125,22 +137,153 @@ genann *genann_init(int inputs, int hidden_layers, int hidden, int outputs) {
 }
 
 
+genann *genann_init(int inputs, int hidden_layers, int hidden, int outputs) {
+    genann *ret = genann_alloc_uninitialized(inputs, hidden_layers, hidden, outputs);
+    if (!ret) return 0;
+    genann_randomize(ret);
+    return ret;
+}
+
+
+static int genann_is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static int genann_read_next_int(const char **cursor, int *out_val) {
+    const char *p = *cursor;
+    while (genann_is_ws(*p)) ++p;
+    if (*p == '\0') return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (errno != 0 || end == p || v < (long)INT_MIN || v > (long)INT_MAX) return 0;
+    if (*end != '\0' && !genann_is_ws(*end)) return 0;
+    *out_val = (int)v;
+    *cursor = end;
+    return 1;
+}
+
+static int genann_read_next_double(const char **cursor, double *out_val) {
+    const char *p = *cursor;
+    while (genann_is_ws(*p)) ++p;
+    if (*p == '\0') return 0;
+
+    int neg = 0;
+    if (*p == '-') { neg = 1; ++p; }
+    else if (*p == '+') { ++p; }
+
+    const int64_t kMaxExp10 = 1000000000LL;
+    uint64_t mant = 0;
+    int sig_digits = 0;
+    int any_digits = 0;
+    int64_t exp10 = 0;
+
+    while (*p >= '0' && *p <= '9') {
+        any_digits = 1;
+        int d = *p - '0';
+        if (mant != 0 || d != 0) {
+            if (sig_digits < 18) {
+                mant = mant * 10u + (uint64_t)d;
+                ++sig_digits;
+            } else if (exp10 < kMaxExp10) {
+                ++exp10;
+            }
+        }
+        ++p;
+    }
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') {
+            any_digits = 1;
+            const int d = *p - '0';
+            if (sig_digits < 18) {
+                if (mant != 0 || d != 0) {
+                    mant = mant * 10u + (uint64_t)d;
+                    ++sig_digits;
+                }
+                if (exp10 > -kMaxExp10) {
+                    --exp10;
+                }
+            }
+            ++p;
+        }
+    }
+    if (!any_digits) return 0;
+
+    if (*p == 'e' || *p == 'E') {
+        const char *ep = p + 1;
+        int exp_neg = 0;
+        if (*ep == '-') { exp_neg = 1; ++ep; }
+        else if (*ep == '+') { ++ep; }
+        int exp_digits = 0;
+        int64_t parsed_exp = 0;
+        while (*ep >= '0' && *ep <= '9') {
+            exp_digits = 1;
+            const int64_t digit = (int64_t)(*ep - '0');
+            if (parsed_exp > (kMaxExp10 - digit) / 10) {
+                parsed_exp = kMaxExp10;
+            } else {
+                parsed_exp = parsed_exp * 10 + digit;
+            }
+            ++ep;
+        }
+        if (!exp_digits) return 0;
+        const int64_t delta = exp_neg ? -parsed_exp : parsed_exp;
+        if (delta > 0 && exp10 > kMaxExp10 - delta) exp10 = kMaxExp10;
+        else if (delta < 0 && exp10 < -kMaxExp10 - delta) exp10 = -kMaxExp10;
+        else exp10 += delta;
+        p = ep;
+    }
+    if (*p != '\0' && !genann_is_ws(*p)) return 0;
+
+    double val = (double)mant;
+    if (val != 0.0 && exp10 != 0) {
+        if (exp10 < -340) {
+            val = 0.0;
+        } else if (exp10 < -300) {
+            val *= pow(10.0, -300.0);
+            val *= pow(10.0, (double)(exp10 + 300));
+        } else if (exp10 > 320) {
+            return 0;
+        } else if (exp10 > 300) {
+            val *= pow(10.0, 300.0);
+            val *= pow(10.0, (double)(exp10 - 300));
+        } else {
+            val *= pow(10.0, (double)exp10);
+        }
+    }
+    if (!isfinite(val)) return 0;
+    *out_val = neg ? -val : val;
+    *cursor = p;
+    return 1;
+}
+
 genann *genann_read(char *in) {
-    int inputs, hidden_layers, hidden, outputs;
+    if (!in) return 0;
+    const char *cursor = in;
+    int inputs = 0, hidden_layers = 0, hidden = 0, outputs = 0;
 
-    inputs = atoi(strtok(in, " \t\n"));
-    hidden_layers = atoi(strtok(NULL, " \t\n"));
-    hidden = atoi(strtok(NULL, " \t\n"));
-    outputs = atoi(strtok(NULL, " \t\n"));
+    if (!genann_read_next_int(&cursor, &inputs)
+     || !genann_read_next_int(&cursor, &hidden_layers)
+     || !genann_read_next_int(&cursor, &hidden)
+     || !genann_read_next_int(&cursor, &outputs)) {
+        return 0;
+    }
 
-    genann *ann = genann_init(inputs, hidden_layers, hidden, outputs);
+    genann *ann = genann_alloc_uninitialized(inputs, hidden_layers, hidden, outputs);
+    if (!ann) return 0;
 
-#if defined(__linux) || defined(__APPLE__)
-    setlocale( LC_NUMERIC, "C" );
-#endif
     for (int i = 0; i < ann->total_weights; ++i)
     {
-        ann->weight[i] = strtod(strtok(NULL, " \t\n"), NULL);
+        if (!genann_read_next_double(&cursor, &ann->weight[i])) {
+            genann_free(ann);
+            return 0;
+        }
+    }
+    while (genann_is_ws(*cursor)) ++cursor;
+    if (*cursor != '\0') {
+        genann_free(ann);
+        return 0;
     }
 
     return ann;

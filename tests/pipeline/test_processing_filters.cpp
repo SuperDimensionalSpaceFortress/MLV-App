@@ -12,6 +12,7 @@
 #include <cstdint>
 
 extern "C" {
+#include "../../src/debayer/debayer.h"
 #include "../../src/mlv/llrawproc/pixelproc.h"
 #include "../../src/mlv/llrawproc/patternnoise.h"
 #include "../../src/processing/raw_processing.h"
@@ -1990,16 +1991,92 @@ TEST(WhiteBalanceSearch, RejectsDegenerateAndOutOfBoundsPatchesSafely)
         }
     }
 
-    // 4) All-clipped patches (raw 65535 and >= white_level): must NOT false-match 2300 K / -100.
+    // 4) All-clipped and near-clipped neutral patches: must NOT false-match 2300 K / -100.
     {
-        for( uint16_t rawVal : { uint16_t(59580), uint16_t(65535) } )
+        for( uint16_t rawVal : { uint16_t(56000), uint16_t(59580), uint16_t(65535) } )
         {
             std::vector<uint16_t> whiteImg = make_flat_rgb16(64, 64, rawVal, rawVal, rawVal);
             int temp = 5600;
             int tint = 12;
-            processingFindWhiteBalance(p, 64, 64, whiteImg.data(), 32, 32, &temp, &tint, 0);
+            const int solved = processingFindWhiteBalanceForAutoPatch(p, 64, 64, whiteImg.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_EQ(0, solved);
             ASSERT_EQ(5600, temp);
             ASSERT_EQ(12, tint);
+        }
+        // Manual WB picker still rejects all-clipped (65535,65535,65535) but solves bright unclipped (~58,000) patches.
+        {
+            std::vector<uint16_t> clippedWhite = make_flat_rgb16(64, 64, 65535, 65535, 65535);
+            int temp = 5600;
+            int tint = 12;
+            processingFindWhiteBalance(p, 64, 64, clippedWhite.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_EQ(5600, temp);
+            ASSERT_EQ(12, tint);
+
+            // Bright unclipped patch near 58,000: manual eyedropper (mode == 0) MUST still solve,
+            // while Look Assist auto-patch solver rejects it as near-clipped!
+            std::vector<uint16_t> brightNearCeiling = make_flat_rgb16(64, 64, 58000, 58500, 58200);
+            int manualTemp = 5600;
+            int manualTint = 12;
+            processingFindWhiteBalance(p, 64, 64, brightNearCeiling.data(), 32, 32, &manualTemp, &manualTint, 0);
+            ASSERT_TRUE(manualTemp != 5600 || manualTint != 12);
+            ASSERT_TRUE(manualTemp >= 2300 && manualTemp <= 10000);
+
+            int autoTemp = 5600;
+            int autoTint = 12;
+            const int autoSolved = processingFindWhiteBalanceForAutoPatch(p, 64, 64, brightNearCeiling.data(), 32, 32, &autoTemp, &autoTint, 0);
+            ASSERT_EQ(0, autoSolved);
+            ASSERT_EQ(5600, autoTemp);
+            ASSERT_EQ(12, autoTint);
+        }
+        // Partially clipped patch (>=25% pixels clipped in G channel) must preserve caller WB for auto-patch.
+        {
+            std::vector<uint16_t> partialClip = make_flat_rgb16(64, 64, 30000, 36000, 32000);
+            for( int y = 22; y <= 34; ++y )
+            {
+                for( int x = 22; x <= 42; ++x )
+                {
+                    const size_t idx = ( static_cast<size_t>( y ) * 64u + static_cast<size_t>( x ) ) * 3u;
+                    partialClip[idx + 1] = 65535;
+                }
+            }
+            int temp = 5600;
+            int tint = 12;
+            const int solved = processingFindWhiteBalanceForAutoPatch(p, 64, 64, partialClip.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_EQ(0, solved);
+            ASSERT_EQ(5600, temp);
+            ASSERT_EQ(12, tint);
+        }
+        // Manual WB picker on an ordinary bright unclipped pixel continues solving normally.
+        {
+            std::vector<uint16_t> brightUnclipped = make_flat_rgb16(64, 64, 42000, 46000, 44000);
+            int temp = 5600;
+            int tint = 12;
+            processingFindWhiteBalance(p, 64, 64, brightUnclipped.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_TRUE(temp != 5600 || tint != 12);
+            ASSERT_TRUE(temp >= 2300 && temp <= 10000);
+        }
+        // Malformed raw level span (rawBlack == rawWhite or rawWhite < rawBlack): must NOT collapse
+        // valid midtone patches to {0, 65535} and reject them; solves safely using full-range pixel values.
+        {
+            processingObject_t * malformed = initProcessingObject();
+            ASSERT_TRUE(malformed != nullptr);
+            processingSetBlackAndWhiteLevel(malformed, 256.0f, 256, 14); // span <= 0
+            std::vector<uint16_t> midtone = make_flat_rgb16(64, 64, 18000, 32000, 20000);
+            int temp = 5600;
+            int tint = 12;
+            const int solved1 = processingFindWhiteBalanceForAutoPatch(malformed, 64, 64, midtone.data(), 32, 32, &temp, &tint, 0);
+            ASSERT_EQ(1, solved1);
+            ASSERT_TRUE(temp != 5600 || tint != 12);
+            ASSERT_TRUE(temp >= 2300 && temp <= 10000);
+
+            processingSetBlackAndWhiteLevel(malformed, 4096.0f, 2048, 14); // rawWhite < rawBlack
+            int temp2 = 5600;
+            int tint2 = 12;
+            const int solved2 = processingFindWhiteBalanceForAutoPatch(malformed, 64, 64, midtone.data(), 32, 32, &temp2, &tint2, 0);
+            ASSERT_EQ(1, solved2);
+            ASSERT_TRUE(temp2 != 5600 || tint2 != 12);
+            ASSERT_TRUE(temp2 >= 2300 && temp2 <= 10000);
+            freeProcessingObject(malformed);
         }
     }
 
@@ -2166,5 +2243,59 @@ TEST(WhiteBalanceSearch, StrongNegativeTintPreservesGreenChannelNormalizationWit
             ASSERT_TRUE(p->wb_multipliers[i] == ref[i]);
         }
         freeProcessingObject(p);
+    }
+}
+
+TEST(WhiteBalanceSearch, OddHeightBilinearDebayerWritesEveryRowDeterministically)
+{
+    struct OddCase { int w; int h; };
+    const OddCase cases[] = {
+        { 3, 3 },
+        { 4, 3 },
+        { 5, 5 },
+        { 19, 7 },
+        { 20, 7 },
+        { 21, 9 },
+    };
+    const uint16_t kSentinel = 0xA5A5u;
+    const uint16_t kR = 12000u;
+    const uint16_t kG = 24000u;
+    const uint16_t kB = 36000u;
+
+    for( const OddCase &tc : cases )
+    {
+        std::vector<uint16_t> bayerU16(static_cast<size_t>(tc.w * tc.h), 0u);
+        std::vector<float> bayerF32(static_cast<size_t>(tc.w * tc.h), 0.0f);
+        for( int y = 0; y < tc.h; ++y )
+        {
+            for( int x = 0; x < tc.w; ++x )
+            {
+                uint16_t v = kG;
+                if( (y & 1) == 0 && (x & 1) == 0 ) v = kR;
+                else if( (y & 1) == 1 && (x & 1) == 1 ) v = kB;
+                bayerU16[static_cast<size_t>(y * tc.w + x)] = v;
+                bayerF32[static_cast<size_t>(y * tc.w + x)] = static_cast<float>(v);
+            }
+        }
+
+        std::vector<uint16_t> outU16(static_cast<size_t>(tc.w * tc.h * 3), kSentinel);
+        std::vector<uint16_t> outF32(static_cast<size_t>(tc.w * tc.h * 3), kSentinel);
+
+        debayerBasicU16(outU16.data(), bayerU16.data(), tc.w, tc.h, 1, 0);
+        debayerBasic(outF32.data(), bayerF32.data(), tc.w, tc.h, 1);
+
+        for( int y = 0; y < tc.h; ++y )
+        {
+            for( int x = 0; x < tc.w; ++x )
+            {
+                const size_t idx = static_cast<size_t>((y * tc.w + x) * 3);
+                ASSERT_EQ(kR, outU16[idx + 0]);
+                ASSERT_EQ(kG, outU16[idx + 1]);
+                ASSERT_EQ(kB, outU16[idx + 2]);
+                ASSERT_EQ(kR, outF32[idx + 0]);
+                ASSERT_EQ(kG, outF32[idx + 1]);
+                ASSERT_EQ(kB, outF32[idx + 2]);
+            }
+        }
     }
 }

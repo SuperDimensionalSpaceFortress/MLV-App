@@ -6,8 +6,12 @@
  */
 
 #include "cube_lut.h"
+#include <errno.h>
+#include <float.h>
+#include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 #define MIN(X, Y) (((X) < (Y)) ? (X) : (Y))
 #define MAX(X, Y) (((X) > (Y)) ? (X) : (Y))
@@ -66,6 +70,161 @@ void free_lut(lut_t *lut)
     }
 }
 
+typedef struct {
+    int had_nul;
+    int overflow_any;
+    int overflow_valid_after_value;
+} lut_line_info_t;
+
+/* Read one physical line from fp through '\n' or EOF, storing at most cap-1 bytes in buf
+ * (always NUL-terminated). Embedded NUL bytes are replaced with '\x01' and set info->had_nul = 1
+ * so NUL bytes can never masquerade as end-of-line. Any remainder past cap-1 bytes is drained
+ * completely through '\n' or EOF so a long physical line can never split into a bogus next line. */
+static int lut_read_line( FILE *fp, char *buf, size_t cap, lut_line_info_t *info )
+{
+    info->had_nul = 0;
+    info->overflow_any = 0;
+    info->overflow_valid_after_value = 1;
+    size_t len = 0;
+    int ch = EOF;
+    while( len + 1 < cap && ( ch = fgetc( fp ) ) != EOF )
+    {
+        if( ch == '\0' )
+        {
+            info->had_nul = 1;
+            buf[len++] = '\x01';
+        }
+        else
+        {
+            buf[len++] = (char)ch;
+        }
+        if( ch == '\n' ) break;
+    }
+    if( len == 0 && ch == EOF )
+    {
+        buf[0] = '\0';
+        return 0;
+    }
+    buf[len] = '\0';
+    if( ch != '\n' && ch != EOF )
+    {
+        int overflow_in_comment = 0;
+        int overflow_saw_cr = 0;
+        while( ( ch = fgetc( fp ) ) != EOF && ch != '\n' )
+        {
+            info->overflow_any = 1;
+            if( ch == '\0' )
+            {
+                info->had_nul = 1;
+                info->overflow_valid_after_value = 0;
+            }
+            if( !overflow_in_comment )
+            {
+                if( overflow_saw_cr )
+                {
+                    info->overflow_valid_after_value = 0;
+                }
+                else if( ch == '#' )
+                {
+                    overflow_in_comment = 1;
+                }
+                else if( ch == '\r' )
+                {
+                    overflow_saw_cr = 1;
+                }
+                else if( ch != ' ' && ch != '\t' )
+                {
+                    info->overflow_valid_after_value = 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static int lut_line_tail_valid( int dim_status, const lut_line_info_t *info )
+{
+    if( info->had_nul ) return 0;
+    if( dim_status == 2 ) return 1;
+    if( dim_status == 3 ) return !info->overflow_any;
+    return info->overflow_valid_after_value;
+}
+
+/* Validate the remainder of a buffered non-comment line after its parsed tokens.
+ * Returns: -1 if trailing junk is present,
+ *           1 if cleanly terminated (whitespace / '\n' / "\r\n" / '\0'),
+ *           2 if '#' comment starts inside line[],
+ *           3 if '\r' sits at the end of line[] (caller must verify !overflow_any). */
+static int lut_tail_status( const char *end )
+{
+    while( *end == ' ' || *end == '\t' ) ++end;
+    if( *end == '#' ) return 2;
+    if( *end == '\r' )
+    {
+        if( end[1] == '\n' ) return 1;
+        if( end[1] == '\0' ) return 3;
+        return -1;
+    }
+    if( *end == '\0' || *end == '\n' ) return 1;
+    return -1;
+}
+
+/* Parse LUT_1D_SIZE / LUT_3D_SIZE into unsigned long BEFORE narrowing to uint16_t
+ * so oversized tokens (e.g. 65538) cannot wrap modulo 65536 into a small valid size.
+ * Returns: 0 if line is not this directive,
+ *         -1 if line starts with this directive but the value/line is malformed or out of range,
+ *          1 on valid dimension ending cleanly (or whitespace/'\n'/"\r\n"),
+ *          2 on valid dimension followed by '#' comment inside line[],
+ *          3 on valid dimension followed by '\r' at the end of line[] (caller must verify !overflow_any). */
+static int parse_lut_dimension( const char *line, FILE *fp, const char *keyword, unsigned long max_dim, uint16_t *out_dim )
+{
+    (void)fp;
+    const size_t key_len = strlen( keyword );
+    if( strncmp( line, keyword, key_len ) != 0 ) return 0;
+    const char *p = line + key_len;
+    if( *p != ' ' && *p != '\t' ) return 0;
+    while( *p == ' ' || *p == '\t' ) ++p;
+    if( *p < '0' || *p > '9' ) return -1;
+    errno = 0;
+    char *end = NULL;
+    const unsigned long val = strtoul( p, &end, 10 );
+    if( errno != 0 || end == p || val == 0 || val > max_dim ) return -1;
+    const int status = lut_tail_status( end );
+    if( status < 0 ) return -1;
+    *out_dim = (uint16_t)val;
+    return status;
+}
+
+/* Parse `count` space/tab-separated finite floats via strtod (validating against FLT_MAX
+ * before narrowing double -> float so oversized tokens like 1e100 cannot trigger sscanf("%f") UB).
+ * Returns 1 on success and writes the end pointer to *end_out, 0 otherwise. */
+static int parse_lut_floats( const char *p, float *out, int count, const char **end_out )
+{
+    for( int idx = 0; idx < count; ++idx )
+    {
+        while( *p == ' ' || *p == '\t' ) ++p;
+        if( *p == '\0' || *p == '\r' || *p == '\n' || *p == '#' ) return 0;
+        errno = 0;
+        char *end = NULL;
+        const double d = strtod( p, &end );
+        if( end == p || !isfinite( d ) || fabs( d ) > (double)FLT_MAX ) return 0;
+        if( errno == ERANGE && fabs( d ) > 1.0 ) return 0;
+        if( idx + 1 < count && *end != ' ' && *end != '\t' ) return 0;
+        out[idx] = (float)d;
+        p = end;
+    }
+    *end_out = p;
+    return 1;
+}
+
+static int parse_lut_keyword_floats( const char *line, const char *keyword, float *out, int count, const char **end_out )
+{
+    const size_t key_len = strlen( keyword );
+    if( strncmp( line, keyword, key_len ) != 0 ) return 0;
+    if( line[key_len] != ' ' && line[key_len] != '\t' ) return 0;
+    return parse_lut_floats( line + key_len, out, count, end_out );
+}
+
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a41b56cb advisory A2): a size line after table data used to allocate a
  * new, uninitialized table and keep counting rows into it, so the file loaded with garbage (and leaked the first
  * table). It is an error: the table this load allocated is freed (data_rows > 0 means it did), the stream closed. */
@@ -89,11 +248,11 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
     unsigned int i = 0;
     char line[250];
     uint32_t lut_size = 0;
-    float r, g, b;
-    float inMin, inMax;
+    float rgb[3];
+    float input_range[2];
 
     FILE *fp;
-    fp = fopen( filename, "r" );
+    fp = fopen( filename, "rb" );
     /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A1): a path that exists but cannot be opened as a file
      * (a directory, a file held without read sharing) is an error, never a NULL stream handed to fgets. */
     if( !fp )
@@ -109,48 +268,102 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
         lut->domain_max[i] = 1.0;
     }
 
-    while( fgets (line, 250, fp) != NULL ) //No more than 250 characters on the line, cube specification
+    lut_line_info_t line_info;
+    while( lut_read_line( fp, line, sizeof( line ), &line_info ) ) //Read one complete physical line at a time
     {
-        if(line[0] == '#' || line[0] == '\n' || line[0] == '\r') //Comment, just skip this line
+        if( line[0] == '#' ) //Comment, just skip this line
         {
 #ifndef STDOUT_SILENT
             printf("Comment line found and ignored\n");
 #endif
             continue;
         }
-        else if( sscanf(line, "TITLE%*[ \t]%[^\n]", lut->title ) == 1) //Title is set
+        if( line_info.had_nul )
         {
+            sprintf(error_message, "Invalid file.");
+            unload_lut( lut );
+            fclose( fp );
+            return -2;
+        }
+        if( line[0] == '\n'
+         || ( line[0] == '\r' && ( line[1] == '\n' || ( line[1] == '\0' && !line_info.overflow_any ) ) ) )
+        {
+            continue;
+        }
+        else if( strncmp( line, "TITLE", 5 ) == 0 && ( line[5] == ' ' || line[5] == '\t' ) ) //Title is set
+        {
+            const char *src = line + 5;
+            while( *src == ' ' || *src == '\t' ) ++src;
+            size_t ti = 0;
+            while( ti + 1 < sizeof( lut->title )
+                && src[ti] != '\0' && src[ti] != '\r' && src[ti] != '\n' )
+            {
+                lut->title[ti] = src[ti];
+                ++ti;
+            }
+            lut->title[ti] = '\0';
 #ifndef STDOUT_SILENT
             printf("TITLE %s\n", lut->title);
 #endif
             continue;
         }
-        else if( sscanf(line, "LUT_1D_SIZE%*[ \t]%hu%*[^\n]", &lut->dimension) == 1) //LUT is 1D
+        else
         {
+            uint16_t parsed_dim = 0;
+            const int dim1d_status = parse_lut_dimension( line, fp, "LUT_1D_SIZE", 65535ul, &parsed_dim );
+            if( dim1d_status != 0 )
+            {
+                if( size_line_after_data( lut, i, fp, error_message ) ) return -6;
+                if( dim1d_status < 0 || !lut_line_tail_valid( dim1d_status, &line_info ) )
+                {
+                    sprintf(error_message, "Unsupported LUT_1D_SIZE dimension.");
+                    unload_lut( lut );
+                    fclose( fp );
+                    return -1;
+                }
+                lut->dimension = parsed_dim;
 #ifndef STDOUT_SILENT
-            printf("LUT_1D_SIZE %u\n", lut->dimension);
+                printf("LUT_1D_SIZE %u\n", lut->dimension);
 #endif
-            if( size_line_after_data( lut, i, fp, error_message ) ) return -6;
-            if( lut_size && lut->cube ) free( lut->cube ); //A size line repeated before the data: the last one counts
-            lut_size = lut->dimension * 3;
-            lut->is3d = 0;
-            lut->cube = malloc( lut_size * sizeof( float ) );
-            continue;
-        }
-        else if( sscanf(line, "LUT_3D_SIZE%*[ \t]%hu%*[^\n]", &lut->dimension) == 1) //LUT is 3D
-        {
+                if( lut_size && lut->cube ) free( lut->cube ); //A size line repeated before the data: the last one counts
+                lut_size = (uint32_t)lut->dimension * 3u;
+                lut->is3d = 0;
+                lut->cube = malloc( (size_t)lut_size * sizeof( float ) );
+                continue;
+            }
+            const int dim3d_status = parse_lut_dimension( line, fp, "LUT_3D_SIZE", 709ul, &parsed_dim );
+            if( dim3d_status != 0 )
+            {
+                if( size_line_after_data( lut, i, fp, error_message ) ) return -6;
+                if( dim3d_status < 0 || !lut_line_tail_valid( dim3d_status, &line_info ) )
+                {
+                    sprintf(error_message, "Unsupported LUT_3D_SIZE dimension.");
+                    unload_lut( lut );
+                    fclose( fp );
+                    return -1;
+                }
+                lut->dimension = parsed_dim;
 #ifndef STDOUT_SILENT
-            printf("LUT_3D_SIZE %u\n", lut->dimension);
+                printf("LUT_3D_SIZE %u\n", lut->dimension);
 #endif
-            if( size_line_after_data( lut, i, fp, error_message ) ) return -6;
-            if( lut_size && lut->cube ) free( lut->cube ); //A size line repeated before the data: the last one counts
-            lut_size = (uint32_t)lut->dimension * (uint32_t)lut->dimension * (uint32_t)lut->dimension * 3;
-            lut->is3d = 1;
-            lut->cube = malloc( lut_size * sizeof( float ) );
-            continue;
+                if( lut_size && lut->cube ) free( lut->cube ); //A size line repeated before the data: the last one counts
+                lut_size = (uint32_t)lut->dimension * (uint32_t)lut->dimension * (uint32_t)lut->dimension * 3u;
+                lut->is3d = 1;
+                lut->cube = malloc( (size_t)lut_size * sizeof( float ) );
+                continue;
+            }
         }
-        else if( sscanf(line, "%f%*[ \t]%f%*[ \t]%f%*[^\n]", &r, &g, &b ) == 3) //Read data
+        const char *end_ptr = NULL;
+        if( parse_lut_floats( line, rgb, 3, &end_ptr ) ) //Read data
         {
+            const int tail_status = lut_tail_status( end_ptr );
+            if( tail_status < 0 || !lut_line_tail_valid( tail_status, &line_info ) )
+            {
+                sprintf(error_message, "Invalid file.");
+                unload_lut( lut );
+                fclose( fp );
+                return -2;
+            }
             if(!lut_size || i >= lut_size || !lut->cube) //File with invalid header, file is too long, or no memory for the table
             {
                 sprintf(error_message, "File with invalid header or file is too long.");
@@ -162,37 +375,73 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
                 return -1;
             }
 #ifndef STDOUT_SILENT
-            printf("Data line #%u values: r = %f, g = %f, b = %f\n", i/3, r, g, b);
+            printf("Data line #%u values: r = %f, g = %f, b = %f\n", i/3, rgb[0], rgb[1], rgb[2]);
 #endif
-            lut->cube[i+0] = r;
-            lut->cube[i+1] = g;
-            lut->cube[i+2] = b;
+            lut->cube[i+0] = rgb[0];
+            lut->cube[i+1] = rgb[1];
+            lut->cube[i+2] = rgb[2];
             i+=3;
         }
-        else if( sscanf(line, "DOMAIN_MIN%*[ \t]%f%*[ \t]%f%*[ \t]%f%*[^\n]", &lut->domain_min[0], &lut->domain_min[1], &lut->domain_min[2]) == 3) //Read domain min values
+        else if( parse_lut_keyword_floats( line, "DOMAIN_MIN", lut->domain_min, 3, &end_ptr ) ) //Read domain min values
         {
+            const int tail_status = lut_tail_status( end_ptr );
+            if( tail_status < 0 || !lut_line_tail_valid( tail_status, &line_info ) )
+            {
+                sprintf(error_message, "Invalid file.");
+                unload_lut( lut );
+                fclose( fp );
+                return -2;
+            }
 #ifndef STDOUT_SILENT
             printf("DOMAIN_MIN %f %f %f\n", lut->domain_min[0], lut->domain_min[1], lut->domain_min[2]);
 #endif
             continue;
         }
-        else if( sscanf(line, "DOMAIN_MAX%*[ \t]%f%*[ \t]%f%*[ \t]%f%*[^\n]", &lut->domain_max[0], &lut->domain_max[1], &lut->domain_max[2]) == 3) //Read domain max values
+        else if( parse_lut_keyword_floats( line, "DOMAIN_MAX", lut->domain_max, 3, &end_ptr ) ) //Read domain max values
         {
+            const int tail_status = lut_tail_status( end_ptr );
+            if( tail_status < 0 || !lut_line_tail_valid( tail_status, &line_info ) )
+            {
+                sprintf(error_message, "Invalid file.");
+                unload_lut( lut );
+                fclose( fp );
+                return -2;
+            }
 #ifndef STDOUT_SILENT
             printf("DOMAIN_MAX %f %f %f\n", lut->domain_max[0], lut->domain_max[1], lut->domain_max[2]);
 #endif
             continue;
         }
-        else if( sscanf(line, "LUT_1D_INPUT_RANGE%*[ \t]%f%*[ \t]%f%*[^\n]", &inMin, &inMax) == 2) //Read input range values (Resolve created), do nothing with it, because it is not in the specs
+        else if( parse_lut_keyword_floats( line, "LUT_1D_INPUT_RANGE", input_range, 2, &end_ptr ) ) //Read input range values (Resolve created), do nothing with it, because it is not in the specs
         {
+            const int tail_status = lut_tail_status( end_ptr );
+            if( tail_status < 0 || !lut_line_tail_valid( tail_status, &line_info ) )
+            {
+                sprintf(error_message, "Invalid file.");
+                unload_lut( lut );
+                fclose( fp );
+                return -2;
+            }
 #ifndef STDOUT_SILENT
+            float inMin = input_range[0];
+            float inMax = input_range[1];
             printf("LUT_1D_INPUT_RANGE %f %f\n", inMin, inMax);
 #endif
             continue;
         }
-        else if( sscanf(line, "LUT_3D_INPUT_RANGE%*[ \t]%f%*[ \t]%f%*[^\n]", &inMin, &inMax) == 2) //Read input range values (Resolve created), do nothing with it, because it is not in the specs
+        else if( parse_lut_keyword_floats( line, "LUT_3D_INPUT_RANGE", input_range, 2, &end_ptr ) ) //Read input range values (Resolve created), do nothing with it, because it is not in the specs
         {
+            const int tail_status = lut_tail_status( end_ptr );
+            if( tail_status < 0 || !lut_line_tail_valid( tail_status, &line_info ) )
+            {
+                sprintf(error_message, "Invalid file.");
+                unload_lut( lut );
+                fclose( fp );
+                return -2;
+            }
 #ifndef STDOUT_SILENT
+            float inMin = input_range[0];
+            float inMax = input_range[1];
             printf("LUT_3D_INPUT_RANGE %f %f\n", inMin, inMax);
 #endif
             continue;
@@ -221,6 +470,18 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
         unload_lut( lut );
         fclose( fp );
         return -5;
+    }
+
+    for( int ch = 0; ch < 3; ++ch )
+    {
+        if( !isfinite( lut->domain_min[ch] ) || !isfinite( lut->domain_max[ch] )
+         || !( lut->domain_min[ch] < lut->domain_max[ch] ) )
+        {
+            sprintf(error_message, "Invalid LUT domain range.");
+            unload_lut( lut );
+            fclose( fp );
+            return -2;
+        }
     }
 
     if(i < lut_size) //File is too short
@@ -260,34 +521,45 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
 
     const uint32_t dim = lut->dimension;
     const uint32_t dim2 = dim * dim;
+    const double maxCoord = (double)( dim - 1u );
     float *cube = lut->cube;
-    float factorA = ( lut->dimension - 1 ) / 65536.0 / ( lut->domain_max[0] - lut->domain_min[0] );
-    float factorB = ( lut->dimension - 1 ) / 65536.0 / ( lut->domain_max[1] - lut->domain_min[1] );
-    float factorC = ( lut->dimension - 1 ) / 65536.0 / ( lut->domain_max[2] - lut->domain_min[2] );
+    const double dminA = (double)lut->domain_min[0];
+    const double dminB = (double)lut->domain_min[1];
+    const double dminC = (double)lut->domain_min[2];
+    const double spanA = (double)lut->domain_max[0] - dminA;
+    const double spanB = (double)lut->domain_max[1] - dminB;
+    const double spanC = (double)lut->domain_max[2] - dminC;
+    if( !isfinite( spanA ) || !isfinite( spanB ) || !isfinite( spanC )
+     || !( spanA > 0.0 ) || !( spanB > 0.0 ) || !( spanC > 0.0 ) )
+    {
+        return;
+    }
 
     for (uint16_t * pix = image; pix < end; pix += 3)
     {
-        //x
-        float red   = ( pix[0] * factorA ) - lut->domain_min[0];
-        float green = ( pix[1] * factorB ) - lut->domain_min[1];
-        float blue  = ( pix[2] * factorC ) - lut->domain_min[2];
+        //x normalized in double into [0, dim - 1] (no float span overflow for [-1e38, 1e38])
+        //and clamped BEFORE uint16_t conversion (no negative-to-unsigned UB)
+        double redD   = ( ( (double)pix[0] / 65535.0 ) - dminA ) / spanA * maxCoord;
+        double greenD = ( ( (double)pix[1] / 65535.0 ) - dminB ) / spanB * maxCoord;
+        double blueD  = ( ( (double)pix[2] / 65535.0 ) - dminC ) / spanC * maxCoord;
+        if( !isfinite( redD ) || redD < 0.0 ) redD = 0.0;
+        else if( redD > maxCoord ) redD = maxCoord;
+        if( !isfinite( greenD ) || greenD < 0.0 ) greenD = 0.0;
+        else if( greenD > maxCoord ) greenD = maxCoord;
+        if( !isfinite( blueD ) || blueD < 0.0 ) blueD = 0.0;
+        else if( blueD > maxCoord ) blueD = maxCoord;
+        float red   = (float)redD;
+        float green = (float)greenD;
+        float blue  = (float)blueD;
 
         //x0
         uint16_t r0 = (uint16_t)red;
         uint16_t g0 = (uint16_t)green;
         uint16_t b0 = (uint16_t)blue;
-        //x1
-        uint16_t r1 = r0 + 1;
-        uint16_t g1 = g0 + 1;
-        uint16_t b1 = b0 + 1;
-
-        //Limit
-        if( r0 >= lut->dimension ) r0 = lut->dimension - 1;
-        if( g0 >= lut->dimension ) g0 = lut->dimension - 1;
-        if( b0 >= lut->dimension ) b0 = lut->dimension - 1;
-        if( r1 >= lut->dimension ) r1 = lut->dimension - 1;
-        if( g1 >= lut->dimension ) g1 = lut->dimension - 1;
-        if( b1 >= lut->dimension ) b1 = lut->dimension - 1;
+        //x1 (bounded without uint16_t wraparound even at 1D dim == 65535)
+        uint16_t r1 = ( (uint32_t)r0 + 1u < dim ) ? (uint16_t)( r0 + 1u ) : (uint16_t)( dim - 1u );
+        uint16_t g1 = ( (uint32_t)g0 + 1u < dim ) ? (uint16_t)( g0 + 1u ) : (uint16_t)( dim - 1u );
+        uint16_t b1 = ( (uint32_t)b0 + 1u < dim ) ? (uint16_t)( b0 + 1u ) : (uint16_t)( dim - 1u );
 
         if( lut->is3d == 0 )
         {

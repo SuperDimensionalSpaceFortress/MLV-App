@@ -397,6 +397,138 @@ static bool cdngAsyncWriterEnabled()
     return environmentFlagEnabled( "MLVAPP_CDNG_EXPORT_ASYNC_WRITER" );
 }
 
+static bool lookAssistLiveProcessingMatchesSnapshot( const processingObject_t *live,
+                                                     const processingObject_t *snapshot )
+{
+    if( !live || !snapshot ) return true;
+    auto cstrEqual = []( const char *a, const char *b ) -> bool
+    {
+        if( a == b ) return true;
+        if( !a || !b ) return false;
+        return strcmp( a, b ) == 0;
+    };
+    if( live->gamma_power != snapshot->gamma_power
+     || live->saturation != snapshot->saturation
+     || live->clarity != snapshot->clarity
+     || live->lighten != snapshot->lighten
+     || live->light_contrast_factor != snapshot->light_contrast_factor
+     || live->light_contrast_range != snapshot->light_contrast_range
+     || live->dark_contrast_factor != snapshot->dark_contrast_factor
+     || live->dark_contrast_range != snapshot->dark_contrast_range
+     || live->highlight_hue != snapshot->highlight_hue
+     || live->midtone_hue != snapshot->midtone_hue
+     || live->shadow_hue != snapshot->shadow_hue
+     || live->highlight_sat != snapshot->highlight_sat
+     || live->midtone_sat != snapshot->midtone_sat
+     || live->shadow_sat != snapshot->shadow_sat
+     || live->toning_dry != snapshot->toning_dry
+     || live->toning_wet[0] != snapshot->toning_wet[0]
+     || live->toning_wet[1] != snapshot->toning_wet[1]
+     || live->toning_wet[2] != snapshot->toning_wet[2]
+     || live->AgX != snapshot->AgX
+     || live->exr_mode != snapshot->exr_mode
+     || live->highlight_reconstruction != snapshot->highlight_reconstruction
+     || live->lut_on != snapshot->lut_on
+     || live->filter_on != snapshot->filter_on
+     || live->image_profile != snapshot->image_profile
+     || live->colour_gamut != snapshot->colour_gamut
+     || live->tonemap_function != snapshot->tonemap_function
+     || live->use_cam_matrix != snapshot->use_cam_matrix
+     || live->allow_creative_adjustments != snapshot->allow_creative_adjustments
+     || live->transformation != snapshot->transformation
+     || live->gradient_enable != snapshot->gradient_enable
+     || live->gradient_exposure_stops != snapshot->gradient_exposure_stops
+     || live->gradient_contrast != snapshot->gradient_contrast
+     || live->vignette_strength != snapshot->vignette_strength
+     || live->sharpen != snapshot->sharpen
+     || live->sharpen_bias != snapshot->sharpen_bias
+     || live->sh_masking != snapshot->sh_masking
+     || live->denoiserWindow != snapshot->denoiserWindow
+     || live->denoiserStrength != snapshot->denoiserStrength
+     || live->rbfDenoiserLuma != snapshot->rbfDenoiserLuma
+     || live->rbfDenoiserChroma != snapshot->rbfDenoiserChroma
+     || live->rbfDenoiserRange != snapshot->rbfDenoiserRange
+     || live->grainStrength != snapshot->grainStrength
+     || live->grainLumaWeight != snapshot->grainLumaWeight
+     || live->ca_desaturate != snapshot->ca_desaturate
+     || live->ca_radius != snapshot->ca_radius
+     || live->cs_zone.use_cs != snapshot->cs_zone.use_cs
+     || live->cs_zone.chroma_blur_radius != snapshot->cs_zone.chroma_blur_radius
+     || live->hue_vs_hue_used != snapshot->hue_vs_hue_used
+     || live->hue_vs_saturation_used != snapshot->hue_vs_saturation_used
+     || live->hue_vs_luma_used != snapshot->hue_vs_luma_used
+     || live->luma_vs_saturation_used != snapshot->luma_vs_saturation_used
+     || live->transfer_split != snapshot->transfer_split
+     || live->transfer_split_value != snapshot->transfer_split_value
+     || !cstrEqual( live->transfer_function_string, snapshot->transfer_function_string ) )
+    {
+        return false;
+    }
+    if( live->lut_on )
+    {
+        if( ( live->lut != nullptr ) != ( snapshot->lut != nullptr ) ) return false;
+        if( live->lut )
+        {
+            if( live->lut->intensity != snapshot->lut->intensity
+             || live->lut->is3d != snapshot->lut->is3d
+             || live->lut->dimension != snapshot->lut->dimension
+             || strncmp( live->lut->title, snapshot->lut->title, sizeof( live->lut->title ) ) != 0
+             || memcmp( live->lut->domain_min, snapshot->lut->domain_min, sizeof( live->lut->domain_min ) ) != 0
+             || memcmp( live->lut->domain_max, snapshot->lut->domain_max, sizeof( live->lut->domain_max ) ) != 0
+             || ( live->lut->cube != nullptr ) != ( snapshot->lut->cube != nullptr ) )
+            {
+                return false;
+            }
+            if( live->lut->cube )
+            {
+                const uint64_t dim = static_cast<uint64_t>( live->lut->dimension );
+                if( dim == 0u || ( live->lut->is3d && dim > 709u ) )
+                {
+                    return false;
+                }
+                const size_t cubeValues = live->lut->is3d
+                    ? static_cast<size_t>( dim * dim * dim * 3u )
+                    : static_cast<size_t>( dim * 3u );
+                if( memcmp( live->lut->cube, snapshot->lut->cube, cubeValues * sizeof( float ) ) != 0 )
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if( live->filter_on )
+    {
+        if( ( live->filter != nullptr ) != ( snapshot->filter != nullptr ) ) return false;
+        if( live->filter
+         && ( live->filter->strength != snapshot->filter->strength
+           || live->filter->filter_option != snapshot->filter->filter_option ) )
+        {
+            return false;
+        }
+    }
+    if( live->hue_vs_hue_used
+     && memcmp( live->hue_vs_hue, snapshot->hue_vs_hue, sizeof( live->hue_vs_hue ) ) != 0 )
+    {
+        return false;
+    }
+    if( live->hue_vs_saturation_used
+     && memcmp( live->hue_vs_saturation, snapshot->hue_vs_saturation, sizeof( live->hue_vs_saturation ) ) != 0 )
+    {
+        return false;
+    }
+    if( live->hue_vs_luma_used
+     && memcmp( live->hue_vs_luma, snapshot->hue_vs_luma, sizeof( live->hue_vs_luma ) ) != 0 )
+    {
+        return false;
+    }
+    if( live->luma_vs_saturation_used
+     && memcmp( live->luma_vs_saturation, snapshot->luma_vs_saturation, sizeof( live->luma_vs_saturation ) ) != 0 )
+    {
+        return false;
+    }
+    return true;
+}
+
 static bool buildGpuPlaybackReconStateForTexturePresent(
     const RenderFrameThread::GpuPlaybackReconTextureState &source,
     llrpGpuPlaybackReconState_t *destination)
@@ -8747,7 +8879,11 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     presentationPreparation.targetHeight = requestContext.imageHeight;
 
     //enable low level raw fixes (if wanted)
-    if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
+    if( ui->checkBoxRawFixEnable->isChecked() && m_pMlvObject->llrawproc->fix_raw != 1 )
+    {
+        drainLookAssistWorkers( "raw_fix_mode_sync" );
+        m_pMlvObject->llrawproc->fix_raw = 1;
+    }
 
     int requestedFrame = ui->horizontalSliderPosition->value();
     if( ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked() )
@@ -15737,6 +15873,7 @@ void MainWindow::startExportPipe(QString fileName)
 
     //Disable GUI drawing
     m_dontDraw = true;
+    drainLookAssistWorkers( "export_debayer" );
 
     //chose if we want to get amaze frames for exporting, or bilinear
     if( m_exportDebayerMode == 0 )
@@ -15795,7 +15932,11 @@ void MainWindow::startExportPipe(QString fileName)
     llrpComputeStripesOn(m_pMlvObject);
     m_pMlvObject->current_cached_frame_active = 0;
     //enable low level raw fixes (if wanted)
-    if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
+    if( ui->checkBoxRawFixEnable->isChecked() && m_pMlvObject->llrawproc->fix_raw != 1 )
+    {
+        drainLookAssistWorkers( "raw_fix_mode_sync" );
+        m_pMlvObject->llrawproc->fix_raw = 1;
+    }
 
     //StatusDialog
     m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
@@ -17147,6 +17288,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
 {
     //Disable GUI drawing
     m_dontDraw = true;
+    drainLookAssistWorkers( "export_debayer" );
 
     //chose if we want to get amaze frames for exporting, or bilinear
     if( m_exportDebayerMode == 0 )
@@ -17205,7 +17347,11 @@ void MainWindow::startExportAVFoundation(QString fileName)
     llrpComputeStripesOn(m_pMlvObject);
     m_pMlvObject->current_cached_frame_active = 0;
     //enable low level raw fixes (if wanted)
-    if( ui->checkBoxRawFixEnable->isChecked() ) m_pMlvObject->llrawproc->fix_raw = 1;
+    if( ui->checkBoxRawFixEnable->isChecked() && m_pMlvObject->llrawproc->fix_raw != 1 )
+    {
+        drainLookAssistWorkers( "raw_fix_mode_sync" );
+        m_pMlvObject->llrawproc->fix_raw = 1;
+    }
 
     //StatusDialog
     m_pStatusDialog->ui->progressBar->setMaximum( m_exportQueue.first()->cutOut() - m_exportQueue.first()->cutIn() + 1 );
@@ -19821,6 +19967,10 @@ struct LookAssistAsyncResult
     LookAssistPreset preset;
     QString flavorName;  // the flavor the preset was made for; reported only if the apply lands
     LookAssistFlavor flavor = LookAssistFlavor::Classic;   // the same, for the Film grade laid at the apply
+    QString dispatchedGradationCurve;  // ui->labelCurves->configuration() captured at dispatch for worker/landing parity
+    int    dispatchedChromaSmooth = CS_OFF;  // llrpGetChromaSmoothMode(m_pMlvObject) captured at dispatch for parity
+    float  dispatchedCaRed = 0.0f;           // m_pMlvObject->ca_red captured at dispatch for parity
+    float  dispatchedCaBlue = 0.0f;          // m_pMlvObject->ca_blue captured at dispatch for parity
     LookAssistScene sceneId = LookAssistScene::Night;
     int temperature = 0; // final clamped temperature (baseTemperature + preset.temperatureDelta)
     int tint        = 0; // final clamped tint
@@ -19843,6 +19993,18 @@ struct LookAssistAsyncResult
     bool   canAnalyzeProcessedColor = false;
     bool   useProcessedColorStats    = false;
     bool   postColorStatsValid       = false;
+    bool   workerPostStatsAttempted  = false;
+    bool   workerPostStatsRendered   = false;
+    bool   workerPostStatsValid      = false;
+    LookAssistStats workerPostStats;
+    int    workerRawWhite            = -1;
+    int    workerOriginalRawWhite    = -1;
+    LookAssistPostSafetyOutcome workerSafetyOutcome;
+    QString workerSafetyWarning      = QStringLiteral("none");
+    double workerPostVisibleGreenAxis = 0.0;
+    double workerPostBlueAmberAxis    = 0.0;
+    double workerPostGreenArtifactRatio = 0.0;
+    double workerPostGreenArtifactMeanAxis = 0.0;
     QString scene;
     double postGreenArtifactRatio    = 0.0;
     double postGreenArtifactMeanAxis = 0.0;
@@ -19879,6 +20041,37 @@ struct LookAssistAsyncResult
 void MainWindow::drainLookAssistWorkers( const char *reason )
 {
     ++m_lookAssistAsyncGeneration;
+    const void *const canceledTarget = m_lookAssistAsyncTarget;
+    if( canceledTarget != nullptr )
+    {
+        m_lookAssistApplied.clearIf( canceledTarget );
+        m_lookAssistAsyncTarget = nullptr;
+        ReceiptSettings *const activeReceipt =
+            ( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 ) ? ACTIVE_RECEIPT : nullptr;
+        if( activeReceipt != nullptr
+         && canceledTarget == activeReceipt
+         && activeReceipt->lookAssistEnabled()
+         && receiptOwnedByLoadedClip( "look-assist-worker-drain" ) )
+        {
+            const uint64_t expectedManualEditSerial = m_lookAssistManualEditSerial;
+            if( m_lookAssistResumeSuppressDepth > 0 )
+            {
+                recordSuppressedLookAssistResume( activeReceipt, expectedManualEditSerial );
+            }
+            else if( ui->actionPlay->isChecked() )
+            {
+                scheduleLookAssistAfterPlay( activeReceipt, expectedManualEditSerial );
+            }
+            else if( !m_dontDraw && !m_inOpeningProcess && !m_setSliders )
+            {
+                const uint64_t resumeGen = ++m_lookAssistDeferredGeneration;
+                QTimer::singleShot( 0, this, [this, activeReceipt, resumeGen, expectedManualEditSerial]()
+                {
+                    executePendingLookAssistResume( activeReceipt, resumeGen, expectedManualEditSerial );
+                } );
+            }
+        }
+    }
     if( m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) == 0 )
     {
         return;
@@ -19895,12 +20088,27 @@ void MainWindow::drainLookAssistWorkers( const char *reason )
             .arg( ( mlv_stage_timing_now() - drain_start ) * 1000.0, 0, 'f', 1 ) );
 }
 
+void MainWindow::recordSuppressedLookAssistResume( ReceiptSettings *receipt, uint64_t expectedManualEditSerial )
+{
+    if( receipt == nullptr || m_lookAssistSuppressedResumeReceipt != nullptr )
+    {
+        return;
+    }
+    m_lookAssistSuppressedResumeReceipt = receipt;
+    m_lookAssistSuppressedResumeManualEditSerial = expectedManualEditSerial;
+}
+
 /* LOOK-FULLSCREEN-PARITY-1 r15 (sol r14 B1): turning Look Assist off on the receipt an async analysis was dispatched for
  * invalidates that analysis, so its worker stops early and its queued result is dropped at the generation check. Called by
  * the three disable paths: the switch, a disabled paste (replaceReceipt) and a reset to a disabled default. The delivery
  * check (look_label::asyncResultLands) still decides on its own, for any path that turns it off without coming here. */
 void MainWindow::invalidateLookAssistAsyncOnDisable( ReceiptSettings *receipt, const char *reason )
 {
+    if( receipt != nullptr && !receipt->lookAssistEnabled() && m_lookAssistSuppressedResumeReceipt == receipt )
+    {
+        m_lookAssistSuppressedResumeReceipt = nullptr;
+        m_lookAssistSuppressedResumeManualEditSerial = 0;
+    }
     if( !look_label::disableInvalidatesAsync( receipt, receipt && receipt->lookAssistEnabled(), m_lookAssistAsyncTarget ) )
         return;
     const int generation = ++m_lookAssistAsyncGeneration;
@@ -19974,6 +20182,11 @@ void MainWindow::resumePendingLookAssistAfterPlayStop()
     {
         return;
     }
+    if( m_lookAssistResumeSuppressDepth > 0 )
+    {
+        recordSuppressedLookAssistResume( activeReceipt, expectedManualEditSerial );
+        return;
+    }
     logInteractionEvent(
         QStringLiteral("look_assist.apply.resume_after_play_stop"),
         QStringLiteral("frame=%1").arg( ui->horizontalSliderPosition->value() ) );
@@ -19998,6 +20211,11 @@ void MainWindow::executePendingLookAssistResume( ReceiptSettings *targetReceipt,
      || m_lookAssistManualEditSerial != expectedManualEditSerial
      || !receiptOwnedByLoadedClip( "look-assist-after-play-stop" ) )
     {
+        return;
+    }
+    if( m_lookAssistResumeSuppressDepth > 0 )
+    {
+        recordSuppressedLookAssistResume( targetReceipt, expectedManualEditSerial );
         return;
     }
     if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
@@ -20054,6 +20272,12 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
 {
     m_lastLookAssistFrameReadyAborted = false;
     m_lastLookAssistSyncGradeApplied = false;
+    if( m_lookAssistResumeSuppressDepth > 0 )
+    {
+        m_lastLookAssistFrameReadyAborted = true;
+        recordSuppressedLookAssistResume( receipt, m_lookAssistManualEditSerial );
+        return;
+    }
     if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
     {
         m_lastLookAssistFrameReadyAborted = true;
@@ -20707,6 +20931,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // white balance, by construction. The master pass itself stays on the sync path for the same reason. So does a night
     // verdict the aperture-bounded exposure rules out: only the sync path runs its check, which verifies (and may
     // search) on the isolated read-only render of the clip, never the live picture.
+    const double autoWbMaxChannelCeiling = useProcessedColorStats
+        ? 255.0
+        : ReceiptApplier::lookAssistRawThumbnailWhiteCeiling( m_pMlvObject );
+
     const bool daylightNeedsLivePicture = lookAssistIsDaylightScene( stats, scene ) || s_lookAssistMasterScenePass
                                         || lookAssistNotNightByExposureBoundCandidate( stats, scene );
     const int routingBaseTemperature = receipt->temperature() == -1
@@ -20765,8 +20993,33 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         int raw_w_copy = raw_w;
         int raw_h_copy = raw_h;
         double colorAnalysisExposureLiftStopsCopy = colorAnalysisExposureLiftStops;
+        double autoWbMaxChannelCeilingCopy = autoWbMaxChannelCeiling;
+        const int workerThreadsCopy = qMax( 1, mlvappEffectiveWorkerThreadCount() );
+        std::shared_ptr<processingObject_t> workerProcessingSnapshot(
+            ( m_pMlvObject && m_pMlvObject->processing )
+                ? processingCloneForAnalysis( m_pMlvObject->processing )
+                : nullptr,
+            []( processingObject_t *p ) { processingFreeClone( p ); } );
+        if( workerProcessingSnapshot )
+        {
+            mlvSetAnalysisProcessingDisplayLevels( m_pMlvObject, workerProcessingSnapshot.get() );
+        }
         const bool rotated180Copy = ( m_pMlvObject && m_pMlvObject->processing
                                    && m_pMlvObject->processing->transformation == TR_ROT180 );
+        const QString currentCurveCopy = ui->labelCurves->configuration();
+        const int dispatchedChromaSmoothCopy = m_pMlvObject ? llrpGetChromaSmoothMode( m_pMlvObject ) : CS_OFF;
+        const float dispatchedCaRedCopy = m_pMlvObject ? m_pMlvObject->ca_red : 0.0f;
+        const float dispatchedCaBlueCopy = m_pMlvObject ? m_pMlvObject->ca_blue : 0.0f;
+        const int exposureMinCopy = ui->horizontalSliderExposure->minimum();
+        const int exposureMaxCopy = ui->horizontalSliderExposure->maximum();
+        const bool baselineExposureValidCopy = receipt->lookAssistBaselineValid();
+        const int baselineExposureCopy = baselineExposureValidCopy
+                                       ? receipt->lookAssistBaselineExposure()
+                                       : receipt->exposure();
+        const int rawWhiteCopy = receipt->rawWhite() != -1
+                               ? receipt->rawWhite()
+                               : ui->horizontalSliderRawWhite->value();
+        const int originalRawWhiteCopy = m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
 
         // The grade this apply will lay (the receipt's baseline restore already ran): appended only for Film, Vision50d and Alexa.
         const QString dispatchFilmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor )
@@ -20810,7 +21063,20 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                      raw_w_copy,
                      raw_h_copy,
                      colorAnalysisExposureLiftStopsCopy,
+                     autoWbMaxChannelCeilingCopy,
+                     workerThreadsCopy,
+                     workerProcessingSnapshot,
                      rotated180Copy,
+                     currentCurveCopy,
+                     dispatchedChromaSmoothCopy,
+                     dispatchedCaRedCopy,
+                     dispatchedCaBlueCopy,
+                     exposureMinCopy,
+                     exposureMaxCopy,
+                     baselineExposureValidCopy,
+                     baselineExposureCopy,
+                     rawWhiteCopy,
+                     originalRawWhiteCopy,
                      tempMin,
                      tempMax,
                      tintMin,
@@ -20833,10 +21099,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 ~WorkerScopeGuard() { counter->fetch_sub( 1, std::memory_order_acq_rel ); }
             } worker_scope_guard{ &m_lookAssistWorkersInFlight };
 
-            /* Cheap early-out BEFORE the expensive render: a clip switch has
-             * already invalidated this work (the drain bumps the generation
-             * first, so this also makes the drain wait short). */
-            if( m_lookAssistAsyncGeneration.load() != dispatchGeneration )
+            /* Cheap early-out BEFORE expensive renders/solves: a clip switch or live edit
+             * bumps m_lookAssistAsyncGeneration before waiting in drainLookAssistWorkers,
+             * so checking this before each probe/render keeps drain waits short. */
+            auto isCancelled = [this, dispatchGeneration]() -> bool
+            {
+                return m_lookAssistAsyncGeneration.load( std::memory_order_acquire ) != dispatchGeneration;
+            };
+            if( isCancelled() )
             {
                 return;
             }
@@ -20891,7 +21161,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                      autoWbHeight,
                                                      autoWbDSF,
                                                      raw_w_copy,
-                                                     raw_h_copy );
+                                                     raw_h_copy,
+                                                     autoWbMaxChannelCeilingCopy );
             r.autoWbPatch = autoWbPatch;
 
             // The one white-balance decision (shared with sync and headless): solve -> stability ->
@@ -20917,16 +21188,81 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             wbRequest.rawWidth = raw_w_copy;
             wbRequest.rawHeight = raw_h_copy;
             wbRequest.rotated180 = rotated180Copy;
-            // No renderer here on purpose: a corroborated daylight scene never reaches the worker (it takes
-            // the synchronous path, see daylightNeedsLivePicture), so nothing in here renders a picture.
+            /* RAII: ensure read-only llrawproc isolation is always restored on worker exit. */
+            struct LlrpReadOnlyScopeGuard
+            {
+                int previous = 0;
+                LlrpReadOnlyScopeGuard()
+                    : previous( llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 ) ) {}
+                ~LlrpReadOnlyScopeGuard()
+                {
+                    llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previous );
+                }
+            };
+
+            // Worker-side isolated display-level renderer backed by the UI-thread processing snapshot clone
+            // (zero shared processing/cache/llrawproc mutation), giving async identical raw-cooling and
+            // negative-tint verification to sync and headless without blocking the UI thread.
+            if( workerProcessingSnapshot && colorWidthCopy > 0 && colorHeightCopy > 0 )
+            {
+                wbRequest.renderTungstenBalance =
+                    [isCancelled, mlvObj, analysisFrameCopy, colorDownscaleFactorCopy, colorWidthCopy, colorHeightCopy,
+                     workerThreadsCopy, workerProcessingSnapshot](
+                        double exposureStops, int renderTemp, int renderTint, LookAssistRenderedPicture *out ) -> bool
+                {
+                    if( isCancelled() || !out || !mlvObj || !workerProcessingSnapshot ) return false;
+                    processingObject_t *clone = processingCloneForAnalysis( workerProcessingSnapshot.get() );
+                    if( !clone ) return false;
+                    out->rgb.assign( static_cast<size_t>( colorWidthCopy ) * static_cast<size_t>( colorHeightCopy ) * 3u, 0 );
+                    mlv_processed_thumbnail_settings_t settings;
+                    memset( &settings, 0, sizeof( settings ) );
+                    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                                   | MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
+                                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS
+                                   | MLV_PROCESSED_THUMBNAIL_KEEP_CLONE_LEVELS;
+                    settings.white_balance_kelvin = renderTemp;
+                    settings.white_balance_tint = renderTint / 10.0;
+                    settings.exposure_stops = exposureStops;
+                    int rendered = 0;
+                    {
+                        LlrpReadOnlyScopeGuard readOnlyScope;
+                        rendered = get_area_average_downscale_thumnail_with_processing_cachefree(
+                            mlvObj, analysisFrameCopy, colorDownscaleFactorCopy, workerThreadsCopy,
+                            clone, &settings, out->rgb.data() );
+                    }
+                    processingFreeClone( clone );
+                    if( !rendered ) return false;
+                    out->width = colorWidthCopy;
+                    out->height = colorHeightCopy;
+                    out->downscaleFactor = colorDownscaleFactorCopy;
+                    out->stats = analyzeLookAssistThumbnail( out->rgb.data(), colorWidthCopy, colorHeightCopy );
+                    return out->stats.median > 0.0;
+                };
+            }
+            // No daylight live renderer here on purpose: corroborated daylight scenes route to sync above.
             const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
                 wbRequest,
                 [&]( int rawX, int rawY, int *solvedTemperature, int *solvedTint )
                 {
-                    findMlvWhiteBalanceIsolated( mlvObj,
-                                                 static_cast<uint64_t>( analysisFrameCopy ),
-                                                 rawX, rawY,
-                                                 solvedTemperature, solvedTint, 0 );
+                    if( isCancelled() )
+                    {
+                        if( solvedTemperature ) *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp;
+                        return;
+                    }
+                    int solved = 0;
+                    if( workerProcessingSnapshot )
+                    {
+                        LlrpReadOnlyScopeGuard readOnlyScope;
+                        solved = findMlvWhiteBalanceIsolatedWithProcessing( mlvObj,
+                                                                   workerProcessingSnapshot.get(),
+                                                                   static_cast<uint64_t>( analysisFrameCopy ),
+                                                                   rawX, rawY,
+                                                                   solvedTemperature, solvedTint, 0 );
+                    }
+                    if( !solved && solvedTemperature )
+                    {
+                        *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp;
+                    }
                     // [WB-TRACE] worker-thread: the RAW (pre-clamp) findMlvWhiteBalance result.
                     // Env-gated; stderr is thread-safe and captured by the smoke.
                     if( qEnvironmentVariableIsSet( "MLVAPP_LOOK_ASSIST_WB_TRACE" ) )
@@ -20942,7 +21278,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     // [WB-VALUE-PROBE] read-only DECIDING-half diagnostic (env-gated, logs only): when the
                     // real path used the PROCESSED-colour patch, ALSO compute (never apply) the WB the RAW
                     // thumbnail's neutral patch would give. Private clone + caller-owned buffers.
-                    if( useProcessedColorStatsCopy
+                    if( !isCancelled()
+                     && useProcessedColorStatsCopy
                      && qEnvironmentVariableIsSet( "MLVAPP_LOOK_ASSIST_WB_VALUE_TRACE" ) )
                     {
                         const LookAssistAutoWhiteBalancePatch rawProbePatch =
@@ -20951,17 +21288,30 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                 widthCopy, heightCopy, downscaleFactorCopy, raw_w_copy, raw_h_copy );
                         int rawProbeTemp = baseTemperature;
                         int rawProbeTint = baseTint;
-                        if( rawProbePatch.valid )
+                        if( isCancelled() )
                         {
-                            findMlvWhiteBalanceIsolated( mlvObj,
-                                                 static_cast<uint64_t>( analysisFrameCopy ),
-                                                 rawProbePatch.rawX, rawProbePatch.rawY,
-                                                 &rawProbeTemp, &rawProbeTint, 0 );
+                            return;
+                        }
+                        bool rawProbeSolved = false;
+                        if( rawProbePatch.valid && workerProcessingSnapshot )
+                        {
+                            LlrpReadOnlyScopeGuard readOnlyScope;
+                            rawProbeSolved = ( findMlvWhiteBalanceIsolatedWithProcessing( mlvObj,
+                                                                                          workerProcessingSnapshot.get(),
+                                                                                          static_cast<uint64_t>( analysisFrameCopy ),
+                                                                                          rawProbePatch.rawX, rawProbePatch.rawY,
+                                                                                          &rawProbeTemp, &rawProbeTint, 0 ) != 0 );
+                            if( !rawProbeSolved )
+                            {
+                                rawProbeTemp = kLookAssistWhiteBalanceRejectedTemp;
+                                rawProbeTint = 0;
+                            }
                         }
                         fprintf( stderr,
-                            "WB_VALUE_PROBE_RAWPATCH proc_patch=%d/%d proc_raw_temp=%d proc_raw_tint=%d raw_patch_valid=%d raw_patch=%d/%d raw_raw_temp=%d raw_raw_tint=%d frame=%d\n",
+                            "WB_VALUE_PROBE_RAWPATCH proc_patch=%d/%d proc_raw_temp=%d proc_raw_tint=%d raw_patch_valid=%d raw_patch_solved=%d raw_patch=%d/%d raw_raw_temp=%d raw_raw_tint=%d frame=%d\n",
                             rawX, rawY, *solvedTemperature, *solvedTint,
                             rawProbePatch.valid ? 1 : 0,
+                            rawProbeSolved ? 1 : 0,
                             rawProbePatch.rawX, rawProbePatch.rawY,
                             rawProbeTemp, rawProbeTint,
                             analysisFrameCopy );
@@ -20969,6 +21319,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     }
                 },
                 &preset );
+            if( isCancelled() )
+            {
+                return;
+            }
             const bool autoWhiteBalanceValid = wb.autoValid;
             const QString autoWhiteBalanceSource = wb.source;
             const QString autoWhiteBalanceDecision = wb.decision;
@@ -21017,8 +21371,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             r.postTemperatureDelta  = 0;
             r.postTintDelta         = 0;
 
-            // Color-cast warning using pre-capture processed stats (best available
-            // without re-renders).
+            // Color-cast proxy warning using pre-capture processed stats (best available
+            // before worker-side post-apply renders).
             const double postVisibleGreenAxis =
                 processedColorStatsCopy.visibleMeanG
                 - ( ( processedColorStatsCopy.visibleMeanR
@@ -21045,7 +21399,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 temperature,
                 postBlueAmberAxis,
                 true,
-                LookAssistFlavor::Classic );
+                LookAssistFlavor::Classic,
+                temperature - baseTemperature );
             if( floorLiftedCopy
              && !autoWhiteBalanceValid
              && autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") )
@@ -21062,12 +21417,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     tint,
                     false,
                     LookAssistStats(),
-                    0.0 ) )
+                    0.0,
+                    autoWhiteBalanceSource ) )
             {
                 r.colorCastWarning = QStringLiteral("processed-floor-lifted-awb-risk");
             }
 
-            // Fill result
+            // Fill resolved look values before running off-UI-thread post-balance & retreat verification.
             r.preset                            = preset;
             r.temperature                       = temperature;
             r.tint                              = tint;
@@ -21080,10 +21436,320 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             r.autoWhiteBalanceCandidateTemperature = autoWhiteBalanceCandidateTemperature;
             r.autoWhiteBalanceCandidateTint        = autoWhiteBalanceCandidateTint;
             r.fluorescentNeedsRenderRefinement     = wb.fluorescentNeedsRenderRefinement;
+            r.dispatchedGradationCurve          = currentCurveCopy;
+            r.dispatchedChromaSmooth            = dispatchedChromaSmoothCopy;
+            r.dispatchedCaRed                   = dispatchedCaRedCopy;
+            r.dispatchedCaBlue                  = dispatchedCaBlueCopy;
+            r.workerRawWhite                    = rawWhiteCopy;
+            r.workerOriginalRawWhite            = originalRawWhiteCopy;
 
+            // Off-UI-thread post-balance verification + safety exposure-retreat evaluation:
+            // Applies the exact final sliders AND flavor gradation curve onto a private clone of
+            // workerProcessingSnapshot (cache-free, read-only llrawproc) so landAsyncResult performs
+            // ZERO synchronous thumbnail renders on the GUI thread.
+            const bool asyncNeedsPostBalanceVerification =
+                lookAssistNeedsPostBalanceVerification(
+                    r.baseTemperature,
+                    r.temperature,
+                    r.autoWhiteBalanceSource,
+                    r.autoWhiteBalanceValid );
+            const bool asyncAllowGreenCastEscalation =
+                lookAssistAllowGreenCastEscalation(
+                    r.canAnalyzeProcessedColor,
+                    ( colorAnalysisExposureLiftStopsCopy > 0.0
+                      || r.autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") ),
+                    r.baseTint,
+                    r.tint );
+            const int asyncMinBalanceSamples = qMax( 32, ( colorWidthCopy * colorHeightCopy ) / 100 );
+            const bool flavorLaysCurve =
+                lookAssistFlavorLaysGradationCurve( r.flavor )
+                && lookAssistGradeDecision( r.flavor, currentCurveCopy ) == lookAssistGradeIdForFlavor( r.flavor );
+            const QString workerFlavorCurve = flavorLaysCurve
+                ? lookAssistGradationCurveForFlavor( r.flavor, r.sceneId )
+                : QString();
+
+            auto renderWorkerPost = [&]( int testExposure, LookAssistStats *outStats ) -> bool
+            {
+                if( isCancelled() || !outStats || !mlvObj || !workerProcessingSnapshot
+                 || colorWidthCopy <= 0 || colorHeightCopy <= 0 )
+                {
+                    if( outStats ) *outStats = LookAssistStats();
+                    return false;
+                }
+                processingObject_t *postClone = processingCloneForAnalysis( workerProcessingSnapshot.get() );
+                if( !postClone )
+                {
+                    *outStats = LookAssistStats();
+                    return false;
+                }
+                ReceiptSettings probeReceipt;
+                probeReceipt.setExposure( qBound( exposureMinCopy, testExposure, exposureMaxCopy ) );
+                probeReceipt.setContrast( r.preset.contrast );
+                probeReceipt.setPivot( r.preset.pivot );
+                probeReceipt.setVibrance( r.preset.vibrance );
+                probeReceipt.setShadows( r.preset.shadows );
+                probeReceipt.setHighlights( r.preset.highlights );
+                if( flavorLaysCurve )
+                {
+                    probeReceipt.setGradationCurve( workerFlavorCurve );
+                }
+                ReceiptApplier::applyLookAssistGradeToProcessing( &probeReceipt, postClone );
+                processingSetWhiteBalance( postClone, r.temperature, r.tint / 10.0 );
+                mlv_processed_thumbnail_settings_t postSettings;
+                memset( &postSettings, 0, sizeof( postSettings ) );
+                // DISPLAY_LEVELS + KEEP_CLONE_LEVELS matches Sync & Headless 1:1 on both clip classes:
+                // non-HQ clips keep the dispatch-time mlvSetAnalysisProcessingDisplayLevels snapshot
+                // without reading live video->RAWI from the worker thread, while HQ Dual-ISO clips
+                // refresh display levels from thread-local LLRAWPROC output / mutex-locked dng_*.
+                postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS
+                                   | MLV_PROCESSED_THUMBNAIL_KEEP_CLONE_LEVELS;
+                QByteArray asyncPostProcessedThumbnail;
+                asyncPostProcessedThumbnail.resize( colorWidthCopy * colorHeightCopy * 3 );
+                int asyncPostRendered = 0;
+                {
+                    LlrpReadOnlyScopeGuard readOnlyScope;
+                    asyncPostRendered = get_area_average_downscale_thumnail_with_processing_cachefree(
+                        mlvObj, analysisFrameCopy, colorDownscaleFactorCopy, workerThreadsCopy,
+                        postClone, &postSettings,
+                        reinterpret_cast<unsigned char *>( asyncPostProcessedThumbnail.data() ) );
+                }
+                processingFreeClone( postClone );
+                if( asyncPostRendered != 0 )
+                {
+                    *outStats = analyzeLookAssistThumbnail(
+                        reinterpret_cast<const unsigned char *>( asyncPostProcessedThumbnail.constData() ),
+                        colorWidthCopy, colorHeightCopy );
+                    return true;
+                }
+                *outStats = LookAssistStats();
+                return false;
+            };
+
+            LookAssistStats asyncPostColorStats;
+            bool asyncPostStatsRendered = false;
+            bool asyncPostColorStatsValid = false;
+            double asyncPostVisibleGreenAxis = r.postVisibleGreenAxis;
+            double asyncPostBlueAmberAxis = r.postBlueAmberAxis;
+            double asyncPostGreenArtifactRatio = r.postGreenArtifactRatio;
+            double asyncPostGreenArtifactMeanAxis = r.postGreenArtifactMeanAxis;
+            QString asyncSafetyWarning = r.colorCastWarning;
+            const bool hardPreApplyStop =
+                r.colorCastWarning == QStringLiteral("rejected-unstable-floor-lifted");
+            if( isCancelled() )
+            {
+                return;
+            }
+            if( !hardPreApplyStop
+             && ( r.canAnalyzeProcessedColor || asyncNeedsPostBalanceVerification ) )
+            {
+                r.workerPostStatsAttempted = true;
+                const bool postRenderedOk =
+                    ( colorWidthCopy > 0 && colorHeightCopy > 0 )
+                    && renderWorkerPost( r.preset.exposure, &asyncPostColorStats );
+                asyncPostStatsRendered = postRenderedOk && asyncPostColorStats.visibleSamples >= 32;
+                asyncPostColorStatsValid =
+                    postRenderedOk
+                    && asyncPostColorStats.median > 0.0
+                    && asyncPostColorStats.balanceSamples >= asyncMinBalanceSamples;
+                if( asyncPostColorStatsValid )
+                {
+                    asyncPostVisibleGreenAxis =
+                        asyncPostColorStats.visibleMeanG
+                        - ( ( asyncPostColorStats.visibleMeanR
+                            + asyncPostColorStats.visibleMeanB ) * 0.5 );
+                    asyncPostBlueAmberAxis =
+                        asyncPostColorStats.balanceB - asyncPostColorStats.balanceR;
+                    asyncPostGreenArtifactRatio =
+                        asyncPostColorStats.greenArtifactRatio;
+                    asyncPostGreenArtifactMeanAxis =
+                        asyncPostColorStats.greenArtifactMeanAxis;
+                    const QString asyncPostWarning =
+                        lookAssistColorCastWarning(
+                                true,
+                                asyncPostColorStats,
+                                asyncPostVisibleGreenAxis,
+                                r.temperature,
+                                asyncPostBlueAmberAxis,
+                                asyncAllowGreenCastEscalation,
+                                r.flavor );
+                    const QString asyncCheckedPostWarning =
+                        lookAssistPromoteGlobalBlueCastWarning(
+                            asyncPostWarning,
+                            true,
+                            asyncPostColorStats,
+                            asyncPostVisibleGreenAxis,
+                            r.temperature - r.baseTemperature,
+                            r.temperature );
+                    asyncSafetyWarning = asyncCheckedPostWarning;
+                    if( !lookAssistColorCastShouldFailClosed(
+                            asyncSafetyWarning,
+                            asyncPostGreenArtifactRatio,
+                            asyncPostGreenArtifactMeanAxis,
+                            asyncPostVisibleGreenAxis,
+                            asyncPostColorStatsValid )
+                     && lookAssistProcessedFloorLiftedAwbRisk(
+                            r.floorLifted,
+                            r.useProcessedColorStats,
+                            r.autoWhiteBalanceValid,
+                            r.baseTemperature,
+                            r.baseTint,
+                            r.temperature,
+                            r.tint,
+                            asyncPostColorStatsValid,
+                            asyncPostColorStats,
+                            asyncPostVisibleGreenAxis,
+                            r.autoWhiteBalanceSource ) )
+                    {
+                        asyncSafetyWarning = QStringLiteral("processed-floor-lifted-awb-risk");
+                    }
+                }
+                else if( asyncPostStatsRendered && asyncPostColorStats.visibleSamples >= 32 )
+                {
+                    asyncSafetyWarning = lookAssistPromoteGlobalBlueCastWarning(
+                        asyncSafetyWarning,
+                        true,
+                        asyncPostColorStats,
+                        asyncPostVisibleGreenAxis,
+                        r.temperature - r.baseTemperature,
+                        r.temperature,
+                        false );
+                }
+                else if( asyncNeedsPostBalanceVerification
+                      && asyncSafetyWarning == QStringLiteral("none")
+                      && ( !asyncPostStatsRendered || asyncPostColorStats.visibleSamples < 32 ) )
+                {
+                    asyncSafetyWarning = QStringLiteral("unverified-wb-shift-post-invalid");
+                }
+                if( lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
+                        r.floorLifted,
+                        r.canAnalyzeProcessedColor,
+                        asyncPostColorStatsValid,
+                        r.chromaSmoothAutoApplied,
+                        r.workerRawWhite,
+                        r.workerOriginalRawWhite ) )
+                {
+                    asyncSafetyWarning = QStringLiteral("processed-floor-lifted-post-invalid");
+                }
+            }
+
+            const int asyncBaselineExposure = baselineExposureValidCopy
+                                            ? baselineExposureCopy
+                                            : r.preset.exposure;
+            LookAssistPostSafetyInput asyncSafetyInput;
+            asyncSafetyInput.scene = r.sceneId;
+            asyncSafetyInput.floorLiftedNight = r.floorLifted;
+            asyncSafetyInput.canAnalyzeProcessedColor =
+                r.canAnalyzeProcessedColor
+                || ( asyncNeedsPostBalanceVerification && colorWidthCopy > 0 && colorHeightCopy > 0 );
+            asyncSafetyInput.useProcessedColorStats = r.useProcessedColorStats;
+            asyncSafetyInput.autoWhiteBalanceValid = r.autoWhiteBalanceValid;
+            asyncSafetyInput.autoWhiteBalanceSource = r.autoWhiteBalanceSource;
+            asyncSafetyInput.autoWhiteBalanceDecision = r.autoWhiteBalanceDecision;
+            asyncSafetyInput.chromaSmoothAutoApplied = r.chromaSmoothAutoApplied;
+            asyncSafetyInput.baseTemperature = r.baseTemperature;
+            asyncSafetyInput.baseTint = r.baseTint;
+            asyncSafetyInput.finalTemperature = r.temperature;
+            asyncSafetyInput.finalTint = r.tint;
+            asyncSafetyInput.rawWhite = r.workerRawWhite;
+            asyncSafetyInput.originalRawWhite = r.workerOriginalRawWhite;
+            asyncSafetyInput.postStatsValid = asyncPostColorStatsValid;
+            asyncSafetyInput.postStatsRendered = asyncPostStatsRendered;
+            asyncSafetyInput.postBalanceVerificationRequired = asyncNeedsPostBalanceVerification;
+            asyncSafetyInput.postStats = asyncPostColorStats;
+            asyncSafetyInput.allowGreenCastEscalation = asyncAllowGreenCastEscalation;
+            asyncSafetyInput.flavor = r.flavor;
+
+            if( isCancelled() )
+            {
+                return;
+            }
+            int workerProbeExposure = r.preset.exposure;
+            r.workerSafetyOutcome = lookAssistResolvePostSafety(
+                asyncSafetyInput,
+                r.preset.exposure,
+                asyncBaselineExposure,
+                [&]( int exp ) -> int
+                {
+                    workerProbeExposure = qBound( exposureMinCopy, exp, exposureMaxCopy );
+                    return workerProbeExposure;
+                },
+                [&]() -> LookAssistRetreatMeasurement
+                {
+                    LookAssistRetreatMeasurement m;
+                    if( isCancelled() )
+                    {
+                        return m;
+                    }
+                    LookAssistStats rungStats;
+                    const bool rungRendered = renderWorkerPost( workerProbeExposure, &rungStats );
+                    const bool hasBalance =
+                        rungRendered && rungStats.median > 0.0
+                        && rungStats.balanceSamples >= asyncMinBalanceSamples;
+                    const bool hasVisible =
+                        lookAssistRetreatMeasurementHasVisibleCoverage(
+                            rungRendered, rungStats, asyncMinBalanceSamples );
+                    m.valid = hasBalance || hasVisible;
+                    m.stats = rungStats;
+                    if( !hasBalance && hasVisible )
+                    {
+                        m.visibleGreenAxis =
+                            rungStats.visibleMeanG
+                            - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
+                        m.warning = lookAssistColorCastWarning(
+                            true, rungStats, m.visibleGreenAxis, r.temperature, 0.0,
+                            asyncAllowGreenCastEscalation, r.flavor );
+                        m.warning = lookAssistPromoteGlobalBlueCastWarning(
+                            m.warning, true, rungStats, m.visibleGreenAxis,
+                            r.temperature - r.baseTemperature, r.temperature, false );
+                        if( !lookAssistColorCastShouldFailClosed(
+                                m.warning, rungStats.greenArtifactRatio, rungStats.greenArtifactMeanAxis,
+                                m.visibleGreenAxis, true )
+                         && lookAssistProcessedFloorLiftedAwbRisk(
+                                r.floorLifted, r.useProcessedColorStats, r.autoWhiteBalanceValid,
+                                r.baseTemperature, r.baseTint, r.temperature, r.tint,
+                                false, rungStats, m.visibleGreenAxis, r.autoWhiteBalanceSource ) )
+                        {
+                            m.warning = QStringLiteral("processed-floor-lifted-awb-risk");
+                        }
+                    }
+                    else
+                    {
+                        LookAssistPostSafetyInput rungInput = asyncSafetyInput;
+                        rungInput.postStatsValid = m.valid;
+                        rungInput.postStatsRendered = ( rungRendered && rungStats.visibleSamples >= 32 );
+                        rungInput.postStats = rungStats;
+                        const LookAssistPostSafetyDecision rungDecision =
+                            evaluateLookAssistPostSafety( rungInput, workerProbeExposure, asyncBaselineExposure );
+                        m.visibleGreenAxis = rungDecision.visibleGreenAxis;
+                        m.warning = rungDecision.warning;
+                    }
+                    return m;
+                } );
+            r.workerPostStats = asyncPostColorStats;
+            r.workerPostStatsRendered = asyncPostStatsRendered;
+            r.workerPostStatsValid = asyncPostColorStatsValid;
+            r.workerPostVisibleGreenAxis = asyncPostVisibleGreenAxis;
+            r.workerPostBlueAmberAxis = asyncPostBlueAmberAxis;
+            r.workerPostGreenArtifactRatio = asyncPostGreenArtifactRatio;
+            r.workerPostGreenArtifactMeanAxis = asyncPostGreenArtifactMeanAxis;
+            r.workerSafetyWarning =
+                ( r.workerSafetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline
+               || r.workerSafetyOutcome.retreated )
+                ? r.workerSafetyOutcome.finalWarning
+                : asyncSafetyWarning;
+            if( r.workerSafetyOutcome.finalAction == LookAssistSafetyAction::Keep
+             && r.workerSafetyOutcome.retreated )
+            {
+                r.preset.exposure = r.workerSafetyOutcome.finalExposure;
+            }
+
+            if( isCancelled() )
+            {
+                return;
+            }
             // Marshal results back to the UI thread. An analysis may be pumping when this is delivered: the result waits for
             // its landing, then the generation check below decides, as it would have with no pump.
-            std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline]() mutable
+            std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot]() mutable
             {
                 // Re-check: clip must not have changed since dispatch.
                 if( m_lookAssistAsyncGeneration.load() != dispatchGeneration )
@@ -21203,30 +21869,62 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                          QStringLiteral("reason=playing_at_delivery generation=%1").arg( dispatchGeneration ) );
                     return;
                 }
+                if( ui->labelCurves->configuration() != r.dispatchedGradationCurve )
+                {
+                    m_lastLookAssistDiagnosticsValid = false;
+                    m_lookAssistApplied.clearIf( receipt );
+                    logInteractionEvent( QStringLiteral("look_assist.apply.async_dropped"),
+                                         QStringLiteral("reason=gradation_curve_edited_during_analysis generation=%1").arg( dispatchGeneration ) );
+                    return;
+                }
+                if( m_pMlvObject && llrpGetChromaSmoothMode( m_pMlvObject ) != r.dispatchedChromaSmooth )
+                {
+                    m_lastLookAssistDiagnosticsValid = false;
+                    m_lookAssistApplied.clearIf( receipt );
+                    logInteractionEvent( QStringLiteral("look_assist.apply.async_dropped"),
+                                         QStringLiteral("reason=chroma_smooth_edited_during_analysis generation=%1").arg( dispatchGeneration ) );
+                    return;
+                }
+                if( m_pMlvObject
+                 && ( m_pMlvObject->ca_red != r.dispatchedCaRed
+                   || m_pMlvObject->ca_blue != r.dispatchedCaBlue ) )
+                {
+                    m_lastLookAssistDiagnosticsValid = false;
+                    m_lookAssistApplied.clearIf( receipt );
+                    logInteractionEvent( QStringLiteral("look_assist.apply.async_dropped"),
+                                         QStringLiteral("reason=ca_shift_edited_during_analysis generation=%1").arg( dispatchGeneration ) );
+                    return;
+                }
+                if( !lookAssistLiveProcessingMatchesSnapshot( m_pProcessingObject, workerProcessingSnapshot.get() ) )
+                {
+                    m_lastLookAssistDiagnosticsValid = false;
+                    m_lookAssistApplied.clearIf( receipt );
+                    logInteractionEvent( QStringLiteral("look_assist.apply.async_dropped"),
+                                         QStringLiteral("reason=processing_edited_during_analysis generation=%1").arg( dispatchGeneration ) );
+                    if( !m_dontDraw && !m_inOpeningProcess && !m_setSliders )
+                    {
+                        const uint64_t expectedManualEditSerial = m_lookAssistManualEditSerial;
+                        const uint64_t resumeGen = ++m_lookAssistDeferredGeneration;
+                        QTimer::singleShot( 0, this, [this, activeReceipt, resumeGen, expectedManualEditSerial]()
+                        {
+                            executePendingLookAssistResume( activeReceipt, resumeGen, expectedManualEditSerial );
+                        } );
+                    }
+                    return;
+                }
                 if( r.fluorescentNeedsRenderRefinement )
                 {
-                    struct ForceSyncLookAssistScope
-                    {
-                        int &depth;
-                        explicit ForceSyncLookAssistScope( int &d ) : depth( d ) { ++depth; }
-                        ~ForceSyncLookAssistScope() { --depth; }
-                    } forceSyncScope( m_lookAssistForceSyncDepth );
+                    // Fluorescent render refinement already runs off-thread on the worker whenever
+                    // workerProcessingSnapshot is available; if the worker had no renderer (e.g. OOM),
+                    // drop cleanly without synchronous GUI-thread thumbnail re-entry.
                     m_lastLookAssistDiagnosticsValid = false;
                     m_lookAssistApplied.clearIf( activeReceipt );
                     logInteractionEvent(
-                        QStringLiteral("look_assist.apply.async_fluorescent_sync_fallback"),
-                        QStringLiteral("generation=%1 requested_frame=%2 frame=%3")
+                        QStringLiteral("look_assist.apply.async_dropped"),
+                        QStringLiteral("reason=fluorescent_renderer_unavailable generation=%1 requested_frame=%2 frame=%3")
                             .arg( dispatchGeneration )
                             .arg( r.requestedFrame )
                             .arg( r.analysisFrame ) );
-                    applyLookAssistFromFrameReady( activeReceipt, r.requestedFrame );
-                    if( !m_lastLookAssistFrameReadyAborted && m_lastLookAssistSyncGradeApplied )
-                    {
-                        m_lookAssistApplied.markApplied( activeReceipt );
-                        syncLookAssistDerivedUiToReceipt( activeReceipt );
-                        setReceipt( activeReceipt );
-                        requestFrameRefresh( true, "look-assist-fluorescent-sync-fallback" );
-                    }
                     return;
                 }
                 // LOOK-FULLSCREEN-PARITY-1 r14 (adversary r14 0d87c82e A1): this result lands on activeReceipt and grades its sliders, so
@@ -21304,149 +22002,22 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     return;
                 }
 
-                activeReceipt->setExposure   ( r.preset.exposure );
-                activeReceipt->setContrast   ( r.preset.contrast );
-                activeReceipt->setPivot      ( r.preset.pivot );
-                activeReceipt->setTemperature( r.temperature );
-                activeReceipt->setTint       ( r.tint );
-                activeReceipt->setVibrance   ( r.preset.vibrance );
-                activeReceipt->setShadows    ( r.preset.shadows );
-                activeReceipt->setHighlights ( r.preset.highlights );
-
-                ui->horizontalSliderExposure    ->setValue( r.preset.exposure );
-                ui->horizontalSliderContrast    ->setValue( r.preset.contrast );
-                ui->horizontalSliderPivot       ->setValue( r.preset.pivot );
-                ui->horizontalSliderTemperature ->setValue( r.temperature );
-                ui->horizontalSliderTint        ->setValue( r.tint );
-                ui->horizontalSliderVibrance    ->setValue( r.preset.vibrance );
-                ui->horizontalSliderShadows     ->setValue( r.preset.shadows );
-                ui->horizontalSliderHighlights  ->setValue( r.preset.highlights );
-                // Film's colour grade with the preset (its tone is already in it), before the post-apply measurement.
-                applyLookAssistFilmGrade( activeReceipt, r.sceneId, r.flavor );
-
-                LookAssistStats asyncPostColorStats;
-                bool asyncPostColorStatsValid = false;
-                double asyncPostVisibleGreenAxis = r.postVisibleGreenAxis;
-                double asyncPostBlueAmberAxis = r.postBlueAmberAxis;
-                double asyncPostGreenArtifactRatio = r.postGreenArtifactRatio;
-                double asyncPostGreenArtifactMeanAxis = r.postGreenArtifactMeanAxis;
-                QString asyncSafetyWarning = r.colorCastWarning;
-                if( r.canAnalyzeProcessedColor && r.colorWidth > 0 && r.colorHeight > 0 )
-                {
-                    QByteArray asyncPostProcessedThumbnail;
-                    asyncPostProcessedThumbnail.resize( r.colorWidth * r.colorHeight * 3 );
-                    const int asyncPostRendered = get_area_average_downscale_thumnail(
-                        m_pMlvObject,
-                        r.analysisFrame,
-                        r.colorDownscaleFactor,
-                        qMax( 1, mlvappEffectiveWorkerThreadCount() ),
-                        reinterpret_cast<unsigned char *>(
-                            asyncPostProcessedThumbnail.data() ) );
-                    if( asyncPostRendered )
-                    {
-                        asyncPostColorStats = analyzeLookAssistThumbnail(
-                            reinterpret_cast<const unsigned char *>(
-                                asyncPostProcessedThumbnail.constData() ),
-                            r.colorWidth,
-                            r.colorHeight );
-                    }
-                    const int minColorBalanceSamples =
-                        qMax( 32, ( r.colorWidth * r.colorHeight ) / 100 );
-                    // r3 adversary pass 5 A1 sibling: an unrendered buffer is never a post-applied measurement.
-                    asyncPostColorStatsValid =
-                        asyncPostRendered != 0
-                        && asyncPostColorStats.median > 0.0
-                        && asyncPostColorStats.balanceSamples >= minColorBalanceSamples;
-                    if( asyncPostColorStatsValid )
-                    {
-                        asyncPostVisibleGreenAxis =
-                            asyncPostColorStats.visibleMeanG
-                            - ( ( asyncPostColorStats.visibleMeanR
-                                + asyncPostColorStats.visibleMeanB ) * 0.5 );
-                        asyncPostBlueAmberAxis =
-                            asyncPostColorStats.balanceB - asyncPostColorStats.balanceR;
-                        asyncPostGreenArtifactRatio =
-                            asyncPostColorStats.greenArtifactRatio;
-                        asyncPostGreenArtifactMeanAxis =
-                            asyncPostColorStats.greenArtifactMeanAxis;
-                        const QString asyncPostWarning =
-                            lookAssistColorCastWarning(
-                                true,
-                                asyncPostColorStats,
-                                asyncPostVisibleGreenAxis,
-                                r.temperature,
-                                asyncPostBlueAmberAxis,
-                                true,
-                                r.flavor );
-                        // We are inside the valid real-post-stats branch, so
-                        // trust the measured image: processed-floor-lifted-awb-risk
-                        // is a pre-apply PROXY guess and is intentionally NOT
-                        // preserved here -- the real post-apply warning decides
-                        // the fail-closed below, matching the synchronous path.
-                        // rejected-unstable-floor-lifted remains a hard stop.
-                        const bool semanticAsyncWarning =
-                            r.colorCastWarning
-                                == QStringLiteral("rejected-unstable-floor-lifted");
-                        if( !semanticAsyncWarning )
-                        {
-                            asyncSafetyWarning = asyncPostWarning;
-                            if( !lookAssistColorCastShouldFailClosed(
-                                    asyncSafetyWarning,
-                                    asyncPostGreenArtifactRatio,
-                                    asyncPostGreenArtifactMeanAxis,
-                                    asyncPostVisibleGreenAxis,
-                                    asyncPostColorStatsValid )
-                             && lookAssistProcessedFloorLiftedAwbRisk(
-                                    r.floorLifted,
-                                    r.useProcessedColorStats,
-                                    r.autoWhiteBalanceValid,
-                                    r.baseTemperature,
-                                    r.baseTint,
-                                    r.temperature,
-                                    r.tint,
-                                    asyncPostColorStatsValid,
-                                    asyncPostColorStats,
-                                    asyncPostVisibleGreenAxis ) )
-                            {
-                                asyncSafetyWarning = QStringLiteral("processed-floor-lifted-awb-risk");
-                            }
-                        }
-
-                        m_lastLookAssistPostBalanceValid = true;
-                        m_lastLookAssistPostBalanceR = asyncPostColorStats.balanceR;
-                        m_lastLookAssistPostBalanceG = asyncPostColorStats.balanceG;
-                        m_lastLookAssistPostBalanceB = asyncPostColorStats.balanceB;
-                        m_lastLookAssistPostBalanceSamples =
-                            asyncPostColorStats.balanceSamples;
-                        m_lastLookAssistPostGreenArtifactRatio =
-                            asyncPostGreenArtifactRatio;
-                        m_lastLookAssistPostGreenArtifactMeanAxis =
-                            asyncPostGreenArtifactMeanAxis;
-                        m_lastLookAssistPostVisibleGreenAxis =
-                            asyncPostVisibleGreenAxis;
-                        m_lastLookAssistColorCastWarning = asyncSafetyWarning;
-                    }
-                }
-                const int asyncRawWhite =
-                    activeReceipt->rawWhite() != -1
-                    ? activeReceipt->rawWhite()
-                    : ui->horizontalSliderRawWhite->value();
-                const int asyncOriginalRawWhite =
-                    m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
+                // All post-balance verification and exposure-retreat thumbnail renders already ran
+                // off-thread on the worker's isolated processing clone (including the selected flavor's
+                // gradation curve), so landAsyncResult performs ZERO synchronous renders on the UI thread.
+                const LookAssistStats &asyncPostColorStats = r.workerPostStats;
+                const bool asyncPostColorStatsValid = r.workerPostStatsValid;
+                const double asyncPostVisibleGreenAxis = r.workerPostVisibleGreenAxis;
+                const double asyncPostBlueAmberAxis = r.workerPostBlueAmberAxis;
+                const double asyncPostGreenArtifactRatio = r.workerPostGreenArtifactRatio;
+                const double asyncPostGreenArtifactMeanAxis = r.workerPostGreenArtifactMeanAxis;
+                QString asyncSafetyWarning = r.workerSafetyWarning;
+                const int asyncRawWhite = r.workerRawWhite;
+                const int asyncOriginalRawWhite = r.workerOriginalRawWhite;
                 const bool asyncCanAnalyzeProcessedColor =
                     r.canAnalyzeProcessedColor;
-                if( lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
-                        r.floorLifted,
-                        asyncCanAnalyzeProcessedColor,
-                        asyncPostColorStatsValid,
-                        r.chromaSmoothAutoApplied,
-                        asyncRawWhite,
-                        asyncOriginalRawWhite ) )
-                {
-                    asyncSafetyWarning =
-                        QStringLiteral("processed-floor-lifted-post-invalid");
-                    m_lastLookAssistColorCastWarning = asyncSafetyWarning;
-                }
+                const int asyncMinBalanceSamples = qMax( 32, ( r.colorWidth * r.colorHeight ) / 100 );
+                const LookAssistPostSafetyOutcome &asyncSafetyOutcome = r.workerSafetyOutcome;
 
                 logInteractionEvent(
                     QStringLiteral("look_assist.apply.async_post_balance"),
@@ -21474,113 +22045,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         .arg( bool01( r.useProcessedColorStats ) )
                         .arg( bool01( asyncCanAnalyzeProcessedColor ) ) );
 
-                LookAssistPostSafetyInput asyncSafetyInput;
-                asyncSafetyInput.scene = r.sceneId;
-                asyncSafetyInput.floorLiftedNight = r.floorLifted;
-                asyncSafetyInput.canAnalyzeProcessedColor = asyncCanAnalyzeProcessedColor;
-                asyncSafetyInput.useProcessedColorStats = r.useProcessedColorStats;
-                asyncSafetyInput.autoWhiteBalanceValid = r.autoWhiteBalanceValid;
-                asyncSafetyInput.autoWhiteBalanceDecision = r.autoWhiteBalanceDecision;
-                asyncSafetyInput.chromaSmoothAutoApplied = r.chromaSmoothAutoApplied;
-                asyncSafetyInput.baseTemperature = r.baseTemperature;
-                asyncSafetyInput.baseTint = r.baseTint;
-                asyncSafetyInput.finalTemperature = r.temperature;
-                asyncSafetyInput.finalTint = r.tint;
-                asyncSafetyInput.rawWhite = asyncRawWhite;
-                asyncSafetyInput.originalRawWhite = asyncOriginalRawWhite;
-                asyncSafetyInput.postStatsValid = asyncPostColorStatsValid;
-                asyncSafetyInput.postStats = asyncPostColorStats;
-                asyncSafetyInput.flavor = r.flavor;
-                const int asyncBaselineExposure = activeReceipt->lookAssistBaselineValid()
-                                                ? activeReceipt->lookAssistBaselineExposure()
-                                                : r.preset.exposure;
-                const int asyncMinBalanceSamples = qMax( 32, ( r.colorWidth * r.colorHeight ) / 100 );
-                const LookAssistPostSafetyOutcome asyncSafetyOutcome = lookAssistResolvePostSafety(
-                        asyncSafetyInput,
-                        r.preset.exposure,
-                        asyncBaselineExposure,
-                        [&]( int exp ) -> int
-                        {
-                            const int clamped = qBound( ui->horizontalSliderExposure->minimum(), exp,
-                                                        ui->horizontalSliderExposure->maximum() );
-                            r.preset.exposure = clamped;
-                            activeReceipt->setExposure( clamped );
-                            ui->horizontalSliderExposure->setValue( clamped );
-                            return clamped;
-                        },
-                        [&]() -> LookAssistRetreatMeasurement
-                        {
-                            LookAssistRetreatMeasurement m;
-                            QByteArray rungThumb;
-                            rungThumb.resize( r.colorWidth * r.colorHeight * 3 );
-                            const int rungRendered = get_area_average_downscale_thumnail(
-                                m_pMlvObject,
-                                r.analysisFrame,
-                                r.colorDownscaleFactor,
-                                qMax( 1, mlvappEffectiveWorkerThreadCount() ),
-                                reinterpret_cast<unsigned char *>( rungThumb.data() ) );
-                            LookAssistStats rungStats;
-                            if( rungRendered != 0 )
-                            {
-                                rungStats = analyzeLookAssistThumbnail(
-                                    reinterpret_cast<const unsigned char *>( rungThumb.constData() ),
-                                    r.colorWidth,
-                                    r.colorHeight );
-                            }
-                            const bool hasBalance =
-                                rungRendered != 0 && rungStats.median > 0.0
-                                && rungStats.balanceSamples >= asyncMinBalanceSamples;
-                            const bool hasVisible =
-                                lookAssistRetreatMeasurementHasVisibleCoverage(
-                                    rungRendered != 0, rungStats, asyncMinBalanceSamples );
-                            m.valid = hasBalance || hasVisible;
-                            m.stats = rungStats;
-                            if( !hasBalance && hasVisible )
-                            {
-                                m.visibleGreenAxis =
-                                    rungStats.visibleMeanG
-                                    - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
-                                m.warning = lookAssistColorCastWarning(
-                                    true, rungStats, m.visibleGreenAxis, r.temperature, 0.0, true, r.flavor );
-                                if( !lookAssistColorCastShouldFailClosed(
-                                        m.warning, rungStats.greenArtifactRatio, rungStats.greenArtifactMeanAxis,
-                                        m.visibleGreenAxis, true )
-                                 && lookAssistProcessedFloorLiftedAwbRisk(
-                                        r.floorLifted, r.useProcessedColorStats, r.autoWhiteBalanceValid,
-                                        r.baseTemperature, r.baseTint, r.temperature, r.tint,
-                                        false, rungStats, m.visibleGreenAxis ) )
-                                {
-                                    m.warning = QStringLiteral("processed-floor-lifted-awb-risk");
-                                }
-                            }
-                            else
-                            {
-                                LookAssistPostSafetyInput rungInput = asyncSafetyInput;
-                                rungInput.postStatsValid = m.valid;
-                                rungInput.postStats = rungStats;
-                                const LookAssistPostSafetyDecision rungDecision =
-                                    evaluateLookAssistPostSafety( rungInput, r.preset.exposure, asyncBaselineExposure );
-                                m.visibleGreenAxis = rungDecision.visibleGreenAxis;
-                                m.warning = rungDecision.warning;
-                            }
-                            return m;
-                        } );
-                if( asyncSafetyOutcome.finalAction == LookAssistSafetyAction::Keep && asyncSafetyOutcome.retreated )
-                {
-                    const LookAssistStats &kept = asyncSafetyOutcome.retreat.shown.stats;
-                    const bool keptBalanceValid =
-                        asyncSafetyOutcome.retreat.shown.valid && kept.balanceSamples >= asyncMinBalanceSamples;
-                    m_lastLookAssistExposure = asyncSafetyOutcome.finalExposure;
-                    m_lastLookAssistPostBalanceValid = keptBalanceValid;
-                    m_lastLookAssistPostBalanceR = keptBalanceValid ? kept.balanceR : 0.0;
-                    m_lastLookAssistPostBalanceG = keptBalanceValid ? kept.balanceG : 0.0;
-                    m_lastLookAssistPostBalanceB = keptBalanceValid ? kept.balanceB : 0.0;
-                    m_lastLookAssistPostBalanceSamples = keptBalanceValid ? kept.balanceSamples : 0;
-                    m_lastLookAssistPostGreenArtifactRatio = keptBalanceValid ? kept.greenArtifactRatio : 0.0;
-                    m_lastLookAssistPostGreenArtifactMeanAxis = keptBalanceValid ? kept.greenArtifactMeanAxis : 0.0;
-                    m_lastLookAssistPostVisibleGreenAxis = asyncSafetyOutcome.retreat.shown.visibleGreenAxis;
-                    m_lastLookAssistColorCastWarning = asyncSafetyOutcome.finalWarning;
-                }
                 if( asyncSafetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )
                 {
                     asyncSafetyWarning = asyncSafetyOutcome.finalWarning;
@@ -21639,6 +22103,58 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 }
 
                 m_lookAssistSafetyFallbackReceipts.remove( activeReceipt );
+                activeReceipt->setExposure   ( r.preset.exposure );
+                activeReceipt->setContrast   ( r.preset.contrast );
+                activeReceipt->setPivot      ( r.preset.pivot );
+                activeReceipt->setTemperature( r.temperature );
+                activeReceipt->setTint       ( r.tint );
+                activeReceipt->setVibrance   ( r.preset.vibrance );
+                activeReceipt->setShadows    ( r.preset.shadows );
+                activeReceipt->setHighlights ( r.preset.highlights );
+
+                ui->horizontalSliderExposure    ->setValue( r.preset.exposure );
+                ui->horizontalSliderContrast    ->setValue( r.preset.contrast );
+                ui->horizontalSliderPivot       ->setValue( r.preset.pivot );
+                ui->horizontalSliderTemperature ->setValue( r.temperature );
+                ui->horizontalSliderTint        ->setValue( r.tint );
+                ui->horizontalSliderVibrance    ->setValue( r.preset.vibrance );
+                ui->horizontalSliderShadows     ->setValue( r.preset.shadows );
+                ui->horizontalSliderHighlights  ->setValue( r.preset.highlights );
+                // Film's colour grade with the preset (already verified on the worker clone above).
+                applyLookAssistFilmGrade( activeReceipt, r.sceneId, r.flavor );
+
+                if( asyncSafetyOutcome.finalAction == LookAssistSafetyAction::Keep && asyncSafetyOutcome.retreated )
+                {
+                    const LookAssistStats &kept = asyncSafetyOutcome.retreat.shown.stats;
+                    const bool keptBalanceValid =
+                        asyncSafetyOutcome.retreat.shown.valid && kept.balanceSamples >= asyncMinBalanceSamples;
+                    m_lastLookAssistExposure = asyncSafetyOutcome.finalExposure;
+                    m_lastLookAssistPostBalanceValid = keptBalanceValid;
+                    m_lastLookAssistPostBalanceR = keptBalanceValid ? kept.balanceR : 0.0;
+                    m_lastLookAssistPostBalanceG = keptBalanceValid ? kept.balanceG : 0.0;
+                    m_lastLookAssistPostBalanceB = keptBalanceValid ? kept.balanceB : 0.0;
+                    m_lastLookAssistPostBalanceSamples = keptBalanceValid ? kept.balanceSamples : 0;
+                    m_lastLookAssistPostGreenArtifactRatio = keptBalanceValid ? kept.greenArtifactRatio : 0.0;
+                    m_lastLookAssistPostGreenArtifactMeanAxis = keptBalanceValid ? kept.greenArtifactMeanAxis : 0.0;
+                    m_lastLookAssistPostVisibleGreenAxis = asyncSafetyOutcome.retreat.shown.visibleGreenAxis;
+                    m_lastLookAssistColorCastWarning = asyncSafetyOutcome.finalWarning;
+                }
+                else if( asyncPostColorStatsValid )
+                {
+                    m_lastLookAssistPostBalanceValid = true;
+                    m_lastLookAssistPostBalanceR = asyncPostColorStats.balanceR;
+                    m_lastLookAssistPostBalanceG = asyncPostColorStats.balanceG;
+                    m_lastLookAssistPostBalanceB = asyncPostColorStats.balanceB;
+                    m_lastLookAssistPostBalanceSamples = asyncPostColorStats.balanceSamples;
+                    m_lastLookAssistPostGreenArtifactRatio = asyncPostGreenArtifactRatio;
+                    m_lastLookAssistPostGreenArtifactMeanAxis = asyncPostGreenArtifactMeanAxis;
+                    m_lastLookAssistPostVisibleGreenAxis = asyncPostVisibleGreenAxis;
+                    m_lastLookAssistColorCastWarning = asyncSafetyWarning;
+                }
+                else
+                {
+                    m_lastLookAssistColorCastWarning = asyncSafetyWarning;
+                }
                 m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, false );
                 labelFollowsLanding();
                 activeReceipt->setLookAssistGradeLanded( true );
@@ -21722,7 +22238,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                              autoWbHeight,
                                              autoWbDownscaleFactor,
                                              raw_w,
-                                             raw_h );
+                                             raw_h,
+                                             autoWbMaxChannelCeiling );
     // The one white-balance decision (shared with async and headless): solve -> stability ->
     // damping -> as-shot prior -> clamp. Nothing here re-implements any step.
     LookAssistWhiteBalanceRequest wbRequest;
@@ -21779,11 +22296,16 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             // [Jun-9 WB RESTORE] live solver (was findMlvWhiteBalanceIsolated). Same signature;
             // this is the default path now that sync is the default apply. Same decode, solved at the
             // analysis (clip) levels so a render's level sync cannot move it.
+            int solved = 0;
             m_lookAssistPump.call( [&]()
             {
-                findMlvWhiteBalanceAtAnalysisLevels( m_pMlvObject, analysisFrame, rawX, rawY,
-                                                     solvedTemperature, solvedTint, 0 );
+                solved = findMlvWhiteBalanceAtAnalysisLevels( m_pMlvObject, analysisFrame, rawX, rawY,
+                                                              solvedTemperature, solvedTint, 0 );
             } );
+            if( !solved && solvedTemperature )
+            {
+                *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp;
+            }
             // [WB-TRACE] sync-path mirror of the async worker trace, so the determinism gate
             // (lookassist-wb-determinism.ps1) can measure patch + raw WB in sync mode too.
             if( qEnvironmentVariableIsSet( "MLVAPP_LOOK_ASSIST_WB_TRACE" ) )
@@ -22009,11 +22531,22 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         int postRendered = 0;
         m_lookAssistPump.call( [&]()
         {
-            postRendered = get_area_average_downscale_thumnail( m_pMlvObject,
-                                                 analysisFrame,
-                                                 colorDownscaleFactor,
-                                                 qMax( 1, mlvappEffectiveWorkerThreadCount() ),
-                                                 reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) );
+            processingObject_t *postClone = processingCloneForAnalysis( m_pProcessingObject );
+            if( postClone )
+            {
+                mlv_processed_thumbnail_settings_t postSettings;
+                memset( &postSettings, 0, sizeof( postSettings ) );
+                postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+                postRendered = get_area_average_downscale_thumnail_with_processing_cachefree(
+                    m_pMlvObject,
+                    analysisFrame,
+                    colorDownscaleFactor,
+                    qMax( 1, mlvappEffectiveWorkerThreadCount() ),
+                    postClone,
+                    &postSettings,
+                    reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) );
+                processingFreeClone( postClone );
+            }
         } );
         lastPostRendered = ( postRendered != 0 );
         // r3 adversary pass 5 A1: an unrendered buffer (allocation failure) holds stale bytes, never a measurement.
@@ -22054,6 +22587,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         {
             decisionTrace.postWalkRan = true;
             bool lastAcceptedPostBalanceValid = false;
+            bool lastAcceptedPostRendered = false;
             double lastAcceptedPostBalanceScore = 1.0e9;
             LookAssistPreset lastAcceptedPreset = preset;
             LookAssistStats lastAcceptedPostColorStats;
@@ -22069,11 +22603,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 {
                     preset = lastAcceptedPreset;
                     postColorStats = lastAcceptedPostColorStats;
+                    lastPostRendered = lastAcceptedPostRendered;
                     postColorStatsValid = true;
                     applyLookAssistValues();
                     break;
                 }
                 lastAcceptedPostBalanceValid = true;
+                lastAcceptedPostRendered = lastPostRendered;
                 lastAcceptedPostBalanceScore = currentPostBalanceScore;
                 lastAcceptedPreset = preset;
                 lastAcceptedPostColorStats = postColorStats;
@@ -22121,10 +22657,16 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
 
                 const int previousTemperatureDelta = preset.temperatureDelta;
                 const int previousTintDelta = preset.tintDelta;
+                const int minWalkTempDelta = autoWhiteBalanceValid
+                    ? qMin( -500, initialTemperatureDelta - 500 )
+                    : -500;
+                const int maxWalkTempDelta = autoWhiteBalanceValid
+                    ? qMax( 500, initialTemperatureDelta + 500 )
+                    : 500;
                 preset.temperatureDelta =
-                    qBound( -500,
+                    qBound( minWalkTempDelta,
                             preset.temperatureDelta + passTemperatureDelta,
-                            500 );
+                            maxWalkTempDelta );
                 if( passTintDelta != 0 )
                 {
                     preset.tintDelta =
@@ -22154,6 +22696,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     {
                         preset = lastAcceptedPreset;
                         postColorStats = lastAcceptedPostColorStats;
+                        lastPostRendered = lastAcceptedPostRendered;
                         postColorStatsValid = true;
                         applyLookAssistValues();
                     }
@@ -22264,6 +22807,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     const LookAssistPreset startingPreset = preset;
                     LookAssistPreset bestPreset = preset;
                     LookAssistStats bestPostColorStats = postColorStats;
+                    bool bestPostRendered = lastPostRendered;
                     bool recoveryAdopted = false;
                     double bestScore = warningAwarePostBalanceScore( postColorStats );
                     const QPair<int, int> recoveryCandidates[] =
@@ -22293,11 +22837,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                             bestScore = candidateScore;
                             bestPreset = preset;
                             bestPostColorStats = postColorStats;
+                            bestPostRendered = lastPostRendered;
                             recoveryAdopted = true;
                         }
                     }
                     preset = bestPreset;
                     postColorStats = bestPostColorStats;
+                    lastPostRendered = bestPostRendered;
                     lookAssistTraceWalkRecovery( &decisionTrace, recoveryAdopted,
                                                  preset.temperatureDelta, preset.tintDelta );
                     postColorStatsValid = true;
@@ -22329,6 +22875,25 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         lookAssistApplyFlavorDeltas( &preset, scene, flavor );
         filmGrade = applyLookAssistFilmGrade( receipt, scene, flavor );
         applyLookAssistValues();
+    }
+    // Compute post-balance verification & green-escalation flags AFTER the temperature/tint walk and
+    // flavor overlay have finalized temperature and tint so any walk crossing 800 K always verifies.
+    const bool needsPostBalanceVerification =
+        lookAssistNeedsPostBalanceVerification(
+            baseTemperature,
+            temperature,
+            autoWhiteBalanceSource,
+            autoWhiteBalanceValid );
+    const bool allowGreenCastEscalation =
+        lookAssistAllowGreenCastEscalation(
+            canAnalyzeProcessedColor,
+            ( colorAnalysisExposureLiftStops > 0.0
+              || autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") ),
+            baseTint,
+            tint );
+    if( !canAnalyzeProcessedColor && needsPostBalanceVerification && colorWidth > 0 && colorHeight > 0 )
+    {
+        postColorStatsValid = analyzePostAppliedLook();
     }
 
     // [PICTURE-DUMP] env-gated, read-only evidence (MLVAPP_LOOK_ASSIST_PICTURE_DUMP=<dir>): the picture
@@ -22517,6 +23082,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
         safetyInput.useProcessedColorStats = useProcessedColorStats;
         safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
+        safetyInput.autoWhiteBalanceSource = autoWhiteBalanceSource;
         safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;
         safetyInput.chromaSmoothAutoApplied = m_lastLookAssistChromaSmoothAutoApplied;
         safetyInput.baseTemperature = baseTemperature;
@@ -22528,7 +23094,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                              : ui->horizontalSliderRawWhite->value();
         safetyInput.originalRawWhite = m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
         safetyInput.postStatsValid = statsValid;
+        safetyInput.postStatsRendered = lastPostRendered && shown.visibleSamples >= 32;
+        safetyInput.postBalanceVerificationRequired = needsPostBalanceVerification;
         safetyInput.postStats = shown;
+        safetyInput.allowGreenCastEscalation = allowGreenCastEscalation;
         safetyInput.flavor = flavor;
         return evaluateLookAssistPostSafety( safetyInput, preset.exposure, preset.exposure ).warning;
     };
@@ -22606,18 +23175,23 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             .arg( bool01( m_lastLookAssistChromaSmoothAutoApplied ) ) );
 
     // The shared safety decision (LookAssistAnalysis). The neutral green axis is the failing post stats' own.
+    const bool postStatsMeasuredForSafety =
+        m_lastLookAssistPostBalanceValid
+        || ( lastPostRendered && postColorStats.visibleSamples >= 32
+             && m_lastLookAssistColorCastWarning == QStringLiteral("global-blue-cast") );
     LookAssistSafetyAction safetyAction = lookAssistSafetyAction(
             m_lastLookAssistColorCastWarning,
             m_lastLookAssistPostGreenArtifactRatio,
             m_lastLookAssistPostGreenArtifactMeanAxis,
             m_lastLookAssistPostVisibleGreenAxis,
-            m_lastLookAssistPostBalanceValid,
+            postStatsMeasuredForSafety,
             preset.exposure,
             receipt->lookAssistBaselineValid() ? receipt->lookAssistBaselineExposure() : preset.exposure,
             m_lastLookAssistPostBalanceValid
                 ? m_lastLookAssistPostBalanceG - ( ( m_lastLookAssistPostBalanceR + m_lastLookAssistPostBalanceB ) * 0.5 )
                 : 0.0 );
-    if( safetyAction == LookAssistSafetyAction::RetreatExposure && !canAnalyzeProcessedColor )
+    if( safetyAction == LookAssistSafetyAction::RetreatExposure
+     && !( canAnalyzeProcessedColor || ( needsPostBalanceVerification && colorWidth > 0 && colorHeight > 0 ) ) )
     {
         safetyAction = LookAssistSafetyAction::RevertBaseline;   // nothing to re-measure with (post stats imply it; defensive)
     }
@@ -22662,13 +23236,18 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 else if( hasVisibleCoverage )
                 {
                     m.warning = lookAssistColorCastWarning(
-                        m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0, true, flavor );
+                        m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0,
+                        allowGreenCastEscalation, flavor );
+                    m.warning = lookAssistPromoteGlobalBlueCastWarning(
+                        m.warning, m.valid, m.stats, m.visibleGreenAxis,
+                        temperature - baseTemperature, temperature, false );
                     if( !lookAssistColorCastShouldFailClosed(
                             m.warning, m.stats.greenArtifactRatio, m.stats.greenArtifactMeanAxis,
                             m.visibleGreenAxis, m.valid )
                      && lookAssistProcessedFloorLiftedAwbRisk(
                             floorLiftedNightThumbnail, useProcessedColorStats, autoWhiteBalanceValid,
-                            baseTemperature, baseTint, temperature, tint, false, m.stats, m.visibleGreenAxis ) )
+                            baseTemperature, baseTint, temperature, tint, false, m.stats, m.visibleGreenAxis,
+                            autoWhiteBalanceSource ) )
                     {
                         m.warning = QStringLiteral("processed-floor-lifted-awb-risk");
                     }
@@ -23549,7 +24128,11 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 void MainWindow::previewPicture( int row )
 {
     //disable low level raw fixes for preview
-    m_pMlvObject->llrawproc->fix_raw = 0;
+    if( m_pMlvObject->llrawproc->fix_raw != 0 )
+    {
+        drainLookAssistWorkers( "preview_picture_raw_fix" );
+        m_pMlvObject->llrawproc->fix_raw = 0;
+    }
 
     // Get proper image size
     int raw_w = m_pMlvObject->RAWI.xRes;
@@ -26009,6 +26592,7 @@ void MainWindow::on_horizontalSliderVignetteShape_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderCaRed_valueChanged(int position)
 {
+    drainLookAssistWorkers( "ca_shift_edit" );
     setMlvCaCorrectionRed( m_pMlvObject, receipt_grade::caCorrection( position ) );
     ui->label_CaRedVal->setText( QString("%1").arg( position / 10.0, 0, 'f', 1 ) );
 
@@ -26019,6 +26603,7 @@ void MainWindow::on_horizontalSliderCaRed_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderCaBlue_valueChanged(int position)
 {
+    drainLookAssistWorkers( "ca_shift_edit" );
     setMlvCaCorrectionBlue( m_pMlvObject, receipt_grade::caCorrection( position ) );
     ui->label_CaBlueVal->setText( QString("%1").arg( position / 10.0, 0, 'f', 1 ) );
 
@@ -26063,6 +26648,7 @@ void MainWindow::on_horizontalSliderRawWhite_valueChanged(int position)
     }
 
     while( !m_pRenderThread->isIdle() ) QThread::msleep(1);
+    drainLookAssistWorkers( "raw_white_edit" );
 
     /* Set mlv raw white level to the slider value */
     setMlvWhiteLevel( m_pMlvObject, position );
@@ -26099,6 +26685,7 @@ void MainWindow::on_horizontalSliderRawBlack_valueChanged(int position)
     }
 
     while( !m_pRenderThread->isIdle() ) QThread::msleep(1);
+    drainLookAssistWorkers( "raw_black_edit" );
 
     /* Set mlv raw white level to the slider value */
     setMlvBlackLevel( m_pMlvObject, rawBlack );
@@ -26126,11 +26713,14 @@ void MainWindow::on_horizontalSliderDualIsoEvCorrection_valueChanged(int positio
     else
     {
         if( m_frameStillDrawing ) return;
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;        
+        if( !m_fileLoaded ) return;
+        drainLookAssistWorkers( "dual_iso_ev_correction_edit" );
+        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
     }
 
     if( !m_fileLoaded ) return;
 
+    drainLookAssistWorkers( "dual_iso_ev_correction_edit" );
     m_pMlvObject->llrawproc->diso_ev_correction = ev;
 
     llrpResetFpmStatus(m_pMlvObject);
@@ -26150,11 +26740,14 @@ void MainWindow::on_horizontalSliderDualIsoBlackDelta_valueChanged(int position)
     else
     {
         if( m_frameStillDrawing ) return;
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;        
+        if( !m_fileLoaded ) return;
+        drainLookAssistWorkers( "dual_iso_black_delta_edit" );
+        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
     }
 
     if( !m_fileLoaded ) return;
 
+    drainLookAssistWorkers( "dual_iso_black_delta_edit" );
     m_pMlvObject->llrawproc->diso_black_delta = position;
 
     llrpResetFpmStatus(m_pMlvObject);
@@ -30827,6 +31420,7 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
     if( !changed ) return;
 
     waitForRenderThreadIdleBeforeCoreMutation( "dual-iso-playback-settings" );
+    drainLookAssistWorkers( "dual_iso_playback_settings" );
 
     llrpSetDualIsoPlaybackRuntimeState( m_pMlvObject,
                                         settings.mode,
@@ -37470,6 +38064,7 @@ void MainWindow::on_actionShowZebras_triggered()
 //Focus Pixel changed
 void MainWindow::toolButtonFocusPixelsChanged( void )
 {
+    drainLookAssistWorkers( "focus_pixels_edit" );
     llrpSetFocusPixelMode( m_pMlvObject, toolButtonFocusPixelsCurrentIndex() );
     llrpResetFpmStatus(m_pMlvObject);
     llrpResetBpmStatus(m_pMlvObject);
@@ -37481,6 +38076,7 @@ void MainWindow::toolButtonFocusPixelsChanged( void )
 //Focus Pixel Method changed
 void MainWindow::toolButtonFocusPixelsIntMethodChanged( void )
 {
+    drainLookAssistWorkers( "focus_pixels_method_edit" );
     llrpSetFocusPixelInterpolationMethod( m_pMlvObject, toolButtonFocusPixelsIntMethodCurrentIndex() );
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
@@ -37490,6 +38086,7 @@ void MainWindow::toolButtonFocusPixelsIntMethodChanged( void )
 //Bad Pixel changed
 void MainWindow::toolButtonBadPixelsChanged( void )
 {
+    drainLookAssistWorkers( "bad_pixels_edit" );
     int index = toolButtonBadPixelsCurrentIndex();
     llrpSetBadPixelMode( m_pMlvObject, toolButtonBadPixelsCurrentIndex() );
     ui->toolButtonBadPixelsSearchMethodNormal->setEnabled( ui->checkBoxRawFixEnable->isChecked() );
@@ -37513,6 +38110,7 @@ void MainWindow::toolButtonBadPixelsChanged( void )
 //Bad Pixel Search Method changed
 void MainWindow::toolButtonBadPixelsSearchMethodChanged()
 {
+    drainLookAssistWorkers( "bad_pixels_search_edit" );
     llrpSetBadPixelSearchMethod( m_pMlvObject, toolButtonBadPixelsSearchMethodCurrentIndex() );
     llrpResetBpmStatus(m_pMlvObject);
     resetMlvCache( m_pMlvObject );
@@ -37523,6 +38121,7 @@ void MainWindow::toolButtonBadPixelsSearchMethodChanged()
 //Bad Pixel Interpolation Method changed
 void MainWindow::toolButtonBadPixelsIntMethodChanged( void )
 {
+    drainLookAssistWorkers( "bad_pixels_method_edit" );
     llrpSetBadPixelInterpolationMethod( m_pMlvObject, toolButtonBadPixelsIntMethodCurrentIndex() );
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
@@ -37532,6 +38131,7 @@ void MainWindow::toolButtonBadPixelsIntMethodChanged( void )
 //Chroma Smooth changed
 void MainWindow::toolButtonChromaSmoothChanged( void )
 {
+    drainLookAssistWorkers( "chroma_smooth_edit" );
     switch( toolButtonChromaSmoothCurrentIndex() )
     {
     case 0:
@@ -37557,6 +38157,7 @@ void MainWindow::toolButtonChromaSmoothChanged( void )
 //Pattern Noise changed
 void MainWindow::toolButtonPatternNoiseChanged( void )
 {
+    drainLookAssistWorkers( "pattern_noise_edit" );
     llrpSetPatternNoiseMode( m_pMlvObject, toolButtonPatternNoiseCurrentIndex() );
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
@@ -37573,6 +38174,7 @@ void MainWindow::toolButtonUpsideDownChanged( void )
 //Vertical Stripes changed
 void MainWindow::toolButtonVerticalStripesChanged( void )
 {
+    drainLookAssistWorkers( "vertical_stripes_edit" );
     llrpSetVerticalStripeMode( m_pMlvObject, toolButtonVerticalStripesCurrentIndex() );
     llrpComputeStripesOn(m_pMlvObject);
     llrpResetFpmStatus(m_pMlvObject);
@@ -37585,6 +38187,7 @@ void MainWindow::toolButtonVerticalStripesChanged( void )
 //Value Deflicker Target changed
 void MainWindow::on_spinBoxDeflickerTarget_valueChanged(int arg1)
 {
+    drainLookAssistWorkers( "deflicker_edit" );
     llrpSetDeflickerTarget(m_pMlvObject, arg1);
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
@@ -37655,6 +38258,7 @@ void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index)
 {
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
+    drainLookAssistWorkers( "dual_iso_pattern_edit" );
     m_pMlvObject->llrawproc->diso_pattern =
         dualIsoCorePatternFromUiIndex( index );
 
@@ -37676,6 +38280,7 @@ void MainWindow::on_toolButtonDualIsoMatchExposures1_clicked()
 {
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
+    drainLookAssistWorkers( "dual_iso_match_exposures_edit" );
     m_pMlvObject->llrawproc->diso_auto_correction = -1;
     m_pMlvObject->llrawproc->diso_ev_correction = 1;
     m_pMlvObject->llrawproc->diso_black_delta = -1;
@@ -37691,6 +38296,7 @@ void MainWindow::on_toolButtonDualIsoMatchExposures2_clicked()
 {
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
+    drainLookAssistWorkers( "dual_iso_match_exposures_edit" );
     m_pMlvObject->llrawproc->diso_auto_correction = -2;
     m_pMlvObject->llrawproc->diso_ev_correction = 1;
     m_pMlvObject->llrawproc->diso_black_delta = -1;
@@ -37724,6 +38330,7 @@ void MainWindow::toolButtonDualIsoFullresBlendingChanged( void )
 void MainWindow::toolButtonDarkFrameSubtractionChanged( bool checked )
 {
     if( !checked ) return;
+    drainLookAssistWorkers( "dark_frame_edit" );
     //Set dark frame mode to llrawproc struct
     llrpSetDarkFrameMode( m_pMlvObject, toolButtonDarkFrameSubtractionCurrentIndex() );
     //Blocking filename while Ext or Int mode is active
@@ -37873,6 +38480,7 @@ void MainWindow::on_actionKeyboardShortcuts_triggered()
 //En-/disable all raw corrections
 void MainWindow::on_checkBoxRawFixEnable_clicked(bool checked)
 {
+    drainLookAssistWorkers( "raw_fix_enable_edit" );
     //Set llrawproc en-/disable here
     llrpSetFixRawMode( m_pMlvObject, (int)checked );
     resetMlvCache( m_pMlvObject );
@@ -42049,6 +42657,41 @@ void MainWindow::on_toolButtonDarkFrameSubtractionFile_clicked()
 //Darkframe Subtraction Filename changed
 void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
 {
+    // Suppress ALL Look Assist resumes (newly canceled, already queued, or play-stop triggered)
+    // while this handler or any modal warning/error dialog it opens is active.
+    ++m_lookAssistResumeSuppressDepth;
+    struct DarkFrameResumeSuppressScope
+    {
+        std::function<void()> onExit;
+        ~DarkFrameResumeSuppressScope() { if( onExit ) onExit(); }
+    } darkFrameResumeSuppressScope{ [this]()
+    {
+        if( --m_lookAssistResumeSuppressDepth != 0 )
+        {
+            return;
+        }
+        ReceiptSettings *const capturedReceipt = m_lookAssistSuppressedResumeReceipt;
+        const uint64_t capturedManualEditSerial = m_lookAssistSuppressedResumeManualEditSerial;
+        m_lookAssistSuppressedResumeReceipt = nullptr;
+        m_lookAssistSuppressedResumeManualEditSerial = 0;
+        if( capturedReceipt == nullptr )
+        {
+            return;
+        }
+        if( ui->actionPlay->isChecked() )
+        {
+            scheduleLookAssistAfterPlay( capturedReceipt, capturedManualEditSerial );
+        }
+        else
+        {
+            const uint64_t resumeGen = ++m_lookAssistDeferredGeneration;
+            QTimer::singleShot( 0, this, [this, capturedReceipt, resumeGen, capturedManualEditSerial]()
+            {
+                executePendingLookAssistResume( capturedReceipt, resumeGen, capturedManualEditSerial );
+            } );
+        }
+    } };
+    drainLookAssistWorkers( "dark_frame_file_edit" );
     if( QFileInfo( arg1 ).exists() && arg1.endsWith( ".MLV", Qt::CaseInsensitive ) )
     {
 #ifdef Q_OS_UNIX
@@ -42627,6 +43270,7 @@ void MainWindow::selectDebayerAlgorithm()
     if( m_inOpeningProcess ) return;
 
     waitForRenderThreadIdleBeforeCoreMutation( "select-debayer-algorithm" );
+    drainLookAssistWorkers( "debayer_edit" );
 
     //If no playback active change debayer to receipt settings
     if( !playbackPolicyActive() || ui->actionDontSwitchDebayerForPlayback->isChecked() )

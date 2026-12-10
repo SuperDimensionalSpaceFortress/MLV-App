@@ -122,7 +122,16 @@ void filterObjectSetFilterStrength(filterObject_t * filter, double strength)
 
 void freeFilterObject(filterObject_t * filter)
 {
+    if (!filter) return;
     genann_free(filter->net_fj);
+    genann_free(filter->net_vis3);
+    genann_free(filter->net_p400);
+    genann_free(filter->net_kodak_ektar);
+    genann_free(filter->net_toyc);
+    genann_free(filter->net_sepia);
+    genann_free(filter->net_cine1);
+    genann_free(filter->net_cine2);
+    genann_free(filter->net_cine3);
     free(filter);
 }
 

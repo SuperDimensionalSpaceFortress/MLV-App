@@ -7969,22 +7969,26 @@ static int mlv_render_scaled_rgb16(mlvObject_t * video,
     return 1;
 }
 
-void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame)
+static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int *out_decoded_fresh)
 {
+    if (out_decoded_fresh) *out_decoded_fresh = 0;
     /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: a frame refused below runs no debayer either, so the thread's
      * debayered-frame and processing records are cleared before the refusal, not after it. */
     g_mlv_last_debayered_frame_ms = 0.0;
     g_mlv_last_processing_ms = 0.0;
+    if (!video || !outputFrame) {
+        return 0;
+    }
     int width = getMlvWidth(video);
     int height = getMlvHeight(video);
-    if (!outputFrame || width <= 0 || height <= 0
+    if (width <= 0 || height <= 0
         || frameIndex >= getMlvFrames(video)
         || (size_t)width > SIZE_MAX / (size_t)height) {
-        return;
+        return 0;
     }
     const size_t frame_pixels = (size_t)width * (size_t)height;
     if (frame_pixels > SIZE_MAX / (sizeof(uint16_t) * 3u)) {
-        return;
+        return 0;
     }
     size_t frame_size = frame_pixels * sizeof(uint16_t) * 3u;
     uint64_t pixels_count = frame_pixels;
@@ -8003,7 +8007,7 @@ void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t 
     if (mlvFrameIsKnownBad(video, frameIndex))
     {
         memset(outputFrame, 0, frame_size);
-        return;
+        return 0;
     }
     mlv_cache_ensure_window(video, frameIndex);
     int copied_from_cache = 0;
@@ -8036,7 +8040,7 @@ void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t 
             video->cache_next = frameIndex;
     }
     pthread_mutex_unlock(&video->g_mutexFind);
-    if (copied_from_cache) return;
+    if (copied_from_cache) return 1;
 
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: no wait for a frame known bad (the cache never publishes it), and the
      * wait ends the moment a worker marks this frame BAD. */
@@ -8056,7 +8060,7 @@ void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t 
                 copied_from_cache = 1;
             }
             pthread_mutex_unlock(&video->g_mutexFind);
-            if (copied_from_cache) return;
+            if (copied_from_cache) return 1;
             usleep(100);
         }
     }
@@ -8073,19 +8077,47 @@ void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t 
         pthread_mutex_lock(&video->g_mutexFind);
         video->current_cached_frame_active = 0;
         pthread_mutex_unlock(&video->g_mutexFind);
-        return;
+        return 0;
     }
 
     /* The debayered-frame total contains this call's own decode and llrawproc, as every sibling route's does
      * (RenderFrameThread subtracts the raw and llrawproc records to get debayer_exclusive_ms). */
     const double debayer_start = mlv_stage_timing_now();
-    get_mlv_raw_frame_debayered(video, frameIndex, raw_frame, current_frame, doesMlvAlwaysUseAmaze(video));
+    const int decoded = get_mlv_raw_frame_debayered_with_status(
+        video, frameIndex, raw_frame, current_frame, doesMlvAlwaysUseAmaze(video));
     g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
+    if (out_decoded_fresh) *out_decoded_fresh = 1;
+    if (!decoded)
+    {
+        memset(outputFrame, 0, frame_size);
+        pthread_mutex_lock(&video->g_mutexFind);
+        video->current_cached_frame_active = 0;
+        pthread_mutex_unlock(&video->g_mutexFind);
+        return 0;
+    }
     pthread_mutex_lock(&video->g_mutexFind);
     memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
     video->current_cached_frame_active = 1;
     video->current_cached_frame = frameIndex;
     pthread_mutex_unlock(&video->g_mutexFind);
+    return 1;
+}
+
+void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame)
+{
+    g_mlv_last_debayered_frame_ms = 0.0;
+    g_mlv_last_processing_ms = 0.0;
+    const double debayer_start = mlv_stage_timing_now();
+    int decoded_fresh = 0;
+    if (!getMlvRawFrameDebayeredChecked(video, frameIndex, outputFrame, &decoded_fresh))
+    {
+        g_mlv_last_debayered_frame_ms = 0.0;
+        return;
+    }
+    if (decoded_fresh)
+    {
+        g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
+    }
 }
 
 int getMlvRawFrameDebayeredFromReconnedRaw16(mlvObject_t * video,
@@ -8417,6 +8449,15 @@ int mlvSetAnalysisProcessingDisplayLevels(mlvObject_t * video, processingObject_
     if (!video || !video->llrawproc || !analysis_processing) return 0;
     if (!llrpHQDualIso(video))
     {
+        const int raw_bit_depth = getMlvBitdepth(video);
+        const int raw_black = getMlvBlackLevel(video);
+        const int raw_white = getMlvWhiteLevel(video);
+        if (raw_white <= raw_black || raw_white <= 0)
+        {
+            const int fallback_depth = (raw_bit_depth >= 8 && raw_bit_depth <= 16) ? raw_bit_depth : 14;
+            processingSetBlackAndWhiteLevel(analysis_processing, 0.0f, (1 << fallback_depth) - 1, fallback_depth);
+            return 1;
+        }
         mlv_sync_black_white_levels_into(video, analysis_processing);
         return 1;
     }
@@ -8426,11 +8467,19 @@ int mlvSetAnalysisProcessingDisplayLevels(mlvObject_t * video, processingObject_
     int white_level = 0;
     if (!llrpLastOutputLevelsForCurrentThread(video, &bit_depth, &black_level, &white_level))
     {
+        pthread_mutex_lock(&video->llrawproc_mutex);
         bit_depth = video->llrawproc->dng_bit_depth;
         black_level = video->llrawproc->dng_black_level;
         white_level = video->llrawproc->dng_white_level;
+        pthread_mutex_unlock(&video->llrawproc_mutex);
     }
-    if (bit_depth <= 0 || bit_depth > 16 || white_level <= black_level) return 0;
+    if (bit_depth <= 0 || bit_depth > 16) return 0;
+    if (white_level <= black_level || white_level <= 0)
+    {
+        const int fallback_depth = (bit_depth >= 8 && bit_depth <= 16) ? bit_depth : 16;
+        processingSetBlackAndWhiteLevel(analysis_processing, 0.0f, (1 << fallback_depth) - 1, fallback_depth);
+        return 1;
+    }
 
     processingSetBlackAndWhiteLevel(analysis_processing, (float)black_level, white_level, bit_depth);
     return 1;
@@ -14105,7 +14154,8 @@ void findMlvWhiteBalance(mlvObject_t *video, uint64_t frameIndex, int posX, int 
     int rgb_frame_size = height * width * 3;
 
     /* Unprocessed debayered frame (RGB) */
-    uint16_t * unprocessed_frame = malloc( rgb_frame_size * sizeof(uint16_t) );
+    uint16_t * unprocessed_frame = calloc( (size_t)width * (size_t)height * 3u, sizeof(uint16_t) );
+    if (!unprocessed_frame) return;
 
     /* Get the raw data in B&W */
     getMlvRawFrameDebayered(video, frameIndex, unprocessed_frame);
@@ -14126,40 +14176,59 @@ void findMlvWhiteBalance(mlvObject_t *video, uint64_t frameIndex, int posX, int 
  * synced the live levels first. The live object is not touched. Without a clone or a frame
  * buffer it fails closed: *wbTemp / *wbTint are left as the caller set them (its base balance),
  * never solved on the live object, whose levels are the race this function exists to avoid. */
-void findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t *video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+int findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t *video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode)
 {
+    if (!video || frameIndex >= getMlvFrames(video))
+    {
+        return 0;
+    }
     processingObject_t * analysis_processing = processingCloneForAnalysis(video->processing);
-    uint16_t * unprocessed_frame = malloc((size_t)getMlvWidth(video) * (size_t)getMlvHeight(video) * 3u * sizeof(uint16_t));
+    uint16_t * unprocessed_frame = calloc((size_t)getMlvWidth(video) * (size_t)getMlvHeight(video) * 3u, sizeof(uint16_t));
     if (!analysis_processing || !unprocessed_frame)
     {
         processingFreeClone(analysis_processing);
         free(unprocessed_frame);
-        return;
+        return 0;
     }
 
     llrpResetLastOutputLevelsForCurrentThread();
-    getMlvRawFrameDebayered(video, frameIndex, unprocessed_frame);
+    if (!getMlvRawFrameDebayeredChecked(video, frameIndex, unprocessed_frame, NULL))
+    {
+        processingFreeClone(analysis_processing);
+        free(unprocessed_frame);
+        return 0;
+    }
     mlvSetAnalysisProcessingDisplayLevels(video, analysis_processing);
-    processingFindWhiteBalance(analysis_processing,
-                               getMlvWidth(video), getMlvHeight(video),
-                               unprocessed_frame,
-                               posX, posY,
-                               wbTemp, wbTint, mode);
+    const int solved = processingFindWhiteBalanceForAutoPatch(analysis_processing,
+                                                              getMlvWidth(video), getMlvHeight(video),
+                                                              unprocessed_frame,
+                                                              posX, posY,
+                                                              wbTemp, wbTint, mode);
 
     processingFreeClone(analysis_processing);
     free(unprocessed_frame);
+    return solved;
 }
 
-void findMlvWhiteBalanceIsolated(mlvObject_t *video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t *video,
+                                              const processingObject_t *sourceProcessing,
+                                              uint64_t frameIndex,
+                                              int posX,
+                                              int posY,
+                                              int *wbTemp,
+                                              int *wbTint,
+                                              int mode)
 {
+    if (!video || frameIndex >= getMlvFrames(video)) return 0;
     int width = getMlvWidth(video);
     int height = getMlvHeight(video);
     size_t pixels = (size_t)width * (size_t)height;
     size_t rgb_words = pixels * 3u;
 
     float * temp_frame = malloc(pixels * sizeof(float));
-    uint16_t * unprocessed_frame = malloc(rgb_words * sizeof(uint16_t));
-    processingObject_t * analysis_processing = processingCloneForAnalysis(video->processing);
+    uint16_t * unprocessed_frame = calloc(rgb_words, sizeof(uint16_t));
+    const processingObject_t * clone_src = sourceProcessing ? sourceProcessing : video->processing;
+    processingObject_t * analysis_processing = clone_src ? processingCloneForAnalysis(clone_src) : NULL;
 
     if (!temp_frame || !unprocessed_frame || !analysis_processing)
     {
@@ -14167,24 +14236,46 @@ void findMlvWhiteBalanceIsolated(mlvObject_t *video, uint64_t frameIndex, int po
         free(temp_frame);
         free(unprocessed_frame);
         processingFreeClone(analysis_processing);
-        return;
+        return 0;
     }
 
+    const int previous_read_only = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(1);
     llrpResetLastOutputLevelsForCurrentThread();
-    get_mlv_raw_frame_debayered_isolated_analysis(video,
-                                                  frameIndex,
-                                                  temp_frame,
-                                                  unprocessed_frame,
-                                                  doesMlvAlwaysUseAmaze(video));
-    mlvSetAnalysisProcessingDisplayLevels(video, analysis_processing);
+    const int decoded = get_mlv_raw_frame_debayered_isolated_analysis(video,
+                                                                      frameIndex,
+                                                                      temp_frame,
+                                                                      unprocessed_frame,
+                                                                      doesMlvAlwaysUseAmaze(video));
+    llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(previous_read_only);
+    if (!decoded)
+    {
+        processingFreeClone(analysis_processing);
+        free(temp_frame);
+        free(unprocessed_frame);
+        return 0;
+    }
+    /* When the caller supplied a pre-snapshotted sourceProcessing for a non-HQ clip (with valid display
+     * levels already loaded on the UI thread), keep its snapshotted black/white levels instead of
+     * re-reading live video->RAWI concurrently from a worker thread. HQ Dual-ISO uses thread-local
+     * output levels (never live RAWI) so it always updates via mlvSetAnalysisProcessingDisplayLevels. */
+    if (!sourceProcessing || llrpHQDualIso(video))
+    {
+        mlvSetAnalysisProcessingDisplayLevels(video, analysis_processing);
+    }
 
-    processingFindWhiteBalance(analysis_processing,
-                               width, height,
-                               unprocessed_frame,
-                               posX, posY,
-                               wbTemp, wbTint, mode);
+    const int solved = processingFindWhiteBalanceForAutoPatch(analysis_processing,
+                                                              width, height,
+                                                              unprocessed_frame,
+                                                              posX, posY,
+                                                              wbTemp, wbTint, mode);
 
     processingFreeClone(analysis_processing);
     free(temp_frame);
     free(unprocessed_frame);
+    return solved;
+}
+
+int findMlvWhiteBalanceIsolated(mlvObject_t *video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+{
+    return findMlvWhiteBalanceIsolatedWithProcessing(video, NULL, frameIndex, posX, posY, wbTemp, wbTint, mode);
 }

@@ -1276,6 +1276,9 @@ private:
     // LOOK-FULLSCREEN-PARITY-1 r15 (sol r14 B1): the receipt the newest async analysis was dispatched for. Identity only (UI
     // thread), never dereferenced: turning Look Assist off on it invalidates that analysis (invalidateLookAssistAsyncOnDisable).
     const void *m_lookAssistAsyncTarget = nullptr;
+    int m_lookAssistResumeSuppressDepth = 0;
+    ReceiptSettings *m_lookAssistSuppressedResumeReceipt = nullptr;
+    uint64_t m_lookAssistSuppressedResumeManualEditSerial = 0;
     // Round-4 debt block: count of detached look-assist workers still running.
     // The worker reads m_pMlvObject (findMlvWhiteBalance renders from raw), so
     // every freeMlvObject path must drainLookAssistWorkers() first or the
@@ -2477,6 +2480,7 @@ private:
     void initPlaybackPreviewModeFromSettings( void );
     void initPlaybackPreviewResolutionFromSettings( void );
     void drainLookAssistWorkers( const char *reason );
+    void recordSuppressedLookAssistResume( ReceiptSettings *receipt, uint64_t expectedManualEditSerial );
     void invalidateLookAssistAsyncOnDisable( ReceiptSettings *receipt, const char *reason );
     bool freeActiveMlvObjectAfterLifecycleBarrier( const char *reason );
     void initPlaybackScaleFactorFromSettings( void );

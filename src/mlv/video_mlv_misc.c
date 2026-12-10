@@ -226,6 +226,12 @@ static void set_analysis_processing_levels(mlvObject_t *video,
                                            processingObject_t *analysis_processing,
                                            const mlv_processed_thumbnail_settings_t *settings)
 {
+    if (settings && (settings->flags & MLV_PROCESSED_THUMBNAIL_KEEP_CLONE_LEVELS)) {
+        if (llrpHQDualIso(video)) {
+            mlvSetAnalysisProcessingDisplayLevels(video, analysis_processing);
+        }
+        return;
+    }
     if (settings && (settings->flags & MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS)) {
         mlvSetAnalysisProcessingDisplayLevels(video, analysis_processing);
     }
@@ -504,11 +510,15 @@ int get_area_average_downscale_thumnail_with_processing_cachefree(
     }
 
     llrpResetLastOutputLevelsForCurrentThread();
-    get_mlv_raw_frame_debayered_isolated_analysis(video,
-                                                  frame_index,
-                                                  temp_frame,
-                                                  debayered_raw_frame,
-                                                  0);
+    if (!get_mlv_raw_frame_debayered_isolated_analysis(video,
+                                                       frame_index,
+                                                       temp_frame,
+                                                       debayered_raw_frame,
+                                                       0)) {
+        free(debayered_raw_frame);
+        free(temp_frame);
+        return 0;
+    }
     set_analysis_processing_levels(video, analysis_processing, settings);
     trace_look_assist_thumbnail("processed-source-cachefree", frame_index, raw_w, raw_h, raw_w, raw_h,
                                 1, fnv1a64_bytes(debayered_raw_frame,

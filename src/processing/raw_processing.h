@@ -516,6 +516,15 @@ void processingFindWhiteBalance(processingObject_t * processing,
                                 uint16_t * __restrict inputImage,
                                 int posX, int posY,
                                 int *wbTemp, int *wbTint, int mode);
+/* Look Assist auto-patch variant: additionally rejects partially/near-clipped neutral
+ * highlights so clipped windows cannot slam auto-WB to 2300 K, while keeping manual
+ * eyedropper clicks (processingFindWhiteBalance) unaffected on bright unclipped patches.
+ * Returns 1 when a valid white-balance solution was found, 0 when the patch was rejected. */
+int processingFindWhiteBalanceForAutoPatch(processingObject_t * processing,
+                                           int imageX, int imageY,
+                                           uint16_t * __restrict inputImage,
+                                           int posX, int posY,
+                                            int *wbTemp, int *wbTint, int mode);
 
 
 /* Black/white level set */
