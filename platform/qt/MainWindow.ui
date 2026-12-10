@@ -278,6 +278,7 @@
     <addaction name="actionSeekForwardOneSecond"/>
     <addaction name="actionGoto_Last_Frame"/>
     <addaction name="actionLoop"/>
+    <addaction name="actionAutoPlayNext"/>
     <addaction name="separator"/>
     <addaction name="actionPrevious_Clip"/>
     <addaction name="actionNext_Clip"/>
@@ -399,6 +400,7 @@
    <addaction name="actionNextFrame"/>
    <addaction name="actionGoto_Last_Frame"/>
    <addaction name="actionLoop"/>
+   <addaction name="actionAutoPlayNext"/>
    <addaction name="separator"/>
    <addaction name="actionAudioOutput"/>
    <addaction name="separator"/>
@@ -10508,6 +10510,17 @@ QGroupBox::indicator:checked:disabled {
     <string>Never ending playback</string>
    </property>
   </action>
+  <action name="actionAutoPlayNext">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Auto Play Next</string>
+   </property>
+   <property name="toolTip">
+    <string>Automatically play next clip when current clip ends</string>
+   </property>
+  </action>
   <action name="actionDropFrameMode">
    <property name="checkable">
     <bool>true</bool>
@@ -10532,6 +10545,9 @@ QGroupBox::indicator:checked:disabled {
    </property>
   </action>
   <action name="actionZoom100">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
    <property name="icon">
     <iconset resource="ressources.qrc">
      <normaloff>:/RetinaIMG/RetinaIMG/Actions-zoom-100-icon.png</normaloff>:/RetinaIMG/RetinaIMG/Actions-zoom-100-icon.png</iconset>

@@ -4105,18 +4105,18 @@ static const LookAssistFlavorDeltas kVision50dFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance (+ kVision50dVibranceDelta = +12)
     {      0,      56,     -7,    30,      18,       36 },   // Night            (total vib +48: open shadows + moderated vibrance)
-    {      0,      38,     -5,     4,       8,       22 },   // ArtificialLights (total vib +34: moderated for indoor/mixed light)
-    {      0,      35,     -5,     4,       8,       22 },   // Shade            (total vib +34: moderated for shaded neutral/skin)
-    {      0,      35,     -5,     0,       8,       31 },   // BrightSun        (total vib +43: vivid sunny daylight preserved)
+    {      0,      38,     -5,    18,      14,       22 },   // ArtificialLights (total vib +34: open indoor shadows, crisp highlights)
+    {      0,      35,     -5,    18,      14,       22 },   // Shade            (total vib +34: open shaded shadows, crisp highlights)
+    {      0,      35,     -5,     8,      12,       31 },   // BrightSun        (total vib +43: vivid sunny daylight preserved)
 };
 
 static const LookAssistFlavorDeltas kAlexaFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance
     {      0,     -22,      6,     2,     -60,       -34 },   // Night (clean neutral shadows, gentle contrast, soft lamps)
-    {      0,     -22,     10,   -14,     -60,       -10 },   // ArtificialLights (organic colour, anchored shadows, soft highlights)
-    {      0,     -22,     10,   -14,     -60,       -10 },   // Shade
-    {      0,     -22,     10,   -14,     -60,       -10 },   // BrightSun
+    {      0,     -30,     12,   -18,     -72,       -12 },   // ArtificialLights (organic LogC colour, anchored shadows, soft highlights)
+    {      0,     -30,     12,   -18,     -72,       -12 },   // Shade
+    {      0,     -30,     12,   -18,     -72,       -12 },   // BrightSun
 };
 
 LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, LookAssistFlavor flavor )

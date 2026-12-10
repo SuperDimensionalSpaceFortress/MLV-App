@@ -8695,7 +8695,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         playback_recon_texture_present_requested_by_environment();
     const int requestedPlaybackScaleFactor = effectivePlaybackScaleFactorForRequest();
     const Phase3Mode requestedPhase3Mode =
-        phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) );
+        effectivePhase3ModeForPlayback( playbackQualityModeFromInt( m_playbackQualityMode ) );
     renderPolicy.gpuPlaybackReconTexturePresentationCompatible = false;
     renderPolicy.gpuAmazeDebayerCompatible =
         m_pMlvObject
@@ -9087,7 +9087,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     if( m_pRenderThread )
     {
         m_pRenderThread->setPhase3Mode(
-            phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) ) );
+            effectivePhase3ModeForPlayback( playbackQualityModeFromInt( m_playbackQualityMode ) ) );
     }
     requestContext.frameNumber = static_cast<uint32_t>( requestedFrame );
     const RenderFrameThread::DynamicLookOverride dynamicLookOverride =
@@ -14621,6 +14621,24 @@ void MainWindow::playbackHandling(int timeDiff)
                     requestPlaybackAudioSync();
                 }
             }
+            else if( ui->actionAutoPlayNext
+                  && ui->actionAutoPlayNext->isChecked()
+                  && hasNextVisibleClipInSession() )
+            {
+                // Auto Play Next: stop current clip cleanly, then advance to the next visible clip and play.
+                m_pAudioPlayback->invalidateSyncSession();
+                ui->actionPlay->setChecked( false );
+                m_pAudioPlayback->stop();
+                QTimer::singleShot( 0, this, [this]()
+                {
+                    if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
+                    on_actionNext_Clip_triggered();
+                    if( m_fileLoaded && ui->actionPlay && !ui->actionPlay->isChecked() )
+                    {
+                        ui->actionPlay->setChecked( true );
+                    }
+                } );
+            }
             else
             {
                 //Stop on last frame of clip
@@ -15490,6 +15508,42 @@ void MainWindow::initGui( void )
     ui->actionExportCurrentFrame->setEnabled( false );
     //Set fit to screen as default zoom
     ui->actionZoomFit->setChecked( true );
+    ui->actionZoom100->setChecked( false );
+    // Make checked/toggled toolbar buttons (Zoom, Loop, Auto Play Next, Audio, Play, Fullscreen) unmistakably visible
+    if( ui->mainToolBar )
+    {
+        ui->mainToolBar->setStyleSheet( QStringLiteral(
+            "QToolButton { border: 1px solid transparent; border-radius: 4px; padding: 3px; }"
+            "QToolButton:hover { background-color: rgba(255, 255, 255, 24); border: 1px solid rgba(255, 255, 255, 65); }"
+            "QToolButton:checked { background-color: rgba(61, 139, 253, 95); border: 1.5px solid #4da3ff; }"
+            "QToolButton:checked:hover { background-color: rgba(61, 139, 253, 135); border: 1.5px solid #7abaff; }"
+            "QToolButton:pressed { background-color: rgba(61, 139, 253, 155); }" ) );
+    }
+    if( ui->actionAutoPlayNext )
+    {
+        QPixmap pm( 48, 48 );
+        pm.fill( Qt::transparent );
+        QPainter p( &pm );
+        p.setRenderHint( QPainter::Antialiasing, true );
+        p.setPen( Qt::NoPen );
+        p.setBrush( QColor( 235, 235, 235 ) );
+        QPolygonF tri1;
+        tri1 << QPointF( 7, 11 ) << QPointF( 23, 24 ) << QPointF( 7, 37 );
+        QPolygonF tri2;
+        tri2 << QPointF( 21, 11 ) << QPointF( 37, 24 ) << QPointF( 21, 37 );
+        p.drawPolygon( tri1 );
+        p.drawPolygon( tri2 );
+        p.drawRoundedRect( QRectF( 38, 12, 4, 24 ), 1.5, 1.5 );
+        p.end();
+        ui->actionAutoPlayNext->setIcon( QIcon( pm ) );
+        auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+        const bool autoPlayNext = set.value( QStringLiteral("Playback/AutoPlayNext"), false ).toBool();
+        ui->actionAutoPlayNext->setChecked( autoPlayNext );
+        if( autoPlayNext && ui->actionLoop && ui->actionLoop->isChecked() )
+        {
+            ui->actionLoop->setChecked( false );
+        }
+    }
     //If no clip loaded, import receipt is disabled
     ui->actionImportReceipt->setEnabled( false );
     ui->actionExportReceipt->setEnabled( false );
@@ -28072,6 +28126,7 @@ void MainWindow::on_actionZoomFit_triggered(bool on)
         ui->graphicsView->resetZoom();
         ui->graphicsView->setZoomEnabled( false );
         ui->actionZoomFit->setChecked( true );
+        ui->actionZoom100->setChecked( false );
         m_frameChanged = true;
     }
     m_zoomModeChanged = true;
@@ -28081,6 +28136,7 @@ void MainWindow::on_actionZoomFit_triggered(bool on)
 void MainWindow::on_actionZoom100_triggered()
 {
     ui->actionZoomFit->setChecked( false );
+    ui->actionZoom100->setChecked( true );
     GpuDisplayWindow::setSuspendedForZoom( true );
     if( !m_fileLoaded )
     {
@@ -28774,7 +28830,7 @@ void MainWindow::applyPlaybackQualityMode( int mode, bool persist, bool forceRef
     if ( ui->actionPlaybackQualityPhase3HQ )
         ui->actionPlaybackQualityPhase3HQ->setChecked( mode == 4 );
     if ( m_pRenderThread )
-        m_pRenderThread->setPhase3Mode( phase3ModeFor( pqMode ) );
+        m_pRenderThread->setPhase3Mode( effectivePhase3ModeForPlayback( pqMode ) );
     updatePhase3PlaybackQualityUi();
 
     /* Auto Target FPS is meaningful only when Auto mode is active — the
@@ -29351,6 +29407,19 @@ void MainWindow::presentedGpuPlaybackPipelineStatus( GpuPlaybackPipelineStatus &
  * unscaled no-readback texture route on the same clip. Clamp the request
  * to 1 here -- the single policy source -- instead of adding an eleventh
  * '== 1' gate. */
+Phase3Mode MainWindow::effectivePhase3ModeForPlayback( PlaybackQualityMode mode ) const
+{
+    const Phase3Mode explicitMode = phase3ModeFor( mode );
+    if( explicitMode != Phase3Mode::Disabled ) return explicitMode;
+    if( mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(
+            static_cast<int>( mode ),
+            playback_recon_requested_by_environment() ) )
+    {
+        return Phase3Mode::DecodeReconProcess;
+    }
+    return Phase3Mode::Disabled;
+}
+
 bool MainWindow::gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const
 {
     /* Not eligible until initLib() has finished -- m_pProcessingObject and the rest of
@@ -29374,7 +29443,7 @@ bool MainWindow::gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const
             scopeDisplayVisible, ui->actionShowVectorScope->isChecked() );
 
     const Phase3Mode requestedPhase3Mode =
-        phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) );
+        effectivePhase3ModeForPlayback( playbackQualityModeFromInt( m_playbackQualityMode ) );
 
     // The pure decision table (also unit-tested standalone in
     // MainWindowGpuPreviewPolicy.h) re-asserts libraryReady=true; every input past
@@ -29827,7 +29896,7 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
     policyState.playbackScaleFactorActive = policyRequestedScale;
 
     const Phase3Mode requestedPhase3Mode =
-        phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) );
+        effectivePhase3ModeForPlayback( playbackQualityModeFromInt( m_playbackQualityMode ) );
     const bool routeEligibleWithoutScopesOrEffects =
         mainWindowGpuPlaybackReconTextureRouteEligibleAtScaleOne(
             /*libraryReady*/ true,
@@ -30131,7 +30200,7 @@ bool MainWindow::gpuTextureNoReadbackInfrastructureEligible( void ) const
         return false;
     }
     const Phase3Mode requestedPhase3Mode =
-        phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) );
+        effectivePhase3ModeForPlayback( playbackQualityModeFromInt( m_playbackQualityMode ) );
     const bool routeEligibleWithoutScopesOrEffects =
         mainWindowGpuPlaybackReconTextureRouteEligibleAtScaleOne(
             /*libraryReady*/ true,
@@ -30733,6 +30802,40 @@ void MainWindow::on_actionSaveAsSession_triggered()
     m_lastSessionFileName = fileName;
 
     saveSession( fileName );
+}
+
+bool MainWindow::hasNextVisibleClipInSession( void ) const
+{
+    if( !m_fileLoaded || !m_pProxyModel || !m_pModel || !ui->listViewSession ) return false;
+    const int currentRow = m_pProxyModel->mapFromSource( m_pModel->index( SESSION_ACTIVE_CLIP_ROW, 0, QModelIndex() ) ).row();
+    if( currentRow < 0 || ( currentRow + 1 ) >= SESSION_CLIP_COUNT ) return false;
+    for( int i = currentRow + 1; i < SESSION_CLIP_COUNT; ++i )
+    {
+        if( !ui->listViewSession->isRowHidden( i ) ) return true;
+    }
+    return false;
+}
+
+void MainWindow::on_actionAutoPlayNext_triggered( bool checked )
+{
+    {
+        auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+        set.setValue( QStringLiteral("Playback/AutoPlayNext"), checked );
+    }
+    if( checked && ui->actionLoop && ui->actionLoop->isChecked() )
+    {
+        ui->actionLoop->setChecked( false );
+    }
+}
+
+void MainWindow::on_actionLoop_toggled( bool checked )
+{
+    if( checked && ui->actionAutoPlayNext && ui->actionAutoPlayNext->isChecked() )
+    {
+        ui->actionAutoPlayNext->setChecked( false );
+        auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+        set.setValue( QStringLiteral("Playback/AutoPlayNext"), false );
+    }
 }
 
 //Jump to next clip

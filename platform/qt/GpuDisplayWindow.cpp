@@ -23,6 +23,7 @@
 #include "../../src/mlv_include.h"
 
 #include <QAbstractEventDispatcher>
+#include <QOpenGLPixelTransferOptions>
 #include <QGraphicsView>
 #include <QWidget>
 #include <QGridLayout>
@@ -1374,7 +1375,10 @@ void GpuDisplayWindow::setPresentedImage(const QImage &image,
     const QSize previousImageSize = m_pendingImage.size();
     const QSize previousTextureSize(m_pendingTextureWidth,
                                     m_pendingTextureHeight);
-    m_pendingImage = image.format() == QImage::Format_RGBA8888
+    const bool canDirectRgbUpload =
+        image.format() == QImage::Format_RGB888
+        && image.bytesPerLine() == image.width() * 3;
+    m_pendingImage = ( image.format() == QImage::Format_RGBA8888 || canDirectRgbUpload )
         ? image.copy()
         : image.convertToFormat(QImage::Format_RGBA8888);
     const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;
@@ -2932,20 +2936,30 @@ void GpuDisplayWindow::updateTextureIfNeeded()
     {
         destroyTexture();
     }
+    const bool directRgb =
+        m_pendingImage.format() == QImage::Format_RGB888
+        && m_pendingImage.bytesPerLine() == m_pendingImage.width() * 3;
     const QImage uploadImage =
-        m_pendingImage.format() == QImage::Format_RGBA8888
+        ( m_pendingImage.format() == QImage::Format_RGBA8888 || directRgb )
             ? m_pendingImage
             : m_pendingImage.convertToFormat(QImage::Format_RGBA8888);
+    const QOpenGLTexture::TextureFormat targetTexFormat = directRgb
+        ? QOpenGLTexture::RGB8_UNorm
+        : QOpenGLTexture::RGBA8_UNorm;
+    const QOpenGLTexture::PixelFormat targetPixelFormat = directRgb
+        ? QOpenGLTexture::RGB
+        : QOpenGLTexture::RGBA;
     if ( !m_texture
       || m_texture->width() != uploadImage.width()
-      || m_texture->height() != uploadImage.height() )
+      || m_texture->height() != uploadImage.height()
+      || m_texture->format() != targetTexFormat )
     {
         destroyTexture();
         m_texture = new QOpenGLTexture(QOpenGLTexture::Target2D);
-        m_texture->setFormat(QOpenGLTexture::RGBA8_UNorm);
+        m_texture->setFormat(targetTexFormat);
         m_texture->setSize(uploadImage.width(), uploadImage.height());
         m_texture->setMipLevels(1);
-        m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8);
+        m_texture->allocateStorage(targetPixelFormat, QOpenGLTexture::UInt8);
         m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
         m_texture->setMinMagFilters(QOpenGLTexture::Linear, QOpenGLTexture::Linear);
     }
@@ -2954,9 +2968,21 @@ void GpuDisplayWindow::updateTextureIfNeeded()
         m_pendingDisplayWidth = pendingDisplaySize.width();
         m_pendingDisplayHeight = pendingDisplaySize.height();
     }
-    m_texture->setData(QOpenGLTexture::RGBA,
-                       QOpenGLTexture::UInt8,
-                       uploadImage.constBits());
+    if ( directRgb )
+    {
+        QOpenGLPixelTransferOptions uploadOpts;
+        uploadOpts.setAlignment(1);
+        m_texture->setData(QOpenGLTexture::RGB,
+                           QOpenGLTexture::UInt8,
+                           uploadImage.constBits(),
+                           &uploadOpts);
+    }
+    else
+    {
+        m_texture->setData(QOpenGLTexture::RGBA,
+                           QOpenGLTexture::UInt8,
+                           uploadImage.constBits());
+    }
     m_pendingTextureFromGpuRecon = false;
     m_gpuReconSourceTextureCurrent = false;
     m_textureFromGpuRecon = false;

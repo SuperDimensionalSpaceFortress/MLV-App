@@ -479,6 +479,8 @@ private slots:
     void on_actionUseDefaultReceipt_triggered(bool checked);
     void on_actionNext_Clip_triggered();
     void on_actionPrevious_Clip_triggered();
+    void on_actionAutoPlayNext_triggered( bool checked );
+    void on_actionLoop_toggled( bool checked );
     void on_actionSelectAllClips_triggered();
     void on_actionDeleteSelectedClips_triggered();
     void on_actionHelp_triggered();
@@ -2532,6 +2534,8 @@ private:
     int  gpuReducedReconHonouredSessionScale( void ) const;
     int  playbackScaleFactorPolicyDecision( void ) const;
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
+    bool hasNextVisibleClipInSession( void ) const;
+    Phase3Mode effectivePhase3ModeForPlayback( PlaybackQualityMode mode ) const;
     bool scopeDisplayConsumesPresentedPixels( bool editAreaVisible ) const;
     void applyPlaybackScopesMode( PlaybackScopesMode mode, bool persist );
     void setEditPanelVisibleProgrammatically( bool visible );

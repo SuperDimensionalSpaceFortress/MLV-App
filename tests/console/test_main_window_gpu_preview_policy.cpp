@@ -1072,3 +1072,20 @@ TEST(MainWindowGpuPreviewPolicy, MainWindowWiringIsLockFreeGenerationSafeAccessi
     ASSERT_TRUE(indicatorFn.contains(QStringLiteral("m_pPlaybackSlowSignButton")));
     ASSERT_TRUE(indicatorFn.contains(QStringLiteral("m_pPlaybackSlowSignAction->setVisible(")));
 }
+
+TEST(MainWindowGpuPreviewPolicy, CudaPlaybackAutoEnablesDecodeReconProcessForDefaultQualityModes)
+{
+    // HighQuality (1) and Auto (2) auto-arm DecodeReconProcess when CUDA recon is active,
+    // so GPU Tex NR works out of the box without requiring Phase3 experimental flags.
+    ASSERT_TRUE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(1, true));
+    ASSERT_TRUE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(2, true));
+    ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(0, true));
+    ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(1, false));
+    ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(2, false));
+
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_FALSE(mw.contains(QStringLiteral("phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) )")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("effectivePhase3ModeForPlayback( playbackQualityModeFromInt( m_playbackQualityMode ) )")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("QToolButton:checked")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("actionAutoPlayNext")));
+}

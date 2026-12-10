@@ -338,6 +338,17 @@ inline bool mainWindowGpuPlaybackReconTextureRouteEligibleAtScaleOne(
     return true;
 }
 
+inline bool mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(
+    int playbackQualityModeInt,
+    bool reconRequestedByEnvironment)
+{
+    if (!reconRequestedByEnvironment) return false;
+    // PlaybackQualityMode::HighQuality == 1, PlaybackQualityMode::Auto == 2:
+    // default interactive CUDA playback should auto-arm DecodeReconProcess so
+    // GPU Tex NR works out of the box without requiring hidden Phase 3 flags.
+    return playbackQualityModeInt == 1 || playbackQualityModeInt == 2;
+}
+
 inline bool mainWindowUsesGpuImagePresentation(
     const MainWindowGpuPreviewPolicyState &state)
 {
