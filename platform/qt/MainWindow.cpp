@@ -21053,12 +21053,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
 
     if( lookAssistShouldScanRepresentativeFrame( stats ) && totalFrames > 5 )
     {
-        const double samplePcts[6] = { 0.10, 0.25, 0.45, 0.65, 0.80, 0.92 };
+        const double samplePcts[9] = { 0.08, 0.18, 0.30, 0.42, 0.54, 0.66, 0.78, 0.88, 0.95 };
         QVector<LookAssistFrameCandidate> candidates;
-        candidates.reserve( 6 );
+        candidates.reserve( 9 );
         QByteArray probeThumb;
         probeThumb.resize( width * height * 3 );
-        for( int i = 0; i < 6; ++i )
+        for( int i = 0; i < 9; ++i )
         {
             int candFrame = qBound( 0, static_cast<int>( qRound( samplePcts[i] * ( totalFrames - 1 ) ) ), totalFrames - 1 );
             {
@@ -21082,7 +21082,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 height );
             if( candStats.median > 0.0 )
             {
-                candidates.append( { candFrame, candStats.median, candStats.p95, candStats.clipHigh } );
+                candidates.append( { candFrame,
+                                     candStats.median,
+                                     candStats.p95,
+                                     candStats.clipHigh,
+                                     candStats.dynamicRange,
+                                     lookAssistIsFlatFloorRawThumbnail( candStats ) } );
             }
         }
         const int chosenFrame = lookAssistSelectRepresentativeFrame( analysisFrame, stats, candidates );

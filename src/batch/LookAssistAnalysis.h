@@ -1363,6 +1363,8 @@ struct LookAssistFrameCandidate
     double median = 0.0;
     double p95 = 0.0;
     double clipHigh = 0.0;
+    double dynamicRange = 0.0;
+    bool flatFloor = false;
 };
 
 bool lookAssistShouldScanRepresentativeFrame( const LookAssistStats &currentStats );

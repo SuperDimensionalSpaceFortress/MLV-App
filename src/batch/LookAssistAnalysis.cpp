@@ -5457,38 +5457,51 @@ int lookAssistSelectRepresentativeFrame( int currentFrame,
     {
         return currentFrame;
     }
+    auto brightnessScore = []( double median, double p95, double dynamicRange, bool flatFloor ) -> double
+    {
+        // Flat-floor Dual-ISO thumbnails sit around median=32 with tiny dynamicRange (<=24);
+        // rank real tonal signal (dynamicRange + p95) above a flat floor.
+        return ( flatFloor ? 0.0 : median ) + 0.45 * p95 + 1.25 * dynamicRange;
+    };
     QVector<LookAssistFrameCandidate> eligible;
     eligible.reserve( candidates.size() );
     for( const LookAssistFrameCandidate &c : candidates )
     {
         if( c.frame < 0 ) continue;
-        // Exclude frames that are too dark or blown out / over-clipped.
+        // Exclude flat-floor Dual-ISO dark frames, linear dark frames, and blown-out frames.
+        if( c.flatFloor ) continue;
         if( c.median < 18.0 || c.p95 < 24.0 ) continue;
         if( c.clipHigh > 0.08 || c.p95 > 235.0 ) continue;
         eligible.append( c );
     }
     if( eligible.isEmpty() )
     {
-        // If no candidate passed the strict floor, pick the brightest non-blown-out frame
-        // above currentStats.median so we still escape a pitch-black frame 0 if possible.
+        // All candidates were either flat-floor or dim: pick the non-blown-out frame with the
+        // strongest real tonal detail / brightness above the current frame.
         int bestFrame = currentFrame;
-        double bestMedian = currentStats.median;
+        double bestScore = brightnessScore( currentStats.median,
+                                            currentStats.p95,
+                                            currentStats.dynamicRange,
+                                            lookAssistIsFlatFloorRawThumbnail( currentStats ) );
         for( const LookAssistFrameCandidate &c : candidates )
         {
             if( c.frame < 0 ) continue;
             if( c.clipHigh > 0.08 || c.p95 > 235.0 ) continue;
-            if( c.median > bestMedian + 2.0 )
+            const double score = brightnessScore( c.median, c.p95, c.dynamicRange, c.flatFloor );
+            if( score > bestScore + 2.0 )
             {
-                bestMedian = c.median;
+                bestScore = score;
                 bestFrame = c.frame;
             }
         }
         return bestFrame;
     }
     std::sort( eligible.begin(), eligible.end(),
-               []( const LookAssistFrameCandidate &a, const LookAssistFrameCandidate &b )
+               [&]( const LookAssistFrameCandidate &a, const LookAssistFrameCandidate &b )
                {
-                   if( a.median != b.median ) return a.median < b.median;
+                   const double sa = brightnessScore( a.median, a.p95, a.dynamicRange, false );
+                   const double sb = brightnessScore( b.median, b.p95, b.dynamicRange, false );
+                   if( sa != sb ) return sa < sb;
                    return a.frame < b.frame;
                } );
     // Choose an upper-median representative frame (~60th percentile) of eligible lit sections

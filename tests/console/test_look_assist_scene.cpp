@@ -9690,17 +9690,33 @@ TEST(LookAssistScene, RepresentativeFrameSkipsDarkAndOverexposedSections)
     wellLitCurrent.p95 = 140.0;
     ASSERT_FALSE( lookAssistShouldScanRepresentativeFrame( wellLitCurrent ) );
 
-    // Exclude dark (<18) and blown-out (clipHigh > 0.08 or p95 > 235) candidates,
-    // then pick the upper-median (~60th percentile) representative frame.
+    // Exclude dark (<18), flat-floor Dual-ISO dark frames (median=32, dynamicRange=5),
+    // and blown-out (clipHigh > 0.08 or p95 > 235) candidates, then pick the representative frame.
     const QVector<LookAssistFrameCandidate> candidates = {
-        { 10, 5.0, 11.0, 0.0 },     // too dark -> excluded
-        { 30, 120.0, 248.0, 0.14 }, // too bright/clipped -> excluded
-        { 50, 32.0, 90.0, 0.002 },  // eligible #0
-        { 70, 48.0, 125.0, 0.004 }, // eligible #1
-        { 90, 62.0, 155.0, 0.008 }, // eligible #2
+        { 10, 5.0, 11.0, 0.0, 6.0, false },     // too dark -> excluded
+        { 20, 32.0, 36.0, 0.0, 4.0, true },     // flat-floor Dual-ISO dark -> excluded!
+        { 30, 120.0, 248.0, 0.14, 180.0, false }, // too bright/clipped -> excluded
+        { 50, 32.0, 90.0, 0.002, 70.0, false },  // eligible #0
+        { 70, 48.0, 125.0, 0.004, 105.0, false }, // eligible #1
+        { 90, 62.0, 155.0, 0.008, 130.0, false }, // eligible #2
     };
     const int picked = lookAssistSelectRepresentativeFrame( 0, darkCurrent, candidates );
     ASSERT_EQ( 70, picked );
+
+    // Dual-ISO flat-floor current frame (median=32, p05=30, p95=36, dynamicRange=6) MUST
+    // skip other flat-floor frames and jump to a brighter frame with real dynamic range!
+    LookAssistStats flatFloorCurrent;
+    flatFloorCurrent.median = 32.0;
+    flatFloorCurrent.p05 = 30.0;
+    flatFloorCurrent.p95 = 36.0;
+    flatFloorCurrent.dynamicRange = 6.0;
+    ASSERT_TRUE( lookAssistShouldScanRepresentativeFrame( flatFloorCurrent ) );
+    const QVector<LookAssistFrameCandidate> dualIsoCands = {
+        { 100, 32.0, 36.0, 0.0, 5.0, true },     // another flat-floor dark frame
+        { 500, 34.0, 82.0, 0.002, 50.0, false }, // brighter section with real tonal range
+        { 900, 32.0, 37.0, 0.0, 6.0, true },     // another flat-floor dark frame
+    };
+    ASSERT_EQ( 500, lookAssistSelectRepresentativeFrame( 0, flatFloorCurrent, dualIsoCands ) );
 
     // Well-lit current frame returns immediately without switching.
     ASSERT_EQ( 0, lookAssistSelectRepresentativeFrame( 0, wellLitCurrent, candidates ) );
