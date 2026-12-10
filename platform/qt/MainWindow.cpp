@@ -21064,6 +21064,73 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 width,
                 height );
 
+    if( lookAssistShouldScanRepresentativeFrame( stats ) && totalFrames > 5 )
+    {
+        const double samplePcts[6] = { 0.10, 0.25, 0.45, 0.65, 0.80, 0.92 };
+        QVector<LookAssistFrameCandidate> candidates;
+        candidates.reserve( 6 );
+        QByteArray probeThumb;
+        probeThumb.resize( width * height * 3 );
+        for( int i = 0; i < 6; ++i )
+        {
+            int candFrame = qBound( 0, static_cast<int>( qRound( samplePcts[i] * ( totalFrames - 1 ) ) ), totalFrames - 1 );
+            {
+                const int64_t src = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( candFrame ) );
+                if( src >= 0 ) candFrame = static_cast<int>( src );
+            }
+            if( candFrame == analysisFrame ) continue;
+            {
+                const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.rawThumbMs );
+                m_lookAssistPump.call( [&]()
+                {
+                    get_area_average_downscale_raw_thumnail( m_pMlvObject,
+                                                             candFrame,
+                                                             downscaleFactor,
+                                                             reinterpret_cast<unsigned char *>( probeThumb.data() ) );
+                } );
+            }
+            const LookAssistStats candStats = analyzeLookAssistThumbnail(
+                reinterpret_cast<const unsigned char *>( probeThumb.constData() ),
+                width,
+                height );
+            if( candStats.median > 0.0 )
+            {
+                candidates.append( { candFrame, candStats.median, candStats.p95, candStats.clipHigh } );
+            }
+        }
+        const int chosenFrame = lookAssistSelectRepresentativeFrame( analysisFrame, stats, candidates );
+        if( chosenFrame != analysisFrame && chosenFrame >= 0 && chosenFrame < totalFrames )
+        {
+            {
+                const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.rawThumbMs );
+                m_lookAssistPump.call( [&]()
+                {
+                    get_area_average_downscale_raw_thumnail( m_pMlvObject,
+                                                             chosenFrame,
+                                                             downscaleFactor,
+                                                             reinterpret_cast<unsigned char *>( thumbnail.data() ) );
+                } );
+            }
+            const LookAssistStats chosenStats = analyzeLookAssistThumbnail(
+                reinterpret_cast<const unsigned char *>( thumbnail.constData() ),
+                width,
+                height );
+            if( chosenStats.median > 0.0 )
+            {
+                logInteractionEvent(
+                    QStringLiteral("look_assist.apply.representative_frame"),
+                    QStringLiteral("original=%1 chosen=%2 orig_median=%3 chosen_median=%4")
+                        .arg( analysisFrame )
+                        .arg( chosenFrame )
+                        .arg( stats.median, 0, 'f', 1 )
+                        .arg( chosenStats.median, 0, 'f', 1 ) );
+                analysisFrame = chosenFrame;
+                m_lastLookAssistAnalysisFrame = chosenFrame;
+                stats = chosenStats;
+            }
+        }
+    }
+
     if( stats.median <= 0.0 )
     {
         logInteractionEvent(

@@ -5442,6 +5442,61 @@ LookAssistPostSafetyOutcome lookAssistResolvePostSafety(
     return outcome;
 }
 
+bool lookAssistShouldScanRepresentativeFrame( const LookAssistStats &currentStats )
+{
+    return lookAssistIsFlatFloorRawThumbnail( currentStats )
+        || currentStats.median < 18.0
+        || currentStats.p95 < 24.0;
+}
+
+int lookAssistSelectRepresentativeFrame( int currentFrame,
+                                         const LookAssistStats &currentStats,
+                                         const QVector<LookAssistFrameCandidate> &candidates )
+{
+    if( !lookAssistShouldScanRepresentativeFrame( currentStats ) )
+    {
+        return currentFrame;
+    }
+    QVector<LookAssistFrameCandidate> eligible;
+    eligible.reserve( candidates.size() );
+    for( const LookAssistFrameCandidate &c : candidates )
+    {
+        if( c.frame < 0 ) continue;
+        // Exclude frames that are too dark or blown out / over-clipped.
+        if( c.median < 18.0 || c.p95 < 24.0 ) continue;
+        if( c.clipHigh > 0.08 || c.p95 > 235.0 ) continue;
+        eligible.append( c );
+    }
+    if( eligible.isEmpty() )
+    {
+        // If no candidate passed the strict floor, pick the brightest non-blown-out frame
+        // above currentStats.median so we still escape a pitch-black frame 0 if possible.
+        int bestFrame = currentFrame;
+        double bestMedian = currentStats.median;
+        for( const LookAssistFrameCandidate &c : candidates )
+        {
+            if( c.frame < 0 ) continue;
+            if( c.clipHigh > 0.08 || c.p95 > 235.0 ) continue;
+            if( c.median > bestMedian + 2.0 )
+            {
+                bestMedian = c.median;
+                bestFrame = c.frame;
+            }
+        }
+        return bestFrame;
+    }
+    std::sort( eligible.begin(), eligible.end(),
+               []( const LookAssistFrameCandidate &a, const LookAssistFrameCandidate &b )
+               {
+                   if( a.median != b.median ) return a.median < b.median;
+                   return a.frame < b.frame;
+               } );
+    // Choose an upper-median representative frame (~60th percentile) of eligible lit sections
+    // so we avoid both dark fade-ins and brief bright specular spikes.
+    const int pickIndex = qBound( 0, ( eligible.size() * 3 ) / 5, eligible.size() - 1 );
+    return eligible[pickIndex].frame;
+}
+
 LookAssistSafetyAction lookAssistSafetyAction( const QString &warning,
                                                double greenArtifactRatio,
                                                double greenArtifactMeanAxis,

@@ -9677,3 +9677,31 @@ TEST(LookAssistScene, DarkAtZeroEvIndoorTungstenAndResidualAmberRefinement)
         }
     }
 }
+
+TEST(LookAssistScene, RepresentativeFrameSkipsDarkAndOverexposedSections)
+{
+    LookAssistStats darkCurrent;
+    darkCurrent.median = 6.0;
+    darkCurrent.p95 = 12.0;
+    ASSERT_TRUE( lookAssistShouldScanRepresentativeFrame( darkCurrent ) );
+
+    LookAssistStats wellLitCurrent;
+    wellLitCurrent.median = 52.0;
+    wellLitCurrent.p95 = 140.0;
+    ASSERT_FALSE( lookAssistShouldScanRepresentativeFrame( wellLitCurrent ) );
+
+    // Exclude dark (<18) and blown-out (clipHigh > 0.08 or p95 > 235) candidates,
+    // then pick the upper-median (~60th percentile) representative frame.
+    const QVector<LookAssistFrameCandidate> candidates = {
+        { 10, 5.0, 11.0, 0.0 },     // too dark -> excluded
+        { 30, 120.0, 248.0, 0.14 }, // too bright/clipped -> excluded
+        { 50, 32.0, 90.0, 0.002 },  // eligible #0
+        { 70, 48.0, 125.0, 0.004 }, // eligible #1
+        { 90, 62.0, 155.0, 0.008 }, // eligible #2
+    };
+    const int picked = lookAssistSelectRepresentativeFrame( 0, darkCurrent, candidates );
+    ASSERT_EQ( 70, picked );
+
+    // Well-lit current frame returns immediately without switching.
+    ASSERT_EQ( 0, lookAssistSelectRepresentativeFrame( 0, wellLitCurrent, candidates ) );
+}
