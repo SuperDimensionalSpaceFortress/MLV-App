@@ -1075,11 +1075,12 @@ TEST(MainWindowGpuPreviewPolicy, MainWindowWiringIsLockFreeGenerationSafeAccessi
 
 TEST(MainWindowGpuPreviewPolicy, CudaPlaybackAutoEnablesDecodeReconProcessForDefaultQualityModes)
 {
-    // HighQuality (1) and Auto (2) auto-arm DecodeReconProcess when CUDA recon is active,
-    // so GPU Tex NR works out of the box without requiring Phase3 experimental flags.
+    // Fast (0), HighQuality (1), and Auto (2) all auto-arm DecodeReconProcess when CUDA recon
+    // is active, so GPU Tex NR works across every user-facing mode without GPU RB fallback.
+    ASSERT_TRUE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(0, true));
     ASSERT_TRUE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(1, true));
     ASSERT_TRUE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(2, true));
-    ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(0, true));
+    ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(0, false));
     ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(1, false));
     ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(2, false));
 

@@ -343,10 +343,10 @@ inline bool mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(
     bool reconRequestedByEnvironment)
 {
     if (!reconRequestedByEnvironment) return false;
-    // PlaybackQualityMode::HighQuality == 1, PlaybackQualityMode::Auto == 2:
-    // default interactive CUDA playback should auto-arm DecodeReconProcess so
-    // GPU Tex NR works out of the box without requiring hidden Phase 3 flags.
-    return playbackQualityModeInt == 1 || playbackQualityModeInt == 2;
+    // PlaybackQualityMode::Fast == 0, HighQuality == 1, Auto == 2:
+    // all user-facing modes auto-arm DecodeReconProcess when CUDA recon is active
+    // so none of them ever fall back to slow GPU RB readback.
+    return playbackQualityModeInt >= 0 && playbackQualityModeInt <= 2;
 }
 
 inline bool mainWindowUsesGpuImagePresentation(
