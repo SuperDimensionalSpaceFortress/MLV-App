@@ -98,6 +98,10 @@ void applyCudaPlaybackProfilingEnvironment(bool enabled);
 /*! PLAYBACK-BACKEND-SETTING-UI-1: the user's Playback Backend setting (CUDA). Only the backend rows of the
  * preset above (never its quality / scale / spin pins), with the same *_GUI_MANAGED semantics. */
 void applyCudaPlaybackBackendEnvironment(bool enabled);
+/*! Hybrid CPU-decode + OpenGL display shader backend (non-NVIDIA / OpenGL 3.3+ GPUs). Sets only
+ *  MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT and MLVAPP_EXPERIMENTAL_GPU_PROCESSING with *_GUI_MANAGED markers,
+ *  clearing any inherited GUI-managed CUDA recon / AMaZE flags. */
+void applyOpenGlPlaybackBackendEnvironment(bool enabled);
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r2: the MLVAPP_GPU_PLAYBACK_RECON_BACKEND value both functions above pin, and the
  * name the startup probe creates (adversary A1 / key3 H6 on d1312e56: they must name the same backend). */
 constexpr const char *kCudaPlaybackReconBackendName = "cuda";

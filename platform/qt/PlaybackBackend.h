@@ -26,6 +26,10 @@ void profilingPresetChanged( bool presetOn );
 const Decision &sessionDecision();
 const Probe &sessionProbe();
 
+/*! \brief Called on the GUI thread if an active hybrid OpenGL display window fails closed back to the CPU QGraphicsView
+ *  (e.g. Qt could not create a valid hardware OpenGL 3.3+ context). Updates the session decision and label to reflect CPU fallback. */
+void noteOpenGlDisplayFallbackToCpu( const QString &reason );
+
 /*! \brief r10 (sol S3 on da7f8727): how long the window's thread waits for the CUDA probe, which runs on its own thread. A probe
  *  that has not answered by then (a driver stuck in initialisation) reads Unavailable, "probe timed out", for the rest of the
  *  session, and the start goes on with CPU; nothing probes CUDA from the window's thread again in this session. 10 s: five
@@ -51,6 +55,8 @@ void setBeforeDetachForTesting( void ( *hook )( void ) );
 /*! \brief Tests only (r22, adversary a60c26df:A6): run by profilingPresetChanged once the loader's two pins hold their final
  *  value for this change (nullptr clears it), so a test reads the pins and the session label a render worker would see then. */
 void setAfterPresetPinsForTesting( void ( *hook )( void ) );
+/*! \brief Tests only: replaces the start-time hardware OpenGL adapter check (nullptr restores GpuCardIdentity::probeHardwareDisplayAdapter). */
+void setOpenGlProbeForTesting( Probe::OpenGl ( *probe )( QString *reason ) );
 
 } // namespace playback_backend
 

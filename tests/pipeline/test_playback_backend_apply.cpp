@@ -140,11 +140,19 @@ struct Scope
         }
         llrpSetGpuCudaSuppressed(0);
         llrpResetGpuExportBackendForTesting();
+        // Default to deterministic "no hardware OpenGL GPU" inside Scope so existing CUDA-miss -> CPU
+        // tests behave identically across dev hosts (with GPUs) and headless CI; OpenGL tests explicitly
+        // override this probe to test Auto -> OpenGL and OpenGL -> CPU paths.
+        playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+            if (reason) *reason = QString::fromLatin1(playback_backend::kReasonNoHardwareOpenGl);
+            return playback_backend::Probe::OpenGl::Unavailable;
+        });
         dir = QDir::tempPath() + QStringLiteral("/mlvapp-playback-backend-apply-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         automation_settings::isolate(dir);
     }
     ~Scope()
     {
+        playback_backend::setOpenGlProbeForTesting(nullptr);
         automation_settings::releaseForTest();
         QDir(dir).removeRecursively();
         llrpInstallFakeGpuPlaybackReconBackendForTesting(0);
@@ -3053,4 +3061,183 @@ TEST(PlaybackBackendApply, ACompleteCardReadWithNoNvidiaCardClearsTheStoredSafeS
         ASSERT_EQ(complete ? 0 : 1, llrpGpuCudaSuppressed());
         ASSERT_EQ(!complete, GpuDeviceLossBreaker::startedSafe());
     }
+}
+
+TEST(PlaybackBackendApply, OpenGlSettingAppliesOnlyGlDisplayFlagsMakesNoCudaCallAndSurvivesPresetToggle)
+{
+    Scope scope;
+    struct OpenGlProbeGuard
+    {
+        ~OpenGlProbeGuard() { playback_backend::setOpenGlProbeForTesting(nullptr); }
+    } guard;
+
+    playback_backend::writeSetting(playback_backend::Backend::OpenGl);
+    setAllBackendRowsMarked();   // inherited GUI-marked CUDA rows must be stripped
+    playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+        if (reason) reason->clear();
+        return playback_backend::Probe::OpenGl::Usable;
+    });
+    playback_backend::applyAtStartup(false, false);
+
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());   // zero CUDA calls
+    ASSERT_TRUE(playback_backend::sessionDecision().managed);
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::OpenGl),
+              static_cast<int>(playback_backend::sessionDecision().effective));
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL"), labelNow());
+    // Only the two OpenGL display-shader rows are set; every CUDA-only row is cleared
+    ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT").toStdString());
+    ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT_GUI_MANAGED").toStdString());
+    ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GPU_PROCESSING").toStdString());
+    ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GPU_PROCESSING_GUI_MANAGED").toStdString());
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON"));
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON_BACKEND"));
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT"));
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER"));
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT"));
+
+    // Turning Performance Profiling preset ON then OFF restores OpenGL cleanly
+    playback_backend::profilingPresetChanged(true);
+    playback_backend::profilingPresetChanged(false);
+    ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT").toStdString());
+    ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GPU_PROCESSING").toStdString());
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON"));
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL"), labelNow());
+}
+
+TEST(PlaybackBackendApply, OpenGlSettingFailsClosedToCpuWhenHardwareGlUnavailableOrSuppressed)
+{
+    Scope scope;
+    struct OpenGlProbeGuard
+    {
+        ~OpenGlProbeGuard() { playback_backend::setOpenGlProbeForTesting(nullptr); }
+    } guard;
+
+    playback_backend::writeSetting(playback_backend::Backend::OpenGl);
+    setAllBackendRowsMarked();
+    playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+        if (reason) *reason = QString::fromLatin1(playback_backend::kReasonNoHardwareOpenGl);
+        return playback_backend::Probe::OpenGl::Unavailable;
+    });
+    playback_backend::applyAtStartup(false, false);
+    assertBackendRows(false);
+    ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::Cpu),
+              static_cast<int>(playback_backend::sessionDecision().effective));
+    ASSERT_TRUE(playback_backend::sessionDecision().fellBack);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL unavailable: no hardware OpenGL GPU)"), labelNow());
+
+    // GPU safe start suppresses OpenGL too
+    setAllBackendRowsMarked();
+    llrpSetGpuCudaSuppressed(1);
+    playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+        if (reason) reason->clear();
+        return playback_backend::Probe::OpenGl::Usable;
+    });
+    playback_backend::applyAtStartup(false, false);
+    assertBackendRows(false);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL unavailable: GPU safe start)"), labelNow());
+}
+
+TEST(PlaybackBackendApply, AutoSelectsOpenGlWhenCudaIsUnavailableAndHardwareOpenGlIsUsable)
+{
+    // Non-NVIDIA laptop/desktop: Auto + CUDA DLL absent + hardware OpenGL GPU present -> OpenGL (Auto)
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        setAllBackendRowsMarked();
+        playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+            if (reason) reason->clear();
+            return playback_backend::Probe::OpenGl::Usable;
+        });
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+        ASSERT_TRUE(playback_backend::sessionDecision().managed);
+        ASSERT_EQ(static_cast<int>(playback_backend::Backend::OpenGl),
+                  static_cast<int>(playback_backend::sessionDecision().effective));
+        ASSERT_QSTR_EQ(QStringLiteral("OpenGL (Auto)"), labelNow());
+        ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT").toStdString());
+        ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GPU_PROCESSING").toStdString());
+        ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON"));
+        ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER"));
+        // Preset toggle ON -> OFF restores OpenGL (Auto)
+        playback_backend::profilingPresetChanged(true);
+        playback_backend::profilingPresetChanged(false);
+        ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT").toStdString());
+        ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GPU_PROCESSING").toStdString());
+        ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON"));
+        ASSERT_QSTR_EQ(QStringLiteral("OpenGL (Auto)"), labelNow());
+    }
+    // Zero regression on NVIDIA CUDA hosts: Auto + CUDA usable + hardware OpenGL usable -> CUDA (Auto)
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+            if (reason) reason->clear();
+            return playback_backend::Probe::OpenGl::Usable;
+        });
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(static_cast<int>(playback_backend::Backend::Cuda),
+                  static_cast<int>(playback_backend::sessionDecision().effective));
+        ASSERT_QSTR_EQ(QStringLiteral("CUDA (Auto)"), labelNow());
+        assertBackendRows(true);
+    }
+}
+
+TEST(PlaybackBackendApply, NoteOpenGlDisplayFallbackToCpuUpdatesSessionDecisionAndLabel)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+        if (reason) reason->clear();
+        return playback_backend::Probe::OpenGl::Usable;
+    });
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::OpenGl),
+              static_cast<int>(playback_backend::sessionDecision().effective));
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL (Auto)"), labelNow());
+
+    playback_backend::noteOpenGlDisplayFallbackToCpu(QStringLiteral("OpenGL context unavailable"));
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::Cpu),
+              static_cast<int>(playback_backend::sessionDecision().effective));
+    ASSERT_TRUE(playback_backend::sessionDecision().fellBack);
+    ASSERT_FALSE(playback_backend::sessionDecision().applyOpenGlBackendEnv);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: OpenGL context unavailable)"), labelNow());
+
+    // Calling again after already fallen back to CPU is a no-op.
+    playback_backend::noteOpenGlDisplayFallbackToCpu(QStringLiteral("ignored"));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: OpenGL context unavailable)"), labelNow());
+}
+
+TEST(PlaybackBackendApply, OpenGlFallbackRecordedWhileProfilingPresetIsOnPersistsAfterPresetTurnsOff)
+{
+    Scope scope;
+    playback_backend::writeSetting(playback_backend::Backend::Auto);
+    playback_backend::setOpenGlProbeForTesting([](QString *reason) {
+        if (reason) reason->clear();
+        return playback_backend::Probe::OpenGl::Usable;
+    });
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL (Auto)"), labelNow());
+
+    // Turn profiling preset ON mid-session, then OpenGL display fails closed while preset is active.
+    playback_backend::profilingPresetChanged(true);
+    playback_backend::noteOpenGlDisplayFallbackToCpu(QStringLiteral("software OpenGL renderer"));
+    ASSERT_TRUE(playback_backend::sessionProbe().opengl == playback_backend::Probe::OpenGl::Unavailable);
+
+    // Turning the profiling preset OFF must stay on CPU fallback and NEVER re-enable OpenGL.
+    playback_backend::profilingPresetChanged(false);
+    ASSERT_EQ(static_cast<int>(playback_backend::Backend::Cpu),
+              static_cast<int>(playback_backend::sessionDecision().effective));
+    ASSERT_FALSE(playback_backend::sessionDecision().applyOpenGlBackendEnv);
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT"));
+    ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GPU_PROCESSING"));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: software OpenGL renderer)"), labelNow());
+
+    // Re-enabling the profiling preset later (which reprobes CUDA) must preserve the earlier OpenGL failure state.
+    playback_backend::profilingPresetChanged(true);
+    ASSERT_TRUE(playback_backend::sessionProbe().opengl == playback_backend::Probe::OpenGl::Unavailable);
+    ASSERT_QSTR_EQ(QStringLiteral("software OpenGL renderer"), playback_backend::sessionProbe().openglReason);
+    playback_backend::profilingPresetChanged(false);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL: software OpenGL renderer)"), labelNow());
 }

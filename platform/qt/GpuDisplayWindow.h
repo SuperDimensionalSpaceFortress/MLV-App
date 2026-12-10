@@ -25,6 +25,7 @@
 #include <QImage>
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QPointer>
 #include <QSize>
 #include <QString>
 #include <QOpenGLFunctions>
@@ -40,6 +41,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 class QGraphicsView;
 struct GpuAmazeDebayerBackendTiming;
@@ -71,6 +73,22 @@ public:
     static bool presentImageIfActive(const QImage &image,
                                      const QSize &displaySize = QSize(),
                                      quint64 presentationSerial = 0);
+    /* Hybrid CPU-decode + OpenGL display shader (non-NVIDIA / OpenGL 3.3+ GPUs): upload a
+     * CPU-debayered 16-bit RGB frame and grade/scale it through the shared preview-processing
+     * GLSL display shader. Fails closed (returns false) on software OpenGL renderers, OpenGL
+     * < 3.3, shader compile failure, GPU suppression, or unsupported active stages. GUI-thread only. */
+    static bool presentRgb16IfActive(const uint16_t *imageData,
+                                     int width,
+                                     int height,
+                                     const GpuDisplayViewport::PresentationOptions &options,
+                                     const QSize &displaySize = QSize());
+    static bool supportsPreviewProcessingShaderIfActive(void);
+    static bool previewProcessingShaderRefusedIfActive(void);
+    static void setRequireHardwareGlIfActive(bool required);
+    /* Temporarily yield to the replaced QGraphicsView (GraphicsZoomView) while Zoom 100% /
+     * interactive pan-zoom is active, and resume the GL window when returning to Zoom Fit.
+     * GUI-thread only; no-op if no window is installed or it permanently failed closed. */
+    static void setSuspendedForZoom(bool suspended);
     static bool clearIfActive(void);
     static QString rendererDescription(void);
     static bool presentGpuPlaybackReconAmazePostWbTextureIfActive(
@@ -275,6 +293,11 @@ public:
     void setPresentedImage(const QImage &image,
                            const QSize &displaySize = QSize(),
                            quint64 presentationSerial = 0);
+    bool setPresentedRgb16(const uint16_t *imageData,
+                           int width,
+                           int height,
+                           const GpuDisplayViewport::PresentationOptions &options,
+                           const QSize &displaySize = QSize());
     void clearPresented(void);
     bool setPresentedGpuPlaybackReconAmazePostWbTexture(
         const uint16_t *rawInputBayer14,
@@ -303,11 +326,17 @@ public:
                                           QString *reason);
 
 protected:
+    void exposeEvent(QExposeEvent *event) override;
     void initializeGL() override;
     void paintGL() override;
     /* PLAYBACK-PRESENT-TAIL-TIMING-1: runs only in Qt's own paint cycle (swap path 1), never for a direct paintGL()
      * call; stamps the path-1 paint start for noteQtPaintSwap(). */
     void paintUnderGL() override;
+
+signals:
+    /* Emitted on the GUI thread when this window fails closed and restores the replaced QGraphicsView
+     * so MainWindow can update its backend status label and re-present any paused frame immediately. */
+    void cpuViewRestored(const QString &reason);
 
 private:
     friend class GuiSmokeTest; // Exercise real context-loss teardown/rebuild without requiring the OS to recreate the platform window.
@@ -413,6 +442,12 @@ private:
      * "already built" check and get bound as if still valid (GPU-TEXNR-S1-DARK-GREEN-1
      * round 2). */
     void cleanupGLResources(void);
+    bool shouldFailClosedToCpuView(void) const;
+    QString failClosedReason(void) const;
+    void scheduleFailClosedToCpuView(void);
+    void swapToReplacedView(void);
+    void swapToGlContainer(void);
+    void restoreReplacedView(void);
     /* LOOK-FULLSCREEN-PARITY-1: composites the cached look label over the frame just drawn. */
     void drawLookLabel(int fbw, int fbh);
     /* PLAYER-FULLSCREEN-CONTROL-BAR-1: draws the cached bar quad and the playhead; returns at once when hidden. */
@@ -457,8 +492,31 @@ private:
     bool m_gpuReconSourceTextureCurrent;
     bool m_pendingTextureFromGpuRecon;
     bool m_textureFromGpuRecon;
+    bool m_textureUsesPreviewProcessingShader = false;
     bool m_texturePresentationActive;
     bool m_textureDirty;
+    int m_glVersionMajor = 0;
+    int m_glVersionMinor = 0;
+    bool m_glInitialized = false;
+    bool m_isSoftwareRenderer = false;
+    bool m_isCoreProfile = false;
+    bool m_previewProcessingShaderRefused = false;
+    bool m_loggedPreviewProcessingRefusal = false;
+    bool m_requireHardwareGl = false;
+    bool m_programLinkFailed = false;
+    bool m_restoreScheduled = false;
+    bool m_restoredToCpuView = false;
+    bool m_suspendedForZoom = false;
+    QPointer<QGraphicsView> m_replacedView;
+    QPointer<QWidget> m_containerWidget;
+    QPointer<QWidget> m_hostWidget;
+    bool m_placedInGrid = false;
+    int m_gridRow = 0;
+    int m_gridCol = 0;
+    int m_gridRowSpan = 1;
+    int m_gridColSpan = 1;
+    bool m_placedInLayout = false;
+    std::vector<uint16_t> m_rgb16UploadScratch;
     quint64 m_pendingPresentationSerial;
     bool m_pendingPresentationSerialValid;
     quint64 m_presentedSerial;

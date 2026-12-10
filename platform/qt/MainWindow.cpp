@@ -5143,6 +5143,18 @@ struct MainWindow::PlaybackPrepThreadState
     }
 };
 
+static bool openGlHybridDisplaySessionActive()
+{
+    const playback_backend::Decision &d = playback_backend::sessionDecision();
+    return d.managed && d.effective == playback_backend::Backend::OpenGl;
+}
+
+static bool frameGrabHookActive()
+{
+    static const bool active = !qgetenv("MLVAPP_FRAME_GRAB_DIR").isEmpty();
+    return active;
+}
+
 MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const PlaybackPrepTask &task,
                                                                     PlaybackPrepThreadState *threadState )
 {
@@ -5255,6 +5267,23 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         result.preparedHeight = sourceHeight;
         result.task.readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_playback_recon_amaze_texture_present_prep_passthrough"),
+            true );
+        result.imageBuildMs = (mlv_stage_timing_now() - image_start) * 1000.0;
+        return result;
+    }
+
+    if( playback_backend::canSkipCpuPrepForOpenGlRgb16Display(
+            gpu16PreviewActive,
+            rgb16DisplaySource != nullptr,
+            gpuPreviewProcessingDisplayShaderRefusedStages( gpuPreviewProcessingConfig ).isEmpty(),
+            task.openGlRgb16ShaderEligible,
+            mainWindowHasScopeVisualization( task.requestContext.gpuPreviewPolicy ),
+            mlv_pipeline_capture_enabled() != 0 || task.frameGrabActive ) )
+    {
+        result.preparedWidth = sourceWidth;
+        result.preparedHeight = sourceHeight;
+        result.task.readyFrame.stageTimingTelemetry.insert(
+            QStringLiteral("gpu_rgb16_display_shader_prep_passthrough"),
             true );
         result.imageBuildMs = (mlv_stage_timing_now() - image_start) * 1000.0;
         return result;
@@ -5642,7 +5671,7 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
         displayImageOwnsData = true;
         underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
     }
-    else if( !useGpuImagePresentation )
+    else if( !useGpuImagePresentation || ( zebrasEnabled && !displayImage.isNull() ) )
     {
         underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
     }
@@ -7635,16 +7664,24 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     uint8_t underOver = result.underOver;
     // The viewport's RGB16 present runs the same display shader with this config;
     // with a refused stage active it must not (the prepared image, processed by the
-    // CPU subset reference that applies the stage, is presented instead).
+    // CPU subset reference that applies the stage, is presented instead). When S6
+    // pipeline capture or the CPU frame-grab hook is active on a hybrid OpenGL session,
+    // keep both prep and present on the CPU RGB8 path so captured frames stay consistent.
+    const bool hybridOpenGlActive = openGlHybridDisplaySessionActive();
+    const bool suppressHybridRgb16ForCapture =
+        hybridOpenGlActive && ( mlv_pipeline_capture_enabled() != 0 || task.frameGrabActive );
     if( !framePresentedByViewport && gpu16PreviewActive && rgb16DisplaySource
-     && presentDisplayShaderRefusedStages.isEmpty() )
+     && presentDisplayShaderRefusedStages.isEmpty()
+     && !suppressHybridRgb16ForCapture )
     {
         framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentRgb16( ui->graphicsView,
                                                                     m_pGraphicsItem,
                                                                     rgb16DisplaySource,
                                                                     sourceWidth,
                                                                     sourceHeight,
-                                                                    task.gpuPresentationOptions ) );
+                                                                    task.gpuPresentationOptions,
+                                                                    hybridOpenGlActive,
+                                                                    QSize( sceneWidth, sceneHeight ) ) );
     }
 
     prepRegionGpuMs = prepRegionElapsedMs( prepRegionGpuStartNs );
@@ -7711,6 +7748,70 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                                 result.preparedHeight,
                                                 result.preparedBytesPerLine );
             displayImageOwnsData = false;
+        }
+    }
+
+    // Hybrid CPU-decode + OpenGL display shader fail-closed fallback: if prep skipped CPU RGB16->RGB8
+    // grading expecting GpuDisplayWindow::presentRgb16IfActive to display it, and presentRgb16 refused
+    // (e.g. context loss, shader compile failure, or S/H blur upload failure), grade to RGB8 here so
+    // the frame still presents cleanly through the ordinary CPU path (preserving zebras when enabled).
+    bool fallbackZebrasApplied = false;
+    if( !framePresentedByViewport && displayImage.isNull() && gpu16PreviewActive && rgb16DisplaySource )
+    {
+        const size_t pixelCount = static_cast<size_t>( sourceWidth ) * static_cast<size_t>( sourceHeight );
+        std::vector<uint16_t> fallbackProcessed;
+        std::vector<uint8_t> fallbackRgb8( pixelCount * 3u );
+        if( playbackProcessingSubsetActive )
+        {
+            fallbackProcessed.resize( pixelCount * 3u );
+            gpuPreviewProcessingApplyCpuReference( task.gpuPresentationOptions.previewProcessing,
+                                                   rgb16DisplaySource,
+                                                   fallbackProcessed.data(),
+                                                   sourceWidth,
+                                                   sourceHeight );
+            convert_rgb16_to_rgb8( fallbackProcessed.data(),
+                                   fallbackRgb8.data(),
+                                   sourceWidth * sourceHeight );
+        }
+        else
+        {
+            convert_rgb16_to_rgb8( rgb16DisplaySource,
+                                   fallbackRgb8.data(),
+                                   sourceWidth * sourceHeight );
+        }
+        displayImage = playbackWrapRgb8Image( fallbackRgb8.data(),
+                                              sourceWidth,
+                                              sourceHeight,
+                                              sourceWidth * 3 ).copy();
+        displayImageOwnsData = true;
+        const bool fallbackTargetsCpuGraphicsView =
+            !GpuDisplayWindow::isActive() && !GpuDisplayViewport::isInstalledOn( ui->graphicsView );
+        if( fallbackTargetsCpuGraphicsView )
+        {
+            const double fallbackDpr = static_cast<double>( qMax( 1, devicePixelRatioMilli ) ) / 1000.0;
+            const QSize fallbackTarget = playback_backend::cpuFallbackDisplayTargetSize(
+                sourceWidth, sourceHeight, sceneWidth, sceneHeight,
+                zoomFitEnabled, fallbackDpr, task.stretchX, task.stretchY );
+            if( fallbackTarget.isValid() && fallbackTarget != displayImage.size() )
+            {
+                const Qt::TransformationMode fallbackMode =
+                    ( transformationMode == 1 ) ? Qt::SmoothTransformation : Qt::FastTransformation;
+                displayImage = displayImage.scaled( fallbackTarget, Qt::IgnoreAspectRatio, fallbackMode );
+            }
+        }
+        if( zebrasEnabled )
+        {
+            if( fallbackTargetsCpuGraphicsView
+             || GpuDisplayWindow::isActive()
+             || !( useGpuImagePresentation && useGpuShaderZebras ) )
+            {
+                underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
+                fallbackZebrasApplied = true;
+            }
+            else
+            {
+                underOver = scanZebrasRgb8( fallbackRgb8.data(), sourceWidth, sourceHeight );
+            }
         }
     }
 
@@ -7817,41 +7918,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     }
     prepRegionImageHashMs = prepRegionElapsedMs( prepRegionImageHashStartNs );
 
-    bool imagePresentedByViewport = false;
-    // CPU-S1-RECON-UNDER-LOOK-PACE-LEVER-1 (Part B): region_image split into its two calls.
-    double prepRegionImageViewportMs = 0.0;
-    double prepRegionImageFromImageMs = 0.0;
-    if( !framePresentedByViewport )
-    {
-        // Threaded through so GpuDisplayWindow can record which requestSerial it actually
-        // swapped in -- see GpuDisplayWindow::grabPresentedFramebufferIfActive.
-        GpuDisplayViewport::PresentationOptions presentationOptions = task.gpuPresentationOptions;
-        presentationOptions.presentationSerial = task.requestSerial;
-        const qint64 prepRegionImageViewportStartNs = prepRegionClock.nsecsElapsed();
-        imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,
-                                                                      m_pGraphicsItem,
-                                                                      displayImage,
-                                                                      presentationOptions ) );
-        prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );
-    }
-
-    if( !framePresentedByViewport && !imagePresentedByViewport )
-    {
-        if( useGpuImagePresentation && useGpuShaderZebras && zebrasEnabled )
-        {
-            if( !displayImageOwnsData )
-            {
-                displayImage = displayImage.copy();
-                displayImageOwnsData = true;
-            }
-            underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
-        }
-
+    auto captureS6DisplayImageIfRequested = [&]() {
         /* S6_displayImage capture: final RGB8 buffer just before
-         * QPixmap::fromImage. Inert when MLVAPP_PIPELINE_CAPTURE_DIR is
-         * unset. We only capture when fromImage actually fires (cache
-         * miss); the cachedPixmap path already has its source captured
-         * earlier in this same path. */
+         * QPixmap::fromImage (or hybrid GL window RGB8 capture handoff).
+         * Inert when MLVAPP_PIPELINE_CAPTURE_DIR is unset. We only capture
+         * when fromImage actually fires (cache miss); the cachedPixmap path
+         * already has its source captured earlier in this same path. */
         if( !cachedPixmapAvailable
          && !displayImage.isNull()
          && mlv_pipeline_capture_should_capture_frame( display_frame ) )
@@ -7876,6 +7948,88 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                   displayImage.constBits(),
                                   &meta );
         }
+    };
+
+    bool imagePresentedByViewport = false;
+    // CPU-S1-RECON-UNDER-LOOK-PACE-LEVER-1 (Part B): region_image split into its two calls.
+    double prepRegionImageViewportMs = 0.0;
+    double prepRegionImageFromImageMs = 0.0;
+    if( !framePresentedByViewport )
+    {
+        // Threaded through so GpuDisplayWindow can record which requestSerial it actually
+        // swapped in -- see GpuDisplayWindow::grabPresentedFramebufferIfActive.
+        GpuDisplayViewport::PresentationOptions presentationOptions = task.gpuPresentationOptions;
+        presentationOptions.presentationSerial = task.requestSerial;
+        const qint64 prepRegionImageViewportStartNs = prepRegionClock.nsecsElapsed();
+        imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,
+                                                                      m_pGraphicsItem,
+                                                                      displayImage,
+                                                                      presentationOptions,
+                                                                      QSize( sceneWidth, sceneHeight ) ) );
+        prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );
+        if( suppressHybridRgb16ForCapture && imagePresentedByViewport )
+        {
+            captureS6DisplayImageIfRequested();
+        }
+    }
+
+    if( !framePresentedByViewport && !imagePresentedByViewport )
+    {
+        // If GPU presentation was active during prep (wrapping native source dimensions) and
+        // presentImage() then failed closed back to the CPU QGraphicsView, scale displayImage
+        // to the CPU QGraphicsView display geometry (zoom-to-fit at DPR / anamorphic de-squeeze)
+        // before applying zebras, S6 capture, and QPixmap::fromImage. When zebras are enabled
+        // and clean unmarked RGB8 source pixels are available, scale from the unmarked source
+        // and apply zebras once at the final display size so zebra stripes stay crisp.
+        if( useGpuImagePresentation && !cachedPixmapAvailable && !displayImage.isNull() )
+        {
+            const double fallbackDpr = static_cast<double>( qMax( 1, devicePixelRatioMilli ) ) / 1000.0;
+            const QSize fallbackTarget = playback_backend::cpuFallbackDisplayTargetSize(
+                sourceWidth, sourceHeight, sceneWidth, sceneHeight,
+                zoomFitEnabled, fallbackDpr, task.stretchX, task.stretchY );
+            if( fallbackTarget.isValid() && fallbackTarget != displayImage.size() )
+            {
+                const Qt::TransformationMode fallbackMode =
+                    ( transformationMode == 1 ) ? Qt::SmoothTransformation : Qt::FastTransformation;
+                const size_t expectedSourceBytes =
+                    static_cast<size_t>( sourceWidth ) * static_cast<size_t>( sourceHeight ) * 3u;
+                const uint8_t *unmarkedRgb8 = nullptr;
+                if( zebrasEnabled && !useGpuShaderZebras && !fallbackZebrasApplied )
+                {
+                    if( result.scopeSourceImage.size() >= expectedSourceBytes )
+                        unmarkedRgb8 = result.scopeSourceImage.data();
+                    else if( !playbackProcessingSubsetActive && rgb8DisplaySource )
+                        unmarkedRgb8 = rgb8DisplaySource;
+                }
+                if( unmarkedRgb8 )
+                {
+                    displayImage = playbackWrapRgb8Image( const_cast<uint8_t *>( unmarkedRgb8 ),
+                                                          sourceWidth,
+                                                          sourceHeight )
+                                       .scaled( fallbackTarget, Qt::IgnoreAspectRatio, fallbackMode );
+                    displayImageOwnsData = true;
+                    underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
+                    fallbackZebrasApplied = true;
+                }
+                else
+                {
+                    displayImage = displayImage.scaled( fallbackTarget, Qt::IgnoreAspectRatio, fallbackMode );
+                    displayImageOwnsData = true;
+                    if( zebrasEnabled && !useGpuShaderZebras ) fallbackZebrasApplied = true;
+                }
+            }
+        }
+        if( useGpuImagePresentation && useGpuShaderZebras && zebrasEnabled && !fallbackZebrasApplied )
+        {
+            if( !displayImageOwnsData )
+            {
+                displayImage = displayImage.copy();
+                displayImageOwnsData = true;
+            }
+            underOver = applyZebrasToImage( &displayImage, zebrasEnabled );
+        }
+
+        captureS6DisplayImageIfRequested();
 
         QPixmap pic;
         if( cachedPixmapAvailable )
@@ -8052,7 +8206,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                           prepRegionStartNs,
                           display_start,
                           useScopeSourceImage ? scopeSourceWidth : 0,
-                          useScopeSourceImage ? scopeSourceHeight : 0 );
+                          useScopeSourceImage ? scopeSourceHeight : 0,
+                          !zoomFitEnabled && !framePresentedByViewport && !imagePresentedByViewport );
     // PLAYBACK-STARTUP-CATCHUP-BURST-1: this Play's first present is completely done -- the pace clock starts now,
     // so the wait for the first frame is never repaid as a drop-frame jump. On Bachelor CUDA the first frame's
     // finish (first-present stamp, audio start) still blocks the GUI thread ~0.6 s after the texture is handed
@@ -8180,7 +8335,9 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     renderPolicy.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
-    renderPolicy.gpuPreviewProcessingCompatible = gpuPreviewProcessingIsSupported( m_pProcessingObject );
+    renderPolicy.gpuPreviewProcessingCompatible =
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
     // PLAYBACK-SEEK-RENDER-PARITY-1: the texture-present routes draw through the live
     // display shader, which applies the full per-pixel chain but not these stages.
     // While one is active those routes refuse (typed reason below), and playback
@@ -14911,7 +15068,22 @@ void MainWindow::initGui( void )
         GpuDisplayViewport::installOn( ui->graphicsView );
     ui->graphicsView->show();
     if ( glWindowPreview )
+    {
         GpuDisplayWindow::installInPreview( ui->graphicsView );
+        if ( openGlHybridDisplaySessionActive() )
+            GpuDisplayWindow::setRequireHardwareGlIfActive( true );
+        if ( GpuDisplayWindow *glWin = qobject_cast<GpuDisplayWindow *>( GpuDisplayWindow::activeWindow() ) )
+        {
+            connect( glWin, &GpuDisplayWindow::cpuViewRestored, this, [this]( const QString &reason ) {
+                playback_backend::noteOpenGlDisplayFallbackToCpu( reason );
+                updatePlaybackInfoLabel();
+                if ( m_fileLoaded && !ui->actionPlay->isChecked() )
+                {
+                    drawFrame();
+                }
+            } );
+        }
+    }
     updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: the corner route (GPU window or CPU viewport) is known now
     connect( ui->graphicsView, SIGNAL( customContextMenuRequested(QPoint) ), this, SLOT( pictureCustomContextMenuRequested(QPoint) ) );
     connect( m_pScene, SIGNAL( wbPicked(int,int) ), this, SLOT( whiteBalancePicked(int,int) ) );
@@ -24219,7 +24391,9 @@ bool MainWindow::shouldUseGpuPreviewProcessingPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
-    policyState.gpuPreviewProcessingCompatible = gpuPreviewProcessingIsSupported( m_pProcessingObject );
+    policyState.gpuPreviewProcessingCompatible =
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
     const bool scopeDisplayVisible =
         scopeDisplayConsumesPresentedPixels( ui->dockWidgetEdit->isVisible() );
     policyState.histogramEnabled = mainWindowScopeActionConsumesPresentedPixels(
@@ -24243,7 +24417,9 @@ bool MainWindow::shouldUseGpuBilinearDebayerPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
-    policyState.gpuPreviewProcessingCompatible = gpuPreviewProcessingIsSupported( m_pProcessingObject );
+    policyState.gpuPreviewProcessingCompatible =
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
     policyState.gpuBilinearDebayerBackendRequest = m_gpuBilinearDebayerBackendRequest;
     policyState.gpuBilinearDebayerEnvironmentRequested =
         gpuBilinearDebayerRequestedByEnvironment();
@@ -24272,7 +24448,9 @@ bool MainWindow::shouldUseGpuAmazeDebayerPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
-    policyState.gpuPreviewProcessingCompatible = gpuPreviewProcessingIsSupported( m_pProcessingObject );
+    policyState.gpuPreviewProcessingCompatible =
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
     policyState.gpuAmazeDebayerBackendRequest = m_gpuAmazeDebayerBackendRequest;
     policyState.gpuAmazeDebayerEnvironmentRequested =
         gpuAmazeDebayerRequestedByEnvironment() && !llrpGpuCudaSuppressed();
@@ -26251,6 +26429,7 @@ void MainWindow::on_actionZoomFit_triggered(bool on)
     }
     else
     {
+        GpuDisplayWindow::setSuspendedForZoom( false );
         ui->graphicsView->resetZoom();
         ui->graphicsView->setZoomEnabled( false );
         ui->actionZoomFit->setChecked( true );
@@ -26263,6 +26442,7 @@ void MainWindow::on_actionZoomFit_triggered(bool on)
 void MainWindow::on_actionZoom100_triggered()
 {
     ui->actionZoomFit->setChecked( false );
+    GpuDisplayWindow::setSuspendedForZoom( true );
     if( !m_fileLoaded )
     {
         return;
@@ -27925,7 +28105,8 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
-        gpuPreviewProcessingIsSupported( m_pProcessingObject );
+        gpuPreviewProcessingIsSupported( m_pProcessingObject )
+        && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
     policyState.gpuBilinearDebayerBackendRequest =
         m_gpuBilinearDebayerBackendRequest;
     policyState.gpuBilinearDebayerEnvironmentRequested =
@@ -38250,7 +38431,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                                        qint64 prepRegionStartNs,
                                        double displayStart,
                                        int rgb8DisplaySourceWidth,
-                                       int rgb8DisplaySourceHeight )
+                                       int rgb8DisplaySourceHeight,
+                                       bool presentedZoom100OnGraphicsView )
 {
     // HFR-NATIVE-60FPS-FULLRES-1 r28 (CoS B1 on c4efe7e3): this frame is on screen; the tail advance below may move past it
     m_lastDisplayedPlaybackFrame = static_cast<long long>( displayFrame );
@@ -38647,7 +38829,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         updateTimeCodeLabelForFrame( static_cast<int>(displayFrame) );
     }
 
-    if( m_zoomTo100Center )
+    if( m_zoomTo100Center && !ui->actionZoomFit->isChecked() && presentedZoom100OnGraphicsView )
     {
         m_zoomTo100Center = false;
         ui->graphicsView->horizontalScrollBar()->setValue( ( getMlvWidth(m_pMlvObject) * getHorizontalStretchFactor(false) - ui->graphicsView->width() ) / 2 );
@@ -39813,7 +39995,10 @@ void MainWindow::drawFrameReady()
         requestContext.renderThreadUsingCpuPreviewProcessing
         && requestContext.gpuPreviewProcessingConfig.enabled;
     const bool useGpuImagePresentation = mainWindowUsesGpuImagePresentation( gpuPreviewPolicy );
-    const bool useGpuShaderZebras = mainWindowUsesGpuShaderZebraProcessing( gpuPreviewPolicy );
+    // GpuDisplayWindow's RGB8 passthrough shader does not render zebras, so RGB8 frames targeting
+    // GpuDisplayWindow (e.g. scopes visible or refused shader stage) must apply CPU zebras in prep.
+    const bool useGpuShaderZebras =
+        mainWindowUsesGpuShaderZebraProcessing( gpuPreviewPolicy ) && !GpuDisplayWindow::isActive();
     GpuPreviewProcessingConfig gpuPreviewProcessingConfig =
         (gpuPreviewProcessingActive || cpuPreviewProcessingActive)
             ? requestContext.gpuPreviewProcessingConfig
@@ -39988,6 +40173,11 @@ void MainWindow::drawFrameReady()
     task.betterResizerEnabled = betterResizerEnabled;
     task.displayPreviewCachingAllowed = displayPreviewCachingAllowed;
     task.playbackFastScaleActive = readyFrame.playbackFastScaleActive;
+    task.openGlRgb16ShaderEligible =
+        openGlHybridDisplaySessionActive()
+        && GpuDisplayWindow::isActive()
+        && GpuDisplayWindow::supportsPreviewProcessingShaderIfActive();
+    task.frameGrabActive = frameGrabHookActive();
     task.gpuPresentationOptions = gpuPresentationOptions;
     // CONTACT-SHEET-SEEK-FRAME-LIST-APP-1 r2 (A1): every viewport route (texture/recon as well as the CPU image)
     // carries this request's serial, so the widget's paintedSerialFor can prove which request a paint drew.

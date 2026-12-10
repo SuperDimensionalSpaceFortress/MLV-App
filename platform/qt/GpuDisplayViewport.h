@@ -89,13 +89,16 @@ public:
     static bool presentImage(QGraphicsView *view,
                              QGraphicsPixmapItem *fallbackItem,
                              const QImage &image,
-                             const PresentationOptions &options = PresentationOptions());
+                             const PresentationOptions &options = PresentationOptions(),
+                             const QSize &displaySize = QSize());
     static bool presentRgb16(QGraphicsView *view,
                              QGraphicsPixmapItem *fallbackItem,
                              const uint16_t *imageData,
                              int width,
                              int height,
-                             const PresentationOptions &options = PresentationOptions());
+                             const PresentationOptions &options = PresentationOptions(),
+                             bool allowGlWindowRouting = false,
+                             const QSize &displaySize = QSize());
     static bool presentBayer16(QGraphicsView *view,
                                QGraphicsPixmapItem *fallbackItem,
                                const uint16_t *imageData,

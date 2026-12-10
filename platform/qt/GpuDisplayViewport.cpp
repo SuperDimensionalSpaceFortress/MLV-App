@@ -83,7 +83,7 @@ bool rectsNearlyEqual(const QRectF &a, const QRectF &b)
 
 QSize displaySizeForWindowPresent(const QGraphicsView *view,
                                   const QGraphicsPixmapItem *fallbackItem,
-                                  const QImage &image)
+                                  const QSize &sourceSize)
 {
     const QRectF viewSceneRect = view ? view->sceneRect() : QRectF();
     const QRectF sceneObjectRect =
@@ -94,12 +94,12 @@ QSize displaySizeForWindowPresent(const QGraphicsView *view,
         itemRect = fallbackItem->sceneBoundingRect();
     }
 
-    const auto rectMatchesImage = [&image](const QRectF &rect) -> bool
+    const auto rectMatchesImage = [&sourceSize](const QRectF &rect) -> bool
     {
         constexpr qreal kTolerance = 0.01;
         return !rect.isEmpty()
-            && std::abs(rect.width() - image.width()) <= kTolerance
-            && std::abs(rect.height() - image.height()) <= kTolerance;
+            && std::abs(rect.width() - sourceSize.width()) <= kTolerance
+            && std::abs(rect.height() - sourceSize.height()) <= kTolerance;
     };
 
     QRectF sceneRect;
@@ -126,11 +126,18 @@ QSize displaySizeForWindowPresent(const QGraphicsView *view,
 
     if ( sceneRect.isEmpty() )
     {
-        return image.size();
+        return sourceSize;
     }
 
     return QSize(std::max(1, qRound(sceneRect.width())),
                  std::max(1, qRound(sceneRect.height())));
+}
+
+QSize displaySizeForWindowPresent(const QGraphicsView *view,
+                                  const QGraphicsPixmapItem *fallbackItem,
+                                  const QImage &image)
+{
+    return displaySizeForWindowPresent(view, fallbackItem, image.size());
 }
 
 /* Frame-grab telemetry: when MLVAPP_FRAME_GRAB_DIR is set, save the exact display
@@ -728,7 +735,8 @@ bool GpuDisplayViewport::readGpuReconSourceBayer16Texture(QGraphicsView *view,
 bool GpuDisplayViewport::presentImage(QGraphicsView *view,
                                       QGraphicsPixmapItem *fallbackItem,
                                       const QImage &image,
-                                      const PresentationOptions &options)
+                                      const PresentationOptions &options,
+                                      const QSize &displaySize)
 {
     maybeGrabDisplayFrame(image);
 
@@ -737,9 +745,11 @@ bool GpuDisplayViewport::presentImage(QGraphicsView *view,
     // installed in that mode.
     if ( !image.isNull() )
     {
-        const QSize displaySize =
-            displaySizeForWindowPresent(view, fallbackItem, image);
-        if ( GpuDisplayWindow::presentImageIfActive(image, displaySize, options.presentationSerial) )
+        const QSize effectiveDisplaySize =
+            (displaySize.width() > 0 && displaySize.height() > 0)
+                ? displaySize
+                : displaySizeForWindowPresent(view, fallbackItem, image);
+        if ( GpuDisplayWindow::presentImageIfActive(image, effectiveDisplaySize, options.presentationSerial) )
             return true;
     }
     else if ( GpuDisplayWindow::clearIfActive() )
@@ -764,8 +774,27 @@ bool GpuDisplayViewport::presentRgb16(QGraphicsView *view,
                                       const uint16_t *imageData,
                                       int width,
                                       int height,
-                                      const PresentationOptions &options)
+                                      const PresentationOptions &options,
+                                      bool allowGlWindowRouting,
+                                      const QSize &displaySize)
 {
+    // Hybrid CPU-decode + OpenGL display shader: only when explicitly admitted for the hybrid
+    // OpenGL backend (never on CUDA sessions), route the 16-bit RGB frame directly to the
+    // QOpenGLWindow's GLSL display shader using the current frame's computed scene display size
+    // (never a stale fallback pixmap from a prior clip). Fails closed back to CPU on refusal.
+    if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )
+    {
+        const QSize effectiveDisplaySize =
+            (displaySize.width() > 0 && displaySize.height() > 0)
+                ? displaySize
+                : QSize(width, height);
+        if ( GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, effectiveDisplaySize) )
+        {
+            if ( fallbackItem ) fallbackItem->setVisible(false);
+            return true;
+        }
+    }
+
     GpuDisplayViewport *viewport = from(view);
     if ( !viewport || !imageData || width <= 0 || height <= 0 )
     {

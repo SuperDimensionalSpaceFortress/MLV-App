@@ -7,6 +7,7 @@
 
 #include "CrashForensics.h"
 #include "DetachedThread.h"
+#include "GpuCardIdentity.h"
 
 #include <QByteArray>
 #include <QDebug>
@@ -35,6 +36,9 @@ std::atomic<int ( * )( void )> g_installedCheckForTesting{ nullptr };
 std::atomic<void ( * )( void )> g_beforeDetachForTesting{ nullptr };
 // r22 (adversary a60c26df:A6): tests only, run once the preset change's pins hold their final value
 std::atomic<void ( * )( void )> g_afterPresetPinsForTesting{ nullptr };
+// Hybrid CPU-decode + OpenGL display: tests only, replaces the DXGI hardware-adapter check
+std::atomic<Probe::OpenGl ( * )( QString *reason )> g_openGlProbeForTesting{ nullptr };
+constexpr int kOpenGlProbeWaitMs = 2000;
 void runAfterPresetPinsForTesting()
 {
     if( void ( *hook )( void ) = g_afterPresetPinsForTesting.load() ) hook();
@@ -183,6 +187,36 @@ Probe observeCuda( bool runProbe )
     return probe;
 }
 
+void observeOpenGl( Probe *probe )
+{
+    if( !probe ) return;
+    if( llrpGpuCudaSuppressed() )
+    {
+        probe->opengl = Probe::OpenGl::Suppressed;
+        probe->openglReason = QStringLiteral( "GPU safe start" );
+        return;
+    }
+    if( Probe::OpenGl ( *const hook )( QString * ) = g_openGlProbeForTesting.load() )
+    {
+        QString reason;
+        probe->opengl = hook( &reason );
+        probe->openglReason = reason;
+        return;
+    }
+    const GpuCardIdentity::HardwareGpuProbe hw = GpuCardIdentity::probeHardwareDisplayAdapter( kOpenGlProbeWaitMs );
+    if( hw.hasHardwareAdapter )
+    {
+        probe->opengl = Probe::OpenGl::Usable;
+        probe->openglReason.clear();
+        return;
+    }
+    probe->opengl = Probe::OpenGl::Unavailable;
+    if( !hw.unavailableReason.trimmed().isEmpty() )
+        probe->openglReason = hw.unavailableReason.trimmed();
+    else
+        probe->openglReason = hw.complete ? QLatin1String( kReasonNoHardwareOpenGl ) : QLatin1String( kReasonProbeTimedOut );
+}
+
 struct Session
 {
     Decision start;      // what applyAtStartup decided (the preset dialog restores its backend rows)
@@ -225,6 +259,7 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     if( probeNeeded( setting, overrides ) ) probe = observeCuda( true );
     // r10 (sol S1): the menu says "not installed" also when nothing probed (a CPU setting): a file check, no load, bounded
     else if( !automationRun ) probe = observeCuda( false );
+    if( openGlProbeNeeded( setting, overrides, probe ) ) observeOpenGl( &probe );
 
     Decision decision = resolve( setting, probe, overrides );
     // PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): the preset applies the full CUDA environment whatever was
@@ -245,6 +280,11 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     {
         CrashForensics::applyCudaPlaybackBackendEnvironment(true);
         applied = "backend";
+    }
+    else if( decision.applyOpenGlBackendEnv )
+    {
+        CrashForensics::applyOpenGlPlaybackBackendEnvironment(true);
+        applied = "opengl";
     }
     else if( decision.clearManagedBackendEnv && managedGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } ) )
     {
@@ -290,15 +330,23 @@ void profilingPresetChanged( bool presetOn )
         // r10 (sol S4 on da7f8727): the label names what was observed. This start's probe answers when it ran and CUDA is not
         // suppressed since; otherwise CUDA is observed now (observeCuda: suppression, the timed-out latch and "not installed"
         // answer at once, and a probe waits at most kProbeWaitMs). It used to say CUDA with nothing probed.
-        if( s.probe.cuda != Probe::Cuda::Usable && s.probe.cuda != Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
-        else if( llrpGpuCudaSuppressed() ) s.probe = observeCuda( true );
+        auto refreshCudaProbe = [&]()
+        {
+            const Probe refreshed = observeCuda( true );
+            s.probe.cuda = refreshed.cuda;
+            s.probe.installed = refreshed.installed;
+            s.probe.reason = refreshed.reason;
+            s.probe.ms = refreshed.ms;
+        };
+        if( s.probe.cuda != Probe::Cuda::Usable && s.probe.cuda != Probe::Cuda::Unavailable ) refreshCudaProbe();
+        else if( llrpGpuCudaSuppressed() ) refreshCudaProbe();
         // r17 (adversary f117acbd:A7): "not installed" is a file check, and the DLL can be added during the session. The preset
         // reused the start's absence while the live loader could start CUDA recon from the new DLL under a "not installed"
         // label, so an absence is observed again (a bounded file check, then the probe when the DLL is there now).
         // r19 (adversary 6a14e44d:A7, a3ad0e1d:A4): ANY unavailable answer is observed again, not only "not installed". A
         // first file check that read the DLL while the loader's own read found it gone cached the miss under installed=1; the
         // restored DLL was then never re-checked, and the cached miss refused it. The install check re-opens that miss.
-        else if( s.probe.cuda == Probe::Cuda::Unavailable ) s.probe = observeCuda( true );
+        else if( s.probe.cuda == Probe::Cuda::Unavailable ) refreshCudaProbe();
         // r19 (adversary 4dd9315f:A1): pinned from this observation BEFORE the preset's CUDA rows go on
         // r22 (adversary a60c26df:A6): but lifted only AFTER the label this observation earned is published. The lift used to
         // come first, so with the preset's rows already on a render worker passed the pin check and ran CUDA recon while the
@@ -343,6 +391,23 @@ void profilingPresetChanged( bool presetOn )
         qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=backend" );
         return;
     }
+    if( s.start.applyOpenGlBackendEnv )
+    {
+        CrashForensics::applyOpenGlPlaybackBackendEnvironment( true );
+        s.decision = s.start;
+        liftPresetPins();
+        qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=opengl" );
+        return;
+    }
+    if( s.start.managed && s.start.fellBack && s.start.effective == Backend::Cpu
+     && s.start.label.startsWith( QLatin1String( "CPU (OpenGL:" ) )
+     && !externalGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } ) )
+    {
+        s.decision = s.start;
+        liftPresetPins();
+        qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=none" );
+        return;
+    }
     if( s.decision.applyProfilingPreset && s.decision.managed )
     {
         Decision d = s.decision;
@@ -372,6 +437,34 @@ const Decision &sessionDecision()
 const Probe &sessionProbe()
 {
     return session().probe;
+}
+
+void noteOpenGlDisplayFallbackToCpu( const QString &reason )
+{
+    Session &s = session();
+    const bool activeIsOpenGl = s.decision.managed && s.decision.effective == Backend::OpenGl;
+    const bool startIsOpenGl = s.start.managed && ( s.start.effective == Backend::OpenGl || s.start.applyOpenGlBackendEnv );
+    if( !activeIsOpenGl && !startIsOpenGl ) return;
+    QString cleanReason = reason.trimmed();
+    if( cleanReason.isEmpty() ) cleanReason = QStringLiteral( "OpenGL unavailable" );
+    s.probe.opengl = Probe::OpenGl::Unavailable;
+    s.probe.openglReason = cleanReason;
+    auto applyFallback = [&]( Decision &d )
+    {
+        d.effective = Backend::Cpu;
+        d.applyOpenGlBackendEnv = false;
+        d.fellBack = true;
+        d.label = QStringLiteral( "CPU (OpenGL: " ) + cleanReason + QStringLiteral( ")" );
+        d.reason = QStringLiteral( "opengl display failed closed: " ) + cleanReason;
+    };
+    if( startIsOpenGl ) applyFallback( s.start );
+    if( activeIsOpenGl ) applyFallback( s.decision );
+    QString logReason = cleanReason;
+    logReason.replace( QLatin1Char( '"' ), QLatin1Char( '\'' ) );
+    logReason.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );
+    logReason.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
+    qWarning().noquote() << QStringLiteral( "playback_backend opengl_fallback effective=cpu reason=\"" )
+                         + logReason + QStringLiteral( "\"" );
 }
 
 // r11 (Grok G4 on ac39795e): llrawproc answers its UNKNOWN value at once while wedged (no wait on the backend mutex)
@@ -406,6 +499,11 @@ void setBeforeDetachForTesting( void ( *hook )( void ) )
 void setAfterPresetPinsForTesting( void ( *hook )( void ) )
 {
     g_afterPresetPinsForTesting.store( hook );
+}
+
+void setOpenGlProbeForTesting( Probe::OpenGl ( *probe )( QString *reason ) )
+{
+    g_openGlProbeForTesting.store( probe );
 }
 
 void resetProbeLatchForTesting()

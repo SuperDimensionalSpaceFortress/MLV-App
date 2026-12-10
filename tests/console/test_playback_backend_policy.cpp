@@ -124,7 +124,7 @@ Expected expectedFor(Backend setting, Probe::Cuda cuda, Ov ov)
 
 TEST(PlaybackBackendPolicy, TheRowTableIsTheOnlyListAutoFirstWithStableUniqueTokens)
 {
-    ASSERT_EQ(3, playback_backend::kRowCount);
+    ASSERT_EQ(4, playback_backend::kRowCount);
     QSet<QString> tokens;
     QSet<int> ids;
     for (int i = 0; i < playback_backend::kRowCount; ++i)
@@ -136,18 +136,21 @@ TEST(PlaybackBackendPolicy, TheRowTableIsTheOnlyListAutoFirstWithStableUniqueTok
         ASSERT_FALSE(QString::fromLatin1(row.menuText).isEmpty());
         ASSERT_EQ(id(row.id), id(playback_backend::rowFor(row.id).id));
     }
-    ASSERT_EQ(3, tokens.size());
-    ASSERT_EQ(3, ids.size());
+    ASSERT_EQ(4, tokens.size());
+    ASSERT_EQ(4, ids.size());
     // the persisted tokens never change: a stored value from any build stays meaningful
     ASSERT_EQ(id(Backend::Auto), id(playback_backend::kRows[0].id));
     ASSERT_EQ(std::string("auto"), std::string(playback_backend::kRows[0].token));
     ASSERT_EQ(std::string("cuda"), std::string(playback_backend::rowFor(Backend::Cuda).token));
+    ASSERT_EQ(std::string("opengl"), std::string(playback_backend::rowFor(Backend::OpenGl).token));
     ASSERT_EQ(std::string("cpu"), std::string(playback_backend::rowFor(Backend::Cpu).token));
     ASSERT_EQ(std::string("CUDA"), std::string(playback_backend::rowFor(Backend::Cuda).menuText));
+    ASSERT_EQ(std::string("OpenGL (CPU Decode + GPU Display)"), std::string(playback_backend::rowFor(Backend::OpenGl).menuText));
     ASSERT_EQ(std::string("CPU"), std::string(playback_backend::rowFor(Backend::Cpu).menuText));
     ASSERT_EQ(std::string("Auto"), std::string(playback_backend::rowFor(Backend::Auto).menuText));
     ASSERT_FALSE(playback_backend::rowFor(Backend::Auto).needsCudaDevice);
     ASSERT_TRUE(playback_backend::rowFor(Backend::Cuda).needsCudaDevice);
+    ASSERT_FALSE(playback_backend::rowFor(Backend::OpenGl).needsCudaDevice);
     ASSERT_FALSE(playback_backend::rowFor(Backend::Cpu).needsCudaDevice);
     ASSERT_EQ(std::string("Playback/Backend"), std::string(playback_backend::kSettingsKey));
 }
@@ -170,9 +173,9 @@ TEST(PlaybackBackendPolicy, ParseSettingAcceptsEveryTokenAnyCaseAndWhitespace)
 
 TEST(PlaybackBackendPolicy, ParseSettingReadsEmptyUnknownOrGarbageAsAutoAndStale)
 {
-    const QStringList bad = {QString(), QStringLiteral(""), QStringLiteral("   "), QStringLiteral("opengl"), QStringLiteral("2"),
-                             QStringLiteral("0"), QStringLiteral("cuda cpu"), QStringLiteral("cu da"), QStringLiteral("auto,cuda"),
-                             QStringLiteral("CUDA!"), QStringLiteral("gpu")};
+    const QStringList bad = {QString(), QStringLiteral(""), QStringLiteral("   "), QStringLiteral("vulkan"), QStringLiteral("metal"),
+                             QStringLiteral("2"), QStringLiteral("0"), QStringLiteral("cuda cpu"), QStringLiteral("cu da"),
+                             QStringLiteral("auto,cuda"), QStringLiteral("CUDA!"), QStringLiteral("gpu")};
     for (const QString &raw : bad)
     {
         bool stale = false;
@@ -208,15 +211,34 @@ TEST(PlaybackBackendPolicy, ParseSettingValueReadsANonStringAsAutoAndStaleAndAMi
 
 TEST(PlaybackBackendPolicy, ProbeNeededOnlyWhenTheSettingCanSelectCudaAndNothingOverridesIt)
 {
-    for (Backend s : {Backend::Auto, Backend::Cuda, Backend::Cpu})
+    for (Backend s : {Backend::Auto, Backend::Cuda, Backend::OpenGl, Backend::Cpu})
     {
         for (Ov ov : {Ov::None, Ov::GpuFlag, Ov::ExternalEnv, Ov::Preset, Ov::Automation})
         {
             // r10 (sol S4): the preset's label names the observed backend, so a preset start probes whatever the setting
-            const bool expected = (ov == Ov::None && s != Backend::Cpu) || ov == Ov::Preset;
+            const bool expected = (ov == Ov::None && (s == Backend::Auto || s == Backend::Cuda)) || ov == Ov::Preset;
             ASSERT_EQ(expected, playback_backend::probeNeeded(s, overridesOf(ov)));
+            const bool expectedOpenGl = (ov == Ov::None && s == Backend::OpenGl);
+            ASSERT_EQ(expectedOpenGl, playback_backend::openGlProbeNeeded(s, overridesOf(ov)));
         }
     }
+    // Auto also probes OpenGL after a conclusive, non-suppressed/non-timed-out/non-lost CUDA miss
+    ASSERT_TRUE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), probeOf(Probe::Cuda::Unavailable)));
+    Probe notInstalled;
+    notInstalled.cuda = Probe::Cuda::Unavailable;
+    notInstalled.installed = 0;
+    notInstalled.reason = QString::fromLatin1(playback_backend::kReasonNotInstalled);
+    ASSERT_TRUE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), notInstalled));
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), probeOf(Probe::Cuda::Usable)));
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), probeOf(Probe::Cuda::Suppressed)));
+    Probe timedOutProbe = notInstalled;
+    timedOutProbe.reason = QString::fromLatin1(playback_backend::kReasonProbeTimedOut);
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), timedOutProbe));
+    Probe lostProbe = notInstalled;
+    lostProbe.reason = QString::fromLatin1(playback_backend::kReasonLostInProbe);
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Auto, Overrides(), lostProbe));
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Cuda, Overrides(), notInstalled));
+    ASSERT_FALSE(playback_backend::openGlProbeNeeded(Backend::Cpu, Overrides(), notInstalled));
     // an automation run never probes, alone and combined with every other field
     Overrides all;
     all.automationRun = all.gpuFlagOnCommandLine = all.externalGpuEnv = all.profilingPresetOn = true;
@@ -750,4 +772,290 @@ TEST(PlaybackBackendPolicy, ANotInstalledBackendDisablesTheCudaRowAndAutoNamesTh
     timedOut.reason = QString::fromLatin1(playback_backend::kReasonProbeTimedOut);
     ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: probe timed out)"), playback_backend::resolve(Backend::Auto, timedOut, Overrides()).label);
     ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA unavailable: probe timed out)"), playback_backend::resolve(Backend::Cuda, timedOut, Overrides()).label);
+}
+
+TEST(PlaybackBackendPolicy, OpenGlBackendSelectsOpenGlWithHardwareGpuAndFailsClosedOtherwise)
+{
+    const playback_backend::Row &glRow = playback_backend::rowFor(Backend::OpenGl);
+    ASSERT_TRUE(playback_backend::rowEnabled(glRow, Backend::Auto, Probe()));
+
+    // Hardware OpenGL GPU usable (non-NVIDIA laptop/desktop: CUDA not installed)
+    Probe usable;
+    usable.cuda = Probe::Cuda::NotProbed;
+    usable.installed = 0;
+    usable.opengl = Probe::OpenGl::Usable;
+    const Decision ok = playback_backend::resolve(Backend::OpenGl, usable, Overrides());
+    ASSERT_TRUE(ok.managed);
+    ASSERT_EQ(id(Backend::OpenGl), id(ok.effective));
+    ASSERT_TRUE(ok.applyOpenGlBackendEnv);
+    ASSERT_FALSE(ok.applyCudaBackendEnv);
+    ASSERT_FALSE(ok.applyProfilingPreset);
+    ASSERT_FALSE(ok.fellBack);
+    ASSERT_FALSE(ok.clearManagedBackendEnv);
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL"), ok.label);
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL (CPU Decode + GPU Display)"),
+                   playback_backend::menuText(glRow, Backend::OpenGl, ok, usable));
+    // Mid-session GPU loss or safe start suppression turns the session label back to CPU
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL"), playback_backend::sessionLabel(ok, false, false));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL lost this session)"), playback_backend::sessionLabel(ok, true, true));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (GPU safe start)"), playback_backend::sessionLabel(ok, true, false));
+
+    // Software renderer or missing hardware GPU -> fail closed to CPU
+    Probe noHw;
+    noHw.opengl = Probe::OpenGl::Unavailable;
+    noHw.openglReason = QString::fromLatin1(playback_backend::kReasonNoHardwareOpenGl);
+    const Decision fb = playback_backend::resolve(Backend::OpenGl, noHw, Overrides());
+    ASSERT_TRUE(fb.managed);
+    ASSERT_EQ(id(Backend::Cpu), id(fb.effective));
+    ASSERT_FALSE(fb.applyOpenGlBackendEnv);
+    ASSERT_FALSE(fb.applyCudaBackendEnv);
+    ASSERT_TRUE(fb.fellBack);
+    ASSERT_TRUE(fb.clearManagedBackendEnv);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL unavailable: no hardware OpenGL GPU)"), fb.label);
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL (CPU Decode + GPU Display) (unavailable: CPU in use)"),
+                   playback_backend::menuText(glRow, Backend::OpenGl, fb, noHw));
+
+    // GPU safe start suppresses OpenGL too
+    Probe suppressed;
+    suppressed.opengl = Probe::OpenGl::Suppressed;
+    const Decision sup = playback_backend::resolve(Backend::OpenGl, suppressed, Overrides());
+    ASSERT_EQ(id(Backend::Cpu), id(sup.effective));
+    ASSERT_TRUE(sup.fellBack);
+    ASSERT_FALSE(sup.applyOpenGlBackendEnv);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL unavailable: GPU safe start)"), sup.label);
+
+    Probe cudaSuppressed;
+    cudaSuppressed.cuda = Probe::Cuda::Suppressed;
+    cudaSuppressed.opengl = Probe::OpenGl::Usable;
+    const Decision sup2 = playback_backend::resolve(Backend::OpenGl, cudaSuppressed, Overrides());
+    ASSERT_EQ(id(Backend::Cpu), id(sup2.effective));
+    ASSERT_TRUE(sup2.fellBack);
+    ASSERT_FALSE(sup2.applyOpenGlBackendEnv);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL unavailable: GPU safe start)"), sup2.label);
+}
+
+TEST(PlaybackBackendPolicy, AutoPrefersCudaWhenUsableAndFallsBackToOpenGlOnlyWhenHardwareGlIsUsable)
+{
+    const playback_backend::Row &autoRow = playback_backend::rowFor(Backend::Auto);
+
+    // Zero regression on NVIDIA CUDA hosts: CUDA wins over OpenGL
+    Probe both;
+    both.cuda = Probe::Cuda::Usable;
+    both.opengl = Probe::OpenGl::Usable;
+    const Decision cudaWin = playback_backend::resolve(Backend::Auto, both, Overrides());
+    ASSERT_EQ(id(Backend::Cuda), id(cudaWin.effective));
+    ASSERT_TRUE(cudaWin.applyCudaBackendEnv);
+    ASSERT_FALSE(cudaWin.applyOpenGlBackendEnv);
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (Auto)"), cudaWin.label);
+    ASSERT_QSTR_EQ(QStringLiteral("Auto (CUDA)"), playback_backend::menuText(autoRow, Backend::Auto, cudaWin, both));
+
+    // Non-NVIDIA host (CUDA unavailable / not installed) + hardware OpenGL usable -> OpenGL (Auto)
+    Probe nonNvidia;
+    nonNvidia.cuda = Probe::Cuda::Unavailable;
+    nonNvidia.installed = 0;
+    nonNvidia.reason = QString::fromLatin1(playback_backend::kReasonNotInstalled);
+    nonNvidia.opengl = Probe::OpenGl::Usable;
+    const Decision glFallback = playback_backend::resolve(Backend::Auto, nonNvidia, Overrides());
+    ASSERT_EQ(id(Backend::OpenGl), id(glFallback.effective));
+    ASSERT_TRUE(glFallback.applyOpenGlBackendEnv);
+    ASSERT_FALSE(glFallback.applyCudaBackendEnv);
+    ASSERT_FALSE(glFallback.clearManagedBackendEnv);
+    ASSERT_QSTR_EQ(QStringLiteral("OpenGL (Auto)"), glFallback.label);
+    ASSERT_QSTR_EQ(QStringLiteral("Auto (OpenGL)"), playback_backend::menuText(autoRow, Backend::Auto, glFallback, nonNvidia));
+
+    // GPU safe start, CUDA probe timeout, or device loss during probe never silently routes to OpenGL
+    Probe safeStart = nonNvidia;
+    safeStart.cuda = Probe::Cuda::Suppressed;
+    ASSERT_EQ(id(Backend::Cpu), id(playback_backend::resolve(Backend::Auto, safeStart, Overrides()).effective));
+    Probe timedOut = nonNvidia;
+    timedOut.reason = QString::fromLatin1(playback_backend::kReasonProbeTimedOut);
+    ASSERT_EQ(id(Backend::Cpu), id(playback_backend::resolve(Backend::Auto, timedOut, Overrides()).effective));
+    Probe lostInProbe = nonNvidia;
+    lostInProbe.reason = QString::fromLatin1(playback_backend::kReasonLostInProbe);
+    ASSERT_EQ(id(Backend::Cpu), id(playback_backend::resolve(Backend::Auto, lostInProbe, Overrides()).effective));
+
+    // Platform-specific OpenGL unavailability (e.g. macOS lacks 3.3 Compatibility Profile):
+    // Auto stays on CPU and explicit OpenGL fails closed with the platform reason.
+    Probe macOsUnsupported = nonNvidia;
+    macOsUnsupported.opengl = Probe::OpenGl::Unavailable;
+    macOsUnsupported.openglReason = QStringLiteral("OpenGL 3.3 Compatibility unsupported on macOS");
+    const Decision autoMac = playback_backend::resolve(Backend::Auto, macOsUnsupported, Overrides());
+    ASSERT_EQ(id(Backend::Cpu), id(autoMac.effective));
+    ASSERT_FALSE(autoMac.applyOpenGlBackendEnv);
+    const Decision explicitMac = playback_backend::resolve(Backend::OpenGl, macOsUnsupported, Overrides());
+    ASSERT_EQ(id(Backend::Cpu), id(explicitMac.effective));
+    ASSERT_TRUE(explicitMac.fellBack);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (OpenGL unavailable: OpenGL 3.3 Compatibility unsupported on macOS)"),
+                   explicitMac.label);
+}
+
+TEST(PlaybackBackendPolicy, OpenGlDisplayShaderEligibilityRejectsSoftwareBelow33SuppressedAndCompileFailure)
+{
+    ASSERT_TRUE(playback_backend::openGlDisplayShaderEligible(3, 3, false, false, true));
+    ASSERT_TRUE(playback_backend::openGlDisplayShaderEligible(4, 6, false, false, true));
+    ASSERT_EQ(std::string(""), std::string(playback_backend::openGlDisplayShaderRefusalReason(4, 5, false, false, true)));
+
+    ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(4, 6, true, false, true));
+    ASSERT_EQ(std::string("software_renderer"), std::string(playback_backend::openGlDisplayShaderRefusalReason(4, 6, true, false, true)));
+
+    for (const std::pair<int, int> &ver : {std::pair<int, int>{0, 0}, {2, 1}, {3, 0}, {3, 1}, {3, 2}})
+    {
+        ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(ver.first, ver.second, false, false, true));
+        ASSERT_EQ(std::string("opengl_below_3_3"),
+                  std::string(playback_backend::openGlDisplayShaderRefusalReason(ver.first, ver.second, false, false, true)));
+    }
+
+    ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(4, 6, false, true, true));
+    ASSERT_EQ(std::string("gpu_suppressed"), std::string(playback_backend::openGlDisplayShaderRefusalReason(4, 6, false, true, true)));
+
+    ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(4, 6, false, false, false));
+    ASSERT_EQ(std::string("shader_compile_failed"), std::string(playback_backend::openGlDisplayShaderRefusalReason(4, 6, false, false, false)));
+
+    // Core Profile contexts (without VAO / GLSL 110 compatibility) are refused even at GL >= 3.3;
+    // CompatibilityProfile and NoProfile (isCoreProfile=false) are accepted.
+    ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(3, 3, false, false, true, true));
+    ASSERT_FALSE(playback_backend::openGlDisplayShaderEligible(4, 6, false, false, true, true));
+    ASSERT_EQ(std::string("core_profile_unsupported"),
+              std::string(playback_backend::openGlDisplayShaderRefusalReason(4, 6, false, false, true, true)));
+    ASSERT_TRUE(playback_backend::openGlDisplayShaderEligible(3, 3, false, false, true, false));
+    ASSERT_TRUE(playback_backend::openGlDisplayShaderEligible(4, 6, false, false, true, false));
+}
+
+TEST(PlaybackBackendPolicy, CpuPrepSkipForOpenGlRgb16FailsClosedOnScopesCaptureRefusedStageOrUnreadyWindow)
+{
+    ASSERT_TRUE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(false, true, true, true, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, false, true, true, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, false, true, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, false, false, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, true, false));
+    ASSERT_FALSE(playback_backend::canSkipCpuPrepForOpenGlRgb16Display(true, true, true, true, false, true));
+}
+
+TEST(PlaybackBackendPolicy, GpuWindowMustRestoreCpuViewCoversContextValiditySoftwareAndGlVersion)
+{
+    // Unexposed windows have not created their GL context yet: never prematurely restore.
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(false, false, false, 0, 0, true, true, true));
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(false, false, false, 0, 0, false, false, false));
+
+    // Exposed window with no valid GL context or failed passthrough shader ALWAYS restores CPU view.
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, false, false, 0, 0, false, false, false));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, false, false, 4, 6, false, false, true));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, false, true, false));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, false, true, true));
+
+    // Hardware OpenGL 3.3+ with valid context and passthrough program stays on GL window.
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 3, 3, false, false, true));
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, false, false, true));
+    // Exposed + valid context before initializeGL runs yet: stay on GL window until initialized.
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, false, 0, 0, false, false, true));
+
+    // When hardware GL is required (hybrid OpenGL session), software renderer or GL < 3.3 restores CPU view.
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, true, false, true));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 3, 2, false, false, true));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 2, 1, false, false, true));
+
+    // Non-hybrid explicit GL window sessions keep software GL working when context & passthrough shader are valid.
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 5, true, false, false));
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 2, 1, false, false, false));
+
+    // Core Profile contexts ALWAYS restore CPU view once initialized (client vertex arrays fail without VAO).
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 3, 3, false, false, true, true));
+    ASSERT_TRUE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 4, 6, false, false, false, true));
+    ASSERT_FALSE(playback_backend::gpuWindowMustRestoreCpuView(true, true, true, 3, 3, false, false, true, false));
+}
+
+TEST(PlaybackBackendPolicy, CpuFallbackDisplayTargetSizeMatchesZoomFitAnamorphicAndNativeGeometry)
+{
+    auto assertSize = [](int w, int h, const QSize &actual) {
+        ASSERT_EQ(w, actual.width());
+        ASSERT_EQ(h, actual.height());
+    };
+    // Zoom-to-fit scales to sceneWidth x sceneHeight * DPR (truncated to match MainWindow::buildPlaybackPrepResult).
+    assertSize(1920, 1080, playback_backend::cpuFallbackDisplayTargetSize(3840, 2160, 1280, 720, true, 1.5, 1.0, 1.0));
+    assertSize(1921, 1081, playback_backend::cpuFallbackDisplayTargetSize(3840, 2160, 1281, 721, true, 1.5, 1.0, 1.0));
+    assertSize(1280, 720, playback_backend::cpuFallbackDisplayTargetSize(3840, 2160, 1280, 720, true, 1.0, 2.0, 1.0));
+    // Non-zoom-fit with anamorphic stretch scales to de-squeezed sceneWidth x sceneHeight.
+    assertSize(2880, 1080, playback_backend::cpuFallbackDisplayTargetSize(1440, 1080, 2880, 1080, false, 1.0, 2.0, 1.0));
+    assertSize(1920, 1440, playback_backend::cpuFallbackDisplayTargetSize(1920, 1080, 1920, 1440, false, 2.0, 1.0, 1.333));
+    // Non-zoom-fit with 1:1 stretch keeps native source dimensions.
+    assertSize(1920, 1080, playback_backend::cpuFallbackDisplayTargetSize(1920, 1080, 960, 540, false, 1.0, 1.0, 1.0));
+    // Invalid source dimensions return empty size.
+    ASSERT_FALSE(playback_backend::cpuFallbackDisplayTargetSize(0, 1080, 1280, 720, true, 1.0, 1.0, 1.0).isValid());
+}
+
+TEST(PlaybackBackendPolicy, GpuWindowSuspendsForZoomOnlyWhenZoomFitOffAndNotPermanentlyRestored)
+{
+    ASSERT_FALSE(playback_backend::gpuWindowShouldSuspendForZoom(true, false));
+    ASSERT_TRUE(playback_backend::gpuWindowShouldSuspendForZoom(false, false));
+    ASSERT_FALSE(playback_backend::gpuWindowShouldSuspendForZoom(false, true));
+    ASSERT_FALSE(playback_backend::gpuWindowShouldSuspendForZoom(true, true));
+}
+
+TEST(PlaybackBackendWiring, HybridOpenGlDisplayWiringIsConnectedEndToEnd)
+{
+    const QString cf = readRepoFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
+    ASSERT_TRUE(cf.contains(QStringLiteral("void applyOpenGlPlaybackBackendEnvironment(bool enabled)")));
+    ASSERT_TRUE(cf.contains(QStringLiteral("kOpenGlPlaybackDisplayFlags")));
+
+    const QString pb = readRepoFile(QStringLiteral("platform/qt/PlaybackBackend.cpp"));
+    ASSERT_TRUE(pb.contains(QStringLiteral("if( openGlProbeNeeded( setting, overrides, probe ) ) observeOpenGl( &probe );")));
+    ASSERT_TRUE(pb.contains(QStringLiteral("CrashForensics::applyOpenGlPlaybackBackendEnvironment(true)")));
+    ASSERT_TRUE(pb.contains(QStringLiteral("CrashForensics::applyOpenGlPlaybackBackendEnvironment( true )")));
+    ASSERT_TRUE(pb.contains(QStringLiteral("void noteOpenGlDisplayFallbackToCpu( const QString &reason )")));
+    ASSERT_TRUE(pb.contains(QStringLiteral("if( !hw.unavailableReason.trimmed().isEmpty() )")));
+
+    const QString cardId = readRepoFile(QStringLiteral("platform/qt/GpuCardIdentity.cpp"));
+    ASSERT_TRUE(cardId.contains(QStringLiteral("#elif defined(__APPLE__)")));
+    ASSERT_TRUE(cardId.contains(QStringLiteral("OpenGL 3.3 Compatibility unsupported on macOS")));
+
+    const QString vp = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
+    ASSERT_TRUE(vp.contains(QStringLiteral("if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )")));
+    ASSERT_TRUE(vp.contains(QStringLiteral("GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, effectiveDisplaySize)")));
+    ASSERT_TRUE(vp.contains(QStringLiteral("GpuDisplayWindow::presentImageIfActive(image, effectiveDisplaySize, options.presentationSerial)")));
+
+    const QString win = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    ASSERT_TRUE(win.contains(QStringLiteral("fmt.setVersion(3, 3);")));
+    ASSERT_TRUE(win.contains(QStringLiteral("fmt.setProfile(QSurfaceFormat::CompatibilityProfile);")));
+    ASSERT_TRUE(win.contains(QStringLiteral("currentFormat.profile() == QSurfaceFormat::CoreProfile")));
+    ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::presentRgb16IfActive(")));
+    ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::setSuspendedForZoom(bool suspended)")));
+    ASSERT_TRUE(win.contains(QStringLiteral("const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;")));
+    ASSERT_TRUE(win.contains(QStringLiteral("if ( !glContext || !isValid() || !isExposed() ) return false;")));
+    ASSERT_TRUE(win.contains(QStringLiteral("if ( QOpenGLContext::currentContext() != glContext )")));
+    ASSERT_TRUE(win.contains(QStringLiteral("const GLenum uploadError = glGetError();")));
+    ASSERT_TRUE(win.contains(QStringLiteral("playback_backend::openGlDisplayShaderRefusalReason(")));
+    ASSERT_TRUE(win.contains(QStringLiteral("gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing)")));
+    ASSERT_TRUE(win.contains(QStringLiteral("bool GpuDisplayWindow::shouldFailClosedToCpuView() const")));
+    ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::scheduleFailClosedToCpuView()")));
+    ASSERT_TRUE(win.contains(QStringLiteral("g_activeWindow.compare_exchange_strong(expected, nullptr")));
+    ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::exposeEvent(QExposeEvent *event)")));
+    ASSERT_TRUE(win.contains(QStringLiteral("void GpuDisplayWindow::restoreReplacedView()")));
+    ASSERT_TRUE(win.contains(QStringLiteral("emit cpuViewRestored(reason);")));
+    ASSERT_TRUE(win.contains(QStringLiteral("playback_backend::gpuWindowMustRestoreCpuView(")));
+    // Deadlock pin: scheduleFailClosedToCpuView() must NEVER lock g_activeMutex (can be called from paintGL).
+    const int schedStart = win.indexOf(QStringLiteral("void GpuDisplayWindow::scheduleFailClosedToCpuView()"));
+    const int schedEnd = win.indexOf(QStringLiteral("void GpuDisplayWindow::restoreReplacedView()"), schedStart);
+    ASSERT_TRUE(schedStart > 0 && schedEnd > schedStart);
+    const QString schedBody = win.mid(schedStart, schedEnd - schedStart);
+    ASSERT_FALSE(schedBody.contains(QStringLiteral("QMutexLocker")));
+    ASSERT_FALSE(schedBody.contains(QStringLiteral("g_activeMutex.lock")));
+
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::canSkipCpuPrepForOpenGlRgb16Display(")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::cpuFallbackDisplayTargetSize(")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("playback_backend::noteOpenGlDisplayFallbackToCpu( reason );")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("&GpuDisplayWindow::cpuViewRestored")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("task.openGlRgb16ShaderEligible")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("suppressHybridRgb16ForCapture")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("captureS6DisplayImageIfRequested();")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("bool fallbackZebrasApplied = false;")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("GpuDisplayWindow::setRequireHardwareGlIfActive( true );")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("!( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() )")));
+    // Thread-safety pin: buildPlaybackPrepResult (background worker) must NEVER call GpuDisplayWindow directly
+    const int prepStart = mw.indexOf(QStringLiteral("MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult("));
+    ASSERT_TRUE(prepStart > 0);
+    const int prepEnd = mw.indexOf(QStringLiteral("void MainWindow::playbackPrepThreadLoop("), prepStart);
+    ASSERT_TRUE(prepEnd > prepStart);
+    ASSERT_FALSE(mw.mid(prepStart, prepEnd - prepStart).contains(QStringLiteral("GpuDisplayWindow::")));
 }
