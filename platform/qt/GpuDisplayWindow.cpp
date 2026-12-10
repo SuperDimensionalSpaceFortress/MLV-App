@@ -1375,12 +1375,11 @@ void GpuDisplayWindow::setPresentedImage(const QImage &image,
     const QSize previousImageSize = m_pendingImage.size();
     const QSize previousTextureSize(m_pendingTextureWidth,
                                     m_pendingTextureHeight);
-    const bool canDirectRgbUpload =
-        image.format() == QImage::Format_RGB888
-        && image.bytesPerLine() == image.width() * 3;
-    m_pendingImage = ( image.format() == QImage::Format_RGBA8888 || canDirectRgbUpload )
+    m_pendingImage = image.format() == QImage::Format_RGBA8888
         ? image.copy()
-        : image.convertToFormat(QImage::Format_RGBA8888);
+        : ( ( image.format() == QImage::Format_RGB888 && image.bytesPerLine() == image.width() * 3 )
+              ? image.copy()
+              : image.convertToFormat(QImage::Format_RGBA8888) );
     const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;
     QSize effectiveDisplaySize =
         effectiveDisplaySizeForImage(m_pendingImage.size(), displaySize);

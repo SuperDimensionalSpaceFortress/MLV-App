@@ -309,9 +309,9 @@ TEST(PlayerToolbarTransportButtons, MainToolBarCarriesTheClusterInOrderAndMatche
     const QStringList oracle{
         QStringLiteral("actionGoto_First_Frame"), QStringLiteral("actionPreviousFrame"),
         QStringLiteral("actionPlay"), QStringLiteral("actionStop"), QStringLiteral("actionNextFrame"),
-        QStringLiteral("actionGoto_Last_Frame"), QStringLiteral("actionLoop"), QStringLiteral("separator"),
-        QStringLiteral("actionAudioOutput"), QStringLiteral("separator"), QStringLiteral("actionZoomFit"),
-        QStringLiteral("actionZoom100"), QStringLiteral("actionFullscreen") };
+        QStringLiteral("actionGoto_Last_Frame"), QStringLiteral("actionLoop"), QStringLiteral("actionAutoPlayNext"),
+        QStringLiteral("separator"), QStringLiteral("actionAudioOutput"), QStringLiteral("separator"),
+        QStringLiteral("actionZoomFit"), QStringLiteral("actionZoom100"), QStringLiteral("actionFullscreen") };
     ASSERT_EQ(oracle.join(QStringLiteral(",")).toStdString(), cluster.join(QStringLiteral(",")).toStdString());
 
     const QString header = readRepoFile(QStringLiteral("platform/qt/PlayerTransportToolbar.h"));

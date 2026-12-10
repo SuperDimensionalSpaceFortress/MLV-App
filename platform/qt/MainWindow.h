@@ -2535,6 +2535,7 @@ private:
     int  playbackScaleFactorPolicyDecision( void ) const;
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool hasNextVisibleClipInSession( void ) const;
+    void scheduleAutoPlayNextClip( void );
     Phase3Mode effectivePhase3ModeForPlayback( PlaybackQualityMode mode ) const;
     bool scopeDisplayConsumesPresentedPixels( bool editAreaVisible ) const;
     void applyPlaybackScopesMode( PlaybackScopesMode mode, bool persist );

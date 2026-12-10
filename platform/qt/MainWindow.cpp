@@ -14621,31 +14621,18 @@ void MainWindow::playbackHandling(int timeDiff)
                     requestPlaybackAudioSync();
                 }
             }
-            else if( ui->actionAutoPlayNext
-                  && ui->actionAutoPlayNext->isChecked()
-                  && hasNextVisibleClipInSession() )
-            {
-                // Auto Play Next: stop current clip cleanly, then advance to the next visible clip and play.
-                m_pAudioPlayback->invalidateSyncSession();
-                ui->actionPlay->setChecked( false );
-                m_pAudioPlayback->stop();
-                QTimer::singleShot( 0, this, [this]()
-                {
-                    if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
-                    on_actionNext_Clip_triggered();
-                    if( m_fileLoaded && ui->actionPlay && !ui->actionPlay->isChecked() )
-                    {
-                        ui->actionPlay->setChecked( true );
-                    }
-                } );
-            }
             else
             {
+                const bool autoPlayNext =
+                    ui->actionAutoPlayNext
+                    && ui->actionAutoPlayNext->isChecked()
+                    && hasNextVisibleClipInSession();
                 //Stop on last frame of clip
                 // r13 (pass r13 A1): the sync session is fenced before Play turns off (the toggle fences again)
                 m_pAudioPlayback->invalidateSyncSession();
                 ui->actionPlay->setChecked( false );
                 m_pAudioPlayback->stop(); //Stop audio immediately, that is faster on Linux
+                if( autoPlayNext ) scheduleAutoPlayNextClip();
             }
         }
             else
@@ -30869,6 +30856,19 @@ void MainWindow::on_actionSaveAsSession_triggered()
     m_lastSessionFileName = fileName;
 
     saveSession( fileName );
+}
+
+void MainWindow::scheduleAutoPlayNextClip( void )
+{
+    QTimer::singleShot( 0, this, [this]()
+    {
+        if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
+        on_actionNext_Clip_triggered();
+        if( m_fileLoaded && ui->actionPlay && !ui->actionPlay->isChecked() )
+        {
+            ui->actionPlay->trigger();
+        }
+    } );
 }
 
 bool MainWindow::hasNextVisibleClipInSession( void ) const
