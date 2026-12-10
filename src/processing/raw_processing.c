@@ -5910,6 +5910,10 @@ static int copy_lut_for_analysis(lut_t * dst, const lut_t * src)
     float * new_cube = NULL;
     if (src->cube)
     {
+        if (src->dimension == 0 || (src->is3d && (uint64_t)src->dimension > 709u))
+        {
+            return 1;
+        }
         size_t values = (size_t)src->dimension * 3u;
         if (src->is3d)
         {
@@ -5999,6 +6003,11 @@ static uint64_t processing_analysis_hash_bytes(uint64_t hash, const void * data,
 static size_t processing_lut_value_count_for_analysis(const lut_t * lut)
 {
     if (!lut || !lut->cube || lut->dimension == 0)
+    {
+        return 0;
+    }
+
+    if (lut->is3d && (uint64_t)lut->dimension > 709u)
     {
         return 0;
     }
@@ -6329,12 +6338,13 @@ void processingFreeClone(processingObject_t * processing)
     freeProcessingObject(processing);
 }
 
-/* Find correct white balance setting for one selected pixel */
-void processingFindWhiteBalance(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+/* Find correct white balance setting for one selected pixel.
+ * Returns 1 when a valid solution is written, 0 when the patch is rejected/invalid. */
+static int processingFindWhiteBalanceImpl(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode, int rejectNearClipped)
 {
     if (!processing || !inputImage || imageX <= 0 || imageY <= 0)
     {
-        return;
+        return 0;
     }
 
     const char *wbValueTraceEnv = getenv("MLVAPP_LOOK_ASSIST_WB_VALUE_TRACE");
@@ -6358,7 +6368,11 @@ void processingFindWhiteBalance(processingObject_t *processing, int imageX, int 
     uint64_t sumB = 0;
     uint32_t counter = 0;
 
-    /* average with neighbor pixels (apply pre_calc_levels to the 21x21 patch) */
+    /* average with neighbor pixels (apply pre_calc_levels to the 21x21 patch).
+     * When level metadata is malformed (white_level <= black_level), pre_calc_levels collapses
+     * to {0, 65535}; fall back to the full 16-bit unstretched pixel values so valid midtones solve safely. */
+    const int validLevelSpan = ((double)processing->white_level - (double)processing->black_level) > 0.0;
+    uint32_t clippedPixels = 0;
     for( int y = -10; y <= 10; y++ )
     {
         const int64_t py = (int64_t)posY + (int64_t)y;
@@ -6370,15 +6384,22 @@ void processingFindWhiteBalance(processingObject_t *processing, int imageX, int 
 
             uint16_t * pix = img + ( ( (size_t)py * (size_t)imageX + (size_t)px ) * 3u );
 
-            sumR += processing->pre_calc_levels[ pix[0] ];
-            sumG += processing->pre_calc_levels[ pix[1] ];
-            sumB += processing->pre_calc_levels[ pix[2] ];
+            const uint16_t lvR = validLevelSpan ? processing->pre_calc_levels[ pix[0] ] : pix[0];
+            const uint16_t lvG = validLevelSpan ? processing->pre_calc_levels[ pix[1] ] : pix[1];
+            const uint16_t lvB = validLevelSpan ? processing->pre_calc_levels[ pix[2] ] : pix[2];
+            if( validLevelSpan && (lvR >= 65535u || lvG >= 65535u || lvB >= 65535u) )
+            {
+                clippedPixels++;
+            }
+            sumR += lvR;
+            sumG += lvG;
+            sumB += lvB;
             counter++;
         }
     }
     if( counter == 0 )
     {
-        return;
+        return 0;
     }
 
     uint32_t pixR = (uint32_t)( sumR / counter );
@@ -6389,11 +6410,17 @@ void processingFindWhiteBalance(processingObject_t *processing, int imageX, int 
     const uint32_t patchMeanG = pixG;
     const uint32_t patchMeanB = pixB;
 
-    /* Reject degenerate all-black (post-level 0,0,0) and all-clipped (65535,65535,65535)
-     * patches before searching: every WB candidate yields delta == 0 on them, which
-     * previously caused an immediate false match on the first grid point (2300 K / -100). */
+    /* Reject degenerate all-black (post-level 0,0,0) and all-clipped (65535,65535,65535) patches
+     * unconditionally. For Look Assist auto-patch solves (rejectNearClipped != 0), also reject
+     * partially/near-clipped neutral patches (>=25% pixels clipped in any channel, or all 3 channels
+     * >= 58000/65535 ~88.5% linear saturation): clipped highlights collapse raw R:G:B toward 1:1:1
+     * and slam the WB search to 2300 K, while manual eyedropper clicks on bright unclipped patches
+     * continue solving normally. Skip near-clipped rejection when level span is non-positive. */
     const int degenerateBlack = (patchMeanR == 0u && patchMeanG == 0u && patchMeanB == 0u);
-    const int degenerateClipped = (patchMeanR >= 65535u && patchMeanG >= 65535u && patchMeanB >= 65535u);
+    const int degenerateClipped =
+        (patchMeanR >= 65535u && patchMeanG >= 65535u && patchMeanB >= 65535u)
+        || (rejectNearClipped && validLevelSpan && mode == 0 && (clippedPixels * 4u >= counter))
+        || (rejectNearClipped && validLevelSpan && mode == 0 && patchMeanR >= 58000u && patchMeanG >= 58000u && patchMeanB >= 58000u);
     if( degenerateBlack || degenerateClipped )
     {
         if( wbValueTrace )
@@ -6414,7 +6441,7 @@ void processingFindWhiteBalance(processingObject_t *processing, int imageX, int 
                      degenerateBlack ? "all_black" : "all_clipped" );
             fflush( stderr );
         }
-        return;
+        return 0;
     }
 
     /* skin wb mode */
@@ -6425,7 +6452,7 @@ void processingFindWhiteBalance(processingObject_t *processing, int imageX, int 
         if( (pixR == 0u && pixG == 0u && pixB == 0u)
          || (pixR >= 65535u && pixG >= 65535u && pixB >= 65535u) )
         {
-            return;
+            return 0;
         }
     }
 
@@ -6518,6 +6545,17 @@ void processingFindWhiteBalance(processingObject_t *processing, int imageX, int 
     /* give the GUI what it wanted */
     if( wbTemp ) *wbTemp = nearestTemp;
     if( wbTint ) *wbTint = nearestTint;
+    return 1;
+}
+
+void processingFindWhiteBalance(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+{
+    (void)processingFindWhiteBalanceImpl(processing, imageX, imageY, inputImage, posX, posY, wbTemp, wbTint, mode, 0);
+}
+
+int processingFindWhiteBalanceForAutoPatch(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+{
+    return processingFindWhiteBalanceImpl(processing, imageX, imageY, inputImage, posX, posY, wbTemp, wbTint, mode, 1);
 }
 
 /* Vignette Mask Creation */

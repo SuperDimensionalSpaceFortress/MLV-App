@@ -300,7 +300,7 @@ void findMlvWhiteBalance(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * 
     }
 }
 
-void findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
+int findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
 {
     if (wbTemp) {
         *wbTemp = 6000;
@@ -308,9 +308,10 @@ void findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t *, uint64_t, int, int, int 
     if (wbTint) {
         *wbTint = 0;
     }
+    return 1;
 }
 
-void findMlvWhiteBalanceIsolated(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
+int findMlvWhiteBalanceIsolated(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
 {
     if (wbTemp) {
         *wbTemp = 6000;
@@ -318,6 +319,18 @@ void findMlvWhiteBalanceIsolated(mlvObject_t *, uint64_t, int, int, int * wbTemp
     if (wbTint) {
         *wbTint = 0;
     }
+    return 1;
+}
+
+int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t *, const processingObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
+{
+    if (wbTemp) {
+        *wbTemp = 6000;
+    }
+    if (wbTint) {
+        *wbTint = 0;
+    }
+    return 1;
 }
 
 void wb_convert(wb_convert_info_t * wb_info, float *, int, int, int)

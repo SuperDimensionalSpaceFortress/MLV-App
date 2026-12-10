@@ -6616,14 +6616,14 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         return;
     }
 
-    /* Read-only isolated analysis: from here on "shared" is this thread's private shadow. The worker's map versions are
-     * zeroed (0 is never a shared version) so it copies the shadow's maps; the isolated entry points pass a private
-     * worker they free afterwards. df_init() still reads the real object: a no-op once the live render that precedes
-     * any Look Assist analysis has settled the dark frame. */
+    /* Read-only isolated analysis: run df_init() and sync the worker's dark-frame copy from the real object BEFORE
+     * snapshotting the thread-private shadow, so a pending dark-frame reload can never leave the shadow pointing at a
+     * freed buffer. Map versions are zeroed (0 is never a shared version) so the worker copies the shadow's maps; the
+     * isolated entry points pass a private worker they free afterwards.
+     */
     const int shared_read_only = isolated_analysis && g_llrawproc_analysis_shared_read_only;
     if (shared_read_only)
     {
-        shared = llrawproc_read_only_shadow(shared);
         worker->focus_pixel_map_version = 0;
         worker->bad_pixel_map_version = 0;
     }
@@ -6652,7 +6652,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         }
         dark_frame_ms += (mlv_stage_timing_now() - dark_frame_start) * 1000.0;
     }
-
+    if (shared_read_only) shared = llrawproc_read_only_shadow(shared);
     focus_pixels = shared->focus_pixels;
     fpi_method = shared->fpi_method;
     bad_pixels = shared->bad_pixels;
@@ -7917,8 +7917,8 @@ int llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(int enabled)
 {
     const int previous = g_llrawproc_analysis_shared_read_only;
     g_llrawproc_analysis_shared_read_only = enabled ? 1 : 0;
-    return previous;
-}
+    if (previous && !enabled) { free_pixel_maps(&g_llrawproc_read_only_shadow.focus_pixel_map, &g_llrawproc_read_only_shadow.bad_pixel_map); memset(&g_llrawproc_read_only_shadow.focus_pixel_map, 0, sizeof(g_llrawproc_read_only_shadow.focus_pixel_map)); memset(&g_llrawproc_read_only_shadow.bad_pixel_map, 0, sizeof(g_llrawproc_read_only_shadow.bad_pixel_map)); }
+    return previous; }
 
 void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size)
 {

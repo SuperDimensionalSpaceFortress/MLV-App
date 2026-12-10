@@ -4128,12 +4128,12 @@ TEST(LookAssistScene, SafetyRetreatOrchestrationNeverKeepsARungWhoseRenderFailed
     ASSERT_EQ( 1, misc.count( QStringLiteral("    return rendered;") ) );
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     ASSERT_FALSE( window.isEmpty() );
-    ASSERT_EQ( 1, window.count( QStringLiteral("postRendered = get_area_average_downscale_thumnail( m_pMlvObject,") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral("postRendered = get_area_average_downscale_thumnail_with_processing_cachefree(") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("if( !postRendered )") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("dumpRendered = get_area_average_downscale_thumnail( m_pMlvObject,") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("if( !dumpRendered ) return QString();") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("processedRendered = get_area_average_downscale_thumnail( m_pMlvObject,") ) );
-    ASSERT_EQ( 1, window.count( QStringLiteral("const int asyncPostRendered = get_area_average_downscale_thumnail(") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral("asyncPostRendered = get_area_average_downscale_thumnail_with_processing_cachefree(") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("asyncPostRendered != 0") ) );
     const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     ASSERT_FALSE( applier.isEmpty() );
@@ -5144,10 +5144,137 @@ TEST(LookAssistScene, AsyncAndHeadlessPostSafetyCallerWiringParity)
     ASSERT_TRUE( revertBlock.contains( QStringLiteral("chromaSmoothAutoApplied ? 1 : receipt->lookAssistBaselineChromaSmooth()") ) );
     ASSERT_TRUE( revertBlock.contains( QStringLiteral("flavor = LookAssistFlavor::Classic;") ) );
 
-    // Fix #2 & #3 (r4/r5): async landing uses r.canAnalyzeProcessedColor for both post render and post safety,
-    // and guards analyzeLookAssistThumbnail on asyncPostRendered so a failed render never reads unwritten bytes.
-    ASSERT_TRUE( window.contains( QStringLiteral("if( r.canAnalyzeProcessedColor && r.colorWidth > 0 && r.colorHeight > 0 )") ) );
-    ASSERT_TRUE( window.contains( QStringLiteral("if( asyncPostRendered )\n                    {\n                        asyncPostColorStats = analyzeLookAssistThumbnail(") ) );
+    // Fix #2 & #3 (r4/r5 + non-blocking async worker verification): async runs ALL post-balance and
+    // exposure-retreat renders on the worker thread using an isolated processing clone (with flavor
+    // gradation curve applied via ReceiptApplier::applyLookAssistGradeToProcessing and read-only
+    // llrawproc isolation), leaving ZERO synchronous thumbnail renders in landAsyncResult on the GUI thread.
+    const int landAt = window.indexOf( QStringLiteral("std::function<void()> landAsyncResult =") );
+    ASSERT_TRUE( landAt > 0 );
+    const int landEnd = window.indexOf( QStringLiteral("QMetaObject::invokeMethod( this, [this, landAsyncResult]()"), landAt );
+    ASSERT_TRUE( landEnd > landAt );
+    const QString landBody = window.mid( landAt, landEnd - landAt );
+    ASSERT_FALSE( landBody.contains( QStringLiteral("get_area_average_downscale_thumnail") ) );
+    ASSERT_FALSE( landBody.contains( QStringLiteral("ForceSyncLookAssistScope") ) );
+    ASSERT_FALSE( landBody.contains( QStringLiteral("applyLookAssistFromFrameReady") ) );
+    ASSERT_TRUE( landBody.contains( QStringLiteral("ui->labelCurves->configuration() != r.dispatchedGradationCurve") ) );
+    ASSERT_TRUE( landBody.contains( QStringLiteral("llrpGetChromaSmoothMode( m_pMlvObject ) != r.dispatchedChromaSmooth") ) );
+    ASSERT_TRUE( landBody.contains( QStringLiteral("m_pMlvObject->ca_red != r.dispatchedCaRed") ) );
+    ASSERT_TRUE( landBody.contains( QStringLiteral("m_pMlvObject->ca_blue != r.dispatchedCaBlue") ) );
+    ASSERT_TRUE( landBody.contains( QStringLiteral("!lookAssistLiveProcessingMatchesSnapshot( m_pProcessingObject, workerProcessingSnapshot.get() )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("live->gamma_power != snapshot->gamma_power") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("live->saturation != snapshot->saturation") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("live->lut->intensity != snapshot->lut->intensity") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("dim == 0u || ( live->lut->is3d && dim > 709u )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("live->filter->strength != snapshot->filter->strength") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("live->filter->filter_option != snapshot->filter->filter_option") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("memcmp( live->hue_vs_hue, snapshot->hue_vs_hue, sizeof( live->hue_vs_hue ) ) != 0") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("memcmp( live->hue_vs_saturation, snapshot->hue_vs_saturation, sizeof( live->hue_vs_saturation ) ) != 0") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("memcmp( live->hue_vs_luma, snapshot->hue_vs_luma, sizeof( live->hue_vs_luma ) ) != 0") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("memcmp( live->luma_vs_saturation, snapshot->luma_vs_saturation, sizeof( live->luma_vs_saturation ) ) != 0") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("mlvSetAnalysisProcessingDisplayLevels( m_pMlvObject, workerProcessingSnapshot.get() );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("MLV_PROCESSED_THUMBNAIL_KEEP_CLONE_LEVELS") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"raw_white_edit\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"raw_black_edit\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"chroma_smooth_edit\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"dual_iso_ev_correction_edit\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"dual_iso_black_delta_edit\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"dual_iso_playback_settings\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"dual_iso_pattern_edit\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"dual_iso_match_exposures_edit\" );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"debayer_edit\" );") ) );
+    // Verify drain happens BEFORE the first core write in each Dual ISO / debayer handler, and that
+    // drainLookAssistWorkers clears any unlanded pre-marked m_lookAssistApplied entry.
+    auto assertDrainBeforeWrite = [&]( const QString &fnSignature,
+                                       const QString &drainStmt,
+                                       const QString &firstWriteStmt ) {
+        const int fnStart = window.indexOf( fnSignature );
+        ASSERT_TRUE( fnStart > 0 );
+        const int fnEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::"), fnStart + fnSignature.size() );
+        ASSERT_TRUE( fnEnd > fnStart );
+        const QString body = window.mid( fnStart, fnEnd - fnStart );
+        const int drainPos = body.indexOf( drainStmt );
+        const int writePos = body.indexOf( firstWriteStmt );
+        ASSERT_TRUE( drainPos > 0 );
+        ASSERT_TRUE( writePos > drainPos );
+    };
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged("),
+        QStringLiteral("drainLookAssistWorkers( \"dual_iso_pattern_edit\" );"),
+        QStringLiteral("m_pMlvObject->llrawproc->diso_pattern =") );
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::on_toolButtonDualIsoMatchExposures1_clicked()"),
+        QStringLiteral("drainLookAssistWorkers( \"dual_iso_match_exposures_edit\" );"),
+        QStringLiteral("m_pMlvObject->llrawproc->diso_auto_correction = -1;") );
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::on_toolButtonDualIsoMatchExposures2_clicked()"),
+        QStringLiteral("drainLookAssistWorkers( \"dual_iso_match_exposures_edit\" );"),
+        QStringLiteral("m_pMlvObject->llrawproc->diso_auto_correction = -2;") );
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::selectDebayerAlgorithm()"),
+        QStringLiteral("drainLookAssistWorkers( \"debayer_edit\" );"),
+        QStringLiteral("setMlvUseNoneDebayer( m_pMlvObject );") );
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::startExportPipe("),
+        QStringLiteral("drainLookAssistWorkers( \"export_debayer\" );"),
+        QStringLiteral("setMlvDontAlwaysUseAmaze( m_pMlvObject );") );
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::startExportAVFoundation("),
+        QStringLiteral("drainLookAssistWorkers( \"export_debayer\" );"),
+        QStringLiteral("setMlvDontAlwaysUseAmaze( m_pMlvObject );") );
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::on_lineEditDarkFrameFile_textChanged("),
+        QStringLiteral("drainLookAssistWorkers( \"dark_frame_file_edit\" );"),
+        QStringLiteral("llrpValidateExtDarkFrame(m_pMlvObject,") );
+    ASSERT_TRUE( window.contains( QStringLiteral("++m_lookAssistResumeSuppressDepth;") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( m_lookAssistResumeSuppressDepth > 0 )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("recordSuppressedLookAssistResume(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("lastPostRendered = bestPostRendered;") ) );
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::on_horizontalSliderCaRed_valueChanged("),
+        QStringLiteral("drainLookAssistWorkers( \"ca_shift_edit\" );"),
+        QStringLiteral("setMlvCaCorrectionRed( m_pMlvObject,") );
+    assertDrainBeforeWrite(
+        QStringLiteral("void MainWindow::on_horizontalSliderCaBlue_valueChanged("),
+        QStringLiteral("drainLookAssistWorkers( \"ca_shift_edit\" );"),
+        QStringLiteral("setMlvCaCorrectionBlue( m_pMlvObject,") );
+    {
+        const QString cubeLut = readRepoFile( QStringLiteral("src/processing/cube_lut.c") );
+        const QString rawProc = readRepoFile( QStringLiteral("src/processing/raw_processing.c") );
+        const QString videoMlv = readRepoFile( QStringLiteral("src/mlv/video_mlv.c") );
+        const QString filterC = readRepoFile( QStringLiteral("src/processing/filter/filter.c") );
+        const QString genannC = readRepoFile( QStringLiteral("src/processing/filter/genann/genann.c") );
+        ASSERT_TRUE( cubeLut.contains( QStringLiteral("parse_lut_dimension( line, fp, \"LUT_3D_SIZE\", 709ul, &parsed_dim )") ) );
+        ASSERT_TRUE( cubeLut.contains( QStringLiteral("parse_lut_dimension( line, fp, \"LUT_1D_SIZE\", 65535ul, &parsed_dim )") ) );
+        ASSERT_TRUE( cubeLut.contains( QStringLiteral("ti + 1 < sizeof( lut->title )") ) );
+        ASSERT_TRUE( cubeLut.contains( QStringLiteral("!( lut->domain_min[ch] < lut->domain_max[ch] )") ) );
+        ASSERT_TRUE( rawProc.contains( QStringLiteral("(uint64_t)src->dimension > 709u") ) );
+        ASSERT_TRUE( rawProc.contains( QStringLiteral("(uint64_t)lut->dimension > 709u") ) );
+        ASSERT_TRUE( rawProc.contains( QStringLiteral("int processingFindWhiteBalanceForAutoPatch(") ) );
+        ASSERT_EQ( 2, videoMlv.count( QStringLiteral("processingFindWhiteBalanceForAutoPatch(") ) );
+        const int freeFilterPos = filterC.indexOf( QStringLiteral("void freeFilterObject(") );
+        ASSERT_TRUE( freeFilterPos >= 0 );
+        const QString freeFilterBody = filterC.mid( freeFilterPos, 500 );
+        ASSERT_EQ( 9, freeFilterBody.count( QStringLiteral("genann_free(") ) );
+        ASSERT_FALSE( genannC.contains( QStringLiteral("strtok(") ) );
+        ASSERT_FALSE( genannC.contains( QStringLiteral("setlocale(") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"raw_fix_mode_sync\" );") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("drainLookAssistWorkers( \"preview_picture_raw_fix\" );") ) );
+    }
+    {
+        const int drainStart = window.indexOf( QStringLiteral("void MainWindow::drainLookAssistWorkers(") );
+        ASSERT_TRUE( drainStart > 0 );
+        const int drainEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::"), drainStart + 32 );
+        ASSERT_TRUE( drainEnd > drainStart );
+        const QString drainBody = window.mid( drainStart, drainEnd - drainStart );
+        ASSERT_TRUE( drainBody.contains( QStringLiteral("m_lookAssistApplied.clearIf( canceledTarget );") ) );
+        ASSERT_TRUE( drainBody.contains( QStringLiteral("m_lookAssistAsyncTarget = nullptr;") ) );
+        ASSERT_TRUE( drainBody.contains( QStringLiteral("scheduleLookAssistAfterPlay( activeReceipt, expectedManualEditSerial );") ) );
+        ASSERT_TRUE( drainBody.contains( QStringLiteral("executePendingLookAssistResume( activeReceipt, resumeGen, expectedManualEditSerial );") ) );
+    }
+    ASSERT_TRUE( window.contains( QStringLiteral("if( !hardPreApplyStop\n             && ( r.canAnalyzeProcessedColor || asyncNeedsPostBalanceVerification ) )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("ReceiptApplier::applyLookAssistGradeToProcessing( &probeReceipt, postClone );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( asyncPostRendered != 0 )\n                {\n                    *outStats = analyzeLookAssistThumbnail(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("findMlvWhiteBalanceIsolatedWithProcessing( mlvObj,\n                                                                   workerProcessingSnapshot.get(),") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("const bool asyncCanAnalyzeProcessedColor =\n                    r.canAnalyzeProcessedColor;") ) );
 
     // Fix #4: all three paths feed autoWhiteBalanceDecision into LookAssistPostSafetyInput
@@ -5245,7 +5372,8 @@ TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsPar
         ASSERT_TRUE( ud.action == LookAssistSafetyAction::RevertBaseline );
 
         // Mixed localized-green (gArt=0.13, gAxis=26.3) + severe global-magenta (visG=-25) with
-        // allowGreenCastEscalation == false MUST still return global-magenta-cast (never masked by green).
+        // allowGreenCastEscalation == false MUST still return global-magenta-cast (never masked by green),
+        // including on a visible-only retreat rung (balanceSamples == 0) driven through lookAssistResolvePostSafety.
         LookAssistPostSafetyInput mixedGreenMagenta;
         mixedGreenMagenta.canAnalyzeProcessedColor = true;
         mixedGreenMagenta.postStatsValid = true;
@@ -5263,6 +5391,96 @@ TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsPar
         ASSERT_EQ( std::string( "global-magenta-cast" ),
                    lookAssistColorCastWarning( true, mixedGreenMagenta.postStats, -25.0, 5800, 0.0, false ).toStdString() );
 
+        // Behavioral visible-only retreat rung parity (GUI sync, GUI async, and headless):
+        // propagate a single policy value from lookAssistAllowGreenCastEscalation(...) consistently to BOTH
+        // initial evaluation and retreat callbacks.
+        {
+            LookAssistStats visibleOnlyMixedRung;
+            visibleOnlyMixedRung.median = 55.0;
+            visibleOnlyMixedRung.balanceSamples = 0; // visible-only rung!
+            visibleOnlyMixedRung.visibleSamples = 4000;
+            visibleOnlyMixedRung.visibleMeanR = 115.0;
+            visibleOnlyMixedRung.visibleMeanG = 97.0;  // visG = -18.0 -> global-magenta-cast
+            visibleOnlyMixedRung.visibleMeanB = 115.0;
+            visibleOnlyMixedRung.greenArtifactRatio = 0.13;
+            visibleOnlyMixedRung.greenArtifactMeanAxis = 26.3;
+
+            // (a) Single policy == false (unlifted outdoor turquoise/foliage clip):
+            //     passing allowGreenPolicy directly into lookAssistColorCastWarning detects global-magenta-cast
+            //     (NOT masked by suppressed localized-green-artifact), while passing hardcoded true would mask it.
+            const bool allowGreenFalse = lookAssistAllowGreenCastEscalation( true, false, 0, 7 );
+            ASSERT_FALSE( allowGreenFalse );
+            ASSERT_EQ( std::string( "global-magenta-cast" ),
+                       lookAssistColorCastWarning(
+                           true, visibleOnlyMixedRung, -18.0, 5800, 0.0, allowGreenFalse, LookAssistFlavor::Classic ).toStdString() );
+            ASSERT_EQ( std::string( "localized-green-artifact" ),
+                       lookAssistColorCastWarning(
+                           true, visibleOnlyMixedRung, -18.0, 5800, 0.0, true, LookAssistFlavor::Classic ).toStdString() );
+            LookAssistPostSafetyInput unliftedMixed;
+            unliftedMixed.canAnalyzeProcessedColor = true;
+            unliftedMixed.postStatsValid = true;
+            unliftedMixed.postStatsRendered = true;
+            unliftedMixed.allowGreenCastEscalation = allowGreenFalse;
+            unliftedMixed.postStats = visibleOnlyMixedRung;
+            int probeExpA = 180;
+            const LookAssistPostSafetyOutcome unliftedOutcome = lookAssistResolvePostSafety(
+                unliftedMixed,
+                180,
+                0,
+                [&]( int exp ) -> int { probeExpA = exp; return probeExpA; },
+                [&]() -> LookAssistRetreatMeasurement {
+                    LookAssistRetreatMeasurement m;
+                    m.valid = true;
+                    m.stats = visibleOnlyMixedRung;
+                    m.visibleGreenAxis = -18.0;
+                    m.warning = lookAssistColorCastWarning(
+                        true, m.stats, m.visibleGreenAxis, 5800, 0.0, allowGreenFalse, LookAssistFlavor::Classic );
+                    return m;
+                } );
+            ASSERT_TRUE( unliftedOutcome.finalAction == LookAssistSafetyAction::RevertBaseline );
+            ASSERT_EQ( std::string( "global-magenta-cast" ), unliftedOutcome.finalWarning.toStdString() );
+
+            // (b) Single policy == true (analysis-lifted Dual-ISO clip):
+            //     same allowGreenTrue propagated to BOTH initial RetreatExposure decision AND visible-only retreat rung.
+            const bool allowGreenTrue = lookAssistAllowGreenCastEscalation( true, true, 0, 0 );
+            ASSERT_TRUE( allowGreenTrue );
+            LookAssistPostSafetyInput retreatTrigger;
+            retreatTrigger.canAnalyzeProcessedColor = true;
+            retreatTrigger.postStatsValid = true;
+            retreatTrigger.postStatsRendered = true;
+            retreatTrigger.allowGreenCastEscalation = allowGreenTrue;
+            retreatTrigger.postStats.median = 95.0;
+            retreatTrigger.postStats.balanceSamples = 5000;
+            retreatTrigger.postStats.balanceR = 120.0;
+            retreatTrigger.postStats.balanceG = 126.0; // neutralG = +6.0 <= 8 -> RetreatExposure
+            retreatTrigger.postStats.balanceB = 120.0;
+            retreatTrigger.postStats.visibleMeanR = 100.0;
+            retreatTrigger.postStats.visibleMeanG = 116.0; // visG = +16.0
+            retreatTrigger.postStats.visibleMeanB = 100.0;
+            retreatTrigger.postStats.greenArtifactRatio = 0.26;
+            retreatTrigger.postStats.greenArtifactMeanAxis = 45.0;
+            LookAssistStats visibleOnlyMagentaRung = visibleOnlyMixedRung;
+            visibleOnlyMagentaRung.greenArtifactRatio = 0.0;
+            visibleOnlyMagentaRung.greenArtifactMeanAxis = 0.0;
+            int probeExpB = 240;
+            const LookAssistPostSafetyOutcome retreatOutcome = lookAssistResolvePostSafety(
+                retreatTrigger,
+                240,
+                0,
+                [&]( int exp ) -> int { probeExpB = exp; return probeExpB; },
+                [&]() -> LookAssistRetreatMeasurement {
+                    LookAssistRetreatMeasurement m;
+                    m.valid = true;
+                    m.stats = visibleOnlyMagentaRung;
+                    m.visibleGreenAxis = -18.0;
+                    m.warning = lookAssistColorCastWarning(
+                        true, m.stats, m.visibleGreenAxis, 5800, 0.0, allowGreenTrue, LookAssistFlavor::Classic );
+                    return m;
+                } );
+            ASSERT_TRUE( retreatOutcome.finalAction == LookAssistSafetyAction::RevertBaseline );
+            ASSERT_EQ( std::string( "global-magenta-cast" ), retreatOutcome.retreat.bottom.warning.toStdString() );
+        }
+
         // Invalid post-render on floor-lifted night with allowGreenCastEscalation == false still reverts.
         LookAssistPostSafetyInput postInvalid;
         postInvalid.floorLiftedNight = true;
@@ -5277,9 +5495,10 @@ TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsPar
         ASSERT_TRUE( pid.action == LookAssistSafetyAction::RevertBaseline );
     }
 
-    // 3. Headless renderHeadlessPost passes explicit MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS, gates green escalation
-    //    on colorAnalysisExposureLiftStops > 0.0 || autoWhiteBalanceDecision == "rejected-unstable", and forwards
-    //    safetyInput.allowGreenCastEscalation into the dark-visible retreat rung's lookAssistColorCastWarning call.
+    // 3. Headless renderHeadlessPost passes explicit MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS, uses the exact
+    //    same lookAssistAllowGreenCastEscalation predicate as GUI sync & GUI async (1:1 green-artifact parity
+    //    outside masterScenePass: analysisLift || rejected-unstable || strong negative tint), and
+    //    forwards safetyInput.allowGreenCastEscalation into the dark-visible retreat rung's warning call.
     const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     ASSERT_FALSE( applier.isEmpty() );
     const int headlessAt = applier.indexOf( QStringLiteral("auto renderHeadlessPost =") );
@@ -5289,9 +5508,9 @@ TEST(LookAssistScene, HeadlessPostSafetyGreenEscalationPolicyAndDisplayLevelsPar
     const QString headlessBody = applier.mid( headlessAt, headlessEnd - headlessAt );
     ASSERT_TRUE( headlessBody.contains( QStringLiteral("postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;") ) );
     ASSERT_TRUE( headlessBody.contains( QStringLiteral("clone, &postSettings,") ) );
-    ASSERT_TRUE( applier.contains( QStringLiteral("if( canAnalyzeProcessedColor && !masterScenePass )") ) );
-    ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.allowGreenCastEscalation =") ) );
-    ASSERT_TRUE( applier.contains( QStringLiteral("colorAnalysisExposureLiftStops > 0.0") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("const bool canRunHeadlessPostSafety =\n        ( canAnalyzeProcessedColor && !masterScenePass ) || needsPostBalanceVerification;") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("if( canRunHeadlessPostSafety )") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.allowGreenCastEscalation = masterScenePass\n            ? false\n            : lookAssistAllowGreenCastEscalation(\n                  canAnalyzeProcessedColor,\n                  ( colorAnalysisExposureLiftStops > 0.0\n                    || autoWhiteBalanceDecision == QStringLiteral(\"rejected-unstable\") ),\n                  baseTint,\n                  finalTint );") ) );
     const int rungWarnAt = applier.indexOf( QStringLiteral("m.warning = lookAssistColorCastWarning(") );
     ASSERT_TRUE( rungWarnAt > 0 );
     const int rungWarnEnd = applier.indexOf( QStringLiteral(");"), rungWarnAt );
@@ -5443,11 +5662,11 @@ TEST(LookAssistScene, Vision50dVibranceContentDoesNotFalseFallbackWhileRealCasts
     const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     ASSERT_FALSE( window.isEmpty() );
     ASSERT_FALSE( applier.isEmpty() );
-    ASSERT_TRUE( window.contains( QStringLiteral("asyncPostBlueAmberAxis,\n                                true,\n                                r.flavor );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("asyncPostBlueAmberAxis,\n                                asyncAllowGreenCastEscalation,\n                                r.flavor );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("asyncSafetyInput.flavor = r.flavor;") ) );
-    ASSERT_TRUE( window.contains( QStringLiteral("true, rungStats, m.visibleGreenAxis, r.temperature, 0.0, true, r.flavor );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("true, rungStats, m.visibleGreenAxis, r.temperature, 0.0,\n                            asyncAllowGreenCastEscalation, r.flavor );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("safetyInput.flavor = flavor;") ) );
-    ASSERT_TRUE( window.contains( QStringLiteral("m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0, true, flavor );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0,\n                        allowGreenCastEscalation, flavor );") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.flavor = flavor;") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.allowGreenCastEscalation, flavor );") ) );
 }
@@ -7914,11 +8133,10 @@ TEST(LookAssistScene, FluorescentPostSolveRenderHandoffSetsFlagWithoutRendererAn
         ASSERT_FALSE( wb.fluorescentNeedsRenderRefinement );
     }
 
-    // 4) Source-wiring pin in MainWindow.cpp: async worker propagates fluorescentNeedsRenderRefinement
-    //    AND requestedFrame (pre-mlvResolveDisplayFrame), landAsyncResult checks the handoff strictly
-    //    after generation/ownership/active-receipt/enabled/playing guards and before hardPreApplyStop,
-    //    re-runs sync on r.requestedFrame via RAII ForceSyncLookAssistScope, and only marks applied
-    //    when !m_lastLookAssistFrameReadyAborted && m_lastLookAssistSyncGradeApplied.
+    // 4) Source-wiring pin in MainWindow.cpp: async worker attaches an isolated display-level renderer
+    //    (so fluorescent refinement runs off-thread on the worker) and propagates fluorescentNeedsRenderRefinement;
+    //    if no renderer was available (e.g. OOM), landAsyncResult drops cleanly after the delivery guards with
+    //    ZERO synchronous GUI-thread ForceSyncLookAssistScope / applyLookAssistFromFrameReady re-entry.
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     ASSERT_FALSE( window.isEmpty() );
     ASSERT_TRUE( window.contains( QStringLiteral("r.requestedFrame       = requestedFrameCopy;") ) );
@@ -7934,15 +8152,1528 @@ TEST(LookAssistScene, FluorescentPostSolveRenderHandoffSetsFlagWithoutRendererAn
     const int genGuardPos = window.indexOf( QStringLiteral("if( m_lookAssistAsyncGeneration.load() != dispatchGeneration )"), landPos );
     const int offGuardPos = window.indexOf( QStringLiteral("reason=look_assist_off_at_delivery generation=%1"), landPos );
     const int playGuardPos = window.indexOf( QStringLiteral("reason=playing_at_delivery generation=%1"), landPos );
+    const int curveGuardPos = window.indexOf( QStringLiteral("reason=gradation_curve_edited_during_analysis generation=%1"), landPos );
     const int handoffPos = window.indexOf( QStringLiteral("if( r.fluorescentNeedsRenderRefinement )"), landPos );
     const int hardStopPos = window.indexOf( QStringLiteral("const bool hardPreApplyStop ="), landPos );
-    ASSERT_TRUE( genGuardPos > landPos && offGuardPos > genGuardPos && playGuardPos > offGuardPos );
-    ASSERT_TRUE( handoffPos > playGuardPos );
+    ASSERT_TRUE( genGuardPos > landPos && offGuardPos > genGuardPos && playGuardPos > offGuardPos && curveGuardPos > playGuardPos );
+    ASSERT_TRUE( handoffPos > curveGuardPos );
     ASSERT_TRUE( hardStopPos > handoffPos );
     const QString handoffSlice = window.mid( handoffPos, hardStopPos - handoffPos );
-    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("ForceSyncLookAssistScope") ) );
-    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("m_lookAssistForceSyncDepth") ) );
+    ASSERT_FALSE( handoffSlice.contains( QStringLiteral("ForceSyncLookAssistScope") ) );
+    ASSERT_FALSE( handoffSlice.contains( QStringLiteral("applyLookAssistFromFrameReady") ) );
     ASSERT_TRUE( handoffSlice.contains( QStringLiteral("m_lookAssistApplied.clearIf( activeReceipt );") ) );
-    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("applyLookAssistFromFrameReady( activeReceipt, r.requestedFrame );") ) );
-    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("if( !m_lastLookAssistFrameReadyAborted && m_lastLookAssistSyncGradeApplied )") ) );
+    ASSERT_TRUE( handoffSlice.contains( QStringLiteral("reason=fluorescent_renderer_unavailable") ) );
+}
+
+TEST(LookAssistScene, RawPatchClippedHighlightRejectedAndGlobalBlueCastGuardPreservesTungsten)
+{
+    // 1) Raw-thumbnail 85% white-level ceiling rejects clipped Bayer highlights (R==G==B, chroma==0)
+    //    such as dual-iso-bright-window-clip (14-bit low-ISO white ceiling 2047/5529), handles HQ Dual-ISO
+    //    16-bit output levels, and returns 255.0 cleanly on malformed metadata (rawWhite <= rawBlack).
+    {
+        const double ceilingDualIsoLowWhite = lookAssistRawThumbnailWhiteCeiling8Bit( 2047, 5529, 14 );
+        ASSERT_TRUE( ceilingDualIsoLowWhite > 70.0 && ceilingDualIsoLowWhite < 82.0 );
+
+        const double ceiling13Bit = lookAssistRawThumbnailWhiteCeiling8Bit( 1024, 6000, 13 );
+        ASSERT_TRUE( ceiling13Bit > 155.0 && ceiling13Bit < 170.0 );
+
+        const double ceiling14BitFull = lookAssistRawThumbnailWhiteCeiling8Bit( 2048, 15000, 14 );
+        ASSERT_TRUE( ceiling14BitFull > 195.0 && ceiling14BitFull < 210.0 );
+
+        // HQ Dual-ISO 16-bit output levels (dng_bit_depth=16): ceiling derived in 16-bit output space.
+        const double ceilingHqDualIso16 = lookAssistRawThumbnailWhiteCeiling8Bit( 8192, 48800, 16 );
+        ASSERT_TRUE( ceilingHqDualIso16 > 162.0 && ceilingHqDualIso16 < 172.0 );
+        const double ceilingHqDualIsoFull16 = lookAssistRawThumbnailWhiteCeiling8Bit( 8192, 65535, 16 );
+        ASSERT_TRUE( ceilingHqDualIsoFull16 > 218.0 && ceilingHqDualIsoFull16 < 226.0 );
+
+        // Malformed metadata (rawWhite <= rawBlack, negative black, bad bit depth) must fail open to 255.0,
+        // never clamping rawBlack to 0 and producing a bogus ~54.4 ceiling.
+        ASSERT_NEAR( 255.0, lookAssistRawThumbnailWhiteCeiling8Bit( 256, 256, 14 ), 1e-6 );
+        ASSERT_NEAR( 255.0, lookAssistRawThumbnailWhiteCeiling8Bit( 2048, 1024, 14 ), 1e-6 );
+        ASSERT_NEAR( 255.0, lookAssistRawThumbnailWhiteCeiling8Bit( -10, 15000, 14 ), 1e-6 );
+        ASSERT_NEAR( 255.0, lookAssistRawThumbnailWhiteCeiling8Bit( 0, 0, 14 ), 1e-6 );
+
+        // Build a synthetic 64x64 raw thumbnail: dark indoor floor (32,32,32) with a bright clipped window
+        // region at (190,190,190) (chroma == 0.0) and an unclipped neutral midtone patch at (115,115,115).
+        std::vector<unsigned char> rawThumb( 64 * 64 * 3, 32u );
+        for( int y = 8; y < 20; ++y )
+        {
+            for( int x = 8; x < 20; ++x )
+            {
+                const size_t idx = ( static_cast<size_t>( y ) * 64u + static_cast<size_t>( x ) ) * 3u;
+                rawThumb[idx + 0] = 190;
+                rawThumb[idx + 1] = 190;
+                rawThumb[idx + 2] = 190;
+            }
+        }
+        // Without raw ceiling (processed thumbnail default 255.0), the 190 pixel wins.
+        const LookAssistAutoWhiteBalancePatch uncapped =
+            findLookAssistAutoWhiteBalancePatch( rawThumb.data(), 64, 64, 8, 512, 512 );
+        ASSERT_TRUE( uncapped.valid );
+        ASSERT_NEAR( 190.0, uncapped.luma, 0.5 );
+
+        // With dual-iso-bright-window-clip's raw white ceiling (~78.2) or HQ 16-bit ceiling (~166.8),
+        // the clipped 190 window is rejected cleanly.
+        const LookAssistAutoWhiteBalancePatch lowWhiteFiltered =
+            findLookAssistAutoWhiteBalancePatch( rawThumb.data(), 64, 64, 8, 512, 512, ceilingDualIsoLowWhite );
+        ASSERT_FALSE( lowWhiteFiltered.valid );
+        const LookAssistAutoWhiteBalancePatch hqFiltered =
+            findLookAssistAutoWhiteBalancePatch( rawThumb.data(), 64, 64, 8, 512, 512, ceilingHqDualIso16 );
+        ASSERT_FALSE( hqFiltered.valid );
+
+        // Adding a valid unclipped 115 midtone patch on a 13-bit clip (ceiling ~164.2) skips the 190 window
+        // and selects the unclipped 115 midtone patch instead.
+        for( int y = 30; y < 40; ++y )
+        {
+            for( int x = 30; x < 40; ++x )
+            {
+                const size_t idx = ( static_cast<size_t>( y ) * 64u + static_cast<size_t>( x ) ) * 3u;
+                rawThumb[idx + 0] = 115;
+                rawThumb[idx + 1] = 115;
+                rawThumb[idx + 2] = 115;
+            }
+        }
+        const LookAssistAutoWhiteBalancePatch unclippedChoice =
+            findLookAssistAutoWhiteBalancePatch( rawThumb.data(), 64, 64, 8, 512, 512, ceiling13Bit );
+        ASSERT_TRUE( unclippedChoice.valid );
+        ASSERT_NEAR( 115.0, unclippedChoice.luma, 0.5 );
+    }
+
+    // 2) Unverified raw-neutral-patch MUST NOT slam temperature >1000 K below daylight (e.g. 6000 -> 2300 K).
+    {
+        LookAssistStats rawNight;
+        rawNight.median = 32.0;
+        rawNight.p05 = 32.0;
+        rawNight.p95 = 58.0;
+        rawNight.p99 = 139.0;
+        rawNight.dynamicRange = 26.0;
+        rawNight.balanceR = 32.0;
+        rawNight.balanceG = 32.0;
+        rawNight.balanceB = 32.0;
+        rawNight.balanceSamples = 500;
+
+        LookAssistWhiteBalanceRequest baseReq;
+        baseReq.stats = &rawNight;
+        baseReq.scene = LookAssistScene::Night;
+        baseReq.solvedOnProcessedPicture = false;
+        baseReq.baseTemperature = 6000;
+        baseReq.baseTint = 0;
+        baseReq.rawWidth = 1920;
+        baseReq.rawHeight = 1080;
+        baseReq.patch.valid = true;
+        baseReq.patch.rawX = 945;
+        baseReq.patch.rawY = 105;
+        baseReq.patch.luma = 190.0;
+        baseReq.patch.chroma = 0.0;
+
+        auto bogusClippedSolver = []( int, int, int *t, int *tint ) { *t = 2300; *tint = 18; };
+
+        // 2a) Without a renderer: rejected as unverified raw cooling, stays at daylight 6000 K.
+        {
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, rawNight );
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( baseReq, bogusClippedSolver, &preset );
+            ASSERT_FALSE( wb.autoValid );
+            ASSERT_EQ( std::string("rejected-unverified-raw-cool"), wb.source.toStdString() );
+            ASSERT_EQ( 6000, wb.temperature );
+        }
+
+        // 2b) With a renderer showing Smurf-blue cafeteria at 2300 K (and neutral cafeteria at 6000 K):
+        //     raw-neutral-patch is rejected as blue-cast and tungsten refine sees already-neutral-at-base.
+        {
+            LookAssistWhiteBalanceRequest withRenderer = baseReq;
+            withRenderer.renderTungstenBalance = []( double, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+                for( int i = 0; i < w * h; ++i )
+                {
+                    if( temp < 3500 )
+                    {
+                        out->rgb[i * 3 + 0] = 55;
+                        out->rgb[i * 3 + 1] = 105;
+                        out->rgb[i * 3 + 2] = 185; // Smurf blue over-cooled daylight!
+                    }
+                    else
+                    {
+                        out->rgb[i * 3 + 0] = 128;
+                        out->rgb[i * 3 + 1] = 128;
+                        out->rgb[i * 3 + 2] = 128; // Neutral daylight at 6000 K
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, rawNight );
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( withRenderer, bogusClippedSolver, &preset );
+            ASSERT_FALSE( wb.autoValid );
+            ASSERT_EQ( std::string("rejected-raw-patch-blue-cast"), wb.source.toStdString() );
+            ASSERT_EQ( 6000, wb.temperature );
+        }
+
+        // 2c) Genuine indoor tungsten scene where raw-neutral-patch solves to 2850 K and renders neutral
+        //     (B - R = -2.0): verified clean and ACCEPTED!
+        {
+            LookAssistWhiteBalanceRequest tungstenReq = baseReq;
+            tungstenReq.patch.luma = 160.0;
+            tungstenReq.renderTungstenBalance = []( double, int, int, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+                for( int i = 0; i < w * h; ++i )
+                {
+                    out->rgb[i * 3 + 0] = 126;
+                    out->rgb[i * 3 + 1] = 125;
+                    out->rgb[i * 3 + 2] = 124; // Neutral-warm tungsten result (B - R = -2)
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, rawNight );
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                tungstenReq, []( int, int, int *t, int *tint ) { *t = 2850; *tint = 4; }, &preset );
+            ASSERT_TRUE( wb.autoValid );
+            ASSERT_EQ( 2850, wb.temperature );
+            ASSERT_EQ( 4, wb.tint );
+        }
+    }
+
+    // 3) Mandatory post-balance verification predicate covers large WB shifts (>= 800 K) and raw-neutral-patch cooling.
+    {
+        ASSERT_TRUE( lookAssistNeedsPostBalanceVerification( 6000, 2300, QStringLiteral("raw-neutral-patch"), true ) );
+        ASSERT_TRUE( lookAssistNeedsPostBalanceVerification( 6000, 5100, QStringLiteral("processed-neutral-patch"), true ) );
+        ASSERT_TRUE( lookAssistNeedsPostBalanceVerification( 6000, 6900, QStringLiteral("processed-neutral-patch"), true ) );
+        ASSERT_TRUE( lookAssistNeedsPostBalanceVerification( 5600, 4800, QStringLiteral("processed-neutral-patch"), true ) );
+        ASSERT_TRUE( lookAssistNeedsPostBalanceVerification( 5600, 6400, QStringLiteral("processed-neutral-patch"), true ) );
+        ASSERT_FALSE( lookAssistNeedsPostBalanceVerification( 5600, 4801, QStringLiteral("processed-neutral-patch"), true ) );
+        ASSERT_TRUE( lookAssistNeedsPostBalanceVerification( 4800, 4400, QStringLiteral("raw-neutral-patch"), true ) );
+        ASSERT_FALSE( lookAssistNeedsPostBalanceVerification( 6000, 5600, QStringLiteral("raw-neutral-patch"), true ) );
+        ASSERT_FALSE( lookAssistNeedsPostBalanceVerification( 6000, 6200, QStringLiteral("none"), false ) );
+    }
+
+    // 4) Symmetric global-blue-cast guard catches over-cooled daylight frames (both with neutral samples and
+    //    neutral-starved Smurf-blue frames) while keeping real indoor tungsten scenes 100% preserved.
+    {
+        // 4a) Over-cooled daylight cafeteria with neutral samples (6000 -> 2300 K, B-R = +18, vis B-R = +24).
+        LookAssistPostSafetyInput blueCafeteria;
+        blueCafeteria.scene = LookAssistScene::Night;
+        blueCafeteria.baseTemperature = 6000;
+        blueCafeteria.finalTemperature = 2300;
+        blueCafeteria.autoWhiteBalanceValid = true;
+        blueCafeteria.postStatsValid = true;
+        blueCafeteria.postStatsRendered = true;
+        blueCafeteria.postStats.median = 85.0;
+        blueCafeteria.postStats.balanceSamples = 500;
+        blueCafeteria.postStats.visibleSamples = 4000;
+        blueCafeteria.postStats.balanceR = 112.0;
+        blueCafeteria.postStats.balanceG = 122.0;
+        blueCafeteria.postStats.balanceB = 130.0; // B - R = +18
+        blueCafeteria.postStats.visibleMeanR = 88.0;
+        blueCafeteria.postStats.visibleMeanG = 98.0;
+        blueCafeteria.postStats.visibleMeanB = 112.0; // vis B - R = +24
+        const LookAssistPostSafetyDecision dBlue = evaluateLookAssistPostSafety( blueCafeteria, 134, 0 );
+        ASSERT_EQ( std::string("global-blue-cast"), dBlue.warning.toStdString() );
+        ASSERT_TRUE( dBlue.action == LookAssistSafetyAction::RevertBaseline );
+
+        // 4b) Catastrophic Smurf-blue over-cooling that wipes out neutral balanceSamples (postStatsValid == false,
+        //     postStatsRendered == true, balanceSamples == 0, visibleMean = 50/105/195).
+        LookAssistPostSafetyInput smurfBlue;
+        smurfBlue.scene = LookAssistScene::Night;
+        smurfBlue.baseTemperature = 6000;
+        smurfBlue.finalTemperature = 2300;
+        smurfBlue.autoWhiteBalanceValid = true;
+        smurfBlue.postStatsValid = false;
+        smurfBlue.postStatsRendered = true;
+        smurfBlue.postStats.median = 96.0;
+        smurfBlue.postStats.balanceSamples = 0;
+        smurfBlue.postStats.visibleSamples = 4000;
+        smurfBlue.postStats.visibleMeanR = 50.0;
+        smurfBlue.postStats.visibleMeanG = 105.0;
+        smurfBlue.postStats.visibleMeanB = 195.0;
+        const LookAssistPostSafetyDecision dSmurf = evaluateLookAssistPostSafety( smurfBlue, 134, 0 );
+        ASSERT_EQ( std::string("global-blue-cast"), dSmurf.warning.toStdString() );
+        ASSERT_TRUE( dSmurf.action == LookAssistSafetyAction::RevertBaseline );
+
+        // 4c) Real indoor tungsten control clips (6000 -> 2750 K, neutral B - R in -5..0) MUST stay
+        //     warning="none" and action=Keep on Classic AND Vision50d!
+        for( double ba : { -5.0, -2.0, 0.0 } )
+        {
+            for( LookAssistFlavor fl : { LookAssistFlavor::Classic, LookAssistFlavor::Vision50d } )
+            {
+                LookAssistPostSafetyInput realTungsten;
+                realTungsten.scene = LookAssistScene::Night;
+                realTungsten.baseTemperature = 6000;
+                realTungsten.finalTemperature = 2750;
+                realTungsten.autoWhiteBalanceValid = true;
+                realTungsten.postStatsValid = true;
+                realTungsten.postStatsRendered = true;
+                realTungsten.flavor = fl;
+                realTungsten.postStats.median = 95.0;
+                realTungsten.postStats.balanceSamples = 2000;
+                realTungsten.postStats.visibleSamples = 4000;
+                realTungsten.postStats.balanceR = 110.0;
+                realTungsten.postStats.balanceG = 109.0;
+                realTungsten.postStats.balanceB = 110.0 + ba;
+                realTungsten.postStats.visibleMeanR = 118.0;
+                realTungsten.postStats.visibleMeanG = 110.0;
+                realTungsten.postStats.visibleMeanB = 100.0;
+                const LookAssistPostSafetyDecision dTungsten = evaluateLookAssistPostSafety( realTungsten, 140, 0 );
+                ASSERT_EQ( std::string("none"), dTungsten.warning.toStdString() );
+                ASSERT_TRUE( dTungsten.action == LookAssistSafetyAction::Keep );
+            }
+        }
+
+        // 4d) Daylight blue pool / sky clip (no large cooling shift: 6000 -> 6000 K) NEVER triggers global-blue-cast.
+        LookAssistPostSafetyInput bluePool;
+        bluePool.scene = LookAssistScene::BrightSun;
+        bluePool.baseTemperature = 6000;
+        bluePool.finalTemperature = 6000;
+        bluePool.postStatsValid = true;
+        bluePool.postStatsRendered = true;
+        bluePool.postStats.median = 120.0;
+        bluePool.postStats.balanceSamples = 500;
+        bluePool.postStats.visibleSamples = 4000;
+        bluePool.postStats.balanceR = 110.0;
+        bluePool.postStats.balanceG = 125.0;
+        bluePool.postStats.balanceB = 140.0;
+        bluePool.postStats.visibleMeanR = 80.0;
+        bluePool.postStats.visibleMeanG = 115.0;
+        bluePool.postStats.visibleMeanB = 165.0;
+        ASSERT_FALSE( lookAssistHasGlobalBlueCast( true, bluePool.postStats, 0, 6000 ) );
+
+        // 4d-iv) When the native auto-patch solver explicitly rejects a near-clipped patch
+        //        (returning kLookAssistWhiteBalanceRejectedTemp), resolveLookAssistWhiteBalance
+        //        MUST NOT mistake untouched (baseTemp, baseTint) for a successful solve, and
+        //        MUST leave autoValid == false so rendered tungsten refinement can run.
+        {
+            LookAssistStats s;
+            s.median = 32.0; s.p05 = 12.0; s.p95 = 95.0; s.p99 = 165.0;
+            LookAssistAutoWhiteBalancePatch nearClippedPatch;
+            nearClippedPatch.valid = true;
+            nearClippedPatch.rawX = 500; nearClippedPatch.rawY = 200;
+            nearClippedPatch.luma = 185.0; nearClippedPatch.chroma = 0.0;
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &s;
+            req.scene = LookAssistScene::Night;
+            req.patch = nearClippedPatch;
+            req.solvedOnProcessedPicture = false;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 1000; req.rawHeight = 500;
+            bool tungstenRenderCalled = false;
+            req.renderTungstenBalance = [&]( double, int, int, LookAssistRenderedPicture * ) -> bool {
+                tungstenRenderCalled = true;
+                return false;
+            };
+            LookAssistPreset preset;
+            preset.exposure = 150;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req,
+                []( int, int, int *t, int *ti ) {
+                    *t = kLookAssistWhiteBalanceRejectedTemp;
+                    *ti = 0;
+                },
+                &preset );
+            ASSERT_FALSE( wb.autoValid );
+            ASSERT_EQ( std::string("rejected-patch"), wb.decision.toStdString() );
+            ASSERT_EQ( std::string("rejected-solver-patch"), wb.source.toStdString() );
+            ASSERT_TRUE( tungstenRenderCalled );
+        }
+
+        // 4d-ii) Tiny 32..99-sample neutral patch (40 samples in a 10,000-pixel frame, B-R = 0)
+        //        MUST NOT mask catastrophic whole-frame blue cast (visibleBlueAmber = 24.0) when
+        //        postStatsValid/neutralBalanceValid is false OR balanceSamples < visibleSamples/100.
+        {
+            LookAssistPostSafetyInput tinyNeutralBlue;
+            tinyNeutralBlue.scene = LookAssistScene::Shade;
+            tinyNeutralBlue.baseTemperature = 6000;
+            tinyNeutralBlue.finalTemperature = 2300;
+            tinyNeutralBlue.autoWhiteBalanceValid = true;
+            tinyNeutralBlue.postStatsValid = false;
+            tinyNeutralBlue.postStatsRendered = true;
+            tinyNeutralBlue.postStats.median = 60.0;
+            tinyNeutralBlue.postStats.balanceSamples = 40;
+            tinyNeutralBlue.postStats.visibleSamples = 10000;
+            tinyNeutralBlue.postStats.balanceR = 0.0;
+            tinyNeutralBlue.postStats.balanceG = 0.0;
+            tinyNeutralBlue.postStats.balanceB = 0.0;
+            tinyNeutralBlue.postStats.visibleMeanR = 90.0;
+            tinyNeutralBlue.postStats.visibleMeanG = 102.0;
+            tinyNeutralBlue.postStats.visibleMeanB = 114.0; // visibleBlueAmber = +24.0, B > G + 4
+            ASSERT_TRUE( lookAssistHasGlobalBlueCast( true, tinyNeutralBlue.postStats, -3700, 2300, false ) );
+            ASSERT_TRUE( lookAssistHasGlobalBlueCast( true, tinyNeutralBlue.postStats, -3700, 2300 ) );
+            const LookAssistPostSafetyDecision dTiny = evaluateLookAssistPostSafety( tinyNeutralBlue, 134, 0 );
+            ASSERT_EQ( std::string("global-blue-cast"), dTiny.warning.toStdString() );
+            ASSERT_TRUE( dTiny.action == LookAssistSafetyAction::RevertBaseline );
+        }
+
+        // 4d-iii) Advisory localized-green-artifact (12% green, NOT fail-closed) MUST NOT mask
+        //         catastrophic global-blue-cast during visible-only exposure retreat (or initial
+        //         classification) when 40 neutral pixels sit in a 10,000-pixel frame with visibleBlueAmber=43.8.
+        {
+            LookAssistStats mixedGreenBlue;
+            mixedGreenBlue.median = 72.0;
+            mixedGreenBlue.balanceSamples = 40;
+            mixedGreenBlue.visibleSamples = 10000;
+            mixedGreenBlue.balanceR = 0.0;
+            mixedGreenBlue.balanceG = 0.0;
+            mixedGreenBlue.balanceB = 0.0;
+            mixedGreenBlue.visibleMeanR = 70.0;
+            mixedGreenBlue.visibleMeanG = 95.0;
+            mixedGreenBlue.visibleMeanB = 113.8; // visibleBlueAmber = +43.8, B > G + 4
+            mixedGreenBlue.greenArtifactRatio = 0.12;
+            mixedGreenBlue.greenArtifactMeanAxis = 30.0;
+            const double mixedVisG = mixedGreenBlue.visibleMeanG
+                                   - ( ( mixedGreenBlue.visibleMeanR + mixedGreenBlue.visibleMeanB ) * 0.5 ); // +3.1 (< 14)
+
+            ASSERT_EQ( std::string("global-blue-cast"),
+                       lookAssistColorCastWarning(
+                           true, mixedGreenBlue, mixedVisG, 2300, 0.0, true, LookAssistFlavor::Classic, -3700 ).toStdString() );
+            ASSERT_EQ( std::string("global-blue-cast"),
+                       lookAssistPromoteGlobalBlueCastWarning(
+                           QStringLiteral("localized-green-artifact"), true, mixedGreenBlue,
+                           mixedVisG, -3700, 2300, false ).toStdString() );
+            // Control: without a large cooling blue cast, advisory localized-green-artifact is preserved.
+            ASSERT_EQ( std::string("localized-green-artifact"),
+                       lookAssistPromoteGlobalBlueCastWarning(
+                           QStringLiteral("localized-green-artifact"), true, mixedGreenBlue,
+                           mixedVisG, -500, 5500, false ).toStdString() );
+
+            LookAssistPostSafetyInput retreatIn;
+            retreatIn.scene = LookAssistScene::Night;
+            // Verify parity when ordinary canAnalyzeProcessedColor is false but required WB-shift
+            // verification rendered a usable thumbnail: RetreatExposure MUST be allowed (not reverted).
+            retreatIn.canAnalyzeProcessedColor = false;
+            retreatIn.baseTemperature = 6000;
+            retreatIn.finalTemperature = 2300;
+            retreatIn.autoWhiteBalanceValid = true;
+            retreatIn.allowGreenCastEscalation = true;
+            retreatIn.postStatsValid = true;
+            retreatIn.postStatsRendered = true;
+            retreatIn.postBalanceVerificationRequired = true;
+            retreatIn.postStats.median = 95.0;
+            retreatIn.postStats.balanceSamples = 5000;
+            retreatIn.postStats.visibleSamples = 10000;
+            retreatIn.postStats.balanceR = 120.0;
+            retreatIn.postStats.balanceG = 126.0; // neutralG = +6.0 <= 8 -> triggers RetreatExposure
+            retreatIn.postStats.balanceB = 120.0;
+            retreatIn.postStats.visibleMeanR = 100.0;
+            retreatIn.postStats.visibleMeanG = 115.0;
+            retreatIn.postStats.visibleMeanB = 100.0;
+
+            const LookAssistPostSafetyDecision initialDecision = evaluateLookAssistPostSafety( retreatIn, 150, 0 );
+            ASSERT_TRUE( initialDecision.action == LookAssistSafetyAction::RetreatExposure );
+
+            // Clean exposure floor (exp == 0) + mixed-cast higher rungs (exp > 0):
+            // without promoting advisory localized-green-artifact -> global-blue-cast, the retreat loop
+            // would accept the higher rung (exp == 75) because 12% localized green is non-fail-closed.
+            // With promotion, EVERY higher rung is rejected as global-blue-cast and retreat lands on
+            // the clean floor (exp == 0, warning == "none") instead of accepting a catastrophically blue rung.
+            LookAssistStats cleanFloor;
+            cleanFloor.median = 72.0;
+            cleanFloor.balanceSamples = 5000;
+            cleanFloor.visibleSamples = 10000;
+            cleanFloor.balanceR = 90.0;
+            cleanFloor.balanceG = 90.0;
+            cleanFloor.balanceB = 90.0;
+            cleanFloor.visibleMeanR = 90.0;
+            cleanFloor.visibleMeanG = 90.0;
+            cleanFloor.visibleMeanB = 90.0;
+
+            int probeExp = 150;
+            int higherRungCalls = 0;
+            QString lastHigherRungWarning;
+            const LookAssistPostSafetyOutcome outcome = lookAssistResolvePostSafety(
+                retreatIn,
+                150,
+                0,
+                [&]( int exp ) -> int { probeExp = exp; return probeExp; },
+                [&]() -> LookAssistRetreatMeasurement {
+                    LookAssistRetreatMeasurement m;
+                    m.valid = true;
+                    if( probeExp <= 0 )
+                    {
+                        m.stats = cleanFloor;
+                        m.visibleGreenAxis = 0.0;
+                        m.warning = QStringLiteral("none");
+                        return m;
+                    }
+                    ++higherRungCalls;
+                    m.stats = mixedGreenBlue;
+                    m.visibleGreenAxis = mixedVisG;
+                    m.warning = lookAssistColorCastWarning(
+                        true, m.stats, m.visibleGreenAxis, retreatIn.finalTemperature, 0.0,
+                        retreatIn.allowGreenCastEscalation, retreatIn.flavor );
+                    m.warning = lookAssistPromoteGlobalBlueCastWarning(
+                        m.warning, true, m.stats, m.visibleGreenAxis,
+                        retreatIn.finalTemperature - retreatIn.baseTemperature,
+                        retreatIn.finalTemperature, false );
+                    lastHigherRungWarning = m.warning;
+                    return m;
+                } );
+            ASSERT_TRUE( higherRungCalls >= 2 );
+            ASSERT_EQ( std::string("global-blue-cast"), lastHigherRungWarning.toStdString() );
+            ASSERT_TRUE( outcome.finalAction == LookAssistSafetyAction::Keep );
+            ASSERT_TRUE( outcome.retreated );
+            ASSERT_EQ( 0, outcome.finalExposure );
+            ASSERT_EQ( std::string("none"), outcome.finalWarning.toStdString() );
+        }
+
+        // 4e) Fail-closed when required post-balance verification fails to render or yields < 32 visible samples.
+        {
+            LookAssistPostSafetyInput failedVerify;
+            failedVerify.scene = LookAssistScene::Shade;
+            failedVerify.baseTemperature = 6000;
+            failedVerify.finalTemperature = 2300;
+            failedVerify.autoWhiteBalanceValid = true;
+            failedVerify.postStatsValid = false;
+            failedVerify.postStatsRendered = false;
+            failedVerify.postBalanceVerificationRequired = true;
+            const LookAssistPostSafetyDecision dFail = evaluateLookAssistPostSafety( failedVerify, 134, 0 );
+            ASSERT_EQ( std::string("unverified-wb-shift-post-invalid"), dFail.warning.toStdString() );
+            ASSERT_TRUE( dFail.action == LookAssistSafetyAction::RevertBaseline );
+
+            LookAssistPostSafetyInput lowCoverage = failedVerify;
+            lowCoverage.postStatsRendered = true;
+            lowCoverage.postStats.visibleSamples = 20; // < 32 required visible samples
+            const LookAssistPostSafetyDecision dLow = evaluateLookAssistPostSafety( lowCoverage, 134, 0 );
+            ASSERT_EQ( std::string("unverified-wb-shift-post-invalid"), dLow.warning.toStdString() );
+            ASSERT_TRUE( dLow.action == LookAssistSafetyAction::RevertBaseline );
+        }
+
+        // 4f) Shared green-cast escalation predicate across GUI sync, GUI async, and headless:
+        //     escalates on floor-lifted / analysis-lifted / unstable AWB OR strong negative tint (<= -20),
+        //     while protecting unlifted sunlit turquoise/foliage outdoor scenes with accepted non-negative WB.
+        ASSERT_TRUE( lookAssistAllowGreenCastEscalation( true, true, 0, 0 ) );
+        ASSERT_FALSE( lookAssistAllowGreenCastEscalation( true, false, 0, 7 ) );
+        ASSERT_TRUE( lookAssistAllowGreenCastEscalation( true, false, 0, -24 ) );
+        ASSERT_FALSE( lookAssistAllowGreenCastEscalation( false, true, 0, -5 ) );
+        ASSERT_TRUE( lookAssistAllowGreenCastEscalation( false, false, 0, -24 ) );
+        ASSERT_TRUE( lookAssistAllowGreenCastEscalation( false, false, 10, -10 ) );
+
+        // 4g) Verified dead-neutral tungsten room with warm wood/skin background keeps
+        //     lookAssistPostAppliedBalanceIsVerifiedNeutral strict (protecting solvedOnProcessedPicture
+        //     verification), while lookAssistProcessedFloorLiftedAwbRisk accepts dead-neutral warm wood
+        //     with near-zero artifacts and strictly rejects elevated greenArtifactRatio (0.075).
+        {
+            LookAssistStats deadNeutralWarmWood;
+            deadNeutralWarmWood.median = 75.0;
+            deadNeutralWarmWood.aboveVideoWhite = 0.01;
+            deadNeutralWarmWood.balanceSamples = 2000;
+            deadNeutralWarmWood.balanceR = 136.0;
+            deadNeutralWarmWood.balanceG = 134.0;
+            deadNeutralWarmWood.balanceB = 133.0; // bal_ba = -3.0, bal_g = -0.5
+            deadNeutralWarmWood.visibleSamples = 4000;
+            deadNeutralWarmWood.visibleMeanR = 128.0;
+            deadNeutralWarmWood.visibleMeanG = 109.0;
+            deadNeutralWarmWood.visibleMeanB = 105.0; // vis_ba = -23, vis_g = -7.5
+            deadNeutralWarmWood.greenArtifactRatio = 0.0002;
+            deadNeutralWarmWood.magentaArtifactRatio = 0.0005;
+            ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, deadNeutralWarmWood, -7.5 ) );
+            ASSERT_FALSE( lookAssistProcessedFloorLiftedAwbRisk(
+                true, true, true, 6000, 0, 3693, 34, true, deadNeutralWarmWood, -7.5 ) );
+
+            LookAssistStats elevatedGreenArtifact = deadNeutralWarmWood;
+            elevatedGreenArtifact.greenArtifactRatio = 0.075;
+            ASSERT_FALSE( lookAssistPostAppliedBalanceIsVerifiedNeutral( true, elevatedGreenArtifact, -7.5 ) );
+            ASSERT_TRUE( lookAssistProcessedFloorLiftedAwbRisk(
+                true, true, true, 6000, 0, 3693, 34, true, elevatedGreenArtifact, -7.5 ) );
+            ASSERT_TRUE( lookAssistProcessedFloorLiftedAwbRisk(
+                true, true, true, 6000, 0, 3693, 34, true, elevatedGreenArtifact, -7.5,
+                QStringLiteral("rendered-tungsten-patch") ) );
+
+            // Verified rendered-tungsten-patch solve with dead-neutral balance & near-zero artifacts (< 1%)
+            // is accepted even when visBA is -12 (above -15 warm-wood threshold), while non-tungsten AWB stays strict.
+            LookAssistStats mildWarmRenderedTungsten = deadNeutralWarmWood;
+            mildWarmRenderedTungsten.visibleMeanR = 122.0;
+            mildWarmRenderedTungsten.visibleMeanG = 109.0;
+            mildWarmRenderedTungsten.visibleMeanB = 110.0; // visBA = -12.0, visG = -7.0
+            ASSERT_FALSE( lookAssistProcessedFloorLiftedAwbRisk(
+                true, true, true, 6000, 0, 3693, 34, true, mildWarmRenderedTungsten, -7.0,
+                QStringLiteral("rendered-tungsten-patch") ) );
+            ASSERT_TRUE( lookAssistProcessedFloorLiftedAwbRisk(
+                true, true, true, 6000, 0, 3693, 34, true, mildWarmRenderedTungsten, -7.0,
+                QStringLiteral("processed-neutral-patch") ) );
+        }
+    }
+
+    // 5) Night-headlight extreme negative tint (night-headlight-clip: 4150 K / -35 -> localized-green-artifact):
+    //    retrying with neutral tint=0 adopts (4150, 0) when verified clean, and preserves failure if still green.
+    {
+        LookAssistStats nightStats;
+        nightStats.median = 32.0;
+        nightStats.p05 = 30.0;
+        nightStats.p95 = 50.0;
+        nightStats.dynamicRange = 20.0;
+        nightStats.balanceR = 32.0;
+        nightStats.balanceG = 32.0;
+        nightStats.balanceB = 32.0;
+        nightStats.balanceSamples = 500;
+
+        LookAssistWhiteBalanceRequest headlightReq;
+        headlightReq.stats = &nightStats;
+        headlightReq.scene = LookAssistScene::Night;
+        headlightReq.solvedOnProcessedPicture = true;
+        headlightReq.baseTemperature = 6000;
+        headlightReq.baseTint = 0;
+        headlightReq.rawWidth = 1920;
+        headlightReq.rawHeight = 1080;
+        headlightReq.patch.valid = true;
+        headlightReq.patch.luma = 175.0;
+        headlightReq.patch.chroma = 6.0;
+
+        auto makeHeadlightRenderer = []( bool stillGreenAtZeroTint ) {
+            return [stillGreenAtZeroTint]( double, int, int tint, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+                const bool paintGreen = ( tint <= -24 ) || stillGreenAtZeroTint;
+                for( int i = 0; i < w * h; ++i )
+                {
+                    if( paintGreen && ( i % 3 == 0 ) )
+                    {
+                        out->rgb[i * 3 + 0] = 60;
+                        out->rgb[i * 3 + 1] = 140; // strong green artifact
+                        out->rgb[i * 3 + 2] = 60;
+                    }
+                    else
+                    {
+                        out->rgb[i * 3 + 0] = 110;
+                        out->rgb[i * 3 + 1] = 110;
+                        out->rgb[i * 3 + 2] = 110;
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+        };
+
+        auto headlightSolver = []( int, int, int *t, int *tint ) { *t = 4150; *tint = -35; };
+
+        // 5a) Clean at tint=0 -> adopts (4150, 0) instead of Baseline fallback.
+        {
+            LookAssistWhiteBalanceRequest req = headlightReq;
+            req.renderTungstenBalance = makeHeadlightRenderer( false );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, nightStats );
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( req, headlightSolver, &preset );
+            ASSERT_TRUE( wb.autoValid );
+            ASSERT_EQ( 4150, wb.temperature );
+            ASSERT_EQ( 0, wb.tint );
+            ASSERT_EQ( std::string("accepted-tint-neutralized"), wb.decision.toStdString() );
+        }
+
+        // 5b) Still green at tint=0 -> does NOT falsely adopt tint=0 (leaves -35 for fail-closed safety).
+        {
+            LookAssistWhiteBalanceRequest req = headlightReq;
+            req.renderTungstenBalance = makeHeadlightRenderer( true );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, nightStats );
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( req, headlightSolver, &preset );
+            ASSERT_TRUE( wb.autoValid );
+            ASSERT_EQ( -35, wb.tint );
+            ASSERT_EQ( std::string("accepted"), wb.decision.toStdString() );
+        }
+    }
+
+    // 6) Source-wiring parity across GUI (MainWindow.cpp sync & async) and headless (ReceiptApplier.cpp).
+    {
+        const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+        const QString applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+        ASSERT_TRUE( window.contains( QStringLiteral("ReceiptApplier::lookAssistRawThumbnailWhiteCeiling(") ) );
+        ASSERT_TRUE( applier.contains( QStringLiteral("lookAssistRawThumbnailWhiteCeiling( mlvObject )") ) );
+        ASSERT_EQ( 2, window.count( QStringLiteral("lookAssistNeedsPostBalanceVerification(") ) );
+        ASSERT_EQ( 1, applier.count( QStringLiteral("lookAssistNeedsPostBalanceVerification(") ) );
+        ASSERT_EQ( 2, window.count( QStringLiteral("lookAssistAllowGreenCastEscalation(") ) );
+        ASSERT_EQ( 1, applier.count( QStringLiteral("lookAssistAllowGreenCastEscalation(") ) );
+        ASSERT_EQ( 4, window.count( QStringLiteral("lookAssistPromoteGlobalBlueCastWarning(") ) );
+        ASSERT_EQ( 1, applier.count( QStringLiteral("lookAssistPromoteGlobalBlueCastWarning(") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("asyncSafetyInput.postStatsRendered = asyncPostStatsRendered;") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("asyncSafetyInput.postBalanceVerificationRequired = asyncNeedsPostBalanceVerification;") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("asyncSafetyInput.canAnalyzeProcessedColor =\n                r.canAnalyzeProcessedColor\n                || ( asyncNeedsPostBalanceVerification && colorWidthCopy > 0 && colorHeightCopy > 0 );") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("safetyInput.postStatsRendered = lastPostRendered && shown.visibleSamples >= 32;") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("safetyInput.postBalanceVerificationRequired = needsPostBalanceVerification;") ) );
+        ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.postStatsRendered = postRendered && postStats.visibleSamples >= 32;") ) );
+        ASSERT_TRUE( applier.contains( QStringLiteral("safetyInput.postBalanceVerificationRequired = needsPostBalanceVerification;") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("r.workerPostStatsAttempted = true;") ) );
+        ASSERT_TRUE( window.contains( QStringLiteral("const int minWalkTempDelta = autoWhiteBalanceValid") ) );
+        // Sync GUI display-level parity (HQ Dual-ISO) + post-walk needsPostBalanceVerification freshness
+        // + mutex-synchronized shared DNG level read in mlvSetAnalysisProcessingDisplayLevels.
+        {
+            const int syncAnalyzeAt = window.indexOf( QStringLiteral("auto analyzePostAppliedLook = [&]() -> bool") );
+            ASSERT_TRUE( syncAnalyzeAt > 0 );
+            const int syncAnalyzeEnd = window.indexOf( QStringLiteral("\n    if( canAnalyzeProcessedColor )"), syncAnalyzeAt );
+            ASSERT_TRUE( syncAnalyzeEnd > syncAnalyzeAt );
+            const QString syncAnalyzeBody = window.mid( syncAnalyzeAt, syncAnalyzeEnd - syncAnalyzeAt );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;") ) );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("get_area_average_downscale_thumnail_with_processing_cachefree(") ) );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("processingFreeClone( postClone );") ) );
+
+            const int flavorLaidAt = window.indexOf( QStringLiteral("flavorLaidOver = true;"), syncAnalyzeEnd );
+            const int needsVerifyAt = window.indexOf( QStringLiteral("const bool needsPostBalanceVerification ="), syncAnalyzeEnd );
+            const int rawPostCheckAt = window.indexOf( QStringLiteral("if( !canAnalyzeProcessedColor && needsPostBalanceVerification"), syncAnalyzeEnd );
+            ASSERT_TRUE( flavorLaidAt > 0 );
+            ASSERT_TRUE( needsVerifyAt > flavorLaidAt );
+            ASSERT_TRUE( rawPostCheckAt > needsVerifyAt );
+        }
+        {
+            const QString videoMlv = readRepoFile( QStringLiteral("src/mlv/video_mlv.c") );
+            const int dispStart = videoMlv.indexOf( QStringLiteral("int mlvSetAnalysisProcessingDisplayLevels(") );
+            ASSERT_TRUE( dispStart > 0 );
+            const int dispEnd = videoMlv.indexOf( QStringLiteral("\nstatic int mlv_can_use_direct_processed_frame8_path"), dispStart );
+            ASSERT_TRUE( dispEnd > dispStart );
+            const QString dispBody = videoMlv.mid( dispStart, dispEnd - dispStart );
+            const int lockPos = dispBody.indexOf( QStringLiteral("pthread_mutex_lock(&video->llrawproc_mutex);") );
+            const int readPos = dispBody.indexOf( QStringLiteral("video->llrawproc->dng_bit_depth;") );
+            const int unlockPos = dispBody.indexOf( QStringLiteral("pthread_mutex_unlock(&video->llrawproc_mutex);") );
+            ASSERT_TRUE( lockPos > 0 );
+            ASSERT_TRUE( readPos > lockPos );
+            ASSERT_TRUE( unlockPos > readPos );
+        }
+        // Headless ReceiptApplier post-safety parity (cachefree + display levels) and mutex-locked
+        // HQ Dual-ISO DNG level read in lookAssistRawThumbnailWhiteCeiling.
+        {
+            const int headlessPostAt = applier.indexOf( QStringLiteral("auto renderHeadlessPost =") );
+            ASSERT_TRUE( headlessPostAt > 0 );
+            const int headlessPostEnd = applier.indexOf( QStringLiteral("\n        };"), headlessPostAt );
+            ASSERT_TRUE( headlessPostEnd > headlessPostAt );
+            const QString headlessPostBody = applier.mid( headlessPostAt, headlessPostEnd - headlessPostAt );
+            ASSERT_TRUE( headlessPostBody.contains( QStringLiteral("postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;") ) );
+            ASSERT_TRUE( headlessPostBody.contains( QStringLiteral("get_area_average_downscale_thumnail_with_processing_cachefree(") ) );
+
+            const int ceilAt = applier.indexOf( QStringLiteral("double ReceiptApplier::lookAssistRawThumbnailWhiteCeiling(") );
+            ASSERT_TRUE( ceilAt > 0 );
+            const int ceilEnd = applier.indexOf( QStringLiteral("\nint ReceiptApplier::lookAssistRecoveryIso("), ceilAt );
+            ASSERT_TRUE( ceilEnd > ceilAt );
+            const QString ceilBody = applier.mid( ceilAt, ceilEnd - ceilAt );
+            const int ceilLock = ceilBody.indexOf( QStringLiteral("pthread_mutex_lock( &mlvObject->llrawproc_mutex );") );
+            const int ceilRead = ceilBody.indexOf( QStringLiteral("mlvObject->llrawproc->dng_black_level;") );
+            const int ceilUnlock = ceilBody.indexOf( QStringLiteral("pthread_mutex_unlock( &mlvObject->llrawproc_mutex );") );
+            ASSERT_TRUE( ceilLock > 0 );
+            ASSERT_TRUE( ceilRead > ceilLock );
+            ASSERT_TRUE( ceilUnlock > ceilRead );
+        }
+    }
+}
+
+TEST(LookAssistScene, DarkAtZeroEvIndoorTungstenAndResidualAmberRefinement)
+{
+    auto makeDarkTungstenRoomRenderer = []( bool isWarmTungsten, int *maxExposureSeenTenths ) {
+        return [isWarmTungsten, maxExposureSeenTenths]( double exposureStops, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+            const int w = 64, h = 48;
+            out->width = w; out->height = h; out->downscaleFactor = 8;
+            out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+            if( maxExposureSeenTenths )
+                *maxExposureSeenTenths = qMax( *maxExposureSeenTenths, static_cast<int>( qRound( exposureStops * 10.0 ) ) );
+            // At base display exposure (~3.6 stops = preset_exp 240 + 1.2 without shadows), room sits dark in
+            // luma 20..50 (warm_fraction at luma >= 70 is ~0.015). Lifting analysis exposure by >= +0.8 EV
+            // (capped at <= +5.0 EV total) brings the room into luma 95..140 where tungsten warmth is readable.
+            const bool lifted = ( exposureStops >= 4.4 );
+            for( int i = 0; i < w * h; ++i )
+            {
+                if( !isWarmTungsten )
+                {
+                    // Dark neutral night street: stays neutral whether lifted or not.
+                    const unsigned char v = lifted ? 85 : 22;
+                    out->rgb[i * 3 + 0] = v;
+                    out->rgb[i * 3 + 1] = v;
+                    out->rgb[i * 3 + 2] = v;
+                }
+                else if( temp <= 3400 )
+                {
+                    // Neutralized at tungsten WB (~2800 K).
+                    const unsigned char v = lifted ? 120 : 34;
+                    out->rgb[i * 3 + 0] = v;
+                    out->rgb[i * 3 + 1] = v;
+                    out->rgb[i * 3 + 2] = static_cast<unsigned char>( v - 2 );
+                }
+                else
+                {
+                    // Indoor tungsten bulb at 6000 K (R/G ~ 1.45, R/B ~ 2.40): dark at unlifted exposure, warm when lifted.
+                    if( !lifted )
+                    {
+                        out->rgb[i * 3 + 0] = 48;
+                        out->rgb[i * 3 + 1] = 32;
+                        out->rgb[i * 3 + 2] = 16; // luma ~ 34, R/G = 1.50, R/B = 3.00 (dark warm locus, < 70)
+                    }
+                    else
+                    {
+                        out->rgb[i * 3 + 0] = 168;
+                        out->rgb[i * 3 + 1] = 116;
+                        out->rgb[i * 3 + 2] = 70; // luma ~ 124, R/G = 1.45, R/B = 2.40 (indoor tungsten locus)
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+    };
+
+    // 1) Dark-at-0EV indoor tungsten kitchen (dark-indoor-tungsten-clip): lifts analysis exposure (capped <= +5.0 EV)
+    //    from multi-region dark warm-locus pixels, unlocks rendered-tungsten-patch, and neutralizes cleanly to 2800 K.
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &darkRaw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 512;
+        req.rawHeight = 384;
+        int maxExpTenths = 0;
+        req.renderTungstenBalance = makeDarkTungstenRoomRenderer( true, &maxExpTenths );
+
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+        preset.exposure = 240;
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_TRUE( wb.autoValid );
+        ASSERT_EQ( std::string("rendered-tungsten-patch"), wb.source.toStdString() );
+        ASSERT_EQ( 2800, wb.temperature );
+        ASSERT_TRUE( maxExpTenths >= 44 && maxExpTenths <= 50 );
+    }
+
+    // 1b) Dark indoor kitchen with dark cabinetry occupying the lower half (2 of 4 quadrants warm,
+    //     R/G ~ 1.45, R/B ~ 2.40): recalibrated >= 2/4 quadrant gate still lifts & neutralizes cleanly!
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &darkRaw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 512;
+        req.rawHeight = 384;
+        req.renderTungstenBalance = []( double exposureStops, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+            const int w = 64, h = 48;
+            out->width = w; out->height = h; out->downscaleFactor = 8;
+            const bool lifted = ( exposureStops >= 4.4 );
+            // Lower 2 quadrants: dark cabinets (0% warm-locus, below neutral balance floor at 6000 K;
+            // clean dark shadow at 2800 K so frame median stays >= 32).
+            const unsigned char lowerVal = ( temp <= 3400 && lifted ) ? 34u : ( lifted ? 14u : 8u );
+            out->rgb.assign( static_cast<size_t>( w * h * 3 ), lowerVal );
+            for( int y = 0; y < h / 2; ++y ) // strictly upper 2 quadrants lit by indoor tungsten
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = ( static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x ) ) * 3u;
+                    if( temp <= 3400 )
+                    {
+                        out->rgb[idx + 0] = lifted ? 124 : 36;
+                        out->rgb[idx + 1] = lifted ? 123 : 35;
+                        out->rgb[idx + 2] = lifted ? 121 : 34;
+                    }
+                    else
+                    {
+                        out->rgb[idx + 0] = lifted ? 168 : 48;
+                        out->rgb[idx + 1] = lifted ? 116 : 32;
+                        out->rgb[idx + 2] = lifted ? 70 : 16; // R/G=1.45, R/B=2.40
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+        preset.exposure = 240;
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_EQ( std::string("rendered-tungsten-patch"), wb.source.toStdString() );
+        ASSERT_EQ( 2800, wb.temperature );
+    }
+
+    // 1c) Dark shadow-toe indoor tungsten portrait (pre-lift R=28, G=18, B=5 -> R/G=1.56, R/B=5.60 near
+    //     Rec.709/sRGB black toe): MUST still lift, and once lifted (R=145, G=100, B=60 -> R/G=1.45, R/B=2.42)
+    //     neutralizes cleanly to 2800 K!
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &darkRaw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 512;
+        req.rawHeight = 384;
+        req.renderTungstenBalance = []( double exposureStops, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+            const int w = 64, h = 48;
+            out->width = w; out->height = h; out->downscaleFactor = 8;
+            out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+            const bool lifted = ( exposureStops >= 4.4 );
+            for( int i = 0; i < w * h; ++i )
+            {
+                if( temp <= 3400 )
+                {
+                    out->rgb[i * 3 + 0] = lifted ? 122 : 24;
+                    out->rgb[i * 3 + 1] = lifted ? 121 : 24;
+                    out->rgb[i * 3 + 2] = lifted ? 120 : 23;
+                }
+                else if( !lifted )
+                {
+                    // Shadow-toe indoor tungsten: R/G=1.56 <= 2.05, B=5 < 16 gives R/B=5.60 purely from black toe
+                    out->rgb[i * 3 + 0] = 28;
+                    out->rgb[i * 3 + 1] = 18;
+                    out->rgb[i * 3 + 2] = 5;
+                }
+                else
+                {
+                    // Lifted above black toe: true indoor tungsten R/G=1.45, R/B=2.42
+                    out->rgb[i * 3 + 0] = 145;
+                    out->rgb[i * 3 + 1] = 100;
+                    out->rgb[i * 3 + 2] = 60;
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+        preset.exposure = 240;
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+        ASSERT_TRUE( wb.tungstenRefined );
+        ASSERT_EQ( std::string("rendered-tungsten-patch"), wb.source.toStdString() );
+        ASSERT_EQ( 2800, wb.temperature );
+    }
+
+    // 1d) Dark indoor tungsten portrait/room with dark cabinetry/clothing filling >90% of the frame:
+    //     post-lift warmFraction ~ 0.065 (200/3072 across 2 quadrants, above lifted 5% floor and below
+    //     non-lifted 8% floor) neutralizes cleanly when dark-frame lifted, while an unlifted frame at the
+    //     same 6.5% coverage remains rejected by the 8% non-lifted floor.
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        auto makeSparseCabinetRenderer = []( bool alreadyBrightAtBase ) {
+            return [alreadyBrightAtBase]( double exposureStops, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+                const bool bright = alreadyBrightAtBase || ( exposureStops >= 4.4 );
+                // Dark cabinetry/clothing fills >90% of the frame: sits below luma 70 even after lift
+                // (so warmLocusCount only counts the 200 brighter wall/skin pixels = 6.51% across 2 quadrants),
+                // while lifting median into >= 32 so verified neutral balance passes post-solve.
+                // When alreadyBrightAtBase is true, median sits at ~60 (>= 55) so dark-frame lift does NOT run.
+                const unsigned char bgR = ( temp <= 3400 )
+                    ? ( bright ? 40 : 12 )
+                    : ( alreadyBrightAtBase ? 74 : ( bright ? 52 : 12 ) );
+                const unsigned char bgG = ( temp <= 3400 )
+                    ? ( bright ? 39 : 12 )
+                    : ( alreadyBrightAtBase ? 58 : ( bright ? 36 : 9 ) );
+                const unsigned char bgB = ( temp <= 3400 )
+                    ? ( bright ? 38 : 11 )
+                    : ( alreadyBrightAtBase ? 42 : ( bright ? 20 : 5 ) );
+                for( int i = 0; i < w * h; ++i )
+                {
+                    out->rgb[i * 3 + 0] = bgR;
+                    out->rgb[i * 3 + 1] = bgG;
+                    out->rgb[i * 3 + 2] = bgB;
+                }
+                for( int y = 4; y < 14; ++y )
+                {
+                    for( int x = 4; x < 14; ++x )
+                    {
+                        const size_t idxL = ( static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x ) ) * 3u;
+                        const size_t idxR = ( static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x + 32 ) ) * 3u;
+                        const unsigned char r = ( temp <= 3400 ) ? ( bright ? 122 : 24 ) : ( bright ? 150 : 28 );
+                        const unsigned char g = ( temp <= 3400 ) ? ( bright ? 121 : 24 ) : ( bright ? 104 : 18 );
+                        const unsigned char b = ( temp <= 3400 ) ? ( bright ? 120 : 23 ) : ( bright ? 62 : 5 );
+                        out->rgb[idxL + 0] = r; out->rgb[idxL + 1] = g; out->rgb[idxL + 2] = b;
+                        out->rgb[idxR + 0] = r; out->rgb[idxR + 1] = g; out->rgb[idxR + 2] = b;
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+        };
+
+        // Lifted dark indoor tungsten portrait (~6.5% warm fraction across 2 quadrants) -> neutralizes!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.renderTungstenBalance = makeSparseCabinetRenderer( false );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 240;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_TRUE( wb.tungstenRefined );
+            ASSERT_EQ( std::string("rendered-tungsten-patch"), wb.source.toStdString() );
+            ASSERT_EQ( 2800, wb.temperature );
+            ASSERT_TRUE( wb.tungstenRefineWarmFraction > 0.05 );
+            ASSERT_TRUE( wb.tungstenRefineWarmFraction < 0.08 );
+        }
+
+        // Unlifted frame with identical ~6.5% warm fraction -> stays rejected by 8% non-lifted floor!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.renderTungstenBalance = makeSparseCabinetRenderer( true );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 240;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_FALSE( wb.tungstenRefined );
+            ASSERT_EQ( std::string("low-warm-locus-coverage"), wb.tungstenRefineReason.toStdString() );
+            ASSERT_EQ( 6000, wb.temperature );
+        }
+    }
+
+    // 1e) Post-lift firelight check MUST measure lifted luma >= 70 warm-locus pixels ONLY:
+    //     a lifted dark indoor tungsten room with ~7% lifted indoor tungsten walls (145/100/60, R/B=2.42)
+    //     AND ~45% dark shadow cabinetry still at luma 10..69 (28/18/5, R/B=5.60) MUST NOT be drowned out
+    //     by the cabinetry shadows as dark-warm-deep-firelight and MUST neutralize cleanly!
+    //     Meanwhile, lifted < 2200 K firelight walls (135/71/29, R/B=4.66) MUST still be rejected!
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        auto makeMixedWallsAndDarkCabinetryRenderer = []( bool firelightWalls ) {
+            return [firelightWalls]( double exposureStops, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+                const bool lifted = ( exposureStops >= 4.4 );
+                for( int y = 0; y < h; ++y )
+                {
+                    for( int x = 0; x < w; ++x )
+                    {
+                        const size_t idx = ( static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x ) ) * 3u;
+                        const bool isWall = ( y >= 4 && y < 15 && ( ( x >= 4 && x < 14 ) || ( x >= 36 && x < 46 ) ) ); // 220/3072 = 7.16%
+                        const bool isDarkCabinetry = ( !isWall && y >= 24 ); // 50% of frame in lower half
+                        if( temp <= 3400 )
+                        {
+                            if( isWall )
+                            {
+                                out->rgb[idx + 0] = lifted ? 122 : 24;
+                                out->rgb[idx + 1] = lifted ? 121 : 24;
+                                out->rgb[idx + 2] = lifted ? 120 : 23;
+                            }
+                            else
+                            {
+                                out->rgb[idx + 0] = lifted ? 38 : 10;
+                                out->rgb[idx + 1] = lifted ? 37 : 10;
+                                out->rgb[idx + 2] = lifted ? 36 : 10;
+                            }
+                        }
+                        else if( isWall )
+                        {
+                            if( !lifted )
+                            {
+                                out->rgb[idx + 0] = firelightWalls ? 55 : 28;
+                                out->rgb[idx + 1] = firelightWalls ? 29 : 18;
+                                out->rgb[idx + 2] = firelightWalls ? 12 : 5;
+                            }
+                            else
+                            {
+                                out->rgb[idx + 0] = firelightWalls ? 135 : 145;
+                                out->rgb[idx + 1] = firelightWalls ? 71 : 100;
+                                out->rgb[idx + 2] = firelightWalls ? 29 : 60;
+                            }
+                        }
+                        else if( isDarkCabinetry )
+                        {
+                            // Unlifted shadow cabinetry stays at luma ~19 (R/B = 5.60) even after lift!
+                            out->rgb[idx + 0] = 28;
+                            out->rgb[idx + 1] = 18;
+                            out->rgb[idx + 2] = 5;
+                        }
+                        else
+                        {
+                            // Mid-dark wood/clothing (luma ~38 lifted, below warm-locus luma >= 70)
+                            out->rgb[idx + 0] = lifted ? 52 : 12;
+                            out->rgb[idx + 1] = lifted ? 36 : 9;
+                            out->rgb[idx + 2] = lifted ? 20 : 5;
+                        }
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+        };
+
+        // Indoor tungsten walls (7.16%, R/B=2.42) + 50% dark cabinetry shadows (R/B=5.60) -> neutralizes!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.renderTungstenBalance = makeMixedWallsAndDarkCabinetryRenderer( false );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 240;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_TRUE( wb.tungstenRefined );
+            ASSERT_EQ( std::string("rendered-tungsten-patch"), wb.source.toStdString() );
+            ASSERT_EQ( 2800, wb.temperature );
+        }
+
+        // Lifted < 2200 K firelight walls (7.16%, R/B=4.66) -> STILL rejected as dark-warm-deep-firelight!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.renderTungstenBalance = makeMixedWallsAndDarkCabinetryRenderer( true );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 240;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_FALSE( wb.tungstenRefined );
+            ASSERT_EQ( std::string("dark-warm-deep-firelight"), wb.tungstenRefineReason.toStdString() );
+            ASSERT_EQ( 6000, wb.temperature );
+        }
+    }
+
+    // 1f) Dark-foreground lifted indoor tungsten portrait (median = 18 < 32 due to dark clothing/cabinetry,
+    //     p95 = 121 >= 64, balanceSamples ~ 18% >= 10%, dead-neutral axes): MUST accept cleanly when
+    //     artifacts are negligible, while elevated green (>= 2%) or magenta (>= 1%) artifacts MUST reject!
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        auto makeDarkForegroundPortraitRenderer = []( int artifactMode /* 0=clean, 1=green, 2=magenta */ ) {
+            return [artifactMode]( double exposureStops, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+                const bool lifted = ( exposureStops >= 4.4 );
+                for( int y = 0; y < h; ++y )
+                {
+                    for( int x = 0; x < w; ++x )
+                    {
+                        const size_t idx = ( static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x ) ) * 3u;
+                        const bool isWall = ( y >= 4 && y < 15 && ( ( x >= 4 && x < 29 ) || ( x >= 35 && x < 60 ) ) ); // 550/3072 = 17.9%
+                        // Distinct near-threshold coverages: ~2.21% green (68/3072, pinning < 2.0%)
+                        // and ~1.30% magenta (40/3072, strictly < 2.0% to independently pin < 1.0%).
+                        const bool isArtifact = ( temp <= 3400 && lifted && artifactMode != 0
+                                               && y >= 20 && y < 24 && x >= 10
+                                               && x < ( artifactMode == 1 ? 27 : 20 ) );
+                        if( isArtifact )
+                        {
+                            if( artifactMode == 1 )
+                            {
+                                out->rgb[idx + 0] = 60; out->rgb[idx + 1] = 140; out->rgb[idx + 2] = 60;
+                            }
+                            else
+                            {
+                                out->rgb[idx + 0] = 140; out->rgb[idx + 1] = 60; out->rgb[idx + 2] = 140;
+                            }
+                        }
+                        else if( temp <= 3400 )
+                        {
+                            if( isWall )
+                            {
+                                out->rgb[idx + 0] = lifted ? 122 : 24;
+                                out->rgb[idx + 1] = lifted ? 121 : 24;
+                                out->rgb[idx + 2] = lifted ? 120 : 23;
+                            }
+                            else
+                            {
+                                // Dark clothing/cabinetry keeps verify median at 18 (< 32)
+                                out->rgb[idx + 0] = lifted ? 18 : 6;
+                                out->rgb[idx + 1] = lifted ? 18 : 6;
+                                out->rgb[idx + 2] = lifted ? 18 : 6;
+                            }
+                        }
+                        else if( isWall )
+                        {
+                            out->rgb[idx + 0] = lifted ? 145 : 28;
+                            out->rgb[idx + 1] = lifted ? 100 : 18;
+                            out->rgb[idx + 2] = lifted ? 60 : 5;
+                        }
+                        else
+                        {
+                            // Dark clothing/cabinetry shadows
+                            out->rgb[idx + 0] = lifted ? 24 : 8;
+                            out->rgb[idx + 1] = lifted ? 16 : 6;
+                            out->rgb[idx + 2] = lifted ? 6 : 3;
+                        }
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+        };
+
+        // Clean dark-foreground lifted tungsten (median=18 < 32, p95=121, 17.9% neutral) -> ACCEPTED!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.renderTungstenBalance = makeDarkForegroundPortraitRenderer( 0 );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 240;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_TRUE( wb.tungstenRefined );
+            ASSERT_EQ( std::string("rendered-tungsten-patch"), wb.source.toStdString() );
+            ASSERT_EQ( 2800, wb.temperature );
+        }
+
+        // Elevated green artifact (>= 2%) on dark-foreground lifted tungsten -> REJECTED!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.renderTungstenBalance = makeDarkForegroundPortraitRenderer( 1 );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 240;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_FALSE( wb.tungstenRefined );
+            ASSERT_EQ( 6000, wb.temperature );
+        }
+
+        // Elevated magenta artifact (>= 1%) on dark-foreground lifted tungsten -> REJECTED!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.renderTungstenBalance = makeDarkForegroundPortraitRenderer( 2 );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 240;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_FALSE( wb.tungstenRefined );
+            ASSERT_EQ( 6000, wb.temperature );
+        }
+    }
+
+    // 2) Negative control: dark neutral night scene MUST NOT trigger dark-warm lift or false cooling.
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        LookAssistWhiteBalanceRequest req;
+        req.stats = &darkRaw;
+        req.scene = LookAssistScene::Night;
+        req.baseTemperature = 6000;
+        req.baseTint = 0;
+        req.rawWidth = 512;
+        req.rawHeight = 384;
+        int maxExpTenths = 0;
+        req.renderTungstenBalance = makeDarkTungstenRoomRenderer( false, &maxExpTenths );
+
+        LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+        preset.exposure = 240;
+        const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+            req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+        ASSERT_FALSE( wb.tungstenRefined );
+        ASSERT_EQ( 6000, wb.temperature );
+    }
+
+    // 2b) Intentionally-warm negative controls:
+    //     (i) localized firelit corner (1 quadrant only -> rejected pre-lift by >= 2 quadrant gate),
+    //     (ii) intense red-orange late-sunset horizon strip (top 2 quadrants, R/G ~ 2.23, R/B ~ 5.33 -> rejected pre-lift),
+    //     (iii) frame-wide deep firelight across ALL 4 quadrants (R/G ~ 2.32, R/B ~ 4.52 -> rejected pre-lift),
+    //     (iv) dark low-B firelight (55, 29, 12 -> R/G = 1.90 <= 2.05, lifted 135, 71, 29 -> R/B = 4.66 > 3.80)
+    //          MUST be rejected post-lift as dark-warm-deep-firelight and NOT over-cooled!
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        for( int mode = 0; mode < 4; ++mode )
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            int maxExpTenths = 0;
+            req.renderTungstenBalance = [mode, &maxExpTenths]( double exposureStops, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.assign( static_cast<size_t>( w * h * 3 ), 6u );
+                maxExpTenths = qMax( maxExpTenths, static_cast<int>( qRound( exposureStops * 10.0 ) ) );
+                const bool lifted = ( exposureStops >= 4.4 );
+                for( int y = 0; y < h; ++y )
+                {
+                    for( int x = 0; x < w; ++x )
+                    {
+                        // mode 0: firelit corner (1 quad); mode 1: red-orange sunset band (2 quads);
+                        // mode 2: frame-wide deep firelight (4 quads); mode 3: dark low-B firelight (4 quads, B=12 < 16)
+                        const bool inWarmRegion = ( mode == 0 )
+                            ? ( y >= 4 && y < 20 && x >= 4 && x < 28 )
+                            : ( mode == 1 ? ( y >= 4 && y < 18 ) : true );
+                        if( !inWarmRegion ) continue;
+                        const size_t idx = ( static_cast<size_t>( y ) * static_cast<size_t>( w ) + static_cast<size_t>( x ) ) * 3u;
+                        if( temp <= 3400 )
+                        {
+                            out->rgb[idx + 0] = lifted ? 120 : 35;
+                            out->rgb[idx + 1] = lifted ? 120 : 35;
+                            out->rgb[idx + 2] = lifted ? 118 : 34;
+                        }
+                        else if( mode == 0 )
+                        {
+                            out->rgb[idx + 0] = lifted ? 168 : 48;
+                            out->rgb[idx + 1] = lifted ? 116 : 32;
+                            out->rgb[idx + 2] = lifted ? 70 : 16;
+                        }
+                        else if( mode == 1 )
+                        {
+                            // Intense red-orange sunset wash: R/G = 2.23, R/B = 5.33
+                            out->rgb[idx + 0] = lifted ? 192 : 58;
+                            out->rgb[idx + 1] = lifted ? 86 : 26;
+                            out->rgb[idx + 2] = lifted ? 36 : 10;
+                        }
+                        else if( mode == 2 )
+                        {
+                            // Frame-wide deep firelight / ember glow across all 4 quadrants: R/G = 2.32, R/B = 4.52
+                            out->rgb[idx + 0] = lifted ? 190 : 58;
+                            out->rgb[idx + 1] = lifted ? 82 : 25;
+                            out->rgb[idx + 2] = lifted ? 42 : 12;
+                        }
+                        else
+                        {
+                            // Dark low-B firelight band (55, 29, 12 -> lifted 135, 71, 29):
+                            // R/G = 1.90 <= 2.05, lifted R/B = 4.66 > 3.80 -> rejected post-lift as dark-warm-deep-firelight!
+                            out->rgb[idx + 0] = lifted ? 135 : 55;
+                            out->rgb[idx + 1] = lifted ? 71 : 29;
+                            out->rgb[idx + 2] = lifted ? 29 : 12;
+                        }
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 240;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_FALSE( wb.tungstenRefined );
+            ASSERT_EQ( 6000, wb.temperature );
+            if( mode < 3 )
+            {
+                ASSERT_TRUE( maxExpTenths <= 36 ); // rejected pre-lift!
+            }
+            else
+            {
+                ASSERT_EQ( std::string("dark-warm-deep-firelight"), wb.tungstenRefineReason.toStdString() );
+            }
+        }
+    }
+
+    // 2c) Probe exposure total cap: even with high preset.exposure, dark-frame lift MUST NEVER push
+    //     probe exposure above +5.0 EV total (neither when already near the cap nor when clamping a +2.0 lift).
+    {
+        LookAssistStats darkRaw;
+        darkRaw.median = 32.0; darkRaw.p05 = 31.0; darkRaw.p95 = 32.0; darkRaw.p99 = 32.0;
+        darkRaw.dynamicRange = 1.0; darkRaw.balanceR = 32.0; darkRaw.balanceG = 32.0; darkRaw.balanceB = 32.0;
+        darkRaw.balanceSamples = 500;
+
+        // Still dark at <= 5.0 EV (would need > 5.0 EV to lift), so at preset.exposure=350 (display=4.7 EV)
+        // remaining headroom is only 0.3 EV (< 0.5 EV minimum lift): dark lift is skipped and maxExp <= 5.0 EV.
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            int maxExpTenths = 0;
+            req.renderTungstenBalance = [&maxExpTenths]( double exposureStops, int, int, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+                maxExpTenths = qMax( maxExpTenths, static_cast<int>( qRound( exposureStops * 10.0 ) ) );
+                for( int i = 0; i < w * h; ++i )
+                {
+                    out->rgb[i * 3 + 0] = 36;
+                    out->rgb[i * 3 + 1] = 20;
+                    out->rgb[i * 3 + 2] = 7;
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 350; // displayExposureStops = 4.7 -> headroom 0.3 < 0.5
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_FALSE( wb.tungstenRefined );
+            ASSERT_TRUE( maxExpTenths <= 50 );
+        }
+
+        // At preset.exposure=260 (displayExposureStops = 3.8 EV), a +2.0 EV dark lift would request 5.8 EV,
+        // which MUST be clamped to <= 5.0 EV total.
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &darkRaw;
+            req.scene = LookAssistScene::Night;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            int maxExpTenths = 0;
+            req.renderTungstenBalance = makeDarkTungstenRoomRenderer( true, &maxExpTenths );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, darkRaw );
+            preset.exposure = 260; // displayExposureStops = 3.8 -> lifted probe clamped to 5.0 EV
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 2800; *tint = 12; }, &preset );
+            ASSERT_TRUE( wb.tungstenRefined );
+            ASSERT_TRUE( maxExpTenths <= 50 );
+        }
+    }
+
+    // 3) Residual-amber tungsten room (residual-amber-indoor-clip): processed-neutral-patch solves to 5370 K / +18,
+    //    but the exposure-lifted display picture still has bal_ba = -22 (strong tungsten amber) -> enters
+    //    rendered-tungsten-patch and neutralizes cleanly to 2800 K!
+    {
+        LookAssistStats rawNight;
+        rawNight.median = 34.0; rawNight.p05 = 32.0; rawNight.p95 = 44.0; rawNight.p99 = 50.0;
+        rawNight.dynamicRange = 12.0;
+        LookAssistStats procWarm;
+        procWarm.median = 51.0; procWarm.p95 = 127.0; procWarm.balanceSamples = 500;
+        procWarm.balanceR = 90.0; procWarm.balanceG = 95.0; procWarm.balanceB = 81.0; // ba = -9
+
+        auto makeResidualAmberRenderer = []( bool stillAmberAt5370 ) {
+            return [stillAmberAt5370]( double, int temp, int, LookAssistRenderedPicture *out ) -> bool {
+                const int w = 64, h = 48;
+                out->width = w; out->height = h; out->downscaleFactor = 8;
+                out->rgb.resize( static_cast<size_t>( w * h * 3 ) );
+                for( int i = 0; i < w * h; ++i )
+                {
+                    if( temp <= 3400 )
+                    {
+                        out->rgb[i * 3 + 0] = 128;
+                        out->rgb[i * 3 + 1] = 128;
+                        out->rgb[i * 3 + 2] = 126; // Dead neutral (bal_ba = -2)
+                    }
+                    else if( stillAmberAt5370 )
+                    {
+                        // Half warm-locus tungsten walls + half near-neutral amber surfaces (bal_ba = -22)
+                        if( i % 2 == 0 )
+                        {
+                            out->rgb[i * 3 + 0] = 182;
+                            out->rgb[i * 3 + 1] = 174;
+                            out->rgb[i * 3 + 2] = 160; // saturationProxy=22 <= luma/5=34 -> balance sample, ba=-22!
+                        }
+                        else
+                        {
+                            out->rgb[i * 3 + 0] = 185;
+                            out->rgb[i * 3 + 1] = 135;
+                            out->rgb[i * 3 + 2] = 75;  // strong warm-locus tungsten pixel
+                        }
+                    }
+                    else
+                    {
+                        out->rgb[i * 3 + 0] = 130;
+                        out->rgb[i * 3 + 1] = 129;
+                        out->rgb[i * 3 + 2] = 127; // Already neutral at 5370 K (bal_ba = -3)
+                    }
+                }
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+                return true;
+            };
+        };
+
+        // 3a) Still strongly amber at 5370 K (bal_ba = -22) -> refined to 2800 K!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &rawNight;
+            req.colorStats = &procWarm;
+            req.scene = LookAssistScene::Night;
+            req.solvedOnProcessedPicture = true;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.patch.valid = true;
+            req.patch.rawX = 200;
+            req.patch.rawY = 150;
+            req.patch.luma = 138.0;
+            req.patch.chroma = 8.0;
+            req.patch.blueAmberAxis = -8.0;
+            req.renderTungstenBalance = makeResidualAmberRenderer( true );
+            int solveCalls = 0;
+            auto solver = [&]( int, int, int *t, int *tint ) {
+                ++solveCalls;
+                if( solveCalls == 1 ) { *t = 5370; *tint = 18; }
+                else { *t = 2800; *tint = 30; }
+            };
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, rawNight, &procWarm );
+            preset.exposure = 268;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance( req, solver, &preset );
+            ASSERT_TRUE( wb.tungstenRefined );
+            ASSERT_EQ( std::string("rendered-tungsten-patch"), wb.source.toStdString() );
+            ASSERT_EQ( 2800, wb.temperature );
+        }
+
+        // 3b) Negative control: already neutral at 5370 K (bal_ba = -3) -> keeps 5370 K / +18 untouched!
+        {
+            LookAssistWhiteBalanceRequest req;
+            req.stats = &rawNight;
+            req.colorStats = &procWarm;
+            req.scene = LookAssistScene::Night;
+            req.solvedOnProcessedPicture = true;
+            req.baseTemperature = 6000;
+            req.baseTint = 0;
+            req.rawWidth = 512;
+            req.rawHeight = 384;
+            req.patch.valid = true;
+            req.patch.rawX = 200;
+            req.patch.rawY = 150;
+            req.patch.luma = 138.0;
+            req.patch.chroma = 8.0;
+            req.patch.blueAmberAxis = -8.0;
+            req.renderTungstenBalance = makeResidualAmberRenderer( false );
+            LookAssistPreset preset = presetForLookAssistScene( LookAssistScene::Night, rawNight, &procWarm );
+            preset.exposure = 268;
+            const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
+                req, []( int, int, int *t, int *tint ) { *t = 5370; *tint = 18; }, &preset );
+            ASSERT_FALSE( wb.tungstenRefined );
+            ASSERT_TRUE( wb.autoValid );
+            ASSERT_EQ( std::string("processed-neutral-patch"), wb.source.toStdString() );
+            ASSERT_EQ( 5370, wb.temperature );
+        }
+    }
 }

@@ -1492,30 +1492,43 @@ int mlvRawDebayerCacheMayServeFrame( mlvObject_t * video, uint64_t frame_index )
     return (cache_running && cache_sized) || frame_cached;
 }
 
+int get_mlv_raw_frame_debayered_with_status( mlvObject_t * video,
+                                             uint64_t frame_index,
+                                             float * temp_memory,
+                                             uint16_t * output_frame,
+                                             int debayer_type ) /* 0=bilinear 1=amaze ... */
+{
+    return get_mlv_raw_frame_debayered_checked(video,
+                                               frame_index,
+                                               temp_memory,
+                                               output_frame,
+                                               debayer_type,
+                                               0);
+}
+
 void get_mlv_raw_frame_debayered( mlvObject_t * video,
                                   uint64_t frame_index,
                                   float * temp_memory,
                                   uint16_t * output_frame,
                                   int debayer_type ) /* 0=bilinear 1=amaze ... */
 {
-    (void)get_mlv_raw_frame_debayered_checked(video,
-                                              frame_index,
-                                              temp_memory,
-                                              output_frame,
-                                              debayer_type,
-                                              0);
+    (void)get_mlv_raw_frame_debayered_with_status(video,
+                                                  frame_index,
+                                                  temp_memory,
+                                                  output_frame,
+                                                  debayer_type);
 }
 
-void get_mlv_raw_frame_debayered_isolated_analysis( mlvObject_t * video,
-                                                    uint64_t frame_index,
-                                                    float * temp_memory,
-                                                    uint16_t * output_frame,
-                                                    int debayer_type ) /* 0=bilinear 1=amaze ... */
+int get_mlv_raw_frame_debayered_isolated_analysis( mlvObject_t * video,
+                                                   uint64_t frame_index,
+                                                   float * temp_memory,
+                                                   uint16_t * output_frame,
+                                                   int debayer_type ) /* 0=bilinear 1=amaze ... */
 {
-    (void)get_mlv_raw_frame_debayered_checked(video,
-                                              frame_index,
-                                              temp_memory,
-                                              output_frame,
-                                              debayer_type,
-                                              1);
+    return get_mlv_raw_frame_debayered_checked(video,
+                                               frame_index,
+                                               temp_memory,
+                                               output_frame,
+                                               debayer_type,
+                                               1);
 }

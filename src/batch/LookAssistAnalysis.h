@@ -334,12 +334,20 @@ int lookAssistExposureForTarget( double sourceValue, double targetValue, int fal
 bool lookAssistHasNeutralBalanceSamples( const LookAssistStats &stats );
 int lookAssistAutoTintCap( LookAssistScene scene, bool processedFloorLiftedBalance );
 
+/* 8-bit raw-thumbnail ceiling corresponding to 85% linear headroom between rawBlack and rawWhite
+ * (for bitDepth in 8..16). Any raw-thumbnail pixel whose max RGB channel meets or exceeds this ceiling
+ * is clipped or near-clipped at the sensor/Dual-ISO saturation level (where R==G==B fakes chroma==0
+ * and slams the raw WB solver to 2300 K) and must not be picked as a neutral WB patch.
+ * Returns 255.0 when raw levels or bit depth are invalid/unavailable. */
+double lookAssistRawThumbnailWhiteCeiling8Bit( int rawBlack, int rawWhite, int bitDepth );
+
 LookAssistAutoWhiteBalancePatch findLookAssistAutoWhiteBalancePatch( const unsigned char *rgb,
                                                                      int width,
                                                                      int height,
                                                                      int downscaleFactor,
                                                                      int rawWidth,
-                                                                     int rawHeight );
+                                                                     int rawHeight,
+                                                                     double maxChannelCeiling = 255.0 );
 
 /* Relaxed indoor-fluorescent patch search: admits neutral-under-fluorescent surfaces whose G channel is
  * elevated (greenAxis up to +42) while R and B stay close. Used only by verified rendered-picture
@@ -558,6 +566,11 @@ struct LookAssistWhiteBalanceResolution
     QString fluorescentRefineReason = QStringLiteral("not-run");
     LookAssistAutoWhiteBalancePatch fluorescentPatch;
 };
+
+/* Sentinel written to *temperature by a LookAssistWhiteBalanceSolveFn when the native auto-patch
+ * solver explicitly rejects a patch (e.g. near-clipped or all-black), so resolveLookAssistWhiteBalance
+ * never mistakes an untouched (baseTemperature, baseTint) pair for a successful solve. */
+static constexpr int kLookAssistWhiteBalanceRejectedTemp = -1;
 
 typedef std::function<void( int rawX, int rawY, int *temperature, int *tint )> LookAssistWhiteBalanceSolveFn;
 
@@ -1125,6 +1138,45 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
                                            const LookAssistStats *displayStats = nullptr,
                                            LookAssistFlavor flavor = LookAssistFlavor::Classic );
 
+/* Shared green-cast escalation predicate used identically by GUI sync, GUI async, and headless ReceiptApplier:
+ * escalates green casts/artifacts when WB pushed tint strongly negative (finalTint <= -20 or tintDelta <= -20)
+ * OR when processed-color analysis is active on an analysis-lifted or unstable-AWB clip —
+ * avoiding false reverts on unlifted sunlit turquoise/foliage outdoor scenes across all 3 paths. */
+bool lookAssistAllowGreenCastEscalation( bool canAnalyzeProcessedColor,
+                                         bool analysisLiftedOrUnstable,
+                                         int baseTint,
+                                         int finalTint );
+
+/* True when Look Assist applied a large WB shift (|finalTemperature - baseTemperature| >= 800 K)
+ * or an accepted raw-neutral-patch cooling shift below 4500 K, requiring a rendered post-balance
+ * verification even when pre-apply processed colour analysis was skipped (canAnalyzeProcessedColor == false). */
+bool lookAssistNeedsPostBalanceVerification( int baseTemperature,
+                                             int finalTemperature,
+                                             const QString &autoWhiteBalanceSource,
+                                             bool autoWhiteBalanceValid );
+
+/* True when a large cooling WB shift (temperatureDelta <= -800 K, finalTemperature <= 4800 K)
+ * produces a strong global blue cast on the rendered picture. Requires visible pixel coverage
+ * (visibleSamples >= 32) and either corroborating neutral + visible blue shift or neutral-starved
+ * catastrophic blue shift. Real indoor tungsten scenes (neutral balanceB - balanceR in -5..0 at
+ * 2700-3000 K) never trigger this. */
+bool lookAssistHasGlobalBlueCast( bool postStatsAvailable,
+                                  const LookAssistStats &postStats,
+                                  int temperatureDelta,
+                                  int finalTemperature,
+                                  bool neutralBalanceValid = true );
+
+/* Promotes any non-fail-closed warning (e.g. "none", "cool-blue-cast", or advisory
+ * "localized-green-artifact") to fail-closed "global-blue-cast" whenever
+ * lookAssistHasGlobalBlueCast(...) fires. Already fail-closed warnings are preserved. */
+QString lookAssistPromoteGlobalBlueCastWarning( const QString &currentWarning,
+                                                bool postStatsAvailable,
+                                                const LookAssistStats &postStats,
+                                                double postVisibleGreenAxis,
+                                                int temperatureDelta,
+                                                int finalTemperature,
+                                                bool neutralBalanceValid = true );
+
 /* ---- The GUI's post-applied colour-cast safety (moved verbatim from platform/qt/MainWindow.cpp,
  * LOOK-ASSIST-GREEN-ARTIFACT-FALLBACK-AT-LIFTED-EXPOSURE-1). ----
  * The warning the post-applied picture carries ("none" when the stats are invalid). Every threshold is an absolute 8-bit
@@ -1138,7 +1190,8 @@ QString lookAssistColorCastWarning( bool postColorStatsValid,
                                     int finalTemperature,
                                     double postBlueAmberAxis,
                                     bool includeGreenWarnings = true,
-                                    LookAssistFlavor flavor = LookAssistFlavor::Classic );
+                                    LookAssistFlavor flavor = LookAssistFlavor::Classic,
+                                    int temperatureDelta = 0 );
 
 /* True when the warning must not be shown over the applied look. */
 bool lookAssistColorCastShouldFailClosed( const QString &warning,
@@ -1167,7 +1220,8 @@ bool lookAssistProcessedFloorLiftedAwbRisk( bool floorLiftedNight,
                                             int finalTint,
                                             bool postStatsValid,
                                             const LookAssistStats &postStats,
-                                            double postVisibleGreenAxis );
+                                            double postVisibleGreenAxis,
+                                            const QString &autoWhiteBalanceSource = QString() );
 
 /* True when a retreat measurement has enough visible pixels (luma >= 12) to actually observe green/magenta
  * casts and green artifacts (rejects dark/green frames like RGB (0,15,0) where visibleSamples == 0). */
@@ -1244,6 +1298,7 @@ struct LookAssistPostSafetyInput
     bool canAnalyzeProcessedColor = false;
     bool useProcessedColorStats = false;
     bool autoWhiteBalanceValid = false;
+    QString autoWhiteBalanceSource = QStringLiteral("none");
     QString autoWhiteBalanceDecision = QStringLiteral("none");
     bool chromaSmoothAutoApplied = false;
     int baseTemperature = 6000;
@@ -1253,6 +1308,12 @@ struct LookAssistPostSafetyInput
     int rawWhite = -1;
     int originalRawWhite = -1;
     bool postStatsValid = false;
+    // True when the post-applied thumbnail rendered with sufficient visible coverage (visibleSamples >= 32),
+    // even if neutral balanceSamples were starved by a catastrophic colour cast such as global-blue-cast.
+    bool postStatsRendered = false;
+    // True when lookAssistNeedsPostBalanceVerification holds: a failed or low-coverage (< 32 visible
+    // samples) post-apply verification render must fail closed rather than silently returning Keep.
+    bool postBalanceVerificationRequired = false;
     LookAssistStats postStats;
     // When false (headless non-lifted accepted clips), suppress green-cast/localized-green-artifact escalation so
     // sunlit turquoise/foliage scenes are not falsely reverted while magenta, unstable-AWB, and floor-lifted guards

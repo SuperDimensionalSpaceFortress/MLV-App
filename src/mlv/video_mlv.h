@@ -205,9 +205,13 @@ void setMlvRawCacheLimitFrames(mlvObject_t * video, uint64_t frameLimit);
 void setMlvProcessing(mlvObject_t * video, processingObject_t * processing);
 /* Function for WB Picker */
 void findMlvWhiteBalance(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
-/* Look Assist's solve: a clone at the display levels (mlvSetAnalysisProcessingDisplayLevels), live object untouched. */
-void findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
-void findMlvWhiteBalanceIsolated(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
+/* Look Assist's solve: a clone at the display levels (mlvSetAnalysisProcessingDisplayLevels), live object untouched.
+ * Returns 1 when a valid white-balance solution was found, 0 when the patch was rejected or allocation failed. */
+int findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
+int findMlvWhiteBalanceIsolated(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
+/* Same as findMlvWhiteBalanceIsolated, but clones from a caller-owned snapshot processingObject_t instead of
+ * reading live video->processing concurrently, and runs raw debayer under read-only llrawproc isolation. */
+int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t * video, const processingObject_t * sourceProcessing, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
 
 /* Functions for getting processed MLV frames - uses the 'processing' module,
  * Avalible in 8 and 16 bit! Neither is faster as processing for both is done in 16 bit,
@@ -771,11 +775,16 @@ void get_mlv_raw_frame_debayered(mlvObject_t * video,
                                   float * temp_memory,
                                   uint16_t * output_frame,
                                   int debayer_type ); /* Debayer type: a doesMlvAlwaysUseAmaze value, see getMlvDebayerName */
-void get_mlv_raw_frame_debayered_isolated_analysis(mlvObject_t * video,
-                                                   uint64_t frame_index,
-                                                   float * temp_memory,
-                                                   uint16_t * output_frame,
-                                                   int debayer_type ); /* Debayer type: a doesMlvAlwaysUseAmaze value, see getMlvDebayerName */
+int get_mlv_raw_frame_debayered_with_status(mlvObject_t * video,
+                                            uint64_t frame_index,
+                                            float * temp_memory,
+                                            uint16_t * output_frame,
+                                            int debayer_type ); /* Same as get_mlv_raw_frame_debayered; returns 1 on success, 0 on decode failure */
+int get_mlv_raw_frame_debayered_isolated_analysis(mlvObject_t * video,
+                                                  uint64_t frame_index,
+                                                  float * temp_memory,
+                                                  uint16_t * output_frame,
+                                                  int debayer_type ); /* Debayer type: a doesMlvAlwaysUseAmaze value, see getMlvDebayerName; returns 1 on success, 0 on decode failure */
 /* The tail both of the above run after their decode + llrawproc (see frame_caching.c). */
 int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(mlvObject_t * video,
                                                             uint64_t frame_index,
@@ -831,7 +840,11 @@ enum mlv_processed_thumbnail_settings_flags
     /* LOOK-ASSIST-ANALYSIS-TRUE-LEVELS-1: render at the DISPLAY's levels (mlvSetAnalysisProcessingDisplayLevels)
      * instead of the judgement calibration (mlvSetAnalysisProcessingClipLevels). For a render whose brightness is
      * itself the answer: the display-space exposure meter. */
-    MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS        = 1u << 9
+    MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS        = 1u << 9,
+    /* Keep the caller-snapshotted non-HQ RAW black/white levels already loaded into analysis_processing
+     * (never re-read live video->RAWI concurrently from a worker thread); HQ Dual-ISO still uses its
+     * thread-local output levels. */
+    MLV_PROCESSED_THUMBNAIL_KEEP_CLONE_LEVELS     = 1u << 10
 };
 
 typedef struct mlv_processed_thumbnail_settings

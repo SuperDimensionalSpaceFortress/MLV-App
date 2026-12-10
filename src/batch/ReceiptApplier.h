@@ -164,6 +164,10 @@ public:
                                                                                 int thumbHeight,
                                                                                 int cpuCores);
 
+    /* 8-bit raw-thumbnail white ceiling (85% linear headroom below the thumbnail's actual output white level:
+     * HQ Dual-ISO dng output levels when llrpHQDualIso is active, otherwise unscaled RAWI levels). */
+    static double lookAssistRawThumbnailWhiteCeiling(mlvObject_t *mlvObject);
+
     /* ---- LOOK-ASSIST-DYNAMIC-1: Dynamic / Time-Keyframed Look Assist ---- */
     struct DynamicLookAssistFrameState
     {

@@ -722,3 +722,56 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
 
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::applyDynamicLookaheadPreviewConfig(")));
 }
+
+TEST(LookAssistDynamic, RejectedPatchSolveFallsBackToNeutralBalanceWhiteBalance)
+{
+    LookAssistStats stats;
+    stats.balanceSamples = 250;
+    stats.balanceR = 148.0;
+    stats.balanceG = 132.0;
+    stats.balanceB = 112.0; // warm cast: B - R = -36
+
+    LookAssistAutoWhiteBalancePatch patch;
+    patch.valid = true;
+    patch.luma = 180.0;
+    patch.chroma = 1.0;
+
+    LookAssistKeyframe anchor;
+    anchor.frameIndex = 0;
+    anchor.exposure = 0;
+    anchor.temperature = 6000;
+    anchor.tint = 0;
+
+    LookAssistWhiteBalanceBounds bounds;
+    bounds.minTemperature = 2500;
+    bounds.maxTemperature = 10000;
+    bounds.minTint = -50;
+    bounds.maxTint = 50;
+
+    int rejectedTemp = 0;
+    int rejectedTint = 0;
+    lookAssistResolveDynamicSampleWhiteBalance(
+        stats, patch, /*hasPatchSolve=*/false,
+        anchor.temperature, anchor.tint,
+        anchor, bounds, &rejectedTemp, &rejectedTint );
+    ASSERT_TRUE( rejectedTemp < anchor.temperature - 500 );
+
+    int acceptedTemp = 0;
+    int acceptedTint = 0;
+    lookAssistResolveDynamicSampleWhiteBalance(
+        stats, patch, /*hasPatchSolve=*/true,
+        anchor.temperature, anchor.tint,
+        anchor, bounds, &acceptedTemp, &acceptedTint );
+    ASSERT_EQ( anchor.temperature, acceptedTemp );
+    ASSERT_EQ( anchor.tint, acceptedTint );
+
+    const QString applierPath = repo_file_path(QStringLiteral("src/batch/ReceiptApplier.cpp"));
+    QFile applierFile(applierPath);
+    ASSERT_TRUE(applierFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString applierSrc = QString::fromUtf8(applierFile.readAll());
+    const int assignPos = applierSrc.indexOf(QStringLiteral("hasPatchSolve = ( findMlvWhiteBalanceIsolated("));
+    ASSERT_TRUE(assignPos >= 0);
+    const int semiPos = applierSrc.indexOf(QLatin1Char(';'), assignPos);
+    ASSERT_TRUE(semiPos > assignPos);
+    ASSERT_TRUE(applierSrc.mid(assignPos, semiPos - assignPos + 1).contains(QStringLiteral("!= 0 );")));
+}
