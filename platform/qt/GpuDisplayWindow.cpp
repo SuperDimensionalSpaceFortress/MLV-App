@@ -1781,6 +1781,7 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     {
         paintGL();
         glContext->swapBuffers(this);
+        m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();
         if ( swapTelemetryEnabled() )
         {
             noteRealSwap();

@@ -475,13 +475,10 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     processingSetTransformation( processingObject, receipt->upsideDown() );
 
     /* ---- Vertical stripes ----
-     * -1 = auto-detect: enable for Canon 5D3 (cameraModel 0x80000285) */
+     * -1 = legacy uninitialized: default off (avoid clipped-sky column banding) */
     if( receipt->verticalStripes() == -1 )
     {
-        if( getMlvCameraModel( mlvObject ) == 0x80000285 )
-            llrpSetVerticalStripeMode( mlvObject, 1 );
-        else
-            llrpSetVerticalStripeMode( mlvObject, 0 );
+        llrpSetVerticalStripeMode( mlvObject, 0 );
     }
     else
     {

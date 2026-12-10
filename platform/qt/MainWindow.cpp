@@ -19527,9 +19527,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     setToolButtonUpsideDown( receipt->upsideDown() );
     if( receipt->verticalStripes() == -1 )
     {
-        //Enable by default for 5D3 clips on first load
-        if( getMlvCameraModel( m_pMlvObject ) == 0x80000285 ) setToolButtonVerticalStripes( 1 );
-        else setToolButtonVerticalStripes( 0 );
+        setToolButtonVerticalStripes( 0 );
     }
     else setToolButtonVerticalStripes( receipt->verticalStripes() );
 
@@ -30981,12 +30979,42 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
     return true;
 }
 
+void MainWindow::showAutoPlayNextFullscreenOverlay( const QString &text )
+{
+    if( !isFullScreen() ) return;
+    if( !m_autoPlayNextFullscreenOverlay )
+    {
+        m_autoPlayNextFullscreenOverlay = new QLabel(
+            this,
+            Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus );
+        m_autoPlayNextFullscreenOverlay->setAttribute( Qt::WA_ShowWithoutActivating );
+        m_autoPlayNextFullscreenOverlay->setAlignment( Qt::AlignCenter );
+        m_autoPlayNextFullscreenOverlay->setWordWrap( true );
+        m_autoPlayNextFullscreenOverlay->setStyleSheet( QStringLiteral(
+            "QLabel { background-color: #000000; color: #f5f5f5; "
+            "font-size: 36px; font-weight: 600; padding: 32px; }" ) );
+    }
+    m_autoPlayNextFullscreenOverlay->setText( text );
+    m_autoPlayNextFullscreenOverlay->setGeometry( geometry() );
+    m_autoPlayNextFullscreenOverlay->show();
+    m_autoPlayNextFullscreenOverlay->raise();
+}
+
+void MainWindow::hideAutoPlayNextFullscreenOverlay( void )
+{
+    if( m_autoPlayNextFullscreenOverlay )
+    {
+        m_autoPlayNextFullscreenOverlay->hide();
+    }
+}
+
 void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *receipt )
 {
     if( !m_autoPlayNextWaitingForLookAssist || !receipt || m_autoPlayNextPendingReceipt != receipt )
         return;
     m_autoPlayNextWaitingForLookAssist = false;
     m_autoPlayNextPendingReceipt = nullptr;
+    hideAutoPlayNextFullscreenOverlay();
     if( statusBar() ) statusBar()->clearMessage();
     if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 ) return;
     if( ACTIVE_RECEIPT != receipt ) return;
@@ -31010,9 +31038,14 @@ void MainWindow::scheduleAutoPlayNextClip( void )
             const ReceiptSettings *pendingReceipt = ACTIVE_RECEIPT;
             m_autoPlayNextWaitingForLookAssist = true;
             m_autoPlayNextPendingReceipt = pendingReceipt;
-            if( statusBar() )
+            const QString msg = tr( "Analyzing Look Assist for next clip..." );
+            if( isFullScreen() )
             {
-                statusBar()->showMessage( tr( "Analyzing Look Assist for next clip..." ), 10000 );
+                showAutoPlayNextFullscreenOverlay( msg );
+            }
+            else if( statusBar() )
+            {
+                statusBar()->showMessage( msg, 10000 );
             }
             QTimer::singleShot( 8000, this, [this, pendingReceipt]()
             {
@@ -32131,6 +32164,7 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
     }
     else
     {
+        hideAutoPlayNextFullscreenOverlay();
         if( windowWasMaximized ) this->showMaximized();
         else this->showNormal();
         ui->statusBar->show();

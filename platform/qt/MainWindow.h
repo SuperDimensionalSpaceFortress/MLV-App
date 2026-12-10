@@ -1324,6 +1324,9 @@ private:
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
     bool m_autoPlayNextWaitingForLookAssist = false;
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
+    QLabel *m_autoPlayNextFullscreenOverlay = nullptr;
+    void showAutoPlayNextFullscreenOverlay( const QString &text );
+    void hideAutoPlayNextFullscreenOverlay( void );
     void clearDynamicPendingTrim()
     {
         m_dynamicPendingTrimReceipt = nullptr;

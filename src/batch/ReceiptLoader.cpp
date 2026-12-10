@@ -217,6 +217,9 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
     receipt->setDualIsoPattern( 0 );
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
+    receipt->setVerticalStripes( 0 );
+    receipt->setFocusPixels( 0 );
+    receipt->setBadPixels( 0 );
     receipt->setLookAssistDynamic( false );
     receipt->setLookAssistKeyframes( QString() );
 
