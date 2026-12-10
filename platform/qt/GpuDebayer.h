@@ -96,6 +96,7 @@ bool gpuAmazeDebayerRenderPostWbGlTexture(const float * inputRawFrame,
 GpuAmazeDebayerBackendAvailability gpuAmazeDebayerProbeR16TextureBackend(void);
 void gpuAmazeDebayerResetR16TextureBackendResources(void);
 bool gpuAmazeDebayerInlineDrainBroken(void);
+void gpuAmazeDebayerSkipRuntimeDestructionOnExit(void);
 /* The two live runs below take reducedHnyquist: true for a reduced (x2/x4) recon
  * texture (playbackReconTextureIsReduced, PlaybackScaling.h), false otherwise. The
  * sticky AMaZE flag is set to it immediately before each run; true on a DLL without
