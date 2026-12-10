@@ -14,6 +14,11 @@
 #include "../../platform/qt/PlayerShortcutBinding.h"
 #include "../../platform/qt/PlayerTransportToolbar.h"
 #include "../../platform/qt/RawLevelsAutoButton.h"
+#include "../../platform/qt/AppToggleSettings.h"
+#include "../../platform/qt/ToggleSettingsDialog.h"
+#include <QCheckBox>
+#include <QPushButton>
+#include <QTabWidget>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QSpacerItem>
@@ -782,6 +787,13 @@ private slots:
     void glWindowViewerInput_noDrawnPictureIsNoPick();
     void glWindowViewerInput_getterRefusesWhileAFrameIsHandedOver();
     void glWindowViewerInput_getterRecordsThePaintedPicture();
+    // SETTINGS-MENU-ENV-TOGGLES-1: Preferences / Playback & GPU Toggles dialog
+    void toggleSettingsDialog_instantiatesAllGroupsAndReflectsDefaults();
+    void toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnotation();
+    void toggleSettingsDialog_acceptPersistsAndRejectDiscards();
+    void toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservingEnvOverride();
+    void toggleSettingsDialog_externalMaxThreadsAbove64NotClampedAndDisableCapLocksMaxThreads();
+    void toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorBanner();
 };
 
 namespace
@@ -6835,6 +6847,471 @@ void GuiSmokeTest::rawLevelsAutoButton_isCreatedBesideTheNestedWhiteSlider()
     grid->getItemPosition( buttonAt, &br, &bc, &brs, &bcs );
     QCOMPARE( br, sr );
     QVERIFY( bc > sc );
+}
+
+namespace
+{
+struct ScopedGuiIsolatedSettings
+{
+    QTemporaryDir tempDir;
+    ScopedGuiIsolatedSettings()
+    {
+        automation_settings::isolate( tempDir.path(), nullptr );
+    }
+    ~ScopedGuiIsolatedSettings()
+    {
+        automation_settings::releaseForTest();
+    }
+};
+
+app_toggle_settings::EnvLookup guiMapEnv( const QMap<QString, QByteArray> & vars, bool automationIsolated = false )
+{
+    app_toggle_settings::EnvLookup env;
+    env.automationIsolated = automationIsolated;
+    env.isSet = [vars]( const char * name ) {
+        return name && vars.contains( QString::fromLatin1( name ) );
+    };
+    env.get = [vars]( const char * name ) {
+        return name ? vars.value( QString::fromLatin1( name ) ) : QByteArray();
+    };
+    env.isProcessManaged = []( const char * ) { return false; };
+    return env;
+}
+} // namespace
+
+void GuiSmokeTest::toggleSettingsDialog_instantiatesAllGroupsAndReflectsDefaults()
+{
+    ScopedGuiIsolatedSettings isolated;
+    const app_toggle_settings::EnvLookup emptyEnv = guiMapEnv( {} );
+
+    ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &emptyEnv );
+    QTabWidget * tabs = dialog.findChild<QTabWidget *>( QStringLiteral( "toggleSettingsTabs" ) );
+    QVERIFY( tabs );
+    QCOMPARE( tabs->count(), 4 );
+
+    int count = 0;
+    const app_toggle_settings::ToggleDescriptor * list = app_toggle_settings::descriptors( &count );
+    for( int i = 0; i < count; ++i )
+    {
+        QWidget * ctrl = dialog.controlForToggle( list[i].id );
+        QVERIFY2( ctrl != nullptr, list[i].stableKey );
+        QVERIFY2( ctrl->isEnabled(), list[i].stableKey );
+        QLabel * banner = dialog.envBannerForToggle( list[i].id );
+        QVERIFY2( banner != nullptr, list[i].stableKey );
+        QVERIFY2( banner->isHidden(), list[i].stableKey );
+    }
+
+    QComboBox * backendCombo = qobject_cast<QComboBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackBackend ) );
+    QVERIFY( backendCombo );
+    QCOMPARE( backendCombo->currentData().toString(), QStringLiteral( "auto" ) );
+
+    QCheckBox * avxCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::Avx2Enabled ) );
+    QVERIFY( avxCheck );
+    QVERIFY( avxCheck->isChecked() );
+
+    QCheckBox * clockKickCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::GpuClockKick ) );
+    QVERIFY( clockKickCheck );
+    QVERIFY( !clockKickCheck->isChecked() );
+}
+
+void GuiSmokeTest::toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnotation()
+{
+    ScopedGuiIsolatedSettings isolated;
+    {
+        // Save PlaybackBackend="cpu" and GpuRoutePrewarm=false so we prove:
+        //  1) MLVAPP_EXPERIMENTAL_GL_VIEWPORT=1 shows "Environment (unmanaged)", NOT "cuda" or "cpu".
+        //  2) Malformed MLVAPP_PLAYBACK_ROUTE_PREWARM=garbage locks control, shows shipping default (checked),
+        //     and annotates "(unrecognized; using default)".
+        auto setStore = automation_settings::openAppSettings();
+        app_toggle_settings::writeTokenSetting(
+            app_toggle_settings::ToggleId::PlaybackBackend, QStringLiteral( "cpu" ), *setStore );
+        app_toggle_settings::writeBoolSetting(
+            app_toggle_settings::ToggleId::GpuRoutePrewarm, false, *setStore );
+    }
+    QMap<QString, QByteArray> vars;
+    vars.insert( QStringLiteral( "MLVAPP_DISABLE_AVX2" ), QByteArrayLiteral( "1" ) );
+    vars.insert( QStringLiteral( "MLVAPP_SWAP_INTERVAL" ), QByteArrayLiteral( "0" ) );
+    vars.insert( QStringLiteral( "MLVAPP_EXPERIMENTAL_GL_VIEWPORT" ), QByteArrayLiteral( "1" ) );
+    vars.insert( QStringLiteral( "MLVAPP_PLAYBACK_RENDER_LOOKAHEAD_FRAMES" ), QByteArrayLiteral( "3" ) );
+    vars.insert( QStringLiteral( "MLVAPP_PLAYBACK_ROUTE_PREWARM" ), QByteArrayLiteral( "garbage" ) );
+    const app_toggle_settings::EnvLookup env = guiMapEnv( vars );
+
+    ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &env );
+
+    auto verifyLocked = [&dialog]( app_toggle_settings::ToggleId id, const QString & expectedBanner )
+    {
+        QWidget * ctrl = dialog.controlForToggle( id );
+        QLabel * banner = dialog.envBannerForToggle( id );
+        QVERIFY( ctrl != nullptr );
+        QVERIFY( banner != nullptr );
+        QVERIFY( !ctrl->isEnabled() );
+        QVERIFY( !banner->isHidden() );
+        QCOMPARE( banner->text(), expectedBanner );
+    };
+
+    verifyLocked( app_toggle_settings::ToggleId::Avx2Enabled,
+                  QStringLiteral( "Overridden by environment: MLVAPP_DISABLE_AVX2=1" ) );
+    verifyLocked( app_toggle_settings::ToggleId::VSync,
+                  QStringLiteral( "Overridden by environment: MLVAPP_SWAP_INTERVAL=0" ) );
+    verifyLocked( app_toggle_settings::ToggleId::PlaybackBackend,
+                  QStringLiteral( "Overridden by environment: MLVAPP_EXPERIMENTAL_GL_VIEWPORT=1" ) );
+    verifyLocked( app_toggle_settings::ToggleId::RenderLookaheadFrames,
+                  QStringLiteral( "Overridden by environment: MLVAPP_PLAYBACK_RENDER_LOOKAHEAD_FRAMES=3" ) );
+    verifyLocked( app_toggle_settings::ToggleId::GpuRoutePrewarm,
+                  QStringLiteral( "Overridden by environment: MLVAPP_PLAYBACK_ROUTE_PREWARM=garbage (unrecognized; using default)" ) );
+
+    QComboBox * backendCombo = qobject_cast<QComboBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackBackend ) );
+    QVERIFY( backendCombo );
+    QCOMPARE( backendCombo->currentData().toString(), QStringLiteral( "environment" ) );
+    QCOMPARE( backendCombo->currentText(), QStringLiteral( "Environment (unmanaged)" ) );
+
+    QCheckBox * prewarmCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::GpuRoutePrewarm ) );
+    QVERIFY( prewarmCheck && prewarmCheck->isChecked() );
+
+    QCheckBox * avxCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::Avx2Enabled ) );
+    QVERIFY( avxCheck && !avxCheck->isChecked() );
+
+    QCheckBox * vsyncCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::VSync ) );
+    QVERIFY( vsyncCheck && !vsyncCheck->isChecked() );
+
+    QComboBox * lookaheadCombo = qobject_cast<QComboBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::RenderLookaheadFrames ) );
+    QVERIFY( lookaheadCombo );
+    QCOMPARE( lookaheadCombo->currentData().toString(), QStringLiteral( "3" ) );
+
+    // Non-overridden control stays enabled with hidden banner.
+    QWidget * prerollCtrl = dialog.controlForToggle( app_toggle_settings::ToggleId::PlayStartPreroll );
+    QLabel * prerollBanner = dialog.envBannerForToggle( app_toggle_settings::ToggleId::PlayStartPreroll );
+    QVERIFY( prerollCtrl && prerollCtrl->isEnabled() );
+    QVERIFY( prerollBanner && prerollBanner->isHidden() );
+}
+
+void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
+{
+    ScopedGuiIsolatedSettings isolated;
+    const app_toggle_settings::EnvLookup emptyEnv = guiMapEnv( {} );
+
+    // 1. Edit controls and reject -> QSettings must remain at defaults.
+    {
+        ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &emptyEnv );
+        QComboBox * backendCombo = qobject_cast<QComboBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackBackend ) );
+        QCheckBox * clockKickCheck = qobject_cast<QCheckBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::GpuClockKick ) );
+        QSpinBox * maxThreadsSpin = qobject_cast<QSpinBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads ) );
+        QVERIFY( backendCombo && clockKickCheck && maxThreadsSpin );
+
+        backendCombo->setCurrentIndex( backendCombo->findData( QStringLiteral( "cpu" ) ) );
+        clockKickCheck->setChecked( true );
+        maxThreadsSpin->setValue( 4 );
+        QVERIFY( dialog.hasPendingChanges() );
+        QVERIFY( dialog.hasPendingRestartRequiredChanges() );
+
+        dialog.reject();
+        QVERIFY( !dialog.anyChangesApplied() );
+    }
+
+    QCOMPARE( static_cast<int>( playback_backend::readSetting( nullptr ) ),
+              static_cast<int>( playback_backend::Backend::Auto ) );
+    {
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackMaxThreads, *setStore, emptyEnv ).effectiveInt, 0 );
+    }
+
+    // 2. Edit controls and accept via OK button -> QSettings persisted (including #962 Playback/Backend).
+    {
+        ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &emptyEnv );
+        QComboBox * backendCombo = qobject_cast<QComboBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackBackend ) );
+        QCheckBox * clockKickCheck = qobject_cast<QCheckBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::GpuClockKick ) );
+        QSpinBox * maxThreadsSpin = qobject_cast<QSpinBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads ) );
+        QDialogButtonBox * buttons = dialog.findChild<QDialogButtonBox *>( QStringLiteral( "toggleSettingsButtonBox" ) );
+        QVERIFY( backendCombo && clockKickCheck && maxThreadsSpin && buttons );
+
+        backendCombo->setCurrentIndex( backendCombo->findData( QStringLiteral( "cpu" ) ) );
+        clockKickCheck->setChecked( true );
+        maxThreadsSpin->setValue( 4 );
+
+        QPushButton * okBtn = buttons->button( QDialogButtonBox::Ok );
+        QVERIFY( okBtn );
+        okBtn->click();
+        QVERIFY( dialog.anyChangesApplied() );
+        QVERIFY( dialog.anyRestartRequiredApplied() );
+    }
+
+    QCOMPARE( static_cast<int>( playback_backend::readSetting( nullptr ) ),
+              static_cast<int>( playback_backend::Backend::Cpu ) );
+    {
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackMaxThreads, *setStore, emptyEnv ).effectiveInt, 4 );
+    }
+    // Dialog must NEVER mutate process environment at runtime!
+    QVERIFY( !qEnvironmentVariableIsSet( "MLVAPP_PLAYBACK_MAX_THREADS" ) );
+}
+
+void GuiSmokeTest::toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservingEnvOverride()
+{
+    ScopedGuiIsolatedSettings isolated;
+    {
+        auto setStore = automation_settings::openAppSettings();
+        app_toggle_settings::writeTokenSetting( app_toggle_settings::ToggleId::PlaybackBackend, QStringLiteral( "cpu" ), *setStore );
+        app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::VSync, false, *setStore );
+        app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::GpuClockKick, true, *setStore );
+    }
+
+    QMap<QString, QByteArray> vars;
+    vars.insert( QStringLiteral( "MLVAPP_DISABLE_AVX2" ), QByteArrayLiteral( "1" ) );
+    const app_toggle_settings::EnvLookup env = guiMapEnv( vars );
+
+    ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &env );
+    QPushButton * resetBtn = dialog.findChild<QPushButton *>( QStringLiteral( "buttonResetToDefaults" ) );
+    QPushButton * applyBtn = dialog.findChild<QPushButton *>( QStringLiteral( "buttonApplyToggles" ) );
+    QVERIFY( resetBtn && applyBtn );
+
+    resetBtn->click();
+    applyBtn->click();
+    QVERIFY( dialog.anyChangesApplied() );
+
+    QCOMPARE( static_cast<int>( playback_backend::readSetting( nullptr ) ),
+              static_cast<int>( playback_backend::Backend::Auto ) );
+    {
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::VSync, *setStore, env ).effectiveBool );
+        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, env ).effectiveBool );
+        const app_toggle_settings::ResolvedToggle avx =
+            app_toggle_settings::resolve( app_toggle_settings::ToggleId::Avx2Enabled, *setStore, env );
+        QVERIFY( avx.isOverriddenByEnv );
+        QVERIFY( !avx.effectiveBool );
+    }
+
+    QWidget * avxCtrl = dialog.controlForToggle( app_toggle_settings::ToggleId::Avx2Enabled );
+    QLabel * avxBanner = dialog.envBannerForToggle( app_toggle_settings::ToggleId::Avx2Enabled );
+    QVERIFY( avxCtrl && !avxCtrl->isEnabled() );
+    QVERIFY( avxBanner && !avxBanner->isHidden() );
+    QCOMPARE( avxBanner->text(), QStringLiteral( "Overridden by environment: MLVAPP_DISABLE_AVX2=1" ) );
+}
+
+void GuiSmokeTest::toggleSettingsDialog_externalMaxThreadsAbove64NotClampedAndDisableCapLocksMaxThreads()
+{
+    ScopedGuiIsolatedSettings isolated;
+
+    // 1. External MLVAPP_PLAYBACK_MAX_THREADS=128 displays 128 without clamping to 64.
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert( QStringLiteral( "MLVAPP_PLAYBACK_MAX_THREADS" ), QByteArrayLiteral( "128" ) );
+        const app_toggle_settings::EnvLookup env = guiMapEnv( vars );
+        ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &env );
+
+        QSpinBox * spin = qobject_cast<QSpinBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads ) );
+        QLabel * banner = dialog.envBannerForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads );
+        QVERIFY( spin && banner );
+        QVERIFY( !spin->isEnabled() );
+        QVERIFY( spin->maximum() >= 128 );
+        QCOMPARE( spin->value(), 128 );
+        QVERIFY( !banner->isHidden() );
+        QCOMPARE( banner->text(), QStringLiteral( "Overridden by environment: MLVAPP_PLAYBACK_MAX_THREADS=128" ) );
+    }
+
+    // 2. External MLVAPP_DISABLE_PLAYBACK_THREAD_CAP=1 also locks cpu.playback_max_threads.
+    {
+        QMap<QString, QByteArray> vars;
+        vars.insert( QStringLiteral( "MLVAPP_DISABLE_PLAYBACK_THREAD_CAP" ), QByteArrayLiteral( "1" ) );
+        const app_toggle_settings::EnvLookup env = guiMapEnv( vars );
+        ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &env );
+
+        QSpinBox * spin = qobject_cast<QSpinBox *>(
+            dialog.controlForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads ) );
+        QLabel * banner = dialog.envBannerForToggle( app_toggle_settings::ToggleId::PlaybackMaxThreads );
+        QVERIFY( spin && banner );
+        QVERIFY( !spin->isEnabled() );
+        QVERIFY( !banner->isHidden() );
+        QCOMPARE( banner->text(), QStringLiteral( "Overridden by environment: MLVAPP_DISABLE_PLAYBACK_THREAD_CAP=1" ) );
+    }
+}
+
+void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorBanner()
+{
+    ScopedGuiIsolatedSettings isolated;
+    const app_toggle_settings::EnvLookup emptyEnv = guiMapEnv( {} );
+
+    ToggleSettingsDialog dialog( nullptr, nullptr, nullptr, &emptyEnv );
+    int appliedSignalCount = 0;
+    int partialWarningSignalCount = 0;
+    QObject::connect( &dialog, &ToggleSettingsDialog::settingsApplied,
+                      [&appliedSignalCount, &partialWarningSignalCount]( bool, bool partialWriteWarning ) {
+        ++appliedSignalCount;
+        if( partialWriteWarning ) ++partialWarningSignalCount;
+    } );
+
+    QCheckBox * conformCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::ConformEnabled ) );
+    QCheckBox * clockKickCheck = qobject_cast<QCheckBox *>(
+        dialog.controlForToggle( app_toggle_settings::ToggleId::GpuClockKick ) );
+    QDialogButtonBox * buttons = dialog.findChild<QDialogButtonBox *>( QStringLiteral( "toggleSettingsButtonBox" ) );
+    QLabel * errorBanner = dialog.saveErrorBanner();
+    QVERIFY( conformCheck && clockKickCheck && buttons && errorBanner );
+    QVERIFY( errorBanner->isHidden() );
+
+    // Edit BOTH an immediate toggle (ConformEnabled) and a restart toggle (GpuClockKick).
+    conformCheck->setChecked( false );
+    clockKickCheck->setChecked( true );
+    QVERIFY( dialog.hasPendingChanges() );
+
+    // Case 1: File-store sync failure where rollback succeeds cleanly.
+    // Dialog stays open, does NOT emit settingsApplied, reports previous values restored,
+    // preserves pending UI edits, and rolls back QSettings cleanly.
+    dialog.setSimulateSaveFailureForTesting( true );
+    dialog.setSimulateRollbackFailureForTesting( false );
+    QPushButton * okBtn = buttons->button( QDialogButtonBox::Ok );
+    QVERIFY( okBtn );
+    okBtn->click();
+
+    QVERIFY( dialog.result() != QDialog::Accepted );
+    QCOMPARE( appliedSignalCount, 0 );
+    QCOMPARE( partialWarningSignalCount, 0 );
+    QVERIFY( !dialog.anyChangesApplied() );
+    QVERIFY( dialog.hasPendingChanges() );
+    QVERIFY( !errorBanner->isHidden() );
+    QCOMPARE( errorBanner->text(), QStringLiteral( "Failed to save settings; previous values restored." ) );
+
+    {
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+    }
+
+    // Case 2: Sync fails AND rollback also fails (or Windows native registry partial-write risk).
+    // Dialog stays open, emits settingsApplied(false, /*partialWriteWarning*/true) so MainWindow
+    // re-syncs immediate state from whatever is actually persisted, and shows partial-write warning!
+    dialog.setSimulateRollbackFailureForTesting( true );
+    okBtn->click();
+
+    QVERIFY( dialog.result() != QDialog::Accepted );
+    QCOMPARE( appliedSignalCount, 1 );
+    QCOMPARE( partialWarningSignalCount, 1 );
+    QVERIFY( !dialog.anyChangesApplied() );
+    QVERIFY( dialog.hasPendingChanges() );
+    QVERIFY( !errorBanner->isHidden() );
+    QCOMPARE( errorBanner->text(),
+              QStringLiteral( "Failed to save all settings cleanly (some changes may have been partially written) — please verify settings." ) );
+
+    // Case 3: Simulate that ConformEnabled=false WAS partially persisted during Case 2, and now
+    // the user switches ConformEnabled back to its ORIGINAL value (true), clears failure, and clicks OK.
+    // Even though true == the original dialog-open value, the dialog MUST write ConformEnabled=true back!
+    {
+        auto setStore = automation_settings::openAppSettings();
+        app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::ConformEnabled, false, *setStore );
+    }
+    conformCheck->setChecked( true );
+    clockKickCheck->setChecked( false );
+    dialog.setSimulateSaveFailureForTesting( false );
+    dialog.setSimulateRollbackFailureForTesting( false );
+    QVERIFY( dialog.hasPendingChanges() );
+    okBtn->click();
+
+    QCOMPARE( dialog.result(), static_cast<int>( QDialog::Accepted ) );
+    QCOMPARE( appliedSignalCount, 2 );
+    QCOMPARE( partialWarningSignalCount, 1 );
+    QVERIFY( errorBanner->isHidden() );
+    {
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+    }
+
+    // Case 4: Per-row rollback & retry isolation — open dialog2 (Playback/Backend="auto"), then
+    // write a concurrent external edit Playback/Backend="cpu" BEFORE triggering a failed Conform-only
+    // save. Both rollback (clean and failed) AND retry after switching ConformEnabled back to true
+    // MUST preserve concurrent Playback/Backend="cpu", write ConformEnabled=true, and emit
+    // anyRestartRequired == false!
+    {
+        ToggleSettingsDialog dialog2( nullptr, nullptr, nullptr, &emptyEnv );
+        int applied2 = 0;
+        bool lastRestart2 = true;
+        bool lastPartial2 = false;
+        QObject::connect( &dialog2, &ToggleSettingsDialog::settingsApplied,
+                          [&applied2, &lastRestart2, &lastPartial2]( bool anyRestart, bool partialWarning ) {
+            ++applied2;
+            lastRestart2 = anyRestart;
+            lastPartial2 = partialWarning;
+        } );
+
+        QCheckBox * conformCheck2 = qobject_cast<QCheckBox *>(
+            dialog2.controlForToggle( app_toggle_settings::ToggleId::ConformEnabled ) );
+        QDialogButtonBox * buttons2 = dialog2.findChild<QDialogButtonBox *>( QStringLiteral( "toggleSettingsButtonBox" ) );
+        QPushButton * okBtn2 = buttons2 ? buttons2->button( QDialogButtonBox::Ok ) : nullptr;
+        QVERIFY( conformCheck2 && okBtn2 );
+
+        // Concurrent external write to untouched Playback/Backend BEFORE failed Conform Apply.
+        {
+            auto setStore = automation_settings::openAppSettings();
+            app_toggle_settings::writeTokenSetting( app_toggle_settings::ToggleId::PlaybackBackend,
+                                                    QStringLiteral( "cpu" ), *setStore );
+        }
+
+        // First: clean rollback must not clobber untouched Playback/Backend="cpu".
+        conformCheck2->setChecked( false );
+        dialog2.setSimulateSaveFailureForTesting( true );
+        dialog2.setSimulateRollbackFailureForTesting( false );
+        okBtn2->click();
+
+        QVERIFY( dialog2.result() != QDialog::Accepted );
+        QCOMPARE( applied2, 0 );
+        {
+            auto setStore = automation_settings::openAppSettings();
+            QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
+            QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackBackend, *setStore, emptyEnv ).effectiveToken,
+                      QStringLiteral( "cpu" ) );
+        }
+
+        // Second: failed rollback + simulated partial persistence of ConformEnabled=false.
+        dialog2.setSimulateRollbackFailureForTesting( true );
+        okBtn2->click();
+
+        QVERIFY( dialog2.result() != QDialog::Accepted );
+        QCOMPARE( applied2, 1 );
+        QVERIFY( lastPartial2 );
+        QVERIFY( !lastRestart2 );
+        {
+            auto setStore = automation_settings::openAppSettings();
+            app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::ConformEnabled, false, *setStore );
+            QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackBackend, *setStore, emptyEnv ).effectiveToken,
+                      QStringLiteral( "cpu" ) );
+        }
+
+        // Third: toggle ConformEnabled back to true, clear failure, retry -> writes ConformEnabled=true,
+        // preserves Playback/Backend="cpu", and keeps anyRestartRequired == false.
+        conformCheck2->setChecked( true );
+        dialog2.setSimulateSaveFailureForTesting( false );
+        dialog2.setSimulateRollbackFailureForTesting( false );
+        QVERIFY( dialog2.hasPendingChanges() );
+        QVERIFY( !dialog2.hasPendingRestartRequiredChanges() );
+        okBtn2->click();
+
+        QCOMPARE( dialog2.result(), static_cast<int>( QDialog::Accepted ) );
+        QCOMPARE( applied2, 2 );
+        QVERIFY( !lastPartial2 );
+        QVERIFY( !lastRestart2 );
+        QVERIFY( !dialog2.anyRestartRequiredApplied() );
+
+        auto setStore = automation_settings::openAppSettings();
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
+        QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackBackend, *setStore, emptyEnv ).effectiveToken,
+                  QStringLiteral( "cpu" ) );
+    }
 }
 
 int main(int argc, char ** argv)

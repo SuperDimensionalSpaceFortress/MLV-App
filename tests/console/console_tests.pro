@@ -154,6 +154,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_scale_label.cpp \
     $$REPO_ROOT/tests/console/test_playback_info_label.cpp \
     $$REPO_ROOT/tests/console/test_playback_backend_policy.cpp \
+    $$REPO_ROOT/tests/console/test_app_toggle_settings.cpp \
     $$REPO_ROOT/tests/console/test_visual_capture_source_difference.cpp \
     $$REPO_ROOT/tests/console/test_viewer_idle_wiring.cpp \
     $$REPO_ROOT/tests/console/test_viewer_idle_policy.cpp \
@@ -213,6 +214,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackScaleLabel.h \
     $$REPO_ROOT/platform/qt/PlaybackInfoLabelPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackBackendPolicy.h \
+    $$REPO_ROOT/platform/qt/AppToggleSettings.h \
     $$REPO_ROOT/platform/qt/PlaybackLookaheadLoopPositionPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackFpsMeterPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackDecodeRenderOverlap.h \

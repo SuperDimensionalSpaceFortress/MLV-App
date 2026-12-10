@@ -209,6 +209,7 @@ SOURCES += \
     GpuDeviceLossBreaker.cpp \
     GpuCardIdentity.cpp \
     PlaybackBackend.cpp \
+    ToggleSettingsDialog.cpp \
         main.cpp \
         MainWindow.cpp \
     ../../src/debayer/amaze_demosaic.c \
@@ -472,6 +473,8 @@ HEADERS += MainWindow.h \
     DetachedThread.h \
     PlaybackBackend.h \
     PlaybackBackendPolicy.h \
+    AppToggleSettings.h \
+    ToggleSettingsDialog.h \
     ../../tools/gpu/igpu_cuda_error.h \
     ../../src/debayer/debayer.h \
     ../../src/debayer/helpersse2.h \
