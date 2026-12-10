@@ -113,7 +113,8 @@ public:
                                        int downscaleFactor,
                                        int cpuCores,
                                        lookassist::LookAssistStats *out,
-                                       int *validSamples = nullptr);
+                                       int *validSamples = nullptr,
+                                       const std::function<void(int completed, int total)> &progressCallback = nullptr);
 
     /* The same processed thumbnail at an explicit exposure AND white balance (temperature in K, tint in
      * receipt units), through a private clone: the exposure at the PLANNED stops (the preset's, without the
@@ -191,7 +192,8 @@ public:
                                              int cpuCores,
                                              const lookassist::LookAssistDynamicConfig &cfg,
                                              lookassist::LookAssistKeyframeCurve *outCurve,
-                                             const std::function<bool()> &isCancelled = nullptr);
+                                             const std::function<bool()> &isCancelled = nullptr,
+                                             const std::function<void(int completed, int total)> &progressCallback = nullptr);
 
     /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
      * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff

@@ -110,6 +110,7 @@ class QElapsedTimer;
 class QScreen;
 class QWindow;
 class FullscreenControlBarWidget;
+class QProgressBar;
 
 class MainWindow : public QMainWindow
 {
@@ -1325,9 +1326,14 @@ private:
     QHash<const void *, QVector<int>> m_lookAssistFallbackRetryQueues;
     bool m_autoPlayNextWaitingForLookAssist = false;
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
-    QLabel *m_autoPlayNextFullscreenOverlay = nullptr;
+    QWidget *m_autoPlayNextFullscreenOverlay = nullptr;
+    QLabel *m_autoPlayNextFullscreenLabel = nullptr;
+    QProgressBar *m_autoPlayNextFullscreenProgressBar = nullptr;
+    QProgressBar *m_lookAssistProgressBar = nullptr;
     void showAutoPlayNextFullscreenOverlay( const QString &text );
     void hideAutoPlayNextFullscreenOverlay( void );
+    void updateLookAssistProgress( int percent, const QString &message );
+    void clearLookAssistProgress( void );
     void clearDynamicPendingTrim()
     {
         m_dynamicPendingTrimReceipt = nullptr;
@@ -2258,7 +2264,7 @@ private:
         QString reason;
         std::shared_ptr<processingObject_t> processingClone;
     };
-    static constexpr size_t kDynamicGpuConfigCacheCapacity = 12;
+    static constexpr size_t kDynamicGpuConfigCacheCapacity = 96;
     std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
     uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(

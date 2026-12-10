@@ -22,6 +22,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QThread>
 
 #include <algorithm>
 #include <atomic>
@@ -60,6 +61,7 @@ public:
     };
 
     using CompletionCallback = std::function<void( const Result & )>;
+    using ProgressCallback = std::function<void( int completed, int total )>;
 
     DynamicLookAssistSampler()
         : m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
@@ -125,7 +127,7 @@ public:
             [this]() { return !m_hasPending && !m_busy; } );
     }
 
-    uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete )
+    uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete, ProgressCallback onProgress = nullptr )
     {
         std::shared_ptr<std::atomic<bool>> receiverAlive =
             std::make_shared<std::atomic<bool>>( receiver != nullptr );
@@ -180,7 +182,8 @@ public:
                 receiver,
                 QPointer<QObject>( receiver ),
                 std::move( receiverAlive ),
-                std::move( onComplete )
+                std::move( onComplete ),
+                std::move( onProgress )
             };
             m_hasPending = true;
         }
@@ -234,6 +237,7 @@ private:
         QPointer<QObject> receiverGuard;
         std::shared_ptr<std::atomic<bool>> receiverAlive;
         CompletionCallback onComplete;
+        ProgressCallback onProgress;
     };
 
     void executeTask( const PendingTask &task )
@@ -273,7 +277,8 @@ private:
 
         setMlvProcessing( privateMlv, privateProc );
         disableMlvCaching( privateMlv );
-        setMlvCpuCores( privateMlv, 1 );
+        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
+        setMlvCpuCores( privateMlv, samplerCores );
 
         ReceiptSettings receiptCopy = task.job.receipt;
         ReceiptApplier::applyToMlv( &receiptCopy, privateMlv, privateProc );
@@ -285,6 +290,27 @@ private:
 
         if( !isCancelled() )
         {
+            auto forwardProgress = [&]( int completed, int total )
+            {
+                if( !task.onProgress || !task.rawReceiver || !task.receiverAlive ) return;
+                if( m_stopped->load( std::memory_order_acquire ) || isCancelled() ) return;
+                QPointer<QObject> guard = task.receiverGuard;
+                auto genPtr = m_generation;
+                auto stoppedPtr = m_stopped;
+                auto alivePtr = task.receiverAlive;
+                const uint64_t expectedGen = task.job.generation;
+                ProgressCallback progCb = task.onProgress;
+                QMetaObject::invokeMethod(
+                    task.rawReceiver,
+                    [guard, genPtr, stoppedPtr, alivePtr, expectedGen, progCb, completed, total]()
+                    {
+                        if( guard.isNull() || !alivePtr->load( std::memory_order_acquire ) ) return;
+                        if( stoppedPtr->load( std::memory_order_acquire ) ) return;
+                        if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
+                        progCb( completed, total );
+                    },
+                    Qt::QueuedConnection );
+            };
             lookassist::LookAssistKeyframeCurve curve;
             const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
@@ -294,10 +320,11 @@ private:
                 task.job.anchorKeyframe,
                 task.job.wbBounds,
                 task.job.downscaleFactor,
-                1,
+                samplerCores,
                 task.job.config,
                 &curve,
-                isCancelled );
+                isCancelled,
+                forwardProgress );
             if( isCancelled() )
             {
                 result.cancelled = true;

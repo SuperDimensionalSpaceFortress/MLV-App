@@ -6,6 +6,8 @@
  */
 
 #include "MainWindow.h"
+#include <QProgressBar>
+#include <QVBoxLayout>
 #include "../../src/batch/CdngSequenceExport.h"
 #include "ui_MainWindow.h"
 #include "BadFrameTickStrip.h"
@@ -1855,6 +1857,8 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #ifdef Q_OS_MACX
 #include "AvfLibWrapper.h"
 #include "MainWindow.h"
+#include <QProgressBar>
+#include <QVBoxLayout>
 #endif
 
 #include "SystemMemory.h"
@@ -15687,6 +15691,19 @@ void MainWindow::initGui( void )
     // notice is a showMessage( text, 0 ) that never times out. The owner wants the look visible whenever windowed.
     statusBar()->addPermanentWidget( m_pLookLabelStatus );
     m_lookLabelText = m_pLookLabelStatus->text();
+    m_lookAssistProgressBar = new QProgressBar( statusBar() );
+    m_lookAssistProgressBar->setObjectName( QStringLiteral( "lookAssistProgressBar" ) );
+    m_lookAssistProgressBar->setRange( 0, 100 );
+    m_lookAssistProgressBar->setValue( 0 );
+    m_lookAssistProgressBar->setTextVisible( true );
+    m_lookAssistProgressBar->setFormat( QStringLiteral( "%p%" ) );
+    m_lookAssistProgressBar->setFixedWidth( 130 );
+    m_lookAssistProgressBar->setFixedHeight( 14 );
+    m_lookAssistProgressBar->setStyleSheet( QStringLiteral(
+        "QProgressBar { background-color: #1c1c1c; color: #e6e6e6; border: 1px solid #3a3a3a; border-radius: 3px; text-align: center; font-size: 10px; } "
+        "QProgressBar::chunk { background-color: #4da3ff; border-radius: 2px; }" ) );
+    m_lookAssistProgressBar->hide();
+    statusBar()->addPermanentWidget( m_lookAssistProgressBar );
     //LOOK-LABEL-PLAYBACK-INFO-1: the info label's windowed twin (no fps: m_pFpsStatus already shows it). Permanent, as above.
     m_pPlaybackInfoStatus = new QLabel( statusBar() );
     m_pPlaybackInfoStatus->setObjectName( QStringLiteral( "playbackInfoStatus" ) );
@@ -20737,8 +20754,8 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     static look_assist_pump::AnalysisWorker *const s_analysisWorker = new look_assist_pump::AnalysisWorker();
     m_lookAssistPump.beginSession( s_analysisWorker, []() { return QApplication::activeModalWidget() != nullptr; } );
 
-    const QString analyzingMessage = tr( "Analyzing Look Assist" );
-    statusBar()->showMessage( analyzingMessage, 0 );
+    const QString analyzingMessage = tr( "Analyzing Look Assist..." );
+    updateLookAssistProgress( 5, analyzingMessage );
 
     // A render already running would overlap the analysis; let it finish and present first.
     int renderWaitMs = 0;
@@ -20765,7 +20782,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
                 .arg( renderWaitMs )
                 .arg( kRenderDrainBoundMs )
                 .arg( analysisFrame ) );
-        if( statusBar()->currentMessage() == analyzingMessage ) statusBar()->clearMessage();
+        clearLookAssistProgress();
         const QVector<std::function<void()>> held = m_lookAssistPump.endSession();
         if( !held.isEmpty() )
         {
@@ -21080,6 +21097,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         probeThumb.resize( width * height * 3 );
         for( int i = 0; i < 9; ++i )
         {
+            updateLookAssistProgress( 5 + ( ( i + 1 ) * 15 ) / 9,
+                                      tr( "Scanning clip (%1/9)..." ).arg( i + 1 ) );
             int candFrame = qBound( 0, static_cast<int>( qRound( samplePcts[i] * ( totalFrames - 1 ) ) ), totalFrames - 1 );
             {
                 const int64_t src = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( candFrame ) );
@@ -21349,9 +21368,18 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 downscaleFactor,
                 qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                 &displayStatsUi,
-                &displayMeterSamples );
+                &displayMeterSamples,
+                [this]( int completed, int total )
+                {
+                    if( total > 0 )
+                    {
+                        updateLookAssistProgress( 20 + ( completed * 35 ) / total,
+                                                  tr( "Metering exposure (%1/%2)..." ).arg( completed ).arg( total ) );
+                    }
+                } );
         } );
     }
+    updateLookAssistProgress( 65, tr( "Solving white balance..." ) );
     if( displayStatsValidUi )
     {
         decisionTrace.displayMeterRan = true;
@@ -22434,6 +22462,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lookAssistSafetyFallbackReceipts.insert( activeReceipt );
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
+                    clearLookAssistProgress();
                     activeReceipt->setLookAssistGradeLanded( true );
                     maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     clearLookAssistPendingAfterPlay();
@@ -22534,6 +22563,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lookAssistSafetyFallbackReceipts.insert( activeReceipt );
                     m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, true );
                     labelFollowsLanding();
+                    clearLookAssistProgress();
                     activeReceipt->setLookAssistGradeLanded( true );
                     maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     clearLookAssistPendingAfterPlay();
@@ -22636,6 +22666,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 }
                 m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, false );
                 labelFollowsLanding();
+                clearLookAssistProgress();
                 activeReceipt->setLookAssistGradeLanded( true );
                 maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                 clearLookAssistPendingAfterPlay();
@@ -23788,6 +23819,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
         // The baseline sliders are back: the receipt must not keep naming the selected (Cinematic) flavor over them.
         m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );
+        clearLookAssistProgress();
         receipt->setLookAssistGradeLanded( true );
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
         m_lastLookAssistSyncGradeApplied = true;
@@ -23824,6 +23856,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lookAssistSafetyFallbackReceipts.remove( receipt );
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
+    clearLookAssistProgress();
     receipt->setLookAssistGradeLanded( true );
     maybeResumeAutoPlayNextAfterLookAssist( receipt );
     m_lastLookAssistSyncGradeApplied = true;
@@ -25918,6 +25951,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             if( !receiptOwnedByLoadedClip( "look-assist-dynamic-apply" ) ) return;
 
             clearDynamicPendingTrim();
+            clearLookAssistProgress();
             lookassist::LookAssistKeyframeCurve landedCurve = result.curve;
             // Preserve any manual exposure / WB trims made by the user while sampling was in flight.
             const int dExp = ui->horizontalSliderExposure->value() - launchExp;
@@ -25941,6 +25975,15 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( dTemp )
                     .arg( dTint ) );
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
+        },
+        [this]( int completed, int total )
+        {
+            if( total <= 0 || !m_fileLoaded || !ACTIVE_RECEIPT || !ACTIVE_RECEIPT->lookAssistDynamic() ) return;
+            if( m_autoPlayNextWaitingForLookAssist ) return;
+            const int pct = qBound( 0, ( completed * 100 ) / total, 100 );
+            updateLookAssistProgress(
+                pct,
+                tr( "Keyframing Look: %1/%2" ).arg( completed ).arg( total ) );
         } );
 }
 
@@ -30938,6 +30981,8 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
 
         for( int i = 0; i < 15; ++i )
         {
+            updateLookAssistProgress( 5 + ( ( i + 1 ) * 80 ) / 15,
+                                      tr( "Finding cleaner lit section (%1/15)..." ).arg( i + 1 ) );
             int candFrame = qBound( 0, static_cast<int>( qRound( samplePcts[i] * ( totalFrames - 1 ) ) ), totalFrames - 1 );
             const int64_t src = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( candFrame ) );
             if( src >= 0 ) candFrame = static_cast<int>( src );
@@ -31017,22 +31062,86 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
     return true;
 }
 
+void MainWindow::updateLookAssistProgress( int percent, const QString &message )
+{
+    const int clamped = qBound( 0, percent, 100 );
+    if( m_lookAssistProgressBar )
+    {
+        m_lookAssistProgressBar->setValue( clamped );
+        if( !m_lookAssistProgressBar->isVisible() )
+        {
+            m_lookAssistProgressBar->show();
+        }
+    }
+    if( isFullScreen() && m_autoPlayNextWaitingForLookAssist )
+    {
+        showAutoPlayNextFullscreenOverlay( message );
+        if( m_autoPlayNextFullscreenProgressBar )
+        {
+            m_autoPlayNextFullscreenProgressBar->setValue( clamped );
+        }
+    }
+    else if( statusBar() && !message.isEmpty() )
+    {
+        statusBar()->showMessage( message, 0 );
+    }
+}
+
+void MainWindow::clearLookAssistProgress( void )
+{
+    if( m_lookAssistProgressBar )
+    {
+        m_lookAssistProgressBar->hide();
+        m_lookAssistProgressBar->setValue( 0 );
+    }
+    if( statusBar() )
+    {
+        statusBar()->clearMessage();
+    }
+}
+
 void MainWindow::showAutoPlayNextFullscreenOverlay( const QString &text )
 {
     if( !isFullScreen() ) return;
     if( !m_autoPlayNextFullscreenOverlay )
     {
-        m_autoPlayNextFullscreenOverlay = new QLabel(
+        m_autoPlayNextFullscreenOverlay = new QWidget(
             this,
             Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus );
         m_autoPlayNextFullscreenOverlay->setAttribute( Qt::WA_ShowWithoutActivating );
-        m_autoPlayNextFullscreenOverlay->setAlignment( Qt::AlignCenter );
-        m_autoPlayNextFullscreenOverlay->setWordWrap( true );
         m_autoPlayNextFullscreenOverlay->setStyleSheet( QStringLiteral(
-            "QLabel { background-color: #000000; color: #f5f5f5; "
-            "font-size: 36px; font-weight: 600; padding: 32px; }" ) );
+            "QWidget#autoPlayNextFullscreenOverlay { background-color: #000000; }" ) );
+        m_autoPlayNextFullscreenOverlay->setObjectName( QStringLiteral( "autoPlayNextFullscreenOverlay" ) );
+
+        QVBoxLayout *layout = new QVBoxLayout( m_autoPlayNextFullscreenOverlay );
+        layout->setContentsMargins( 48, 48, 48, 48 );
+        layout->setSpacing( 24 );
+        layout->setAlignment( Qt::AlignCenter );
+
+        m_autoPlayNextFullscreenLabel = new QLabel( m_autoPlayNextFullscreenOverlay );
+        m_autoPlayNextFullscreenLabel->setAlignment( Qt::AlignCenter );
+        m_autoPlayNextFullscreenLabel->setWordWrap( true );
+        m_autoPlayNextFullscreenLabel->setStyleSheet( QStringLiteral(
+            "QLabel { background-color: transparent; color: #f5f5f5; font-size: 34px; font-weight: 600; }" ) );
+
+        m_autoPlayNextFullscreenProgressBar = new QProgressBar( m_autoPlayNextFullscreenOverlay );
+        m_autoPlayNextFullscreenProgressBar->setRange( 0, 100 );
+        m_autoPlayNextFullscreenProgressBar->setValue( 0 );
+        m_autoPlayNextFullscreenProgressBar->setTextVisible( true );
+        m_autoPlayNextFullscreenProgressBar->setFormat( QStringLiteral( "%p%" ) );
+        m_autoPlayNextFullscreenProgressBar->setFixedWidth( 480 );
+        m_autoPlayNextFullscreenProgressBar->setFixedHeight( 22 );
+        m_autoPlayNextFullscreenProgressBar->setStyleSheet( QStringLiteral(
+            "QProgressBar { background-color: #1c1c1c; color: #f5f5f5; border: 1px solid #3a3a3a; border-radius: 6px; text-align: center; font-size: 13px; font-weight: 600; } "
+            "QProgressBar::chunk { background-color: #4da3ff; border-radius: 5px; }" ) );
+
+        layout->addWidget( m_autoPlayNextFullscreenLabel, 0, Qt::AlignCenter );
+        layout->addWidget( m_autoPlayNextFullscreenProgressBar, 0, Qt::AlignCenter );
     }
-    m_autoPlayNextFullscreenOverlay->setText( text );
+    if( m_autoPlayNextFullscreenLabel )
+    {
+        m_autoPlayNextFullscreenLabel->setText( text );
+    }
     m_autoPlayNextFullscreenOverlay->setGeometry( geometry() );
     m_autoPlayNextFullscreenOverlay->show();
     m_autoPlayNextFullscreenOverlay->raise();

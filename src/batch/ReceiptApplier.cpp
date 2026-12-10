@@ -826,7 +826,8 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
                                             int downscaleFactor,
                                             int cpuCores,
                                             LookAssistStats *out,
-                                            int *validSamples)
+                                            int *validSamples,
+                                            const std::function<void(int completed, int total)> &progressCallback)
 {
     if( validSamples ) *validSamples = 0;
     if( !mlvObject || !mlvObject->processing || !out || downscaleFactor <= 0 ) return false;
@@ -886,6 +887,10 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             ++renderedCount;
         }
 
+        if( progressCallback )
+        {
+            progressCallback( s + 1, totalFrames <= 1 ? 1 : 3 );
+        }
         if( totalFrames <= 1 ) break;
     }
     processingFreeClone( displayClone );
@@ -1830,7 +1835,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   int cpuCores,
                                                   const lookassist::LookAssistDynamicConfig &cfg,
                                                   lookassist::LookAssistKeyframeCurve *outCurve,
-                                                  const std::function<bool()> &isCancelled)
+                                                  const std::function<bool()> &isCancelled,
+                                                  const std::function<void(int completed, int total)> &progressCallback)
 {
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
     outCurve->keyframes.clear();
@@ -1906,6 +1912,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     std::vector<LookAssistDynamicSample> samples;
     samples.reserve( sampleFrames.size() );
     bool cancelled = false;
+    const int totalSamples = static_cast<int>( sampleFrames.size() );
+    int completedSamples = 0;
 
     for( const int frame : sampleFrames )
     {
@@ -1913,6 +1921,11 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         {
             cancelled = true;
             break;
+        }
+        ++completedSamples;
+        if( progressCallback )
+        {
+            progressCallback( completedSamples, totalSamples );
         }
 
         LookAssistDynamicSample sample;
