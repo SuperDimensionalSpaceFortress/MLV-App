@@ -597,12 +597,20 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     const QString source = mainWindowSource();
     // The async result. Its one other mention is in a comment.
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
-    // The async result, playbackPrepResultReady -> onPlaybackPrepResultReady, which holds itself, and
-    // BatchManager::persistFailed -> the batch queue warning, which runs through runOrHold (held).
-    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    // The async result, playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
+    // BatchManager::persistFailed -> the batch queue warning (which runs through runOrHold, held), and
+    // seedR16AmazeTextureAdmissionIfNeeded -> R16 probe completion (harmless to analysis: updates
+    // m_r16AdmissionSeedState, reaps m_r16SeedThread, and refreshes the non-modal quality indicator
+    // without mutating MLV/processing state or dispatching frames).
+    ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
     const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
     ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
     ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );
+    const QString r16Seed = functionBody( source, QStringLiteral( "void MainWindow::seedR16AmazeTextureAdmissionIfNeeded(" ) );
+    ASSERT_TRUE( !r16Seed.isEmpty() );
+    ASSERT_TRUE( r16Seed.contains( QStringLiteral( "mainWindowCompleteR16AmazeTextureAdmissionSeed(" ) ) );
+    ASSERT_TRUE( !r16Seed.contains( QStringLiteral( "QMessageBox" ) ) );
+    ASSERT_TRUE( !r16Seed.contains( QStringLiteral( "drawFrame(" ) ) );
 }
 
 // INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A2): MLVApp --receipt-parity with a missing or unreadable --input must end

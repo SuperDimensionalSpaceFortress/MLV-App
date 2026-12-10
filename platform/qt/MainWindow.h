@@ -994,6 +994,9 @@ private:
     // by the Playback -> Playback Quality menu and the Q shortcut.
     QToolButton *m_pPlaybackQualityToolButton = nullptr;
     QMenu *m_pPlaybackQualityToolButtonMenu = nullptr;
+    QToolButton *m_pPlaybackSlowSignButton = nullptr;
+    QAction *m_pPlaybackSlowSignAction = nullptr;
+    MainWindowGpuPlaybackSlowdownInfo m_lastPlaybackSlowdownInfo;
     int m_playbackScaleFactorOverride = 0;
     QActionGroup *m_darkFrameGroup;
     QActionGroup *m_previewDebayerGroup;
@@ -1155,10 +1158,24 @@ private:
         int phase3Tier = -1;
         int gpuPlaybackPipelineStatus = -1;
         bool scopePerformanceCaveat = false;
+        bool slowSignVisible = false;
+        QString slowdownTooltip;
     };
     PlaybackQualityIndicatorCache m_playbackQualityIndicatorCache;
     bool m_playbackQualityIndicatorCacheValid = false;
     bool m_scopePerformanceWarningShown = false;
+    struct R16AdmissionSeedGuard
+    {
+        std::mutex mutex;
+        bool alive = true;
+    };
+    MainWindowR16AdmissionSeedState m_r16AdmissionSeedState;
+    std::shared_ptr<R16AdmissionSeedGuard> m_r16SeedGuard;
+    QThread *m_r16SeedThread = nullptr;
+    uint64_t m_currentPlayRunSerialFloor = 0;
+    const mlvObject_t *m_lastPresentedPostReconMapMlvObject = nullptr;
+    bool m_lastPresentedPostReconFocusMapReady = false;
+    bool m_lastPresentedPostReconBadPixelMapReady = false;
     struct DualIsoPlaybackUiCache
     {
         int toolMode = -1;
@@ -2509,6 +2526,21 @@ private:
     MainWindowGpuPreviewPolicyState gpuPreviewPolicyForCurrentScopeState(
         bool includeVisibleScopes ) const;
     bool visibleScopesBlockGpuTexturePlayback( void ) const;
+    bool isAutomationPlaybackSession( void ) const;
+    bool cudaPlaybackReconBackendUsable( void ) const;
+    MainWindowR16AdmissionSeedInputs currentR16AdmissionSeedInputs( void ) const;
+    void scheduleR16AmazeTextureAdmissionSeedIfNeeded( void );
+    void seedR16AmazeTextureAdmissionIfNeeded( void );
+    void shutdownR16AdmissionSeedWorker( void );
+    bool clipRawCorrectionsAllowGpuTextureNoReadback( void ) const;
+    bool gpuTextureNoReadbackInfrastructureEligible( void ) const;
+    bool visibleScopesBlockGpuTexturePlaybackDuringPlayback( void ) const;
+    QString activeGpuPreviewProcessingFallbackReason( void ) const;
+    MainWindowGpuPlaybackSlowdownInfo evaluateCurrentGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus status ) const;
+    void maybeShowGpuPlaybackSlowdownStatusHint(
+        const MainWindowGpuPlaybackSlowdownInfo &slowdown );
+    void onPlaybackSlowSignClicked( void );
     void maybeShowScopePerformanceWarning( QAction *scopeAction );
     static bool dualIsoPlaybackPreferHqMean23GuiFallback( void );
     void beginPlayToFirstFrameMeasurement( void );

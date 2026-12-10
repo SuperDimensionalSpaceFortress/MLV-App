@@ -8,12 +8,17 @@
 #ifndef MAINWINDOWGPUPREVIEWPOLICY_H
 #define MAINWINDOWGPUPREVIEWPOLICY_H
 
+#ifdef QT_WIDGETS_LIB
 #include "GpuDisplayViewport.h"
+#endif
 #include "GpuPlaybackReconScaleEligibilityPolicy.h"
 #include "../../src/batch/RawAspectStretchPolicy.h"
 #include <QSize>
+#include <QString>
+#include <QStringList>
 #include <Qt>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 enum class GpuPreviewProcessingBackendRequest
@@ -408,19 +413,609 @@ inline const char *mainWindowGpuPlaybackPipelineStatusBadgeLabel(
     const MainWindowGpuPreviewPolicyState &state,
     bool limitedByVisibleScopes)
 {
-    if (status == GpuPlaybackPipelineStatus::Cpu
-     && limitedByVisibleScopes
-     && mainWindowHasScopeVisualization(state))
+    if (limitedByVisibleScopes && mainWindowHasScopeVisualization(state))
     {
-        return "CPU - scopes active";
+        if (status == GpuPlaybackPipelineStatus::Cpu)
+        {
+            return "CPU - scopes active";
+        }
+        if (status == GpuPlaybackPipelineStatus::GpuReconReadback)
+        {
+            return "GPU RB - scopes active";
+        }
     }
     return mainWindowGpuPlaybackPipelineStatusLabel(status);
 }
 
 inline const char *mainWindowScopePerformanceHintText()
 {
-    return "Visible scopes can disable the fastest GPU texture playback path. "
-           "Hide the edit area with E when you need faster playback.";
+    return "Visible scopes disable zero-readback GPU texture playback. "
+           "Hide the edit area with E or enable Playback -> Auto-hide Edit Panel During Playback "
+           "for full-speed playback.";
+}
+
+inline QString mainWindowFormatGpuFallbackEffectsReason(
+    const QStringList &refusedStages,
+    const QStringList &extraUnsupportedReasons = QStringList())
+{
+    QStringList formatted;
+    auto appendUnique = [&formatted](const QString &label)
+    {
+        if (!label.isEmpty() && !formatted.contains(label))
+        {
+            formatted << label;
+        }
+    };
+
+    for (int index = 0; index < refusedStages.size(); ++index)
+    {
+        const QString stage = refusedStages.at(index).trimmed();
+        if (stage.isEmpty())
+        {
+            continue;
+        }
+        if (stage == QStringLiteral("vignette"))
+        {
+            appendUnique(QStringLiteral("Vignette"));
+        }
+        else if (stage == QStringLiteral("highlight_reconstruction"))
+        {
+            appendUnique(QStringLiteral("Highlight Reconstruction"));
+        }
+        else if (stage == QStringLiteral("gradient"))
+        {
+            appendUnique(QStringLiteral("Gradient"));
+        }
+        else if (stage == QStringLiteral("lut"))
+        {
+            appendUnique(QStringLiteral("LUT"));
+        }
+        else if (stage == QStringLiteral("chroma_separation"))
+        {
+            appendUnique(QStringLiteral("Chroma Separation"));
+        }
+        else if (stage == QStringLiteral("sharpen"))
+        {
+            appendUnique(QStringLiteral("Sharpen"));
+        }
+        else if (stage == QStringLiteral("median_denoise"))
+        {
+            appendUnique(QStringLiteral("Median Denoiser"));
+        }
+        else if (stage == QStringLiteral("filter"))
+        {
+            appendUnique(QStringLiteral("Filter"));
+        }
+        else if (stage == QStringLiteral("median_denoise_window"))
+        {
+            appendUnique(QStringLiteral("Median Denoiser (>5)"));
+        }
+        else if (stage == QStringLiteral("rbf_denoise"))
+        {
+            appendUnique(QStringLiteral("RBF Denoiser"));
+        }
+        else if (stage == QStringLiteral("grain"))
+        {
+            appendUnique(QStringLiteral("Grain"));
+        }
+        else if (stage == QStringLiteral("ca_correction"))
+        {
+            appendUnique(QStringLiteral("CA Correction"));
+        }
+        else if (stage == QStringLiteral("sharpen_edge_mask"))
+        {
+            appendUnique(QStringLiteral("Sharpen Edge Mask"));
+        }
+        else if (stage == QStringLiteral("sharpen_with_chroma_separation"))
+        {
+            appendUnique(QStringLiteral("Sharpen + Chroma Separation"));
+        }
+        else if (stage == QStringLiteral("clarity"))
+        {
+            appendUnique(QStringLiteral("Clarity"));
+        }
+        else if (stage == QStringLiteral("transform"))
+        {
+            appendUnique(QStringLiteral("Transform (Upside Down)"));
+        }
+        else
+        {
+            QString readable = stage;
+            readable.replace(QLatin1Char('_'), QLatin1Char(' '));
+            appendUnique(readable);
+        }
+    }
+
+    for (int index = 0; index < extraUnsupportedReasons.size(); ++index)
+    {
+        const QString trimmedExtra = extraUnsupportedReasons.at(index).trimmed();
+        if (!trimmedExtra.isEmpty())
+        {
+            appendUnique(trimmedExtra);
+        }
+    }
+
+    return formatted.join(QStringLiteral(", "));
+}
+
+inline QString mainWindowFormatDisplayShaderRefusedStagesReason(
+    const QStringList &refusedStages)
+{
+    return mainWindowFormatGpuFallbackEffectsReason(refusedStages);
+}
+
+template <typename ProcessingObjectT>
+inline QStringList mainWindowCollectExtraGpuProcessingFallbackReasons(
+    const ProcessingObjectT *processing)
+{
+    QStringList extraReasons;
+    if (!processing)
+    {
+        return extraReasons;
+    }
+    if (processing->gradient_enable && processing->gradient_mask == nullptr)
+    {
+        extraReasons << QStringLiteral("gradient mask unavailable");
+    }
+    if (processing->lut_on
+        && (!processing->lut
+            || !processing->lut->cube
+            || processing->lut->dimension <= 1))
+    {
+        extraReasons << QStringLiteral("LUT enabled but cube unavailable");
+    }
+    if (processing->cs_zone.use_cs
+        && processing->cs_zone.chroma_blur_radius > 127)
+    {
+        extraReasons << QStringLiteral("chroma blur radius exceeds 127");
+    }
+    if (processing->vignette_strength != 0
+        && processing->vignette_mask == nullptr)
+    {
+        extraReasons << QStringLiteral("vignette mask unavailable");
+    }
+    return extraReasons;
+}
+
+inline bool mainWindowCudaPlaybackReconBackendUsable(
+    bool cudaSuppressed,
+    bool sessionDeviceLost,
+    bool backendDecisionManaged,
+    bool backendDecisionEffectiveCuda,
+    bool backendProbeCudaUsable,
+    bool observedCudaPlaybackReconInSession)
+{
+    if (cudaSuppressed || sessionDeviceLost)
+    {
+        return false;
+    }
+    if (backendDecisionManaged)
+    {
+        return backendDecisionEffectiveCuda && backendProbeCudaUsable;
+    }
+    // Unmanaged start (CLI/env GPU flags): rely on lock-free observed CUDA
+    // playback recon presentation in this session rather than env flags alone
+    // or a blocking backend mutex query on the GUI thread.
+    return observedCudaPlaybackReconInSession;
+}
+
+enum class R16AmazeTextureAdmissionState
+{
+    Unknown = 0,
+    Admitted,
+    Refused
+};
+
+struct MainWindowR16AdmissionSeedState
+{
+    R16AmazeTextureAdmissionState admission = R16AmazeTextureAdmissionState::Unknown;
+    bool seedPending = false;
+    bool observedCudaRecon = false;
+};
+
+struct MainWindowR16AdmissionSeedInputs
+{
+    bool libraryReady = false;
+    bool fileLoaded = false;
+    bool playbackActive = false;
+    bool automationSession = false;
+    bool cudaSuppressed = false;
+    bool sessionDeviceLost = false;
+    bool reconWedged = false;
+    bool backendDecisionManaged = false;
+    bool backendDecisionEffectiveCuda = false;
+    bool backendProbeCudaUsable = false;
+    bool gpuPreviewSurfaceActive = false;
+    bool reconRequestedByEnvironment = false;
+    bool texturePresentRequestedByEnvironment = false;
+};
+
+inline bool mainWindowCanSeedR16AmazeTextureAdmission(
+    const MainWindowR16AdmissionSeedState &state,
+    const MainWindowR16AdmissionSeedInputs &in)
+{
+    if (state.admission != R16AmazeTextureAdmissionState::Unknown)
+    {
+        return false;
+    }
+    if (!in.libraryReady
+        || !in.fileLoaded
+        || in.playbackActive
+        || in.automationSession
+        || in.cudaSuppressed
+        || in.sessionDeviceLost
+        || in.reconWedged
+        || !in.gpuPreviewSurfaceActive
+        || !in.reconRequestedByEnvironment
+        || !in.texturePresentRequestedByEnvironment)
+    {
+        return false;
+    }
+    if (in.backendDecisionManaged)
+    {
+        return in.backendDecisionEffectiveCuda && in.backendProbeCudaUsable;
+    }
+    // Unmanaged launch: allowed to seed even before observedCudaRecon is true.
+    return true;
+}
+
+inline bool mainWindowScheduleR16AmazeTextureAdmissionSeed(
+    MainWindowR16AdmissionSeedState &state,
+    const MainWindowR16AdmissionSeedInputs &in)
+{
+    if (state.seedPending || !mainWindowCanSeedR16AmazeTextureAdmission(state, in))
+    {
+        return false;
+    }
+    state.seedPending = true;
+    return true;
+}
+
+// Runs when the queued GUI-thread seed trigger fires: returns true to launch the
+// MainWindow-owned QThread probe worker (keeping seedPending = true until completion),
+// or false if preconditions changed (e.g. Play started before callback ran),
+// clearing seedPending so the next pause retries cleanly.
+inline bool mainWindowBeginR16AmazeTextureAdmissionSeedWorker(
+    MainWindowR16AdmissionSeedState &state,
+    const MainWindowR16AdmissionSeedInputs &in)
+{
+    if (!mainWindowCanSeedR16AmazeTextureAdmission(state, in))
+    {
+        state.seedPending = false;
+        return false;
+    }
+    state.seedPending = true;
+    return true;
+}
+
+inline void mainWindowCompleteR16AmazeTextureAdmissionSeed(
+    MainWindowR16AdmissionSeedState &state,
+    bool r16TextureBackendAdmitted)
+{
+    state.seedPending = false;
+    // Never infer observedCudaRecon from recon DLL presence or the R16 AMaZE
+    // texture probe on unmanaged launches: observedCudaRecon is set ONLY when
+    // a CUDA playback recon frame genuinely presents in this session.
+    if (state.admission == R16AmazeTextureAdmissionState::Unknown)
+    {
+        state.admission = r16TextureBackendAdmitted
+            ? R16AmazeTextureAdmissionState::Admitted
+            : R16AmazeTextureAdmissionState::Refused;
+    }
+}
+
+// Records R16 AMaZE texture admission from a presented frame ONLY when that
+// frame actually ran the R16 backend probe at queue time. A frame queued while
+// the background seed probe was still pending records probeRanForRequest=false
+// (with admittedForRequest=false) and must never overwrite a completed Admitted
+// seed with Refused when it later presents.
+inline void mainWindowRecordPresentedR16AmazeTextureAdmission(
+    MainWindowR16AdmissionSeedState &state,
+    bool texturePresentRequested,
+    bool probeRanForRequest,
+    bool admittedForRequest)
+{
+    if (!texturePresentRequested || !probeRanForRequest)
+    {
+        return;
+    }
+    state.admission = admittedForRequest
+        ? R16AmazeTextureAdmissionState::Admitted
+        : R16AmazeTextureAdmissionState::Refused;
+}
+
+// Counterfactual scale eligibility for slowdown attribution: computes the
+// playback scale and honoured session scale that
+// MainWindow::effectivePlaybackScaleFactorForRequest() WOULD produce once
+// visible scopes and CPU-only effects are removed (without mutating live
+// session latch state or calling into the recon backend mutex from a const
+// GUI-thread query), and checks whether
+// mainWindowGpuTextureRouteAdmitsPlaybackScale() admits that scale.
+// When unlatched at x2/x4, both outcomes (honouring reduced-recon OR clamping
+// to x1) admit the texture route, so no recon-plan query is needed.
+inline bool mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+    int policyRequestedScale,
+    bool routeEligibleAtScaleOneWithoutScopesOrEffects,
+    bool playbackActive,
+    bool reducedReconSessionLatched,
+    int reducedReconLatchedSessionScale)
+{
+    if (policyRequestedScale != 1
+        && policyRequestedScale != 2
+        && policyRequestedScale != 4
+        && policyRequestedScale != 8)
+    {
+        return false;
+    }
+    const int counterfactualHonouredScale =
+        (routeEligibleAtScaleOneWithoutScopesOrEffects
+         && playbackActive
+         && reducedReconSessionLatched
+         && (reducedReconLatchedSessionScale == 2 || reducedReconLatchedSessionScale == 4))
+            ? reducedReconLatchedSessionScale
+            : 1;
+    const bool counterfactualHonoured = counterfactualHonouredScale > 1;
+    const int counterfactualEffectiveScale =
+        mainWindowGpuTextureRouteEffectivePlaybackScale(
+            counterfactualHonoured ? counterfactualHonouredScale : policyRequestedScale,
+            routeEligibleAtScaleOneWithoutScopesOrEffects,
+            playbackActive,
+            counterfactualHonoured);
+    return mainWindowGpuTextureRouteAdmitsPlaybackScale(
+        counterfactualEffectiveScale, counterfactualHonouredScale);
+}
+
+// Exact clip-level raw-correction gate for zero-readback GPU texture playback,
+// mirroring llrawproc.c:
+//   1. llrpHQDualIso(video): dual_iso == 1 && diso_validity != 0 && fix_raw != 0.
+//   2. llrawproc_gpu_playback_recon_state_matches_validated_config (llrawproc.c:772-787):
+//      - effective interp_method == 1 (DISOI_MEAN23)
+//      - diso_alias_map == 0 or 1
+//      - diso_frblending == 1 (Fullres Blending ON)
+//      - chroma_smooth == 0 or 1 (CS_OFF or CS_2x2; CS_3x3 / CS_5x5 rejected)
+//   3. Post-recon focus-pixel / bad-pixel interpolation retraction (llrawproc.c:7213-7217, 7668-7672):
+//      - retracts when focus_pixels != 0 && fpm_status == 2, when bad_pixels == 2 (Force
+//        search, which resets bpm_status back to 1 after correcting), or when
+//        bad_pixels != 0 && bpm_status == 2; default bad_pixels=1 (Auto) with 0 bad pixels
+//        found (bpm_status == 3) does NOT falsely suppress valid clips.
+//   (vertical_stripes and pattern_noise are skipped on Dual ISO; dark_frame is pre-recon.)
+inline bool mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+    bool hqDualIsoActive,
+    int dualIsoInterpolationMethod,
+    bool dualIsoPlaybackForceMean23,
+    bool dualIsoPlaybackMean23OverrideDisabledByEnv,
+    int dualIsoAliasMapMode,
+    int dualIsoFullResBlendingMode,
+    int chromaSmoothMode,
+    int focusPixelMode,
+    bool focusPixelMapReady,
+    int badPixelMode,
+    bool badPixelMapReady)
+{
+    if (!hqDualIsoActive)
+    {
+        return false;
+    }
+    const bool effectiveMean23 =
+        (dualIsoInterpolationMethod == 1)
+        || (dualIsoPlaybackForceMean23 && !dualIsoPlaybackMean23OverrideDisabledByEnv);
+    if (!effectiveMean23)
+    {
+        return false;
+    }
+    if (dualIsoAliasMapMode != 0 && dualIsoAliasMapMode != 1)
+    {
+        return false;
+    }
+    if (dualIsoFullResBlendingMode != 1)
+    {
+        return false;
+    }
+    if (chromaSmoothMode != 0 && chromaSmoothMode != 1)
+    {
+        return false;
+    }
+    if (focusPixelMode != 0 && focusPixelMapReady)
+    {
+        return false;
+    }
+    if (badPixelMode == 2 || (badPixelMode != 0 && badPixelMapReady))
+    {
+        return false;
+    }
+    return true;
+}
+
+// Resolves the confirmed reduced-scale playback factor for the MLVAPP_GPU_EXPORT
+// full-res prepare-only gate: under MLVAPP_GPU_EXPORT=1, an unlatched x2/x4
+// request cannot know lock-free whether the reduced planner will honour x2/x4
+// (llrawproc.c:8019) or reject it to full-res x1 (llrawproc.c:7222, e.g. when
+// MLVAPP_DISABLE_GPU_DUALISO_PREVIEW_SCALE_RECON=1). Fail closed to 1 unless
+// the play session has ALREADY confirmed and latched x2/x4.
+inline int mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+    bool playbackActive,
+    bool reducedReconSessionLatched,
+    int reducedReconLatchedSessionScale)
+{
+    if (playbackActive
+        && reducedReconSessionLatched
+        && (reducedReconLatchedSessionScale == 2 || reducedReconLatchedSessionScale == 4))
+    {
+        return reducedReconLatchedSessionScale;
+    }
+    return 1;
+}
+
+// True ONLY when confirmed R16 AMaZE texture presentation is admitted AND
+// prepare-only zero-readback reconstruction is not disabled by env flags:
+// - MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT disables prepare-only on ALL scales
+//   (RenderFrameThread.cpp:2653 / llrawproc.c:7221).
+// - MLVAPP_GPU_EXPORT disables prepare-only ONLY on the full-res (scale <= 1) path
+//   (llrawproc.c:7222); reduced x2/x4 CUDA recon (llrawproc.c:8019) is unaffected.
+inline bool mainWindowGpuTextureNoReadbackPresenterAvailable(
+    R16AmazeTextureAdmissionState r16AmazeTextureAdmission,
+    bool outputValidationEnabled,
+    bool gpuExportEnvEnabled,
+    int counterfactualPlaybackScale = 1)
+{
+    const bool gpuExportBlocksFullResPrepareOnly =
+        gpuExportEnvEnabled && (counterfactualPlaybackScale <= 1);
+    return r16AmazeTextureAdmission == R16AmazeTextureAdmissionState::Admitted
+        && !outputValidationEnabled
+        && !gpuExportBlocksFullResPrepareOnly;
+}
+
+inline bool mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+    bool cudaReconBackendUsable,
+    R16AmazeTextureAdmissionState r16AmazeTextureAdmission,
+    bool outputValidationEnabled,
+    bool gpuExportEnvEnabled,
+    int counterfactualPlaybackScale,
+    bool clipGpuTextureRouteEligible,
+    bool routeEligibleAtScaleOneWithoutScopesOrEffects,
+    bool counterfactualScaleAdmitted)
+{
+    return cudaReconBackendUsable
+        && mainWindowGpuTextureNoReadbackPresenterAvailable(
+               r16AmazeTextureAdmission,
+               outputValidationEnabled,
+               gpuExportEnvEnabled,
+               counterfactualPlaybackScale)
+        && clipGpuTextureRouteEligible
+        && routeEligibleAtScaleOneWithoutScopesOrEffects
+        && counterfactualScaleAdmitted;
+}
+
+inline bool mainWindowPresentedFrameBelongsToCurrentPlayRun(
+    bool lastPresentedRequestContextValid,
+    bool presentedFramePlaybackActive,
+    uint64_t presentedPresentationGeneration,
+    uint64_t currentPresentationGeneration,
+    uint64_t presentedRequestSerial,
+    uint64_t playRunRequestSerialFloor)
+{
+    return lastPresentedRequestContextValid
+        && presentedFramePlaybackActive
+        && presentedPresentationGeneration != 0
+        && presentedPresentationGeneration == currentPresentationGeneration
+        && presentedRequestSerial >= playRunRequestSerialFloor;
+}
+
+struct MainWindowGpuPlaybackSlowdownInfo
+{
+    bool showSlowSign = false;
+    bool limitedByVisibleScopes = false;
+    bool limitedByCpuOnlyEffect = false;
+    QString cpuOnlyEffectReason;
+    QString slowSignTooltip;
+    QString statusBarHint;
+};
+
+inline MainWindowGpuPlaybackSlowdownInfo mainWindowEvaluateGpuPlaybackSlowdown(
+    GpuPlaybackPipelineStatus status,
+    bool playbackActive,
+    bool presentedFrameFromCurrentPlayRun,
+    bool gpuTextureNoReadbackOtherwiseEligible,
+    bool visibleScopesBlocking,
+    const QString &cpuOnlyEffectReason)
+{
+    MainWindowGpuPlaybackSlowdownInfo info;
+    const bool downgradedPipeline =
+        status == GpuPlaybackPipelineStatus::GpuReconReadback
+        || status == GpuPlaybackPipelineStatus::Cpu;
+    if (!playbackActive
+        || !presentedFrameFromCurrentPlayRun
+        || !gpuTextureNoReadbackOtherwiseEligible
+        || !downgradedPipeline)
+    {
+        return info;
+    }
+
+    const QString trimmedEffectReason = cpuOnlyEffectReason.trimmed();
+    info.limitedByVisibleScopes = visibleScopesBlocking;
+    info.limitedByCpuOnlyEffect = !trimmedEffectReason.isEmpty();
+    info.cpuOnlyEffectReason = trimmedEffectReason;
+    if (!info.limitedByVisibleScopes && !info.limitedByCpuOnlyEffect)
+    {
+        return info;
+    }
+
+    info.showSlowSign = true;
+    const QString modePhrase =
+        (status == GpuPlaybackPipelineStatus::GpuReconReadback)
+            ? QStringLiteral("CPU readback active")
+            : QStringLiteral("CPU fallback active");
+    const QString scopeDetail = QStringLiteral(
+        "Visible scopes disable zero-readback GPU playback. "
+        "Press E to hide the Edit panel or enable Playback -> Auto-hide Edit Panel During Playback "
+        "for full speed.");
+    const bool multipleEffects = trimmedEffectReason.contains(QStringLiteral(", "));
+    const QString effectDetail =
+        info.limitedByCpuOnlyEffect
+            ? (multipleEffects
+                   ? QStringLiteral(
+                         "%1 require CPU processing instead of the zero-readback GPU shader. "
+                         "Disable them during playback for full speed.")
+                         .arg(trimmedEffectReason)
+                   : QStringLiteral(
+                         "%1 requires CPU processing instead of the zero-readback GPU shader. "
+                         "Disable it during playback for full speed.")
+                         .arg(trimmedEffectReason))
+            : QString();
+
+    if (info.limitedByVisibleScopes && info.limitedByCpuOnlyEffect)
+    {
+        info.slowSignTooltip = QStringLiteral("Playback slowed (%1):\n- %2\n- %3")
+            .arg(modePhrase, scopeDetail, effectDetail);
+        info.statusBarHint = QStringLiteral(
+            "GPU playback slowed (%1): visible scopes active and %2. "
+            "Press E (or enable Playback -> Auto-hide Edit Panel During Playback) "
+            "and disable %3 for full speed.")
+            .arg(modePhrase,
+                 trimmedEffectReason,
+                 multipleEffects ? QStringLiteral("those effects") : QStringLiteral("the effect"));
+    }
+    else if (info.limitedByVisibleScopes)
+    {
+        info.slowSignTooltip = QStringLiteral("Playback slowed (%1): %2")
+            .arg(modePhrase, scopeDetail);
+        info.statusBarHint = QStringLiteral(
+            "GPU playback slowed (%1): visible scopes active. "
+            "Press E or enable Playback -> Auto-hide Edit Panel During Playback for full speed.")
+            .arg(modePhrase);
+    }
+    else
+    {
+        info.slowSignTooltip = QStringLiteral("Playback slowed (%1): %2")
+            .arg(modePhrase, effectDetail);
+        info.statusBarHint = multipleEffects
+            ? QStringLiteral(
+                  "GPU playback slowed (%1): %2 require CPU processing. "
+                  "Disable them during playback for full speed.")
+                  .arg(modePhrase, trimmedEffectReason)
+            : QStringLiteral(
+                  "GPU playback slowed (%1): %2 requires CPU processing. "
+                  "Disable it during playback for full speed.")
+                  .arg(modePhrase, trimmedEffectReason);
+    }
+    return info;
+}
+
+inline bool mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+    const MainWindowGpuPlaybackSlowdownInfo &slowdown,
+    bool fileLoaded,
+    bool playbackActive,
+    bool statusBarVisible,
+    bool automationMode,
+    bool alreadyShownThisSession)
+{
+    return slowdown.showSlowSign
+        && !slowdown.statusBarHint.isEmpty()
+        && fileLoaded
+        && playbackActive
+        && statusBarVisible
+        && !automationMode
+        && !alreadyShownThisSession;
 }
 
 inline const char *mainWindowGpuPlaybackPipelineStatusDescription(
@@ -448,6 +1043,7 @@ inline bool mainWindowUsesGpuShaderZebraProcessing(
     return state.gpuViewportInstalled && state.zebrasEnabled;
 }
 
+#ifdef QT_WIDGETS_LIB
 inline GpuDisplayViewport::PresentationOptions mainWindowBuildGpuPresentationOptions(
     const MainWindowGpuPreviewPolicyState &state)
 {
@@ -477,6 +1073,7 @@ inline GpuDisplayViewport::PresentationOptions mainWindowBuildGpuPresentationOpt
 
     return options;
 }
+#endif
 
 inline int mainWindowGpuTexturePresentScaledDimension(
     int textureDimension,

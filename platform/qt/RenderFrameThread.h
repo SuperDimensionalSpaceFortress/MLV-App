@@ -227,6 +227,7 @@ public:
             bool renderThreadUsingGpuAmazeDebayer = false;
             bool gpuAmazeTexturePresentRequested = false;
             bool gpuPlaybackReconTexturePresentRequested = false;
+            bool gpuPlaybackReconAmazeTextureProbeRan = false;
             bool gpuPlaybackReconAmazeTexturePresentAdmitted = false;
             QString gpuPlaybackReconAmazeTexturePresentFallbackReason;
             QString gpuPlaybackReconAmazeTexturePresentRenderer;

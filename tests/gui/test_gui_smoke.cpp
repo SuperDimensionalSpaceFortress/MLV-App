@@ -2594,6 +2594,18 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyLabelsVisibleScopeCpuFallback()
 
     QCOMPARE( QString::fromLatin1(
                   mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+                      GpuPlaybackPipelineStatus::GpuReconReadback,
+                      state,
+                      true ) ),
+              QStringLiteral( "GPU RB - scopes active" ) );
+    QCOMPARE( QString::fromLatin1(
+                  mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+                      GpuPlaybackPipelineStatus::GpuReconReadback,
+                      state,
+                      false ) ),
+              QStringLiteral( "GPU RB" ) );
+    QCOMPARE( QString::fromLatin1(
+                  mainWindowGpuPlaybackPipelineStatusBadgeLabel(
                       GpuPlaybackPipelineStatus::Cpu,
                       state,
                       true ) ),
@@ -2612,6 +2624,8 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyLabelsVisibleScopeCpuFallback()
               QStringLiteral( "GPU Tex NR" ) );
     QVERIFY( QString::fromLatin1( mainWindowScopePerformanceHintText() )
                  .contains( QStringLiteral( "Hide the edit area with E" ) ) );
+    QVERIFY( QString::fromLatin1( mainWindowScopePerformanceHintText() )
+                 .contains( QStringLiteral( "Playback -> Auto-hide Edit Panel During Playback" ) ) );
 }
 
 namespace

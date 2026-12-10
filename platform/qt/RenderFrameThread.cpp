@@ -6276,6 +6276,15 @@ bad_frame_redraw:
             && m_pMlvObject->llrawproc
             && ( m_pMlvObject->llrawproc->focus_pixels != 0
               || m_pMlvObject->llrawproc->bad_pixels != 0 );
+        bool postReconFocusMapReady = false;
+        bool postReconBadPixelMapReady = false;
+        if( m_pMlvObject && m_pMlvObject->llrawproc )
+        {
+            pthread_mutex_lock( &m_pMlvObject->llrawproc_mutex );
+            postReconFocusMapReady = ( m_pMlvObject->llrawproc->fpm_status == 2 );
+            postReconBadPixelMapReady = ( m_pMlvObject->llrawproc->bpm_status == 2 );
+            pthread_mutex_unlock( &m_pMlvObject->llrawproc_mutex );
+        }
         const bool outputValidationRequired =
             gpuPlaybackReconNoReadbackOutputValidationEnabled();
         const bool outputOracleAvailable =
@@ -6331,6 +6340,12 @@ bad_frame_redraw:
         slot.stageTimingTelemetry.insert(
             QStringLiteral("gpu_playback_recon_texture_present_post_recon_raw_fix_active"),
             postReconRawFixActive );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("gpu_playback_recon_post_recon_focus_map_ready"),
+            postReconFocusMapReady );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("gpu_playback_recon_post_recon_bad_pixel_map_ready"),
+            postReconBadPixelMapReady );
         if( slot.gpuPlaybackReconTexturePresentCandidate )
         {
             slot.stageTimingTelemetry.insert(

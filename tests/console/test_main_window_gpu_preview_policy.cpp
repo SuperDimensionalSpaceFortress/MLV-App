@@ -1,0 +1,1074 @@
+// Pure unit tests + MainWindow wiring pins for GPU playback scope/CPU-effect
+// fallback badge labels, non-modal slowdown alerts, and the amber "SLOW" sign.
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include "../../platform/qt/MainWindowGpuPreviewPolicy.h"
+#include "../../src/processing/processing_object.h"
+
+#include <QFile>
+#include <QString>
+#include <QStringList>
+#include <QTextStream>
+#include <cstring>
+#include <memory>
+
+namespace
+{
+
+QString readRepoFile(const QString &relativePath)
+{
+    const QString path = repo_file_path(relativePath);
+    ASSERT_FALSE(path.isEmpty());
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    QTextStream stream(&file);
+    return stream.readAll();
+}
+
+QString functionBodyToBrace(const QString &source, const QString &signature)
+{
+    const int start = source.indexOf(signature);
+    if (start < 0) return QString();
+    const int end = source.indexOf(QStringLiteral("\n}\n"), start);
+    if (end <= start) return QString();
+    return source.mid(start, end - start);
+}
+
+} // namespace
+
+#define ASSERT_QSTR_EQ(expected, actual) \
+    ASSERT_EQ((expected).toStdString(), (actual).toStdString())
+
+TEST(MainWindowGpuPreviewPolicy, BadgeLabelReportsVisibleScopesForGpuReconReadbackAndCpu)
+{
+    MainWindowGpuPreviewPolicyState state;
+    state.histogramEnabled = true;
+
+    ASSERT_QSTR_EQ(
+        QStringLiteral("GPU RB - scopes active"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::GpuReconReadback, state, true)));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("CPU - scopes active"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::Cpu, state, true)));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("GPU RB"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::GpuReconReadback, state, false)));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("CPU"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::Cpu, state, false)));
+
+    // Zero-readback GPU texture playback never appends "- scopes active".
+    ASSERT_QSTR_EQ(
+        QStringLiteral("GPU Tex NR"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::GpuTextureNoReadback, state, true)));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("GPU Tex RB"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::GpuTextureReadback, state, true)));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("GPU Preview"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::GpuPreview, state, true)));
+
+    // Without any active scope visualization, badge stays bare even if limitedByVisibleScopes is passed.
+    MainWindowGpuPreviewPolicyState noScopes;
+    ASSERT_QSTR_EQ(
+        QStringLiteral("GPU RB"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::GpuReconReadback, noScopes, true)));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("CPU"),
+        QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(
+            GpuPlaybackPipelineStatus::Cpu, noScopes, true)));
+}
+
+TEST(MainWindowGpuPreviewPolicy, ScopePerformanceHintMentionsKeyEAndAutoHideMenuAction)
+{
+    const QString hint = QString::fromLatin1(mainWindowScopePerformanceHintText());
+    ASSERT_TRUE(hint.contains(QStringLiteral("Hide the edit area with E")));
+    ASSERT_TRUE(hint.contains(QStringLiteral("Playback -> Auto-hide Edit Panel During Playback")));
+}
+
+TEST(MainWindowGpuPreviewPolicy, CudaReconBackendUsabilityUsesLockFreeSessionState)
+{
+    // Managed CUDA start with usable probe -> usable.
+    ASSERT_TRUE(mainWindowCudaPlaybackReconBackendUsable(
+        /*cudaSuppressed*/ false,
+        /*sessionDeviceLost*/ false,
+        /*backendDecisionManaged*/ true,
+        /*backendDecisionEffectiveCuda*/ true,
+        /*backendProbeCudaUsable*/ true,
+        /*observedCudaPlaybackReconInSession*/ false));
+
+    // Managed start where user chose CPU backend -> NOT usable.
+    ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(
+        false, false, true, /*backendDecisionEffectiveCuda*/ false, true, true));
+
+    // Managed start where CUDA probe found no CUDA / DLL missing -> NOT usable.
+    ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(
+        false, false, true, true, /*backendProbeCudaUsable*/ false, true));
+
+    // Mid-session CUDA suppression or device loss -> NOT usable.
+    ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(
+        /*cudaSuppressed*/ true, false, true, true, true, true));
+    ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(
+        false, /*sessionDeviceLost*/ true, true, true, true, true));
+
+    // Unmanaged start (env/CLI flags only): env flags alone without observed CUDA
+    // playback recon presentation in this session must NOT count as usable!
+    ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(
+        false, false, /*backendDecisionManaged*/ false, false, false,
+        /*observedCudaPlaybackReconInSession*/ false));
+
+    // Unmanaged start after CUDA playback recon has actually presented -> usable.
+    ASSERT_TRUE(mainWindowCudaPlaybackReconBackendUsable(
+        false, false, false, false, false, true));
+
+    // Three-state R16 AMaZE texture backend admission + prepare-only env gates +
+    // active clip Dual ISO + counterfactual playback scale: fails CLOSED on Unknown,
+    // Refused, output-validation mode (MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT=1 on
+    // ALL scales), and GPU-export mode (MLVAPP_GPU_EXPORT=1 on full-res scale == 1 only;
+    // reduced x2/x4 CUDA recon takes llrawproc.c:8019 and stays eligible!).
+    ASSERT_TRUE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Admitted,
+        /*outputValidationEnabled*/ false,
+        /*gpuExportEnvEnabled*/ false,
+        /*counterfactualPlaybackScale*/ 1));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Unknown, false, false, 1));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Refused, false, false, 1));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Admitted,
+        /*outputValidationEnabled*/ true, false, 1));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Admitted,
+        /*outputValidationEnabled*/ true, false, 2));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Admitted,
+        false, /*gpuExportEnvEnabled*/ true, /*counterfactualPlaybackScale*/ 1));
+    // MLVAPP_GPU_EXPORT=1 fails closed unless reduced x2/x4 is ALREADY confirmed latched!
+    ASSERT_EQ(1, mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+        /*playbackActive*/ true, /*reducedReconSessionLatched*/ false, 1));
+    ASSERT_EQ(1, mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+        true, /*reducedReconSessionLatched*/ false, 2)); // unlatched -> fail closed to 1
+    ASSERT_EQ(1, mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+        true, /*reducedReconSessionLatched*/ true, 1));
+    ASSERT_EQ(2, mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+        true, /*reducedReconSessionLatched*/ true, 2));
+    ASSERT_EQ(4, mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+        true, /*reducedReconSessionLatched*/ true, 4));
+    ASSERT_EQ(1, mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+        /*playbackActive*/ false, true, 2));
+    ASSERT_TRUE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Admitted,
+        false, /*gpuExportEnvEnabled*/ true,
+        mainWindowConfirmedReducedGpuTextureScaleForExportGate(true, true, 2)));
+    ASSERT_TRUE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Admitted,
+        false, /*gpuExportEnvEnabled*/ true,
+        mainWindowConfirmedReducedGpuTextureScaleForExportGate(true, true, 4)));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackPresenterAvailable(
+        R16AmazeTextureAdmissionState::Admitted,
+        false, /*gpuExportEnvEnabled*/ true,
+        mainWindowConfirmedReducedGpuTextureScaleForExportGate(true, false, 2)));
+    ASSERT_TRUE(mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        /*cudaReconBackendUsable*/ true,
+        R16AmazeTextureAdmissionState::Admitted,
+        /*outputValidationEnabled*/ false,
+        /*gpuExportEnvEnabled*/ false,
+        /*counterfactualPlaybackScale*/ 1,
+        /*clipGpuTextureRouteEligible*/ true,
+        /*routeEligibleAtScaleOneWithoutScopesOrEffects*/ true,
+        /*counterfactualScaleAdmitted*/ true));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        true, R16AmazeTextureAdmissionState::Unknown, false, false, 1, true, true, true));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        true, R16AmazeTextureAdmissionState::Refused, false, false, 1, true, true, true));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        true, R16AmazeTextureAdmissionState::Admitted,
+        /*outputValidationEnabled*/ true, false, 1, true, true, true));
+    // MLVAPP_GPU_EXPORT=1 hides SLOW at scale == 1 and unlatched x2, but shows SLOW
+    // when reduced x2/x4 is already confirmed latched!
+    const MainWindowGpuPlaybackSlowdownInfo gpuExportScale1Slowdown =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback, true, true,
+            mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+                true, R16AmazeTextureAdmissionState::Admitted,
+                false, /*gpuExportEnvEnabled*/ true,
+                mainWindowConfirmedReducedGpuTextureScaleForExportGate(true, false, 2),
+                true, true, true),
+            /*visibleScopesBlocking*/ true, QString());
+    ASSERT_FALSE(gpuExportScale1Slowdown.showSlowSign);
+    const MainWindowGpuPlaybackSlowdownInfo gpuExportLatchedScale2Slowdown =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback, true, true,
+            mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+                true, R16AmazeTextureAdmissionState::Admitted,
+                false, /*gpuExportEnvEnabled*/ true,
+                mainWindowConfirmedReducedGpuTextureScaleForExportGate(true, true, 2),
+                true, true, true),
+            /*visibleScopesBlocking*/ true, QString());
+    ASSERT_TRUE(gpuExportLatchedScale2Slowdown.showSlowSign);
+    // Normal GUI playback (gpuExportEnvEnabled == false) with unlatched x2 STILL shows SLOW!
+    const MainWindowGpuPlaybackSlowdownInfo normalUnlatchedScale2Slowdown =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback, true, true,
+            mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+                true, R16AmazeTextureAdmissionState::Admitted,
+                false, /*gpuExportEnvEnabled*/ false,
+                mainWindowConfirmedReducedGpuTextureScaleForExportGate(true, false, 1),
+                true, true,
+                mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(2, true, true, false, 1)),
+            /*visibleScopesBlocking*/ true, QString());
+    ASSERT_TRUE(normalUnlatchedScale2Slowdown.showSlowSign);
+    const MainWindowGpuPlaybackSlowdownInfo outputValidationSlowdown =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback,
+            /*playbackActive*/ true,
+            /*presentedFrameFromCurrentPlayRun*/ true,
+            mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+                true, R16AmazeTextureAdmissionState::Admitted,
+                /*outputValidationEnabled*/ true, false, 1, true, true, true),
+            /*visibleScopesBlocking*/ true,
+            QStringLiteral("Clarity"));
+    ASSERT_FALSE(outputValidationSlowdown.showSlowSign);
+    ASSERT_TRUE(outputValidationSlowdown.slowSignTooltip.isEmpty());
+    const MainWindowGpuPlaybackSlowdownInfo refusedR16Slowdown =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback,
+            /*playbackActive*/ true,
+            /*presentedFrameFromCurrentPlayRun*/ true,
+            mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+                true, R16AmazeTextureAdmissionState::Refused, false, false, 1, true, true, true),
+            /*visibleScopesBlocking*/ true,
+            QStringLiteral("Clarity"));
+    ASSERT_FALSE(refusedR16Slowdown.showSlowSign);
+    ASSERT_TRUE(refusedR16Slowdown.slowSignTooltip.isEmpty());
+
+    // Non-Dual-ISO clip (or Dual ISO / Fix RAW disabled): zero-readback CUDA texture
+    // reconstruction is never used, so SLOW sign MUST stay hidden even with scopes visible!
+    const bool nonDualIsoEligible = mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        true, R16AmazeTextureAdmissionState::Admitted, false, false, 1,
+        /*clipGpuTextureRouteEligible*/ false, true, true);
+    ASSERT_FALSE(nonDualIsoEligible);
+    const MainWindowGpuPlaybackSlowdownInfo nonDualIsoWithScopes =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::Cpu,
+            /*playbackActive*/ true,
+            /*presentedFrameFromCurrentPlayRun*/ true,
+            nonDualIsoEligible,
+            /*visibleScopesBlocking*/ true,
+            QStringLiteral("Clarity"));
+    ASSERT_FALSE(nonDualIsoWithScopes.showSlowSign);
+    ASSERT_TRUE(nonDualIsoWithScopes.slowSignTooltip.isEmpty());
+    ASSERT_TRUE(nonDualIsoWithScopes.statusBarHint.isEmpty());
+
+    // Clip-level raw-correction gate mirroring llrawproc.c (HQ Dual ISO, validated
+    // recon config, and effectiveness-based post-recon focus/bad-pixel retraction):
+    // 1. Clean Dual ISO clip with default bad_pixels=1 (Auto) and 0 bad pixels found
+    //    (badPixelMapReady=false) MUST stay eligible!
+    ASSERT_TRUE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        /*hqDualIsoActive*/ true,
+        /*dualIsoInterpolationMethod*/ 0, // authored AMaZE
+        /*dualIsoPlaybackForceMean23*/ true,
+        /*dualIsoPlaybackMean23OverrideDisabledByEnv*/ false,
+        /*dualIsoAliasMapMode*/ 1,
+        /*dualIsoFullResBlendingMode*/ 1,
+        /*chromaSmoothMode*/ 1, // CS_2x2
+        /*focusPixelMode*/ 1, /*focusPixelMapReady*/ false,
+        /*badPixelMode*/ 1, /*badPixelMapReady*/ false));
+    // 2. Focus-pixel post-recon fix retraction (focus_pixels != 0 && fpm_status == 2) -> HIDES SLOW!
+    const bool focusRetractedClip = mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, 1, true, false, 1, 1, 0,
+        /*focusPixelMode*/ 1, /*focusPixelMapReady*/ true, 1, false);
+    ASSERT_FALSE(focusRetractedClip);
+    const MainWindowGpuPlaybackSlowdownInfo focusRetractedSlowdown =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback, true, true,
+            mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+                true, R16AmazeTextureAdmissionState::Admitted, false, false, 1, focusRetractedClip, true, true),
+            /*visibleScopesBlocking*/ true, QStringLiteral("Grain"));
+    ASSERT_FALSE(focusRetractedSlowdown.showSlowSign);
+    // 3. Bad-pixel post-recon fix retraction (bad_pixels != 0 && bpm_status == 2) -> HIDES SLOW!
+    ASSERT_FALSE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, 1, true, false, 1, 1, 0,
+        0, false, /*badPixelMode*/ 1, /*badPixelMapReady*/ true));
+    // 3b. Force bad-pixel search (bad_pixels == 2): llrawproc.c resets bpm_status back to 1
+    //     after correcting the frame, so badPixelMapReady == false MUST still return false!
+    ASSERT_FALSE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, 1, true, false, 1, 1, 0,
+        0, false, /*badPixelMode*/ 2, /*badPixelMapReady*/ false));
+    // Bad-pixel mode OFF (0) even if a map was previously loaded -> still eligible!
+    ASSERT_TRUE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, 1, true, false, 0, 1, 0,
+        0, true, /*badPixelMode*/ 0, /*badPixelMapReady*/ true));
+    // 4. Unvalidated HQ recon config classes (CS_3x3/CS_5x5, Fullres Blending OFF,
+    //    authored AMaZE without active playback mean23 override or override disabled,
+    //    non-HQ Dual ISO) -> HIDES SLOW!
+    ASSERT_FALSE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        false, 1, true, false, 1, 1, 0, 0, false, 0, false));
+    ASSERT_FALSE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, 1, true, false, 1, /*dualIsoFullResBlendingMode*/ 0, 0, 0, false, 0, false));
+    ASSERT_FALSE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, 1, true, false, 1, 1, /*chromaSmoothMode*/ 2, 0, false, 0, false)); // CS_3x3
+    ASSERT_FALSE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, 1, true, false, 1, 1, /*chromaSmoothMode*/ 3, 0, false, 0, false)); // CS_5x5
+    ASSERT_FALSE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, /*dualIsoInterpolationMethod*/ 0, /*dualIsoPlaybackForceMean23*/ false,
+        false, 1, 1, 0, 0, false, 0, false));
+    ASSERT_FALSE(mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        true, /*dualIsoInterpolationMethod*/ 0, true,
+        /*dualIsoPlaybackMean23OverrideDisabledByEnv*/ true, 1, 1, 0, 0, false, 0, false));
+
+    // x2 playback starting with a visible histogram (so live session scale never latched
+    // and stayed 1): hiding the histogram WOULD let CUDA texture playback run (either
+    // honouring x2 on a Dual-ISO clip OR clamping to x1), so SLOW sign MUST show!
+    const bool x2Counterfactual =
+        mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+            /*policyRequestedScale*/ 2,
+            /*routeEligibleAtScaleOneWithoutScopesOrEffects*/ true,
+            /*playbackActive*/ true,
+            /*reducedReconSessionLatched*/ false,
+            /*reducedReconLatchedSessionScale*/ 1);
+    ASSERT_TRUE(x2Counterfactual);
+    const MainWindowGpuPlaybackSlowdownInfo x2WithHistogram =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback,
+            /*playbackActive*/ true,
+            /*presentedFrameFromCurrentPlayRun*/ true,
+            mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+                true, R16AmazeTextureAdmissionState::Admitted, false, false, 2, true, true, x2Counterfactual),
+            /*visibleScopesBlocking*/ true,
+            QString());
+    ASSERT_TRUE(x2WithHistogram.showSlowSign);
+    ASSERT_TRUE(x2WithHistogram.limitedByVisibleScopes);
+    ASSERT_TRUE(x2WithHistogram.slowSignTooltip.contains(QStringLiteral("Press E")));
+
+    // x2 / x4 both when latched and unlatched -> admitted lock-free!
+    ASSERT_TRUE(mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+        2, true, true, true, 2));
+    ASSERT_TRUE(mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+        4, true, true, false, 1));
+    ASSERT_TRUE(mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+        4, true, true, true, 4));
+
+    // Genuinely unsupported / unclamped scales (e.g. x8 when route does not clamp,
+    // or invalid scale factor, or counterfactualScaleAdmitted == false) MUST hide SLOW!
+    ASSERT_FALSE(mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+        8, /*routeEligibleAtScaleOneWithoutScopesOrEffects*/ false, true, false, 1));
+    ASSERT_FALSE(mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+        3, true, true, false, 1));
+    ASSERT_FALSE(mainWindowGpuTextureRouteAdmitsPlaybackScale(8, 1));
+    ASSERT_FALSE(mainWindowGpuTextureRouteAdmitsPlaybackScale(8, 8));
+    const bool unsupportedScaleEligible = mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        true, R16AmazeTextureAdmissionState::Admitted, false, false, 1, true, true,
+        /*counterfactualScaleAdmitted*/ false);
+    ASSERT_FALSE(unsupportedScaleEligible);
+    const MainWindowGpuPlaybackSlowdownInfo unsupportedScaleSlowdown =
+        mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback,
+            /*playbackActive*/ true,
+            /*presentedFrameFromCurrentPlayRun*/ true,
+            unsupportedScaleEligible,
+            /*visibleScopesBlocking*/ true,
+            QStringLiteral("Clarity"));
+    ASSERT_FALSE(unsupportedScaleSlowdown.showSlowSign);
+    ASSERT_TRUE(unsupportedScaleSlowdown.slowSignTooltip.isEmpty());
+    ASSERT_TRUE(unsupportedScaleSlowdown.statusBarHint.isEmpty());
+
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        false, R16AmazeTextureAdmissionState::Admitted, false, false, 1, true, true, true));
+    ASSERT_FALSE(mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        true, R16AmazeTextureAdmissionState::Admitted, false, false, 1, true, false, true));
+}
+
+TEST(MainWindowGpuPreviewPolicy, R16AdmissionSeedStateMachineRetriesAfterPlayAndHandlesUnmanagedLaunch)
+{
+    MainWindowR16AdmissionSeedInputs in;
+    in.libraryReady = true;
+    in.fileLoaded = true;
+    in.playbackActive = false;
+    in.automationSession = false;
+    in.backendDecisionManaged = false; // Unmanaged CUDA launch (CLI/env flags)
+    in.gpuPreviewSurfaceActive = true;
+    in.reconRequestedByEnvironment = true;
+    in.texturePresentRequestedByEnvironment = true;
+
+    MainWindowR16AdmissionSeedState state;
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Unknown),
+              static_cast<int>(state.admission));
+    ASSERT_FALSE(state.seedPending);
+    ASSERT_FALSE(state.observedCudaRecon);
+
+    // 1. Paused clip open schedules the seed even on an unmanaged launch before any CUDA frame.
+    ASSERT_TRUE(mainWindowScheduleR16AmazeTextureAdmissionSeed(state, in));
+    ASSERT_TRUE(state.seedPending);
+    // Duplicate schedule while already pending is coalesced.
+    ASSERT_FALSE(mainWindowScheduleR16AmazeTextureAdmissionSeed(state, in));
+
+    // 2. Play starts BEFORE the queued callback fires -> callback aborts without burning seed,
+    //    clears seedPending, and leaves admission Unknown (failing closed!).
+    in.playbackActive = true;
+    ASSERT_FALSE(mainWindowBeginR16AmazeTextureAdmissionSeedWorker(state, in));
+    ASSERT_FALSE(state.seedPending);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Unknown),
+              static_cast<int>(state.admission));
+
+    // 3. User pauses -> next pause re-schedules and begins the background R16 probe worker.
+    in.playbackActive = false;
+    ASSERT_TRUE(mainWindowScheduleR16AmazeTextureAdmissionSeed(state, in));
+    ASSERT_TRUE(state.seedPending);
+    ASSERT_TRUE(mainWindowBeginR16AmazeTextureAdmissionSeedWorker(state, in));
+    ASSERT_TRUE(state.seedPending); // stays pending while background worker runs
+
+    // 4. Worker posts R16 admission back to GUI thread -> transitions to Admitted,
+    //    but MUST fail closed on observedCudaRecon for an unmanaged launch!
+    //    R16 probe alone (or DLL presence) never proves CUDA playback recon succeeded.
+    mainWindowCompleteR16AmazeTextureAdmissionSeed(
+        state, /*r16TextureBackendAdmitted*/ true);
+    ASSERT_FALSE(state.seedPending);
+    ASSERT_FALSE(state.observedCudaRecon);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Admitted),
+              static_cast<int>(state.admission));
+    ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(
+        false, false, /*backendDecisionManaged*/ false, false, false,
+        state.observedCudaRecon));
+    // Once a genuine CUDA playback recon frame is observed in the session -> usable!
+    state.observedCudaRecon = true;
+    ASSERT_TRUE(mainWindowCudaPlaybackReconBackendUsable(
+        false, false, /*backendDecisionManaged*/ false, false, false,
+        state.observedCudaRecon));
+    // Already resolved -> never re-schedules.
+    ASSERT_FALSE(mainWindowScheduleR16AmazeTextureAdmissionSeed(state, in));
+
+    // 5. Managed CUDA launch uses startup probe.cuda == Usable even before any frame,
+    //    and records R16 admission (Admitted/Refused) cleanly from the seed worker.
+    MainWindowR16AdmissionSeedState managedState;
+    MainWindowR16AdmissionSeedInputs managedIn = in;
+    managedIn.backendDecisionManaged = true;
+    managedIn.backendDecisionEffectiveCuda = true;
+    managedIn.backendProbeCudaUsable = true;
+    ASSERT_TRUE(mainWindowScheduleR16AmazeTextureAdmissionSeed(managedState, managedIn));
+    ASSERT_TRUE(mainWindowBeginR16AmazeTextureAdmissionSeedWorker(managedState, managedIn));
+    mainWindowCompleteR16AmazeTextureAdmissionSeed(managedState, false);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Refused),
+              static_cast<int>(managedState.admission));
+    ASSERT_FALSE(managedState.seedPending);
+    ASSERT_FALSE(managedState.observedCudaRecon);
+
+    // 6. Managed CPU backend or automation session never schedules seeding.
+    MainWindowR16AdmissionSeedState blockedState;
+    MainWindowR16AdmissionSeedInputs cpuIn = managedIn;
+    cpuIn.backendDecisionEffectiveCuda = false;
+    ASSERT_FALSE(mainWindowScheduleR16AmazeTextureAdmissionSeed(blockedState, cpuIn));
+    MainWindowR16AdmissionSeedInputs autoIn = managedIn;
+    autoIn.automationSession = true;
+    ASSERT_FALSE(mainWindowScheduleR16AmazeTextureAdmissionSeed(blockedState, autoIn));
+
+    // 7. Completion preserves a newer live-frame admission that already resolved
+    //    while the background seed worker was in flight.
+    MainWindowR16AdmissionSeedState liveResolved;
+    liveResolved.seedPending = true;
+    liveResolved.admission = R16AmazeTextureAdmissionState::Admitted;
+    mainWindowCompleteR16AmazeTextureAdmissionSeed(
+        liveResolved, /*r16TextureBackendAdmitted*/ false);
+    ASSERT_FALSE(liveResolved.seedPending);
+    ASSERT_FALSE(liveResolved.observedCudaRecon);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Admitted),
+              static_cast<int>(liveResolved.admission));
+
+    MainWindowR16AdmissionSeedState liveRefused;
+    liveRefused.seedPending = true;
+    liveRefused.admission = R16AmazeTextureAdmissionState::Refused;
+    mainWindowCompleteR16AmazeTextureAdmissionSeed(liveRefused, true);
+    ASSERT_FALSE(liveRefused.seedPending);
+    ASSERT_FALSE(liveRefused.observedCudaRecon);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Refused),
+              static_cast<int>(liveRefused.admission));
+
+    // 8. In-flight frame queued while seedPending == true (so probeRanForRequest == false
+    //    and admittedForRequest == false) must NEVER overwrite a completed Admitted seed
+    //    with Refused when that frame later presents!
+    MainWindowR16AdmissionSeedState raceState;
+    ASSERT_TRUE(mainWindowScheduleR16AmazeTextureAdmissionSeed(raceState, managedIn));
+    ASSERT_TRUE(mainWindowBeginR16AmazeTextureAdmissionSeedWorker(raceState, managedIn));
+    ASSERT_TRUE(raceState.seedPending);
+    // Frame queued now records probeRanForRequest=false, admittedForRequest=false.
+    const bool inflightProbeRan = false;
+    const bool inflightAdmitted = false;
+    // Background seed probe completes as Admitted before the in-flight frame presents.
+    mainWindowCompleteR16AmazeTextureAdmissionSeed(raceState, /*r16TextureBackendAdmitted*/ true);
+    ASSERT_FALSE(raceState.seedPending);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Admitted),
+              static_cast<int>(raceState.admission));
+    // Now the earlier in-flight frame presents: admission MUST stay Admitted!
+    mainWindowRecordPresentedR16AmazeTextureAdmission(
+        raceState, /*texturePresentRequested*/ true, inflightProbeRan, inflightAdmitted);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Admitted),
+              static_cast<int>(raceState.admission));
+    // A subsequent frame that actually ran the probe and got refused DOES record Refused.
+    mainWindowRecordPresentedR16AmazeTextureAdmission(
+        raceState, /*texturePresentRequested*/ true, /*probeRanForRequest*/ true,
+        /*admittedForRequest*/ false);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Refused),
+              static_cast<int>(raceState.admission));
+    // A frame that did not request texture presentation never modifies admission.
+    mainWindowRecordPresentedR16AmazeTextureAdmission(
+        raceState, /*texturePresentRequested*/ false, true, true);
+    ASSERT_EQ(static_cast<int>(R16AmazeTextureAdmissionState::Refused),
+              static_cast<int>(raceState.admission));
+}
+
+TEST(MainWindowGpuPreviewPolicy, StalePrePlayOrOlderGenerationFrameNeverTriggersSlowdown)
+{
+    // Pre-Play retained paused frame (playbackActive == false, serial < floor, older generation):
+    // must NOT match current play run, must NOT show SLOW sign, must NOT consume status hint.
+    ASSERT_FALSE(mainWindowPresentedFrameBelongsToCurrentPlayRun(
+        /*lastPresentedRequestContextValid*/ true,
+        /*presentedFramePlaybackActive*/ false,
+        /*presentedPresentationGeneration*/ 2,
+        /*currentPresentationGeneration*/ 3,
+        /*presentedRequestSerial*/ 10,
+        /*playRunRequestSerialFloor*/ 11));
+
+    // Frame from an earlier Play run whose serial is below the new Play run's floor -> rejected.
+    ASSERT_FALSE(mainWindowPresentedFrameBelongsToCurrentPlayRun(
+        true, true, 3, 3, /*presentedRequestSerial*/ 10, /*playRunRequestSerialFloor*/ 11));
+
+    // Frame from an older presentation generation (e.g., before scale/scope toggle) -> rejected.
+    ASSERT_FALSE(mainWindowPresentedFrameBelongsToCurrentPlayRun(
+        true, true, /*presentedPresentationGeneration*/ 2, /*currentPresentationGeneration*/ 3, 12, 11));
+
+    // Uninitialized generation (0) or invalid context -> rejected.
+    ASSERT_FALSE(mainWindowPresentedFrameBelongsToCurrentPlayRun(
+        false, true, 3, 3, 11, 11));
+    ASSERT_FALSE(mainWindowPresentedFrameBelongsToCurrentPlayRun(
+        true, true, 0, 0, 11, 11));
+
+    // Frame 1 of the current Play run in the current presentation generation -> accepted!
+    ASSERT_TRUE(mainWindowPresentedFrameBelongsToCurrentPlayRun(
+        true, true, 3, 3, 11, 11));
+
+    // Evaluating slowdown with a stale pre-Play frame must stay hidden and leave hint unconsumed.
+    const MainWindowGpuPlaybackSlowdownInfo stale = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::Cpu,
+        /*playbackActive*/ true,
+        /*presentedFrameFromCurrentPlayRun*/ false,
+        /*gpuTextureNoReadbackOtherwiseEligible*/ true,
+        /*visibleScopesBlocking*/ true,
+        QStringLiteral("Clarity"));
+    ASSERT_FALSE(stale.showSlowSign);
+    ASSERT_TRUE(stale.slowSignTooltip.isEmpty());
+    ASSERT_TRUE(stale.statusBarHint.isEmpty());
+    ASSERT_FALSE(mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+        stale, true, true, true, false, false));
+}
+
+TEST(MainWindowGpuPreviewPolicy, SlowSignHiddenWhenPausedFullSpeedOrIneligible)
+{
+    // Paused/stopped frame NEVER shows the SLOW sign, even if GPU RB + scopes/effects.
+    const MainWindowGpuPlaybackSlowdownInfo paused = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuReconReadback,
+        /*playbackActive*/ false,
+        /*presentedFrameFromCurrentPlayRun*/ true,
+        /*gpuTextureNoReadbackOtherwiseEligible*/ true,
+        /*visibleScopesBlocking*/ true,
+        QStringLiteral("Clarity"));
+    ASSERT_FALSE(paused.showSlowSign);
+    ASSERT_TRUE(paused.slowSignTooltip.isEmpty());
+    ASSERT_TRUE(paused.statusBarHint.isEmpty());
+
+    // Full-speed GPU Tex NR: always hidden even if playing and reason/scope flag supplied.
+    const MainWindowGpuPlaybackSlowdownInfo fast = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuTextureNoReadback,
+        /*playbackActive*/ true,
+        /*presentedFrameFromCurrentPlayRun*/ true,
+        /*gpuTextureNoReadbackOtherwiseEligible*/ true,
+        /*visibleScopesBlocking*/ true,
+        QStringLiteral("Clarity"));
+    ASSERT_FALSE(fast.showSlowSign);
+    ASSERT_TRUE(fast.slowSignTooltip.isEmpty());
+    ASSERT_TRUE(fast.statusBarHint.isEmpty());
+
+    // Machine/mode not eligible for GPU Tex NR (e.g., CPU backend / no CUDA): never show.
+    const MainWindowGpuPlaybackSlowdownInfo ineligible = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuReconReadback,
+        true,
+        true,
+        /*gpuTextureNoReadbackOtherwiseEligible*/ false,
+        true,
+        QStringLiteral("Clarity"));
+    ASSERT_FALSE(ineligible.showSlowSign);
+    ASSERT_TRUE(ineligible.slowSignTooltip.isEmpty());
+
+    // GPU RB with neither scopes nor CPU-only effect blocking: hidden.
+    const MainWindowGpuPlaybackSlowdownInfo noReason = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuReconReadback,
+        true,
+        true,
+        true,
+        false,
+        QString());
+    ASSERT_FALSE(noReason.showSlowSign);
+    ASSERT_TRUE(noReason.slowSignTooltip.isEmpty());
+
+    // GPU Preview / GPU Tex RB are not CPU-readback recon or CPU fallback.
+    const MainWindowGpuPlaybackSlowdownInfo gpuPreview = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuPreview,
+        true,
+        true,
+        true,
+        true,
+        QStringLiteral("Grain"));
+    ASSERT_FALSE(gpuPreview.showSlowSign);
+}
+
+TEST(MainWindowGpuPreviewPolicy, SlowSignExplainsVisibleScopesForGpuRbAndCpu)
+{
+    const MainWindowGpuPlaybackSlowdownInfo gpuRb = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuReconReadback,
+        /*playbackActive*/ true,
+        /*presentedFrameFromCurrentPlayRun*/ true,
+        /*gpuTextureNoReadbackOtherwiseEligible*/ true,
+        /*visibleScopesBlocking*/ true,
+        QString());
+    ASSERT_TRUE(gpuRb.showSlowSign);
+    ASSERT_TRUE(gpuRb.limitedByVisibleScopes);
+    ASSERT_FALSE(gpuRb.limitedByCpuOnlyEffect);
+    ASSERT_TRUE(gpuRb.slowSignTooltip.contains(QStringLiteral("CPU readback active")));
+    ASSERT_TRUE(gpuRb.slowSignTooltip.contains(QStringLiteral("Press E")));
+    ASSERT_TRUE(gpuRb.slowSignTooltip.contains(QStringLiteral("Playback -> Auto-hide Edit Panel During Playback")));
+    ASSERT_TRUE(gpuRb.statusBarHint.contains(QStringLiteral("visible scopes")));
+    ASSERT_TRUE(gpuRb.statusBarHint.contains(QStringLiteral("Press E")));
+    ASSERT_TRUE(gpuRb.statusBarHint.contains(QStringLiteral("Auto-hide Edit Panel During Playback")));
+
+    const MainWindowGpuPlaybackSlowdownInfo cpu = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::Cpu,
+        /*playbackActive*/ true,
+        /*presentedFrameFromCurrentPlayRun*/ true,
+        /*gpuTextureNoReadbackOtherwiseEligible*/ true,
+        /*visibleScopesBlocking*/ true,
+        QString());
+    ASSERT_TRUE(cpu.showSlowSign);
+    ASSERT_TRUE(cpu.limitedByVisibleScopes);
+    ASSERT_FALSE(cpu.limitedByCpuOnlyEffect);
+    ASSERT_TRUE(cpu.slowSignTooltip.contains(QStringLiteral("CPU fallback active")));
+    ASSERT_TRUE(cpu.slowSignTooltip.contains(QStringLiteral("Press E")));
+    ASSERT_TRUE(cpu.slowSignTooltip.contains(QStringLiteral("Playback -> Auto-hide Edit Panel During Playback")));
+}
+
+TEST(MainWindowGpuPreviewPolicy, SlowSignNamesSingleAndMultipleSimultaneousEffectsAndScopes)
+{
+    const char *effects[] = {
+        "Clarity",
+        "Grain",
+        "CA Correction",
+        "RBF Denoiser",
+        "Filter"
+    };
+    for (const char *effect : effects)
+    {
+        const QString reason = QString::fromLatin1(effect);
+        const MainWindowGpuPlaybackSlowdownInfo info = mainWindowEvaluateGpuPlaybackSlowdown(
+            GpuPlaybackPipelineStatus::GpuReconReadback,
+            true,
+            true,
+            true,
+            false,
+            reason);
+        ASSERT_TRUE(info.showSlowSign);
+        ASSERT_FALSE(info.limitedByVisibleScopes);
+        ASSERT_TRUE(info.limitedByCpuOnlyEffect);
+        ASSERT_QSTR_EQ(reason, info.cpuOnlyEffectReason);
+        ASSERT_TRUE(info.slowSignTooltip.contains(QStringLiteral("CPU readback active")));
+        ASSERT_TRUE(info.slowSignTooltip.contains(reason + QStringLiteral(" requires CPU processing")));
+        ASSERT_TRUE(info.statusBarHint.contains(reason));
+    }
+
+    // Multiple simultaneous CPU-only effects: Grain + Clarity both listed together!
+    const QString multiReason = mainWindowFormatGpuFallbackEffectsReason(
+        QStringList() << QStringLiteral("grain") << QStringLiteral("clarity"));
+    ASSERT_QSTR_EQ(QStringLiteral("Grain, Clarity"), multiReason);
+
+    const MainWindowGpuPlaybackSlowdownInfo multiOnly = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuReconReadback,
+        true,
+        true,
+        true,
+        false,
+        multiReason);
+    ASSERT_TRUE(multiOnly.showSlowSign);
+    ASSERT_FALSE(multiOnly.limitedByVisibleScopes);
+    ASSERT_TRUE(multiOnly.limitedByCpuOnlyEffect);
+    ASSERT_TRUE(multiOnly.slowSignTooltip.contains(QStringLiteral("Grain, Clarity require CPU processing")));
+    ASSERT_TRUE(multiOnly.slowSignTooltip.contains(QStringLiteral("Disable them during playback")));
+    ASSERT_TRUE(multiOnly.statusBarHint.contains(QStringLiteral("Grain, Clarity")));
+
+    // Scopes + Grain + Clarity all active together: list ALL blockers cleanly!
+    const MainWindowGpuPlaybackSlowdownInfo scopesAndMulti = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuReconReadback,
+        true,
+        true,
+        true,
+        true,
+        multiReason);
+    ASSERT_TRUE(scopesAndMulti.showSlowSign);
+    ASSERT_TRUE(scopesAndMulti.limitedByVisibleScopes);
+    ASSERT_TRUE(scopesAndMulti.limitedByCpuOnlyEffect);
+    ASSERT_TRUE(scopesAndMulti.slowSignTooltip.contains(QStringLiteral("Visible scopes")));
+    ASSERT_TRUE(scopesAndMulti.slowSignTooltip.contains(QStringLiteral("Press E")));
+    ASSERT_TRUE(scopesAndMulti.slowSignTooltip.contains(QStringLiteral("Playback -> Auto-hide Edit Panel During Playback")));
+    ASSERT_TRUE(scopesAndMulti.slowSignTooltip.contains(QStringLiteral("Grain, Clarity")));
+    ASSERT_TRUE(scopesAndMulti.statusBarHint.contains(QStringLiteral("visible scopes")));
+    ASSERT_TRUE(scopesAndMulti.statusBarHint.contains(QStringLiteral("Grain, Clarity")));
+    ASSERT_TRUE(scopesAndMulti.statusBarHint.contains(QStringLiteral("those effects")));
+}
+
+TEST(MainWindowGpuPreviewPolicy, FallbackEffectsFormatterCollectsAllStagesAndSimultaneousEdgeRejections)
+{
+    ASSERT_TRUE(mainWindowFormatGpuFallbackEffectsReason(QStringList()).isEmpty());
+    ASSERT_QSTR_EQ(
+        QStringLiteral("LUT"),
+        mainWindowFormatGpuFallbackEffectsReason(
+            QStringList() << QStringLiteral("lut")));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("Vignette, Highlight Reconstruction, Sharpen"),
+        mainWindowFormatGpuFallbackEffectsReason(
+            QStringList() << QStringLiteral("vignette")
+                          << QStringLiteral("highlight_reconstruction")
+                          << QStringLiteral("sharpen")));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("RBF Denoiser, Grain, CA Correction, Clarity"),
+        mainWindowFormatGpuFallbackEffectsReason(
+            QStringList() << QStringLiteral("rbf_denoise")
+                          << QStringLiteral("grain")
+                          << QStringLiteral("ca_correction")
+                          << QStringLiteral("clarity")
+                          << QStringLiteral("grain")));
+    // Simultaneous gradient-mask-missing AND invalid-LUT-cube AND Grain: ALL three preserved!
+    ASSERT_QSTR_EQ(
+        QStringLiteral("Grain, gradient mask unavailable, LUT enabled but cube unavailable"),
+        mainWindowFormatGpuFallbackEffectsReason(
+            QStringList() << QStringLiteral("grain"),
+            QStringList() << QStringLiteral("gradient mask unavailable")
+                          << QStringLiteral("LUT enabled but cube unavailable")));
+    // Simultaneous unavailable-mask + invalid-LUT-cube with no refused stages: BOTH preserved!
+    ASSERT_QSTR_EQ(
+        QStringLiteral("gradient mask unavailable, LUT enabled but cube unavailable"),
+        mainWindowFormatGpuFallbackEffectsReason(
+            QStringList(),
+            QStringList() << QStringLiteral("gradient mask unavailable")
+                          << QStringLiteral("LUT enabled but cube unavailable")));
+
+    // Real processingObject_t fixture (heap-allocated: embeds large LUT arrays)
+    // activating ALL 4 edge rejections simultaneously alongside a refused shader
+    // stage (Grain): ALL 5 must appear in the formatted reason.
+    std::unique_ptr<processingObject_t> processing(new processingObject_t());
+    std::memset(processing.get(), 0, sizeof(processingObject_t));
+    lut_t invalidLut;
+    std::memset(&invalidLut, 0, sizeof(invalidLut));
+    processing->grainStrength = 10;
+    processing->gradient_enable = 1;
+    processing->gradient_mask = nullptr;
+    processing->lut_on = 1;
+    processing->lut = &invalidLut;
+    processing->cs_zone.use_cs = 1;
+    processing->cs_zone.chroma_blur_radius = 128;
+    processing->vignette_strength = 25;
+    processing->vignette_mask = nullptr;
+
+    const QStringList collectedExtra =
+        mainWindowCollectExtraGpuProcessingFallbackReasons(processing.get());
+    ASSERT_EQ(4, static_cast<int>(collectedExtra.size()));
+    const QString combined = mainWindowFormatGpuFallbackEffectsReason(
+        QStringList() << QStringLiteral("grain"),
+        collectedExtra);
+    ASSERT_QSTR_EQ(
+        QStringLiteral(
+            "Grain, gradient mask unavailable, LUT enabled but cube unavailable, "
+            "chroma blur radius exceeds 127, vignette mask unavailable"),
+        combined);
+}
+
+TEST(MainWindowGpuPreviewPolicy, StatusHintIsOncePerSessionDeferredInFullscreenAndSuppressedInAutomation)
+{
+    const MainWindowGpuPlaybackSlowdownInfo activeSlowdown = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuReconReadback,
+        true,
+        true,
+        true,
+        true,
+        QString());
+    ASSERT_TRUE(activeSlowdown.showSlowSign);
+
+    // Fullscreen / hidden statusBar: must NOT fire (caller defers without consuming latch).
+    ASSERT_FALSE(mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+        activeSlowdown, /*fileLoaded*/ true, /*playbackActive*/ true,
+        /*statusBarVisible*/ false, /*automationMode*/ false, /*alreadyShownThisSession*/ false));
+
+    // Once back in windowed mode with statusBar visible -> fires once!
+    ASSERT_TRUE(mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+        activeSlowdown, true, true, /*statusBarVisible*/ true, false, false));
+
+    // Once-per-session suppression: never fires a second time.
+    ASSERT_FALSE(mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+        activeSlowdown, true, true, true, false, /*alreadyShownThisSession*/ true));
+
+    // Automation suppression (--gui-smoke-playback, --profile-playback, MLVAPP_AUTOPLAY_*).
+    ASSERT_FALSE(mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+        activeSlowdown, true, true, true, /*automationMode*/ true, false));
+
+    // Never fires when paused or no clip is loaded.
+    ASSERT_FALSE(mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+        activeSlowdown, true, /*playbackActive*/ false, true, false, false));
+    ASSERT_FALSE(mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+        activeSlowdown, /*fileLoaded*/ false, true, true, false, false));
+
+    // Never fires when no slowdown applies.
+    const MainWindowGpuPlaybackSlowdownInfo fast = mainWindowEvaluateGpuPlaybackSlowdown(
+        GpuPlaybackPipelineStatus::GpuTextureNoReadback, true, true, true, false, QString());
+    ASSERT_FALSE(mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+        fast, true, true, true, false, false));
+}
+
+TEST(MainWindowGpuPreviewPolicy, MainWindowWiringIsLockFreeGenerationSafeAccessibleAndNonModal)
+{
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+
+    const QString statusFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::presentedGpuPlaybackPipelineStatus("));
+    ASSERT_FALSE(statusFn.isEmpty());
+    ASSERT_TRUE(statusFn.contains(QStringLiteral("GpuPlaybackPipelineStatus::Cpu")));
+    ASSERT_TRUE(statusFn.contains(QStringLiteral("GpuPlaybackPipelineStatus::GpuReconReadback")));
+
+    const QString scopePolicyFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState("));
+    ASSERT_FALSE(scopePolicyFn.isEmpty());
+    ASSERT_TRUE(scopePolicyFn.contains(QStringLiteral("playbackScaleFactorPolicyDecision()")));
+    ASSERT_TRUE(scopePolicyFn.contains(QStringLiteral("mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(")));
+    ASSERT_FALSE(scopePolicyFn.contains(QStringLiteral("effectivePlaybackScaleFactorForRequest()")));
+    ASSERT_FALSE(scopePolicyFn.contains(QStringLiteral("mlvDualIsoGpuPreviewScaleReconPlan")));
+
+    const QString scopeBlockFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("bool MainWindow::visibleScopesBlockGpuTexturePlayback("));
+    ASSERT_FALSE(scopeBlockFn.isEmpty());
+    ASSERT_TRUE(scopeBlockFn.contains(QStringLiteral("clipRawCorrectionsAllowGpuTextureNoReadback()")));
+    ASSERT_TRUE(scopeBlockFn.contains(QStringLiteral("cudaPlaybackReconBackendUsable()")));
+    ASSERT_TRUE(scopeBlockFn.contains(QStringLiteral("mainWindowGpuTextureNoReadbackPresenterAvailable(")));
+    ASSERT_TRUE(scopeBlockFn.contains(QStringLiteral("playbackGpuNoReadbackOutputValidationEnabled()")));
+    ASSERT_TRUE(scopeBlockFn.contains(QStringLiteral("anyScopeActionChecked")));
+    ASSERT_FALSE(scopeBlockFn.contains(QStringLiteral("effectivePlaybackScaleFactorForRequest()")));
+
+    const QString clipRawFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("bool MainWindow::clipRawCorrectionsAllowGpuTextureNoReadback("));
+    ASSERT_FALSE(clipRawFn.isEmpty());
+    ASSERT_TRUE(clipRawFn.contains(QStringLiteral("mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(")));
+    ASSERT_TRUE(clipRawFn.contains(QStringLiteral("dualIsoPlaybackMean23OverrideDisabledViaEnv()")));
+    ASSERT_TRUE(clipRawFn.contains(QStringLiteral("llrpHQDualIso( m_pMlvObject )")));
+    ASSERT_TRUE(clipRawFn.contains(QStringLiteral("llrpGetChromaSmoothMode( m_pMlvObject )")));
+    ASSERT_TRUE(clipRawFn.contains(QStringLiteral("llrpGetFocusPixelMode( m_pMlvObject )")));
+    ASSERT_TRUE(clipRawFn.contains(QStringLiteral("llrpGetBadPixelMode( m_pMlvObject )")));
+    ASSERT_FALSE(clipRawFn.contains(QStringLiteral("pthread_mutex_lock")));
+
+    const QString infraFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("bool MainWindow::gpuTextureNoReadbackInfrastructureEligible("));
+    ASSERT_FALSE(infraFn.isEmpty());
+    ASSERT_TRUE(infraFn.contains(QStringLiteral("clipRawCorrectionsAllowGpuTextureNoReadback()")));
+    ASSERT_TRUE(infraFn.contains(QStringLiteral("playbackGpuNoReadbackOutputValidationEnabled()")));
+    ASSERT_TRUE(infraFn.contains(QStringLiteral("mainWindowGpuTextureNoReadbackEligibleForSlowdown(")));
+
+    const QString rft = readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp"));
+    ASSERT_TRUE(rft.contains(QStringLiteral("gpu_playback_recon_post_recon_focus_map_ready")));
+    ASSERT_TRUE(rft.contains(QStringLiteral("gpu_playback_recon_post_recon_bad_pixel_map_ready")));
+    ASSERT_TRUE(infraFn.contains(QStringLiteral("m_r16AdmissionSeedState.admission")));
+    ASSERT_TRUE(infraFn.contains(QStringLiteral("playbackScaleFactorPolicyDecision()")));
+    ASSERT_TRUE(infraFn.contains(QStringLiteral("mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(")));
+    ASSERT_FALSE(infraFn.contains(QStringLiteral("effectivePlaybackScaleFactorForRequest()")));
+    ASSERT_FALSE(infraFn.contains(QStringLiteral("mlvDualIsoGpuPreviewScaleReconPlan")));
+
+    const QString schedFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::scheduleR16AmazeTextureAdmissionSeedIfNeeded("));
+    ASSERT_FALSE(schedFn.isEmpty());
+    ASSERT_TRUE(schedFn.contains(QStringLiteral("mainWindowScheduleR16AmazeTextureAdmissionSeed(")));
+
+    // MainWindow-owned QThread worker (never detached std::thread, never touches recon mutex
+    // or infers observedCudaRecon from recon DLL presence!)
+    // with alive guard + bounded wait(1500) in shutdownR16AdmissionSeedWorker.
+    const QString seedFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::seedR16AmazeTextureAdmissionIfNeeded("));
+    ASSERT_FALSE(seedFn.isEmpty());
+    ASSERT_TRUE(seedFn.contains(QStringLiteral("mainWindowBeginR16AmazeTextureAdmissionSeedWorker(")));
+    ASSERT_TRUE(seedFn.contains(QStringLiteral("QThread::create(")));
+    ASSERT_FALSE(seedFn.contains(QStringLiteral(".detach()")));
+    ASSERT_FALSE(seedFn.contains(QStringLiteral("llrpGpuPlaybackReconPreloadBackend")));
+    ASSERT_FALSE(seedFn.contains(QStringLiteral("llrpGpuPlaybackReconBackendInstalled")));
+    ASSERT_TRUE(seedFn.contains(QStringLiteral("QPointer<MainWindow>")));
+    ASSERT_TRUE(seedFn.contains(QStringLiteral("guard->alive")));
+    ASSERT_TRUE(seedFn.contains(QStringLiteral("QMetaObject::invokeMethod(")));
+    ASSERT_TRUE(seedFn.contains(QStringLiteral("Qt::QueuedConnection")));
+    ASSERT_TRUE(seedFn.contains(QStringLiteral("mainWindowCompleteR16AmazeTextureAdmissionSeed(")));
+    ASSERT_TRUE(seedFn.contains(QStringLiteral("gpuAmazeDebayerProbeR16TextureBackend(")));
+
+    const QString shutdownFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::shutdownR16AdmissionSeedWorker("));
+    ASSERT_FALSE(shutdownFn.isEmpty());
+    ASSERT_TRUE(shutdownFn.contains(QStringLiteral("m_r16SeedGuard->alive = false;")));
+    ASSERT_TRUE(shutdownFn.contains(QStringLiteral("m_r16SeedThread->wait( 1500 )")));
+    ASSERT_TRUE(shutdownFn.contains(QStringLiteral("gpuAmazeDebayerSkipRuntimeDestructionOnExit();")));
+    const QString dtorFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("MainWindow::~MainWindow()"));
+    ASSERT_FALSE(dtorFn.isEmpty());
+    ASSERT_TRUE(dtorFn.contains(QStringLiteral("shutdownR16AdmissionSeedWorker();")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("&QCoreApplication::aboutToQuit")));
+
+    // drawFrame and beginPlaybackGpuClockKick skip synchronous R16 mutex waits while seed is in flight,
+    // and stamp gpuPlaybackReconAmazeTextureProbeRan so an in-flight unprobed frame cannot overwrite Admitted!
+    const QString drawFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::drawFrame( bool updateTimecodeLabel )"));
+    ASSERT_FALSE(drawFn.isEmpty());
+    ASSERT_TRUE(drawFn.contains(QStringLiteral("m_r16AdmissionSeedState.seedPending")));
+    ASSERT_TRUE(drawFn.contains(QStringLiteral("requestContext.gpuPlaybackReconAmazeTextureProbeRan = false;")));
+    ASSERT_TRUE(drawFn.contains(QStringLiteral("requestContext.gpuPlaybackReconAmazeTextureProbeRan = true;")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("mainWindowRecordPresentedR16AmazeTextureAdmission(")));
+
+    const QString kickFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::beginPlaybackGpuClockKick()"));
+    ASSERT_FALSE(kickFn.isEmpty());
+    ASSERT_TRUE(kickFn.contains(QStringLiteral("if( !m_r16AdmissionSeedState.seedPending )")));
+    ASSERT_TRUE(kickFn.contains(QStringLiteral("!m_r16AdmissionSeedState.seedPending && gpuAmazeDebayerLiveBackendLoaded()")));
+
+    // liveAmazeTextureRuntime() destroys normally on clean exit (preserving AMaZE summary)
+    // and stays immortal ONLY when a background probe timed out or CUDA wedged, while
+    // clockKickEnd / resetR16 short-circuit atomically before live.mutex.
+    const QString debayer = readRepoFile(QStringLiteral("platform/qt/GpuDebayer.cpp"));
+    ASSERT_TRUE(debayer.contains(QStringLiteral("struct LiveAmazeTextureRuntimeHolder")));
+    ASSERT_TRUE(debayer.contains(QStringLiteral("g_skipLiveAmazeRuntimeDestruction.load(std::memory_order_acquire)")));
+    ASSERT_TRUE(debayer.contains(QStringLiteral("void gpuAmazeDebayerSkipRuntimeDestructionOnExit(void)")));
+    const QString kickEndFn = functionBodyToBrace(
+        debayer,
+        QStringLiteral("GpuAmazeClockKickReport gpuAmazeDebayerClockKickEnd(void)"));
+    ASSERT_FALSE(kickEndFn.isEmpty());
+    const int kickGuardAt = kickEndFn.indexOf(QStringLiteral("if ( !live.clockKickRunning.load(std::memory_order_acquire) ) return report;"));
+    const int kickLockAt = kickEndFn.indexOf(QStringLiteral("QMutexLocker locker(&live.mutex);"));
+    ASSERT_TRUE(kickGuardAt >= 0);
+    ASSERT_TRUE(kickLockAt > kickGuardAt);
+    const QString resetR16Fn = functionBodyToBrace(
+        debayer,
+        QStringLiteral("void gpuAmazeDebayerResetR16TextureBackendResources(void)"));
+    ASSERT_FALSE(resetR16Fn.isEmpty());
+    const int resetGuardAt = resetR16Fn.indexOf(QStringLiteral("if ( !live.hasLiveBackend.load(std::memory_order_acquire)"));
+    const int resetLockAt = resetR16Fn.indexOf(QStringLiteral("QMutexLocker locker(&live.mutex);"));
+    ASSERT_TRUE(resetGuardAt >= 0);
+    ASSERT_TRUE(resetLockAt > resetGuardAt);
+
+    // Every teardown/reset/status helper in GpuDebayer.cpp short-circuits before live.mutex.
+    const char *guardedLiveFns[] = {
+        "void gpuAmazeDebayerResetOffloadRing(void)",
+        "bool gpuAmazeDebayerLiveBackendLoaded(void)",
+        "GpuAmazeProbeSessionRecord gpuAmazeDebayerProbeSessionRecord(void)",
+        "void gpuAmazeDebayerReleaseInputCapture(void)",
+        "bool gpuAmazeDebayerWaitDeviceSlot(int slot, quint64 launchSeq)"
+    };
+    for (const char *sig : guardedLiveFns)
+    {
+        const QString fn = functionBodyToBrace(debayer, QString::fromLatin1(sig));
+        ASSERT_FALSE(fn.isEmpty());
+        const int gAt = fn.indexOf(QStringLiteral("if ( !live.hasLiveBackend.load(std::memory_order_acquire) )"));
+        const int lAt = fn.indexOf(QStringLiteral("QMutexLocker locker(&live.mutex);"));
+        ASSERT_TRUE(gAt >= 0);
+        ASSERT_TRUE(lAt > gAt);
+    }
+
+    // Lock-free GUI-thread CUDA usability: ZERO llrpGpuPlaybackReconGetBackendInfo* calls!
+    const QString usableFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("bool MainWindow::cudaPlaybackReconBackendUsable("));
+    ASSERT_FALSE(usableFn.isEmpty());
+    ASSERT_FALSE(usableFn.contains(QStringLiteral("llrpGpuPlaybackReconGetBackendInfo")));
+    ASSERT_TRUE(usableFn.contains(QStringLiteral("playback_backend::sessionDecision()")));
+    ASSERT_TRUE(usableFn.contains(QStringLiteral("playback_backend::sessionProbe()")));
+    ASSERT_TRUE(usableFn.contains(QStringLiteral("m_r16AdmissionSeedState.observedCudaRecon")));
+    ASSERT_TRUE(usableFn.contains(QStringLiteral("mainWindowCudaPlaybackReconBackendUsable(")));
+
+    // Stale pre-Play frame protection: checks generation + playbackActive + play-run serial floor!
+    const QString evalFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("MainWindowGpuPlaybackSlowdownInfo MainWindow::evaluateCurrentGpuPlaybackSlowdown("));
+    ASSERT_FALSE(evalFn.isEmpty());
+    ASSERT_TRUE(evalFn.contains(QStringLiteral("ui->actionPlay->isChecked()")));
+    ASSERT_TRUE(evalFn.contains(QStringLiteral("mainWindowPresentedFrameBelongsToCurrentPlayRun(")));
+    ASSERT_TRUE(evalFn.contains(QStringLiteral("m_playbackPresentationGeneration.load(")));
+    ASSERT_TRUE(evalFn.contains(QStringLiteral("m_currentPlayRunSerialFloor")));
+
+    // Delegates to production collector for all 4 edge rejections alongside refused stages.
+    const QString effectFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("QString MainWindow::activeGpuPreviewProcessingFallbackReason("));
+    ASSERT_FALSE(effectFn.isEmpty());
+    ASSERT_TRUE(effectFn.contains(QStringLiteral("gpuPreviewProcessingDisplayShaderRefusedStages(")));
+    ASSERT_TRUE(effectFn.contains(QStringLiteral("mainWindowCollectExtraGpuProcessingFallbackReasons(")));
+    ASSERT_TRUE(effectFn.contains(QStringLiteral("mainWindowFormatGpuFallbackEffectsReason(")));
+
+    const QString scopeWarnFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::maybeShowScopePerformanceWarning("));
+    ASSERT_FALSE(scopeWarnFn.isEmpty());
+    ASSERT_FALSE(scopeWarnFn.contains(QStringLiteral("QMessageBox")));
+    ASSERT_TRUE(scopeWarnFn.contains(QStringLiteral("maybeShowGpuPlaybackSlowdownStatusHint")));
+
+    const QString hintFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::maybeShowGpuPlaybackSlowdownStatusHint("));
+    ASSERT_FALSE(hintFn.isEmpty());
+    ASSERT_FALSE(hintFn.contains(QStringLiteral("QMessageBox")));
+    ASSERT_TRUE(hintFn.contains(QStringLiteral("statusBar()->isVisible()")));
+    ASSERT_TRUE(hintFn.contains(QStringLiteral("!isFullScreen()")));
+    ASSERT_TRUE(hintFn.contains(QStringLiteral("mainWindowShouldShowGpuPlaybackSlowdownStatusHint")));
+    ASSERT_TRUE(hintFn.contains(QStringLiteral("isAutomationPlaybackSession()")));
+    ASSERT_TRUE(hintFn.contains(QStringLiteral("statusBar()->showMessage(")));
+
+    const QString playToggleFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)"));
+    ASSERT_FALSE(playToggleFn.isEmpty());
+    ASSERT_TRUE(playToggleFn.contains(QStringLiteral("m_currentPlayRunSerialFloor = m_nextRenderRequestSerial;")));
+    ASSERT_TRUE(playToggleFn.contains(QStringLiteral("scheduleR16AmazeTextureAdmissionSeedIfNeeded();")));
+    ASSERT_TRUE(playToggleFn.contains(QStringLiteral("updatePlaybackQualityIndicator();")));
+
+    const QString fullscreenFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::on_actionFullscreen_triggered( bool checked )"));
+    ASSERT_FALSE(fullscreenFn.isEmpty());
+    ASSERT_TRUE(fullscreenFn.contains(QStringLiteral("updatePlaybackQualityIndicator();")));
+
+    // Accessibility on m_pPlaybackSlowSignButton: TabFocus + accessibleName.
+    ASSERT_TRUE(mw.contains(QStringLiteral("m_pPlaybackSlowSignButton->setFocusPolicy( Qt::TabFocus );")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("m_pPlaybackSlowSignButton->setAccessibleName( tr( \"GPU playback slowdown warning\" ) );")));
+
+    const QString indicatorFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::updatePlaybackQualityIndicator("));
+    ASSERT_FALSE(indicatorFn.isEmpty());
+    ASSERT_TRUE(indicatorFn.contains(QStringLiteral("evaluateCurrentGpuPlaybackSlowdown(")));
+    ASSERT_TRUE(indicatorFn.contains(QStringLiteral("maybeShowGpuPlaybackSlowdownStatusHint(")));
+    ASSERT_TRUE(indicatorFn.contains(QStringLiteral("m_pPlaybackSlowSignButton")));
+    ASSERT_TRUE(indicatorFn.contains(QStringLiteral("m_pPlaybackSlowSignAction->setVisible(")));
+}

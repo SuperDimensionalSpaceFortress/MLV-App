@@ -679,6 +679,8 @@ struct GpuAmazeDebayerLiveTextureRuntime
     bool attempted = false;
     bool available = false;
     bool inlineDrainBroken = false;
+    std::atomic<bool> hasLiveBackend{false};
+    std::atomic<bool> clockKickRunning{false};
     QString reason;
     QString rendererDescription;
     playback_amaze_offload::OutputRing offloadRing;
@@ -809,15 +811,36 @@ struct GpuAmazeDebayerLiveTextureRuntime
         rendererDescription = describeAmazeBackend(&runtime, backend);
         reason.clear();
         available = true;
+        hasLiveBackend.store(true, std::memory_order_release);
         if ( outReason ) outReason->clear();
         return true;
     }
 };
 
+std::atomic<bool> g_skipLiveAmazeRuntimeDestruction{false};
+
+struct LiveAmazeTextureRuntimeHolder
+{
+    GpuAmazeDebayerLiveTextureRuntime *runtime = new GpuAmazeDebayerLiveTextureRuntime();
+
+    ~LiveAmazeTextureRuntimeHolder()
+    {
+        if ( g_skipLiveAmazeRuntimeDestruction.load(std::memory_order_acquire)
+          || llrpGpuPlaybackReconWedged() )
+        {
+            // Keep immortal if a background probe timed out or CUDA wedged so
+            // static teardown never races an in-flight driver call.
+            return;
+        }
+        delete runtime;
+        runtime = nullptr;
+    }
+};
+
 GpuAmazeDebayerLiveTextureRuntime & liveAmazeTextureRuntime()
 {
-    static GpuAmazeDebayerLiveTextureRuntime runtime;
-    return runtime;
+    static LiveAmazeTextureRuntimeHolder holder;
+    return *holder.runtime;
 }
 
 std::atomic<quint64> g_reducedHnyquistFrames{0};
@@ -1358,6 +1381,11 @@ GpuAmazeDebayerBackendAvailability gpuAmazeDebayerProbeR16TextureBackend(void)
 void gpuAmazeDebayerResetR16TextureBackendResources(void)
 {
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
+    if ( !live.hasLiveBackend.load(std::memory_order_acquire)
+      && g_amazeCudaErrorSourceForTesting.load(std::memory_order_acquire) == nullptr )
+    {
+        return;
+    }
     QMutexLocker locker(&live.mutex);
     if ( !live.inlineDrainBroken && live.backend && live.runtime.resetLiveGlTextureResources )
     {
@@ -1377,6 +1405,11 @@ void gpuAmazeDebayerResetR16TextureBackendResources(void)
 bool gpuAmazeDebayerInlineDrainBroken(void)
 {
     return g_liveInlineDrainBroken.load(std::memory_order_acquire);
+}
+
+void gpuAmazeDebayerSkipRuntimeDestructionOnExit(void)
+{
+    g_skipLiveAmazeRuntimeDestruction.store(true, std::memory_order_release);
 }
 
 bool gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(
@@ -1810,6 +1843,7 @@ bool gpuAmazeDebayerWaitDeviceSlot(int slot, quint64 launchSeq)
 {
     if ( slot < 0 || slot >= IGPU_AMAZE_OFFLOAD_SLOTS || launchSeq == 0 ) return true;
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
+    if ( !live.hasLiveBackend.load(std::memory_order_acquire) ) return true;
     QMutexLocker locker(&live.mutex);
 
     if ( live.offloadSlotMeta[slot].launchSeq == launchSeq )
@@ -1842,6 +1876,7 @@ bool gpuAmazeDebayerWaitDeviceSlot(int slot, quint64 launchSeq)
 void gpuAmazeDebayerResetOffloadRing(void)
 {
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
+    if ( !live.hasLiveBackend.load(std::memory_order_acquire) ) return;
     QMutexLocker locker(&live.mutex);
     live.offloadRing.reset();
 }
@@ -2179,6 +2214,7 @@ void gpuAmazeDebayerBeginProbeSession(void)
 GpuAmazeProbeSessionRecord gpuAmazeDebayerProbeSessionRecord(void)
 {
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
+    if ( !live.hasLiveBackend.load(std::memory_order_acquire) ) return GpuAmazeProbeSessionRecord();
     QMutexLocker locker(&live.mutex);
     return g_probeSessionRecord;
 }
@@ -2187,6 +2223,7 @@ GpuAmazeProbeSessionRecord gpuAmazeDebayerProbeSessionRecord(void)
 bool gpuAmazeDebayerLiveBackendLoaded(void)
 {
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
+    if ( !live.hasLiveBackend.load(std::memory_order_acquire) ) return false;
     QMutexLocker locker(&live.mutex);
     return live.attempted && live.available && live.backend != nullptr;
 }
@@ -2214,6 +2251,7 @@ bool gpuAmazeDebayerClockKickBegin(int maxMs, QString * why, double * beginStead
     const int rc = live.runtime.clockKickBegin(live.backend, maxMs);
     if ( rc == 1 ) return fail("in_flight");
     if ( rc != 0 ) return fail("begin_failed");
+    live.clockKickRunning.store(true, std::memory_order_release);
     if ( beginSteadyMs ) *beginSteadyMs = startMs;
     if ( why ) why->clear();
     return true;
@@ -2223,11 +2261,24 @@ GpuAmazeClockKickReport gpuAmazeDebayerClockKickEnd(void)
 {
     GpuAmazeClockKickReport report;
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
+    if ( !live.clockKickRunning.load(std::memory_order_acquire) ) return report;
     QMutexLocker locker(&live.mutex);
-    if ( !live.backend || !live.runtime.clockKickEnd ) return report;
+    if ( !live.backend || !live.runtime.clockKickEnd )
+    {
+        live.clockKickRunning.store(false, std::memory_order_release);
+        return report;
+    }
     igpu_clock_kick_report_t raw;
     std::memset(&raw, 0, sizeof(raw));
-    if ( live.runtime.clockKickEnd(live.backend, &raw) < 0 ) return report;
+    if ( live.runtime.clockKickEnd(live.backend, &raw) < 0 )
+    {
+        live.clockKickRunning.store(false, std::memory_order_release);
+        return report;
+    }
+    if ( raw.state != 1 )
+    {
+        live.clockKickRunning.store(false, std::memory_order_release);
+    }
     report.state = raw.state;
     report.stoppedBy = raw.stopped_by;
     report.ranMs = raw.ran_ms;
@@ -2301,6 +2352,7 @@ void gpuAmazeDebayerReleaseInputCapture(void)
 {
     // never gated: the backend's release makes no CUDA call (safe after a device loss)
     GpuAmazeDebayerLiveTextureRuntime & live = liveAmazeTextureRuntime();
+    if ( !live.hasLiveBackend.load(std::memory_order_acquire) ) return;
     QMutexLocker locker(&live.mutex);
     if ( live.backend && live.runtime.releaseInputCapture ) live.runtime.releaseInputCapture(live.backend);
 }

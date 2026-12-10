@@ -99,7 +99,13 @@ extern "C" {
 #include <QDate>
 #include <QStorageInfo>
 #include <QColorDialog>
+#include <QFontMetricsF>
+#include <QIcon>
+#include <QLinearGradient>
 #include <QPainter>
+#include <QPointer>
+#include <QPolygonF>
+#include <QToolTip>
 #include <algorithm>
 #include <cstring>
 #include <functional>
@@ -116,6 +122,77 @@ namespace
 static QString bool01( bool value )
 {
     return value ? QStringLiteral("1") : QStringLiteral("0");
+}
+
+// Crisp HiDPI-aware amber/yellow diamond "SLOW" road-sign icon (18x18 logical px,
+// rendered at 1x, 2x, and 3x DPR so edges and lettering stay sharp on every display).
+static QIcon buildPlaybackSlowSignIcon()
+{
+    constexpr int kLogicalSize = 18;
+    QIcon icon;
+    const int scales[] = { 1, 2, 3 };
+    for( int scale : scales )
+    {
+        QPixmap pixmap( kLogicalSize * scale, kLogicalSize * scale );
+        pixmap.setDevicePixelRatio( static_cast<qreal>( scale ) );
+        pixmap.fill( Qt::transparent );
+
+        QPainter p( &pixmap );
+        p.setRenderHint( QPainter::Antialiasing, true );
+        p.setRenderHint( QPainter::TextAntialiasing, true );
+
+        const qreal c = kLogicalSize * 0.5;
+        const qreal outerR = c - 0.8;
+        QPolygonF outerDiamond;
+        outerDiamond << QPointF( c, c - outerR )
+                     << QPointF( c + outerR, c )
+                     << QPointF( c, c + outerR )
+                     << QPointF( c - outerR, c );
+
+        QLinearGradient fillGrad( 0.0, c - outerR, 0.0, c + outerR );
+        fillGrad.setColorAt( 0.0, QColor( 0xFF, 0xD5, 0x4F ) );
+        fillGrad.setColorAt( 1.0, QColor( 0xF5, 0xA6, 0x00 ) );
+        p.setPen( QPen( QColor( 0x1A, 0x1A, 0x1A ), 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
+        p.setBrush( fillGrad );
+        p.drawPolygon( outerDiamond );
+
+        const qreal innerR = outerR - 1.4;
+        QPolygonF innerDiamond;
+        innerDiamond << QPointF( c, c - innerR )
+                     << QPointF( c + innerR, c )
+                     << QPointF( c, c + innerR )
+                     << QPointF( c - innerR, c );
+        p.setPen( QPen( QColor( 0x1A, 0x1A, 0x1A ), 0.55, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin ) );
+        p.setBrush( Qt::NoBrush );
+        p.drawPolygon( innerDiamond );
+
+        QFont font;
+        font.setFamily( QStringLiteral( "Arial" ) );
+        font.setBold( true );
+        font.setPixelSize( 5 );
+        font.setLetterSpacing( QFont::PercentageSpacing, 92.0 );
+        p.setFont( font );
+        p.setPen( QColor( 0x11, 0x11, 0x11 ) );
+
+        const QString label = QStringLiteral( "SLOW" );
+        const QFontMetricsF fm( font );
+        const QRectF textBounds = fm.boundingRect( label );
+        const qreal maxTextWidth = 8.6;
+        const qreal sx = ( textBounds.width() > maxTextWidth && textBounds.width() > 0.0 )
+            ? ( maxTextWidth / textBounds.width() )
+            : 1.0;
+
+        p.save();
+        p.translate( c, c );
+        p.scale( sx, 1.0 );
+        const QRectF drawRect( -maxTextWidth, -4.0, maxTextWidth * 2.0, 8.0 );
+        p.drawText( drawRect, Qt::AlignCenter, label );
+        p.restore();
+
+        p.end();
+        icon.addPixmap( pixmap );
+    }
+    return icon;
 }
 
 // WINDOWS-FULLSCREEN-HDR-BORDER-1: keep WS_BORDER on fullscreen top-level HWNDs on Windows so
@@ -2834,6 +2911,7 @@ MainWindow::~MainWindow()
     if( !m_fullscreenBarSummaryEmitted ) fullscreenBarEmitSummary();
     killTimer( m_timerId );
     killTimer( m_timerCacheId );
+    shutdownR16AdmissionSeedWorker();
     // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1 r2: join the due wake's wait thread and drop its window and native
     // filter first, while every object its callback touches is still alive
     m_playbackDueWake.reset();
@@ -6686,10 +6764,23 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         // PLAYBACK-GL-PRESENT-SETUP-STALL-1: the setup split of the last presenter call below.
         GpuPresentSetupTiming texturePresentSetupTiming;
         bool texturePresentSetupTimingKnown = false;
-        const GpuAmazeDebayerBackendAvailability r16AmazeAvailability =
-            gpuAmazeDebayerProbeR16TextureBackend();
-        const bool gpuPlaybackReconAmazeTextureExtensionAvailable =
-            r16AmazeAvailability.available;
+        GpuAmazeDebayerBackendAvailability r16AmazeAvailability;
+        bool gpuPlaybackReconAmazeTextureExtensionAvailable = false;
+        if( m_r16AdmissionSeedState.seedPending
+         && m_r16AdmissionSeedState.admission == R16AmazeTextureAdmissionState::Unknown )
+        {
+            r16AmazeAvailability.available = false;
+            r16AmazeAvailability.reason =
+                QStringLiteral( "R16 AMaZE texture backend probe in progress on background seed worker" );
+        }
+        else
+        {
+            r16AmazeAvailability = gpuAmazeDebayerProbeR16TextureBackend();
+            m_r16AdmissionSeedState.admission = r16AmazeAvailability.available
+                ? R16AmazeTextureAdmissionState::Admitted
+                : R16AmazeTextureAdmissionState::Refused;
+            gpuPlaybackReconAmazeTextureExtensionAvailable = r16AmazeAvailability.available;
+        }
         bool gpuPlaybackReconAmazeTextureAttempted = false;
         bool gpuPlaybackReconAmazeTextureActive = false;
         bool gpuPlaybackReconAmazeTexturePresentedByWindow = false;
@@ -8537,18 +8628,33 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     bool r16AmazeTextureProbeRan = false;
     if( requestContext.gpuPlaybackReconTexturePresentRequested )
     {
-        r16AmazeTextureProbeRan = true;
-        r16AmazeTextureAvailability = gpuAmazeDebayerProbeR16TextureBackend();
-        requestContext.gpuPlaybackReconAmazeTexturePresentAdmitted =
-            r16AmazeTextureAvailability.available;
-        requestContext.gpuPlaybackReconAmazeTexturePresentRenderer =
-            r16AmazeTextureAvailability.rendererDescription;
-        requestContext.gpuPlaybackReconAmazeTexturePresentFallbackReason =
-            r16AmazeTextureAvailability.available
-                ? QString()
-                : ( r16AmazeTextureAvailability.reason.isEmpty()
-                    ? QStringLiteral("GPU playback recon AMaZE texture-present backend was not admitted on the GUI thread")
-                    : r16AmazeTextureAvailability.reason );
+        if( m_r16AdmissionSeedState.seedPending
+         && m_r16AdmissionSeedState.admission == R16AmazeTextureAdmissionState::Unknown )
+        {
+            requestContext.gpuPlaybackReconAmazeTextureProbeRan = false;
+            requestContext.gpuPlaybackReconAmazeTexturePresentAdmitted = false;
+            requestContext.gpuPlaybackReconAmazeTexturePresentFallbackReason =
+                QStringLiteral( "R16 AMaZE texture backend probe in progress on background seed worker" );
+        }
+        else
+        {
+            r16AmazeTextureProbeRan = true;
+            requestContext.gpuPlaybackReconAmazeTextureProbeRan = true;
+            r16AmazeTextureAvailability = gpuAmazeDebayerProbeR16TextureBackend();
+            m_r16AdmissionSeedState.admission = r16AmazeTextureAvailability.available
+                ? R16AmazeTextureAdmissionState::Admitted
+                : R16AmazeTextureAdmissionState::Refused;
+            requestContext.gpuPlaybackReconAmazeTexturePresentAdmitted =
+                r16AmazeTextureAvailability.available;
+            requestContext.gpuPlaybackReconAmazeTexturePresentRenderer =
+                r16AmazeTextureAvailability.rendererDescription;
+            requestContext.gpuPlaybackReconAmazeTexturePresentFallbackReason =
+                r16AmazeTextureAvailability.available
+                    ? QString()
+                    : ( r16AmazeTextureAvailability.reason.isEmpty()
+                        ? QStringLiteral("GPU playback recon AMaZE texture-present backend was not admitted on the GUI thread")
+                        : r16AmazeTextureAvailability.reason );
+        }
     }
     if( playback_recon_eligibility_diag_requested_by_environment() )
     {
@@ -15304,6 +15410,41 @@ void MainWindow::initGui( void )
                  &MainWindow::showPlaybackQualityContextMenu );
         ui->mainToolBar->addSeparator();
         ui->mainToolBar->addWidget( m_pPlaybackQualityToolButton );
+
+        // Non-modal amber "SLOW" diamond warning icon beside the playback mode
+        // button: hidden at full speed (GPU Tex NR) and shown only when visible
+        // scopes or a CPU-only processing effect downgrade CUDA playback.
+        m_pPlaybackSlowSignButton = new QToolButton( this );
+        m_pPlaybackSlowSignButton->setIcon( buildPlaybackSlowSignIcon() );
+        m_pPlaybackSlowSignButton->setIconSize( QSize( 18, 18 ) );
+        m_pPlaybackSlowSignButton->setFixedSize( 24, 24 );
+        m_pPlaybackSlowSignButton->setAutoRaise( true );
+        m_pPlaybackSlowSignButton->setCursor( Qt::PointingHandCursor );
+        m_pPlaybackSlowSignButton->setFocusPolicy( Qt::TabFocus );
+        m_pPlaybackSlowSignButton->setAccessibleName( tr( "GPU playback slowdown warning" ) );
+        m_pPlaybackSlowSignButton->setStyleSheet( QStringLiteral(
+            "QToolButton { border: none; padding: 2px; background: transparent; }"
+            "QToolButton:hover { background: rgba(255, 193, 7, 0.20); border-radius: 3px; }" ) );
+        connect( m_pPlaybackSlowSignButton,
+                 &QToolButton::clicked,
+                 this,
+                 &MainWindow::onPlaybackSlowSignClicked );
+        m_pPlaybackSlowSignAction = ui->mainToolBar->addWidget( m_pPlaybackSlowSignButton );
+        if( m_pPlaybackSlowSignAction )
+        {
+            m_pPlaybackSlowSignAction->setVisible( false );
+        }
+        else
+        {
+            m_pPlaybackSlowSignButton->setVisible( false );
+        }
+        if( QCoreApplication::instance() )
+        {
+            connect( QCoreApplication::instance(),
+                     &QCoreApplication::aboutToQuit,
+                     this,
+                     &MainWindow::shutdownR16AdmissionSeedWorker );
+        }
     }
 
     //Recent sessions menu
@@ -27983,6 +28124,10 @@ void MainWindow::updatePlaybackQualityIndicator( void )
     // below also holds Auto's per-frame decision stats, so relabelling past it ran once per frame.
     refreshPlaybackInfoOnInputChange( gpuPlaybackPipelineStatus, scopePerformanceCaveat );
 
+    const MainWindowGpuPlaybackSlowdownInfo slowdownInfo =
+        evaluateCurrentGpuPlaybackSlowdown( gpuPlaybackPipelineStatus );
+    maybeShowGpuPlaybackSlowdownStatusHint( slowdownInfo );
+
     const PlaybackQualityIndicatorCache currentCache =
     {
         m_playbackQualityMode,
@@ -28006,7 +28151,9 @@ void MainWindow::updatePlaybackQualityIndicator( void )
         m_lastPresentedRequestContext.playbackScaleFactorPolicy,   // r3 (A1): the label below matches on the asked scale
         phase3Tier,
         static_cast<int>( gpuPlaybackPipelineStatus ),
-        scopePerformanceCaveat
+        scopePerformanceCaveat,
+        slowdownInfo.showSlowSign,
+        slowdownInfo.slowSignTooltip
     };
     if( m_playbackQualityIndicatorCacheValid
      && currentCache.playbackQualityMode == m_playbackQualityIndicatorCache.playbackQualityMode
@@ -28042,7 +28189,11 @@ void MainWindow::updatePlaybackQualityIndicator( void )
      && currentCache.gpuPlaybackPipelineStatus
             == m_playbackQualityIndicatorCache.gpuPlaybackPipelineStatus
      && currentCache.scopePerformanceCaveat
-            == m_playbackQualityIndicatorCache.scopePerformanceCaveat )
+            == m_playbackQualityIndicatorCache.scopePerformanceCaveat
+     && currentCache.slowSignVisible
+            == m_playbackQualityIndicatorCache.slowSignVisible
+     && currentCache.slowdownTooltip
+            == m_playbackQualityIndicatorCache.slowdownTooltip )
     {
         return;
     }
@@ -28210,7 +28361,12 @@ void MainWindow::updatePlaybackQualityIndicator( void )
             "The status suffix reports the presented pipeline: CPU, GPU Preview, "
             "GPU RB, GPU Tex RB, or scoped GPU Tex NR.\n"
             "Keyboard shortcut: Q" );
-    if( scopePerformanceCaveat )
+    if( slowdownInfo.showSlowSign )
+    {
+        indicatorTooltip += tr( "\n%1" ).arg( slowdownInfo.slowSignTooltip );
+        toolButtonTooltip += tr( "\n%1" ).arg( slowdownInfo.slowSignTooltip );
+    }
+    else if( scopePerformanceCaveat )
     {
         const QString scopeHint = tr( mainWindowScopePerformanceHintText() );
         indicatorTooltip += tr( "\n%1" ).arg( scopeHint );
@@ -28310,6 +28466,26 @@ void MainWindow::updatePlaybackQualityIndicator( void )
         }
     }
 
+    m_lastPlaybackSlowdownInfo = slowdownInfo;
+    if( m_pPlaybackSlowSignButton )
+    {
+        if( m_pPlaybackSlowSignButton->toolTip() != slowdownInfo.slowSignTooltip )
+        {
+            m_pPlaybackSlowSignButton->setToolTip( slowdownInfo.slowSignTooltip );
+        }
+        if( m_pPlaybackSlowSignAction )
+        {
+            if( m_pPlaybackSlowSignAction->isVisible() != slowdownInfo.showSlowSign )
+            {
+                m_pPlaybackSlowSignAction->setVisible( slowdownInfo.showSlowSign );
+            }
+        }
+        else if( m_pPlaybackSlowSignButton->isVisible() != slowdownInfo.showSlowSign )
+        {
+            m_pPlaybackSlowSignButton->setVisible( slowdownInfo.showSlowSign );
+        }
+    }
+
     m_playbackQualityIndicatorCache = currentCache;
     m_playbackQualityIndicatorCacheValid = true;
 }
@@ -28361,7 +28537,8 @@ void MainWindow::presentedGpuPlaybackPipelineStatus( GpuPlaybackPipelineStatus &
             : GpuPlaybackPipelineStatus::Cpu;
     scopePerformanceCaveat =
         m_lastPresentedRequestContextValid
-        && status == GpuPlaybackPipelineStatus::Cpu
+        && ( status == GpuPlaybackPipelineStatus::Cpu
+          || status == GpuPlaybackPipelineStatus::GpuReconReadback )
         && visibleScopesBlockGpuTexturePlayback();
 }
 
@@ -28721,6 +28898,10 @@ void MainWindow::on_actionAutoHideEditPanelDuringPlayback_triggered()
     {
         setEditPanelVisibleProgrammatically( action.targetVisible );
     }
+    if( m_gpuPlaybackReconPolicyLibraryReady )
+    {
+        updatePlaybackQualityIndicator();
+    }
 }
 
 void MainWindow::setEditPanelVisibleProgrammatically( bool visible )
@@ -28754,6 +28935,10 @@ void MainWindow::applyPlaybackScopesMode( PlaybackScopesMode mode, bool persist 
         ui->actionPlaybackScopesThrottled->setChecked( mode == PlaybackScopesMode::Throttled );
     if ( ui->actionPlaybackScopesLive )
         ui->actionPlaybackScopesLive->setChecked( mode == PlaybackScopesMode::Live );
+    if( m_gpuPlaybackReconPolicyLibraryReady )
+    {
+        updatePlaybackQualityIndicator();
+    }
 }
 
 // PLAYBACK-SCOPES-OPTION-1: every scope consumer (the GPU preview policy, the slot release and the
@@ -28837,10 +29022,33 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
     policyState.betterResizerEnabled =
         ui->actionBetterResizer->isChecked() || GpuDisplayWindow::isActive();
     policyState.zebrasEnabled = ui->actionShowZebras->isChecked();
-    policyState.playbackScaleFactorActive = effectivePlaybackScaleFactorForRequest();
+    // Lock-free counterfactual scale check: read policy scale directly so this
+    // const helper never mutates the reduced-recon session latch or acquires
+    // the CUDA recon backend mutex on the GUI thread.
+    const int policyRequestedScale = playbackScaleFactorPolicyDecision();
+    policyState.playbackScaleFactorActive = policyRequestedScale;
 
     const Phase3Mode requestedPhase3Mode =
         phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) );
+    const bool routeEligibleWithoutScopesOrEffects =
+        mainWindowGpuPlaybackReconTextureRouteEligibleAtScaleOne(
+            /*libraryReady*/ true,
+            policyState.gpuViewportInstalled,
+            /*hasScopeVisualization*/ false,
+            policyState.gpuPlaybackReconEnvironmentRequested,
+            policyState.gpuPlaybackReconTexturePresentationEnvironmentRequested,
+            /*gpuPreviewProcessingSupported*/ true,
+            policyState.gpuPreviewProcessingBackendRequest
+                == GpuPreviewProcessingBackendRequest::Cpu,
+            requestedPhase3Mode == Phase3Mode::DecodeReconProcess,
+            ui->actionCaching->isChecked() );
+    const bool scaleAdmittedWithoutBlockers =
+        mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+            policyRequestedScale,
+            routeEligibleWithoutScopesOrEffects,
+            ui->actionPlay->isChecked(),
+            m_gpuReducedReconSessionLatched,
+            m_gpuReducedReconSessionScale );
     policyState.gpuAmazeDebayerCompatible =
         m_pMlvObject
         && doesMlvAlwaysUseAmaze( m_pMlvObject ) != 0
@@ -28853,8 +29061,7 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
         && policyState.gpuPreviewProcessingBackendRequest
             != GpuPreviewProcessingBackendRequest::Cpu
         && requestedPhase3Mode == Phase3Mode::DecodeReconProcess
-        && mainWindowGpuTextureRouteAdmitsPlaybackScale(
-               policyState.playbackScaleFactorActive, gpuReducedReconHonouredSessionScale() )
+        && scaleAdmittedWithoutBlockers
         && !ui->actionCaching->isChecked();
     if( texturePathCanAutoEnableGpuProcessing )
     {
@@ -28870,8 +29077,7 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
         && policyState.gpuPlaybackReconEnvironmentRequested
         && policyState.renderThreadUsingGpuProcessingPreview
         && requestedPhase3Mode == Phase3Mode::DecodeReconProcess
-        && mainWindowGpuTextureRouteAdmitsPlaybackScale(
-               policyState.playbackScaleFactorActive, gpuReducedReconHonouredSessionScale() )
+        && scaleAdmittedWithoutBlockers
         && !ui->actionCaching->isChecked();
     policyState.renderThreadUsingGpuPlaybackReconTexturePresentation =
         mainWindowAllowsGpuPlaybackReconTexturePresentation( policyState );
@@ -28880,6 +29086,32 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
 
 bool MainWindow::visibleScopesBlockGpuTexturePlayback( void ) const
 {
+    const int confirmedReducedExportScale =
+        mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+            ui->actionPlay->isChecked(),
+            m_gpuReducedReconSessionLatched,
+            m_gpuReducedReconSessionScale );
+    if( !m_gpuPlaybackReconPolicyLibraryReady
+     || !clipRawCorrectionsAllowGpuTextureNoReadback()
+     || !cudaPlaybackReconBackendUsable()
+     || !mainWindowGpuTextureNoReadbackPresenterAvailable(
+            m_r16AdmissionSeedState.admission,
+            playbackGpuNoReadbackOutputValidationEnabled(),
+            playback_backend::llrawprocEnvTruthy(
+                qgetenv( playback_backend::kRawWorkerGpuSwitchEnvName ) ),
+            confirmedReducedExportScale ) )
+    {
+        return false;
+    }
+    const bool anyScopeActionChecked =
+        ui->actionShowHistogram->isChecked()
+        || ui->actionShowWaveFormMonitor->isChecked()
+        || ui->actionShowParade->isChecked()
+        || ui->actionShowVectorScope->isChecked();
+    if( !anyScopeActionChecked )
+    {
+        return false;
+    }
     const MainWindowGpuPreviewPolicyState visiblePolicy =
         gpuPreviewPolicyForCurrentScopeState( true );
     if( !mainWindowHasScopeVisualization( visiblePolicy ) )
@@ -28893,26 +29125,392 @@ bool MainWindow::visibleScopesBlockGpuTexturePlayback( void ) const
 
     const MainWindowGpuPreviewPolicyState hiddenScopePolicy =
         gpuPreviewPolicyForCurrentScopeState( false );
-    return mainWindowAllowsGpuPlaybackReconTexturePresentation( hiddenScopePolicy );
+    return mainWindowAllowsGpuPlaybackReconTexturePresentation( hiddenScopePolicy )
+        || gpuTextureNoReadbackInfrastructureEligible();
 }
 
-void MainWindow::maybeShowScopePerformanceWarning( QAction *scopeAction )
+bool MainWindow::isAutomationPlaybackSession( void ) const
 {
-    if( m_scopePerformanceWarningShown
-     || !scopeAction
-     || !scopeAction->isChecked()
-     || !m_fileLoaded
-     || !ui->actionPlay->isChecked()
-     || !visibleScopesBlockGpuTexturePlayback() )
+    return automation_settings::isolated()
+        || m_playbackSmokeActive
+        || m_headlessPlaybackProfileActive
+        || qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SECONDS" ) > 0;
+}
+
+bool MainWindow::cudaPlaybackReconBackendUsable( void ) const
+{
+    const playback_backend::Decision &decision = playback_backend::sessionDecision();
+    const playback_backend::Probe &probe = playback_backend::sessionProbe();
+    const bool observedCudaRecon =
+        m_r16AdmissionSeedState.observedCudaRecon
+        || m_playbackQualityAutoCapabilityTracker.validatedNoReadbackObserved();
+    return mainWindowCudaPlaybackReconBackendUsable(
+        llrpGpuCudaSuppressed() != 0,
+        GpuDeviceLossBreaker::sessionLost(),
+        decision.managed,
+        decision.effective == playback_backend::Backend::Cuda,
+        probe.cuda == playback_backend::Probe::Cuda::Usable,
+        observedCudaRecon );
+}
+
+MainWindowR16AdmissionSeedInputs MainWindow::currentR16AdmissionSeedInputs( void ) const
+{
+    const playback_backend::Decision &decision = playback_backend::sessionDecision();
+    const playback_backend::Probe &probe = playback_backend::sessionProbe();
+    MainWindowR16AdmissionSeedInputs in;
+    in.libraryReady = m_gpuPlaybackReconPolicyLibraryReady;
+    in.fileLoaded = m_fileLoaded;
+    in.playbackActive = ui->actionPlay->isChecked();
+    in.automationSession = isAutomationPlaybackSession();
+    in.cudaSuppressed = llrpGpuCudaSuppressed() != 0;
+    in.sessionDeviceLost = GpuDeviceLossBreaker::sessionLost();
+    in.reconWedged = llrpGpuPlaybackReconWedged() != 0;
+    in.backendDecisionManaged = decision.managed;
+    in.backendDecisionEffectiveCuda = ( decision.effective == playback_backend::Backend::Cuda );
+    in.backendProbeCudaUsable = ( probe.cuda == playback_backend::Probe::Cuda::Usable );
+    in.gpuPreviewSurfaceActive = gpuPreviewSurfaceActive();
+    in.reconRequestedByEnvironment = playback_recon_requested_by_environment();
+    in.texturePresentRequestedByEnvironment = playback_recon_texture_present_requested_by_environment();
+    return in;
+}
+
+void MainWindow::scheduleR16AmazeTextureAdmissionSeedIfNeeded( void )
+{
+    if( !mainWindowScheduleR16AmazeTextureAdmissionSeed(
+            m_r16AdmissionSeedState, currentR16AdmissionSeedInputs() ) )
+    {
+        return;
+    }
+    QTimer::singleShot( 0, this, &MainWindow::seedR16AmazeTextureAdmissionIfNeeded );
+}
+
+void MainWindow::shutdownR16AdmissionSeedWorker( void )
+{
+    if( m_r16SeedGuard )
+    {
+        std::lock_guard<std::mutex> lock( m_r16SeedGuard->mutex );
+        m_r16SeedGuard->alive = false;
+    }
+    if( m_r16SeedThread )
+    {
+        if( m_r16SeedThread->wait( 1500 ) )
+        {
+            delete m_r16SeedThread;
+        }
+        else
+        {
+            // If wedged past 1.5 s, leave the QThread object un-deleted rather than
+            // triggering qFatal("QThread: Destroyed while thread is still running")
+            // and keep the live AMaZE runtime immortal at process exit so static
+            // teardown never races the wedged thread.
+            gpuAmazeDebayerSkipRuntimeDestructionOnExit();
+        }
+        m_r16SeedThread = nullptr;
+    }
+    m_r16AdmissionSeedState.seedPending = false;
+}
+
+void MainWindow::seedR16AmazeTextureAdmissionIfNeeded( void )
+{
+    if( m_r16SeedThread )
+    {
+        if( m_r16SeedThread->isFinished() )
+        {
+            delete m_r16SeedThread;
+            m_r16SeedThread = nullptr;
+        }
+        else
+        {
+            return;
+        }
+    }
+
+    if( !mainWindowBeginR16AmazeTextureAdmissionSeedWorker(
+            m_r16AdmissionSeedState,
+            currentR16AdmissionSeedInputs() ) )
     {
         return;
     }
 
+    // Run R16 probing on a MainWindow-owned QThread guarded by a shared alive
+    // mutex and bounded wait(1500) in ~MainWindow() / aboutToQuit so the worker
+    // never stalls the GUI thread, never touches the CUDA recon backend mutex,
+    // and never races QApplication / static GPU runtime teardown.
+    if( !m_r16SeedGuard )
+    {
+        m_r16SeedGuard = std::make_shared<R16AdmissionSeedGuard>();
+    }
+    {
+        std::lock_guard<std::mutex> lock( m_r16SeedGuard->mutex );
+        m_r16SeedGuard->alive = true;
+    }
+    const std::shared_ptr<R16AdmissionSeedGuard> guard = m_r16SeedGuard;
+    const QPointer<MainWindow> self( this );
+    QThread *worker = QThread::create( [guard, self]() {
+        const GpuAmazeDebayerBackendAvailability availability =
+            gpuAmazeDebayerProbeR16TextureBackend();
+        const bool r16Admitted = availability.available;
+        std::lock_guard<std::mutex> lock( guard->mutex );
+        if( !guard->alive )
+        {
+            return;
+        }
+        QCoreApplication *app = QCoreApplication::instance();
+        if( !app )
+        {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            app,
+            [guard, self, r16Admitted]() {
+                {
+                    std::lock_guard<std::mutex> cbLock( guard->mutex );
+                    if( !guard->alive )
+                    {
+                        return;
+                    }
+                }
+                if( !self )
+                {
+                    return;
+                }
+                mainWindowCompleteR16AmazeTextureAdmissionSeed(
+                    self->m_r16AdmissionSeedState, r16Admitted );
+                if( self->m_r16SeedThread && self->m_r16SeedThread->isFinished() )
+                {
+                    delete self->m_r16SeedThread;
+                    self->m_r16SeedThread = nullptr;
+                }
+                if( self->m_gpuPlaybackReconPolicyLibraryReady )
+                {
+                    self->updatePlaybackQualityIndicator();
+                }
+            },
+            Qt::QueuedConnection );
+    } );
+    if( !worker )
+    {
+        m_r16AdmissionSeedState.seedPending = false;
+        return;
+    }
+    connect( worker, &QThread::finished, this, [this, worker]() {
+        if( m_r16SeedThread == worker )
+        {
+            delete m_r16SeedThread;
+            m_r16SeedThread = nullptr;
+        }
+    } );
+    m_r16SeedThread = worker;
+    worker->start();
+}
+
+bool MainWindow::clipRawCorrectionsAllowGpuTextureNoReadback( void ) const
+{
+    if( !m_fileLoaded || !m_pMlvObject || !m_pMlvObject->llrawproc )
+    {
+        return false;
+    }
+    const bool mapsMatchActiveClip =
+        ( m_lastPresentedPostReconMapMlvObject == m_pMlvObject );
+    return mainWindowClipRawCorrectionsAllowGpuTextureNoReadback(
+        llrpHQDualIso( m_pMlvObject ) != 0,
+        llrpGetDualIsoInterpolationMethod( m_pMlvObject ),
+        llrpGetDualIsoPlaybackForceMean23( m_pMlvObject ) != 0,
+        dualIsoPlaybackMean23OverrideDisabledViaEnv(),
+        llrpGetDualIsoAliasMapMode( m_pMlvObject ),
+        llrpGetDualIsoFullResBlendingMode( m_pMlvObject ),
+        llrpGetChromaSmoothMode( m_pMlvObject ),
+        llrpGetFocusPixelMode( m_pMlvObject ),
+        mapsMatchActiveClip && m_lastPresentedPostReconFocusMapReady,
+        llrpGetBadPixelMode( m_pMlvObject ),
+        mapsMatchActiveClip && m_lastPresentedPostReconBadPixelMapReady );
+}
+
+bool MainWindow::gpuTextureNoReadbackInfrastructureEligible( void ) const
+{
+    if( !m_gpuPlaybackReconPolicyLibraryReady || !m_fileLoaded || !m_pMlvObject )
+    {
+        return false;
+    }
+    const Phase3Mode requestedPhase3Mode =
+        phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) );
+    const bool routeEligibleWithoutScopesOrEffects =
+        mainWindowGpuPlaybackReconTextureRouteEligibleAtScaleOne(
+            /*libraryReady*/ true,
+            gpuPreviewSurfaceActive(),
+            /*hasScopeVisualization*/ false,
+            playback_recon_requested_by_environment(),
+            playback_recon_texture_present_requested_by_environment(),
+            /*gpuPreviewProcessingSupported*/ true,
+            m_gpuPreviewProcessingBackendRequest == GpuPreviewProcessingBackendRequest::Cpu,
+            requestedPhase3Mode == Phase3Mode::DecodeReconProcess,
+            ui->actionCaching->isChecked() );
+    // Evaluate counterfactual scale eligibility with scopes/effects removed
+    // purely lock-free without mutating MainWindow's live session latch or
+    // touching the CUDA recon backend mutex on the GUI thread.
+    const int policyRequestedScale = playbackScaleFactorPolicyDecision();
+    const bool playbackActive = ui->actionPlay->isChecked();
+    const bool counterfactualScaleAdmitted =
+        mainWindowGpuTextureRouteWouldAdmitScaleWithoutBlockers(
+            policyRequestedScale,
+            routeEligibleWithoutScopesOrEffects,
+            playbackActive,
+            m_gpuReducedReconSessionLatched,
+            m_gpuReducedReconSessionScale );
+    const int confirmedReducedExportScale =
+        mainWindowConfirmedReducedGpuTextureScaleForExportGate(
+            playbackActive,
+            m_gpuReducedReconSessionLatched,
+            m_gpuReducedReconSessionScale );
+    return mainWindowGpuTextureNoReadbackEligibleForSlowdown(
+        cudaPlaybackReconBackendUsable(),
+        m_r16AdmissionSeedState.admission,
+        playbackGpuNoReadbackOutputValidationEnabled(),
+        playback_backend::llrawprocEnvTruthy(
+            qgetenv( playback_backend::kRawWorkerGpuSwitchEnvName ) ),
+        confirmedReducedExportScale,
+        clipRawCorrectionsAllowGpuTextureNoReadback(),
+        routeEligibleWithoutScopesOrEffects,
+        counterfactualScaleAdmitted );
+}
+
+bool MainWindow::visibleScopesBlockGpuTexturePlaybackDuringPlayback( void ) const
+{
+    if( !m_gpuPlaybackReconPolicyLibraryReady
+     || !ui->dockWidgetEdit
+     || !ui->actionPlay->isChecked() )
+    {
+        return false;
+    }
+    const bool scopeDisplayVisibleDuringPlayback =
+        playbackScopeDisplayConsumesPresentedPixels(
+            ui->dockWidgetEdit->isVisible(), true, m_playbackScopesMode );
+    const bool hasScope =
+        mainWindowScopeActionConsumesPresentedPixels(
+            scopeDisplayVisibleDuringPlayback, ui->actionShowHistogram->isChecked() )
+        || mainWindowScopeActionConsumesPresentedPixels(
+            scopeDisplayVisibleDuringPlayback, ui->actionShowWaveFormMonitor->isChecked() )
+        || mainWindowScopeActionConsumesPresentedPixels(
+            scopeDisplayVisibleDuringPlayback, ui->actionShowParade->isChecked() )
+        || mainWindowScopeActionConsumesPresentedPixels(
+            scopeDisplayVisibleDuringPlayback, ui->actionShowVectorScope->isChecked() );
+    return hasScope && gpuTextureNoReadbackInfrastructureEligible();
+}
+
+QString MainWindow::activeGpuPreviewProcessingFallbackReason( void ) const
+{
+    if( !m_gpuPlaybackReconPolicyLibraryReady || !m_pProcessingObject )
+    {
+        return QString();
+    }
+    const QStringList refusedStages =
+        gpuPreviewProcessingDisplayShaderRefusedStages( m_pProcessingObject );
+    const QStringList extraReasons =
+        mainWindowCollectExtraGpuProcessingFallbackReasons( m_pProcessingObject );
+    return mainWindowFormatGpuFallbackEffectsReason( refusedStages, extraReasons );
+}
+
+MainWindowGpuPlaybackSlowdownInfo MainWindow::evaluateCurrentGpuPlaybackSlowdown(
+    GpuPlaybackPipelineStatus status ) const
+{
+    const bool playing = ui->actionPlay->isChecked();
+    const uint64_t currentGeneration =
+        m_playbackPresentationGeneration.load( std::memory_order_acquire );
+    const bool presentedFromCurrentPlayRun =
+        mainWindowPresentedFrameBelongsToCurrentPlayRun(
+            m_lastPresentedRequestContextValid,
+            m_lastPresentedRequestContext.playbackActive,
+            m_lastPresentedRequestContext.presentationGeneration,
+            currentGeneration,
+            m_lastPresentedRequestSerial,
+            m_currentPlayRunSerialFloor );
+    if( !playing || !presentedFromCurrentPlayRun )
+    {
+        return MainWindowGpuPlaybackSlowdownInfo();
+    }
+    const bool infraEligible = gpuTextureNoReadbackInfrastructureEligible();
+    if( !infraEligible )
+    {
+        return MainWindowGpuPlaybackSlowdownInfo();
+    }
+    const bool scopesBlocking = visibleScopesBlockGpuTexturePlaybackDuringPlayback();
+    const QString effectReason = activeGpuPreviewProcessingFallbackReason();
+    return mainWindowEvaluateGpuPlaybackSlowdown(
+        status,
+        playing,
+        presentedFromCurrentPlayRun,
+        infraEligible,
+        scopesBlocking,
+        effectReason );
+}
+
+void MainWindow::maybeShowGpuPlaybackSlowdownStatusHint(
+    const MainWindowGpuPlaybackSlowdownInfo &slowdown )
+{
+    const bool statusBarVisible =
+        statusBar() != nullptr && statusBar()->isVisible() && !isFullScreen();
+    if( !mainWindowShouldShowGpuPlaybackSlowdownStatusHint(
+            slowdown,
+            m_fileLoaded,
+            ui->actionPlay->isChecked(),
+            statusBarVisible,
+            isAutomationPlaybackSession(),
+            m_scopePerformanceWarningShown ) )
+    {
+        return;
+    }
     m_scopePerformanceWarningShown = true;
-    QMessageBox::information(
-        this,
-        tr( "Scopes reduce playback speed" ),
-        tr( mainWindowScopePerformanceHintText() ) );
+    statusBar()->showMessage( slowdown.statusBarHint, 8000 );
+}
+
+void MainWindow::onPlaybackSlowSignClicked( void )
+{
+    if( !m_lastPlaybackSlowdownInfo.showSlowSign )
+    {
+        return;
+    }
+    if( m_lastPlaybackSlowdownInfo.limitedByVisibleScopes
+     && !m_lastPlaybackSlowdownInfo.limitedByCpuOnlyEffect
+     && ui->actionShowEditArea
+     && ui->actionShowEditArea->isChecked() )
+    {
+        ui->actionShowEditArea->trigger();
+        if( statusBar() && !isAutomationPlaybackSession() )
+        {
+            statusBar()->showMessage(
+                tr( "Edit panel hidden to restore zero-readback GPU playback (press E to show again)." ),
+                5000 );
+        }
+        return;
+    }
+    if( statusBar() && !isAutomationPlaybackSession() && !m_lastPlaybackSlowdownInfo.statusBarHint.isEmpty() )
+    {
+        statusBar()->showMessage( m_lastPlaybackSlowdownInfo.statusBarHint, 8000 );
+    }
+    if( m_pPlaybackSlowSignButton && !m_lastPlaybackSlowdownInfo.slowSignTooltip.isEmpty() )
+    {
+        QToolTip::showText( QCursor::pos(),
+                            m_lastPlaybackSlowdownInfo.slowSignTooltip,
+                            m_pPlaybackSlowSignButton );
+    }
+}
+
+void MainWindow::maybeShowScopePerformanceWarning( QAction *scopeAction )
+{
+    if( !scopeAction || !scopeAction->isChecked() )
+    {
+        return;
+    }
+    if( m_gpuPlaybackReconPolicyLibraryReady )
+    {
+        GpuPlaybackPipelineStatus status = GpuPlaybackPipelineStatus::Cpu;
+        bool scopeCaveat = false;
+        presentedGpuPlaybackPipelineStatus( status, scopeCaveat );
+        const MainWindowGpuPlaybackSlowdownInfo slowdown =
+            evaluateCurrentGpuPlaybackSlowdown( status );
+        maybeShowGpuPlaybackSlowdownStatusHint( slowdown );
+        updatePlaybackQualityIndicator();
+    }
 }
 
 QStringList MainWindow::pinnedClipFingerprintsForPhase3( void ) const
@@ -29440,6 +30038,10 @@ void MainWindow::on_dockWidgetEdit_visibilityChanged(bool visible)
         }
         if( !wasProgrammatic ) qApp->processEvents();
         m_frameChanged = true;
+        if( m_gpuPlaybackReconPolicyLibraryReady )
+        {
+            updatePlaybackQualityIndicator();
+        }
     }
 }
 
@@ -30430,6 +31032,10 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
     }
     updateLookLabel();
     updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: the windowed twin, once the status bar is back
+    if( !checked && m_gpuPlaybackReconPolicyLibraryReady )
+    {
+        updatePlaybackQualityIndicator();
+    }
     qApp->processEvents();
     m_frameChanged = true;
 }
@@ -34766,7 +35372,10 @@ void MainWindow::armPlaybackRoutePrewarm()
 void MainWindow::beginPlaybackGpuClockKick()
 {
     if( m_playbackGpuClockKickActive ) endPlaybackGpuClockKick( "next_play" );
-    gpuAmazeDebayerBeginProbeSession();
+    if( !m_r16AdmissionSeedState.seedPending )
+    {
+        gpuAmazeDebayerBeginProbeSession();
+    }
     m_playbackGpuClockKickSession = static_cast<quint64>( m_playbackSmokeSessionId );
     const bool routeAdmitted = m_lastPresentedRequestContextValid
                             && m_lastPresentedRequestContext.gpuPlaybackReconTexturePresentRequested
@@ -34776,7 +35385,7 @@ void MainWindow::beginPlaybackGpuClockKick()
         !mlvappPlaybackGpuClockKickDisabled(),
         ui->actionPlay->isChecked(),
         routeAdmitted,
-        routeAdmitted && !cudaSuppressed && gpuAmazeDebayerLiveBackendLoaded(),
+        routeAdmitted && !cudaSuppressed && !m_r16AdmissionSeedState.seedPending && gpuAmazeDebayerLiveBackendLoaded(),
         cudaSuppressed,
         false );
     if( decision.run )
@@ -37241,9 +37850,18 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row K: the GPU clocks ramp while frame 0 decodes, so the kick
         // starts before the play-start frame request (PlaybackGpuClockKickPolicy.h)
         beginPlaybackGpuClockKick();
+        m_currentPlayRunSerialFloor = m_nextRenderRequestSerial;
         requestFrameRefresh( true, "play-start" );
         m_lastPlayStartPrerollRequested = primePlaybackCacheOnPlayStart();
         m_playbackFrameAdvancePending = true;
+    }
+    if( !checked )
+    {
+        scheduleR16AmazeTextureAdmissionSeedIfNeeded();
+    }
+    if( m_gpuPlaybackReconPolicyLibraryReady )
+    {
+        updatePlaybackQualityIndicator();
     }
 
     logInteractionEvent(
@@ -39179,6 +39797,17 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
     m_lastPresentedDualIsoPreviewRegressionMs = readyFrame.dualIsoPreviewRegressionMs;
     m_lastPresentedDualIsoPreviewRowscaleMs = readyFrame.dualIsoPreviewRowscaleMs;
     m_lastPresentedStageTimingTelemetry = readyFrame.stageTimingTelemetry;
+    if( readyFrame.stageTimingTelemetry.contains(
+            QStringLiteral("gpu_playback_recon_post_recon_focus_map_ready") ) )
+    {
+        m_lastPresentedPostReconFocusMapReady =
+            telemetryBoolValue( readyFrame.stageTimingTelemetry,
+                                "gpu_playback_recon_post_recon_focus_map_ready" );
+        m_lastPresentedPostReconBadPixelMapReady =
+            telemetryBoolValue( readyFrame.stageTimingTelemetry,
+                                "gpu_playback_recon_post_recon_bad_pixel_map_ready" );
+        m_lastPresentedPostReconMapMlvObject = m_pMlvObject;
+    }
 
     const bool priorAutoValidatedNoReadback =
         m_playbackQualityAutoCapabilityTracker.validatedNoReadbackObserved();
@@ -39191,6 +39820,17 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
                                 "gpu_playback_recon_texture_present_active" ),
             telemetryBoolValue( readyFrame.stageTimingTelemetry,
                                 "gpu_playback_recon_texture_present_no_readback_active" ) );
+    if( gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuReconReadback
+     || gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuTextureReadback
+     || gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuTextureNoReadback )
+    {
+        m_r16AdmissionSeedState.observedCudaRecon = true;
+    }
+    mainWindowRecordPresentedR16AmazeTextureAdmission(
+        m_r16AdmissionSeedState,
+        requestContext.gpuPlaybackReconTexturePresentRequested,
+        requestContext.gpuPlaybackReconAmazeTextureProbeRan,
+        requestContext.gpuPlaybackReconAmazeTexturePresentAdmitted );
     const bool dualIsoActive =
         ( m_pMlvObject != nullptr )
         && ( llrpGetDualIsoValidity( m_pMlvObject ) != 0 )
@@ -40034,6 +40674,17 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
             ? prepRegionTotalMs - prepRegionAttributedMs
             : 0.0 );
     m_lastPresentedStageTimingTelemetry = readyFrame.stageTimingTelemetry;
+    if( readyFrame.stageTimingTelemetry.contains(
+            QStringLiteral("gpu_playback_recon_post_recon_focus_map_ready") ) )
+    {
+        m_lastPresentedPostReconFocusMapReady =
+            telemetryBoolValue( readyFrame.stageTimingTelemetry,
+                                "gpu_playback_recon_post_recon_focus_map_ready" );
+        m_lastPresentedPostReconBadPixelMapReady =
+            telemetryBoolValue( readyFrame.stageTimingTelemetry,
+                                "gpu_playback_recon_post_recon_bad_pixel_map_ready" );
+        m_lastPresentedPostReconMapMlvObject = m_pMlvObject;
+    }
     // CPU-S1-GUI-HOP-SLEEP-AND-PRESENT-1 (Gate 0): this present's own frameReady -> drawFrameReady
     // window, beside the legacy uiLat (m_lastDrawFrameReadyQueueMs, which a later drawFrameReady may
     // have overwritten before this present).
@@ -40104,6 +40755,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         const quint64 prewarmGeneration = m_playbackRoutePrewarmClipGeneration;
         QTimer::singleShot( 0, this, [this, prewarmGeneration]() { runPlaybackRoutePrewarm( prewarmGeneration ); } );
     }
+    scheduleR16AmazeTextureAdmissionSeedIfNeeded();
     const bool immediateGpuTexNrDrain =
         mlvappGpuTexNrImmediateDrainRequested()
         && !m_gpuTexNrImmediateDrainActive

@@ -163,7 +163,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_batch_job_store.cpp \
     $$REPO_ROOT/platform/qt/GpuExportProof.cpp \
     $$REPO_ROOT/tests/console/test_gpu_export_proof.cpp \
-    $$REPO_ROOT/tests/console/test_cuda_reduced_recon_fallback_tex_nr.cpp
+    $$REPO_ROOT/tests/console/test_cuda_reduced_recon_fallback_tex_nr.cpp \
+    $$REPO_ROOT/tests/console/test_main_window_gpu_preview_policy.cpp
 
 HEADERS += \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
@@ -261,6 +262,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/FullscreenControlBarPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackAutoHideEditPanelPolicy.h \
     $$REPO_ROOT/platform/qt/LookAssistFlavorUiLabels.h \
+    $$REPO_ROOT/platform/qt/MainWindowGpuPreviewPolicy.h \
     $$REPO_ROOT/src/batch/DebayerAdvisor.h
 
 RESOURCES += \
