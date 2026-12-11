@@ -570,7 +570,7 @@ TEST(LookAssistFlavors, EveryReceiptStampAndEveryAnalysisOutcomeGoesThroughTheHo
     // The outcome is recorded at the sync result, the sync fallback, and both async sites -- the same call the
     // venue telemetry reads -- and it starts empty each analysis.
     ASSERT_EQ( 1, window.count( QStringLiteral("m_lookAssistFlavorOutcome.begin();") ) );
-    ASSERT_EQ( 5, window.count( QStringLiteral("m_lookAssistFlavorOutcome.landed(") ) );   // sync x2, async x3
+    ASSERT_EQ( 6, window.count( QStringLiteral("m_lookAssistFlavorOutcome.landed(") ) );   // sync x2, async x3, cache hit x1
     ASSERT_TRUE( window.contains( QStringLiteral("m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("m_lookAssistFlavorOutcome.appliedName()") ) );
@@ -590,8 +590,8 @@ TEST(LookAssistFlavors, GuiSelectorAndEnvironmentBothReachTheAnalysis)
     ASSERT_TRUE( resolver.contains( QStringLiteral("lookAssistFlavorEnvironmentValue()") ) );
     ASSERT_TRUE( resolver.contains( QStringLiteral("comboBoxLookAssistFlavor->currentData().toString()") ) );
 
-    // The analysis resolves it once, right after the (flavor-blind) scene verdict, and reports it.
-    ASSERT_EQ( 1, window.count( QStringLiteral("const LookAssistFlavor flavor = currentLookAssistFlavor();") ) );
+    // The analysis resolves it (once in applyLookAssistToReceipt and once in tryApplyCachedLookAssist) and reports it.
+    ASSERT_EQ( 2, window.count( QStringLiteral("const LookAssistFlavor flavor = currentLookAssistFlavor();") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("last_frame=%27 next_serial=%28 %29 flavor=%30") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("floor_lifted=%4 flavor=%5") ) );
     // Every reporting site feeds its placeholder (flavor AFTER the #240 decision fields): the sync result, the async dispatch and the venue telemetry.
@@ -1163,9 +1163,9 @@ TEST(LookAssistFlavors, TheFilmGradeIsLaidAndPutBackAtEverySite)
     const QString applier = readSource( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     const QString ui = readSource( QStringLiteral("platform/qt/MainWindow.ui") );
 
-    // GUI: laid with the tone overlay at both sync sites and at the async apply; put back by the baseline restore, a fresh
+    // GUI: laid with the tone overlay at both sync sites, the WB-only retry, and at the async apply; put back by the baseline restore, a fresh
     // capture and the safety fallback.
-    ASSERT_EQ( 2, window.count( QStringLiteral("filmGrade = applyLookAssistFilmGrade( receipt, scene, flavor );") ) );
+    ASSERT_EQ( 3, window.count( QStringLiteral("filmGrade = applyLookAssistFilmGrade( receipt, scene, flavor );") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("applyLookAssistFilmGrade( activeReceipt, r.sceneId, r.flavor );") ) );
     ASSERT_TRUE( window.count( QStringLiteral("restoreLookAssistBaselineGradationCurve( receipt );") ) >= 2 );
     ASSERT_EQ( 1, window.count( QStringLiteral("restoreLookAssistBaselineGradationCurve( targetReceipt );") ) );

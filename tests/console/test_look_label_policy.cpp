@@ -134,7 +134,7 @@ TEST(LookLabelWiring, L04LabelReadsTheAppliedOutcomeAndRefreshesWhenAnalysisLand
         const int refresh = mw.indexOf(QStringLiteral("updateLookLabel();"), at);
         ASSERT_TRUE(refresh > at && refresh < bound);
     }
-    ASSERT_EQ(5, landedSites);   // async fail-closed, async post-measure fallback, async applied, sync fallback, sync applied
+    ASSERT_EQ(6, landedSites);   // async fail-closed, async post-measure fallback, async applied, sync fallback, sync applied, cache hit
 }
 
 // CoS r5: begin() forgets the last outcome, so a label re-derived while the analysis is pending would name the
@@ -1158,8 +1158,8 @@ TEST(LookLabelWiring, A1r17bEveryGradeOfTheActiveSlidersMovesTheKeyFirst)
     const int moved = toggle.indexOf(QStringLiteral("labelFollowsActiveSliders( ACTIVE_RECEIPT );"));
     const int relabel = toggle.indexOf(QStringLiteral("updateLookLabel();"));
     ASSERT_TRUE(write > 0 && moved > write && relabel > moved);
-    // The definition and three calls, nothing else.
-    ASSERT_EQ(4, mw.count(QStringLiteral("labelFollowsActiveSliders(")));
+    // The definition and four calls (sync fallback, sync applied, cache hit, toggle), nothing else.
+    ASSERT_EQ(5, mw.count(QStringLiteral("labelFollowsActiveSliders(")));
 }
 
 // Adversary r17 (dc21c1c9) A1, introduced by r15's freeze exception for an active owner with attached sliders. Rows A=0 (active,
@@ -1411,7 +1411,7 @@ TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
         }
     }
     printf("[A1r18bW] sites=%d\n", sites);
-    ASSERT_EQ(11, sites);
+    ASSERT_EQ(12, sites);
     // The switch-off branch relabels after its clear.
     const QString toggle = functionBody(mw, QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )"));
     const int cleared = toggle.indexOf(QStringLiteral("m_lookAssistFlavorOutcome.clear();   // the baseline is back"));
@@ -2728,9 +2728,9 @@ TEST(LookLabelWiring, R10EveryLandingForgetsTheBaselineMarkInTheSameStep)
     ASSERT_TRUE(beginAt >= 0);
     const QString beginBody = header.mid(beginAt, header.indexOf(QStringLiteral("\n    }"), beginAt) - beginAt);
     ASSERT_FALSE(beginBody.contains(QStringLiteral("m_baselineShownReceipt")));   // begin() keeps it: baseline still on screen
-    // Five landing sites in the window, each through landed() (L04 pin counts them); none writes the mark itself.
+    // Six landing sites in the window, each through landed() (L04 pin counts them); none writes the mark itself.
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
-    ASSERT_EQ(5, mw.count(QStringLiteral("m_lookAssistFlavorOutcome.landed(")));
+    ASSERT_EQ(6, mw.count(QStringLiteral("m_lookAssistFlavorOutcome.landed(")));
     ASSERT_EQ(0, mw.count(QStringLiteral("m_baselineShownReceipt")));
 }
 

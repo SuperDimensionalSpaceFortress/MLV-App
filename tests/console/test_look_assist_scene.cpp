@@ -3984,8 +3984,8 @@ TEST(LookAssistScene, SafetyRetreatOrchestrationChangesNothingButTheExposure)
     }
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     ASSERT_FALSE( window.isEmpty() );
-    ASSERT_EQ( 1, window.count( QStringLiteral("lookAssistRunSafetyRetreat(") ) );
-    ASSERT_EQ( 1, window.count( QStringLiteral("preset.exposure = qBound( ui->horizontalSliderExposure->minimum(), exposure,") ) );
+    ASSERT_EQ( 2, window.count( QStringLiteral("lookAssistRunSafetyRetreat(") ) );
+    ASSERT_EQ( 2, window.count( QStringLiteral("preset.exposure = qBound( ui->horizontalSliderExposure->minimum(), exposure,") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("return preset.exposure;\r\n            },") )
                 + window.count( QStringLiteral("return preset.exposure;\n            },") ) );
     // The GUI no longer runs a retreat loop of its own.

@@ -15665,9 +15665,9 @@ void MainWindow::initGui( void )
         auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
         const bool autoPlayNext = set.value( QStringLiteral("Playback/AutoPlayNext"), false ).toBool();
         ui->actionAutoPlayNext->setChecked( autoPlayNext );
-        if( autoPlayNext && ui->actionLoop && ui->actionLoop->isChecked() )
+        if( autoPlayNext )
         {
-            ui->actionLoop->setChecked( false );
+            uncheckLoopForAutoPlayNext();
         }
     }
     //If no clip loaded, import receipt is disabled
@@ -26412,7 +26412,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
         int effExp = kf.exposure;
         int effTemp = kf.temperature;
         int effTint = kf.tint;
-        if( ui->actionPlay && ui->actionPlay->isChecked() )
+        if( ui->actionPlay->isChecked() )
         {
             quantizePlaybackDynamicOverride( effExp, effTemp, effTint );
         }
@@ -31952,10 +31952,7 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
     if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 ) return;
     if( ACTIVE_RECEIPT != receipt ) return;
     if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
-    if( ui->actionPlay && !ui->actionPlay->isChecked() )
-    {
-        ui->actionPlay->trigger();
-    }
+    startPlayForAutoPlayNext();
 }
 
 void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
@@ -32157,7 +32154,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                     emitClipReportFromSnap();
                     if( st->completedClips >= targetClips )
                     {
-                        if( ui->actionPlay && ui->actionPlay->isChecked() ) ui->actionPlay->trigger();
+                        programmaticStop( "auto-session-smoke" );
                         st->waitingForFinalThumbs = true;
                         st->thumbWaitTimer.restart();
                         return;
@@ -32179,11 +32176,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                                    || ( m_lookAssistProgressBar && m_lookAssistProgressBar->isVisible() )
                                    || ( ACTIVE_RECEIPT->lookAssistEnabled() && !ACTIVE_RECEIPT->lookAssistGradeLanded() );
                 if( lookBusy ) return;
-                if( ui->actionPlay && !ui->actionPlay->isChecked() )
-                {
-                    ui->actionPlay->trigger();
-                }
-                if( ui->actionPlay && ui->actionPlay->isChecked() )
+                startPlayForAutoSessionSmoke();
+                if( ui->actionPlay->isChecked() )
                 {
                     st->clipPlayStarted = true;
                     st->clipPlayTimer.restart();
@@ -32233,7 +32227,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 emitClipReportFromSnap();
                 if( st->completedClips >= targetClips || ( row + 1 ) >= SESSION_CLIP_COUNT )
                 {
-                    if( ui->actionPlay && ui->actionPlay->isChecked() ) ui->actionPlay->trigger();
+                    programmaticStop( "auto-session-smoke" );
                     st->waitingForFinalThumbs = true;
                     st->thumbWaitTimer.restart();
                     return;
@@ -32302,10 +32296,7 @@ void MainWindow::scheduleAutoPlayNextClip( void )
             scheduleAutoPlayNextSafetyTimeout( pendingReceipt, 12 );
             return;
         }
-        if( ui->actionPlay && !ui->actionPlay->isChecked() )
-        {
-            ui->actionPlay->trigger();
-        }
+        startPlayForAutoPlayNext();
     } );
 }
 
@@ -32327,9 +32318,9 @@ void MainWindow::on_actionAutoPlayNext_triggered( bool checked )
         auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
         set.setValue( QStringLiteral("Playback/AutoPlayNext"), checked );
     }
-    if( checked && ui->actionLoop && ui->actionLoop->isChecked() )
+    if( checked )
     {
-        ui->actionLoop->setChecked( false );
+        uncheckLoopForAutoPlayNext();
     }
 }
 
@@ -40550,6 +40541,21 @@ void MainWindow::forceLoopOffForAutomation( const char *site )
         QStringLiteral("automation.loop_forced_off"),
         QStringLiteral("site=%1").arg( QString::fromLatin1( site ) ) );
     ui->actionLoop->trigger();   // allowlisted: unchecks Loop (action is checked)
+}
+
+void MainWindow::uncheckLoopForAutoPlayNext()
+{
+    if( ui->actionLoop->isChecked() ) ui->actionLoop->setChecked( false );
+}
+
+void MainWindow::startPlayForAutoPlayNext()
+{
+    if( !ui->actionPlay->isChecked() ) ui->actionPlay->trigger();
+}
+
+void MainWindow::startPlayForAutoSessionSmoke()
+{
+    if( !ui->actionPlay->isChecked() ) ui->actionPlay->trigger();
 }
 
 //Zebras en-/disabled -> redraw

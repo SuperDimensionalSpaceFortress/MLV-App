@@ -247,7 +247,7 @@ TEST(AppToggleSettings, FreshInstallMatchesShippingDefaultsAndSetsNoEnvVars)
     ASSERT_QSTR_EQ(QStringLiteral("auto"), resolve(ToggleId::PlaybackBackend, set, env).effectiveToken);
     ASSERT_TRUE(resolve(ToggleId::GpuAmazeOffload, set, env).effectiveBool);
     ASSERT_TRUE(resolve(ToggleId::GpuRoutePrewarm, set, env).effectiveBool);
-    ASSERT_FALSE(resolve(ToggleId::GpuClockKick, set, env).effectiveBool);
+    ASSERT_TRUE(resolve(ToggleId::GpuClockKick, set, env).effectiveBool);
     ASSERT_FALSE(resolve(ToggleId::GpuWarmOutputReuse, set, env).effectiveBool);
     ASSERT_TRUE(resolve(ToggleId::GpuFieldTelemetry, set, env).effectiveBool);
     ASSERT_TRUE(resolve(ToggleId::VSync, set, env).effectiveBool);
@@ -324,7 +324,7 @@ TEST(AppToggleSettings, StoredQSettingsReachesExactRuntimeDecisionPathForEveryTo
     // 3. Startup-bridged toggles: store non-default values and apply startup bridge.
     ASSERT_TRUE(writeBoolSetting(ToggleId::GpuAmazeOffload, false, set));
     ASSERT_TRUE(writeBoolSetting(ToggleId::GpuRoutePrewarm, false, set));
-    ASSERT_TRUE(writeBoolSetting(ToggleId::GpuClockKick, true, set));
+    ASSERT_TRUE(writeBoolSetting(ToggleId::GpuClockKick, false, set));
     ASSERT_TRUE(writeBoolSetting(ToggleId::GpuWarmOutputReuse, true, set));
     ASSERT_TRUE(writeBoolSetting(ToggleId::GpuFieldTelemetry, false, set));
     ASSERT_TRUE(writeBoolSetting(ToggleId::GpuWindowPaintPerSubmit, false, set));
@@ -346,8 +346,8 @@ TEST(AppToggleSettings, StoredQSettingsReachesExactRuntimeDecisionPathForEveryTo
         qgetenv("MLVAPP_PLAYBACK_AMAZE_OFFLOAD").constData()));
     ASSERT_FALSE(playback_env_flag::resolve(
         playback_env_flag::parse(qgetenv("MLVAPP_PLAYBACK_ROUTE_PREWARM").constData()), true));
-    ASSERT_TRUE(playback_env_flag::resolve(
-        playback_env_flag::parse(qgetenv("MLVAPP_PLAYBACK_GPU_CLOCK_KICK").constData()), false));
+    ASSERT_FALSE(playback_env_flag::resolve(
+        playback_env_flag::parse(qgetenv("MLVAPP_PLAYBACK_GPU_CLOCK_KICK").constData()), true));
     ASSERT_TRUE(playback_env_flag::resolve(
         playback_env_flag::parse(qgetenv("MLVAPP_PLAYBACK_WARM_OUTPUT_REUSE").constData()), false));
     ASSERT_FALSE(GpuFieldTelemetryCore::parseEnabled(
@@ -685,7 +685,7 @@ TEST(AppToggleSettings, ExternalEnvAlwaysWinsOverStoredQSettingsAndReportsExactV
     const BoolCase boolCases[] = {
         { ToggleId::GpuAmazeOffload,         true,  "MLVAPP_PLAYBACK_AMAZE_OFFLOAD",        "0",     false, false },
         { ToggleId::GpuRoutePrewarm,         true,  "MLVAPP_PLAYBACK_ROUTE_PREWARM",        "off",   false, false },
-        { ToggleId::GpuClockKick,            false, "MLVAPP_PLAYBACK_GPU_CLOCK_KICK",       "1",     true,  false },
+        { ToggleId::GpuClockKick,            true,  "MLVAPP_PLAYBACK_GPU_CLOCK_KICK",       "0",     false, false },
         { ToggleId::GpuWarmOutputReuse,      false, "MLVAPP_PLAYBACK_WARM_OUTPUT_REUSE",    "true",  true,  false },
         { ToggleId::GpuFieldTelemetry,       true,  "MLVAPP_GPU_TELEMETRY",                 "0",     false, false },
         { ToggleId::VSync,                   true,  "MLVAPP_SWAP_INTERVAL",                 "0",     false, false },

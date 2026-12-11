@@ -628,7 +628,9 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     const QString mwHeaderSource = QString::fromUtf8(mwHeaderFile.readAll());
     const int helperPos = mwHeaderSource.indexOf(QStringLiteral("void resetDynamicLookAssistStateForReceipt("));
     ASSERT_TRUE(helperPos >= 0);
-    const QString helperBody = mwHeaderSource.mid(helperPos, 400);
+    const int helperEnd = mwHeaderSource.indexOf(QStringLiteral("\n    }"), helperPos);
+    ASSERT_TRUE(helperEnd > helperPos);
+    const QString helperBody = mwHeaderSource.mid(helperPos, helperEnd - helperPos);
     ASSERT_TRUE(helperBody.contains(QStringLiteral("receipt->setLookAssistKeyframes( QString() );")));
     ASSERT_TRUE(helperBody.contains(QStringLiteral("m_activeDynamicLookCurve.keyframes.clear();")));
     ASSERT_TRUE(helperBody.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.remove( receipt );")));
@@ -663,7 +665,7 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     // active and serialized dynamic keyframes so the new flavor never reloads the previous flavor's curve.
     const int enablePos = mwSource.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked("));
     ASSERT_TRUE(enablePos >= 0);
-    const QString enableHead = mwSource.mid(enablePos, 3500);
+    const QString enableHead = mwSource.mid(enablePos, 5000);
     const int clearCurvePos = enableHead.indexOf(QStringLiteral("m_activeDynamicLookCurve.keyframes.clear();"));
     const int clearReceiptKfPos = enableHead.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );"));
     const int ifCheckedPos = enableHead.indexOf(QStringLiteral("if( checked )"));

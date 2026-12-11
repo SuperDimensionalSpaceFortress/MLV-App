@@ -2709,6 +2709,9 @@ private:
     bool programmaticPlay( const char *site, double requestedSeconds );
     void programmaticStop( const char *site );
     void forceLoopOffForAutomation( const char *site );
+    void uncheckLoopForAutoPlayNext();
+    void startPlayForAutoPlayNext();
+    void startPlayForAutoSessionSmoke();
     // ENFORCE-3: the one decision every automation Play wait makes (reached / ended early / safety timeout /
     // keep going) and the "required source frames consumed" predicate the presented-frames stop and the
     // lifecycle stress share. See playback_frame_range::evaluatePlayStop.
