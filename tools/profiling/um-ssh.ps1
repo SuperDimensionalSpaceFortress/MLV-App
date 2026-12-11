@@ -25,8 +25,9 @@ param(
     # is 124. Default 3600 s: no tracked caller exists and the longest documented use is the
     # host profile bundle (duration not measured here); 1 h is a generous ceiling that still ends
     # a hang long before a 6 h task limit. A caller with a longer job passes a larger value.
-    # The bound also covers key resolution: reached before ssh starts, it exits 124 with the reason
-    # on stderr only (no ssh process exists, so there is no tree to kill and no receipt).
+    # The bound also covers key resolution and the known_hosts folder setup: reached before ssh starts, it
+    # exits 124 with the reason on stderr only (no ssh process exists, so there is no tree to kill and no
+    # receipt). After an ssh timeout the receipt write gets at most 2 s more, then exit 124 goes ahead.
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600,
     # Test seams: the ssh executable, the private key and the timeout receipt location.
     [string]$SshPath = 'ssh.exe',
@@ -44,7 +45,7 @@ $budgetMs = [long]$TimeoutSeconds * 1000
 function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}\u2028\u2029]', '?' }
 # Re-read the clock after every bounded wait and before every step that could succeed or start ssh, so
 # a budget computed earlier can never go stale (adversary r1 pass 3 A2).
-function Test-UmSshExpired { $clock.ElapsedMilliseconds -ge $budgetMs }
+function Test-UmSshExpired([long]$DeadlineMs = $budgetMs) { $clock.ElapsedMilliseconds -ge $DeadlineMs }
 # A timeout before ssh starts reports on stderr only. It writes no receipt: no ssh process existed, and
 # receipt I/O to a stalled UNC path would itself outlive the bound (adversary r1 pass 3 A3/A4).
 function Exit-UmSshEarlyTimeout([string]$Where) {
@@ -59,14 +60,22 @@ function Exit-UmSshEarlyTimeout([string]$Where) {
 # so a malformed USERPROFILE cannot throw before an earlier candidate is tried. A candidate is resolved
 # as the base Test-Path resolved it (against the PowerShell location, ~ = home), on Windows PowerShell
 # 5.1 and PowerShell 7 alike (adversary r1 pass 3 A1), and resolution itself never touches the disk.
-# The session's path API is used only for a spelling that needs it: relative, ~ or provider-qualified.
-# A UNC path or any single-letter drive path (X:\id, X:/id, X:id) is resolved as a string by the
-# one-argument GetFullPath: the session API would look the drive up and auto-mount a letter that is not
-# yet a PSDrive (a volume lookup a stalled share holds) before the bounded wait below (adversary r2 pass
-# on 56023fc1 A1). No drive census is taken either: listing the session's drives can enumerate and
-# auto-mount the same way (r3 pass on d0b41456 A1). A drive-relative path on the drive of the PowerShell
-# location is anchored to that location, as Test-Path did. A provider-qualified relative path is anchored
-# to the PowerShell location, never returned relative (advisory A2).
+# The session's path API is used only for a spelling that needs it: provider-qualified (FileSystem::x) or
+# on a named PSDrive (Temp:\id). Every other spelling is resolved as a string and normalized by the
+# one-argument GetFullPath: a UNC path, any single-letter drive path (X:\id, X:/id, X:id), a relative
+# path (rel\id, .\id, \id) and a home path (~\id). The session API would look the drive up and auto-mount
+# a letter that is not yet a PSDrive (a volume lookup a stalled share holds) before the bounded wait below
+# (adversary r2 pass on 56023fc1 A1; for ~ on a home drive mapped later, r4 pass on beeba7e6 A1). No drive
+# census is taken either: listing the session's drives can enumerate and auto-mount the same way (r3 pass
+# on d0b41456 A1). A relative or ~ path is anchored to the PowerShell location (and its provider's Home),
+# and a root-relative path (\id) to the root of the location's own PSDrive (Fleet:\ rooted at C:\keys ->
+# C:\keys\id), all read from the current location only (HARDEN-1 pass on b0ceeff6 A1). A drive-relative
+# path (C:rel\id) is anchored to that location when the location is on that same drive letter; under any
+# other location (Temp:, HKLM:, D:\x) only the session knows that drive's own location, so the session API
+# answers it, but on a worker thread under the same deadline, never inline (r4 pass on 6334f3a9 A1; a
+# drive it would auto-mount on a stalled share ends the call with exit 124 instead of holding it). An
+# abandoned lookup keeps running on its worker until it returns. A provider-qualified relative path is
+# anchored to the PowerShell location, never returned relative (advisory A2).
 # The key file is never read, copied or moved; only its full path reaches ssh -i.
 # Normalization (GetFullPath) runs as a bounded task too, never inline: it expands an 8.3 name such as
 # ID_RSA~1 through GetLongPathNameW, which touches the disk (r3 pass on f04f839c A1).
@@ -74,45 +83,169 @@ function Exit-UmSshEarlyTimeout([string]$Where) {
 # shadows no native drive (New-PSDrive Q -Root C:\x) is not honoured; seeing it needs a drive lookup.
 $existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
 $fullPathMethod = [System.IO.Path].GetMethod('GetFullPath', [Type[]]@([string]))
-function Resolve-UmSshKeyPath([string]$Path) {
-    # An absolute filesystem spelling, not yet normalized, or '' when it is not a filesystem path.
-    if ($Path -match '^[\\/]{2}' -or $Path -match '^[A-Za-z]:[\\/]') { return $Path }
-    if ($Path -match '^[A-Za-z]:') {
-        $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-        if ($here -match '^([A-Za-z]):' -and $Matches[1] -eq $Path.Substring(0, 1)) {
+# The session API's one-argument lookup, run on a worker thread: bound to the session's path intrinsics and
+# fed its one argument through Enumerable.Select + First, so no script block runs off the pipeline thread.
+$sessionPathMethod = [System.Management.Automation.PathIntrinsics].GetMethod('GetUnresolvedProviderPathFromPSPath', [Type[]]@([string]))
+$firstMethod = ([System.Linq.Enumerable].GetMethods() | Where-Object { [string]::Equals($_.Name, 'First', [System.StringComparison]::Ordinal) -and $_.GetParameters().Count -eq 1 } | Select-Object -First 1).MakeGenericMethod([string])
+function Invoke-UmSshSessionPath([string]$Path, [long]$DeadlineMs) {
+    # The provider path the session gives $Path, waited for until $DeadlineMs. Throws TimeoutException when the
+    # deadline came first, and the lookup's own error when it failed.
+    $lookup = [Delegate]::CreateDelegate([Func[string, string]], $ExecutionContext.SessionState.Path, $sessionPathMethod)
+    $one = [System.Linq.Enumerable]::Select([string[]]@($Path), $lookup)
+    $work = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[string]], $one, $firstMethod))
+    if (-not (Wait-UmSshTask $work 'session-path' $DeadlineMs)) { throw [System.TimeoutException]::new('session path lookup') }
+    return [string]$work.Result
+}
+function Confine-UmSshToDrive([string]$Candidate, [string]$DriveRoot) {
+    # A relative or root-relative candidate built from a PSDrive location. A PSDrive rooted below its volume
+    # (UmReview: = C:\x\tools) cannot be left with '..': Test-Path refused 'UmReview:\..\f' and '\..\f', so the
+    # string route must not reach C:\x\f (adversary r2 pass on 1920987d A1). Dot segments are folded by hand
+    # (no filesystem call); outside the drive's root it is '' (not a path). A drive rooted at its volume has
+    # nothing above it to refuse, so it is returned as built.
+    # Every pattern in this script is matched case-sensitively (-cmatch, explicit ASCII classes) and ends with \z,
+    # never $: a case-insensitive -match folds letters by the caller's culture (tr-TR: 'I' is not 'i'), and $ also
+    # matches before a final line feed (pass on f88cd18d A1, A3).
+    # Every string comparison on path text is ORDINAL ([string]::Equals with Ordinal, .Length, a char IndexOf, an Ordinal
+    # StartsWith), never -eq, -ceq or -contains: those compare linguistically with the invariant culture, which ignores
+    # code points such as U+00AD and U+200B, so a folder named only by one equalled '' and '..' + U+200D equalled '..'
+    # (fable key on fcc4a5c3 B1, B2).
+    if (-not $DriveRoot -or $DriveRoot -cmatch '^[A-Za-z]:[\\/]*\z' -or $DriveRoot -cmatch '^[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]*\z') { return $Candidate }
+    $rootSegs = @($DriveRoot -split '[\\/]+' | Where-Object { $_.Length -gt 0 })
+    $stack = [System.Collections.Generic.List[string]]::new()
+    foreach ($seg in ($Candidate -split '[\\/]+')) {
+        if ($seg.Length -eq 0 -or [string]::Equals($seg, '.', [System.StringComparison]::Ordinal)) { continue }
+        if ([string]::Equals($seg, '..', [System.StringComparison]::Ordinal)) {
+            if ($stack.Count -gt $rootSegs.Count) { $stack.RemoveAt($stack.Count - 1); continue }
+            return ''
+        }
+        $stack.Add($seg)
+    }
+    if ($stack.Count -lt $rootSegs.Count) { return '' }
+    for ($i = 0; $i -lt $rootSegs.Count; $i++) {
+        if (-not [string]::Equals($stack[$i], $rootSegs[$i], [System.StringComparison]::OrdinalIgnoreCase)) { return '' }
+    }
+    $lead = if ($Candidate -cmatch '^[\\/]{2}') { '\\' } else { '' }
+    return $lead + ($stack -join '\')
+}
+function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
+    # An absolute filesystem spelling, not yet normalized, or '' when it is not a filesystem path. Throws
+    # TimeoutException when a bounded session lookup ran out of time.
+    if ($Path -cmatch '^[\\/]{2}' -or $Path -cmatch '^[A-Za-z]:[\\/]') { return $Path }
+    # The current location only (its own drive, already in use; no other drive is looked up); '' when it is
+    # not a filesystem location.
+    $loc = $ExecutionContext.SessionState.Path.CurrentLocation
+    $here = if ([string]::Equals($loc.Provider.Name, 'FileSystem', [System.StringComparison]::Ordinal)) { [string]$loc.ProviderPath } else { '' }
+    if ($Path -cmatch '^[A-Za-z]:') {
+        # Drive-relative: the location's PowerShell path names its drive (C:\x -> C, Temp:\ -> Temp).
+        if ($here -and $loc.Path -cmatch '^([A-Za-z]):' -and [string]::Equals($Matches[1], $Path.Substring(0, 1), [System.StringComparison]::OrdinalIgnoreCase)) {
             return $here.TrimEnd('\', '/') + '\' + $Path.Substring(2)
         }
-        return $Path
+        # Another drive's own location: only the session knows it; asked on a bounded worker.
+        $viaSession = Invoke-UmSshSessionPath $Path $DeadlineMs
+        if ($viaSession -cmatch '^([\\/]{2}|[A-Za-z]:[\\/])') { return $viaSession }
+        return ''
     }
-    $provider = $null; $drive = $null
-    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
-    if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or -not $full) { return '' }
-    if ($full -match '^([\\/]{2}|[A-Za-z]:[\\/])') { return $full }
+    if ([string]::Equals($Path, '~', [System.StringComparison]::Ordinal) -or $Path -cmatch '^~[\\/]') {
+        # Home, as Test-Path expanded it: the Home of the location's provider (FileSystem only).
+        $homeDir = if ($here) { [string]$loc.Provider.Home } else { '' }
+        if (-not $homeDir -or $homeDir.StartsWith('~', [System.StringComparison]::Ordinal)) { return '' }
+        return Resolve-UmSshKeyPath ($homeDir.TrimEnd('\', '/') + '\' + $Path.Substring(1).TrimStart('\', '/')) $DeadlineMs
+    }
+    if ($Path -cnotmatch '::' -and $Path -cnotmatch '^[^\\/:]+:') {
+        # Relative (rel\id, .\id): anchored to the location. Root-relative (\id): anchored to the root of the
+        # location's own PSDrive (its Root property, a provider path), as Test-Path did.
+        if (-not $here) { return '' }
+        if ($Path -cmatch '^[\\/]') {
+            $locDrive = $loc.Drive
+            $root = if ($locDrive) { [string]$locDrive.Root } else { '' }
+            if ($root -cmatch '^([\\/]{2}|[A-Za-z]:[\\/])') { return Confine-UmSshToDrive ($root.TrimEnd('\', '/') + $Path) $root }
+            if ($here -cmatch '^([\\/]{2}[^\\/]+[\\/][^\\/]+|[A-Za-z]:)') { return $Matches[1] + $Path }
+            return ''
+        }
+        $locDrive2 = $loc.Drive
+        $locRoot = if ($locDrive2) { [string]$locDrive2.Root } else { '' }
+        return Confine-UmSshToDrive ($here.TrimEnd('\', '/') + '\' + $Path) $locRoot
+    }
+    # Provider-qualified ('FileSystem::x') and named-PSDrive ('Temp:\x') spellings: only the session knows what
+    # they mean, and its lookup can block on a stalled share, so it runs on the bounded worker too (adversary r2
+    # pass on 1920987d A2). No drive census is taken to learn the provider (R3P1A1): a 'FileSystem::' prefix says
+    # it by its text, and for a PSDrive name only a fully rooted answer (C:\x or \\srv\share\x) is a file path;
+    # a non-FileSystem provider's answer (Env: FOO, Cert: \CurrentUser\My, HKEY_...) is never rooted that way.
+    # A provider-qualified spelling of any other provider ('Environment::x', 'Registry::x') is not a path at all:
+    # the lookup would hand back its payload as if it were a file (pass on 443781c4 A1).
+    # The provider name is compared as PowerShell looks providers up (ordinal, ignoring case), never through a
+    # culture-folded -match: under tr-TR 'FILESYSTEM::' failed it (pass on f88cd18d A3).
+    $providerName = if ($Path -cmatch '^([^\\/:]+(?:\\[^\\/:]+)?)::') { $Matches[1] } else { '' }
+    $providerDirect = [string]::Equals($providerName, 'FileSystem', [System.StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($providerName, 'Microsoft.PowerShell.Core\FileSystem', [System.StringComparison]::OrdinalIgnoreCase)
+    if ($providerName -and -not $providerDirect) { return '' }
+    $full = Invoke-UmSshSessionPath $Path $DeadlineMs
+    if (-not $full) { return '' }
+    if (-not $providerDirect) {
+        # A non-FileSystem provider's path IS the item name it was given ('Env:C:\x' answers 'C:\x'; so do Variable:,
+        # Function: and Alias:), while a file system drive's answer always has the drive's root put in front. An
+        # answer equal to what follows the 'Name:' is therefore not a file path (pass on d6654262 A2).
+        $itemName = ($Path -creplace '^[^\\/:]+:', '').TrimStart('\', '/').Replace('/', '\')
+        if ([string]::Equals($full.TrimStart('\', '/').Replace('/', '\'), $itemName, [System.StringComparison]::OrdinalIgnoreCase)) { return '' }
+    }
+    if ($full -cmatch '^([\\/]{2}|[A-Za-z]:[\\/])') { return $full }
+    if (-not $providerDirect) { return '' }
     # 'FileSystem::C:rel\id' comes back drive-relative: anchor it like a bare C:rel\id (r4 pass on beeba7e6 A3).
-    if ($full -match '^[A-Za-z]:') { return Resolve-UmSshKeyPath $full }
+    if ($full -cmatch '^[A-Za-z]:') { return Resolve-UmSshKeyPath $full $DeadlineMs }
     # Provider-direct and relative ('FileSystem::rel\id', advisory A2): anchor it to the PowerShell location.
     $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-    if ($full -match '^[\\/]') {
-        if ($here -match '^([\\/]{2}[^\\/]+[\\/][^\\/]+|[A-Za-z]:)') { return $Matches[1] + $full }
+    if ($full -cmatch '^[\\/]') {
+        if ($here -cmatch '^([\\/]{2}[^\\/]+[\\/][^\\/]+|[A-Za-z]:)') { return $Matches[1] + $full }
         return ''
     }
     return $here.TrimEnd('\', '/') + '\' + $full
 }
-function Invoke-UmSshBounded([Type]$FuncType, [string]$Arg, [System.Reflection.MethodInfo]$Method) {
+# Test seam (UM-SSH-FLEET-KEY-FALLBACK-HARDEN-1): MLV_UM_SSH_TEST_STALL='<stage>=<ms>[,...]' makes the bounded
+# wait of that stage also wait for a <ms> delay, as a stalled share would. Stages: session-path, normalize,
+# exists, temp-path, temp-dir, receipt. Two more stall work itself rather than the wait: receipt-cold (the writer's
+# cold start) and receipt-open (the receipt file's open, on the worker). Unset, it changes nothing; no real share is
+# ever needed to test a stall. Only ASCII digits are read ([0-9], not \d, which also matches other scripts' digits: b0ceeff6 A4).
+$stallMs = @{}
+if ($env:MLV_UM_SSH_TEST_STALL) {
+    foreach ($pair in ($env:MLV_UM_SSH_TEST_STALL -split ',')) {
+        if ($pair -cmatch '^\s*([a-z-]+)=([0-9]{1,7})\s*\z') { $stallMs[$Matches[1]] = [int]$Matches[2] }
+    }
+}
+function Wait-UmSshTask([System.Threading.Tasks.Task]$Task, [string]$Stage, [long]$DeadlineMs = $budgetMs) {
+    # Waits for work already started on a worker thread until $DeadlineMs on the call's clock: $true when it
+    # finished in time, $false when the deadline came first. Throws when the work threw.
+    $check = $Task
+    if ($stallMs.ContainsKey($Stage)) {
+        $check = [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]]@($Task, [System.Threading.Tasks.Task]::Delay($stallMs[$Stage])))
+    }
+    # Work that failed is reported as its error only while there is time left: a fault seen at or after the deadline is
+    # the timeout (exit 124), never a not-found (exit 1) (adversary pass on 2cb846d9 A4).
+    try { $done = Wait-UmSshTaskFor $check $DeadlineMs $Stage }
+    catch { if (Test-UmSshExpired $DeadlineMs) { return $false }; throw }
+    if (-not $done -or (Test-UmSshExpired $DeadlineMs)) { return $false }
+    return $true
+}
+# The two places that block on the clock, as functions: the timing sweep (test_R8_B3) swaps them for a fake clock and
+# drives every bounded wait across its deadline with no real sleep (catalogue TB-01). The wait's grant is read from the
+# clock inside the very expression that blocks, so no step in between can make it stale (adversary pass on 2cb846d9 A1).
+function Wait-UmSshTaskFor([System.Threading.Tasks.Task]$Task, [long]$DeadlineMs, [string]$Stage) {
+    $Task.Wait([int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds)))
+}
+function Start-UmSshSeamDelay([int]$Ms) { [System.Threading.Thread]::Sleep($Ms) }
+function Invoke-UmSshBounded([Type]$FuncType, [string]$Arg, [System.Reflection.MethodInfo]$Method, [string]$Stage) {
     # Method(Arg) on a worker thread, bounded by what is left of -TimeoutSeconds: its result, or $null when
     # the bound ran out. Throws when Method throws.
-    $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $budgetMs - $clock.ElapsedMilliseconds))
-    $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate($FuncType, $Arg, $Method))
-    if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired)) { return $null }
-    return $check.Result
+    $work = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate($FuncType, $Arg, $Method))
+    if (-not (Wait-UmSshTask $work $Stage)) { return $null }
+    return $work.Result
 }
 function Test-UmSshKeyFile([string]$Path) {
     # The full path when it is an existing file, '' when it is not, $null when the bound ran out.
-    try { $raw = Resolve-UmSshKeyPath $Path } catch { return '' }
+    try { $raw = Resolve-UmSshKeyPath $Path } catch [System.TimeoutException] { return $null } catch { return '' }
     if (-not $raw) { return '' }
-    try { $full = Invoke-UmSshBounded ([Func[string]]) $raw $fullPathMethod } catch { return '' }
+    try { $full = Invoke-UmSshBounded ([Func[string]]) $raw $fullPathMethod 'normalize' } catch { return '' }
     if ($null -eq $full) { return $null }
-    $exists = Invoke-UmSshBounded ([Func[bool]]) $full $existsMethod
+    $exists = Invoke-UmSshBounded ([Func[bool]]) $full $existsMethod 'exists'
     if ($null -eq $exists) { return $null }
     if ($exists) { return $full }
     return ''
@@ -144,9 +277,25 @@ if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'after resolving the private key
 if ($ResolveKeyOnly) { Write-Output $key; exit 0 }
 # Computed only after the key is resolved: GetTempPath normalizes like GetFullPath (r3 pass on f04f839c A1
 # sibling), and String-joined, since Join-Path looks the drive up and can auto-mount it (r3 sibling of A1).
-$khDir = [System.IO.Path]::GetTempPath().TrimEnd('\', '/') + '\mlv-app-ultra-magnus-ssh'
-New-Item -ItemType Directory -Force -Path $khDir | Out-Null
-$kh   = Join-Path $khDir 'known_hosts'
+# Both the temp-path read and the folder creation run as bounded tasks under -TimeoutSeconds: a TEMP on a
+# stalled share ends the call with exit 124 instead of holding it (r4 pass on beeba7e6 A2, advisory A2).
+$tempPathMethod = [System.IO.Path].GetMethod('GetTempPath', [Type[]]@())
+$createDirMethod = [System.IO.Directory].GetMethod('CreateDirectory', [Type[]]@([string]))
+$tempWork = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[string]], $tempPathMethod))
+if (-not (Wait-UmSshTask $tempWork 'temp-path')) { Exit-UmSshEarlyTimeout 'reading the temp folder' }
+$khDir = $tempWork.Result.TrimEnd('\', '/') + '\mlv-app-ultra-magnus-ssh'
+try {
+    $dirWork = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[System.IO.DirectoryInfo]], $khDir, $createDirMethod))
+    $dirDone = Wait-UmSshTask $dirWork 'temp-dir'
+} catch {
+    # As New-Item -Force did: under a caller's -ErrorAction Stop the failure stops the call (adversary pass on 2cb846d9
+    # A5); otherwise report it and go on (ssh then warns that it cannot record the host key).
+    if ($ErrorActionPreference -eq [System.Management.Automation.ActionPreference]::Stop) { throw }
+    $dirDone = $true
+    [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: could not create $khDir ($($_.Exception.GetBaseException().Message))"))
+}
+if (-not $dirDone) { Exit-UmSshEarlyTimeout "creating $khDir" }
+$kh   = $khDir + '\known_hosts'
 
 $sshArgs = @(
     '-i', $key,
@@ -184,6 +333,204 @@ function Stop-UmSshTree([System.Diagnostics.Process]$Proc) {
     try { [void]$Proc.WaitForExit(5000) } catch { }
 }
 
+# The timeout receipt is written after the budget is spent, so it gets its own short deadline instead of
+# none: past $receiptGraceMs the call says so on stderr and exits 124 without the receipt. A stalled receipt
+# share can delay exit 124 by at most that (adversary r2 pass on 56023fc1 advisory A2; r3 A3, r4 advisory
+# A2). The path is resolved as the key is (~, relative, root-relative and drive-relative spellings as
+# Set-Content took them; another drive's location through the bounded session lookup, HARDEN-1 pass on
+# b0ceeff6 A2). The write is ONE delegate on a worker thread that opens, writes and closes the file itself, so
+# an open that returns after the grace still closes its own handle: no stream is left undisposed holding the
+# file in a long-lived host (b0ceeff6 A3). A runspace cannot do this: the host waits for it at exit, which held
+# exit 124 for the whole stall. See New-UmSshReceiptJob for how a late open is kept from replacing a newer receipt.
+$receiptGraceMs = 2000
+$receiptOpenMethod = [System.IO.File].GetMethod('Open', [Type[]]@([string], [System.IO.FileMode], [System.IO.FileAccess], [System.IO.FileShare]))
+$casMethod = [System.Threading.Interlocked].GetMethod('CompareExchange', [Type[]]@([int].MakeByRefType(), [int], [int]))
+function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelayMs) {
+    # The receipt write as two compiled delegates sharing one state cell (0 pending, 1 claimed by the writer, 2 abandoned):
+    #   Write   (worker): open with OpenOrCreate (an open truncates nothing), then CompareExchange(state, 1, 0); only
+    #                     when that claim wins: SetLength(0), write the bytes; always close. Returns the final state.
+    #   Abandon (caller, at the end of the grace): CompareExchange(state, 2, 0); returns what it found.
+    # Abandon answering 0 means the writer had not claimed, so it never truncates or writes, however late its open
+    # returns: an abandoned call can no longer replace the receipt of a later call in a long-lived host (adversary
+    # pass on 2cb846d9 A3). Answering 1 means the writer opened in time; it holds the file for writing (FileShare.Read)
+    # until it closes, so a later writer's open fails instead of being overwritten afterwards.
+    # Built with System.Linq.Expressions and compiled to IL: no script block runs on the worker thread, and nothing is
+    # compiled from source (Add-Type). The path is the file: URI's LocalPath, exactly the file WebClient's file: PUT
+    # opened before (FileWebRequest: new FileStream(uri.LocalPath, ...)), so the receipt's destination is unchanged.
+    # Seam: MLV_UM_SSH_TEST_STALL='receipt-open=<ms>' holds the open on the worker, as a stalled share would.
+    $X = [System.Linq.Expressions.Expression]
+    $state = $X::Field($X::Constant([System.Runtime.CompilerServices.StrongBox[int]]::new(0)), 'Value')
+    $fs = $X::Variable([System.IO.FileStream], 'fs')
+    $steps = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
+    if ($OpenDelayMs -gt 0) { $steps.Add($X::Call([System.Threading.Thread].GetMethod('Sleep', [Type[]]@([int])), [System.Linq.Expressions.Expression[]]@($X::Constant($OpenDelayMs)))) }
+    $steps.Add($X::Assign($fs, $X::Call($receiptOpenMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($LocalPath),
+        $X::Constant([System.IO.FileMode]::OpenOrCreate), $X::Constant([System.IO.FileAccess]::Write), $X::Constant([System.IO.FileShare]::Read)))))
+    $claim = $X::Equal($X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(1), $X::Constant(0))), $X::Constant(0))
+    $write = $X::Block([System.Linq.Expressions.Expression[]]@(
+        $X::Call($fs, [System.IO.Stream].GetMethod('SetLength', [Type[]]@([long])), [System.Linq.Expressions.Expression[]]@($X::Constant([long]0))),
+        $X::Call($fs, [System.IO.Stream].GetMethod('Write', [Type[]]@([byte[]], [int], [int])),
+            [System.Linq.Expressions.Expression[]]@($X::Constant($Bytes), $X::Constant(0), $X::Constant($Bytes.Length)))))
+    $steps.Add($X::TryFinally($X::IfThen($claim, $write), $X::Call($fs, [System.IO.Stream].GetMethod('Dispose', [Type[]]@()))))
+    $steps.Add($state)
+    $body = $X::Block([int], [System.Linq.Expressions.ParameterExpression[]]@($fs), $steps.ToArray())
+    $abandon = $X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(2), $X::Constant(0)))
+    return @{
+        Write   = $X::Lambda([Func[int]], $body, [System.Linq.Expressions.ParameterExpression[]]@()).Compile()
+        Abandon = $X::Lambda([Func[int]], $abandon, [System.Linq.Expressions.ParameterExpression[]]@()).Compile()
+    }
+}
+function ConvertTo-UmSshFileUri([string]$Full) {
+    # The file: URI of an absolute path with every segment escaped (EscapeDataString), so a literal '%41',
+    # '%2e%2e', '#' or space in a folder or file name stays literal and the URI names exactly that file
+    # ([Uri]$path unescaped '%41' to 'A' and '%2e%2e' to '..': pass on 5319e7aa A1).
+    # '\\?\' (backslashes) switches Win32 normalization OFF: '.', '..', a trailing dot or space, '/' and a device
+    # name such as NUL are literal there, but the plain spelling a file: URI needs would normalize them to some
+    # other file (adversary r2 pass on 1920987d A3). Such a path is refused, never rewritten.
+    # Win32 file names cannot hold U+0000-U+001F, so a path with one names no file: it is refused before any pattern
+    # runs, never trimmed ('\\?\C:\x\r.json' + LF lost its LF and named r.json: pass on f88cd18d A1; U+0000 too,
+    # key hardening on fcc4a5c3).
+    if ($Full -cmatch '[\u0000-\u001F]') { throw [System.ArgumentException]::new('a path with a control character has no file: URI form') }
+    # Segments are compared ORDINALLY (see Confine-UmSshToDrive): only a segment that is exactly '', '.' or '..' is a dot
+    # segment; one made of ignorable code points, or '..' + U+200D, is an ordinary name (fable key on fcc4a5c3 B1).
+    $ord = [System.StringComparison]::Ordinal
+    # COM1-9 and LPT1-9, with the superscript digits 1-3 (U+00B9, U+00B2, U+00B3) Windows also reserves; the
+    # script stays ASCII, so those are built from their code points (pass on 443781c4 A2).
+    $sup = [string][char]0xB9 + [char]0xB2 + [char]0xB3
+    # Reserved are COM1-9 and LPT1-9 only (COM0 and LPT0 are ordinary names: pass on d6654262 A3). Win32 drops the
+    # spaces between the name and the dot or stream colon, so 'NUL .txt' and 'COM1 :s' are the device too (A4).
+    # Matched case-insensitively with the invariant culture: under tr-TR a culture-folded match missed 'conin$'
+    # (pass on f88cd18d A3).
+    $deviceRx = [regex]::new('^(?:CON|PRN|AUX|NUL|COM[1-9' + $sup + ']|LPT[1-9' + $sup + ']|CONIN\$|CONOUT\$) *(?:[.:]|\z)',
+        [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+    # Any path that starts with the exact '\\?\' prefix is literal, whatever follows: '/' is an ordinary character
+    # there, so '\\?\C:/x/../r.json' names no ordinary file and is refused, never folded (pass on f88cd18d A2). Only
+    # 'X:\' and 'UNC\' roots have a plain spelling; any other root (Volume{guid}, GLOBALROOT) has none.
+    if ($Full.StartsWith('\\?\', $ord)) {
+        # A char search is ordinal; IndexOf('/') with a string is a CurrentCulture search that misses a '/' a
+        # combining or joining character follows ('/' + U+0301: fable key on fcc4a5c3 B2).
+        if ($Full.IndexOf([char]47, 4) -ge 0) { throw [System.ArgumentException]::new('an extended path with a forward slash has no file: URI form') }
+        if ($Full -cnotmatch '^\\\\\?\\(?:[Uu][Nn][Cc]\\|[A-Za-z]:\\)') { throw [System.ArgumentException]::new('a device path has no file: URI form') }
+        $parts = @($Full.Substring(4) -split '\\' | Select-Object -Skip 1)   # drops 'UNC' or 'C:'
+        # The server and share of '\\?\UNC\srv\share' are the root, not file names: the plain spelling keeps a device
+        # name or a trailing dot there as it is ('\\AUX\share', '\\srv.example.com.\share'), so only '', '.' and '..',
+        # which the file: URI would fold away, are refused in them (pass on 48eb2228 A2).
+        $rootCount = if ($Full -cmatch '^\\\\\?\\[Uu][Nn][Cc]\\') { 2 } else { 0 }
+        if ($parts.Count -lt $rootCount) { throw [System.ArgumentException]::new('an extended UNC path with no share has no file: URI form') }
+        for ($i = 0; $i -lt $parts.Count; $i++) {
+            $s = $parts[$i]
+            if ($s.Length -eq 0 -or [string]::Equals($s, '.', $ord) -or [string]::Equals($s, '..', $ord) -or
+                ($i -ge $rootCount -and ($s -cmatch '[. ]\z' -or $deviceRx.IsMatch($s)))) {
+                throw [System.ArgumentException]::new('an extended path with literal dot, space or device-name segments has no file: URI form')
+            }
+        }
+    }
+    # A '\\.\' (or '//?/', '//./') device path is normalized by Win32, but its root is only '\\.\': a '..' that climbs
+    # out of its drive or share names no file, so it is refused, never folded onto another share (pass on 48eb2228 A1).
+    $device = $Full -cmatch '^[\\/]{2}[?.][\\/]'
+    $p = $Full.Replace('\', '/')
+    # The Win32 extended and device prefixes ('\\?\' and '\\.\') name a drive ('\\?\C:\x') or a share
+    # ('\\?\UNC\srv\share\x') and are not a UNC host called '?': strip them to the plain spelling first
+    # (HARDEN-1 pass on 7855d436 A1). A device path with no drive or share (Volume{guid}, GLOBALROOT) has no
+    # file: form and is refused by the caller, never written to '/'.
+    if ($p -cmatch '^//[?.]/') {
+        $ext = $p.Substring(4)
+        if ($ext -cmatch '^[Uu][Nn][Cc]/') { $p = '//' + $ext.Substring(4) }
+        elseif ($ext -cmatch '^[A-Za-z]:/') { $p = $ext }
+        else { throw [System.ArgumentException]::new('a device path has no file: URI form') }
+    }
+    # Win32's root is the drive ('C:\') or the server and share ('\\srv\share\'): '.', '..' and empty segments are
+    # folded here, below that root and never above it, before the URI exists. The URI folds '..' itself with the
+    # server as its only root, so '\\localhost\C$\..\Windows\r.json' would lose the share 'C$' and name
+    # '\\localhost\Windows\r.json' (pass on 48eb2228 A1).
+    if ($p.StartsWith('//', $ord)) {
+        $segs = @($p.Substring(2).Split('/'))
+        if ($segs.Count -lt 2 -or $segs[0].Length -eq 0 -or [string]::Equals($segs[0], '.', $ord) -or [string]::Equals($segs[0], '..', $ord) -or
+            $segs[1].Length -eq 0 -or [string]::Equals($segs[1], '.', $ord) -or [string]::Equals($segs[1], '..', $ord)) {
+            throw [System.ArgumentException]::new('not a UNC file path')
+        }
+        # The server goes into the URI's host unescaped, so only a plain host name (ASCII letters, digits, '.', '-', '_')
+        # is taken; any other ('\\' + U+0301 + 'srv', which an ordinal '//' test now sees as UNC) is refused, not guessed.
+        if ($segs[0] -cnotmatch '^[A-Za-z0-9._-]+\z') { throw [System.ArgumentException]::new('a UNC server name that is not a plain host name has no file: URI form') }
+        # Win32 keeps a share's trailing dot or space ('\\srv\share.'), but the .NET Framework URI (Windows PowerShell
+        # 5.1) strips it and names the share 'share': such a share has no file: form that holds on both engines.
+        if ($segs[1] -cmatch '[. ]\z') { throw [System.ArgumentException]::new('a share name ending in a dot or space has no file: URI form') }
+        $prefix = 'file://' + $segs[0]; $rootSegs = @($segs[1]); $below = @($segs | Select-Object -Skip 2)
+    } elseif ($p -cmatch '^[A-Za-z]:/') {
+        $prefix = 'file:///' + $p.Substring(0, 2); $rootSegs = @(); $below = @($p.Substring(3).Split('/'))
+    } else { throw [System.ArgumentException]::new('not an absolute file path') }
+    $kept = [System.Collections.Generic.List[string]]::new()
+    foreach ($s in $below) {
+        if ($s.Length -eq 0 -or [string]::Equals($s, '.', $ord)) { continue }
+        if ([string]::Equals($s, '..', $ord)) {
+            if ($kept.Count -gt 0) { $kept.RemoveAt($kept.Count - 1) }
+            elseif ($device) { throw [System.ArgumentException]::new('a device path whose .. leaves its drive or share has no file: URI form') }
+            continue
+        }
+        # Win32 never maps a device name inside a '\\.\' path ('\\.\C:\x\NUL' is a FILE called NUL), but the plain
+        # spelling the URI needs is the NUL device, so the receipt would be lost silently: refused (key hardening on
+        # fcc4a5c3, card UM-SSH-RECEIPT-DEVICE-PREFIX-DEVICE-NAME-1).
+        if ($device -and $deviceRx.IsMatch($s)) { throw [System.ArgumentException]::new('a device path with a device-name segment has no file: URI form') }
+        $kept.Add($s)
+    }
+    return $prefix + '/' + ((@($rootSegs) + @($kept) | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+}
+# The receipt writer's one-time cold-start cost (assembly loads and first use of the expression compiler and the URI
+# builder) must not be charged to the post-budget grace: on a loaded host it can take
+# longer than the grace and the receipt was then never written (r4: hosted CI heavy 9/23). It is paid inside the
+# bound, just before ssh starts (never in the grace), so the grace times only the file I/O a stalled share would delay. The writer's delegates are
+# compiled and never run. Seam: MLV_UM_SSH_TEST_STALL='receipt-cold=<ms>' stands in for a slow cold start.
+$receiptWarm = $false
+function Initialize-UmSshReceiptWriter([long]$DeadlineMs = $budgetMs) {
+    # Runs before ssh is started (so the bound still covers it and no ssh runs unsupervised) and, as a no-op
+    # fallback, at the start of the receipt write. The seam's delay never outlasts $DeadlineMs (pass on d6654262 A1).
+    if ($script:receiptWarm) { return }
+    $script:receiptWarm = $true
+    if ($stallMs.ContainsKey('receipt-cold')) {
+        $leftMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds))
+        Start-UmSshSeamDelay ([Math]::Min($stallMs['receipt-cold'], $leftMs))
+    }
+    # No warming starts once the deadline is reached: the caller's next step is the timeout (adversary pass on
+    # 2cb846d9 A2). Warming that starts in time is a few in-process calls and is not interruptible; the caller re-reads
+    # the clock right after it.
+    if (Test-UmSshExpired $DeadlineMs) { return }
+    try {
+        [void](ConvertTo-UmSshFileUri 'C:\um-ssh-warm\receipt.json')
+        [void](Format-UmSshOneLine 'warm')
+        # Builds and compiles the writer's two delegates (the expression compiler's first use) and never runs them: no I/O.
+        [void](New-UmSshReceiptJob ([System.Uri]::new('file:///C:/um-ssh-warm/receipt.json').LocalPath) ([System.Text.Encoding]::ASCII.GetBytes('warm')) 0)
+    } catch { }   # warming is best effort: the real write below still reports its own failure
+}
+function Write-UmSshReceipt([string]$Path, [string]$Text) {
+    $deadline = $clock.ElapsedMilliseconds + $receiptGraceMs
+    Initialize-UmSshReceiptWriter $deadline   # normally a no-op: the main flow warmed it before ssh started
+    # Said as what is known: the write was not CONFIRMED in time (adversary pass on 2cb846d9 A3). Before the write starts
+    # nothing is pending; once it has, the abandon says whether it can still land (see New-UmSshReceiptJob).
+    $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without waiting for it"
+    try { $full = Resolve-UmSshKeyPath $Path $deadline }
+    catch [System.TimeoutException] { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
+    catch { $full = '' }
+    if (-not $full) { [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: not a filesystem path (path=$Path)")); return }
+    # A path with no file: form is said so on stderr, never dropped silently (the exit stays 124).
+    try { $uri = ConvertTo-UmSshFileUri $full }
+    catch { [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: no file: form for this path (path=$Path)")); return }
+    try {
+        $openDelayMs = if ($stallMs.ContainsKey('receipt-open')) { $stallMs['receipt-open'] } else { 0 }
+        # ASCII, as Set-Content -Encoding ascii (and WebClient with an ASCII encoding) wrote it.
+        $job = New-UmSshReceiptJob ([System.Uri]::new($uri, [System.UriKind]::Absolute).LocalPath) ([System.Text.Encoding]::ASCII.GetBytes($Text)) $openDelayMs
+        $write = [System.Threading.Tasks.Task]::Run($job.Write)
+        if (-not (Wait-UmSshTask $write 'receipt' $deadline)) {
+            $found = $job.Abandon.Invoke()
+            $tail = if ($found -eq 0) { ' (abandoned before it opened the file: this call will never write it)' }
+                    else { ' (it had already opened the file, so a late write may still land; it holds the file until it closes, so it cannot replace a newer receipt)' }
+            [Console]::Error.WriteLine((Format-UmSshOneLine ($stalled + $tail))); return
+        }
+    } catch {
+        # A failed receipt write never changes the exit code, as before, but it is said on stderr: a missing
+        # receipt must be explainable (a throw, not only a stall).
+        [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: $($_.Exception.GetBaseException().Message) (path=$Path)"))
+    }
+}
+
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $SshPath
 $psi.Arguments = (($sshArgs | ForEach-Object { ConvertTo-UmSshArg ([string]$_) }) -join ' ')
@@ -195,6 +542,7 @@ $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
+Initialize-UmSshReceiptWriter   # the receipt writer's cold start is paid here, inside the bound and before ssh, not in the post-budget grace
 if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'before starting ssh' }
 $proc = [System.Diagnostics.Process]::Start($psi)
 $proc.StandardInput.Close()   # MUT:stdin-close
@@ -228,7 +576,7 @@ if ($timedOut) {
     $reason = "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached ($phase); ssh process tree killed (host=$HostName pid=$($proc.Id))"
     Stop-UmSshTree $proc
     [Console]::Error.WriteLine($reason)
-    if (-not $ReceiptPath) { $ReceiptPath = Join-Path $khDir 'um-ssh-last-timeout.json' }
+    if (-not $ReceiptPath) { $ReceiptPath = $khDir + '\um-ssh-last-timeout.json' }
     $receipt = [ordered]@{
         outcome        = 'timeout'
         reason         = $reason
@@ -237,7 +585,7 @@ if ($timedOut) {
         pid            = $proc.Id
         atUtc          = [DateTime]::UtcNow.ToString('o')
     }
-    try { ($receipt | ConvertTo-Json) | Set-Content -Path $ReceiptPath -Encoding ascii } catch { }
+    Write-UmSshReceipt $ReceiptPath (($receipt | ConvertTo-Json) + "`r`n")
     exit 124
 }
 $proc.WaitForExit()
