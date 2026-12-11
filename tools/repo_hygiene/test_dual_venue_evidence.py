@@ -366,6 +366,17 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r1: the Ultra-Magnus (8P+16E, 32 logical) hybrid P-core measurement, cpu only, Look Assist ON (cinematic) on every arm, keyed to
+# the leg each one copies. Four paced owner-shape look arms (worker cap 16 or 8, unpinned or pinned to the P-core logical CPUs 0x0FFFF) of the fullscreen s1 display
+# cell, and an unpaced headroom pair (cap 16, unpinned or P-core) of the B1 partition leg at fullscreen. Every arm runs the core-partition helper on two E-cores
+# (0xC0000). HybridPCoreLegSpecTests pins the shape.
+HYBRID_UM_LEGS = {**{f"legs/m16-1243-hybrid-um-{arm}-fullscreen-s1.json": "legs/m16-1243-display-fullscreen-s1.json"
+                     for arm in ("t16-unpinned", "t16-pcore", "t8-pcore", "t8-unpinned")},
+                  **{f"legs/m16-1243-hybrid-um-{arm}-unpaced-fullscreen-s1.json": "legs/m16-1243-partition-b1-pcore-unpaced-windowed-s1.json"
+                     for arm in ("t16-unpinned", "t16-pcore")}}
+HYBRID_UM_PACED_LEGS = tuple(rel for rel in HYBRID_UM_LEGS if "-unpaced-" not in rel)
+HYBRID_UM_UNPACED_LEGS = tuple(rel for rel in HYBRID_UM_LEGS if "-unpaced-" in rel)
+SHIPPED_LEGS = (*SHIPPED_LEGS, *HYBRID_UM_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9416,7 +9427,7 @@ class LegSpecSchemaTests(unittest.TestCase):
         TEARING flag). Every headroom leg says so in presentTearingExpectedReason; no other leg carries it, and the schema refuses it on any leg
         that is not unpaced at swap interval 0, so the exemption can never reach a paced or vsync leg."""
         tearing = (*HEADROOM_LEGS, *PARTITION_LEGS, *AGXOFF_UNPACED_LEGS, *AGXOFF_REMEASURE_LEGS, *UTIL_SAMPLE_LEGS, *UTIL_FULLSCREEN_STAGE_LEGS, *HEADROOM_UTIL_1457_LEGS, *DRIFT_LEGS,
-                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS)
+                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS, *HYBRID_UM_UNPACED_LEGS)
         for rel in tearing:
             spec = json.loads((DV / rel).read_text(encoding="utf-8"))
             self.jsonschema.validate(spec, self.schema)
@@ -9653,6 +9664,12 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["legId"], path.stem, path.name)
                 self.assertEqual(spec["legType"], "speed", path.name)
                 self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
+            elif spec["card"] == "PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1":   # the Ultra-Magnus hybrid P-core arms (cinematic, cpu only), named by cap and pinning
+                self.assertIn("legs/" + path.name, HYBRID_UM_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertRegex(spec["legId"], r"^m16-1243-hybrid-um-(t16|t8)-(unpinned|pcore)(-unpaced)?-fullscreen-s1$", path.name)
+                self.assertEqual(spec["backends"], ["cpu"], path.name)
+                self.assertEqual("unpaced" in spec["generatorArgs"], "-unpaced-" in spec["legId"], path.name)
             else:   # the scale-4 flavored look leg, or its scale-2 twin (LOOK-ASSIST-CINEMATIC-BENCH-PAIR-1), or that twin's AgX-off copy (LOOK-ASSIST-FILM-FLAVOR-2 r2)
                 self.assertIn(spec["legId"], (f"m16-1243-look-{flavor}", f"m16-1243-look-scale2-{flavor}", f"m16-1243-look-scale2-{flavor}-agxoff"), path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
@@ -9938,6 +9955,9 @@ NO_PACE_TWIN_BY_DESIGN = {
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
+    # PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r1: the four paced owner-shape arms of the Ultra-Magnus hybrid P-core measurement.
+    **{rel[len("legs/"):-len(".json")]: "hybrid P-core worker-cap / affinity A/B arm on Ultra-Magnus: its figures compare it with the other arms on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
+       for rel in HYBRID_UM_PACED_LEGS},
 }
 
 
@@ -10009,6 +10029,176 @@ class LookLegPaceTwinCoverageTests(unittest.TestCase):
         for leg_id in (*(rel[len("legs/"):-len(".json")] for rel in (*DISPLAY_MATRIX_LEGS, *CPU_REDUCED_LEGS, *PTRACE_LEGS, *IDENTITY_LEGS, *MISSDUMP_LEGS)),
                        "m16-1243-look-cinematic", "m16-1243-look-scale2-cinematic"):
             self.assertIsNotNone(find_capture_free_pace_twin(self.looks[leg_id], self.specs), leg_id)
+
+
+class HybridPCoreLegSpecTests(unittest.TestCase):
+    """PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1 r1: each Ultra-Magnus hybrid arm is the leg it copies except legId, card, backends ["cpu"], the named generatorArgs
+    (and, for the unpaced pair, fullscreen), and a cpu-only criteria list that gates Look Assist ON at the cinematic flavor (D4b), the
+    fail-closed core topology check, and the affinity the app ran under: the applied bench affinity on a P-core arm, every logical CPU on an unpinned arm."""
+    CARD = "PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1"
+    HELPER = "0xC0000"   # logical CPUs 18 and 19: E-cores on an 8P+16E part whose P-core logical CPUs come first (0..15)
+    PCORE = "0xFFFF"     # logical CPUs 0..15: the eight P-cores with HT
+    ALL = "0xFFFFFFFF"   # all 32 logical CPUs, as the job formats the app's observed mask (Format-CorePartitionMask)
+    # r2 (adversary 3de0b9ef A3/A4): the job's helperAffinityApplied and the classified topology, as Format-CorePartitionMask prints them
+    TOPOLOGY_GATES = [{"metric": "helperAffinityApplied", "op": "eq", "value": True},
+                      {"metric": "corePartitionPMask", "op": "eq", "value": "0x0FFFF"},
+                      {"metric": "corePartitionEMask", "op": "eq", "value": "0xFFFF0000"},
+                      {"metric": "corePartitionLogicalCpus", "op": "eq", "value": 32},
+                      # r8 (adversary e383b5db A4): eight physical P cores (two threads each), never sixteen single-thread ones with the same masks
+                      {"metric": "corePartitionPCores", "op": "eq", "value": 8},
+                      # r8 pass c30eed86 A4: and sixteen physical E cores, so the helper's E CPUs 18 and 19 are two cores
+                      {"metric": "corePartitionECores", "op": "eq", "value": 16}]
+
+    def setUp(self) -> None:
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("jsonschema is required")
+        self.jsonschema = jsonschema
+        self.schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
+
+    def expected(self, rel: str, source: dict) -> dict:
+        arm = rel[len("legs/m16-1243-hybrid-um-"):].split("-")
+        threads, pinned = int(arm[0][1:]), arm[1] == "pcore"
+        args = dict(source["generatorArgs"])
+        args.pop("benchAffinityMask", None)   # the unpaced pair keeps the source's presentTrace true (adversary A3: false would inherit an ambient value)
+        args.update({"playbackMaxThreads": threads, "corePartitionTelemetry": True, "corePartitionHelperMask": self.HELPER})
+        if pinned:
+            args["benchAffinityMask"] = self.PCORE
+        gates = [{"metric": "lookAssistForced", "op": "eq", "value": True}, {"metric": "lookFlavorReported", "op": "eq", "value": "cinematic"},
+                 {"metric": "corePartitionTopologyOk", "op": "eq", "value": True}]
+        # pinned: the job sets the bench mask and proves it (first == last == bench); unpinned: the app's observed mask must be every CPU (adversary A1)
+        gates.append({"metric": "benchAffinityApplied", "op": "eq", "value": True} if pinned else {"metric": "appAffinityObserved", "op": "eq", "value": self.ALL})
+        # r2 (adversary 3de0b9ef A3, A4): the helper stayed on its requested E CPUs at every poll, and the host is the documented 8P+16E / 32-CPU topology
+        gates.extend(self.TOPOLOGY_GATES)
+        return dict(source, legId=rel[len("legs/"):-len(".json")], card=self.CARD, backends=["cpu"], displayMode="fullscreen", generatorArgs=args,
+                    criteria={"acceptance": {"cpu": gates}, "supplementary": {"cpu": gates}})
+
+    def test_each_arm_is_its_source_plus_only_the_hybrid_keys(self) -> None:
+        self.assertEqual(len(HYBRID_UM_PACED_LEGS), 4)
+        self.assertEqual(len(HYBRID_UM_UNPACED_LEGS), 2)
+        for rel, source_rel in HYBRID_UM_LEGS.items():
+            with self.subTest(leg=rel):
+                spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+                source = json.loads((DV / source_rel).read_text(encoding="utf-8"))
+                self.jsonschema.validate(spec, self.schema)
+                self.assertEqual(spec, self.expected(rel, source))
+                self.assertEqual(list(spec), list(source), "the source's keys in the source's order")
+
+    def test_an_unpinned_arm_fails_when_the_app_inherits_a_p_core_only_mask(self) -> None:
+        """Adversary A1 on 4e51cf45: with no bench mask the job sets no affinity, so an unpinned arm whose app inherits a restricted mask (a venue agent at
+        ProcessorAffinity 0xFFFF, say) ran P-core only and is no unrestricted control. Each unpinned arm must gate the app's observed mask on all 32 CPUs."""
+        def passes(criteria: list, summary: dict) -> bool:
+            return all(c["op"] == "eq" and summary.get(c["metric"]) == c["value"] for c in criteria)
+        # r3: a good run also carries the r2 topology scalars every arm now gates (adversary 3de0b9ef A3/A4)
+        good = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL,
+                **{g["metric"]: g["value"] for g in self.TOPOLOGY_GATES}}
+        unpinned =[rel for rel in HYBRID_UM_LEGS if "-unpinned-" in rel]
+        self.assertEqual(len(unpinned), 3)
+        for rel in unpinned:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            for role in ("acceptance", "supplementary"):
+                with self.subTest(leg=rel, role=role):
+                    criteria = spec["criteria"][role]["cpu"]
+                    self.assertTrue(passes(criteria, good))
+                    for inherited in ("0x0FFFF", "0xFFFF0000", f"{self.ALL}/0x0FFFF"):   # P-core only, E-core only, narrowed mid-run (first/last)
+                        self.assertFalse(passes(criteria, dict(good, appAffinityObserved=inherited)), inherited)
+
+    def test_every_arm_fails_alike_on_a_drifted_helper_or_another_topology(self) -> None:
+        """Adversary 3de0b9ef A3/A4: a helper that left its E CPUs, or a host with a cluster offline (28 CPUs: E 0x0FFF0000), must fail EVERY arm, pinned
+        and unpinned alike, so the comparison is never one-sided. A1: a mask that varied mid-run reads first/varied(..)/last and fails the unpinned gate."""
+        def passes(criteria: list, summary: dict) -> bool:
+            return all(c["op"] == "eq" and summary.get(c["metric"]) == c["value"] for c in criteria)
+        base = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL,
+                "benchAffinityApplied": True, "helperAffinityApplied": True, "corePartitionPMask": "0x0FFFF", "corePartitionEMask": "0xFFFF0000",
+                "corePartitionLogicalCpus": 32, "corePartitionPCores": 8, "corePartitionECores": 16}
+        bad = {"helper drifted": {"helperAffinityApplied": False}, "helper unread": {"helperAffinityApplied": None},
+               "16 single-thread P cores": {"corePartitionPCores": 16}, "P cores unread": {"corePartitionPCores": None},
+               "8 two-thread E cores": {"corePartitionECores": 8}, "E cores unread": {"corePartitionECores": None},
+               "E cluster offline": {"corePartitionEMask": "0xFFF0000", "corePartitionLogicalCpus": 28},
+               "count only": {"corePartitionLogicalCpus": 28}, "P differs": {"corePartitionPMask": "0x000FF"}, "topology unread": {"corePartitionPMask": None}}
+        self.assertEqual(len(HYBRID_UM_LEGS), 6)
+        for rel in HYBRID_UM_LEGS:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            for role in ("acceptance", "supplementary"):
+                criteria = spec["criteria"][role]["cpu"]
+                with self.subTest(leg=rel, role=role):
+                    self.assertTrue(passes(criteria, base))
+                    for name, change in bad.items():
+                        self.assertFalse(passes(criteria, dict(base, **change)), name)
+                    if "-unpinned-" in rel:
+                        self.assertFalse(passes(criteria, dict(base, appAffinityObserved=f"{self.ALL}/varied(0x0FFFF..{self.ALL})/{self.ALL}")), "varied")
+
+    def test_r8_a_numeric_gate_needs_a_json_number_in_the_runners_own_evaluator(self) -> None:
+        """Adversary e383b5db A5: Test-DvCriteria's `eq 32` passed an actual true or "32" (PowerShell coerces the right side to the left's type), so a
+        summary that did not report the count 32 met the topology gate. A numeric criterion is met only by a JSON number (an integer or a float, never a
+        boolean or a string), in eq and ne alike; every caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares the evaluator."""
+        if PWSH is None:
+            self.skipTest("pwsh is required")
+        spec = json.loads((DV / next(iter(HYBRID_UM_LEGS))).read_text(encoding="utf-8"))
+        good = {"lookAssistForced": True, "lookFlavorReported": "cinematic", "corePartitionTopologyOk": True, "appAffinityObserved": self.ALL,
+                "benchAffinityApplied": True, **{g["metric"]: g["value"] for g in self.TOPOLOGY_GATES}}
+        cases = [("hybrid", spec["criteria"]["acceptance"]["cpu"], good, True)]
+        for bad in (True, "32", "0x20", False, [32]):
+            cases.append((f"logical {bad!r}", spec["criteria"]["acceptance"]["cpu"], dict(good, corePartitionLogicalCpus=bad), False))
+        cases.append(("logical 32.0", spec["criteria"]["acceptance"]["cpu"], dict(good, corePartitionLogicalCpus=32.0), True))
+        cases.append(("pcores '8'", spec["criteria"]["acceptance"]["cpu"], dict(good, corePartitionPCores="8"), False))
+        for want, actual, expected in ((0, 0, True), (0, 0.0, True), (0, False, False), (0, "0", False), (1, True, False), (3, 3, True), (2.5, 2.5, True)):
+            cases.append((f"eq {want!r} vs {actual!r}", [{"metric": "m", "op": "eq", "value": want}], {"m": actual}, expected))
+        for want, actual, expected in ((0, 3, True), (0, "3", False), (0, True, False), (1, 0, True)):
+            cases.append((f"ne {want!r} vs {actual!r}", [{"metric": "m", "op": "ne", "value": want}], {"m": actual}, expected))
+        cases.append(("string eq", [{"metric": "m", "op": "eq", "value": "cinematic"}], {"m": "cinematic"}, True))
+        # r8 pass c30eed86 A5: a string value is met only by a string (`$true -eq '0x0FFFF'` is true); the hybrid mask gates on an unpinned arm too
+        unpinned = json.loads((DV / next(rel for rel in HYBRID_UM_LEGS if "-unpinned-" in rel)).read_text(encoding="utf-8"))
+        ugood = {k: v for k, v in good.items() if k != "benchAffinityApplied"}
+        cases.append(("unpinned good", unpinned["criteria"]["acceptance"]["cpu"], ugood, True))
+        for metric in ("appAffinityObserved", "corePartitionPMask", "corePartitionEMask"):
+            cases.append((f"unpinned {metric} true", unpinned["criteria"]["acceptance"]["cpu"], dict(ugood, **{metric: True}), False))
+        cases.append(("pinned PMask true", spec["criteria"]["acceptance"]["cpu"], dict(good, corePartitionPMask=True), False))
+        for want, actual, expected in (("5", 5, False), ("x", True, False), ("x", "x", True), ("x", ["x"], False)):
+            cases.append((f"eq {want!r} vs {actual!r}", [{"metric": "m", "op": "eq", "value": want}], {"m": actual}, expected))
+        cases.append(("ne 'x' vs true", [{"metric": "m", "op": "ne", "value": "x"}], {"m": True}, False))
+        cases.append(("ne 'x' vs 'y'", [{"metric": "m", "op": "ne", "value": "x"}], {"m": "y"}, True))
+        # r8 pass 4e6e6d32 A3: PowerShell's culture comparison ignores a soft hyphen or a zero-width space, so a malformed mask met the gate; the string
+        # comparison is ordinal (case still ignored, as before)
+        for metric, bad in (("appAffinityObserved", "0xFFFF­FFFF"), ("corePartitionPMask", "0x0F­FFF"), ("corePartitionEMask", "0xFFFF​0000")):
+            cases.append((f"unpinned {metric} invisible char", unpinned["criteria"]["acceptance"]["cpu"], dict(ugood, **{metric: bad}), False))
+        cases.append(("eq case-insensitive", [{"metric": "m", "op": "eq", "value": "0x0FFFF"}], {"m": "0x0ffff"}, True))
+        cases.append(("ne invisible char", [{"metric": "m", "op": "ne", "value": "ab"}], {"m": "a­b"}, True))
+        script = ("Import-Module '" + str(DV / "DualVenueRunner.psm1") + "' -Force\n"
+                  "$out = foreach ($c in ($env:DVE_CASES | ConvertFrom-Json)) { [bool](Test-DvCriteria -Criteria $c.criteria -Metrics $c.metrics).pass }\n"
+                  "ConvertTo-Json -Compress -InputObject @($out)\n")
+        env = dict(os.environ, DVE_CASES=json.dumps([{"criteria": c, "metrics": m} for _, c, m, _ in cases]))
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                              capture_output=True, text=True, timeout=300, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        for (name, _c, _m, expected), passed in zip(cases, got, strict=True):
+            with self.subTest(case=name):
+                self.assertIs(passed, expected)
+
+    def test_each_unpaced_arm_declares_the_present_trace_it_runs_with(self) -> None:
+        """Adversary A3 on ad755435: presentTrace false sets nothing (the generator only ever sets MLVAPP_PLAYBACK_PRESENT_TRACE=1), so an ambient value in the
+        venue agent's environment would trace a run whose metadata says untraced. The only declaration the job enforces is true, so both unpaced arms carry it
+        and differ only in the bench mask."""
+        args = {}
+        for rel in HYBRID_UM_UNPACED_LEGS:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            self.assertIs(spec["generatorArgs"].get("presentTrace"), True, rel)
+            args[rel] = {k: v for k, v in spec["generatorArgs"].items() if k != "benchAffinityMask"}
+        self.assertEqual(len(set(json.dumps(a, sort_keys=True) for a in args.values())), 1, "the unpaced pair differs only in benchAffinityMask")
+
+    def test_the_bench_and_helper_masks_share_no_cpu_and_look_assist_is_on_everywhere(self) -> None:
+        self.assertEqual(int(self.PCORE, 16) & int(self.HELPER, 16), 0)
+        for rel in HYBRID_UM_LEGS:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            self.assertNotIn("disableLookAssist", spec["generatorArgs"], rel)
+            if spec["legType"] == "look":
+                self.assertEqual(spec["look"]["lookFlavor"], "cinematic", rel)
+                self.assertNotIn("unpaced", spec["generatorArgs"], rel)
+            else:
+                self.assertEqual((spec["generatorArgs"]["forceLookAssist"], spec["generatorArgs"]["lookFlavor"]), (True, "cinematic"), rel)
+                self.assertIs(spec["generatorArgs"]["unpaced"], True, rel)
 
 
 @requires_windows_pwsh
