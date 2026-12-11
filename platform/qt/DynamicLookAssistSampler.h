@@ -277,7 +277,7 @@ private:
 
         setMlvProcessing( privateMlv, privateProc );
         disableMlvCaching( privateMlv );
-        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
+        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 4, 4 );
         setMlvCpuCores( privateMlv, samplerCores );
 
         ReceiptSettings receiptCopy = task.job.receipt;
@@ -312,7 +312,7 @@ private:
                     Qt::QueuedConnection );
             };
             lookassist::LookAssistKeyframeCurve curve;
-            const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
+            const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 8, 2 );
             std::vector<mlvObject_t *> extraMlvObjects;
             for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
             {

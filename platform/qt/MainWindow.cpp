@@ -20726,12 +20726,14 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     if( m_lookAssistResumeSuppressDepth > 0 )
     {
         m_lastLookAssistFrameReadyAborted = true;
+        clearLookAssistProgress();
         recordSuppressedLookAssistResume( receipt, m_lookAssistManualEditSerial );
         return;
     }
     if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
     {
         m_lastLookAssistFrameReadyAborted = true;
+        clearLookAssistProgress();
         scheduleLookAssistAfterPlay( receipt, m_lookAssistManualEditSerial );
         logInteractionEvent(
             QStringLiteral("look_assist.apply.skip_while_playing"),
@@ -31159,7 +31161,10 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
 
     auto queueIt = m_lookAssistFallbackRetryQueues.find( receipt );
     if( queueIt == m_lookAssistFallbackRetryQueues.end() || queueIt->isEmpty() )
+    {
+        clearLookAssistProgress();
         return false;
+    }
 
     int bestFrame = -1;
     while( !queueIt->isEmpty() )
@@ -31176,7 +31181,10 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
         m_lookAssistFallbackRetryQueues.erase( queueIt );
     }
     if( bestFrame < 0 )
+    {
+        clearLookAssistProgress();
         return false;
+    }
 
     logInteractionEvent(
         QStringLiteral("look_assist.apply.fallback_retry_processed"),
@@ -31187,10 +31195,22 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
     m_lookAssistApplied.markApplied( receipt );
     QTimer::singleShot( 0, this, [this, receipt, bestFrame]()
     {
-        if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 ) return;
-        if( ACTIVE_RECEIPT != receipt || !receipt->lookAssistEnabled() ) return;
+        if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
+        {
+            clearLookAssistProgress();
+            return;
+        }
+        if( ACTIVE_RECEIPT != receipt || !receipt->lookAssistEnabled() )
+        {
+            clearLookAssistProgress();
+            return;
+        }
         applyLookAssistFromFrameReady( receipt, bestFrame );
-        if( m_lastLookAssistFrameReadyAborted ) return;
+        if( m_lastLookAssistFrameReadyAborted )
+        {
+            clearLookAssistProgress();
+            return;
+        }
         m_lookAssistApplied.markApplied( receipt );
         syncLookAssistDerivedUiToReceipt( receipt );
         setReceipt( receipt );
@@ -31258,6 +31278,10 @@ void MainWindow::showAutoPlayNextFullscreenOverlay( const QString &text )
         m_autoPlayNextFullscreenLabel = new QLabel( m_autoPlayNextFullscreenOverlay );
         m_autoPlayNextFullscreenLabel->setAlignment( Qt::AlignCenter );
         m_autoPlayNextFullscreenLabel->setWordWrap( true );
+        m_autoPlayNextFullscreenLabel->setMinimumWidth( 960 );
+        m_autoPlayNextFullscreenLabel->setMaximumWidth( 1280 );
+        m_autoPlayNextFullscreenLabel->setSizePolicy( QSizePolicy::Preferred, QSizePolicy::MinimumExpanding );
+        m_autoPlayNextFullscreenLabel->setMargin( 16 );
         m_autoPlayNextFullscreenLabel->setStyleSheet( QStringLiteral(
             "QLabel { background-color: transparent; color: #f5f5f5; font-size: 34px; font-weight: 600; }" ) );
 
@@ -31266,18 +31290,23 @@ void MainWindow::showAutoPlayNextFullscreenOverlay( const QString &text )
         m_autoPlayNextFullscreenProgressBar->setValue( 0 );
         m_autoPlayNextFullscreenProgressBar->setTextVisible( true );
         m_autoPlayNextFullscreenProgressBar->setFormat( QStringLiteral( "%p%" ) );
-        m_autoPlayNextFullscreenProgressBar->setFixedWidth( 480 );
-        m_autoPlayNextFullscreenProgressBar->setFixedHeight( 22 );
+        m_autoPlayNextFullscreenProgressBar->setFixedWidth( 540 );
+        m_autoPlayNextFullscreenProgressBar->setFixedHeight( 28 );
         m_autoPlayNextFullscreenProgressBar->setStyleSheet( QStringLiteral(
-            "QProgressBar { background-color: #1c1c1c; color: #f5f5f5; border: 1px solid #3a3a3a; border-radius: 6px; text-align: center; font-size: 13px; font-weight: 600; } "
+            "QProgressBar { background-color: #1c1c1c; color: #f5f5f5; border: 1px solid #3a3a3a; border-radius: 6px; text-align: center; font-size: 14px; font-weight: 600; } "
             "QProgressBar::chunk { background-color: #4da3ff; border-radius: 5px; }" ) );
 
-        layout->addWidget( m_autoPlayNextFullscreenLabel, 0, Qt::AlignCenter );
+        layout->addWidget( m_autoPlayNextFullscreenLabel );
         layout->addWidget( m_autoPlayNextFullscreenProgressBar, 0, Qt::AlignCenter );
     }
     if( m_autoPlayNextFullscreenLabel )
     {
         m_autoPlayNextFullscreenLabel->setText( text );
+        m_autoPlayNextFullscreenLabel->adjustSize();
+    }
+    if( m_autoPlayNextFullscreenOverlay->layout() )
+    {
+        m_autoPlayNextFullscreenOverlay->layout()->activate();
     }
     m_autoPlayNextFullscreenOverlay->setGeometry( geometry() );
     m_autoPlayNextFullscreenOverlay->show();
@@ -36821,10 +36850,15 @@ void MainWindow::beginPlaybackGpuClockKick()
         gpuAmazeDebayerBeginProbeSession();
     }
     m_playbackGpuClockKickSession = static_cast<quint64>( m_playbackSmokeSessionId );
-    const bool routeAdmitted = m_lastPresentedRequestContextValid
-                            && m_lastPresentedRequestContext.gpuPlaybackReconTexturePresentRequested
-                            && m_lastPresentedRequestContext.gpuPlaybackReconAmazeTexturePresentAdmitted;
     const bool cudaSuppressed = llrpGpuCudaSuppressed() != 0;
+    const bool lastFrameAdmitted = m_lastPresentedRequestContextValid
+                                && m_lastPresentedRequestContext.gpuPlaybackReconTexturePresentRequested
+                                && m_lastPresentedRequestContext.gpuPlaybackReconAmazeTexturePresentAdmitted;
+    const bool routeAdmitted = lastFrameAdmitted
+                            || ( !cudaSuppressed
+                              && !m_r16AdmissionSeedState.seedPending
+                              && gpuAmazeDebayerLiveBackendLoaded()
+                              && ui->actionPlay->isChecked() );
     playback_gpu_clock_kick::Decision decision = playback_gpu_clock_kick::decide(
         !mlvappPlaybackGpuClockKickDisabled(),
         ui->actionPlay->isChecked(),
