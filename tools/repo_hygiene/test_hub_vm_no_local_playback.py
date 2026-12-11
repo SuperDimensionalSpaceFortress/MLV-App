@@ -6202,7 +6202,9 @@ class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
         def __init__(self, returncode: int, stdout: str, stderr: str, lasted: float = 0.9, name: str = "r13-pass-probe.ps1"):
             self.args = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", name]
             self.returncode = returncode
-            self.started_at = time.monotonic()
+            # The start sits on a 2**-20 s grid, so `started_at + lasted` and `ended_at - started_at` are EXACT for a whole-second `lasted`: with a raw clock reading the
+            # sum rounds when it crosses a power of two (a clock within 5 s below 1024 s), and a probe scripted to last exactly the 5 s window was read as 4.99999 s.
+            self.started_at = int(time.monotonic() * 1048576) / 1048576
             self.ended_at = self.started_at + lasted
             self._streams = (stdout, stderr)
 
@@ -6278,6 +6280,26 @@ class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
             self.assertTrue(message.startswith("lint probe failed: "), f"{name}: {message}")
             self.assertEqual([], started, f"{name} must not be re-probed")
             self.assertNotIn("start fault", err)
+
+    def test_the_start_window_boundary_does_not_depend_on_the_runner_clock(self):
+        """CI-FLAKE-HUB-VM-RUNTIME-LOAD-START-WINDOW-1: a probe scripted to last EXACTLY the window is at the window whatever time.monotonic() reads when it is built.
+        _probe_lasted reads `ended_at - started_at`; with `ended_at = started_at + 5.0` that difference is 4.999... when the clock sits within 5 s below a power of two
+        (a runner 1019 s or 2043 s into its uptime), which made the (c) row of the guard test above re-probe and fail intermittently (PRs #799, #809, #900, #974).
+        Each reading below is such a clock; Scripted must still answer exactly its `lasted`."""
+        unlucky = (507.00000000000006, 1019.0000000000001, 2043.0000000000002, 262139.00000000003, 1048571.0000000001)
+        for reading in unlucky:
+            for lasted in (float(LINT_PROBE_START_WINDOW_SEC), 30.0):
+                with mock.patch.object(time, "monotonic", return_value=reading):
+                    probe = self.Scripted(-6, "", self.REAL_STDERR, lasted=lasted)
+                self.assertEqual(lasted, _probe_lasted(probe), f"clock {reading!r}")
+        # and the guard row end to end, at each unlucky clock
+        for reading in unlucky:
+            with mock.patch.object(time, "monotonic", return_value=reading):
+                probe = self.Scripted(-6, "", self.REAL_STDERR, lasted=5.0)
+            counts, message, started, _ = self._collect(probe, [self.Scripted(0, "[1]", "")])
+            self.assertIsNone(counts, f"clock {reading!r}: (c) at the start window was re-probed")
+            self.assertTrue(message.startswith("lint probe failed: "), f"clock {reading!r}: {message}")
+            self.assertEqual([], started)
 
     def test_a_probe_that_times_out_is_not_re_probed(self):
         class Slow(self.Scripted):
