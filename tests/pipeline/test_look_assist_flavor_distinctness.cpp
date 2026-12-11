@@ -1410,6 +1410,7 @@ TEST(LookAssistFlavorDistinctness, BacklitIndoorM12_1253Separation)
         return sum / static_cast<double>( a.rgb.size() );
     };
 
+    int guardedPairsChecked = 0;
     for( int i = 0; i < flavors.size(); ++i )
         for( int j = i + 1; j < flavors.size(); ++j )
         {
@@ -1418,11 +1419,22 @@ TEST(LookAssistFlavorDistinctness, BacklitIndoorM12_1253Separation)
             std::fprintf( stderr, "M12-1253 pair=%s:%s rgb8_mae=%.2f dE00=%.2f\n",
                           qPrintable( displayName( flavors[i] ) ), qPrintable( displayName( flavors[j] ) ), mae, st.mean );
             ASSERT_TRUE( mae > 3.0 );
-            if( flavors[i] == LookAssistFlavor::Classic && flavors[j] == LookAssistFlavor::Vision50d )
+            auto isPair = [&]( LookAssistFlavor a, LookAssistFlavor b ) {
+                return ( flavors[i] == a && flavors[j] == b ) || ( flavors[i] == b && flavors[j] == a );
+            };
+            // Master #1061 vs pre-#1061 falsifier MAE: classic:alexa 6.01 vs 5.62 (midpoint floor 5.8), classic:vision50d 4.25 vs 3.55 (midpoint floor 4.0).
+            if( isPair( LookAssistFlavor::Classic, LookAssistFlavor::Vision50d ) )
+            {
                 ASSERT_TRUE( mae > 4.0 );
-            if( flavors[i] == LookAssistFlavor::Classic && flavors[j] == LookAssistFlavor::Alexa )
+                ++guardedPairsChecked;
+            }
+            if( isPair( LookAssistFlavor::Classic, LookAssistFlavor::Alexa ) )
+            {
                 ASSERT_TRUE( mae > 5.8 );
+                ++guardedPairsChecked;
+            }
         }
+    ASSERT_EQ( 2, guardedPairsChecked );
 }
 
 } // namespace
