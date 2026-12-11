@@ -6,6 +6,7 @@
  */
 
 #include "GpuDisplayWindow.h"
+#include "GpuImageUploadPolicy.h"
 #include "GpuDebayer.h"
 #include "GpuFieldTelemetry.h"
 #include "LookLabelOverlay.h"
@@ -23,6 +24,7 @@
 #include "../../src/mlv_include.h"
 
 #include <QAbstractEventDispatcher>
+#include <QOpenGLExtraFunctions>
 #include <QOpenGLPixelTransferOptions>
 #include <QGraphicsView>
 #include <QWidget>
@@ -612,7 +614,7 @@ bool GpuDisplayWindow::presentImageIfActive(const QImage &image,
         // destructor from freeing `win` between this load and the queued post.
         const QImage owned = image.copy();
         QMetaObject::invokeMethod(win, [win, owned, displaySize, presentationSerial]() {
-                                      win->setPresentedImage(owned, displaySize, presentationSerial);
+                                      win->setPresentedImageInternal(owned, displaySize, presentationSerial, true);
                                   },
                                   Qt::QueuedConnection);
     }
@@ -1406,17 +1408,32 @@ void GpuDisplayWindow::setPresentedImage(const QImage &image,
                                          const QSize &displaySize,
                                          quint64 presentationSerial)
 {
+    setPresentedImageInternal(image, displaySize, presentationSerial, false);
+}
+
+void GpuDisplayWindow::setPresentedImageInternal(const QImage &image,
+                                                 const QSize &displaySize,
+                                                 quint64 presentationSerial,
+                                                 bool alreadyOwned)
+{
     if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(presentationSerial);
     const QSize previousDisplaySize(m_pendingDisplayWidth,
                                     m_pendingDisplayHeight);
     const QSize previousImageSize = m_pendingImage.size();
     const QSize previousTextureSize(m_pendingTextureWidth,
                                     m_pendingTextureHeight);
-    m_pendingImage = image.format() == QImage::Format_RGBA8888
-        ? image.copy()
-        : ( ( image.format() == QImage::Format_RGB888 && image.bytesPerLine() == image.width() * 3 )
-              ? image.copy()
-              : image.convertToFormat(QImage::Format_RGBA8888) );
+    const int rgbAlignment = ( image.format() == QImage::Format_RGB888 )
+        ? gpu_image_upload::directRgb888UnpackAlignment(image.width(), image.bytesPerLine())
+        : 0;
+    const bool keepFormat = ( image.format() == QImage::Format_RGBA8888 ) || ( rgbAlignment != 0 );
+    if ( keepFormat )
+    {
+        m_pendingImage = alreadyOwned ? image : image.copy();
+    }
+    else
+    {
+        m_pendingImage = image.convertToFormat(QImage::Format_RGBA8888);
+    }
     const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;
     QSize effectiveDisplaySize =
         effectiveDisplaySizeForImage(m_pendingImage.size(), displaySize);
@@ -3058,6 +3075,22 @@ void GpuDisplayWindow::cleanupGLResources()
     // Row A: a staged prewarm pair is context-bound too (a window/fullscreen toggle or context loss frees it)
     releaseStagedReconSlot();
     destroyTexture();
+    if ( QOpenGLContext *ctx = context() )
+    {
+        if ( QOpenGLExtraFunctions *gl = ctx->extraFunctions() )
+        {
+            for ( int i = 0; i < kUploadPboRingSize; ++i )
+            {
+                if ( m_uploadPbos[i] != 0 )
+                {
+                    gl->glDeleteBuffers(1, &m_uploadPbos[i]);
+                    m_uploadPbos[i] = 0;
+                }
+                m_uploadPboBytes[i] = 0;
+            }
+        }
+    }
+    m_uploadPboNext = 0;
     gpuPreviewProcessingDestroyLutTextureSet(m_lutSet);
     delete m_program;
     m_program = nullptr;
@@ -3115,6 +3148,87 @@ void GpuDisplayWindow::applySamplingMode(GpuDisplayViewport::SamplingMode sampli
     m_texture->setMinMagFilters(filter, filter);
 }
 
+bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
+                                           bool directRgb,
+                                           int rgbAlignment)
+{
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+#ifndef GL_STREAM_DRAW
+#define GL_STREAM_DRAW 0x88E0
+#endif
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_INVALIDATE_BUFFER_BIT
+#define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
+#endif
+    if ( !m_texture || uploadImage.isNull() ) return false;
+    QOpenGLContext *ctx = QOpenGLContext::currentContext();
+    if ( !ctx ) return false;
+    const bool canMapRange = ctx->format().version() >= qMakePair(3, 0)
+        || ( !ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
+    if ( !canMapRange ) return false;
+    QOpenGLExtraFunctions *gl = ctx->extraFunctions();
+    if ( !gl ) return false;
+
+    const GLsizeiptr totalBytes =
+        static_cast<GLsizeiptr>(uploadImage.bytesPerLine()) * static_cast<GLsizeiptr>(uploadImage.height());
+    if ( totalBytes <= 0 ) return false;
+
+    const int ringSlot = m_uploadPboNext % kUploadPboRingSize;
+    m_uploadPboNext = (ringSlot + 1) % kUploadPboRingSize;
+    if ( m_uploadPbos[ringSlot] == 0 )
+    {
+        GLuint pbo = 0;
+        gl->glGenBuffers(1, &pbo);
+        if ( !pbo ) return false;
+        m_uploadPbos[ringSlot] = pbo;
+        m_uploadPboBytes[ringSlot] = 0;
+    }
+
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_uploadPbos[ringSlot]);
+    // Always orphan before mapping so the driver never stalls on an in-flight DMA transfer.
+    gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, totalBytes, nullptr, GL_STREAM_DRAW);
+    m_uploadPboBytes[ringSlot] = totalBytes;
+
+    void *mapped = gl->glMapBufferRange(
+        GL_PIXEL_UNPACK_BUFFER, 0, totalBytes, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+    if ( !mapped )
+    {
+        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return false;
+    }
+    std::memcpy(mapped, uploadImage.constBits(), static_cast<size_t>(totalBytes));
+    if ( gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) != GL_TRUE )
+    {
+        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return false;
+    }
+
+    const int alignment = directRgb ? rgbAlignment : 4;
+    const GLenum glFormat = directRgb ? GL_RGB : GL_RGBA;
+    m_texture->bind();
+    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    glTexSubImage2D(GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    uploadImage.width(),
+                    uploadImage.height(),
+                    glFormat,
+                    GL_UNSIGNED_BYTE,
+                    nullptr);
+    if ( alignment != 4 )
+    {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    }
+    m_texture->release();
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    return true;
+}
+
 void GpuDisplayWindow::updateTextureIfNeeded()
 {
     if ( !m_textureDirty ) return;
@@ -3134,9 +3248,10 @@ void GpuDisplayWindow::updateTextureIfNeeded()
     {
         destroyTexture();
     }
-    const bool directRgb =
-        m_pendingImage.format() == QImage::Format_RGB888
-        && m_pendingImage.bytesPerLine() == m_pendingImage.width() * 3;
+    const int rgbAlignment = ( m_pendingImage.format() == QImage::Format_RGB888 )
+        ? gpu_image_upload::directRgb888UnpackAlignment(m_pendingImage.width(), m_pendingImage.bytesPerLine())
+        : 0;
+    const bool directRgb = ( rgbAlignment != 0 );
     const QImage uploadImage =
         ( m_pendingImage.format() == QImage::Format_RGBA8888 || directRgb )
             ? m_pendingImage
@@ -3166,20 +3281,23 @@ void GpuDisplayWindow::updateTextureIfNeeded()
         m_pendingDisplayWidth = pendingDisplaySize.width();
         m_pendingDisplayHeight = pendingDisplaySize.height();
     }
-    if ( directRgb )
+    if ( !uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment) )
     {
-        QOpenGLPixelTransferOptions uploadOpts;
-        uploadOpts.setAlignment(1);
-        m_texture->setData(QOpenGLTexture::RGB,
-                           QOpenGLTexture::UInt8,
-                           uploadImage.constBits(),
-                           &uploadOpts);
-    }
-    else
-    {
-        m_texture->setData(QOpenGLTexture::RGBA,
-                           QOpenGLTexture::UInt8,
-                           uploadImage.constBits());
+        if ( directRgb )
+        {
+            QOpenGLPixelTransferOptions uploadOpts;
+            uploadOpts.setAlignment(rgbAlignment);
+            m_texture->setData(QOpenGLTexture::RGB,
+                               QOpenGLTexture::UInt8,
+                               uploadImage.constBits(),
+                               &uploadOpts);
+        }
+        else
+        {
+            m_texture->setData(QOpenGLTexture::RGBA,
+                               QOpenGLTexture::UInt8,
+                               uploadImage.constBits());
+        }
     }
     m_pendingTextureFromGpuRecon = false;
     m_gpuReconSourceTextureCurrent = false;

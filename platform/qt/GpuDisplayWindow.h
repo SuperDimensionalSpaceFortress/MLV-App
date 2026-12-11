@@ -409,6 +409,13 @@ private:
     /* PLAYBACK-PRESENT-TAIL-TIMING-1: frameSwapped() after a paintUnderGL() stamp: one path-1 paint+swap pair. */
     void noteQtPaintSwap(void);
 
+    void setPresentedImageInternal(const QImage &image,
+                                   const QSize &displaySize,
+                                   quint64 presentationSerial,
+                                   bool alreadyOwned);
+    bool uploadTextureViaPbo(const QImage &uploadImage,
+                             bool directRgb,
+                             int rgbAlignment);
     void ensureProgram(void);
     void ensurePreviewProcessingProgram(void);
     void updateTextureIfNeeded(void);
@@ -494,6 +501,10 @@ private:
     // call that produced them).
     GpuDisplayViewport::PresentationOptions m_reconPresentationOptions;
     QOpenGLTexture *m_texture;
+    static const int kUploadPboRingSize = 3;
+    GLuint m_uploadPbos[kUploadPboRingSize] = { 0, 0, 0 };
+    GLsizeiptr m_uploadPboBytes[kUploadPboRingSize] = { 0, 0, 0 };
+    int m_uploadPboNext = 0;
     QOpenGLTexture *m_gpuReconSourceTexture;
     /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row A: the prewarm's warmed RGBA16 output and R16 source, kept
      * registered with the AMaZE CUDA-GL cache while paused. Never drawn or read; the first recon present adopts them

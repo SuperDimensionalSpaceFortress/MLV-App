@@ -509,20 +509,36 @@ void unload_lut( lut_t *lut )
     lut->dimension = 0;
 }
 
+static inline uint16_t lut_clamp_u16_f(float v)
+{
+    if (!(v >= 0.0f)) return 0u;
+    if (v >= 65535.0f) return 65535u;
+    return (uint16_t)v;
+}
+
+static inline float lut_clamp_coord(double v, double maxCoord)
+{
+    if (!(v >= 0.0)) return 0.0f;
+    if (v > maxCoord) return (float)maxCoord;
+    return (float)v;
+}
+
 //Apply LUT on picture
 void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
 {
-    if( lut->dimension <= 1 || !lut->cube ) return;
+    if( !lut || lut->dimension <= 1 || !lut->cube || width <= 0 || height <= 0 || !image ) return;
     if( lut->intensity > 100 ) lut->intensity = 100;
+    if( lut->intensity == 0 ) return;
 
-    uint16_t * end = image + (width * height * 3);
-    float factor1 = (float)lut->intensity / 100.0f;
-    float factor2 = 1.0 - factor1;
+    uint16_t * end = image + ((size_t)width * (size_t)height * 3u);
+    const float factor1 = (float)lut->intensity / 100.0f;
+    const float factor2 = 1.0f - factor1;
+    const int fullIntensity = (lut->intensity == 100);
 
     const uint32_t dim = lut->dimension;
     const uint32_t dim2 = dim * dim;
     const double maxCoord = (double)( dim - 1u );
-    float *cube = lut->cube;
+    const float * __restrict cube = lut->cube;
     const double dminA = (double)lut->domain_min[0];
     const double dminB = (double)lut->domain_min[1];
     const double dminC = (double)lut->domain_min[2];
@@ -535,123 +551,178 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
         return;
     }
 
+    const double invSpanA = maxCoord / spanA;
+    const double invSpanB = maxCoord / spanB;
+    const double invSpanC = maxCoord / spanC;
+    const double scaleA = (1.0 / 65535.0) * invSpanA;
+    const double scaleB = (1.0 / 65535.0) * invSpanB;
+    const double scaleC = (1.0 / 65535.0) * invSpanC;
+    const double offsetA = -dminA * invSpanA;
+    const double offsetB = -dminB * invSpanB;
+    const double offsetC = -dminC * invSpanC;
+
+    if( lut->is3d == 0 )
+    {
+        for (uint16_t * pix = image; pix < end; pix += 3)
+        {
+            const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
+            const float green = lut_clamp_coord((double)pix[1] * scaleB + offsetB, maxCoord);
+            const float blue  = lut_clamp_coord((double)pix[2] * scaleC + offsetC, maxCoord);
+
+            const uint32_t r0 = (uint32_t)red;
+            const uint32_t g0 = (uint32_t)green;
+            const uint32_t b0 = (uint32_t)blue;
+            const uint32_t r1 = (r0 + 1u < dim) ? (r0 + 1u) : (dim - 1u);
+            const uint32_t g1 = (g0 + 1u < dim) ? (g0 + 1u) : (dim - 1u);
+            const uint32_t b1 = (b0 + 1u < dim) ? (b0 + 1u) : (dim - 1u);
+
+            const float pix00 = cube[r0 * 3u + 0u];
+            const float pix01 = cube[r1 * 3u + 0u];
+            const float pix10 = cube[g0 * 3u + 1u];
+            const float pix11 = cube[g1 * 3u + 1u];
+            const float pix20 = cube[b0 * 3u + 2u];
+            const float pix21 = cube[b1 * 3u + 2u];
+
+            const float a = pix00 + (red - (float)r0) * (pix01 - pix00);
+            const float b = pix10 + (green - (float)g0) * (pix11 - pix10);
+            const float c = pix20 + (blue - (float)b0) * (pix21 - pix20);
+
+            const uint16_t outR = lut_clamp_u16_f(a * 65535.0f);
+            const uint16_t outG = lut_clamp_u16_f(b * 65535.0f);
+            const uint16_t outB = lut_clamp_u16_f(c * 65535.0f);
+            if( fullIntensity )
+            {
+                pix[0] = outR;
+                pix[1] = outG;
+                pix[2] = outB;
+            }
+            else
+            {
+                pix[0] = (uint16_t)(pix[0] * factor2 + outR * factor1);
+                pix[1] = (uint16_t)(pix[1] * factor2 + outG * factor1);
+                pix[2] = (uint16_t)(pix[2] * factor2 + outB * factor1);
+            }
+        }
+        return;
+    }
+
+    const uint32_t stepR = 3u;
+    const uint32_t stepG = 3u * dim;
+    const uint32_t stepB = 3u * dim2;
+
     for (uint16_t * pix = image; pix < end; pix += 3)
     {
-        //x normalized in double into [0, dim - 1] (no float span overflow for [-1e38, 1e38])
-        //and clamped BEFORE uint16_t conversion (no negative-to-unsigned UB)
-        double redD   = ( ( (double)pix[0] / 65535.0 ) - dminA ) / spanA * maxCoord;
-        double greenD = ( ( (double)pix[1] / 65535.0 ) - dminB ) / spanB * maxCoord;
-        double blueD  = ( ( (double)pix[2] / 65535.0 ) - dminC ) / spanC * maxCoord;
-        if( !isfinite( redD ) || redD < 0.0 ) redD = 0.0;
-        else if( redD > maxCoord ) redD = maxCoord;
-        if( !isfinite( greenD ) || greenD < 0.0 ) greenD = 0.0;
-        else if( greenD > maxCoord ) greenD = maxCoord;
-        if( !isfinite( blueD ) || blueD < 0.0 ) blueD = 0.0;
-        else if( blueD > maxCoord ) blueD = maxCoord;
-        float red   = (float)redD;
-        float green = (float)greenD;
-        float blue  = (float)blueD;
+        const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
+        const float green = lut_clamp_coord((double)pix[1] * scaleB + offsetB, maxCoord);
+        const float blue  = lut_clamp_coord((double)pix[2] * scaleC + offsetC, maxCoord);
 
-        //x0
-        uint16_t r0 = (uint16_t)red;
-        uint16_t g0 = (uint16_t)green;
-        uint16_t b0 = (uint16_t)blue;
-        //x1 (bounded without uint16_t wraparound even at 1D dim == 65535)
-        uint16_t r1 = ( (uint32_t)r0 + 1u < dim ) ? (uint16_t)( r0 + 1u ) : (uint16_t)( dim - 1u );
-        uint16_t g1 = ( (uint32_t)g0 + 1u < dim ) ? (uint16_t)( g0 + 1u ) : (uint16_t)( dim - 1u );
-        uint16_t b1 = ( (uint32_t)b0 + 1u < dim ) ? (uint16_t)( b0 + 1u ) : (uint16_t)( dim - 1u );
+        const uint32_t r0 = (uint32_t)red;
+        const uint32_t g0 = (uint32_t)green;
+        const uint32_t b0 = (uint32_t)blue;
+        const uint32_t r1 = (r0 + 1u < dim) ? (r0 + 1u) : (dim - 1u);
+        const uint32_t g1 = (g0 + 1u < dim) ? (g0 + 1u) : (dim - 1u);
+        const uint32_t b1 = (b0 + 1u < dim) ? (b0 + 1u) : (dim - 1u);
 
-        if( lut->is3d == 0 )
+#ifdef USE_TRILIN_INT
+        for( int i = 0; i < 3; i++ )
         {
-            //Linear Interpolation
-            //y0 & //y1
-            float pix00 = cube[r0 * 3 + 0];
-            float pix01 = cube[r1 * 3 + 0];
-            float pix10 = cube[g0 * 3 + 1];
-            float pix11 = cube[g1 * 3 + 1];
-            float pix20 = cube[b0 * 3 + 2];
-            float pix21 = cube[b1 * 3 + 2];
-            //3x Linear Interpolation
-            float a = lerp( red,   r0, r1, pix00, pix01 );
-            float b = lerp( green, g0, g1, pix10, pix11 );
-            float c = lerp( blue,  b0, b1, pix20, pix21 );
-            //Output
-            pix[0] = pix[0] * factor2 + LIMIT16( a * 65535.0 ) * factor1;
-            pix[1] = pix[1] * factor2 + LIMIT16( b * 65535.0 ) * factor1;
-            pix[2] = pix[2] * factor2 + LIMIT16( c * 65535.0 ) * factor1;
+            float q000 = cube[LUT3D_INDEX(r0, g0, b0, dim, dim2) + i];
+            float q001 = cube[LUT3D_INDEX(r0, g0, b1, dim, dim2) + i];
+            float q010 = cube[LUT3D_INDEX(r0, g1, b0, dim, dim2) + i];
+            float q011 = cube[LUT3D_INDEX(r0, g1, b1, dim, dim2) + i];
+            float q100 = cube[LUT3D_INDEX(r1, g0, b0, dim, dim2) + i];
+            float q101 = cube[LUT3D_INDEX(r1, g0, b1, dim, dim2) + i];
+            float q110 = cube[LUT3D_INDEX(r1, g1, b0, dim, dim2) + i];
+            float q111 = cube[LUT3D_INDEX(r1, g1, b1, dim, dim2) + i];
+
+            float out = triLerp(red, green, blue, q000, q001, q010, q011, q100, q101, q110, q111, r0, r1, g0, g1, b0, b1);
+            pix[i] = lut_clamp_u16_f(out * 65535.0f);
+        }
+#else
+        const float dr = red - (float)r0;
+        const float dg = green - (float)g0;
+        const float db = blue - (float)b0;
+
+        const uint32_t sr = (r1 != r0) ? stepR : 0u;
+        const uint32_t sg = (g1 != g0) ? stepG : 0u;
+        const uint32_t sb = (b1 != b0) ? stepB : 0u;
+
+        const float * const c000 = cube + ((r0 + g0 * dim + b0 * dim2) * 3u);
+        const float * const c111 = c000 + sr + sg + sb;
+        const float * cA;
+        const float * cB;
+        float w0, wA, wB, w1;
+
+        if( dg >= db && db >= dr ) //T1
+        {
+            cA = c000 + sg;
+            cB = c000 + sg + sb;
+            w0 = 1.0f - dg;
+            wA = dg - db;
+            wB = db - dr;
+            w1 = dr;
+        }
+        else if( db > dr && dr > dg ) //T2
+        {
+            cA = c000 + sb;
+            cB = c000 + sr + sb;
+            w0 = 1.0f - db;
+            wA = db - dr;
+            wB = dr - dg;
+            w1 = dg;
+        }
+        else if( db > dg && dg >= dr ) //T3
+        {
+            cA = c000 + sb;
+            cB = c000 + sg + sb;
+            w0 = 1.0f - db;
+            wA = db - dg;
+            wB = dg - dr;
+            w1 = dr;
+        }
+        else if( dr >= dg && dg > db ) //T4
+        {
+            cA = c000 + sr;
+            cB = c000 + sr + sg;
+            w0 = 1.0f - dr;
+            wA = dr - dg;
+            wB = dg - db;
+            w1 = db;
+        }
+        else if( dg > dr && dr >= db ) //T5
+        {
+            cA = c000 + sg;
+            cB = c000 + sr + sg;
+            w0 = 1.0f - dg;
+            wA = dg - dr;
+            wB = dr - db;
+            w1 = db;
+        }
+        else //T6
+        {
+            cA = c000 + sr;
+            cB = c000 + sr + sb;
+            w0 = 1.0f - dr;
+            wA = dr - db;
+            wB = db - dg;
+            w1 = dg;
+        }
+
+        const uint16_t outR = lut_clamp_u16_f((w0 * c000[0] + wA * cA[0] + wB * cB[0] + w1 * c111[0]) * 65535.0f);
+        const uint16_t outG = lut_clamp_u16_f((w0 * c000[1] + wA * cA[1] + wB * cB[1] + w1 * c111[1]) * 65535.0f);
+        const uint16_t outB = lut_clamp_u16_f((w0 * c000[2] + wA * cA[2] + wB * cB[2] + w1 * c111[2]) * 65535.0f);
+        if( fullIntensity )
+        {
+            pix[0] = outR;
+            pix[1] = outG;
+            pix[2] = outB;
         }
         else
         {
-#ifdef USE_TRILIN_INT
-            //Trilinear Interpolation
-            for( int i = 0; i < 3; i++ )
-            {
-                float q000 = cube[LUT3D_INDEX(r0, g0, b0, dim, dim2) + i];
-                float q001 = cube[LUT3D_INDEX(r0, g0, b1, dim, dim2) + i];
-                float q010 = cube[LUT3D_INDEX(r0, g1, b0, dim, dim2) + i];
-                float q011 = cube[LUT3D_INDEX(r0, g1, b1, dim, dim2) + i];
-                float q100 = cube[LUT3D_INDEX(r1, g0, b0, dim, dim2) + i];
-                float q101 = cube[LUT3D_INDEX(r1, g0, b1, dim, dim2) + i];
-                float q110 = cube[LUT3D_INDEX(r1, g1, b0, dim, dim2) + i];
-                float q111 = cube[LUT3D_INDEX(r1, g1, b1, dim, dim2) + i];
-
-                float out = triLerp(red, green, blue, q000, q001, q010, q011, q100, q101, q110, q111, r0, r1, g0, g1, b0, b1);
-
-                //Output
-                pix[i] = LIMIT16( out * 65535.0 );
-            }
-#else
-            //Tetrahedral Interpolation
-            red = red - r0;
-            blue = blue - b0;
-            green = green - g0;
-
-            for( uint8_t i = 0; i < 3; i++ )
-            {
-                float q000 = cube[LUT3D_INDEX(r0, g0, b0, dim, dim2) + i];
-                float q001 = cube[LUT3D_INDEX(r0, g0, b1, dim, dim2) + i];
-                float q010 = cube[LUT3D_INDEX(r0, g1, b0, dim, dim2) + i];
-                float q011 = cube[LUT3D_INDEX(r0, g1, b1, dim, dim2) + i];
-                float q100 = cube[LUT3D_INDEX(r1, g0, b0, dim, dim2) + i];
-                float q101 = cube[LUT3D_INDEX(r1, g0, b1, dim, dim2) + i];
-                float q110 = cube[LUT3D_INDEX(r1, g1, b0, dim, dim2) + i];
-                float q111 = cube[LUT3D_INDEX(r1, g1, b1, dim, dim2) + i];
-
-                float out;
-                if( green >= blue && blue >= red ) //T1
-                {
-                    out = ( (1.0 - green) * q000 ) + ( ( green - blue ) * q010 )
-                                + ( ( blue - red ) * q011 ) + ( red * q111 );
-                }
-                else if( blue > red && red > green ) //T2
-                {
-                    out = ( (1.0 - blue) * q000 ) + ( ( blue - red ) * q001 )
-                                + ( ( red - green ) * q101 ) + ( green * q111 );
-                }
-                else if( blue > green && green >= red ) //T3
-                {
-                    out = ( (1.0 - blue) * q000 ) + ( ( blue - green ) * q001 )
-                                + ( ( green - red ) * q011 ) + ( red * q111 );
-                }
-                else if( red >= green && green > blue ) //T4
-                {
-                    out = ( (1.0 - red) * q000 ) + ( ( red - green ) * q100 )
-                                + ( ( green - blue ) * q110 ) + ( blue * q111 );
-                }
-                else if( green > red && red >= blue ) //T5
-                {
-                    out = ( (1.0 - green) * q000 ) + ( ( green - red ) * q010 )
-                                + ( ( red - blue ) * q110 ) + ( blue * q111 );
-                }
-                else //T6
-                {
-                    out = ( (1.0 - red) * q000 ) + ( ( red - blue ) * q100 )
-                                + ( ( blue - green ) * q101 ) + ( green * q111 );
-                }
-                //Output
-                pix[i] = pix[i] * factor2 + LIMIT16( out * 65535.0 ) * factor1;
-            }
-#endif
+            pix[0] = (uint16_t)(pix[0] * factor2 + outR * factor1);
+            pix[1] = (uint16_t)(pix[1] * factor2 + outG * factor1);
+            pix[2] = (uint16_t)(pix[2] * factor2 + outB * factor1);
         }
+#endif
     }
 }
