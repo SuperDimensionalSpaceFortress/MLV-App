@@ -304,6 +304,8 @@ public:
     void setPresentedImage(const QImage &image,
                            const QSize &displaySize = QSize(),
                            quint64 presentationSerial = 0);
+    /* Direct GL_RGB8 / PBO upload path for QImage::Format_RGB888 without RGBA8888 conversion. */
+    static bool supportsDirectRgb8Upload(const QImage &image);
     bool setPresentedRgb16(const uint16_t *imageData,
                            int width,
                            int height,

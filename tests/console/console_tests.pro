@@ -52,6 +52,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_prep_inflight_gate.cpp \
     $$REPO_ROOT/tests/console/test_clip_open_abort_callers.cpp \
     $$REPO_ROOT/tests/console/test_playback_rgb8_source.cpp \
+    $$REPO_ROOT/tests/console/test_cpu_lut_and_gl_rgb_fastpath.cpp \
     $$REPO_ROOT/tests/console/test_export_dimensions.cpp \
     $$REPO_ROOT/tests/console/test_export_process.cpp \
     $$REPO_ROOT/tests/console/test_playback_frame_range.cpp \
@@ -270,6 +271,17 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/GpuImageUploadPolicy.h \
     $$REPO_ROOT/src/processing/cube_lut.h \
     $$REPO_ROOT/src/batch/DebayerAdvisor.h
+
+win32 {
+    QMAKE_CFLAGS += -fopenmp
+    QMAKE_CXXFLAGS += -fopenmp
+    LIBS += -llibgomp-1
+}
+unix:!macx {
+    QMAKE_CFLAGS += -fopenmp
+    QMAKE_CXXFLAGS += -fopenmp
+    LIBS += -lgomp
+}
 
 RESOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.qrc

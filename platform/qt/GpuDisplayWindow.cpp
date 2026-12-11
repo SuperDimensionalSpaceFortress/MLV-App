@@ -1404,6 +1404,15 @@ GpuDisplayWindow::~GpuDisplayWindow()
     }
 }
 
+bool GpuDisplayWindow::supportsDirectRgb8Upload(const QImage &image)
+{
+    return !image.isNull()
+        && image.format() == QImage::Format_RGB888
+        && image.width() > 0
+        && image.height() > 0
+        && gpu_image_upload::directRgb888UnpackAlignment(image.width(), image.bytesPerLine()) != 0;
+}
+
 void GpuDisplayWindow::setPresentedImage(const QImage &image,
                                          const QSize &displaySize,
                                          quint64 presentationSerial)
@@ -1422,7 +1431,7 @@ void GpuDisplayWindow::setPresentedImageInternal(const QImage &image,
     const QSize previousImageSize = m_pendingImage.size();
     const QSize previousTextureSize(m_pendingTextureWidth,
                                     m_pendingTextureHeight);
-    const int rgbAlignment = ( image.format() == QImage::Format_RGB888 )
+    const int rgbAlignment = supportsDirectRgb8Upload(image)
         ? gpu_image_upload::directRgb888UnpackAlignment(image.width(), image.bytesPerLine())
         : 0;
     const bool keepFormat = ( image.format() == QImage::Format_RGBA8888 ) || ( rgbAlignment != 0 );

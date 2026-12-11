@@ -1157,25 +1157,50 @@ void applyPreviewProcessingPixel(const GpuPreviewProcessingConfig & config,
             const float rf = red - static_cast<float>(r0);
             const float gf = green - static_cast<float>(g0);
             const float bf = blue - static_cast<float>(b0);
-            for (int i = 0; i < 3; ++i)
+            const float * v0 = cube + ((r0) + (g0) * dim + (b0) * dim2) * 3;
+            const float * v3 = cube + ((r1) + (g1) * dim + (b1) * dim2) * 3;
+            const float * v1;
+            const float * v2;
+            float w0, w1, w2, w3;
+            if ( gf >= bf && bf >= rf )
             {
-                const float q000 = cube[((r0) + (g0) * dim + (b0) * dim2) * 3 + i];
-                const float q001 = cube[((r0) + (g0) * dim + (b1) * dim2) * 3 + i];
-                const float q010 = cube[((r0) + (g1) * dim + (b0) * dim2) * 3 + i];
-                const float q011 = cube[((r0) + (g1) * dim + (b1) * dim2) * 3 + i];
-                const float q100 = cube[((r1) + (g0) * dim + (b0) * dim2) * 3 + i];
-                const float q101 = cube[((r1) + (g0) * dim + (b1) * dim2) * 3 + i];
-                const float q110 = cube[((r1) + (g1) * dim + (b0) * dim2) * 3 + i];
-                const float q111 = cube[((r1) + (g1) * dim + (b1) * dim2) * 3 + i];
-                float o;
-                if ( gf >= bf && bf >= rf )      o = (1.0f - gf) * q000 + (gf - bf) * q010 + (bf - rf) * q011 + rf * q111;
-                else if ( bf > rf && rf > gf )   o = (1.0f - bf) * q000 + (bf - rf) * q001 + (rf - gf) * q101 + gf * q111;
-                else if ( bf > gf && gf >= rf )  o = (1.0f - bf) * q000 + (bf - gf) * q001 + (gf - rf) * q011 + rf * q111;
-                else if ( rf >= gf && gf > bf )  o = (1.0f - rf) * q000 + (rf - gf) * q100 + (gf - bf) * q110 + bf * q111;
-                else if ( gf > rf && rf >= bf )  o = (1.0f - gf) * q000 + (gf - rf) * q010 + (rf - bf) * q110 + bf * q111;
-                else                             o = (1.0f - rf) * q000 + (rf - bf) * q100 + (bf - gf) * q101 + gf * q111;
-                outC[i] = o;
+                v1 = cube + ((r0) + (g1) * dim + (b0) * dim2) * 3;
+                v2 = cube + ((r0) + (g1) * dim + (b1) * dim2) * 3;
+                w0 = 1.0f - gf; w1 = gf - bf; w2 = bf - rf; w3 = rf;
             }
+            else if ( bf > rf && rf > gf )
+            {
+                v1 = cube + ((r0) + (g0) * dim + (b1) * dim2) * 3;
+                v2 = cube + ((r1) + (g0) * dim + (b1) * dim2) * 3;
+                w0 = 1.0f - bf; w1 = bf - rf; w2 = rf - gf; w3 = gf;
+            }
+            else if ( bf > gf && gf >= rf )
+            {
+                v1 = cube + ((r0) + (g0) * dim + (b1) * dim2) * 3;
+                v2 = cube + ((r0) + (g1) * dim + (b1) * dim2) * 3;
+                w0 = 1.0f - bf; w1 = bf - gf; w2 = gf - rf; w3 = rf;
+            }
+            else if ( rf >= gf && gf > bf )
+            {
+                v1 = cube + ((r1) + (g0) * dim + (b0) * dim2) * 3;
+                v2 = cube + ((r1) + (g1) * dim + (b0) * dim2) * 3;
+                w0 = 1.0f - rf; w1 = rf - gf; w2 = gf - bf; w3 = bf;
+            }
+            else if ( gf > rf && rf >= bf )
+            {
+                v1 = cube + ((r0) + (g1) * dim + (b0) * dim2) * 3;
+                v2 = cube + ((r1) + (g1) * dim + (b0) * dim2) * 3;
+                w0 = 1.0f - gf; w1 = gf - rf; w2 = rf - bf; w3 = bf;
+            }
+            else
+            {
+                v1 = cube + ((r1) + (g0) * dim + (b0) * dim2) * 3;
+                v2 = cube + ((r1) + (g0) * dim + (b1) * dim2) * 3;
+                w0 = 1.0f - rf; w1 = rf - bf; w2 = bf - gf; w3 = gf;
+            }
+            outC[0] = w0 * v0[0] + w1 * v1[0] + w2 * v2[0] + w3 * v3[0];
+            outC[1] = w0 * v0[1] + w1 * v1[1] + w2 * v2[1] + w3 * v3[1];
+            outC[2] = w0 * v0[2] + w1 * v1[2] + w2 * v2[2] + w3 * v3[2];
         }
         for (int channel = 0; channel < 3; ++channel)
         {
