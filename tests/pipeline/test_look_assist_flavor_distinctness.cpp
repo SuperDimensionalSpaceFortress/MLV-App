@@ -1352,4 +1352,72 @@ TEST(LookAssistFlavorDistinctness, DeltaE2000MatchesTheSharmaReferencePairs)
     for( const Ref &r : refs ) ASSERT_NEAR( r.de, deltaE2000( r.p, r.q ), 1e-3 );
 }
 
+TEST(LookAssistFlavorDistinctness, BacklitIndoorM12_1253Separation)
+{
+    Engine engine;
+    ASSERT_TRUE( engine.open() );
+    ASSERT_TRUE( calibrate( &engine ) );
+
+    // Model M12-1253 backlit indoor Shade: Dual-ISO recovery clip, display median=2, p95=10, p99=96.
+    LookAssistStats dualIsoRaw;
+    dualIsoRaw.median = 2.0;
+    dualIsoRaw.p05 = 1.0;
+    dualIsoRaw.p95 = 10.0;
+    dualIsoRaw.p99 = 96.0;
+    dualIsoRaw.dynamicRange = 9.0;
+    dualIsoRaw.midtoneFraction = 0.05;
+    dualIsoRaw.sceneRecoveryStops = 3.0;
+    dualIsoRaw.hasSceneEv100 = true;
+    dualIsoRaw.sceneEv100 = 8.5;
+
+    LookAssistStats backlitDisplay;
+    backlitDisplay.median = 2.0;
+    backlitDisplay.p05 = 1.0;
+    backlitDisplay.p95 = 10.0;
+    backlitDisplay.p99 = 96.0;
+    backlitDisplay.aboveVideoWhite = 0.0;
+
+    Scene s;
+    s.name = "backlit indoor M12-1253";
+    s.preset = LookAssistScene::Shade;
+    // Dark indoor room (90% dark/shadowed interior: ~16/255 sRGB after +3 EV, 6% dim chart/skin, 4% bright window)
+    beginScene( &s, 10 * kPatch, 4 * kPatch + kPatch, 0.0003 );
+    chart( &s, 0, 0, 0.004 );
+    skinRow( &s, 6 * kPatch, 0, kPatch, 0.006 );
+    ramp( &s, 0, 4 * kPatch, 10 * kPatch, kPatch, 0.08 );
+    const double window[3] = { 0.12, 0.12, 0.12 };
+    fill( &s, 6 * kPatch, 2 * kPatch, 2 * kPatch, 2 * kPatch, window, Region::Lamp, -1 );
+
+    const QList<LookAssistFlavor> flavors = flavorsUnderTest();
+    std::vector<Render> renders;
+    const double savedExposure = engine.exposure;
+    engine.exposure = savedExposure + 3.0; // +300 exposure lift from backlit preset
+    for( LookAssistFlavor f : flavors )
+    {
+        const LookAssistPreset p = presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &backlitDisplay, f );
+        const QString curve = lookAssistGradationCurveForFlavor( f, LookAssistScene::Shade );
+        renders.push_back( engine.render( s, p, curve ) );
+        std::fprintf( stderr, "M12-1253 flavor=%s exp=%d c=%d pv=%d sh=%d hi=%d vib=%d\n",
+                      qPrintable( displayName( f ) ), p.exposure, p.contrast, p.pivot, p.shadows, p.highlights, p.vibrance );
+    }
+    engine.exposure = savedExposure;
+
+    auto meanRgb8AbsDiff = []( const Render &a, const Render &b ) -> double {
+        double sum = 0.0;
+        for( size_t i = 0; i < a.rgb.size(); ++i )
+            sum += std::fabs( a.rgb[i] / 257.0 - b.rgb[i] / 257.0 );
+        return sum / static_cast<double>( a.rgb.size() );
+    };
+
+    for( int i = 0; i < flavors.size(); ++i )
+        for( int j = i + 1; j < flavors.size(); ++j )
+        {
+            const double mae = meanRgb8AbsDiff( renders[i], renders[j] );
+            const PairStat st = compare( s, renders[i], renders[j] );
+            std::fprintf( stderr, "M12-1253 pair=%s:%s rgb8_mae=%.2f dE00=%.2f\n",
+                          qPrintable( displayName( flavors[i] ) ), qPrintable( displayName( flavors[j] ) ), mae, st.mean );
+            ASSERT_TRUE( mae > 3.0 );
+        }
+}
+
 } // namespace

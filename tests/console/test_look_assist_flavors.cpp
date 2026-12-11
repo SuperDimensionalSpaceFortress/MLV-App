@@ -2425,3 +2425,50 @@ TEST(LookAssistFlavors, DefaultLookProfileExplicitReselectionPinsInheritedFlavor
                      QString(), /*lookAssistEnabled=*/false, /*baselineValid=*/false, /*gradeLanded=*/false,
                      QStringLiteral("alexa") ).isEmpty() );
 }
+
+TEST(LookAssistFlavors, BacklitIndoorM12_1253FlavorSeparationDeltas)
+{
+    // M12-1253 (backlit indoor Shade, Dual-ISO +300 exposure lift, base shadows >= 44, highlights <= -40):
+    // 1. Alexa anchors Shade shadows (-24) and lowers contrast (-38) so it separates cleanly from Classic in dark indoor rooms.
+    // 2. Vision50d opens Shade shadows (+8 vs Cinematic -55) and highlights (+24 vs Cinematic -15) with rich vibrance (+34)
+    //    so it separates cleanly from both Cinematic and Classic.
+    LookAssistStats dualIsoRaw;
+    dualIsoRaw.median = 2.0;
+    dualIsoRaw.p05 = 1.0;
+    dualIsoRaw.p95 = 10.0;
+    dualIsoRaw.p99 = 96.0;
+    dualIsoRaw.dynamicRange = 9.0;
+    dualIsoRaw.sceneRecoveryStops = 3.0;
+    dualIsoRaw.hasSceneEv100 = true;
+    dualIsoRaw.sceneEv100 = 8.5;
+
+    LookAssistStats backlitDisplay;
+    backlitDisplay.median = 2.0;
+    backlitDisplay.p05 = 1.0;
+    backlitDisplay.p95 = 10.0;
+    backlitDisplay.p99 = 96.0;
+    backlitDisplay.aboveVideoWhite = 0.0;
+
+    const LookAssistPreset pClassic =
+        presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &backlitDisplay, LookAssistFlavor::Classic );
+    const LookAssistPreset pCinematic =
+        presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &backlitDisplay, LookAssistFlavor::Cinematic );
+    const LookAssistPreset pVision50d =
+        presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &backlitDisplay, LookAssistFlavor::Vision50d );
+    const LookAssistPreset pAlexa =
+        presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &backlitDisplay, LookAssistFlavor::Alexa );
+
+    ASSERT_EQ( 300, pClassic.exposure );
+    ASSERT_TRUE( pClassic.shadows >= 44 );
+    ASSERT_TRUE( pClassic.highlights <= -40 );
+
+    // Classic vs Alexa: Alexa pulls shadows down by at least 24 and contrast by at least 35 below Classic's backlit lift.
+    ASSERT_TRUE( pClassic.shadows - pAlexa.shadows >= 24 );
+    ASSERT_TRUE( pClassic.contrast - pAlexa.contrast >= 35 );
+
+    // Cinematic vs Vision50d: Vision50d opens shadows >= +60 and highlights >= +35 over Cinematic, with richer vibrance.
+    ASSERT_TRUE( pVision50d.shadows - pCinematic.shadows >= 60 );
+    ASSERT_TRUE( pVision50d.highlights - pCinematic.highlights >= 35 );
+    ASSERT_TRUE( pCinematic.contrast - pVision50d.contrast >= 14 );
+    ASSERT_TRUE( pVision50d.vibrance - pCinematic.vibrance >= 25 );
+}
