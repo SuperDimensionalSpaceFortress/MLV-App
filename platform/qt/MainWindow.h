@@ -1319,6 +1319,7 @@ private:
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;
+    QByteArray m_lastWindowedGeometry;
     lookassist::LookAssistWhiteBalanceBounds m_lastLookAssistWbBounds;
     const void *m_dynamicPendingTrimReceipt = nullptr;
     int m_dynamicPendingTrimLaunchExp = 0;

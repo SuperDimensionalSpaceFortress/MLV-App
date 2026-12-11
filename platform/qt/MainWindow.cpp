@@ -16108,6 +16108,14 @@ void MainWindow::readSettings()
     // If previous session saved fullscreen state, ensure WS_BORDER-in-fullscreen is set before restoreGeometry().
     applyWindowsFullscreenBorderPreference( this );
     restoreGeometry( set.value( "mainWindowGeometry" ).toByteArray() );
+    // Never restore raw Qt::WindowFullScreen on startup when actionFullscreen is unchecked:
+    // doing so strips the OS title bar (Minimize / Maximize / Close buttons) while leaving
+    // windowed menus/toolbars/docks visible. Self-heal to a normal maximized desktop window.
+    if( isFullScreen() || ( windowState() & Qt::WindowFullScreen ) )
+    {
+        setWindowState( ( windowState() & ~Qt::WindowFullScreen ) | Qt::WindowMaximized );
+    }
+    m_lastWindowedGeometry = saveGeometry();
     //restoreState( set.value( "mainWindowState" ).toByteArray() ); // create docks, toolbars, etc...
     if( set.value( "dragFrameMode", true ).toBool() ) ui->actionDropFrameMode->setChecked( true );
     if( set.value( "audioOutput", true ).toBool() ) ui->actionAudioOutput->setChecked( true );
@@ -16224,7 +16232,19 @@ void MainWindow::readSettings()
 void MainWindow::writeSettings()
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "mainWindowGeometry", saveGeometry() );
+    const bool currentlyFullscreen = isFullScreen() || ( windowState() & Qt::WindowFullScreen );
+    if( currentlyFullscreen )
+    {
+        if( !m_lastWindowedGeometry.isEmpty() )
+        {
+            set.setValue( "mainWindowGeometry", m_lastWindowedGeometry );
+        }
+    }
+    else
+    {
+        m_lastWindowedGeometry = saveGeometry();
+        set.setValue( "mainWindowGeometry", m_lastWindowedGeometry );
+    }
     //set.setValue( "mainWindowState", saveState() ); // docks, toolbars, etc...
     // PLAYBACK-CLIP-LENGTH-ENFORCE-3: an automation run pins drop-frame ON for its own pacing; that pin is never
     // written back over the venue's saved choice.
@@ -31734,6 +31754,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                                .arg( gradedThumbs );
                     poll->stop();
                     if( ui->actionPlay && ui->actionPlay->isChecked() ) ui->actionPlay->trigger();
+                    if( isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
                     QTimer::singleShot( 500, this, []() { qApp->exit( 0 ); } );
                     return;
                 }
@@ -32878,6 +32899,10 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
 
     if( checked )
     {
+        if( !isFullScreen() && !( windowState() & Qt::WindowFullScreen ) )
+        {
+            m_lastWindowedGeometry = saveGeometry();
+        }
         ui->statusBar->hide();
         ui->mainToolBar->hide();
         ui->menuBar->hide();

@@ -2057,7 +2057,8 @@ int main(int argc, char *argv[])
     // Fail closed: an automation run that cannot get its own store does not start.
     const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv)
         || hasReceiptParityFlag(argc, argv)
-        || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0;
+        || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0
+        || !qEnvironmentVariable("MLVAPP_AUTO_SESSION_SMOKE_DIR").trimmed().isEmpty();
     // HUB-VM-NO-LOCAL-PLAYBACK-1: refused before the run-scoped settings store, CrashForensics or any window exists.
     // r3: every start that constructs a MainWindow is guarded, the ordinary GUI launch included; only the headless
     // --batch / --trim-mlv entries (with no automation request) skip the check.
