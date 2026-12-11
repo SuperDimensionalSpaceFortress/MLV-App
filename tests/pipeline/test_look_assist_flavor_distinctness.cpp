@@ -1418,6 +1418,10 @@ TEST(LookAssistFlavorDistinctness, BacklitIndoorM12_1253Separation)
             std::fprintf( stderr, "M12-1253 pair=%s:%s rgb8_mae=%.2f dE00=%.2f\n",
                           qPrintable( displayName( flavors[i] ) ), qPrintable( displayName( flavors[j] ) ), mae, st.mean );
             ASSERT_TRUE( mae > 3.0 );
+            if( flavors[i] == LookAssistFlavor::Classic && flavors[j] == LookAssistFlavor::Vision50d )
+                ASSERT_TRUE( mae > 4.0 );
+            if( flavors[i] == LookAssistFlavor::Classic && flavors[j] == LookAssistFlavor::Alexa )
+                ASSERT_TRUE( mae > 5.8 );
         }
 }
 
