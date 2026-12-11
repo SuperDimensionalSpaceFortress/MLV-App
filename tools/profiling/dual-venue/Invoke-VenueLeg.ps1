@@ -1278,6 +1278,7 @@ if ($outcome -in @('PASS', 'FAIL') -and $teamPartitionVerdict.blocks) {
 }
 # PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r2 (D4b), FAIL CLOSED: a leg whose spec says Look Assist ON (a look leg, or generatorArgs.forceLookAssist) but whose run log does
 # not show the app running with it on (gui_smoke.visual_state look_assist_enabled=1; 0 or missing blocks) measured another look: a typed INVALID, never a PASS or FAIL.
+# DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: an OFF leg (generatorArgs.disableLookAssist) blocks the same way unless that record says look_assist_enabled=0 (LOOK_ASSIST_OFF_UNOBSERVED).
 $lookAssistVerdict = Get-DvLookAssistEvidence -Spec $spec -LogText $runLogText
 if ($lookAssistVerdict.requested) { $receipt['lookAssist'] = [ordered]@{ requested = $true; reported = $lookAssistVerdict.reported; verdict = $lookAssistVerdict.verdict } }
 # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r1: the look TRUTH at the top level. A native HFR leg is a SPEED leg that forces Look Assist, so metrics.lookLeg (false) and

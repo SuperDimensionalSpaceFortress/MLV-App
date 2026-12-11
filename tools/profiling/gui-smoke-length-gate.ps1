@@ -691,6 +691,207 @@ function Get-GuiSmokeAbsentReceiptFields {
     return $missing
 }
 
+function Get-GuiSmokeQuoteStates {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (adversary pass 3 A1): ONE left-to-right scan of -Text. The state starts at none (0); outside a span,
+    a '"' (34) or "'" (39) opens one; inside a span, only the SAME char closes it. Returns Text.Length + 1 ints: element k is the state BEFORE
+    index k (element Text.Length is the state at the end). Ordinal, culture-free (chars compared by code, never by PowerShell -eq).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ($null -eq $Text) { $Text = '' }
+    $states = [int[]]::new($Text.Length + 1)
+    $open = 0
+    for ($k = 0; $k -lt $Text.Length; $k++) {
+        $code = [int]$Text[$k]
+        if ($open -eq 0) { if ($code -eq 34 -or $code -eq 39) { $open = $code } }
+        elseif ($code -eq $open) { $open = 0 }
+        $states[$k + 1] = $open
+    }
+    $states
+}
+
+function Get-GuiSmokeUnquotedFieldKeys {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (adversary pass 3 A2): every FIELD-SHAPED token of -Text, as [pscustomobject]@{ start; key }. A field
+    starts outside every quoted span (-States from Get-GuiSmokeQuoteStates) at the line start or after whitespace, on a char that is neither
+    whitespace nor a quote; its key part runs up to the first whitespace, '=', ':' or quote. A source path "(C:/build/assist_enabled/x.cpp:1)"
+    has the key part "(C", so it is no mention of a key that ends in assist_enabled.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [int[]]$States)
+    if ([string]::IsNullOrEmpty($Text)) { return }
+    if ($null -eq $States -or $States.Count -ne $Text.Length + 1) { $States = @(Get-GuiSmokeQuoteStates -Text $Text) }
+    for ($k = 0; $k -lt $Text.Length; $k++) {
+        $code = [int]$Text[$k]
+        if ($States[$k] -ne 0 -or [char]::IsWhiteSpace($Text[$k]) -or $code -eq 34 -or $code -eq 39) { continue }
+        if ($k -gt 0 -and -not [char]::IsWhiteSpace($Text[$k - 1])) { continue }
+        $end = $k
+        while ($end -lt $Text.Length) {
+            $c = [int]$Text[$end]
+            if ([char]::IsWhiteSpace($Text[$end]) -or $c -eq 61 -or $c -eq 58 -or $c -eq 34 -or $c -eq 39) { break }
+            $end++
+        }
+        [pscustomobject]@{ start = $k; key = $Text.Substring($k, $end - $k) }
+    }
+}
+
+function Test-GuiSmokePathMention {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r3 (adversary pass 6 A1, its input: `(C:/build/look_assist_enabled-build/MainWindow.cpp:10716)`): is the
+    mention of a key at -At (-Length chars) in -Text PATH TEXT? True when a '/' or '\' sits earlier in its whitespace-delimited token or right after
+    it, and what follows it is none of '=' (a value: Convert-PlaybackLogLineToObject reads `[A-Za-z0-9_]+=` anywhere), U+001A (a masked '='), ')' or
+    the end of the text. So a mention any reader can take a value from is never path text. Same rule as Remove-DvKeyPathSegments (DualVenueRunner.psm1).
+    #>
+    # r5 (hub ruling on adversary pass 11 A1 on a75d5144): r3/r4 also read a WHOLE WORD of a path with spaces as path text, inside a location span
+    # that three rules (last ' (', first ' (' after '=', balanced parens) each failed to bound. That clause is DROPPED, here, in
+    # Remove-DvKeyPathSegments (DualVenueRunner.psm1) and in the test's Python reference: only the path TOKEN below is path text, so any other mention
+    # counts. The trade: a benign `(C:/build/my look_assist_enabled files/...)` location now refuses OFF (completeness, never a forgery).
+    param([string]$Text, [int]$At, [int]$Length)
+    $end = $At + $Length
+    if ($end -ge $Text.Length) { return $false }
+    $next = [int]$Text[$end]
+    if ($next -eq 61 -or $next -eq 26 -or $next -eq 41) { return $false }
+    if ($next -eq 47 -or $next -eq 92) { return $true }
+    for ($k = $At - 1; $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) {
+        if ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) { return $true }
+    }
+    return $false
+}
+
+function Test-GuiSmokeLookPrefix {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r3 (adversary pass 6 A1): is -Prefix a spelling of `look`? After NFKC (U+212A KELVIN SIGN folds to K) and
+    dropping format and combining characters (a zero-width space, a combining accent), it is exactly four chars and each one is the ASCII letter of
+    `look` at its place (any case) or a non-ASCII char (a homoglyph such as Cyrillic o). cafe with e-acute, my, a/look are not.
+    #>
+    param([AllowEmptyString()][string]$Prefix)
+    $kept = [System.Text.StringBuilder]::new()
+    foreach ($ch in $Prefix.Normalize([Text.NormalizationForm]::FormKC).ToCharArray()) {
+        $cat = [Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch)
+        if ($cat -ne [Globalization.UnicodeCategory]::Format -and $cat -ne [Globalization.UnicodeCategory]::NonSpacingMark -and
+            $cat -ne [Globalization.UnicodeCategory]::SpacingCombiningMark -and $cat -ne [Globalization.UnicodeCategory]::EnclosingMark) { [void]$kept.Append($ch) }
+    }
+    $q = $kept.ToString()
+    if ($q.Length -ne 4) { return $false }
+    for ($j = 0; $j -lt 4; $j++) {
+        if ([int]$q[$j] -le 127 -and -not [string]::Equals([string]$q[$j], 'look'.Substring($j, 1), [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
+}
+
+function Test-GuiSmokeLookAssistOff {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r1b (adversary A1): the -DisableLookAssist gate of run-release-gui-smoke.ps1 as a pure function of
+    the app's LAST gui_smoke.visual_state line, so the class test feeds it lying records. Off is shown only when look_assist_enabled is named
+    exactly ONCE in the line (any case: Convert-PlaybackLogLineToObject keeps the LAST of two keys in a case-insensitive table, so
+    "look_assist_enabled=1 look_assist_enabled=0" read as off), its text is exactly "0" (as Get-DvLookAssistEvidence reads it; "00", "-0",
+    "0.0" are not the app's spelling), and the runner's parser reads that key as the integer 0. An absent field ([int] of it read 0), a 1 or
+    any other value is not off. r6: the one mention must also be the record's first field, where the app writes it. Returns
+    [pscustomobject]@{ off; reason }.
+    #>
+    # r1b pass 2 (A1 tr-TR, A2 quoted span, A3 a mention without "="): every count and comparison is ORDINAL (no culture, no regex IgnoreCase),
+    # any mention counts whatever follows it (=, :, " =", nothing), and the one mention must be a bare field: preceded by whitespace or the line
+    # start, outside any quoted span ("..." or '...') of the text before it.
+    # r2 (pass 3 A1): the quoted-span test is ONE left-to-right scan (Get-GuiSmokeQuoteStates), not two independent parity counts, which both read
+    # even for diagnostic="'"' look_assist_enabled=0 end'. r2 (pass 3 A2): the bare 'assist_enabled' needle also counted a source path such as
+    # (C:/build/assist_enabled/MainWindow.cpp:10716); now a second mention is the whole name look_assist_enabled (any case, quoted or not) or a
+    # FIELD-SHAPED key outside every quoted span whose key part ends in assist_enabled (which keeps a U+212A Kelvin homoglyph key refused).
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return [pscustomobject]@{ off = $false; reason = 'no gui_smoke.visual_state line' } }
+    # r5 pass 13 A2 (its input: `interaction_trace event=other diagnostic=gui_smoke.visual_state look_assist_enabled=0 (C:/b/MainWindow.cpp:1)`,
+    # which the runner's substring selector picks after a real record): the line counts only when its record STARTS with the visual_state event,
+    # after at most three log-prefix bracket groups ($script:DvRecordStart in DualVenueRunner.psm1), any case, culture-free
+    $head = [regex]::Match($Line, '^(?:\[[^\]]*\] ){0,3}interaction_trace event=gui_smoke\.visual_state(\s|$)',
+        [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+    if (-not $head.Success) {
+        return [pscustomobject]@{ off = $false; reason = 'the line is no gui_smoke.visual_state record (it does not start interaction_trace event=gui_smoke.visual_state)' }
+    }
+    $oic = [StringComparison]::OrdinalIgnoreCase
+    # r2 pass 4 A1 (its input: `... look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)`): a PATH-SEGMENT mention -- preceded
+    # by '/' or '\' AND followed by '/', '\' or '.' -- can hold no value for any reader (no '=', ':', space or end follows it), so it is not counted
+    # r3 pass 6 A1 (its input: `(C:/build/look_assist_enabled-build/MainWindow.cpp:10716)`): the rule is the token, not the two neighbours
+    # (Test-GuiSmokePathMention): a '/' or '\' earlier in the mention's token or right after it makes it path text, unless '=', ')' or the end follows it
+    # r7b (sol B1 on 1a818f59, its input: `... look_assist_enabled=0 (C:/build/xlook_assist_enabled=1/MainWindow.cpp:10716)`): the key inside a longer
+    # name is another name. A mention is the WHOLE name, with no ASCII letter, digit or underscore before or after it: the boundary of
+    # Get-DvLookKeyTokens (DualVenueRunner.psm1) and the key charset of Convert-PlaybackLogLineToObject, so no key the parser reads is skipped
+    # r7b pass 17 A2 (its input: `... look_assist_enabled=0 (C:/my' dir loo<U+212A>_assist_enabled=1 x/MainWindow.cpp:10716)`): the ordinal search missed a
+    # Kelvin spelling and the field-key scan below skips quoted text, so this is the venue reader's own pattern and options ($script:DvCi)
+    $mentions = [System.Collections.Generic.List[int]]::new()
+    foreach ($m in [regex]::Matches($Line, '(?<!(?-i:[A-Za-z0-9_]))look_assist_enabled(?!(?-i:[A-Za-z0-9_]))',
+        [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')) {
+        if (-not (Test-GuiSmokePathMention -Text $Line -At $m.Index -Length $m.Length)) { $mentions.Add($m.Index) }
+    }
+    $lookCount = $mentions.Count
+    $states = [int[]]@(Get-GuiSmokeQuoteStates -Text $Line)
+    # r2 pass 5 A1 (its input: `... (C:/build/my assist_enabled files/MainWindow.cpp:10716)`): a field key counts only when it ends in
+    # _assist_enabled and its prefix is a spelling of `look`; a bare path word assist_enabled or my_assist_enabled is no look_assist_enabled key.
+    # r3 pass 6 A1 (its input: `(C:/build/my caf<U+00E9>_assist_enabled files/...)`): "carries a non-ASCII char" also took cafe with e-acute; the
+    # prefix must now BE look letter for letter (Test-GuiSmokeLookPrefix), a non-ASCII char standing for any one letter
+    $fieldKeys = @(Get-GuiSmokeUnquotedFieldKeys -Text $Line -States $states | Where-Object {
+        $k = [string]$_.key
+        if ($k.Length -le 15 -or -not $k.EndsWith('_assist_enabled', $oic)) { return $false }
+        # r3 pass 7 A1: a field-shaped word that is path text (Test-GuiSmokePathMention) is no key either
+        (Test-GuiSmokeLookPrefix -Prefix $k.Substring(0, $k.Length - 15)) -and -not (Test-GuiSmokePathMention -Text $Line -At ([int]$_.start) -Length $k.Length)
+    })
+    if ($lookCount -eq 0 -and $fieldKeys.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
+    $named = [Math]::Max($lookCount, $fieldKeys.Count)
+    if ($named -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $named times" } }
+    # r5 (adversary pass 11 A2 on a75d5144, its input: `interaction_trace event=gui_smoke.visual_state look_assist_flavor=none (C:/build/my
+    # look_assist_enabled=0 files/MainWindow.cpp:1)`): the gate judged the RAW line, so a key=value in the Qt location supplied the only
+    # look_assist_enabled and the parser read it as 0. The record is now judged with its location cut off by the Get-DvLogRecordBody rule
+    # (r9: from the line's first ' ('; its unreadable-tail refusal is gone, see r9 below): any counted mention or look-spelled field key in the cut text refuses OFF (INV-1, as
+    # the DVE arm's discarded-text rule); the parser reads the BODY only. A line whose only gui_smoke.visual_state marker sits in the cut text (the
+    # runner selects the line by a substring match) is no visual_state record.
+    # r5 pass 12 A1 (its input: `... diagnostic=' (C:/build/' look_assist_enabled=0 /MainWindow.cpp:1)`): a body quote closed inside the path hid
+    # the location opener, so the raw line was parsed. The quote state is the writer's to forge, so the refusal and the parse both stop at the
+    # EARLIEST ' (' of the line, quoted or not ($first): a mention or key at or after it refuses, and the parser reads only the text before it.
+    # r5 pass 12 A2 (its input: `other_record look_assist_enabled=0 (C:/GUI_SMOKE.VISUAL_STATE/x.cpp:1)`): a marker only in the location; refused by
+    # the record-start rule at the top (pass 13 A2), which needs the visual_state event at the record start, before any ' ('
+    # r9 (adversary pass 19 A1 + A2 on f977473e, inputs: `... look_assist_enabled=0 ... reject_reason=transform (upside down) enabled
+    # look_assist_flavor=none` with no Qt suffix, and the old writer's `... look_assist_flavor=none (C:/build 1441/MainWindow.cpp:%2)`): an unquoted ' (' whose
+    # tail is no `:<digits>)` no longer refuses on its own. That rule (Get-GuiSmokeLocationCut, now gone) guarded nothing the counts above miss: they run
+    # over the WHOLE line, so a tail can hide a second value only by naming the key, which counts; and the parser reads only the text before the first
+    # ' ('. It refused honest records (A1), and the old writer's `:%2)` ending, which the venue reader reads (A2)
+    $first = $Line.IndexOf(' (', [StringComparison]::Ordinal)
+    $body = $Line
+    if ($first -ge 0) {
+        if (@($mentions | Where-Object { $_ -ge $first }).Count -gt 0 -or @($fieldKeys | Where-Object { [int]$_.start -ge $first }).Count -gt 0) {
+            return [pscustomobject]@{ off = $false; reason = "the line names look_assist_enabled in the text cut at its location (at or after its first ' (', quoted or not), so whether Look Assist was off is unreadable" }
+        }
+        $body = $Line.Substring(0, $first)
+    }
+    if ($lookCount -eq 0) { return [pscustomobject]@{ off = $false; reason = "the key is spelled $($fieldKeys[0].key), not look_assist_enabled" } }
+    $i = $mentions[0]
+    $key = $Line.Substring($i, 19)
+    if (-not [string]::Equals($key, 'look_assist_enabled', [StringComparison]::Ordinal)) {
+        return [pscustomobject]@{ off = $false; reason = "the key is spelled $key, not look_assist_enabled" }
+    }
+    if ($i -gt 0 -and -not [char]::IsWhiteSpace($Line[$i - 1])) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is not a field (preceded by '$($Line[$i - 1])')" } }
+    if ($states[$i] -ne 0) {
+        return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled sits inside a quoted span, so it is no field of the record' }
+    }
+    # r6 (adversary pass 14 A1 on 4864181c, its input: `[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state
+    # look_assist_flavor=none`): log-prefix text supplied the only look_assist_enabled. The app writes it as the record's FIRST field
+    # (MainWindow.cpp gui_smoke.visual_state, %1; every build that writes the record), so it is taken only from there: directly after the
+    # record-start match. Nothing before it (the prefix) or after it (quoted text, a location) can supply it
+    if ($i -ne $head.Length) {
+        return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is not the record's first field (where the app writes it)" }
+    }
+    $rest = $Line.Substring($i + 19)
+    if (-not $rest.StartsWith('=', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is not written as key=value' } }
+    $text = [regex]::Match($rest.Substring(1), '^\S*').Value
+    if (-not [string]::Equals($text, '0', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled=$text" } }
+    $parsed = (Convert-PlaybackLogLineToObject $body.Substring($head.Length)).PSObject.Properties['look_assist_enabled']
+    if ($null -eq $parsed -or -not (($parsed.Value -is [long]) -and $parsed.Value -eq 0L)) {
+        return [pscustomobject]@{ off = $false; reason = 'the parser does not read look_assist_enabled as the integer 0' }
+    }
+    return [pscustomobject]@{ off = $true; reason = '' }
+}
+
 # ---------------------------------------------------------------------------------------------------
 # PLAYBACK-CLIP-LENGTH-ENFORCE-4 round 2 -- "a receipt counts only if it was written by THIS invocation of the app, for
 # THIS run" (sol r1 BLOCKER: the profile launcher read -Output and judged a PREVIOUS run's valid receipt when the app exited
