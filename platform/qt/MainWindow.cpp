@@ -1932,10 +1932,53 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shobjidl.h>
 #endif
 #include "OutputDirIdentity.h"
 #include "ViewerMouseRetrievalHook.h"   // PLAYER-CURSOR-AUTOHIDE-1 r2: after <windows.h>, like the two above
 #include "VisualCaptureSourceGuard.h"
+
+static void syncWindowsFullscreenZOrderAndTaskbar( QWidget *windowWidget )
+{
+#ifdef Q_OS_WIN
+    if( !windowWidget ) return;
+    QWidget *topLevel = windowWidget->window();
+    if( !topLevel || !topLevel->windowHandle() || !topLevel->windowHandle()->handle() ) return;
+    HWND hwnd = reinterpret_cast<HWND>( topLevel->winId() );
+    if( !hwnd || !IsWindow( hwnd ) ) return;
+
+    const bool isFs = topLevel->isFullScreen() || ( topLevel->windowState() & Qt::WindowFullScreen );
+    const bool isActive = topLevel->isActiveWindow();
+    const bool wantTopmost = windows_fullscreen_border::shouldApplyFullscreenTopmost( isFs, isActive );
+
+    const LONG_PTR exStyle = GetWindowLongPtrW( hwnd, GWL_EXSTYLE );
+    const bool currentlyTopmost = ( exStyle & WS_EX_TOPMOST ) != 0;
+    if( wantTopmost != currentlyTopmost )
+    {
+        SetWindowPos(
+            hwnd,
+            wantTopmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER );
+    }
+
+    static bool lastMarkedFs = false;
+    static HWND lastMarkedHwnd = nullptr;
+    if( isFs != lastMarkedFs || ( isFs && hwnd != lastMarkedHwnd ) )
+    {
+        ITaskbarList2 *taskbar = nullptr;
+        if( SUCCEEDED( CoCreateInstance( CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS( &taskbar ) ) ) && taskbar )
+        {
+            taskbar->MarkFullscreenWindow( hwnd, isFs ? TRUE : FALSE );
+            taskbar->Release();
+        }
+        lastMarkedFs = isFs;
+        lastMarkedHwnd = hwnd;
+    }
+#else
+    Q_UNUSED( windowWidget )
+#endif
+}
 
 static uint8_t scanZebrasRgb8(const uint8_t *rgbData, int width, int height);
 static uint8_t applyZebrasToImage( QImage *image, bool enableZebras );
@@ -3928,6 +3971,8 @@ void MainWindow::resizeEvent(QResizeEvent *event)
 // menu path -- on_actionFullscreen_triggered() calling showNormal() -- and any OS-driven
 // change that bypasses that action entirely. Outside the armed interval this is a no-op, so
 // normal (non-smoke) full-screen use is unaffected.
+static void syncWindowsFullscreenZOrderAndTaskbar( QWidget *windowWidget );
+
 void MainWindow::changeEvent( QEvent *event )
 {
     QMainWindow::changeEvent( event );
@@ -3940,6 +3985,14 @@ void MainWindow::changeEvent( QEvent *event )
     // PLAYER-CURSOR-AUTOHIDE-1 r10 (sol r9 B1): every real-fullscreen transition reaches the idle lifecycle, including
     // those that bypass the Fullscreen action (native re-entry, restore from minimize). Not a smoke-only branch.
     if( event->type() == QEvent::WindowStateChange ) viewerIdleWindowStateChanged();
+    if( event->type() == QEvent::WindowStateChange || event->type() == QEvent::ActivationChange )
+    {
+        syncWindowsFullscreenZOrderAndTaskbar( this );
+        if( isFullScreen() && isActiveWindow() && m_autoPlayNextFullscreenOverlay && m_autoPlayNextFullscreenOverlay->isVisible() )
+        {
+            m_autoPlayNextFullscreenOverlay->raise();
+        }
+    }
 }
 
 // Intercept FileOpen events
@@ -33313,12 +33366,14 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
         ui->actionShowAudioTrack->setEnabled( false );
         applyWindowsFullscreenBorderPreference( this );
         this->showFullScreen();
+        syncWindowsFullscreenZOrderAndTaskbar( this );
     }
     else
     {
         hideAutoPlayNextFullscreenOverlay();
         if( windowWasMaximized ) this->showMaximized();
         else this->showNormal();
+        syncWindowsFullscreenZOrderAndTaskbar( this );
         ui->statusBar->show();
         // GPU-DEVICE-LOSS-SELF-HEAL-1: the device-loss notice survives fullscreen.
         if( !GpuDeviceLossBreaker::currentNotice().isEmpty() )

@@ -116,6 +116,12 @@ inline bool fullscreenGpuViewportMatchesTarget( int targetWidth,
     return gpuWidth == clientWidth && gpuHeight == clientHeight;
 }
 
+/*! Returns true when a fullscreen window is active and should sit HWND_TOPMOST above desktop bars/widgets. */
+inline bool shouldApplyFullscreenTopmost( bool isFullScreen, bool isActiveWindow )
+{
+    return isFullScreen && isActiveWindow;
+}
+
 } // namespace windows_fullscreen_border
 
 #endif // WINDOWSFULLSCREENBORDERPOLICY_H

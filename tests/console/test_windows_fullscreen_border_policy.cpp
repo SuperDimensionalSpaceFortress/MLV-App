@@ -108,4 +108,11 @@ TEST(WindowsFullscreenBorderPolicy, BorderEnabledAcceptsPhysicalOnePixelInsetAcr
         2560, 1440, 2558, 1438, 1280, 720, true, 1.5));
     ASSERT_FALSE(windows_fullscreen_border::fullscreenWindowMatchesTarget(
         0, 1080, 0, 1080, 0, 1080, true, 1.0));
+
+    // Active fullscreen windows take HWND_TOPMOST to cover taskbar/desktop widgets (e.g. SlopBar),
+    // dropping topmost immediately on Alt-Tab deactivation or fullscreen exit.
+    ASSERT_TRUE(windows_fullscreen_border::shouldApplyFullscreenTopmost(true, true));
+    ASSERT_FALSE(windows_fullscreen_border::shouldApplyFullscreenTopmost(true, false));
+    ASSERT_FALSE(windows_fullscreen_border::shouldApplyFullscreenTopmost(false, true));
+    ASSERT_FALSE(windows_fullscreen_border::shouldApplyFullscreenTopmost(false, false));
 }
