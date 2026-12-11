@@ -139,7 +139,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "throw \"pipeline shards do not cover each test exactly once (tests=$($testNames.Count) sharded=$($shardedNames.Count))\"",
     "}",
     "Write-Output (\"pipeline shard plan: tests={0} shards={1}\" -f $testNames.Count, $shards.Count)",
-    "$partCount = 5",
+    "$partCount = 8",
     *(line.strip() for where, line in plan.OTHER_PART_REFERENCE_LINES if where == "pipeline"),
     "$part = [int]$partText",
     "$weightTable = Get-Content -LiteralPath 'tools\\testing\\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable",
@@ -974,7 +974,7 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "13b6783cc207a93162f1bff021fa6d5936fbbc8ffb7f1dd0a1b6afe16ad4c0ec"
+PART_JOB_SHA256 = "bdb9dc3368bb021e166225a9f1017868f84ef662f9231f0f0ef55016c4f96682"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
@@ -1346,8 +1346,11 @@ class PartSeedHeadSkewTests(unittest.TestCase):
         cls.shards = plan.build_shards(plan.discover_test_names(), _tests_per_shard(cls.part_job), _solo_pattern(cls.part_job))
 
     def test_a_three_seed_table_is_padded_with_its_last_seed_and_prices_the_five_part_plan(self) -> None:
-        self.assertEqual(self.part_count, 5)
-        self.assertEqual(self.weights["partSeedMillis"], SEEDS_BEFORE_FIVE_PARTS + [SEEDS_BEFORE_FIVE_PARTS[-1]] * 2)
+        self.assertEqual(self.part_count, 8)
+        self.assertEqual(
+            self.weights["partSeedMillis"],
+            SEEDS_BEFORE_FIVE_PARTS + [SEEDS_BEFORE_FIVE_PARTS[-1]] * (self.part_count - len(SEEDS_BEFORE_FIVE_PARTS)),
+        )
         older = plan.load_weights_from_text(_table_text(SEEDS_BEFORE_FIVE_PARTS))
         self.assertEqual(plan.part_seeds(older, self.part_count), self.weights["partSeedMillis"])
         self.assertEqual(
@@ -1397,7 +1400,8 @@ class PartSeedHeadSkewTests(unittest.TestCase):
             ("one seed at the job cap", _table_text([cap]), True),
             ("a test weight at the job cap", _table_text([1, 2, 3], test_weight=cap), True),
             ("zero seeds", _table_text([]), False),
-            ("six seeds", _table_text([1, 2, 3, 4, 5, 6]), False),
+            ("six seeds", _table_text([1, 2, 3, 4, 5, 6]), True),
+            ("nine seeds", _table_text([1, 2, 3, 4, 5, 6, 7, 8, 9]), False),
             ("a negative seed", _table_text([847515, -1, 379445]), False),
             ("a fractional seed", _table_text([847515, 622750.5, 379445]), False),
             ("a string seed", _table_text([847515, "622750", 379445]), False),

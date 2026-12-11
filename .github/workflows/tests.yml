@@ -569,7 +569,7 @@ jobs:
           test "$UNITTEST_HEAVY_RESULT" = "success"
 
   windows-product-oracles-part:
-    name: Windows Product Oracles part ${{ matrix.part }}/5
+    name: Windows Product Oracles part ${{ matrix.part }}/8
     needs: protected-check-route
     if: ${{ always() && !cancelled() }}
     runs-on: windows-latest
@@ -588,7 +588,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
 
     defaults:
       run:
@@ -833,7 +833,7 @@ jobs:
           }
           Write-Output ("pipeline shard plan: tests={0} shards={1}" -f $testNames.Count, $shards.Count)
           # Split the plan across the parallel parts (part assignment and seeds: the notes above this step).
-          $partCount = 5
+          $partCount = 8
           # A dispatch of more or fewer jobs than the plan's parts, a repeated part or one outside 1..$partCount would leave shards
           # unrun. The raw part text is checked before any cast ('04' or 4.4 cast to [int] 4): it must be the canonical number of
           # this job's own index + 1, so the jobs carry parts 1..$partCount exactly once each.
