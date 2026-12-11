@@ -312,6 +312,16 @@ private:
                     Qt::QueuedConnection );
             };
             lookassist::LookAssistKeyframeCurve curve;
+            const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
+            std::vector<mlvObject_t *> extraMlvObjects;
+            for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
+            {
+                if( mlvObject_t *extra = openPrivateClipForSampling( task.job.clipPath ) )
+                {
+                    setMlvCpuCores( extra, qMax( 1, samplerCores / parallelWorkerCount ) );
+                    extraMlvObjects.push_back( extra );
+                }
+            }
             const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
                 privateProc,
@@ -324,7 +334,12 @@ private:
                 task.job.config,
                 &curve,
                 isCancelled,
-                forwardProgress );
+                forwardProgress,
+                extraMlvObjects );
+            for( mlvObject_t *extra : extraMlvObjects )
+            {
+                freeMlvObject( extra );
+            }
             if( isCancelled() )
             {
                 result.cancelled = true;

@@ -898,4 +898,7 @@ int get_area_average_downscale_thumnail_with_processing_cachefree(
 /* Thumbnail Creation with full debayer and downscale, before color processing */
 void get_area_average_downscale_raw_thumnail(mlvObject_t *video, int frame_index, int downscale_factor, unsigned char *out_buffer);
 
+/* Fast subsampled RAW thumbnail (2x2 Bayer quad per downscaled cell, no full-res debayer) for brightness probing */
+void get_fast_subsampled_raw_thumbnail(mlvObject_t *video, int frame_index, int downscale_factor, unsigned char *out_buffer);
+
 #endif

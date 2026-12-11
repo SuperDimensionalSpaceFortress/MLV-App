@@ -193,7 +193,8 @@ public:
                                              const lookassist::LookAssistDynamicConfig &cfg,
                                              lookassist::LookAssistKeyframeCurve *outCurve,
                                              const std::function<bool()> &isCancelled = nullptr,
-                                             const std::function<void(int completed, int total)> &progressCallback = nullptr);
+                                             const std::function<void(int completed, int total)> &progressCallback = nullptr,
+                                             const std::vector<mlvObject_t *> &parallelMlvObjects = {});
 
     /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
      * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff

@@ -7018,7 +7018,7 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
         QVERIFY( backendCombo && clockKickCheck && maxThreadsSpin );
 
         backendCombo->setCurrentIndex( backendCombo->findData( QStringLiteral( "cpu" ) ) );
-        clockKickCheck->setChecked( true );
+        clockKickCheck->setChecked( false );
         maxThreadsSpin->setValue( 4 );
         QVERIFY( dialog.hasPendingChanges() );
         QVERIFY( dialog.hasPendingRestartRequiredChanges() );
@@ -7031,7 +7031,7 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
               static_cast<int>( playback_backend::Backend::Auto ) );
     {
         auto setStore = automation_settings::openAppSettings();
-        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
         QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackMaxThreads, *setStore, emptyEnv ).effectiveInt, 0 );
     }
 
@@ -7048,7 +7048,7 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
         QVERIFY( backendCombo && clockKickCheck && maxThreadsSpin && buttons );
 
         backendCombo->setCurrentIndex( backendCombo->findData( QStringLiteral( "cpu" ) ) );
-        clockKickCheck->setChecked( true );
+        clockKickCheck->setChecked( false );
         maxThreadsSpin->setValue( 4 );
 
         QPushButton * okBtn = buttons->button( QDialogButtonBox::Ok );
@@ -7062,7 +7062,7 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
               static_cast<int>( playback_backend::Backend::Cpu ) );
     {
         auto setStore = automation_settings::openAppSettings();
-        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
         QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackMaxThreads, *setStore, emptyEnv ).effectiveInt, 4 );
     }
     // Dialog must NEVER mutate process environment at runtime!
@@ -7076,7 +7076,7 @@ void GuiSmokeTest::toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservin
         auto setStore = automation_settings::openAppSettings();
         app_toggle_settings::writeTokenSetting( app_toggle_settings::ToggleId::PlaybackBackend, QStringLiteral( "cpu" ), *setStore );
         app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::VSync, false, *setStore );
-        app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::GpuClockKick, true, *setStore );
+        app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::GpuClockKick, false, *setStore );
     }
 
     QMap<QString, QByteArray> vars;
@@ -7097,7 +7097,7 @@ void GuiSmokeTest::toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservin
     {
         auto setStore = automation_settings::openAppSettings();
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::VSync, *setStore, env ).effectiveBool );
-        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, env ).effectiveBool );
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, env ).effectiveBool );
         const app_toggle_settings::ResolvedToggle avx =
             app_toggle_settings::resolve( app_toggle_settings::ToggleId::Avx2Enabled, *setStore, env );
         QVERIFY( avx.isOverriddenByEnv );
@@ -7175,7 +7175,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
 
     // Edit BOTH an immediate toggle (ConformEnabled) and a restart toggle (GpuClockKick).
     conformCheck->setChecked( false );
-    clockKickCheck->setChecked( true );
+    clockKickCheck->setChecked( false );
     QVERIFY( dialog.hasPendingChanges() );
 
     // Case 1: File-store sync failure where rollback succeeds cleanly.
@@ -7198,7 +7198,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
     {
         auto setStore = automation_settings::openAppSettings();
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
-        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
     }
 
     // Case 2: Sync fails AND rollback also fails (or Windows native registry partial-write risk).
@@ -7224,7 +7224,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
         app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::ConformEnabled, false, *setStore );
     }
     conformCheck->setChecked( true );
-    clockKickCheck->setChecked( false );
+    clockKickCheck->setChecked( true );
     dialog.setSimulateSaveFailureForTesting( false );
     dialog.setSimulateRollbackFailureForTesting( false );
     QVERIFY( dialog.hasPendingChanges() );
@@ -7237,7 +7237,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
     {
         auto setStore = automation_settings::openAppSettings();
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
-        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
     }
 
     // Case 4: Per-row rollback & retry isolation — open dialog2 (Playback/Backend="auto"), then

@@ -2404,6 +2404,7 @@ private:
     // Play stop, a clip change, a device loss, the next Play or its deadline. Also arms Row 0's session probe.
     void beginPlaybackGpuClockKick();
     void endPlaybackGpuClockKick( const char *site );
+    void nudgeMidPlaybackGpuClockIfSlow( double amazeKernelMs );
     bool m_playbackGpuClockKickActive = false;
     playback_gpu_clock_kick::Decision m_playbackGpuClockKickDecision;   // this Play's (first_present_split)
     double m_playbackGpuClockKickBeginSteadyMs = 0.0;

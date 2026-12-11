@@ -448,11 +448,11 @@ static bool mlvappPlaybackReconWarmRunDisabled()
 }
 
 // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row K switch, read once: the Play-start GPU clock kick
-// (PlaybackGpuClockKickPolicy.h). Default off; MLVAPP_PLAYBACK_GPU_CLOCK_KICK=1 opts in (HUB RULING
-// 2026-10-18T06:16:26Z item (1), applied by PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-WARM-OUTPUT-REUSE-1 R0).
+// (PlaybackGpuClockKickPolicy.h). On by default so users do not need to tweak NVIDIA settings;
+// MLVAPP_PLAYBACK_GPU_CLOCK_KICK=0 opts out.
 static bool mlvappPlaybackGpuClockKickDisabled()
 {
-    static const bool disabled = !playbackEnvSwitch( "MLVAPP_PLAYBACK_GPU_CLOCK_KICK", false );
+    static const bool disabled = !playbackEnvSwitch( "MLVAPP_PLAYBACK_GPU_CLOCK_KICK", true );
     return disabled;
 }
 
@@ -2014,8 +2014,40 @@ static bool nativeWindowIsForeground( QWidget *window )
  * needs to be told the current intent, not refreshed continuously. Returns the acquisition
  * OUTCOME (the Win32 return value is nonzero on success), not just the request, so a failed
  * acquire is visible to the caller instead of assumed (CUDA-PERF-DISPLAY-WAKE-2). */
+static void setPlaybackMmcssPriority( bool active )
+{
+#ifdef Q_OS_WIN
+    using AvSetFn = HANDLE (WINAPI *)( LPCWSTR, LPDWORD );
+    using AvRevertFn = BOOL (WINAPI *)( HANDLE );
+    static HMODULE s_avrt = LoadLibraryW( L"avrt.dll" );
+    static AvSetFn s_avSet = s_avrt
+        ? reinterpret_cast<AvSetFn>( GetProcAddress( s_avrt, "AvSetMmThreadCharacteristicsW" ) )
+        : nullptr;
+    static AvRevertFn s_avRevert = s_avrt
+        ? reinterpret_cast<AvRevertFn>( GetProcAddress( s_avrt, "AvRevertMmThreadCharacteristics" ) )
+        : nullptr;
+    static HANDLE s_mmcssHandle = nullptr;
+    if( active )
+    {
+        if( !s_mmcssHandle && s_avSet )
+        {
+            DWORD taskIndex = 0;
+            s_mmcssHandle = s_avSet( L"Playback", &taskIndex );
+        }
+    }
+    else if( s_mmcssHandle && s_avRevert )
+    {
+        s_avRevert( s_mmcssHandle );
+        s_mmcssHandle = nullptr;
+    }
+#else
+    Q_UNUSED( active );
+#endif
+}
+
 static bool setPlaybackDisplayRequiredExecutionState( bool required )
 {
+    setPlaybackMmcssPriority( required );
 #ifdef Q_OS_WIN
     const EXECUTION_STATE previousState =
         SetThreadExecutionState( required ? ( ES_CONTINUOUS | ES_DISPLAY_REQUIRED ) : ES_CONTINUOUS );
@@ -21109,10 +21141,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.rawThumbMs );
                 m_lookAssistPump.call( [&]()
                 {
-                    get_area_average_downscale_raw_thumnail( m_pMlvObject,
-                                                             candFrame,
-                                                             downscaleFactor,
-                                                             reinterpret_cast<unsigned char *>( probeThumb.data() ) );
+                    get_fast_subsampled_raw_thumbnail( m_pMlvObject,
+                                                       candFrame,
+                                                       downscaleFactor,
+                                                       reinterpret_cast<unsigned char *>( probeThumb.data() ) );
                 } );
             }
             const LookAssistStats candStats = analyzeLookAssistThumbnail(
@@ -36724,6 +36756,24 @@ void MainWindow::beginPlaybackGpuClockKick()
     qInfo().noquote() << line.format();
 }
 
+void MainWindow::nudgeMidPlaybackGpuClockIfSlow( double amazeKernelMs )
+{
+    if( amazeKernelMs <= 12.0 ) return;
+    if( m_playbackGpuClockKickActive || !ui->actionPlay->isChecked() ) return;
+    if( mlvappPlaybackGpuClockKickDisabled() || llrpGpuCudaSuppressed() != 0 ) return;
+    static QElapsedTimer s_lastMidPlayKickTimer;
+    if( s_lastMidPlayKickTimer.isValid() && s_lastMidPlayKickTimer.elapsed() < 500 ) return;
+    s_lastMidPlayKickTimer.restart();
+    QString why;
+    if( gpuAmazeDebayerClockKickBegin( 120, &why, nullptr ) )
+    {
+        QTimer::singleShot( 150, this, []()
+        {
+            gpuAmazeDebayerClockKickEnd();
+        } );
+    }
+}
+
 // Row K: raise the stop flag, collect (no CUDA call, at most ~2 ms) and log. Once per kick; a no-op without one.
 void MainWindow::endPlaybackGpuClockKick( const char *site )
 {
@@ -41489,6 +41539,15 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     }
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row K: this Play's first present (painted) ends its clock kick
     if( m_playbackGpuClockKickActive && ui->actionPlay->isChecked() ) endPlaybackGpuClockKick( "first_present" );
+    else if( ui->actionPlay->isChecked()
+          && !mlvappPlaybackGpuClockKickDisabled()
+          && requestContext.gpuPlaybackReconAmazeTexturePresentAdmitted
+          && !m_playbackGpuClockKickActive )
+    {
+        nudgeMidPlaybackGpuClockIfSlow(
+            telemetryDoubleValue( readyFrame.stageTimingTelemetry,
+                                  "gpu_playback_recon_texture_present_amaze_kernel_ms" ) );
+    }
     double splitMark = splitFinishEntry;
     const auto splitStep = [&]( int step )
     {

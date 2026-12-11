@@ -614,3 +614,57 @@ void get_area_average_downscale_raw_thumnail(mlvObject_t *video, int frame_index
     free(debayered_raw_frame);
     free(raw_frame);
 }
+
+void get_fast_subsampled_raw_thumbnail(mlvObject_t *video, int frame_index, int downscale_factor, unsigned char *out_buffer)
+{
+    if (!video || !out_buffer) {
+        return;
+    }
+
+    int raw_w = video->RAWI.xRes;
+    int raw_h = video->RAWI.yRes;
+
+    if (raw_w <= 1 || raw_h <= 1 || downscale_factor <= 0) {
+        return;
+    }
+
+    const int thumbW = raw_w / downscale_factor;
+    const int thumbH = raw_h / downscale_factor;
+    if (thumbW <= 0 || thumbH <= 0) {
+        return;
+    }
+
+    memset(out_buffer, 0, (size_t)thumbW * (size_t)thumbH * 3u);
+
+    float *raw_frame = (float *) malloc((size_t)raw_w * (size_t)raw_h * sizeof(float));
+    if (!raw_frame) {
+        return;
+    }
+
+    getMlvRawFrameFloat(video, frame_index, raw_frame);
+
+    for (int outY = 0; outY < thumbH; ++outY) {
+        int sy = outY * downscale_factor;
+        if (sy + 1 >= raw_h) sy = raw_h - 2;
+        sy &= ~1;
+        const float *row0 = raw_frame + (size_t)sy * (size_t)raw_w;
+        const float *row1 = raw_frame + (size_t)(sy + 1) * (size_t)raw_w;
+        for (int outX = 0; outX < thumbW; ++outX) {
+            int sx = outX * downscale_factor;
+            if (sx + 1 >= raw_w) sx = raw_w - 2;
+            sx &= ~1;
+            float r = row0[sx];
+            float g = 0.5f * (row0[sx + 1] + row1[sx]);
+            float b = row1[sx + 1];
+            int ir = r <= 0.0f ? 0 : (r >= 65535.0f ? 255 : ((int)r >> 8));
+            int ig = g <= 0.0f ? 0 : (g >= 65535.0f ? 255 : ((int)g >> 8));
+            int ib = b <= 0.0f ? 0 : (b >= 65535.0f ? 255 : ((int)b >> 8));
+            size_t out_idx = ((size_t)outY * (size_t)thumbW + (size_t)outX) * 3u;
+            out_buffer[out_idx + 0] = (unsigned char)ir;
+            out_buffer[out_idx + 1] = (unsigned char)ig;
+            out_buffer[out_idx + 2] = (unsigned char)ib;
+        }
+    }
+
+    free(raw_frame);
+}

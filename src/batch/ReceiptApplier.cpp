@@ -14,10 +14,12 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <thread>
 #include <vector>
 
 namespace
@@ -1836,7 +1838,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const lookassist::LookAssistDynamicConfig &cfg,
                                                   lookassist::LookAssistKeyframeCurve *outCurve,
                                                   const std::function<bool()> &isCancelled,
-                                                  const std::function<void(int completed, int total)> &progressCallback)
+                                                  const std::function<void(int completed, int total)> &progressCallback,
+                                                  const std::vector<mlvObject_t *> &parallelMlvObjects)
 {
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
     outCurve->keyframes.clear();
@@ -1909,25 +1912,15 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             anchorTargetMedian = anchorStats.median;
     }
 
-    std::vector<LookAssistDynamicSample> samples;
-    samples.reserve( sampleFrames.size() );
-    bool cancelled = false;
     const int totalSamples = static_cast<int>( sampleFrames.size() );
-    int completedSamples = 0;
+    std::vector<LookAssistDynamicSample> orderedSamples( sampleFrames.size() );
 
-    for( const int frame : sampleFrames )
+    auto sampleSingleFrame = [&]( mlvObject_t *workerMlv,
+                                  processingObject_t *workerProc,
+                                  std::vector<unsigned char> &workerThumb,
+                                  int workerCores,
+                                  int frame ) -> LookAssistDynamicSample
     {
-        if( isCancelled && isCancelled() )
-        {
-            cancelled = true;
-            break;
-        }
-        ++completedSamples;
-        if( progressCallback )
-        {
-            progressCallback( completedSamples, totalSamples );
-        }
-
         LookAssistDynamicSample sample;
         sample.frameIndex = frame;
         sample.exposure = anchorKeyframe.exposure;
@@ -1937,23 +1930,21 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         if( frame == anchorFrame )
         {
             sample.valid = true;
-            samples.push_back( sample );
-            continue;
+            return sample;
         }
 
         if( !get_area_average_downscale_thumnail_with_processing_cachefree(
-                mlvObject, frame, ds, cores, clone, &settings, thumb.data() ) )
+                workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() ) )
         {
-            continue;
+            return sample;
         }
 
-        const LookAssistStats sStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        const LookAssistStats sStats = analyzeLookAssistThumbnail( workerThumb.data(), width, height );
         if( sStats.median <= 0.0 )
         {
-            continue;
+            return sample;
         }
 
-        // Highlight-protected exposure delta toward anchorTargetMedian.
         int dExp = lookAssistExposureForTarget( sStats.median, anchorTargetMedian, 0 );
         if( dExp > 0 )
         {
@@ -1974,9 +1965,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
         sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
 
-        // Neutral WB patch (preferred) or neutral-balance residual fallback via shared LookAssistAnalysis helper.
         const LookAssistAutoWhiteBalancePatch patch =
-            findLookAssistAutoWhiteBalancePatch( thumb.data(), width, height, ds, rawW, rawH );
+            findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
         bool hasPatchSolve = false;
         int solvedTemp = anchorKeyframe.temperature;
         int solvedTint = anchorKeyframe.tint;
@@ -1985,7 +1975,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             int solveX = patch.rawX;
             int solveY = patch.rawY;
             lookAssistMapPatchToRawSolveCoords( patch.rawX, patch.rawY, rawW, rawH, rotated180, &solveX, &solveY, ds );
-            hasPatchSolve = ( findMlvWhiteBalanceIsolated( mlvObject,
+            hasPatchSolve = ( findMlvWhiteBalanceIsolated( workerMlv,
                                                            static_cast<uint64_t>( frame ),
                                                            solveX,
                                                            solveY,
@@ -2005,13 +1995,97 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             &sample.tint );
 
         sample.valid = true;
-        samples.push_back( sample );
+        return sample;
+    };
+
+    std::atomic<bool> cancelled{ false };
+    std::vector<mlvObject_t *> workerMlvs;
+    workerMlvs.push_back( mlvObject );
+    if( sampleFrames.size() >= 4 )
+    {
+        for( mlvObject_t *extra : parallelMlvObjects )
+        {
+            if( extra ) workerMlvs.push_back( extra );
+        }
+    }
+
+    if( workerMlvs.size() <= 1 )
+    {
+        for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
+        {
+            if( isCancelled && isCancelled() )
+            {
+                cancelled.store( true, std::memory_order_release );
+                break;
+            }
+            if( progressCallback )
+            {
+                progressCallback( static_cast<int>( idx + 1 ), totalSamples );
+            }
+            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, thumb, cores, sampleFrames[idx] );
+        }
+    }
+    else
+    {
+        const int perWorkerCores = qMax( 1, cores / static_cast<int>( workerMlvs.size() ) );
+        std::atomic<size_t> nextIdx{ 0 };
+        std::atomic<int> completedCount{ 0 };
+        std::vector<processingObject_t *> extraClones( workerMlvs.size(), nullptr );
+        extraClones[0] = clone;
+        for( size_t w = 1; w < workerMlvs.size(); ++w )
+        {
+            extraClones[w] = processingCloneForAnalysis( baseProcessing );
+        }
+        std::vector<std::thread> threads;
+        threads.reserve( workerMlvs.size() );
+        for( size_t w = 0; w < workerMlvs.size(); ++w )
+        {
+            mlvObject_t *wMlv = workerMlvs[w];
+            processingObject_t *wProc = extraClones[w] ? extraClones[w] : clone;
+            threads.emplace_back( [&, wMlv, wProc]()
+            {
+                const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+                std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
+                while( !cancelled.load( std::memory_order_acquire ) )
+                {
+                    if( isCancelled && isCancelled() )
+                    {
+                        cancelled.store( true, std::memory_order_release );
+                        break;
+                    }
+                    const size_t idx = nextIdx.fetch_add( 1, std::memory_order_relaxed );
+                    if( idx >= sampleFrames.size() ) break;
+                    orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
+                    const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
+                    if( progressCallback )
+                    {
+                        progressCallback( done, totalSamples );
+                    }
+                }
+                llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( wPrevRo );
+            } );
+        }
+        for( auto &t : threads )
+        {
+            if( t.joinable() ) t.join();
+        }
+        for( size_t w = 1; w < workerMlvs.size(); ++w )
+        {
+            if( extraClones[w] ) processingFreeClone( extraClones[w] );
+        }
     }
 
     llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
     processingFreeClone( clone );
 
-    if( cancelled ) return false;
+    if( cancelled.load( std::memory_order_acquire ) ) return false;
+
+    std::vector<LookAssistDynamicSample> samples;
+    samples.reserve( orderedSamples.size() );
+    for( const LookAssistDynamicSample &s : orderedSamples )
+    {
+        if( s.valid ) samples.push_back( s );
+    }
 
     *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
     return !outCurve->isEmpty();
