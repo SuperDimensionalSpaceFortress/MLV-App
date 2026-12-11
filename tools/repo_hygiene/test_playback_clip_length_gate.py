@@ -2536,6 +2536,8 @@ from tools.repo_hygiene.app_play_scan import (  # noqa: E402
     strip_cpp,
 )
 
+from tools.repo_hygiene.app_play_reviewed_text import PIN_PATHS as REVIEWED_TEXT_PATHS  # noqa: E402
+
 _BUILD_DIR_NAMES = {"moc", "obj", "rcc", "ui", "release", "debug"}
 # r2 adversary pass 2: also every includer of the key table, every notify( dispatch, and every #define of a token of
 # the reviewed Space binding statement (a macro in an including file rewrites the binding). r3 A2: every MENTION of
@@ -2550,7 +2552,7 @@ def _load_play_sources() -> dict[str, str]:
     sources = {path: (ROOT / path).read_text(encoding="utf-8") for path in PLAY_SOURCES}
     # r5: every pinned file is always scanned. A pinned file whose mentions all vanished no longer matches _PLAY_RELEVANT
     # and would otherwise leave the scan, hiding the vanished pin; a deleted pinned file raises here (a red test).
-    for pinned in sorted({path for path, _ in PINNED_EVENT_SITES} | set(PINNED_KEY_SPACE_BINDINGS)):
+    for pinned in sorted({path for path, _ in PINNED_EVENT_SITES} | set(PINNED_KEY_SPACE_BINDINGS) | REVIEWED_TEXT_PATHS):
         sources.setdefault(pinned, (ROOT / pinned).read_text(encoding="utf-8"))
     # Every other C++ translation unit under platform/qt and src that can reach the Play / Loop action at all.
     # Generated and build output (a shadow or in-tree build dir, uic's ui_*.h) is not source.
