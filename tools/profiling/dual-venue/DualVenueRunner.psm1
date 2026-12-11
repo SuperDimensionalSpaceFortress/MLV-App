@@ -5420,6 +5420,40 @@ $script:ExportRenderedTopLevel = @('debayered_frame', 'processing')
 $script:ExportRenderedOutsideDenominator = @('export_scale', 'export_pipe_write')   # per frame, after processed16_total: published with no share
 $script:ExportRenderedClipStages = @('export_pipe_drain', 'export_verify')         # once per clip, on the last frame processed16_total is timed on
 $script:ExportRenderedNesting = 'raw_uint16 (and its disk_read, decompress) and llrawproc (and its llrawproc_dual_iso) nest inside debayered_frame; debayered_frame and processing are disjoint children of processed16_total, the share denominator; export_scale and export_pipe_write follow it per frame, export_pipe_drain and export_verify once per clip'
+# EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 (src/debug/StageTiming.h MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED / _NOT_APPLIED / _NOT_ATTEMPTED): the producer's applied signal. One
+# MARKER record (ms always 0.000, no timing) right after each llrawproc_dual_iso record (video_mlv.c mlv_note_llrawproc_dual_iso, from llrpGetLastDualIsoOutcome): whether
+# that llrawproc run applied dual-ISO, attempted it and the reconstruction did not apply, or did not attempt it. Kept OUT of $script:ExportRenderedStages: a marker has no
+# share, no nesting and no denominator; Test-DvExportStageLogRecords holds its place and its zero, and returns the outcome per frame.
+$script:ExportDualIsoOutcomeStages = @('llrawproc_dual_iso_applied', 'llrawproc_dual_iso_not_applied', 'llrawproc_dual_iso_not_attempted')
+$script:ExportDualIsoOutcomeWord = [hashtable]::new([StringComparer]::Ordinal)
+$script:ExportDualIsoOutcomeWord['llrawproc_dual_iso_applied'] = 'applied'
+$script:ExportDualIsoOutcomeWord['llrawproc_dual_iso_not_applied'] = 'not_applied'
+$script:ExportDualIsoOutcomeWord['llrawproc_dual_iso_not_attempted'] = 'not_attempted'
+$script:ExportDualIsoOutcomeList = 'llrawproc_dual_iso_applied / llrawproc_dual_iso_not_applied / llrawproc_dual_iso_not_attempted'
+$script:ExportDualIsoSignalMacro = 'MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED'
+$script:ExportDualIsoNotApplied = 'DUALISO_NOT_APPLIED'
+$script:ExportDualIsoOutcomeMixed = 'DUALISO_OUTCOME_MIXED'
+$script:ExportDualIsoOutcomeWindow = 'DUALISO_OUTCOME_WINDOW_MISMATCH'
+# r5 (adversary 22d1a0a7 A1): the render-decode mark (StageTiming.h MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER). video_mlv.c writes it as one 0.000 record right after the
+# outcome marker of each llrawproc run made inside the render's getMlvProcessedFrame16 entry, and never for a cache thread's run. A frame's outcome is read from its
+# MARKED runs only; when the log carries the applied signal, a frame the render closes with no marked run is refused (DUALISO_RENDER_MARK_MISSING).
+$script:ExportDualIsoRenderMark = 'llrawproc_dual_iso_render'
+$script:ExportDualIsoRenderMarkMissing = 'DUALISO_RENDER_MARK_MISSING'
+$script:ExportDualIsoRenderMacro = 'MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER'
+# r6 (sol r5 B1): every dual-ISO stage the producer writes (StageTiming.h); a tagged record named like one and not in this list is a malformed signal record
+$script:ExportDualIsoKnownStages = @(@('llrawproc_dual_iso') + $script:ExportDualIsoOutcomeStages + @($script:ExportDualIsoRenderMark))
+# r8 (sol r7 B1): an UNMARKED run of a frame that attempted dual-ISO (applied / not_applied) before that frame's render-decode mark leaves the mark's run ambiguous: the
+# reader cannot tell which run the separate mark closes, so the class is a typed null (the atomic record is EXPORT-RENDER-DUALISO-MARK-ATOMIC-RECORD-1's)
+$script:ExportDualIsoAttributionAmbiguous = 'DUALISO_ATTRIBUTION_AMBIGUOUS'
+# r8 (sol r7 B2 = fable r7 B1): the render decode's stages, summed per frame apart, so the per-frame containment is built from the ones present
+$script:ExportRenderDecodeStages = @('raw_uint16', 'raw_uint16_disk_read', 'raw_uint16_decompress', 'llrawproc', 'llrawproc_dual_iso')
+# r9 (sol r8 OPEN c1825be5-A1): the raw-read stages, each noted once per decode; a render frame whose set-aside records hold more than one of a stage the render does
+# not note itself is DUALISO_OTHER_RUN_SPAN_AMBIGUOUS (EXPORT_RECORD_INVALID, class unread), never a PASS read from the surviving stages
+$script:ExportRenderRawReadStages = @('raw_uint16', 'raw_uint16_disk_read', 'raw_uint16_decompress')
+# EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 (eb3ca0bd A1): the stages only the frame loop's own render and write note (no cache-thread decode notes one), tabled or not.
+# ONE list read by both the per-frame block order and the earlier-span refusal, which iterates every record of these stages, never only the tabled ones.
+$script:ExportRenderForegroundStages = @('debayered_frame', 'processing', 'processed16_cache_store', 'processed16_total', 'export_scale', 'export_pipe_write')
+$script:ExportDualIsoOtherRunSpanAmbiguous = 'DUALISO_OTHER_RUN_SPAN_AMBIGUOUS'
 $script:ExportSuccessor = 'EXPORT-RENDER-PIPE-TIMING-1'
 $script:ExportRenderPipeOlderBuild = "a build before $($script:ExportSuccessor)"
 # r1 fix 1 (adversary A2 on 00a7cf09): the BASE reader's ProRes shape (2b796198), reproduced exactly for a receipt written before this card over old-format evidence
@@ -6107,7 +6141,10 @@ $script:ExportRenderStartFps = '\A[0-9]{1,6}(?:\.[0-9]{1,9})?(?:e[+-][0-9]{2,3})
 $script:ExportRenderStartFpsMin = [decimal]'0.000000000232831'
 $script:ExportRenderStartFpsMax = [decimal]'4294970000'
 # r3 (adversary A2 on c2da7e24): the typed reason a ProRes run's dual-ISO class is not readable from a timed attempt, and the card that adds the producer's applied signal
+# (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: that signal is the llrawproc_dual_iso_applied / _not_applied / _not_attempted marker; a log without any marker keeps this reading)
 $script:ExportDualIsoAppliedUnknown = 'DUALISO_APPLIED_UNKNOWN'
+# (r3, adversary 928fad78 A1: the marker-free reason text is the BASE reader's, byte for byte -- this one, and the "until the producer publishes an applied signal"
+# wording of the two UNKNOWN reasons below -- so a receipt the base wrote over a marker-free log re-derives the same metrics and is never METRICS_NOT_FROM_EVIDENCE)
 $script:ExportDualIsoAppliedSuccessor = 'successor EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1'
 function Get-DvRenderStartDeclaration {
     # The one RENDER_START line of a rendered export's batch log, for the clip DONE names: the start part of ConvertFrom-DvBatchExportLog, which already holds it to
@@ -6236,6 +6273,7 @@ function Get-DvBatchExportBindingProblems {
 $script:RenderPipeMarkerPath = 'src/debug/StageTiming.h'
 $script:RenderPipeMarker = '#define MLV_STAGE_EXPORT_PIPE_WRITE'
 $script:RenderPipeBuildClassCache = [hashtable]::new([StringComparer]::Ordinal)
+$script:RenderPipeHeaderCache = [hashtable]::new([StringComparer]::Ordinal)   # (r3, adversary 9a8772dd A4: one header read per build, every macro decided from it)
 
 function Test-DvRenderPipeMarkerDefined {
     # (r4, adversary A6 on 7c66c004: a substring search read `# define MLV_STAGE_EXPORT_PIPE_WRITE ...`, legal preprocessor spacing, as 'older', and a header that only
@@ -6251,29 +6289,108 @@ function Get-DvRenderPipeMarkerState {
     # the directives are read. 'defined' or 'undefined' when every #define / #undef of the macro sits where this model can decide it is live -- no conditional, the
     # include guard (an outermost #ifndef G whose next directive is #define G), or a literal #if 0 / #if 1 chain with its #elif / #else -- and 'undecidable' otherwise
     # (a define under #ifdef, an expression, an unbalanced chain), which the caller reads as 'unknown' and never caches.
-    param([AllowNull()][AllowEmptyString()][string]$Text)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: -Macro names another of the header's stage macros, read by the same model; the default is this card's)
+    param([AllowNull()][AllowEmptyString()][string]$Text, [ValidatePattern('\A[A-Za-z_][A-Za-z0-9_]*\z')][string]$Macro = 'MLV_STAGE_EXPORT_PIPE_WRITE')
     if ([string]::IsNullOrEmpty($Text)) { return 'undefined' }
-    $code = [regex]::Replace($Text, '\\\r?\n', '')
-    $code = [regex]::Replace($code, '(?s)/\*.*?\*/', ' ')
-    $code = [regex]::Replace($code, '//[^\r\n]*', '')
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r8, adversary b8f54cec A1: GCC reads a NUL as blank space, so '#<NUL>define M' defines M where the directive rule below
+    # sees no directive. HUB RULING r8: a header that can be read two ways is 'undecidable', never a new parsing rule. A header that carries a byte this model does not
+    # read -- a C0 or C1 control other than tab, LF, VT, FF and CR, DEL, or a byte-order mark anywhere -- is therefore 'undecidable', which the caller reads as 'unknown')
+    # (r9: the module stays ASCII -- test_venue_not_after pins it -- so the byte-order mark U+FEFF joins the class as [char]0xFEFF, never as the literal character)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, Grok CoS G1 on 304812e6: U+FFFD joins the class too. The build reader now decodes strictly, so an invalid UTF-8 byte
+    # never arrives here as U+FFFD from it; any other read path that replaced a byte it could not decode hands over a header this model cannot read byte for byte)
+    if ([regex]::IsMatch($Text, '[\x00-\x08\x0E-\x1F\x7F-\x9F' + [char]0xFEFF + [char]0xFFFD + ']')) { return 'undecidable' }
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, adversary ed274274 A1: GCC, which builds this repo, splices a backslash and a newline separated by blanks too, and C's
+    # horizontal whitespace is space, tab, form feed and vertical tab -- '#def\<space><newline>ine' and a form feed before '#define' read a live macro as absent)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1b, adversary 1d41caaa A2: translation phase 1 maps the nine trigraphs BEFORE the splice -- the C files build with
+    # -std=c99, where GCC honours them -- so '#def??/<newline>ine' splices and '??=define' is a directive; '???=' is '?' then the trigraph, as one left-to-right pass reads it)
+    $trigraph = @{ '=' = '#'; '/' = '\'; "'" = '^'; '(' = '['; ')' = ']'; '!' = '|'; '<' = '{'; '>' = '}'; '-' = '~' }
+    $code = [regex]::Replace($Text, '\?\?([=/''()!<>\-])', { param($tm) $trigraph[$tm.Groups[1].Value] })
+    # (r3, adversary 4cd5d57c A1: GCC ends a line at LF, CRLF or a lone CR, so every line rule here reads all three -- a CR-only header read only its first
+    # directive and a live signal macro read as absent)
+    $code = [regex]::Replace($code, '\\[ \t\f\v]*(?:\r\n|\r|\n)', '')
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 2, adversary 22d1a0a7 A2: comments are lexed in ONE left-to-right pass, as the C preprocessor does: a '/*' inside a
+    # line comment or a string opens nothing, so '// /*' and a later '// */' no longer erase the live define between them. A line comment is dropped, a string or character
+    # literal is kept as it is.)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1b, adversary f9c7db4f A1: a block comment becomes exactly ONE space, its newlines included, as translation phase 3 does;
+    # keeping them split '#define /*<newline>*/ MACRO' into two lines and read a live macro as absent, and made a '#' after other tokens of its logical line a directive)
+    # (r8, adversary fc206aa1 A1: '#define NOTE "/*' then a live define then '// */' -- an unterminated literal, which GCC lexes to the end of its line so the '/*' opens
+    # nothing -- matched no literal here, and the apparent block comment erased the live define. HUB RULING r8: a header readable two ways is 'undecidable'; so a quote
+    # that opens no complete literal on its line, outside a comment, makes the header 'undecidable' instead of a new lexing rule)
+    $loneQuote = [ref]$false
+    $code = [regex]::Replace($code, '(?s)(?<s>"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*'')|(?<u>["''])|//[^\r\n]*|/\*.*?\*/', {
+            param($mm)
+            if ($mm.Groups['u'].Success) { $loneQuote.Value = $true; return $mm.Value }
+            if ($mm.Groups['s'].Success) { return $mm.Value }
+            if ($mm.Value.StartsWith('//', [StringComparison]::Ordinal)) { return '' }
+            return ' '
+        })
+    if ($loneQuote.Value) { return 'undecidable' }
     $directives = [System.Collections.Generic.List[object]]::new()
-    foreach ($line in ($code -split '\r?\n')) {
-        $m = [regex]::Match($line, '^[ \t]*#[ \t]*([A-Za-z_]+)(.*)$')
-        if ($m.Success) { $directives.Add(@($m.Groups[1].Value, $m.Groups[2].Value.Trim())) }
+    # (r3, adversary 4cd5d57c A2: a macro name ends where the C identifier ends, and GCC continues an identifier with '$', a UCN (\uXXXX, \UXXXXXXXX) or any
+    # extended character, so '#undef MACRO<U+00E9>' (an e-acute) is another macro and never clears MACRO; the include-guard match reads the same boundary)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, Grok CoS G1: only a DECODED extended character continues the name, as GCC reads valid UTF-8 -- test_s3 pins that
+    # against gcc -E -dM. An undecodable byte is never one: the build reader refuses it before this model runs, and U+FFFD is excluded here as well as refused above,
+    # so 'MACRO<0xFF>' is never read as a different, decided macro)
+    $idEnd = '(?![A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F' + [char]0xFFFD + '])'
+    # (r6, adversary 09ae7d0e A1: a text line can invoke a macro an unread include defined -- 'DVE_RESTORE' expanding to _Pragma("pop_macro(\"M\")") -- so each
+    # directive records whether a text line carrying an identifier (outside string and character literals) sits before it, and $textAtEnd whether one follows
+    # the last; the loop below reads them only after an include that unsettles the macro)
+    $textBefore = $false
+    foreach ($line in ($code -split '\r\n|\r|\n')) {
+        # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 1, adversary 25ae968d A5: '%:' is the C digraph of '#', so '%:define' is a directive too)
+        $m = [regex]::Match($line, '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*([A-Za-z_]+)(.*)$')
+        if ($m.Success) { $directives.Add(@($m.Groups[1].Value, $m.Groups[2].Value.Trim(), $textBefore)); $textBefore = $false }
+        elseif ([regex]::IsMatch([regex]::Replace($line, '"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''', ''), '[A-Za-z_$]|\\[uU]|[^\x00-\x7F]')) { $textBefore = $true }
     }
-    $literal = { param($arg) if ($arg -match '^\(?[ \t]*0+[ \t]*\)?$') { 'off' } elseif ($arg -match '^\(?[ \t]*[1-9][0-9]*[ \t]*\)?$') { 'on' } else { 'unknown' } }
+    $textAtEnd = $textBefore
+    $opaque = $false   # (r6, 09ae7d0e A1: an include that unsettled the macro has run, so a later identifier in a text line may be one of its macros)
+    # (r6, adversary ad6c705b A2: '#if 18446744073709551616' read 'on' from an unbounded [1-9][0-9]* and ran its '#undef', though gcc evaluates the overflowing
+    # constant as 0. A decimal literal decides only while it fits intmax_t, 1 .. 9223372036854775807, which gcc reads with no warning; a larger one, an octal
+    # one, or a parenthesis that is not one balanced pair -- '(0', '1)', which gcc refuses -- is 'unknown'.)
+    $literal = {
+        param($arg)
+        $lm = [regex]::Match([string]$arg, '\A(?:\([ \t\f\v]*(?<d>[0-9]+)[ \t\f\v]*\)|(?<d>[0-9]+))\z')
+        if (-not $lm.Success) { return 'unknown' }
+        $d = $lm.Groups['d'].Value
+        if ($d -cmatch '\A0+\z') { return 'off' }
+        if ($d -cnotmatch '\A[1-9][0-9]*\z') { return 'unknown' }
+        if ($d.Length -lt 19 -or ($d.Length -eq 19 -and [string]::CompareOrdinal($d, '9223372036854775807') -le 0)) { return 'on' }
+        return 'unknown'
+    }
     $stack = [System.Collections.Generic.List[hashtable]]::new()
+    $pushed = [System.Collections.Generic.List[string]]::new()   # (r3, adversary 2a92d6d4 A1: the macro's push_macro stack)
+    # (r4, adversary d77f207b A1: a push or pop under an undecided conditional may or may not have changed the stack, so from then on the stack is not trusted:
+    # every later pop reads 'undecidable' -- it restored a stale definite state before -- while a later live #define / #undef still decides)
+    $poisoned = $false
     $state = 'undefined'
+    # (r5, adversary ce30aebe A1: '#define G 1' then '#ifndef G' / '#define G 1' / '#undef M' / '#endif' read the inactive body as an include guard's live body
+    # and ran its '#undef M'. Every name a live #define / #undef (or a pop) has touched is tracked -- 'defined', 'undefined', or 'undecidable' when it was touched
+    # under an undecided conditional or by a pop -- so '#ifdef' / '#ifndef' of a decided name is a literal branch, and the include-guard rule holds only for a name
+    # the header has not touched yet.)
+    $known = [hashtable]::new([StringComparer]::Ordinal)
+    # (r5 fix 3, adversary 7fff5d32 A1: an included file can define or undefine any name -- MinGW's assert.h defines assert again on every inclusion -- and this
+    # model never reads it, so a live or undecided #include / #include_next / #import makes every settled name 'undecidable', and the include-guard rule stops
+    # holding for a name the header has not touched, which the file may have defined)
+    $included = $false
+    $touched = $false   # (r7, adversary 7ee5e759 A1: a live or undecided directive of this header has already named the macro; see the include branch)
     for ($i = 0; $i -lt $directives.Count; $i++) {
         $dir = $directives[$i][0]; $arg = $directives[$i][1]
         $live = 'on'
         foreach ($f in $stack) { if ($f.state -ceq 'off') { $live = 'off'; break } elseif ($f.state -ceq 'unknown') { $live = 'unknown' } }
+        if ($opaque -and $directives[$i][2] -and $live -cne 'off') { $state = 'undecidable'; $known[$Macro] = 'undecidable'; foreach ($kk in @($known.Keys)) { $known[$kk] = 'undecidable' } }
         if ($dir -ceq 'if') { $s = & $literal $arg; $stack.Add(@{ state = $s; literal = ($s -cne 'unknown'); taken = ($s -ceq 'on') }) }
-        elseif ($dir -ceq 'ifdef') { $stack.Add(@{ state = 'unknown'; literal = $false; taken = $false }) }
-        elseif ($dir -ceq 'ifndef') {
-            $guard = ($stack.Count -eq 0 -and $i + 1 -lt $directives.Count -and $directives[$i + 1][0] -ceq 'define' -and $arg -cmatch '^[A-Za-z_][A-Za-z0-9_]*$' -and
-                      $directives[$i + 1][1] -cmatch ('^' + [regex]::Escape($arg) + '(?![A-Za-z0-9_])'))
-            $stack.Add(@{ state = $(if ($guard) { 'on' } else { 'unknown' }); literal = $false; taken = $false })
+        elseif ($dir -ceq 'ifdef' -or $dir -ceq 'ifndef') {
+            $nm = $(if ($arg -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $arg } else { $null })
+            $kn = $(if ($null -ne $nm -and $known.ContainsKey($nm)) { $known[$nm] } else { $null })
+            if ($kn -ceq 'defined' -or $kn -ceq 'undefined') {
+                $s = $(if (($kn -ceq 'defined') -eq ($dir -ceq 'ifdef')) { 'on' } else { 'off' })
+                $stack.Add(@{ state = $s; literal = $true; taken = ($s -ceq 'on') })
+            }
+            else {
+                $guard = ($dir -ceq 'ifndef' -and -not $included -and $null -ne $nm -and $null -eq $kn -and $stack.Count -eq 0 -and $i + 1 -lt $directives.Count -and
+                          $directives[$i + 1][0] -ceq 'define' -and $directives[$i + 1][1] -cmatch ('^' + [regex]::Escape($nm) + $idEnd))
+                $stack.Add(@{ state = $(if ($guard) { 'on' } else { 'unknown' }); literal = $false; taken = $false })
+            }
         }
         elseif ($dir -ceq 'elif' -or $dir -ceq 'else') {
             if ($stack.Count -eq 0) { return 'undecidable' }
@@ -6286,47 +6403,166 @@ function Get-DvRenderPipeMarkerState {
             }
         }
         elseif ($dir -ceq 'endif') { if ($stack.Count -eq 0) { return 'undecidable' }; $stack.RemoveAt($stack.Count - 1) }
-        elseif (($dir -ceq 'define' -or $dir -ceq 'undef') -and $arg -cmatch '^MLV_STAGE_EXPORT_PIPE_WRITE(?![A-Za-z0-9_])') {
-            if ($live -ceq 'on') { $state = $(if ($dir -ceq 'define') { 'defined' } else { 'undefined' }) }
-            elseif ($live -ceq 'unknown') { $state = 'undecidable' }
+        elseif ($dir -ceq 'include' -or $dir -ceq 'include_next' -or $dir -ceq 'import') {
+            if ($live -ceq 'off') { continue }
+            $included = $true
+            $toolchain = '\A<(?:assert|complex|ctype|errno|fenv|float|inttypes|iso646|limits|locale|math|setjmp|signal|stdarg|stdbool|stddef|stdint|stdio|stdlib|string|tgmath|time|wchar|wctype|omp|windows)\.h>\z'
+            $inert = (-not $touched -and $Macro.StartsWith('MLV_', [StringComparison]::Ordinal) -and $arg -cmatch $toolchain)
+            foreach ($kk in @($known.Keys)) { $known[$kk] = 'undecidable' }   # ($known holds no entry for an untouched macro, so an inert include adds none)
+            # (r6, adversary ad6c705b A1: the file may define, undefine, push or pop the macro itself -- '#undef M' / '#include "StageTiming.h"' read 'undefined'
+            # though gcc defines M, and a pop inside the file consumed the saved entry a later pop restored -- so the macro is 'undecidable' and its push stack is
+            # not trusted from here on; a later live #define / #undef still decides. '#undef M' before the include is a no-op on an undefined M, so the same holds
+            # for a bare include, and a header could never read 'older'. The one exception is a toolchain header named in angle brackets -- the C99 standard headers,
+            # omp.h and windows.h, the only ones any StageTiming.h revision includes -- for a project MLV_ macro: no toolchain header names MLV_, and this repo
+            # tracks no file of those names that a -I path could put in front of the toolchain's (test_s6 pins both). A quoted name, any other name, or a
+            # macro-expanded include still unsettles the macro.)
+            # (r7, adversary 7ee5e759 A1: the exception goes by file name, and a CPATH directory outside the repo can shadow <stdio.h> with a file that defines M, so
+            # '#undef M' / '#include <stdio.h>' kept a stale 'undefined'. It now holds only until the header touches the macro -- a live or undecided #define /
+            # #undef / push_macro / pop_macro -- because all it exists for is the includes that stand before the stage defines, or in an older header that has none;
+            # it never keeps a state the header set. Boundary: before the first touch such a name is the toolchain's own file, since a shadow there, like a -D / -U /
+            # -include on the command line, is the build's environment and not in the header's bytes.)
+            if (-not $inert) { $state = 'undecidable'; $known[$Macro] = 'undecidable'; $poisoned = $true; $opaque = $true }
+        }
+        elseif ($dir -ceq 'define' -or $dir -ceq 'undef') {
+            $dn = [regex]::Match($arg, '^([A-Za-z_][A-Za-z0-9_]*)' + $idEnd)
+            if ($dn.Success -and $live -cne 'off') {
+                $known[$dn.Groups[1].Value] = $(if ($live -ceq 'unknown') { 'undecidable' } elseif ($dir -ceq 'define') { 'defined' } else { 'undefined' })
+            }
+            if ($arg -cmatch ('^' + $Macro + $idEnd)) {
+                if ($live -cne 'off') { $touched = $true }
+                if ($live -ceq 'on') { $state = $(if ($dir -ceq 'define') { 'defined' } else { 'undefined' }) }
+                elseif ($live -ceq 'unknown') { $state = 'undecidable' }
+            }
+        }
+        # (r3, adversary 2a92d6d4 A1: GCC's '#pragma push_macro("M")' saves M's state and '#pragma pop_macro("M")' restores it, so a pop after '#undef M' brings a
+        # live define back. Modelled as a stack of the saved states; a pop with nothing pushed, a push / pop under an undecided conditional, or a spelling this model
+        # does not parse (not one plain string literal) is 'undecidable', never a guess)
+        # (r5, adversary ce30aebe A2 sibling: the pragma name ends where the C identifier ends, so '#pragma pop_macro<U+00E9>("M")' is another pragma, which GCC ignores)
+        elseif ($dir -ceq 'pragma' -and $arg -cmatch ('^(?:push_macro|pop_macro)' + $idEnd)) {
+            if ($live -ceq 'off') { continue }
+            # (r4 fix 2, adversary d9f84af9 A2: GCC lexes the LEADING identifier of the string, so push_macro("M!") acts on M; only a string that is exactly one
+            # plain identifier is parsed, and anything else -- 'M!', ' M', 'M$', L"M" -- falls to 'undecidable' below)
+            $pm = [regex]::Match($arg, '^(push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"([A-Za-z_][A-Za-z0-9_]*)"[ \t\f\v]*\)[ \t\f\v]*$')
+            # (r4, adversary d77f207b A2 sibling: an unparsed spelling may name the macro through another macro, '#pragma pop_macro(NAME)', so it is 'undecidable'
+            # whatever it names, not only when the macro's name is spelled in it)
+            if (-not $pm.Success) { return 'undecidable' }
+            # (r5, adversary ce30aebe A1: a pop of another name may restore that name, so a later '#ifdef' / '#ifndef' of it is not decided)
+            if ($pm.Groups[2].Value -cne $Macro) { if ($pm.Groups[1].Value -ceq 'pop_macro') { $known[$pm.Groups[2].Value] = 'undecidable' }; continue }
+            $touched = $true
+            if ($live -ceq 'unknown') { $state = 'undecidable'; $poisoned = $true; $known[$Macro] = 'undecidable'; continue }
+            if ($pm.Groups[1].Value -ceq 'push_macro') { $pushed.Add($state) }
+            elseif ($poisoned -or $pushed.Count -eq 0) { $state = 'undecidable'; if ($pushed.Count -gt 0) { $pushed.RemoveAt($pushed.Count - 1) } }
+            else { $state = $pushed[$pushed.Count - 1]; $pushed.RemoveAt($pushed.Count - 1) }
+            if ($pm.Groups[1].Value -ceq 'pop_macro') { $known[$Macro] = $state }
         }
     }
     if ($stack.Count -ne 0) { return 'undecidable' }
+    if ($opaque -and $textAtEnd) { $state = 'undecidable' }
+    # (r4, adversary d77f207b A2: a push or pop through the _Pragma operator -- written out, inside a macro body, or stringized by a macro such as
+    # '#define P(x) _Pragma(#x)' -- may stand anywhere and may name the macro through another macro, so ANY push_macro / pop_macro token outside a '#pragma'
+    # directive this model parsed above makes the answer 'undecidable'. No window: a 40-character window missed a pop 56 characters on, and a stale definite state
+    # was read and cached.)
+    # (r4 fix 2, adversary d9f84af9 A1: a macro can build the operator or the pragma name by token pasting -- 'PRAGMA(CAT(pop_,macro)("M"))' through
+    # '#define PRAGMA_(x) _Pragma(#x)', or 'CAT(_Pra,gma)' -- with no literal token to find, so ANY _Pragma token and ANY paste operator ('##', '%:%:') makes the
+    # answer 'undecidable'. The build's StageTiming.h uses neither, so a real header is still decided.)
+    # (r4 fix 3, adversary bb1bbdb1 A1: a string or character literal is ONE preprocessing token, so its contents never paste, never name the operator and never
+    # push or pop -- '#define NOTE "##"' beside the real header read 'undecidable' and skipped the known-signal-build completeness refusal. The scans read a copy
+    # whose literal contents are blanked by the same lexer as the comment pass; a literal never spans a line, so its lines match the original's one for one.)
+    $bare = [regex]::Replace($code, '"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*''', { param($lm) if ($lm.Value.StartsWith('"', [StringComparison]::Ordinal)) { '""' } else { "''" } })
+    # (r5, adversary ce30aebe A2: the scans read PREPROCESSING TOKENS, not ASCII-bounded substrings: an identifier continues with '$', a UCN or any extended
+    # character, so '_Pragma<U+00E9>' and 'pop_macro<U+00E9>' (an e-acute) are other identifiers, and a pp-number -- an optional '.', a digit, then identifier characters, '.', and a sign
+    # after e / E / p / P -- swallows what follows it, so '1e+_Pragma' and '1e+push_macro' are one number. Only an identifier token that IS _Pragma, push_macro
+    # or pop_macro counts, and only a '##' / '%:%:' punctuator is the paste operator.)
+    $idChar = '(?:[A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])'
+    $ppToken = '(?<n>\.?[0-9](?:[eEpP][+-]|\.|' + $idChar + ')*)|(?<i>(?:[A-Za-z_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])' + $idChar + '*)|(?<x>##|%:%:)|%:|[\s\S]'
+    $codeLines = $code -split '\r\n|\r|\n'
+    $bareLines = $bare -split '\r\n|\r|\n'
+    for ($k = 0; $k -lt $bareLines.Count; $k++) {
+        $namesStack = $false
+        foreach ($t in [regex]::Matches($bareLines[$k], $ppToken)) {
+            if ($t.Groups['x'].Success) { return 'undecidable' }
+            if (-not $t.Groups['i'].Success) { continue }
+            if ($t.Value -ceq '_Pragma') { return 'undecidable' }
+            if ($t.Value -ceq 'push_macro' -or $t.Value -ceq 'pop_macro') { $namesStack = $true }
+        }
+        if (-not $namesStack) { continue }
+        if ($k -ge $codeLines.Count -or $codeLines[$k] -cnotmatch '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*pragma[ \t\f\v]+(?:push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"[A-Za-z_][A-Za-z0-9_]*"[ \t\f\v]*\)[ \t\f\v]*$') { return 'undecidable' }
+    }
     return $state
 }
 
 function Get-DvRenderPipeBuildClass {
-    param([AllowNull()][AllowEmptyString()][string]$BuildId, [string]$RepoRoot = '')
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: -Macro asks the same question of another stage macro, here MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED, whether the build publishes
+    # the dual-ISO applied signal; each macro is its own cache entry)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1: the class alone; Get-DvRenderPipeBuildRead also says whether an 'unknown' is one this repo could not READ)
+    param([AllowNull()][AllowEmptyString()][string]$BuildId, [string]$RepoRoot = '',
+          [ValidatePattern('\A[A-Za-z_][A-Za-z0-9_]*\z')][string]$Macro = 'MLV_STAGE_EXPORT_PIPE_WRITE')
+    (Get-DvRenderPipeBuildRead -BuildId $BuildId -RepoRoot $RepoRoot -Macro $Macro).class
+}
+
+function Get-DvRenderPipeBuildRead {
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, adversary 4afc0cde A1: DV_GIT_TIMEOUT_SECONDS=1 turned the 'older' a full read gives into 'unknown', and an 'unknown'
+    # kept the reading the log itself gives, so a shorter git timeout admitted a foreign log as PASS. 'unknown' now comes in two kinds: unread = $false when this repo
+    # cannot NAME the build (no id, or git answered that the id is no commit here), which keeps the r1 reading; unread = $true when the id names a build whose header
+    # could not be READ or decided -- git did not answer (a bounded failure, exit -1), the tree could not be listed, the bytes are not UTF-8, or the model reads
+    # 'undecidable' -- which the caller refuses, because a read that did not finish proves nothing about the build. Neither is ever cached.)
+    param([AllowNull()][AllowEmptyString()][string]$BuildId, [string]$RepoRoot = '',
+          [ValidatePattern('\A[A-Za-z_][A-Za-z0-9_]*\z')][string]$Macro = 'MLV_STAGE_EXPORT_PIPE_WRITE')
+    $unnamed = [pscustomobject]@{ class = 'unknown'; unread = $false; why = $null }
     if ([string]::IsNullOrEmpty($RepoRoot)) { $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')) }
     # (r2 fix 1, pass 4 A4: git and the runner accept a commit id in either case, so one build is one class however it is spelled)
     # (r2 fix 2, adversary A4 on c2da7e24: \z, not $, which also matched before a trailing newline; an id that is present but not one 40-hex token is 'malformed', which
     # the reader types, never 'unknown')
-    if ([string]::IsNullOrEmpty($BuildId)) { return 'unknown' }
-    if ([string]$BuildId -cnotmatch '\A[0-9a-fA-F]{40}\z') { return 'malformed' }
+    if ([string]::IsNullOrEmpty($BuildId)) { return $unnamed }
+    if ([string]$BuildId -cnotmatch '\A[0-9a-fA-F]{40}\z') { return [pscustomobject]@{ class = 'malformed'; unread = $false; why = $null } }
     $BuildId = $BuildId.ToLowerInvariant()
-    $key = "$RepoRoot|$BuildId|$($script:RenderPipeMarkerPath)"
-    if ($script:RenderPipeBuildClassCache.ContainsKey($key)) { return $script:RenderPipeBuildClassCache[$key] }
+    $unread = { param($w) [pscustomobject]@{ class = 'unknown'; unread = $true; why = "build $BuildId's $($script:RenderPipeMarkerPath) could not be read: $w" } }
+    $key = "$RepoRoot|$BuildId|$($script:RenderPipeMarkerPath)|$Macro"
+    if ($script:RenderPipeBuildClassCache.ContainsKey($key)) { return [pscustomobject]@{ class = $script:RenderPipeBuildClassCache[$key]; unread = $false; why = $null } }
     # (r2 fix 1, pass 4 A5: only a header that was READ decides a class, and only a decided class is cached: a failed lookup -- no such object yet, a header git could not
     # read, git not answering -- is 'unknown' this time and is asked again next time, never 'older')
-    $kind = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-t', $BuildId)
-    if ($kind.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($kind.bytes)).Trim() -cne 'commit') { return 'unknown' }
-    $blob = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-p', "${BuildId}:$($script:RenderPipeMarkerPath)")
-    if ($blob.exitCode -eq 0) {
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r3, adversary 9a8772dd A4: the header is READ once per build and every macro is decided from those same bytes, so the pipe
+    # macro and the applied-signal macro never come from two reads that can disagree -- a second read that failed made the signal 'unknown' beside an 'emits' pipe class
+    # and skipped the completeness check. Only a read that succeeded is kept: a header git READ, or a tree git READ without it ($null text = no header, 'older').)
+    $hkey = "$RepoRoot|$BuildId|$($script:RenderPipeMarkerPath)"
+    if (-not $script:RenderPipeHeaderCache.ContainsKey($hkey)) {
+        $kind = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-t', $BuildId)
+        # (-3 r1 A1: a bounded failure, exit -1, is git NOT answering, so the id may well name a commit here; any other failure is git's own answer that it does not)
+        if ($kind.exitCode -eq -1) { return (& $unread "git did not answer cat-file -t ($($kind.stderr))") }
+        if ($kind.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($kind.bytes)).Trim() -cne 'commit') { return $unnamed }
+        $blob = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-p', "${BuildId}:$($script:RenderPipeMarkerPath)")
+        # (r9, adversary 4afc0cde A5: decoded byte for byte, never through ConvertTo-DvText, which strips a LEADING byte-order mark that the marker rule reads as
+        # 'undecidable' anywhere else in the header -- EF BB BF before the real defines read 'emits' for every macro instead of 'unknown')
+        # (-3 r1, Grok CoS G1 on 304812e6: STRICT UTF-8. The lenient decoder mapped each invalid byte to U+FFFD, which the r8 guard did not refuse, so a lone 0x85 never
+        # reached it as the C1 control U+0085, and 'MACRO<0xFF>' read as another, decided macro. A header that is not valid UTF-8 is unread, and neither the header nor
+        # the class is cached)
+        if ($blob.exitCode -eq 0) {
+            $decoded = $null
+            try { $decoded = [Text.UTF8Encoding]::new($false, $true).GetString($blob.bytes) }
+            catch [Text.DecoderFallbackException] { return (& $unread 'the header is not valid UTF-8') }
+            $script:RenderPipeHeaderCache[$hkey] = [pscustomobject]@{ text = $decoded }
+        }
+        elseif ($blob.exitCode -eq -1) { return (& $unread "git did not answer cat-file -p ($($blob.stderr))") }
+        else {
+            # (r2 fix 2, adversary A4 on c2da7e24: a commit whose tree git READ and found without the header is a build before stage timing, so 'older'; a tree that lists it or
+            # that git could not read is still 'unknown')
+            # (r4, CI DG-GIT-PATHLIST on c7ec3ab8: -z, so the listing is NUL-terminated and never quoted; any byte at all is a listed path)
+            $tree = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('ls-tree', '-z', '--name-only', $BuildId, '--', $script:RenderPipeMarkerPath)
+            if ($tree.exitCode -ne 0) { return (& $unread "git could not list the tree (exit $($tree.exitCode))") }
+            if ($tree.bytes.Length -gt 0) { return (& $unread 'the tree lists the header but git could not read it') }
+            $script:RenderPipeHeaderCache[$hkey] = [pscustomobject]@{ text = $null }
+        }
+    }
+    $header = $script:RenderPipeHeaderCache[$hkey]
+    if ($null -ne $header.text) {
         # (r4 fix 2, adversary A5: a header whose define this model cannot decide is 'unknown', never cached)
-        $markerState = Get-DvRenderPipeMarkerState (ConvertTo-DvText $blob.bytes)
-        if ($markerState -ceq 'undecidable') { return 'unknown' }
+        $markerState = Get-DvRenderPipeMarkerState ([string]$header.text) -Macro $Macro
+        if ($markerState -ceq 'undecidable') { return (& $unread "this model cannot decide whether it defines $Macro") }
         $class = $(if ($markerState -ceq 'defined') { 'emits' } else { 'older' })
     }
-    else {
-        # (r2 fix 2, adversary A4 on c2da7e24: a commit whose tree git READ and found without the header is a build before stage timing, so 'older'; a tree that lists it or
-        # that git could not read is still 'unknown')
-        # (r4, CI DG-GIT-PATHLIST on c7ec3ab8: -z, so the listing is NUL-terminated and never quoted; any byte at all is a listed path)
-        $tree = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('ls-tree', '-z', '--name-only', $BuildId, '--', $script:RenderPipeMarkerPath)
-        if ($tree.exitCode -ne 0 -or $tree.bytes.Length -gt 0) { return 'unknown' }
-        $class = 'older'
-    }
+    else { $class = 'older' }
     $script:RenderPipeBuildClassCache[$key] = $class
-    $class
+    [pscustomobject]@{ class = $class; unread = $false; why = $null }
 }
 
 function Test-DvExportStageLogRecords {
@@ -6352,13 +6588,21 @@ function Test-DvExportStageLogRecords {
     $dualRecs = [System.Collections.Generic.List[object]]::new()   # each llrawproc_dual_iso record with the record it follows
     $lastPerFrameLine = 0                                          # the line of the last per-frame record (any stage that is not a once-per-clip one)
     $seq = [System.Collections.Generic.List[object]]::new()        # every tabled per-frame record in line order (r2 fix 1, pass 4 A2)
+    $outcomeRecs = [System.Collections.Generic.List[object]]::new()   # EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: each outcome marker with the record it follows
+    # (r3, the Bachelor m16-1456 leg on 928fad78: the MLV cache threads decode frames side by side, so the stream interleaves frames. One llrawproc run's notes --
+    # llrawproc, llrawproc_dual_iso, the outcome marker -- are one thread's, in that order, so a marker is bound to the previous record OF ITS FRAME, never to the
+    # previous line. Cleared on a malformed line, as $prev is: that record's frame is not known.)
+    $prevByFrame = [hashtable]::new([StringComparer]::Ordinal)
+    $tabled = [System.Collections.Generic.List[object]]::new()     # r4 fix 1: every tabled per-frame record, summed after the loop
+    $llrFrames = [hashtable]::new([StringComparer]::Ordinal)       # r4 fix 1: the frames that carry any llrawproc record (any decode)
+    $renderMarkRecs = [System.Collections.Generic.List[object]]::new()   # r5: each render-decode mark with the record of its frame it follows
     $lineNo = 0
     foreach ($line in ($Text -split "`r?`n")) {
         $lineNo++
         if (-not $line.Contains($script:ExportStageLogTag)) { continue }
         $hit = [regex]::Match($line, $script:ExportStageLogRecord)
         $why = $null
-        if (-not $hit.Success) { $why = 'is not one record of the form frame=N stage=NAME ms=NUMBER'; $prev = $null }
+        if (-not $hit.Success) { $why = 'is not one record of the form frame=N stage=NAME ms=NUMBER'; $prev = $null; $prevByFrame.Clear() }
         else {
             $ms = [double]::Parse($hit.Groups['ms'].Value, [Globalization.CultureInfo]::InvariantCulture)
             # (r2 fix 2, adversary A5 on c2da7e24: the record's EXACT figure, [decimal] from its text: the ceiling is held on it (86400000.000000001 parsed to a double rounds onto
@@ -6366,27 +6610,280 @@ function Test-DvExportStageLogRecords {
             $msD = [decimal]::Parse($hit.Groups['ms'].Value, [Globalization.CultureInfo]::InvariantCulture)
             $why = Get-DvExportTimingProblem $ms
             if ($null -eq $why -and $msD -gt [decimal]$script:ExportTimingMaxMs) { $why = "is past the $($script:ExportTimingMaxMs) ms ceiling" }
-            if ($null -ne $why) { $prev = $null }
+            # (r6, sol r5 B1: a stage spelled like the dual-ISO signal that is none of its records -- llrawproc_dual_iso_appplied, llrawproc_dualiso_applied -- is no
+            # other stage's record the reader may skip: it is a malformed signal record, so the log is INVALID and its class is not read)
+            # (r7, adversary 789ab80f A2: "spelled like" is read with every underscore dropped -- llrawproc_dual__iso_not_applied, llrawproc__dual_iso_not_applied and
+            # llrawprocdualiso_applied are that signal's spellings too -- never by one separator pattern a doubled underscore steps past)
+            if ($null -eq $why -and ($hit.Groups['s'].Value -creplace '_', '').StartsWith('llrawprocdualiso', [StringComparison]::Ordinal) -and -not ($script:ExportDualIsoKnownStages -ccontains $hit.Groups['s'].Value)) {
+                $why = "names stage $($hit.Groups['s'].Value), which is no dual-ISO stage the producer writes ($($script:ExportDualIsoKnownStages -join ', '))"
+            }
+            if ($null -ne $why) { $prev = $null; $prevByFrame.Clear() }
             if ($null -eq $why) {
                 $s = $hit.Groups['s'].Value
                 $f = $hit.Groups['f'].Value.TrimStart('0'); if ($f -eq '') { $f = '0' }
                 $before = $prev
-                $prev = [pscustomobject]@{ stage = $s; frame = $f; msText = $hit.Groups['ms'].Value; line = $lineNo }
+                $beforeSame = $prevByFrame[$f]
+                $prev = [pscustomobject]@{ stage = $s; frame = $f; msText = $hit.Groups['ms'].Value; line = $lineNo; afterSame = $beforeSame }
+                $prevByFrame[$f] = $prev
                 if ($clipRecords.ContainsKey($s)) { $clipRecords[$s].Add([pscustomobject]@{ frame = $f; ms = $ms; msD = $msD; line = $lineNo }); continue }
                 $lastPerFrameLine = $lineNo   # (r2 fix 1, pass 4 A1: ANY per-frame record, a stage this reader does not table included; the producer writes none after the drain)
                 $seq.Add([pscustomobject]@{ stage = $s; frame = $f; line = $lineNo })   # (r2 fix 2, adversary A1 on c2da7e24: untabled stages are frame records too)
+                if ($s -ceq $script:ExportDualIsoRenderMark) { $renderMarkRecs.Add([pscustomobject]@{ frame = $f; msText = $hit.Groups['ms'].Value; line = $lineNo; after = $beforeSame }); continue }
+                if ($script:ExportDualIsoOutcomeWord.ContainsKey($s)) { $outcomeRecs.Add([pscustomobject]@{ stage = $s; frame = $f; msText = $hit.Groups['ms'].Value; line = $lineNo; after = $beforeSame }); continue }
                 if (-not $perStage.ContainsKey($s)) { continue }
-                if ($s -ceq 'llrawproc_dual_iso') { $dualRecs.Add([pscustomobject]@{ frame = $f; msText = $hit.Groups['ms'].Value; line = $lineNo; after = $before }) }
-                $perStage[$s][$f] = $(if ($perStage[$s].ContainsKey($f)) { $perStage[$s][$f] + $ms } else { $ms })
-                # (r5, sol r4 B4: and the EXACT [decimal] sum beside it, which the containment means read: a double keeps about 15 digits, so 3500001.000000401 read as
-                # 3500001.0000004 and passed a limit it is past)
-                $perStageD[$s][$f] = $(if ($perStageD[$s].ContainsKey($f)) { $perStageD[$s][$f] + $msD } else { $msD })
-                $recCount[$s][$f] = 1 + $(if ($recCount[$s].ContainsKey($f)) { $recCount[$s][$f] } else { 0 })
+                # (r4, both r3 Bachelor legs on 04004b4e: the cache threads interleave frames, so a dual-ISO record is paired with the previous record OF ITS FRAME, as the
+                # marker is above, never with the physically previous line; $before stays the line-adjacent record for nothing else)
+                if ($s -ceq 'llrawproc_dual_iso') { $dualRecs.Add([pscustomobject]@{ frame = $f; msText = $hit.Groups['ms'].Value; line = $lineNo; after = $beforeSame; lineAfter = $before }) }
+                if ($s -ceq 'llrawproc') { $llrFrames[$f] = $true }
+                # (r4 fix 1, adversary 25ae968d A1: the figure is summed AFTER the loop, once the frame's render decode is known, so an earlier decode's timings stay out)
+                $tabled.Add([pscustomobject]@{ stage = $s; frame = $f; ms = $ms; msD = $msD; line = $lineNo })
             }
         }
         if ($null -ne $why) { $bad.Add("line ${lineNo} $why") }
     }
     if ($bad.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($bad.Count) stage-timing record(s) do not conform (first: $($bad[0]))") }
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4: the MLV cache threads decode frames and run llrawproc on them, without dual-ISO and with no render, beside the frame loop
+    # -- frames 0..11 of m16-1243 and 0..31 of m16-1456 before the first write, on 04004b4e -- and the loop's render then decodes each such frame AGAIN, from its own
+    # raw_uint16 record (a cache hit still notes it). That render decode is the one its processed16_total closes and its pipe write exports. So a frame's RENDER DECODE
+    # starts at its last raw_uint16 record before its first processed16_total, and every record of that frame before it is an earlier decode's.
+    # r4 fix 1, adversary 25ae968d A1: an earlier decode's timings are no work of the measured render, so they are never summed into the frame's stage figures
+    # -- in a log that carries the applied signal; a marker-free log sums them as the base reader did (r2 below, hub option (a); r3 adversary 4cd5d57c A3).
+    # A2: a frame that carries ONLY decode records (raw_uint16*, llrawproc, llrawproc_dual_iso, an outcome marker), no processed16_total, and lies outside the frames the
+    # loop wrote (a start-up decode of frames before or after the declared cut) is a cache thread's frame alone: kept out of the sums and out of the order's
+    # every-frame-is-written rule. A decode-only frame INSIDE the written frames is still a frame the loop never wrote.
+    # A3: the render's debayered_frame contains its decode (the reader's own nesting: raw_uint16 and llrawproc inside debayered_frame), so a frame whose render-decode
+    # raw_uint16 plus llrawproc does not fit inside its debayered_frame (processed16_total when it has none) has no decode of its own render: EXPORT_RECORD_INVALID.)
+    $isDecodeStage = { param($s) $s -ceq 'raw_uint16' -or $s.StartsWith('raw_uint16_', [StringComparison]::Ordinal) -or $s -ceq 'llrawproc' -or $s -ceq 'llrawproc_dual_iso' -or $script:ExportDualIsoOutcomeWord.ContainsKey($s) }
+    $p16Line = [hashtable]::new([StringComparer]::Ordinal)
+    foreach ($r in $seq) { if ($r.stage -ceq 'processed16_total' -and -not $p16Line.ContainsKey($r.frame)) { $p16Line[$r.frame] = $r.line } }
+    # r5 (adversary 22d1a0a7 A1: the reader could not tell a cache thread's decode from the render's own except by position, so a frame whose only decode is a
+    # cache thread's, placed before the first write, read as its render). video_mlv.c now writes the render-decode mark right after the outcome marker of each
+    # llrawproc run made inside the render's getMlvProcessedFrame16, and for no other run. A mark is the producer's only as a 0.000 record that directly follows
+    # (among its frame's records) an outcome marker which closes one llrawproc run of that frame (llrawproc, llrawproc_dual_iso, the marker), before that frame's
+    # first processed16_total. A valid mark names its run: the frame's outcome is read from marked runs only, and its render decode starts at the frame's last
+    # raw_uint16 before the first marked run's llrawproc record.
+    $markBad = [System.Collections.Generic.List[string]]::new()
+    $markRunLine = [hashtable]::new([StringComparer]::Ordinal)   # frame -> the llrawproc line of its first marked run
+    $markedOutcomeLines = @{}                                     # the outcome marker lines a valid mark follows
+    $lastMarkLine = [hashtable]::new([StringComparer]::Ordinal)  # r8: frame -> the line of its last valid render-decode mark
+    foreach ($mk in $renderMarkRecs) {
+        $at = "line $($mk.line) records $($script:ExportDualIsoRenderMark) for frame $($mk.frame)"
+        $o = $mk.after
+        $d = $(if ($null -ne $o) { $o.afterSame } else { $null })
+        $run = $(if ($null -ne $d) { $d.afterSame } else { $null })
+        if ($mk.msText -cnotmatch '\A0(?:\.0{1,9})?\z') { $markBad.Add("$at at $($mk.msText) ms; the render-decode mark is a 0.000 record, never a timing"); continue }
+        if ($null -eq $o -or -not $script:ExportDualIsoOutcomeWord.ContainsKey($o.stage) -or $o.frame -cne $mk.frame) { $markBad.Add("$at, which does not directly follow an outcome marker of that frame (among that frame's records)"); continue }
+        if ($null -eq $d -or $d.stage -cne 'llrawproc_dual_iso' -or $d.frame -cne $mk.frame -or $null -eq $run -or $run.stage -cne 'llrawproc' -or $run.frame -cne $mk.frame) { $markBad.Add("$at after an outcome marker (line $($o.line)) that does not close one llrawproc run of that frame (llrawproc, then llrawproc_dual_iso, then the marker)"); continue }
+        if (-not $p16Line.ContainsKey($mk.frame) -or $mk.line -gt $p16Line[$mk.frame]) { $markBad.Add("$at with no processed16_total of that frame after it; the mark is written only inside the render's getMlvProcessedFrame16, which the frame's processed16_total closes"); continue }
+        $markedOutcomeLines[$o.line] = $true
+        $lastMarkLine[$mk.frame] = $mk.line
+        if (-not $markRunLine.ContainsKey($mk.frame)) { $markRunLine[$mk.frame] = $run.line }
+    }
+    # (r4 fix 1, adversary 25ae968d A3: and the loop thread decodes frame N only after it wrote the frame before, so the render decode is the frame's last raw_uint16
+    # AFTER the last pipe write that precedes its processed16_total. A frame whose decodes all lie before that write has none of its own render: every one of them
+    # is an earlier decode's, its markers decide nothing (the frame then reads unmarked), and the frame is typed below.)
+    # (r6, sol r5 B3: in ONE pass in line order -- the last write before a frame's first processed16_total is the last write seen when that record is reached -- never
+    # every write for every frame, which made a 100,000-frame window 10 billion comparisons)
+    $renderWindowFrom = [hashtable]::new([StringComparer]::Ordinal)
+    $lastWriteLine = 0
+    foreach ($r in $seq) {
+        if ($r.stage -ceq 'export_pipe_write') { $lastWriteLine = $r.line }
+        elseif ($r.stage -ceq 'processed16_total' -and $p16Line[$r.frame] -eq $r.line) { $renderWindowFrom[$r.frame] = $lastWriteLine }
+    }
+    $renderDecodeLine = [hashtable]::new([StringComparer]::Ordinal)   # the frame's last raw_uint16 record inside that window, before its first processed16_total
+    $decodedBeforeP16 = [hashtable]::new([StringComparer]::Ordinal)
+    foreach ($r in $seq) {
+        if ($r.stage -cne 'raw_uint16' -or -not $p16Line.ContainsKey($r.frame) -or $r.line -ge $p16Line[$r.frame]) { continue }
+        $decodedBeforeP16[$r.frame] = $r.line
+        # (r5: a frame with a marked run starts its render decode at its last raw_uint16 before that run's llrawproc, never at a later decode's)
+        if ($markRunLine.ContainsKey($r.frame) -and $r.line -gt $markRunLine[$r.frame]) { continue }
+        if ($r.line -gt $renderWindowFrom[$r.frame]) { $renderDecodeLine[$r.frame] = $r.line }
+    }
+    $noRenderDecode = @($decodedBeforeP16.Keys | Where-Object { -not $renderDecodeLine.ContainsKey($_) } | Sort-Object { [int64]$_ })
+    foreach ($f in $noRenderDecode) { $renderDecodeLine[$f] = $p16Line[$f] }   # every decode record before the total is then an earlier decode's (the earlierEnd rule below)
+    if ($noRenderDecode.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($noRenderDecode.Count) frame(s) carry no decode of their own render: every raw_uint16 of the frame comes before the pipe write that precedes its processed16_total, and the one frame loop decodes a frame only after it wrote the one before (first: frame $($noRenderDecode[0]))") }
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r2, adversary 1d41caaa A1, hub ruling 20261202T1848Z option (a): an earlier decode is SET ASIDE -- kept out of the sums,
+    # out of the order rule as a start-up frame, and typed when a render record lies in its span -- only in a log that carries the applied signal (an outcome marker
+    # or a render-decode mark). A marker-free log is a build's from before that signal, which the base reader summed whole: raw_uint16 9 + 9 and llrawproc 1 + 31 of
+    # one frame stored 18 and 32, and Test-DvExportReceiptValid replays such a base-written receipt over its unchanged hashed log, so the marker-free sums stay the
+    # base's exactly (no METRICS_NOT_FROM_EVIDENCE). The earlier decode's place is still known there, so the per-frame containment and window rules still read the
+    # render decode alone.)
+    $appliedSignal = $outcomeRecs.Count -gt 0 -or $renderMarkRecs.Count -gt 0
+    $writtenFrames = @($seq | Where-Object { $_.stage -ceq 'export_pipe_write' } | ForEach-Object { [int64]$_.frame })
+    $startupOnly = [hashtable]::new([StringComparer]::Ordinal)
+    if ($appliedSignal -and $writtenFrames.Count -gt 0) {
+        $wLo = ($writtenFrames | Measure-Object -Minimum).Minimum; $wHi = ($writtenFrames | Measure-Object -Maximum).Maximum
+        $nonDecode = [hashtable]::new([StringComparer]::Ordinal); $hasRaw = [hashtable]::new([StringComparer]::Ordinal)
+        foreach ($r in $seq) { if (-not (& $isDecodeStage $r.stage)) { $nonDecode[$r.frame] = $true } elseif ($r.stage -ceq 'raw_uint16') { $hasRaw[$r.frame] = $true } }
+        # (a whole decode run, raw_uint16 and llrawproc both, as a cache thread writes it; a lone stray record of a frame outside the cut is no such run and stays refused)
+        foreach ($r in $seq) {
+            if (-not $nonDecode.ContainsKey($r.frame) -and $hasRaw.ContainsKey($r.frame) -and $llrFrames.ContainsKey($r.frame) -and ([int64]$r.frame -lt $wLo -or [int64]$r.frame -gt $wHi)) { $startupOnly[$r.frame] = $true }
+        }
+    }
+    # an earlier decode ENDS with its llrawproc run (llrawproc, llrawproc_dual_iso, its marker): every record of the frame up to the last such record before the render
+    # decode's raw_uint16 is the earlier decode's (a decode's own disk_read / decompress may be noted before or after its raw_uint16)
+    $earlierEnd = [hashtable]::new([StringComparer]::Ordinal)
+    foreach ($r in $seq) {
+        if (-not $renderDecodeLine.ContainsKey($r.frame) -or $r.line -ge $renderDecodeLine[$r.frame]) { continue }
+        if ($r.stage -ceq 'llrawproc' -or $r.stage -ceq 'llrawproc_dual_iso' -or $script:ExportDualIsoOutcomeWord.ContainsKey($r.stage)) { $earlierEnd[$r.frame] = $r.line }
+    }
+    # (r5, adversary 22d1a0a7 A1: in a log that carries render-decode marks, every UNMARKED llrawproc run is another decode's wherever it lies -- a cache thread's run
+    # of frame N after the render's own and before its processed16_total included. Such a run spans that frame's decode records from just after its previous run end
+    # (an outcome marker, a render-decode mark, or a record no decode writes) to its outcome marker, and none of it is summed into the render.)
+    # (r6, sol r5 B3: the span's records are collected AS the pass reaches them -- each frame's records since its last run end are pending, and an unmarked outcome
+    # marker sets every pending line (and its own) aside -- so each record is visited once, never every span of its frame per record; the same lines as the r5 spans)
+    $otherRunLines = [hashtable]::new()
+    if ($renderMarkRecs.Count -gt 0) {
+        $pending = [hashtable]::new([StringComparer]::Ordinal)
+        foreach ($r in $seq) {
+            if ($script:ExportDualIsoOutcomeWord.ContainsKey($r.stage)) {
+                if (-not $markedOutcomeLines.ContainsKey($r.line)) {
+                    if ($pending.ContainsKey($r.frame)) { foreach ($pl in $pending[$r.frame]) { $otherRunLines[$pl] = $true } }
+                    $otherRunLines[$r.line] = $true
+                }
+                $pending.Remove($r.frame)
+            }
+            elseif ($r.stage -ceq $script:ExportDualIsoRenderMark -or -not (& $isDecodeStage $r.stage)) { $pending.Remove($r.frame) }
+            else {
+                if (-not $pending.ContainsKey($r.frame)) { $pending[$r.frame] = [System.Collections.Generic.List[int]]::new() }
+                $pending[$r.frame].Add($r.line)
+            }
+        }
+    }
+    $inOtherRun = { param($f, $line) $otherRunLines.ContainsKey($line) }
+    $isEarlierDecode = { param($f, $line) $startupOnly.ContainsKey($f) -or ($earlierEnd.ContainsKey($f) -and $line -le $earlierEnd[$f]) -or (& $inOtherRun $f $line) }
+    $earlierDecodeRecords = 0
+    $renderDecodeSum = [hashtable]::new([StringComparer]::Ordinal)   # (r6, sol r5 B3: each frame's render-decode sum, gathered in this one pass)
+    # (r7, adversary 789ab80f A3: a record summed into a frame's render decode is the render's own work, and the one frame loop renders frame N only after it wrote the
+    # frame before: so a summed raw_uint16 / llrawproc / llrawproc_dual_iso record of a frame lies AFTER the last pipe write that precedes its processed16_total. One that
+    # lies before it -- a marked run moved inside the previous frame's block, which no raw_uint16 window caught when the frame carries no raw stage -- is no producer's.)
+    $beforeWindow = [System.Collections.Generic.List[string]]::new()
+    $decodeAny = [hashtable]::new([StringComparer]::Ordinal)   # (r8 fix 1, adversary f9033c1b A1: frame -> 'raw' / 'llrawproc' -> $true, over EVERY decode of the frame, set aside or not)
+    $leafBeforeWindow = [System.Collections.Generic.List[object]]::new()   # (r8 fix 3: raw leaves before the window, judged once the frame's raw_uint16 is known)
+    $setAsideRaw = [hashtable]::new([StringComparer]::Ordinal)   # (r9: frame -> raw stage -> the count of its records set aside as another decode's)
+    $parentMinD = [hashtable]::new([StringComparer]::Ordinal)    # (r9, adversary e3d4c3fb A1: "<parent stage>|<frame>" -> its smallest record, [decimal])
+    $renderInEarlier = [System.Collections.Generic.List[string]]::new()   # (r9 fix 2, adversary 8a5659ed A1)
+    foreach ($t in $tabled) {
+        $kind = $(if ($t.stage -ceq 'raw_uint16' -or $t.stage -ceq 'raw_uint16_disk_read' -or $t.stage -ceq 'raw_uint16_decompress') { 'raw' } elseif ($t.stage -ceq 'llrawproc') { 'llrawproc' } else { $null })
+        if ($null -ne $kind) { if (-not $decodeAny.ContainsKey($t.frame)) { $decodeAny[$t.frame] = @{} }; $decodeAny[$t.frame][$kind] = $true }
+        # (r9 fix 2, adversary 8a5659ed A1: only a DECODE record is ever set aside as an earlier decode's -- a cache thread writes no debayer, processing or total -- so a
+        # render record of the frame inside an earlier decode's span (debayered_frame 1, or processing 80000000, before the cache run) is no producer's: typed below,
+        # and still summed into its stage, never dropped)
+        # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, eb3ca0bd A1: the refusal itself is the pass over EVERY foreground record below, tabled or not -- it iterated only
+        # this table, and the untabled processed16_cache_store before a cache run read PASS with the applied class; a tabled render record here is still summed)
+        $inEarlier = (& $isEarlierDecode $t.frame $t.line) -and (& $isDecodeStage $t.stage)
+        if ($inEarlier -and -not $appliedSignal) {
+            # (r2, adversary 1d41caaa A1: a marker-free log's earlier decode is summed into its stage and counted, as the base reader did, and is still no record of the
+            # render decode: it never enters the window, leaves or per-frame decode containment below, which hold the render's own work)
+            $perStage[$t.stage][$t.frame] = $(if ($perStage[$t.stage].ContainsKey($t.frame)) { $perStage[$t.stage][$t.frame] + $t.ms } else { $t.ms })
+            $perStageD[$t.stage][$t.frame] = $(if ($perStageD[$t.stage].ContainsKey($t.frame)) { $perStageD[$t.stage][$t.frame] + $t.msD } else { $t.msD })
+            $recCount[$t.stage][$t.frame] = 1 + $(if ($recCount[$t.stage].ContainsKey($t.frame)) { $recCount[$t.stage][$t.frame] } else { 0 })
+            continue
+        }
+        if ($inEarlier) {
+            $earlierDecodeRecords++
+            # (r9, sol r8 OPEN c1825be5-A1, folds EXPORT-RENDER-DUALISO-OTHER-RUN-SPAN-AMBIGUOUS-1: a decode notes ONE read of each raw stage, a cache thread's included,
+            # so a render frame whose set-aside records -- an unmarked other-run span, or the earlier decode before its render-decode raw_uint16 -- hold MORE than one of
+            # a raw stage holds a read of no one decode, the render's own possibly; judged per frame below, once the render's own sums are known. A start-up frame is
+            # no render frame. The root writer fix is EXPORT-RENDER-DUALISO-MARK-ATOMIC-RECORD-1's.)
+            if ($script:ExportRenderRawReadStages -ccontains $t.stage -and -not $startupOnly.ContainsKey($t.frame)) {
+                if (-not $setAsideRaw.ContainsKey($t.frame)) { $setAsideRaw[$t.frame] = @{} }
+                $setAsideRaw[$t.frame][$t.stage] = 1 + $(if ($setAsideRaw[$t.frame].ContainsKey($t.stage)) { $setAsideRaw[$t.frame][$t.stage] } else { 0 })
+            }
+            continue
+        }
+        $s = $t.stage; $f = $t.frame
+        # (r8 fix 1, adversary f9033c1b A2: the raw leaves are held to the window too when they stand in for an absent raw_uint16 total -- with both totals removed,
+        # frame 1's disk_read + decompress inside frame 0's block were summed and unchecked. r8 fix 3: ONLY then, decided after the pass: beside the frame's own
+        # raw_uint16 a leaf is no stand-in, and a cache thread's leaf may land in the previous frame's block, as the r3 venue row's interleaved log shows.)
+        $isLeaf = $s -ceq 'raw_uint16_disk_read' -or $s -ceq 'raw_uint16_decompress'
+        if ($isLeaf -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
+            $leafBeforeWindow.Add([pscustomobject]@{ frame = $f; text = "line $($t.line) records $s for frame $f before the pipe write (line $($renderWindowFrom[$f])) that precedes the frame's processed16_total" })
+        }
+        elseif (($s -ceq 'raw_uint16' -or $s -ceq 'llrawproc' -or $s -ceq 'llrawproc_dual_iso') -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
+            $beforeWindow.Add("line $($t.line) records $s for frame $f before the pipe write (line $($renderWindowFrom[$f])) that precedes the frame's processed16_total")
+        }
+        # (r8, sol r7 B2 = fable r7 B1: gathered for EVERY frame the render closes, never only for one that carries a raw_uint16 record -- with every raw_uint16* record
+        # removed no frame was held, and the mean diluted one frame's 100 ms llrawproc inside its 40 ms debayered_frame. Each decode stage is kept apart, so the decode is
+        # built below from the stages that ARE present.)
+        if ($script:ExportRenderDecodeStages -ccontains $s -and $p16Line.ContainsKey($f) -and $t.line -lt $p16Line[$f]) {
+            if (-not $renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] = @{} }
+            $renderDecodeSum[$f][$s] = $t.msD + $(if ($renderDecodeSum[$f].ContainsKey($s)) { $renderDecodeSum[$f][$s] } else { [decimal]0 })
+            # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, eb3ca0bd A2: the leaves' parent is the full SET of the render decode's raw_uint16 records, and the leaves fit
+            # inside EACH of them -- its smallest -- as the decode fits each debayered_frame below; raw_uint16 9 and 100 summed to 109 held a 110 ms disk_read)
+            if ($s -ceq 'raw_uint16') {
+                $pk = "raw_uint16|$f"
+                if (-not $parentMinD.ContainsKey($pk) -or $t.msD -lt $parentMinD[$pk]) { $parentMinD[$pk] = $t.msD }
+            }
+        }
+        # (r9, adversary e3d4c3fb A1: a render debayers a frame once, and its decode fits that one record; the per-frame containment reads the frame's SMALLEST parent
+        # record, never the sum below -- debayered_frame 40 and 100 summed to 140 and held a 131 ms decode, PASS with the applied class)
+        if ($s -ceq 'debayered_frame' -or $s -ceq 'processed16_total') {
+            $pk = "$s|$f"
+            if (-not $parentMinD.ContainsKey($pk) -or $t.msD -lt $parentMinD[$pk]) { $parentMinD[$pk] = $t.msD }
+        }
+        $perStage[$s][$f] = $(if ($perStage[$s].ContainsKey($f)) { $perStage[$s][$f] + $t.ms } else { $t.ms })
+        # (r5, sol r4 B4: and the EXACT [decimal] sum beside it, which the containment means read: a double keeps about 15 digits, so 3500001.000000401 read as
+        # 3500001.0000004 and passed a limit it is past)
+        $perStageD[$s][$f] = $(if ($perStageD[$s].ContainsKey($f)) { $perStageD[$s][$f] + $t.msD } else { $t.msD })
+        $recCount[$s][$f] = 1 + $(if ($recCount[$s].ContainsKey($f)) { $recCount[$s][$f] } else { 0 })
+    }
+    foreach ($r in $seq) {
+        # (r2, adversary 1d41caaa A1: only where the earlier decode is set aside, in a log that carries the applied signal; a marker-free log sums every record whole)
+        if ($appliedSignal -and $script:ExportRenderForegroundStages -ccontains $r.stage -and (& $isEarlierDecode $r.frame $r.line)) { $renderInEarlier.Add("line $($r.line) records $($r.stage) for frame $($r.frame)") }
+    }
+    foreach ($lb in $leafBeforeWindow) { if (-not ($renderDecodeSum.ContainsKey($lb.frame) -and $renderDecodeSum[$lb.frame].ContainsKey('raw_uint16'))) { $beforeWindow.Add($lb.text) } }
+    if ($renderInEarlier.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($renderInEarlier.Count) render record(s) lie inside an earlier decode's span of their frame (before the frame's render decode), and a cache thread's decode writes no render record, so no producer wrote them there (first: $($renderInEarlier[0]))") }
+    if ($beforeWindow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($beforeWindow.Count) record(s) summed into a frame's render decode lie inside the block of the frame before it, and the one frame loop decodes a frame only after it wrote the one before (first: $($beforeWindow[0]))") }
+    $uncontained = [System.Collections.Generic.List[string]]::new()
+    $spanAmbiguous = [System.Collections.Generic.List[string]]::new()   # (r9, sol r8 OPEN c1825be5-A1)
+    # (r8, sol r7 B2 = fable r7 B1: over every frame the render closes ($p16Line), never keyed on one optional stage: the raw read is raw_uint16, or its disk_read +
+    # decompress leaves when the total is absent; llrawproc is llrawproc, or its dual-ISO leaf when it is absent (the stage tree's own stand-ins, the sum groups). One
+    # frame past its parent's limit is EXPORT_RECORD_INVALID, never diluted by a mean over the other frames.)
+    foreach ($f in @($p16Line.Keys | Sort-Object { [int64]$_ })) {
+        # (r6, sol r5 B3: read from the one pass above, never a rescan of every timing record per frame)
+        $sums = $(if ($renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] } else { @{} })
+        # (r9, sol r8 OPEN c1825be5-A1: a raw stage set aside more than once on the frame, which the render's own decode does not note, may be the render's own read;
+        # the stages that survive never stand in for it -- raw_uint16 1 and 100 set aside beside the render's disk_read 3 + decompress 5 read PASS with no raw_uint16)
+        if ($setAsideRaw.ContainsKey($f)) {
+            foreach ($rs in $script:ExportRenderRawReadStages) {
+                if ($setAsideRaw[$f].ContainsKey($rs) -and $setAsideRaw[$f][$rs] -gt 1 -and -not $sums.ContainsKey($rs)) {
+                    $spanAmbiguous.Add("frame ${f} sets aside $($setAsideRaw[$f][$rs]) $rs record(s) as another decode's, and its render decode notes no $rs of its own")
+                }
+            }
+        }
+        $part = { param($n) if ($sums.ContainsKey($n)) { [decimal]$sums[$n] } else { [decimal]0 } }
+        # (r8 fix 2, adversary 8cbc37ae A1: the leaves are held inside their own raw_uint16 on the frame too -- a 100 ms disk_read beside a 9 ms raw_uint16 read PASS on the
+        # mean -- and the decode reads the larger of the total and its leaves, so neither one hides the other)
+        $leaves = (& $part 'raw_uint16_disk_read') + (& $part 'raw_uint16_decompress')
+        # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, eb3ca0bd A2: held inside the frame's SMALLEST render-decode raw_uint16 record, never their sum)
+        $rawParent = $(if ($parentMinD.ContainsKey("raw_uint16|$f")) { [decimal]$parentMinD["raw_uint16|$f"] } else { & $part 'raw_uint16' })
+        if ($sums.ContainsKey('raw_uint16') -and ($sums.ContainsKey('raw_uint16_disk_read') -or $sums.ContainsKey('raw_uint16_decompress')) -and
+            $leaves -gt $rawParent * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) {
+            $uncontained.Add("frame $f decodes its raw read in $leaves ms of raw_uint16_disk_read + raw_uint16_decompress inside a $rawParent ms raw_uint16$(if ($rawParent -ne (& $part 'raw_uint16')) { " (the smallest of the render decode's raw_uint16 records, which sum to $(& $part 'raw_uint16') ms)" })")
+            continue
+        }
+        $rawName = $(if ($sums.ContainsKey('raw_uint16')) { 'raw_uint16' } else { 'raw_uint16_disk_read + raw_uint16_decompress' })
+        $raw = $(if ($sums.ContainsKey('raw_uint16')) { [decimal][math]::Max((& $part 'raw_uint16'), $leaves) } else { $leaves })
+        $llrName = $(if ($sums.ContainsKey('llrawproc')) { 'llrawproc' } else { 'llrawproc_dual_iso' })
+        $decode = $raw + (& $part $llrName)
+        $parentName = $(if ($perStageD['debayered_frame'].ContainsKey($f)) { 'debayered_frame' } else { 'processed16_total' })
+        if (-not $perStageD[$parentName].ContainsKey($f) -or -not $parentMinD.ContainsKey("$parentName|$f")) { continue }
+        $parent = [decimal]$parentMinD["$parentName|$f"]
+        # (r8 fix 1, adversary f9033c1b A1: a decode notes its raw read before its llrawproc run, the render's included -- a cache hit still notes raw_uint16 -- so a frame
+        # that carries raw-read (or llrawproc) records and has NONE of them in its render decode has had its render's own records set aside as another run's: raw 1, raw
+        # 100, an unmarked not_attempted run, then the marked run, set both raw records aside and hid the 100 ms read from the containment. No decode of its own render.)
+        $any = $(if ($decodeAny.ContainsKey($f)) { $decodeAny[$f] } else { @{} })
+        $rawSummed = $sums.ContainsKey('raw_uint16') -or $sums.ContainsKey('raw_uint16_disk_read') -or $sums.ContainsKey('raw_uint16_decompress')
+        if (($any.ContainsKey('raw') -and -not $rawSummed) -or ($any.ContainsKey('llrawproc') -and -not $sums.ContainsKey('llrawproc'))) {
+            $uncontained.Add("frame $f decodes with no $(if ($any.ContainsKey('raw') -and -not $rawSummed) { 'raw read' } else { 'llrawproc run' }) of its own render: every such record of the frame is set aside as another decode's, and a decode notes its raw read and llrawproc run itself")
+            continue
+        }
+        $from = $(if ($renderDecodeLine.ContainsKey($f) -and $renderDecodeLine[$f] -ne $p16Line[$f]) { "from line $($renderDecodeLine[$f])" } else { 'with no raw_uint16 record of its render' })
+        if ($decode -gt $parent * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) { $uncontained.Add("frame $f decodes $decode ms ($rawName + $llrName $from) inside a $parent ms $parentName") }
+    }
+    if ($spanAmbiguous.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($script:ExportDualIsoOtherRunSpanAmbiguous): $($spanAmbiguous.Count) raw read(s) of a frame's render decode are not readable: the frame's records set aside as another decode's (an unmarked other-run span, or the earlier decode before its render-decode raw_uint16) hold more than one record of a raw stage the render does not note itself, and a decode notes one read of each, so one of them may be the render's own and no surviving stage stands in for it (first: $($spanAmbiguous[0]))") }
+    if ($uncontained.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($uncontained.Count) frame(s) carry no decode of their own render: the decode summed before processed16_total does not fit inside that render's debayered_frame (processed16_total when it has none), so it is no work of that render (first: $($uncontained[0]))") }
     # r8 (adversary r7 A2, Dot): a frame's repeated records for one stage are SUMMED above, and the sum is the value every mean, median and share reads, so it is a timing too:
     # two lines that each conform can add up past the ceiling, and Get-DvExportStageRow would then drop that frame without a word (a stage with no sample, a share of null,
     # and the frame still counted by the window check). Each accumulated per-frame value is held to the same domain as one record, per stage that carries it.
@@ -6409,53 +6906,145 @@ function Test-DvExportStageLogRecords {
         }
     }
     if ($repeats.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($repeats.Count) frame(s) carry another count of a once-per-frame stage than the producer notes per frame, so no one figure of it is that frame's (first: $($repeats[0]))") }
+    # (r4 fix 2, adversary 22d1a0a7 A3: the counts above are the render decode's; an earlier decode, never summed where the log carries the applied signal (a
+    # marker-free log sums it as the base did, r2), is held to the same producer rule, so a
+    # start-up decode cannot carry an llrawproc run with no dual-ISO record (and so no marker). When the log carries any llrawproc_dual_iso record, every frame carries
+    # exactly one per llrawproc record over ALL its decodes.)
+    if ($dualRecs.Count -gt 0) {
+        $allLlr = [hashtable]::new([StringComparer]::Ordinal); $allDual = [hashtable]::new([StringComparer]::Ordinal)
+        foreach ($t in $tabled) {
+            if ($t.stage -ceq 'llrawproc') { $allLlr[$t.frame] = 1 + $(if ($allLlr.ContainsKey($t.frame)) { $allLlr[$t.frame] } else { 0 }) }
+            elseif ($t.stage -ceq 'llrawproc_dual_iso') { $allDual[$t.frame] = 1 + $(if ($allDual.ContainsKey($t.frame)) { $allDual[$t.frame] } else { 0 }) }
+        }
+        $runGap = @($allLlr.Keys | Where-Object { -not $allDual.ContainsKey($_) -or $allDual[$_] -ne $allLlr[$_] } | Sort-Object { [int64]$_ })
+        if ($runGap.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($runGap.Count) frame(s) carry an llrawproc run with no llrawproc_dual_iso record of its own over all their decodes (video_mlv.c notes one after each llrawproc note) (first: frame $($runGap[0]) has $($allLlr[$runGap[0]]) llrawproc and $(if ($allDual.ContainsKey($runGap[0])) { $allDual[$runGap[0]] } else { 0 }) llrawproc_dual_iso record(s))") }
+    }
     # r2 (adversary A4 on a6f48506): per-frame SUMS lose the pairing (llrawproc 0 / dual-ISO 30 then llrawproc 31 / dual-ISO 0 summed to 31 / 30 and read every frame active). On a frame that
     # carries llrawproc, each dual-ISO record is the record right after an llrawproc record of that frame and fits inside that one run (the containment slack, in [decimal]); with the
     # per-frame counts above, every llrawproc run then has its own dual-ISO figure. (A frame with no llrawproc at all keeps the r1 rule: its dual-ISO leaf stands in for it in the sum groups.)
     $unpaired = [System.Collections.Generic.List[string]]::new()
     foreach ($d in $dualRecs) {
-        if (-not $perStage['llrawproc'].ContainsKey($d.frame)) { continue }
+        if (-not $llrFrames.ContainsKey($d.frame)) { continue }   # (r4 fix 1: a frame with an llrawproc record in ANY decode, summed or not)
         $a = $d.after
         if ($null -eq $a -or $a.stage -cne 'llrawproc' -or $a.frame -cne $d.frame) { $unpaired.Add("line $($d.line) frame $($d.frame) does not follow an llrawproc record of that frame"); continue }
         $child = [decimal]::Parse($d.msText, [Globalization.CultureInfo]::InvariantCulture); $parent = [decimal]::Parse($a.msText, [Globalization.CultureInfo]::InvariantCulture)
         if ($child -gt $parent * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) { $unpaired.Add("line $($d.line) frame $($d.frame) is $($d.msText) ms inside the $($a.msText) ms llrawproc run it follows (line $($a.line))") }
     }
     if ($unpaired.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($unpaired.Count) llrawproc_dual_iso record(s) are not the dual-ISO share of the llrawproc run they follow (video_mlv.c notes it right after each llrawproc note, inside that run) (first: $($unpaired[0]))") }
+    # EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: video_mlv.c mlv_note_llrawproc_dual_iso writes ONE outcome marker right after each llrawproc_dual_iso record, of its frame, at
+    # 0.000 ms (it is no timing). A marker anywhere else, a second marker after one dual-ISO record, or a marker figure that is not a zero is not the producer's record.
+    # The outcome of a frame is its markers' word (applied / not_applied / not_attempted), 'mixed' when they disagree; a dual-ISO record left without a marker in a log
+    # that carries markers leaves its frame unmarked (the caller reads that as another window).
+    $outcomeBad = [System.Collections.Generic.List[string]]::new()
+    $outcomes = [hashtable]::new([StringComparer]::Ordinal)
+    $markedDualLines = @{}
+    # (r3: "right after" is among the records OF ITS FRAME ($o.after is that frame's previous record; see $prevByFrame), and the marker is bound to the whole run it
+    # reports. Adversary 928fad78 A4: the dual-ISO record it follows directly follows that frame's llrawproc record, so it certifies a TIMED llrawproc run (the legacy
+    # parentless dual-ISO leaf above stays a timing rule and never feeds the signal). A3: a not_attempted marker after a dual-ISO time above 0 is no producer outcome
+    # (llrawproc.c resets that time at each run entry and adds to it only inside an attempt), so it is typed here, never read as a run that did not attempt dual-ISO.)
+    $zeroMs = '\A0(?:\.0{1,9})?\z'
+    # (r4, both r3 Bachelor legs on 04004b4e: before the frame loop renders frame N, an MLV cache thread may already have decoded it and run llrawproc on it once, without
+    # dual-ISO (llrawproc_dual_iso_not_attempted, no debayer, no processed16_total). The loop's render then runs llrawproc again on that frame, and THAT run is the one
+    # its processed16_total closes and its pipe write exports. That render starts with its own raw_uint16 record (a cache hit still notes it). So a marker whose frame is
+    # DECODED AGAIN after it -- a raw_uint16 record of that frame after the marker's llrawproc_dual_iso record and before the frame's first processed16_total -- reports an
+    # earlier decode's run, not the exported one: it is still held to every rule here (shape, place, figure) and still marks its dual-ISO record, but its word is not
+    # the frame's outcome. Every run of the render's own decode keeps deciding it, so two runs there that disagree are still 'mixed'. A frame with no
+    # processed16_total, or with no raw_uint16 before it, keeps every marker's word, as before. r4 fix 1: "an earlier decode" is the one test the sums use,
+    # $isEarlierDecode above, so a start-up-only frame's markers never decide a frame either.)
+    $otherRunMarkers = 0
+    foreach ($o in $outcomeRecs) {
+        $a = $o.after
+        if ($null -ne $a -and $script:ExportDualIsoOutcomeWord.ContainsKey($a.stage)) { $outcomeBad.Add("line $($o.line) records $($o.stage) for frame $($o.frame) after another outcome marker (line $($a.line)); the producer writes one marker per llrawproc_dual_iso record"); continue }
+        if ($null -eq $a -or $a.stage -cne 'llrawproc_dual_iso' -or $a.frame -cne $o.frame) { $outcomeBad.Add("line $($o.line) records $($o.stage) for frame $($o.frame), which does not directly follow an llrawproc_dual_iso record of that frame (among that frame's records)"); continue }
+        $run = $a.afterSame
+        if ($null -eq $run -or $run.stage -cne 'llrawproc' -or $run.frame -cne $o.frame) { $outcomeBad.Add("line $($o.line) records $($o.stage) for frame $($o.frame) after an llrawproc_dual_iso record (line $($a.line)) that does not directly follow an llrawproc record of that frame; a marker reports one timed llrawproc run (video_mlv.c notes llrawproc, then llrawproc_dual_iso, then the marker)"); continue }
+        if ($o.msText -cnotmatch $zeroMs) { $outcomeBad.Add("line $($o.line) records $($o.stage) at $($o.msText) ms; an outcome marker is a 0.000 record, never a timing"); continue }
+        if ($script:ExportDualIsoOutcomeWord[$o.stage] -ceq 'not_attempted' -and $a.msText -cnotmatch $zeroMs) { $outcomeBad.Add("line $($o.line) records $($o.stage) for frame $($o.frame) after a $($a.msText) ms llrawproc_dual_iso record (line $($a.line)); llrawproc.c times dual-ISO only inside an attempt, so a timed run that did not attempt it is no producer outcome"); continue }
+        $markedDualLines[$a.line] = $true
+        # (r5, adversary 22d1a0a7 A1: only a run the render marked decides its frame; every other run's marker -- a cache thread's, an open or receipt run's -- is
+        # held to every rule above and then set aside, wherever it lies in the stream)
+        if (-not $markedOutcomeLines.ContainsKey($o.line)) { $otherRunMarkers++; continue }
+        $word = $script:ExportDualIsoOutcomeWord[$o.stage]
+        $outcomes[$o.frame] = $(if (-not $outcomes.ContainsKey($o.frame) -or $outcomes[$o.frame] -ceq $word) { $word } else { 'mixed' })
+    }
+    if ($outcomeBad.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($outcomeBad.Count) dual-ISO outcome marker(s) are not the producer's (video_mlv.c writes exactly one 0.000 marker right after each llrawproc_dual_iso record, of its frame) (first: $($outcomeBad[0]))") }
+    # r8 (sol r7 B1): the render-decode mark is a SEPARATE record after its run's outcome marker, so a same-frame run written between the two makes the mark follow the
+    # wrong run (render run R not_applied, a run C applied, then R's mark read PASS; reversed, a false FAIL). The reader cannot tell which run a mark closes when an
+    # UNMARKED run of that frame that attempted dual-ISO (applied / not_applied) lies before the frame's render-decode mark, so it certifies neither: a typed null class,
+    # never PASS and never FAIL. A not_attempted unmarked run (the MLV cache threads' start-up pass, frames 0..11 of m16-1243 and 0..31 of m16-1456) decides no
+    # attempt and is still set aside. The atomic native record that removes the ambiguity is EXPORT-RENDER-DUALISO-MARK-ATOMIC-RECORD-1's.
+    $ambiguous = [System.Collections.Generic.List[string]]::new()
+    foreach ($o in $outcomeRecs) {
+        if ($markedOutcomeLines.ContainsKey($o.line) -or $script:ExportDualIsoOutcomeWord[$o.stage] -ceq 'not_attempted') { continue }
+        if ($lastMarkLine.ContainsKey($o.frame) -and $o.line -lt $lastMarkLine[$o.frame]) {
+            $ambiguous.Add("line $($o.line) records $($o.stage) for frame $($o.frame), an unmarked run that attempted dual-ISO before that frame's render-decode mark (line $($lastMarkLine[$o.frame]))")
+        }
+    }
+    if ($ambiguous.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($script:ExportDualIsoAttributionAmbiguous): $($ambiguous.Count) dual-ISO outcome marker(s) of a run the render did not mark lie before their frame's render-decode mark, so which run that mark closes is not readable (first: $($ambiguous[0]))") }
+    $outcomeUnmarked = [hashtable]::new([StringComparer]::Ordinal)
+    if ($outcomeRecs.Count -gt 0) { foreach ($d in $dualRecs) { if (-not $markedDualLines.ContainsKey($d.line)) { $outcomeUnmarked[$d.frame] = $true } } }
+    if ($markBad.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($markBad.Count) render-decode mark(s) are not the producer's (video_mlv.c writes one 0.000 $($script:ExportDualIsoRenderMark) right after the outcome marker of each llrawproc run made inside the render's getMlvProcessedFrame16) (first: $($markBad[0]))") }
+    # (r5, adversary 22d1a0a7 A1, fail closed: a log that carries the applied signal comes from a build whose render marks its own run, so a frame the render closes
+    # with no marked run has no outcome of its own render. It is refused, typed, and never read from a cache thread's run.)
+    $markMissing = @()
+    if ($outcomeRecs.Count -gt 0) {
+        $markMissing = @($p16Line.Keys | Where-Object { -not $markRunLine.ContainsKey($_) } | Sort-Object { [int64]$_ })
+        if ($markMissing.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($script:ExportDualIsoRenderMarkMissing): $($markMissing.Count) frame(s) the render closes (processed16_total) carry the dual-ISO applied signal but no render-decode mark ($($script:ExportDualIsoRenderMark)) on any llrawproc run of their own, so no run of the frame is the render's and its outcome is not readable (first: frame $($markMissing[0]))") }
+    }
     # r2 fix 1 (adversary A2 on 2bd239b8): the frame loop (BatchRunner.cpp:541-567) renders a frame (processed16_total last), then scales it when the plan is scaled, then
     # writes it to the pipe, and only then starts the next frame, in rising order. When the log carries the pipe or scale stage, that sequence is held: no pipe write or scale
     # before its frame's processed16_total, no scale after its pipe write, no record of a frame after its pipe write, and each frame closed before the next one renders.
     # (r2 fix 2, adversary A1 on c2da7e24: as ONE block per frame. video_mlv.c notes processed16_total right after processing, last of the render (video_mlv.c:7656-7661), so after
     # it only that frame's export_scale and then its export_pipe_write follow; a frame's first record opens its block, and no record of another frame comes before the write closes it)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4, both r3 Bachelor legs on 04004b4e read INVALID here on real exporter output: the order is held PER FRAME. The frame
+    # loop is one thread (BatchRunner.cpp:541-576: getMlvProcessedFrame16, then the scale, then pipeline.writeAll, frame by frame), but the MLV cache threads decode
+    # frames beside it and note their raw_uint16 / llrawproc records into the same stream (frames 0..11 of m16-1243 and 0..31 of m16-1456, interleaved, before the first
+    # write). So records of other frames may come between a frame's first record and its write. Within ONE frame the loop's order still holds: no scale or write before
+    # its processed16_total, one processed16_total, at most one scale and before the write, nothing of that frame after its processed16_total but its scale and write,
+    # nothing after its write, and every frame that has a record is written. The WRITES are that one loop's, so they still come once each, in rising frame order.)
     if (@($seq | Where-Object { $_.stage -ceq 'export_pipe_write' -or $_.stage -ceq 'export_scale' }).Count -gt 0) {
-        $order = $null; $closed = @{}; $open = $null; $p16Done = $false; $scaleDone = $false; $lastClosed = $null
+        # (r4 fix 1, adversary 25ae968d A4: the stages only the loop's own render and write note -- debayered_frame, processing, processed16_cache_store,
+        # processed16_total, export_scale, export_pipe_write; no cache-thread decode notes one -- are that ONE thread's, so they are held as one block per frame: from
+        # a frame's first such record to its write, no such record of another frame. A2: a start-up-only frame (above) is a cache thread's alone and is skipped.)
+        $foreground = $script:ExportRenderForegroundStages
+        $order = $null; $fst = [hashtable]::new([StringComparer]::Ordinal); $lastWritten = $null; $fgOpen = $null
         foreach ($r in $seq) {
+            if ($startupOnly.ContainsKey($r.frame)) { continue }
             $at = "line $($r.line) records $($r.stage) for frame $($r.frame)"
-            if ($closed.ContainsKey($r.frame)) { $order = "$at after that frame's export_pipe_write"; break }
-            $isWrite = $r.stage -ceq 'export_pipe_write'; $isScale = $r.stage -ceq 'export_scale'
-            if ($null -eq $open) {
-                if ($isWrite -or $isScale) { $order = "$at before that frame's processed16_total"; break }
-                if ($null -ne $lastClosed -and [int64]$r.frame -le $lastClosed) { $order = "$at after frame $lastClosed was written (frames run one at a time in rising order)"; break }
-                $open = $r.frame; $p16Done = $false; $scaleDone = $false
+            if ($foreground -ccontains $r.stage) {
+                if ($null -ne $fgOpen -and $fgOpen -cne $r.frame) { $order = "$at while frame $fgOpen's render is not yet written (the one frame loop renders, scales and writes one frame at a time)"; break }
+                $fgOpen = $(if ($r.stage -ceq 'export_pipe_write') { $null } else { $r.frame })
             }
-            elseif ($r.frame -cne $open) { $order = "$at while frame $open is not yet written (each frame is written before the next one renders)"; break }
+            $st = $fst[$r.frame]
+            if ($null -eq $st) { $st = @{ p16 = $false; scale = $false; written = $false }; $fst[$r.frame] = $st }
+            $isWrite = $r.stage -ceq 'export_pipe_write'; $isScale = $r.stage -ceq 'export_scale'
+            if ($st.written) { $order = "$at $(if ($isWrite) { 'twice (the frame loop writes each frame once)' } else { "after that frame's export_pipe_write" })"; break }
             if ($isWrite) {
-                if (-not $p16Done) { $order = "$at before that frame's processed16_total"; break }
-                $closed[$open] = $true; $lastClosed = [int64]$open; $open = $null
+                if (-not $st.p16) { $order = "$at before that frame's processed16_total"; break }
+                if ($null -ne $lastWritten -and [int64]$r.frame -le $lastWritten) { $order = "$at after frame $lastWritten was written (the one frame loop writes frames in rising order)"; break }
+                $st.written = $true; $lastWritten = [int64]$r.frame
             }
             elseif ($isScale) {
-                if (-not $p16Done -or $scaleDone) { $order = "$at $(if ($scaleDone) { 'twice' } else { "before that frame's processed16_total" })"; break }
-                $scaleDone = $true
+                if (-not $st.p16 -or $st.scale) { $order = "$at $(if ($st.scale) { 'twice' } else { "before that frame's processed16_total" })"; break }
+                $st.scale = $true
             }
-            # (r5, sol r4 B2: a second processed16_total of an open frame is a second render total, which the sums above add into the timed work; the render notes it once)
-            elseif ($r.stage -ceq 'processed16_total') { if ($p16Done) { $order = "$at twice (the render notes its total once per frame)"; break }; $p16Done = $true }
-            elseif ($p16Done) { $order = "$at after that frame's processed16_total (the render's last note)"; break }
+            # (r5, sol r4 B2: a second processed16_total of a frame is a second render total, which the sums above add into the timed work; the render notes it once)
+            elseif ($r.stage -ceq 'processed16_total') { if ($st.p16) { $order = "$at twice (the render notes its total once per frame)"; break }; $st.p16 = $true }
+            elseif ($st.p16) { $order = "$at after that frame's processed16_total (the render's last note)"; break }
         }
-        # (r5, sol r4 B2: a frame opened after the last write and never written -- a record of frame 1 after a one-frame cut's write -- is no frame of the loop: the loop writes
-        # every frame it renders before the next one or the drain)
-        if ($null -eq $order -and $null -ne $open) { $order = "frame $open is recorded but never written (no export_pipe_write closes it)" }
-        if ($null -ne $order) { $problems.Add("EXPORT_RECORD_INVALID: stage-timing.log is not in the frame loop's order (render, then export_scale, then export_pipe_write, frame by frame): $order") }
+        # (r5, sol r4 B2: a frame recorded and never written -- a record of frame 1 after a one-frame cut's write -- is no frame of the loop: the loop writes every frame it
+        # renders, and the cache threads decode only frames the loop then renders, r4)
+        if ($null -eq $order) {
+            $unwritten = @($fst.Keys | Where-Object { -not $fst[$_].written } | Sort-Object { [int64]$_ })
+            if ($unwritten.Count -gt 0) { $order = "frame $($unwritten[0]) is recorded but never written (no export_pipe_write closes it)$(if ($unwritten.Count -gt 1) { "; $($unwritten.Count) frame(s) are" })" }
+        }
+        if ($null -ne $order) { $problems.Add("EXPORT_RECORD_INVALID: stage-timing.log is not in the frame loop's order (per frame: render, then export_scale, then export_pipe_write; the writes once each in rising frame order): $order") }
     }
-    [pscustomobject]@{ perStage = $perStage; perStageD = $perStageD; clipRecords = $clipRecords; lastPerFrameLine = $lastPerFrameLine; problems = @($problems) }
+    [pscustomobject]@{ perStage = $perStage; perStageD = $perStageD; clipRecords = $clipRecords; lastPerFrameLine = $lastPerFrameLine; problems = @($problems)
+                       outcomeRecords = $outcomeRecs.Count; outcomeInvalid = $outcomeBad.Count + $markBad.Count; outcomes = $outcomes; outcomeUnmarked = $outcomeUnmarked
+                       outcomeOtherRunMarkers = $otherRunMarkers; renderMarks = $renderMarkRecs.Count; renderMarkMissing = $markMissing.Count
+                       outcomeAmbiguous = $ambiguous.Count; outcomeAmbiguousFirst = $(if ($ambiguous.Count -gt 0) { $ambiguous[0] } else { $null })
+                       recordInvalid = $bad.Count }
 }
 
 function Get-DvExportEvidence {
@@ -6485,6 +7074,9 @@ function Get-DvExportEvidence {
                      profileFramesFailed = $null; stageFramesSeen = $null; dualIsoActiveFrames = $null; dualIsoClassAgrees = $null; outputFileCount = $null; outputBytes = $null
                      wallSeconds = $null; exportFps = $null; largestStage = $null; largestStageShare = $null }
     $classMismatch = $false; $classDetail = $null
+    # (r3, adversary 928fad78 A2: a product failure the run's own evidence proves -- DUALISO_NOT_APPLIED, DUALISO_OUTCOME_MIXED -- is the typed FAIL whatever the leg's
+    # criteria say; Get-DvExportOutcome reads it before the criteria, so no criteria, or `dualIsoClassAgrees eq false`, can never turn it into a PASS)
+    $productFailure = $null
     $wallExact = $null   # the DONE elapsed exactly as the log wrote it plus half its last printed place (r5: the largest wall that figure rounds from), [decimal]; null when there is no single DONE line (the wall gates then have nothing to compare)
     $containmentAdvisory = @()   # (r18's advisory channel, kept EMPTY for the receipt shape the leg runner writes (receipt.export.containmentAdvisory): EXPORT-CDNG-STAGE-CONTAINMENT-1 r1 made the check gate again)
     # -- the batch log: exactly one DONE line for the one clip
@@ -6642,7 +7234,8 @@ function Get-DvExportEvidence {
     else {
         $m.profileFramesSucceeded = $null; $m['profileFramesSucceededCouldNotCheck'] = 'a ProRes export is timed by the stage-timing log, not the export stage profiler'
         $buildClass = $RenderPipeBuildClass.ToLowerInvariant()   # (r2 fix 1, advisory A9: ValidateSet admits any case, so DERIVE derives too)
-        if ($buildClass -ceq 'derive') { $buildClass = Get-DvRenderPipeBuildClass -BuildId $ExpectedBuildId }
+        $buildRead = $null   # (-3 r1, adversary 4afc0cde A1: whether a derived 'unknown' is a build this repo could not read, refused below)
+        if ($buildClass -ceq 'derive') { $buildRead = Get-DvRenderPipeBuildRead -BuildId $ExpectedBuildId; $buildClass = $buildRead.class }
         # EXPORT-RENDER-PIPE-TIMING-1: the clip's dual-ISO class and renderPipeTimed are read from the stage log below; a log from an older build (or no log) leaves each
         # null with its reason and adds NO problem, so a receipt written before that card re-derives the same outcome (the leg's criteria, not the reader, refuse it)
         $why = "$($script:ExportRenderPipeOlderBuild): the rendered export path records no llrawproc_dual_iso stage, so a ProRes leg cannot read its clip's dual-ISO class"
@@ -6763,10 +7356,73 @@ function Get-DvExportEvidence {
                     $m['dualIsoActiveFramesCouldNotCheck'] = 'llrawproc_dual_iso is not timed on exactly the frames processed16_total is timed on (EXPORT_STAGE_WINDOW_MISMATCH), so the class is not readable'
                     $m['dualIsoClassAgreesCouldNotCheck'] = $m['dualIsoActiveFramesCouldNotCheck']
                 }
+                elseif ($records.outcomeRecords -gt 0) {
+                    # EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: the producer's applied signal. Any outcome marker in the clip means the build publishes it, so it is read
+                    # instead of the time: it must mark exactly the frames processed16_total is timed on (each dual-ISO record of the frame marked), or the class is a
+                    # typed null. Then, on a dual-ISO leg: every frame applied is active and agrees; any frame whose attempt did not apply is the typed product failure
+                    # DUALISO_NOT_APPLIED; a frame whose markers disagree, or applied frames beside not-attempted ones, is DUALISO_OUTCOME_MIXED (agrees false, never
+                    # PASS); every frame not attempted is the class mismatch. On a no-dual-ISO leg any attempt (applied, not applied or mixed) is the class mismatch.
+                    $m.Remove('dualIsoActiveFramesCouldNotCheck'); $m.Remove('dualIsoClassAgreesCouldNotCheck')
+                    $outcomes = $records.outcomes; $unmarked = $records.outcomeUnmarked
+                    $markedFrames = @($outcomes.Keys | Where-Object { -not $unmarked.ContainsKey($_) })
+                    $outcomeWindow = $unmarked.Count -eq 0 -and $markedFrames.Count -eq $p16Frames.Count -and @($markedFrames | Where-Object { -not $p16Frames.ContainsKey($_) }).Count -eq 0
+                    if ($records.outcomeInvalid -gt 0) {
+                        # (a marker that is not the producer's is typed INVALID above; the class it would carry is not read from the rest, so it never reads true beside it)
+                        $why = "EXPORT_RECORD_INVALID: $($records.outcomeInvalid) dual-ISO outcome marker(s) are not the producer's, so the applied signal and the class are not readable"
+                        $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $why
+                        $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $why
+                    }
+                    elseif ($records.outcomeAmbiguous -gt 0) {
+                        # (r8, sol r7 B1: the typed INVALID above names it; the class is a typed null with that reason, never PASS and never FAIL)
+                        $why = "$($script:ExportDualIsoAttributionAmbiguous): $($records.outcomeAmbiguous) unmarked run(s) that attempted dual-ISO lie before their frame's render-decode mark, so the run the mark closes, and the class, are not readable (first: $($records.outcomeAmbiguousFirst))"
+                        $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $why
+                        $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $why
+                    }
+                    elseif (-not $outcomeWindow) {
+                        $why = "$($script:ExportDualIsoOutcomeWindow): the dual-ISO applied signal ($($script:ExportDualIsoOutcomeList)) marks $($markedFrames.Count) of the $($p16Frames.Count) frame(s) processed16_total is timed on$(if ($unmarked.Count -gt 0) { ", and $($unmarked.Count) frame(s) carry an llrawproc_dual_iso record with no marker after it" }); the producer marks every llrawproc_dual_iso record, so the class is not readable"
+                        $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $why
+                        $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $why
+                        # (r3, adversary 9a8772dd A1: a signal capture that leaves a timed run unmarked is an INCOMPLETE capture, a problem of the evidence, as a stage on
+                        # another window is above; a typed null alone let a leg with no class criterion read PASS over a run whose other frames did not apply)
+                        $problems.Add("EXPORT_STAGE_WINDOW_MISMATCH: $why")
+                    }
+                    else {
+                        $words = @($outcomes.Values)
+                        $nApplied = @($words | Where-Object { $_ -ceq 'applied' }).Count
+                        $nNotApplied = @($words | Where-Object { $_ -ceq 'not_applied' }).Count
+                        $nNotAttempted = @($words | Where-Object { $_ -ceq 'not_attempted' }).Count
+                        $nMixed = @($words | Where-Object { $_ -ceq 'mixed' }).Count
+                        $n = $p16Frames.Count
+                        $m.dualIsoActiveFrames = [int64]$nApplied
+                        $m['dualIsoNotAppliedFrames'] = [int64]$nNotApplied
+                        if (-not $DualIsoExpected) {
+                            $m.dualIsoClassAgrees = ($nNotAttempted -eq $n)
+                            if (-not $m.dualIsoClassAgrees) {
+                                $classMismatch = $true; $classDetail = "CLIP_CLASS_MISMATCH: dualIsoExpected is false but $($n - $nNotAttempted) of $n timed frame(s) attempted dual-ISO processing (the applied signal: $nApplied applied, $nNotApplied not applied, $nMixed mixed)"
+                            }
+                        }
+                        elseif ($nMixed -gt 0 -or ($nApplied -gt 0 -and $nNotAttempted -gt 0)) {
+                            $m.dualIsoClassAgrees = $false
+                            $m['dualIsoClassAgreesFailReason'] = "$($script:ExportDualIsoOutcomeMixed): the applied signal is not one class across the $n timed frame(s): $nApplied applied, $nNotApplied not applied, $nNotAttempted not attempted, $nMixed with disagreeing markers"
+                            $productFailure = "dualIsoClassAgrees: $($m['dualIsoClassAgreesFailReason'])"
+                        }
+                        elseif ($nNotApplied -gt 0) {
+                            $m.dualIsoClassAgrees = $false
+                            $m['dualIsoClassAgreesFailReason'] = "$($script:ExportDualIsoNotApplied): $nNotApplied of $n timed frame(s) attempted dual-ISO and the reconstruction did not apply"
+                            $productFailure = "dualIsoClassAgrees: $($m['dualIsoClassAgreesFailReason'])"
+                        }
+                        elseif ($nApplied -eq $n) { $m.dualIsoClassAgrees = $true }
+                        else {
+                            $m.dualIsoClassAgrees = $false
+                            $classMismatch = $true; $classDetail = "CLIP_CLASS_MISMATCH: dualIsoExpected is true but the applied signal marks every one of $n timed frame(s) llrawproc_dual_iso_not_attempted, so no frame attempted dual-ISO"
+                        }
+                    }
+                }
                 else {
-                    # r3 (adversary A2 on c2da7e24): FAIL CLOSED. A time above 0 ms is the dual-ISO ATTEMPT's, never proof the reconstruction applied: llrawproc.c:6019 times
+                    # r3 (adversary A2 on c2da7e24): FAIL CLOSED. A time above 0 ms is the dual-ISO ATTEMPT's, never proof the reconstruction applied: llrawproc.c:6028 times
                     # the attempt and dualiso.c:7484-7487 refuses a receipt's dualIsoInterpolation 2 inside it (the worker then restores the frame and publishes the elapsed
-                    # attempt), and the rendered path publishes no producer signal that it APPLIED. So a frame timed above 0 is no active frame: the class of a run with any
+                    # attempt), and a log without the producer's applied signal (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1's outcome marker, read above when present) carries
+                    # no other proof that it APPLIED. So a frame timed above 0 is no active frame: the class of a run with any
                     # is a typed UNKNOWN (null, never PASS on dualIsoClassAgrees). A run timed 0 on every frame ran no reconstruction (the class is readable, as before), and
                     # a no-dual-ISO leg whose run attempted dual-ISO is the class mismatch it was (one was tried where none was owed).
                     $m.Remove('dualIsoActiveFramesCouldNotCheck'); $m.Remove('dualIsoClassAgreesCouldNotCheck')
@@ -6774,7 +7430,7 @@ function Get-DvExportEvidence {
                     if ($attempted -eq 0) {
                         # r5 (sol r4 B8): a 0.000 figure is a ROUNDED one (StageTiming.h prints %.3f), so an attempt under half a microsecond prints it too: 0 ms on every frame
                         # proves no frame was RECONSTRUCTED (a reconstruction is far longer), which is the dual-ISO leg's mismatch, but never that no attempt ran, so a
-                        # no-dual-ISO leg's agreement is not readable from it (UNKNOWN until the producer's applied signal, as above)
+                        # no-dual-ISO leg's agreement is not readable from it (UNKNOWN without the producer's applied signal, the outcome marker read above when present)
                         if ($DualIsoExpected) {
                             $m.dualIsoActiveFrames = [int64]0
                             $m.dualIsoClassAgrees = $false
@@ -6817,6 +7473,12 @@ function Get-DvExportEvidence {
             if ($buildClass -ceq 'malformed') {
                 $problems.Add("EXPORT_PROFILE_FOREIGN: the expected build id is not one 40-hex commit id, so stage-timing.log cannot be bound to the build the job ran")
             }
+            # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, adversary 4afc0cde A1: a build the id NAMES but whose header was not read -- git did not answer under a shorter
+            # DV_GIT_TIMEOUT_SECONDS, an undecodable or undecidable header -- is no build this repo cannot name, so it never keeps the log's own reading: a full read of
+            # the same build may give 'older' and FOREIGN. Refused, the same tag as an id that cannot be bound)
+            if ($null -ne $buildRead -and $buildRead.unread) {
+                $problems.Add("EXPORT_PROFILE_FOREIGN: $($buildRead.why), so stage-timing.log cannot be bound to the build the job ran")
+            }
             if ($cardSeen.Count -gt 0 -and $buildClass -ceq 'older') {
                 $problems.Add("EXPORT_PROFILE_FOREIGN: stage-timing.log carries $($cardSeen -join ' / '), which build $ExpectedBuildId cannot emit (its src/debug/StageTiming.h defines no EXPORT-RENDER-PIPE-TIMING-1 stage), so the log is not the build's the job ran")
             }
@@ -6829,6 +7491,43 @@ function Get-DvExportEvidence {
                     $problems.Add("EXPORT_PROFILE_ABSENT: $incomplete, so the run reads no product result")
                     if ($cardMissing -ccontains 'llrawproc_dual_iso') { $m['dualIsoActiveFramesCouldNotCheck'] = $incomplete; $m['dualIsoClassAgreesCouldNotCheck'] = $incomplete }
                     if ($null -eq $m.renderPipeTimed) { $m['renderPipeTimedCouldNotCheck'] = $incomplete }
+                }
+            }
+            # EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: the build identity decides the applied signal too. A build whose own StageTiming.h defines
+            # MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED writes an outcome marker after every llrawproc_dual_iso record, so its log with dual-ISO records and no marker is an
+            # INCOMPLETE capture (INVALID, never the r3 reading of a build without the signal); and markers beside a build that cannot write them are not its log.
+            # A build this repo cannot name keeps the reading the log itself gives.
+            # (-3 r1, adversary 4afc0cde A1: a header the id names and git did not read leaves the class unread and refuses the run, never the log's own reading)
+            $signalRead = $(if ($perStage['llrawproc_dual_iso'].Count -gt 0 -or $records.outcomeRecords -gt 0) { Get-DvRenderPipeBuildRead -BuildId $ExpectedBuildId -Macro $script:ExportDualIsoSignalMacro } else { [pscustomobject]@{ class = 'unknown'; unread = $false; why = $null } })
+            $signalClass = $signalRead.class
+            if ($signalRead.unread) {
+                $unreadSignal = "whether build $ExpectedBuildId publishes the dual-ISO applied signal is unread: $($signalRead.why)"
+                $problems.Add("EXPORT_PROFILE_FOREIGN: $unreadSignal, so stage-timing.log cannot be bound to the build the job ran")
+                $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $unreadSignal
+                $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $unreadSignal
+                $m.Remove('dualIsoNotAppliedFrames'); $m.Remove('dualIsoClassAgreesFailReason')
+                $classMismatch = $false; $classDetail = $null; $productFailure = $null
+            }
+            elseif ($signalClass -ceq 'emits' -and $perStage['llrawproc_dual_iso'].Count -gt 0 -and $records.outcomeRecords -eq 0) {
+                $incompleteSignal = "the capture is incomplete: build $ExpectedBuildId publishes the dual-ISO applied signal (its src/debug/StageTiming.h defines $($script:ExportDualIsoSignalMacro)) but stage-timing.log carries llrawproc_dual_iso and no $($script:ExportDualIsoOutcomeList) record"
+                $problems.Add("EXPORT_PROFILE_ABSENT: $incompleteSignal, so the run reads no product result")
+                $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $incompleteSignal
+                $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $incompleteSignal
+                $classMismatch = $false; $classDetail = $null; $productFailure = $null
+            }
+            elseif ($signalClass -ceq 'older' -and $records.outcomeRecords -gt 0) {
+                $problems.Add("EXPORT_PROFILE_FOREIGN: stage-timing.log carries the dual-ISO applied signal ($($script:ExportDualIsoOutcomeList)), which build $ExpectedBuildId cannot write (its src/debug/StageTiming.h defines no $($script:ExportDualIsoSignalMacro)), so the log is not the build's the job ran")
+            }
+            # r6 (sol r5 B2): the render-decode mark has its own macro. A build whose StageTiming.h defines the outcome markers and not
+            # MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER (22d1a0a7) never writes a mark, so a log that carries one beside it is not its log: foreign, and the class unread below.
+            if ($records.renderMarks -gt 0) {
+                $renderRead = Get-DvRenderPipeBuildRead -BuildId $ExpectedBuildId -Macro $script:ExportDualIsoRenderMacro
+                $renderClass = $renderRead.class
+                if ($renderRead.unread) {   # (-3 r1, adversary 4afc0cde A1 sibling psm1:7388)
+                    $problems.Add("EXPORT_PROFILE_FOREIGN: stage-timing.log carries $($records.renderMarks) render-decode mark(s), and whether build $ExpectedBuildId can write them is unread: $($renderRead.why), so the log cannot be bound to the build the job ran")
+                }
+                elseif ($renderClass -ceq 'older') {
+                    $problems.Add("EXPORT_PROFILE_FOREIGN: stage-timing.log carries $($records.renderMarks) render-decode mark(s) ($($script:ExportDualIsoRenderMark)), which build $ExpectedBuildId cannot write (its src/debug/StageTiming.h defines no $($script:ExportDualIsoRenderMacro)), so the log is not the build's the job ran")
                 }
             }
             # EXPORT-RENDER-PIPE-TIMING-2 r4 (sol r3 B3; adversary pass 2 A4 on 2d8e9bf2): on an older or unnamed build with none of this card's stages, a PRESENT
@@ -6870,6 +7569,36 @@ function Get-DvExportEvidence {
                     }
                 }
             }
+            # r6 (sol r5 B1, B2): ONE rule for the class after every check: a log with a record that does not conform (a malformed figure, a misplaced or repeated
+            # mark, a stage named like the dual-ISO signal that is none of its records), or evidence typed foreign to the build, publishes NO dual-ISO class. The read
+            # is INVALID, and the metrics the receipt writer copies (Invoke-VenueLeg.ps1 stores this reader's metrics) are null with the reason, never the class the
+            # rest of the log would give; a class mismatch or product failure read from that signal is not this run's either.
+            $dualSeen = $perStage['llrawproc_dual_iso'].Count -gt 0 -or $records.outcomeRecords -gt 0 -or $records.renderMarks -gt 0
+            $foreign = @($problems | Where-Object { ([string]$_).StartsWith('EXPORT_PROFILE_FOREIGN', [StringComparison]::Ordinal) })
+            $unread = $null
+            # (r7, adversary 789ab80f A1: EVERY EXPORT_RECORD_INVALID the read typed counts, not only the lexical ones: a frame with no dual-ISO record of its own run, an
+            # uncontained or repeated record, a misplaced clip stage or an out-of-order write each make the log no producer's, so its signal is no class either)
+            $invalid = @($problems | Where-Object { ([string]$_).StartsWith('EXPORT_RECORD_INVALID', [StringComparison]::Ordinal) })
+            if ($records.recordInvalid -gt 0) { $unread = "EXPORT_RECORD_INVALID: $($records.recordInvalid) stage-timing record(s) do not conform, so no record of the log, the dual-ISO signal's included, is read as the producer's and the class is not readable" }
+            # (a class an earlier typed rule already left unread keeps that rule's reason -- DUALISO_OUTCOME_WINDOW_MISMATCH names the frames -- never this generic one)
+            elseif ($invalid.Count -gt 0 -and ($null -ne $m.dualIsoActiveFrames -or $null -ne $m.dualIsoClassAgrees)) { $unread ="EXPORT_RECORD_INVALID: stage-timing.log is not the producer's record ($($invalid.Count) typed failure(s)), so its dual-ISO signal is not read as this run's and the class is not readable" }
+            elseif ($foreign.Count -gt 0) { $unread = "EXPORT_PROFILE_FOREIGN: stage-timing.log is not bound to build $ExpectedBuildId, so its dual-ISO signal is not this run's and the class is not readable" }
+            # (r8, adversary b8f54cec A2: a log of another window -- frames 1..24 where RENDER_START declares 0..23 -- still published dualIsoActiveFrames=24 and
+            # dualIsoClassAgrees=true. Every other typed EXPORT_ failure of this read (window, output binding, an absent or unreadable profile) also makes the evidence not
+            # this export's, so it leaves the class unread too; a rule that already left the class unread keeps its own reason)
+            else {
+                $integrity = @($problems | Where-Object { ([string]$_).StartsWith('EXPORT_', [StringComparison]::Ordinal) })
+                if ($integrity.Count -gt 0 -and ($null -ne $m.dualIsoActiveFrames -or $null -ne $m.dualIsoClassAgrees -or $classMismatch -or $null -ne $productFailure)) {
+                    $tag = ([string]$integrity[0]).Split(':')[0]
+                    $unread = "${tag}: the evidence is not this export's ($($integrity.Count) typed failure(s)), so its dual-ISO signal is not read as this run's and the class is not readable"
+                }
+            }
+            if ($dualSeen -and $null -ne $unread) {
+                $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $unread
+                $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $unread
+                $m.Remove('dualIsoNotAppliedFrames'); $m.Remove('dualIsoClassAgreesFailReason')
+                $classMismatch = $false; $classDetail = $null; $productFailure = $null
+            }
         }
         # r1 fix 1 (adversary A2): the base reader's shape, for old-format evidence only (no log, or a log with none of the new stages). The problems and the outcome are the
         # same either way (an old-format log adds no problem); only the published metrics and stage table are projected back to the fields and texts the base wrote.
@@ -6897,7 +7626,8 @@ function Get-DvExportEvidence {
             }
         }
     }
-    [pscustomobject]@{ metrics = [pscustomobject]$m; stages = $stages; problems = @($problems); classMismatch = $classMismatch; classDetail = $classDetail; containmentAdvisory = [string[]]@($containmentAdvisory) }
+    [pscustomobject]@{ metrics = [pscustomobject]$m; stages = $stages; problems = @($problems); classMismatch = $classMismatch; classDetail = $classDetail; containmentAdvisory = [string[]]@($containmentAdvisory)
+                       productFailure = $productFailure }
 }
 
 function Get-DvExportOutcome {
@@ -6931,6 +7661,12 @@ function Get-DvExportOutcome {
         ($want -is [int] -or $want -is [long] -or $want -is [double]) -and $null -ne $requested -and [double]$want -eq [double]$requested }).Count -gt 0
     if (-not $gatesTheWindow -and $null -ne $requested -and ($null -eq $exported -or [int64]$exported -ne [int64]$requested)) {
         return [pscustomobject]@{ outcome = 'INVALID'; detail = "EXPORT_FRAMES_MISMATCH: the batch exported $(if ($null -eq $exported) { 'no countable number of' } else { $exported }) of the $requested requested frame(s) yet the job reported EXPORT_CAPTURED, and no criterion of the leg sets another expectation"; criteria = $null }
+    }
+    # (r3, adversary 928fad78 A2: the evidence's own product failure is the FAIL before any criterion is read. Adversary 9a8772dd A2: BEFORE, not beside -- the criteria
+    # are not evaluated at all on that path, so a criterion the evaluator cannot compare can never stand in front of the proven failure)
+    $productFailure = [string](Get-DvProp $Evidence 'productFailure')
+    if (-not [string]::IsNullOrWhiteSpace($productFailure)) {
+        return [pscustomobject]@{ outcome = 'FAIL'; detail = "EXPORT_CAPTURED: $productFailure"; criteria = $null }
     }
     $verdict = Test-DvCriteria -Criteria $Criteria -Metrics $Evidence.metrics
     $detail = $(if ($verdict.pass) { "EXPORT_CAPTURED: $(if ($verdict.informational) { 'no gating criteria' } else { 'all criteria met' }); largest stage $($Evidence.metrics.largestStage)" } else { 'EXPORT_CAPTURED: ' + ($verdict.failures -join '; ') })
@@ -6993,7 +7729,8 @@ function Test-DvExportReceiptValid {
                 $claim = [string](Get-DvProp $files $name)
                 $file = Join-Path (Join-Path $dir 'export') $name
                 if ($claim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { $Incomplete.Add("EVIDENCE_ABSENT: export/$name is not in the evidence"); continue }
-                $b = [IO.File]::ReadAllBytes($file)
+                # (r4, advisory 25ae968d A8: a listed file that cannot be read is typed, never a throw out of the validator)
+                try { $b = [IO.File]::ReadAllBytes($file) } catch { $Incomplete.Add("EVIDENCE_ABSENT: export/$name could not be read ($($_.Exception.GetType().Name))"); continue }
                 if ((Get-DvSha256OfBytes $b) -cne $claim) { $Invalid.Add("EVIDENCE_HASH_MISMATCH: export/$name does not hash to the sha256 the receipt claims"); continue }
                 $texts[$name] = ConvertTo-DvText $b
             }
@@ -8107,7 +8844,13 @@ function Test-DvCriteria {
             'le' { $ok = ([double]$actual -le [double]$want) }
             default { $failures.Add("$($c.metric): unknown op '$($c.op)'"); continue }
         }
-        if (-not $ok) { $failures.Add("$($c.metric) $($c.op) $want failed (actual $actual)") }
+        if (-not $ok) {
+            # EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: a producer that read a metric and knows the typed reason its value fails names it in <metric>FailReason; the verdict
+            # leads with that reason (the comparison stays after it)
+            $failWhy = $(if ($null -ne $Metrics) { $Metrics.PSObject.Properties["$($c.metric)FailReason"] } else { $null })
+            if ($null -ne $failWhy -and -not [string]::IsNullOrWhiteSpace([string]$failWhy.Value)) { $failures.Add("$($c.metric): $($failWhy.Value) ($($c.op) $want failed, actual $actual)") }
+            else { $failures.Add("$($c.metric) $($c.op) $want failed (actual $actual)") }
+        }
     }
     [pscustomobject]@{ pass = ($failures.Count -eq 0); informational = $false; failures = @($failures) }
 }
