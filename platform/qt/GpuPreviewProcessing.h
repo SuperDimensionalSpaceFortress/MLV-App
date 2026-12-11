@@ -456,9 +456,12 @@ struct GpuPreviewProcessingLutTextureSet
     int shadowsHighlightsBlurHeight = 0;
     bool shadowsHighlightsBlurReady = false;
     bool shadowsHighlightsBlurQuarter = false;   /* texture holds the quarter-res blur */
-    /* PLAYBACK-GPU-EPISODIC-STALL-1 r2: the GL_PIXEL_UNPACK_BUFFER the steady blur
-     * upload goes through in GpuShBlurUploadPbo mode (0 = not created yet). */
-    unsigned int shadowsHighlightsBlurPbo = 0;
+    /* PLAYBACK-GPU-EPISODIC-STALL-1 r2+: 3-slot GL_PIXEL_UNPACK_BUFFER ring for steady blur
+     * uploads in GpuShBlurUploadPbo mode so mapping never stalls or orphans per-frame staging pages. */
+    static constexpr int kShBlurPboRingSize = 3;
+    unsigned int shadowsHighlightsBlurPbos[kShBlurPboRingSize] = { 0, 0, 0 };
+    int shadowsHighlightsBlurPboBytes[kShBlurPboRingSize] = { 0, 0, 0 };
+    int shadowsHighlightsBlurPboNext = 0;
 };
 
 /* PLAYBACK-GPU-EPISODIC-STALL-1 r2: how the STEADY (same-size, already-allocated)

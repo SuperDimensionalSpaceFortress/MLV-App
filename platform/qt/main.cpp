@@ -2055,6 +2055,7 @@ int main(int argc, char *argv[])
     // so the venue's persisted pacing (fpsOverride / frameRate / dragFrameMode) is never even read and nothing the run
     // saves reaches the owner's interactive settings. Done before the first QSettings anywhere (CrashForensics too).
     // Fail closed: an automation run that cannot get its own store does not start.
+    const bool autoSessionSmoke = !qEnvironmentVariable("MLVAPP_AUTO_SESSION_SMOKE_DIR").trimmed().isEmpty();
     const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv)
         || hasReceiptParityFlag(argc, argv)
         || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0;
@@ -2068,7 +2069,7 @@ int main(int argc, char *argv[])
     }
     bool automationSettingsDirCreated = false;
     QString automationSettingsDir;
-    if (automationRun)
+    if (automationRun || autoSessionSmoke)
     {
         automationSettingsDir = automation_settings::isolate(
             QString::fromLocal8Bit(qgetenv("MLVAPP_AUTOMATION_SETTINGS_DIR")), &automationSettingsDirCreated);
@@ -2102,7 +2103,7 @@ int main(int argc, char *argv[])
     // child processes strip them and pre-existing external env vars are never overwritten)
     // before any startup consumer (GpuFieldTelemetry, PlaybackBackend, MainWindow, C kernels)
     // reads them.
-    if (normal_gui && !automationRun) app_toggle_settings::applyStartupEnvironmentFromSettings();
+    if (normal_gui && !automationRun && !autoSessionSmoke) app_toggle_settings::applyStartupEnvironmentFromSettings();
     // GPU-FIELD-TELEMETRY-1: local GPU field log (ON unless MLVAPP_GPU_TELEMETRY=0); never in batch / trim.
     if (!batch && !trim_mlv) GpuFieldTelemetry::install();
     // GPU-DEVICE-LOSS-SELF-HEAL-1: before the CUDA preset below, so a persisted safe-start flag means no CUDA call.

@@ -224,12 +224,12 @@ inline bool mainWindowUsesGpuAmazeDebayer(
 inline bool mainWindowAllowsGpuAmazeTexturePresentation(
     const MainWindowGpuPreviewPolicyState &state)
 {
-    // CUDA-SCALE4-ZERO-PRESENT-1: presentAmazePostWbTexture/presentRgb16 have no
-    // GpuDisplayWindow routing (see root cause), so the AMaZE-texture-present
-    // route requires the QOpenGLWidget viewport unconditionally.
+    // Both GpuDisplayWindow (presentAmazePostWbTextureIfActive) and GpuDisplayViewport
+    // (presentAmazePostWbTexture) support standalone GPU AMaZE zero-readback texture
+    // presentation through the shared preview-processing display shader.
     return mainWindowUsesGpuAmazeDebayer(state)
         && state.gpuAmazeTexturePresentationEnvironmentRequested
-        && state.gpuWidgetViewportInstalled
+        && state.gpuViewportInstalled
         && state.gpuPreviewProcessingDisplayShaderCompatible;
 }
 
@@ -238,6 +238,40 @@ inline bool mainWindowUsesGpuAmazeTexturePresentation(
 {
     return mainWindowAllowsGpuAmazeTexturePresentation(state)
         && state.renderThreadUsingGpuAmazeTexturePresentation;
+}
+
+inline bool mainWindowShouldDefaultPlaybackDebayerToAmaze(
+    bool gpuAmazeDebayerEnvironmentRequested,
+    bool cudaSuppressed,
+    GpuAmazeDebayerBackendRequest backendRequest)
+{
+    if (backendRequest == GpuAmazeDebayerBackendRequest::Cpu)
+    {
+        return false;
+    }
+    if (backendRequest == GpuAmazeDebayerBackendRequest::Gpu)
+    {
+        return !cudaSuppressed;
+    }
+    return gpuAmazeDebayerEnvironmentRequested && !cudaSuppressed;
+}
+
+inline const char *mainWindowDefaultPlaybackDebayerLabel(
+    bool cachingEnabled,
+    bool gpuAmazeDebayerEnvironmentRequested,
+    bool cudaSuppressed,
+    GpuAmazeDebayerBackendRequest backendRequest = GpuAmazeDebayerBackendRequest::Auto)
+{
+    if (cachingEnabled)
+    {
+        return "amaze-cached";
+    }
+    return mainWindowShouldDefaultPlaybackDebayerToAmaze(
+               gpuAmazeDebayerEnvironmentRequested,
+               cudaSuppressed,
+               backendRequest)
+        ? "amaze"
+        : "bilinear";
 }
 
 inline bool mainWindowAllowsGpuPlaybackReconTexturePresentation(
@@ -338,6 +372,17 @@ inline bool mainWindowGpuPlaybackReconTextureRouteEligibleAtScaleOne(
     return true;
 }
 
+inline bool mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(
+    int playbackQualityModeInt,
+    bool reconRequestedByEnvironment)
+{
+    if (!reconRequestedByEnvironment) return false;
+    // PlaybackQualityMode::Fast == 0, HighQuality == 1, Auto == 2:
+    // all user-facing modes auto-arm DecodeReconProcess when CUDA recon is active
+    // so none of them ever fall back to slow GPU RB readback.
+    return playbackQualityModeInt >= 0 && playbackQualityModeInt <= 2;
+}
+
 inline bool mainWindowUsesGpuImagePresentation(
     const MainWindowGpuPreviewPolicyState &state)
 {
@@ -349,13 +394,18 @@ inline GpuPlaybackPipelineStatus mainWindowGpuPlaybackPipelineStatus(
     const MainWindowGpuPreviewPolicyState &state,
     bool gpuPlaybackReconUsed,
     bool gpuPlaybackReconTexturePresentActive,
-    bool gpuPlaybackReconTexturePresentNoReadbackActive)
+    bool gpuPlaybackReconTexturePresentNoReadbackActive,
+    bool gpuAmazeTexturePresentActive = false)
 {
     if (gpuPlaybackReconTexturePresentActive)
     {
         return gpuPlaybackReconTexturePresentNoReadbackActive
             ? GpuPlaybackPipelineStatus::GpuTextureNoReadback
             : GpuPlaybackPipelineStatus::GpuTextureReadback;
+    }
+    if (gpuAmazeTexturePresentActive)
+    {
+        return GpuPlaybackPipelineStatus::GpuTextureNoReadback;
     }
     if (gpuPlaybackReconUsed)
     {

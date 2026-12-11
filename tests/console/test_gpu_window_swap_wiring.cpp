@@ -297,7 +297,7 @@ TEST(GpuWindowSwapWiring, BothPresentRoutesCallTheFateTelemetryBeforeMutatingPen
         QStringLiteral("if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(presentationSerial);"),
         setImageAt);
     const int setImagePendingWriteAt = source.indexOf(
-        QStringLiteral("m_pendingImage = image.format()"), setImageAt);
+        QStringLiteral("m_pendingImage = "), setImageAt);
     ASSERT_TRUE(setImageAt >= 0);
     ASSERT_TRUE(setImageNoteAt > setImageAt);
     ASSERT_TRUE(setImagePendingWriteAt > setImageNoteAt);

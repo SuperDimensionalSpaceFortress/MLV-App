@@ -55,8 +55,8 @@ ReceiptSettings::ReceiptSettings()
     m_useCamMatrix = -1;
     m_chromaSeparation = false;
     m_rawFixesEnabled = true;
-    m_vertical_stripes = -1;
-    m_focus_pixels = -1;
+    m_vertical_stripes = 0;
+    m_focus_pixels = 0;
     m_fpi_method = 0;
     m_bad_pixels = 0;
     m_bps_method = 0;
@@ -120,7 +120,7 @@ ReceiptSettings::ReceiptSettings()
     m_rawLevelsClipKey = QString( "" );
     m_lookAssistEnabled = true;
     m_lookAssistFlavor = QString( "" );
-    m_lookAssistDynamic = false;
+    m_lookAssistDynamic = true;
     m_lookAssistKeyframes = QString( "" );
     m_lookAssistBaselineValid = false;
     m_lookAssistBaselineExposure = 0;

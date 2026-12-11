@@ -394,6 +394,7 @@ HEADERS += MainWindow.h \
            ClipLifecycleBarrier.h \
            LookAssistAnalysisPump.h \
            DynamicLookAssistSampler.h \
+           SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \
            PlaybackConformPolicy.h \
            PlaybackSourceAdvanceTracker.h \

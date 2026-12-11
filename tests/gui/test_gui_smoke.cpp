@@ -2302,15 +2302,11 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyKeepsAmazeTexturePresentExplicitAnd
 
 void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTexturePresent()
 {
-    // CUDA-SCALE4-ZERO-PRESENT-1: GL-window mode (Optimus hybrid, no QOpenGLWidget
-    // viewport installed on the QGraphicsView) sets gpuViewportInstalled via
-    // GpuDisplayWindow::isActive(), but GpuDisplayViewport::presentAmazePostWbTexture
-    // and presentRgb16 can only present through the QOpenGLWidget viewport -- they have
-    // no GpuDisplayWindow routing. Without this gate the render thread took the
-    // AMaZE-texture branch, deferred debayer to a viewport that never receives the
-    // texture, and presented zero frames.
+    // Standalone GPU AMaZE texture presentation is routed through both GpuDisplayWindow
+    // (presentAmazePostWbTextureIfActive) and GpuDisplayViewport (presentAmazePostWbTexture),
+    // so gpuViewportInstalled (true for either backend) is sufficient.
     MainWindowGpuPreviewPolicyState state;
-    state.gpuViewportInstalled = true;
+    state.gpuViewportInstalled = false;
     state.gpuWidgetViewportInstalled = false;
     state.gpuPreviewProcessingBackendRequest = GpuPreviewProcessingBackendRequest::Gpu;
     state.gpuPreviewProcessingCompatible = true;
@@ -2322,9 +2318,13 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTextu
     state.gpuAmazeTexturePresentationEnvironmentRequested = true;
     state.renderThreadUsingGpuAmazeTexturePresentation = true;
 
-    QVERIFY(mainWindowUsesGpuAmazeDebayer(state));
     QVERIFY(!mainWindowAllowsGpuAmazeTexturePresentation(state));
     QVERIFY(!mainWindowUsesGpuAmazeTexturePresentation(state));
+
+    state.gpuViewportInstalled = true;
+    QVERIFY(mainWindowUsesGpuAmazeDebayer(state));
+    QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowUsesGpuAmazeTexturePresentation(state));
 
     state.gpuWidgetViewportInstalled = true;
     QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
@@ -2333,13 +2333,9 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTextu
 
 void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTexturePresentAtAllScales()
 {
-    // CUDA-SCALE4-ZERO-PRESENT-1 round 3: round 2 added a tex-nr-eligible carve-out
-    // to this gate, but the carve-out was dead at the only production call site
-    // (drawFrame evaluates this gate before gpuPlaybackReconTexturePresentationCompatible
-    // is computed for the frame), so it never ran and its "byte-for-byte" scale-1
-    // restoration claim was never shipped. The disjunct is removed; this test asserts
-    // the widget-viewport requirement applies unconditionally, at scale 1 exactly like
-    // at scale 4, regardless of whether the tex-nr route would otherwise be eligible.
+    // Both GpuDisplayWindow (gpuViewportInstalled=true, gpuWidgetViewportInstalled=false)
+    // and GpuDisplayViewport allow standalone GPU AMaZE texture presentation across scales
+    // as long as gpuPreviewProcessingDisplayShaderCompatible is true.
     MainWindowGpuPreviewPolicyState state;
     state.gpuViewportInstalled = true;
     state.gpuWidgetViewportInstalled = false;
@@ -2357,21 +2353,19 @@ void GuiSmokeTest::mainWindowGpuPreviewPolicyRequiresWidgetViewportForAmazeTextu
     state.gpuPlaybackReconTexturePresentationCompatible = true;
     state.playbackScaleFactorActive = 1;
 
-    // Scale 1, window mode, no widget viewport, tex-nr route otherwise eligible:
-    // still not allowed -- the widget-viewport requirement is unconditional.
+    // Scale 1, window mode: allowed through GpuDisplayWindow::presentAmazePostWbTextureIfActive.
     QVERIFY(mainWindowAllowsGpuPlaybackReconTexturePresentation(state));
-    QVERIFY(!mainWindowAllowsGpuAmazeTexturePresentation(state));
-    QVERIFY(!mainWindowUsesGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowUsesGpuAmazeTexturePresentation(state));
 
-    // Scale 4, window mode, no widget viewport, tex-nr route not eligible:
-    // same result, same reason.
+    // Scale 4, window mode: playback recon texture-present is ineligible, standalone AMaZE is allowed.
     state.playbackScaleFactorActive = 4;
     state.gpuPlaybackReconTexturePresentationCompatible = false;
     QVERIFY(!mainWindowAllowsGpuPlaybackReconTexturePresentation(state));
-    QVERIFY(!mainWindowAllowsGpuAmazeTexturePresentation(state));
-    QVERIFY(!mainWindowUsesGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
+    QVERIFY(mainWindowUsesGpuAmazeTexturePresentation(state));
 
-    // With a widget viewport installed, both scales are allowed.
+    // With a widget viewport installed, both scales remain allowed.
     state.gpuWidgetViewportInstalled = true;
     QVERIFY(mainWindowAllowsGpuAmazeTexturePresentation(state));
     QVERIFY(mainWindowUsesGpuAmazeTexturePresentation(state));
@@ -5075,16 +5069,16 @@ void GuiSmokeTest::gpuPreviewProcessingShBlurUploadModeParsesOnlyItsThreeValues(
     // unknown values keep the pre-r2 client upload; only the three names select a mode.
     QCOMPARE(QString::fromLatin1(gpuPreviewProcessingShBlurUploadModeSwitchName()),
              QStringLiteral("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE"));
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QString()), GpuShBlurUploadClient);
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("")), GpuShBlurUploadClient);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QString()), GpuShBlurUploadPbo);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("")), GpuShBlurUploadPbo);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("client")), GpuShBlurUploadClient);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("skip")), GpuShBlurUploadSkip);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("pbo")), GpuShBlurUploadPbo);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral(" PBO ")), GpuShBlurUploadPbo);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("Skip")), GpuShBlurUploadSkip);
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("1")), GpuShBlurUploadClient);
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("pbo2")), GpuShBlurUploadClient);
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("skipx")), GpuShBlurUploadClient);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("1")), GpuShBlurUploadPbo);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("pbo2")), GpuShBlurUploadPbo);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("skipx")), GpuShBlurUploadPbo);
     QCOMPARE(QString::fromLatin1(gpuPreviewProcessingShBlurUploadModeName(GpuShBlurUploadClient)), QStringLiteral("client"));
     QCOMPARE(QString::fromLatin1(gpuPreviewProcessingShBlurUploadModeName(GpuShBlurUploadSkip)), QStringLiteral("skip"));
     QCOMPARE(QString::fromLatin1(gpuPreviewProcessingShBlurUploadModeName(GpuShBlurUploadPbo)), QStringLiteral("pbo"));
@@ -5097,6 +5091,8 @@ void GuiSmokeTest::gpuPreviewProcessingShBlurUploadModeParsesOnlyItsThreeValues(
         else qunsetenv("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE");
     });
     qunsetenv("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE");
+    QCOMPARE(gpuPreviewProcessingShBlurUploadMode(), GpuShBlurUploadPbo);
+    qputenv("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE", "client");
     QCOMPARE(gpuPreviewProcessingShBlurUploadMode(), GpuShBlurUploadClient);
     qputenv("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE", "pbo");
     QCOMPARE(gpuPreviewProcessingShBlurUploadMode(), GpuShBlurUploadPbo);
@@ -5159,10 +5155,12 @@ void GuiSmokeTest::gpuPreviewProcessingShBlurPboUploadKeepsBytesAndSkipKeepsAllo
         if (round == 0) {
             // The allocation upload is never routed through the buffer.
             allocatedId = set.shadowsHighlightsBlur->textureId();
-            QCOMPARE(set.shadowsHighlightsBlurPbo, 0u);
+            for (int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i) {
+                QCOMPARE(set.shadowsHighlightsBlurPbos[i], 0u);
+            }
         } else {
             QCOMPARE(set.shadowsHighlightsBlur->textureId(), allocatedId);
-            QVERIFY(set.shadowsHighlightsBlurPbo != 0u);
+            QVERIFY(set.shadowsHighlightsBlurPbos[round - 1] != 0u);
             GLint boundUnpack = -1;
             gl->glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &boundUnpack);
             QCOMPARE(boundUnpack, 0);
@@ -5185,7 +5183,9 @@ void GuiSmokeTest::gpuPreviewProcessingShBlurPboUploadKeepsBytesAndSkipKeepsAllo
     QCOMPARE(gl->glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 
     gpuPreviewProcessingDestroyLutTextureSet(set);
-    QCOMPARE(set.shadowsHighlightsBlurPbo, 0u);
+    for (int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i) {
+        QCOMPARE(set.shadowsHighlightsBlurPbos[i], 0u);
+    }
     context.doneCurrent();
 }
 
@@ -6928,7 +6928,7 @@ void GuiSmokeTest::toggleSettingsDialog_instantiatesAllGroupsAndReflectsDefaults
     QCheckBox * clockKickCheck = qobject_cast<QCheckBox *>(
         dialog.controlForToggle( app_toggle_settings::ToggleId::GpuClockKick ) );
     QVERIFY( clockKickCheck );
-    QVERIFY( !clockKickCheck->isChecked() );
+    QVERIFY( clockKickCheck->isChecked() );
 }
 
 void GuiSmokeTest::toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnotation()
@@ -7024,7 +7024,7 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
         QVERIFY( backendCombo && clockKickCheck && maxThreadsSpin );
 
         backendCombo->setCurrentIndex( backendCombo->findData( QStringLiteral( "cpu" ) ) );
-        clockKickCheck->setChecked( true );
+        clockKickCheck->setChecked( false );
         maxThreadsSpin->setValue( 4 );
         QVERIFY( dialog.hasPendingChanges() );
         QVERIFY( dialog.hasPendingRestartRequiredChanges() );
@@ -7037,7 +7037,7 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
               static_cast<int>( playback_backend::Backend::Auto ) );
     {
         auto setStore = automation_settings::openAppSettings();
-        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
         QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackMaxThreads, *setStore, emptyEnv ).effectiveInt, 0 );
     }
 
@@ -7054,7 +7054,7 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
         QVERIFY( backendCombo && clockKickCheck && maxThreadsSpin && buttons );
 
         backendCombo->setCurrentIndex( backendCombo->findData( QStringLiteral( "cpu" ) ) );
-        clockKickCheck->setChecked( true );
+        clockKickCheck->setChecked( false );
         maxThreadsSpin->setValue( 4 );
 
         QPushButton * okBtn = buttons->button( QDialogButtonBox::Ok );
@@ -7068,7 +7068,7 @@ void GuiSmokeTest::toggleSettingsDialog_acceptPersistsAndRejectDiscards()
               static_cast<int>( playback_backend::Backend::Cpu ) );
     {
         auto setStore = automation_settings::openAppSettings();
-        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
         QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackMaxThreads, *setStore, emptyEnv ).effectiveInt, 4 );
     }
     // Dialog must NEVER mutate process environment at runtime!
@@ -7082,7 +7082,7 @@ void GuiSmokeTest::toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservin
         auto setStore = automation_settings::openAppSettings();
         app_toggle_settings::writeTokenSetting( app_toggle_settings::ToggleId::PlaybackBackend, QStringLiteral( "cpu" ), *setStore );
         app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::VSync, false, *setStore );
-        app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::GpuClockKick, true, *setStore );
+        app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::GpuClockKick, false, *setStore );
     }
 
     QMap<QString, QByteArray> vars;
@@ -7103,7 +7103,7 @@ void GuiSmokeTest::toggleSettingsDialog_resetToDefaultsRestoresDefaultsPreservin
     {
         auto setStore = automation_settings::openAppSettings();
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::VSync, *setStore, env ).effectiveBool );
-        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, env ).effectiveBool );
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, env ).effectiveBool );
         const app_toggle_settings::ResolvedToggle avx =
             app_toggle_settings::resolve( app_toggle_settings::ToggleId::Avx2Enabled, *setStore, env );
         QVERIFY( avx.isOverriddenByEnv );
@@ -7181,7 +7181,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
 
     // Edit BOTH an immediate toggle (ConformEnabled) and a restart toggle (GpuClockKick).
     conformCheck->setChecked( false );
-    clockKickCheck->setChecked( true );
+    clockKickCheck->setChecked( false );
     QVERIFY( dialog.hasPendingChanges() );
 
     // Case 1: File-store sync failure where rollback succeeds cleanly.
@@ -7204,7 +7204,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
     {
         auto setStore = automation_settings::openAppSettings();
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
-        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
     }
 
     // Case 2: Sync fails AND rollback also fails (or Windows native registry partial-write risk).
@@ -7230,7 +7230,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
         app_toggle_settings::writeBoolSetting( app_toggle_settings::ToggleId::ConformEnabled, false, *setStore );
     }
     conformCheck->setChecked( true );
-    clockKickCheck->setChecked( false );
+    clockKickCheck->setChecked( true );
     dialog.setSimulateSaveFailureForTesting( false );
     dialog.setSimulateRollbackFailureForTesting( false );
     QVERIFY( dialog.hasPendingChanges() );
@@ -7243,7 +7243,7 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
     {
         auto setStore = automation_settings::openAppSettings();
         QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::ConformEnabled, *setStore, emptyEnv ).effectiveBool );
-        QVERIFY( !app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
+        QVERIFY( app_toggle_settings::resolve( app_toggle_settings::ToggleId::GpuClockKick, *setStore, emptyEnv ).effectiveBool );
     }
 
     // Case 4: Per-row rollback & retry isolation — open dialog2 (Playback/Backend="auto"), then

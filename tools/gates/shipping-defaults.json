@@ -62,8 +62,8 @@
       "m_useCamMatrix": -1,
       "m_chromaSeparation": false,
       "m_rawFixesEnabled": true,
-      "m_vertical_stripes": -1,
-      "m_focus_pixels": -1,
+      "m_vertical_stripes": 0,
+      "m_focus_pixels": 0,
       "m_fpi_method": 0,
       "m_bad_pixels": 0,
       "m_bps_method": 0,
@@ -127,7 +127,7 @@
       "m_rawLevelsClipKey": "",
       "m_lookAssistEnabled": true,
       "m_lookAssistFlavor": "",
-      "m_lookAssistDynamic": false,
+      "m_lookAssistDynamic": true,
       "m_lookAssistKeyframes": "",
       "m_lookAssistBaselineValid": false,
       "m_lookAssistBaselineExposure": 0,
@@ -152,6 +152,6 @@
       "m_cutOut": 2147483647,
       "m_debayer": { "name": "amaze", "value": 5 }
     },
-    "uiMirrors": { "lookAssistChecked": true, "lookAssistDynamicChecked": false }
+    "uiMirrors": { "lookAssistChecked": true, "lookAssistDynamicChecked": true }
   }
 }

@@ -14,10 +14,14 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 namespace
@@ -475,13 +479,10 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     processingSetTransformation( processingObject, receipt->upsideDown() );
 
     /* ---- Vertical stripes ----
-     * -1 = auto-detect: enable for Canon 5D3 (cameraModel 0x80000285) */
+     * -1 = legacy uninitialized: default off (avoid clipped-sky column banding) */
     if( receipt->verticalStripes() == -1 )
     {
-        if( getMlvCameraModel( mlvObject ) == 0x80000285 )
-            llrpSetVerticalStripeMode( mlvObject, 1 );
-        else
-            llrpSetVerticalStripeMode( mlvObject, 0 );
+        llrpSetVerticalStripeMode( mlvObject, 0 );
     }
     else
     {
@@ -829,7 +830,8 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
                                             int downscaleFactor,
                                             int cpuCores,
                                             LookAssistStats *out,
-                                            int *validSamples)
+                                            int *validSamples,
+                                            const std::function<void(int completed, int total)> &progressCallback)
 {
     if( validSamples ) *validSamples = 0;
     if( !mlvObject || !mlvObject->processing || !out || downscaleFactor <= 0 ) return false;
@@ -889,6 +891,10 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             ++renderedCount;
         }
 
+        if( progressCallback )
+        {
+            progressCallback( s + 1, totalFrames <= 1 ? 1 : 3 );
+        }
         if( totalFrames <= 1 ) break;
     }
     processingFreeClone( displayClone );
@@ -978,10 +984,131 @@ LookAssistRenderBalanceFn ReceiptApplier::lookAssistBalanceRenderer(mlvObject_t 
                                                               bool isolated,
                                                               bool displayLevels)
 {
+    struct PreparedIsolatedSourceCache
+    {
+        std::mutex mutex;
+        bool valid = false;
+        int rawW = 0;
+        int rawH = 0;
+        int blackLevel = -1;
+        int whiteLevel = -1;
+        int disoMode = -1;
+        int disoInterp = -1;
+        int chromaSmooth = -1;
+        processingObject_t *levelsClone = nullptr;
+        std::vector<uint16_t> downscaledRgb16;
+
+        ~PreparedIsolatedSourceCache()
+        {
+            if( levelsClone ) processingFreeClone( levelsClone );
+        }
+    };
+
+    const auto preparedCache = isolated ? std::make_shared<PreparedIsolatedSourceCache>()
+                                        : std::shared_ptr<PreparedIsolatedSourceCache>();
+
     return [=]( double exposureStops, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
     {
         if( !out || thumbWidth <= 0 || thumbHeight <= 0 ) return false;
         out->rgb.assign( static_cast<size_t>( thumbWidth ) * static_cast<size_t>( thumbHeight ) * 3u, 0 );
+        if( isolated && preparedCache && mlvObject && mlvObject->processing && downscaleFactor > 0 )
+        {
+            const int rawW = getMlvWidth( mlvObject );
+            const int rawH = getMlvHeight( mlvObject );
+            if( rawW / downscaleFactor == thumbWidth && rawH / downscaleFactor == thumbHeight )
+            {
+                std::lock_guard<std::mutex> lock( preparedCache->mutex );
+                const int curBlack = getMlvBlackLevel( mlvObject );
+                const int curWhite = getMlvWhiteLevel( mlvObject );
+                const int curDiso = llrpGetDualIsoMode( mlvObject );
+                const int curInterp = llrpGetDualIsoInterpolationMethod( mlvObject );
+                const int curCs = llrpGetChromaSmoothMode( mlvObject );
+
+                mlv_processed_thumbnail_settings_t settings;
+                memset( &settings, 0, sizeof( settings ) );
+                settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                               | MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE;
+                if( displayLevels ) settings.flags |= MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+                settings.white_balance_kelvin = temperature;
+                settings.white_balance_tint = tint / 10.0;
+                settings.exposure_stops = exposureStops;
+
+                const bool cacheMatches = preparedCache->valid
+                                       && preparedCache->levelsClone != nullptr
+                                       && preparedCache->rawW == rawW
+                                       && preparedCache->rawH == rawH
+                                       && preparedCache->blackLevel == curBlack
+                                       && preparedCache->whiteLevel == curWhite
+                                       && preparedCache->disoMode == curDiso
+                                       && preparedCache->disoInterp == curInterp
+                                       && preparedCache->chromaSmooth == curCs;
+                if( !cacheMatches )
+                {
+                    preparedCache->valid = false;
+                    if( preparedCache->levelsClone )
+                    {
+                        processingFreeClone( preparedCache->levelsClone );
+                        preparedCache->levelsClone = nullptr;
+                    }
+                    preparedCache->levelsClone = processingCloneForAnalysis( mlvObject->processing );
+                    preparedCache->downscaledRgb16.assign(
+                        static_cast<size_t>( thumbWidth ) * static_cast<size_t>( thumbHeight ) * 3u, 0 );
+                    int preparedOk = 0;
+                    if( preparedCache->levelsClone )
+                    {
+                        const int previousReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+                        preparedOk = prepare_area_average_downscale_thumnail_source_cachefree(
+                            mlvObject,
+                            frameIndex,
+                            downscaleFactor,
+                            qMax( 1, cpuCores ),
+                            preparedCache->levelsClone,
+                            &settings,
+                            preparedCache->downscaledRgb16.data() );
+                        llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previousReadOnly );
+                    }
+                    if( !preparedOk )
+                    {
+                        if( preparedCache->levelsClone )
+                        {
+                            processingFreeClone( preparedCache->levelsClone );
+                            preparedCache->levelsClone = nullptr;
+                        }
+                        preparedCache->downscaledRgb16.clear();
+                        return false;
+                    }
+                    preparedCache->rawW = rawW;
+                    preparedCache->rawH = rawH;
+                    preparedCache->blackLevel = curBlack;
+                    preparedCache->whiteLevel = curWhite;
+                    preparedCache->disoMode = curDiso;
+                    preparedCache->disoInterp = curInterp;
+                    preparedCache->chromaSmooth = curCs;
+                    preparedCache->valid = true;
+                }
+
+                processingObject_t *clone = processingCloneForAnalysis( preparedCache->levelsClone );
+                if( !clone ) return false;
+                const int rendered = render_area_average_downscale_thumnail_from_prepared_rgb16(
+                    frameIndex,
+                    rawW,
+                    rawH,
+                    downscaleFactor,
+                    qMax( 1, cpuCores ),
+                    clone,
+                    preparedCache->levelsClone,
+                    &settings,
+                    preparedCache->downscaledRgb16.data(),
+                    out->rgb.data() );
+                processingFreeClone( clone );
+                if( !rendered ) return false;
+                out->width = thumbWidth;
+                out->height = thumbHeight;
+                out->downscaleFactor = downscaleFactor;
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), thumbWidth, thumbHeight );
+                return out->stats.median > 0.0;
+            }
+        }
         if( !processedThumbnailAtBalance( mlvObject, frameIndex, downscaleFactor, cpuCores, exposureStops,
                                           temperature, tint, isolated, out->rgb.data(), displayLevels ) )
             return false;
@@ -1833,7 +1960,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   int cpuCores,
                                                   const lookassist::LookAssistDynamicConfig &cfg,
                                                   lookassist::LookAssistKeyframeCurve *outCurve,
-                                                  const std::function<bool()> &isCancelled)
+                                                  const std::function<bool()> &isCancelled,
+                                                  const std::function<void(int completed, int total)> &progressCallback,
+                                                  const std::vector<mlvObject_t *> &parallelMlvObjects)
 {
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
     outCurve->keyframes.clear();
@@ -1906,18 +2035,15 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             anchorTargetMedian = anchorStats.median;
     }
 
-    std::vector<LookAssistDynamicSample> samples;
-    samples.reserve( sampleFrames.size() );
-    bool cancelled = false;
+    const int totalSamples = static_cast<int>( sampleFrames.size() );
+    std::vector<LookAssistDynamicSample> orderedSamples( sampleFrames.size() );
 
-    for( const int frame : sampleFrames )
+    auto sampleSingleFrame = [&]( mlvObject_t *workerMlv,
+                                  processingObject_t *workerProc,
+                                  std::vector<unsigned char> &workerThumb,
+                                  int workerCores,
+                                  int frame ) -> LookAssistDynamicSample
     {
-        if( isCancelled && isCancelled() )
-        {
-            cancelled = true;
-            break;
-        }
-
         LookAssistDynamicSample sample;
         sample.frameIndex = frame;
         sample.exposure = anchorKeyframe.exposure;
@@ -1927,23 +2053,21 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         if( frame == anchorFrame )
         {
             sample.valid = true;
-            samples.push_back( sample );
-            continue;
+            return sample;
         }
 
         if( !get_area_average_downscale_thumnail_with_processing_cachefree(
-                mlvObject, frame, ds, cores, clone, &settings, thumb.data() ) )
+                workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() ) )
         {
-            continue;
+            return sample;
         }
 
-        const LookAssistStats sStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        const LookAssistStats sStats = analyzeLookAssistThumbnail( workerThumb.data(), width, height );
         if( sStats.median <= 0.0 )
         {
-            continue;
+            return sample;
         }
 
-        // Highlight-protected exposure delta toward anchorTargetMedian.
         int dExp = lookAssistExposureForTarget( sStats.median, anchorTargetMedian, 0 );
         if( dExp > 0 )
         {
@@ -1964,9 +2088,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
         sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
 
-        // Neutral WB patch (preferred) or neutral-balance residual fallback via shared LookAssistAnalysis helper.
         const LookAssistAutoWhiteBalancePatch patch =
-            findLookAssistAutoWhiteBalancePatch( thumb.data(), width, height, ds, rawW, rawH );
+            findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
         bool hasPatchSolve = false;
         int solvedTemp = anchorKeyframe.temperature;
         int solvedTint = anchorKeyframe.tint;
@@ -1975,7 +2098,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             int solveX = patch.rawX;
             int solveY = patch.rawY;
             lookAssistMapPatchToRawSolveCoords( patch.rawX, patch.rawY, rawW, rawH, rotated180, &solveX, &solveY, ds );
-            hasPatchSolve = ( findMlvWhiteBalanceIsolated( mlvObject,
+            hasPatchSolve = ( findMlvWhiteBalanceIsolated( workerMlv,
                                                            static_cast<uint64_t>( frame ),
                                                            solveX,
                                                            solveY,
@@ -1995,13 +2118,97 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             &sample.tint );
 
         sample.valid = true;
-        samples.push_back( sample );
+        return sample;
+    };
+
+    std::atomic<bool> cancelled{ false };
+    std::vector<mlvObject_t *> workerMlvs;
+    workerMlvs.push_back( mlvObject );
+    if( sampleFrames.size() >= 4 )
+    {
+        for( mlvObject_t *extra : parallelMlvObjects )
+        {
+            if( extra ) workerMlvs.push_back( extra );
+        }
+    }
+
+    if( workerMlvs.size() <= 1 )
+    {
+        for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
+        {
+            if( isCancelled && isCancelled() )
+            {
+                cancelled.store( true, std::memory_order_release );
+                break;
+            }
+            if( progressCallback )
+            {
+                progressCallback( static_cast<int>( idx + 1 ), totalSamples );
+            }
+            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, thumb, cores, sampleFrames[idx] );
+        }
+    }
+    else
+    {
+        const int perWorkerCores = qMax( 1, cores / static_cast<int>( workerMlvs.size() ) );
+        std::atomic<size_t> nextIdx{ 0 };
+        std::atomic<int> completedCount{ 0 };
+        std::vector<processingObject_t *> extraClones( workerMlvs.size(), nullptr );
+        extraClones[0] = clone;
+        for( size_t w = 1; w < workerMlvs.size(); ++w )
+        {
+            extraClones[w] = processingCloneForAnalysis( baseProcessing );
+        }
+        std::vector<std::thread> threads;
+        threads.reserve( workerMlvs.size() );
+        for( size_t w = 0; w < workerMlvs.size(); ++w )
+        {
+            mlvObject_t *wMlv = workerMlvs[w];
+            processingObject_t *wProc = extraClones[w] ? extraClones[w] : clone;
+            threads.emplace_back( [&, wMlv, wProc]()
+            {
+                const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+                std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
+                while( !cancelled.load( std::memory_order_acquire ) )
+                {
+                    if( isCancelled && isCancelled() )
+                    {
+                        cancelled.store( true, std::memory_order_release );
+                        break;
+                    }
+                    const size_t idx = nextIdx.fetch_add( 1, std::memory_order_relaxed );
+                    if( idx >= sampleFrames.size() ) break;
+                    orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
+                    const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
+                    if( progressCallback )
+                    {
+                        progressCallback( done, totalSamples );
+                    }
+                }
+                llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( wPrevRo );
+            } );
+        }
+        for( auto &t : threads )
+        {
+            if( t.joinable() ) t.join();
+        }
+        for( size_t w = 1; w < workerMlvs.size(); ++w )
+        {
+            if( extraClones[w] ) processingFreeClone( extraClones[w] );
+        }
     }
 
     llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
     processingFreeClone( clone );
 
-    if( cancelled ) return false;
+    if( cancelled.load( std::memory_order_acquire ) ) return false;
+
+    std::vector<LookAssistDynamicSample> samples;
+    samples.reserve( orderedSamples.size() );
+    for( const LookAssistDynamicSample &s : orderedSamples )
+    {
+        if( s.valid ) samples.push_back( s );
+    }
 
     *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
     return !outCurve->isEmpty();

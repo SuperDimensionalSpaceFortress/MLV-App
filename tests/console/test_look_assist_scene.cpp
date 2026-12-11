@@ -17,7 +17,9 @@
 #include "../common/repo_paths.h"
 
 #include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/batch/RawLevelsValidator.h"
 #include "../../platform/qt/ExportReceiptClone.h"
+#include "../../platform/qt/LookAssistAnalysisCache.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
 
 #include <QFile>
@@ -3982,8 +3984,8 @@ TEST(LookAssistScene, SafetyRetreatOrchestrationChangesNothingButTheExposure)
     }
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     ASSERT_FALSE( window.isEmpty() );
-    ASSERT_EQ( 1, window.count( QStringLiteral("lookAssistRunSafetyRetreat(") ) );
-    ASSERT_EQ( 1, window.count( QStringLiteral("preset.exposure = qBound( ui->horizontalSliderExposure->minimum(), exposure,") ) );
+    ASSERT_EQ( 2, window.count( QStringLiteral("lookAssistRunSafetyRetreat(") ) );
+    ASSERT_EQ( 2, window.count( QStringLiteral("preset.exposure = qBound( ui->horizontalSliderExposure->minimum(), exposure,") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("return preset.exposure;\r\n            },") )
                 + window.count( QStringLiteral("return preset.exposure;\n            },") ) );
     // The GUI no longer runs a retreat loop of its own.
@@ -6922,6 +6924,223 @@ TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
         ASSERT_EQ( std::string( "accepted-rendered-fallback" ), wbA.tungstenRefineReason.toStdString() );
         ASSERT_TRUE( qAbs( wbA.temperature - 3100 ) <= 180 );
         ASSERT_TRUE( fabs( wbA.tungstenVerifyBalBA ) <= 8.0 );
+
+        // (iii) Over-cooled 2400 K / +47 raw solve on a 2800 K / +58 room (M15-2314 frame=352 pattern) recovers to neutral.
+        SyntheticTungstenRoom overCooledRoom;
+        overCooledRoom.neutralTemperature = 2800;
+        overCooledRoom.neutralTint = 58;
+        LookAssistWhiteBalanceRequest reqO = overCooledRoom.request( &raw );
+        LookAssistPreset presetO = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbO = resolveLookAssistWhiteBalance(
+            reqO, []( int, int, int *t, int *tint ) { *t = 2400; *tint = 47; }, &presetO );
+        ASSERT_TRUE( wbO.tungstenRefined );
+        ASSERT_TRUE( qAbs( wbO.temperature - 2800 ) <= 250 );
+        ASSERT_TRUE( wbO.tint >= 48 && wbO.tint <= 60 );
+
+        // (iv) Warm street/masonry tungsten clip (M12-1901 / M12-2122 / M15-1654 pattern) where rendered neutralization
+        // expands neutral samples >20x across >1/7 of the frame with slight warm residual (-16.5 <= balBA < -6, |balG| <= 5.2,
+        // negligible green/magenta artifacts) accepts the clean ~3200-3400 K solve instead of retreating to 6000 K.
+        LookAssistWhiteBalanceRequest reqWarmStreet;
+        reqWarmStreet.stats = &raw;
+        reqWarmStreet.scene = LookAssistScene::Night;
+        reqWarmStreet.baseTemperature = 6000;
+        reqWarmStreet.baseTint = 0;
+        reqWarmStreet.rawWidth = 320;
+        reqWarmStreet.rawHeight = 240;
+        reqWarmStreet.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        // Heavy 6000 K amber cast: ~50% warm locus, tiny neutral count (10 pixels).
+                        if( y < 30 ) { out->rgb[idx] = 175; out->rgb[idx + 1] = 118; out->rgb[idx + 2] = 68; }
+                        else if( x < 2 && y < 35 ) { out->rgb[idx] = 110; out->rgb[idx + 1] = 110; out->rgb[idx + 2] = 108; }
+                        else { out->rgb[idx] = 18; out->rgb[idx + 1] = 14; out->rgb[idx + 2] = 10; }
+                    }
+                    else
+                    {
+                        // At ~3300 K: 40% of frame is clean slightly-warm stone (R=118, G=116, B=106 -> balBA=-12, balG=+4),
+                        // warm locus reduced below 12%, zero green/magenta artifacts.
+                        if( y < 24 ) { out->rgb[idx] = 118; out->rgb[idx + 1] = 116; out->rgb[idx + 2] = 106; }
+                        else if( y < 28 ) { out->rgb[idx] = 150; out->rgb[idx + 1] = 108; out->rgb[idx + 2] = 74; }
+                        else { out->rgb[idx] = 20; out->rgb[idx + 1] = 19; out->rgb[idx + 2] = 18; }
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetWarmStreet = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbWarmStreet = resolveLookAssistWhiteBalance(
+            reqWarmStreet, []( int, int, int *t, int *tint ) { *t = 3320; *tint = 20; }, &presetWarmStreet );
+        ASSERT_TRUE( wbWarmStreet.tungstenRefined );
+        ASSERT_TRUE( wbWarmStreet.temperature <= 3800 );
+
+        // (v) Non-Dual-ISO mild-warm indoor clip (M30-1215..M30-1323 pattern: !solvedOnProcessedPicture, raw patch=-1,
+        // basePicture has neutral samples with bal_ba <= -8 and >= 6% warm locus) -> cools from 6000 K to neutral!
+        LookAssistWhiteBalanceRequest reqMildWarmIndoor;
+        reqMildWarmIndoor.stats = &raw;
+        reqMildWarmIndoor.scene = LookAssistScene::Night;
+        reqMildWarmIndoor.baseTemperature = 6000;
+        reqMildWarmIndoor.baseTint = 0;
+        reqMildWarmIndoor.rawWidth = 320;
+        reqMildWarmIndoor.rawHeight = 240;
+        reqMildWarmIndoor.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        // Base 6000 K: 25% warm locus + 50% mild-warm walls (R=136, G=132, B=124 -> bal_ba=-12).
+                        if( y < 15 ) { out->rgb[idx] = 178; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 92; }
+                        else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
+                        else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
+                    }
+                    else
+                    {
+                        // Neutralized at ~3900 K: clean neutral walls (R=132, G=132, B=130 -> bal_ba=-2, bal_g=+1).
+                        if( y < 10 ) { out->rgb[idx] = 160; out->rgb[idx + 1] = 148; out->rgb[idx + 2] = 130; }
+                        else if( y < 45 ) { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 130; }
+                        else { out->rgb[idx] = 22; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 21; }
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetMildWarm = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbMildWarm = resolveLookAssistWhiteBalance(
+            reqMildWarmIndoor, []( int, int, int *t, int *tint ) { *t = 3900; *tint = 8; }, &presetMildWarm );
+        ASSERT_TRUE( wbMildWarm.tungstenRefined );
+        ASSERT_TRUE( wbMildWarm.temperature <= 4400 );
+
+        // (vi) Non-Dual-ISO mild-warm indoor clip (M30-1214/1215 pattern): base 6000 K has >= 6% warm locus +
+        // neutral samples (bal_ba <= -8); cooling to 4160 K leaves 30% cool-shaded pixels (B-R = +24) and
+        // visBA = +7.2 while neutral surfaces are dead-neutral (bal_ba = -1.0, bal_g = 0). Must cool off cleanly!
+        LookAssistWhiteBalanceRequest reqMildWarmCoolShaded = reqMildWarmIndoor;
+        reqMildWarmCoolShaded.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        if( y < 15 ) { out->rgb[idx] = 178; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 92; }
+                        else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
+                        else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
+                    }
+                    else
+                    {
+                        // 26.7% cool-shaded window/wall at bottom (112/130/148 -> chroma=36/255>0.14, B-R=+36, coolFraction=0.267 > 0.25),
+                        // 73.3% dead-neutral room (132/132/131 -> bal_ba=-1.0), net visBA = +8.9 (<= 10.0, > 6.0).
+                        if( y >= 44 ) { out->rgb[idx] = 112; out->rgb[idx + 1] = 130; out->rgb[idx + 2] = 148; }
+                        else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetCoolShaded = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbCoolShaded = resolveLookAssistWhiteBalance(
+            reqMildWarmCoolShaded, []( int, int, int *t, int *tint ) { *t = 4160; *tint = 4; }, &presetCoolShaded );
+        ASSERT_TRUE( wbCoolShaded.tungstenRefined );
+        ASSERT_EQ( 4160, wbCoolShaded.temperature );
+
+        // (vii) Non-Dual-ISO mild-warm indoor clip where raw solve (4140 K) over-cools past the relaxed cool-cast
+        // envelope (> 38% cool / visBA > +10), triggering room-steered warmer fallback to ~4500 K where it passes.
+        LookAssistWhiteBalanceRequest reqMildWarmOverCooled = reqMildWarmIndoor;
+        reqMildWarmOverCooled.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        if( y < 15 ) { out->rgb[idx] = 178; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 92; }
+                        else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
+                        else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
+                    }
+                    else if( temperature < 4240 )
+                    {
+                        // Over-cooled at 4140 K: 45% cool-blue at bottom (108/132/152 -> chroma>0.14, B-R=+44, coolFraction=0.45 > 0.38).
+                        if( y >= 33 ) { out->rgb[idx] = 108; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 152; }
+                        else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
+                    }
+                    else
+                    {
+                        // Warmed-back 4350..4800 K: clean neutral walls (bal_ba=-1.5, coolFraction=0.0).
+                        out->rgb[idx] = 133; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131;
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetOverCooled = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbOverCooled = resolveLookAssistWhiteBalance(
+            reqMildWarmOverCooled, []( int, int, int *t, int *tint ) { *t = 4140; *tint = 2; }, &presetOverCooled );
+        ASSERT_TRUE( wbOverCooled.tungstenRefined );
+        ASSERT_TRUE( wbOverCooled.temperature >= 4350 && wbOverCooled.temperature <= 4800 );
+
+        // (viii) Non-Dual-ISO mild-warm indoor clip where even warming back stays catastrophically cool-blue
+        // (coolFraction = 0.45 > 0.38 across all cooled temperatures): must still reject with verify-room-cool-cast-rejected.
+        LookAssistWhiteBalanceRequest reqMildWarmTrueCoolCast = reqMildWarmIndoor;
+        reqMildWarmTrueCoolCast.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        if( y < 15 ) { out->rgb[idx] = 178; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 92; }
+                        else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
+                        else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
+                    }
+                    else
+                    {
+                        if( y >= 33 ) { out->rgb[idx] = 108; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 152; }
+                        else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetTrueCoolCast = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbTrueCoolCast = resolveLookAssistWhiteBalance(
+            reqMildWarmTrueCoolCast, []( int, int, int *t, int *tint ) { *t = 4140; *tint = 2; }, &presetTrueCoolCast );
+        ASSERT_FALSE( wbTrueCoolCast.tungstenRefined );
+        ASSERT_EQ( std::string( "verify-room-cool-cast-rejected" ), wbTrueCoolCast.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 6000, wbTrueCoolCast.temperature );
     }
     // Test 7l: Codex r4 guard -- verifyBalBA >= 4.0 at tungsten Kelvin is rejected so cool-blue-cast never fires.
     {
@@ -9676,4 +9895,334 @@ TEST(LookAssistScene, DarkAtZeroEvIndoorTungstenAndResidualAmberRefinement)
             ASSERT_EQ( 5370, wb.temperature );
         }
     }
+}
+
+TEST(LookAssistScene, RepresentativeFrameSkipsDarkAndOverexposedSections)
+{
+    LookAssistStats darkCurrent;
+    darkCurrent.median = 6.0;
+    darkCurrent.p95 = 12.0;
+    ASSERT_TRUE( lookAssistShouldScanRepresentativeFrame( darkCurrent ) );
+
+    LookAssistStats wellLitCurrent;
+    wellLitCurrent.median = 52.0;
+    wellLitCurrent.p95 = 140.0;
+    ASSERT_FALSE( lookAssistShouldScanRepresentativeFrame( wellLitCurrent ) );
+
+    // Exclude dark (<18), flat-floor Dual-ISO dark frames (median=32, dynamicRange=5),
+    // and blown-out (clipHigh > 0.08 or p95 > 235) candidates, then pick the representative frame.
+    const QVector<LookAssistFrameCandidate> candidates = {
+        { 10, 5.0, 11.0, 0.0, 6.0, false },     // too dark -> excluded
+        { 20, 32.0, 36.0, 0.0, 4.0, true },     // flat-floor Dual-ISO dark -> excluded!
+        { 30, 120.0, 248.0, 0.14, 180.0, false }, // too bright/clipped -> excluded
+        { 50, 32.0, 90.0, 0.002, 70.0, false },  // eligible #0
+        { 70, 48.0, 125.0, 0.004, 105.0, false }, // eligible #1
+        { 90, 62.0, 155.0, 0.008, 130.0, false }, // eligible #2
+    };
+    const int picked = lookAssistSelectRepresentativeFrame( 0, darkCurrent, candidates );
+    ASSERT_EQ( 70, picked );
+
+    // Dual-ISO flat-floor current frame (median=32, p05=30, p95=36, dynamicRange=6) MUST
+    // skip other flat-floor frames and jump to a brighter frame with real dynamic range!
+    LookAssistStats flatFloorCurrent;
+    flatFloorCurrent.median = 32.0;
+    flatFloorCurrent.p05 = 30.0;
+    flatFloorCurrent.p95 = 36.0;
+    flatFloorCurrent.dynamicRange = 6.0;
+    ASSERT_TRUE( lookAssistShouldScanRepresentativeFrame( flatFloorCurrent ) );
+    const QVector<LookAssistFrameCandidate> dualIsoCands = {
+        { 100, 32.0, 36.0, 0.0, 5.0, true },     // another flat-floor dark frame
+        { 500, 34.0, 82.0, 0.002, 50.0, false }, // brighter section with real tonal range
+        { 900, 32.0, 37.0, 0.0, 6.0, true },     // another flat-floor dark frame
+    };
+    ASSERT_EQ( 500, lookAssistSelectRepresentativeFrame( 0, flatFloorCurrent, dualIsoCands ) );
+
+    // Uniform indoor Dual-ISO clip where ALL frames are flat-floor with 1-code-value sensor jitter
+    // (e.g. M15-2314.MLV frame=0 median=34/p95=39/DR=7 vs frame=352 median=35/p95=40/DR=8) MUST keep frame 0.
+    LookAssistStats uniformIndoorStart;
+    uniformIndoorStart.median = 34.0;
+    uniformIndoorStart.p05 = 32.0;
+    uniformIndoorStart.p95 = 39.0;
+    uniformIndoorStart.dynamicRange = 7.0;
+    const QVector<LookAssistFrameCandidate> uniformIndoorCands = {
+        { 120, 34.0, 39.0, 0.0, 7.0, true },
+        { 352, 35.0, 40.0, 0.0, 8.0, true },
+    };
+    ASSERT_EQ( 0, lookAssistSelectRepresentativeFrame( 0, uniformIndoorStart, uniformIndoorCands ) );
+
+    // Well-lit current frame returns immediately without switching.
+    ASSERT_EQ( 0, lookAssistSelectRepresentativeFrame( 0, wellLitCurrent, candidates ) );
+
+    // Processed-thumbnail fallback retry: skips blown-out, pitch-black, and heavy purple/green
+    // reflection frames and selects the brightest clean processed section.
+    const QVector<LookAssistProcessedFrameCandidate> retryCands = {
+        { 100, 4.0, 3.0, 0.0, 0.0, 0.0 },          // pitch black -> excluded
+        { 480, 66.0, 124.0, 0.0, 0.1391, 0.0280 }, // M12-1845 30%: bright but heavy Dual-ISO green/magenta corruption
+        { 686, 37.0, 103.0, 0.0, 0.0933, 0.0669 }, // M12-1845 40%: also heavy Dual-ISO artifacts
+        { 772, 33.0, 136.0, 0.0, 0.0012, 0.0034 }, // M12-1845 45%: clean lit section -> MUST win #1!
+        { 858, 21.0, 114.0, 0.0, 0.0109, 0.0334 }, // M12-1845 50%: clean lit section -> #2!
+        { 1115, 8.0, 70.0, 0.0, 0.0013, 0.0097 },  // M12-1845 65%: clean lit section -> #3!
+        { 1500, 130.0, 248.0, 0.12, 0.0, 0.0 },    // blown out -> excluded
+    };
+    ASSERT_EQ( 772, lookAssistSelectFallbackRetryFrame( 515, retryCands ) );
+    const QVector<int> ranked = lookAssistRankFallbackRetryFrames( 515, retryCands, 3 );
+    ASSERT_EQ( 3, ranked.size() );
+    ASSERT_EQ( 772, ranked[0] );
+    ASSERT_EQ( 858, ranked[1] );
+    ASSERT_EQ( 1115, ranked[2] );
+}
+
+TEST(LookAssistScene, AnalysisCacheHitsRestoresAndEvictsLruWithStrictKeyValidation)
+{
+    LookAssistAnalysisCache cache( 2 );
+    int receiptA = 1;
+    int receiptB = 2;
+    int receiptC = 3;
+
+    auto makeEntry = []( const void *id, const QString &file, int exp, int temp )
+    {
+        LookAssistAnalysisCacheEntry e;
+        e.key.receiptIdentity = id;
+        e.key.clipFileName = file;
+        e.key.analysisFrame = 0;
+        e.key.dualIsoMode = 1;
+        e.key.flavorId = static_cast<int>( LookAssistFlavor::Cinematic );
+        e.key.dynamicEnabled = true;
+        e.key.baselineValid = true;
+        e.exposure = exp;
+        e.temperature = temp;
+        e.tint = 60;
+        e.appliedFlavorName = QStringLiteral("cinematic");
+        return e;
+    };
+
+    const LookAssistAnalysisCacheEntry entryA = makeEntry( &receiptA, QStringLiteral("A.MLV"), 142, 2740 );
+    const LookAssistAnalysisCacheEntry entryB = makeEntry( &receiptB, QStringLiteral("B.MLV"), 220, 5600 );
+    const LookAssistAnalysisCacheEntry entryC = makeEntry( &receiptC, QStringLiteral("C.MLV"), 310, 3200 );
+
+    cache.insert( entryA );
+    cache.insert( entryB );
+    ASSERT_EQ( 2, cache.size() );
+
+    // Hit on A promotes A to MRU; keyframe update attaches to A without invalidating.
+    ASSERT_TRUE( cache.updateKeyframes( &receiptA, QStringLiteral("0:142:2740:60") ) );
+    LookAssistAnalysisCacheEntry hit;
+    ASSERT_TRUE( cache.lookup( entryA.key, &hit ) );
+    ASSERT_EQ( 142, hit.exposure );
+    ASSERT_EQ( 2740, hit.temperature );
+    ASSERT_EQ( std::string("0:142:2740:60"), hit.keyframesSerialized.toStdString() );
+
+    // Mismatched flavor, frame, or baseline must miss.
+    LookAssistAnalysisCacheKey changedFlavor = entryA.key;
+    changedFlavor.flavorId = static_cast<int>( LookAssistFlavor::Classic );
+    ASSERT_FALSE( cache.lookup( changedFlavor, &hit ) );
+
+    LookAssistAnalysisCacheKey changedBaseline = entryA.key;
+    changedBaseline.baselineExposure = 50;
+    ASSERT_FALSE( cache.lookup( changedBaseline, &hit ) );
+
+    // Inserting C evicts LRU (B), keeping A and C.
+    cache.insert( entryC );
+    ASSERT_EQ( 2, cache.size() );
+    ASSERT_FALSE( cache.lookup( entryB.key, &hit ) );
+    ASSERT_TRUE( cache.lookup( entryA.key, &hit ) );
+    ASSERT_TRUE( cache.lookup( entryC.key, &hit ) );
+
+    // Explicit invalidation removes A only.
+    cache.invalidateReceipt( &receiptA );
+    ASSERT_EQ( 1, cache.size() );
+    ASSERT_FALSE( cache.lookup( entryA.key, &hit ) );
+    ASSERT_TRUE( cache.lookup( entryC.key, &hit ) );
+
+    // Dot advisory fix pin: applyLookAssistFromFrameReady MUST drain render/prep to idle BEFORE
+    // tryApplyCachedLookAssist mutates live m_pProcessingObject settings, and abort on timeout.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int fnStart = window.indexOf( QStringLiteral("void MainWindow::applyLookAssistFromFrameReady(") );
+    ASSERT_TRUE( fnStart > 0 );
+    const int fnEnd = window.indexOf( QStringLiteral("\nbool MainWindow::isLookAssistFrameSettledForAnalysis("), fnStart );
+    const QString body = fnEnd > fnStart ? window.mid( fnStart, fnEnd - fnStart ) : window.mid( fnStart, 6000 );
+    const int firstCacheApply = body.indexOf( QStringLiteral("tryApplyCachedLookAssist( receipt, analysisFrame )") );
+    const int firstDrain = body.indexOf( QStringLiteral("drainRenderAndPrepBoundedNoPump( kRenderDrainBoundMs, &renderWaitMs )") );
+    const int firstAbortCheck = body.indexOf( QStringLiteral("shouldAbortOnRenderDrainTimeout( renderIdle )") );
+    ASSERT_TRUE( firstDrain > 0 );
+    ASSERT_TRUE( firstAbortCheck > firstDrain );
+    ASSERT_TRUE( firstCacheApply > firstAbortCheck );
+}
+
+// G3: User RAW-level edits after Look Assist lands must invalidate the receipt's cache entry,
+// rawBlack/rawWhite must be part of the cache key, and tryApplyCachedLookAssist must not overwrite
+// user-owned RAW levels.
+TEST(LookAssistScene, AnalysisCachePreservesUserRawLevelsAfterRepeatedEditsAndClipSwitch)
+{
+    LookAssistAnalysisCache cache;
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistDynamic( true );
+    receipt.setRawBlack( 20480 );
+    receipt.setRawWhite( 16000 );
+    receipt.setRawLevelsSource( rawlevels::SourceLegacy );
+
+    auto makeKeyFor = []( ReceiptSettings *r, int frame )
+    {
+        LookAssistAnalysisCacheKey k;
+        k.receiptIdentity = r;
+        k.clipFileName = QStringLiteral("CLIP_A.MLV");
+        k.analysisFrame = frame;
+        k.dualIsoMode = 0;
+        k.flavorId = static_cast<int>( LookAssistFlavor::Classic );
+        k.dynamicEnabled = r->lookAssistDynamic();
+        k.rawLevelsSource = r->rawLevelsSource();
+        const rawlevels::LevelsOwnership kOwned = rawlevels::levelsOwnership( r );
+        resolveAnalysisCacheKeyRawLevels(
+            kOwned.black, kOwned.white, r->rawBlack(), r->rawWhite(),
+            &k.rawBlack, &k.rawWhite );
+        k.baselineValid = true;
+        return k;
+    };
+
+    // 1. Look Assist lands and stores a cache entry with Look Assist's levels.
+    // Adversarial G12 case: at store time, receipt holds Look Assist's auto-written white (16000),
+    // while switching away and back restores baseline white (15000). Auto-owned levels key on 0
+    // via resolveAnalysisCacheKeyRawLevels so the unchanged auto-level clip still hits.
+    LookAssistAnalysisCacheEntry entry;
+    entry.key = makeKeyFor( &receipt, 0 );
+    entry.exposure = 100;
+    entry.rawBlack = 20480;
+    entry.rawWhite = 16000;
+    entry.rawLevelsSource = rawlevels::SourceLegacy;
+    cache.insert( entry );
+    ASSERT_EQ( 1, cache.size() );
+
+    receipt.setRawWhite( 15000 );
+    LookAssistAnalysisCacheEntry autoHit;
+    ASSERT_TRUE( cache.lookup( makeKeyFor( &receipt, 0 ), &autoHit ) );
+    int autoBlack = -1, autoWhite = -1, autoSource = -1, sliderB = -1, sliderW = -1;
+    const rawlevels::LevelsOwnership autoOwned = rawlevels::levelsOwnership( &receipt );
+    applyCachedRawLevels( autoHit, autoOwned.black, autoOwned.white,
+                          receipt.rawBlack(), receipt.rawWhite(), receipt.rawLevelsSource(),
+                          &autoBlack, &autoWhite, &autoSource, &sliderB, &sliderW );
+    ASSERT_EQ( 20480, autoBlack );
+    ASSERT_EQ( 16000, autoWhite );
+    ASSERT_EQ( static_cast<int>( rawlevels::SourceLegacy ), autoSource );
+
+    // 2. User edits RAW levels once after landing -> receipt cache invalidated, source becomes SourceUser.
+    receipt.setRawBlack( 19000 );
+    receipt.setRawWhite( 15000 );
+    receipt.setRawLevelsSource( rawlevels::SourceUser );
+    cache.invalidateReceipt( &receipt );
+    ASSERT_EQ( 0, cache.size() );
+
+    // Even if a cache entry had been stored with the first user edit (19000, 15000),
+    // a second user edit (21000, 15500) must miss the old key and invalidate the receipt.
+    LookAssistAnalysisCacheEntry firstUserEntry;
+    firstUserEntry.key = makeKeyFor( &receipt, 0 );
+    firstUserEntry.rawBlack = 19000;
+    firstUserEntry.rawWhite = 15000;
+    firstUserEntry.rawLevelsSource = rawlevels::SourceUser;
+    cache.insert( firstUserEntry );
+
+    // Second user RAW-level edit after landing:
+    receipt.setRawBlack( 21000 );
+    receipt.setRawWhite( 15500 );
+    receipt.setRawLevelsSource( rawlevels::SourceUser );
+    // Key with new rawBlack/rawWhite must not match the stale 19000/15000 entry even before invalidation.
+    LookAssistAnalysisCacheEntry hit;
+    ASSERT_FALSE( cache.lookup( makeKeyFor( &receipt, 0 ), &hit ) );
+    cache.invalidateReceipt( &receipt );
+    ASSERT_EQ( 0, cache.size() );
+
+    // 3. Drive production applyCachedRawLevels with user-owned levels: must preserve 21000/15500.
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( &receipt );
+    ASSERT_TRUE( owned.black );
+    ASSERT_TRUE( owned.white );
+    int nextBlack = receipt.rawBlack();
+    int nextWhite = receipt.rawWhite();
+    int nextSource = receipt.rawLevelsSource();
+    int nextSliderBlack = -1;
+    int nextSliderWhite = -1;
+    applyCachedRawLevels( entry, owned.black, owned.white,
+                          receipt.rawBlack(), receipt.rawWhite(), receipt.rawLevelsSource(),
+                          &nextBlack, &nextWhite, &nextSource, &nextSliderBlack, &nextSliderWhite );
+    ASSERT_EQ( 21000, nextBlack );
+    ASSERT_EQ( 15500, nextWhite );
+    ASSERT_EQ( static_cast<int>( rawlevels::SourceUser ), nextSource );
+    ASSERT_EQ( -1, nextSliderBlack );
+    ASSERT_EQ( -1, nextSliderWhite );
+
+    // Pin MainWindow.cpp wiring for G3.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int invStart = window.indexOf( QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnManualEdit(") );
+    const int invEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::markManualRawLevelsUserOwned("), invStart );
+    ASSERT_TRUE( invStart > 0 && invEnd > invStart );
+    const QString invBody = window.mid( invStart, invEnd - invStart );
+    const int rawInvalidateAt = invBody.indexOf( QStringLiteral("m_lookAssistAnalysisCache.invalidateReceipt( ACTIVE_RECEIPT );") );
+    const int asyncGuardAt = invBody.indexOf( QStringLiteral("shouldInvalidateAsyncOnManualEdit(") );
+    ASSERT_TRUE( rawInvalidateAt > 0 && asyncGuardAt > rawInvalidateAt );
+    ASSERT_TRUE( invBody.contains( QStringLiteral("\"raw_black\"") ) );
+    ASSERT_TRUE( invBody.contains( QStringLiteral("\"raw_white\"") ) );
+
+    const int keyStart = window.indexOf( QStringLiteral("MainWindow::buildLookAssistAnalysisCacheKey(") );
+    const int keyEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::storeLookAssistAnalysisCache("), keyStart );
+    ASSERT_TRUE( keyStart > 0 && keyEnd > keyStart );
+    const QString keyBody = window.mid( keyStart, keyEnd - keyStart );
+    ASSERT_TRUE( keyBody.contains( QStringLiteral("resolveAnalysisCacheKeyRawLevels(") ) );
+
+    const int applyStart = window.indexOf( QStringLiteral("bool MainWindow::tryApplyCachedLookAssist(") );
+    const int applyEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::applyLookAssistFromFrameReady("), applyStart );
+    ASSERT_TRUE( applyStart > 0 && applyEnd > applyStart );
+    const QString applyBody = window.mid( applyStart, applyEnd - applyStart );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("rawlevels::levelsOwnership( receipt )") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("lookassist::applyCachedRawLevels(") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.black ) receipt->setRawBlack( nextRawBlack );") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.white ) receipt->setRawWhite( nextRawWhite );") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.black && !owned.white ) receipt->setRawLevelsSource( nextRawSource );") ) );
+}
+
+// G4: Cache key stores and looks up the caller-requested frame (before representative-frame selection),
+// while preserving the chosen representative frame on the entry for dynamic anchor sampling.
+TEST(LookAssistScene, AnalysisCacheKeysByRequestedFrameWhenRepresentativeFrameDiffers)
+{
+    LookAssistAnalysisCache cache;
+    int receiptId = 1;
+    const int requestedFrame = 0;
+    const int representativeFrame = 42;
+
+    LookAssistAnalysisCacheEntry entry;
+    entry.key.receiptIdentity = &receiptId;
+    entry.key.clipFileName = QStringLiteral("DARK_HEAD.MLV");
+    entry.key.analysisFrame = requestedFrame;
+    entry.representativeFrame = representativeFrame;
+    entry.exposure = 185;
+    cache.insert( entry );
+
+    LookAssistAnalysisCacheKey lookupRequested = entry.key;
+    lookupRequested.analysisFrame = requestedFrame;
+    LookAssistAnalysisCacheEntry hit;
+    ASSERT_TRUE( cache.lookup( lookupRequested, &hit ) );
+    ASSERT_EQ( 185, hit.exposure );
+    ASSERT_EQ( representativeFrame, hit.representativeFrame );
+
+    LookAssistAnalysisCacheKey lookupRep = entry.key;
+    lookupRep.analysisFrame = representativeFrame;
+    ASSERT_FALSE( cache.lookup( lookupRep, &hit ) );
+
+    // Pin MainWindow.cpp wiring: storeLookAssistAnalysisCache receives requestedFrame and representativeFrame.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( window.contains( QStringLiteral("storeLookAssistAnalysisCache( activeReceipt, r.requestedFrame, r.analysisFrame,") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame,") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("cached.representativeFrame >= 0 ? cached.representativeFrame : analysisFrame") ) );
+}
+
+// Dot G11: Pin MainWindow.cpp auto_session_smoke source_frames reporting and non-zero exit on 0-frame play.
+TEST(LookAssistScene, AutoSessionSmokeLogsAndEnforcesSourceFramesConsumed)
+{
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( window.contains( QStringLiteral("m_autoSessionSmokeClipAdvance = playback_frame_range::SourceFrameAdvanceCounter();") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("m_autoSessionSmokeClipAdvance.begin( ui->horizontalSliderPosition->value() );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( m_autoSessionSmokeClipAdvance.armed ) m_autoSessionSmokeClipAdvance.noteEngineTick(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("st->snapSourceFrames = static_cast<qint64>( m_autoSessionSmokeClipAdvance.forwardSteps );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("autoSessionSmokeClipConsumedSourceFrames( sourceCheck )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("source_frames=%16") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("zero_source_frames=%7") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("autoSessionSmokeSummaryExitCode( st->zeroSourceFrameCount )") ) );
 }

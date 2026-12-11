@@ -1072,3 +1072,142 @@ TEST(MainWindowGpuPreviewPolicy, MainWindowWiringIsLockFreeGenerationSafeAccessi
     ASSERT_TRUE(indicatorFn.contains(QStringLiteral("m_pPlaybackSlowSignButton")));
     ASSERT_TRUE(indicatorFn.contains(QStringLiteral("m_pPlaybackSlowSignAction->setVisible(")));
 }
+
+TEST(MainWindowGpuPreviewPolicy, CudaPlaybackAutoEnablesDecodeReconProcessForDefaultQualityModes)
+{
+    // Fast (0), HighQuality (1), and Auto (2) all auto-arm DecodeReconProcess when CUDA recon
+    // is active, so GPU Tex NR works across every user-facing mode without GPU RB fallback.
+    ASSERT_TRUE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(0, true));
+    ASSERT_TRUE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(1, true));
+    ASSERT_TRUE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(2, true));
+    ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(0, false));
+    ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(1, false));
+    ASSERT_FALSE(mainWindowCudaPlaybackAutoEnablesDecodeReconProcess(2, false));
+
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_FALSE(mw.contains(QStringLiteral("phase3ModeFor( playbackQualityModeFromInt( m_playbackQualityMode ) )")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("effectivePhase3ModeForPlayback( playbackQualityModeFromInt( m_playbackQualityMode ) )")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("QToolButton:checked")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("actionAutoPlayNext")));
+}
+
+TEST(MainWindowGpuPreviewPolicy, StandaloneGpuAmazeTexturePresentReportsGpuTexNr)
+{
+    MainWindowGpuPreviewPolicyState state;
+    state.gpuViewportInstalled = true;
+    state.gpuPreviewProcessingEnvironmentRequested = true;
+    state.gpuPreviewProcessingCompatible = true;
+    state.gpuAmazeDebayerEnvironmentRequested = true;
+    state.gpuAmazeDebayerCompatible = true;
+    state.gpuAmazeTexturePresentationEnvironmentRequested = true;
+    state.renderThreadUsing16BitPreview = true;
+    state.renderThreadUsingGpuProcessingPreview = true;
+    state.renderThreadUsingGpuAmazeDebayer = true;
+    state.renderThreadUsingGpuAmazeTexturePresentation = true;
+
+    // Without standalone AMaZE texture presentation active, falls back to GPU Preview.
+    ASSERT_EQ(
+        static_cast<int>(GpuPlaybackPipelineStatus::GpuPreview),
+        static_cast<int>(mainWindowGpuPlaybackPipelineStatus(state, false, false, false, false)));
+
+    // With standalone AMaZE texture presentation active (non-Dual-ISO zero-readback),
+    // status is GpuTextureNoReadback ("GPU Tex NR" / "gpu_texture_no_readback").
+    const GpuPlaybackPipelineStatus status =
+        mainWindowGpuPlaybackPipelineStatus(state, false, false, false, true);
+    ASSERT_EQ(static_cast<int>(GpuPlaybackPipelineStatus::GpuTextureNoReadback),
+              static_cast<int>(status));
+    ASSERT_QSTR_EQ(QStringLiteral("gpu_texture_no_readback"),
+                   QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusToken(status)));
+    ASSERT_QSTR_EQ(QStringLiteral("GPU Tex NR"),
+                   QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusLabel(status)));
+    ASSERT_QSTR_EQ(QStringLiteral("GPU Tex NR"),
+                   QString::fromLatin1(mainWindowGpuPlaybackPipelineStatusBadgeLabel(status, state, false)));
+
+    // Dual-ISO recon readback/no-readback precedence remains unchanged when active.
+    ASSERT_EQ(
+        static_cast<int>(GpuPlaybackPipelineStatus::GpuTextureReadback),
+        static_cast<int>(mainWindowGpuPlaybackPipelineStatus(state, true, true, false, true)));
+    ASSERT_EQ(
+        static_cast<int>(GpuPlaybackPipelineStatus::GpuTextureNoReadback),
+        static_cast<int>(mainWindowGpuPlaybackPipelineStatus(state, true, true, true, false)));
+}
+
+TEST(MainWindowGpuPreviewPolicy, DefaultPlaybackDebayerUsesAmazeWhenGpuAmazeActiveAndBilinearOnCpu)
+{
+    // GPU AMaZE active via environment (Auto, not suppressed) -> AMaZE defaults ON.
+    ASSERT_TRUE(mainWindowShouldDefaultPlaybackDebayerToAmaze(
+        /*gpuAmazeDebayerEnvironmentRequested*/ true,
+        /*cudaSuppressed*/ false,
+        GpuAmazeDebayerBackendRequest::Auto));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("amaze"),
+        QString::fromLatin1(mainWindowDefaultPlaybackDebayerLabel(
+            /*cachingEnabled*/ false, true, false, GpuAmazeDebayerBackendRequest::Auto)));
+
+    // Pure CPU (no GPU AMaZE env) -> Bilinear safe fallback.
+    ASSERT_FALSE(mainWindowShouldDefaultPlaybackDebayerToAmaze(
+        /*gpuAmazeDebayerEnvironmentRequested*/ false,
+        /*cudaSuppressed*/ false,
+        GpuAmazeDebayerBackendRequest::Auto));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("bilinear"),
+        QString::fromLatin1(mainWindowDefaultPlaybackDebayerLabel(
+            false, false, false, GpuAmazeDebayerBackendRequest::Auto)));
+
+    // CUDA suppressed (safe start / device loss) -> Bilinear safe fallback even if env/Gpu set.
+    ASSERT_FALSE(mainWindowShouldDefaultPlaybackDebayerToAmaze(
+        true, /*cudaSuppressed*/ true, GpuAmazeDebayerBackendRequest::Auto));
+    ASSERT_FALSE(mainWindowShouldDefaultPlaybackDebayerToAmaze(
+        true, /*cudaSuppressed*/ true, GpuAmazeDebayerBackendRequest::Gpu));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("bilinear"),
+        QString::fromLatin1(mainWindowDefaultPlaybackDebayerLabel(
+            false, true, true, GpuAmazeDebayerBackendRequest::Auto)));
+
+    // Explicit Cpu backend request -> Bilinear even when GPU AMaZE env is set.
+    ASSERT_FALSE(mainWindowShouldDefaultPlaybackDebayerToAmaze(
+        true, false, GpuAmazeDebayerBackendRequest::Cpu));
+    ASSERT_QSTR_EQ(
+        QStringLiteral("bilinear"),
+        QString::fromLatin1(mainWindowDefaultPlaybackDebayerLabel(
+            false, true, false, GpuAmazeDebayerBackendRequest::Cpu)));
+
+    // Explicit Gpu backend request (not suppressed) -> AMaZE.
+    ASSERT_TRUE(mainWindowShouldDefaultPlaybackDebayerToAmaze(
+        false, false, GpuAmazeDebayerBackendRequest::Gpu));
+
+    // Caching enabled -> always amaze-cached.
+    ASSERT_QSTR_EQ(
+        QStringLiteral("amaze-cached"),
+        QString::fromLatin1(mainWindowDefaultPlaybackDebayerLabel(
+            /*cachingEnabled*/ true, false, false, GpuAmazeDebayerBackendRequest::Auto)));
+}
+
+TEST(MainWindowGpuPreviewPolicy, StandaloneGpuAmazeZeroReadbackWiringPinned)
+{
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString win = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+
+    // MainWindow::presentedGpuPlaybackPipelineStatus passes gpu_amaze_texture_present_active.
+    const QString statusFn = functionBodyToBrace(
+        mw,
+        QStringLiteral("void MainWindow::presentedGpuPlaybackPipelineStatus("));
+    ASSERT_FALSE(statusFn.isEmpty());
+    ASSERT_TRUE(statusFn.contains(QStringLiteral("\"gpu_amaze_texture_present_active\"")));
+
+    // MainWindow default debayer uses mainWindowDefaultPlaybackDebayerLabel in both readSettings and profile setup.
+    ASSERT_TRUE(mw.contains(QStringLiteral("mainWindowDefaultPlaybackDebayerLabel(")));
+
+    // MainWindow standalone AMaZE texture present updates tail timing / A-V handoff when GpuDisplayWindow is active.
+    ASSERT_TRUE(mw.contains(QStringLiteral("GpuDisplayWindow::presentAmazePostWbTextureIfActive(")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();")));
+
+    // GpuDisplayWindow::setPresentedAmazePostWbTexture records tail timing and swap telemetry matching recon.
+    const QString setAmazeFn = functionBodyToBrace(
+        win,
+        QStringLiteral("bool GpuDisplayWindow::setPresentedAmazePostWbTexture("));
+    ASSERT_FALSE(setAmazeFn.isEmpty());
+    ASSERT_TRUE(setAmazeFn.contains(QStringLiteral("m_tailWindow.open(")));
+    ASSERT_TRUE(setAmazeFn.contains(QStringLiteral("noteSwapCall(swapCallMs);")));
+    ASSERT_TRUE(setAmazeFn.contains(QStringLiteral("m_lastPresentTailTiming.painted = true;")));
+}

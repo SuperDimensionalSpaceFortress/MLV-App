@@ -24,6 +24,7 @@
 #include <QGraphicsView>
 #include <QMetaObject>
 #include <QOpenGLContext>
+#include <QOpenGLPixelTransferOptions>
 #include <QPainter>
 #include <QPalette>
 #include <QPolygonF>
@@ -1283,7 +1284,10 @@ void GpuDisplayViewport::setPresentedImage(const QImage &image, const Presentati
         qInfo().nospace() << "viewport_diag setPresentedImage imgNull=" << image.isNull()
             << " w=" << image.width() << " h=" << image.height()
             << " fmt=" << static_cast<int>(image.format());
-    m_pendingImage = image.format() == QImage::Format_RGBA8888
+    const bool canDirectRgbUpload =
+        image.format() == QImage::Format_RGB888
+        && image.bytesPerLine() == image.width() * 3;
+    m_pendingImage = ( image.format() == QImage::Format_RGBA8888 || canDirectRgbUpload )
         ? image.copy()
         : image.convertToFormat(QImage::Format_RGBA8888);
     m_pendingTextureBytes.clear();
@@ -2147,27 +2151,32 @@ void GpuDisplayViewport::updateTextureIfNeeded()
     }
 
     updateProcessingTexturesIfNeeded();
+    const bool directRgb8 =
+        !m_pendingTextureIsBayer16
+        && !m_pendingTextureIs16Bit
+        && m_pendingImage.format() == QImage::Format_RGB888
+        && m_pendingImage.bytesPerLine() == m_pendingImage.width() * 3;
+    const QOpenGLTexture::TextureFormat targetTexFormat =
+        m_pendingTextureIsBayer16
+            ? QOpenGLTexture::R16_UNorm
+            : ( m_pendingTextureIs16Bit
+                  ? QOpenGLTexture::RGBA16_UNorm
+                  : ( directRgb8 ? QOpenGLTexture::RGB8_UNorm : QOpenGLTexture::RGBA8_UNorm ) );
     if ( !m_texture
       || m_texture->width() != pendingWidth()
       || m_texture->height() != pendingHeight()
       || m_textureIs16Bit != m_pendingTextureIs16Bit
-      || m_textureIsBayer16 != m_pendingTextureIsBayer16 )
+      || m_textureIsBayer16 != m_pendingTextureIsBayer16
+      || m_texture->format() != targetTexFormat )
     {
         destroyTexture();
         m_texture = new QOpenGLTexture(QOpenGLTexture::Target2D);
-        if ( m_pendingTextureIsBayer16 )
-        {
-            m_texture->setFormat(QOpenGLTexture::R16_UNorm);
-        }
-        else
-        {
-            m_texture->setFormat(m_pendingTextureIs16Bit ? QOpenGLTexture::RGBA16_UNorm
-                                                         : QOpenGLTexture::RGBA8_UNorm);
-        }
+        m_texture->setFormat(targetTexFormat);
         m_texture->setSize(pendingWidth(), pendingHeight());
         m_texture->setMipLevels(1);
-        m_texture->allocateStorage(m_pendingTextureIsBayer16 ? QOpenGLTexture::Red
-                                                             : QOpenGLTexture::RGBA,
+        m_texture->allocateStorage(m_pendingTextureIsBayer16
+                                       ? QOpenGLTexture::Red
+                                       : ( directRgb8 ? QOpenGLTexture::RGB : QOpenGLTexture::RGBA ),
                                    m_pendingTextureIs16Bit ? QOpenGLTexture::UInt16
                                                            : QOpenGLTexture::UInt8);
         m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
@@ -2191,6 +2200,15 @@ void GpuDisplayViewport::updateTextureIfNeeded()
         m_texture->setData(QOpenGLTexture::RGBA,
                            QOpenGLTexture::UInt16,
                            m_pendingTextureBytes.constData());
+    }
+    else if ( directRgb8 )
+    {
+        QOpenGLPixelTransferOptions uploadOpts;
+        uploadOpts.setAlignment(1);
+        m_texture->setData(QOpenGLTexture::RGB,
+                           QOpenGLTexture::UInt8,
+                           m_pendingImage.constBits(),
+                           &uploadOpts);
     }
     else
     {

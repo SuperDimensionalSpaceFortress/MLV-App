@@ -1357,6 +1357,37 @@ LookAssistPostSafetyOutcome lookAssistResolvePostSafety(
     const std::function<int( int exposure )> &applyExposure,
     const std::function<LookAssistRetreatMeasurement()> &measure );
 
+struct LookAssistFrameCandidate
+{
+    int frame = 0;
+    double median = 0.0;
+    double p95 = 0.0;
+    double clipHigh = 0.0;
+    double dynamicRange = 0.0;
+    bool flatFloor = false;
+};
+
+bool lookAssistShouldScanRepresentativeFrame( const LookAssistStats &currentStats );
+int lookAssistSelectRepresentativeFrame( int currentFrame,
+                                         const LookAssistStats &currentStats,
+                                         const QVector<LookAssistFrameCandidate> &candidates );
+
+struct LookAssistProcessedFrameCandidate
+{
+    int frame = 0;
+    double median = 0.0;
+    double p95 = 0.0;
+    double clipHigh = 0.0;
+    double greenArtifactRatio = 0.0;
+    double magentaArtifactRatio = 0.0;
+};
+
+QVector<int> lookAssistRankFallbackRetryFrames( int failedFrame,
+                                                const QVector<LookAssistProcessedFrameCandidate> &candidates,
+                                                int maxResults = 3 );
+int lookAssistSelectFallbackRetryFrame( int failedFrame,
+                                        const QVector<LookAssistProcessedFrameCandidate> &candidates );
+
 /* ---- The env-gated picture dump (793-F1, MLVAPP_LOOK_ASSIST_PICTURE_DUMP). The look before the safety handling and the
  * look finally shown are two files; look-assist-final-frameN.png is always written AFTER the safety handling. ---- */
 QString lookAssistPictureDumpFileName( bool finalLook, int frame );

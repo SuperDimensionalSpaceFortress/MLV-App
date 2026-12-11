@@ -524,7 +524,7 @@ TEST(LookAssistAnalysisPumpWiring, TheFrameReadyCallersPumpAndTheRouteHasItsRoll
         QStringLiteral( "applyLookAssistFromFrameReady( ACTIVE_RECEIPT, analysisFrame );" ) ) ) );
     const QString route = functionBody( source, QStringLiteral( "void MainWindow::applyLookAssistFromFrameReady(" ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "\"MLVAPP_LOOK_ASSIST_ANALYSIS_INLINE\"" ) ) );
-    ASSERT_TRUE( route.contains( QStringLiteral( "tr( \"Analyzing Look Assist\" )" ) ) );
+    ASSERT_TRUE( route.contains( QStringLiteral( "tr( \"Analyzing Look Assist...\" )" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "statusBar()->clearMessage()" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "kRenderDrainBoundMs = 2000" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "isIdle()" ) ) );
@@ -595,14 +595,16 @@ TEST(LookAssistAnalysisPumpWiring, ATogglePutsAPendingResultOutOfDate)
 TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTheCensus)
 {
     const QString source = mainWindowSource();
-    // The async result. Its one other mention is in a comment.
-    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
-    // The async result, playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
+    // The async result and the display-meter progress callback.
+    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
+    // The async result, the display-meter progress callback (harmless to analysis: only updates
+    // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
+    // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
     // BatchManager::persistFailed -> the batch queue warning (which runs through runOrHold, held), and
     // seedR16AmazeTextureAdmissionIfNeeded -> R16 probe completion (harmless to analysis: updates
     // m_r16AdmissionSeedState, reaps m_r16SeedThread, and refreshes the non-modal quality indicator
     // without mutating MLV/processing state or dispatching frames).
-    ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    ASSERT_EQ( 5, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
     const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
     ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
     ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );
@@ -1087,5 +1089,77 @@ TEST(LookAssistAnalysisPumpWiring, EachRendererOfTheAnalysisIsWrapped)
         const int pumpCall = apply.lastIndexOf( QStringLiteral( "m_lookAssistPump.call(" ), at );
         ASSERT_TRUE( pumpCall >= 0 );
         ASSERT_TRUE( at - pumpCall < 160 );
+    }
+}
+
+// Dot B1 regression pin: the progress callback passed to lookAssistDisplayMeter inside m_lookAssistPump.call
+// runs on the analysis worker thread, so it must NOT call updateLookAssistProgress directly on the worker;
+// it must dispatch to the GUI thread via QMetaObject::invokeMethod(..., Qt::QueuedConnection) with
+// lifetime/active safety.
+TEST(LookAssistAnalysisPumpWiring, DisplayMeterProgressCallbackDispatchesViaQueuedConnection)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) );
+    ASSERT_TRUE( !apply.isEmpty() );
+    const int meterAt = apply.indexOf( QStringLiteral( "ReceiptApplier::lookAssistDisplayMeter(" ) );
+    ASSERT_TRUE( meterAt > 0 );
+    const int afterMeter = apply.indexOf( QStringLiteral( "updateLookAssistProgress( 65," ), meterAt );
+    ASSERT_TRUE( afterMeter > meterAt );
+    const QString meterBlock = apply.mid( meterAt, afterMeter - meterAt );
+
+    const int invokeAt = meterBlock.indexOf( QStringLiteral( "QMetaObject::invokeMethod( this," ) );
+    const int progressAt = meterBlock.indexOf( QStringLiteral( "updateLookAssistProgress(" ) );
+    ASSERT_TRUE( invokeAt > 0 );
+    ASSERT_TRUE( progressAt > invokeAt );
+    ASSERT_TRUE( meterBlock.contains( QStringLiteral( "Qt::QueuedConnection" ) ) );
+    ASSERT_TRUE( meterBlock.contains( QStringLiteral( "meterActive" ) ) );
+    ASSERT_TRUE( meterBlock.contains( QStringLiteral( "m_lookAssistPump" ) ) );
+}
+
+TEST(LookAssistAnalysisPump, QueuedProgressFromWorkerRunsOnGuiThreadDuringCallAndIgnoresStaleAfterCall)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+
+    QObject guiContext;
+    const QThread *guiThread = QThread::currentThread();
+    std::vector<int> deliveredPercents;
+    std::vector<const QThread *> deliveredThreads;
+    const auto meterActive = std::make_shared<std::atomic<bool>>( true );
+
+    pump.call( [&]()
+    {
+        for( int i = 1; i <= 3; ++i )
+        {
+            const int pct = 20 + ( i * 35 ) / 3;
+            QMetaObject::invokeMethod( &guiContext, [&pump, &deliveredPercents, &deliveredThreads, meterActive, pct]()
+            {
+                if( !meterActive->load( std::memory_order_acquire ) ) return;
+                if( pump.sessionOpen() && !pump.pumping() ) return;
+                deliveredThreads.push_back( QThread::currentThread() );
+                deliveredPercents.push_back( pct );
+            }, Qt::QueuedConnection );
+            sleepMs( 15 );
+        }
+        // Simulate a trailing update queued right before the worker returns; it should be ignored
+        // once meterActive is cleared after pump.call returns.
+        QMetaObject::invokeMethod( &guiContext, [&deliveredPercents, meterActive]()
+        {
+            if( !meterActive->load( std::memory_order_acquire ) ) return;
+            deliveredPercents.push_back( -1 );
+        }, Qt::QueuedConnection );
+    } );
+    meterActive->store( false, std::memory_order_release );
+    QCoreApplication::processEvents();
+    pump.endSession();
+
+    ASSERT_TRUE( !deliveredPercents.empty() );
+    for( const QThread *t : deliveredThreads )
+    {
+        ASSERT_TRUE( t == guiThread );
+    }
+    for( int pct : deliveredPercents )
+    {
+        ASSERT_TRUE( pct > 0 );
     }
 }

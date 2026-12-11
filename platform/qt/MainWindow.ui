@@ -278,6 +278,7 @@
     <addaction name="actionSeekForwardOneSecond"/>
     <addaction name="actionGoto_Last_Frame"/>
     <addaction name="actionLoop"/>
+    <addaction name="actionAutoPlayNext"/>
     <addaction name="separator"/>
     <addaction name="actionPrevious_Clip"/>
     <addaction name="actionNext_Clip"/>
@@ -399,6 +400,7 @@
    <addaction name="actionNextFrame"/>
    <addaction name="actionGoto_Last_Frame"/>
    <addaction name="actionLoop"/>
+   <addaction name="actionAutoPlayNext"/>
    <addaction name="separator"/>
    <addaction name="actionAudioOutput"/>
    <addaction name="separator"/>
@@ -2956,7 +2958,10 @@ QGroupBox::indicator:checked:disabled {
                    <item row="5" column="0" colspan="4">
                     <widget class="QCheckBox" name="checkBoxLookAssistDynamic">
                      <property name="toolTip">
-                      <string>Smoothly adapt exposure and white balance across lighting changes over time using keyframes. Off by default (Static clip-wide look).</string>
+                      <string>Smoothly adapt exposure and white balance across lighting changes over time using keyframes. On by default; uncheck for a static clip-wide look.</string>
+                     </property>
+                     <property name="checked">
+                      <bool>true</bool>
                      </property>
                      <property name="text">
                       <string>Dynamic (Keyframed)</string>
@@ -10508,6 +10513,17 @@ QGroupBox::indicator:checked:disabled {
     <string>Never ending playback</string>
    </property>
   </action>
+  <action name="actionAutoPlayNext">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Auto Play Next</string>
+   </property>
+   <property name="toolTip">
+    <string>Automatically play next clip when current clip ends</string>
+   </property>
+  </action>
   <action name="actionDropFrameMode">
    <property name="checkable">
     <bool>true</bool>
@@ -10532,6 +10548,9 @@ QGroupBox::indicator:checked:disabled {
    </property>
   </action>
   <action name="actionZoom100">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
    <property name="icon">
     <iconset resource="ressources.qrc">
      <normaloff>:/RetinaIMG/RetinaIMG/Actions-zoom-100-icon.png</normaloff>:/RetinaIMG/RetinaIMG/Actions-zoom-100-icon.png</iconset>
