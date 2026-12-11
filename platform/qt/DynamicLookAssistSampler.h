@@ -65,6 +65,7 @@ public:
 
     DynamicLookAssistSampler()
         : m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
+        , m_inFlightGeneration( std::make_shared<std::atomic<uint64_t>>( 0 ) )
         , m_stopped( std::make_shared<std::atomic<bool>>( false ) )
         , m_deliveryMutex( std::make_shared<std::mutex>() )
     {
@@ -83,8 +84,15 @@ public:
         return m_generation->load( std::memory_order_acquire );
     }
 
+    bool isSamplingInFlight() const
+    {
+        const uint64_t inFlight = m_inFlightGeneration->load( std::memory_order_acquire );
+        return inFlight != 0 && inFlight == m_generation->load( std::memory_order_acquire );
+    }
+
     uint64_t cancel()
     {
+        m_inFlightGeneration->store( 0, std::memory_order_release );
         return m_generation->fetch_add( 1, std::memory_order_acq_rel ) + 1;
     }
 
@@ -149,16 +157,20 @@ public:
             if( receiver )
             {
                 auto genPtr = m_generation;
+                auto inFlightGenPtr = m_inFlightGeneration;
                 auto deliveryMutexPtr = m_deliveryMutex;
                 const uint64_t expectedGen = gen;
                 m_receiverDestroyedConn = QObject::connect(
                     receiver,
                     &QObject::destroyed,
                     receiver,
-                    [deliveryMutexPtr, genPtr, receiverAlive, expectedGen]()
+                    [deliveryMutexPtr, genPtr, inFlightGenPtr, receiverAlive, expectedGen]()
                     {
                         std::lock_guard<std::mutex> lock( *deliveryMutexPtr );
                         receiverAlive->store( false, std::memory_order_release );
+                        uint64_t curInFlight = expectedGen;
+                        inFlightGenPtr->compare_exchange_strong(
+                            curInFlight, 0, std::memory_order_acq_rel );
                         uint64_t cur = expectedGen;
                         genPtr->compare_exchange_strong(
                             cur, expectedGen + 1, std::memory_order_acq_rel );
@@ -186,6 +198,7 @@ public:
                 std::move( onProgress )
             };
             m_hasPending = true;
+            m_inFlightGeneration->store( gen, std::memory_order_release );
         }
         m_cv.notify_one();
         return gen;
@@ -277,7 +290,7 @@ private:
 
         setMlvProcessing( privateMlv, privateProc );
         disableMlvCaching( privateMlv );
-        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 4, 4 );
+        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
         setMlvCpuCores( privateMlv, samplerCores );
 
         ReceiptSettings receiptCopy = task.job.receipt;
@@ -312,7 +325,7 @@ private:
                     Qt::QueuedConnection );
             };
             lookassist::LookAssistKeyframeCurve curve;
-            const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 8, 2 );
+            const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
             for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
             {
@@ -377,6 +390,9 @@ private:
         {
             /* Release *m_deliveryMutex before invoking a direct null-receiver
              * callback so callbacks that call start()/cancel() cannot deadlock. */
+            uint64_t curInFlight = task.job.generation;
+            m_inFlightGeneration->compare_exchange_strong(
+                curInFlight, 0, std::memory_order_acq_rel );
             CompletionCallback cb = task.onComplete;
             deliveryLock.unlock();
             cb( result );
@@ -384,6 +400,9 @@ private:
         }
         if( task.receiverAlive && !task.receiverAlive->load( std::memory_order_acquire ) )
         {
+            uint64_t curInFlight = task.job.generation;
+            m_inFlightGeneration->compare_exchange_strong(
+                curInFlight, 0, std::memory_order_acq_rel );
             return;
         }
 
@@ -396,14 +415,18 @@ private:
          * queued before stopAndJoin() / cancel() / sampler destruction is a no-op. */
         QPointer<QObject> guard = task.receiverGuard;
         auto genPtr = m_generation;
+        auto inFlightGenPtr = m_inFlightGeneration;
         auto stoppedPtr = m_stopped;
         auto alivePtr = task.receiverAlive;
         const uint64_t expectedGen = task.job.generation;
         CompletionCallback cb = task.onComplete;
         QMetaObject::invokeMethod(
             task.rawReceiver,
-            [guard, genPtr, stoppedPtr, alivePtr, expectedGen, cb = std::move( cb ), res = std::move( result )]()
+            [guard, genPtr, inFlightGenPtr, stoppedPtr, alivePtr, expectedGen, cb = std::move( cb ), res = std::move( result )]()
             {
+                uint64_t curInFlight = expectedGen;
+                inFlightGenPtr->compare_exchange_strong(
+                    curInFlight, 0, std::memory_order_acq_rel );
                 if( !guard ) return;
                 if( alivePtr && !alivePtr->load( std::memory_order_acquire ) ) return;
                 if( stoppedPtr->load( std::memory_order_acquire ) ) return;
@@ -441,6 +464,7 @@ private:
     }
 
     std::shared_ptr<std::atomic<uint64_t>> m_generation;
+    std::shared_ptr<std::atomic<uint64_t>> m_inFlightGeneration;
     std::shared_ptr<std::atomic<bool>> m_stopped;
     std::shared_ptr<std::mutex> m_deliveryMutex;
     bool m_acceptingDeliveries = true;

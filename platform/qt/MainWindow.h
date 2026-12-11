@@ -895,10 +895,10 @@ private:
     InfoDialog *m_pInfoDialog;
     StatusDialog *m_pStatusDialog;
     AudioWave *m_pAudioWave;
-    AudioPlayback *m_pAudioPlayback;
-    RenderFrameThread *m_pRenderThread;
+    AudioPlayback *m_pAudioPlayback = nullptr;
+    RenderFrameThread *m_pRenderThread = nullptr;
     mlvObject_t *m_pMlvObject = nullptr;
-    processingObject_t *m_pProcessingObject;
+    processingObject_t *m_pProcessingObject = nullptr;
     QGraphicsPixmapItem *m_pGraphicsItem;
     GradientElement *m_pGradientElement;
     QVector<CrossElement*> m_pBadPixelCrosses;
@@ -1318,6 +1318,7 @@ private:
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
+    QSet<quintptr> m_preGradedThumbnailClips;
     lookassist::LookAssistWhiteBalanceBounds m_lastLookAssistWbBounds;
     const void *m_dynamicPendingTrimReceipt = nullptr;
     int m_dynamicPendingTrimLaunchExp = 0;
@@ -1327,6 +1328,7 @@ private:
     QSet<const void *> m_lookAssistSafetyFallbackReceipts;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
     QHash<const void *, QVector<int>> m_lookAssistFallbackRetryQueues;
+    bool m_lookAssistFallbackRetryInProgress = false;
     bool m_autoPlayNextWaitingForLookAssist = false;
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     QWidget *m_autoPlayNextFullscreenOverlay = nullptr;
@@ -1335,6 +1337,8 @@ private:
     QProgressBar *m_lookAssistProgressBar = nullptr;
     void showAutoPlayNextFullscreenOverlay( const QString &text );
     void hideAutoPlayNextFullscreenOverlay( void );
+    void scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, int attemptsLeft = 4 );
+    void maybeStartAutoSessionSmokeFromEnv( void );
     void updateLookAssistProgress( int percent, const QString &message );
     void clearLookAssistProgress( void );
     void clearDynamicPendingTrim()
@@ -1351,6 +1355,8 @@ private:
         if( receipt ) receipt->setLookAssistKeyframes( QString() );
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
+        m_dynamicGpuConfigCache.clear();
+        m_dynamicGpuConfigCachePrewarmedDigest = 0;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
     }
@@ -2267,11 +2273,13 @@ private:
         QString reason;
         std::shared_ptr<processingObject_t> processingClone;
     };
-    static constexpr size_t kDynamicGpuConfigCacheCapacity = 96;
+    static constexpr size_t kDynamicGpuConfigCacheCapacity = 256;
     std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
     uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
+    uint64_t m_dynamicGpuConfigCachePrewarmedDigest = 0;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
         int exposure, int temperature, int tint );
+    void prewarmDynamicGpuConfigCacheForActiveCurve( void );
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;

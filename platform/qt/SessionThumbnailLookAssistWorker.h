@@ -60,6 +60,7 @@ public:
     SessionThumbnailLookAssistWorker()
         : m_generation(std::make_shared<std::atomic<uint64_t>>(0))
         , m_stopped(std::make_shared<std::atomic<bool>>(false))
+        , m_pausedAtomic(std::make_shared<std::atomic<bool>>(false))
     {
     }
 
@@ -96,6 +97,7 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_paused = paused;
+        m_pausedAtomic->store(paused, std::memory_order_release);
         if (!paused) m_cv.notify_one();
     }
 
@@ -244,16 +246,33 @@ private:
             }
 
             const uint64_t expectedGen = job.sessionGeneration;
-            auto isCancelled = [this, expectedGen, &receiverAlive]() -> bool
+            auto isHardCancelled = [this, expectedGen, &receiverAlive]() -> bool
             {
                 return m_stopped->load(std::memory_order_acquire)
                     || m_generation->load(std::memory_order_acquire) != expectedGen
                     || (receiverAlive && !receiverAlive->load(std::memory_order_acquire));
             };
-            if (isCancelled()) continue;
+            auto isCancelledOrPaused = [this, &isHardCancelled]() -> bool
+            {
+                return isHardCancelled() || m_pausedAtomic->load(std::memory_order_acquire);
+            };
+            if (isHardCancelled()) continue;
+            if (m_pausedAtomic->load(std::memory_order_acquire))
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!isHardCancelled()) m_queue.push_front(std::move(job));
+                continue;
+            }
 
-            Result result = runJob(job, isCancelled);
-            if (isCancelled() || !result.success) continue;
+            Result result = runJob(job, isCancelledOrPaused);
+            if (isHardCancelled()) continue;
+            if (m_pausedAtomic->load(std::memory_order_acquire) && !result.success)
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!isHardCancelled()) m_queue.push_front(std::move(job));
+                continue;
+            }
+            if (!result.success) continue;
 
             if (onComplete && rawReceiver && receiverAlive)
             {
@@ -280,7 +299,7 @@ private:
         result.sessionGeneration = job.sessionGeneration;
         result.gradedReceipt = job.initialReceipt;
 
-        const int cores = qBound(1, QThread::idealThreadCount() / 2, 4);
+        const int cores = 2;
         mlvObject_t *mlv = openPrivateClip(job.clipPath, cores);
         if (!mlv) return result;
 
@@ -294,40 +313,114 @@ private:
         setMlvProcessing(mlv, proc);
         ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc);
 
+        // Isolate thumbnail grading from process-wide full20 Dual-ISO LUTs / CUDA recon and expensive pixel-map scans.
+        if (mlv->llrawproc)
+        {
+            mlv->llrawproc->focus_pixels = 0;
+            mlv->llrawproc->bad_pixels = 0;
+            mlv->llrawproc->chroma_smooth = 0;
+            mlv->llrawproc->vertical_stripes = 0;
+            mlv->llrawproc->pattern_noise = 0;
+            if (mlv->llrawproc->dual_iso == 1)
+            {
+                mlv->llrawproc->dual_iso = 2;
+            }
+        }
+
         const int analysisFrame = selectRepresentativeAnalysisFrame(mlv, isCancelled);
         result.analysisFrame = analysisFrame;
 
         if (!isCancelled())
         {
-            const bool laOk = ReceiptApplier::applyHeadlessLookAssist(
-                &result.gradedReceipt, mlv, proc, static_cast<uint32_t>(analysisFrame));
-            if (laOk && !isCancelled())
-            {
-                ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc);
-                result.gradedReceipt.setLookAssistGradeLanded(true);
+            const int rawW = mlv->RAWI.xRes;
+            const int rawH = mlv->RAWI.yRes;
+            int analysisDs = 8;
+            if (rawW > 4000 || rawH > 2500) analysisDs = 12;
+            else if (rawW > 1800 || rawH > 1200) analysisDs = 8;
+            else analysisDs = 6;
 
-                const int rawW = mlv->RAWI.xRes;
-                const int rawH = mlv->RAWI.yRes;
-                int ds = 1;
-                if (rawW > 2000 && rawH > 1500) ds = 9;
-                else if (rawW < 2000 && rawH < 1500) ds = 5;
-                else ds = 7;
-                if (mlv->llrawproc->dual_iso > 0)
+            const int analysisW = rawW / analysisDs;
+            const int analysisH = rawH / analysisDs;
+            if (analysisW > 0 && analysisH > 0)
+            {
+                std::vector<unsigned char> rawThumb(
+                    static_cast<size_t>(analysisW) * static_cast<size_t>(analysisH) * 3u, 0);
+                get_area_average_downscale_raw_thumnail(mlv, analysisFrame, analysisDs, rawThumb.data());
+                lookassist::LookAssistStats stats =
+                    lookassist::analyzeLookAssistThumbnail(rawThumb.data(), analysisW, analysisH);
+
+                if (stats.median > 0.0 && !isCancelled())
                 {
-                    ds = (ds > 5) ? 8 : 4;
-                }
-                const int width = rawW / ds;
-                const int height = rawH / ds;
-                if (width > 0 && height > 0)
-                {
-                    std::vector<unsigned char> rgb(static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
-                    proc->vignette_strength = 0;
-                    proc->gradient_enable = 0;
-                    if (get_area_average_downscale_thumnail(mlv, analysisFrame, ds, cores, rgb.data()) != 0)
+                    lookassist::lookAssistSetSceneEv100(
+                        &stats,
+                        mlv->EXPO.isoValue,
+                        static_cast<double>(mlv->EXPO.shutterValue),
+                        mlv->LENS.aperture,
+                        ReceiptApplier::lookAssistRecoveryIso(mlv));
+                    int asShotTemp = 6000;
+                    int asShotTint = 0;
+                    const bool hasAsShot =
+                        ReceiptApplier::asShotWhiteBalanceControls(mlv, &asShotTemp, &asShotTint);
+                    lookassist::lookAssistSetAsShotWhiteBalance(&stats, hasAsShot, asShotTemp, asShotTint);
+
+                    const lookassist::LookAssistScene scene = lookassist::classifyLookAssistScene(stats);
+                    const lookassist::LookAssistFlavor flavor =
+                        lookassist::lookAssistSelectFlavor(QString(), result.gradedReceipt.lookAssistFlavor(), QString()).flavor;
+                    const lookassist::LookAssistPreset preset =
+                        lookassist::presetForLookAssistScene(scene, stats, nullptr, nullptr, flavor);
+
+                    const int baseTemp = (result.gradedReceipt.temperature() == -1)
+                        ? (hasAsShot ? asShotTemp : 6000)
+                        : qBound(2000, result.gradedReceipt.temperature(), 10000);
+                    const int baseTint = (result.gradedReceipt.temperature() == -1 && hasAsShot)
+                        ? asShotTint
+                        : qBound(-100, result.gradedReceipt.tint(), 100);
+                    int finalTemp = baseTemp + preset.temperatureDelta;
+                    int finalTint = baseTint + preset.tintDelta;
+                    const lookassist::LookAssistWhiteBalanceBounds bounds =
+                        lookassist::lookAssistWhiteBalanceBounds(stats, scene);
+                    lookassist::lookAssistClampWhiteBalance(bounds, &finalTemp, &finalTint);
+
+                    result.gradedReceipt.setExposure(preset.exposure);
+                    result.gradedReceipt.setContrast(preset.contrast);
+                    result.gradedReceipt.setPivot(preset.pivot);
+                    result.gradedReceipt.setTemperature(finalTemp);
+                    result.gradedReceipt.setTint(finalTint);
+                    result.gradedReceipt.setVibrance(preset.vibrance);
+                    result.gradedReceipt.setShadows(preset.shadows);
+                    result.gradedReceipt.setHighlights(preset.highlights);
+                    if (lookassist::lookAssistGradeDecision(flavor, result.gradedReceipt.gradationCurve())
+                        == lookassist::lookAssistGradeIdForFlavor(flavor))
                     {
-                        QImage img(rgb.data(), width, height, width * 3, QImage::Format_RGB888);
-                        result.thumbnailImage = img.copy();
-                        result.success = !result.thumbnailImage.isNull();
+                        result.gradedReceipt.setGradationCurve(
+                            lookassist::lookAssistGradationCurveForFlavor(flavor, scene));
+                    }
+
+                    ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc);
+                    processingSetWhiteBalance(proc, finalTemp, finalTint / 10.0);
+
+                    int ds = 1;
+                    if (rawW > 2000 && rawH > 1500) ds = 9;
+                    else if (rawW < 2000 && rawH < 1500) ds = 5;
+                    else ds = 7;
+                    if (mlv->llrawproc && mlv->llrawproc->dual_iso > 0)
+                    {
+                        ds = (ds > 5) ? 8 : 4;
+                    }
+                    const int width = rawW / ds;
+                    const int height = rawH / ds;
+                    if (width > 0 && height > 0 && !isCancelled())
+                    {
+                        std::vector<unsigned char> rgb(
+                            static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
+                        proc->vignette_strength = 0;
+                        proc->gradient_enable = 0;
+                        if (get_area_average_downscale_thumnail(mlv, analysisFrame, ds, cores, rgb.data()) != 0)
+                        {
+                            QImage img(rgb.data(), width, height, width * 3, QImage::Format_RGB888);
+                            result.thumbnailImage = img.copy();
+                            result.success = !result.thumbnailImage.isNull();
+                        }
                     }
                 }
             }
@@ -340,6 +433,7 @@ private:
 
     std::shared_ptr<std::atomic<uint64_t>> m_generation;
     std::shared_ptr<std::atomic<bool>> m_stopped;
+    std::shared_ptr<std::atomic<bool>> m_pausedAtomic;
     std::mutex m_mutex;
     std::condition_variable m_cv;
     std::deque<Job> m_queue;

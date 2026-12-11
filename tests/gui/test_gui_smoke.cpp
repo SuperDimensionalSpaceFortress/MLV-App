@@ -5069,16 +5069,16 @@ void GuiSmokeTest::gpuPreviewProcessingShBlurUploadModeParsesOnlyItsThreeValues(
     // unknown values keep the pre-r2 client upload; only the three names select a mode.
     QCOMPARE(QString::fromLatin1(gpuPreviewProcessingShBlurUploadModeSwitchName()),
              QStringLiteral("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE"));
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QString()), GpuShBlurUploadClient);
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("")), GpuShBlurUploadClient);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QString()), GpuShBlurUploadPbo);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("")), GpuShBlurUploadPbo);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("client")), GpuShBlurUploadClient);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("skip")), GpuShBlurUploadSkip);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("pbo")), GpuShBlurUploadPbo);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral(" PBO ")), GpuShBlurUploadPbo);
     QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("Skip")), GpuShBlurUploadSkip);
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("1")), GpuShBlurUploadClient);
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("pbo2")), GpuShBlurUploadClient);
-    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("skipx")), GpuShBlurUploadClient);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("1")), GpuShBlurUploadPbo);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("pbo2")), GpuShBlurUploadPbo);
+    QCOMPARE(gpuPreviewProcessingShBlurUploadModeFromValue(QStringLiteral("skipx")), GpuShBlurUploadPbo);
     QCOMPARE(QString::fromLatin1(gpuPreviewProcessingShBlurUploadModeName(GpuShBlurUploadClient)), QStringLiteral("client"));
     QCOMPARE(QString::fromLatin1(gpuPreviewProcessingShBlurUploadModeName(GpuShBlurUploadSkip)), QStringLiteral("skip"));
     QCOMPARE(QString::fromLatin1(gpuPreviewProcessingShBlurUploadModeName(GpuShBlurUploadPbo)), QStringLiteral("pbo"));
@@ -5091,6 +5091,8 @@ void GuiSmokeTest::gpuPreviewProcessingShBlurUploadModeParsesOnlyItsThreeValues(
         else qunsetenv("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE");
     });
     qunsetenv("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE");
+    QCOMPARE(gpuPreviewProcessingShBlurUploadMode(), GpuShBlurUploadPbo);
+    qputenv("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE", "client");
     QCOMPARE(gpuPreviewProcessingShBlurUploadMode(), GpuShBlurUploadClient);
     qputenv("MLVAPP_GPU_SH_BLUR_UPLOAD_MODE", "pbo");
     QCOMPARE(gpuPreviewProcessingShBlurUploadMode(), GpuShBlurUploadPbo);

@@ -2711,15 +2711,31 @@ void gpuPreviewProcessingDestroyLutTextureSet(GpuPreviewProcessingLutTextureSet 
     set.shadowsHighlightsBlurWidth = 0;
     set.shadowsHighlightsBlurHeight = 0;
     set.shadowsHighlightsBlurReady = false;
-    if ( set.shadowsHighlightsBlurPbo )
+    bool hasAnyBlurPbo = false;
+    for ( int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i )
+    {
+        if ( set.shadowsHighlightsBlurPbos[i] != 0 ) hasAnyBlurPbo = true;
+    }
+    if ( hasAnyBlurPbo )
     {
         QOpenGLContext * currentContext = QOpenGLContext::currentContext();
         if ( currentContext )
         {
-            const GLuint pbo = set.shadowsHighlightsBlurPbo;
-            currentContext->functions()->glDeleteBuffers(1, &pbo);
+            for ( int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i )
+            {
+                if ( set.shadowsHighlightsBlurPbos[i] != 0 )
+                {
+                    const GLuint pbo = set.shadowsHighlightsBlurPbos[i];
+                    currentContext->functions()->glDeleteBuffers(1, &pbo);
+                }
+            }
         }
-        set.shadowsHighlightsBlurPbo = 0;
+        for ( int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i )
+        {
+            set.shadowsHighlightsBlurPbos[i] = 0;
+            set.shadowsHighlightsBlurPboBytes[i] = 0;
+        }
+        set.shadowsHighlightsBlurPboNext = 0;
     }
 }
 
@@ -2761,6 +2777,85 @@ void gpuPreviewProcessingUpdateLutTextureSet(GpuPreviewProcessingLutTextureSet &
       || config.gammaLut.size() < static_cast<int>(65536u * sizeof(uint16_t)) )
     {
         gpuPreviewProcessingDestroyLutTextureSet(set);
+        return;
+    }
+
+    const bool canIncrementalReuse =
+        set.signatureValid
+        && set.levels && set.levels->isCreated()
+        && set.matrixR && set.matrixR->isCreated()
+        && set.matrixG && set.matrixG->isCreated()
+        && set.matrixB && set.matrixB->isCreated()
+        && set.gamma && set.gamma->isCreated()
+        && previewProcessingTextureIsReady(set.contrastCurve)
+        && previewProcessingTextureIsReady(set.shadowsHighlightsCurve)
+        && (needCreativeCurves == (set.creativeCurves != nullptr))
+        && (!needCreativeCurves || previewProcessingTextureIsReady(set.creativeCurves))
+        && (needHueVs == (set.hueVsCurves != nullptr))
+        && (!needHueVs || previewProcessingTextureIsReady(set.hueVsCurves));
+
+    if ( canIncrementalReuse )
+    {
+        bool anyGroupDiffers = false;
+        for (int g = 0; g < GpuPreviewLutGroupCount; ++g)
+        {
+            if ( set.lutGroupDigests[g] != config.lutGroupDigests[g] )
+            {
+                anyGroupDiffers = true;
+                break;
+            }
+        }
+        const auto groupChanged = [&](int g) -> bool
+        {
+            return !anyGroupDiffers || (set.lutGroupDigests[g] != config.lutGroupDigests[g]);
+        };
+
+        if ( groupChanged(GpuPreviewLutGroupLevels) )
+        {
+            const QByteArray levelsBytes = gpuPreviewProcessingPackLookupTextureRgba16(config.levelsLut);
+            set.levels->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, levelsBytes.constData());
+        }
+        if ( groupChanged(GpuPreviewLutGroupMatrix) || groupChanged(GpuPreviewLutGroupMatrixRaw) )
+        {
+            const QByteArray matrixRBytes = gpuPreviewProcessingPackMatrixLookupTextureRgba16(config.matrixLutR, config.matrixLutRawR);
+            const QByteArray matrixGBytes = gpuPreviewProcessingPackMatrixLookupTextureRgba16(config.matrixLutG, config.matrixLutRawG);
+            const QByteArray matrixBBytes = gpuPreviewProcessingPackMatrixLookupTextureRgba16(config.matrixLutB, config.matrixLutRawB);
+            set.matrixR->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, matrixRBytes.constData());
+            set.matrixG->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, matrixGBytes.constData());
+            set.matrixB->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, matrixBBytes.constData());
+        }
+        if ( groupChanged(GpuPreviewLutGroupGamma) )
+        {
+            const QByteArray gammaBytes = gpuPreviewProcessingPackLookupTextureRgba16(config.gammaLut);
+            set.gamma->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, gammaBytes.constData());
+        }
+        if ( groupChanged(GpuPreviewLutGroupContrastCurve) )
+        {
+            const QByteArray contrastCurveBytes = packContrastCurveR32F(
+                config.applyInLoopContrast ? config.inLoopContrastCurve : QByteArray());
+            set.contrastCurve->setData(QOpenGLTexture::Red, QOpenGLTexture::Float32, contrastCurveBytes.constData());
+        }
+        if ( groupChanged(GpuPreviewLutGroupShCurve) )
+        {
+            const QByteArray shadowsHighlightsCurveBytes = packContrastCurveR32F(
+                config.applyShadowsHighlights ? config.shadowsHighlightsCurve : QByteArray());
+            set.shadowsHighlightsCurve->setData(QOpenGLTexture::Red, QOpenGLTexture::Float32, shadowsHighlightsCurveBytes.constData());
+        }
+        if ( set.creativeCurves && groupChanged(GpuPreviewLutGroupCreative) )
+        {
+            const QByteArray creativeCurvesBytes = gpuPreviewProcessingComposeCreativeCurvesRgba16(config);
+            set.creativeCurves->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, creativeCurvesBytes.constData());
+        }
+        if ( set.hueVsCurves && groupChanged(GpuPreviewLutGroupHueVs) )
+        {
+            const QByteArray hueVsCurvesBytes = gpuPreviewProcessingPackHueVsCurvesRgba32F(config);
+            set.hueVsCurves->setData(QOpenGLTexture::RGBA, QOpenGLTexture::Float32, hueVsCurvesBytes.constData());
+        }
+
+        set.signature = config.signature;
+        set.rawLutSignature = config.rawLutSignature;
+        std::memcpy(set.lutGroupDigests, config.lutGroupDigests, sizeof(set.lutGroupDigests));
+        set.signatureValid = true;
         return;
     }
 
@@ -2987,9 +3082,10 @@ const char * gpuPreviewProcessingShBlurUploadModeSwitchName(void)
 GpuShBlurUploadMode gpuPreviewProcessingShBlurUploadModeFromValue(const QString & value)
 {
     const QString mode = value.trimmed().toLower();
-    if ( mode == QLatin1String("pbo") ) return GpuShBlurUploadPbo;
+    if ( mode == QLatin1String("client") ) return GpuShBlurUploadClient;
     if ( mode == QLatin1String("skip") ) return GpuShBlurUploadSkip;
-    return GpuShBlurUploadClient;
+    if ( mode == QLatin1String("pbo") || mode.isEmpty() ) return GpuShBlurUploadPbo;
+    return GpuShBlurUploadPbo;
 }
 
 const char * gpuPreviewProcessingShBlurUploadModeName(GpuShBlurUploadMode mode)
@@ -3058,25 +3154,39 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
 #ifndef GL_MAP_INVALIDATE_BUFFER_BIT
 #define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
 #endif
+#ifndef GL_MAP_UNSYNCHRONIZED_BIT
+#define GL_MAP_UNSYNCHRONIZED_BIT 0x0020
+#endif
     QOpenGLContext * context = QOpenGLContext::currentContext();
     if ( !context ) return noteShBlurPboFallback("no_context");
     const bool canMapRange = context->format().version() >= qMakePair(3, 0)
         || ( !context->isOpenGLES() && context->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
     if ( !canMapRange ) return noteShBlurPboFallback("no_map_buffer_range");
     QOpenGLExtraFunctions * gl = context->extraFunctions();
-    if ( !set.shadowsHighlightsBlurPbo )
+    const int ringSlot = set.shadowsHighlightsBlurPboNext % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
+    set.shadowsHighlightsBlurPboNext = (ringSlot + 1) % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
+    if ( !set.shadowsHighlightsBlurPbos[ringSlot] )
     {
         GLuint pbo = 0;
         gl->glGenBuffers(1, &pbo);
         if ( !pbo ) return noteShBlurPboFallback("gen_buffers");
-        set.shadowsHighlightsBlurPbo = pbo;
+        set.shadowsHighlightsBlurPbos[ringSlot] = pbo;
+        set.shadowsHighlightsBlurPboBytes[ringSlot] = 0;
     }
     const int pixelCount = blurWidth * blurHeight;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(pixelCount) * 4 * static_cast<GLsizeiptr>(sizeof(uint16_t));
-    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, set.shadowsHighlightsBlurPbo);
-    gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, nullptr, GL_STREAM_DRAW);
-    void * mapped = gl->glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, bytes,
-                                         GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, set.shadowsHighlightsBlurPbos[ringSlot]);
+    GLbitfield mapFlags = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+    if ( set.shadowsHighlightsBlurPboBytes[ringSlot] != static_cast<int>(bytes) )
+    {
+        gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, nullptr, GL_STREAM_DRAW);
+        set.shadowsHighlightsBlurPboBytes[ringSlot] = static_cast<int>(bytes);
+    }
+    else
+    {
+        mapFlags = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT;
+    }
+    void * mapped = gl->glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, bytes, mapFlags);
     if ( !mapped )
     {
         gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);

@@ -3105,6 +3105,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     //ui->comboBoxProcessingGamut->setVisible( false );
     ui->label_TonemappingFunction->setVisible( false );
     ui->comboBoxTonemapFct->setVisible( false );
+    maybeStartAutoSessionSmokeFromEnv();
 }
 
 //Destructor
@@ -3881,8 +3882,8 @@ void MainWindow::resizeEvent(QResizeEvent *event)
         event->accept();
         return;
     case resize_playback_policy::Action::RedrawStopped:
-        // Play is off here; the audio stop is a backstop only
-        m_pAudioPlayback->stop(); //Stop audio explicitely
+        // Play is off here; the audio stop is a backstop only (m_pAudioPlayback may still be null during early construction WM_SIZE).
+        if( m_pAudioPlayback ) m_pAudioPlayback->stop(); //Stop audio explicitely
         break;
     }
 
@@ -8838,6 +8839,10 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         m_lastQueuedGpuPreviewProcessingConfig =
             gpuPreviewProcessingConfigForCurrentSettings(
                 &m_lastQueuedPlaybackProcessingReason );
+        if( playbackPolicyActive() )
+        {
+            prewarmDynamicGpuConfigCacheForActiveCurve();
+        }
     }
     if( playbackProcessingSelected
      && !m_renderThreadUsingGpuPreviewProcessing
@@ -19321,6 +19326,9 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
 void MainWindow::deleteSession()
 {
     m_sessionThumbnailLookAssistWorker.cancelAll();
+    m_preGradedThumbnailClips.clear();
+    m_dynamicGpuConfigCache.clear();
+    m_dynamicGpuConfigCachePrewarmedDigest = 0;
     //Clear the memory
     m_pModel->clear();
 
@@ -20730,7 +20738,8 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
         recordSuppressedLookAssistResume( receipt, m_lookAssistManualEditSerial );
         return;
     }
-    if( look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
+    if( !m_lookAssistFallbackRetryInProgress
+     && look_assist_lifecycle::shouldSkipDueToPlayback( ui->actionPlay->isChecked() ) )
     {
         m_lastLookAssistFrameReadyAborted = true;
         clearLookAssistProgress();
@@ -22709,10 +22718,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 }
                 m_lookAssistFlavorOutcome.landed( activeReceipt, r.flavorName, false );
                 labelFollowsLanding();
-                clearLookAssistProgress();
                 activeReceipt->setLookAssistGradeLanded( true );
                 refreshActiveClipLookAssistThumbnail( activeReceipt );
-                maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                 clearLookAssistPendingAfterPlay();
                 updateLookLabel();   // the analysis landed: the label names the flavor applied
                 logInteractionEvent(
@@ -22733,6 +22740,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 syncLookAssistDerivedUiToReceipt( activeReceipt );
                 setReceipt( activeReceipt );
                 m_lastLookAssistWbBounds = lookAssistWhiteBalanceBounds( r.stats, r.sceneId );
+                bool dynamicSamplingStartedAsync = false;
                 if( activeReceipt->lookAssistEnabled() && activeReceipt->lookAssistDynamic() )
                 {
                     if( !lookassist::canonicalizeLookAssistKeyframes( activeReceipt->lookAssistKeyframes() ).isEmpty() )
@@ -22742,12 +22750,18 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     else
                     {
                         startDynamicLookAssistSamplingForReceipt( activeReceipt, r.analysisFrame, m_lastLookAssistWbBounds );
+                        dynamicSamplingStartedAsync = m_dynamicLookAssistSampler.isSamplingInFlight();
                     }
                 }
                 else
                 {
                     m_activeDynamicLookCurve.keyframes.clear();
                     m_activeDynamicLookReceipt = nullptr;
+                }
+                if( !dynamicSamplingStartedAsync )
+                {
+                    clearLookAssistProgress();
+                    maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                 }
                 requestFrameRefresh( true, "look-assist-async-applied" );
             };
@@ -23751,6 +23765,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         safetyAction = LookAssistSafetyAction::RevertBaseline;   // nothing to re-measure with (post stats imply it; defensive)
     }
     bool retreatKept = false;
+    const int preRetreatExposure = preset.exposure;
     if( safetyAction == LookAssistSafetyAction::RetreatExposure )
     {
         // LOOK-ASSIST-GREEN-ARTIFACT-FALLBACK-AT-LIFTED-EXPOSURE-1: a green warning over a neutral that stays neutral, at an
@@ -23847,6 +23862,85 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         {
             return;
         }
+        // If all candidate frames failed only because AWB shifted white balance into a green/blue cast risk,
+        // try keeping the selected Look flavor at safe as-shot white balance before falling back to Baseline.
+        if( ( preset.temperatureDelta != 0 || preset.tintDelta != 0 )
+         && ( canAnalyzeProcessedColor || ( needsPostBalanceVerification && colorWidth > 0 && colorHeight > 0 ) ) )
+        {
+            preset.temperatureDelta = 0;
+            preset.tintDelta = 0;
+            preset.exposure = preRetreatExposure;
+            m_lastLookAssistAutoWhiteBalanceValid = false;
+            filmGrade = applyLookAssistFilmGrade( receipt, scene, flavor );
+            applyLookAssistValues();
+            const int baselineExp = receipt->lookAssistBaselineValid()
+                                  ? receipt->lookAssistBaselineExposure()
+                                  : 0;
+            const LookAssistRetreatOutcome wbRetreat = lookAssistRunSafetyRetreat(
+                preRetreatExposure,
+                baselineExp,
+                [&]( int exposure ) -> int
+                {
+                    preset.exposure = qBound( ui->horizontalSliderExposure->minimum(), exposure,
+                                              ui->horizontalSliderExposure->maximum() );
+                    applyLookAssistValues();
+                    return preset.exposure;
+                },
+                [&]() -> LookAssistRetreatMeasurement
+                {
+                    LookAssistRetreatMeasurement m;
+                    const bool hasBal = analyzePostAppliedLook();
+                    m.stats = postColorStats;
+                    const bool hasVis =
+                        lookAssistRetreatMeasurementHasVisibleCoverage( lastPostRendered, m.stats, minColorBalanceSamples );
+                    m.valid = hasBal || hasVis;
+                    m.visibleGreenAxis = postVisibleGreenAxisOf( m.valid, m.stats );
+                    if( hasBal )
+                    {
+                        m.warning = postColorCastWarningOf( m.valid, m.stats );
+                    }
+                    else if( hasVis )
+                    {
+                        m.warning = lookAssistColorCastWarning(
+                            m.valid, m.stats, m.visibleGreenAxis, temperature, 0.0,
+                            allowGreenCastEscalation, flavor );
+                    }
+                    else
+                    {
+                        m.warning = QStringLiteral("none");
+                    }
+                    return m;
+                },
+                ( scene == LookAssistScene::Night ) ? 0 : INT_MIN );
+            if( wbRetreat.action == LookAssistSafetyAction::Keep )
+            {
+                postColorStats = wbRetreat.shown.stats;
+                postColorStatsValid = wbRetreat.shown.valid && postColorStats.balanceSamples >= minColorBalanceSamples;
+                m_lastLookAssistExposure = wbRetreat.shownExposure;
+                m_lastLookAssistPostBalanceValid = postColorStatsValid;
+                m_lastLookAssistPostBalanceR = postColorStatsValid ? postColorStats.balanceR : 0.0;
+                m_lastLookAssistPostBalanceG = postColorStatsValid ? postColorStats.balanceG : 0.0;
+                m_lastLookAssistPostBalanceB = postColorStatsValid ? postColorStats.balanceB : 0.0;
+                m_lastLookAssistPostBalanceSamples = postColorStatsValid ? postColorStats.balanceSamples : 0;
+                m_lastLookAssistPostGreenArtifactRatio = postColorStatsValid ? postColorStats.greenArtifactRatio : 0.0;
+                m_lastLookAssistPostGreenArtifactMeanAxis = postColorStatsValid ? postColorStats.greenArtifactMeanAxis : 0.0;
+                m_lastLookAssistPostVisibleGreenAxis = wbRetreat.shown.visibleGreenAxis;
+                m_lastLookAssistColorCastWarning = wbRetreat.shown.warning;
+                m_lastLookAssistAutoWhiteBalanceValid = false;
+                m_lastLookAssistAutoWhiteBalanceDecision = QStringLiteral("retreated-to-as-shot-wb");
+                safetyAction = LookAssistSafetyAction::Keep;
+                retreatKept = true;
+            }
+            else
+            {
+                restoreLookAssistSafetyBaseline( receipt, safeChromaSmooth, safeChromaSmoothAuto );
+            }
+        }
+    }
+    if( safetyAction == LookAssistSafetyAction::RevertBaseline )
+    {
+        const int safeChromaSmooth = m_lastLookAssistChromaSmooth;
+        const bool safeChromaSmoothAuto = m_lastLookAssistChromaSmoothAutoApplied;
         logInteractionEvent(
             QStringLiteral("look_assist.apply.safety_fallback"),
             QStringLiteral("warning=%1 decision=%2 frame=%3 chroma_smooth=%4 chroma_auto=%5 green_ratio=%6 green_axis=%7 visible_green_axis=%8")
@@ -23900,10 +23994,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lookAssistSafetyFallbackReceipts.remove( receipt );
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
-    clearLookAssistProgress();
     receipt->setLookAssistGradeLanded( true );
     refreshActiveClipLookAssistThumbnail( receipt );
-    maybeResumeAutoPlayNextAfterLookAssist( receipt );
     m_lastLookAssistSyncGradeApplied = true;
     clearLookAssistPendingAfterPlay();
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
@@ -23912,6 +24004,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lastSliderExposureValue = ui->horizontalSliderExposure->value();
     m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
     m_lastSliderTintValue = ui->horizontalSliderTint->value();
+    bool dynamicSamplingStartedAsync = false;
     if( receipt->lookAssistEnabled() && receipt->lookAssistDynamic() )
     {
         LookAssistKeyframeCurve existingCurve;
@@ -23990,12 +24083,20 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         else
         {
             startDynamicLookAssistSamplingForReceipt( receipt, analysisFrame, m_lastLookAssistWbBounds );
+            dynamicSamplingStartedAsync = !export_receipt::isLookAssistDisabledByEnv()
+                                       && m_pMlvObject
+                                       && getMlvFrames( m_pMlvObject ) > 1;
         }
     }
     else
     {
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
+    }
+    if( !dynamicSamplingStartedAsync )
+    {
+        clearLookAssistProgress();
+        maybeResumeAutoPlayNextAfterLookAssist( receipt );
     }
     // grade= is appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical.
     // No '%' in it.
@@ -24799,36 +24900,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 }
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
+                m_preGradedThumbnailClips.insert( result.clipPtrKey );
                 if( targetReceipt->lookAssistGradeLanded() ) return;
-
-                ReceiptSettings g = result.gradedReceipt;
-                targetReceipt->setExposure( g.exposure() );
-                targetReceipt->setContrast( g.contrast() );
-                targetReceipt->setPivot( g.pivot() );
-                targetReceipt->setTemperature( g.temperature() );
-                targetReceipt->setTint( g.tint() );
-                targetReceipt->setVibrance( g.vibrance() );
-                targetReceipt->setShadows( g.shadows() );
-                targetReceipt->setHighlights( g.highlights() );
-                targetReceipt->setGradationCurve( g.gradationCurve() );
-                targetReceipt->setRawBlack( g.rawBlack() );
-                targetReceipt->setRawWhite( g.rawWhite() );
-                targetReceipt->setChromaSmooth( g.chromaSmooth() );
-                targetReceipt->setLookAssistFlavor( g.lookAssistFlavor() );
-                targetReceipt->setLookAssistBaselineValid( g.lookAssistBaselineValid() );
-                targetReceipt->setLookAssistBaselineExposure( g.lookAssistBaselineExposure() );
-                targetReceipt->setLookAssistBaselineContrast( g.lookAssistBaselineContrast() );
-                targetReceipt->setLookAssistBaselinePivot( g.lookAssistBaselinePivot() );
-                targetReceipt->setLookAssistBaselineTemperature( g.lookAssistBaselineTemperature() );
-                targetReceipt->setLookAssistBaselineTint( g.lookAssistBaselineTint() );
-                targetReceipt->setLookAssistBaselineVibrance( g.lookAssistBaselineVibrance() );
-                targetReceipt->setLookAssistBaselineShadows( g.lookAssistBaselineShadows() );
-                targetReceipt->setLookAssistBaselineHighlights( g.lookAssistBaselineHighlights() );
-                targetReceipt->setLookAssistBaselineGradationCurve( g.lookAssistBaselineGradationCurve() );
-                targetReceipt->setLookAssistBaselineRawBlack( g.lookAssistBaselineRawBlack() );
-                targetReceipt->setLookAssistBaselineRawWhite( g.lookAssistBaselineRawWhite() );
-                targetReceipt->setLookAssistBaselineChromaSmooth( g.lookAssistBaselineChromaSmooth() );
-                targetReceipt->setLookAssistGradeLanded( true );
 
                 const double hStretch = ( targetRow == SESSION_ACTIVE_CLIP_ROW && m_fileLoaded )
                                           ? getHorizontalStretchFactor( true ) : 1.0;
@@ -25842,7 +25915,6 @@ void MainWindow::invalidateDisplayPreviewCache( void )
 void MainWindow::invalidateGpuPreviewProcessingConfigCache( void )
 {
     m_gpuPreviewProcessingConfigCacheValid = false;
-    m_dynamicGpuConfigCache.clear();
     ++m_gpuPreviewProcessingConfigCacheGeneration;
     if( m_gpuPreviewProcessingConfigCacheGeneration == 0 )
     {
@@ -25854,6 +25926,55 @@ void MainWindow::invalidateGpuPreviewProcessingConfigCache( void )
             m_gpuPreviewProcessingConfigCacheGeneration );
     }
 }
+
+namespace
+{
+inline int quantizeSignedStep( int val, int step )
+{
+    if( step <= 1 ) return val;
+    const int half = step / 2;
+    return ( val >= 0 ? ( val + half ) / step : ( val - half ) / step ) * step;
+}
+
+inline void quantizePlaybackDynamicOverride( int &exp, int &temp, int &tint )
+{
+    exp = quantizeSignedStep( exp, 5 );
+    temp = quantizeSignedStep( temp, 25 );
+    tint = quantizeSignedStep( tint, 2 );
+}
+
+inline uint64_t computeDynamicBaseConfigDigest(
+    const GpuPreviewProcessingConfig &baseCfg,
+    const processingObject_t *proc,
+    uint64_t fallbackGeneration )
+{
+    if( !baseCfg.enabled )
+    {
+        return ( 1ULL << 63 ) | ( fallbackGeneration & ~( 1ULL << 63 ) );
+    }
+    uint64_t h = 14695981039346656037ULL;
+    auto mix64 = [&h]( uint64_t v )
+    {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix64( reinterpret_cast<uintptr_t>( proc ) );
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupLevels] );
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupContrastCurve] );
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupShCurve] );
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupCreative] );
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupHueVs] );
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupLut3d] );
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupOtherUniforms] );
+    mix64( static_cast<uint64_t>( baseCfg.applyGradient ? 1 : 0 ) );
+    mix64( static_cast<uint64_t>( baseCfg.applyVignette ? ( 1 + ( baseCfg.vignetteStrength << 1 ) ) : 0 ) );
+    mix64( static_cast<uint64_t>( baseCfg.applyChroma ? ( 1 + ( baseCfg.chromaBlurRadius << 1 ) ) : 0 ) );
+    mix64( static_cast<uint64_t>( baseCfg.applySharpen ? 1 : 0 ) );
+    mix64( static_cast<uint64_t>( baseCfg.applyMedian ? ( 1 + ( baseCfg.medianWindow << 1 ) + ( baseCfg.medianStrength << 8 ) ) : 0 ) );
+    h &= ~( 1ULL << 63 );
+    return h != 0 ? h : 1ULL;
+}
+} // namespace
 
 void MainWindow::refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *receipt )
 {
@@ -25889,12 +26010,19 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
      && m_activeDynamicLookCurve.isDynamic() )
     {
         const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( frameIndex );
+        int effExp = kf.exposure;
+        int effTemp = kf.temperature;
+        int effTint = kf.tint;
+        if( ui->actionPlay && ui->actionPlay->isChecked() )
+        {
+            quantizePlaybackDynamicOverride( effExp, effTemp, effTint );
+        }
         ov.active = true;
-        ov.exposure = kf.exposure;
-        ov.temperature = kf.temperature;
-        ov.tint = kf.tint;
+        ov.exposure = effExp;
+        ov.temperature = effTemp;
+        ov.tint = effTint;
         if( const DynamicGpuConfigCacheEntry *entry =
-                dynamicOverrideCacheEntry( kf.exposure, kf.temperature, kf.tint ) )
+                dynamicOverrideCacheEntry( effExp, effTemp, effTint ) )
         {
             ov.processingClone = entry->processingClone;
         }
@@ -25944,7 +26072,18 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
 const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry(
     int exposure, int temperature, int tint )
 {
-    const uint64_t baseGen = m_gpuPreviewProcessingConfigCacheGeneration;
+    if( !m_pProcessingObject )
+    {
+        return nullptr;
+    }
+    const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+    const uint64_t baseGen = computeDynamicBaseConfigDigest(
+        baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
+    if( !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen )
+    {
+        m_dynamicGpuConfigCache.clear();
+        m_dynamicGpuConfigCachePrewarmedDigest = 0;
+    }
     for( DynamicGpuConfigCacheEntry &entry : m_dynamicGpuConfigCache )
     {
         if( entry.baseConfigGen == baseGen
@@ -25955,11 +26094,6 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
             entry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
             return &entry;
         }
-    }
-
-    if( !m_pProcessingObject )
-    {
-        return nullptr;
     }
 
     processingObject_t *rawClone = processingCloneForRenderOverride( m_pProcessingObject );
@@ -26012,6 +26146,56 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
         return entry->config;
     }
     return gpuPreviewProcessingConfigForCurrentSettings( reason );
+}
+
+void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
+{
+    if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
+        return;
+    if( m_activeDynamicLookReceipt != ACTIVE_RECEIPT
+     || !ACTIVE_RECEIPT->lookAssistEnabled()
+     || !ACTIVE_RECEIPT->lookAssistDynamic()
+     || !m_activeDynamicLookCurve.isDynamic() )
+    {
+        return;
+    }
+    const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+    const uint64_t baseGen = computeDynamicBaseConfigDigest(
+        baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
+    uint64_t curveAndBaseDigest = baseGen ^ ( static_cast<uint64_t>( m_activeDynamicLookCurve.keyframes.size() ) * 0x9E3779B97F4A7C15ULL );
+    for( const lookassist::LookAssistKeyframe &kf : m_activeDynamicLookCurve.keyframes )
+    {
+        curveAndBaseDigest ^= static_cast<uint64_t>( static_cast<uint32_t>( kf.frameIndex ) )
+                            ^ ( static_cast<uint64_t>( static_cast<uint32_t>( kf.exposure + 4096 ) ) << 16 )
+                            ^ ( static_cast<uint64_t>( static_cast<uint32_t>( kf.temperature ) ) << 30 )
+                            ^ ( static_cast<uint64_t>( static_cast<uint32_t>( kf.tint + 512 ) ) << 46 );
+        curveAndBaseDigest *= 1099511628211ULL;
+    }
+    if( curveAndBaseDigest != 0 && m_dynamicGpuConfigCachePrewarmedDigest == curveAndBaseDigest && !m_dynamicGpuConfigCache.empty() )
+    {
+        return;
+    }
+
+    const int totalF = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+    if( totalF <= 0 ) return;
+    QSet<quint64> seenTuples;
+    const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
+    for( int f = 0; f < totalF && seenTuples.size() < static_cast<int>( maxPrewarm ); ++f )
+    {
+        const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( f );
+        int qExp = kf.exposure;
+        int qTemp = kf.temperature;
+        int qTint = kf.tint;
+        quantizePlaybackDynamicOverride( qExp, qTemp, qTint );
+        const quint64 tupleKey =
+            ( static_cast<quint64>( static_cast<uint32_t>( qExp + 32768 ) & 0xFFFFu ) << 32 )
+            | ( static_cast<quint64>( static_cast<uint32_t>( qTemp ) & 0xFFFFu ) << 16 )
+            | static_cast<quint64>( static_cast<uint32_t>( qTint + 32768 ) & 0xFFFFu );
+        if( seenTuples.contains( tupleKey ) ) continue;
+        seenTuples.insert( tupleKey );
+        dynamicOverrideCacheEntry( qExp, qTemp, qTint );
+    }
+    m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
 }
 
 void MainWindow::startDynamicLookAssistSamplingForReceipt(
@@ -26075,22 +26259,45 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     m_dynamicPendingTrimLaunchExp = launchExp;
     m_dynamicPendingTrimLaunchTemp = launchTemp;
     m_dynamicPendingTrimLaunchTint = launchTint;
+    updateLookAssistProgress( 70, tr( "Keyframing Look..." ) );
 
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
         [this, launchExp, launchTemp, launchTint]( const DynamicLookAssistSampler::Result &result )
         {
-            if( result.cancelled || !result.success ) return;
+            const auto resumeIfWaiting = [this]( const void *identity )
+            {
+                clearLookAssistProgress();
+                maybeResumeAutoPlayNextAfterLookAssist( static_cast<const ReceiptSettings *>( identity ) );
+            };
+            if( result.cancelled || !result.success )
+            {
+                if( result.generation == m_dynamicLookAssistSampler.generation() )
+                {
+                    resumeIfWaiting( result.receiptIdentity );
+                }
+                return;
+            }
             if( result.generation != m_dynamicLookAssistSampler.generation() ) return;
             if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
+            {
+                resumeIfWaiting( result.receiptIdentity );
                 return;
+            }
             if( ACTIVE_RECEIPT != result.receiptIdentity ) return;
-            if( !ACTIVE_RECEIPT->lookAssistEnabled() || !ACTIVE_RECEIPT->lookAssistDynamic() ) return;
-            if( !receiptOwnedByLoadedClip( "look-assist-dynamic-apply" ) ) return;
+            if( !ACTIVE_RECEIPT->lookAssistEnabled() || !ACTIVE_RECEIPT->lookAssistDynamic() )
+            {
+                resumeIfWaiting( result.receiptIdentity );
+                return;
+            }
+            if( !receiptOwnedByLoadedClip( "look-assist-dynamic-apply" ) )
+            {
+                resumeIfWaiting( result.receiptIdentity );
+                return;
+            }
 
             clearDynamicPendingTrim();
-            clearLookAssistProgress();
             lookassist::LookAssistKeyframeCurve landedCurve = result.curve;
             // Preserve any manual exposure / WB trims made by the user while sampling was in flight.
             const int dExp = ui->horizontalSliderExposure->value() - launchExp;
@@ -26104,7 +26311,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             ACTIVE_RECEIPT->setLookAssistKeyframes( landedCurve.serialize() );
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
+            m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
+            if( landedCurve.isDynamic() && m_pMlvObject )
+            {
+                prewarmDynamicGpuConfigCacheForActiveCurve();
+            }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
                 QStringLiteral("keyframes=%1 dynamic=%2 trim_exp=%3 trim_temp=%4 trim_tint=%5")
@@ -26113,16 +26325,17 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( dExp )
                     .arg( dTemp )
                     .arg( dTint ) );
+            clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
+            maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
         },
         [this]( int completed, int total )
         {
             if( total <= 0 || !m_fileLoaded || !ACTIVE_RECEIPT || !ACTIVE_RECEIPT->lookAssistDynamic() ) return;
-            if( m_autoPlayNextWaitingForLookAssist ) return;
-            const int pct = qBound( 0, ( completed * 100 ) / total, 100 );
+            const int pct = qBound( 70, 70 + ( completed * 30 ) / total, 100 );
             updateLookAssistProgress(
                 pct,
-                tr( "Keyframing Look: %1/%2" ).arg( completed ).arg( total ) );
+                tr( "Keyframing Look (%1/%2)..." ).arg( completed ).arg( total ) );
         } );
 }
 
@@ -31205,7 +31418,10 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
             clearLookAssistProgress();
             return;
         }
+        const bool prevRetryFlag = m_lookAssistFallbackRetryInProgress;
+        m_lookAssistFallbackRetryInProgress = true;
         applyLookAssistFromFrameReady( receipt, bestFrame );
+        m_lookAssistFallbackRetryInProgress = prevRetryFlag;
         if( m_lastLookAssistFrameReadyAborted )
         {
             clearLookAssistProgress();
@@ -31216,14 +31432,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
         setReceipt( receipt );
         requestFrameRefresh( true, "look-assist-fallback-retry" );
     };
-    if( !ui->actionPlay->isChecked() )
-    {
-        runFallbackRetry();
-    }
-    else
-    {
-        QTimer::singleShot( 0, this, runFallbackRetry );
-    }
+    runFallbackRetry();
     return true;
 }
 
@@ -31346,6 +31555,220 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
     }
 }
 
+void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
+{
+    const QString smokeDir = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_DIR" ).trimmed();
+    if( smokeDir.isEmpty() ) return;
+    const int targetClips = qBound( 1, qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_CLIPS" ) > 0
+                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_CLIPS" ) : 9, 50 );
+    const int importLimit = qBound( targetClips, qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_IMPORT_LIMIT" ) > 0
+                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_IMPORT_LIMIT" ) : 14, 100 );
+    const int playSec = qBound( 3, qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_PLAY_SEC" ) > 0
+                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_PLAY_SEC" ) : 8, 60 );
+    const QString flavor = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_FLAVOR", QStringLiteral( "cinematic" ) ).trimmed();
+
+    QTimer::singleShot( 1000, this, [this, smokeDir, targetClips, importLimit, playSec, flavor]()
+    {
+        QDir dir( smokeDir );
+        const QFileInfoList infos = dir.entryInfoList( QStringList() << QStringLiteral( "*.MLV" ) << QStringLiteral( "*.mlv" ),
+                                                       QDir::Files, QDir::Name );
+        if( infos.isEmpty() )
+        {
+            qInfo().noquote() << QStringLiteral( "auto_session_smoke.error reason=no_clips dir=%1" ).arg( smokeDir );
+            qApp->exit( 2 );
+            return;
+        }
+        setDefaultLookAssistFlavor( flavor );
+        QStringList paths;
+        for( int i = 0; i < infos.size() && i < importLimit; ++i )
+        {
+            paths.append( infos.at( i ).absoluteFilePath() );
+        }
+        qInfo().noquote() << QStringLiteral( "auto_session_smoke.begin dir=%1 imported=%2 target_clips=%3 play_sec=%4 flavor=%5" )
+                                 .arg( smokeDir ).arg( paths.size() ).arg( targetClips ).arg( playSec ).arg( flavor );
+        openMlvSet( paths );
+        if( SESSION_CLIP_COUNT <= 0 )
+        {
+            qInfo().noquote() << QStringLiteral( "auto_session_smoke.error reason=import_empty" );
+            qApp->exit( 3 );
+            return;
+        }
+        if( ui->actionAutoPlayNext && !ui->actionAutoPlayNext->isChecked() )
+        {
+            ui->actionAutoPlayNext->setChecked( true );
+            on_actionAutoPlayNext_triggered( true );
+        }
+        if( !isFullScreen() && ui->actionFullscreen )
+        {
+            ui->actionFullscreen->trigger();
+        }
+        this->raise();
+        this->activateWindow();
+        if( SESSION_ACTIVE_CLIP_ROW != 0 && m_pProxyModel && m_pModel )
+        {
+            const QModelIndex firstIdx = m_pProxyModel->mapFromSource( m_pModel->index( 0, 0, QModelIndex() ) );
+            if( firstIdx.isValid() )
+            {
+                on_listViewSession_activated( firstIdx );
+            }
+        }
+
+        struct SmokeState
+        {
+            int observedClipRow = -1;
+            int completedClips = 0;
+            int fallbackCount = 0;
+            qint64 totalDropped = 0;
+            bool clipPlayStarted = false;
+            bool toggledWindowedMidClip = false;
+            bool restoredFullscreenMidClip = false;
+            bool seekedNearEnd = false;
+            QElapsedTimer clipPlayTimer;
+            QElapsedTimer globalTimer;
+        };
+        auto st = std::make_shared<SmokeState>();
+        st->globalTimer.start();
+
+        QTimer *poll = new QTimer( this );
+        poll->setInterval( 500 );
+        connect( poll, &QTimer::timeout, this, [this, poll, st, targetClips, playSec]()
+        {
+            if( st->globalTimer.elapsed() > 600000 )
+            {
+                qInfo().noquote() << QStringLiteral( "auto_session_smoke.timeout completed=%1" ).arg( st->completedClips );
+                poll->stop();
+                qApp->exit( 4 );
+                return;
+            }
+            if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
+                return;
+
+            const int row = SESSION_ACTIVE_CLIP_ROW;
+            if( row != st->observedClipRow )
+            {
+                st->observedClipRow = row;
+                st->clipPlayStarted = false;
+                st->toggledWindowedMidClip = false;
+                st->restoredFullscreenMidClip = false;
+                st->seekedNearEnd = false;
+            }
+
+            if( !st->clipPlayStarted )
+            {
+                const bool lookBusy = m_autoPlayNextWaitingForLookAssist
+                                   || m_lookAssistFallbackRetryInProgress
+                                   || m_dynamicLookAssistSampler.isSamplingInFlight()
+                                   || ( m_lookAssistProgressBar && m_lookAssistProgressBar->isVisible() )
+                                   || ( ACTIVE_RECEIPT->lookAssistEnabled() && !ACTIVE_RECEIPT->lookAssistGradeLanded() );
+                if( lookBusy ) return;
+                if( ui->actionPlay && !ui->actionPlay->isChecked() )
+                {
+                    ui->actionPlay->trigger();
+                }
+                if( ui->actionPlay && ui->actionPlay->isChecked() )
+                {
+                    st->clipPlayStarted = true;
+                    st->clipPlayTimer.restart();
+                }
+                return;
+            }
+
+            const qint64 playElapsedMs = st->clipPlayTimer.elapsed();
+            const bool shouldTestWindowToggle = ( row == 2 || row == 5 );
+            if( shouldTestWindowToggle && !st->toggledWindowedMidClip && playElapsedMs >= ( playSec * 350 ) )
+            {
+                st->toggledWindowedMidClip = true;
+                if( isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
+            }
+            if( shouldTestWindowToggle && st->toggledWindowedMidClip && !st->restoredFullscreenMidClip && playElapsedMs >= ( playSec * 700 ) )
+            {
+                st->restoredFullscreenMidClip = true;
+                if( !isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
+            }
+
+            if( !st->seekedNearEnd && playElapsedMs >= ( playSec * 1000 ) )
+            {
+                st->seekedNearEnd = true;
+                int landedClips = 0;
+                int gradedThumbs = 0;
+                for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
+                {
+                    ClipInformation *ci = GET_CLIP( i );
+                    if( !ci || !ci->getReceipt() ) continue;
+                    const bool landed = ci->getReceipt()->lookAssistGradeLanded();
+                    if( landed ) ++landedClips;
+                    if( landed || m_preGradedThumbnailClips.contains( reinterpret_cast<quintptr>( ci ) ) )
+                        ++gradedThumbs;
+                }
+                const QString clipName = ACTIVE_CLIP ? ACTIVE_CLIP->getName() : QString::number( row );
+                const QString lookText = m_pLookLabelStatus ? m_pLookLabelStatus->text() : QString();
+                const bool isFallback = m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT )
+                                     || lookText.contains( QStringLiteral( "Baseline" ), Qt::CaseInsensitive );
+                if( isFallback ) ++st->fallbackCount;
+                st->totalDropped += m_dropFrameRun.dropped;
+
+                qInfo().noquote()
+                    << QStringLiteral( "auto_session_smoke.clip_report row=%1 clip=%2 look=\"%3\" fallback=%4 keyframes=%5 dropped=%6 fps=%7 fullscreen=%8 landed_session_clips=%9/%10 graded_thumbnails=%11/%10" )
+                           .arg( row )
+                           .arg( clipName )
+                           .arg( lookText )
+                           .arg( isFallback ? 1 : 0 )
+                           .arg( static_cast<int>( m_activeDynamicLookCurve.keyframes.size() ) )
+                           .arg( m_dropFrameRun.dropped )
+                           .arg( m_playbackInfoFpsShown, 0, 'f', 2 )
+                           .arg( isFullScreen() ? 1 : 0 )
+                           .arg( landedClips )
+                           .arg( SESSION_CLIP_COUNT )
+                           .arg( gradedThumbs );
+
+                ++st->completedClips;
+                if( st->completedClips >= targetClips || ( row + 1 ) >= SESSION_CLIP_COUNT )
+                {
+                    qInfo().noquote()
+                        << QStringLiteral( "auto_session_smoke.summary clips_tested=%1 fallbacks=%2 total_dropped=%3 landed_session_clips=%4/%5 graded_thumbnails=%6/%5" )
+                               .arg( st->completedClips )
+                               .arg( st->fallbackCount )
+                               .arg( st->totalDropped )
+                               .arg( landedClips )
+                               .arg( SESSION_CLIP_COUNT )
+                               .arg( gradedThumbs );
+                    poll->stop();
+                    if( ui->actionPlay && ui->actionPlay->isChecked() ) ui->actionPlay->trigger();
+                    QTimer::singleShot( 500, this, []() { qApp->exit( 0 ); } );
+                    return;
+                }
+
+                // Jump to 10 frames before CutOut while still playing so the real end-of-clip Auto Play Next transition runs.
+                const int nearEnd = qMax( ui->horizontalSliderPosition->value(), ui->spinBoxCutOut->value() - 10 );
+                ui->horizontalSliderPosition->setValue( nearEnd );
+            }
+        } );
+        poll->start();
+    } );
+}
+
+void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, int attemptsLeft )
+{
+    QTimer::singleShot( 15000, this, [this, pendingReceipt, attemptsLeft]()
+    {
+        if( !m_autoPlayNextWaitingForLookAssist || m_autoPlayNextPendingReceipt != pendingReceipt )
+            return;
+        const bool lookAssistStillBusy =
+            m_lookAssistFallbackRetryInProgress
+            || m_dynamicLookAssistSampler.isSamplingInFlight()
+            || ( m_lookAssistProgressBar && m_lookAssistProgressBar->isVisible() )
+            || ( m_autoPlayNextFullscreenOverlay && m_autoPlayNextFullscreenOverlay->isVisible()
+                 && ACTIVE_RECEIPT == pendingReceipt
+                 && !pendingReceipt->lookAssistGradeLanded() );
+        if( lookAssistStillBusy && attemptsLeft > 1 )
+        {
+            scheduleAutoPlayNextSafetyTimeout( pendingReceipt, attemptsLeft - 1 );
+            return;
+        }
+        maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
+    } );
+}
+
 void MainWindow::scheduleAutoPlayNextClip( void )
 {
     QTimer::singleShot( 0, this, [this]()
@@ -31366,15 +31789,9 @@ void MainWindow::scheduleAutoPlayNextClip( void )
             }
             else if( statusBar() )
             {
-                statusBar()->showMessage( msg, 10000 );
+                statusBar()->showMessage( msg, 0 );
             }
-            QTimer::singleShot( 8000, this, [this, pendingReceipt]()
-            {
-                if( m_autoPlayNextWaitingForLookAssist && m_autoPlayNextPendingReceipt == pendingReceipt )
-                {
-                    maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
-                }
-            } );
+            scheduleAutoPlayNextSafetyTimeout( pendingReceipt, 4 );
             return;
         }
         if( ui->actionPlay && !ui->actionPlay->isChecked() )
@@ -39248,6 +39665,10 @@ bool MainWindow::primePlaybackCacheOnPlayStart( void )
 void MainWindow::on_actionPlay_toggled(bool checked)
 {
     m_sessionThumbnailLookAssistWorker.setPaused( checked );
+    if( checked && !m_dynamicLookAssistSampler.isSamplingInFlight() )
+    {
+        clearLookAssistProgress();
+    }
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the stop's sync-session fence is the FIRST thing the
     // toggle does (no GUI work between Play turning off and it); a handover already past its check opens a fenced gate (silent)
     if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
