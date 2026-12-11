@@ -1129,9 +1129,9 @@ void applyPreviewProcessingPixel(const GpuPreviewProcessingConfig & config,
         const float fA = (dim - 1) / 65536.0f / (config.lutDomainMax[0] - config.lutDomainMin[0]);
         const float fB = (dim - 1) / 65536.0f / (config.lutDomainMax[1] - config.lutDomainMin[1]);
         const float fC = (dim - 1) / 65536.0f / (config.lutDomainMax[2] - config.lutDomainMin[2]);
-        const float red   = outputPixel[0] * fA - config.lutDomainMin[0];
-        const float green = outputPixel[1] * fB - config.lutDomainMin[1];
-        const float blue  = outputPixel[2] * fC - config.lutDomainMin[2];
+        const float red   = (outputPixel[0] / 65536.0f - config.lutDomainMin[0]) * (dim - 1) / (config.lutDomainMax[0] - config.lutDomainMin[0]);
+        const float green = (outputPixel[1] / 65536.0f - config.lutDomainMin[1]) * (dim - 1) / (config.lutDomainMax[1] - config.lutDomainMin[1]);
+        const float blue  = (outputPixel[2] / 65536.0f - config.lutDomainMin[2]) * (dim - 1) / (config.lutDomainMax[2] - config.lutDomainMin[2]);
         int r0 = red   < 0.0f ? 0 : static_cast<int>(red);
         int g0 = green < 0.0f ? 0 : static_cast<int>(green);
         int b0 = blue  < 0.0f ? 0 : static_cast<int>(blue);
