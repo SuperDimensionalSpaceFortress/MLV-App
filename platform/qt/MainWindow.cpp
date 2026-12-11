@@ -20841,8 +20841,10 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
     {
         key.dynamicEnabled = receipt->lookAssistDynamic();
         key.rawLevelsSource = receipt->rawLevelsSource();
-        key.rawBlack = receipt->rawBlack();
-        key.rawWhite = receipt->rawWhite();
+        const rawlevels::LevelsOwnership keyOwned = rawlevels::levelsOwnership( receipt );
+        lookassist::resolveAnalysisCacheKeyRawLevels(
+            keyOwned.black, keyOwned.white, receipt->rawBlack(), receipt->rawWhite(),
+            &key.rawBlack, &key.rawWhite );
         key.baselineValid = receipt->lookAssistBaselineValid();
         key.baselineExposure = receipt->lookAssistBaselineExposure();
         key.baselineContrast = receipt->lookAssistBaselineContrast();
@@ -20920,9 +20922,26 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
         receipt->setVibrance( cached.vibrance );
         receipt->setShadows( cached.shadows );
         receipt->setHighlights( cached.highlights );
-        if( !owned.black ) receipt->setRawBlack( cached.rawBlack );
-        if( !owned.white ) receipt->setRawWhite( cached.rawWhite );
-        if( !owned.black && !owned.white ) receipt->setRawLevelsSource( cached.rawLevelsSource );
+        int nextRawBlack = receipt->rawBlack();
+        int nextRawWhite = receipt->rawWhite();
+        int nextRawSource = receipt->rawLevelsSource();
+        int sliderRawBlack = -1;
+        int sliderRawWhite = -1;
+        lookassist::applyCachedRawLevels(
+            cached,
+            owned.black,
+            owned.white,
+            receipt->rawBlack(),
+            receipt->rawWhite(),
+            receipt->rawLevelsSource(),
+            &nextRawBlack,
+            &nextRawWhite,
+            &nextRawSource,
+            &sliderRawBlack,
+            &sliderRawWhite );
+        if( !owned.black ) receipt->setRawBlack( nextRawBlack );
+        if( !owned.white ) receipt->setRawWhite( nextRawWhite );
+        if( !owned.black && !owned.white ) receipt->setRawLevelsSource( nextRawSource );
         receipt->setChromaSmooth( qBound( 0, cached.chromaSmooth, 3 ) );
         receipt->setGradationCurve( cached.gradationCurve );
 
@@ -20934,8 +20953,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
         ui->horizontalSliderVibrance->setValue( cached.vibrance );
         ui->horizontalSliderShadows->setValue( cached.shadows );
         ui->horizontalSliderHighlights->setValue( cached.highlights );
-        setRawLevelSliders( !owned.black ? cached.rawBlack : -1,
-                            !owned.white ? cached.rawWhite : -1 );
+        setRawLevelSliders( sliderRawBlack, sliderRawWhite );
         setToolButtonChromaSmooth( cached.chromaSmooth );
         toolButtonChromaSmoothChanged();
         if( ui->labelCurves )

@@ -95,6 +95,38 @@ struct LookAssistAnalysisCacheEntry
     QString autoWhiteBalanceDecision;
 };
 
+/*! Resolves key RAW levels so auto-owned levels key on 0 (matching baseline round-trip) while user-owned levels key on their exact values. */
+inline void resolveAnalysisCacheKeyRawLevels( bool userOwnsBlack,
+                                              bool userOwnsWhite,
+                                              int rawBlack,
+                                              int rawWhite,
+                                              int *outKeyBlack,
+                                              int *outKeyWhite )
+{
+    if( outKeyBlack ) *outKeyBlack = userOwnsBlack ? rawBlack : 0;
+    if( outKeyWhite ) *outKeyWhite = userOwnsWhite ? rawWhite : 0;
+}
+
+/*! Applies cached RAW levels only to channels the user does not own, leaving user-owned levels untouched. */
+inline void applyCachedRawLevels( const LookAssistAnalysisCacheEntry &cached,
+                                  bool userOwnsBlack,
+                                  bool userOwnsWhite,
+                                  int currentBlack,
+                                  int currentWhite,
+                                  int currentSource,
+                                  int *outBlack,
+                                  int *outWhite,
+                                  int *outSource,
+                                  int *outSliderBlack,
+                                  int *outSliderWhite )
+{
+    if( outBlack ) *outBlack = !userOwnsBlack ? cached.rawBlack : currentBlack;
+    if( outWhite ) *outWhite = !userOwnsWhite ? cached.rawWhite : currentWhite;
+    if( outSource ) *outSource = ( !userOwnsBlack && !userOwnsWhite ) ? cached.rawLevelsSource : currentSource;
+    if( outSliderBlack ) *outSliderBlack = !userOwnsBlack ? cached.rawBlack : -1;
+    if( outSliderWhite ) *outSliderWhite = !userOwnsWhite ? cached.rawWhite : -1;
+}
+
 class LookAssistAnalysisCache
 {
 public:

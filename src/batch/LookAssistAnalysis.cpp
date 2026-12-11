@@ -4278,7 +4278,7 @@ static const LookAssistFlavorDeltas kVision50dFlavorDeltas[] =
     //  exposure contrast pivot shadows highlights vibrance (+ kVision50dVibranceDelta = +12)
     {      0,      56,     -7,    30,      18,       36 },   // Night            (total vib +48: open shadows + moderated vibrance)
     {      0,      32,     -5,    24,      20,       22 },   // ArtificialLights (total vib +34: open indoor shadows, crisp highlights)
-    {      0,      56,     -5,     8,      24,       22 },   // Shade            (total vib +34: open shaded shadows, crisp highlights)
+    {      0,      56,     -5,     8,      24,       22 },   // Shade            (total vib +34: crisp contrast & highlights, moderate shadow lift)
     {      0,      30,     -5,    16,      18,       31 },   // BrightSun        (total vib +43: vivid sunny daylight preserved)
 };
 

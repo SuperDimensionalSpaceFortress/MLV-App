@@ -10072,13 +10072,18 @@ TEST(LookAssistScene, AnalysisCachePreservesUserRawLevelsAfterRepeatedEditsAndCl
         k.flavorId = static_cast<int>( LookAssistFlavor::Classic );
         k.dynamicEnabled = r->lookAssistDynamic();
         k.rawLevelsSource = r->rawLevelsSource();
-        k.rawBlack = r->rawBlack();
-        k.rawWhite = r->rawWhite();
+        const rawlevels::LevelsOwnership kOwned = rawlevels::levelsOwnership( r );
+        resolveAnalysisCacheKeyRawLevels(
+            kOwned.black, kOwned.white, r->rawBlack(), r->rawWhite(),
+            &k.rawBlack, &k.rawWhite );
         k.baselineValid = true;
         return k;
     };
 
     // 1. Look Assist lands and stores a cache entry with Look Assist's levels.
+    // Adversarial G12 case: at store time, receipt holds Look Assist's auto-written white (16000),
+    // while switching away and back restores baseline white (15000). Auto-owned levels key on 0
+    // via resolveAnalysisCacheKeyRawLevels so the unchanged auto-level clip still hits.
     LookAssistAnalysisCacheEntry entry;
     entry.key = makeKeyFor( &receipt, 0 );
     entry.exposure = 100;
@@ -10087,6 +10092,18 @@ TEST(LookAssistScene, AnalysisCachePreservesUserRawLevelsAfterRepeatedEditsAndCl
     entry.rawLevelsSource = rawlevels::SourceLegacy;
     cache.insert( entry );
     ASSERT_EQ( 1, cache.size() );
+
+    receipt.setRawWhite( 15000 );
+    LookAssistAnalysisCacheEntry autoHit;
+    ASSERT_TRUE( cache.lookup( makeKeyFor( &receipt, 0 ), &autoHit ) );
+    int autoBlack = -1, autoWhite = -1, autoSource = -1, sliderB = -1, sliderW = -1;
+    const rawlevels::LevelsOwnership autoOwned = rawlevels::levelsOwnership( &receipt );
+    applyCachedRawLevels( autoHit, autoOwned.black, autoOwned.white,
+                          receipt.rawBlack(), receipt.rawWhite(), receipt.rawLevelsSource(),
+                          &autoBlack, &autoWhite, &autoSource, &sliderB, &sliderW );
+    ASSERT_EQ( 20480, autoBlack );
+    ASSERT_EQ( 16000, autoWhite );
+    ASSERT_EQ( static_cast<int>( rawlevels::SourceLegacy ), autoSource );
 
     // 2. User edits RAW levels once after landing -> receipt cache invalidated, source becomes SourceUser.
     receipt.setRawBlack( 19000 );
@@ -10114,16 +10131,23 @@ TEST(LookAssistScene, AnalysisCachePreservesUserRawLevelsAfterRepeatedEditsAndCl
     cache.invalidateReceipt( &receipt );
     ASSERT_EQ( 0, cache.size() );
 
-    // 3. Simulate switching clips and back: re-running or hitting cache must preserve the later user levels.
+    // 3. Drive production applyCachedRawLevels with user-owned levels: must preserve 21000/15500.
     const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( &receipt );
     ASSERT_TRUE( owned.black );
     ASSERT_TRUE( owned.white );
-    if( !owned.black ) receipt.setRawBlack( entry.rawBlack );
-    if( !owned.white ) receipt.setRawWhite( entry.rawWhite );
-    if( !owned.black && !owned.white ) receipt.setRawLevelsSource( entry.rawLevelsSource );
-    ASSERT_EQ( 21000, receipt.rawBlack() );
-    ASSERT_EQ( 15500, receipt.rawWhite() );
-    ASSERT_EQ( static_cast<int>( rawlevels::SourceUser ), receipt.rawLevelsSource() );
+    int nextBlack = receipt.rawBlack();
+    int nextWhite = receipt.rawWhite();
+    int nextSource = receipt.rawLevelsSource();
+    int nextSliderBlack = -1;
+    int nextSliderWhite = -1;
+    applyCachedRawLevels( entry, owned.black, owned.white,
+                          receipt.rawBlack(), receipt.rawWhite(), receipt.rawLevelsSource(),
+                          &nextBlack, &nextWhite, &nextSource, &nextSliderBlack, &nextSliderWhite );
+    ASSERT_EQ( 21000, nextBlack );
+    ASSERT_EQ( 15500, nextWhite );
+    ASSERT_EQ( static_cast<int>( rawlevels::SourceUser ), nextSource );
+    ASSERT_EQ( -1, nextSliderBlack );
+    ASSERT_EQ( -1, nextSliderWhite );
 
     // Pin MainWindow.cpp wiring for G3.
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
@@ -10141,17 +10165,17 @@ TEST(LookAssistScene, AnalysisCachePreservesUserRawLevelsAfterRepeatedEditsAndCl
     const int keyEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::storeLookAssistAnalysisCache("), keyStart );
     ASSERT_TRUE( keyStart > 0 && keyEnd > keyStart );
     const QString keyBody = window.mid( keyStart, keyEnd - keyStart );
-    ASSERT_TRUE( keyBody.contains( QStringLiteral("key.rawBlack = receipt->rawBlack();") ) );
-    ASSERT_TRUE( keyBody.contains( QStringLiteral("key.rawWhite = receipt->rawWhite();") ) );
+    ASSERT_TRUE( keyBody.contains( QStringLiteral("resolveAnalysisCacheKeyRawLevels(") ) );
 
     const int applyStart = window.indexOf( QStringLiteral("bool MainWindow::tryApplyCachedLookAssist(") );
     const int applyEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::applyLookAssistFromFrameReady("), applyStart );
     ASSERT_TRUE( applyStart > 0 && applyEnd > applyStart );
     const QString applyBody = window.mid( applyStart, applyEnd - applyStart );
     ASSERT_TRUE( applyBody.contains( QStringLiteral("rawlevels::levelsOwnership( receipt )") ) );
-    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.black ) receipt->setRawBlack( cached.rawBlack );") ) );
-    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.white ) receipt->setRawWhite( cached.rawWhite );") ) );
-    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.black && !owned.white ) receipt->setRawLevelsSource( cached.rawLevelsSource );") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("lookassist::applyCachedRawLevels(") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.black ) receipt->setRawBlack( nextRawBlack );") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.white ) receipt->setRawWhite( nextRawWhite );") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.black && !owned.white ) receipt->setRawLevelsSource( nextRawSource );") ) );
 }
 
 // G4: Cache key stores and looks up the caller-requested frame (before representative-frame selection),

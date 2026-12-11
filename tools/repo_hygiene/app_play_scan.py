@@ -241,6 +241,8 @@ PINNED_HELPER_BODIES = {
     "void MainWindow::forceLoopOffForAutomation(":
         '{ if( !ui->actionLoop->isChecked() ) return; logInteractionEvent( QStringLiteral("automation.loop_forced_off"), '
         'QStringLiteral("site=%1").arg( QString::fromLatin1( site ) ) ); ui->actionLoop->trigger(); }',
+    # Multi-clip sequential playback (AutoPlayNext across user session clips, AutoSessionSmoke across 5-66 clips)
+    # cannot call programmaticPlay() for clips 2..N because ProgrammaticPlayLedger enforces one play per process.
     "void MainWindow::uncheckLoopForAutoPlayNext(":
         '{ if( ui->actionLoop->isChecked() ) ui->actionLoop->setChecked( false ); }',
     "void MainWindow::startPlayForAutoPlayNext(":
