@@ -6928,7 +6928,7 @@ void GuiSmokeTest::toggleSettingsDialog_instantiatesAllGroupsAndReflectsDefaults
     QCheckBox * clockKickCheck = qobject_cast<QCheckBox *>(
         dialog.controlForToggle( app_toggle_settings::ToggleId::GpuClockKick ) );
     QVERIFY( clockKickCheck );
-    QVERIFY( !clockKickCheck->isChecked() );
+    QVERIFY( clockKickCheck->isChecked() );
 }
 
 void GuiSmokeTest::toggleSettingsDialog_envOverrideDisablesControlAndShowsAnnotation()

@@ -388,4 +388,31 @@ inline int presentationAcceptedLookaheadStamp( int contextStamp, int engineWraps
     return engineWrapsAtAcceptance > contextStamp ? engineWrapsAtAcceptance : contextStamp;
 }
 
+struct AutoSessionSmokeClipSourceCheck
+{
+    bool played = false;
+    int64_t sourceFramesConsumed = 0;
+};
+
+inline bool autoSessionSmokeClipConsumedSourceFrames( const AutoSessionSmokeClipSourceCheck &clip )
+{
+    return !clip.played || clip.sourceFramesConsumed > 0;
+}
+
+inline int countAutoSessionSmokeZeroSourceFrameClips( const AutoSessionSmokeClipSourceCheck *clips, int count )
+{
+    if( !clips || count <= 0 ) return 0;
+    int zeros = 0;
+    for( int i = 0; i < count; ++i )
+    {
+        if( !autoSessionSmokeClipConsumedSourceFrames( clips[i] ) ) ++zeros;
+    }
+    return zeros;
+}
+
+inline int autoSessionSmokeSummaryExitCode( int zeroSourceFrameCount )
+{
+    return zeroSourceFrameCount > 0 ? 2 : 0;
+}
+
 #endif // PLAYBACKSOURCEADVANCETRACKER_H

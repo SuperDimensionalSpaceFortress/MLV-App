@@ -1199,3 +1199,30 @@ TEST(PlaybackSourceAdvanceTracker, R1WithoutACorrectionAForwardStepIsStillAJump)
     ASSERT_EQ(0ull, (unsigned long long)fresh.rebases());
     ASSERT_EQ(40, fresh.firstFrame());
 }
+
+// Dot G11: Normal multi-clip AutoSessionSmoke playback consumes >0 source frames per played clip;
+// a clip that reports Play without consuming source frames (0 consumed) must fail non-zero.
+TEST(PlaybackSourceAdvanceTracker, AutoSessionSmokeRequiresConsumedSourceFramesPerPlayedClip)
+{
+    const AutoSessionSmokeClipSourceCheck normalClips[3] = {
+        { true, 480 },
+        { true, 120 },
+        { true, 240 },
+    };
+    const int normalZeros = countAutoSessionSmokeZeroSourceFrameClips( normalClips, 3 );
+    ASSERT_EQ( 0, normalZeros );
+    ASSERT_EQ( 0, autoSessionSmokeSummaryExitCode( normalZeros ) );
+
+    const AutoSessionSmokeClipSourceCheck stalledClips[3] = {
+        { true, 480 },
+        { true, 0 },
+        { true, 240 },
+    };
+    const int stalledZeros = countAutoSessionSmokeZeroSourceFrameClips( stalledClips, 3 );
+    ASSERT_EQ( 1, stalledZeros );
+    ASSERT_NE( 0, autoSessionSmokeSummaryExitCode( stalledZeros ) );
+
+    // Negative source frames also fail closed; unplayed clip rows are ignored.
+    ASSERT_FALSE( autoSessionSmokeClipConsumedSourceFrames( { true, -1 } ) );
+    ASSERT_TRUE( autoSessionSmokeClipConsumedSourceFrames( { false, 0 } ) );
+}

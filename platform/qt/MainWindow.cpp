@@ -32040,6 +32040,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             int observedClipRow = -1;
             int completedClips = 0;
             int fallbackCount = 0;
+            int zeroSourceFrameCount = 0;
             qint64 totalDropped = 0;
             bool clipPlayStarted = false;
             bool toggledWindowedMidClip = false;
@@ -32053,6 +32054,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             bool snapIsFallback = false;
             int snapKeyframes = 0;
             qint64 snapDropped = 0;
+            qint64 snapSourceFrames = 0;
             double snapFps = 0.0;
             bool snapFullscreen = false;
             int snapExp = 0;
@@ -32092,9 +32094,11 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 int gradedThumbs = 0;
                 countSessionProgress( &landedClips, &gradedThumbs );
                 if( st->snapIsFallback ) ++st->fallbackCount;
+                const AutoSessionSmokeClipSourceCheck sourceCheck{ true, static_cast<int64_t>( st->snapSourceFrames ) };
+                if( !autoSessionSmokeClipConsumedSourceFrames( sourceCheck ) ) ++st->zeroSourceFrameCount;
                 st->totalDropped += st->snapDropped;
                 qInfo().noquote()
-                    << QStringLiteral( "auto_session_smoke.clip_report row=%1 clip=%2 look=\"%3\" fallback=%4 keyframes=%5 dropped=%6 fps=%7 fullscreen=%8 landed_session_clips=%9/%10 graded_thumbnails=%11/%10 exp=%12 temp=%13 tint=%14 pipeline=\"%15\"" )
+                    << QStringLiteral( "auto_session_smoke.clip_report row=%1 clip=%2 look=\"%3\" fallback=%4 keyframes=%5 dropped=%6 fps=%7 fullscreen=%8 landed_session_clips=%9/%10 graded_thumbnails=%11/%10 exp=%12 temp=%13 tint=%14 pipeline=\"%15\" source_frames=%16" )
                            .arg( st->snapRow )
                            .arg( st->snapClipName )
                            .arg( st->snapLookText )
@@ -32109,7 +32113,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                            .arg( st->snapExp )
                            .arg( st->snapTemp )
                            .arg( st->snapTint )
-                           .arg( st->snapPipeline );
+                           .arg( st->snapPipeline )
+                           .arg( st->snapSourceFrames );
                 ++st->completedClips;
             };
 
@@ -32147,16 +32152,18 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                     }
                 }
                 qInfo().noquote()
-                    << QStringLiteral( "auto_session_smoke.summary clips_tested=%1 fallbacks=%2 total_dropped=%3 landed_session_clips=%4/%5 graded_thumbnails=%6/%5" )
+                    << QStringLiteral( "auto_session_smoke.summary clips_tested=%1 fallbacks=%2 total_dropped=%3 landed_session_clips=%4/%5 graded_thumbnails=%6/%5 zero_source_frames=%7" )
                            .arg( st->completedClips )
                            .arg( st->fallbackCount )
                            .arg( st->totalDropped )
                            .arg( landedClips )
                            .arg( SESSION_CLIP_COUNT )
-                           .arg( gradedThumbs );
+                           .arg( gradedThumbs )
+                           .arg( st->zeroSourceFrameCount );
                 poll->stop();
                 if( isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
-                QTimer::singleShot( 500, this, []() { qApp->exit( 0 ); } );
+                const int exitCode = autoSessionSmokeSummaryExitCode( st->zeroSourceFrameCount );
+                QTimer::singleShot( 500, this, [exitCode]() { qApp->exit( exitCode ); } );
                 return;
             }
             if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
@@ -32184,6 +32191,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 st->restoredFullscreenMidClip = false;
                 st->seekedNearEnd = false;
                 st->snapRow = -1;
+                st->snapSourceFrames = 0;
             }
 
             if( !st->clipPlayStarted )
@@ -32215,6 +32223,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                                   || lookText.contains( QStringLiteral( "Baseline" ), Qt::CaseInsensitive );
                 st->snapKeyframes = static_cast<int>( m_activeDynamicLookCurve.keyframes.size() );
                 st->snapDropped = m_dropFrameRun.dropped;
+                st->snapSourceFrames = static_cast<qint64>( m_sourceAdvance.consumed() );
                 st->snapFps = m_playbackInfoFpsShown;
                 st->snapFullscreen = isFullScreen();
                 st->snapExp = ACTIVE_RECEIPT->exposure();

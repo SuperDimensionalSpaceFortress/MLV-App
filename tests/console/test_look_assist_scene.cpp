@@ -10212,3 +10212,14 @@ TEST(LookAssistScene, AnalysisCacheKeysByRequestedFrameWhenRepresentativeFrameDi
     ASSERT_TRUE( window.contains( QStringLiteral("storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame,") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("cached.representativeFrame >= 0 ? cached.representativeFrame : analysisFrame") ) );
 }
+
+// Dot G11: Pin MainWindow.cpp auto_session_smoke source_frames reporting and non-zero exit on 0-frame play.
+TEST(LookAssistScene, AutoSessionSmokeLogsAndEnforcesSourceFramesConsumed)
+{
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( window.contains( QStringLiteral("st->snapSourceFrames = static_cast<qint64>( m_sourceAdvance.consumed() );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("autoSessionSmokeClipConsumedSourceFrames( sourceCheck )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("source_frames=%16") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("zero_source_frames=%7") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("autoSessionSmokeSummaryExitCode( st->zeroSourceFrameCount )") ) );
+}
