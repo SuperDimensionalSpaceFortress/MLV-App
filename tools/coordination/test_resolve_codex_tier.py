@@ -237,6 +237,29 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(meta, {"model": "gpt-6-sol", "fetchedAt": stamp, "clientVersion": None})
 
+    def test_a_slug_with_a_trailing_newline_is_no_candidate(self):
+        # LANE-MODEL-CURRENCY-SOL-6-2-1 r3 (r2b pass 3 advisory A5): '$' in SLUG_RE matched before a final
+        # LF, so 'gpt-6.2-sol\n' won and both consumers then refused it, leaving the valid gpt-6.1-sol unused.
+        cache = Path(self._tmp()) / "models_cache.json"
+        _write_cache(cache, ["gpt-6.2-sol\n", "gpt-6.1-sol"])
+        for tiers in (["sol"], ["sol", "sol"]):
+            meta, tier, error = resolve_codex_tier.resolve_tiers(tiers[:1], str(cache))
+            self.assertIsNone(error)
+            self.assertEqual(meta["models"], {"sol": "gpt-6.1-sol"})
+        resolved, error = resolve_codex_tier.resolve("sol", str(cache))
+        self.assertEqual((resolved, error), ("gpt-6.1-sol", None))
+
+    def test_a_catalogue_nested_too_deep_is_one_typed_failure(self):
+        # r3 (r2b pass 3 advisory A6): json.load raised RecursionError past the typed failure writer.
+        cache = Path(self._tmp()) / "models_cache.json"
+        cache.write_text("[" * 100000 + "0" + "]" * 100000, encoding="utf-8")
+        resolved, error = resolve_codex_tier.resolve("sol", str(cache))
+        self.assertIsNone(resolved)
+        self.assertTrue(error.startswith("cache-unreadable:"), error)
+        meta, tier, error = resolve_codex_tier.resolve_tiers(["sol", "luna"], str(cache))
+        self.assertIsNone(meta)
+        self.assertTrue(error.startswith("cache-unreadable:"), error)
+
     def test_resolve_with_meta_reports_the_cache_writers_client_version(self):
         # ~/.codex/models_cache.json is shared by every Codex CLI on the machine and each rewrites it
         # with the catalogue its own version was offered, so the writer's version travels with the model.
@@ -252,6 +275,33 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
         cache.write_text(json.dumps(payload), encoding="utf-8")
         meta, _ = resolve_codex_tier.resolve_with_meta("sol", str(cache))
         self.assertIsNone(meta["clientVersion"], "a non-string client_version is recorded as unknown, never coerced")
+        # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A8): a lone surrogate decodes from JSON but is not text either
+        # consumer can read (System.Text.Json GetString refuses it), so it is recorded as unknown too, in both
+        # the single-tier and the multi-tier result, and the printed result is strict UTF-8.
+        payload["client_version"] = "\ud800"
+        cache.write_text(json.dumps(payload), encoding="utf-8")  # ensure_ascii: written as the escape \ud800
+        meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+        self.assertIsNone(error)
+        self.assertIsNone(meta["clientVersion"])
+        multi, _tier, error = resolve_codex_tier.resolve_tiers(["sol"], str(cache))
+        self.assertIsNone(error)
+        self.assertIsNone(multi["clientVersion"])
+        json.dumps(multi, ensure_ascii=False).encode("utf-8")
+
+    def test_an_integer_past_the_digit_limit_is_a_typed_unreadable_cache(self):
+        # r5 pass 2 A11: json.load raises a plain ValueError (not JSONDecodeError) for an integer past Python's
+        # 4300-digit conversion limit, which escaped the typed error: no JSON envelope at all. Both routes now
+        # answer cache-unreadable.
+        cache = Path(self._tmp()) / "models_cache.json"
+        _write_cache(cache, ["gpt-6-sol"])
+        text = cache.read_text(encoding="utf-8")
+        cache.write_text(text.rstrip()[:-1] + ', "client_version": ' + "9" * 4301 + "}", encoding="utf-8")
+        meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+        self.assertIsNone(meta)
+        self.assertTrue(error.startswith("cache-unreadable:"), error)
+        multi, _tier, error = resolve_codex_tier.resolve_tiers(["sol"], str(cache))
+        self.assertIsNone(multi)
+        self.assertTrue(error.startswith("cache-unreadable:"), error)
 
     def test_the_real_catalogue_shape_resolves_the_newest_listed_model_per_tier(self):
         # Shape lifted from the live ~/.codex/models_cache.json (2026-10-12): a 'hide' reserve
