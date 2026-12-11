@@ -1134,6 +1134,64 @@ exit 0
 """
 
 
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r16: the listing-proof control of test_r11_bounded_process_cleanup_waits_share_one_budget_and_a_failed_tree_kill_is_never_confirmed, shared with
+# its sweep (VenueBoundedListingControlTests). The module is warm (the pin type loaded), the job type is refused, so the call takes the listing proof: the listing before the root
+# (query 1), the record two seconds before the bound (query 2) and the wait after the kill (query 3 and on). The answer is "timedOut killConfirmed scans baseServed queries".
+def bounded_listed_run(throw_on: tuple = (), delay_ms: dict | None = None) -> str:
+    from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
+    seams = ("$global:fixtureThrowOn = @{" + "; ".join(f"{q} = $true" for q in throw_on) + "}; "
+             "$global:fixtureDelayMs = @{" + "; ".join(f"{q} = {ms}" for q, ms in (delay_ms or {}).items()) + "}\n")
+    return pwsh_text(f"$m = Import-Module '{MODULE}' -Force -DisableNameChecking -PassThru; & $m {{ Initialize-AttrCudaProcessPinNative }}\n"
+                     "& $m { $script:VenueBoundedJobType = $false }\n" + PROCESS_LISTING_FIXTURE + seams +
+                     f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000; "
+                     "\"$($r.timedOut) $($r.killConfirmed) $global:fixtureScans $($null -ne $global:fixtureBase) $global:fixtureQueries\"")
+
+
+def assert_bounded_listed_control(tc: unittest.TestCase, listed: str) -> list:
+    # r16: the wait's scan is not owed. The module (failing closed) skips it when the record query timed out or came back past the bound, and a busy host does both. What the
+    # control owes: every dispatched query is a scan; a served listing is followed by the record query (only an ok pin set dispatches it, so a cold call stops at the listing);
+    # and a kill whose wait never scanned, or that had no listing, is never confirmed.
+    parts = listed.split()
+    tc.assertEqual(len(parts), 5, listed)
+    timed_out, confirmed, scans, served, queries = parts
+    tc.assertEqual(timed_out, "True", listed)
+    tc.assertEqual(scans, queries, f"every dispatched Win32_Process query is a scan: {listed}")
+    if served == "True":
+        tc.assertGreaterEqual(int(scans), 2, f"the listing was served, so the pinned record query was dispatched: {listed}")
+    if int(scans) < 3 or served != "True":
+        tc.assertEqual(confirmed, "False", f"no wait scan, or no listing: the kill is never confirmed: {listed}")
+    return parts
+
+
+@requires_windows_pwsh
+class VenueBoundedListingControlTests(unittest.TestCase):
+    """EXPORT-KILL-BASELINE-HANDLE-PIN-1 r16 (r15 fast suites, test_venue_chain_runner.py: `True False 2`). On a busy host the listing control read 2 scans: the module, failing
+    closed, skips the wait's scan when the record came back past the bound or its query timed out, and the fixture counted only the queries that returned. The control is swept
+    over every query the call makes (each one thrown as CIM's timeout, or held back past the bound) and must hold at every point."""
+
+    POINTS = (
+        ("none", (), {}),
+        ("baseline-throws", (1,), {}),
+        ("record-throws", (2,), {}),
+        ("record-late-1000", (), {2: 1000}),
+        ("record-late-2600", (), {2: 2600}),
+        ("record-late-3500", (), {2: 3500}),
+        ("wait-throws", (3,), {}),
+        ("wait-late-2500", (), {3: 2500}),
+    )
+
+    def test_r16_the_listing_control_holds_when_any_query_is_starved(self) -> None:
+        for name, throw_on, delay_ms in self.POINTS:
+            with self.subTest(point=name):
+                listed = bounded_listed_run(throw_on, delay_ms)
+                parts = assert_bounded_listed_control(self, listed)
+                if name in ("record-throws", "record-late-2600", "record-late-3500"):
+                    self.assertEqual((parts[1], parts[2], parts[4]), ("False", "2", "2"),
+                                     f"a record that failed or came back past the bound is an unknown tree: no wait scan, an unconfirmed kill ({name}): {listed}")
+                if name == "baseline-throws":
+                    self.assertEqual((parts[1], parts[3], parts[4]), ("False", "False", "1"), f"no listing: an unknown tree and no record query: {listed}")
+
+
 @requires_windows_pwsh
 class VenueChainSupplementaryTests(unittest.TestCase):
     @classmethod
@@ -1610,11 +1668,26 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         # clean-kill control read `True False`. Same route as r15's real-tree control: the real root runs, but the process LISTING is injected (the listing before the root, plus what descends
         # from this harness); the module's proof is not widened.
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
-        killed = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + f"$r =Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000; "   # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
-                           "\"$($r.timedOut) $($r.killConfirmed) $global:fixtureScans\"")
-        parts = killed.split()
-        self.assertEqual(parts[:2], ["True", "True"], killed)
-        self.assertGreaterEqual(int(parts[2]), 3, f"the injected listing served the baseline, the snapshot and the wait: {killed}")
+        # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r5: the module is warm, as its callers leave it. A clean kill is confirmed on the path production takes, the job object (warm-up as in
+        # test_venue_lease_batch.BoundedProcessKillConfirmedTests). The listing proof cannot be that control: on a host whose token is not elevated, a refused same-session pid is a survivor
+        # (correct, fail closed), so its answer depends on the host. Its run still proves that the three scans happened, which needs the pins (a cold call has none and scans once).
+        run = (f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000; "   # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
+               "\"$($r.timedOut) $($r.killConfirmed) $global:fixtureScans\"")
+        load = f"$m = Import-Module '{MODULE}' -Force -DisableNameChecking -PassThru; & $m {{ Initialize-AttrCudaProcessPinNative }}\n"
+        job_warm = ("$wsw = [Diagnostics.Stopwatch]::StartNew(); $ready = $false\n"
+                    "while (-not $ready -and $wsw.Elapsed.TotalSeconds -lt 60) { $ready = & $m { Initialize-VenueBoundedJobType }; if (-not $ready) { Start-Sleep -Milliseconds 50 } }\n"
+                    "if (-not $ready) { throw 'the job type never became ready' }\n")
+        killed = pwsh_text(load + job_warm + PROCESS_LISTING_FIXTURE + run)
+        self.assertEqual(killed.split()[:2], ["True", "True"], killed)
+        # r16: the listed run and its control are shared with VenueBoundedListingControlTests, which sweeps them over a starved query. The control holds on every run; the
+        # warm path is proven by a run whose listing was served (at most three runs: a busy host can time out the 1 s listing query, an unknown tree the control also accepts)
+        served = []
+        for _ in range(3):
+            parts = assert_bounded_listed_control(self, bounded_listed_run())
+            served.append(" ".join(parts))
+            if parts[3] == "True":
+                break
+        self.assertEqual(served[-1].split()[3], "True", f"no run in three had its listing served: {served}")
         text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
         self.assertIn("try { $p.Kill($true) } catch { $killErrored = $true }", body, "a tree kill that threw is recorded, not swallowed")
@@ -1938,7 +2011,8 @@ class PwshGuardCoverageTests(unittest.TestCase):
     scenarios ran: `cmd` and `Get-CimInstance` do not exist there (shard 2/4 of run 41117732120). Deliberately NOT guarded itself: it reads source and runs on every host.
     """
 
-    GUARDED = ("VenueFixtureModuleCopyTests", "VenueChainRunnerTests", "VenueChainSupplementaryTests")
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r17 (r16 fast suites): VenueBoundedListingControlTests (r16) is pwsh-only and already decorated; it joins the list
+    GUARDED = ("VenueFixtureModuleCopyTests", "VenueChainRunnerTests", "VenueChainSupplementaryTests", "VenueBoundedListingControlTests")
 
     def classes(self) -> dict:
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
