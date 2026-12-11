@@ -5155,10 +5155,12 @@ void GuiSmokeTest::gpuPreviewProcessingShBlurPboUploadKeepsBytesAndSkipKeepsAllo
         if (round == 0) {
             // The allocation upload is never routed through the buffer.
             allocatedId = set.shadowsHighlightsBlur->textureId();
-            QCOMPARE(set.shadowsHighlightsBlurPbo, 0u);
+            for (int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i) {
+                QCOMPARE(set.shadowsHighlightsBlurPbos[i], 0u);
+            }
         } else {
             QCOMPARE(set.shadowsHighlightsBlur->textureId(), allocatedId);
-            QVERIFY(set.shadowsHighlightsBlurPbo != 0u);
+            QVERIFY(set.shadowsHighlightsBlurPbos[round - 1] != 0u);
             GLint boundUnpack = -1;
             gl->glGetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &boundUnpack);
             QCOMPARE(boundUnpack, 0);
@@ -5181,7 +5183,9 @@ void GuiSmokeTest::gpuPreviewProcessingShBlurPboUploadKeepsBytesAndSkipKeepsAllo
     QCOMPARE(gl->glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 
     gpuPreviewProcessingDestroyLutTextureSet(set);
-    QCOMPARE(set.shadowsHighlightsBlurPbo, 0u);
+    for (int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i) {
+        QCOMPARE(set.shadowsHighlightsBlurPbos[i], 0u);
+    }
     context.doneCurrent();
 }
 
