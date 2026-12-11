@@ -3125,6 +3125,7 @@ MainWindow::~MainWindow()
     m_playbackDueWake.reset();
     // LOOK-ASSIST-DYNAMIC-1: stop and join the dynamic Look Assist sampler before tearing down MainWindow/receipts.
     m_dynamicLookAssistSampler.stopAndJoin();
+    m_sessionThumbnailLookAssistWorker.shutdown();
     flushPhase3PlaybackTime( true );
 
     //Stop playback-prep worker before tearing down render state it may reference.
@@ -13967,6 +13968,7 @@ bool MainWindow::importNewMlv(QString fileName)
             SESSION_LAST_CLIP->setStretchFactorY( -1 );
 
             previewPicture( SESSION_CLIP_COUNT - 1 );
+            enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
         }
         else
         {
@@ -18237,7 +18239,11 @@ void MainWindow::openSession(QString fileNameSession)
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
                         if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );
-                        if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );
+                        if( plan.takeThumbnail )
+                        {
+                            previewPicture( SESSION_CLIP_COUNT - 1 );
+                            enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
+                        }
                         setMarkColor( SESSION_CLIP_COUNT - 1, mark );
                         if( plan.activateClip )
                         {
@@ -19314,6 +19320,7 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
 //Delete all clips from Session
 void MainWindow::deleteSession()
 {
+    m_sessionThumbnailLookAssistWorker.cancelAll();
     //Clear the memory
     m_pModel->clear();
 
@@ -22496,6 +22503,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     labelFollowsLanding();
                     clearLookAssistProgress();
                     activeReceipt->setLookAssistGradeLanded( true );
+                refreshActiveClipLookAssistThumbnail( activeReceipt );
                     maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     clearLookAssistPendingAfterPlay();
                     activeReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( activeReceipt, r.flavorName ) );
@@ -22597,6 +22605,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     labelFollowsLanding();
                     clearLookAssistProgress();
                     activeReceipt->setLookAssistGradeLanded( true );
+                refreshActiveClipLookAssistThumbnail( activeReceipt );
                     maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     clearLookAssistPendingAfterPlay();
                     activeReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( activeReceipt, r.flavorName ) );
@@ -22700,6 +22709,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 labelFollowsLanding();
                 clearLookAssistProgress();
                 activeReceipt->setLookAssistGradeLanded( true );
+                refreshActiveClipLookAssistThumbnail( activeReceipt );
                 maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                 clearLookAssistPendingAfterPlay();
                 updateLookLabel();   // the analysis landed: the label names the flavor applied
@@ -23890,6 +23900,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
     clearLookAssistProgress();
     receipt->setLookAssistGradeLanded( true );
+    refreshActiveClipLookAssistThumbnail( receipt );
     maybeResumeAutoPlayNextAfterLookAssist( receipt );
     m_lastLookAssistSyncGradeApplied = true;
     clearLookAssistPendingAfterPlay();
@@ -24686,10 +24697,10 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 }
 
 //Handles preview pictures - make sure that right clip for row is loaded before!
-void MainWindow::previewPicture( int row )
+void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
 {
     //disable low level raw fixes for preview
-    if( m_pMlvObject->llrawproc->fix_raw != 0 )
+    if( !keepRawFix && m_pMlvObject->llrawproc->fix_raw != 0 )
     {
         drainLookAssistWorkers( "preview_picture_raw_fix" );
         m_pMlvObject->llrawproc->fix_raw = 0;
@@ -24715,13 +24726,16 @@ void MainWindow::previewPicture( int row )
     int width = raw_w / downscaled_factor;
     int height = raw_h / downscaled_factor;
 
+    const int totalFrames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+    const int safeFrame = ( frameIndex >= 0 && frameIndex < totalFrames ) ? frameIndex : 0;
+
     //Get frame from library, temp disable linear gradient and vignette, because not compatible with shrinked resolutions
     auto vstr = m_pMlvObject->processing->vignette_strength;
     auto gren = m_pMlvObject->processing->gradient_enable;
     m_pMlvObject->processing->vignette_strength = 0;
     m_pMlvObject->processing->gradient_enable = 0;
     //create_thumbnail( m_pMlvObject, m_pRawImage, downscaled_factor, width, height, QThread::idealThreadCount() );
-    get_area_average_downscale_thumnail(m_pMlvObject, 0, downscaled_factor, QThread::idealThreadCount(), m_pRawImage);
+    get_area_average_downscale_thumnail(m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage);
     m_pMlvObject->processing->vignette_strength = vstr;
     m_pMlvObject->processing->gradient_enable = gren;
 
@@ -24742,6 +24756,97 @@ void MainWindow::previewPicture( int row )
     m_pModel->setData( m_pModel->index( row, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
 
     setPreviewMode();
+}
+
+void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt )
+{
+    if( !targetReceipt || !m_fileLoaded || !m_pMlvObject ) return;
+    if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT ) return;
+    ClipInformation *activeClip = GET_CLIP( SESSION_ACTIVE_CLIP_ROW );
+    if( !activeClip || activeClip->getReceipt() != targetReceipt ) return;
+    const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
+    previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true );
+}
+
+void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
+{
+    if( !clip || !clip->getReceipt() || clip->getPath().isEmpty() ) return;
+    ReceiptSettings *clipReceipt = clip->getReceipt();
+    if( !clipReceipt->lookAssistEnabled() || clipReceipt->lookAssistGradeLanded() )
+    {
+        return;
+    }
+    if( !m_sessionThumbnailLookAssistCallbackWired )
+    {
+        m_sessionThumbnailLookAssistCallbackWired = true;
+        m_sessionThumbnailLookAssistWorker.setCallback(
+            this,
+            [this]( const SessionThumbnailLookAssistWorker::Result &result )
+            {
+                if( !result.success || result.thumbnailImage.isNull() ) return;
+                int targetRow = -1;
+                ClipInformation *targetClip = nullptr;
+                for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
+                {
+                    if( reinterpret_cast<quintptr>( GET_CLIP( i ) ) == result.clipPtrKey )
+                    {
+                        targetRow = i;
+                        targetClip = GET_CLIP( i );
+                        break;
+                    }
+                }
+                if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
+                ReceiptSettings *targetReceipt = targetClip->getReceipt();
+                if( targetReceipt->lookAssistGradeLanded() ) return;
+
+                ReceiptSettings g = result.gradedReceipt;
+                targetReceipt->setExposure( g.exposure() );
+                targetReceipt->setContrast( g.contrast() );
+                targetReceipt->setPivot( g.pivot() );
+                targetReceipt->setTemperature( g.temperature() );
+                targetReceipt->setTint( g.tint() );
+                targetReceipt->setVibrance( g.vibrance() );
+                targetReceipt->setShadows( g.shadows() );
+                targetReceipt->setHighlights( g.highlights() );
+                targetReceipt->setGradationCurve( g.gradationCurve() );
+                targetReceipt->setRawBlack( g.rawBlack() );
+                targetReceipt->setRawWhite( g.rawWhite() );
+                targetReceipt->setChromaSmooth( g.chromaSmooth() );
+                targetReceipt->setLookAssistFlavor( g.lookAssistFlavor() );
+                targetReceipt->setLookAssistBaselineValid( g.lookAssistBaselineValid() );
+                targetReceipt->setLookAssistBaselineExposure( g.lookAssistBaselineExposure() );
+                targetReceipt->setLookAssistBaselineContrast( g.lookAssistBaselineContrast() );
+                targetReceipt->setLookAssistBaselinePivot( g.lookAssistBaselinePivot() );
+                targetReceipt->setLookAssistBaselineTemperature( g.lookAssistBaselineTemperature() );
+                targetReceipt->setLookAssistBaselineTint( g.lookAssistBaselineTint() );
+                targetReceipt->setLookAssistBaselineVibrance( g.lookAssistBaselineVibrance() );
+                targetReceipt->setLookAssistBaselineShadows( g.lookAssistBaselineShadows() );
+                targetReceipt->setLookAssistBaselineHighlights( g.lookAssistBaselineHighlights() );
+                targetReceipt->setLookAssistBaselineGradationCurve( g.lookAssistBaselineGradationCurve() );
+                targetReceipt->setLookAssistBaselineRawBlack( g.lookAssistBaselineRawBlack() );
+                targetReceipt->setLookAssistBaselineRawWhite( g.lookAssistBaselineRawWhite() );
+                targetReceipt->setLookAssistBaselineChromaSmooth( g.lookAssistBaselineChromaSmooth() );
+                targetReceipt->setLookAssistGradeLanded( true );
+
+                const double hStretch = ( targetRow == SESSION_ACTIVE_CLIP_ROW && m_fileLoaded )
+                                          ? getHorizontalStretchFactor( true ) : 1.0;
+                const double vStretch = ( targetRow == SESSION_ACTIVE_CLIP_ROW && m_fileLoaded )
+                                          ? getVerticalStretchFactor( true ) : 1.0;
+                QPixmap pic = QPixmap::fromImage( result.thumbnailImage.scaled(
+                    qMax( 1, qRound( result.thumbnailImage.width() * hStretch ) ),
+                    qMax( 1, qRound( result.thumbnailImage.height() * vStretch ) ),
+                    Qt::IgnoreAspectRatio,
+                    Qt::SmoothTransformation ) );
+                pic.setDevicePixelRatio( devicePixelRatio() );
+                m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+            } );
+    }
+
+    SessionThumbnailLookAssistWorker::Job job;
+    job.clipPtrKey = reinterpret_cast<quintptr>( clip );
+    job.clipPath = clip->getPath();
+    job.initialReceipt = *clipReceipt;
+    m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
 }
 
 //Sets the preview mode
@@ -39071,6 +39176,7 @@ bool MainWindow::primePlaybackCacheOnPlayStart( void )
 //Play button toggled (by program)
 void MainWindow::on_actionPlay_toggled(bool checked)
 {
+    m_sessionThumbnailLookAssistWorker.setPaused( checked );
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the stop's sync-session fence is the FIRST thing the
     // toggle does (no GUI work between Play turning off and it); a handover already past its check opens a fenced gate (silent)
     if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();

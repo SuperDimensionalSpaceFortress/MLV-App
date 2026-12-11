@@ -34,6 +34,7 @@
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "DynamicLookAssistSampler.h"
+#include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
 #include <QSet>
@@ -1315,6 +1316,8 @@ private:
     lookassist::LookAssistKeyframeCurve m_activeDynamicLookCurve;
     const void *m_activeDynamicLookReceipt = nullptr;
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
+    SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
+    bool m_sessionThumbnailLookAssistCallbackWired = false;
     lookassist::LookAssistWhiteBalanceBounds m_lastLookAssistWbBounds;
     const void *m_dynamicPendingTrimReceipt = nullptr;
     int m_dynamicPendingTrimLaunchExp = 0;
@@ -2606,7 +2609,9 @@ private:
     void scheduleClipReopenRetry( int row, unsigned long long generation, int deferrals );
     void resetExportOpenAbortRetries( void );
     bool addClipToExportQueue( int row, QString fileName );
-    void previewPicture( int row );
+    void previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );
+    void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
+    void enqueueSessionThumbnailLookAssist( ClipInformation *clip );
     void setPreviewMode( void );
     double getFramerate( void );
     double getPlaybackFramerate( void );
