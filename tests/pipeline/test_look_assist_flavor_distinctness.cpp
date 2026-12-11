@@ -1380,7 +1380,7 @@ TEST(LookAssistFlavorDistinctness, BacklitIndoorM12_1253Separation)
     Scene s;
     s.name = "backlit indoor M12-1253";
     s.preset = LookAssistScene::Shade;
-    // Dark indoor room (90% dark/shadowed interior: ~16/255 sRGB after +3 EV, 6% dim chart/skin, 4% bright window)
+    // Backlit indoor Shade canvas (50 kPatch^2 cells): 48% dim chart, 16% dim skin, 20% dark-to-mid ramp, 8% bright window, 8% dark background
     beginScene( &s, 10 * kPatch, 4 * kPatch + kPatch, 0.0003 );
     chart( &s, 0, 0, 0.004 );
     skinRow( &s, 6 * kPatch, 0, kPatch, 0.006 );
@@ -1391,10 +1391,11 @@ TEST(LookAssistFlavorDistinctness, BacklitIndoorM12_1253Separation)
     const QList<LookAssistFlavor> flavors = flavorsUnderTest();
     std::vector<Render> renders;
     const double savedExposure = engine.exposure;
-    engine.exposure = savedExposure + 3.0; // +300 exposure lift from backlit preset
     for( LookAssistFlavor f : flavors )
     {
         const LookAssistPreset p = presetForLookAssistScene( LookAssistScene::Shade, dualIsoRaw, nullptr, &backlitDisplay, f );
+        ASSERT_EQ( 300, p.exposure );
+        engine.exposure = savedExposure + p.exposure / 100.0;
         const QString curve = lookAssistGradationCurveForFlavor( f, LookAssistScene::Shade );
         renders.push_back( engine.render( s, p, curve ) );
         std::fprintf( stderr, "M12-1253 flavor=%s exp=%d c=%d pv=%d sh=%d hi=%d vib=%d\n",

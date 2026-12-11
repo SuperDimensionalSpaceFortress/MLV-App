@@ -2438,6 +2438,7 @@ TEST(LookAssistFlavors, BacklitIndoorM12_1253FlavorSeparationDeltas)
     dualIsoRaw.p95 = 10.0;
     dualIsoRaw.p99 = 96.0;
     dualIsoRaw.dynamicRange = 9.0;
+    dualIsoRaw.midtoneFraction = 0.05;
     dualIsoRaw.sceneRecoveryStops = 3.0;
     dualIsoRaw.hasSceneEv100 = true;
     dualIsoRaw.sceneEv100 = 8.5;
