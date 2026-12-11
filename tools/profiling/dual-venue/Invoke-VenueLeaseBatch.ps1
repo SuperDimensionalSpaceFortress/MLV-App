@@ -298,6 +298,31 @@ Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecki
 # entry can never widen the one-second dispatch grace (a probe admitted 50 s past the deadline) or freeze the thermal clock
 $ThermalDispatchGraceSec = 1
 
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r6 (adversary-dea24725.json A1): `& Invoke-VenueLeaseBatch.ps1` gives this script scope a COPY of every AllScope item of the caller,
+# and a ReadOnly or Constant copy made this runner's own `function <name>` declaration throw (Cannot write to function) under Stop, before any batch catch. So, before the first
+# declaration, every function name this script declares (its own AST, at any depth) is checked once: a ReadOnly AllScope copy is removed from THIS scope only (the caller keeps its
+# function), and a Constant AllScope one, which no declaration can replace, is the typed refusal below (exit 2). A function that is not AllScope is shadowed by the declaration as usual
+# and is never touched (a removal would reach the caller's own). `pwsh -File` (the documented call) starts a fresh process and meets neither.
+# adversary-a8d993fa.json A1, A2: this pass calls NO cmdlet, so nothing of the caller's ($PSDefaultParameterValues such as Sort-Object:Top or Remove-Item:WhatIf, an alias, a function)
+# can change it: the names come from the AST into a set, and the item is read and removed through the engine's provider API ($ExecutionContext.SessionState.InvokeProvider.Item).
+$runnerFnItems = $ExecutionContext.SessionState.InvokeProvider.Item
+$runnerFnNames = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($runnerFnAst in $MyInvocation.MyCommand.ScriptBlock.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { [void]$runnerFnNames.Add($runnerFnAst.Name) }
+$runnerFnConstant = [System.Collections.Generic.List[string]]::new()
+foreach ($runnerFnName in $runnerFnNames) {
+    $runnerFnPath = [string[]]@("Function:\$runnerFnName")
+    if (-not $runnerFnItems.Exists($runnerFnPath[0], $false, $true)) { continue }
+    $runnerFnOptions = $runnerFnItems.Get($runnerFnPath, $false, $true)[0].Options
+    if (-not ($runnerFnOptions -band [System.Management.Automation.ScopedItemOptions]::AllScope)) { continue }
+    if ($runnerFnOptions -band [System.Management.Automation.ScopedItemOptions]::Constant) { $runnerFnConstant.Add($runnerFnName) }
+    # adversary-50adbd42.json A1: a MUTABLE AllScope copy blocks the declaration too (a declaration may not drop AllScope), so every non-Constant AllScope copy is removed
+    else { $runnerFnItems.Remove($runnerFnPath, $false, $true, $true) }
+}
+if ($runnerFnConstant.Count -gt 0) {
+    [Console]::Error.WriteLine("BATCH_USAGE CALLER_FUNCTION_CONSTANT names=$($runnerFnConstant -join ',') (a caller's Constant AllScope function holds a name this runner declares; run it with pwsh -NoProfile -File)")
+    exit 2
+}
+
 $script:summaryBeforeExit = $null   # r3: set once a refusal ends a run that already has a batch receipt; the typed refusal prints the summary just before its exit 2
 # LEASE-BATCH-CLAIM-WAIT-GUARD-READ-REFUSAL-1 r3 (fable r2): a claim wait can go on past a read given up on, so a later usage stop must not wait out that stuck read, as Stop-PlanRefused does not
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("BATCH_USAGE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }
@@ -2008,7 +2033,7 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     $captured = @(& $pwshExe @qArgs *>&1 | ForEach-Object { [string]$_ })
     # r6 (adversary r5 A2): the child's result is observed HERE: this is the instant of its reading, taken before the evidence write and the parse below (either can stall on a share,
     # and that time is part of the thermal wait, never left out of it)
-    $code = $LASTEXITCODE; $endTs = [Diagnostics.Stopwatch]::GetTimestamp(); $endUtc = [DateTime]::UtcNow
+    $code = $LASTEXITCODE; $endTs = & ${function:Get-ThermalClockTs}; $endUtc = [DateTime]::UtcNow
     # r6 (merge with #704 r7): the write guard is asked again right before the probe's evidence write, as before every -RunDir write
     if (Test-RunDirWrite $out) { try { Set-Content -LiteralPath $out -Value $captured -Encoding utf8 } catch { L "QUIET_OUT_UNWRITABLE path=$out reason=$($_.Exception.Message -replace '\s+', ' ')" } }
     $lines = $captured
@@ -2271,10 +2296,15 @@ function Test-LegUnpacedCpu($Leg) {
     if ($null -ne $beCanon) { $be = [string]$beCanon }
     Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the ONE clock the thermal wait is timed on (the probe's duration, the first hot reading's anchor, the elapsed wait, the gate's now)
+# and every sleep inside that wait (the poll sleep, the busy-retry sleep and the cap-rest sleep; r5, Grok CoS G10). Always the monotonic Stopwatch and Start-Sleep: this runner has no clock parameter. They are named functions, called through the function drive, only so a
+# test MIRROR of this file can swap these two definitions for a virtual clock (test_venue_thermal_gate.py virtual_clock_runner_patches); a caller's alias never answers for them.
+function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }
+function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
     if ($null -eq $Th.firstHotUtc) { return 0 }
-    Get-VenueThermalElapsedSec -FirstHotTimestamp $Th.firstHotTs -NowTimestamp ([Diagnostics.Stopwatch]::GetTimestamp()) -Ceiling:$Ceiling
+    Get-VenueThermalElapsedSec -FirstHotTimestamp $Th.firstHotTs -NowTimestamp (& ${function:Get-ThermalClockTs}) -Ceiling:$Ceiling
 }
 $results =[System.Collections.Generic.List[object]]::new()
 $batches = [System.Collections.Generic.List[object]]::new()
@@ -2943,11 +2973,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 }
                 $probeEndUtc = $null; $probeEndTs = 0L
                 if ($expiredBeforeProbe) { $probeSec = 0 } else {
-                $tProbeTs = [Diagnostics.Stopwatch]::GetTimestamp()
+                $tProbeTs = & ${function:Get-ThermalClockTs}
                 $qNew = Invoke-QuietProbe $leg.name "b$('{0:00}' -f $batchNo)-a$attempt" $probeWait $(if ($thermalActive) { $thw } else { $null })
                 if ($qNew.expiredBeforeDispatch) { $expiredBeforeProbe = $true; $probeSec = 0 } else {
                 $q = $qNew
-                $probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ([Diagnostics.Stopwatch]::GetTimestamp() - $tProbeTs) / [double][Diagnostics.Stopwatch]::Frequency))   # adversary r2b A2: monotonic
+                $probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ((& ${function:Get-ThermalClockTs}) - $tProbeTs) / [double][Diagnostics.Stopwatch]::Frequency))   # adversary r2b A2: monotonic
                 if ($q.verdict -ceq 'WRITE_REFUSED' -or $script:RunOutputAliased) { Stop-BatchOnSuppression $b; break }   # r7: the probe's outputs were refused
                 if ($q.verdict -ceq 'CLAIM_LOST') { $b.endReason = 'CLAIM_LOST'; $b.endDetail = "at the probe's launch for leg $($leg.name): $($q.reason)"; L "CLAIM_LOST batch=$batchNo leg=$($leg.name) phase=probe-launch $($q.reason)"; break }
                 # r9 (adversary r9 A2): the lease ended while the probe's guards ran: no probe, the leg goes to the next batch, and that is no budget the lease cannot hold ($launchShort)
@@ -3022,7 +3052,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         # above: the budget's -WantSleepSec starts at 1, so a cut made before it (to 0 with under a second left) was an argument error that ended the batch BATCH_ERROR (exit 12)
                         # instead of DEADLINE (exit 3). Cut here, a 0 only skips the sleep and the loop top ends the batch DEADLINE (as the poll sleep below does)
                         if ($thermalActive) { $busySleep = [int][Math]::Min([double]$busySleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))) }
-                        if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }
+                        if ($busySleep -gt 0) { & ${function:Wait-ThermalSleep} $busySleep }
                     }
                     continue
                 }
@@ -3045,7 +3075,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # runner spent between the probe and here (a stalled log append) is already part of the wait
                 $gFirstUtc = $th.firstHotUtc; $gFirstTs = $th.firstHotTs
                 if ($null -eq $gFirstUtc -and $gateHeat -ceq 'hot' -and $null -ne $probeEndUtc) { $gFirstUtc = $probeEndUtc; $gFirstTs = $probeEndTs }
-                $gs = $(if ($ThermalWaitCapSec -gt 0) { Get-VenueThermalGateStep -Heat $gateHeat -FirstHotUtc $gFirstUtc -NowUtc $(if ($null -ne $gFirstUtc) { Get-VenueThermalNowUtc -FirstHotUtc $gFirstUtc -FirstHotTimestamp $gFirstTs -NowTimestamp ([Diagnostics.Stopwatch]::GetTimestamp()) } else { [DateTime]::UtcNow }) -CapSec $ThermalWaitCapSec } else { [pscustomobject]@{ step = 'RUN'; firstHotUtc = $null; waitSec = 0; remainingSec = 0 } })
+                $gs = $(if ($ThermalWaitCapSec -gt 0) { Get-VenueThermalGateStep -Heat $gateHeat -FirstHotUtc $gFirstUtc -NowUtc $(if ($null -ne $gFirstUtc) { Get-VenueThermalNowUtc -FirstHotUtc $gFirstUtc -FirstHotTimestamp $gFirstTs -NowTimestamp (& ${function:Get-ThermalClockTs}) } else { [DateTime]::UtcNow }) -CapSec $ThermalWaitCapSec } else { [pscustomobject]@{ step = 'RUN'; firstHotUtc = $null; waitSec = 0; remainingSec = 0 } })
                 if ($null -eq $th.firstHotUtc -and $null -ne $gs.firstHotUtc) { $th.firstHotTs = $gFirstTs }
                 $th.firstHotUtc = $gs.firstHotUtc; $th.waitSec = $gs.waitSec
                 # adversary r1 A9 / r1b A2, r3 (Dot B2): a re-probe is started only if the SLOWEST re-probe so far says it can end inside the cap: the sleep is shortened to fit,
@@ -3076,7 +3106,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # adversary-ec9076a5.json A1: nor past -DeadlineUtc (this card makes a warm unpaced CPU start WAIT where the base saw it as clear): the sleep is cut to the whole seconds left, read now
                     # (after the log writes above), and the loop top then ends the batch DEADLINE instead of the lease being held past it
                     $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
-                    if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }
+                    if ($sleep -gt 0) { & ${function:Wait-ThermalSleep} $sleep }
                     continue
                 }
                 # item 11: the typed start-heat decision of a leg (every leg while the gate is on). A wait that ran out while the leg was still WARM (above the ceiling, not hot by the agent's rule) or UNKNOWN does not
@@ -3104,7 +3134,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         $roomAfterLog = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
                         # (the deadline is read again here too: the append above may have stalled, and a stalled one must not start a sleep that ends past -DeadlineUtc)
                         if ($capLeftNow -le [long](Get-IdleAllowanceSec) -and ($roomAfterLog - $capLeftNow - $legBudget) -ge 1 -and [DateTime]::UtcNow.AddSeconds($capLeftNow + 1) -lt $deadline) {
-                            if ($capLeftNow -gt 0) { Start-Sleep -Seconds $capLeftNow }
+                            if ($capLeftNow -gt 0) { & ${function:Wait-ThermalSleep} $capLeftNow }
                             $waitedSec = [int][Math]::Max([int]$ThermalWaitCapSec, (Get-ThermalElapsedSec $th -Ceiling))
                             $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = $waitedSec; remainingSec = 0 }
                             $th.waitSec = $gs.waitSec

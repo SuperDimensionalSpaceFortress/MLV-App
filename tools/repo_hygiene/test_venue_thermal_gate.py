@@ -19,6 +19,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -46,7 +47,19 @@ def canonical_path(path: str | Path) -> str:
 HEAT_STUB = r"""
 # FAKE_PROBE_SLEEP: seconds this probe call takes (a comma list per call, the last repeats): the probe's own duration, so a later probe can be slower than the earlier ones
 $sleepSpec = @(([string]$env:FAKE_PROBE_SLEEP) -split ',' | Where-Object { $_ })
-if ($sleepSpec.Count -gt 0) { Start-Sleep -Seconds ([int]$sleepSpec[[Math]::Min($n, $sleepSpec.Count - 1)]) }
+# FAKE_THERMAL_CLOCK_FILE (the TEST-ONLY virtual clock of a mirrored runner, see virtual_clock_runner_patches): the probe's duration is VIRTUAL, added to that clock instead of slept,
+# so real start-up and stalls add nothing to it
+# FAKE_PROBE_STARTUP_SEC: REAL seconds of start-up before the probe (a loaded hosted runner's pwsh child start-up); on the virtual clock it costs no virtual second
+if ($env:FAKE_PROBE_STARTUP_SEC) { Start-Sleep -Seconds ([int]$env:FAKE_PROBE_STARTUP_SEC) }
+if ($sleepSpec.Count -gt 0) {
+    # adversary-0a28b1a8.json A4: a duration is never negative (the virtual clock only moves forward)
+    $probeSec = [Math]::Max(0, [int]$sleepSpec[[Math]::Min($n, $sleepSpec.Count - 1)])
+    if ($env:FAKE_THERMAL_CLOCK_FILE) {
+        # A5: a clock the probe cannot advance is a broken fixture, never a QUIET reading that skipped its duration
+        try { $now = [long]([IO.File]::ReadAllText($env:FAKE_THERMAL_CLOCK_FILE).Trim()); [IO.File]::WriteAllText($env:FAKE_THERMAL_CLOCK_FILE, [string]($now + $probeSec)) }
+        catch { [Console]::Error.WriteLine("FAKE_THERMAL_CLOCK_FILE not advanced: $_"); exit 97 }
+    } else { Start-Sleep -Seconds $probeSec }
+}
 $heatSpec = @(([string]$env:FAKE_HEAT) -split ',' | Where-Object { $_ })
 if ($heatSpec.Count -gt 0) {
     $hv = $heatSpec[[Math]::Min($n, $heatSpec.Count - 1)]
@@ -58,6 +71,129 @@ if ($heatSpec.Count -gt 0) {
     else { "  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=50.0C max15=64.0C mean=60.0C throttled=$hv/60 W=12.3" }
 }
 """
+def _ps_lit(value: object) -> str:
+    """`value` as a PowerShell single-quoted literal. r11 (sol r10 B2): every one of the five characters PowerShell's tokenizer reads as a single quote (ASCII ' and U+2018 U+2019 U+201A U+201B)
+    is doubled (tvlb.psq), so a path with a typographic apostrophe cannot end the literal early."""
+    return "'" + tvlb.psq(value) + "'"
+
+
+def _ps_args(argv: list[str]) -> str:
+    """The argument list of a runner call written into a PowerShell -Command: a bare -Name is a parameter name, every other token a quoted value."""
+    return " ".join(x if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", x) else _ps_lit(x) for x in argv)
+
+
+def ps_function_extent(text: str, name: str) -> str:
+    """The exact source text of the ONE `function <name>` definition in a PowerShell script, as the PowerShell PARSER sees it (its FunctionDefinitionAst extent),
+    so a brace inside a string or a comment never ends it early (adversary-d71c4b9c A1). Every definition at any depth whose name equals <name> case-insensitively
+    counts, as PowerShell's own function lookup does (A2). It fails loudly (AssertionError) when the script does not parse, or the function is missing or defined
+    more than once, so a renamed or reshaped runner function can never be silently left unpatched."""
+    import os
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="ps-extent-", suffix=".ps1")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                            "$errs = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _ps_lit(path) + ", [ref]$null, [ref]$errs); "
+                            "if ($errs.Count) { Write-Output ('PARSE_ERROR ' + (($errs | ForEach-Object { $_.Message }) -join '; ')); exit 0 }; "
+                            # adversary-0a28b1a8.json A3: `function local:<name>` (any scope qualifier) defines the same name, so the qualifier is dropped before the comparison
+                            "ConvertTo-Json -Compress -InputObject @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($n.Name -replace '^(?i:global|local|script|private):', '') -ieq "
+                            + _ps_lit(name) + " }, $true) | ForEach-Object { $_.Extent.Text })"],
+                           capture_output=True, text=True, timeout=120)
+    finally:
+        os.unlink(path)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out:
+        raise AssertionError(f"the parser call failed: {r.stdout}{r.stderr}")
+    if out.startswith("PARSE_ERROR "):
+        raise AssertionError(f"the script does not parse ({out[12:]}): update the virtual-clock mirror")
+    found = json.loads(out)
+    if len(found) != 1:
+        raise AssertionError(f"the runner defines `function {name}` {len(found)} times (want exactly 1, names compared case-insensitively): update the virtual-clock mirror")
+    if text.count(found[0]) != 1:
+        raise AssertionError(f"the parsed extent of `function {name}` is not one exact span of the script: update the virtual-clock mirror")
+    return found[0]
+
+
+# CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 r4 (Grok CoS G5, hub ruling 2026-12-05T00:21:16Z): the virtual thermal clock lives ONLY in a test MIRROR of the runner. The
+# shipped Invoke-VenueLeaseBatch.ps1 times the thermal wait with two functions, Get-ThermalClockTs (the monotonic Stopwatch) and Wait-ThermalSleep (Start-Sleep), and has no clock
+# parameter; a mirrored copy has exactly those two replaced by versions that read and advance a whole-seconds file. Nothing in production reads that file.
+VIRTUAL_CLOCK_FUNCTIONS = ("Get-ThermalClockTs", "Wait-ThermalSleep")
+
+
+def virtual_clock_runner_patches(runner_text: str, clock: Path) -> tuple[tuple[str, str], ...]:
+    """(old, new) runner patches that swap the runner's thermal clock functions for a virtual clock kept in `clock` (whole seconds). Each target is found by
+    function name (ps_function_extent fails loudly when one is missing). The clock path is a single-quoted PowerShell literal (_ps_lit: all five quote characters doubled).
+    r11 (sol r10 B1): each replacement ENDS at its closing brace. It used to end in a `# TEST MIRROR` line comment, which commented out a valid statement that followed the definition
+    on the same line (`function ... { ... }; Write-Output 'kept'`); the marker is now a block comment inside the body."""
+    lit = _ps_lit(clock)
+    virtual = {
+        "Get-ThermalClockTs": "function Get-ThermalClockTs { <# TEST MIRROR: virtual seconds #> [long]([IO.File]::ReadAllText(" + lit + ").Trim()) * [Diagnostics.Stopwatch]::Frequency }",
+        "Wait-ThermalSleep": "function Wait-ThermalSleep([int]$Sec) { <# TEST MIRROR: the poll sleep advances the virtual clock #> $c = [long]([IO.File]::ReadAllText(" + lit + ").Trim()); [IO.File]::WriteAllText("
+                             + lit + ", [string]($c + [Math]::Max(0, $Sec))) }",
+    }
+    return tuple((ps_function_extent(runner_text, n), virtual[n]) for n in VIRTUAL_CLOCK_FUNCTIONS)
+
+
+# r5 (Grok CoS G10, adversary passes 4 and 6 A3): the THERMAL-WAIT REGION of the runner, where every sleep must go through `& ${function:Wait-ThermalSleep}` so the mirror's virtual
+# clock charges it: the leg loop from the wait's state read at its top to the line that ends the wait, plus Invoke-QuietProbe (called during the wait with the leg's thermal state).
+# (adversary-0a28b1a8.json A2: the region starts at the leg loop itself, so a sleep at the loop top, before the wait's state is read, is inside it too)
+THERMAL_WAIT_REGION = ("while ($pending.Count -gt 0 -and $null -eq $b.endReason) {","$th.firstHotUtc = $null; $th.slowProbeSec = 0; $th.reprobePending = $false")
+
+
+def thermal_wait_sleeps(runner_text: str) -> dict:
+    """Every sleep in the thermal-wait region, as the PowerShell PARSER sees it: `raw` lists the ones that bypass the clock function (a Start-Sleep or `sleep` command, a .NET
+    Sleep/Delay call, or a bare `Wait-ThermalSleep` call, which a caller's alias could answer), `routed` the `& ${function:Wait-ThermalSleep} ...` calls. Each region anchor must
+    appear exactly once (AssertionError otherwise), so a reshaped runner fails loudly instead of leaving the pin checking nothing."""
+    import os
+    import tempfile
+    runner_text = runner_text.removeprefix("﻿")   # the parser drops a BOM, so the offsets are counted without one
+    if any(ord(c) > 0xFFFF for c in runner_text):
+        raise AssertionError("the runner holds a character outside the BMP: Python and .NET offsets would differ, so the region spans would be wrong")
+    for anchor in THERMAL_WAIT_REGION:
+        if runner_text.count(anchor) != 1:
+            raise AssertionError(f"the thermal-wait region anchor {anchor!r} appears {runner_text.count(anchor)} times (want 1): update THERMAL_WAIT_REGION")
+    lo = runner_text.index(THERMAL_WAIT_REGION[0])
+    hi = runner_text.index(THERMAL_WAIT_REGION[1]) + len(THERMAL_WAIT_REGION[1])
+    if hi <= lo:
+        raise AssertionError("the thermal-wait region's end anchor comes before its start: update THERMAL_WAIT_REGION")
+    probe = ps_function_extent(runner_text, "Invoke-QuietProbe")
+    starts = [(lo, hi), (runner_text.index(probe), runner_text.index(probe) + len(probe))]
+    fd, path = tempfile.mkstemp(prefix="ps-sleeps-", suffix=".ps1")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(runner_text)
+        spans = "@(" + ", ".join(f"@({a}, {b})" for a, b in starts) + ")"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                            "$errs = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _ps_lit(path) + ", [ref]$null, [ref]$errs); "
+                            "if ($errs.Count) { Write-Output ('PARSE_ERROR ' + (($errs | ForEach-Object { $_.Message }) -join '; ')); exit 0 }; "
+                            "$spans = " + spans + "; "
+                            "$in = { param($n) foreach ($s in $spans) { if ($n.Extent.StartOffset -ge $s[0] -and $n.Extent.EndOffset -le $s[1]) { return $true } }; $false }; "
+                            "$raw = @(); $routed = @(); "
+                            "foreach ($n in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -or $x -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) { "
+                            "  if (-not (& $in $n)) { continue }; "
+                            # adversary-0a28b1a8.json A2: a quoted member name ([Threading.Thread]::'Sleep'(5)) is read by its value, and any member the parser cannot name statically counts too
+                            "  if ($n -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) { "
+                            "    $mv = $(if ($n.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $n.Member.Value } else { $null }); "
+                            "    if ($null -eq $mv -or $mv -in @('Sleep', 'Delay')) { $raw += $n.Extent.Text }; continue }; "
+                            "  $e0 = $n.CommandElements[0]; "
+                            "  if ($n.InvocationOperator -eq 'Ampersand' -and $e0 -is [System.Management.Automation.Language.VariableExpressionAst] -and $e0.VariablePath.UserPath -ieq 'function:Wait-ThermalSleep') { $routed += $n.Extent.Text; continue }; "
+                            # A2: a module-qualified name (Microsoft.PowerShell.Utility\\Start-Sleep) is read by its last part; a call by a computed name (& ('Start-Sleep')) whose text names a
+                            # sleep counts too; the clock function reached any other way (bare, or & 'Wait-ThermalSleep') is one a caller's alias or function could answer
+                            "  $cn = $n.GetCommandName(); if ($cn) { $cn = ($cn -split '\\\\')[-1] }; "
+                            "  if ($cn -in @('Start-Sleep', 'sleep', 'Wait-ThermalSleep') -or ($null -eq $cn -and $e0.Extent.Text -match 'sleep')) { $raw += $n.Extent.Text } }; "
+                            "ConvertTo-Json -Compress -InputObject ([ordered]@{ raw = @($raw); routed = @($routed) })"],
+                           capture_output=True, text=True, timeout=120)
+    finally:
+        os.unlink(path)
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out:
+        raise AssertionError(f"the parser call failed: {r.stdout}{r.stderr}")
+    if out.startswith("PARSE_ERROR "):
+        raise AssertionError(f"the script does not parse ({out[12:]})")
+    return json.loads(out)
+
+
 FAKE_QUIET_HEAT = tvlb.FAKE_QUIET.replace("switch ($mode) {", HEAT_STUB + "switch ($mode) {", 1)
 assert FAKE_QUIET_HEAT != tvlb.FAKE_QUIET, "the stub heat line could not be placed in the fake quiet probe"
 
@@ -378,7 +514,7 @@ class ThermalGateModuleTests(unittest.TestCase):
         # The runner's own Invoke-QuietProbe (from its AST) with the thermal clock stubbed: 9 at the first read, 12 at every later one. The re-probe is NOT launched (the typed
         # expiredBeforeDispatch skip); the control (5 at every read) launches it.
         import tempfile
-        runner = str(DV / "Invoke-VenueLeaseBatch.ps1").replace("'", "''")
+        runner = tvlb.psq(DV / "Invoke-VenueLeaseBatch.ps1")
         for name, later, want_launch in (("held-past-the-cap", 12, False), ("control", 5, True)):
             with self.subTest(case=name):
                 run_dir = Path(tempfile.mkdtemp(prefix="thermal-a3-"))
@@ -386,6 +522,7 @@ class ThermalGateModuleTests(unittest.TestCase):
                 got = ps_json(
                     "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + runner + "', [ref]$null, [ref]$null); "
                     ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-QuietProbe' }, $true).Extent.Text)); "
+                    ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalClockTs' }, $true).Extent.Text)); "
                     "foreach ($a in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$ThermalDispatchGraceSec' }, $true))) { . ([scriptblock]::Create($a.Extent.Text)) }; "
                     f"$script:elReads = 0; function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {{ $script:elReads++; if ($script:elReads -eq 1) {{ {first} }} else {{ {later} }} }}; "
                     "function Test-RunDirWrite { $true }; function L { }; function Get-ProbeLaunchVerdict($m) { [pscustomobject]@{ verdict = $null; maxWait = 60 } }; "
@@ -1051,7 +1188,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
 
     def test_adversary_r1b_a2_a_long_poll_shortens_the_sleep_instead_of_skipping(self) -> None:
         # a poll longer than the cap used to turn the first hot reading into an immediate permanent skip (exit 7); the sleep is shortened to fit instead
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalPollSec", "600", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0")
+        # (CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1 sibling sweep: a real 3 s cap raced real runner overhead here too, the sleep fitted to the cap is now a virtual 3 s)
+        r = self.run_batch_virtual([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalPollSec", "600", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         self.assertEqual((b["legs"][0]["status"], b["legs"][0]["heatAtLaunch"], b["thermalWaits"], b["thermalSkips"]), ("RAN", "clear", 1, 0), b["legs"])
@@ -1062,8 +1200,8 @@ class ThermalGateRunnerTests(unittest.TestCase):
     # Cap 11 s, poll 2 s, probes of about 1 s (plus the stub's start-up, which grows on a loaded machine: the cap leaves room for a third probe even then) then one of 7 s: the third probe was predicted to end inside the cap and ends past it.
     SLOW_LATER = dict(FAKE_PROBE_SLEEP="1,1,7")
 
-    def test_dot_p2_a_slower_later_probe_ends_past_the_cap_and_the_skip_names_the_overshoot(self) -> None:
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "11", "-ThermalPollSec", "2", "-ThermalRequeueMax", "0", FAKE_HEAT="9", **self.SLOW_LATER)
+    def _scenario_dot_p2_a_skip(self, **load) -> None:
+        r = self.run_batch_virtual([self.specs[0]], "-ThermalWaitCapSec", "11", "-ThermalPollSec", "2", "-ThermalRequeueMax", "0", FAKE_HEAT="9", **self.SLOW_LATER, **load)
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         self.assertEqual([x for x in self.kinds() if x.startswith("LEG:")], [], "a leg still hot after the slow probe is never launched")
         [b] = self.batches()
@@ -1075,15 +1213,230 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertLessEqual(row["thermalWaitOvershootSec"], 7 + 7, row)
         self.assertIn(f"overshootSec={row['thermalWaitOvershootSec']}", self.log())
         self.assertIn("softBudget=cap+oneProbe", self.log())
+        # on the virtual clock the numbers are exact: sleep 2 + probe 1 + sleep 2 + probe 1 + sleep 2 + the 7 s probe = 12 s; one second past the cap
+        self.assertEqual((row["thermalWaitSec"], row["thermalWaitOvershootSec"]), (12, 1), row)
 
-    def test_dot_p2_a_slow_probe_that_reads_clear_runs_the_leg_and_records_the_overshoot(self) -> None:
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "11", "-ThermalPollSec", "2", FAKE_HEAT="9,9,0", **self.SLOW_LATER)
+    def test_dot_p2_a_slower_later_probe_ends_past_the_cap_and_the_skip_names_the_overshoot(self) -> None:
+        self._scenario_dot_p2_a_skip()
+
+    def _scenario_dot_p2_a_clear(self, **load) -> None:
+        r = self.run_batch_virtual([self.specs[0]], "-ThermalWaitCapSec", "11", "-ThermalPollSec", "2", FAKE_HEAT="9,9,0", **self.SLOW_LATER, **load)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual((row["status"], row["heatAtLaunch"]), ("RAN", "clear"), row)
         self.assertGreater(row["thermalWaitSec"], 11, row)
         self.assertEqual(row["thermalWaitOvershootSec"], row["thermalWaitSec"] - 11, row)
+        self.assertEqual((row["thermalWaitSec"], row["thermalWaitOvershootSec"]), (12, 1), row)
+
+    def test_dot_p2_a_slow_probe_that_reads_clear_runs_the_leg_and_records_the_overshoot(self) -> None:
+        self._scenario_dot_p2_a_clear()
+
+    # The same three scenarios with the overhead of a loaded hosted runner injected as REAL time: a 3 s stall in the runner right after the first probe returns (hosted run 42189604335)
+    # and 3 s of start-up inside every fake probe (hosted run 44063302792). Each scenario must give the same answer: the virtual clock does not count real overhead. The negative control
+    # (test_virtual_thermal_clock_negative_control_the_real_clock_does_count_the_stall) pins that the shipped clock still counts a real stall, so the mirror's virtual clock is what makes these robust.
+    def test_virtual_thermal_clock_scenarios_are_unmoved_by_real_runner_overhead(self) -> None:
+        for name, scenario in (("dot_b2_a", self._scenario_dot_b2_a), ("dot_p2_a_skip", self._scenario_dot_p2_a_skip), ("dot_p2_a_clear", self._scenario_dot_p2_a_clear)):
+            with self.subTest(scenario=name):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)   # a fresh case per scenario (the stall is a patched copy of the runner)
+                scenario(runner_stall_sec=3, probe_startup_sec=3)
+
+    def test_virtual_thermal_clock_negative_control_the_real_clock_does_count_the_stall(self) -> None:
+        # the shipped r4 rule, seen from this card: on the shipped clock (no virtual-clock patch in the mirror), a 3 s runner stall after the first probe on cap 3 is a typed skip with no
+        # cooling attempt (the hosted run 42189604335 shape)
+        self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
+        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1", FAKE_THERMAL_CLOCK_FILE="")   # (adversary pass 1 A6: an inherited clock file would make the fake probe virtual)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [row] = b["legs"]
+        self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
+        self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
+        self.assertNotIn(" THERMAL_WAIT leg=", self.log(), "the stall spent the whole cap before the first cooling sleep")
+
+    def test_virtual_thermal_clock_adversary_pass1_a4_a_callers_alias_never_replaces_the_runners_clock(self) -> None:
+        # a caller scope that aliases the clock function to a constant 0 (and the sleep to Write-Output) must not freeze the production clock: the runner reads the Stopwatch
+        # off the function drive, so the 3 s stall after the first probe on cap 3 is still the typed skip with no cooling attempt (as in the negative control above)
+        self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalPollSec", "1", "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1", FAKE_THERMAL_CLOCK_FILE="")
+        i = args.index("-File")
+        cmd = "function CallerClock { 0 }; Set-Alias Get-ThermalClockTs CallerClock; Set-Alias Wait-ThermalSleep Write-Output; & " + _ps_lit(args[i + 1]) + " " + _ps_args(args[i + 2:]) + "; exit $LASTEXITCODE"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=e)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [row] = b["legs"]
+        self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
+        self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
+
+    # r6 (adversary-dea24725.json A1, pass 9): a caller session that holds a ReadOnly AllScope FUNCTION named like a runner helper (the two clock functions, and L, a helper every run
+    # declares) made the runner's own `function` declaration throw FunctionNotWritable under Stop, before any batch catch: `&` gives the runner's script scope a copy of every AllScope
+    # item. The runner now drops its OWN scope's copy of such a function before its first declaration (the caller's copy stays), so the run is the shipped-clock case above.
+    CALLER_READONLY_ALLSCOPE = "; ".join(f"Set-Item Function:\\{n} -Value {{ {v} }} -Options ReadOnly,AllScope"
+                                         for n, v in (("Get-ThermalClockTs", "0"), ("Wait-ThermalSleep", "'CALLER-SLEEP'"), ("L", "'CALLER-L'")))
+
+    def test_virtual_thermal_clock_r6_adversary_dea24725_a1_a_callers_readonly_allscope_function_never_blocks_the_runners_helpers(self) -> None:
+        self._mirror_with_bad_sidecar(runner_patches=((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds 3; {self.LOG_QUIET_IN_LEASE}"),))
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalPollSec", "1", "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="1,1", FAKE_THERMAL_CLOCK_FILE="")
+        i = args.index("-File")
+        cmd = (self.CALLER_READONLY_ALLSCOPE + "; & " + _ps_lit(args[i + 1]) + " " + _ps_args(args[i + 2:])
+               + "; $code = $LASTEXITCODE; [Console]::Out.WriteLine('CALLER_AFTER ' + (Get-ThermalClockTs) + ' ' + (Wait-ThermalSleep) + ' ' + (L)); exit $code")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=e)
+        self.assertNotIn("Cannot write to function", r.stdout + r.stderr)
+        # the runner's own clock ran: a caller clock frozen at 0 would never reach the cap, and the second (cool) probe would admit the leg (exit 0)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [row] = b["legs"]
+        self.assertEqual(row["status"], "THERMAL_HOT_SKIPPED", row)
+        self.assertGreaterEqual(row["thermalWaitSec"], 3, row)
+        self.assertIn(" QUIET leg=", self.log(), "the runner's own L wrote batch.log (the caller's L writes nothing)")
+        self.assertIn("CALLER_AFTER 0 CALLER-SLEEP CALLER-L", r.stdout, "the caller's own functions are left as they were")
+
+    def test_virtual_thermal_clock_r6_adversary_dea24725_a1_a_callers_constant_allscope_function_is_a_typed_refusal(self) -> None:
+        # A Constant AllScope function can be neither removed nor replaced by any declaration, so the runner cannot hold its own helper under that name: it refuses before anything
+        # (exit 2, BATCH_USAGE CALLER_FUNCTION_CONSTANT naming every such helper) instead of an untyped throw. A Constant function that is NOT AllScope is shadowed as usual and runs.
+        args, e = self.batch_cmd([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="9", FAKE_PROBE_SLEEP="1")
+        i = args.index("-File")
+        call = "& " + _ps_lit(args[i + 1]) + " " + _ps_args(args[i + 2:]) + "; exit $LASTEXITCODE"
+        pins = "Set-Item Function:\\Wait-ThermalSleep -Value { } -Options Constant,AllScope; Set-Item Function:\\Set-Stop -Value { } -Options Constant,AllScope; "
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", pins + call], capture_output=True, text=True, timeout=300, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("BATCH_USAGE CALLER_FUNCTION_CONSTANT names=Set-Stop,Wait-ThermalSleep", r.stderr)
+        self.assertNotIn("Cannot write to function", r.stdout + r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing was opened, probed or run")
+        self.assertFalse((self.run_dir / "batches.jsonl").exists())
+        # control: a Constant function that is not AllScope never reaches the runner's scope as a copy, so the run is a normal one
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Set-Item Function:\\Wait-ThermalSleep -Value { } -Options Constant; " + call],
+                           capture_output=True, text=True, timeout=300, env=e)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_virtual_thermal_clock_r6_adversary_a8d993fa_a1_a2_the_callers_default_parameter_values_never_reach_the_pre_declaration_pass(self) -> None:
+        # adversary-a8d993fa.json A1, A2 (pass 10): the r6 pass first read the names through Sort-Object and removed the copy with Remove-Item, so a caller's $PSDefaultParameterValues
+        # cut the name list to one (Sort-Object:Top = 1) or made the removal a dry run (Remove-Item:WhatIf): the collision skipped its refusal or its removal and the declaration threw.
+        # The pass now calls no cmdlet. Each run here ends on an early usage stop (-ClaimRenewSec over half of -ClaimTtlSec, Stop-Usage), so no timing is involved.
+        hostile = "$PSDefaultParameterValues['Sort-Object:Top'] = 1; $PSDefaultParameterValues['Remove-Item:WhatIf'] = $true; $PSDefaultParameterValues['Get-Item:ErrorAction'] = 'Stop'; "
+        args, e = self.batch_cmd([self.specs[0]], "-ClaimTtlSec", "3600", "-ClaimRenewSec", "3000")
+        i = args.index("-File")
+        call = "& " + _ps_lit(args[i + 1]) + " " + _ps_args(args[i + 2:]) + "; $code = $LASTEXITCODE; [Console]::Out.WriteLine('CALLER_AFTER ' + (Stop-Usage)); exit $code"
+        for name, pins, want in (
+                ("constant", "Set-Item Function:\\Wait-ThermalSleep -Value { } -Options Constant,AllScope; Set-Item Function:\\Set-Stop -Value { } -Options Constant,AllScope; "
+                             "Set-Item Function:\\Stop-Usage -Value { 'CALLER-STOP-USAGE' } -Options ReadOnly,AllScope; ",
+                 "BATCH_USAGE CALLER_FUNCTION_CONSTANT names=Set-Stop,Wait-ThermalSleep"),
+                ("readonly", "Set-Item Function:\\Stop-Usage -Value { 'CALLER-STOP-USAGE' } -Options ReadOnly,AllScope; ",
+                 "BATCH_USAGE -ClaimRenewSec 3000 is over half of -ClaimTtlSec 3600"),
+                # adversary-50adbd42.json A1 (pass 11): a MUTABLE AllScope function blocks the declaration too (FunctionAllScopeOptionCannotBeRemoved: a declaration may not drop AllScope)
+                ("mutable", "Set-Item Function:\\Stop-Usage -Value { 'CALLER-STOP-USAGE' } -Options AllScope; ",
+                 "BATCH_USAGE -ClaimRenewSec 3000 is over half of -ClaimTtlSec 3600")):
+            with self.subTest(name):
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", hostile + pins + call], capture_output=True, text=True, timeout=300, env=e)
+                self.assertNotIn("Cannot write to function", r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(want, r.stderr)
+                self.assertIn("CALLER_AFTER CALLER-STOP-USAGE", r.stdout, "the caller's own function is left as it was")
+                self.assertEqual(self.kinds(), [], "nothing was opened, probed or run")
+
+    def test_virtual_thermal_clock_r5_adversary_0a28b1a8_a1_a_parent_clock_file_never_reaches_a_real_clock_case(self) -> None:
+        # adversary-0a28b1a8.json A1: the case's child environment started from os.environ, so a FAKE_THERMAL_CLOCK_FILE the PARENT carried (another fixture's clock, a shell that
+        # exported one) reached every real-clock case: its fake probe advanced that other clock instead of sleeping. The virtual clock belongs to the mirror fixture that names it.
+        import os
+        from unittest import mock
+        other = self.case / "other-case-thermal-clock.txt"
+        other.write_text("1000", encoding="ascii")
+        with mock.patch.dict(os.environ, {"FAKE_THERMAL_CLOCK_FILE": str(other)}):
+            _args, e = self.batch_cmd([self.specs[0]])
+            self.assertEqual([k for k in e if k.upper() == "FAKE_THERMAL_CLOCK_FILE"], [], "an inherited clock file reaches a real-clock case")
+            mine = str(self.case / "mine.txt")
+            self.assertEqual(self.batch_cmd([self.specs[0]], FAKE_THERMAL_CLOCK_FILE=mine)[1]["FAKE_THERMAL_CLOCK_FILE"], mine, "the fixture that names its clock keeps it")
+            # adversary-5e680e08.json A1: the run that shows the clock untouched has NO thermal wait (-ThermalWaitCapSec 0: the fake probe still runs its 1 s duration, which a leaked clock
+            # file would have taken from the other clock), so a descheduled runner cannot turn it into a cap skip: its result does not depend on real-time slack
+            r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="9", FAKE_PROBE_SLEEP="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(any(x.startswith("QUIET") for x in self.kinds()), "the fake probe ran (else this test proves nothing)")
+        self.assertEqual(other.read_text(encoding="ascii"), "1000", "a real-clock case advanced another fixture's virtual clock")
+
+    def test_virtual_thermal_clock_r4_the_shipped_runner_has_no_clock_seam(self) -> None:
+        # r4 (Grok CoS G5): the shipped runner has NO thermal clock seam: no parameter for one, no environment read of one, and its two clock functions are the monotonic
+        # Stopwatch and Start-Sleep with nothing else in them. The virtual clock exists only in a test mirror (virtual_clock_runner_patches).
+        runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        names = ps_json(
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _ps_lit(DV / "Invoke-VenueLeaseBatch.ps1") + ", [ref]$null, [ref]$null); "
+            "@($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })")
+        self.assertIn("ThermalWaitCapSec", names, "the parameter list was read")
+        self.assertEqual([n for n in names if re.search(r"clock|seam", n, re.I) and re.search(r"thermal", n, re.I)], [], names)
+        self.assertIsNone(re.search(r"ThermalClockSeam", runner, re.I), "the runner still names the removed -ThermalClockSeamFile")
+        self.assertEqual(re.findall(r"\$env:\w*(?:CLOCK|SEAM)\w*", runner, re.I), [], "the runner reads a clock or seam from the environment")
+        self.assertEqual(ps_function_extent(runner, "Get-ThermalClockTs"), "function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }")
+        self.assertEqual(ps_function_extent(runner, "Wait-ThermalSleep"), "function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }")
+        self.assertIn("if ($sleep -gt 0) { & ${function:Wait-ThermalSleep} $sleep }\n                    continue", runner, "the thermal poll sleep goes through Wait-ThermalSleep")
+
+    def test_virtual_thermal_clock_r5_grok_g10_every_sleep_in_the_thermal_wait_goes_through_wait_thermalsleep(self) -> None:
+        # r5 (Grok CoS G10; adversary passes 4 and 6 A3): the busy-retry sleep and the cap-rest sleep called raw Start-Sleep, so in the mirror they took real seconds the virtual
+        # clock never charged. Every sleep in the thermal-wait region goes through `& ${function:Wait-ThermalSleep}` (Start-Sleep in the shipped runner), and a new raw one fails here.
+        runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        got = thermal_wait_sleeps(runner)
+        self.assertEqual(got["raw"], [], "a sleep in the thermal-wait region bypasses Wait-ThermalSleep (the mirror's virtual clock would never charge it)")
+        self.assertEqual(sorted(got["routed"]), sorted(["& ${function:Wait-ThermalSleep} $busySleep", "& ${function:Wait-ThermalSleep} $sleep", "& ${function:Wait-ThermalSleep} $capLeftNow"]), got)
+        # the pin catches each raw shape, in the loop and inside Invoke-QuietProbe (mutations of the real runner)
+        retry = 'L "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=$($q.verdict)'
+        probe_body = ps_function_extent(runner, "Invoke-QuietProbe")
+        probe_first = probe_body.index("{") + 1
+        # (adversary-0a28b1a8.json A2: a module-qualified name, a computed command name, a quoted member name, and the clock function by a quoted name)
+        for raw in ("Start-Sleep -Seconds 2", "sleep 2", "[Threading.Thread]::Sleep(5)", "Wait-ThermalSleep 2", "Microsoft.PowerShell.Utility\\Start-Sleep -Seconds 2",
+                    "& ('Start-Sleep') -Seconds 2", "[Threading.Thread]::'Sleep'(5)", "& 'Wait-ThermalSleep' 2"):
+            with self.subTest(loop=raw):
+                self.assertEqual(thermal_wait_sleeps(runner.replace(retry, raw + "; " + retry, 1))["raw"], [raw])
+            with self.subTest(loop_top=raw):
+                self.assertEqual(thermal_wait_sleeps(runner.replace("$thw = $legThermal[$leg.name]", "if ($ThermalWaitCapSec -gt 0) { " + raw + " }; $thw = $legThermal[$leg.name]", 1))["raw"], [raw])
+            with self.subTest(probe=raw):
+                mutated = runner.replace(probe_body, probe_body[:probe_first] + " " + raw + ";" + probe_body[probe_first:], 1)
+                self.assertEqual(thermal_wait_sleeps(mutated)["raw"], [raw])
+        # a sleep outside the region (the inter-leg cooldown, after the wait has ended) is not the thermal clock's
+        self.assertEqual(thermal_wait_sleeps(runner.replace("$cdSec = [int][Math]::Min([long]$CooldownSec,", "Start-Sleep 0; $cdSec = [int][Math]::Min([long]$CooldownSec,", 1))["raw"], [])
+        for anchor in THERMAL_WAIT_REGION:
+            with self.subTest(anchor_missing=anchor):
+                with self.assertRaisesRegex(AssertionError, "appears 0 times"):
+                    thermal_wait_sleeps(runner.replace(anchor, "# (removed)"))
+
+    def test_virtual_thermal_clock_r4_the_mirror_patch_fails_loudly_when_a_target_function_is_missing(self) -> None:
+        runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        clock = Path("C:/x/O'Neil/clock.txt")
+        patches = virtual_clock_runner_patches(runner, clock)
+        self.assertEqual([old.split()[1].split("(")[0] for old, _ in patches], list(VIRTUAL_CLOCK_FUNCTIONS))
+        for old, new in patches:
+            self.assertEqual(runner.count(old), 1, old)
+            self.assertIn(_ps_lit(clock), new,"the clock path is a quoted PowerShell literal")
+        for name in VIRTUAL_CLOCK_FUNCTIONS:
+            with self.subTest(missing=name):
+                gone = runner.replace(ps_function_extent(runner, name), "# (removed)")
+                with self.assertRaisesRegex(AssertionError, re.escape(f"`function {name}` 0 times")):
+                    virtual_clock_runner_patches(gone, clock)
+            with self.subTest(twice=name):
+                twice = runner + "\n" + ps_function_extent(runner, name) + "\n"
+                with self.assertRaisesRegex(AssertionError, re.escape(f"`function {name}` 2 times")):
+                    virtual_clock_runner_patches(twice, clock)
+        with self.assertRaisesRegex(AssertionError, "does not parse"):
+            ps_function_extent("function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp()\n", "Get-ThermalClockTs")
+
+    def test_virtual_thermal_clock_r4_adversary_d71c4b9c_a1_a2_the_extent_is_the_parsers(self) -> None:
+        # adversary-d71c4b9c A1: a brace inside a string (or a comment) ended the extent early, leaving invalid source behind the patch. A2: a second definition spelled in another
+        # case (PowerShell function names are case-insensitive) was not counted, so it survived the patch and overrode the virtual clock. The extent is the PowerShell parser's.
+        for text in ("function Get-ThermalClockTs { '}' ; [Diagnostics.Stopwatch]::GetTimestamp() }",
+                     "function Get-ThermalClockTs { # }\n [Diagnostics.Stopwatch]::GetTimestamp() }"):
+            with self.subTest(a1=text):
+                self.assertEqual(ps_function_extent(text, "Get-ThermalClockTs"), text)
+        dup = ("function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }\nfunction get-thermalclockts { 0 }\n"
+               "function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }")
+        with self.assertRaisesRegex(AssertionError, re.escape("`function Get-ThermalClockTs` 2 times")):
+            virtual_clock_runner_patches(dup, Path("C:/x/clock.txt"))
+        nested = ("function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }\nfunction Outer {\n    function Get-ThermalClockTs { 0 }\n}\n"
+                  "function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }")
+        with self.assertRaisesRegex(AssertionError, re.escape("`function Get-ThermalClockTs` 2 times")):
+            virtual_clock_runner_patches(nested, Path("C:/x/clock.txt"))
+        # adversary-0a28b1a8.json A3: a scope-qualified second definition answers the same function-drive call, so it is counted too
+        for q in ("local:", "Script:", "GLOBAL:", "private:"):
+            with self.subTest(a3=q):
+                scoped = ("function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }\nfunction " + q + "Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }\n"
+                          "function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }")
+                with self.assertRaisesRegex(AssertionError, re.escape("`function Get-ThermalClockTs` 2 times")):
+                    virtual_clock_runner_patches(scoped, Path("C:/x/clock.txt"))
 
     def test_adversary_r2b_a1_a_hot_cooldown_probe_during_a_thermal_wait_is_held_to_the_cap(self) -> None:
         # first probe QUIET and hot (the thermal wait starts), every later probe COOLDOWN_UNMET and hot: these used to retry in the lease with no limit, past the cap,
@@ -1124,7 +1477,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
     def test_adversary_r2b2_a2_the_probe_duration_is_timed_on_the_monotonic_clock(self) -> None:
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertNotIn("[DateTime]::UtcNow - $tProbe", runner, "a wall-clock step made probeSec negative and the next sleep too long")
-        self.assertIn("$probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ([Diagnostics.Stopwatch]::GetTimestamp() - $tProbeTs)", runner)
+        self.assertIn("$probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ((& ${function:Get-ThermalClockTs}) - $tProbeTs)", runner)   # Get-ThermalClockTs is the Stopwatch in the shipped runner (pinned in test_virtual_thermal_clock_r4_the_shipped_runner_has_no_clock_seam)
 
     def test_adversary_r3_a1_a_busy_probe_with_unknown_heat_cannot_sleep_past_the_cap(self) -> None:
         # first probe QUIET and hot (the wait starts), every later probe GATE_BUSY with no heat reading, -ClaimPollSec 25: the busy branch slept the whole 25 s and then
@@ -1137,15 +1490,41 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertLess(row["thermalWaitSec"], 4 + 10, f"the busy sleep must be bounded by the cap (cap + one probe), not ClaimPollSec: {row}")
         self.assertLess(len([x for x in self.kinds() if x.startswith("QUIET")]), 10)
 
-    def test_dot_b2_a_first_probe_longer_than_the_cap_still_gets_a_cooling_attempt(self) -> None:
+    # CI-FLAKE-THERMAL-GATE-FIRST-PROBE-OVER-CAP-TIMING-1: the three cap-arithmetic scenarios below are timed on a VIRTUAL thermal clock that exists only in a test mirror of the
+    # runner (r4, Grok CoS G5: virtual_clock_runner_patches swaps Get-ThermalClockTs and Wait-ThermalSleep in the copy; the shipped runner has no clock parameter): the fake
+    # probe's duration and the poll sleep are virtual seconds, real runner overhead adds none. On the real clock they raced it: hosted run 42189604335 (a 3 s runner stall between the
+    # first probe's return and the gate, cap 3: THERMAL_HOT_SKIPPED waitSec=3 with no THERMAL_WAIT line) and run 44063302792 (probe start-up counted into the slowest re-probe: skipped at
+    # 7 s, never reaching the slow probe). The gate was right both times (a runner stall counts against the cap on purpose: test_adversary_r4_a2_...), the 3 s / 11 s real caps were too thin.
+    # test_virtual_thermal_clock_* below runs each scenario again with the overhead injected as REAL time and requires the same result.
+    LOG_QUIET_IN_LEASE = 'LogBest "QUIET leg=$($leg.name) batch=$batchNo phase=in-lease'
+
+    def run_batch_virtual(self, specs, *extra: str, runner_stall_sec: int = 0, probe_startup_sec: int = 0, **env: str) -> subprocess.CompletedProcess:
+        """run_batch on the virtual thermal clock, in a MIRRORED runner whose two clock functions read and advance `clock` (the fake probe advances it by its own duration).
+        runner_stall_sec / probe_startup_sec inject REAL overhead (a stall in the runner right after the probe returns, a start-up inside every fake probe)."""
+        clock = self.case / "thermal-clock.txt"
+        clock.write_text("1000", encoding="ascii")
+        patches = virtual_clock_runner_patches(tvlb.RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n"), clock)
+        if runner_stall_sec:
+            patches += ((self.LOG_QUIET_IN_LEASE, f"Start-Sleep -Seconds {runner_stall_sec}; {self.LOG_QUIET_IN_LEASE}"),)
+        self._mirror_with_bad_sidecar(runner_patches=patches)
+        if probe_startup_sec:
+            env["FAKE_PROBE_STARTUP_SEC"] = str(probe_startup_sec)
+        return self.run_batch(specs, *extra, FAKE_THERMAL_CLOCK_FILE=str(clock), **env)
+
+    def _scenario_dot_b2_a(self, **load) -> None:
         # the INITIAL probe takes 5 s under cap 3 and reads hot; it used to be charged against the first cooling sleep (sleepFit < 1), so the leg was skipped at once with
         # zero thermal waiting (and, re-queued, again). Now the first hot reading always gets a cooling sleep and a re-probe: that re-probe (1 s) reads clear and the leg runs.
-        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="5,1")
+        r = self.run_batch_virtual([self.specs[0]], "-ThermalWaitCapSec", "3", "-ThermalRequeueMax", "0", FAKE_HEAT="9,0", FAKE_PROBE_SLEEP="5,1", **load)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         [row] = b["legs"]
         self.assertEqual((row["status"], row["heatAtProbe"], row["heatAtLaunch"], b["thermalWaits"], b["thermalSkips"]), ("RAN", "hot", "clear", 1, 0), row)
         self.assertGreaterEqual(row["thermalWaitSec"], 1, row)
+        # on the virtual clock the numbers are exact: the 5 s first probe is not in the wait, one 1 s cooling sleep and the 1 s re-probe are
+        self.assertEqual((row["thermalWaitSec"], row["thermalWaitOvershootSec"]), (2, 0), row)
+
+    def test_dot_b2_a_first_probe_longer_than_the_cap_still_gets_a_cooling_attempt(self) -> None:
+        self._scenario_dot_b2_a()
 
     def test_r6p2_a2_every_launched_row_keeps_the_heat_read_before_its_wait(self) -> None:
         # adversary r6 A2 on dd425d1d: a leg that waited hot, cooled, launched and then failed (LEG_FAILED), or was re-tried (RETRY), recorded no heatAtProbe, so the history fell back to
@@ -1283,7 +1662,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # the busy-retry sleep is re-planned after its log write, and slept only if something is left (its late wakeup is then caught by the admission, as the poll sleep's is)
         # (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r5: the deadline cut sits between the re-plan and the sleep, AFTER the budget call, whose -WantSleepSec has a minimum of 1)
         self.assertIn("(Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }\n", runner.replace("\r\n", "\n"))
-        self.assertRegex(runner.replace("\r\n", "\n"), r"\.sleepSec \}\n(?: *#[^\n]*\n)+ *if \(\$thermalActive\) \{ \$busySleep = \[int\]\[Math\]::Min\(\[double\]\$busySleep, [^\n]*\$deadline - \[DateTime\]::UtcNow[^\n]*\}\n {24}if \(\$busySleep -gt 0\) \{ Start-Sleep -Seconds \$busySleep \}")
+        self.assertRegex(runner.replace("\r\n", "\n"), r"\.sleepSec \}\n(?: *#[^\n]*\n)+ *if \(\$thermalActive\) \{ \$busySleep = \[int\]\[Math\]::Min\(\[double\]\$busySleep, [^\n]*\$deadline - \[DateTime\]::UtcNow[^\n]*\}\n {24}if \(\$busySleep -gt 0\) \{ & \$\{function:Wait-ThermalSleep\} \$busySleep \}")   # r5 (Grok CoS G10): through the clock function
         self.assertEqual(runner.count("Get-ThermalElapsedSec $thw -Ceiling"), 1, "the loop-top admission reads the ceiling")
         # LEGS-2 r2 (adversary-0ef116c9.json A3): the probe function reads it twice, for the wait cut and again, fresh, for the admission right before the launch
         self.assertEqual(runner.count("Get-ThermalElapsedSec $ThermalState -Ceiling"), 2, "so does the check inside the probe function, and its re-ask at the launch")
@@ -1322,7 +1701,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self._assert_typed_skip_without_another_probe(r, b)
 
     def test_adversary_r3p2_a1_dot_a_sleep_that_wakes_late_past_the_deadline_starts_no_further_probe(self) -> None:
-        r, b = self._expired_wait_run(("Start-Sleep -Seconds $sleep", "Start-Sleep -Seconds ($sleep + 3)"), FAKE_HEAT="9")
+        r, b = self._expired_wait_run(("& ${function:Wait-ThermalSleep} $sleep", "Start-Sleep -Seconds ($sleep + 3)"), FAKE_HEAT="9")
         self._assert_typed_skip_without_another_probe(r, b)
 
     def test_adversary_r3p2_a1_dot_the_busy_retry_path_log_stall_starts_no_further_probe(self) -> None:
@@ -1354,7 +1733,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         # sol r8 B2 on fc0412d8: $PSDefaultParameterValues = @{ 'Get-VenueThermalProbeBudget:DispatchGraceSec' = 60 } reached every budget call of the runner (none passed the
         # grace), so with elapsed 230 on cap 180 the admission said mayDispatchNow (a probe 50 s past the deadline). Each call is taken from the runner's AST and run with that
         # ambient default: none may admit it. The same class: an ambient -NowTimestamp froze the thermal clock (elapsed 0, the deadline never reached).
-        runner = str(DV / "Invoke-VenueLeaseBatch.ps1").replace("'", "''")
+        runner = tvlb.psq(DV / "Invoke-VenueLeaseBatch.ps1")
         got = ps_json(
             self.RUNNER_CALLS.format(runner=runner, name="Get-VenueThermalProbeBudget")
             + "$PSDefaultParameterValues = @{ 'Get-VenueThermalProbeBudget:DispatchGraceSec' = 60 }; "
@@ -1368,7 +1747,8 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self.assertTrue(ps_json("(Get-VenueThermalProbeBudget -CapSec 180 -ElapsedSec 230 -SlowestReprobeSec 0 -WantSleepSec 30 -DispatchGraceSec 60).mayDispatchNow"))
         # the runner's thermal clock: its Get-ThermalElapsedSec and its Get-VenueThermalNowUtc call, with ambient -NowTimestamp defaults of 0, still read the 230 s that passed
         fn = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + runner + "', [ref]$null, [ref]$null); "
-              ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalElapsedSec' }, $true).Extent.Text)); ")
+              ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalElapsedSec' }, $true).Extent.Text)); "
+              ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-ThermalClockTs' }, $true).Extent.Text)); ")
         got = ps_json(
             fn + self.RUNNER_CALLS.format(runner=runner, name="Get-VenueThermalNowUtc")
             + "$PSDefaultParameterValues = @{ 'Get-VenueThermalElapsedSec:NowTimestamp' = [long]0; 'Get-VenueThermalNowUtc:NowTimestamp' = [long]0 }; "
@@ -2369,7 +2749,7 @@ class AgentHeavySlotFeedForwardTests(unittest.TestCase):
 
     @staticmethod
     def quote(text: str) -> str:
-        return "'" + text.replace("'", "''") + "'"
+        return _ps_lit(text)
 
     NORMALIZE_BEGIN = "# >>> HEAVY-SLOT-FEED-NORMALIZE"
     NORMALIZE_END = "# <<< HEAVY-SLOT-FEED-NORMALIZE"
@@ -2513,6 +2893,292 @@ class AgentHeavySlotFeedForwardTests(unittest.TestCase):
         code_lines = [ln for ln in agent.replace(self.normalize_line(), "").splitlines() if "HEAVY_SLOT_FEED" in ln and not ln.lstrip().startswith("#")]
         self.assertEqual(len(code_lines), 6, "five forwards plus the param default; a new HEAVY_SLOT_FEED site must be added to this test:\n" + "\n".join(code_lines))
         self.assertNotIn("GetFullPath($HeavySlotFeed)", agent.replace(self.normalize_line(), ""), "the absolute form is made once, at start-up")
+
+
+def run_ps_text(text: str, *, timeout: int = 180) -> str:
+    """Run PowerShell source from a temp .ps1 (UTF-8 with BOM, so a non-ASCII literal is read as written) and return its stripped stdout; a non-zero exit is an AssertionError."""
+    import os
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="ps-run-", suffix=".ps1")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+            f.write(text)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", path], capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+    finally:
+        os.unlink(path)
+    if r.returncode != 0:
+        raise AssertionError(f"exit {r.returncode}: {r.stdout}{r.stderr}")
+    return r.stdout.strip()
+
+
+@requires_windows_pwsh
+class MirrorFidelityR11Tests(unittest.TestCase):
+    """r11 (sol r10 B1, B2): the test-only virtual-clock mirror and the generated PowerShell literals of this file."""
+
+    A = "function Get-ThermalClockTs { [Diagnostics.Stopwatch]::GetTimestamp() }"
+    B = "function Wait-ThermalSleep([int]$Sec) { Start-Sleep -Seconds $Sec }"
+
+    def test_r11_b1_a_statement_after_a_clock_function_on_the_same_line_survives_the_mirror(self) -> None:
+        # sol r10 B1: the replacement text ended in a `# TEST MIRROR` line comment, so a valid statement after the function definition on the SAME line (`function ... { ... }; Write-Output 'kept'`)
+        # was commented out: the original printed it, the mirror printed nothing. Each replacement must end where the definition ends.
+        for sfx in ("; Write-Output 'kept'", " ; Write-Output 'kept'", "\t;\tWrite-Output 'kept'", "\nWrite-Output 'kept'", "; Write-Output 'kept'; Write-Output 'kept2'"):
+            with self.subTest(suffix=sfx):
+                script = self.A + sfx + "\n" + self.B + sfx + "\n"
+                want = run_ps_text(script)
+                self.assertEqual(want.count("kept"), 2 * (2 if "kept2" in sfx else 1), want)
+                with tempfile.TemporaryDirectory(prefix="r11-") as d:
+                    clock = Path(d) / "clock.txt"
+                    clock.write_text("1000", encoding="ascii")
+                    mirrored = script
+                    for old, new in virtual_clock_runner_patches(script, clock):
+                        mirrored = mirrored.replace(old, new)
+                    self.assertEqual(run_ps_text(mirrored), want, "the mirror dropped or changed a statement that follows a clock function on the same line")
+
+    def test_r11_b1_the_mirrored_functions_still_read_and_advance_the_virtual_clock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="r11-") as d:
+            clock = Path(d) / "clock.txt"
+            clock.write_text("1000", encoding="ascii")
+            script = self.A + "; Write-Output 'a'\n" + self.B + "; Write-Output 'b'\n"
+            for old, new in virtual_clock_runner_patches(script, clock):
+                script = script.replace(old, new)
+            got = run_ps_text(script + "Wait-ThermalSleep 2; Wait-ThermalSleep -5; (Get-ThermalClockTs) -eq (1002 * [Diagnostics.Stopwatch]::Frequency)")
+            self.assertEqual(got.splitlines()[-1], "True", got)
+            self.assertEqual(clock.read_text(encoding="ascii"), "1002")
+
+    def test_r11_b2_every_powershell_single_quote_character_in_a_path_round_trips_through_the_mirror(self) -> None:
+        # sol r10 B2: the clock path of the mirror was escaped for the ASCII apostrophe only; PowerShell's tokenizer also treats U+2018, U+2019, U+201A and U+201B as single quotes, so
+        # `C:\Temp\O<U+2019>Neil\clock.txt` ended the literal early and the mirrored runner did not parse. The REAL mirrored functions, in a clock directory holding each character.
+        for ch in tvlb.PS_SINGLE_QUOTES:
+            with self.subTest(char=f"U+{ord(ch):04X}"):
+                with tempfile.TemporaryDirectory(prefix=f"O{ch}Neil-") as d:
+                    clock = Path(d) / f"c{ch}lock.txt"
+                    clock.write_text("1000", encoding="ascii")
+                    script = self.A + "\n" + self.B + "\n"
+                    for old, new in virtual_clock_runner_patches(script, clock):
+                        script = script.replace(old, new)
+                    got = run_ps_text(script + "Wait-ThermalSleep 3; (Get-ThermalClockTs) -eq (1003 * [Diagnostics.Stopwatch]::Frequency)")
+                    self.assertEqual(got.splitlines()[-1], "True", got)
+                    self.assertEqual(clock.read_text(encoding="ascii"), "1003")
+
+    def test_r11_b2_the_parser_helpers_work_in_a_temp_directory_with_a_typographic_apostrophe(self) -> None:
+        # the two parser helpers write the runner to a temp file and hand its path to PowerShell in a single-quoted literal: a TEMP holding U+2019 must not break them
+        import tempfile
+        runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        for ch in tvlb.PS_SINGLE_QUOTES:
+            with self.subTest(char=f"U+{ord(ch):04X}"):
+                with tempfile.TemporaryDirectory(prefix=f"O{ch}Neil-") as d:
+                    old = tempfile.tempdir
+                    tempfile.tempdir = d
+                    try:
+                        self.assertEqual(ps_function_extent(runner, "Get-ThermalClockTs"), self.A)
+                        self.assertEqual(thermal_wait_sleeps(runner)["raw"], [])
+                    finally:
+                        tempfile.tempdir = old
+
+    def test_r11_b2_a_runner_call_argument_list_round_trips_every_quote_character(self) -> None:
+        values = ["plain", "it's", "O\u2019Neil", "a\u2018b", "c\u201ad", "e\u201bf", "x y!z", "-NotAParameterName"]
+        argv = ["-Name"] + values
+        code = run_ps_text("function E { foreach ($x in $args) { [Console]::Out.WriteLine((($x.ToCharArray() | ForEach-Object { [int]$_ }) -join ',')) } }; E " + _ps_args(argv))
+        want = [",".join(str(ord(c)) for c in v) for v in ["-Name"] + values]
+        self.assertEqual(code.splitlines(), want)
+        lit = _ps_lit("C:\\Temp\\O\u2019Neil\\runner.ps1")
+        self.assertEqual(run_ps_text("[Console]::Out.WriteLine((((" + lit + ").ToCharArray() | ForEach-Object { [int]$_ }) -join ','))"),
+                         ",".join(str(ord(c)) for c in "C:\\Temp\\O\u2019Neil\\runner.ps1"))
+
+    def test_r11_b2_class_sweep_no_ascii_only_quote_escape_is_left_in_this_file(self) -> None:
+        # the defect class is "a single-quoted literal escaped for the ASCII apostrophe only": every literal of this file is built by tvlb.psq (via _ps_lit)
+        src = Path(__file__).read_text(encoding="utf-8")
+        left = [i + 1 for i, ln in enumerate(src.splitlines()) if re.search(r"\.replace\(\s*\"'\"\s*,\s*\"'{2}\"\s*\)", ln)]
+        self.assertEqual(left, [], f"ASCII-only quote escapes remain at lines {left}: use _ps_lit / tvlb.psq")
+
+
+# ------------------------------------------------------------------------------------------------------------------------------------------------------------
+# r11 (sol r10 B3, TB-01): a RUNNER-LEVEL boundary sweep of the three sleep cuts the round-1 flake fix changed. The statements under test are the runner's OWN lines (taken from
+# Invoke-VenueLeaseBatch.ps1 by line prefix, each exactly once); only the wall clock is swapped for a variable ($fakeNow) and Wait-ThermalSleep for a recorder, so the sweep is
+# exact to the millisecond, deterministic and takes no real sleep. The oracle is plain integer arithmetic in Python (no PowerShell, no float).
+# ------------------------------------------------------------------------------------------------------------------------------------------------------------
+BUSY_CUT_PREFIX = "if ($thermalActive) { $busySleep = [int][Math]::Min([double]$busySleep,"
+BUSY_SLEEP_PREFIX = "if ($busySleep -gt 0) { & ${function:Wait-ThermalSleep} $busySleep }"
+POLL_IDLE_PREFIX = "$sleep = [int][Math]::Min([long]$sleep, [Math]::Max(0L, [long](Get-IdleAllowanceSec)))"
+POLL_CUT_PREFIX = "$sleep = [int][Math]::Min([double]$sleep,"
+POLL_SLEEP_PREFIX = "if ($sleep -gt 0) { & ${function:Wait-ThermalSleep} $sleep }"
+CAP_COND_PREFIX = "if ($capLeftNow -le [long](Get-IdleAllowanceSec) -and"
+CAP_SLEEP_PREFIX = "if ($capLeftNow -gt 0) { & ${function:Wait-ThermalSleep} $capLeftNow }"
+
+SWEEP_HARNESS = r"""
+param([string]$CasesFile)
+$ErrorActionPreference = 'Stop'
+$fakeNow = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+$script:slept = New-Object 'System.Collections.Generic.List[int]'
+function Wait-ThermalSleep([int]$Sec) { $script:slept.Add($Sec) }
+function Get-IdleAllowanceSec { [int]$script:idle }
+$j = Get-Content -Raw -LiteralPath $CasesFile | ConvertFrom-Json
+$body = [scriptblock]::Create([string]$j.body)
+$out = New-Object 'System.Collections.Generic.List[object]'
+foreach ($c in $j.cases) {
+    $script:slept.Clear()
+    $script:idle = [int]$c.idle
+    $deadline = $fakeNow.AddTicks([long]$c.remMs * 10000)
+    $thermalActive = [bool]$c.thermalActive
+    $busySleep = [int]$c.want; $sleep = [int]$c.want
+    $capLeftNow = [int]$c.capLeftNow; $roomAfterLog = [int]$c.roomAfterLog; $legBudget = [int]$c.legBudget
+    . $body
+    $out.Add([pscustomobject]@{ slept = @($script:slept.ToArray()) })
+}
+ConvertTo-Json -Compress -Depth 5 -InputObject @($out.ToArray())
+"""
+
+
+def runner_line(runner: str, prefix: str) -> str:
+    """The ONE stripped runner line that starts with `prefix` (AssertionError when there are none or several, so a reshaped runner fails loudly instead of sweeping nothing)."""
+    lines = [ln.strip() for ln in runner.replace("\r\n", "\n").split("\n") if ln.strip().startswith(prefix)]
+    if len(lines) != 1:
+        raise AssertionError(f"{len(lines)} runner lines start with {prefix!r} (want exactly 1): update the sweep's anchors")
+    return lines[0]
+
+
+def sweep_runner_statements(statements: list[str], cases: list[dict], mutations: tuple[tuple[str, str], ...] = ()) -> list[list[int]]:
+    """Run the runner's own `statements` (joined in order) once per case with the wall clock replaced by `$fakeNow`; returns the Wait-ThermalSleep seconds recorded per case.
+    `mutations` ((old, new) on the joined text) build the negative controls: each must change the text."""
+    import os
+    import tempfile
+    body = "\n".join(statements)
+    for old, new in mutations:
+        if old not in body:
+            raise AssertionError(f"the mutation target {old!r} is not in the statements")
+        body = body.replace(old, new)
+    if "[DateTime]::UtcNow" not in body and not mutations:
+        raise AssertionError("the statements read no wall clock: nothing to sweep")
+    body = body.replace("[DateTime]::UtcNow", "$fakeNow")
+    fd, cases_path = tempfile.mkstemp(prefix="sweep-cases-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            json.dump({"body": body, "cases": cases}, f)
+        got = json.loads(run_ps_text(SWEEP_HARNESS.replace("param([string]$CasesFile)", f"$CasesFile = {_ps_lit(cases_path)}", 1)))
+    finally:
+        os.unlink(cases_path)
+    if len(got) != len(cases):
+        raise AssertionError(f"{len(got)} results for {len(cases)} cases")
+    return [list(x["slept"]) for x in got]
+
+
+def _rem_grid(extra: tuple[int, ...] = ()) -> list[int]:
+    """Deadline remainders in whole milliseconds: both sides of every whole second from 0 to 9 s (-1 ms, exact, +1 ms), the negative side and `extra`."""
+    return sorted({k * 1000 + d for k in range(0, 10) for d in (-1, 0, 1)} | {-1000, -1, 0, 1} | set(extra))
+
+
+def busy_cases() -> list[dict]:
+    return [dict(thermalActive=t, want=w, idle=0, remMs=r, capLeftNow=0, roomAfterLog=0, legBudget=0) for t in (True, False) for w in (1, 3, 5, 8) for r in _rem_grid()]
+
+
+def busy_oracle(c: dict) -> list[int]:
+    s = min(c["want"], max(0, c["remMs"] // 1000)) if c["thermalActive"] else c["want"]
+    return [s] if s > 0 else []
+
+
+def poll_cases() -> list[dict]:
+    return [dict(thermalActive=True, want=w, idle=i, remMs=r, capLeftNow=0, roomAfterLog=0, legBudget=0) for w in (1, 3, 5, 8) for i in (0, 2, 5, 10) for r in _rem_grid()]
+
+
+def poll_oracle(c: dict) -> list[int]:
+    s = min(min(c["want"], max(0, c["idle"])), max(0, c["remMs"] // 1000))
+    return [s] if s > 0 else []
+
+
+def cap_cases() -> list[dict]:
+    cases = []
+    for left in (0, 1, 4, 5):
+        rems = sorted({(left + 1) * 1000 + d for d in (-1001, -1000, -2, -1, 0, 1, 2, 1000)} | {-1, 0, 1})
+        for idle in (left - 1, left, left + 3):
+            for surplus in (0, 1, 5):
+                for r in rems:
+                    cases.append(dict(thermalActive=True, want=0, idle=idle, remMs=r, capLeftNow=left, roomAfterLog=left + 7 + surplus, legBudget=7))
+    return cases
+
+
+def cap_oracle(c: dict) -> list[int]:
+    left = c["capLeftNow"]
+    admitted = left <= c["idle"] and (c["roomAfterLog"] - left - c["legBudget"]) >= 1 and c["remMs"] > (left + 1) * 1000
+    return [left] if admitted and left > 0 else []
+
+
+@requires_windows_pwsh
+class ThermalSleepBoundarySweepR11Tests(unittest.TestCase):
+    """r11 (sol r10 B3, TB-01 / TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): every timing input of the three thermal-wait sleeps (the busy-retry sleep, the poll sleep and the cap-rest sleep),
+    swept on both sides of each bound through the runner's own statements. RED = the mutated statements (each boundary off by one, or a cut removed) must disagree with the oracle;
+    GREEN = the shipped statements agree at every point."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    def busy_statements(self) -> list[str]:
+        return [runner_line(self.runner, BUSY_CUT_PREFIX), runner_line(self.runner, BUSY_SLEEP_PREFIX)]
+
+    def poll_statements(self) -> list[str]:
+        return [runner_line(self.runner, POLL_IDLE_PREFIX), runner_line(self.runner, POLL_CUT_PREFIX), runner_line(self.runner, POLL_SLEEP_PREFIX)]
+
+    def cap_statements(self) -> list[str]:
+        cond = runner_line(self.runner, CAP_COND_PREFIX)
+        self.assertTrue(cond.endswith("{"), cond)
+        return [cond + " " + runner_line(self.runner, CAP_SLEEP_PREFIX) + " }"]
+
+    def mismatches(self, statements, cases, oracle, mutations=()):
+        got = sweep_runner_statements(statements, cases, mutations)
+        return [(c, g, oracle(c)) for c, g in zip(cases, got) if g != oracle(c)]
+
+    def test_r11_b3_busy_retry_sleep_boundary_sweep(self) -> None:
+        cases = busy_cases()
+        self.assertEqual(self.mismatches(self.busy_statements(), cases, busy_oracle), [])
+        # the named boundary: want 5 s, deadline left 4.999 / 5.000 / 5.001 s -> 4, 5, 5 s of sleep (a whole-second floor, never a round-up past the deadline)
+        got = dict(zip(((c["want"], c["remMs"]) for c in cases if c["thermalActive"]), sweep_runner_statements(self.busy_statements(), [c for c in cases if c["thermalActive"]])))
+        self.assertEqual([got[(5, r)] for r in (4999, 5000, 5001)], [[4], [5], [5]])
+        self.assertEqual([got[(5, r)] for r in (-1, 0, 1, 999)], [[], [], [], []])
+
+    def test_r11_b3_busy_retry_sleep_mutations_are_caught(self) -> None:
+        cut = runner_line(self.runner, BUSY_CUT_PREFIX)
+        for name, mut in (("ceiling", (("[Math]::Floor(", "[Math]::Ceiling("),)), ("round", (("[Math]::Floor(", "[Math]::Round("),)), ("cut-removed", ((cut, ""),))):
+            with self.subTest(mutation=name):
+                self.assertNotEqual(self.mismatches(self.busy_statements(), busy_cases(), busy_oracle, mut), [], "the sweep did not notice the mutation")
+
+    def test_r11_b3_poll_sleep_boundary_sweep(self) -> None:
+        cases = poll_cases()
+        self.assertEqual(self.mismatches(self.poll_statements(), cases, poll_oracle), [])
+        # want 5 s with the idle allowance at 5 s: deadline left 4.999 / 5.000 / 5.001 s -> 4, 5, 5 s; the idle allowance wins below it (2 s -> 2)
+        pts = [c for c in cases if c["want"] == 5 and c["idle"] == 5 and c["remMs"] in (4999, 5000, 5001)]
+        self.assertEqual(sweep_runner_statements(self.poll_statements(), pts), [[4], [5], [5]])
+        pts = [c for c in cases if c["want"] == 5 and c["idle"] == 2 and c["remMs"] in (1999, 2000, 2001, 4999, 5000, 5001)]
+        self.assertEqual(sweep_runner_statements(self.poll_statements(), pts), [[1], [2], [2], [2], [2], [2]])
+
+    def test_r11_b3_poll_sleep_mutations_are_caught(self) -> None:
+        idle = runner_line(self.runner, POLL_IDLE_PREFIX)
+        cut = runner_line(self.runner, POLL_CUT_PREFIX)
+        for name, mut in (("ceiling", (("[Math]::Floor(", "[Math]::Ceiling("),)), ("deadline-cut-removed", ((cut, ""),)), ("idle-cut-removed", ((idle, ""),)),
+                          ("idle-cut-wrong-bound", (("[Math]::Max(0L, [long](Get-IdleAllowanceSec))", "[Math]::Max(0L, [long](Get-IdleAllowanceSec) + 1)"),))):
+            with self.subTest(mutation=name):
+                self.assertNotEqual(self.mismatches(self.poll_statements(), poll_cases(), poll_oracle, mut), [], "the sweep did not notice the mutation")
+
+    def test_r11_b3_cap_rest_sleep_boundary_sweep(self) -> None:
+        cases = cap_cases()
+        self.assertEqual(self.mismatches(self.cap_statements(), cases, cap_oracle), [])
+        # sol r10 B3 exactly: capLeftNow=4, idle=4, lease surplus=5, deadline left 4.999 / 5.000 / 5.001 s -> 0 s, 0 s, 4 s of cap-rest sleep (the strict `capLeft + 1 < remainder`)
+        pts = [dict(thermalActive=True, want=0, idle=4, remMs=r, capLeftNow=4, roomAfterLog=4 + 7 + 5, legBudget=7) for r in (4999, 5000, 5001)]
+        self.assertEqual(sweep_runner_statements(self.cap_statements(), pts), [[], [], [4]])
+
+    def test_r11_b3_cap_rest_sleep_mutations_are_caught(self) -> None:
+        for name, mut in (("deadline-le", (("AddSeconds($capLeftNow + 1) -lt $deadline", "AddSeconds($capLeftNow + 1) -le $deadline"),)),
+                          ("no-plus-one", (("AddSeconds($capLeftNow + 1)", "AddSeconds($capLeftNow)"),)),
+                          ("idle-lt", (("$capLeftNow -le [long](Get-IdleAllowanceSec)", "$capLeftNow -lt [long](Get-IdleAllowanceSec)"),)),
+                          ("surplus-ge-0", (("-ge 1 -and [DateTime]::UtcNow", "-ge 0 -and [DateTime]::UtcNow"),))):
+            with self.subTest(mutation=name):
+                self.assertNotEqual(self.mismatches(self.cap_statements(), cap_cases(), cap_oracle, mut), [], "the sweep did not notice the mutation")
+
+    def test_r11_b3_the_sweep_runs_the_runners_own_lines(self) -> None:
+        # an anchor that matches no line, or two, fails loudly instead of sweeping nothing
+        with self.assertRaisesRegex(AssertionError, "0 runner lines"):
+            runner_line(self.runner, "if ($noSuchStatement)")
+        with self.assertRaisesRegex(AssertionError, "2 runner lines"):
+            runner_line(self.runner + "\n" + runner_line(self.runner, POLL_SLEEP_PREFIX) + "\n", POLL_SLEEP_PREFIX)
 
 
 if __name__ == "__main__":
