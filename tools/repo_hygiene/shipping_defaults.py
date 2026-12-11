@@ -216,8 +216,8 @@ def validate_manifest(document: dict[str, Any], receipt_source: str) -> None:
     if not ui["lookAssistChecked"]:
         raise ShippingDefaultsError("Auto Look Assist UI mirror must default on")
     _require_bool(ui["lookAssistDynamicChecked"], "processing.uiMirrors.lookAssistDynamicChecked")
-    if ui["lookAssistDynamicChecked"]:
-        raise ShippingDefaultsError("Dynamic Look Assist UI mirror must default off")
+    if not ui["lookAssistDynamicChecked"]:
+        raise ShippingDefaultsError("Dynamic Look Assist UI mirror must default on")
 
     receipt = processing["freshReceipt"]
     expected_members = _receipt_constructor_members(receipt_source)

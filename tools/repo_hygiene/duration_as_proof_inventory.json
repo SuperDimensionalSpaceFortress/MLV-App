@@ -123,8 +123,9 @@
       "clock": "other",
       "justification": "Decides only whether the look_assist.apply.render_wait log line is written on both the non-session bounded drain and the pump-session worker drain: the wait for a running render took time or hit its bound. renderIdle, not the duration, decides whether the render finished, and nothing reads this as proof a stage ran.",
       "lines": [
-        19521,
-        19560
+        21114,
+        21153,
+        21193
       ]
     },
     {
