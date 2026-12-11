@@ -13,6 +13,8 @@
 // MLVAPP_AUTOPLAY_* hook. Not refused: the headless entries that never construct a MainWindow and never play (--batch,
 // including --batch --help, and --trim-mlv), local builds, and unit, console and pipeline tests.
 //
+// HUB-HOSTS-ADD-PC-MINI3-1 (owner 2026-12-01): PC-MINI3, the hub host since 2026-11-14, is listed too; VIRTUAL-TEN stays.
+//
 // The host list and the three constants below are copies of tools/profiling/dual-venue/hub-hosts.json (the app cannot
 // read a repo file at run time); tools/repo_hygiene/test_hub_vm_no_local_playback.py fails when a copy drifts.
 //
@@ -26,7 +28,7 @@
 
 namespace hub_host_playback_guard {
 
-inline const char *const kHubHosts[] = { "VIRTUAL-TEN" };
+inline const char *const kHubHosts[] = { "VIRTUAL-TEN", "PC-MINI3" };
 inline const char *const kRefusalToken = "HUB_VM_LOCAL_PLAYBACK_REFUSED";
 inline const char *const kOverrideEnv = "MLVAPP_HUB_PLAYBACK_CI_FIXTURE";
 inline const char *const kOverrideValue = "CI_FIXTURE_ONLY";
@@ -45,7 +47,7 @@ inline bool isHubHost( const QString &computerName )
 }
 
 // The exact value only, untrimmed: "1", "true", " CI_FIXTURE_ONLY " or any other spelling is not the override. The
-// launcher guards (-cne) and the lane lint (-ceq) compare the same way, so the three layers open on the same set.
+// launcher guards and the lane lint compare the same way (ordinal, HUB-HOSTS-ADD-PC-MINI3-1 r5), so the three layers open on the same set.
 inline bool overrideActive( const QByteArray &overrideValue )
 {
     return overrideValue == QByteArray( kOverrideValue );
@@ -91,7 +93,7 @@ inline QString refusalMessage( const QString &computerName )
 {
     return QStringLiteral( "[GUI-SMOKE] ERROR: " ) + QString::fromLatin1( kRefusalToken )
         + QStringLiteral( " (host " ) + computerName.trimmed()
-        + QStringLiteral( " is the hub VM, a guest on Ultra-Magnus: no MLVApp GUI, playback, smoke or profile run starts here. "
+        + QStringLiteral( " is a hub host (tools/profiling/dual-venue/hub-hosts.json): no MLVApp GUI, playback, smoke or profile run starts here. "
                           "Run it as a venue job (Bachelor / Ultra-Magnus) through the tracked venue chain.)" );
 }
 

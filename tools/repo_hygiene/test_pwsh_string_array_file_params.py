@@ -64,6 +64,7 @@ Collected by ``unittest discover -s tools/repo_hygiene -p "test_*.py" -t .``; no
 from __future__ import annotations
 
 import functools
+import os
 import re
 import shutil
 import subprocess
@@ -94,6 +95,26 @@ PASS_THROUGH_FAIL_LOUD: dict[str, tuple[str, ...]] = {
     "tools/profiling/run-release-gui-smoke.ps1": ("ExtraEnvironment", "AdditionalArgs"),
     "tools/profiling/run-release-playback-profile.ps1": ("AdditionalArgs", "ExtraEnvironment"),
 }
+
+# HUB-HOSTS-ADD-PC-MINI3-1 r2 (adversary pass 3 A2): test_pass_through_scripts_refuse_the_second_token_of_an_array_over_pwsh_file
+# runs the two launchers above over pwsh -File; each refuses at bind or at its UnrecognizedArguments throw and never starts the app.
+# The gui-smoke one refuses first on a hub host (tools/profiling/dual-venue/hub-hosts.json; PC-MINI3 since this card) unless the CI-fixture
+# override is set, so set it for this module's own subprocesses only, in the test process, as test_attr3_owner_clip_stage_stall.py does.
+_HUB_FIXTURE_ENV = "MLVAPP_HUB_PLAYBACK_CI_FIXTURE"
+_hub_fixture_env_before = None
+
+
+def setUpModule() -> None:
+    global _hub_fixture_env_before
+    _hub_fixture_env_before = os.environ.get(_HUB_FIXTURE_ENV)
+    os.environ[_HUB_FIXTURE_ENV] = "CI_FIXTURE_ONLY"
+
+
+def tearDownModule() -> None:
+    if _hub_fixture_env_before is None:
+        os.environ.pop(_HUB_FIXTURE_ENV, None)
+    else:
+        os.environ[_HUB_FIXTURE_ENV] = _hub_fixture_env_before
 
 # (script path, parameter) -> why the parameter is a list that is deliberately NOT comma-joined, so its split is
 # not a comma split and the guard no longer credits it (SPLIT-DELIMITER-NOT-CHECKED-1). Not violations: no tracked
