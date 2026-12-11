@@ -17,6 +17,8 @@ struct LookAssistAnalysisCacheKey
     int flavorId = 0;
     bool dynamicEnabled = false;
     int rawLevelsSource = 0;
+    int rawBlack = -1;
+    int rawWhite = -1;
     bool baselineValid = false;
     int baselineExposure = 0;
     int baselineContrast = 0;
@@ -42,6 +44,8 @@ struct LookAssistAnalysisCacheKey
             && flavorId == other.flavorId
             && dynamicEnabled == other.dynamicEnabled
             && rawLevelsSource == other.rawLevelsSource
+            && rawBlack == other.rawBlack
+            && rawWhite == other.rawWhite
             && baselineValid == other.baselineValid
             && baselineExposure == other.baselineExposure
             && baselineContrast == other.baselineContrast
@@ -63,6 +67,7 @@ struct LookAssistAnalysisCacheKey
 struct LookAssistAnalysisCacheEntry
 {
     LookAssistAnalysisCacheKey key;
+    int representativeFrame = -1;
     bool safetyFallback = false;
     QString sceneName;
     int sceneId = 0;

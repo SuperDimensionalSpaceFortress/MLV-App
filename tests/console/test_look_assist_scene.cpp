@@ -17,6 +17,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/batch/RawLevelsValidator.h"
 #include "../../platform/qt/ExportReceiptClone.h"
 #include "../../platform/qt/LookAssistAnalysisCache.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
@@ -10046,4 +10047,144 @@ TEST(LookAssistScene, AnalysisCacheHitsRestoresAndEvictsLruWithStrictKeyValidati
     ASSERT_TRUE( firstDrain > 0 );
     ASSERT_TRUE( firstAbortCheck > firstDrain );
     ASSERT_TRUE( firstCacheApply > firstAbortCheck );
+}
+
+// G3: User RAW-level edits after Look Assist lands must invalidate the receipt's cache entry,
+// rawBlack/rawWhite must be part of the cache key, and tryApplyCachedLookAssist must not overwrite
+// user-owned RAW levels.
+TEST(LookAssistScene, AnalysisCachePreservesUserRawLevelsAfterRepeatedEditsAndClipSwitch)
+{
+    LookAssistAnalysisCache cache;
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistDynamic( true );
+    receipt.setRawBlack( 20480 );
+    receipt.setRawWhite( 16000 );
+    receipt.setRawLevelsSource( rawlevels::SourceLegacy );
+
+    auto makeKeyFor = []( ReceiptSettings *r, int frame )
+    {
+        LookAssistAnalysisCacheKey k;
+        k.receiptIdentity = r;
+        k.clipFileName = QStringLiteral("CLIP_A.MLV");
+        k.analysisFrame = frame;
+        k.dualIsoMode = 0;
+        k.flavorId = static_cast<int>( LookAssistFlavor::Classic );
+        k.dynamicEnabled = r->lookAssistDynamic();
+        k.rawLevelsSource = r->rawLevelsSource();
+        k.rawBlack = r->rawBlack();
+        k.rawWhite = r->rawWhite();
+        k.baselineValid = true;
+        return k;
+    };
+
+    // 1. Look Assist lands and stores a cache entry with Look Assist's levels.
+    LookAssistAnalysisCacheEntry entry;
+    entry.key = makeKeyFor( &receipt, 0 );
+    entry.exposure = 100;
+    entry.rawBlack = 20480;
+    entry.rawWhite = 16000;
+    entry.rawLevelsSource = rawlevels::SourceLegacy;
+    cache.insert( entry );
+    ASSERT_EQ( 1, cache.size() );
+
+    // 2. User edits RAW levels once after landing -> receipt cache invalidated, source becomes SourceUser.
+    receipt.setRawBlack( 19000 );
+    receipt.setRawWhite( 15000 );
+    receipt.setRawLevelsSource( rawlevels::SourceUser );
+    cache.invalidateReceipt( &receipt );
+    ASSERT_EQ( 0, cache.size() );
+
+    // Even if a cache entry had been stored with the first user edit (19000, 15000),
+    // a second user edit (21000, 15500) must miss the old key and invalidate the receipt.
+    LookAssistAnalysisCacheEntry firstUserEntry;
+    firstUserEntry.key = makeKeyFor( &receipt, 0 );
+    firstUserEntry.rawBlack = 19000;
+    firstUserEntry.rawWhite = 15000;
+    firstUserEntry.rawLevelsSource = rawlevels::SourceUser;
+    cache.insert( firstUserEntry );
+
+    // Second user RAW-level edit after landing:
+    receipt.setRawBlack( 21000 );
+    receipt.setRawWhite( 15500 );
+    receipt.setRawLevelsSource( rawlevels::SourceUser );
+    // Key with new rawBlack/rawWhite must not match the stale 19000/15000 entry even before invalidation.
+    LookAssistAnalysisCacheEntry hit;
+    ASSERT_FALSE( cache.lookup( makeKeyFor( &receipt, 0 ), &hit ) );
+    cache.invalidateReceipt( &receipt );
+    ASSERT_EQ( 0, cache.size() );
+
+    // 3. Simulate switching clips and back: re-running or hitting cache must preserve the later user levels.
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( &receipt );
+    ASSERT_TRUE( owned.black );
+    ASSERT_TRUE( owned.white );
+    if( !owned.black ) receipt.setRawBlack( entry.rawBlack );
+    if( !owned.white ) receipt.setRawWhite( entry.rawWhite );
+    if( !owned.black && !owned.white ) receipt.setRawLevelsSource( entry.rawLevelsSource );
+    ASSERT_EQ( 21000, receipt.rawBlack() );
+    ASSERT_EQ( 15500, receipt.rawWhite() );
+    ASSERT_EQ( static_cast<int>( rawlevels::SourceUser ), receipt.rawLevelsSource() );
+
+    // Pin MainWindow.cpp wiring for G3.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int invStart = window.indexOf( QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnManualEdit(") );
+    const int invEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::markManualRawLevelsUserOwned("), invStart );
+    ASSERT_TRUE( invStart > 0 && invEnd > invStart );
+    const QString invBody = window.mid( invStart, invEnd - invStart );
+    const int rawInvalidateAt = invBody.indexOf( QStringLiteral("m_lookAssistAnalysisCache.invalidateReceipt( ACTIVE_RECEIPT );") );
+    const int asyncGuardAt = invBody.indexOf( QStringLiteral("shouldInvalidateAsyncOnManualEdit(") );
+    ASSERT_TRUE( rawInvalidateAt > 0 && asyncGuardAt > rawInvalidateAt );
+    ASSERT_TRUE( invBody.contains( QStringLiteral("\"raw_black\"") ) );
+    ASSERT_TRUE( invBody.contains( QStringLiteral("\"raw_white\"") ) );
+
+    const int keyStart = window.indexOf( QStringLiteral("MainWindow::buildLookAssistAnalysisCacheKey(") );
+    const int keyEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::storeLookAssistAnalysisCache("), keyStart );
+    ASSERT_TRUE( keyStart > 0 && keyEnd > keyStart );
+    const QString keyBody = window.mid( keyStart, keyEnd - keyStart );
+    ASSERT_TRUE( keyBody.contains( QStringLiteral("key.rawBlack = receipt->rawBlack();") ) );
+    ASSERT_TRUE( keyBody.contains( QStringLiteral("key.rawWhite = receipt->rawWhite();") ) );
+
+    const int applyStart = window.indexOf( QStringLiteral("bool MainWindow::tryApplyCachedLookAssist(") );
+    const int applyEnd = window.indexOf( QStringLiteral("\nvoid MainWindow::applyLookAssistFromFrameReady("), applyStart );
+    ASSERT_TRUE( applyStart > 0 && applyEnd > applyStart );
+    const QString applyBody = window.mid( applyStart, applyEnd - applyStart );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("rawlevels::levelsOwnership( receipt )") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.black ) receipt->setRawBlack( cached.rawBlack );") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.white ) receipt->setRawWhite( cached.rawWhite );") ) );
+    ASSERT_TRUE( applyBody.contains( QStringLiteral("if( !owned.black && !owned.white ) receipt->setRawLevelsSource( cached.rawLevelsSource );") ) );
+}
+
+// G4: Cache key stores and looks up the caller-requested frame (before representative-frame selection),
+// while preserving the chosen representative frame on the entry for dynamic anchor sampling.
+TEST(LookAssistScene, AnalysisCacheKeysByRequestedFrameWhenRepresentativeFrameDiffers)
+{
+    LookAssistAnalysisCache cache;
+    int receiptId = 1;
+    const int requestedFrame = 0;
+    const int representativeFrame = 42;
+
+    LookAssistAnalysisCacheEntry entry;
+    entry.key.receiptIdentity = &receiptId;
+    entry.key.clipFileName = QStringLiteral("DARK_HEAD.MLV");
+    entry.key.analysisFrame = requestedFrame;
+    entry.representativeFrame = representativeFrame;
+    entry.exposure = 185;
+    cache.insert( entry );
+
+    LookAssistAnalysisCacheKey lookupRequested = entry.key;
+    lookupRequested.analysisFrame = requestedFrame;
+    LookAssistAnalysisCacheEntry hit;
+    ASSERT_TRUE( cache.lookup( lookupRequested, &hit ) );
+    ASSERT_EQ( 185, hit.exposure );
+    ASSERT_EQ( representativeFrame, hit.representativeFrame );
+
+    LookAssistAnalysisCacheKey lookupRep = entry.key;
+    lookupRep.analysisFrame = representativeFrame;
+    ASSERT_FALSE( cache.lookup( lookupRep, &hit ) );
+
+    // Pin MainWindow.cpp wiring: storeLookAssistAnalysisCache receives requestedFrame and representativeFrame.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( window.contains( QStringLiteral("storeLookAssistAnalysisCache( activeReceipt, r.requestedFrame, r.analysisFrame,") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame,") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("cached.representativeFrame >= 0 ? cached.representativeFrame : analysisFrame") ) );
 }

@@ -140,3 +140,20 @@ TEST(WindowsFullscreenBorderWiring, SmokeFullscreenVerificationAccountsForWindow
     ASSERT_TRUE(frameHelper.contains(QStringLiteral("GetWindowRect(")));
     ASSERT_TRUE(frameHelper.contains(QStringLiteral("handle->handle()")));
 }
+
+// G9: ITaskbarList2::HrInit() must succeed before MarkFullscreenWindow(), and lastMarkedFs/lastMarkedHwnd
+// must only be updated when both HrInit() and MarkFullscreenWindow() succeed.
+TEST(WindowsFullscreenBorderWiring, TaskbarFullscreenMarkCallsHrInitAndChecksSucceeded)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString helper = functionBodyToBrace(
+        source, QStringLiteral("static void syncWindowsFullscreenZOrderAndTaskbar( QWidget *windowWidget )"));
+    ASSERT_FALSE(helper.isEmpty());
+    const int hrInitAt = helper.indexOf(QStringLiteral("taskbar->HrInit()"));
+    const int markAt = helper.indexOf(QStringLiteral("taskbar->MarkFullscreenWindow("));
+    ASSERT_TRUE(hrInitAt > 0);
+    ASSERT_TRUE(markAt > hrInitAt);
+    ASSERT_TRUE(helper.contains(QStringLiteral("SUCCEEDED( taskbar->HrInit() )")));
+    ASSERT_TRUE(helper.contains(QStringLiteral("SUCCEEDED( taskbar->MarkFullscreenWindow(")));
+    ASSERT_TRUE(helper.contains(QStringLiteral("if( marked )")));
+}

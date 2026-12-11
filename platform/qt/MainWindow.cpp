@@ -1966,14 +1966,22 @@ static void syncWindowsFullscreenZOrderAndTaskbar( QWidget *windowWidget )
     static HWND lastMarkedHwnd = nullptr;
     if( isFs != lastMarkedFs || ( isFs && hwnd != lastMarkedHwnd ) )
     {
+        bool marked = false;
         ITaskbarList2 *taskbar = nullptr;
         if( SUCCEEDED( CoCreateInstance( CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS( &taskbar ) ) ) && taskbar )
         {
-            taskbar->MarkFullscreenWindow( hwnd, isFs ? TRUE : FALSE );
+            if( SUCCEEDED( taskbar->HrInit() )
+             && SUCCEEDED( taskbar->MarkFullscreenWindow( hwnd, isFs ? TRUE : FALSE ) ) )
+            {
+                marked = true;
+            }
             taskbar->Release();
         }
-        lastMarkedFs = isFs;
-        lastMarkedHwnd = hwnd;
+        if( marked )
+        {
+            lastMarkedFs = isFs;
+            lastMarkedHwnd = hwnd;
+        }
     }
 #else
     Q_UNUSED( windowWidget )
@@ -20677,6 +20685,10 @@ void MainWindow::invalidateLookAssistAsyncOnManualEdit( const char *control )
     if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT ) return;
     ++m_lookAssistManualEditSerial;
     clearLookAssistPendingAfterPlay();
+    if( control && ( qstrcmp( control, "raw_black" ) == 0 || qstrcmp( control, "raw_white" ) == 0 ) )
+    {
+        m_lookAssistAnalysisCache.invalidateReceipt( ACTIVE_RECEIPT );
+    }
     if( !look_assist_lifecycle::shouldInvalidateAsyncOnManualEdit(
             m_setSliders,
             m_lookAssistProgrammaticSliderUpdateDepth,
@@ -20829,6 +20841,8 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
     {
         key.dynamicEnabled = receipt->lookAssistDynamic();
         key.rawLevelsSource = receipt->rawLevelsSource();
+        key.rawBlack = receipt->rawBlack();
+        key.rawWhite = receipt->rawWhite();
         key.baselineValid = receipt->lookAssistBaselineValid();
         key.baselineExposure = receipt->lookAssistBaselineExposure();
         key.baselineContrast = receipt->lookAssistBaselineContrast();
@@ -20848,11 +20862,12 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
     return key;
 }
 
-void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int analysisFrame, bool safetyFallback, int baseTemp, int baseTint )
+void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint )
 {
     if( !receipt || m_exportInProgress || s_lookAssistMasterScenePass ) return;
     lookassist::LookAssistAnalysisCacheEntry entry;
-    entry.key = buildLookAssistAnalysisCacheKey( receipt, analysisFrame );
+    entry.key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
+    entry.representativeFrame = representativeFrame;
     entry.safetyFallback = safetyFallback;
     entry.sceneName = m_lastLookAssistScene;
     entry.appliedFlavorName = receipt->lookAssistFlavor();
@@ -20894,6 +20909,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
         return false;
     }
 
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
     {
         look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );
         receipt->setExposure( cached.exposure );
@@ -20904,9 +20920,9 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
         receipt->setVibrance( cached.vibrance );
         receipt->setShadows( cached.shadows );
         receipt->setHighlights( cached.highlights );
-        receipt->setRawBlack( cached.rawBlack );
-        receipt->setRawWhite( cached.rawWhite );
-        receipt->setRawLevelsSource( cached.rawLevelsSource );
+        if( !owned.black ) receipt->setRawBlack( cached.rawBlack );
+        if( !owned.white ) receipt->setRawWhite( cached.rawWhite );
+        if( !owned.black && !owned.white ) receipt->setRawLevelsSource( cached.rawLevelsSource );
         receipt->setChromaSmooth( qBound( 0, cached.chromaSmooth, 3 ) );
         receipt->setGradationCurve( cached.gradationCurve );
 
@@ -20918,7 +20934,8 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
         ui->horizontalSliderVibrance->setValue( cached.vibrance );
         ui->horizontalSliderShadows->setValue( cached.shadows );
         ui->horizontalSliderHighlights->setValue( cached.highlights );
-        setRawLevelSliders( cached.rawBlack, cached.rawWhite );
+        setRawLevelSliders( !owned.black ? cached.rawBlack : -1,
+                            !owned.white ? cached.rawWhite : -1 );
         setToolButtonChromaSmooth( cached.chromaSmooth );
         toolButtonChromaSmoothChanged();
         if( ui->labelCurves )
@@ -20936,11 +20953,13 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
         processingSetVibrance( m_pProcessingObject, receipt_grade::vibrance( cached.vibrance ) );
         processingSetShadows( m_pProcessingObject, receipt_grade::shadows( cached.shadows ) );
         processingSetHighlights( m_pProcessingObject, receipt_grade::highlights( cached.highlights ) );
-        if( cached.rawBlack >= 0 && cached.rawWhite > cached.rawBlack && m_pMlvObject )
+        const int effectiveRawBlack = receipt->rawBlack();
+        const int effectiveRawWhite = receipt->rawWhite();
+        if( effectiveRawBlack >= 0 && effectiveRawWhite > effectiveRawBlack && m_pMlvObject )
         {
             processingSetBlackAndWhiteLevel( m_pProcessingObject,
-                                             static_cast<float>( cached.rawBlack ) / 10.0f,
-                                             cached.rawWhite,
+                                             static_cast<float>( effectiveRawBlack ) / 10.0f,
+                                             effectiveRawWhite,
                                              getMlvBitdepth( m_pMlvObject ) );
         }
     }
@@ -20992,7 +21011,8 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
         }
         else if( getMlvFrames( m_pMlvObject ) > 1 )
         {
-            startDynamicLookAssistSamplingForReceipt( receipt, analysisFrame, m_lastLookAssistWbBounds );
+            const int anchorFrame = cached.representativeFrame >= 0 ? cached.representativeFrame : analysisFrame;
+            startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, m_lastLookAssistWbBounds );
             dynamicSamplingStartedAsync = m_dynamicLookAssistSampler.isSamplingInFlight();
         }
     }
@@ -21746,6 +21766,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     bool displayStatsValidUi = false;
     {
         const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.meterMs );
+        const auto meterActive = std::make_shared<std::atomic<bool>>( true );
         m_lookAssistPump.call( [&]()
         {
             displayStatsValidUi = ReceiptApplier::lookAssistDisplayMeter(
@@ -21755,15 +21776,20 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                 &displayStatsUi,
                 &displayMeterSamples,
-                [this]( int completed, int total )
+                [this, meterActive]( int completed, int total )
                 {
-                    if( total > 0 )
+                    if( total <= 0 || !meterActive->load( std::memory_order_acquire ) ) return;
+                    const int percent = 20 + ( completed * 35 ) / total;
+                    const QString message = tr( "Metering exposure (%1/%2)..." ).arg( completed ).arg( total );
+                    QMetaObject::invokeMethod( this, [this, meterActive, percent, message]()
                     {
-                        updateLookAssistProgress( 20 + ( completed * 35 ) / total,
-                                                  tr( "Metering exposure (%1/%2)..." ).arg( completed ).arg( total ) );
-                    }
+                        if( !meterActive->load( std::memory_order_acquire ) ) return;
+                        if( m_lookAssistPump.sessionOpen() && !m_lookAssistPump.pumping() ) return;
+                        updateLookAssistProgress( percent, message );
+                    }, Qt::QueuedConnection );
                 } );
         } );
+        meterActive->store( false, std::memory_order_release );
     }
     updateLookAssistProgress( 65, tr( "Solving white balance..." ) );
     if( displayStatsValidUi )
@@ -22888,7 +22914,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                             .arg( r.postGreenArtifactMeanAxis, 0, 'f', 3 )
                             .arg( r.postVisibleGreenAxis, 0, 'f', 3 ) );
                     syncLookAssistDerivedUiToReceipt( activeReceipt );
-                    storeLookAssistAnalysisCache( activeReceipt, r.analysisFrame, true, r.baseTemperature, r.baseTint );
+                    storeLookAssistAnalysisCache( activeReceipt, r.requestedFrame, r.analysisFrame, true, r.baseTemperature, r.baseTint );
                     requestFrameRefresh( true, "look-assist-safety-fallback" );
                     return;
                 }
@@ -22996,7 +23022,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                             .arg( asyncPostGreenArtifactMeanAxis, 0, 'f', 3 )
                             .arg( asyncPostVisibleGreenAxis, 0, 'f', 3 ) );
                     syncLookAssistDerivedUiToReceipt( activeReceipt );
-                    storeLookAssistAnalysisCache( activeReceipt, r.analysisFrame, true, r.baseTemperature, r.baseTint );
+                    storeLookAssistAnalysisCache( activeReceipt, r.requestedFrame, r.analysisFrame, true, r.baseTemperature, r.baseTint );
                     requestFrameRefresh( true, "look-assist-safety-fallback" );
                     return;
                 }
@@ -23078,7 +23104,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 syncLookAssistDerivedUiToReceipt( activeReceipt );
                 setReceipt( activeReceipt );
                 m_lastLookAssistWbBounds = lookAssistWhiteBalanceBounds( r.stats, r.sceneId );
-                storeLookAssistAnalysisCache( activeReceipt, r.analysisFrame, false, r.baseTemperature, r.baseTint );
+                storeLookAssistAnalysisCache( activeReceipt, r.requestedFrame, r.analysisFrame, false, r.baseTemperature, r.baseTint );
                 bool dynamicSamplingStartedAsync = false;
                 if( activeReceipt->lookAssistEnabled() && activeReceipt->lookAssistDynamic() )
                 {
@@ -24324,7 +24350,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
         m_lastSliderTintValue = ui->horizontalSliderTint->value();
         syncLookAssistDerivedUiToReceipt( receipt );
-        storeLookAssistAnalysisCache( receipt, analysisFrame, true, baseTemperature, baseTint );
+        storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame, true, baseTemperature, baseTint );
         dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
         requestFrameRefresh( true, "look-assist-safety-fallback" );
         return;
@@ -24341,7 +24367,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
     updateLookLabel();   // the analysis landed: the label names the flavor applied
     m_lastLookAssistWbBounds = lookAssistWhiteBalanceBounds( stats, scene );
-    storeLookAssistAnalysisCache( receipt, analysisFrame, false, baseTemperature, baseTint );
+    storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame, false, baseTemperature, baseTint );
     m_lastSliderExposureValue = ui->horizontalSliderExposure->value();
     m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
     m_lastSliderTintValue = ui->horizontalSliderTint->value();

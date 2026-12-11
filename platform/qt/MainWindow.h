@@ -1333,7 +1333,7 @@ private:
     bool m_lookAssistFallbackRetryInProgress = false;
     lookassist::LookAssistAnalysisCache m_lookAssistAnalysisCache;
     lookassist::LookAssistAnalysisCacheKey buildLookAssistAnalysisCacheKey( ReceiptSettings *receipt, int analysisFrame );
-    void storeLookAssistAnalysisCache( ReceiptSettings *receipt, int analysisFrame, bool safetyFallback, int baseTemp, int baseTint );
+    void storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint );
     bool tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame );
     bool m_autoPlayNextWaitingForLookAssist = false;
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
