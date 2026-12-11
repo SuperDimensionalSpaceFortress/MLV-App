@@ -895,6 +895,27 @@ int get_area_average_downscale_thumnail_with_processing_cachefree(
     const mlv_processed_thumbnail_settings_t *settings,
     unsigned char *out_buffer);
 
+int prepare_area_average_downscale_thumnail_source_cachefree(
+    mlvObject_t *video,
+    int frame_index,
+    int downscale_factor,
+    int cpu_cores,
+    processingObject_t *levels_processing,
+    const mlv_processed_thumbnail_settings_t *settings,
+    uint16_t *out_downscaled_rgb16);
+
+int render_area_average_downscale_thumnail_from_prepared_rgb16(
+    int frame_index,
+    int raw_w,
+    int raw_h,
+    int downscale_factor,
+    int cpu_cores,
+    processingObject_t *analysis_processing,
+    const processingObject_t *prepared_levels_processing,
+    const mlv_processed_thumbnail_settings_t *settings,
+    const uint16_t *downscaled_rgb16,
+    unsigned char *out_buffer);
+
 /* Thumbnail Creation with full debayer and downscale, before color processing */
 void get_area_average_downscale_raw_thumnail(mlvObject_t *video, int frame_index, int downscale_factor, unsigned char *out_buffer);
 

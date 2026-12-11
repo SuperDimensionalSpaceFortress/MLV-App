@@ -1747,7 +1747,8 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                                        LookAssistAutoWhiteBalancePatch *outSolutionSurface,
                                        double *outBalBA,
                                        double *outBalG,
-                                       QString *outFailReason ) -> bool
+                                       QString *outFailReason,
+                                       bool allowWarmResidualFallback = false ) -> bool
     {
         out->tungstenRefineFinalSamples = verify.stats.balanceSamples;
         const LookAssistAutoWhiteBalancePatch solutionSurface =
@@ -1830,10 +1831,11 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
             return false;
         }
         // At tungsten temperatures (<= 4800 K <= 5200 K), lookAssistColorCastWarning flags cool-blue-cast
-        // whenever balBA >= 4.0. For room-steered solves, also keep balBA <= 1.5 and |balG| <= 3.5 so
-        // post-grade contrast/shadows/vibrance cannot push a razor-edge balance across +4.0 / +6.0.
+        // whenever balBA >= 4.0. For room-steered solves, also keep balBA <= 1.5 and |balG| <= 5.2 (strictly
+        // inside lookAssistPostAppliedBalanceIsVerifiedNeutral's <= 6.0 band) so post-grade contrast/shadows/vibrance
+        // cannot push a razor-edge balance across +4.0 / +6.0.
         if( verifyBalBA >= 4.0
-         || ( allowRoomSteeredSurfaceSlack && ( verifyBalBA > 1.5 || fabs( verifyBalG ) > 3.5 ) ) )
+         || ( allowRoomSteeredSurfaceSlack && ( verifyBalBA > 1.5 || fabs( verifyBalG ) > 5.2 ) ) )
         {
             if( outFailReason ) *outFailReason = QStringLiteral("verify-room-cast-rejected");
             return false;
@@ -1890,7 +1892,42 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                                         && verifyVisG > -10.0 && verifyVisG < 6.0
                                         && verify.stats.greenArtifactRatio < 0.02
                                         && verify.stats.magentaArtifactRatio < 0.01;
-        if( !verifiedNeutral && !warmBackgroundDeadNeutral && !preexistingGreenPropDeadNeutral && !darkLiftedDeadNeutral )
+        // Broadly neutralized tungsten/artificial-light rooms (>= 20 % of frame dead-neutral, |balG| <= 3.5,
+        // -6 <= balBA < 3.5, |visG| < 4.5, negligible green/magenta artifacts) whose dark surround keeps median < 32
+        // without darkFrameLifted, or whose +1.2 EV tungsten analysis offset pushes practical lamps slightly past 0.08
+        // aboveVideoWhite already present at base WB.
+        const double maxAllowedAboveWhite = qMin( 0.18, qMax( 0.08, basePicture.stats.aboveVideoWhite + 0.03 ) );
+        const bool strongRoomNeutralDeadNeutral = !request.solvedOnProcessedPicture
+                                               && lookAssistHasNeutralBalanceSamples( verify.stats )
+                                               && static_cast<int64_t>( verify.stats.balanceSamples ) >= strongRoomNeutralSamples
+                                               && verify.stats.p95 >= 64.0
+                                               && verify.stats.aboveVideoWhite <= maxAllowedAboveWhite
+                                               && fabs( verifyBalG ) <= 3.5
+                                               && verifyBalBA >= -6.0 && verifyBalBA < 3.5
+                                               && fabs( verifyVisG ) < 4.5
+                                               && verify.stats.greenArtifactRatio < 0.02
+                                               && verify.stats.magentaArtifactRatio < 0.01;
+        // Warm street/indoor tungsten rooms where warm masonry/amber practicals keep neutral-subset blue-amber slightly
+        // warm (-16.5 <= balBA < 2.5, zero cool-blue risk) while removing >= 20 % of the warm locus and expanding
+        // neutral samples >= 20x to >= 1/7 of the frame with clean green/magenta axes (|balG| <= 5.2, |visG| < 5.5,
+        // gArt < 1.5 %, mArt < 0.5 %).
+        const int64_t warmResidualMinNeutralSamples = qMax<int64_t>( 32, static_cast<int64_t>( totalPixels / 7u ) );
+        const int64_t minNeutralGainSamples = qMax<int64_t>( 1, static_cast<int64_t>( basePicture.stats.balanceSamples ) ) * 20;
+        const bool warmResidualNeutralizedRoom = allowWarmResidualFallback
+                                              && !request.solvedOnProcessedPicture
+                                              && lookAssistHasNeutralBalanceSamples( verify.stats )
+                                              && static_cast<int64_t>( verify.stats.balanceSamples ) >= warmResidualMinNeutralSamples
+                                              && static_cast<int64_t>( verify.stats.balanceSamples ) >= minNeutralGainSamples
+                                              && verifyWarmFraction <= warmLocusFraction * 0.80
+                                              && verify.stats.p95 >= 64.0
+                                              && verify.stats.aboveVideoWhite <= maxAllowedAboveWhite
+                                              && fabs( verifyBalG ) <= 5.2
+                                              && verifyBalBA >= -16.5 && verifyBalBA < 2.5
+                                              && fabs( verifyVisG ) < 5.5
+                                              && verify.stats.greenArtifactRatio < 0.015
+                                              && verify.stats.magentaArtifactRatio < 0.005;
+        if( !verifiedNeutral && !warmBackgroundDeadNeutral && !preexistingGreenPropDeadNeutral
+         && !darkLiftedDeadNeutral && !strongRoomNeutralDeadNeutral && !warmResidualNeutralizedRoom )
         {
             if( outFailReason ) *outFailReason = QStringLiteral("verify-room-cast-rejected");
             return false;
@@ -2028,7 +2065,7 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
     int bestTemp = seedFallbackFromVerify ? verifySeedTemp : acquiredProbeTemp;
     int bestTint = seedFallbackFromVerify ? verifySeedTint : acquiredProbeTint;
     LookAssistAutoWhiteBalancePatch bestSurface = seedFallbackFromVerify ? verifySeedSurface : acquiredProbeSurface;
-    LookAssistRenderedPicture bestPicture = std::move( seedFallbackFromVerify ? verifySeedPicture : acquiredProbePicture );
+    LookAssistRenderedPicture bestPicture = seedFallbackFromVerify ? std::move( verifySeedPicture ) : acquiredProbePicture;
     double damp = 1.0;
 
     auto balanceErrorOf = [&]( const LookAssistRenderedPicture &pic, const LookAssistAutoWhiteBalancePatch &surf ) -> double
@@ -2077,7 +2114,18 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
             const double roomBA = bestPicture.stats.balanceB - bestPicture.stats.balanceR;
             const double roomG = bestPicture.stats.balanceG - ( ( bestPicture.stats.balanceR + bestPicture.stats.balanceB ) * 0.5 );
             bestWarmFrac = lookAssistWarmLocusFraction( bestPicture );
-            steerBA = ( std::isfinite( roomBA ) && ( roomBA < -5.0 || roomBA > 1.5 ) ) ? roomBA : 0.0;
+            // If an over-cooled raw solve (e.g. 2400 K) pushed the white walls out of the <20 % chroma gate while
+            // pulling warm wood/skin into balanceSamples (roomBA < -5 while the acquired reference surface itself is
+            // cool blue > +2.5), warm back toward the reference surface instead of driving Kelvin into the 2200 K rail.
+            if( bestSurface.valid && std::isfinite( bestSurface.blueAmberAxis ) && bestSurface.blueAmberAxis > 2.5
+             && std::isfinite( roomBA ) && roomBA < -5.0 )
+            {
+                steerBA = bestSurface.blueAmberAxis;
+            }
+            else
+            {
+                steerBA = ( std::isfinite( roomBA ) && ( roomBA < -5.0 || roomBA > 1.5 ) ) ? roomBA : 0.0;
+            }
             // Actively correct moderate room green bias (e.g. +4.0..+4.5) alongside mired cooling so tint does not
             // stall on the +4.0 cliff before post-grade contrast/shadows amplify it.
             steerG = ( std::isfinite( roomG ) && fabs( roomG ) > 2.5 ) ? roomG : 0.0;
@@ -2183,11 +2231,92 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
     double fallbackBalBA = 0.0;
     double fallbackBalG = 0.0;
     if( bestTemp <= coolingCeilingTemp
-     && verifyCandidatePicture( bestPicture, steerFromRoomBalance, &fallbackSolutionSurface, &fallbackBalBA, &fallbackBalG, &fallbackFailReason ) )
+     && verifyCandidatePicture( bestPicture, steerFromRoomBalance, &fallbackSolutionSurface, &fallbackBalBA, &fallbackBalG, &fallbackFailReason, true ) )
     {
         commitAccepted( bestTemp, bestTint, bestPicture, fallbackSolutionSurface,
                         fallbackBalBA, fallbackBalG, QStringLiteral("accepted-rendered-fallback") );
         return;
+    }
+
+    // Rescue when a verify-seeded walk (e.g. an over-cooled 2400 K raw patch on warm indoor Dual-ISO) failed to
+    // converge: test the already-rendered moderate probe picture (around ~2900-3400 K) and up to 2 damped room-steered
+    // steps from it before abandoning a genuinely warm tungsten room at 6000 K.
+    if( seedFallbackFromVerify && acquiredProbePicture.width > 0 )
+    {
+        LookAssistAutoWhiteBalancePatch probeSolutionSurface;
+        double probeBalBA = 0.0;
+        double probeBalG = 0.0;
+        QString probeFailReason;
+        if( acquiredProbeTemp <= coolingCeilingTemp
+         && verifyCandidatePicture( acquiredProbePicture, true, &probeSolutionSurface, &probeBalBA, &probeBalG, &probeFailReason ) )
+        {
+            commitAccepted( acquiredProbeTemp, acquiredProbeTint, acquiredProbePicture, probeSolutionSurface,
+                            probeBalBA, probeBalG, QStringLiteral("accepted-rendered-fallback") );
+            return;
+        }
+        if( qAbs( acquiredProbeTemp - verifySeedTemp ) >= 180 || qAbs( acquiredProbeTint - verifySeedTint ) >= 10 )
+        {
+            int rescueTemp = acquiredProbeTemp;
+            int rescueTint = acquiredProbeTint;
+            LookAssistRenderedPicture rescuePic = std::move( acquiredProbePicture );
+            double rescueMiredSlope = kRefineInitialMiredSlope;
+            double rescueTintSlope = kRefineInitialTintSlope;
+            for( int rStep = 0; rStep < 2; ++rStep )
+            {
+                if( !lookAssistHasNeutralBalanceSamples( rescuePic.stats ) ) break;
+                const double rBA = rescuePic.stats.balanceB - rescuePic.stats.balanceR;
+                const double rG = rescuePic.stats.balanceG - ( ( rescuePic.stats.balanceR + rescuePic.stats.balanceB ) * 0.5 );
+                if( !std::isfinite( rBA ) || !std::isfinite( rG ) ) break;
+                const double sBA = ( rBA < -5.0 || rBA > 1.5 ) ? rBA : 0.0;
+                const double sG = ( fabs( rG ) > 2.5 ) ? rG : 0.0;
+                if( fabs( sBA ) < 1.5 && fabs( sG ) < 2.5 ) break;
+                const double dM = ( fabs( sBA ) >= 1.5 )
+                    ? qBound( -kTungstenFallbackMaxMiredStep, -sBA / rescueMiredSlope, kTungstenFallbackMaxMiredStep )
+                    : 0.0;
+                const double dT = ( fabs( sG ) >= 2.5 )
+                    ? qBound( -kTungstenFallbackMaxTintStep, -sG / rescueTintSlope, kTungstenFallbackMaxTintStep )
+                    : 0.0;
+                const int nTemp = qBound( tungstenMinTemp,
+                                          lookAssistKelvinFromMired( lookAssistMired( rescueTemp ) + dM ),
+                                          qMin( tungstenMaxTemp, coolingCeilingTemp ) );
+                const int nTint = qBound( tungstenMinTint, rescueTint + qRound( dT ), tungstenMaxTint );
+                if( nTemp == rescueTemp && nTint == rescueTint ) break;
+                LookAssistRenderedPicture nextRescuePic;
+                if( !request.renderTungstenBalance( refineExposureStops, nTemp, nTint, &nextRescuePic )
+                 || !lookAssistSamePictureGeometry( basePicture, nextRescuePic ) )
+                    break;
+                ++out->tungstenRefineRenders;
+                const double dMSeen = lookAssistMired( nTemp ) - lookAssistMired( rescueTemp );
+                if( fabs( dMSeen ) >= 3.0 && lookAssistHasNeutralBalanceSamples( nextRescuePic.stats ) )
+                {
+                    const double nBA = nextRescuePic.stats.balanceB - nextRescuePic.stats.balanceR;
+                    const double seen = ( nBA - rBA ) / dMSeen;
+                    if( std::isfinite( seen ) && seen > 0.05 && seen < 6.0 ) rescueMiredSlope = seen;
+                }
+                const int dTSeen = nTint - rescueTint;
+                if( qAbs( dTSeen ) >= 2 && lookAssistHasNeutralBalanceSamples( nextRescuePic.stats ) )
+                {
+                    const double nG = nextRescuePic.stats.balanceG - ( ( nextRescuePic.stats.balanceR + nextRescuePic.stats.balanceB ) * 0.5 );
+                    const double seen = ( nG - rG ) / static_cast<double>( dTSeen );
+                    if( std::isfinite( seen ) && seen < -0.03 && seen > -3.0 ) rescueTintSlope = seen;
+                }
+                LookAssistAutoWhiteBalancePatch rescueSolSurf;
+                double rescueBalBA = 0.0;
+                double rescueBalG = 0.0;
+                QString rescueStepReason;
+                if( nTemp <= coolingCeilingTemp
+                 && verifyCandidatePicture( nextRescuePic, true, &rescueSolSurf, &rescueBalBA, &rescueBalG, &rescueStepReason ) )
+                {
+                    commitAccepted( nTemp, nTint, nextRescuePic, rescueSolSurf,
+                                    rescueBalBA, rescueBalG, QStringLiteral("accepted-rendered-fallback") );
+                    return;
+                }
+                fallbackFailReason = rescueStepReason;
+                rescueTemp = nTemp;
+                rescueTint = nTint;
+                rescuePic = std::move( nextRescuePic );
+            }
+        }
     }
 
     out->tungstenRefineReason = fallbackFailReason;
@@ -5477,18 +5606,25 @@ int lookAssistSelectRepresentativeFrame( int currentFrame,
     if( eligible.isEmpty() )
     {
         // All candidates were either flat-floor or dim: pick the non-blown-out frame with the
-        // strongest real tonal detail / brightness above the current frame.
+        // strongest real tonal detail / brightness above the current frame. When the opening frame is
+        // already a Dual-ISO flat-floor thumbnail (not a pitch-black linear fade-in), require a
+        // meaningful highlight / dynamic-range gain (+12 score) so 1-code-value sensor jitter across
+        // uniformly lit indoor clips (e.g. M15-2314 median 34 -> 35) keeps frame 0 stable.
+        const bool currentFlatFloor = lookAssistIsFlatFloorRawThumbnail( currentStats );
+        const double minScoreMargin = ( currentFlatFloor && currentStats.median >= 18.0 && currentStats.p95 >= 24.0 )
+                                    ? 12.0
+                                    : 2.0;
         int bestFrame = currentFrame;
         double bestScore = brightnessScore( currentStats.median,
                                             currentStats.p95,
                                             currentStats.dynamicRange,
-                                            lookAssistIsFlatFloorRawThumbnail( currentStats ) );
+                                            currentFlatFloor );
         for( const LookAssistFrameCandidate &c : candidates )
         {
             if( c.frame < 0 ) continue;
             if( c.clipHigh > 0.08 || c.p95 > 235.0 ) continue;
             const double score = brightnessScore( c.median, c.p95, c.dynamicRange, c.flatFloor );
-            if( score > bestScore + 2.0 )
+            if( score > bestScore + minScoreMargin )
             {
                 bestScore = score;
                 bestFrame = c.frame;

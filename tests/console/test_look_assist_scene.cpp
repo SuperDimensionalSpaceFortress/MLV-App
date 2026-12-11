@@ -6922,6 +6922,64 @@ TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
         ASSERT_EQ( std::string( "accepted-rendered-fallback" ), wbA.tungstenRefineReason.toStdString() );
         ASSERT_TRUE( qAbs( wbA.temperature - 3100 ) <= 180 );
         ASSERT_TRUE( fabs( wbA.tungstenVerifyBalBA ) <= 8.0 );
+
+        // (iii) Over-cooled 2400 K / +47 raw solve on a 2800 K / +58 room (M15-2314 frame=352 pattern) recovers to neutral.
+        SyntheticTungstenRoom overCooledRoom;
+        overCooledRoom.neutralTemperature = 2800;
+        overCooledRoom.neutralTint = 58;
+        LookAssistWhiteBalanceRequest reqO = overCooledRoom.request( &raw );
+        LookAssistPreset presetO = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbO = resolveLookAssistWhiteBalance(
+            reqO, []( int, int, int *t, int *tint ) { *t = 2400; *tint = 47; }, &presetO );
+        ASSERT_TRUE( wbO.tungstenRefined );
+        ASSERT_TRUE( qAbs( wbO.temperature - 2800 ) <= 250 );
+        ASSERT_TRUE( wbO.tint >= 48 && wbO.tint <= 60 );
+
+        // (iv) Warm street/masonry tungsten clip (M12-1901 / M12-2122 / M15-1654 pattern) where rendered neutralization
+        // expands neutral samples >20x across >1/7 of the frame with slight warm residual (-16.5 <= balBA < -6, |balG| <= 5.2,
+        // negligible green/magenta artifacts) accepts the clean ~3200-3400 K solve instead of retreating to 6000 K.
+        LookAssistWhiteBalanceRequest reqWarmStreet;
+        reqWarmStreet.stats = &raw;
+        reqWarmStreet.scene = LookAssistScene::Night;
+        reqWarmStreet.baseTemperature = 6000;
+        reqWarmStreet.baseTint = 0;
+        reqWarmStreet.rawWidth = 320;
+        reqWarmStreet.rawHeight = 240;
+        reqWarmStreet.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        // Heavy 6000 K amber cast: ~50% warm locus, tiny neutral count (10 pixels).
+                        if( y < 30 ) { out->rgb[idx] = 175; out->rgb[idx + 1] = 118; out->rgb[idx + 2] = 68; }
+                        else if( x < 2 && y < 35 ) { out->rgb[idx] = 110; out->rgb[idx + 1] = 110; out->rgb[idx + 2] = 108; }
+                        else { out->rgb[idx] = 18; out->rgb[idx + 1] = 14; out->rgb[idx + 2] = 10; }
+                    }
+                    else
+                    {
+                        // At ~3300 K: 40% of frame is clean slightly-warm stone (R=118, G=116, B=106 -> balBA=-12, balG=+4),
+                        // warm locus reduced below 12%, zero green/magenta artifacts.
+                        if( y < 24 ) { out->rgb[idx] = 118; out->rgb[idx + 1] = 116; out->rgb[idx + 2] = 106; }
+                        else if( y < 28 ) { out->rgb[idx] = 150; out->rgb[idx + 1] = 108; out->rgb[idx + 2] = 74; }
+                        else { out->rgb[idx] = 20; out->rgb[idx + 1] = 19; out->rgb[idx + 2] = 18; }
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetWarmStreet = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbWarmStreet = resolveLookAssistWhiteBalance(
+            reqWarmStreet, []( int, int, int *t, int *tint ) { *t = 3320; *tint = 20; }, &presetWarmStreet );
+        ASSERT_TRUE( wbWarmStreet.tungstenRefined );
+        ASSERT_TRUE( wbWarmStreet.temperature <= 3800 );
     }
     // Test 7l: Codex r4 guard -- verifyBalBA >= 4.0 at tungsten Kelvin is rejected so cool-blue-cast never fires.
     {
@@ -9717,6 +9775,19 @@ TEST(LookAssistScene, RepresentativeFrameSkipsDarkAndOverexposedSections)
         { 900, 32.0, 37.0, 0.0, 6.0, true },     // another flat-floor dark frame
     };
     ASSERT_EQ( 500, lookAssistSelectRepresentativeFrame( 0, flatFloorCurrent, dualIsoCands ) );
+
+    // Uniform indoor Dual-ISO clip where ALL frames are flat-floor with 1-code-value sensor jitter
+    // (e.g. M15-2314.MLV frame=0 median=34/p95=39/DR=7 vs frame=352 median=35/p95=40/DR=8) MUST keep frame 0.
+    LookAssistStats uniformIndoorStart;
+    uniformIndoorStart.median = 34.0;
+    uniformIndoorStart.p05 = 32.0;
+    uniformIndoorStart.p95 = 39.0;
+    uniformIndoorStart.dynamicRange = 7.0;
+    const QVector<LookAssistFrameCandidate> uniformIndoorCands = {
+        { 120, 34.0, 39.0, 0.0, 7.0, true },
+        { 352, 35.0, 40.0, 0.0, 8.0, true },
+    };
+    ASSERT_EQ( 0, lookAssistSelectRepresentativeFrame( 0, uniformIndoorStart, uniformIndoorCands ) );
 
     // Well-lit current frame returns immediately without switching.
     ASSERT_EQ( 0, lookAssistSelectRepresentativeFrame( 0, wellLitCurrent, candidates ) );

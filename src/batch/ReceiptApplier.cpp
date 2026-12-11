@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <thread>
 #include <vector>
@@ -982,10 +984,131 @@ LookAssistRenderBalanceFn ReceiptApplier::lookAssistBalanceRenderer(mlvObject_t 
                                                               bool isolated,
                                                               bool displayLevels)
 {
+    struct PreparedIsolatedSourceCache
+    {
+        std::mutex mutex;
+        bool valid = false;
+        int rawW = 0;
+        int rawH = 0;
+        int blackLevel = -1;
+        int whiteLevel = -1;
+        int disoMode = -1;
+        int disoInterp = -1;
+        int chromaSmooth = -1;
+        processingObject_t *levelsClone = nullptr;
+        std::vector<uint16_t> downscaledRgb16;
+
+        ~PreparedIsolatedSourceCache()
+        {
+            if( levelsClone ) processingFreeClone( levelsClone );
+        }
+    };
+
+    const auto preparedCache = isolated ? std::make_shared<PreparedIsolatedSourceCache>()
+                                        : std::shared_ptr<PreparedIsolatedSourceCache>();
+
     return [=]( double exposureStops, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
     {
         if( !out || thumbWidth <= 0 || thumbHeight <= 0 ) return false;
         out->rgb.assign( static_cast<size_t>( thumbWidth ) * static_cast<size_t>( thumbHeight ) * 3u, 0 );
+        if( isolated && preparedCache && mlvObject && mlvObject->processing && downscaleFactor > 0 )
+        {
+            const int rawW = getMlvWidth( mlvObject );
+            const int rawH = getMlvHeight( mlvObject );
+            if( rawW / downscaleFactor == thumbWidth && rawH / downscaleFactor == thumbHeight )
+            {
+                std::lock_guard<std::mutex> lock( preparedCache->mutex );
+                const int curBlack = getMlvBlackLevel( mlvObject );
+                const int curWhite = getMlvWhiteLevel( mlvObject );
+                const int curDiso = llrpGetDualIsoMode( mlvObject );
+                const int curInterp = llrpGetDualIsoInterpolationMethod( mlvObject );
+                const int curCs = llrpGetChromaSmoothMode( mlvObject );
+
+                mlv_processed_thumbnail_settings_t settings;
+                memset( &settings, 0, sizeof( settings ) );
+                settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                               | MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE;
+                if( displayLevels ) settings.flags |= MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+                settings.white_balance_kelvin = temperature;
+                settings.white_balance_tint = tint / 10.0;
+                settings.exposure_stops = exposureStops;
+
+                const bool cacheMatches = preparedCache->valid
+                                       && preparedCache->levelsClone != nullptr
+                                       && preparedCache->rawW == rawW
+                                       && preparedCache->rawH == rawH
+                                       && preparedCache->blackLevel == curBlack
+                                       && preparedCache->whiteLevel == curWhite
+                                       && preparedCache->disoMode == curDiso
+                                       && preparedCache->disoInterp == curInterp
+                                       && preparedCache->chromaSmooth == curCs;
+                if( !cacheMatches )
+                {
+                    preparedCache->valid = false;
+                    if( preparedCache->levelsClone )
+                    {
+                        processingFreeClone( preparedCache->levelsClone );
+                        preparedCache->levelsClone = nullptr;
+                    }
+                    preparedCache->levelsClone = processingCloneForAnalysis( mlvObject->processing );
+                    preparedCache->downscaledRgb16.assign(
+                        static_cast<size_t>( thumbWidth ) * static_cast<size_t>( thumbHeight ) * 3u, 0 );
+                    int preparedOk = 0;
+                    if( preparedCache->levelsClone )
+                    {
+                        const int previousReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+                        preparedOk = prepare_area_average_downscale_thumnail_source_cachefree(
+                            mlvObject,
+                            frameIndex,
+                            downscaleFactor,
+                            qMax( 1, cpuCores ),
+                            preparedCache->levelsClone,
+                            &settings,
+                            preparedCache->downscaledRgb16.data() );
+                        llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previousReadOnly );
+                    }
+                    if( !preparedOk )
+                    {
+                        if( preparedCache->levelsClone )
+                        {
+                            processingFreeClone( preparedCache->levelsClone );
+                            preparedCache->levelsClone = nullptr;
+                        }
+                        preparedCache->downscaledRgb16.clear();
+                        return false;
+                    }
+                    preparedCache->rawW = rawW;
+                    preparedCache->rawH = rawH;
+                    preparedCache->blackLevel = curBlack;
+                    preparedCache->whiteLevel = curWhite;
+                    preparedCache->disoMode = curDiso;
+                    preparedCache->disoInterp = curInterp;
+                    preparedCache->chromaSmooth = curCs;
+                    preparedCache->valid = true;
+                }
+
+                processingObject_t *clone = processingCloneForAnalysis( preparedCache->levelsClone );
+                if( !clone ) return false;
+                const int rendered = render_area_average_downscale_thumnail_from_prepared_rgb16(
+                    frameIndex,
+                    rawW,
+                    rawH,
+                    downscaleFactor,
+                    qMax( 1, cpuCores ),
+                    clone,
+                    preparedCache->levelsClone,
+                    &settings,
+                    preparedCache->downscaledRgb16.data(),
+                    out->rgb.data() );
+                processingFreeClone( clone );
+                if( !rendered ) return false;
+                out->width = thumbWidth;
+                out->height = thumbHeight;
+                out->downscaleFactor = downscaleFactor;
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), thumbWidth, thumbHeight );
+                return out->stats.median > 0.0;
+            }
+        }
         if( !processedThumbnailAtBalance( mlvObject, frameIndex, downscaleFactor, cpuCores, exposureStops,
                                           temperature, tint, isolated, out->rgb.data(), displayLevels ) )
             return false;

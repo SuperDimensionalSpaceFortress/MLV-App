@@ -18264,11 +18264,8 @@ void MainWindow::openSession(QString fileNameSession)
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
                         if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );
-                        if( plan.takeThumbnail )
-                        {
-                            previewPicture( SESSION_CLIP_COUNT - 1 );
-                            enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
-                        }
+                        if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );
+                        if( plan.takeThumbnail ) enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
                         setMarkColor( SESSION_CLIP_COUNT - 1, mark );
                         if( plan.activateClip )
                         {
@@ -24857,8 +24854,28 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     auto gren = m_pMlvObject->processing->gradient_enable;
     m_pMlvObject->processing->vignette_strength = 0;
     m_pMlvObject->processing->gradient_enable = 0;
-    //create_thumbnail( m_pMlvObject, m_pRawImage, downscaled_factor, width, height, QThread::idealThreadCount() );
-    get_area_average_downscale_thumnail(m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage);
+    if( keepRawFix )
+    {
+        processingObject_t *thumbClone = processingCloneForAnalysis( m_pMlvObject->processing );
+        if( thumbClone )
+        {
+            mlv_processed_thumbnail_settings_t thumbSettings;
+            memset( &thumbSettings, 0, sizeof( thumbSettings ) );
+            thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+            get_area_average_downscale_thumnail_with_processing(
+                m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(),
+                thumbClone, &thumbSettings, m_pRawImage );
+            processingFreeClone( thumbClone );
+        }
+        else
+        {
+            get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+        }
+    }
+    else
+    {
+        get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+    }
     m_pMlvObject->processing->vignette_strength = vstr;
     m_pMlvObject->processing->gradient_enable = gren;
 
@@ -24868,15 +24885,25 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
                 width * 3,
                 QImage::Format_RGB888 );
 
+    double hStretch = getHorizontalStretchFactor( true );
+    double vStretch = getVerticalStretchFactor( true );
+    if( row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row ) )
+    {
+        SessionThumbnailLookAssistWorker::resolveThumbnailStretchFactors(
+            m_pMlvObject, *GET_RECEIPT( row ), &hStretch, &vStretch );
+    }
+
     QPixmap pic = QPixmap::fromImage( img.scaled(
-                        width * getHorizontalStretchFactor(true),
-                        height * getVerticalStretchFactor(true),
+                        qMax( 1, qRound( width * hStretch ) ),
+                        qMax( 1, qRound( height * vStretch ) ),
                         Qt::IgnoreAspectRatio,
                         Qt::SmoothTransformation)
                     );
 
     pic.setDevicePixelRatio( devicePixelRatio() );
     m_pModel->setData( m_pModel->index( row, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+    if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
+    if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
 
     setPreviewMode();
 }
@@ -24923,10 +24950,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 m_preGradedThumbnailClips.insert( result.clipPtrKey );
                 if( targetReceipt->lookAssistGradeLanded() ) return;
 
-                const double hStretch = ( targetRow == SESSION_ACTIVE_CLIP_ROW && m_fileLoaded )
-                                          ? getHorizontalStretchFactor( true ) : 1.0;
-                const double vStretch = ( targetRow == SESSION_ACTIVE_CLIP_ROW && m_fileLoaded )
-                                          ? getVerticalStretchFactor( true ) : 1.0;
+                const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
+                const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
                 QPixmap pic = QPixmap::fromImage( result.thumbnailImage.scaled(
                     qMax( 1, qRound( result.thumbnailImage.width() * hStretch ) ),
                     qMax( 1, qRound( result.thumbnailImage.height() * vStretch ) ),
@@ -24934,12 +24959,15 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     Qt::SmoothTransformation ) );
                 pic.setDevicePixelRatio( devicePixelRatio() );
                 m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+                if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
+                if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
     }
 
     SessionThumbnailLookAssistWorker::Job job;
     job.clipPtrKey = reinterpret_cast<quintptr>( clip );
     job.clipPath = clip->getPath();
+    job.defaultFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( m_defaultLookAssistFlavor );
     job.initialReceipt = *clipReceipt;
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
 }
@@ -31580,15 +31608,19 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
     const QString smokeDir = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_DIR" ).trimmed();
     if( smokeDir.isEmpty() ) return;
     const int targetClips = qBound( 1, qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_CLIPS" ) > 0
-                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_CLIPS" ) : 9, 50 );
+                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_CLIPS" ) : 9, 200 );
     const int importLimit = qBound( targetClips, qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_IMPORT_LIMIT" ) > 0
-                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_IMPORT_LIMIT" ) : 14, 100 );
-    const int playSec = qBound( 3, qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_PLAY_SEC" ) > 0
-                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_PLAY_SEC" ) : 8, 60 );
+                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_IMPORT_LIMIT" ) : 14, 200 );
+    const int playSec = qBound( 1, qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_PLAY_SEC" ) > 0
+                                       ? qEnvironmentVariableIntValue( "MLVAPP_AUTO_SESSION_SMOKE_PLAY_SEC" ) : 20, 120 );
     const QString flavor = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_FLAVOR", QStringLiteral( "cinematic" ) ).trimmed();
+    const QString saveThumbsDir = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_SAVE_THUMBS_DIR" ).trimmed();
 
-    QTimer::singleShot( 1000, this, [this, smokeDir, targetClips, importLimit, playSec, flavor]()
+    QTimer::singleShot( 1000, this, [this, smokeDir, targetClips, importLimit, playSec, flavor, saveThumbsDir]()
     {
+        // Enforce Full Scale (1x) Full Quality playback even inside an isolated QSettings store.
+        applyPlaybackPreviewResolution( static_cast<int>( PlaybackPreviewResolution::Full ), false, false );
+        applyPlaybackScaleFactorOverride( 1, /*persist*/false );
         QDir dir( smokeDir );
         const QFileInfoList infos = dir.entryInfoList( QStringList() << QStringLiteral( "*.MLV" ) << QStringLiteral( "*.mlv" ),
                                                        QDir::Files, QDir::Name );
@@ -31643,21 +31675,118 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             bool toggledWindowedMidClip = false;
             bool restoredFullscreenMidClip = false;
             bool seekedNearEnd = false;
+            bool waitingForFinalThumbs = false;
+            int snapRow = -1;
+            QString snapClipName;
+            QString snapLookText;
+            QString snapPipeline;
+            bool snapIsFallback = false;
+            int snapKeyframes = 0;
+            qint64 snapDropped = 0;
+            double snapFps = 0.0;
+            bool snapFullscreen = false;
+            int snapExp = 0;
+            int snapTemp = 0;
+            int snapTint = 0;
+            QElapsedTimer thumbWaitTimer;
             QElapsedTimer clipPlayTimer;
             QElapsedTimer globalTimer;
         };
         auto st = std::make_shared<SmokeState>();
         st->globalTimer.start();
 
+        const qint64 maxSmokeMs = qMax<qint64>( 3600000LL, static_cast<qint64>( targetClips ) * ( playSec + 60LL ) * 1000LL );
         QTimer *poll = new QTimer( this );
         poll->setInterval( 500 );
-        connect( poll, &QTimer::timeout, this, [this, poll, st, targetClips, playSec]()
+        connect( poll, &QTimer::timeout, this, [this, poll, st, targetClips, playSec, maxSmokeMs, saveThumbsDir]()
         {
-            if( st->globalTimer.elapsed() > 600000 )
+            auto countSessionProgress = [this]( int *outLanded, int *outGradedThumbs )
+            {
+                int landed = 0;
+                int graded = 0;
+                for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
+                {
+                    ClipInformation *ci = GET_CLIP( i );
+                    if( !ci || !ci->getReceipt() ) continue;
+                    const bool l = ci->getReceipt()->lookAssistGradeLanded();
+                    if( l ) ++landed;
+                    if( l || m_preGradedThumbnailClips.contains( reinterpret_cast<quintptr>( ci ) ) )
+                        ++graded;
+                }
+                if( outLanded ) *outLanded = landed;
+                if( outGradedThumbs ) *outGradedThumbs = graded;
+            };
+            auto emitClipReportFromSnap = [this, st, &countSessionProgress]()
+            {
+                int landedClips = 0;
+                int gradedThumbs = 0;
+                countSessionProgress( &landedClips, &gradedThumbs );
+                if( st->snapIsFallback ) ++st->fallbackCount;
+                st->totalDropped += st->snapDropped;
+                qInfo().noquote()
+                    << QStringLiteral( "auto_session_smoke.clip_report row=%1 clip=%2 look=\"%3\" fallback=%4 keyframes=%5 dropped=%6 fps=%7 fullscreen=%8 landed_session_clips=%9/%10 graded_thumbnails=%11/%10 exp=%12 temp=%13 tint=%14 pipeline=\"%15\"" )
+                           .arg( st->snapRow )
+                           .arg( st->snapClipName )
+                           .arg( st->snapLookText )
+                           .arg( st->snapIsFallback ? 1 : 0 )
+                           .arg( st->snapKeyframes )
+                           .arg( st->snapDropped )
+                           .arg( st->snapFps, 0, 'f', 2 )
+                           .arg( st->snapFullscreen ? 1 : 0 )
+                           .arg( landedClips )
+                           .arg( SESSION_CLIP_COUNT )
+                           .arg( gradedThumbs )
+                           .arg( st->snapExp )
+                           .arg( st->snapTemp )
+                           .arg( st->snapTint )
+                           .arg( st->snapPipeline );
+                ++st->completedClips;
+            };
+
+            if( st->globalTimer.elapsed() > maxSmokeMs )
             {
                 qInfo().noquote() << QStringLiteral( "auto_session_smoke.timeout completed=%1" ).arg( st->completedClips );
                 poll->stop();
                 qApp->exit( 4 );
+                return;
+            }
+            if( st->waitingForFinalThumbs )
+            {
+                int landedClips = 0;
+                int gradedThumbs = 0;
+                countSessionProgress( &landedClips, &gradedThumbs );
+                if( gradedThumbs < SESSION_CLIP_COUNT && st->thumbWaitTimer.elapsed() < 15000 )
+                    return;
+                if( !saveThumbsDir.isEmpty() )
+                {
+                    QDir().mkpath( saveThumbsDir );
+                    for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
+                    {
+                        ClipInformation *ci = GET_CLIP( i );
+                        if( !ci ) continue;
+                        const QIcon icon = ci->getPreview();
+                        const QPixmap pm = icon.pixmap( QSize( 320, 240 ) );
+                        if( !pm.isNull() )
+                        {
+                            const QString outPath = QDir( saveThumbsDir ).filePath(
+                                QStringLiteral( "thumb_%1_%2.png" )
+                                    .arg( i, 2, 10, QLatin1Char( '0' ) )
+                                    .arg( QFileInfo( ci->getName() ).completeBaseName() ) );
+                            pm.toImage().save( outPath );
+                        }
+                    }
+                }
+                qInfo().noquote()
+                    << QStringLiteral( "auto_session_smoke.summary clips_tested=%1 fallbacks=%2 total_dropped=%3 landed_session_clips=%4/%5 graded_thumbnails=%6/%5" )
+                           .arg( st->completedClips )
+                           .arg( st->fallbackCount )
+                           .arg( st->totalDropped )
+                           .arg( landedClips )
+                           .arg( SESSION_CLIP_COUNT )
+                           .arg( gradedThumbs );
+                poll->stop();
+                if( isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
+                QTimer::singleShot( 500, this, []() { qApp->exit( 0 ); } );
                 return;
             }
             if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
@@ -31666,11 +31795,25 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             const int row = SESSION_ACTIVE_CLIP_ROW;
             if( row != st->observedClipRow )
             {
+                // If the previous clip was shorter than playSec, Auto Play Next already transitioned cleanly at CutOut:
+                // record its snapshot before switching observation to the new clip.
+                if( st->observedClipRow >= 0 && st->clipPlayStarted && !st->seekedNearEnd && st->snapRow == st->observedClipRow )
+                {
+                    emitClipReportFromSnap();
+                    if( st->completedClips >= targetClips )
+                    {
+                        if( ui->actionPlay && ui->actionPlay->isChecked() ) ui->actionPlay->trigger();
+                        st->waitingForFinalThumbs = true;
+                        st->thumbWaitTimer.restart();
+                        return;
+                    }
+                }
                 st->observedClipRow = row;
                 st->clipPlayStarted = false;
                 st->toggledWindowedMidClip = false;
                 st->restoredFullscreenMidClip = false;
                 st->seekedNearEnd = false;
+                st->snapRow = -1;
             }
 
             if( !st->clipPlayStarted )
@@ -31693,6 +31836,25 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 return;
             }
 
+            // Refresh live snapshot of the currently playing clip so natural end-of-clip transitions on short (< playSec) clips report accurately.
+            if( !st->seekedNearEnd )
+            {
+                const QString lookText = m_pLookLabelStatus ? m_pLookLabelStatus->text() : QString();
+                st->snapRow = row;
+                st->snapClipName = ACTIVE_CLIP ? ACTIVE_CLIP->getName() : QString::number( row );
+                st->snapLookText = lookText;
+                st->snapPipeline = m_pPlaybackInfoStatus ? m_pPlaybackInfoStatus->text() : QString();
+                st->snapIsFallback = m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT )
+                                  || lookText.contains( QStringLiteral( "Baseline" ), Qt::CaseInsensitive );
+                st->snapKeyframes = static_cast<int>( m_activeDynamicLookCurve.keyframes.size() );
+                st->snapDropped = m_dropFrameRun.dropped;
+                st->snapFps = m_playbackInfoFpsShown;
+                st->snapFullscreen = isFullScreen();
+                st->snapExp = ACTIVE_RECEIPT->exposure();
+                st->snapTemp = ACTIVE_RECEIPT->temperature();
+                st->snapTint = ACTIVE_RECEIPT->tint();
+            }
+
             const qint64 playElapsedMs = st->clipPlayTimer.elapsed();
             const bool shouldTestWindowToggle = ( row == 2 || row == 5 );
             if( shouldTestWindowToggle && !st->toggledWindowedMidClip && playElapsedMs >= ( playSec * 350 ) )
@@ -31706,62 +31868,26 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 if( !isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
             }
 
-            if( !st->seekedNearEnd && playElapsedMs >= ( playSec * 1000 ) )
+            const bool lastClipNaturalEnd = ( ( row + 1 ) >= SESSION_CLIP_COUNT )
+                                         && !ui->actionPlay->isChecked()
+                                         && !m_autoPlayNextWaitingForLookAssist
+                                         && playElapsedMs >= 1500;
+            if( !st->seekedNearEnd && ( playElapsedMs >= ( playSec * 1000 ) || lastClipNaturalEnd ) )
             {
                 st->seekedNearEnd = true;
-                int landedClips = 0;
-                int gradedThumbs = 0;
-                for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
-                {
-                    ClipInformation *ci = GET_CLIP( i );
-                    if( !ci || !ci->getReceipt() ) continue;
-                    const bool landed = ci->getReceipt()->lookAssistGradeLanded();
-                    if( landed ) ++landedClips;
-                    if( landed || m_preGradedThumbnailClips.contains( reinterpret_cast<quintptr>( ci ) ) )
-                        ++gradedThumbs;
-                }
-                const QString clipName = ACTIVE_CLIP ? ACTIVE_CLIP->getName() : QString::number( row );
-                const QString lookText = m_pLookLabelStatus ? m_pLookLabelStatus->text() : QString();
-                const bool isFallback = m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT )
-                                     || lookText.contains( QStringLiteral( "Baseline" ), Qt::CaseInsensitive );
-                if( isFallback ) ++st->fallbackCount;
-                st->totalDropped += m_dropFrameRun.dropped;
-
-                qInfo().noquote()
-                    << QStringLiteral( "auto_session_smoke.clip_report row=%1 clip=%2 look=\"%3\" fallback=%4 keyframes=%5 dropped=%6 fps=%7 fullscreen=%8 landed_session_clips=%9/%10 graded_thumbnails=%11/%10" )
-                           .arg( row )
-                           .arg( clipName )
-                           .arg( lookText )
-                           .arg( isFallback ? 1 : 0 )
-                           .arg( static_cast<int>( m_activeDynamicLookCurve.keyframes.size() ) )
-                           .arg( m_dropFrameRun.dropped )
-                           .arg( m_playbackInfoFpsShown, 0, 'f', 2 )
-                           .arg( isFullScreen() ? 1 : 0 )
-                           .arg( landedClips )
-                           .arg( SESSION_CLIP_COUNT )
-                           .arg( gradedThumbs );
-
-                ++st->completedClips;
+                emitClipReportFromSnap();
                 if( st->completedClips >= targetClips || ( row + 1 ) >= SESSION_CLIP_COUNT )
                 {
-                    qInfo().noquote()
-                        << QStringLiteral( "auto_session_smoke.summary clips_tested=%1 fallbacks=%2 total_dropped=%3 landed_session_clips=%4/%5 graded_thumbnails=%6/%5" )
-                               .arg( st->completedClips )
-                               .arg( st->fallbackCount )
-                               .arg( st->totalDropped )
-                               .arg( landedClips )
-                               .arg( SESSION_CLIP_COUNT )
-                               .arg( gradedThumbs );
-                    poll->stop();
                     if( ui->actionPlay && ui->actionPlay->isChecked() ) ui->actionPlay->trigger();
-                    if( isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
-                    QTimer::singleShot( 500, this, []() { qApp->exit( 0 ); } );
+                    st->waitingForFinalThumbs = true;
+                    st->thumbWaitTimer.restart();
                     return;
                 }
 
                 // Jump to 10 frames before CutOut while still playing so the real end-of-clip Auto Play Next transition runs.
                 const int nearEnd = qMax( ui->horizontalSliderPosition->value(), ui->spinBoxCutOut->value() - 10 );
-                ui->horizontalSliderPosition->setValue( nearEnd );
+                QMetaObject::invokeMethod( ui->horizontalSliderPosition, "setValue", Qt::DirectConnection, Q_ARG( int, nearEnd ) );
+                restartDropFrameRunCount( ui->actionPlay->isChecked() );
             }
         } );
         poll->start();
@@ -31775,7 +31901,9 @@ void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendi
         if( !m_autoPlayNextWaitingForLookAssist || m_autoPlayNextPendingReceipt != pendingReceipt )
             return;
         const bool lookAssistStillBusy =
-            m_lookAssistFallbackRetryInProgress
+            m_lookAssistPump.sessionOpen()
+            || ( m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0 )
+            || m_lookAssistFallbackRetryInProgress
             || m_dynamicLookAssistSampler.isSamplingInFlight()
             || ( m_lookAssistProgressBar && m_lookAssistProgressBar->isVisible() )
             || ( m_autoPlayNextFullscreenOverlay && m_autoPlayNextFullscreenOverlay->isVisible()
@@ -31786,7 +31914,11 @@ void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendi
             scheduleAutoPlayNextSafetyTimeout( pendingReceipt, attemptsLeft - 1 );
             return;
         }
-        maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
+        // Never trigger playback re-entrantly inside an active Look Assist pump turn; hold until landing if still open.
+        m_lookAssistPump.runOrHold( [this, pendingReceipt]()
+        {
+            maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
+        } );
     } );
 }
 
@@ -31812,7 +31944,7 @@ void MainWindow::scheduleAutoPlayNextClip( void )
             {
                 statusBar()->showMessage( msg, 0 );
             }
-            scheduleAutoPlayNextSafetyTimeout( pendingReceipt, 4 );
+            scheduleAutoPlayNextSafetyTimeout( pendingReceipt, 12 );
             return;
         }
         if( ui->actionPlay && !ui->actionPlay->isChecked() )
@@ -40670,6 +40802,15 @@ void MainWindow::setDefaultLookAssistFlavor( const QString &rawFlavor )
         }
     }
     updateDefaultLookAssistFlavorUi();
+    if( SESSION_CLIP_COUNT > 0 )
+    {
+        m_sessionThumbnailLookAssistWorker.cancelAll();
+        m_preGradedThumbnailClips.clear();
+        for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
+        {
+            enqueueSessionThumbnailLookAssist( GET_CLIP( i ) );
+        }
+    }
     logInteractionEvent(
         QStringLiteral( "look_assist.default_flavor.set" ),
         QStringLiteral( "flavor=%1 file_loaded=%2" )

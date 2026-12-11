@@ -539,6 +539,155 @@ int get_area_average_downscale_thumnail_with_processing_cachefree(
     return result;
 }
 
+int prepare_area_average_downscale_thumnail_source_cachefree(
+    mlvObject_t *video,
+    int frame_index,
+    int downscale_factor,
+    int cpu_cores,
+    processingObject_t *levels_processing,
+    const mlv_processed_thumbnail_settings_t *settings,
+    uint16_t *out_downscaled_rgb16)
+{
+    if (!video || !levels_processing || !out_downscaled_rgb16) {
+        return 0;
+    }
+
+    const int raw_w = video->RAWI.xRes;
+    const int raw_h = video->RAWI.yRes;
+    if (raw_w <= 0 || raw_h <= 0 || downscale_factor <= 0) {
+        return 0;
+    }
+
+    const int thumbW = raw_w / downscale_factor;
+    const int thumbH = raw_h / downscale_factor;
+    if (thumbW <= 0 || thumbH <= 0) {
+        return 0;
+    }
+
+    const int candidate_scales[] = { 8, 4, 2 };
+    const size_t candidate_count = sizeof(candidate_scales) / sizeof(candidate_scales[0]);
+    for (size_t i = 0; i < candidate_count; ++i) {
+        const int source_scale = candidate_scales[i];
+        if (downscale_factor % source_scale != 0) {
+            continue;
+        }
+        const int expected_w = raw_w / source_scale;
+        const int expected_h = raw_h / source_scale;
+        const int source_downscale = downscale_factor / source_scale;
+        if (expected_w <= 0 || expected_h <= 0 || source_downscale <= 0) {
+            continue;
+        }
+        uint16_t *scaled_rgb = (uint16_t *) malloc(
+            (size_t)expected_w * (size_t)expected_h * 3u * sizeof(uint16_t));
+        if (!scaled_rgb) {
+            return 0;
+        }
+        int actual_w = 0;
+        int actual_h = 0;
+        int actual_scale = 0;
+        llrpResetLastOutputLevelsForCurrentThread();
+        const int got_scaled =
+            get_mlv_raw_frame_debayered_isolated_analysis_scaled(video,
+                                                                 frame_index,
+                                                                 scaled_rgb,
+                                                                 source_scale,
+                                                                 cpu_cores,
+                                                                 &actual_w,
+                                                                 &actual_h,
+                                                                 &actual_scale);
+        if (got_scaled
+            && actual_scale == source_scale
+            && actual_w == expected_w
+            && actual_h == expected_h) {
+            set_analysis_processing_levels(video, levels_processing, settings);
+            downscale_rgb16_average_to_rgb16(scaled_rgb, actual_w, source_downscale,
+                                             thumbW, thumbH, out_downscaled_rgb16);
+            free(scaled_rgb);
+            return 1;
+        }
+        free(scaled_rgb);
+    }
+
+    float *temp_frame = (float *) malloc((size_t)raw_w * (size_t)raw_h * sizeof(float));
+    if (!temp_frame) {
+        return 0;
+    }
+    uint16_t *debayered_raw_frame = (uint16_t *) malloc(
+        (size_t)raw_w * (size_t)raw_h * 3u * sizeof(uint16_t));
+    if (!debayered_raw_frame) {
+        free(temp_frame);
+        return 0;
+    }
+
+    llrpResetLastOutputLevelsForCurrentThread();
+    if (!get_mlv_raw_frame_debayered_isolated_analysis(video,
+                                                       frame_index,
+                                                       temp_frame,
+                                                       debayered_raw_frame,
+                                                       0)) {
+        free(debayered_raw_frame);
+        free(temp_frame);
+        return 0;
+    }
+    set_analysis_processing_levels(video, levels_processing, settings);
+    downscale_rgb16_average_to_rgb16(debayered_raw_frame, raw_w, downscale_factor,
+                                     thumbW, thumbH, out_downscaled_rgb16);
+    free(debayered_raw_frame);
+    free(temp_frame);
+    return 1;
+}
+
+int render_area_average_downscale_thumnail_from_prepared_rgb16(
+    int frame_index,
+    int raw_w,
+    int raw_h,
+    int downscale_factor,
+    int cpu_cores,
+    processingObject_t *analysis_processing,
+    const processingObject_t *prepared_levels_processing,
+    const mlv_processed_thumbnail_settings_t *settings,
+    const uint16_t *downscaled_rgb16,
+    unsigned char *out_buffer)
+{
+    (void)prepared_levels_processing;
+    if (!analysis_processing || !downscaled_rgb16 || !out_buffer
+        || raw_w <= 0 || raw_h <= 0 || downscale_factor <= 0) {
+        return 0;
+    }
+    const int thumbW = raw_w / downscale_factor;
+    const int thumbH = raw_h / downscale_factor;
+    if (thumbW <= 0 || thumbH <= 0) {
+        return 0;
+    }
+
+    const size_t size = (size_t)thumbW * (size_t)thumbH * 3u;
+    uint16_t *working_input = (uint16_t *) malloc(size * sizeof(uint16_t));
+    if (!working_input) {
+        return 0;
+    }
+    uint16_t *downscaled_processed_image = (uint16_t *) malloc(size * sizeof(uint16_t));
+    if (!downscaled_processed_image) {
+        free(working_input);
+        return 0;
+    }
+    memcpy(working_input, downscaled_rgb16, size * sizeof(uint16_t));
+
+    apply_processed_thumbnail_settings(analysis_processing, settings);
+    applyProcessingObject(analysis_processing,
+                          thumbW, thumbH,
+                          working_input,
+                          downscaled_processed_image,
+                          cpu_cores, 1, frame_index);
+
+    for (size_t i = 0; i < size; i++) {
+        out_buffer[i] = downscaled_processed_image[i] >> 8;
+    }
+
+    free(downscaled_processed_image);
+    free(working_input);
+    return 1;
+}
+
 int get_area_average_downscale_thumnail(mlvObject_t *video, int frame_index, int downscale_factor, int cpu_cores, unsigned char *out_buffer)
 {
     if (!video || !out_buffer) {
