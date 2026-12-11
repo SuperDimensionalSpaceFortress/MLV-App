@@ -37,6 +37,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -9129,7 +9130,7 @@ class LegSpecSchemaTests(unittest.TestCase):
         generatorArgs.swapInterval 1; the cell itself sets no swap interval (the app's default 0)."""
         self.assertEqual(self.schema["properties"]["generatorArgs"]["properties"]["swapInterval"]["enum"], [0, 1])
         for rel, base_rel in zip(VSYNC1_LEGS, DISPLAY_MATRIX_LEGS):
-            arm = json.loads((DV / rel).read_text(encoding="utf-8"))
+            arm = without_swap_applied(json.loads((DV / rel).read_text(encoding="utf-8")))
             self.jsonschema.validate(arm, self.schema)
             base = json.loads((DV / base_rel).read_text(encoding="utf-8"))
             self.assertNotIn("swapInterval", base["generatorArgs"], base_rel)
@@ -10158,7 +10159,7 @@ class LookReceiptLegSpecTests(unittest.TestCase):
         and one contact-sheet grab (a look leg grabs inside the timed Play); the receipt and its bound hash are the source's own."""
         for rel, source_rel in AGXOFF_UNPACED_LEGS.items():
             with self.subTest(leg=rel):
-                leg = json.loads((DV / rel).read_text(encoding="utf-8"))
+                leg = without_swap_applied(json.loads((DV / rel).read_text(encoding="utf-8")))
                 source = json.loads((DV / source_rel).read_text(encoding="utf-8"))
                 self.jsonschema.validate(leg, self.schema)
                 self.assertEqual(leg["legId"], Path(rel).stem)
@@ -10176,7 +10177,9 @@ class LookReceiptLegSpecTests(unittest.TestCase):
                                            presentTearingExpectedReason=leg["presentTearingExpectedReason"], look=dict(source["look"], contactSheetFrames=1)))
                 self.assertEqual([k for k in leg if k != "presentTearingExpectedReason"], list(source), "the source's keys in the source's order")
                 text = lambda r: (DV / r).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
-                self.assertEqual(text(rel).split('"criteria"', 1)[1], text(source_rel).split('"criteria"', 1)[1], "criteria are a byte copy")
+                # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1: plus the swapIntervalApplied row each cuda list gained (the unpaced leg sets swap interval 0)
+                leg_criteria = re.sub(r',\n[ \t]*\{ "metric": "swapIntervalApplied", "op": "eq", "value": 0 \}', "", text(rel).split('"criteria"', 1)[1])
+                self.assertEqual(leg_criteria, text(source_rel).split('"criteria"', 1)[1], "criteria are a byte copy")
 
     def test_the_agxoff_unpaced_pace_leg_is_the_look_leg_without_the_contact_sheet(self) -> None:
         """VENUE-LEG-AGXOFF-UNPACED-HEADROOM-REMEASURE-1: the capture-free twin of the unpaced AgX-off look leg is a SPEED leg (the pace-twin rule of
@@ -18311,7 +18314,7 @@ class Swap0LegSpecTests(unittest.TestCase):
         self.assertEqual(len(SWAP0_LEGS), 1)
         for rel, cell_rel in SWAP0_LEGS.items():
             with self.subTest(leg=rel):
-                twin = json.loads((DV / rel).read_text(encoding="utf-8"))
+                twin = without_swap_applied(json.loads((DV / rel).read_text(encoding="utf-8")))
                 cell = json.loads((DV / cell_rel).read_text(encoding="utf-8"))
                 jsonschema.validate(twin, schema)
                 self.assertNotIn("swapInterval", cell["generatorArgs"], cell_rel)
@@ -21943,8 +21946,11 @@ class ConformMeasuredFieldsAreJudgedTests(unittest.TestCase):
         pacing, conform_head = head if head is not None else (
             "interaction_trace event=automation.pacing_isolated site=gui-smoke-entry persisted_fps_override=0 persisted_frame_rate=24.000 drop_frame=1 settings_store=run_scoped",
             "playback_smoke.conform session=3 clip_fps=59.940 playback_fps=24.000 conform_active=1 conform_enabled=1 conform_env_override=1")
+        # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1: the app prints the measured session's gpu_window_swap_calls record; a run that applied swap interval 0
+        # (what every swap-interval spec this chain judges requests) carries it, so a spec's swapIntervalApplied criterion reads the reported value
+        swap = SWAP_CALLS_RECORD.format(session=3, requested=0, actual=0)
         log = "\n".join([pacing, "playback_smoke.measured_session id=3", conform_head + measured,
-                         conformed_summary_line() if summary is None else summary]) + "\n"
+                         conformed_summary_line() if summary is None else summary, swap]) + "\n"
         sha = hashlib.sha256(log.encode("utf-8")).hexdigest()
         script = (
             "$frames = [int64]$env:DVE_FRAMES\n"
@@ -22219,7 +22225,8 @@ class EveryFrameOldestFirstLegSpecTests(unittest.TestCase):
         for rel, source_rel in EVERY_FRAME_OLDEST_FIRST_LEGS.items():
             with self.subTest(leg=rel):
                 text = (DV / rel).read_text(encoding="utf-8")
-                spec, source = json.loads(text), self.load(source_rel)
+                self.assertEqual(text, json.dumps(json.loads(text), indent=2, ensure_ascii=False) + "\n", "the source's formatting")
+                spec, source = without_swap_applied(json.loads(text)), without_swap_applied(self.load(source_rel))
                 self.assertIs(source["visualCapture"], False, "the source keeps its opt-out: its fps must not be perturbed by the capture tail")
                 self.assertEqual(sorted(source["criteria"]), ["acceptance", "supplementary"])
                 for role, per in source["criteria"].items():
@@ -22236,8 +22243,8 @@ class EveryFrameOldestFirstLegSpecTests(unittest.TestCase):
                         self.assertEqual(spec["criteria"][role][backend][-len(self.APPENDED):], self.APPENDED, (role, backend))
                         for item in self.APPENDED:
                             self.assertEqual(spec["criteria"][role][backend].count(item), 1, (role, backend, item))
-                self.assertEqual(text, json.dumps(spec, indent=2, ensure_ascii=False) + "\n", "the source's formatting")
-                self.assertEqual((DV / source_rel).read_text(encoding="utf-8"), json.dumps(source, indent=2, ensure_ascii=False) + "\n")
+                source_text = (DV / source_rel).read_text(encoding="utf-8")
+                self.assertEqual(source_text, json.dumps(json.loads(source_text), indent=2, ensure_ascii=False) + "\n")
 
     def test_the_leg_validates_and_is_an_unpaced_unpinned_visual_twin(self) -> None:
         for rel in EVERY_FRAME_OLDEST_FIRST_LEGS:
@@ -22615,7 +22622,9 @@ class EveryFrameConformConflictAndAcceptanceTests(unittest.TestCase):
         self.assertEqual(out["list"], ["conformRepeats", "conformPresented", "conformConflictingFields", "summaryConflictingFields",
                                        "prepReplacedBefore", "prepReplacedAfter", "prepStaleDrops", "prepGenerationDrops",
                                        "conformPaintWaitEscapes", "visualCaptureBeginSession", "visualCaptureBeginUtc", "visualCaptureClipChanged",
-                                       "visualTailPrepDrops", "visualBurstCaptures", "visualPostBurstPrepDrops"], out)
+                                       "visualTailPrepDrops", "visualBurstCaptures", "visualPostBurstPrepDrops",
+                                       # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 appended the applied swap interval and its UNKNOWN reason
+                                       "swapIntervalApplied", "swapIntervalAppliedReason"], out)
         self.assertEqual((out["a"], out["b"], out["c"]), ("NOT_MEASURED", "NOT_MEASURED", "PASS"), out)
         # r4 (sol r3 finding 3): the comparison moved into Get-DvStoredPlaybackFieldProblems, which finds a stored field by any casing; the
         # behaviour is pinned by test_r3_sol_b3_a_case_variant_stored_field_is_refused_never_skipped
@@ -25294,7 +25303,7 @@ class DriftLegSpecTests(unittest.TestCase):
 
     def test_the_pcore_arm_adds_only_the_affinity_keys_the_cap_and_the_two_partition_criteria(self) -> None:
         rel = "legs/m16-1457-drift-pcore12-unpaced-fullscreen-s1.json"
-        spec, source = self.load(rel), self.load(DRIFT_LEGS[rel])
+        spec, source = without_swap_applied(self.load(rel)), without_swap_applied(self.load(DRIFT_LEGS[rel]))
         template = self.load("legs/m16-1243-partition-b1-12-pcore-unpaced-windowed-s1.json")
         self.jsonschema.validate(spec, self.schema)
         self.assertEqual(spec["legId"], Path(rel).stem)
@@ -25314,11 +25323,11 @@ class DriftLegSpecTests(unittest.TestCase):
         """r4 serial-vs-cooling split: the cool and the hot leg are the cap-1 leg plus the P-core arm's affinity machinery (telemetry, the E-core helper
         mask, the two partition criteria that fail a leg whose affinity did not apply), with a bench mask of exactly one physical P-core: its two logical
         CPUs (Core Temp core k = logical CPUs 2k, 2k+1). Same mask size on both, so a speed gap between them is the core, not the mask width."""
-        pcore = self.load("legs/m16-1457-drift-pcore12-unpaced-fullscreen-s1.json")
+        pcore = without_swap_applied(self.load("legs/m16-1457-drift-pcore12-unpaced-fullscreen-s1.json"))
         for family, base_rel in ((DRIFT_T1_LEGS, "legs/m16-1457-drift-t1-unpaced-fullscreen-s1.json"),
                                  (DRIFT_W10_LEGS, "legs/m16-1457-drift-t1-w10-unpaced-fullscreen-s1.json"),
                                  (DRIFT_VISUAL_LEGS, "legs/m16-1457-drift-t1-w10-visual-unpaced-fullscreen-s1.json")):
-            self.assert_single_core_family(family, self.load(base_rel), pcore)
+            self.assert_single_core_family(family, without_swap_applied(self.load(base_rel)), pcore)
 
     def assert_single_core_family(self, family: dict, t1: dict, pcore: dict) -> None:
         masks = {}
@@ -25326,7 +25335,7 @@ class DriftLegSpecTests(unittest.TestCase):
             if mask is None:
                 continue
             with self.subTest(leg=rel):
-                spec = self.load(rel)
+                spec = without_swap_applied(self.load(rel))
                 self.jsonschema.validate(spec, self.schema)
                 self.assertEqual(spec["legId"], Path(rel).stem)
                 self.assertEqual(spec["card"], "M16-1457-VENUE-BASELINE-DRIFT-1")
@@ -25766,6 +25775,539 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
             with self.subTest(spec=spec, case="unreadable"):
                 v = self.verdict(spec, self.log(self.OFF_RECORD() + " extra=1"))
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+
+# VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 (Grok CoS #925 G1): the record the app prints once per measured session (MainWindow.cpp
+# finishPlaybackSmokeTelemetry, "playback_smoke.gpu_window_swap_calls session=%1 swap_interval_requested=%2 wgl_swap_interval_actual=%3 ..."), in the exact
+# shape of a real Bachelor leg log (lane-BACHELOR-1457-WINDOWED-SWAP-WAIT-SPLIT-1-r2, evidence a74fec01, smoke-run.log line 1560).
+SWAP_CALLS_RECORD = ("[2026-11-28T13:45:42.542Z] [INFO] [0x2f0e0] playback_smoke.gpu_window_swap_calls session={session} swap_interval_requested={requested} "
+                     "wgl_swap_interval_actual={actual} timed_swap_calls=1270 swap_call_avg_ms=4.480 swap_call_p95_ms=9.248 swap_call_max_ms=11.667")
+SWAP_APPLIED_METRIC = "swapIntervalApplied"
+
+
+def without_swap_applied(spec: dict) -> dict:
+    """A copy of a leg spec without its swapIntervalApplied criteria, for the twin tests that compare a swap-interval leg with its source: the appended
+    criterion is the one difference this card adds, and SwapIntervalAppliedGuardTests pins its presence and value on every such leg."""
+    out = json.loads(json.dumps(spec))
+    for per in (out.get("criteria") or {}).values():
+        for backend in per:
+            per[backend] = [c for c in per[backend] if c.get("metric") != SWAP_APPLIED_METRIC]
+    return out
+
+
+def swap_interval_leg_specs(gl_only: bool = False) -> list[tuple[str, dict]]:
+    """Every committed leg spec whose generatorArgs sets swapInterval (enumerated, never a hand list); gl_only: only those that run a backend presenting
+    through a GL swap (any backend but cpu)."""
+    out = []
+    for path in sorted((DV / "legs").glob("*.json")):
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        if "swapInterval" in (spec.get("generatorArgs") or {}) and (not gl_only or any(b != "cpu" for b in spec["backends"])):
+            out.append((f"legs/{path.name}", spec))
+    return out
+
+
+class SwapIntervalAppliedGuardTests(unittest.TestCase):
+    """The Guard: a leg that sets generatorArgs.swapInterval checks the interval the app REPORTED applying, not only the one it requested. Every such
+    spec carries `swapIntervalApplied eq <requested>` in both venue roles for every backend that presents through a GL swap (cuda). A cpu run has no
+    timed GL swap (every cpu leg log on Bachelor prints wgl_swap_interval_actual=-2), so a cpu list never carries it: there it could only fail. A cpu-only
+    spec that sets swapInterval (m16-1243-headroom-stage-cpu-fullscreen-s1) has no GL swap to apply it to, so it carries the criterion nowhere."""
+
+    def test_every_swap_interval_leg_checks_the_applied_interval(self) -> None:
+        specs = swap_interval_leg_specs()
+        self.assertGreaterEqual(len(swap_interval_leg_specs(gl_only=True)), 2, "no committed GL leg spec sets swapInterval: the guard would be vacuous")
+        for rel, spec in specs:
+            requested = spec["generatorArgs"]["swapInterval"]
+            with self.subTest(spec=rel):
+                self.assertIs(type(requested), int, rel)
+                gl_backends = [b for b in spec["backends"] if b != "cpu"]
+                for role in ("acceptance", "supplementary"):
+                    for backend in gl_backends:
+                        rows = [c for c in spec["criteria"][role].get(backend, []) if c.get("metric") == SWAP_APPLIED_METRIC]
+                        self.assertEqual(len(rows), 1, f"{rel} {role}.{backend}: needs exactly one {SWAP_APPLIED_METRIC} criterion, has {rows}")
+                        self.assertEqual(rows[0]["op"], "eq", f"{rel} {role}.{backend}")
+                        self.assertIs(type(rows[0]["value"]), int, f"{rel} {role}.{backend}: the value is an integer, never a bool or a string")
+                        self.assertEqual(rows[0]["value"], requested, f"{rel} {role}.{backend}")
+                    cpu_rows = [c for c in spec["criteria"][role].get("cpu", []) if c.get("metric") == SWAP_APPLIED_METRIC]
+                    self.assertEqual(cpu_rows, [], f"{rel} {role}.cpu: a cpu run has no timed GL swap, so the criterion could only fail there")
+
+    def test_the_app_still_prints_the_record_the_reader_parses(self) -> None:
+        src = (ROOT / "platform" / "qt" / "MainWindow.cpp").read_text(encoding="utf-8", errors="replace")
+        self.assertIn('"playback_smoke.gpu_window_swap_calls session=%1 swap_interval_requested=%2 "', src)
+        self.assertIn('"wgl_swap_interval_actual=%3 timed_swap_calls=%4 swap_call_avg_ms=%5 "', src)
+        self.assertIn(".arg( swapSnapshot.summary.wglSwapIntervalAtFirstTimedSwap )", src)
+        hdr = (ROOT / "platform" / "qt" / "GpuWindowSwapTelemetry.h").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("-1 = the entry point is unavailable, -2 = no timed swap happened.", hdr)
+
+
+@requires_windows_pwsh
+class SwapIntervalAppliedCriterionTests(unittest.TestCase):
+    """VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1: the shipped chain (Get-DvPlaybackEvidence -> Get-DvCriteriaMetrics -> Test-DvCriteria) judges each
+    committed swap-interval spec's swapIntervalApplied criterion against the hashed run log's measured-session gpu_window_swap_calls record. The value is
+    the integer the app reported, or UNKNOWN (never the requested value); UNKNOWN fails closed under any op. summary.json carries a spoofed
+    swapIntervalApplied equal to the request in every case: a verbatim key is never trusted in place of the run log."""
+
+    MARKER = "[2026-11-28T13:45:17.000Z] [INFO] [0x2f0e0] playback_smoke.measured_session id=1"
+
+    def swap(self, actual: str, requested: int = 0, session: int = 1) -> str:
+        return SWAP_CALLS_RECORD.format(session=session, requested=requested, actual=actual)
+
+    def log(self, *records: str) -> str:
+        return "\n".join((self.MARKER,) + records) + "\n"
+
+    def judge(self, cases: list[tuple[str, list[str], int]]) -> list[dict]:
+        """cases: (log, spec rel paths, spoofed summary value). One row per (case, spec, role) on the cuda list's swapIntervalApplied criteria."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"log": log, "specs": specs, "spoof": spoof} for log, specs, spoof in cases]), encoding="utf-8")
+            script = (
+                "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                "$manifest = [pscustomobject]@{ smokeRunLog = [pscustomobject]@{ runNonce = $env:DVE_NONCE; sha256 = '' } }\n"
+                "$result = [pscustomobject]@{ evidence = [pscustomobject]@{ runNonce = $env:DVE_NONCE; runLogSnapshot = [pscustomobject]@{ sha256 = '' } } }\n"
+                "$out = foreach ($c in $cases) {\n"
+                "  $summary = [pscustomobject]@{ sourceFrames = [pscustomobject]@{ sourceAdvanced = 600; requiredSourceFrames = 600; failures = @() }; fixtureRehearsal = $false;"
+                " clipId = 'M16-1457'; swapIntervalApplied = [int]$c.spoof }\n"
+                "  $pb = Get-DvPlaybackEvidence -Summary $summary -EvidenceManifest $manifest -ResultJson $result -LogText ([string]$c.log) -LogSha256 '' -ExpectedClipId 'M16-1457'\n"
+                "  $m = Get-DvCriteriaMetrics -Metrics (Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest) -Playback $pb\n"
+                "  foreach ($rel in @($c.specs)) {\n"
+                "    $spec = Get-Content -Raw -LiteralPath (Join-Path $env:DVE_DV $rel) | ConvertFrom-Json\n"
+                "    foreach ($role in 'acceptance', 'supplementary') {\n"
+                "      $crit = @($spec.criteria.$role.cuda | Where-Object { $null -ne $_ -and [string]$_.metric -ceq 'swapIntervalApplied' })\n"
+                "      $v = Test-DvCriteria -Criteria $crit -Metrics $m\n"
+                "      [ordered]@{ spec = $rel; role = $role; n = $crit.Count; pass = $v.pass; informational = $v.informational; failures = @($v.failures);"
+                " applied = $pb.swapIntervalApplied; reason = $pb.swapIntervalAppliedReason }\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+                "ConvertTo-Json -InputObject @($out) -Compress -Depth 5")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path), DVE_DV=str(DV), DVE_NONCE=NONCE)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), 2 * sum(len(specs) for _, specs, _ in cases), out)
+        return out
+
+    def specs_requesting(self, requested: int) -> list[str]:
+        return [rel for rel, spec in swap_interval_leg_specs(gl_only=True) if spec["generatorArgs"]["swapInterval"] == requested]
+
+    def test_a_swap0_leg_whose_app_applied_1_fails(self) -> None:
+        """The defect: a driver vsync override runs the swap-0 arm at swap 1. The app reported 1; every swap-0 spec fails, in both roles."""
+        swap0 = self.specs_requesting(0)
+        self.assertTrue(swap0)
+        for row in self.judge([(self.log(self.swap("1", requested=0)), swap0, 0)]):
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["n"], row["applied"], row["pass"], row["informational"]), (1, 1, False, False), row)
+                self.assertEqual(row["failures"], ["swapIntervalApplied eq 0 failed (actual 1)"], row)
+
+    def test_the_reported_requested_value_passes(self) -> None:
+        cases = [(self.log(self.swap(str(req), requested=req)), self.specs_requesting(req), req) for req in (0, 1)]
+        self.assertTrue(all(specs for _, specs, _ in cases), cases)
+        for row in self.judge(cases):
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["n"], row["pass"], row["failures"], row["reason"]), (1, True, [], None), row)
+
+    def test_a_vsync1_leg_whose_app_applied_0_fails(self) -> None:
+        vsync1 = self.specs_requesting(1)
+        self.assertTrue(vsync1)
+        for row in self.judge([(self.log(self.swap("0", requested=1)), vsync1, 1)]):
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["applied"], row["pass"], row["failures"]), (0, False, ["swapIntervalApplied eq 1 failed (actual 0)"]), row)
+
+    def test_unknown_fails_closed_and_is_never_the_requested_value(self) -> None:
+        """No record, another session's record only, the entry point unavailable (-1), no timed swap (-2), a record carrying the field twice with
+        different values, two measured-session records that disagree, a non-decimal value, a longer key ending in the name: each is UNKNOWN, with a reason,
+        and every swap-interval spec fails on it."""
+        all_specs = [rel for rel, _ in swap_interval_leg_specs(gl_only=True)]
+        shapes = {
+            "no record": (self.log(), "no playback_smoke.gpu_window_swap_calls record for the measured session 1"),
+            "another session only": (self.log(self.swap("0", session=2)), "no playback_smoke.gpu_window_swap_calls record for the measured session 1"),
+            "entry point unavailable": (self.log(self.swap("-1")), "wgl_swap_interval_actual=-1"),
+            "no timed swap": (self.log(self.swap("-2")), "wgl_swap_interval_actual=-2"),
+            "field twice": (self.log(self.swap("0").replace("wgl_swap_interval_actual=0", "wgl_swap_interval_actual=0 wgl_swap_interval_actual=1")), "more than once"),
+            "records disagree": (self.log(self.swap("0"), self.swap("1")), "disagree"),
+            "hex": (self.log(self.swap("0x0")), "wgl_swap_interval_actual=0x0"),
+            "plus sign": (self.log(self.swap("+0")), "wgl_swap_interval_actual=+0"),
+            "longer key": (self.log(self.swap("0").replace(" wgl_swap_interval_actual=", " not_wgl_swap_interval_actual=")), "carries no wgl_swap_interval_actual"),
+            # r1 fix iteration 1, the adversary passes' literal inputs: A1 on 48071c48 (a record naming two sessions), A2 on 48071c48 / 84c7469a (a doubled-space
+            # contradicting record), A3 on 84c7469a (a second, malformed declaration of the field)
+            "two sessions in one record": (self.log(self.swap("0").replace("session=1 ", "session=1 session=2 ")), "exactly one plain session"),
+            "doubled-space contradicting record": (self.log(self.swap("0"), self.swap("1").replace("gpu_window_swap_calls session=", "gpu_window_swap_calls  session=")), "disagree"),
+            "malformed second declaration": (self.log(self.swap("0").replace(" timed_swap_calls=", " wgl_swap_interval_actual =1 timed_swap_calls=")), "more than once"),
+            # r1 fix iteration 2, adversary A1 on edf827bd, its literal inputs: the location cut took the parenthesised second declaration with it
+            "parenthesised second declaration": (self.log(self.swap("0") + " (wgl_swap_interval_actual=1) (C:/src/MainWindow.cpp:123)"), "more than once"),
+            "parenthesised second session": (self.log(self.swap("0") + " (session=2) (C:/src/MainWindow.cpp:123)"), "exactly one plain session"),
+        }
+        cases = [(log, all_specs, 0) for log, _ in shapes.values()]
+        rows = self.judge(cases)
+        per_case = 2 * len(all_specs)
+        for i, (name, (_, reason_part)) in enumerate(shapes.items()):
+            for row in rows[i * per_case:(i + 1) * per_case]:
+                with self.subTest(case=name, spec=row["spec"], role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), row)
+                    self.assertIn(reason_part, row["reason"], row)
+                    self.assertEqual(len(row["failures"]), 1, row)
+                    self.assertTrue(row["failures"][0].startswith("swapIntervalApplied: UNKNOWN"), row)
+
+    def test_several_measured_session_records_count_only_when_all_agree(self) -> None:
+        """The rule when the app logs it more than once: every measured-session record must carry the same value, and that value counts. A record for
+        another session is not evidence for this one and never changes the value."""
+        swap0 = self.specs_requesting(0)
+        rows = self.judge([(self.log(self.swap("0"), self.swap("0")), swap0, 0),
+                           (self.log(self.swap("1", session=2), self.swap("0"), self.swap("1", session=3)), swap0, 0)])
+        for row in rows:
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["applied"], row["pass"]), (0, True), row)
+
+    def test_a_ten_digit_reported_value_is_an_integer(self) -> None:
+        """r1 fix iteration 2 (adversary A2 on edf827bd): QString::arg(int) prints up to 2147483647; that is a reading, never UNKNOWN."""
+        swap0 = self.specs_requesting(0)
+        for row in self.judge([(self.log(self.swap("2147483647")), swap0, 0)]):
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["applied"], row["pass"], row["failures"]), (2147483647, False, ["swapIntervalApplied eq 0 failed (actual 2147483647)"]), row)
+
+    # r2 (sol r1 blocker B1 = adversary A1 on f3a4ed1e): the keys a path component may be named like
+    LOCATION_KEYS = ("session", "wgl_swap_interval_actual", "swap_interval_requested")
+    # the keys the reader counts in the cut text (a second session or a second applied value)
+    COUNTED_KEYS = ("session", "wgl_swap_interval_actual")
+
+    @staticmethod
+    def two_way_paths(key: str) -> list[str]:
+        """r4 (hub ruling on adversary A1 and A2 on fea362c1): paths in which a folder named like a key comes before the last ` (`. Under one reading that
+        folder text is record text in front of a location, so for a counted key the leg is UNKNOWN (OPEN in the PR body), never a value."""
+        return [f"C:/my {key}=2/lib (x86)/MainWindow.cpp",
+                # r3 adversary A1 on 1867dbbf, its literal path first (an unclosed ` (` folder after a folder named like a key), then more of the same shape
+                f"C:/my {key}=2/build (x/MainWindow.cpp", f"C:/my {key}/build (x/MainWindow.cpp", f"C:/my {key} (x/MainWindow.cpp",
+                f"C:/my {key}=2 old/build (x/MainWindow.cpp", f"../my {key}=2/build (x/MainWindow.cpp", f"C:/lib (x86)/my {key}=2/build (x/MainWindow.cpp",
+                f"C:/a (b) {key}=2/c (x86)/MainWindow.cpp", f"C:/my {key}=2 (x86)/MainWindow.cpp", f"C:/q({key}=2)/lib (x86)/MainWindow.cpp",
+                # r4 adversary A2 on fea362c1, its literal path, then more of the same shape
+                f"C:/my {key}=2/build (x=2 y/MainWindow.cpp", f"C:/my {key}=2/build (x y/MainWindow.cpp", f"C:/a b/my {key}/c (d=1 e/MainWindow.cpp",
+                # r4 (adversary A1 and A2 on ee23b29a): a whole folder named like a key before the last ` (`, and a last ` (` group that is no valid location
+                f"C:/{key}/build (x/MainWindow.cpp", f"C:/{key}=2/build (x/MainWindow.cpp", f"C:/{key} (x/MainWindow.cpp",
+                f"C:/build ({key}=2)/MainWindow.cpp", f"C:/lib (a=b c)/{key}=2/MainWindow.cpp"]
+
+    def test_a_source_location_named_like_a_key_keeps_the_reported_integer(self) -> None:
+        """r2 (sol r1 B1, adversary A1 on f3a4ed1e, their literal inputs first): the Qt location suffix is a path, so a directory named like a key of the record
+        declares nothing. `normal` is the control. A path that reads two ways keeps the integer only for a key the reader does not count (r4)."""
+        paths = [f"C:/build/{key}/MainWindow.cpp" for key in ("normal",) + self.LOCATION_KEYS]
+        for key in self.LOCATION_KEYS:
+            paths += [f"C:\\build\\{key}\\MainWindow.cpp", f"C:/build/{key}=2/MainWindow.cpp", f"C:/my {key}/MainWindow.cpp", f"C:/my {key}=2/MainWindow.cpp",
+                      f"C:/my {key}=2 old/MainWindow.cpp", f"C:/Program Files (x86)/{key}/MainWindow.cpp",
+                      f"C:/build (x/{key}/MainWindow.cpp", f"C:/build x)/{key}/MainWindow.cpp", f"C:/build x) y/{key}/MainWindow.cpp",
+                      f"../../{key}/MainWindow.cpp", f"{key}/MainWindow.cpp", f"/home/{key}/MainWindow.cpp", f"//server/{key}/MainWindow.cpp", f"C:/b/{key}.cpp",
+                      # r2 adversary A1 on cf51c441, its literal paths (a stray `)` then a space; a relative path), then more of the same shape
+                      f"C:/build x) y/{key}=2/MainWindow.cpp", f"{key}=2/MainWindow.cpp", f"C:/build x) y/my {key}=2 old/MainWindow.cpp",
+                      f"C:/{key}=2/build x) y/MainWindow.cpp", f"C:/build (x y/my {key}=2/MainWindow.cpp", f"C:/q(x/{key}=2/MainWindow.cpp",
+                      f"C:/lib (a b) c/{key}=2/MainWindow.cpp"]
+            if key not in self.COUNTED_KEYS:
+                paths += self.two_way_paths(key)
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 1) for path in paths])
+        for i, path in enumerate(paths):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+
+    def test_a_path_that_reads_two_ways_is_unknown_for_a_counted_key(self) -> None:
+        """r4 (hub ruling on adversary A1 and A2 on fea362c1): when a folder named like a counted key comes before the last ` (`, the line has a reading in
+        which that text is a second declaration. The leg is UNKNOWN and fails; no parsing rule tells the readings apart. This is the known limit listed as
+        OPEN in the PR body (a good leg with such a folder name fails, a bad leg never passes)."""
+        cases = []
+        for key, why in (("session", "exactly one plain session"), ("wgl_swap_interval_actual", "more than once")):
+            cases += [(path, why) for path in self.two_way_paths(key)]
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 0) for path, _ in cases])
+        for i, (path, why) in enumerate(cases):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), row)
+                    self.assertIn(why, row["reason"], row)
+
+    # r5 (sol r4 blocker on f0f3a77e): the Windows path spellings that start with a device prefix. `\\?\` (extended length, also `\\?\UNC\server\share\`),
+    # `\\.\` (device), either slash in the two leading separators and the third (Win32 reads `//?/` and `//./` as device paths too), and the NT `\??\` form.
+    DEVICE_ROOTS = ("\\\\?\\C:\\", "\\\\?\\c:\\", "\\\\?\\UNC\\server\\share\\", "\\\\?\\unc\\server\\share\\", "\\\\.\\C:\\", "\\\\.\\UNC\\server\\share\\",
+                    "//?/C:/", "//./C:/", "\\??\\C:\\", "\\\\?\\Volume{3f2504e0-4f89-11d3-9a0c-0305e82c3301}\\", "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\")
+
+    def test_sol_r4_extended_path_table_keeps_the_reported_integer(self) -> None:
+        """r5 (sol r4 CHANGES_REQUESTED on f0f3a77e, its five-row table verbatim, then the two extended-UNC forms its class sweep reproduced): one location
+        opener, a valid Windows path, so the location declares nothing and the observed integer stands. Before r5 the location regex rejected the `?` of the
+        `\\\\?\\` prefix, the whole path was counted, and a folder named `session` or `wgl_swap_interval_actual` read as a second declaration (UNKNOWN, FAIL).
+        Driven through Get-DvPlaybackEvidence -> Get-DvCriteriaMetrics -> Test-DvCriteria with the committed swap-0 spec sol named."""
+        spec = "legs/m16-1457-native-windowed-s1-swap0.json"
+        self.assertIn(spec, self.specs_requesting(0))
+        table = ["C:\\build\\session\\MainWindow.cpp", "C:\\build\\wgl_swap_interval_actual\\MainWindow.cpp", "\\\\?\\C:\\build\\normal\\MainWindow.cpp",
+                 "\\\\?\\C:\\build\\session\\MainWindow.cpp", "\\\\?\\C:\\build\\wgl_swap_interval_actual\\MainWindow.cpp",
+                 "\\\\?\\UNC\\server\\share\\session\\MainWindow.cpp", "\\\\?\\UNC\\server\\share\\wgl_swap_interval_actual\\MainWindow.cpp"]
+        # the summary is spoofed to 1, so a PASS proves the integer came from the run log
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), [spec], 1) for path in table])
+        for i, path in enumerate(table):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+
+    def test_a_device_prefixed_location_named_like_a_key_keeps_the_reported_integer(self) -> None:
+        """r5 (sol r4 blocker, the class): every device-prefixed root, with a folder named like each key (and `normal`), whole or with `=2`, in front of the
+        file, keeps the integer, and a bad leg (applied 1) still fails on its integer, never on UNKNOWN."""
+        paths = []
+        for root in self.DEVICE_ROOTS:
+            sep = "/" if root.startswith("//") else "\\"
+            for key in ("normal",) + self.LOCATION_KEYS:
+                paths += [f"{root}build{sep}{key}{sep}MainWindow.cpp", f"{root}my {key}=2 old{sep}MainWindow.cpp", f"{root}Program Files (x86){sep}{key}{sep}MainWindow.cpp"]
+        swap0 = self.specs_requesting(0)[:1]
+        # the summary is spoofed to the other value, so each verdict comes from the run log
+        rows = self.judge([(self.log(self.swap(applied) + f" ({path}:34279)"), swap0, 1 - int(applied)) for path in paths for applied in ("0", "1")])
+        for i, path in enumerate(paths):
+            good, bad = rows[4 * i:4 * i + 2], rows[4 * i + 2:4 * i + 4]
+            for row in good:
+                with self.subTest(path=path, applied=0, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+            for row in bad:
+                with self.subTest(path=path, applied=1, role=row["role"]):
+                    self.assertEqual((row["applied"], row["pass"], row["failures"]), (1, False, ["swapIntervalApplied eq 0 failed (actual 1)"]), row)
+
+    def test_a_device_prefixed_path_that_reads_two_ways_is_still_unknown(self) -> None:
+        """r5: the r4 ruling is unchanged for a device-prefixed path. A folder named like a counted key before a later ` (` (two openers) still reads two
+        ways, so the leg is UNKNOWN; a declaration before a device-prefixed location still counts."""
+        cases = []
+        for root in ("\\\\?\\C:\\", "\\\\?\\UNC\\server\\share\\", "\\\\.\\C:\\", "//?/C:/"):
+            sep = "/" if root.startswith("//") else "\\"
+            for key, why in (("session", "exactly one plain session"), ("wgl_swap_interval_actual", "more than once")):
+                for path in self.two_way_paths(key):
+                    if path.startswith("C:/"):
+                        cases.append((f" ({root}{path[3:].replace('/', sep)}:34279)", why))
+                cases += [(f" {key}=1 ({root}build{sep}normal{sep}MainWindow.cpp:34279)", why), (f" ({key}=1) ({root}build{sep}{key}{sep}MainWindow.cpp:34279)", why),
+                          (f" (note) ({key}=1 {root}build{sep}MainWindow.cpp:34279)", why)]
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + text), swap0, 0) for text, _ in cases])
+        for i, (text, why) in enumerate(cases):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(text=text, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), (text, row))
+                    self.assertIn(why, row["reason"], (text, row))
+
+    def test_a_parenthesis_in_a_first_folder_or_file_name_keeps_the_reported_integer(self) -> None:
+        """r5 (adversary A1 on 3436efeb, its literal path first, then the class): a legal first folder or bare file name may hold `(` or `)` with no space in
+        front of it. With one opener and no `=` in that name, the location declares nothing, so the integer stands (the grammar refused any `(` there)."""
+        paths = ["session(x)/MainWindow.cpp"]
+        for key in ("normal",) + self.LOCATION_KEYS:
+            paths += [f"{key}(x)/MainWindow.cpp", f"{key}(x)\\MainWindow.cpp", f"my {key}(x)/MainWindow.cpp", f"lib(x86)/{key}/MainWindow.cpp", f"a(b/{key}/MainWindow.cpp",
+                      f"x)(y/{key}/MainWindow.cpp", f"{key}(1).cpp", f"{key}(x)/{key}=2/MainWindow.cpp", f"my lib(x) y/{key}/MainWindow.cpp"]
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 1) for path in paths])
+        for i, path in enumerate(paths):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+
+    def test_a_bare_file_name_follows_the_first_folder_rule(self) -> None:
+        """r5 (adversary A1 on f35a346d, its literal file name first, then the class): a bare file name is judged by the same rule as a first folder. It may
+        hold whitespace and parentheses when it holds no `=`, and `=` when it holds neither whitespace nor a parenthesis; such a location declares nothing."""
+        paths = ["my session(x).cpp"]
+        for key in ("normal",) + self.LOCATION_KEYS:
+            paths += [f"my {key}(x).cpp", f"my {key}.cpp", f"{key}(x) y.cpp", f"a b {key}.h", f"{key}=2.cpp", f"x_y_{key}=2.cpp"]
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 1) for path in paths])
+        for i, path in enumerate(paths):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+
+    def test_a_first_name_holding_an_equals_with_a_space_or_parenthesis_still_counts(self) -> None:
+        """r5: the limit of the A1 fix. A last ` (` group whose first folder or file name holds `=` together with whitespace or a parenthesis is no valid
+        location by itself (it reads as record text), so the whole cut text counts and a key named there makes the leg UNKNOWN, as before."""
+        cases = []
+        for key, why in (("session", "exactly one plain session"), ("wgl_swap_interval_actual", "more than once")):
+            for group in (f"x({key}=1)/MainWindow.cpp", f"{key}=1(x)/MainWindow.cpp", f"a b {key}=1/MainWindow.cpp", f"({key}=1)/MainWindow.cpp", f"{key}=1(x).cpp",
+                          f"{key}=1 (x).cpp", f"a {key}=1.cpp", f"note({key}=1 MainWindow.cpp"):
+                cases.append((f" ({group}:34279)", why))
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + text), swap0, 0) for text, _ in cases])
+        for i, (text, why) in enumerate(cases):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(text=text, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), (text, row))
+                    self.assertIn(why, row["reason"], (text, row))
+
+    def test_generated_device_prefixed_locations_match_the_construction(self) -> None:
+        """r5 (FIX-ROUND-CLASS-SWEEP-1 item 4): differential test for the location grammar over device-prefixed roots. Each line is BUILT from a body value,
+        a device root, generated folders and, in half of them, one extra declaration before the location; the expected reading comes from the construction
+        (reads_a_counted_key_before_the_last_open, the same oracle as the rooted-path test), never from parsing the line."""
+        rng = random.Random(20261205)
+        names = self.LOCATION_KEYS + ("build", "x86", "a b", "session=2", "my session=2 old", "wgl_swap_interval_actual=1", "lib (session)",
+                                      "q(wgl_swap_interval_actual=1)", "a [session] b", "Program Files (x86)", "{guid}", "session(x)", "a(b", "x)(y",
+                                      "lib (wgl_swap_interval_actual(1))")
+        lines, expected = [], []
+        for i in range(200):
+            root = rng.choice(self.DEVICE_ROOTS)
+            sep = "/" if root.startswith("//") else rng.choice("/\\")
+            folders = [rng.choice(names) for _ in range(rng.randint(1, 5))]
+            value = rng.choice((0, 1, 2, 7, 2147483647))
+            extra = ""
+            if i % 2:
+                key = rng.choice(("session", "wgl_swap_interval_actual"))
+                extra = rng.choice((f" {key}=9", f" {key} = 1", f" ({key}=1)", f" ({key}=1) (note)", f" '{key}=1'", f" [{key}=1]", f" ({root}a{sep}{key}{sep}b.cpp:7) {key}=1"))
+            lines.append(self.swap(str(value)) + extra + f" ({root}{sep.join(folders)}{sep}MainWindow.cpp:{rng.randint(1, 99999)})")
+            expected.append("UNKNOWN" if extra or self.reads_a_counted_key_before_the_last_open(folders) else value)
+        # both outcomes occur, and a clean line with a counted key folder occurs, so the construction is not vacuous
+        self.assertGreater(sum(1 for want in expected if want != "UNKNOWN"), 20)
+        self.assertGreater(sum(1 for i, want in enumerate(expected) if want != "UNKNOWN" and re.search(r"\b(session|wgl_swap_interval_actual)\b", lines[i].split(" (", 1)[1])), 5)
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(line), swap0, 0) for line in lines])
+        for i, (line, want) in enumerate(zip(lines, expected)):
+            with self.subTest(line=line):
+                self.assertEqual([row["applied"] for row in rows[2 * i:2 * i + 2]], [want, want], rows[2 * i])
+                self.assertEqual([row["pass"] for row in rows[2 * i:2 * i + 2]], [want == 0] * 2, rows[2 * i])
+
+    def test_a_true_second_declaration_stays_unknown_whatever_the_location(self) -> None:
+        """r2 (sol r1 B1): a second declaration on the line is ambiguous in any form, in the body or in text the location cut takes, also next to a location
+        whose directory is named like a key."""
+        shapes = {}
+        for key, why in (("session", "exactly one plain session"), ("wgl_swap_interval_actual", "more than once")):
+            for where in ("normal", key):
+                location = f" (C:/build/{where}/MainWindow.cpp:34279)"
+                for name, text in {"body": f" {key}=1", "spaced": f" {key} =1", "quoted": f' note="{key} 1"', "group": f" ({key}=1)", "bare group": f" ({key} 1)",
+                                   "colon group": f" ({key}:1)", "path-led group": f" (x/{key}=1)", "rooted group": f" (C:/x) {key}=1", "joined record": f" (C:/a.cpp:1) {key}=1",
+                                   "unrooted group": f" (/x) {key}=1"}.items():
+                    shapes[(key, where, name)] = (self.swap("0") + text + location, why)
+                shapes[(key, where, "in the location group")] = (self.swap("0") + f" ({key}=1 C:/build/{where}/MainWindow.cpp:34279)", why)
+                shapes[(key, where, "before a bare file name")] = (self.swap("0") + f" ({key}=1) (MainWindow.cpp:34279)", why)
+                shapes[(key, where, "leads an unrooted path")] = (self.swap("0") + f" ({key}=1 MainWindow.cpp:34279)", why)
+                # r4 adversary A2 on ee23b29a, its literal input first: a last ` (` group that is no valid location must not drop the declaration in it
+                shapes[(key, where, "A2 ee23b29a note before a key-led group")] = (self.swap("0") + f" (note) ({key}=1 MainWindow.cpp:34279)", why)
+                shapes[(key, where, "A2 ee23b29a folder before a key-led group")] = (self.swap("0") + f" (C:/a b) ({key}=1 C:/build/{where}/MainWindow.cpp:34279)", why)
+                shapes[(key, where, "A2 ee23b29a two groups before a key-led group")] = (self.swap("0") + f" (x) (y) ({key}=1 MainWindow.cpp:34279)", why)
+                # r2 adversary A2 on cf51c441, its literal inputs first: an earlier open parenthesis must not swallow the declaration into the location
+                for name, text in {"A2 open group": f" (C:/x( {key}=1)", "A2 empty group": f" (C:/x() {key}=2", "open, no close": f" (C:/x( {key}=1", "two groups": f" (C:/x (y) {key}=1)",
+                                   "nested group": f" (C:/a ({key}=1)", "path-led": f" (C:/x/{key}=1)", "open path-led": f" (C:/x( y/{key}=1)",
+                                   # r4 adversary A1 on fea362c1, its literal group first (a first folder with a character Windows forbids, the declaration in a
+                                   # later folder that a stray `)` ends), then the same group with legal folder names
+                                   "A1 forbidden folder": f" (x?/a {key}=2 b/c)", "A1 plain folder": f" (xx/a {key}=2 b/c)", "A1 rooted folder": f" (C:/a {key}=2 b/c)",
+                                   "A1 balanced folder": f" (xx/a {key}=2 b/c d)", "A1 star folder": f" (x*/a {key}=2/c)",
+                                   # r4 adversary A1 on ee23b29a, its literal group first: a declaration that is a whole folder of an earlier group
+                                   "A1 ee23b29a forbidden path-led": f" (x?/{key}=1/", "A1 ee23b29a path-led": f" (xx/{key}=1/", "A1 ee23b29a rooted": f" (C:/{key}=1/",
+                                   "A1 ee23b29a bare folder": f" (C:/{key}/"}.items():
+                    # r3 adversary A2 on 1867dbbf, its literal ending (a stray `)` in a later folder) first of the last three: no pairing may reach back into the group
+                    for ending in (" (MainWindow.cpp:123)", f" (src/{where}/MainWindow.cpp:123)", f" (../{where}/MainWindow.cpp:123)", location,
+                                   " (src/build x)/MainWindow.cpp:123)", " (src x)/MainWindow.cpp:123)", " (src)/MainWindow.cpp:123)"):
+                        shapes[(key, where, name, ending)] = (self.swap("0") + text + ending, why)
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(line), swap0, 0) for line, _ in shapes.values()])
+        for i, (name, (line, why)) in enumerate(shapes.items()):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(case=name, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), (line, row))
+                    self.assertIn(why, row["reason"], (line, row))
+
+    @classmethod
+    def reads_a_counted_key_before_the_last_open(cls, folders: list[str]) -> bool:
+        """r4 (hub ruling on adversary A1 on fea362c1 and A1 and A2 on ee23b29a), from the generated folder list, never from the line: True when the path
+        holds ` (` and either the text in front of its last ` (` (the folders before the one that holds it, and that folder's words before it) names a counted
+        key in any form, or the folder text right after that ` (` is no legal first folder of a location (it holds whitespace or a parenthesis, and also `=`;
+        r5, adversary A1 on 3436efeb: a `(` alone no longer makes it illegal). Under one reading that text is a second declaration, so the leg is UNKNOWN.
+        The generated names hold no character Windows forbids."""
+        last = max((i for i, folder in enumerate(folders) if " (" in folder), default=None)
+        if last is None:
+            return False
+        front = folders[:last] + [folders[last][:folders[last].rindex(" (")]]
+        first = folders[last][folders[last].rindex(" (") + 2:]
+        if re.search(r"[\s()]", first) and "=" in first:
+            return True
+        return any(re.search(rf"(?<![A-Za-z0-9_]){key}(?![A-Za-z0-9_])", folder) for folder in front for key in cls.COUNTED_KEYS)
+
+    def test_generated_locations_and_declarations_match_the_construction(self) -> None:
+        """r2: differential test. Each line is BUILT from a body value, a rooted Windows path (no character Windows forbids in a name) and, in half of them, one
+        extra declaration placed before the location, so the exact reading is known by construction and never parsed: no extra declaration = the body's integer,
+        one = UNKNOWN. r4: a path whose folders before its last ` (` name a counted key reads two ways and is UNKNOWN too."""
+        rng = random.Random(20261203)
+        names = self.LOCATION_KEYS + ("build", "x86", "a b", "session=2", "my session=2 old", "wgl_swap_interval_actual=1", "lib (session)", "q(wgl_swap_interval_actual=1)", "a [session] b")
+        lines, expected = [], []
+        two_way = 0
+        for i in range(160):
+            sep = rng.choice("/\\")
+            root = rng.choice(("C:" + sep, "d:" + sep, sep, sep + sep, ".." + sep, "." + sep))
+            folders = [rng.choice(names) for _ in range(rng.randint(1, 5))]
+            path = root + sep.join(folders) + sep + "MainWindow.cpp"
+            value = rng.choice((0, 1, 2, 7, 2147483647))
+            extra = ""
+            if i % 2:
+                key = rng.choice(("session", "wgl_swap_interval_actual"))
+                extra = rng.choice((f" {key}={value}", f" {key} = 1", f" ({key}=1)", f" ({key}=1) (note)", f" '{key}=1'", f" [{key}=1]", f" (C:/a/{key}/b.cpp:7) {key}=1"))
+                if key == "wgl_swap_interval_actual" and extra == f" {key}={value}":
+                    extra = f" {key}=9"
+            lines.append(self.swap(str(value)) + extra + f" ({path}:{rng.randint(1, 99999)})")
+            two_way += bool(not extra and self.reads_a_counted_key_before_the_last_open(folders))
+            expected.append("UNKNOWN" if extra or self.reads_a_counted_key_before_the_last_open(folders) else value)
+        # r3 (adversary A1 and A2 on 1867dbbf): the same by construction, for a path that holds one folder with an unclosed ` (`, and for a declaration in an
+        # earlier group before a path that holds one folder with a stray `)`
+        plain = [n for n in names if "(" not in n]
+        for i in range(120):
+            sep = rng.choice("/\\")
+            value = rng.choice((0, 1, 2, 7, 2147483647))
+            if i % 2:
+                key = rng.choice(("session", "wgl_swap_interval_actual"))
+                group = rng.choice((f" (C:/x( {key}=1)", f" (C:/x() {key}=1", f" (C:/x (y) {key}=1)", f" (C:/a ({key}=1)", f" (x( {key}=1)",
+                                    # r4 adversary A1 on fea362c1: a declaration in a folder of an earlier group that a stray `)` ends
+                                    f" (x?/a {key}=2 b/c)", f" (xx/a {key}=2 b/c)", f" (C:/a {key}=2/c)"))
+                folders = ["src"] + [rng.choice(plain) for _ in range(rng.randint(0, 3))]
+                folders[rng.randrange(len(folders))] += rng.choice((")", " x)", ") y"))
+                lines.append(self.swap(str(value)) + group + f" ({sep.join(folders)}{sep}MainWindow.cpp:{rng.randint(1, 99999)})")
+                expected.append("UNKNOWN")
+            else:
+                folders = [rng.choice(plain) for _ in range(rng.randint(1, 4))]
+                folders.insert(rng.randint(0, len(folders)), rng.choice(("build (x", "b (y z", "session (x")))
+                root = rng.choice(("C:" + sep, sep, ".." + sep))
+                lines.append(self.swap(str(value)) + f" ({root}{sep.join(folders)}{sep}MainWindow.cpp:{rng.randint(1, 99999)})")
+                two_way += self.reads_a_counted_key_before_the_last_open(folders)
+                expected.append("UNKNOWN" if self.reads_a_counted_key_before_the_last_open(folders) else value)
+        # both outcomes of the r4 construction occur, so neither half of it is vacuous
+        self.assertGreater(two_way, 0)
+        self.assertGreater(sum(1 for want in expected if want != "UNKNOWN"), 0)
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(line), swap0, 0) for line in lines])
+        for i, (line, want) in enumerate(zip(lines, expected)):
+            with self.subTest(line=line):
+                self.assertEqual([row["applied"] for row in rows[2 * i:2 * i + 2]], [want, want], rows[2 * i])
+                self.assertEqual([row["pass"] for row in rows[2 * i:2 * i + 2]], [want == 0] * 2, rows[2 * i])
+
+    def test_any_op_on_unknown_fails(self) -> None:
+        """UNKNOWN reaches the criteria as an absent metric with a typed CouldNotCheck, so `ne 1` (which the string UNKNOWN would satisfy) fails too."""
+        script = (
+            "$m = Get-DvCriteriaMetrics -Metrics ([pscustomobject]@{ rows = 5; swapIntervalApplied = 0 }) -Playback ([ordered]@{ swapIntervalApplied = 'UNKNOWN';"
+            " swapIntervalAppliedReason = 'r' })\n"
+            "$ops = foreach ($op in 'eq', 'ne', 'gt', 'ge', 'lt', 'le') { (Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'swapIntervalApplied'; op = $op; value = 1 }) -Metrics $m).pass }\n"
+            "$none = Get-DvCriteriaMetrics -Metrics ([pscustomobject]@{ rows = 5; swapIntervalApplied = 0 }) -Playback $null\n"
+            "$old = Get-DvCriteriaMetrics -Metrics ([pscustomobject]@{ rows = 5; swapIntervalApplied = 0 }) -Playback ([ordered]@{ conformLinePresent = $false })\n"
+            "$str = Get-DvCriteriaMetrics -Metrics ([pscustomobject]@{ rows = 5 }) -Playback ([ordered]@{ swapIntervalApplied = '0' })\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ ops = @($ops); unknown = $m.swapIntervalApplied; why = $m.swapIntervalAppliedCouldNotCheck;"
+            " none = $none.swapIntervalApplied; noneWhy = $none.swapIntervalAppliedCouldNotCheck; old = $old.swapIntervalApplied; oldWhy = $old.swapIntervalAppliedCouldNotCheck;"
+            " str = $str.swapIntervalApplied; strWhy = $str.swapIntervalAppliedCouldNotCheck })")
+        proc, out = run_pwsh_json(script)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out["ops"], [False] * 6, out)
+        for key in ("unknown", "none", "old", "str"):
+            self.assertIsNone(out[key], out)
+            self.assertTrue(out[key.replace("unknown", "") + ("Why" if key != "unknown" else "why")], out)
+        self.assertEqual(out["why"], "UNKNOWN: r", out)
+
+    def test_a_stored_applied_value_must_be_what_the_log_re_derives(self) -> None:
+        """Test-DvReceiptValid compares a stored playback.swapIntervalApplied (and its reason) with the re-derived block exactly: an integer as Int64, a
+        string ordinally. A receipt written before the field existed does not carry it and is not re-judged for it."""
+        script = (
+            "$derived = [ordered]@{ swapIntervalApplied = [int64]1; swapIntervalAppliedReason = $null }\n"
+            "$cases = [ordered]@{\n"
+            "  tampered = [ordered]@{ swapIntervalApplied = 0; swapIntervalAppliedReason = $null }\n"
+            "  stringOne = [ordered]@{ swapIntervalApplied = '1'; swapIntervalAppliedReason = $null }\n"
+            "  doubleOne = [ordered]@{ swapIntervalApplied = 1.0; swapIntervalAppliedReason = $null }\n"
+            "  same = [ordered]@{ swapIntervalApplied = 1; swapIntervalAppliedReason = $null }\n"
+            "  absent = [ordered]@{ sourceAdvanced = 1 }\n"
+            "  reasonAdded = [ordered]@{ swapIntervalApplied = 1; swapIntervalAppliedReason = 'x' }\n"
+            "  caseVariant = [ordered]@{ SwapIntervalApplied = 1 }\n"
+            "}\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($k in $cases.Keys) { $o[$k] = @(Get-DvStoredPlaybackFieldProblems -Stored $cases[$k] -Derived $derived | Where-Object { $_ -like '*wapIntervalApplied*' }) }\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $o")
+        proc, out = run_pwsh_json(script)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for key in ("tampered", "stringOne", "doubleOne", "reasonAdded", "caseVariant"):
+            self.assertTrue(out[key], (key, out))
+        self.assertEqual(out["same"], [], out)
+        self.assertEqual(out["absent"], [], out)
 
 
 if __name__ == "__main__":
