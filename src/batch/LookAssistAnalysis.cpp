@@ -1827,10 +1827,16 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
         }
         // Symmetric cool-blue population guard (Codex r7 P1): even when a warm lower wall holds the neutral
         // subset near balanced, never accept a tungsten solve that drives the overall frame cool/blue.
+        // Non-Dual-ISO mild-warm indoor shots (which already had neutral samples at base with bal_ba <= -8,
+        // passed the base cool-fraction gate, and keep neutral surfaces dead-neutral) can expose > 25 %
+        // cool-shaded/window pixels or mild positive visBA when warm cast is removed; allow a slightly wider
+        // cool-population / visBA envelope for them while keeping strict 0.25 / +6.0 for all other scenes.
+        const double maxVerifyCoolFraction = mildWarmIndoorBaseCandidate ? 0.38 : 0.25;
+        const double maxVerifyVisBA = mildWarmIndoorBaseCandidate ? 10.0 : 6.0;
         const double verifyCoolFraction = lookAssistCoolFraction( verify );
         if( !std::isfinite( verifyCoolFraction )
-         || verifyCoolFraction > 0.25
-         || verifyVisBA > 6.0 )
+         || verifyCoolFraction > maxVerifyCoolFraction
+         || verifyVisBA > maxVerifyVisBA )
         {
             if( outFailReason ) *outFailReason = QStringLiteral("verify-room-cool-cast-rejected");
             return false;
@@ -2029,13 +2035,24 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                     && std::isfinite( verifyBalG )
                     && std::isfinite( verifyBalBA )
                     && ( fabs( verifyBalG ) > 5.0 || fabs( verifyBalBA ) > 6.0 || verifyBalBA >= 4.0 );
+                const bool mildWarmCoolCastOvercooled =
+                    mildWarmIndoorBaseCandidate
+                    && primaryFailReason == QStringLiteral("verify-room-cool-cast-rejected")
+                    && static_cast<int64_t>( verify.stats.balanceSamples ) >= requiredNeutralGain
+                    && std::isfinite( out->tungstenVerifyWarmFraction )
+                    && out->tungstenVerifyWarmFraction <= warmLocusFraction
+                    && std::isfinite( verify.stats.magentaArtifactRatio )
+                    && verify.stats.magentaArtifactRatio < 0.02
+                    && std::isfinite( verifyBalG )
+                    && std::isfinite( verifyBalBA );
                 if( primaryFailReason == QStringLiteral("verify-surface-not-neutral")
-                 || residualRoomBalanceBias )
+                 || residualRoomBalanceBias
+                 || mildWarmCoolCastOvercooled )
                 {
                     // Seed rendered fallback directly from (solvedTemperature, solvedTint) instead of resetting
                     // back to probeTint = 0, and steer on room neutral balance when the room has residual bias.
                     seedFallbackFromVerify = true;
-                    steerFromRoomBalance = residualRoomBalanceBias;
+                    steerFromRoomBalance = residualRoomBalanceBias || mildWarmCoolCastOvercooled;
                     verifySeedTemp = solvedTemperature;
                     verifySeedTint = solvedTint;
                     verifySeedSurface = solutionSurface;
@@ -2129,7 +2146,28 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
             }
             else
             {
-                steerBA = ( std::isfinite( roomBA ) && ( roomBA < -5.0 || roomBA > 1.5 ) ) ? roomBA : 0.0;
+                const double verifyVisBA = ( std::isfinite( bestPicture.stats.visibleMeanB )
+                                          && std::isfinite( bestPicture.stats.visibleMeanR ) )
+                    ? ( bestPicture.stats.visibleMeanB - bestPicture.stats.visibleMeanR )
+                    : 0.0;
+                const double bestCoolFrac = lookAssistCoolFraction( bestPicture );
+                const double maxAllowedCoolFrac = mildWarmIndoorBaseCandidate ? 0.38 : 0.25;
+                const double maxAllowedVisBA = mildWarmIndoorBaseCandidate ? 10.0 : 6.0;
+                const bool overCooledCoolCast = mildWarmIndoorBaseCandidate
+                    && ( ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
+                      || verifyVisBA > maxAllowedVisBA );
+                if( overCooledCoolCast )
+                {
+                    const double visExcess = qMax( 0.0, verifyVisBA - ( maxAllowedVisBA - 2.0 ) );
+                    const double coolExcess = std::isfinite( bestCoolFrac )
+                        ? qMax( 0.0, ( bestCoolFrac - ( maxAllowedCoolFrac - 0.05 ) ) * 40.0 )
+                        : 0.0;
+                    steerBA = qMax( std::isfinite( roomBA ) ? roomBA : 0.0, qMax( 4.0, qMax( visExcess, coolExcess ) ) );
+                }
+                else
+                {
+                    steerBA = ( std::isfinite( roomBA ) && ( roomBA < -5.0 || roomBA > 1.5 ) ) ? roomBA : 0.0;
+                }
             }
             // Actively correct moderate room green bias (e.g. +4.0..+4.5) alongside mired cooling so tint does not
             // stall on the +4.0 cliff before post-grade contrast/shadows amplify it.
@@ -4239,18 +4277,18 @@ static const LookAssistFlavorDeltas kVision50dFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance (+ kVision50dVibranceDelta = +12)
     {      0,      56,     -7,    30,      18,       36 },   // Night            (total vib +48: open shadows + moderated vibrance)
-    {      0,      38,     -5,    18,      14,       22 },   // ArtificialLights (total vib +34: open indoor shadows, crisp highlights)
-    {      0,      35,     -5,    18,      14,       22 },   // Shade            (total vib +34: open shaded shadows, crisp highlights)
-    {      0,      35,     -5,     8,      12,       31 },   // BrightSun        (total vib +43: vivid sunny daylight preserved)
+    {      0,      32,     -5,    24,      20,       22 },   // ArtificialLights (total vib +34: open indoor shadows, crisp highlights)
+    {      0,      30,     -5,    24,      20,       22 },   // Shade            (total vib +34: open shaded shadows, crisp highlights)
+    {      0,      30,     -5,    16,      18,       31 },   // BrightSun        (total vib +43: vivid sunny daylight preserved)
 };
 
 static const LookAssistFlavorDeltas kAlexaFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance
     {      0,     -22,      6,     2,     -60,       -34 },   // Night (clean neutral shadows, gentle contrast, soft lamps)
-    {      0,     -30,     12,   -18,     -72,       -12 },   // ArtificialLights (organic LogC colour, anchored shadows, soft highlights)
-    {      0,     -30,     12,   -18,     -72,       -12 },   // Shade
-    {      0,     -30,     12,   -18,     -72,       -12 },   // BrightSun
+    {      0,     -38,     14,   -24,     -80,       -12 },   // ArtificialLights (organic LogC colour, anchored shadows, soft highlights)
+    {      0,     -38,     14,   -24,     -80,       -12 },   // Shade
+    {      0,     -38,     14,   -24,     -80,       -12 },   // BrightSun
 };
 
 LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, LookAssistFlavor flavor )

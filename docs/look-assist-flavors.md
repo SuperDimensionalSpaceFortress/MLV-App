@@ -319,9 +319,9 @@ Kodak Vision3 50D:
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
 | Night | 0 | +56 | -7 | +30 | +18 | +48 |
-| ArtificialLights | 0 | +38 | -5 | +18 | +14 | +34 |
-| Shade | 0 | +35 | -5 | +18 | +14 | +34 |
-| BrightSun | 0 | +35 | -5 | +8 | +12 | +43 |
+| ArtificialLights | 0 | +32 | -5 | +24 | +20 | +34 |
+| Shade | 0 | +30 | -5 | +24 | +20 | +34 |
+| BrightSun | 0 | +30 | -5 | +16 | +18 | +43 |
 <!-- vision50d-tone-table:end -->
 
 ARRI Alexa:
@@ -330,9 +330,9 @@ ARRI Alexa:
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
 | Night | 0 | -22 | +6 | +2 | -60 | -34 |
-| ArtificialLights | 0 | -30 | +12 | -18 | -72 | -12 |
-| Shade | 0 | -30 | +12 | -18 | -72 | -12 |
-| BrightSun | 0 | -30 | +12 | -18 | -72 | -12 |
+| ArtificialLights | 0 | -38 | +14 | -24 | -80 | -12 |
+| Shade | 0 | -38 | +14 | -24 | -80 | -12 |
+| BrightSun | 0 | -38 | +14 | -24 | -80 | -12 |
 <!-- alexa-tone-table:end -->
 
 ### The distinctness floor

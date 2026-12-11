@@ -7025,6 +7025,121 @@ TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
             reqMildWarmIndoor, []( int, int, int *t, int *tint ) { *t = 3900; *tint = 8; }, &presetMildWarm );
         ASSERT_TRUE( wbMildWarm.tungstenRefined );
         ASSERT_TRUE( wbMildWarm.temperature <= 4400 );
+
+        // (vi) Non-Dual-ISO mild-warm indoor clip (M30-1214/1215 pattern): base 6000 K has >= 6% warm locus +
+        // neutral samples (bal_ba <= -8); cooling to 4160 K leaves 30% cool-shaded pixels (B-R = +24) and
+        // visBA = +7.2 while neutral surfaces are dead-neutral (bal_ba = -1.0, bal_g = 0). Must cool off cleanly!
+        LookAssistWhiteBalanceRequest reqMildWarmCoolShaded = reqMildWarmIndoor;
+        reqMildWarmCoolShaded.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        if( y < 15 ) { out->rgb[idx] = 178; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 92; }
+                        else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
+                        else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
+                    }
+                    else
+                    {
+                        // 30% cool-shaded window/wall (120/134/144 -> B-R=+24, coolFraction=0.30 > 0.25),
+                        // 70% dead-neutral room (132/132/131 -> bal_ba=-1.0), net visBA = +6.5 > 6.0.
+                        if( y < 18 ) { out->rgb[idx] = 120; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 144; }
+                        else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetCoolShaded = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbCoolShaded = resolveLookAssistWhiteBalance(
+            reqMildWarmCoolShaded, []( int, int, int *t, int *tint ) { *t = 4160; *tint = 4; }, &presetCoolShaded );
+        ASSERT_TRUE( wbCoolShaded.tungstenRefined );
+        ASSERT_EQ( 4160, wbCoolShaded.temperature );
+
+        // (vii) Non-Dual-ISO mild-warm indoor clip where raw solve (4140 K) over-cools past the relaxed cool-cast
+        // envelope (> 38% cool / visBA > +10), triggering room-steered warmer fallback to ~4500 K where it passes.
+        LookAssistWhiteBalanceRequest reqMildWarmOverCooled = reqMildWarmIndoor;
+        reqMildWarmOverCooled.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        if( y < 15 ) { out->rgb[idx] = 178; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 92; }
+                        else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
+                        else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
+                    }
+                    else if( temperature < 4350 )
+                    {
+                        // Over-cooled at 4140 K: 45% cool-blue (118/132/146 -> B-R=+28, coolFraction=0.45 > 0.38, visBA=+12.0).
+                        if( y < 27 ) { out->rgb[idx] = 118; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 146; }
+                        else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
+                    }
+                    else
+                    {
+                        // Warmed-back 4350..4800 K: clean neutral walls (bal_ba=-1.5, coolFraction=0.0).
+                        out->rgb[idx] = 133; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131;
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetOverCooled = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbOverCooled = resolveLookAssistWhiteBalance(
+            reqMildWarmOverCooled, []( int, int, int *t, int *tint ) { *t = 4140; *tint = 2; }, &presetOverCooled );
+        ASSERT_TRUE( wbOverCooled.tungstenRefined );
+        ASSERT_TRUE( wbOverCooled.temperature >= 4350 && wbOverCooled.temperature <= 4800 );
+
+        // (viii) Non-Dual-ISO mild-warm indoor clip where even warming back stays catastrophically cool-blue
+        // (coolFraction = 0.45 > 0.38 across all cooled temperatures): must still reject with verify-room-cool-cast-rejected.
+        LookAssistWhiteBalanceRequest reqMildWarmTrueCoolCast = reqMildWarmIndoor;
+        reqMildWarmTrueCoolCast.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        if( y < 15 ) { out->rgb[idx] = 178; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 92; }
+                        else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
+                        else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
+                    }
+                    else
+                    {
+                        if( y < 27 ) { out->rgb[idx] = 118; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 146; }
+                        else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetTrueCoolCast = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbTrueCoolCast = resolveLookAssistWhiteBalance(
+            reqMildWarmTrueCoolCast, []( int, int, int *t, int *tint ) { *t = 4140; *tint = 2; }, &presetTrueCoolCast );
+        ASSERT_FALSE( wbTrueCoolCast.tungstenRefined );
+        ASSERT_EQ( std::string( "verify-room-cool-cast-rejected" ), wbTrueCoolCast.tungstenRefineReason.toStdString() );
+        ASSERT_EQ( 6000, wbTrueCoolCast.temperature );
     }
     // Test 7l: Codex r4 guard -- verifyBalBA >= 4.0 at tungsten Kelvin is rejected so cool-blue-cast never fires.
     {
