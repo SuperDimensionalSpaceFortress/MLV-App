@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MLV App - Product Guide</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+
+<!-- 1 COVER -->
+<section class="page cover">
+  <div class="bleed" style="background-image:url('assets/viewer-after.png'); filter:blur(14px) saturate(1.3); transform:scale(1.15); opacity:.55"></div>
+  <div class="shade"></div>
+  <div class="cover-shot"><img src="assets/app-graded.png" alt="MLV App main window"></div>
+  <div class="film" style="top:0"></div>
+  <div class="top">
+    <div class="kicker">Product guide &middot; for Magic Lantern shooters</div>
+    <div class="brand">MLV<span>&nbsp;App</span></div>
+    <div class="tagline">Open the raw. Grade it. Ship it.</div>
+  </div>
+  <div class="bottom">
+    <div class="sub">Play, grade and export your Magic Lantern MLV files directly, with no DNG conversion first. Free and open source.</div>
+    <div class="meta"><span><b>Windows</b> &middot; macOS &middot; Linux</span><span>GPL v3 &middot; <b>free</b></span><span>Build c72a247</span></div>
+  </div>
+  <div class="film" style="bottom:0"></div>
+</section>
+
+<!-- 2 PITCH -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">01 &middot; The pitch</div>
+    <h2 class="title">Your Canon shoots raw. <em>Now you can see it.</em></h2>
+    <p class="pitch">Magic Lantern turns a Canon EOS camera into a raw cinema camera, then hands you <b>MLV</b> files that most editors cannot open. <b>MLV App opens them directly</b>, with no DNG conversion first.</p>
+    <p class="pitch" style="font-size:13.5pt; margin-top:-6px">Press <kbd>Space</kbd> and the clip plays. Drag a slider and the frame re-develops from raw while you watch. Choose a codec once, press <kbd>Ctrl</kbd>+<kbd>E</kbd>, and ProRes, DNxHR, H.265 or CinemaDNG is on its way to your editor.</p>
+    <div class="two" style="margin-top:2px">
+      <ul class="ticks">
+        <li>Reads MLV at 10, 12 or 14 bit, lossless MLV and spanned <code>.M00/.M01</code> files. It also opens MotionCam <code>.mcraw</code>.</li>
+        <li>Nothing is baked into your footage. Every adjustment is kept in a <b>receipt</b>, MLV App's name for a saved set of grading and correction settings, which you can copy, paste and reuse.</li>
+        <li>Fixes the shots that break other tools: Dual ISO, focus dots, bad pixels and dark frames.</li>
+      </ul>
+      <ul class="ticks">
+        <li>Plays on modest machines: drop the playback resolution as low as 1/8 or choose <i>Prioritize Smoothness</i>. <span class="tag fork">This fork</span></li>
+        <li>Runs headless: <code>MLVApp.exe --batch</code> exports whole folders overnight. <span class="tag fork">This fork</span></li>
+        <li>Windows, macOS and Linux, plus an experimental CUDA route on NVIDIA. <span class="tag exp">Experimental</span></li>
+      </ul>
+    </div>
+  </div>
+  <div class="bleed-band" style="top:6.25in; height:3.5in">
+    <img src="assets/app-graded.png" alt="MLV App main window with a graded Dual ISO clip">
+  </div>
+  <div style="position:absolute; left:.75in; right:.75in; top:9.82in; font-size:8pt; line-height:1.35; color:#6b7280">The real app (build c72a247) on the repository's Dual ISO test clip from a Canon EOS 5D Mark III: session list on the left, viewer in the middle, the Edit panel and live histogram on the right.</div>
+  <div class="foot"><span><b>MLV App</b> &middot; The pitch</span><span class="pn">2</span></div>
+</section>
+
+<!-- 3 CONTENTS -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">Inside</div>
+    <h2 class="title">Contents</h2>
+    <ol class="toc">
+      <li><span class="n">01</span><span class="t">The pitch<small>What MLV App is, in two paragraphs</small></span><span class="p">2</span></li>
+      <li><span class="n">02</span><span class="t">Who it is for<small>Filmmakers, colorists, DITs, archivists, pipeline builders</small></span><span class="p">4</span></li>
+      <li><span class="n">03</span><span class="t">Six example workflows<small>What a day with MLV App looks like</small></span><span class="p">5</span></li>
+      <li><span class="n">04</span><span class="t">Feature tour<small>Playback, grading, Dual ISO, export, batch CLI, GPU</small></span><span class="p">7</span></li>
+      <li><span class="n">05</span><span class="t">Your first 10 minutes<small>From an MLV file to a graded ProRes file</small></span><span class="p">13</span></li>
+      <li><span class="n">06</span><span class="t">Why MLV App<small>Compared with a convert-first workflow</small></span><span class="p">14</span></li>
+      <li><span class="n">07</span><span class="t">FAQ</span><span class="p">15</span></li>
+      <li><span class="n">08</span><span class="t">Get MLV App<small>Official releases, and this fork</small></span><span class="p">16</span></li>
+    </ol>
+    <div class="callout light" style="margin-top:14px"><b>Two builds, one app.</b> The official releases at <a href="https://mlv.app">mlv.app</a> give you the core workflow: playback, grading, Dual ISO and every export format. A few features in this guide ship only in the <code>layibabalola/MLV-App</code> fork, which you build from source today. They carry a <span class="tag fork">This fork</span> tag. <span class="tag exp">Experimental</span> means off by default, and <span class="tag mac">macOS</span> means macOS only.</div>
+    <div class="stats">
+      <div class="stat"><div class="v">25</div><div class="l">export codecs and variants, from ProRes to CinemaDNG</div></div>
+      <div class="stat"><div class="v">9</div><div class="l">debayer algorithms, AMaZE, RCD, LMMSE and DCB among them</div></div>
+      <div class="stat"><div class="v">13</div><div class="l">profile presets, among them Log-C, S-Log3, V-Log and Canon Log</div></div>
+      <div class="stat"><div class="v">12</div><div class="l">processing gamuts, Rec.2020 and ACES AP0/AP1 included</div></div>
+      <div class="stat"><div class="v">4+1</div><div class="l">scopes (histogram, waveform, RGB parade, vectorscope) plus zebras</div></div>
+      <div class="stat"><div class="v">$0</div><div class="l">GPL v3, with source on GitHub</div></div>
+    </div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Contents</span><span class="pn">3</span></div>
+</section>
+
+<!-- 4 PERSONAS -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">02 &middot; Who it is for</div>
+    <h2 class="title">Made for people who <em>shoot raw on purpose.</em></h2>
+    <p class="lede">MLV App suits anyone with a card full of MLV files and a deadline. These are the people it serves best.</p>
+    <div class="personas">
+      <div class="persona">
+        <h4>The indie filmmaker</h4><div class="who">Canon EOS + Magic Lantern</div>
+        <p>You picked a 5D Mark III or an EOS M because raw at that price is a cheat code. You want to <i>see</i> your footage tonight, not after an overnight conversion.</p>
+        <p class="gets"><b>You get</b> playback straight from the card's files, a full raw grade, and a one-step ProRes export for your editor.</p>
+      </div>
+      <div class="persona">
+        <h4>The colorist</h4><div class="who">Grading and finishing</div>
+        <p>You want the most picture out of every bit before it reaches your suite: the right demosaic (debayer), the right colour space and a clean Log curve.</p>
+        <p class="gets"><b>You get</b> AMaZE, RCD and LMMSE debayers, Alexa Log-C, S-Log3, V-Log and DaVinci Intermediate, ACES AP0/AP1, and CinemaDNG with DaVinci Resolve naming.</p>
+      </div>
+      <div class="persona">
+        <h4>The DIT / data wrangler</h4><div class="who">Managing footage on set</div>
+        <p>You need to know what was shot (ISO, shutter, lens, frame count) and whether it is usable, before the cards are wiped.</p>
+        <p class="gets"><b>You get</b> sessions, Clip Information, colour labels, scopes and zebras, plus a headless <code>--batch</code> export that logs every clip. <span class="tag fork">This fork</span></p>
+      </div>
+      <div class="persona">
+        <h4>The archivist</h4><div class="who">Long-term keeping</div>
+        <p>You want the original raw kept bit-exact, smaller where possible, and in formats other tools will still read years from now.</p>
+        <p class="gets"><b>You get</b> MLV export with lossless compression, lossless and fast-pass CinemaDNG, and lossless trimming with <code>--trim-mlv</code>.</p>
+      </div>
+      <div class="persona" style="grid-column:1 / -1">
+        <h4>The pipeline builder</h4><div class="who">Scripts, farms and automation</div>
+        <p style="margin-bottom:4px">You would rather write a loop than click Export forty times. <code>MLVApp.exe --batch</code> takes a file or a folder, a <code>.marxml</code> receipt and an output format. With <code>--skip-errors</code> it keeps going past corrupt frames, and <code>--resume</code> skips clips whose CinemaDNG output is already complete. <span class="tag fork">This fork</span></p>
+      </div>
+    </div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Who it is for</span><span class="pn">4</span></div>
+</section>
+
+<!-- 5 WORKFLOWS 1 -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">03 &middot; Example workflows</div>
+    <h2 class="title">Six days <em>with MLV App.</em></h2>
+    <p class="lede">These are illustrative scenarios, not customer accounts. Each one uses only what the shipped app does today.</p>
+    <div class="stories">
+      <div class="story">
+        <div class="no">Workflow 1 &middot; The shooter</div>
+        <h4>The sunset that should not have worked</h4>
+        <p>Dev shot into the sun with Magic Lantern's Dual ISO at 100/1600, which records alternate lines at two ISOs. Viewed raw, the frame is striped. He sets <b>Dual ISO</b> to <i>On</i> and the stripes are gone. The sky holds, and the faces come up out of the shadows.</p>
+        <p class="how">Dual ISO &middot; auto-detected line pattern &middot; AMaZE interpolation</p>
+      </div>
+      <div class="story">
+        <div class="no">Workflow 2 &middot; The editor</div>
+        <h4>One look across forty clips</h4>
+        <p>Sam grades the hero shot: exposure, white balance, a little clarity and a Film filter. <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the receipt. He selects the other 39 clips and <kbd>Ctrl</kbd>+<kbd>V</kbd> pastes it onto all of them. He saves the receipt as a <code>.marxml</code> file for the next shoot day.</p>
+        <p class="how">Receipts &middot; batch paste &middot; receipt import/export</p>
+      </div>
+      <div class="story">
+        <div class="no">Workflow 3 &middot; The DIT</div>
+        <h4>Rushes reviewed by lunch</h4>
+        <p>Maya offloads three cards and drops the MLV files into one session, which builds a preview picture for every clip. <b>Clip Information</b> (<kbd>I</kbd>) shows ISO, shutter and lens. In Drop Frame Mode each take plays in real time with its sound, and the keepers get a colour label. The director reviews the morning's work before lunch.</p>
+        <p class="how">Session &middot; Clip Information &middot; audio playback &middot; colour labels</p>
+      </div>
+      <div class="story">
+        <div class="no">Workflow 4 &middot; The colorist</div>
+        <h4>Hand-off and round-trip to your editor</h4>
+        <p>Lena edits on proxies. The <b>FCPXML Import Assistant</b> reads her project and finds the source MLV files the cut used. It does not rebuild the timeline. She grades those clips in the <i>DaVinci WG/Intermediate</i> profile and exports ProRes 4444 for the edit. For the hero scene she exports lossless CinemaDNG with <b>DaVinci Resolve naming</b>, keeping the full raw latitude.</p>
+        <p class="how">FCPXML assistants &middot; Log profiles &middot; ProRes 4444 &middot; CinemaDNG</p>
+      </div>
+    </div>
+    <div class="callout" style="margin-top:18px; padding:16px 20px">
+      <div class="kicker" style="color:var(--amber); margin-bottom:6px">Try it on one clip</div>
+      <p style="font-size:11pt; margin:0 0 8px; color:#fff">Before you read any further, open a single MLV file and do three things:</p>
+      <div class="two" style="gap:12px; grid-template-columns:1fr 1fr 1fr">
+        <p style="margin:0"><b>1 &middot; Open</b><br><kbd style="color:#111">Ctrl</kbd>+<kbd style="color:#111">I</kbd>, pick the clip, press <kbd style="color:#111">Space</kbd>.</p>
+        <p style="margin:0"><b>2 &middot; Adjust</b><br>Drag Exposure and Temperature while watching the histogram.</p>
+        <p style="margin:0"><b>3 &middot; Export</b><br><kbd style="color:#111">Ctrl</kbd>+<kbd style="color:#111">,</kbd>, choose ProRes 422 HQ, then <kbd style="color:#111">Ctrl</kbd>+<kbd style="color:#111">E</kbd>.</p>
+      </div>
+      <p style="margin:10px 0 0; font-size:9pt; color:#aab2c0">Your original file is untouched. The full walkthrough is on page 13.</p>
+    </div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Example workflows</span><span class="pn">5</span></div>
+</section>
+
+<!-- 6 WORKFLOWS 2 -->
+<section class="page">
+  <div class="inner">
+    <div class="stories" style="margin-top:4px">
+      <div class="story wide">
+        <div class="no">Workflow 5 &middot; The pipeline builder <span class="tag fork">This fork</span></div>
+        <h4>An overnight render farm of one</h4>
+        <p>Theo has 300 clips from a documentary shoot. Before bed he runs one command: <code>MLVApp.exe --batch --input D:\shoot --output E:\cdng --receipt doc.marxml --skip-errors --log night.log</code>. Corrupt frames do not stop the run, and the log records what happened to every clip. If the run is interrupted, he re-runs it with <code>--resume</code>, which skips the clips whose CinemaDNG output is already complete.</p>
+        <p class="how">Headless batch export &middot; receipts on the command line &middot; logs &middot; resume</p>
+      </div>
+      <div class="story wide">
+        <div class="no">Workflow 6 &middot; The archivist and the assistant editor</div>
+        <h4>Keep less, lose nothing</h4>
+        <p>A 40 GB take holds 12 seconds of action. Ines sets <b>Cut In</b> and <b>Cut Out</b> (<kbd>Shift</kbd>+<kbd>I</kbd> / <kbd>Shift</kbd>+<kbd>O</kbd>) and exports only that range, with the audio kept in sync. On the server, <code>MLVApp.exe --trim-mlv</code> does the same losslessly, with no GUI. Ruth takes the archive drive of uncompressed MLV and exports each clip back to MLV with <b>Compress Lossless</b>. She gets smaller files with every raw value intact, plus a <b>MAPP</b> index so the files open faster from slow disks.</p>
+        <p class="how">Cut In/Out with audio sync &middot; lossless <code>--trim-mlv</code> &middot; lossless MLV export &middot; MAPP index files</p>
+      </div>
+    </div>
+    <div class="callout" style="margin-top:16px">
+      <b>The common thread.</b> In every workflow the MLV file is opened as it is. There is no DNG conversion first and no second app for the sound, and the grade never gets lost. The receipt carries the look, and the session carries the work.
+    </div>
+    <figure style="margin-top:16px">
+      <div class="shot"><img src="assets/help-gradient.png" alt="Linear gradient from the in-app help"></div>
+      <figcaption>The Linear Gradient tool pulling down a bright sky, from MLV App's built-in help (<code>platform/qt/help/gradient.png</code>).</figcaption>
+    </figure>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Example workflows</span><span class="pn">6</span></div>
+</section>
+
+<!-- 7 FEATURE: PLAYBACK -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">04 &middot; Feature tour &middot; Raw playback</div>
+    <h2 class="title">Press Space. <em>Watch the raw.</em></h2>
+    <p class="lede">MLV App plays MLV files as they are, and re-develops each frame from raw with your current settings.</p>
+    <div class="two wide-left">
+      <div>
+        <h3>Two ways to play</h3>
+        <ul class="ticks">
+          <li><b>Drop Frame Mode</b> (Playback menu) keeps real time and skips frames your machine cannot render in time. Sound plays in this mode.</li>
+          <li><b>Show each frame</b>, the default, renders every frame, for checking focus and motion.</li>
+          <li><b>Playback priority</b>: Prioritize Smoothness, Prioritize Quality or Auto, with a live indicator in the toolbar. <span class="tag fork">This fork</span></li>
+          <li><b>Playback resolution</b>: Auto, 1x, 0.5x, 0.25x or 1/8, with a matching preview proxy.</li>
+        </ul>
+        <h3>Built for review</h3>
+        <ul class="ticks">
+          <li>Loop, frame stepping, a timecode readout and a timeline scrubber.</li>
+          <li>Fit, 100% and free zoom. Fullscreen with <kbd>Ctrl</kbd>+<kbd>F</kbd>.</li>
+          <li>A RAM frame cache and a cached-AMaZE playback option for smooth re-plays.</li>
+          <li>Scopes stay live during playback, or you can throttle or hide them to save CPU.</li>
+          <li>A <b>Keyboard Shortcuts</b> dialog in the Help menu lists every key. <span class="tag fork">This fork</span></li>
+        </ul>
+      </div>
+      <div>
+        <figure>
+          <div class="shot"><img src="assets/detail-grade-panel.png" alt="Viewer and edit panel detail"></div>
+          <figcaption>The Edit panel: a live histogram above the Debayer and Processing sections. The status bar shows the active route, for example <i>CPU &middot; Full &middot; AMaZE &middot; Dual-ISO on</i>. The sliders hold the grade from the next page.</figcaption>
+        </figure>
+      </div>
+    </div>
+    <div class="callout light" style="margin-top:12px"><b>Keys to remember:</b> <kbd>Space</kbd> play/pause &middot; <kbd>X</kbd> first frame &middot; <kbd>J</kbd>/<kbd>K</kbd> previous/next clip &middot; <kbd>H</kbd> <kbd>W</kbd> <kbd>P</kbd> <kbd>V</kbd> histogram, waveform, parade, vectorscope &middot; <kbd>Z</kbd> zebras &middot; <kbd>A</kbd> audio track</div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Feature tour</span><span class="pn">7</span></div>
+</section>
+
+<!-- 8 FEATURE: GRADING -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">04 &middot; Feature tour &middot; Grading and looks</div>
+    <h2 class="title">Develop from the raw, <em>not a baked file.</em></h2>
+    <p class="lede">Your MLV file is never changed. Each frame is developed from the original raw data with your current settings, both in the viewer and on export, so you can change your mind at any point.</p>
+    <div class="two">
+      <figure><div class="shot"><img src="assets/viewer-before.png" alt="Before"></div><figcaption><b>Before.</b> The default develop of the Dual ISO test clip, viewed at full resolution.</figcaption></figure>
+      <figure><div class="shot"><img src="assets/viewer-after.png" alt="After"></div><figcaption><b>After.</b> A quick grade: exposure +0.48, contrast 28, clarity 24, vibrance 40, saturation 20, highlights &minus;30, shadows +24.</figcaption></figure>
+    </div>
+    <div class="two" style="margin-top:10px">
+      <div>
+        <h3>The controls</h3>
+        <p style="font-size:9.4pt; margin-bottom:4px"><b>Exposure and colour:</b> exposure and pivot, contrast, a white-balance picker, temperature and tint, clarity, vibrance, dark and light ranges, highlights and shadows, highlight reconstruction.</p>
+        <p style="font-size:9.4pt; margin-bottom:4px"><b>Shaping:</b> Y/R/G/B curves, hue vs hue/sat/luma, luma vs sat, colour wheels, toning and a linear gradient.</p>
+        <p style="font-size:9.4pt; margin-bottom:6px"><b>Finishing:</b> sharpen with masking, median and RBF denoise, grain, vignette, CA correction, 1D/3D <code>.cube</code> LUTs, film filters and vid.stab stabilization.</p>
+        <h3>Looks in one click <span class="tag fork">This fork</span></h3>
+        <p style="font-size:9.4pt"><b>Auto Look Assist</b> reads the clip (scene, exposure, white balance) and sets the sliders for you. Pick a flavour: <i>Classic</i>, <i>Cinematic</i>, <i>Film grade</i>, <i>Kodak Vision3 50D</i> or <i>ARRI Alexa</i>. Exposure and white balance are the same in every flavour. Only the look changes.</p>
+      </div>
+      <div>
+        <h3>Color science</h3>
+        <div class="chips">
+          <span class="chip t">Alexa Log-C</span><span class="chip t">Sony S-Log3</span><span class="chip t">Panasonic V-Log</span><span class="chip t">Canon Log</span>
+          <span class="chip t">Fuji F-Log</span><span class="chip t">Cineon Log</span><span class="chip t">DaVinci Intermediate</span><span class="chip t">Rec.709</span><span class="chip t">sRGB</span><span class="chip t">Linear</span>
+        </div>
+        <p style="font-size:9.4pt; margin-bottom:4px"><b>Gamuts:</b> Rec.709, Rec.2020, ACES AP0 and AP1, Adobe RGB, ProPhoto, XYZ, Alexa Wide Gamut, S-Gamut3, DaVinci WG, Canon Cinema, V-Gamut.</p>
+        <p style="font-size:9.4pt"><b>Tone mapping:</b> Reinhard, Tangent, HLG, AgX and more, plus camera-matrix options and a cyan-highlight fix.</p>
+        <h3>Scopes</h3>
+        <p style="font-size:9.4pt">Histogram with clipping markers, waveform, RGB parade, vectorscope and zebras, each one key away.</p>
+      </div>
+    </div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Feature tour</span><span class="pn">8</span></div>
+</section>
+
+<!-- 9 FEATURE: DUAL ISO + RAW -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">04 &middot; Feature tour &middot; Dual ISO and raw repair</div>
+    <h2 class="title">Rescue the shots <em>other tools give up on.</em></h2>
+    <p class="lede">Magic Lantern's Dual ISO records alternate lines at two ISOs for more dynamic range. MLV App rebuilds a full frame from both, inside the same panel you grade in.</p>
+    <figure style="margin-bottom:12px">
+      <div class="shot"><img src="assets/dualiso-split.png" alt="The same frame with Dual ISO Off and On"></div>
+      <figcaption>One frame of the Dual ISO test clip at full resolution. <b>Off</b>: the camera's alternating ISO 100 and ISO 1600 lines show as stripes. <b>On</b>: MLV App merges them into one clean frame.</figcaption>
+    </figure>
+    <div class="two wide-right">
+      <div>
+        <figure>
+          <div class="shot" style="max-width:2.55in"><img src="assets/dialog-clipinfo.png" alt="Clip Information dialog"></div>
+          <figcaption>Clip Information on the test clip: Canon EOS 5D Mark III, 12-bit lossless, ISO <b>100/1600, Dual ISO</b>.</figcaption>
+        </figure>
+        <h3>Nine debayers</h3>
+        <div class="chips"><span class="chip t">AMaZE</span><span class="chip t">RCD</span><span class="chip t">LMMSE</span><span class="chip t">IGV</span><span class="chip t">DCB</span><span class="chip t">AHD</span><span class="chip t">Bilinear</span><span class="chip t">Simple</span><span class="chip t">None</span></div>
+      </div>
+      <div>
+        <h3>Dual ISO, built in</h3>
+        <ul class="ticks">
+          <li>Modes <b>Off</b>, <b>On</b> and <b>Preview</b>. Preview is faster for review, and On is for the final render.</li>
+          <li>Line pattern: pick one of four, or let MLV App <b>auto-detect</b> it.</li>
+          <li>For fine-tuning: AMaZE or Mean interpolation, an alias map, full-resolution blending and a deflicker target.</li>
+          <li>CinemaDNG export at 10 to 16 bit for Dual ISO clips.</li>
+        </ul>
+        <h3>Raw corrections</h3>
+        <ul class="ticks">
+          <li><b>Focus dots</b>, the pink dots some Canon sensors leave, fixed automatically. This includes CropRec (crop recording) modes. <b>Bad pixels</b>: Off, Auto or Force, with a bad-pixel map.</li>
+          <li><b>Chroma smoothing</b> (2x2, 3x3, 5x5), <b>vertical stripes</b> and <b>pattern noise</b>.</li>
+          <li><b>Dark-frame subtraction</b> from an external dark frame or the one inside the MLV file.</li>
+          <li>Manual RAW <b>black and white levels</b>.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Feature tour</span><span class="pn">9</span></div>
+</section>
+
+<!-- 10 FEATURE: EXPORT -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">04 &middot; Feature tour &middot; Export</div>
+    <h2 class="title">Deliver in the format <em>your editor expects.</em></h2>
+    <div class="two wide-right" style="align-items:start">
+      <figure>
+        <div class="shot"><img src="assets/dialog-export.png" alt="Export Settings dialog"></div>
+        <figcaption>Export Settings (<kbd>Ctrl</kbd>+<kbd>,</kbd>): codec, encoder, debayer override, resize, framerate override, HDR blending, smooth aliasing, audio and saved presets.</figcaption>
+      </figure>
+      <div>
+        <p class="lede" style="font-size:11pt; margin-bottom:8px">The codec list has 25 entries. Set your codec once, select your clips and press <kbd>Ctrl</kbd>+<kbd>E</kbd>. Every selected clip is queued.</p>
+        <ul class="ticks">
+          <li><b>Start it and walk away</b>: MLV App can notify you when the export finishes.</li>
+          <li><b>Pull a still for the director</b> with Export Current Frame (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>).</li>
+          <li><b>AVIR resizing</b> with aspect lock, plus a <b>framerate override</b>.</li>
+          <li><b>Anamorphic</b>: width stretch from 1.33x to 2.0x de-squeezes playback and export. The ratio is written into CinemaDNG headers.</li>
+          <li><b>Smooth aliasing</b> filters reduce moir&eacute; in every ffmpeg codec.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="fmt">
+      <div><h5>Apple ProRes</h5><p>422 Proxy, LT, 422, HQ and 4444, 10-bit via ffmpeg. 12-bit on macOS through AVFoundation. <span class="tag mac">macOS</span></p></div>
+      <div><h5>Avid DNxHD / DNxHR</h5><p>DNxHD 1080p/720p in 8 or 10 bit. DNxHR 444 10-bit, HQX, HQ, SQ and LB.</p></div>
+      <div><h5>H.264 / H.265</h5><p>H.265 8-bit and 10-bit 4:2:0 and 12-bit 4:4:4, in MOV, MP4 or MKV.</p></div>
+      <div><h5>CinemaDNG</h5><p>Uncompressed, lossless, or fast pass (raw copied without processing), with default or DaVinci Resolve naming.</p></div>
+      <div><h5>GoPro CineForm</h5><p>10-bit 4:2:2 or 12-bit 4:4:4, at 13 quality levels.</p></div>
+      <div><h5>Image sequences</h5><p>TIFF (or an averaged frame), PNG 8/16-bit and JPEG2000.</p></div>
+      <div><h5>Lossless video</h5><p>HuffYUV 10/12/16-bit 4:4:4, uncompressed AVI and VP9 lossless (.webm).</p></div>
+      <div><h5>MLV</h5><p>Fast pass, lossless compress, decompress, averaged frame, or extract the internal dark frame.</p></div>
+      <div><h5>Also</h5><p>Motion JPEG, VP9 high quality and WAV audio only.</p></div>
+    </div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Feature tour</span><span class="pn">10</span></div>
+</section>
+
+<!-- 11 FEATURE: BATCH CLI -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">04 &middot; Feature tour &middot; Batch CLI <span class="tag fork">This fork</span></div>
+    <h2 class="title">Export a hundred clips <em>while you sleep.</em></h2>
+    <p class="lede">The same exporter, without the window. <code>MLVApp.exe --batch</code> takes a file or a whole folder and applies your receipt. It writes CinemaDNG or a rendered movie, and logs every clip. Run <code>MLVApp.exe --help</code> for the full list of flags.</p>
+<pre class="term"><span class="c"># Grade once in the GUI and save the receipt. Then, as one line:</span>
+<span class="k">MLVApp.exe</span> --batch --input "D:/shoot/day2" --output "E:/exports" --receipt "day2-look.marxml" --skip-errors --log day2.log
+
+<span class="c"># A rendered ProRes movie instead of CinemaDNG:</span>
+<span class="k">MLVApp.exe</span> --batch --input "D:/shoot/day2" --output "E:/prores" --export-format rendered --rendered-codec prores --rendered-container mov
+
+<span class="c"># Lossless trim: keep only the frames you need</span>
+<span class="k">MLVApp.exe</span> --trim-mlv --help</pre>
+    <table class="flags">
+      <tr><td>-i, --input &lt;file|folder&gt;</td><td>One MLV file, or every MLV file in a folder.</td></tr>
+      <tr><td>-o, --output &lt;dir&gt;</td><td>Where results go.</td></tr>
+      <tr><td>-r, --receipt &lt;.marxml&gt;</td><td>Apply a saved grade. <code>--default-receipt</code> uses the app's default.</td></tr>
+      <tr><td>--export-format cdng|rendered</td><td>CinemaDNG (default) or a rendered movie.</td></tr>
+      <tr><td>--cdng-codec</td><td><code>uncompressed</code>, <code>lossless</code> or <code>fast-pass</code>.</td></tr>
+      <tr><td>--rendered-codec / -container</td><td><code>h264</code>, <code>h265</code> or <code>prores</code> in <code>mov</code>, <code>mp4</code> or <code>mkv</code>.</td></tr>
+      <tr><td>--rendered-resize-width/-height</td><td>Resize on the way out, with an aspect lock option.</td></tr>
+      <tr><td>--skip-errors</td><td>Skip corrupt frames instead of aborting.</td></tr>
+      <tr><td>--resume</td><td>Skip clips whose CinemaDNG output already has the expected frame count.</td></tr>
+      <tr><td>--log &lt;file&gt; &middot; --verbose</td><td>Mirror the log to a file. <code>--verbose</code> adds per-frame detail.</td></tr>
+      <tr><td>--max-frames N</td><td>Cap frames per clip, for quick tests.</td></tr>
+    </table>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Feature tour</span><span class="pn">11</span></div>
+</section>
+
+<!-- 12 FEATURE: GPU -->
+<section class="page dark" style="background:var(--night); color:#e6e9ee">
+  <div class="inner">
+    <div class="kicker">04 &middot; Feature tour &middot; GPU acceleration <span class="tag exp">Experimental</span></div>
+    <h2 class="title" style="color:#fff">The CPU path just works. <em style="color:var(--amber)">The GPU path is getting fast.</em></h2>
+    <p class="lede" style="color:#c3c9d3">MLV App runs on the CPU by default, on any supported machine. This fork adds an experimental CUDA playback route for Windows PCs with NVIDIA GPUs.</p>
+    <div class="two">
+      <div>
+        <h3 style="color:#fff">What it does</h3>
+        <ul class="ticks" style="color:#d6dbe3">
+          <li>Raw reconstruction and the AMaZE debayer can run on the GPU when the CUDA libraries are present beside the app.</li>
+          <li>Frames are shown through an OpenGL viewport.</li>
+          <li>If the GPU device is lost, the app stops using CUDA and carries on with the CPU path.</li>
+          <li>Pressing Play no longer waits for the audio device, and the GPU route is warmed up while you are paused.</li>
+        </ul>
+      </div>
+      <div>
+        <div class="stat" style="background:#1a1d24; margin-bottom:10px"><div class="v">0.9 &rarr; 0.15 s</div><div class="l">wait from Play to the first frame on the CUDA route, as recorded in the project changelog</div></div>
+        <div class="callout" style="background:#1a1d24; border:1px solid #2c313c">
+          <b>Plain talk.</b> The CUDA route is <i>off by default</i> and labelled experimental. It is turned on by a profiling preset (<i>Scoped CUDA playback profiling preset</i>). It needs Windows and an NVIDIA GPU. macOS and Linux use the CPU path. Portable GPU work for those platforms is on the roadmap, not in the build.
+        </div>
+      </div>
+    </div>
+    <h3 style="color:#fff; margin-top:18px">At a glance</h3>
+    <table class="cmp gpu" style="margin-top:6px">
+      <tr><th></th><th>CPU path</th><th>CUDA route <span class="tag exp">Experimental</span></th></tr>
+      <tr><td>Default</td><td>Yes, always available</td><td>Off. Turned on by the profiling preset.</td></tr>
+      <tr><td>Operating system</td><td>Windows, macOS, Linux</td><td>Windows</td></tr>
+      <tr><td>Graphics</td><td>Any</td><td>NVIDIA GPU with the CUDA libraries beside the app</td></tr>
+      <tr><td>If something goes wrong</td><td>&mdash;</td><td>Falls back to the CPU path after a GPU device loss</td></tr>
+      <tr><td>Build</td><td>Official releases and this fork</td><td>This fork only</td></tr>
+    </table>
+    <h3 style="color:#fff; margin-top:18px">Platforms</h3>
+    <p style="font-size:9.6pt; color:#d6dbe3">Windows, macOS (Intel and Apple Silicon) and Linux. Official releases are at mlv.app, and there are Debian, AUR and NixOS packages.</p>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Feature tour</span><span class="pn">12</span></div>
+</section>
+
+<!-- 13 QUICK START -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">05 &middot; Quick start</div>
+    <h2 class="title">Your first <em>10 minutes.</em></h2>
+    <p class="lede">Start with one clip. The times are a guide. By the end you have a graded ProRes 422 HQ file ready for your editor.</p>
+    <ol class="steps">
+      <li><b class="min">0:00</b><b>Unpack and launch.</b> Official releases from mlv.app include Qt and ffmpeg, so there is nothing else to install. To use the fork's features, build the fork instead (page 16).</li>
+      <li><b class="min">0:30</b><b>Import.</b> <kbd>Ctrl</kbd>+<kbd>I</kbd> and pick your MLV files, or drag them onto the window. The first frame appears and the clip joins your session.</li>
+      <li><b class="min">1:00</b><b>Play it.</b> <kbd>Space</kbd> plays and pauses, and <kbd>X</kbd> jumps back to the first frame. For sound, turn on <i>Playback &rarr; Drop Frame Mode</i>. Press <kbd>I</kbd> to see the camera, lens, ISO and shutter.</li>
+      <li><b class="min">2:00</b><b>Fix the raw.</b> Dual ISO clip? Set <i>RAW Correction &rarr; Dual ISO</i> to <b>On</b>. Pink dots? Turn on <i>Fix Focus Dots</i>.</li>
+      <li><b class="min">3:00</b><b>Set exposure.</b> Show the histogram (<kbd>H</kbd>) and drag <b>Exposure</b> until the highlights reach the right edge without crossing it.</li>
+      <li><b class="min">4:00</b><b>Set white balance.</b> Drag <b>Temperature</b>, or press <kbd>B</kbd> for the picker and click something neutral grey.</li>
+      <li><b class="min">5:00</b><b>Find a look.</b> Push clarity and vibrance, or try a Film filter. In the fork, <b>Auto Look Assist</b> can start you off. <span class="tag fork">This fork</span></li>
+      <li><b class="min">7:00</b><b>Share the grade.</b> <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the receipt. Select the other clips and <kbd>Ctrl</kbd>+<kbd>V</kbd> pastes it onto all of them.</li>
+      <li><b class="min">8:00</b><b>Choose the output.</b> <kbd>Ctrl</kbd>+<kbd>,</kbd> opens Export Settings. Set Codec to <i>Apple ProRes 422 HQ</i>, leave Debayer on <i>Receipt configuration</i>, keep <i>Export audio</i> ticked, and close.</li>
+      <li><b class="min">9:00</b><b>Export.</b> <kbd>Ctrl</kbd>+<kbd>E</kbd>, choose a folder and save. Save the session too (<kbd>Ctrl</kbd>+<kbd>S</kbd>) so tomorrow starts where you stopped.</li>
+    </ol>
+    <p class="small" style="margin-top:10px">Adapted from "Your first 5 minutes" and the beginner export recipe in <code>docs/01-user-guide.md</code>, which also covers troubleshooting.</p>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Quick start</span><span class="pn">13</span></div>
+</section>
+
+<!-- 14 WHY -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">06 &middot; Why MLV App</div>
+    <h2 class="title">One window <em>instead of a relay race.</em></h2>
+    <p class="lede">A common way to handle MLV is to convert first: extract DNG folders, process Dual ISO separately, then grade elsewhere and bring the sound back in. The left column is what MLV App does. The right column describes that convert-first pattern in general, not any one product.</p>
+    <table class="cmp">
+      <tr><th></th><th>MLV App</th><th>A convert-first workflow</th></tr>
+      <tr><td>First look at a clip</td><td>Opens the MLV file directly. Plays with sound in Drop Frame Mode.</td><td>Convert to DNG first, then open a folder of frames.</td></tr>
+      <tr><td>Dual ISO</td><td>Built in: Off, On or Preview, with an auto-detected line pattern.</td><td>Usually a processing step before you can grade.</td></tr>
+      <tr><td>Magic Lantern artifacts</td><td>Focus dots, bad pixels, stripes, pattern noise and dark frames, in the grading panel.</td><td>Handled by the converter, if at all.</td></tr>
+      <tr><td>Grading</td><td>Developed from the original raw with your settings, with Log profiles and wide gamuts.</td><td>Applied to whatever the converter produced.</td></tr>
+      <tr><td>Consistency</td><td>Receipts: copy, batch-paste and save as <code>.marxml</code>.</td><td>Settings re-applied in each tool.</td></tr>
+      <tr><td>Delivery</td><td>25 codec entries: ProRes, DNx, H.265, CineForm, CinemaDNG and MLV.</td><td>A further render from the grading tool.</td></tr>
+      <tr><td>Automation</td><td><code>--batch</code> with receipts, logs and resume. <span class="tag fork">This fork</span></td><td>Scripts that tie several tools together.</td></tr>
+      <tr><td>Cost and openness</td><td>Free, GPL v3, on Windows, macOS and Linux.</td><td>Depends on the tools you choose.</td></tr>
+    </table>
+    <div class="callout light" style="margin-top:16px"><b>What MLV App is not:</b> an editor. It does not cut timelines. It turns raw into a high-quality intermediate and hands it to the editor you already use. The FCPXML assistants then find the source clips your cut used.</div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; Why MLV App</span><span class="pn">14</span></div>
+</section>
+
+<!-- 15 FAQ -->
+<section class="page">
+  <div class="inner">
+    <div class="kicker">07 &middot; FAQ</div>
+    <h2 class="title">Questions people <em>actually ask.</em></h2>
+    <div class="faq" style="margin-top:14px">
+      <div class="q"><h4>Is it really free?</h4><p>Yes. MLV App is open source under the GNU GPL v3. There is no licence fee and no watermark.</p></div>
+      <div class="q"><h4>Which files does it open?</h4><p>Magic Lantern MLV at any bit depth (10, 12 or 14 bit, lossless included) and spanned <code>.M00/.M01</code> files. It also opens MotionCam <code>.mcraw</code> and CinemaDNG folders, and can transcode and import.</p></div>
+      <div class="q"><h4>Do I need a powerful GPU?</h4><p>No. The default path runs on the CPU. On modest machines, lower the playback resolution or pick Prioritize Smoothness. The CUDA route is optional and experimental.</p></div>
+      <div class="q"><h4>Does it replace DaVinci Resolve or Premiere?</h4><p>No, and it is not trying to. It develops and delivers raw. Hand off with ProRes, DNx or CinemaDNG (with Resolve naming), and use the FCPXML assistants to find the source clips your cut used.</p></div>
+      <div class="q"><h4>Is my original footage changed?</h4><p>Never. Settings live in receipts inside a session file (<code>.masxml</code>), and you can save a receipt as <code>.marxml</code>. Exports, including MLV exports, are written as new files.</p></div>
+      <div class="q"><h4>Can I automate it?</h4><p>Yes. <code>MLVApp.exe --batch</code> exports files or folders with a receipt, and <code>--trim-mlv</code> trims losslessly. Both run without the GUI. <span class="tag fork">This fork</span></p></div>
+      <div class="q"><h4>Mac and Linux?</h4><p>Both are supported, with official builds. The fork's newer GPU work is Windows and NVIDIA first. macOS still compiles, and macOS performance work is planned. The user guide also covers running the Windows build on Android through Winlator.</p></div>
+      <div class="q"><h4>My Dual ISO clip shows banding.</h4><p>Check that Dual ISO is <b>On</b> rather than Preview, let the pattern auto-detect, and try AMaZE interpolation. Section 17.3 of the user guide walks through it.</p></div>
+      <div class="q"><h4>Which Canon cameras?</h4><p>Any camera whose Magic Lantern build records MLV. MLV App reads the file, not the camera, and Clip Information shows the camera model recorded in each clip.</p></div>
+      <div class="q"><h4>Where do I get help?</h4><p>The Magic Lantern forum thread, the in-app manual, the upstream wiki, and <code>SUPPORT.md</code> for this fork, which explains how to report a problem with the exact build.</p></div>
+    </div>
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; FAQ</span><span class="pn">15</span></div>
+</section>
+
+<!-- 16 BACK COVER / CTA -->
+<section class="page back">
+  <div class="film" style="top:0"></div>
+  <div class="inner">
+    <div class="kicker">08 &middot; Get MLV App</div>
+    <h2>Your footage is already raw.<br><span>Go and see it.</span></h2>
+    <p style="font-size:13pt; color:#cfd5de; margin-top:14px; max-width:6.2in">Download an official release, unpack it and press <kbd style="color:#111">Ctrl</kbd>+<kbd style="color:#111">I</kbd>. Your first clip will be on screen in about a minute.</p>
+    <div class="cta-grid">
+      <div class="cta"><h4>Official releases</h4><p>Ready-made Windows, macOS and Linux builds with the core workflow. Start here.</p><p class="url"><a href="https://mlv.app">https://mlv.app</a></p></div>
+      <div class="cta"><h4>This fork</h4><p>Adds the batch CLI, Auto Look Assist, playback priority modes and the experimental CUDA route. For now you build it from source (<code>docs/10-build-windows.md</code>).</p><p class="url"><a href="https://github.com/layibabalola/MLV-App">github.com/layibabalola/MLV-App</a></p></div>
+      <div class="cta"><h4>Community</h4><p>Questions, sample footage and tips from other shooters.</p><p class="url"><a href="https://www.magiclantern.fm/forum/index.php?topic=20025.0">magiclantern.fm forum &middot; topic 20025</a></p></div>
+      <div class="cta"><h4>Learn it</h4><p>The full user guide: every control, every export option, and troubleshooting.</p><p class="url"><a href="https://github.com/layibabalola/MLV-App/blob/master/docs/01-user-guide.md">docs/01-user-guide.md</a></p></div>
+    </div>
+  </div>
+  <div style="position:absolute; left:0; right:0; bottom:1.05in; height:2.3in; overflow:hidden; opacity:.9">
+    <img src="assets/viewer-after.png" style="width:100%; display:block; margin-top:-0.9in" alt="">
+  </div>
+  <div class="foot"><span><b>MLV App</b> &middot; GPL v3 &middot; Built from <code>master</code> c72a247</span><span class="pn">16</span></div>
+  <div class="film" style="bottom:0"></div>
+</section>
+
+<script>
+// Layout self-check: flag any page whose content overflows its box or runs into the footer.
+for (const pg of document.querySelectorAll('.page')) {
+  const inner = pg.querySelector('.inner');
+  const foot = pg.querySelector('.foot');
+  let bad = false;
+  if (inner && inner.scrollHeight > inner.clientHeight + 1) bad = true;
+  if (inner && foot) {
+    const f = foot.getBoundingClientRect();
+    for (const el of inner.querySelectorAll('*')) {
+      const r = el.getBoundingClientRect();
+      if (r.height && r.bottom > f.top + 1) { bad = true; break; }
+    }
+  }
+  if (bad) { pg.classList.add('overflow'); pg.setAttribute('data-overflow', '1'); }
+}
+</script>
+</body>
+</html>
