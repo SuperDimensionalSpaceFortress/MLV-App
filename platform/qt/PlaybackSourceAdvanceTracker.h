@@ -394,6 +394,14 @@ struct AutoSessionSmokeClipSourceCheck
     int64_t sourceFramesConsumed = 0;
 };
 
+inline int64_t autoSessionSmokeClipDeltaFrames( int64_t clipStartConsumed, int64_t currentConsumed )
+{
+    if( currentConsumed <= 0 ) return 0;
+    const int64_t baseline = clipStartConsumed > 0 ? clipStartConsumed : 1;
+    const int64_t delta = currentConsumed - baseline;
+    return delta > 0 ? delta : 0;
+}
+
 inline bool autoSessionSmokeClipConsumedSourceFrames( const AutoSessionSmokeClipSourceCheck &clip )
 {
     return !clip.played || clip.sourceFramesConsumed > 0;

@@ -1200,29 +1200,64 @@ TEST(PlaybackSourceAdvanceTracker, R1WithoutACorrectionAForwardStepIsStillAJump)
     ASSERT_EQ(40, fresh.firstFrame());
 }
 
-// Dot G11: Normal multi-clip AutoSessionSmoke playback consumes >0 source frames per played clip;
-// a clip that reports Play without consuming source frames (0 consumed) must fail non-zero.
+// Dot G11 / Grok G14: Per-clip AutoSessionSmoke accounting must measure consumed() delta on a real
+// SourceFrameAdvanceCounter (not raw cumulative consumed(), which is >=1 on arm and carries prior clips' totals).
 TEST(PlaybackSourceAdvanceTracker, AutoSessionSmokeRequiresConsumedSourceFramesPerPlayedClip)
 {
-    const AutoSessionSmokeClipSourceCheck normalClips[3] = {
-        { true, 480 },
-        { true, 120 },
-        { true, 240 },
-    };
-    const int normalZeros = countAutoSessionSmokeZeroSourceFrameClips( normalClips, 3 );
-    ASSERT_EQ( 0, normalZeros );
-    ASSERT_EQ( 0, autoSessionSmokeSummaryExitCode( normalZeros ) );
+    // (a) Adversarial case: first clip on a freshly armed counter gets 0 engine ticks (consumed() == 1, delta == 0).
+    {
+        playback_frame_range::SourceFrameAdvanceCounter counter;
+        counter.begin( 0 );
+        const int64_t startConsumed = counter.consumed();
+        ASSERT_EQ( 1LL, (long long)startConsumed ); // raw consumed() alone would falsely pass!
+        const int64_t delta = autoSessionSmokeClipDeltaFrames( startConsumed, counter.consumed() );
+        ASSERT_EQ( 0LL, (long long)delta );
+        const AutoSessionSmokeClipSourceCheck stalledFirst[1] = { { true, delta } };
+        const int zeros = countAutoSessionSmokeZeroSourceFrameClips( stalledFirst, 1 );
+        ASSERT_EQ( 1, zeros );
+        ASSERT_NE( 0, autoSessionSmokeSummaryExitCode( zeros ) );
 
-    const AutoSessionSmokeClipSourceCheck stalledClips[3] = {
-        { true, 480 },
-        { true, 0 },
-        { true, 240 },
-    };
-    const int stalledZeros = countAutoSessionSmokeZeroSourceFrameClips( stalledClips, 3 );
-    ASSERT_EQ( 1, stalledZeros );
-    ASSERT_NE( 0, autoSessionSmokeSummaryExitCode( stalledZeros ) );
+        // Also if Play started before counter armed (startConsumed == 0), arming without ticks still yields delta == 0.
+        ASSERT_EQ( 0LL, (long long)autoSessionSmokeClipDeltaFrames( 0, 1 ) );
+    }
 
-    // Negative source frames also fail closed; unplayed clip rows are ignored.
-    ASSERT_FALSE( autoSessionSmokeClipConsumedSourceFrames( { true, -1 } ) );
+    // (b) Progressing clip 1 followed by clip 2 that starts Play (re-arm ignored) with 0 engine ticks.
+    {
+        playback_frame_range::SourceFrameAdvanceCounter counter;
+        counter.begin( 0 );
+        const int64_t clip1Start = counter.consumed();
+        counter.noteEngineTick( 0.0, 1.0, false );
+        counter.noteEngineTick( 1.0, 5.0, false );
+        const int64_t clip1Delta = autoSessionSmokeClipDeltaFrames( clip1Start, counter.consumed() );
+        ASSERT_EQ( 5LL, (long long)clip1Delta );
+
+        // Clip 2 starts Play: begin() is ignored because counter is cumulative, and no engine ticks occur.
+        counter.begin( 0 );
+        const int64_t clip2Start = counter.consumed();
+        ASSERT_EQ( 6LL, (long long)clip2Start ); // cumulative consumed() still >= 6!
+        const int64_t clip2Delta = autoSessionSmokeClipDeltaFrames( clip2Start, counter.consumed() );
+        ASSERT_EQ( 0LL, (long long)clip2Delta );
+
+        const AutoSessionSmokeClipSourceCheck clips[2] = {
+            { true, clip1Delta },
+            { true, clip2Delta },
+        };
+        const int zeros = countAutoSessionSmokeZeroSourceFrameClips( clips, 2 );
+        ASSERT_EQ( 1, zeros );
+        ASSERT_NE( 0, autoSessionSmokeSummaryExitCode( zeros ) );
+
+        // Now clip 2 advances on the real counter (after external seek/rebase on new clip's position 10 -> 13):
+        counter.noteEngineTick( 10.0, 13.0, false );
+        const int64_t clip2AdvancedDelta = autoSessionSmokeClipDeltaFrames( clip2Start, counter.consumed() );
+        ASSERT_EQ( 3LL, (long long)clip2AdvancedDelta );
+        const AutoSessionSmokeClipSourceCheck passingClips[2] = {
+            { true, clip1Delta },
+            { true, clip2AdvancedDelta },
+        };
+        ASSERT_EQ( 0, countAutoSessionSmokeZeroSourceFrameClips( passingClips, 2 ) );
+        ASSERT_EQ( 0, autoSessionSmokeSummaryExitCode( 0 ) );
+    }
+
+    // Unplayed clip rows are ignored.
     ASSERT_TRUE( autoSessionSmokeClipConsumedSourceFrames( { false, 0 } ) );
 }

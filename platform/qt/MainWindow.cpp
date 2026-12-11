@@ -32054,6 +32054,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             bool snapIsFallback = false;
             int snapKeyframes = 0;
             qint64 snapDropped = 0;
+            qint64 clipStartConsumed = 0;
             qint64 snapSourceFrames = 0;
             double snapFps = 0.0;
             bool snapFullscreen = false;
@@ -32191,6 +32192,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 st->restoredFullscreenMidClip = false;
                 st->seekedNearEnd = false;
                 st->snapRow = -1;
+                st->clipStartConsumed = 0;
                 st->snapSourceFrames = 0;
             }
 
@@ -32206,6 +32208,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 if( ui->actionPlay->isChecked() )
                 {
                     st->clipPlayStarted = true;
+                    st->clipStartConsumed = static_cast<qint64>( m_sourceAdvance.consumed() );
                     st->clipPlayTimer.restart();
                 }
                 return;
@@ -32223,7 +32226,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                                   || lookText.contains( QStringLiteral( "Baseline" ), Qt::CaseInsensitive );
                 st->snapKeyframes = static_cast<int>( m_activeDynamicLookCurve.keyframes.size() );
                 st->snapDropped = m_dropFrameRun.dropped;
-                st->snapSourceFrames = static_cast<qint64>( m_sourceAdvance.consumed() );
+                st->snapSourceFrames = static_cast<qint64>(
+                    autoSessionSmokeClipDeltaFrames( static_cast<int64_t>( st->clipStartConsumed ), m_sourceAdvance.consumed() ) );
                 st->snapFps = m_playbackInfoFpsShown;
                 st->snapFullscreen = isFullScreen();
                 st->snapExp = ACTIVE_RECEIPT->exposure();
