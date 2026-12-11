@@ -1,0 +1,176 @@
+#ifndef LOOK_ASSIST_ANALYSIS_CACHE_H
+#define LOOK_ASSIST_ANALYSIS_CACHE_H
+
+#include "../../src/batch/LookAssistAnalysis.h"
+
+#include <QString>
+#include <list>
+
+namespace lookassist {
+
+struct LookAssistAnalysisCacheKey
+{
+    const void *receiptIdentity = nullptr;
+    QString clipFileName;
+    int analysisFrame = 0;
+    int dualIsoMode = 0;
+    int flavorId = 0;
+    bool dynamicEnabled = false;
+    int rawLevelsSource = 0;
+    bool baselineValid = false;
+    int baselineExposure = 0;
+    int baselineContrast = 0;
+    int baselinePivot = 75;
+    int baselineTemperature = 6000;
+    int baselineTint = 0;
+    int baselineVibrance = 0;
+    int baselineShadows = 0;
+    int baselineHighlights = 0;
+    int baselineRawBlack = -1;
+    int baselineRawWhite = -1;
+    int baselineChromaSmooth = 0;
+    double baselineStretchX = 1.0;
+    double baselineStretchY = 1.0;
+    QString baselineGradationCurve;
+
+    bool operator==( const LookAssistAnalysisCacheKey &other ) const
+    {
+        return receiptIdentity == other.receiptIdentity
+            && clipFileName == other.clipFileName
+            && analysisFrame == other.analysisFrame
+            && dualIsoMode == other.dualIsoMode
+            && flavorId == other.flavorId
+            && dynamicEnabled == other.dynamicEnabled
+            && rawLevelsSource == other.rawLevelsSource
+            && baselineValid == other.baselineValid
+            && baselineExposure == other.baselineExposure
+            && baselineContrast == other.baselineContrast
+            && baselinePivot == other.baselinePivot
+            && baselineTemperature == other.baselineTemperature
+            && baselineTint == other.baselineTint
+            && baselineVibrance == other.baselineVibrance
+            && baselineShadows == other.baselineShadows
+            && baselineHighlights == other.baselineHighlights
+            && baselineRawBlack == other.baselineRawBlack
+            && baselineRawWhite == other.baselineRawWhite
+            && baselineChromaSmooth == other.baselineChromaSmooth
+            && baselineStretchX == other.baselineStretchX
+            && baselineStretchY == other.baselineStretchY
+            && baselineGradationCurve == other.baselineGradationCurve;
+    }
+};
+
+struct LookAssistAnalysisCacheEntry
+{
+    LookAssistAnalysisCacheKey key;
+    bool safetyFallback = false;
+    QString sceneName;
+    int sceneId = 0;
+    QString appliedFlavorName;
+    int exposure = 0;
+    int contrast = 0;
+    int pivot = 75;
+    int temperature = 6000;
+    int tint = 0;
+    int vibrance = 0;
+    int shadows = 0;
+    int highlights = 0;
+    int rawBlack = -1;
+    int rawWhite = -1;
+    int rawLevelsSource = 0;
+    int chromaSmooth = 0;
+    bool chromaSmoothAutoApplied = false;
+    QString gradationCurve;
+    QString keyframesSerialized;
+    LookAssistWhiteBalanceBounds wbBounds;
+    int baseTemperature = 6000;
+    int baseTint = 0;
+    bool autoWhiteBalanceValid = false;
+    QString autoWhiteBalanceSource;
+    QString autoWhiteBalanceDecision;
+};
+
+class LookAssistAnalysisCache
+{
+public:
+    static constexpr int kDefaultCapacity = 256;
+
+    explicit LookAssistAnalysisCache( int capacity = kDefaultCapacity )
+        : m_capacity( capacity > 0 ? capacity : kDefaultCapacity )
+    {
+    }
+
+    int capacity() const { return m_capacity; }
+    int size() const { return static_cast<int>( m_entries.size() ); }
+    void clear() { m_entries.clear(); }
+
+    void insert( const LookAssistAnalysisCacheEntry &entry )
+    {
+        if( !entry.key.receiptIdentity ) return;
+        for( auto it = m_entries.begin(); it != m_entries.end(); ++it )
+        {
+            if( it->key.receiptIdentity == entry.key.receiptIdentity )
+            {
+                m_entries.erase( it );
+                break;
+            }
+        }
+        m_entries.push_front( entry );
+        while( static_cast<int>( m_entries.size() ) > m_capacity )
+        {
+            m_entries.pop_back();
+        }
+    }
+
+    bool lookup( const LookAssistAnalysisCacheKey &key, LookAssistAnalysisCacheEntry *out )
+    {
+        if( !key.receiptIdentity ) return false;
+        for( auto it = m_entries.begin(); it != m_entries.end(); ++it )
+        {
+            if( it->key == key )
+            {
+                if( it != m_entries.begin() )
+                {
+                    m_entries.splice( m_entries.begin(), m_entries, it );
+                }
+                if( out ) *out = *it;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool updateKeyframes( const void *receiptIdentity, const QString &keyframesSerialized )
+    {
+        if( !receiptIdentity ) return false;
+        for( auto &entry : m_entries )
+        {
+            if( entry.key.receiptIdentity == receiptIdentity )
+            {
+                entry.keyframesSerialized = keyframesSerialized;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void invalidateReceipt( const void *receiptIdentity )
+    {
+        if( !receiptIdentity ) return;
+        for( auto it = m_entries.begin(); it != m_entries.end(); )
+        {
+            if( it->key.receiptIdentity == receiptIdentity )
+                it = m_entries.erase( it );
+            else
+                ++it;
+        }
+    }
+
+private:
+    int m_capacity = kDefaultCapacity;
+    std::list<LookAssistAnalysisCacheEntry> m_entries;
+};
+
+} // namespace lookassist
+
+#endif // LOOK_ASSIST_ANALYSIS_CACHE_H

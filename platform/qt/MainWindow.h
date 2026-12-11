@@ -64,6 +64,7 @@
 #include "GuiHopWaitSplit.h"
 #include "ReconWorkerSplit.h"
 #include "LookAssistFlavorUiLabels.h"
+#include "LookAssistAnalysisCache.h"
 #include "../../src/mlv_include.h"
 #include "InfoDialog.h"
 #include "StatusDialog.h"
@@ -1330,6 +1331,10 @@ private:
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
     QHash<const void *, QVector<int>> m_lookAssistFallbackRetryQueues;
     bool m_lookAssistFallbackRetryInProgress = false;
+    lookassist::LookAssistAnalysisCache m_lookAssistAnalysisCache;
+    lookassist::LookAssistAnalysisCacheKey buildLookAssistAnalysisCacheKey( ReceiptSettings *receipt, int analysisFrame );
+    void storeLookAssistAnalysisCache( ReceiptSettings *receipt, int analysisFrame, bool safetyFallback, int baseTemp, int baseTint );
+    bool tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame );
     bool m_autoPlayNextWaitingForLookAssist = false;
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     QWidget *m_autoPlayNextFullscreenOverlay = nullptr;
@@ -1360,6 +1365,7 @@ private:
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
+        m_lookAssistAnalysisCache.invalidateReceipt( receipt );
     }
     int m_lastSliderExposureValue = 0;
     int m_lastSliderTemperatureValue = 6000;

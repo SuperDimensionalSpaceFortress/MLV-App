@@ -18,6 +18,7 @@
 
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../platform/qt/ExportReceiptClone.h"
+#include "../../platform/qt/LookAssistAnalysisCache.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
 
 #include <QFile>
@@ -9809,4 +9810,67 @@ TEST(LookAssistScene, RepresentativeFrameSkipsDarkAndOverexposedSections)
     ASSERT_EQ( 772, ranked[0] );
     ASSERT_EQ( 858, ranked[1] );
     ASSERT_EQ( 1115, ranked[2] );
+}
+
+TEST(LookAssistScene, AnalysisCacheHitsRestoresAndEvictsLruWithStrictKeyValidation)
+{
+    LookAssistAnalysisCache cache( 2 );
+    int receiptA = 1;
+    int receiptB = 2;
+    int receiptC = 3;
+
+    auto makeEntry = []( const void *id, const QString &file, int exp, int temp )
+    {
+        LookAssistAnalysisCacheEntry e;
+        e.key.receiptIdentity = id;
+        e.key.clipFileName = file;
+        e.key.analysisFrame = 0;
+        e.key.dualIsoMode = 1;
+        e.key.flavorId = static_cast<int>( LookAssistFlavor::Cinematic );
+        e.key.dynamicEnabled = true;
+        e.key.baselineValid = true;
+        e.exposure = exp;
+        e.temperature = temp;
+        e.tint = 60;
+        e.appliedFlavorName = QStringLiteral("cinematic");
+        return e;
+    };
+
+    const LookAssistAnalysisCacheEntry entryA = makeEntry( &receiptA, QStringLiteral("A.MLV"), 142, 2740 );
+    const LookAssistAnalysisCacheEntry entryB = makeEntry( &receiptB, QStringLiteral("B.MLV"), 220, 5600 );
+    const LookAssistAnalysisCacheEntry entryC = makeEntry( &receiptC, QStringLiteral("C.MLV"), 310, 3200 );
+
+    cache.insert( entryA );
+    cache.insert( entryB );
+    ASSERT_EQ( 2, cache.size() );
+
+    // Hit on A promotes A to MRU; keyframe update attaches to A without invalidating.
+    ASSERT_TRUE( cache.updateKeyframes( &receiptA, QStringLiteral("0:142:2740:60") ) );
+    LookAssistAnalysisCacheEntry hit;
+    ASSERT_TRUE( cache.lookup( entryA.key, &hit ) );
+    ASSERT_EQ( 142, hit.exposure );
+    ASSERT_EQ( 2740, hit.temperature );
+    ASSERT_EQ( std::string("0:142:2740:60"), hit.keyframesSerialized.toStdString() );
+
+    // Mismatched flavor, frame, or baseline must miss.
+    LookAssistAnalysisCacheKey changedFlavor = entryA.key;
+    changedFlavor.flavorId = static_cast<int>( LookAssistFlavor::Classic );
+    ASSERT_FALSE( cache.lookup( changedFlavor, &hit ) );
+
+    LookAssistAnalysisCacheKey changedBaseline = entryA.key;
+    changedBaseline.baselineExposure = 50;
+    ASSERT_FALSE( cache.lookup( changedBaseline, &hit ) );
+
+    // Inserting C evicts LRU (B), keeping A and C.
+    cache.insert( entryC );
+    ASSERT_EQ( 2, cache.size() );
+    ASSERT_FALSE( cache.lookup( entryB.key, &hit ) );
+    ASSERT_TRUE( cache.lookup( entryA.key, &hit ) );
+    ASSERT_TRUE( cache.lookup( entryC.key, &hit ) );
+
+    // Explicit invalidation removes A only.
+    cache.invalidateReceipt( &receiptA );
+    ASSERT_EQ( 1, cache.size() );
+    ASSERT_FALSE( cache.lookup( entryA.key, &hit ) );
+    ASSERT_TRUE( cache.lookup( entryC.key, &hit ) );
 }
