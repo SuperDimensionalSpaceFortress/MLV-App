@@ -7048,9 +7048,9 @@ TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
                     }
                     else
                     {
-                        // 30% cool-shaded window/wall (120/134/144 -> B-R=+24, coolFraction=0.30 > 0.25),
-                        // 70% dead-neutral room (132/132/131 -> bal_ba=-1.0), net visBA = +6.5 > 6.0.
-                        if( y < 18 ) { out->rgb[idx] = 120; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 144; }
+                        // 26.7% cool-shaded window/wall at bottom (112/130/148 -> chroma=36/255>0.14, B-R=+36, coolFraction=0.267 > 0.25),
+                        // 73.3% dead-neutral room (132/132/131 -> bal_ba=-1.0), net visBA = +8.9 (<= 10.0, > 6.0).
+                        if( y >= 44 ) { out->rgb[idx] = 112; out->rgb[idx + 1] = 130; out->rgb[idx + 2] = 148; }
                         else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
                     }
                 }
@@ -7083,10 +7083,10 @@ TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
                         else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
                         else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
                     }
-                    else if( temperature < 4350 )
+                    else if( temperature < 4240 )
                     {
-                        // Over-cooled at 4140 K: 45% cool-blue (118/132/146 -> B-R=+28, coolFraction=0.45 > 0.38, visBA=+12.0).
-                        if( y < 27 ) { out->rgb[idx] = 118; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 146; }
+                        // Over-cooled at 4140 K: 45% cool-blue at bottom (108/132/152 -> chroma>0.14, B-R=+44, coolFraction=0.45 > 0.38).
+                        if( y >= 33 ) { out->rgb[idx] = 108; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 152; }
                         else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
                     }
                     else
@@ -7126,7 +7126,7 @@ TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
                     }
                     else
                     {
-                        if( y < 27 ) { out->rgb[idx] = 118; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 146; }
+                        if( y >= 33 ) { out->rgb[idx] = 108; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 152; }
                         else { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 131; }
                     }
                 }
