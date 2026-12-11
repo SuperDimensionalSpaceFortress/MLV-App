@@ -28,6 +28,12 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <vector>
 
 #include "ReceiptSettings.h"
@@ -268,6 +274,9 @@ private:
 
     void workerLoop()
     {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         while (true)
         {
             Job job;

@@ -6981,6 +6981,50 @@ TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers
             reqWarmStreet, []( int, int, int *t, int *tint ) { *t = 3320; *tint = 20; }, &presetWarmStreet );
         ASSERT_TRUE( wbWarmStreet.tungstenRefined );
         ASSERT_TRUE( wbWarmStreet.temperature <= 3800 );
+
+        // (v) Non-Dual-ISO mild-warm indoor clip (M30-1215..M30-1323 pattern: !solvedOnProcessedPicture, raw patch=-1,
+        // basePicture has neutral samples with bal_ba <= -8 and >= 6% warm locus) -> cools from 6000 K to neutral!
+        LookAssistWhiteBalanceRequest reqMildWarmIndoor;
+        reqMildWarmIndoor.stats = &raw;
+        reqMildWarmIndoor.scene = LookAssistScene::Night;
+        reqMildWarmIndoor.baseTemperature = 6000;
+        reqMildWarmIndoor.baseTint = 0;
+        reqMildWarmIndoor.rawWidth = 320;
+        reqMildWarmIndoor.rawHeight = 240;
+        reqMildWarmIndoor.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out ) -> bool
+        {
+            const int w = 80, h = 60;
+            out->width = w; out->height = h; out->downscaleFactor = 4;
+            out->rgb.assign( static_cast<size_t>( w * h ) * 3u, 0 );
+            for( int y = 0; y < h; ++y )
+            {
+                for( int x = 0; x < w; ++x )
+                {
+                    const size_t idx = static_cast<size_t>( y * w + x ) * 3u;
+                    if( temperature >= 5000 )
+                    {
+                        // Base 6000 K: 25% warm locus + 50% mild-warm walls (R=136, G=132, B=124 -> bal_ba=-12).
+                        if( y < 15 ) { out->rgb[idx] = 178; out->rgb[idx + 1] = 134; out->rgb[idx + 2] = 92; }
+                        else if( y < 45 ) { out->rgb[idx] = 136; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 124; }
+                        else { out->rgb[idx] = 24; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 20; }
+                    }
+                    else
+                    {
+                        // Neutralized at ~3900 K: clean neutral walls (R=132, G=132, B=130 -> bal_ba=-2, bal_g=+1).
+                        if( y < 10 ) { out->rgb[idx] = 160; out->rgb[idx + 1] = 148; out->rgb[idx + 2] = 130; }
+                        else if( y < 45 ) { out->rgb[idx] = 132; out->rgb[idx + 1] = 132; out->rgb[idx + 2] = 130; }
+                        else { out->rgb[idx] = 22; out->rgb[idx + 1] = 22; out->rgb[idx + 2] = 21; }
+                    }
+                }
+            }
+            out->stats = analyzeLookAssistThumbnail( out->rgb.data(), w, h );
+            return true;
+        };
+        LookAssistPreset presetMildWarm = presetForLookAssistScene( LookAssistScene::Night, raw );
+        const LookAssistWhiteBalanceResolution wbMildWarm = resolveLookAssistWhiteBalance(
+            reqMildWarmIndoor, []( int, int, int *t, int *tint ) { *t = 3900; *tint = 8; }, &presetMildWarm );
+        ASSERT_TRUE( wbMildWarm.tungstenRefined );
+        ASSERT_TRUE( wbMildWarm.temperature <= 4400 );
     }
     // Test 7l: Codex r4 guard -- verifyBalBA >= 4.0 at tungsten Kelvin is rejected so cool-blue-cast never fires.
     {
@@ -9873,4 +9917,18 @@ TEST(LookAssistScene, AnalysisCacheHitsRestoresAndEvictsLruWithStrictKeyValidati
     ASSERT_EQ( 1, cache.size() );
     ASSERT_FALSE( cache.lookup( entryA.key, &hit ) );
     ASSERT_TRUE( cache.lookup( entryC.key, &hit ) );
+
+    // Dot advisory fix pin: applyLookAssistFromFrameReady MUST drain render/prep to idle BEFORE
+    // tryApplyCachedLookAssist mutates live m_pProcessingObject settings, and abort on timeout.
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int fnStart = window.indexOf( QStringLiteral("void MainWindow::applyLookAssistFromFrameReady(") );
+    ASSERT_TRUE( fnStart > 0 );
+    const int fnEnd = window.indexOf( QStringLiteral("\nbool MainWindow::isLookAssistFrameSettledForAnalysis("), fnStart );
+    const QString body = fnEnd > fnStart ? window.mid( fnStart, fnEnd - fnStart ) : window.mid( fnStart, 6000 );
+    const int firstCacheApply = body.indexOf( QStringLiteral("tryApplyCachedLookAssist( receipt, analysisFrame )") );
+    const int firstDrain = body.indexOf( QStringLiteral("drainRenderAndPrepBoundedNoPump( kRenderDrainBoundMs, &renderWaitMs )") );
+    const int firstAbortCheck = body.indexOf( QStringLiteral("shouldAbortOnRenderDrainTimeout( renderIdle )") );
+    ASSERT_TRUE( firstDrain > 0 );
+    ASSERT_TRUE( firstAbortCheck > firstDrain );
+    ASSERT_TRUE( firstCacheApply > firstAbortCheck );
 }

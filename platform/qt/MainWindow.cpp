@@ -20901,7 +20901,8 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
 
     labelFollowsActiveSliders( receipt );
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), cached.safetyFallback );
-    receipt->setLookAssistGradeLanded( true );
+    const bool gradeLanded = true;
+    receipt->setLookAssistGradeLanded( gradeLanded );
     receipt->setLookAssistFlavor( cached.appliedFlavorName );
     refreshActiveClipLookAssistThumbnail( receipt );
     clearLookAssistPendingAfterPlay();
@@ -20975,11 +20976,6 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
         return;
     }
 
-    if( tryApplyCachedLookAssist( receipt, analysisFrame ) )
-    {
-        return;
-    }
-
     auto prepareBaselineBeforeApply = [this]( ReceiptSettings *target )
     {
         if( !target ) return;
@@ -21024,9 +21020,49 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
                     .arg( analysisFrame ) );
             return;
         }
+        if( tryApplyCachedLookAssist( receipt, analysisFrame ) )
+        {
+            return;
+        }
         prepareBaselineBeforeApply( receipt );
         applyLookAssistToReceipt( receipt, analysisFrame );
         return;
+    }
+
+    if( !m_exportInProgress
+     && !m_lookAssistFallbackRetryInProgress
+     && !s_lookAssistMasterScenePass
+     && m_pMlvObject
+     && m_pProcessingObject
+     && receipt
+     && m_lookAssistAnalysisCache.contains( buildLookAssistAnalysisCacheKey( receipt, analysisFrame ) ) )
+    {
+        int renderWaitMs = 0;
+        const bool renderIdle = drainRenderAndPrepBoundedNoPump( kRenderDrainBoundMs, &renderWaitMs );
+        if( !renderIdle || renderWaitMs > 0 )
+        {
+            logInteractionEvent(
+                QStringLiteral("look_assist.apply.render_wait"),
+                QStringLiteral("idle=%1 waited_ms=%2 bound_ms=%3")
+                    .arg( bool01( renderIdle ) )
+                    .arg( renderWaitMs )
+                    .arg( kRenderDrainBoundMs ) );
+        }
+        if( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( renderIdle ) )
+        {
+            m_lastLookAssistFrameReadyAborted = true;
+            logInteractionEvent(
+                QStringLiteral("look_assist.apply.render_wait_timeout_skip"),
+                QStringLiteral("waited_ms=%1 bound_ms=%2 frame=%3")
+                    .arg( renderWaitMs )
+                    .arg( kRenderDrainBoundMs )
+                    .arg( analysisFrame ) );
+            return;
+        }
+        if( tryApplyCachedLookAssist( receipt, analysisFrame ) )
+        {
+            return;
+        }
     }
 
     // One thread for the life of the process, never ended (AnalysisWorker says why). It holds nothing of the clip

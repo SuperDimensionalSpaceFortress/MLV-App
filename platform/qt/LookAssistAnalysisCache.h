@@ -122,6 +122,16 @@ public:
         }
     }
 
+    bool contains( const LookAssistAnalysisCacheKey &key ) const
+    {
+        if( !key.receiptIdentity ) return false;
+        for( const auto &entry : m_entries )
+        {
+            if( entry.key == key ) return true;
+        }
+        return false;
+    }
+
     bool lookup( const LookAssistAnalysisCacheKey &key, LookAssistAnalysisCacheEntry *out )
     {
         if( !key.receiptIdentity ) return false;

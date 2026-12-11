@@ -1394,11 +1394,16 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
         ( baseHadNeutralSamples && std::isfinite( basePicture.stats.balanceR ) && std::isfinite( basePicture.stats.balanceB ) )
         ? ( basePicture.stats.balanceB - basePicture.stats.balanceR )
         : 0.0;
+    const bool mildWarmIndoorBaseCandidate = !request.solvedOnProcessedPicture
+                                          && baseHadNeutralSamples
+                                          && baseResidualBlueAmber <= -8.0
+                                          && lookAssistWarmLocusFraction( basePicture ) >= 0.06;
     const bool residualAmberBaseQualified =
-        allowResidualAmberStart && baseHadNeutralSamples && baseResidualBlueAmber <= -15.0;
+        ( allowResidualAmberStart && baseHadNeutralSamples && baseResidualBlueAmber <= -15.0 )
+        || mildWarmIndoorBaseCandidate;
 
-    // Only neutral-starved scenes at base WB qualify (or, in residual-amber mode, scenes that still
-    // carry a heavy amber cast bal_ba <= -15 after an under-cooled neutral-patch solve).
+    // Only neutral-starved scenes at base WB qualify (or scenes that still carry an amber cast
+    // bal_ba <= -15 after a patch solve, or non-processed indoor scenes with bal_ba <= -8 and >= 6 % warm locus).
     if( baseHadNeutralSamples && !residualAmberBaseQualified )
     {
         out->tungstenRefineReason = QStringLiteral("already-neutral-at-base");
@@ -1841,8 +1846,8 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
             return false;
         }
         if( residualAmberBaseQualified
-         && ( verifyBalBA <= baseResidualBlueAmber + 10.0
-           || fabs( verifyBalBA ) > 6.0
+         && ( verifyBalBA <= baseResidualBlueAmber + ( mildWarmIndoorBaseCandidate ? 6.0 : 10.0 )
+           || fabs( verifyBalBA ) > ( mildWarmIndoorBaseCandidate ? 4.0 : 6.0 )
            || verifyWarmFraction > warmLocusFraction * 0.75 ) )
         {
             if( outFailReason ) *outFailReason = QStringLiteral("verify-room-still-amber");
