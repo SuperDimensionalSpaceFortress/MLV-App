@@ -414,6 +414,59 @@ class CardsCorpusTests(unittest.TestCase):
         self.assertTrue(any(e for e in recall.load_entries(self.bus, None) if e.file == "specs/other/cards.md"))
 
 
+SUPERSEDED_CARDS = """# other cards (R14.1; written only by other)
+
+## other/classifier-drift-lesson
+rule: the round classifier matched blocking adversary major findings and armed a fix round on each.
+mechanism: round classifier blocking adversary major blocking adversary major.
+supersedes: none
+
+## other/classifier-drift-lesson-2
+rule: one vocabulary decides what holds a change.
+mechanism: a finding class the contract lacks needs a ruling.
+supersedes: other/classifier-drift-lesson
+
+## other/standalone-lesson
+rule: a lesson that names another card in prose, see other/classifier-drift-lesson, without superseding it.
+supersedes: none
+"""
+
+
+class SupersededCardsTests(unittest.TestCase):
+    """A card named on another card's `supersedes:` line is history, not prior art (PR 1021 sol r4 hardening)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.bus = make_bus(Path(self.tmp.name), {"other": SUPERSEDED_CARDS})
+
+    def headings(self, query):
+        result = recall.search(query, self.bus, None, today=TODAY, blame_budget_s=0)
+        return [h["heading"] for h in result["hits"]]
+
+    def test_a_superseded_card_never_ranks_above_or_beside_its_successor(self):
+        headings = self.headings("round classifier matched blocking adversary major")
+        self.assertNotIn("other/classifier-drift-lesson", headings)
+        self.assertIn("other/classifier-drift-lesson-2", headings)
+
+    def test_a_card_that_only_mentions_another_is_not_a_supersession(self):
+        entries = recall.load_entries(self.bus, None)
+        headings = {e.heading for e in entries}
+        self.assertIn("other/standalone-lesson", headings)
+        self.assertNotIn("other/classifier-drift-lesson", headings)
+
+    def test_supersedes_none_and_unknown_ids_drop_nothing(self):
+        bus = make_bus(Path(self.tmp.name) / "plain", {"other": SIBLING_CARD})
+        headings = {e.heading for e in recall.load_entries(bus, None)}
+        self.assertEqual(headings, {"other/read-only-sandbox-hides-the-repo", "other/second-card-about-quartz"})
+
+    def test_a_trap_line_that_says_supersedes_does_not_drop_a_card(self):
+        bus = make_bus(Path(self.tmp.name) / "trapline", {"other": SIBLING_CARD})
+        write(bus, "TRAPS.md", "## TRAPS\n\n- 2026-10-01 (fleet): supersedes: other/read-only-sandbox-hides-the-repo\n")
+        headings = {e.heading for e in recall.load_entries(bus, None)}
+        self.assertIn("other/read-only-sandbox-hides-the-repo", headings)
+
+
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
 class FoldDebtTests(unittest.TestCase):
     def setUp(self):
