@@ -14735,6 +14735,7 @@ void MainWindow::playbackHandling(int timeDiff)
                 // below the playhead before the wrap is still one frame, never a negative distance credited as nothing.
                 m_playbackWrapRecorder.noteEngineWrap( playback_frame_range::loopWrapWidth( ui->horizontalSliderPosition->value(), cutInFrame ) );
                 m_sourceAdvance.noteEngineTick( ui->horizontalSliderPosition->value(), cutInFrame, true );
+                if( m_autoSessionSmokeClipAdvance.armed ) m_autoSessionSmokeClipAdvance.noteEngineTick( ui->horizontalSliderPosition->value(), cutInFrame, true );
                 m_playbackInternalSliderAdvance = true;
                 ui->horizontalSliderPosition->setValue( cutInFrame );
                 m_playbackInternalSliderAdvance = false;
@@ -14787,6 +14788,7 @@ void MainWindow::playbackHandling(int timeDiff)
                     ui->horizontalSliderPosition->setValue( ui->horizontalSliderPosition->value() + 1 );
                     m_playbackInternalSliderAdvance = false;
                     m_sourceAdvance.noteEngineTick( sourcePositionBeforeTick, ui->horizontalSliderPosition->value(), false );
+                    if( m_autoSessionSmokeClipAdvance.armed ) m_autoSessionSmokeClipAdvance.noteEngineTick( sourcePositionBeforeTick, ui->horizontalSliderPosition->value(), false );
                     // r7 (sol r6): the frame the slider really moved (0 at its maximum), whatever m_newPosDropMode held before
                     m_playbackTickAppliedFrames = ui->horizontalSliderPosition->value() - sourcePositionBeforeTick;
                     if( m_playbackSmokeActive )
@@ -14885,6 +14887,7 @@ void MainWindow::playbackHandling(int timeDiff)
                 // LAPPED: the r9 fold marks a zero-lap correction wrapped, and skipping it lost the real step from correctedStart.
                 const bool dropFrameLapped = playback_frame_range::dropFrameTickLapped( dropFrameTick );
                 m_sourceAdvance.noteEngineTick( dropFrameTick.correctedStart, dropFrameTick.position, dropFrameLapped );
+                if( m_autoSessionSmokeClipAdvance.armed ) m_autoSessionSmokeClipAdvance.noteEngineTick( dropFrameTick.correctedStart, dropFrameTick.position, dropFrameLapped );
                 // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the overlay's dropped count, from this tick alone (after the paced-hold clamp)
                 m_dropFrameRun.add( playback_frame_range::dropFrameTickSkippedFrames( dropFrameTick ) );
                 // r1 (sol r9 B1 + B2): a POSITION CORRECTION is recorded BEFORE the tick's laps, so the laps count as travel
@@ -32054,7 +32057,6 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             bool snapIsFallback = false;
             int snapKeyframes = 0;
             qint64 snapDropped = 0;
-            qint64 clipStartConsumed = 0;
             qint64 snapSourceFrames = 0;
             double snapFps = 0.0;
             bool snapFullscreen = false;
@@ -32192,7 +32194,6 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 st->restoredFullscreenMidClip = false;
                 st->seekedNearEnd = false;
                 st->snapRow = -1;
-                st->clipStartConsumed = 0;
                 st->snapSourceFrames = 0;
             }
 
@@ -32208,7 +32209,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 if( ui->actionPlay->isChecked() )
                 {
                     st->clipPlayStarted = true;
-                    st->clipStartConsumed = static_cast<qint64>( m_sourceAdvance.consumed() );
+                    m_autoSessionSmokeClipAdvance = playback_frame_range::SourceFrameAdvanceCounter();
+                    m_autoSessionSmokeClipAdvance.begin( ui->horizontalSliderPosition->value() );
                     st->clipPlayTimer.restart();
                 }
                 return;
@@ -32226,8 +32228,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                                   || lookText.contains( QStringLiteral( "Baseline" ), Qt::CaseInsensitive );
                 st->snapKeyframes = static_cast<int>( m_activeDynamicLookCurve.keyframes.size() );
                 st->snapDropped = m_dropFrameRun.dropped;
-                st->snapSourceFrames = static_cast<qint64>(
-                    autoSessionSmokeClipDeltaFrames( static_cast<int64_t>( st->clipStartConsumed ), m_sourceAdvance.consumed() ) );
+                st->snapSourceFrames = static_cast<qint64>( m_autoSessionSmokeClipAdvance.forwardSteps );
                 st->snapFps = m_playbackInfoFpsShown;
                 st->snapFullscreen = isFullScreen();
                 st->snapExp = ACTIVE_RECEIPT->exposure();

@@ -10217,8 +10217,10 @@ TEST(LookAssistScene, AnalysisCacheKeysByRequestedFrameWhenRepresentativeFrameDi
 TEST(LookAssistScene, AutoSessionSmokeLogsAndEnforcesSourceFramesConsumed)
 {
     const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
-    ASSERT_TRUE( window.contains( QStringLiteral("st->clipStartConsumed = static_cast<qint64>( m_sourceAdvance.consumed() );") ) );
-    ASSERT_TRUE( window.contains( QStringLiteral("autoSessionSmokeClipDeltaFrames( static_cast<int64_t>( st->clipStartConsumed ), m_sourceAdvance.consumed() )") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("m_autoSessionSmokeClipAdvance = playback_frame_range::SourceFrameAdvanceCounter();") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("m_autoSessionSmokeClipAdvance.begin( ui->horizontalSliderPosition->value() );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("if( m_autoSessionSmokeClipAdvance.armed ) m_autoSessionSmokeClipAdvance.noteEngineTick(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("st->snapSourceFrames = static_cast<qint64>( m_autoSessionSmokeClipAdvance.forwardSteps );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("autoSessionSmokeClipConsumedSourceFrames( sourceCheck )") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("source_frames=%16") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("zero_source_frames=%7") ) );

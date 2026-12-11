@@ -1200,63 +1200,52 @@ TEST(PlaybackSourceAdvanceTracker, R1WithoutACorrectionAForwardStepIsStillAJump)
     ASSERT_EQ(40, fresh.firstFrame());
 }
 
-// Dot G11 / Grok G14: Per-clip AutoSessionSmoke accounting must measure consumed() delta on a real
-// SourceFrameAdvanceCounter (not raw cumulative consumed(), which is >=1 on arm and carries prior clips' totals).
+// Dot G11 recheck: Clip-local SourceFrameAdvanceCounter tracks per-clip advance independently of
+// the process-monotonic m_sourceAdvance highWater, so a lower-index clip 2 (0 -> 100) after clip 1 (0 -> 500)
+// passes while a stalled clip 2 (0 ticks) fails non-zero.
 TEST(PlaybackSourceAdvanceTracker, AutoSessionSmokeRequiresConsumedSourceFramesPerPlayedClip)
 {
-    // (a) Adversarial case: first clip on a freshly armed counter gets 0 engine ticks (consumed() == 1, delta == 0).
-    {
-        playback_frame_range::SourceFrameAdvanceCounter counter;
-        counter.begin( 0 );
-        const int64_t startConsumed = counter.consumed();
-        ASSERT_EQ( 1LL, (long long)startConsumed ); // raw consumed() alone would falsely pass!
-        const int64_t delta = autoSessionSmokeClipDeltaFrames( startConsumed, counter.consumed() );
-        ASSERT_EQ( 0LL, (long long)delta );
-        const AutoSessionSmokeClipSourceCheck stalledFirst[1] = { { true, delta } };
-        const int zeros = countAutoSessionSmokeZeroSourceFrameClips( stalledFirst, 1 );
-        ASSERT_EQ( 1, zeros );
-        ASSERT_NE( 0, autoSessionSmokeSummaryExitCode( zeros ) );
+    playback_frame_range::SourceFrameAdvanceCounter processCounter;
+    playback_frame_range::SourceFrameAdvanceCounter clipCounter;
 
-        // Also if Play started before counter armed (startConsumed == 0), arming without ticks still yields delta == 0.
-        ASSERT_EQ( 0LL, (long long)autoSessionSmokeClipDeltaFrames( 0, 1 ) );
-    }
+    // Clip 1 advances from 0 -> 500 (sets processCounter.highWater = 500).
+    processCounter.begin( 0 );
+    clipCounter = playback_frame_range::SourceFrameAdvanceCounter();
+    clipCounter.begin( 0 );
+    processCounter.noteEngineTick( 0.0, 500.0, false );
+    clipCounter.noteEngineTick( 0.0, 500.0, false );
+    const int64_t clip1Frames = clipCounter.forwardSteps;
+    ASSERT_EQ( 500LL, (long long)clip1Frames );
 
-    // (b) Progressing clip 1 followed by clip 2 that starts Play (re-arm ignored) with 0 engine ticks.
-    {
-        playback_frame_range::SourceFrameAdvanceCounter counter;
-        counter.begin( 0 );
-        const int64_t clip1Start = counter.consumed();
-        counter.noteEngineTick( 0.0, 1.0, false );
-        counter.noteEngineTick( 1.0, 5.0, false );
-        const int64_t clip1Delta = autoSessionSmokeClipDeltaFrames( clip1Start, counter.consumed() );
-        ASSERT_EQ( 5LL, (long long)clip1Delta );
+    // Clip 2 starts at frame 0 and really advances 0 -> 100:
+    // processCounter stays at highWater=500 (delta=0), but clipCounter reports 100!
+    const int64_t processBeforeClip2 = processCounter.consumed();
+    clipCounter = playback_frame_range::SourceFrameAdvanceCounter();
+    clipCounter.begin( 0 );
+    processCounter.noteEngineTick( 0.0, 100.0, false );
+    clipCounter.noteEngineTick( 0.0, 100.0, false );
+    ASSERT_EQ( processBeforeClip2, processCounter.consumed() ); // proves process counter delta would be 0!
+    const int64_t clip2AdvancingFrames = clipCounter.forwardSteps;
+    ASSERT_EQ( 100LL, (long long)clip2AdvancingFrames );
 
-        // Clip 2 starts Play: begin() is ignored because counter is cumulative, and no engine ticks occur.
-        counter.begin( 0 );
-        const int64_t clip2Start = counter.consumed();
-        ASSERT_EQ( 6LL, (long long)clip2Start ); // cumulative consumed() still >= 6!
-        const int64_t clip2Delta = autoSessionSmokeClipDeltaFrames( clip2Start, counter.consumed() );
-        ASSERT_EQ( 0LL, (long long)clip2Delta );
+    const AutoSessionSmokeClipSourceCheck passingClips[2] = {
+        { true, clip1Frames },
+        { true, clip2AdvancingFrames },
+    };
+    ASSERT_EQ( 0, countAutoSessionSmokeZeroSourceFrameClips( passingClips, 2 ) );
+    ASSERT_EQ( 0, autoSessionSmokeSummaryExitCode( 0 ) );
 
-        const AutoSessionSmokeClipSourceCheck clips[2] = {
-            { true, clip1Delta },
-            { true, clip2Delta },
-        };
-        const int zeros = countAutoSessionSmokeZeroSourceFrameClips( clips, 2 );
-        ASSERT_EQ( 1, zeros );
-        ASSERT_NE( 0, autoSessionSmokeSummaryExitCode( zeros ) );
-
-        // Now clip 2 advances on the real counter (after external seek/rebase on new clip's position 10 -> 13):
-        counter.noteEngineTick( 10.0, 13.0, false );
-        const int64_t clip2AdvancedDelta = autoSessionSmokeClipDeltaFrames( clip2Start, counter.consumed() );
-        ASSERT_EQ( 3LL, (long long)clip2AdvancedDelta );
-        const AutoSessionSmokeClipSourceCheck passingClips[2] = {
-            { true, clip1Delta },
-            { true, clip2AdvancedDelta },
-        };
-        ASSERT_EQ( 0, countAutoSessionSmokeZeroSourceFrameClips( passingClips, 2 ) );
-        ASSERT_EQ( 0, autoSessionSmokeSummaryExitCode( 0 ) );
-    }
+    // Clip 2 starts at frame 0 with 0 engine ticks: clipCounter.forwardSteps == 0 -> fails non-zero.
+    clipCounter = playback_frame_range::SourceFrameAdvanceCounter();
+    clipCounter.begin( 0 );
+    ASSERT_EQ( 1LL, (long long)clipCounter.consumed() );
+    ASSERT_EQ( 0LL, (long long)clipCounter.forwardSteps );
+    const AutoSessionSmokeClipSourceCheck stalledClips[2] = {
+        { true, clip1Frames },
+        { true, clipCounter.forwardSteps },
+    };
+    ASSERT_EQ( 1, countAutoSessionSmokeZeroSourceFrameClips( stalledClips, 2 ) );
+    ASSERT_NE( 0, autoSessionSmokeSummaryExitCode( 1 ) );
 
     // Unplayed clip rows are ignored.
     ASSERT_TRUE( autoSessionSmokeClipConsumedSourceFrames( { false, 0 } ) );

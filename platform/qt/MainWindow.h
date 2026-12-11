@@ -1596,6 +1596,7 @@ private:
     // programmaticPlayState(). m_automationPacingIsolated makes getFramerate() ignore the venue's persisted
     // fpsOverride/frameRate for automation runs (smoke, profile, autoplay) -- evidence never reads venue pacing.
     playback_frame_range::SourceFrameAdvanceCounter m_sourceAdvance;
+    playback_frame_range::SourceFrameAdvanceCounter m_autoSessionSmokeClipAdvance;
     int64_t m_playRequiredSourceFrames = 0;
     double m_playRequestedSeconds = 0.0;
     double m_playPaceFps = 0.0;
