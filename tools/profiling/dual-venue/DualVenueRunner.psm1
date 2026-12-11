@@ -348,6 +348,9 @@ $script:DvNewPipeStream = { param([IntPtr]$h) [System.IO.Pipes.AnonymousPipeClie
 $script:DvNativeSkipCall = @{}
 $script:DvNativeFaultHits = [Collections.Generic.List[string]]::new()
 $script:DvCleanupGate = $null
+# VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r13 (adversary-2a5e10d2.json A4): DvCleanupWaitGate, $null in production, is called with each cleanup exit-wait grant AFTER it is sized and
+# BEFORE it is dispatched: a test pauses there to prove a late dispatch overshoots the one 5 s target by at most one grant.
+$script:DvCleanupWaitGate = $null
 
 function Test-DvNativeSkipped {
     param([Parameter(Mandatory)][string]$Name)
@@ -457,14 +460,28 @@ function Start-DvGitInJob {
             # One cleanup for every failure after the child exists (before: some paths killed the suspended child, the stream path left a running
             # one unwatched): terminate it and everything in its job, close the streams and the Process, and report a typed failure. Never a null,
             # which would make the caller start another git beside this one.
+            # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r12 (sol r11 B3/INV-4): the failure is DECIDED here, so its one 5 s cleanup allowance starts at this tick (FailedTs, handed
+            # back so a caller confirming the kill counts the same 5 s, never 5 s more and never from before a slow start), and this exit wait is sized from it
+            $failedTs = [System.Diagnostics.Stopwatch]::GetTimestamp()
             $detail = $_.Exception.Message
             if ($null -ne $script:DvCleanupGate) { try { [void](& $script:DvCleanupGate $childPid $suspendedProcess $Job) } catch { $null = $_ } }
             try { if ($null -ne $proc) { $proc.Kill($true) } else { [System.Diagnostics.Process]::GetProcessById($childPid).Kill($true) } } catch { $null = $_ }
             [void]$Native::TerminateJobObject($Job, [uint32]1)
-            try { if ($null -ne $proc) { [void]$proc.WaitForExit(5000) } } catch { $null = $_ }
+            # r13 (adversary-2a5e10d2.json A4): the exit is waited for toward ONE target tick (FailedTs + 5 s), each grant sized from a counter read right before its dispatch
+            # and at most 50 ms, so a pause between a grant's read and its dispatch overshoots by at most one grant; past the target, nothing more is waited for
+            $cleanupEndTs = $failedTs + [long][Math]::Floor(5.0 * [System.Diagnostics.Stopwatch]::Frequency)
+            while ($null -ne $proc) {
+                $cleanupLeftMs = [double]($cleanupEndTs - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency
+                if ($cleanupLeftMs -le 0.0) { break }
+                $grantMs = [int][Math]::Ceiling([Math]::Min([double]$cleanupLeftMs, 50.0))
+                if ($null -ne $script:DvCleanupWaitGate) { try { [void](& $script:DvCleanupWaitGate $grantMs) } catch { $null = $_ } }
+                $exitedNow = $true
+                try { $exitedNow = [bool]$proc.WaitForExit($grantMs) } catch { $exitedNow = $true }
+                if ($exitedNow) { break }
+            }
             foreach ($s in @($errStream, $outStream)) { if ($null -ne $s) { try { $s.Dispose() } catch { $null = $_ } } }
             if ($null -ne $proc) { try { $proc.Dispose() } catch { $null = $_ } }
-            [pscustomobject]@{ Failure = $step; Detail = $detail }
+            [pscustomobject]@{ Failure = $step; Detail = $detail; FailedTs = $failedTs }
         } else {
             $null
         }
