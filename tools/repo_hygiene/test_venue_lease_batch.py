@@ -214,6 +214,19 @@ DEVICE_MATRIX_NAMES = (
 FAKE_QUIET = r"""
 param([string]$Venue, [string]$WorkDir, [string]$GateLog, [double]$ThresholdPercent = 20, [int]$MaxWaitSec = 1800, [int]$RecheckSec = 90, [int]$MaxAdmissionWaitSec = 0, [string]$WaitUntilUtc = '', [long]$WaitUntilTs = 0)
 $runDir = Split-Path -Parent $WorkDir
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r10 (adversary pass 13 A2): FAKE_QUIET_LINK_SPEC = an input the probe tries to put at its -GateLog name (FAKE_QUIET_LINK_MODE rename: a link
+# renamed over it; else delete and link) before it appends a line by name, as Wait-VenueQuiet's Write-Gate does
+if ($env:FAKE_QUIET_LINK_SPEC -and $GateLog) {
+    if ($env:FAKE_QUIET_LINK_MODE -eq 'rename') {
+        $tmpLink = $GateLog + '.p13a2'
+        try { New-Item -ItemType HardLink -Path $tmpLink -Target $env:FAKE_QUIET_LINK_SPEC -ErrorAction Stop | Out-Null; Move-Item -LiteralPath $tmpLink -Destination $GateLog -Force -ErrorAction Stop } catch { }
+        Remove-Item -LiteralPath $tmpLink -Force -ErrorAction SilentlyContinue
+    } else {
+        try { Remove-Item -LiteralPath $GateLog -Force -ErrorAction Stop } catch { }
+        try { New-Item -ItemType HardLink -Path $GateLog -Target $env:FAKE_QUIET_LINK_SPEC -ErrorAction Stop | Out-Null } catch { }
+    }
+    try { 'GATE quiet-probe bachelor queued=1 running=1 p13a2' | Add-Content -LiteralPath $GateLog -ErrorAction Stop } catch { }
+}
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 $countFile = Join-Path $runDir 'fake-quiet-count.txt'
 $n = $(if (Test-Path -LiteralPath $countFile) { [int](Get-Content -LiteralPath $countFile) } else { 0 })
@@ -965,6 +978,29 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 "-QuietScript", str(self.tmp / "fake-quiet.ps1"), "-LegScript", str(self.tmp / "fake-leg.ps1"), "-UmRunScript", str(self.tmp / "fake-umrun.ps1"),
                 "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *extra]
         return args, e
+
+    def test_efvls_r3_a8_the_scalar_route_refuses_what_the_leg_refuses_before_any_claim(self) -> None:
+        """EFVLS r3 A8 (batch sibling, VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1): the -LegSpec route ran only the shape predicate, so a schema the leg does not know, a backend
+        the spec does not list, an opt-out with no reason or a spec with no card opened a lease and ended LEG_FAILED in the leg. It now runs the shared leg-spec predicate
+        (VenueLegSpecPreflight.psm1, the one the -LegPlan route and the chain call): exit 2, typed, before any probe, claim or lease."""
+        base = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-bad", "backends": ["cpu"], "scaleFactor": 1}
+        cases = {
+            "schema-v0": ({**base, "schema": "mlv-app/dual-venue-leg/v0"}, (), "schema is 'mlv-app/dual-venue-leg/v0'"),
+            "backend-not-listed": (base, ("-Backend", "cuda"), "backend 'cuda' is not one of this leg's backends"),
+            "opt-out-without-reason": ({**base, "visualCapture": False}, (), "visualCapture false needs a visualCaptureOptOutReason"),
+            "no-card": ({k: v for k, v in base.items() if k != "card"}, (), "the spec has no card"),
+        }
+        for label, (spec, extra, why) in cases.items():
+            with self.subTest(label):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                bad = self.case / f"bad-{label}.json"
+                bad.write_text(json.dumps(spec), encoding="utf-8")
+                r = self.run_batch([bad], *extra)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("BATCH_USAGE LEG_SPEC_INVALID", r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertEqual(self.kinds(), [], "no probe, lease or leg may run")
+                self.assertFalse(self.claim_path.exists(), "no claim may be taken")
 
     def kinds(self) -> list[str]:
         """The event order: OPEN / CLOSE (um-run), QUIET:<mode>, LEG:<leaf>:<leaseBatch>."""
@@ -7117,6 +7153,87 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         before = self._hard_linked(self.run_dir / "gate.log", safe)
         r = self.run_batch([safe])
         self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+
+    def test_vcpp_r2_r1_adv3_a8_a_scalar_spec_hard_linked_to_a_sheet_copy_name_is_refused_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (r1 adversary pass 3 A8, the batch sibling): -SheetCopyDir was no output zone, so a spec hard-linked to a sheet name the look leg
+        copies over with -Force (sheet-<legId>-<venue>-<backend>-<flavor>.png) was accepted and could be overwritten after the lease opened."""
+        self._fresh_run_dir()
+        sheets = self.case / "sheets-vcpp-r2"
+        shutil.rmtree(sheets, ignore_errors=True)
+        safe = self.case / "safe" / "fx-a.json"
+        safe.unlink(missing_ok=True)
+        before = self._hard_linked(sheets / "sheet-fx-a-bachelor-cpu-cinematic.png", safe)
+        r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+        self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+
+    def test_vcpp_r3_a2_a_spec_in_or_hard_linked_into_a_directory_at_a_sheet_name_is_refused_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r3 (adversary-95105816.json A2, major): the -SheetCopyDir zone matched only FILES at a sheet/strip name. An ordinary directory at
+        such a name is where Invoke-VenueLeg's Copy-Item writes (inside it), so a spec hard-linked to a file in it, or a spec stored in it, was accepted and could be overwritten
+        after the lease opened. Both are refused before any claim, open, probe or leg."""
+        for leaf, kind in (("sheet-fx-a-bachelor-cpu-cinematic.png", "hardlink"), ("strip-fx-a-bachelor-cpu-abc-1.png", "hardlink"),
+                           ("sheet-fx-a-bachelor-cpu-cinematic.png", "inside"), ("SHEET-fx-a-bachelor-cpu-cinematic.PNG", "nested-inside")):
+            with self.subTest(leaf=leaf, kind=kind):
+                self._fresh_run_dir()
+                sheets = self.case / "sheets-vcpp-r3"
+                shutil.rmtree(sheets, ignore_errors=True)
+                folder = sheets / leaf
+                if kind == "hardlink":
+                    safe = self.case / "safe" / "fx-a.json"
+                    safe.unlink(missing_ok=True)
+                    before = self._hard_linked(folder / "sheet.png", safe)
+                else:
+                    safe = (folder / "deeper" / "fx-a.json") if kind == "nested-inside" else (folder / "fx-a.json")
+                    safe.parent.mkdir(parents=True, exist_ok=True)
+                    safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+                    before = safe.read_text(encoding="utf-8")
+                r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+                self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+
+    def test_vcpp_r3_a2_control_a_directory_not_at_a_sheet_name_in_the_sheet_folder_is_no_output(self) -> None:
+        """r3 A2 control: only directories whose NAME is a sheet/strip output are the zone's; a spec in any other folder of -SheetCopyDir is still accepted (no over-reach)."""
+        self._fresh_run_dir()
+        sheets = self.case / "sheets-vcpp-r3-ctl"
+        shutil.rmtree(sheets, ignore_errors=True)
+        safe = sheets / "specs" / "fx-a.json"
+        safe.parent.mkdir(parents=True, exist_ok=True)
+        safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+        r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
+        self.assertNotIn("IS_RUN_OUTPUT", r.stderr, r.stdout + r.stderr)
+
+    def test_vcpp_r10_p13_a3_a_spec_hard_linked_to_a_strip_name_in_the_default_strip_folder_is_refused(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r10 (adversary pass 13 A3, the batch sibling): with no -SheetCopyDir the leg still copies its visual strip with -Force into
+        <-ReceiptRoot>\\..\\sheets (Invoke-VenueLeg.ps1 $stripDir), a folder no zone listed, so a spec hard-linked to a strip name there was accepted and could be overwritten after
+        the lease opened. That folder is now a zone (strip names only). Control: a look-sheet name there is no output (no sheet is copied without -SheetCopyDir)."""
+        for leaf, refused in (("strip-fx-a-bachelor-cpu-a669e33e-20261204121530.png", True), ("sheet-fx-a-bachelor-cpu-cinematic.png", False)):
+            with self.subTest(leaf=leaf):
+                self._fresh_run_dir()
+                base = self.case / "rr-vcpp-r10" / ".claude-state" / "dv"
+                shutil.rmtree(base, ignore_errors=True)
+                (base / "receipts").mkdir(parents=True)
+                safe = self.case / "safe" / "fx-a.json"
+                safe.unlink(missing_ok=True)
+                before = self._hard_linked(base / "sheets" / leaf, safe)
+                r = self.run_batch([safe], "-ReceiptRoot", str(base / "receipts"))
+                if refused:
+                    self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+                else:
+                    self.assertNotIn("IS_RUN_OUTPUT", r.stderr, r.stdout + r.stderr)
+
+    def test_vcpp_r10_p13_a2_a_gate_log_relinked_to_the_input_during_the_probe_leaves_the_input_intact(self) -> None:
+        """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r10 (adversary pass 13 A2, the batch sibling): the write guard asked about <RunDir>\\gate.log by NAME, then the probe appended to
+        that name (Wait-VenueQuiet.ps1 Write-Gate), so a gate.log replaced in between by a hard link to the input took the append. The batch now pins the name across the probe
+        and asks again under the pin: neither a delete-and-link nor a rename over it rebinds the name, and the append reaches the checked log."""
+        for mode in ("delete-and-link", "rename"):
+            with self.subTest(mode=mode):
+                self._fresh_run_dir()
+                safe = self.case / "safe-p13a2" / f"fx-a-{mode}.json"
+                safe.parent.mkdir(parents=True, exist_ok=True)
+                safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+                before = safe.read_bytes()
+                r = self.run_batch([safe], FAKE_QUIET_LINK_SPEC=str(safe), FAKE_QUIET_LINK_MODE=mode)
+                self.assertEqual(safe.read_bytes(), before, "the probe's append by name reached the input:\n" + r.stdout + r.stderr)
+                self.assertIn("p13a2", (self.run_dir / "gate.log").read_text(encoding="utf-8"), r.stdout + r.stderr)
+                self.assertEqual(os.stat(self.run_dir / "gate.log").st_nlink, 1, "gate.log became a link")
 
     def test_r10_a_hard_linked_spec_whose_other_name_is_not_a_runner_output_is_not_refused(self) -> None:
         # more than one name is not the test: the other name must be a file this run writes

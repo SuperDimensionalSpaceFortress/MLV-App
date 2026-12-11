@@ -322,7 +322,8 @@ $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumer
 # refuses is refused here, typed and naming the field, before anything is generated or submitted.
 $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
 if ($null -ne $shapeRefusal) { throw "DVE_LEG_SPEC_INVALID $shapeRefusal" }
-if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
+# (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 adversary A7: the schema is ONE string; a collection on the left of -ne filters instead of comparing)
+if ($spec.schema -isnot [string] -or $spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
 if ([string]::IsNullOrWhiteSpace($Backend)) { $Backend = [string]@($spec.backends)[0] }
 if ($Backend -notin @($spec.backends)) { throw "DVE_LEG_SPEC_INVALID backend '$Backend' is not one of this leg's backends ($(@($spec.backends) -join ', '))" }
 # (r9, adversary r8 cc8061a2 A1: Get-DvLegSpecShapeRefusal above refused every legType that is not one enum string, so this compares a string, case-sensitively)
