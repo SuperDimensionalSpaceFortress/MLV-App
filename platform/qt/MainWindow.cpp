@@ -31193,7 +31193,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
             .arg( bestFrame )
             .arg( m_lookAssistFallbackRetryQueues.value( receipt ).size() ) );
     m_lookAssistApplied.markApplied( receipt );
-    QTimer::singleShot( 0, this, [this, receipt, bestFrame]()
+    auto runFallbackRetry = [this, receipt, bestFrame]()
     {
         if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
         {
@@ -31215,7 +31215,15 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
         syncLookAssistDerivedUiToReceipt( receipt );
         setReceipt( receipt );
         requestFrameRefresh( true, "look-assist-fallback-retry" );
-    } );
+    };
+    if( !ui->actionPlay->isChecked() )
+    {
+        runFallbackRetry();
+    }
+    else
+    {
+        QTimer::singleShot( 0, this, runFallbackRetry );
+    }
     return true;
 }
 
@@ -36951,6 +36959,35 @@ void MainWindow::endPlaybackGpuClockKick( const char *site )
         line.kickLeadMs = record.startSteadyMs[0] - m_playbackGpuClockKickBeginSteadyMs;
     }
     qInfo().noquote() << line.format();
+    // If Play is still waiting on frame 0 past the 400 ms kick deadline, re-arm another bounded kick
+    // so the GPU does not drop back to P8 (~720 MHz) before frame 0's AMaZE runs.
+    if( std::strcmp( site, "deadline_timer" ) == 0
+     && ui->actionPlay->isChecked()
+     && !m_lastPlayToFirstFrameValid
+     && !mlvappPlaybackGpuClockKickDisabled()
+     && llrpGpuCudaSuppressed() == 0
+     && m_playbackGpuClockKickDeadlineRearms < 20 )
+    {
+        ++m_playbackGpuClockKickDeadlineRearms;
+        QString why;
+        double beginSteadyMs = 0.0;
+        if( gpuAmazeDebayerClockKickBegin( playback_gpu_clock_kick::kKickMaxMs, &why, &beginSteadyMs ) )
+        {
+            m_playbackGpuClockKickActive = true;
+            m_playbackGpuClockKickEndedAt.clear();
+            m_playbackGpuClockKickPendingRetries = 0;
+            m_playbackGpuClockKickBeginSteadyMs = beginSteadyMs;
+            const quint64 serial = ++m_playbackGpuClockKickSerial;
+            QTimer::singleShot( playback_gpu_clock_kick::kKickMaxMs + 50, this, [this, serial]()
+            {
+                if( serial == m_playbackGpuClockKickSerial ) endPlaybackGpuClockKick( "deadline_timer" );
+            } );
+        }
+    }
+    else
+    {
+        m_playbackGpuClockKickDeadlineRearms = 0;
+    }
 }
 
 QImage MainWindow::grabIdentityViewport( QString *reason )

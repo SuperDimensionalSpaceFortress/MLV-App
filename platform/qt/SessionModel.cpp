@@ -120,16 +120,19 @@ bool SessionModel::setData(const QModelIndex &index, const QVariant &value, int 
     if( role == Qt::DisplayRole )
     {
         m_dataBase.at( index.row() )->setElement( index.column(), value );
+        emit dataChanged( index, index, { Qt::DisplayRole } );
         return true;
     }
     if( role == Qt::BackgroundRole )
     {
         m_dataBase.at( index.row() )->setBackgroundColor( index.column() );
+        emit dataChanged( index, index, { Qt::BackgroundRole } );
         return true;
     }
     if( role == Qt::DecorationRole )
     {
         m_dataBase.at( index.row() )->setPreview( value.value<QIcon>() );
+        emit dataChanged( index, index, { Qt::DecorationRole } );
         return true;
     }
     return false;
