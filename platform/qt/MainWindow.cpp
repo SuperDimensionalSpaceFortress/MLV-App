@@ -6861,8 +6861,15 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 &textureReason,
                 &textureRenderer,
                 &textureTiming );
+            m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();
+            m_lastPresentTailTimingKnown = true;
+            if( presentedAmazeTexture )
+            {
+                presentHandOffStageTime = playback_av_sync::presentHandOffStageTime(
+                    presentHandOffStageTime, m_lastPresentTailTiming.swap_return_stage_time );
+            }
         }
-        if( !presentedAmazeTexture )
+        else
         {
             presentedAmazeTexture = GpuDisplayViewport::presentAmazePostWbTexture(
                 ui->graphicsView,
@@ -9772,7 +9779,12 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         setMlvRawCacheLimitMegaBytes( m_pMlvObject, 0 );
     }
 
-    restorePlaybackDebayerSelection( QStringLiteral("bilinear") );
+    restorePlaybackDebayerSelection( QString::fromLatin1(
+        mainWindowDefaultPlaybackDebayerLabel(
+            false,
+            gpuAmazeDebayerRequestedByEnvironment(),
+            llrpGpuCudaSuppressed() != 0,
+            m_gpuAmazeDebayerBackendRequest ) ) );
     setPlaybackProfileDebayerRequest( options.playbackDebayer );
     ui->actionUseFastProcessingForPlayback->setChecked( false );
     setPlaybackProfileProcessingRequest( options.playbackProcessing );
@@ -10217,7 +10229,8 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
                               m_lastPresentedRequestContext.gpuPreviewPolicy,
                               sample.value( QStringLiteral("gpu_playback_recon_used") ).toBool(),
                               sample.value( QStringLiteral("gpu_playback_recon_texture_present_active") ).toBool(),
-                              sample.value( QStringLiteral("gpu_playback_recon_texture_present_no_readback_active") ).toBool() )
+                              sample.value( QStringLiteral("gpu_playback_recon_texture_present_no_readback_active") ).toBool(),
+                              sample.value( QStringLiteral("gpu_amaze_texture_present_active") ).toBool() )
                         : GpuPlaybackPipelineStatus::Cpu;
                 sample.insert( QStringLiteral("playback_pipeline"),
                                QString::fromLatin1(
@@ -13711,7 +13724,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
                             m_lastPresentedRequestContext.gpuPreviewPolicy,
                             telemetryBoolValue( seekTiming, "gpu_playback_recon_used" ),
                             telemetryBoolValue( seekTiming, "gpu_playback_recon_texture_present_active" ),
-                            telemetryBoolValue( seekTiming, "gpu_playback_recon_texture_present_no_readback_active" ) );
+                            telemetryBoolValue( seekTiming, "gpu_playback_recon_texture_present_no_readback_active" ),
+                            telemetryBoolValue( seekTiming, "gpu_amaze_texture_present_active" ) );
                     contactFrameRenderPath = QString::fromLatin1(
                         mainWindowGpuPlaybackPipelineStatusToken( seekPipelineStatus ) );
 
@@ -16223,11 +16237,14 @@ void MainWindow::readSettings()
         on_actionPreviewTableModeBottom_triggered();
         break;
     }
+    const QString defaultPlaybackDebayerMode = QString::fromLatin1(
+        mainWindowDefaultPlaybackDebayerLabel(
+            set.value( "caching", false ).toBool(),
+            gpuAmazeDebayerRequestedByEnvironment(),
+            llrpGpuCudaSuppressed() != 0,
+            m_gpuAmazeDebayerBackendRequest ) );
     restorePlaybackDebayerSelection(
-        set.value( "playbackDebayerMode",
-                   set.value( "caching", false ).toBool()
-                       ? QStringLiteral("amaze-cached")
-                       : QStringLiteral("bilinear") ).toString() );
+        set.value( "playbackDebayerMode", defaultPlaybackDebayerMode ).toString() );
     ui->actionUseFastProcessingForPlayback->setChecked(
         set.value( "playbackProcessingSubset", false ).toBool() );
     m_resizeFilterEnabled = set.value( "resizeEnable", false ).toBool();
@@ -30235,7 +30252,9 @@ void MainWindow::presentedGpuPlaybackPipelineStatus( GpuPlaybackPipelineStatus &
                   telemetryBoolValue( m_lastPresentedStageTimingTelemetry,
                                       "gpu_playback_recon_texture_present_active" ),
                   telemetryBoolValue( m_lastPresentedStageTimingTelemetry,
-                                      "gpu_playback_recon_texture_present_no_readback_active" ) )
+                                      "gpu_playback_recon_texture_present_no_readback_active" ),
+                  telemetryBoolValue( m_lastPresentedStageTimingTelemetry,
+                                      "gpu_amaze_texture_present_active" ) )
             : GpuPlaybackPipelineStatus::Cpu;
     scopePerformanceCaveat =
         m_lastPresentedRequestContextValid
@@ -34993,12 +35012,15 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         telemetryBoolValue( timing, "gpu_playback_recon_texture_present_active" );
     const bool gpuPlaybackReconTexturePresentNoReadbackActive =
         telemetryBoolValue( timing, "gpu_playback_recon_texture_present_no_readback_active" );
+    const bool gpuAmazeTexturePresentActive =
+        telemetryBoolValue( timing, "gpu_amaze_texture_present_active" );
     const GpuPlaybackPipelineStatus gpuPlaybackPipelineStatus =
         mainWindowGpuPlaybackPipelineStatus(
             requestContext.gpuPreviewPolicy,
             gpuPlaybackReconUsed,
             gpuPlaybackReconTexturePresentActive,
-            gpuPlaybackReconTexturePresentNoReadbackActive );
+            gpuPlaybackReconTexturePresentNoReadbackActive,
+            gpuAmazeTexturePresentActive );
     int workerThreads = telemetryIntValue( timing, "render_thread_worker_threads" );
     if( workerThreads <= 0 )
         workerThreads = qRound(
@@ -37974,7 +37996,8 @@ void MainWindow::noteContactSheetPresentedFrame(
             requestContext.gpuPreviewPolicy,
             telemetryBoolValue( timing, "gpu_playback_recon_used" ),
             telemetryBoolValue( timing, "gpu_playback_recon_texture_present_active" ),
-            telemetryBoolValue( timing, "gpu_playback_recon_texture_present_no_readback_active" ) );
+            telemetryBoolValue( timing, "gpu_playback_recon_texture_present_no_readback_active" ),
+            telemetryBoolValue( timing, "gpu_amaze_texture_present_active" ) );
     const QString contactFrameRenderPath = QString::fromLatin1(
         mainWindowGpuPlaybackPipelineStatusToken( contactFramePipelineStatus ) );
 
@@ -42413,18 +42436,22 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
 
     const bool priorAutoValidatedNoReadback =
         m_playbackQualityAutoCapabilityTracker.validatedNoReadbackObserved();
+    const bool gpuPlaybackReconUsedForAdmission =
+        telemetryBoolValue( readyFrame.stageTimingTelemetry,
+                            "gpu_playback_recon_used" );
+    const bool gpuPlaybackReconTexForAdmission =
+        telemetryBoolValue( readyFrame.stageTimingTelemetry,
+                            "gpu_playback_recon_texture_present_active" );
     const GpuPlaybackPipelineStatus gpuPlaybackPipelineStatus =
         mainWindowGpuPlaybackPipelineStatus(
             requestContext.gpuPreviewPolicy,
+            gpuPlaybackReconUsedForAdmission,
+            gpuPlaybackReconTexForAdmission,
             telemetryBoolValue( readyFrame.stageTimingTelemetry,
-                                "gpu_playback_recon_used" ),
+                                "gpu_playback_recon_texture_present_no_readback_active" ),
             telemetryBoolValue( readyFrame.stageTimingTelemetry,
-                                "gpu_playback_recon_texture_present_active" ),
-            telemetryBoolValue( readyFrame.stageTimingTelemetry,
-                                "gpu_playback_recon_texture_present_no_readback_active" ) );
-    if( gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuReconReadback
-     || gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuTextureReadback
-     || gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuTextureNoReadback )
+                                "gpu_amaze_texture_present_active" ) );
+    if( gpuPlaybackReconUsedForAdmission || gpuPlaybackReconTexForAdmission )
     {
         m_r16AdmissionSeedState.observedCudaRecon = true;
     }

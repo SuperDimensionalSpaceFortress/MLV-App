@@ -1659,6 +1659,13 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     QString *rendererDescription,
     GpuAmazeDebayerBackendTiming *timing)
 {
+    QElapsedTimer wallTimer;
+    wallTimer.start();
+    auto elapsedMs = [&wallTimer]() -> double
+    {
+        return static_cast<double>(wallTimer.nsecsElapsed()) / 1000000.0;
+    };
+    m_lastPresentTailTiming = GpuPresentTailTiming();
     auto fail = [&](const QString &why) -> bool
     {
         if ( reason ) *reason = why;
@@ -1779,11 +1786,20 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     bool paintedSynchronously = false;
     if ( paintPerSubmitEnabled() && isExposed() && isValid() )
     {
+        const double postPaintStartMs = elapsedMs();
         paintGL();
+        const double swapCallStartMs = elapsedMs();
         glContext->swapBuffers(this);
         m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();
+        const double swapCallMs = elapsedMs() - swapCallStartMs;
+        const qint64 tailSwapReturnNs = m_tailClock.nsecsElapsed();
+        m_tailWindow.open(tailSwapReturnNs, swapCallStartMs - postPaintStartMs, swapCallMs);
+        m_lastPresentTailTiming.painted = true;
+        m_lastPresentTailTiming.post_paint_ms = m_tailWindow.prevPaintMs;
+        m_lastPresentTailTiming.post_swap_ms = swapCallMs;
         if ( swapTelemetryEnabled() )
         {
+            noteSwapCall(swapCallMs);
             noteRealSwap();
         }
         paintedSynchronously = true;

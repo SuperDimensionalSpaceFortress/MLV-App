@@ -240,6 +240,40 @@ inline bool mainWindowUsesGpuAmazeTexturePresentation(
         && state.renderThreadUsingGpuAmazeTexturePresentation;
 }
 
+inline bool mainWindowShouldDefaultPlaybackDebayerToAmaze(
+    bool gpuAmazeDebayerEnvironmentRequested,
+    bool cudaSuppressed,
+    GpuAmazeDebayerBackendRequest backendRequest)
+{
+    if (backendRequest == GpuAmazeDebayerBackendRequest::Cpu)
+    {
+        return false;
+    }
+    if (backendRequest == GpuAmazeDebayerBackendRequest::Gpu)
+    {
+        return !cudaSuppressed;
+    }
+    return gpuAmazeDebayerEnvironmentRequested && !cudaSuppressed;
+}
+
+inline const char *mainWindowDefaultPlaybackDebayerLabel(
+    bool cachingEnabled,
+    bool gpuAmazeDebayerEnvironmentRequested,
+    bool cudaSuppressed,
+    GpuAmazeDebayerBackendRequest backendRequest = GpuAmazeDebayerBackendRequest::Auto)
+{
+    if (cachingEnabled)
+    {
+        return "amaze-cached";
+    }
+    return mainWindowShouldDefaultPlaybackDebayerToAmaze(
+               gpuAmazeDebayerEnvironmentRequested,
+               cudaSuppressed,
+               backendRequest)
+        ? "amaze"
+        : "bilinear";
+}
+
 inline bool mainWindowAllowsGpuPlaybackReconTexturePresentation(
     const MainWindowGpuPreviewPolicyState &state)
 {
@@ -360,13 +394,18 @@ inline GpuPlaybackPipelineStatus mainWindowGpuPlaybackPipelineStatus(
     const MainWindowGpuPreviewPolicyState &state,
     bool gpuPlaybackReconUsed,
     bool gpuPlaybackReconTexturePresentActive,
-    bool gpuPlaybackReconTexturePresentNoReadbackActive)
+    bool gpuPlaybackReconTexturePresentNoReadbackActive,
+    bool gpuAmazeTexturePresentActive = false)
 {
     if (gpuPlaybackReconTexturePresentActive)
     {
         return gpuPlaybackReconTexturePresentNoReadbackActive
             ? GpuPlaybackPipelineStatus::GpuTextureNoReadback
             : GpuPlaybackPipelineStatus::GpuTextureReadback;
+    }
+    if (gpuAmazeTexturePresentActive)
+    {
+        return GpuPlaybackPipelineStatus::GpuTextureNoReadback;
     }
     if (gpuPlaybackReconUsed)
     {
