@@ -2,10 +2,12 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/DynamicLookAssistSampler.h"
+#include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/dng/dng_reader.h"
 #include "../../src/mlv_include.h"
 
@@ -19,6 +21,8 @@
 #include <cstring>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <thread>
 #include <vector>
 
 using namespace lookassist;
@@ -1310,4 +1314,88 @@ TEST(LookAssistDynamicPipeline, ExactWbFitterUnboundedCacheAndUntaggedFrame0)
         ASSERT_EQ(0, anchorTint);
         freeMlvObject(reopen6k);
     }
+}
+
+// CPU-MASTER-BASELINE-FREEZE-1 r2: while playing, the dynamic GPU config prewarm builds each tuple on a worker thread
+// from a GUI-thread snapshot (processingCloneForRenderOverride) whose dual_iso points at a job-owned int, not at the
+// clip's llrawproc. That build must equal the GUI-thread build of the same tuple from the live processing object.
+TEST(LookAssistDynamicPipeline, PrewarmWorkerBuildMatchesGuiThreadBuild)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    processingObject_t *srcProc = initProcessingObject();
+    ASSERT_TRUE(srcProc != nullptr);
+    setMlvProcessing(mlv, srcProc);
+    disableMlvCaching(mlv);
+    ASSERT_TRUE(srcProc->dual_iso != nullptr);
+    const int originalDualIso = *srcProc->dual_iso;
+
+    struct PrewarmCase { int exposure; int kelvin; int tint; int dualIso; };
+    const PrewarmCase cases[] = { { 40, 5200, -2, 0 }, { -15, 6400, 4, 1 }, { 110, 5600, 0, 1 } };
+    int dualIsoCases = 0;
+    for (const PrewarmCase &c : cases)
+    {
+        *srcProc->dual_iso = c.dualIso;
+        dualIsoCases += c.dualIso != 0 ? 1 : 0;
+        const double stops = receipt_grade::exposureStops(c.exposure);
+        const double tint = receipt_grade::tint(c.tint);
+
+        // (i) GUI thread, from the live processing object.
+        const GpuPreviewDynamicOverrideBuild gui = gpuPreviewBuildDynamicOverride(srcProc, stops, c.kelvin, tint);
+        ASSERT_TRUE(gui.clone != nullptr);
+
+        // (ii) The worker: a snapshot with dual_iso rebound to a local copy, built on another thread.
+        std::shared_ptr<processingObject_t> snapshot(processingCloneForRenderOverride(srcProc), &processingFreeClone);
+        ASSERT_TRUE(snapshot != nullptr);
+        int dualIsoCopy = *srcProc->dual_iso;
+        snapshot->dual_iso = &dualIsoCopy;
+        GpuPreviewDynamicOverrideBuild worker;
+        std::thread::id workerThread;
+        std::thread t([&]() {
+            workerThread = std::this_thread::get_id();
+            worker = gpuPreviewBuildDynamicOverride(snapshot.get(), stops, c.kelvin, tint);
+        });
+        t.join();
+        ASSERT_TRUE(workerThread != std::this_thread::get_id());
+        ASSERT_TRUE(worker.clone != nullptr);
+        // The worker's clone inherits the job pointer; MainWindow rebinds it to the live object on insert.
+        ASSERT_TRUE(worker.clone->dual_iso == &dualIsoCopy);
+        ASSERT_TRUE(gui.clone->dual_iso == srcProc->dual_iso);
+
+        ASSERT_EQ(gui.config.enabled, worker.config.enabled);
+        ASSERT_EQ(gui.config.signature, worker.config.signature);
+        ASSERT_EQ(gui.config.rawLutSignature, worker.config.rawLutSignature);
+        ASSERT_EQ(gui.config.highlightReconDualIso, worker.config.highlightReconDualIso);
+        ASSERT_EQ(c.dualIso != 0, gui.config.highlightReconDualIso);
+        for (int g = 0; g < GpuPreviewLutGroupCount; ++g)
+        {
+            ASSERT_EQ(gui.config.lutGroupDigests[g], worker.config.lutGroupDigests[g]);
+        }
+        ASSERT_TRUE(gui.reason == worker.reason);
+        for (int m = 0; m < 9; ++m)
+        {
+            ASSERT_TRUE(gui.clone->pre_calc_matrix[m] != nullptr && worker.clone->pre_calc_matrix[m] != nullptr);
+            ASSERT_EQ(0, std::memcmp(gui.clone->pre_calc_matrix[m], worker.clone->pre_calc_matrix[m],
+                                     65536u * sizeof(*gui.clone->pre_calc_matrix[m])));
+        }
+        // Distinct tuples really differ (the comparison above is not vacuous).
+        if (&c != &cases[0])
+        {
+            const GpuPreviewDynamicOverrideBuild first =
+                gpuPreviewBuildDynamicOverride(srcProc, receipt_grade::exposureStops(cases[0].exposure),
+                                               cases[0].kelvin, receipt_grade::tint(cases[0].tint));
+            ASSERT_TRUE(first.config.signature != gui.config.signature);
+        }
+    }
+    ASSERT_TRUE(dualIsoCases >= 1);
+    *srcProc->dual_iso = originalDualIso;
+    freeMlvObject(mlv);
+    processingFreeClone(srcProc);
 }
