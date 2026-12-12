@@ -2853,7 +2853,7 @@ bool GpuDisplayWindow::presentedSerialIfActive(quint64 *presentedSerial)
     return win->m_presentedSerialValid;
 }
 
-bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat, bool *pboSupported)
+bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat, bool *pboSupported, bool *pboEvaluated)
 {
     QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
@@ -2862,6 +2862,7 @@ bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPb
     if ( usedPbo ) *usedPbo = win->m_lastUploadUsedPbo;
     if ( textureFormat ) *textureFormat = win->m_lastUploadTextureFormat;
     if ( pboSupported ) *pboSupported = win->m_lastUploadPboSupported;
+    if ( pboEvaluated ) *pboEvaluated = win->m_lastUploadPboEvaluated;
     return true;
 }
 
@@ -3190,7 +3191,6 @@ bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
     if ( !ctx ) return false;
     const bool canMapRange = ctx->format().version() >= qMakePair(3, 0)
         || ( !ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
-    m_lastUploadPboSupported = canMapRange;
     if ( !canMapRange ) return false;
     QOpenGLExtraFunctions *gl = ctx->extraFunctions();
     if ( !gl ) return false;
@@ -3303,10 +3303,17 @@ void GpuDisplayWindow::updateTextureIfNeeded()
         m_pendingDisplayWidth = pendingDisplaySize.width();
         m_pendingDisplayHeight = pendingDisplaySize.height();
     }
-    const bool usedPbo = uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment);
     m_lastUploadDirectRgb = directRgb;
-    m_lastUploadUsedPbo = usedPbo;
+    m_lastUploadUsedPbo = false;
     m_lastUploadTextureFormat = static_cast<int>(targetTexFormat);
+    QOpenGLContext *uploadCtx = QOpenGLContext::currentContext();
+    m_lastUploadPboEvaluated = ( uploadCtx != nullptr );
+    m_lastUploadPboSupported = m_lastUploadPboEvaluated && (
+        uploadCtx->format().version() >= qMakePair(3, 0)
+        || ( !uploadCtx->isOpenGLES() && uploadCtx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) )
+    );
+    const bool usedPbo = uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment);
+    m_lastUploadUsedPbo = usedPbo;
     if ( !usedPbo )
     {
         if ( directRgb )

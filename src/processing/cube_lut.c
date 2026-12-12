@@ -578,13 +578,18 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
     if( lut->is3d == 0 )
     {
         int ompTeamSize = 1;
-        #pragma omp parallel for schedule(static) if(pixelCount >= 16384)
-        for (ptrdiff_t p = 0; p < pixelCount; ++p)
+        #pragma omp parallel if(pixelCount >= 16384)
         {
 #ifdef _OPENMP
-            if ( p == 0 ) ompTeamSize = omp_get_num_threads();
+            #pragma omp single
+            {
+                ompTeamSize = omp_get_num_threads();
+            }
 #endif
-            uint16_t *pix = image + p * 3;
+            #pragma omp for schedule(static)
+            for (ptrdiff_t p = 0; p < pixelCount; ++p)
+            {
+                uint16_t *pix = image + p * 3;
             const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
             const float green = lut_clamp_coord((double)pix[1] * scaleB + offsetB, maxCoord);
             const float blue  = lut_clamp_coord((double)pix[2] * scaleC + offsetC, maxCoord);
@@ -622,6 +627,7 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
                 pix[1] = (uint16_t)(pix[1] * factor2 + outG * factor1);
                 pix[2] = (uint16_t)(pix[2] * factor2 + outB * factor1);
             }
+            }
         }
         g_lastLutOmpThreadCount = ompTeamSize;
         return;
@@ -632,13 +638,18 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
     const uint32_t stepB = 3u * dim2;
 
     int ompTeamSize = 1;
-    #pragma omp parallel for schedule(static) if(pixelCount >= 16384)
-    for (ptrdiff_t p = 0; p < pixelCount; ++p)
+    #pragma omp parallel if(pixelCount >= 16384)
     {
 #ifdef _OPENMP
-        if ( p == 0 ) ompTeamSize = omp_get_num_threads();
+        #pragma omp single
+        {
+            ompTeamSize = omp_get_num_threads();
+        }
 #endif
-        uint16_t *pix = image + p * 3;
+        #pragma omp for schedule(static)
+        for (ptrdiff_t p = 0; p < pixelCount; ++p)
+        {
+            uint16_t *pix = image + p * 3;
         const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
         const float green = lut_clamp_coord((double)pix[1] * scaleB + offsetB, maxCoord);
         const float blue  = lut_clamp_coord((double)pix[2] * scaleC + offsetC, maxCoord);
@@ -751,6 +762,7 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
             pix[2] = (uint16_t)(pix[2] * factor2 + outB * factor1);
         }
 #endif
+        }
     }
     g_lastLutOmpThreadCount = ompTeamSize;
 }

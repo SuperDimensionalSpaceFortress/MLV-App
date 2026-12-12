@@ -4353,11 +4353,12 @@ void GuiSmokeTest::gpuDisplayWindowDirectRgb888AndPboUpload()
     if (!GpuDisplayWindow::grabPresentedFramebufferIfActive(&grabbed, &reason) || grabbed.isNull()) {
         MLV_SKIP_OR_FAIL_IF_READBACK_FAILED("OpenGL framebuffer capture is unavailable in this environment");
     }
-    bool directRgb = false, usedPbo = false, pboSupported = false;
+    bool directRgb = false, usedPbo = false, pboSupported = false, pboEvaluated = false;
     int texFmt = 0;
-    QVERIFY(GpuDisplayWindow::lastUploadTelemetryIfActive(&directRgb, &usedPbo, &texFmt, &pboSupported));
+    QVERIFY(GpuDisplayWindow::lastUploadTelemetryIfActive(&directRgb, &usedPbo, &texFmt, &pboSupported, &pboEvaluated));
     QVERIFY(directRgb);
     QCOMPARE(texFmt, static_cast<int>(QOpenGLTexture::RGB8_UNorm));
+    QVERIFY(pboEvaluated);
     if (pboSupported) {
         QVERIFY(usedPbo);
     }
@@ -4578,6 +4579,27 @@ void GuiSmokeTest::gpuPreviewProcessing3dLutTetrahedralParity()
             }
         }
     }
+
+    // G15 mutation proof: verify the nonlinear cube distinguishes tetrahedra by swapping
+    // T1 (v2=q011) with q001 on the first interior pixel (10000, 50000, 30000) and
+    // asserting the mutated output differs from actual.
+    config.lutDomainMin[0] = config.lutDomainMin[1] = config.lutDomainMin[2] = 0.0f;
+    config.lutDomainMax[0] = config.lutDomainMax[1] = config.lutDomainMax[2] = 1.0f;
+    config.lutIntensity = 1.0f;
+    std::vector<uint16_t> baseline(input.size(), 0);
+    gpuPreviewProcessingApplyCpuReference(config, input.data(), baseline.data(), pixelCount, 1);
+    const float fA0 = (dim - 1) / 65536.0f;
+    const float red0 = input[0] * fA0, green0 = input[1] * fA0, blue0 = input[2] * fA0;
+    const int r0 = static_cast<int>(red0), g0 = static_cast<int>(green0), b0 = static_cast<int>(blue0);
+    const int r1 = std::min(dim - 1, r0 + 1), g1 = std::min(dim - 1, g0 + 1), b1 = std::min(dim - 1, b0 + 1);
+    const float rf0 = red0 - r0, gf0 = green0 - g0, bf0 = blue0 - b0;
+    const float q000 = cube[(r0 + g0 * dim + b0 * dim2) * 3];
+    const float q010 = cube[(r0 + g1 * dim + b0 * dim2) * 3];
+    const float q001 = cube[(r0 + g0 * dim + b1 * dim2) * 3]; // wrong vertex (true T1 uses q011)
+    const float q111 = cube[(r1 + g1 * dim + b1 * dim2) * 3];
+    const uint16_t mutatedRed = static_cast<uint16_t>(
+        ((1.0f - gf0) * q000 + (gf0 - bf0) * q010 + (bf0 - rf0) * q001 + rf0 * q111) * 65535.0f);
+    QVERIFY2(mutatedRed != baseline[0], "Nonlinear cube must distinguish swapped tetrahedron vertex");
 }
 
 void GuiSmokeTest::gpuDisplayWindowCapturePresentsPendingFrameAsRealPaint()
