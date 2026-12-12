@@ -2831,25 +2831,30 @@ static int match_exposures(struct raw_info raw_info,
     const double _ev_correction = applied_ev_correction;
     double factor = pow(2, -_ev_correction);
 
-    #pragma omp parallel for collapse(2)
+    #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; y ++)
     {
-        for (int x = 0; x < w; x ++)
+        uint32_t * __restrict row = raw_buffer_32 + (size_t)y * (size_t)w;
+        if (BRIGHT_ROW)
         {
-            int p = raw_get_pixel32(x, y);
-
-            if (p == 0) continue;
-
-            if (BRIGHT_ROW)
+            for (int x = 0; x < w; x ++)
             {
-                p = ((p - black + _black_delta) * factor) + black;
+                int p = (int)row[x];
+                if (p == 0) continue;
+                p = (int)(((p - black + _black_delta) * factor) + black);
+                row[x] = (uint32_t)COERCE(p, 0, (1<<20)-1);
             }
-            else
+        }
+        else
+        {
+            const double dark_offset = -_black_delta + (_black_delta * factor);
+            for (int x = 0; x < w; x ++)
             {
-                p = (p - _black_delta) + (_black_delta * factor);
+                int p = (int)row[x];
+                if (p == 0) continue;
+                p = (int)(p + dark_offset);
+                row[x] = (uint32_t)COERCE(p, 0, (1<<20)-1);
             }
-
-            raw_set_pixel20(x, y, p);
         }
     }
 
@@ -3462,50 +3467,111 @@ static int amaze_plane_stage(struct raw_info raw_info,
         dualiso_debug_elapsed_ms(amaze_stage_start);
 
     amaze_stage_start = mlv_stage_timing_now();
-    for (int thread = 0; thread < threads; ++thread) {
-        amaze_arguments[thread] = (amazeinfo_t) {
-            rawData,
-            red,
-            green,
-            blue,
-            0, 0,
-            w, h,
-            0,
-            0,
-            thread, threads   /* tile share */
-        };
-        demosaic_thread_args[thread] = (amaze_demosaic_thread_arg_t) {
-            &amaze_arguments[thread],
-            &demosaic_worker_ms[thread],
-            &demosaic_worker_succeeded[thread]
-        };
-
-        const int create_result =
-            g_dualiso_amaze_thread_create_failure_for_testing == thread
-            ? 1
-            : pthread_create(&thread_id[thread],
-                             NULL,
-                             demosaic_wrapper,
-                             &demosaic_thread_args[thread]);
-        if (create_result != 0)
+    if (g_dualiso_amaze_thread_create_failure_for_testing < 0)
+    {
+        if (threads == 1)
         {
-            demosaic_thread_creation_failed = 1;
-            break;
+            amaze_arguments[0] = (amazeinfo_t) {
+                rawData,
+                red,
+                green,
+                blue,
+                0, 0,
+                w, h,
+                0,
+                0,
+                0, 1
+            };
+            demosaic_thread_args[0] = (amaze_demosaic_thread_arg_t) {
+                &amaze_arguments[0],
+                &demosaic_worker_ms[0],
+                &demosaic_worker_succeeded[0]
+            };
+            demosaic_wrapper(&demosaic_thread_args[0]);
+            created_demosaic_threads = 1;
         }
-        created_demosaic_threads++;
+        else
+        {
+            int actual_threads = 0;
+            #pragma omp parallel num_threads(threads)
+            {
+                const int tid = omp_get_thread_num();
+                const int nthreads = omp_get_num_threads();
+                if (tid == 0)
+                    actual_threads = nthreads;
+                amaze_arguments[tid] = (amazeinfo_t) {
+                    rawData,
+                    red,
+                    green,
+                    blue,
+                    0, 0,
+                    w, h,
+                    0,
+                    0,
+                    tid, nthreads
+                };
+                demosaic_thread_args[tid] = (amaze_demosaic_thread_arg_t) {
+                    &amaze_arguments[tid],
+                    &demosaic_worker_ms[tid],
+                    &demosaic_worker_succeeded[tid]
+                };
+                demosaic_wrapper(&demosaic_thread_args[tid]);
+            }
+            created_demosaic_threads = actual_threads;
+            threads = actual_threads;
+        }
+        g_dualiso_full20bit_timing.interp_amaze_demosaic_create_ms +=
+            dualiso_debug_elapsed_ms(amaze_stage_start);
     }
-    g_dualiso_full20bit_timing.interp_amaze_demosaic_create_ms +=
-        dualiso_debug_elapsed_ms(amaze_stage_start);
+    else
+    {
+        for (int thread = 0; thread < threads; ++thread) {
+            amaze_arguments[thread] = (amazeinfo_t) {
+                rawData,
+                red,
+                green,
+                blue,
+                0, 0,
+                w, h,
+                0,
+                0,
+                thread, threads   /* tile share */
+            };
+            demosaic_thread_args[thread] = (amaze_demosaic_thread_arg_t) {
+                &amaze_arguments[thread],
+                &demosaic_worker_ms[thread],
+                &demosaic_worker_succeeded[thread]
+            };
 
-    amaze_stage_start = mlv_stage_timing_now();
-    for (int thread = 0; thread < created_demosaic_threads; ++thread) {
-        pthread_join(thread_id[thread], NULL);
+            const int create_result =
+                g_dualiso_amaze_thread_create_failure_for_testing == thread
+                ? 1
+                : pthread_create(&thread_id[thread],
+                                 NULL,
+                                 demosaic_wrapper,
+                                 &demosaic_thread_args[thread]);
+            if (create_result != 0)
+            {
+                demosaic_thread_creation_failed = 1;
+                break;
+            }
+            created_demosaic_threads++;
+        }
+        g_dualiso_full20bit_timing.interp_amaze_demosaic_create_ms +=
+            dualiso_debug_elapsed_ms(amaze_stage_start);
+
+        amaze_stage_start = mlv_stage_timing_now();
+        for (int thread = 0; thread < created_demosaic_threads; ++thread) {
+            pthread_join(thread_id[thread], NULL);
+        }
+        g_dualiso_full20bit_timing.interp_amaze_demosaic_join_ms +=
+            dualiso_debug_elapsed_ms(amaze_stage_start);
     }
-    g_dualiso_full20bit_timing.interp_amaze_demosaic_join_ms +=
-        dualiso_debug_elapsed_ms(amaze_stage_start);
 
     if (demosaic_thread_creation_failed
-        || created_demosaic_threads != requested_demosaic_threads)
+        || (g_dualiso_amaze_thread_create_failure_for_testing >= 0
+            && created_demosaic_threads != requested_demosaic_threads)
+        || created_demosaic_threads <= 0)
         return 0;
     for (int thread = 0; thread < created_demosaic_threads; ++thread)
     {
@@ -3531,14 +3597,17 @@ static int amaze_plane_stage(struct raw_info raw_info,
 
     /* undo green channel scaling and clamp the other channels */
     amaze_stage_start = mlv_stage_timing_now();
-    #pragma omp parallel for collapse(2)
+    #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; y ++)
     {
+        float * __restrict g_row = green[y];
+        float * __restrict r_row = red[y];
+        float * __restrict b_row = blue[y];
         for (int x = 0; x < w; x ++)
         {
-            green[y][x] = COERCE((green[y][x] - black) * 2 + black, 0, 0xFFFFF);
-            red[y][x] = COERCE(red[y][x], 0, 0xFFFFF);
-            blue[y][x] = COERCE(blue[y][x], 0, 0xFFFFF);
+            g_row[x] = COERCE((g_row[x] - black) * 2 + black, 0, 0xFFFFF);
+            r_row[x] = COERCE(r_row[x], 0, 0xFFFFF);
+            b_row[x] = COERCE(b_row[x], 0, 0xFFFFF);
         }
     }
     g_dualiso_full20bit_timing.interp_amaze_postprocess_ms +=
@@ -3576,10 +3645,17 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     uint32_t * gray = scratch->amaze_gray;
 
     amaze_stage_start = mlv_stage_timing_now();
-    #pragma omp parallel for collapse(2)
+    #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; y ++)
+    {
+        const int sy = squeezed[y];
+        const float * __restrict r_row = red[sy];
+        const float * __restrict g_row = green[sy];
+        const float * __restrict b_row = blue[sy];
+        uint32_t * __restrict gray_row = gray + (size_t)y * (size_t)w;
         for (int x = 0; x < w; x ++)
-            gray[x + y*w] = green[squeezed[y]][x]/2 + red[squeezed[y]][x]/4 + blue[squeezed[y]][x]/4;
+            gray_row[x] = (uint32_t)(g_row[x]/2 + r_row[x]/4 + b_row[x]/4);
+    }
     g_dualiso_full20bit_timing.interp_amaze_grayscale_ms +=
         dualiso_debug_elapsed_ms(amaze_stage_start);
     
@@ -3588,10 +3664,7 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     int d0 = COUNT(edge_directions)/2;
 
     amaze_stage_start = mlv_stage_timing_now();
-    #pragma omp parallel for collapse(2)
-    for (int y = 0; y < h; y ++)
-        for (int x = 0; x < w; x ++)
-            edge_direction[x + y*w] = d0;
+    memset(edge_direction, d0, (size_t)w * (size_t)h);
     
     double * fullres_curve = build_fullres_curve(scratch, black);
     if(!fullres_curve)
@@ -3636,7 +3709,7 @@ static inline int amaze_interpolate(struct raw_info raw_info,
              * (semi_overexposed/not_overexposed/deep_shadow/not_shadow) which
              * only feed the STDOUT_SILENT printfs below. The kernel is
              * byte-identical for `edge_direction[x + y*w]` writes. */
-            #pragma omp parallel for
+            #pragma omp parallel for schedule(static) reduction(+:edge_simd_batches,edge_allskip_batches,edge_mixed_batches,edge_fullsearch_batches,edge_fullsearch_pixels,edge_skip_pixels,edge_scalar_pixels)
             for (int y = 5; y < h-5; y ++)
             {
                 int s = (is_bright[y%4] == is_bright[(y+1)%4]) ? -1 : 1;
@@ -3663,19 +3736,12 @@ static inline int amaze_interpolate(struct raw_info raw_info,
                     &row_fullsearch_pixels,
                     &row_skip_pixels,
                     &row_scalar_pixels);
-#pragma omp atomic
                 edge_simd_batches += row_simd_batches;
-#pragma omp atomic
                 edge_allskip_batches += row_allskip_batches;
-#pragma omp atomic
                 edge_mixed_batches += row_mixed_batches;
-#pragma omp atomic
                 edge_fullsearch_batches += row_fullsearch_batches;
-#pragma omp atomic
                 edge_fullsearch_pixels += row_fullsearch_pixels;
-#pragma omp atomic
                 edge_skip_pixels += row_skip_pixels;
-#pragma omp atomic
                 edge_scalar_pixels += row_scalar_pixels;
             }
         }
@@ -3685,7 +3751,7 @@ static inline int amaze_interpolate(struct raw_info raw_info,
 #ifndef DUALISO_AVX2_AVAILABLE
         amaze_stage_start = mlv_stage_timing_now();
 #endif
-        #pragma omp parallel for
+        #pragma omp parallel for schedule(static) reduction(+:not_shadow,deep_shadow,not_overexposed,semi_overexposed,edge_skip_pixels,edge_fullsearch_pixels,edge_scalar_pixels)
         for (int y = 5; y < h-5; y ++)
         {
             int s = (is_bright[y%4] == is_bright[(y+1)%4]) ? -1 : 1;    /* points to the closest row having different exposure */
@@ -3703,7 +3769,6 @@ static inline int amaze_interpolate(struct raw_info raw_info,
                     /* interpolating bright exposure */
                     if (fullres_curve[raw_get_pixel32(x, y)] > fullres_thr)
                     {
-#pragma omp atomic
                         /* no high accuracy needed, just interpolate vertically */
                         not_shadow++;
                         dmin = d0;
@@ -3711,14 +3776,12 @@ static inline int amaze_interpolate(struct raw_info raw_info,
                     }
                     else
                     {
-#pragma omp atomic
                         /* deep shadows, unlikely to use fullres, so we need a good interpolation */
                         deep_shadow++;
                     }
                 }
                 else if (raw_get_pixel32(x, y) < (unsigned int)white_darkened)
                 {
-#pragma omp atomic
                     /* interpolating dark exposure, but we also have good data from the bright one */
                     not_overexposed++;
                     dmin = d0;
@@ -3726,22 +3789,18 @@ static inline int amaze_interpolate(struct raw_info raw_info,
                 }
                 else
                 {
-#pragma omp atomic
                     /* interpolating dark exposure, but the bright one is clipped */
                     semi_overexposed++;
                 }
 
                 if (dmin == dmax)
                 {
-#pragma omp atomic
                     edge_skip_pixels++;
                 }
                 else
                 {
-#pragma omp atomic
                     edge_fullsearch_pixels++;
                 }
-#pragma omp atomic
                 edge_scalar_pixels++;
 
                 if (dmin == dmax)

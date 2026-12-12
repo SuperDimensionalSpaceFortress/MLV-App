@@ -9,6 +9,9 @@
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 #if defined(__WIN32)
 #include <windows.h>
 #endif
@@ -1289,7 +1292,28 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
     /* uint16 -> float in place, from the end so no word is overwritten before it is read. */
     {
         const uint16_t * raw_frame_u16 = (const uint16_t *)temp_memory;
-        for (int64_t i = (int64_t)frame_pixels - 1; i >= 0; --i)
+        int64_t i = (int64_t)frame_pixels - 1;
+#ifdef __SSE2__
+        if (bit_shift >= 0 && bit_shift < 16)
+        {
+            const __m128i zero = _mm_setzero_si128();
+            const __m128i shift_vec = _mm_cvtsi32_si128(bit_shift);
+            for (; i >= 15; i -= 8)
+            {
+                const __m128i u16_vec = _mm_loadu_si128((const __m128i *)(raw_frame_u16 + (i - 7)));
+                __m128i lo32 = _mm_unpacklo_epi16(u16_vec, zero);
+                __m128i hi32 = _mm_unpackhi_epi16(u16_vec, zero);
+                if (bit_shift > 0)
+                {
+                    lo32 = _mm_sll_epi32(lo32, shift_vec);
+                    hi32 = _mm_sll_epi32(hi32, shift_vec);
+                }
+                _mm_storeu_ps(temp_memory + (i - 3), _mm_cvtepi32_ps(hi32));
+                _mm_storeu_ps(temp_memory + (i - 7), _mm_cvtepi32_ps(lo32));
+            }
+        }
+#endif
+        for (; i >= 0; --i)
         {
             const uint32_t shifted = (bit_shift >= 0 && bit_shift < 32)
                 ? ((uint32_t)raw_frame_u16[i] << bit_shift)
