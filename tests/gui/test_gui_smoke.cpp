@@ -4353,17 +4353,22 @@ void GuiSmokeTest::gpuDisplayWindowDirectRgb888AndPboUpload()
     if (!GpuDisplayWindow::grabPresentedFramebufferIfActive(&grabbed, &reason) || grabbed.isNull()) {
         MLV_SKIP_OR_FAIL_IF_READBACK_FAILED("OpenGL framebuffer capture is unavailable in this environment");
     }
-    QOffscreenSurface probeSurf;
-    probeSurf.setFormat(QSurfaceFormat::defaultFormat());
+    QSurfaceFormat probeFmt = QSurfaceFormat::defaultFormat();
+#ifndef Q_OS_MACOS
+    probeFmt.setVersion(3, 3);
+    probeFmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+#endif
+    QOffscreenSurface probeSurf(host->screen());
+    probeSurf.setFormat(probeFmt);
     probeSurf.create();
     QOpenGLContext probeCtx;
-    probeCtx.setFormat(probeSurf.format());
-    bool independentPboCapable = false;
-    if (probeCtx.create() && probeCtx.makeCurrent(&probeSurf)) {
-        independentPboCapable = probeCtx.format().version() >= qMakePair(3, 0)
-            || (!probeCtx.isOpenGLES() && probeCtx.hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")));
-        probeCtx.doneCurrent();
-    }
+    probeCtx.setScreen(host->screen());
+    probeCtx.setFormat(probeFmt);
+    QVERIFY(probeCtx.create());
+    QVERIFY(probeCtx.makeCurrent(&probeSurf));
+    const bool independentPboCapable = probeCtx.format().version() >= qMakePair(3, 0)
+        || (!probeCtx.isOpenGLES() && probeCtx.hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")));
+    probeCtx.doneCurrent();
 
     bool directRgb = false, usedPbo = false, pboSupported = false, pboEvaluated = false;
     int texFmt = 0;
