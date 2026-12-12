@@ -5476,7 +5476,10 @@ class PlaybackWorkerThreadsEvidenceTests(unittest.TestCase):
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
                 self.assertIn("DUPLICATE_START_FIELD", v["reason"])
         v = self.verdict(self.CAPPED, self.log(self.start("12") + " env_force_singlethread=0 worker_threads=8"), self.PROOF)
-        self.assertEqual((v["observed"], v["verdict"]), (12, "HONOURED"), "a value with a Unicode space stays inside its own field")
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a) on r2 pass 4 A4): the line above holds a U+00A0 between the two fields, so the
+        # record is UNREADABLE whole, never split one way or the other: the worker count is refused, not read as the first value
+        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        self.assertIn("START_RECORD_UNREADABLE_CHARACTER", v["reason"])
 
     def test_an_empty_valued_duplicate_is_refused_in_either_order_and_case(self) -> None:
         # r3 (sol ADV-A2 on #726, CR 6538542792): `worker_threads=12 worker_threads=` returned duplicates=[] and HONOURED because the reader skipped an empty

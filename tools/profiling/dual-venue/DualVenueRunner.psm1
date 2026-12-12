@@ -2025,6 +2025,8 @@ function Get-DvWorkerThreadsEvidence {
         $problems = [System.Collections.Generic.List[string]]::new()
         if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 20) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 20") }
         elseif (-not $read.found) { $problems.Add('the worker count is unreadable: the run log has no playback_smoke.start line for the measured session') }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a)): named as such, never as a cut record
+        elseif ($read.character) { $problems.Add("START_RECORD_UNREADABLE_CHARACTER: a playback_smoke.start record that may name the measured session holds whitespace other than a space, or a control or format character, so the worker count is unreadable") }
         # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): a second start record or a repeated session key is ambiguous
         elseif ($read.ambiguous -and $read.count -ne 1) { $problems.Add("START_RECORD_AMBIGUOUS: the run log has $($read.count) playback_smoke.start records that name the measured session (the app writes one), so the worker count is unreadable") }
         elseif ($read.ambiguous) { $problems.Add("START_RECORD_AMBIGUOUS: the measured session's playback_smoke.start record names a session more than once (or not as its first field), so the worker count is unreadable") }
