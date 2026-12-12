@@ -10303,13 +10303,12 @@ static int mlv_dualiso_preview_scale_recon_plan_internal(mlvObject_t * video,
     }
     else if (scale == 8)
     {
-        /* Same rule as the v4 x8 core: no cropped edge block at x8. */
-        if (!mlv_phase4bv4_x8_preview_compatible(video))
+        source_h = (full_h / 32) * 32;
+        if ((full_w % 16) != 0 || source_h < 32)
         {
-            plan->reason = "x8 needs width % 16 and height % 32";
+            plan->reason = "x8 needs width % 16 and height >= 32";
             return 0;
         }
-        source_h = full_h;
     }
     else
     {

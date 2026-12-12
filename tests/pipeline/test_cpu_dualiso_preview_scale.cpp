@@ -907,3 +907,26 @@ TEST(CpuDualIsoPreviewScale, SameFrameScaleOneCacheReplayKeepsTheFirstRendersRou
     ASSERT_EQ(firstDebayer.toStdString(), labelDebayerOf(replayFacts).toStdString());
     ASSERT_FALSE(labelDebayerOf(replayFacts).contains(QStringLiteral("proxy")));
 }
+
+TEST(CpuDualIsoPreviewScale, Scale8CropsNonMultipleOf32Height)
+{
+    KillSwitchGuard guard;
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openHqFixture(fixture, true));
+    ASSERT_EQ(0, fixture.width() % 16);
+    ASSERT_TRUE(fixture.height() >= 64);
+
+    const uint16_t origYRes = fixture.video()->RAWI.yRes;
+    const uint16_t testHeight = (origYRes % 32 == 0) ? static_cast<uint16_t>(origYRes - 4) : origYRes;
+    fixture.video()->RAWI.yRes = testHeight;
+
+    mlvDualIsoPreviewScaleRecon_t plan;
+    const int planned = mlvDualIsoPreviewScaleReconPlan(fixture.video(), 8, &plan);
+    fixture.video()->RAWI.yRes = origYRes;
+
+    ASSERT_EQ(1, planned);
+    ASSERT_EQ(8, plan.scale);
+    ASSERT_EQ(static_cast<int>((testHeight / 32) * 32), plan.sourceHeight);
+    ASSERT_EQ(fixture.width() / 8, plan.reducedWidth);
+    ASSERT_EQ(plan.sourceHeight / 8, plan.reducedHeight);
+}

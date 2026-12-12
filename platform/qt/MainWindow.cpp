@@ -1894,6 +1894,12 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "FpmInstaller.h"
 #include "ScopesLabel.h"
 #include "avir/avirthreadpool.h"
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include "avir/avir_float4_sse.h"
+using PlaybackAvirResizer = avir::CImageResizer<avir::fpclass_float4>;
+#else
+using PlaybackAvirResizer = avir::CImageResizer<>;
+#endif
 #include "PlaybackPrepCpuRoute.h"
 #include "../../src/processing/ThreadExitCache.h"
 #include "MoveToTrash.h"
@@ -5516,17 +5522,17 @@ struct MainWindow::PlaybackPrepThreadState
     PlaybackPrepCpuWorkspace cpu;
     PlaybackPrepAvirPool avirPool;
     std::vector<uint8_t> avirPacked;
-    std::unique_ptr<avir::CImageResizer<>> avirResizer;
+    std::unique_ptr<PlaybackAvirResizer> avirResizer;
     avir_scale_thread_pool *scalingPool( int requestedThreads )
     {
         return avirPool.acquire( requestedThreads );
     }
-    avir::CImageResizer<> & resizer()
+    PlaybackAvirResizer & resizer()
     {
         if ( !avirResizer )
         {
-            avir::CImageResizerParamsUltra roptions;
-            avirResizer = std::make_unique<avir::CImageResizer<>>( 8, 0, roptions );
+            avir::CImageResizerParamsDef roptions;
+            avirResizer = std::make_unique<PlaybackAvirResizer>( 8, 0, roptions );
         }
         return *avirResizer;
     }
@@ -5923,16 +5929,16 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             vars.ThreadPool = ( threadState && prepTier1 )
                 ? threadState->scalingPool( avirThreads )
                 : frameScalingPool.acquire( avirThreads );
-            std::unique_ptr<avir::CImageResizer<>> localResizer;
-            avir::CImageResizer<> * resizerPtr = nullptr;
+            std::unique_ptr<PlaybackAvirResizer> localResizer;
+            PlaybackAvirResizer * resizerPtr = nullptr;
             if ( threadState )
             {
                 resizerPtr = &threadState->resizer();
             }
             else
             {
-                avir::CImageResizerParamsUltra roptions;
-                localResizer = std::make_unique<avir::CImageResizer<>>( 8, 0, roptions );
+                avir::CImageResizerParamsDef roptions;
+                localResizer = std::make_unique<PlaybackAvirResizer>( 8, 0, roptions );
                 resizerPtr = localResizer.get();
             }
             std::vector<uint8_t> &backing = takeDisplayImageBacking();
