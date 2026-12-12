@@ -25576,14 +25576,20 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
         return out
 
     @classmethod
-    def log(cls, *records: str, start: str | None = None) -> str:
-        return "\n".join(["playback_smoke.measured_session id=3", start or cls.START, *records, "playback_smoke.summary session=3 reason=reached presented_frames=600"]) + "\n"
+    def log(cls, *records: str, start: str | None = None, workers: str | None = None, no_start: bool = False) -> str:
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: `workers` rewrites the start line's worker_threads (the playback cap the Wave F4a default split uses);
+        # `no_start` drops the start line entirely.
+        line = start or cls.START
+        if workers is not None:
+            line = line.replace("worker_threads=16", f"worker_threads={workers}")
+        head = [] if no_start else [line]
+        return "\n".join(["playback_smoke.measured_session id=3", *head, *records, "playback_smoke.summary session=3 reason=reached presented_frames=600"]) + "\n"
 
     @staticmethod
     def record(partition: str = "12+6", recon: str = "12", prep: str = "6", session: int = 3, override: str = "0", cores: str = "12", pointwise: str = "6",
-               limit: str = "2147483647", dynamic: str = "0", levels: str = "1") -> str:
+               limit: str = "2147483647", dynamic: str = "0", levels: str = "1", logical: str = "20") -> str:
         return (f"playback_smoke.omp_teams session={session} partition={partition} recon_omp={recon} recon_cpu_cores={cores} prep_omp={prep}"
-                f" prep_pointwise={pointwise} prefetch_decoders=2 logical_cpus=20 thread_limit={limit} max_active_levels={levels} dynamic={dynamic}"
+                f" prep_pointwise={pointwise} prefetch_decoders=2 logical_cpus={logical} thread_limit={limit} max_active_levels={levels} dynamic={dynamic}"
                 f" override={override}")
 
     def test_adversary_pass2_a1_a3_serialized_or_limit_contradicting_teams_are_not_the_partition(self) -> None:
@@ -25766,6 +25772,85 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
             with self.subTest(spec=spec, case="unreadable"):
                 v = self.verdict(spec, self.log(self.OFF_RECORD() + " extra=1"))
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: master's Wave F4a (286059d82) gives a no-knob Play the non-oversubscribed default split
+    # (src/batch/WorkerThreadCount.h mlvappDefaultPlaybackTeamPartition) while the record still says partition=off. off is consistent when the counts are
+    # equal OR equal that default split for the record's logical_cpus and the measured start line's worker_threads (the playback cap).
+    F4A_R22_LINE = ("[2026-12-12T02:23:37.478Z] [INFO] [0x9320] playback_smoke.omp_teams session=1 partition=off recon_omp=0 recon_cpu_cores=12 prep_omp=0"
+                    " prep_pointwise=6 prefetch_decoders=2 logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+    CONTROL_SPECS = ({}, {"generatorArgs": {"unpaced": True}})
+
+    def default_split(self, rows: list[tuple[int, int]]) -> list[list[int]]:
+        expr = ("$rows = $env:DVE_ROWS | ConvertFrom-Json\n"
+                "$out = foreach ($r in $rows) { $d = Get-DvDefaultPlaybackTeamPartition -LogicalCpus ([long]$r[0]) -PlaybackCap ([long]$r[1]); ,@([long]$d.recon, [long]$d.prep) }\n"
+                "ConvertTo-Json -InputObject @($out) -Compress -Depth 4")
+        proc, out = run_pwsh_json(expr, DVE_ROWS=json.dumps([list(r) for r in rows]))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_f4a_r1_a_control_leg_with_the_default_split_under_partition_off_is_not_requested(self) -> None:
+        rec = self.record("off", "0", "0", cores="12", pointwise="6", logical="20")
+        for spec in self.CONTROL_SPECS:
+            with self.subTest(spec=spec):
+                v = self.verdict(spec, self.log(rec, workers="16"))
+                self.assertEqual((v["requested"], v["observed"], v["verdict"], v["blocks"]), (None, "off", "NOT_REQUESTED", False), v)
+
+    def test_f4a_r2_the_r22_bachelor_record_verbatim_is_not_requested(self) -> None:
+        start = ("[2026-12-12T02:23:37.478Z] [INFO] [0x9320] playback_smoke.start session=1 position=0 cut_in=1 cut_out=937 scale_request=1 quality_mode=4"
+                 " worker_threads=16 start_serial=7 frame_telemetry=1 drop_frame=1 audio=1 scopes=0 zebras=0 file_loaded=1 env_force_threads=unset")
+        log = "\n".join([start, self.F4A_R22_LINE, "[2026-12-12T02:23:37.487Z] [INFO] [0x9320] playback_smoke.measured_session id=1",
+                         "[2026-12-12T02:24:12.510Z] [INFO] [0x9320] playback_smoke.summary session=1 reason=visual-capture presented_frames=544"]) + "\n"
+        for spec in self.CONTROL_SPECS:
+            with self.subTest(spec=spec):
+                v = self.verdict(spec, log)
+                self.assertEqual((v["requested"], v["observed"], v["verdict"], v["blocks"]), (None, "off", "NOT_REQUESTED", False), v)
+
+    def test_f4a_r3_every_default_split_for_its_logical_cpus_and_cap_is_accepted(self) -> None:
+        for logical, cap, cores, pointwise in (("16", "16", "9", "5"), ("12", "12", "7", "3"), ("32", "16", "16", "14"), ("8", "8", "4", "2")):
+            with self.subTest(logical=logical, cap=cap):
+                v = self.verdict({}, self.log(self.record("off", "0", "0", cores=cores, pointwise=pointwise, logical=logical), workers=cap))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_f4a_r4_the_helper_is_the_cpp_default_split_table(self) -> None:
+        cpp = (ROOT / "tests" / "console" / "test_worker_thread_count.cpp").read_text(encoding="utf-8")
+        block = re.search(r"\} table\[\] = \{(?P<rows>.*?)\n\s*\};", cpp, re.S)
+        self.assertIsNotNone(block, "the auto partition table moved in test_worker_thread_count.cpp")
+        rows = [tuple(int(x) for x in m) for m in re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", block.group("rows"))]
+        self.assertEqual(len(rows), 8, rows)
+        got = self.default_split([(r[0], r[1]) for r in rows])
+        self.assertEqual([tuple(g) for g in got], [(r[2], r[3]) for r in rows])
+        header = (ROOT / "src" / "batch" / "WorkerThreadCount.h").read_text(encoding="utf-8")
+        for pinned in ("const int reserve = (cpus >= 8) ? 2 : 1;", "recon = qBound(1, (budget * 2 + 1) / 3, cap);", "prep = qBound(1, budget - recon, cap);"):
+            with self.subTest(pinned=pinned):
+                self.assertIn(pinned, header)
+
+    def test_f4a_guards_anything_but_the_default_split_or_equal_counts_still_blocks(self) -> None:
+        def off(cores: str = "12", pointwise: str = "6", logical: str = "20", recon: str = "0", prep: str = "0") -> str:
+            return self.record("off", recon, prep, cores=cores, pointwise=pointwise, logical=logical)
+        cases = (("off 16/12", self.log(off("16", "12"), workers="16")),
+                 ("off 6/12 swapped", self.log(off("6", "12"), workers="16")),
+                 ("off 12/6 at logical 16 (default 9/5)", self.log(off(logical="16"), workers="16")),
+                 ("off 12/6 with no start line", self.log(off(), no_start=True)),
+                 ("off 12/6 with worker_threads=x", self.log(off(), workers="x")),
+                 ("off 12/6 with worker_threads twice", self.log(off(), start=self.START + " worker_threads=16")),
+                 ("off 12/6 with worker_threads=0", self.log(off(), workers="0")),
+                 ("off 12/6 with worker_threads=+16", self.log(off(), workers="+16")),
+                 ("off 12/6 with the cap only on another session's start line", self.log(off(), start=self.START.replace("session=3", "session=2"))),
+                 ("off with effective teams 12/6", self.log(off(recon="12", prep="6"), workers="16")))
+        for name, log in cases:
+            with self.subTest(case=name):
+                v = self.verdict({}, log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the default split never honours a knob request: a 12+6 leg that gets partition=off blocks (before the fix as unreadable, after as not engaged)
+        v = self.verdict(self.ON, self.log(off(), workers="16"))
+        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+    def test_f4a_r5_a_knob_leg_given_the_default_split_is_route_not_engaged_on_partition_off(self) -> None:
+        # once the default split reads as a clean off record, a leg that ASKED for 12+6 and got it is refused by name (partition=off), never HONOURED
+        v = self.verdict(self.ON, self.log(self.record("off", "0", "0", cores="12", pointwise="6"), workers="16"))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
+        self.assertIn("ROUTE_NOT_ENGAGED", v["reason"])
+        self.assertIn("partition=off", v["reason"])
 
 
 if __name__ == "__main__":
