@@ -3494,8 +3494,13 @@ static int amaze_plane_stage(struct raw_info raw_info,
             int actual_threads = 0;
             #pragma omp parallel num_threads(threads)
             {
+#ifdef _OPENMP
                 const int tid = omp_get_thread_num();
                 const int nthreads = omp_get_num_threads();
+#else
+                const int tid = 0;
+                const int nthreads = 1;
+#endif
                 if (tid == 0)
                     actual_threads = nthreads;
                 amaze_arguments[tid] = (amazeinfo_t) {
@@ -3519,7 +3524,7 @@ static int amaze_plane_stage(struct raw_info raw_info,
             created_demosaic_threads = actual_threads;
             threads = actual_threads;
         }
-        g_dualiso_full20bit_timing.interp_amaze_demosaic_create_ms +=
+        g_dualiso_full20bit_timing.interp_amaze_demosaic_join_ms +=
             dualiso_debug_elapsed_ms(amaze_stage_start);
     }
     else

@@ -27,6 +27,7 @@
 #include "../../src/mlv/llrawproc/dualiso.h"
 extern "C" {
 #include "../../src/debayer/debayer.h"
+#include "../../src/debayer/wb_conversion.h"
 }
 
 #include <algorithm>
@@ -524,5 +525,87 @@ TEST(DualIsoAmazePartition, RealFrameEvidenceOptIn)
             const qint64 bytes = static_cast<qint64>(out.size() * sizeof(uint16_t));
             ASSERT_EQ(bytes, f.write(reinterpret_cast<const char *>(out.data()), bytes));
         }
+    }
+}
+
+TEST(DualIsoPipeline, CpuScale1AmazeAndWbProductionParityAndFailure)
+{
+    auto makeBayer = [](int w, int h) {
+        std::vector<float> buf(static_cast<size_t>(w) * static_cast<size_t>(h));
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                buf[static_cast<size_t>(y) * w + x] = static_cast<float>(900 + ((x * 37 + y * 53) & 0x3FF));
+        return buf;
+    };
+
+    // 1. Alternating dimensions + constrained OpenMP team byte-exact parity in debayerAmaze
+    const int dims[][2] = { {128, 96}, {192, 128}, {128, 96} };
+    for (const auto & d : dims)
+    {
+        const int w = d[0], h = d[1];
+        std::vector<float> bayer4 = makeBayer(w, h);
+        std::vector<float> bayer2of4 = bayer4;
+        std::vector<uint16_t> out4(static_cast<size_t>(w) * h * 3, 0);
+        std::vector<uint16_t> out2of4(static_cast<size_t>(w) * h * 3, 0);
+
+        {
+            AmazePartitionOmpScope s4(4);
+            ASSERT_EQ(1, debayerAmaze(out4.data(), bayer4.data(), w, h, 4, 800));
+        }
+        {
+            AmazePartitionOmpScope s2(2);
+            ASSERT_EQ(1, debayerAmaze(out2of4.data(), bayer2of4.data(), w, h, 4, 800));
+        }
+        ASSERT_EQ(0u, amaze_partition_count_differing(out4, out2of4));
+    }
+
+    // 2. OpenMP worker failure path in debayerAmaze leaves output untouched and recovers
+    {
+        const int w = 128, h = 96;
+        std::vector<float> bayer = makeBayer(w, h);
+        std::vector<uint16_t> sentinel(static_cast<size_t>(w) * h * 3, 0xA55Au);
+        std::vector<uint16_t> out = sentinel;
+        AmazePartitionOmpScope s4(4);
+        amazeDemosaicSetAllocationFailureForTesting(1);
+        const int ok = debayerAmaze(out.data(), bayer.data(), w, h, 4, 800);
+        amazeDemosaicSetAllocationFailureForTesting(0);
+        ASSERT_EQ(0, ok);
+        ASSERT_EQ(0u, amaze_partition_count_differing(sentinel, out));
+
+        std::vector<uint16_t> recovered(static_cast<size_t>(w) * h * 3, 0);
+        ASSERT_EQ(1, debayerAmaze(recovered.data(), bayer.data(), w, h, 4, 800));
+    }
+
+    // 3. wb_convert + wb_undo OpenMP team parity
+    {
+        const int w = 128, h = 96;
+        std::vector<float> f1 = makeBayer(w, h);
+        std::vector<float> f4 = f1;
+        wb_convert_info_t wb1{ 1.85f, 1.0f, 1.42f };
+        wb_convert_info_t wb4 = wb1;
+        {
+            AmazePartitionOmpScope s1(1);
+            wb_convert(&wb1, f1.data(), w, h, 800);
+        }
+        {
+            AmazePartitionOmpScope s4(4);
+            wb_convert(&wb4, f4.data(), w, h, 800);
+        }
+        ASSERT_EQ(0, std::memcmp(f1.data(), f4.data(), f1.size() * sizeof(float)));
+
+        std::vector<uint16_t> u1(static_cast<size_t>(w) * h * 3);
+        std::vector<uint16_t> u4(static_cast<size_t>(w) * h * 3);
+        for (size_t i = 0; i < u1.size(); ++i) {
+            u1[i] = u4[i] = static_cast<uint16_t>(1000 + (i % 50000));
+        }
+        {
+            AmazePartitionOmpScope s1(1);
+            wb_undo(&wb1, u1.data(), w, h, 800);
+        }
+        {
+            AmazePartitionOmpScope s4(4);
+            wb_undo(&wb4, u4.data(), w, h, 800);
+        }
+        ASSERT_EQ(0u, amaze_partition_count_differing(u1, u4));
     }
 }
