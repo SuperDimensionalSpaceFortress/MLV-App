@@ -2711,7 +2711,8 @@ function Get-DvDefaultPlaybackTeamPartition {
     #>
     param([Parameter(Mandatory)][long]$LogicalCpus, [Parameter(Mandatory)][long]$PlaybackCap)
     # C++ integer division of non-negative operands, never PowerShell's rounding [long] cast of a fraction
-    $div = { param([long]$a, [long]$b) [long][math]::Floor([decimal]$a / [decimal]$b) }
+    # r3 pass 5 (advisory A7 on 4421f5d8): the dividend is DECIMAL, so budget * 2 + 1 never overflows Int64 for any [long] input
+    $div = { param([decimal]$a, [decimal]$b) [long][math]::Floor($a / $b) }
     $bound = { param([long]$lo, [long]$v, [long]$hi) [long][math]::Max($lo, [math]::Min($v, $hi)) }
     $cap = [long][math]::Max(1L, $PlaybackCap)
     $cpus = $(if ($LogicalCpus -gt 0) { $LogicalCpus } else { $cap })
@@ -2720,7 +2721,7 @@ function Get-DvDefaultPlaybackTeamPartition {
     if ($cpus -ge 4) {
         $reserve = $(if ($cpus -ge 8) { 2L } else { 1L })
         $budget = [long][math]::Max(2L, $cpus - $reserve)
-        $recon = & $bound 1 (& $div ($budget * 2 + 1) 3) $cap
+        $recon = & $bound 1 (& $div ([decimal]$budget * 2 + 1) 3) $cap
         $prep = & $bound 1 ($budget - $recon) $cap
     }
     elseif ($cpus -ge 2) {
@@ -2784,6 +2785,7 @@ function Get-DvTeamPartitionEvidence {
             # r2 (adversary r1b A1, A2): the cap comes from the session's ONE start record body (Get-DvSmokeSessionLineRead reads from the marker on and
             # refuses a second record or a repeated session key as unreadable), so an ambiguous or prefix-supplied cap is no cap.
             $playbackCap = $null
+            $maxThreads = $null
             $startRead = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'start'
             if ($startRead.found -and -not $startRead.unreadable -and $startRead.count -eq 1 -and @($startRead.duplicates) -notcontains 'worker_threads' -and
                 $startRead.fields.ContainsKey('worker_threads')) {
@@ -2803,6 +2805,19 @@ function Get-DvTeamPartitionEvidence {
                     elseif ($startRead.fields.ContainsKey($k) -and -not (Test-DvOrdinalIn -Value ([string]$startRead.fields[$k]) -Set @('unset', '0'))) { $noOverride = $false }
                 }
                 if ($noOverride -and $rawCap -cmatch '\A[1-9][0-9]{0,8}\z' -and $null -ne $capValue -and $capValue -ge 1) { $playbackCap = [long]$capValue }
+                # r3 pass 5 (adversary A3 on 4421f5d8, its input worker_threads=20 with every variable unset beside logical_cpus=32 and a 20/10 off record):
+                # the claimed cap must be the one the product derives, never trusted as written. With no override, mlvappEffectivePlaybackWorkerThreadCount
+                # (WorkerThreadCount.h:38-85) is min(logical CPUs, MLVAPP_PLAYBACK_MAX_THREADS when it is a positive integer, else 16). The variable's field
+                # reads as exactly "unset" / "0" (the default 16) or a canonical whole number; anything else (duplicated, `0x14`, ` 20`) is unreadable and
+                # leaves no default split (fail closed). $maxThreads is $null for the default, -1 for unreadable.
+                $maxThreads = $null
+                if (@($startRead.duplicates) -contains 'env_playback_max_threads') { $maxThreads = -1L }
+                elseif ($startRead.fields.ContainsKey('env_playback_max_threads')) {
+                    $rawMax = [string]$startRead.fields['env_playback_max_threads']
+                    if (Test-DvOrdinalIn -Value $rawMax -Set @('unset', '0')) { $maxThreads = $null }
+                    elseif ($rawMax -cmatch '\A[1-9][0-9]{0,8}\z') { $maxThreads = [long]$rawMax }
+                    else { $maxThreads = -1L }
+                }
             }
             foreach ($l in (Get-DvLogRecordBodies -LogText $LogText)) {
                 if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields)) { continue }
@@ -2821,7 +2836,9 @@ function Get-DvTeamPartitionEvidence {
                     $cap = $(if ($rec.levels -eq 0) { [decimal]1 } else { $rec.limit })
                     # r2 (adversary r1b A3): the default split is the product's NO-KNOB split; under override=1 (OMP_NUM_THREADS) both counts are the
                     # playback cap, so an unequal override=1 off record contradicts itself and only the equal-counts shape can apply
-                    $defaultSplit = $(if ($null -ne $playbackCap -and $rec.override -eq 0) { Get-DvDefaultPlaybackTeamPartition -LogicalCpus $rec.logical -PlaybackCap $playbackCap } else { $null })
+                    # r3 pass 5 (A3): and only when the start record's cap is the product's own for this record's logical_cpus
+                    $productCap = $(if ($null -eq $maxThreads) { [math]::Min($rec.logical, 16L) } elseif ($maxThreads -gt 0) { [math]::Min($rec.logical, $maxThreads) } else { $null })
+                    $defaultSplit = $(if ($null -ne $playbackCap -and $null -ne $productCap -and $playbackCap -eq $productCap -and $rec.override -eq 0) { Get-DvDefaultPlaybackTeamPartition -LogicalCpus $rec.logical -PlaybackCap $playbackCap } else { $null })
                     $consistent = $(if ($rec.part -ceq 'off') {
                                         $rec.recon -eq 0 -and $rec.prep -eq 0 -and ($rec.cores -eq $rec.pointwise -or
                                             ($null -ne $defaultSplit -and $rec.cores -eq $defaultSplit.recon -and $rec.pointwise -eq $defaultSplit.prep))
@@ -3248,12 +3265,16 @@ function Get-DvSmokeSessionLineRead {
                 # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a); r2 pass 4 A4 on 8bfb581e, its input ` probe=x<TAB>env_omp_num_threads=4`):
                 # a record of the marker holds only U+0020 as whitespace and no control or format character, or it is UNREADABLE. Such a character
                 # hides which tokens (and which session) the record names, so the record competes whatever it seems to declare (fail closed).
-                $badCharacter = $script:DvForbiddenRecordChar.IsMatch($plain)
+                # r3 pass 5 (adversary A2 on 4421f5d8, its input U+E0001): a supplementary-plane format character counts too (Test-DvRecordHasForbiddenCharacter)
+                $badCharacter = Test-DvRecordHasForbiddenCharacter -Text $plain
                 # r3 (hub ruling (b); r2 pass 4 A1, A2 on 8bfb581e): declarations are TOKENS (Get-DvSessionDeclarations): `session="3"` names 3 (A1),
                 # an env value `x=session=3` is no declaration (A2). A declaration whose value is no integer may name any session, so it competes.
                 $decls = @(Get-DvSessionDeclarations -Body $plain)
                 $names = $badCharacter
                 foreach ($d in $decls) { $dk = & $sessionKeyOf $d; if ($null -eq $dk -or $dk -ceq $want) { $names = $true } }
+                # r3 pass 5 (adversary A4 on 4421f5d8, its input `playback_smoke.start session=4 worker_threads=8 (session=3 env_omp_num_threads=4`): a
+                # record cut to the LOCATION_UNREADABLE sentinel may have named any session in the text it lost, so it competes (fail closed)
+                if ($plain.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $names = $true }
                 if (-not $names) { continue }
                 $count++
                 $found = $body
@@ -3280,8 +3301,10 @@ function Get-DvSmokeSessionLineRead {
         # r24 (r24 adversary pass 2 A1 sibling): a record that lost its tail to the LOCATION_UNREADABLE sentinel may have named any key there, so it is
         # UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as clean
         # (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too
-        # F4A r2 pass 2 (advisory A3): a repeated or quote-masked session key is read BEFORE the cut rule below adds every key, so a cut record is not ambiguous
-        if ($count -gt 1 -or $duplicates.Contains('session')) { $ambiguous = $true }
+        # F4A r2 pass 2 (advisory A3): ambiguity is read BEFORE the cut rule below adds every key, so a cut record is not ambiguous.
+        # r3 pass 5 (adversary A1 on 4421f5d8, its input `env_playback_scope_interval_ms='session=3'`): a quote-masked `session` is an env VALUE, not a
+        # second declaration (hub ruling (b)); a repeated declaration, quoted or not, is already counted by Get-DvSessionDeclarations above
+        if ($count -gt 1) { $ambiguous = $true }
         # F4A r2 pass 2 (advisory A7, pre-existing): get_Keys(), never .Keys -- a `keys=` data key shadows Hashtable.Keys and dropped every other field
         if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $unreadableRecord = $true; foreach ($k in @($seen.get_Keys())) { [void]$duplicates.Add($k) } }
         # F4A r2 (A1): more than one record for the session, a record that is not exactly `<marker> session=<n>` with one declaration, or a repeated (or
@@ -3299,6 +3322,27 @@ function Get-DvSmokeSessionLineRead {
 # character. The app maps every space and C0 control in a value (log_line_field::fieldValue), so one of them in a record means the tokens cannot be trusted.
 $script:DvForbiddenRecordChar = [regex]::new('[\s\p{Cc}\p{Cf}-[\x20]]', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
+function Test-DvRecordHasForbiddenCharacter {
+    <#
+    .SYNOPSIS
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a); pass 5 A2 on 4421f5d8): true when a record body holds a character $script:DvForbiddenRecordChar
+    names, judged per Unicode SCALAR: .NET regex classes see UTF-16 code units, so a supplementary-plane format character (U+E0001, U+1D173) is two
+    surrogates no class names. Each surrogate pair is decoded and its category checked; an unpaired surrogate is forbidden too. Linear.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ($script:DvForbiddenRecordChar.IsMatch($Text)) { return $true }
+    $bad = @([Globalization.UnicodeCategory]::Format, [Globalization.UnicodeCategory]::Control, [Globalization.UnicodeCategory]::SpaceSeparator,
+             [Globalization.UnicodeCategory]::LineSeparator, [Globalization.UnicodeCategory]::ParagraphSeparator)
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        if (-not [char]::IsSurrogate($Text[$i])) { continue }
+        if (-not ([char]::IsHighSurrogate($Text[$i]) -and $i + 1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$i + 1]))) { return $true }
+        if ($bad -contains [Globalization.CharUnicodeInfo]::GetUnicodeCategory([char]::ConvertToUtf32($Text[$i], $Text[$i + 1]))) { return $true }
+        $i++
+    }
+    $false
+}
+
 function Get-DvSessionDeclarations {
     <#
     .SYNOPSIS
@@ -3312,11 +3356,16 @@ function Get-DvSessionDeclarations {
     param([AllowNull()][AllowEmptyString()][string]$Body)
     # the values are emitted one by one (a caller collects them with @(...)); no declaration emits nothing
     if ([string]::IsNullOrEmpty($Body)) { return }
+    # r3 pass 5 (adversary A4 on 4421f5d8, its input `playback_smoke.start:session=3`): the key is the trailing run of ASCII name characters before the
+    # token's FIRST `=`, so a key bounded on the left by punctuation (`start:session=3`, `(session=3`, `/session=3`) still declares; `x=session=3` does not
+    # (its key is `x`) and neither does `xsession=3`
+    $keyRx = [regex]::new('(?-i:[A-Za-z0-9_]+)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
     foreach ($token in $Body.Split([char]' ')) {
         $t = $token.Replace('"', '').Replace("'", '')
-        if ($t.IndexOf([char]'=') -ne 7) { continue }
-        $key = $t.Substring(0, 7)
-        if ($key -cmatch '\A[A-Za-z]{7}\z' -and [string]::Equals($key, 'session', [StringComparison]::OrdinalIgnoreCase)) { [string]$t.Substring(8) }
+        $eq = $t.IndexOf([char]'=')
+        if ($eq -lt 1) { continue }
+        $key = $keyRx.Match($t.Substring(0, $eq)).Value
+        if ([string]::Equals($key, 'session', [StringComparison]::OrdinalIgnoreCase)) { [string]$t.Substring($eq + 1) }
     }
 }
 
