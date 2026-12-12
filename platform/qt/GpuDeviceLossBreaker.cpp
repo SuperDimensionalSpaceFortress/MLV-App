@@ -157,9 +157,6 @@ bool clearSafeStartIfIdentityChanged(QSettings & settings)
 /* GUI thread, queued by onFault once per session. */
 void handleSessionLoss()
 {
-    // PLAYBACK-BACKEND-R5-A1-CARRY-1 r2 (adversary d6aac082:A2): the first clock reading is the handler's first act, ahead of
-    // the GL identity read and the profile key, so no work of the handler's own can push the fault out of its window.
-    const long long beforeStore = currentUtcMs();
     const std::string codeName = core::cudaNameForCode(g_sessionLossCode.load());
     // Blank for a startup-probe loss (no GL surface yet): stored as it is, read back as UNKNOWN (core::checkIdentity).
     // r20 (adversary a3ad0e1d:A8): a loss that came before the application existed is recorded as it was then (no GL surface,
@@ -167,6 +164,10 @@ void handleSessionLoss()
     const bool beforeApplication = g_sessionLossBeforeApplication.load();
     const GpuFieldTelemetry::GlIdentity id = beforeApplication ? GpuFieldTelemetry::GlIdentity() : currentGlIdentity();
     const ClipProfile clip = beforeApplication ? ClipProfile() : g_clip;
+    // PLAYBACK-BACKEND-R5-A1-CARRY-1 r3 (adversary 27c55f81:A1, d6aac082:A2): the first clock reading is taken where the base
+    // took it, after the GL identity read and the clip snapshot and before the profile key. Taken earlier, a clock step back
+    // during the GL read kept a fault time later than the clock, and the next launch dropped that stored loss as from the future.
+    const long long beforeStore = currentUtcMs();
     core::Loss loss;
     loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
                                 clip.bitsPerPixel, clip.compressed);

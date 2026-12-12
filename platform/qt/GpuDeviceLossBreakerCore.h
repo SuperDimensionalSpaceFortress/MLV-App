@@ -21,7 +21,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace GpuDeviceLossBreakerCore
@@ -189,9 +188,10 @@ constexpr long long lossTimeFor(long long faultUtcMs, long long clockMs)
  * hand-edited store) is dropped, never clamped or kept-but-uncounted: kept, it would count once real time passed it.
  * Then appends `loss`. Counts the entries on the loss's profile within kWindowMs of it on either side: an entry up to the
  * present but more than kWindowMs after a loss handled late (adversary 37b4ee7a:A5) is no repeat of it, yet it is a real loss
- * and stays for the next one (adversary 4ba63ef8:A2). The count comes before the kMaxRecent cap, and the cap keeps the newest
- * entries by time, the new loss always (r2, adversary 30ef1b44:A1 = 99c885e3:A3): a cap by stored position could evict an
- * in-window repeat of this very loss, or the newest entry when an older one was stored after it. */
+ * and stays for the next one (adversary 4ba63ef8:A2). The count comes before the kMaxRecent cap (r2, adversary 30ef1b44:A1 =
+ * 99c885e3:A3: counted after it, an in-window repeat the cap evicted was missed). The cap is the base's, by stored position: the
+ * first stored entries go and the new loss, appended last, always stays (r3, adversary 27c55f81:A2: a cap by time could evict a
+ * real loss a later repeat would count, where the base kept it). */
 inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
 {
     const long long present = nowMs > loss.utcMs ? nowMs : loss.utcMs;
@@ -203,22 +203,7 @@ inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, lo
     for (const Loss & e : kept)
         if (e.key == loss.key && (e.utcMs <= loss.utcMs || withinWindowAfter(e.utcMs, loss.utcMs))) ++r.sameProfileInWindow;
     r.setSafeStart = r.sameProfileInWindow >= kThreshold;
-    if (kept.size() > kMaxRecent)
-    {
-        // Drop the oldest stored entries by time (the earlier position first on a tie); keep the rest in their stored order.
-        const std::size_t stored = kept.size() - 1;
-        std::vector<std::size_t> byTime(stored);
-        for (std::size_t i = 0; i < stored; ++i) byTime[i] = i;
-        std::stable_sort(byTime.begin(), byTime.end(),
-                         [&kept](std::size_t a, std::size_t b) { return kept[a].utcMs < kept[b].utcMs; });
-        std::vector<bool> drop(kept.size(), false);
-        for (std::size_t i = 0; i < kept.size() - kMaxRecent; ++i) drop[byTime[i]] = true;
-        std::vector<Loss> capped;
-        capped.reserve(kMaxRecent);
-        for (std::size_t i = 0; i < kept.size(); ++i)
-            if (!drop[i]) capped.push_back(std::move(kept[i]));
-        kept.swap(capped);
-    }
+    if (kept.size() > kMaxRecent) kept.erase(kept.begin(), kept.end() - static_cast<std::ptrdiff_t>(kMaxRecent));
     recent.swap(kept);
     return r;
 }
