@@ -1104,6 +1104,7 @@ private:
     // m_clipLoadGeneration is bumped by every load started. The raw-levels recording of the last adopted load is one-shot
     // and tagged with the object it was read from and the clip-open generation that installed it.
     std::unique_ptr<clipload::ClipLoader> m_clipLoader;
+    std::vector<QEvent *> m_clipLoadHeldEvents;   // r1 (A1): FileOpen events held during a load, posted after it
     unsigned long long m_clipLoadGeneration = 0;
     std::shared_ptr<const clipload::Prefetch> m_clipLoadPrefetch;
     const void *m_clipLoadPrefetchObject = nullptr;

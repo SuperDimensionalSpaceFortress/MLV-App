@@ -23,8 +23,11 @@ constexpr int kClipReopenAbortRetryDelayMs = 500;
 
 inline bool clipOpenAbortedForPrep( int openResult )
 {
+    // r1 (adversary 0debdc36 A2): a stalled open is refused before any side effect too, so every caller takes the refusal
+    // path (an import removes its row without the corrupt-file delete dialog, a session keeps the clip off the active row);
+    // only export distinguishes it (reported, never retried: exportOpenFailureAction).
     return openResult == kClipOpenAbortedPrepBusy || openResult == kClipOpenAbortedPrepBusyAfterFree
-        || openResult == kClipOpenAbortedLoadInFlight;
+        || openResult == kClipOpenAbortedLoadInFlight || openResult == kClipOpenAbortedStalled;
 }
 
 inline bool clipOpenAbortKeptRetainedClip( int openResult )

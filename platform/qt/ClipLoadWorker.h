@@ -19,7 +19,9 @@
 #define CLIPLOADWORKER_H
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QEventLoop>
 #include <QMetaObject>
 #include <QObject>
@@ -69,8 +71,28 @@ struct Prefetch
     std::vector<QString> keys;
     std::map<uint32_t, std::vector<uint16_t>> frames;
     std::vector<uint32_t> unreadable;
+    std::map<uint32_t, double> readMs;   // r1 (A7): what each read cost on the worker, charged again on replay
+    QString fingerprint;                 // r1 (A8): statFingerprint after the recording
     size_t frameElems = 0;
 };
+
+// r1 (adversary 0debdc36 A8): the size and modification time of the clip file and every chunk (the metadata half of
+// rawlevels::clipKey, without its payload reads). A recording whose files changed since it was made is not replayed.
+inline QString statFingerprint( mlvObject_t *mlvObject )
+{
+    if( !mlvObject || !mlvObject->path ) return QString();
+    const QString base = QString::fromLocal8Bit( mlvObject->path );
+    auto one = []( const QString &file ) -> QString
+    {
+        const QFileInfo info( file );
+        return info.exists() ? QStringLiteral( "%1:%2" ).arg( info.size() ).arg( info.lastModified().toMSecsSinceEpoch() )
+                             : QStringLiteral( "-" );
+    };
+    QString print = one( base );
+    for( int i = 1; i < mlvObject->filenum && base.size() >= 2; ++i )
+        print += QLatin1Char( '|' ) + one( base.left( base.size() - 2 ) + QStringLiteral( "%1" ).arg( i - 1, 2, 10, QLatin1Char( '0' ) ) );
+    return print;
+}
 
 // Runs ON THE WORKER, against its private object: the sanitizer and the resolver setSliders runs, on a copy of the receipt,
 // recording what they read. The copy is discarded; only the recording is published.
@@ -85,7 +107,10 @@ inline std::shared_ptr<Prefetch> prefetchRawLevels( ReceiptSettings receipt, con
     Prefetch *p = prefetch.get();
     const rawlevels::FrameReader recording = [p, elems, &live]( uint32_t frame, uint16_t *buf ) -> bool
     {
+        QElapsedTimer cost;
+        cost.start();
         const bool ok = live ? live( frame, buf ) : false;
+        p->readMs[frame] = static_cast<double>( cost.nsecsElapsed() ) / 1.0e6;
         if( !ok ) p->unreadable.push_back( frame );
         else if( buf && elems ) p->frames[frame].assign( buf, buf + elems );
         return ok;
@@ -107,6 +132,7 @@ inline std::shared_ptr<Prefetch> prefetchRawLevels( ReceiptSettings receipt, con
     }
     receiptSanitizeClipLocalDualIsoState( &receipt, mlvObject );
     rawlevels::resolveReceiptRawLevels( &receipt, mlvObject, policy, recording, rawlevels::Clock(), keys );
+    prefetch->fingerprint = statFingerprint( mlvObject );
     return prefetch;
 }
 
@@ -122,6 +148,14 @@ public:
     {
         if( m_data && expectedElems && m_data->frameElems != expectedElems ) m_data.reset();
         if( !m_data ) m_missed = true;
+        m_clock.start();
+    }
+
+    // r1 (adversary 0debdc36 A7): the resolver's clock for a replayed resolve. A replayed frame costs what its read cost on
+    // the worker, so the 2000 ms measurement budget judges the same reads it judged there (an overrun abstains again).
+    rawlevels::Clock clock()
+    {
+        return [this]() -> double { return static_cast<double>( m_clock.nsecsElapsed() ) / 1.0e6 + m_chargedMs; };
     }
 
     rawlevels::FrameReader reader()
@@ -130,6 +164,8 @@ public:
         {
             if( !m_missed && buf )
             {
+                const auto cost = m_data->readMs.find( frame );
+                if( cost != m_data->readMs.end() ) m_chargedMs += cost->second;
                 const auto hit = m_data->frames.find( frame );
                 if( hit != m_data->frames.end() )
                 {
@@ -171,6 +207,8 @@ private:
     rawlevels::FrameReader m_live;
     std::function<QString()> m_liveKey;
     bool m_missed = false;
+    QElapsedTimer m_clock;
+    double m_chargedMs = 0.0;
     size_t m_keyIndex = 0;
     int m_replayed = 0;
     int m_liveReads = 0;
@@ -289,40 +327,51 @@ public:
         }
         detachOrKeep( worker );
 
+        // r1 (adversary 0debdc36 A3): the deadline LATCHES. The abandon happens in the timer's own handler, at the deadline,
+        // also while a nested modal loop (a dialog an event or timer opened inside this wait) keeps exec() from returning;
+        // a worker that publishes after it loses the exchange and frees its own result.
+        const auto abandonNow = [&shared, &abandoned, &job]()
+        {
+            if( shared->state.load( std::memory_order_acquire ) != kRunning ) return;
+            // registered BEFORE the exchange, so a worker that sees Abandoned always finds its entry to remove
+            abandoned->add( job.path );
+            int expected = kRunning;
+            if( !shared->state.compare_exchange_strong( expected, kAbandoned, std::memory_order_acq_rel ) )
+                abandoned->remove( job.path );   // published before the deadline: it is ours
+        };
+        bool deadlinePassed = false;
         {
             QEventLoop loop;
             shared->loop = &loop;
             QTimer deadline;
             deadline.setSingleShot( true );
             deadline.setTimerType( Qt::PreciseTimer );
-            QObject::connect( &deadline, &QTimer::timeout, &loop, &QEventLoop::quit );
+            QObject::connect( &deadline, &QTimer::timeout, &loop, [&deadlinePassed, &abandonNow, &loop]()
+            {
+                deadlinePassed = true;
+                abandonNow();
+                loop.quit();
+            } );
             QTimer slow;
             slow.setSingleShot( true );
             if( onSlow ) QObject::connect( &slow, &QTimer::timeout, &loop, [&onSlow]() { onSlow(); } );
             deadline.start( std::max( 0, deadlineMs ) );
             if( onSlow ) slow.start( std::max( 0, slowMs ) );
             // latch then quit: a result published before exec() is seen by this condition, one published during it posts a quit
-            while( shared->state.load( std::memory_order_acquire ) == kRunning && deadline.isActive() )
+            while( shared->state.load( std::memory_order_acquire ) == kRunning && !deadlinePassed )
                 loop.exec( QEventLoop::ExcludeUserInputEvents );
             shared->loop = nullptr;
             deadline.stop();
             slow.stop();
         }
+        if( shared->state.load( std::memory_order_acquire ) == kRunning ) abandonNow();   // the loop ended without a result
 
-        int state = shared->state.load( std::memory_order_acquire );
-        if( state == kRunning )
+        const int state = shared->state.load( std::memory_order_acquire );
+        if( state == kAbandoned )
         {
-            // registered BEFORE the exchange, so a worker that sees Abandoned always finds its entry to remove
-            abandoned->add( job.path );
-            int expected = kRunning;
-            if( shared->state.compare_exchange_strong( expected, kAbandoned, std::memory_order_acq_rel ) )
-            {
-                result.outcome = Outcome::Stalled;
-                result.elapsedMs = elapsed.elapsed();
-                return result;
-            }
-            abandoned->remove( job.path );
-            state = expected;   // published at the deadline: it is ours
+            result.outcome = Outcome::Stalled;
+            result.elapsedMs = elapsed.elapsed();
+            return result;
         }
         // state == kPublished, and only this thread moves it on
         shared->state.store( kClaimed, std::memory_order_release );
@@ -372,12 +421,18 @@ private:
         std::atomic<int> count{ 0 };
         std::mutex mutex;
         std::vector<QString> paths;
+        // r1 (adversary 0debdc36 A6): spellings of one file (separators, "." / ".." segments) compare equal; this is
+        // lexical only (no filesystem call on the GUI thread), so a symlink or an 8.3 alias is not unified.
+        static QString pathKey( const QString &path )
+        {
+            return QDir::cleanPath( QDir::fromNativeSeparators( path ) );
+        }
         static bool samePath( const QString &a, const QString &b )
         {
 #ifdef Q_OS_WIN
-            return a.compare( b, Qt::CaseInsensitive ) == 0;
+            return pathKey( a ).compare( pathKey( b ), Qt::CaseInsensitive ) == 0;
 #else
-            return a == b;
+            return pathKey( a ) == pathKey( b );
 #endif
         }
         void add( const QString &path )
@@ -418,6 +473,14 @@ private:
     {
         int err = 0;
         char msg[256] = { 0 };
+        // r1 (adversary 0debdc36 A5): a worker first scheduled after its waiter gave up never starts the loader, so a
+        // refused open writes no MAPP index. (An open already inside the native loader cannot be interrupted without
+        // touching video_mlv.c; successor GUI-CLIP-LOAD-CANCEL-1.)
+        if( shared->state.load( std::memory_order_acquire ) != kRunning )
+        {
+            abandoned->remove( job.path );
+            return;
+        }
         mlvObject_t *obj = opener ? opener( job.path, job.openMode, &err, msg ) : nullptr;
         msg[sizeof( msg ) - 1] = 0;
         std::shared_ptr<const Prefetch> prefetch;

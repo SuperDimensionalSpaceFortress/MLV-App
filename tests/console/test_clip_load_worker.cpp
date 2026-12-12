@@ -8,8 +8,14 @@
 #include "../../src/batch/RawLevelsValidator.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QThread>
+#include <QTimer>
+
+#include <cstdio>
 
 #include <atomic>
 #include <chrono>
@@ -499,6 +505,126 @@ TEST(ClipLoadWorker, W10_SameFileIsRefusedWhileItsAbandonedOpenRuns)
     ASSERT_EQ( 1, freed.count( &stuck.video ) );
     const clipload::Result again = loader.load( job( 5 ), 5000 );
     ASSERT_TRUE( again.outcome == clipload::Outcome::Adopted && again.object == &stuck.video );
+}
+
+// r1 (adversary 0debdc36 A3): a nested modal loop inside the wait (a save prompt an event opened) keeps exec() from
+// returning past the deadline. The deadline still latches: the job is abandoned AT the deadline, a worker that publishes
+// later loses and frees its own object, and the waiter reports Stalled when the nested loop unwinds.
+TEST(ClipLoadWorker, W11_DeadlineLatchesUnderANestedModalLoop)
+{
+    Clip clip( 2048, 16200 );
+    FreeLog freed;
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 400 ) );   // publishes after the 200 ms deadline
+            return &clip.video;
+        },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    QTimer::singleShot( 20, []()
+    {
+        QEventLoop modal;   // stands in for a dialog's exec(): it outlives the deadline and the late publish
+        QTimer::singleShot( 700, &modal, &QEventLoop::quit );
+        modal.exec();
+    } );
+    const clipload::Result res = loader.load( job( 1 ), 200 );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( res.object == nullptr );
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) );
+    ASSERT_EQ( 1, freed.count( &clip.video ) );
+    ASSERT_TRUE( freed.threads.at( 0 ) != std::this_thread::get_id() );
+}
+
+// r1 (adversary 0debdc36 A6): another spelling of a file whose abandoned open still runs is refused too.
+TEST(ClipLoadWorker, W12_DotSegmentSpellingOfAStuckFileIsRefused)
+{
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    Clip clip( 2048, 16200 );
+    std::atomic<int> opens{ 0 };
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; latch.wait(); return &clip.video; },
+        []( mlvObject_t * ) {} );
+    ASSERT_TRUE( loader.load( job( 1, QStringLiteral( "seam:dir/A" ) ), 50 ).outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( loader.load( job( 2, QStringLiteral( "seam:dir/./A" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( loader.load( job( 3, QStringLiteral( "seam:dir/x/../A" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
+#ifdef Q_OS_WIN
+    ASSERT_TRUE( loader.load( job( 4, QStringLiteral( "seam:dir\\A" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
+#endif
+    ASSERT_EQ( 1, opens.load() );
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+}
+
+// r1 (adversary 0debdc36 A7): the last sampled read ends past the 2000 ms budget. Today's synchronous resolve abstains
+// for the budget and keeps the queued Auto-fix; the replay charges each frame what its worker read cost, so it does too.
+TEST(ClipLoadWorker, W14_ReplayChargesTheWorkerReadTimeAgainstTheBudget)
+{
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    const auto slowLastRead = []( std::atomic<int> *calls ) -> rawlevels::FrameReader
+    {
+        return [calls]( uint32_t frame, uint16_t *buf ) -> bool
+        {
+            if( ++*calls == 5 ) std::this_thread::sleep_for( std::chrono::milliseconds( 2100 ) );
+            const std::vector<uint16_t> px = makeFrame( frame );
+            std::copy( px.begin(), px.end(), buf );
+            return true;
+        };
+    };
+    Clip syncClip( 2174, 16200 );
+    std::atomic<int> syncCalls{ 0 };
+    ReceiptSettings viaSync = queuedReceipt();
+    rawlevels::resolveReceiptRawLevels( &viaSync, &syncClip.video, policy, slowLastRead( &syncCalls ) );
+
+    Clip clip( 2174, 16200 );
+    std::atomic<int> workerCalls{ 0 };
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { return &clip.video; },
+        []( mlvObject_t * ) {},
+        [&]( mlvObject_t * ) { return slowLastRead( &workerCalls ); } );
+    clipload::Job j = job( 1 );
+    j.hasReceipt = true;
+    j.receipt = queuedReceipt();
+    j.policy = policy;
+    const clipload::Result res = loader.load( j, 10000 );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Adopted && res.prefetch != nullptr );
+
+    CountingReader liveReader;
+    ReceiptSettings viaReplay = queuedReceipt();
+    clipload::Replay replay( res.prefetch, liveReader.reader(), [&]() { return rawlevels::clipKey( &clip.video ); } );
+    rawlevels::resolveReceiptRawLevels( &viaReplay, &clip.video, policy, replay.reader(), replay.clock(), replay.keyProvider() );
+    std::printf( "[clip-load] W14 sync version=%d verdict=%s replay version=%d verdict=%s\n", viaSync.rawLevelsValidatorVersion(),
+                 qPrintable( viaSync.rawLevelsVerdict() ), viaReplay.rawLevelsValidatorVersion(), qPrintable( viaReplay.rawLevelsVerdict() ) );
+    ASSERT_TRUE( viaSync.rawLevelsValidatorVersion() != rawlevels::kValidatorVersion );   // the control did overrun
+    ASSERT_TRUE( sameFields( fieldsOf( viaSync ), fieldsOf( viaReplay ) ) );
+}
+
+// r1 (adversary 0debdc36 A8): the recording carries the clip files' size / mtime; a change after it is detectable before
+// the replay (MainWindow then resolves live).
+TEST(ClipLoadWorker, W15_StatFingerprintSeesAFileChangedAfterTheRecording)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString path = dir.filePath( QStringLiteral( "seam-payload.bin" ) );
+    {
+        QFile f( path );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 64, 'a' ) );
+    }
+    QByteArray pathBytes = path.toLocal8Bit();
+    Clip clip( 2048, 16200 );
+    clip.video.path = pathBytes.data();
+    clip.video.filenum = 1;
+    const QString before = clipload::statFingerprint( &clip.video );
+    ASSERT_FALSE( before.isEmpty() );
+    ASSERT_TRUE( before == clipload::statFingerprint( &clip.video ) );
+    {
+        QFile f( path );
+        ASSERT_TRUE( f.open( QIODevice::ReadWrite ) );
+        ASSERT_TRUE( f.setFileTime( QDateTime::currentDateTimeUtc().addSecs( 60 ), QFileDevice::FileModificationTime ) );
+    }
+    ASSERT_TRUE( before != clipload::statFingerprint( &clip.video ) );
+    clip.video.path = nullptr;
 }
 
 TEST(ClipLoadWorker, W9_DeadlineEnvOverride)

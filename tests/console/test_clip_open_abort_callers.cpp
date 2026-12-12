@@ -1274,15 +1274,21 @@ TEST(ClipOpenAbort, A1_StalledOpenKeepsRetainedClipNeverRetries)
     ASSERT_TRUE(kClipOpenAbortedStalled == 1002);
     ASSERT_TRUE(clipOpenAbortKeptRetainedClip(kClipOpenAbortedStalled));
     ASSERT_TRUE(clipOpenFailureKeptRetainedClip(kClipOpenAbortedStalled));
-    ASSERT_FALSE(clipOpenAbortedForPrep(kClipOpenAbortedStalled));
+    // r1 (adversary 0debdc36 A2): refused before any side effect, so every caller takes the refusal path (an import
+    // removes its row with no corrupt-file delete dialog); export alone reports it instead of retrying.
+    ASSERT_TRUE(clipOpenAbortedForPrep(kClipOpenAbortedStalled));
     const ShowFileOpenFailurePlan plan = showFileOpenFailurePlan(kClipOpenAbortedStalled, 1, 0, 1, 2, false);
     ASSERT_TRUE(plan.restoreOldActive);
     ASSERT_FALSE(plan.reopenOld);
     ASSERT_FALSE(plan.detachSliders);
     ASSERT_FALSE(plan.retryReopenLater);
+    // sliders an event pump detached already: the RESTORED old row is reopened later, never the stalled file
     const ShowFileOpenFailurePlan detached = showFileOpenFailurePlan(kClipOpenAbortedStalled, 1, 0, 1, 2, false, true, true);
     ASSERT_FALSE(detached.reopenOld);
-    ASSERT_FALSE(detached.retryReopenLater);
+    ASSERT_TRUE(detached.restoreOldActive);
+    ImportBatchOutcome import;
+    import.note(!clipOpenAbortedForPrep(kClipOpenAbortedStalled));
+    ASSERT_FALSE(import.showLastRow());   // a stalled import never shows (and so never reopens) the last row
     for (int retry = 0; retry <= kExportOpenAbortMaxRetries; ++retry)
         ASSERT_TRUE(exportOpenFailureAction(kClipOpenAbortedStalled, retry) == ExportOpenFailureAction::ReportAndSkipJob);
     SessionModel s = twoLoadedClipsShowingA();
@@ -1358,4 +1364,34 @@ TEST(ClipOpenAbortWiring, BothOpenPathsLoadOffTheGuiThreadAfterTheGuard)
     ASSERT_TRUE(source.contains(QStringLiteral("const int openResult = openMlv( m_exportQueue.first()->fileName(), m_exportQueue.first() );")));
     ASSERT_TRUE(source.contains(QStringLiteral(
         "const int reopenResult = openMlv( GET_RECEIPT( m_lastClipBeforeExport )->fileName(), GET_RECEIPT( m_lastClipBeforeExport ) );")));
+}
+
+// r1 (adversary 0debdc36 A1/A3/A4/A8): a FileOpen delivered inside a load's wait is held and posted after the load (an
+// Open Session there replaced the session the load was adopted into); the adoption also requires the same session; the
+// preview reads the opened format from the object, not from a second filesystem call; a stale recording is not replayed.
+TEST(ClipOpenAbortWiring, R1_WaitHoldsFileOpenAndAdoptsOnlyIntoTheSameSession)
+{
+    const QString source = mainWindowSource();
+    const QString event = bodyBetween(source, QStringLiteral("bool MainWindow::event(QEvent *event)"),
+                                      QStringLiteral("QFile(fileName).exists() && fileName.endsWith( \".masxml\""));
+    ASSERT_FALSE(event.isEmpty());
+    const int hold = event.indexOf(QStringLiteral("if( m_clipLoader && m_clipLoader->inFlight() )"));
+    const int import = event.indexOf(QStringLiteral("importNewMlv( fileName )"));
+    ASSERT_TRUE(hold >= 0);
+    ASSERT_TRUE(import > hold);
+    ASSERT_TRUE(event.mid(hold, import - hold).contains(QStringLiteral("m_clipLoadHeldEvents.push_back( heldOpen );")));
+    const QString helper = bodyBetween(source, QStringLiteral("int MainWindow::loadClipOffGuiThread("),
+                                       QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"));
+    const int wait = helper.indexOf(QStringLiteral("m_clipLoader->load( job, "));
+    const int repost = helper.indexOf(QStringLiteral("for( QEvent *held : m_clipLoadHeldEvents ) QCoreApplication::postEvent( this, held );"));
+    ASSERT_TRUE(wait >= 0 && repost > wait);
+    ASSERT_TRUE(helper.contains(QStringLiteral("&& sameSession();")));
+    const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
+                                        QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
+    ASSERT_FALSE(preview.contains(QStringLiteral("QFileInfo( fileName ).isDir()")));
+    ASSERT_TRUE(preview.contains(QStringLiteral("MLV_VIDEO_CLASS_FLAG_MCRAW")));
+    const QString resolve = bodyBetween(source, QStringLiteral("void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )"),
+                                        QStringLiteral("void MainWindow::markActiveRawLevelsSource( int source )"));
+    ASSERT_TRUE(resolve.contains(QStringLiteral("clipload::statFingerprint( m_pMlvObject ) != prefetch->fingerprint")));
+    ASSERT_TRUE(resolve.contains(QStringLiteral("replay.clock(), replay.keyProvider()")));
 }
