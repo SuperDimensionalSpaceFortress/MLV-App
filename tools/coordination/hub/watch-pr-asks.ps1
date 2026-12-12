@@ -154,7 +154,9 @@ $askLoaded = $false
 try {
     $tok = $null; $perr = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($ScanScript, [ref]$tok, [ref]$perr)
-    $fn = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'HasAskText' }, $true)
+    # exactly ONE definition: with two, the first (the one extracted) and the last (the one a normal run leaves in scope) could differ (pass 6 A12)
+    $fns = @($ast.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'HasAskText' }, $true))
+    $fn = if ($fns.Count -eq 1) { $fns[0] } else { $null }
     if ($fn -and @($perr).Count -eq 0 -and (Test-AskFunctionAst $fn)) {
         $askFnText = [string]$fn.Extent.Text
         . ([scriptblock]::Create($fn.Extent.Text))
@@ -342,7 +344,8 @@ function Resolve-Endpoint($Req, $First, [scriptblock]$ParseRows) {
     # a 304 is trusted only as the answer to the If-None-Match THIS pass sent, and never with a next-page link (the list goes on past page 1) (A8); an untrusted 304 is
     # reported by the caller as not-modified-without-cache (UNKNOWN), never answered from a cache. A 304 that carries a different entity tag is a contradiction (r6 H1).
     if ($First.kind -eq 'notmod') {
-        $echoOk = (-not $First.hasEtag) -or (Test-SameEtag ([string]$First.etag) ([string]$Req.etag))
+        # GitHub's 304 carries the entity tag (measured live, r6: a 200 sent W/"x", the 304 answered "x"), so a 304 WITHOUT one proves nothing either (pass 6 A4)
+        $echoOk = [bool]$First.hasEtag -and (Test-SameEtag ([string]$First.etag) ([string]$Req.etag))
         return @{ kind = 'notmod'; etag = $Req.etag; trusted = [bool]($Req.etag -and $echoOk -and -not (Test-NextLink $First.link)) }
     }
     $all = [Collections.Generic.List[object]]::new()
@@ -365,17 +368,24 @@ function Resolve-Endpoint($Req, $First, [scriptblock]$ParseRows) {
     if ($multi) {
         $sigs = @($all | ForEach-Object { Get-RowSig $_ })
         $again = [Collections.Generic.List[string]]::new()
+        $allAgain = [Collections.Generic.List[object]]::new()
+        $lastLink = ''
         for ($pg = 1; $pg -le $page; $pg++) {
             $rq2 = New-Req $Req.key $Req.endpoint $pg ''
             $ans2 = (Invoke-Reqs @($rq2))["$($Req.key)#$pg"]
             if ($ans2.kind -ne 'ok') { return @{ kind = 'fail'; err = "recheck-page-$pg-$($ans2.kind)-$($ans2.err)" } }
             $more2 = & $ParseRows $ans2.body
             if ($null -eq $more2) { return @{ kind = 'fail'; err = "recheck-page-$pg-unparsable"; unparsable = $true } }
-            foreach ($r in $more2) { $again.Add((Get-RowSig $r)) }
+            foreach ($r in $more2) { $again.Add((Get-RowSig $r)); $allAgain.Add($r) }
+            $lastLink = $ans2.link
         }
         $same = ($again.Count -ge $sigs.Count)
         for ($i = 0; $same -and $i -lt $sigs.Count; $i++) { if ($sigs[$i] -cne $again[$i]) { $same = $false } }
         if (-not $same) { return @{ kind = 'fail'; err = 'pages-changed-during-read (a comment was deleted or moved between page reads)' } }
+        # the list grew a page while it was read: the page budget is spent, so the read is incomplete (pass 6 A2)
+        if (Test-NextLink $lastLink) { return @{ kind = 'fail'; err = 'pages-grew-during-read (the recheck advertises another page)' } }
+        # the rows returned are the SECOND read's: it starts with every row of the first (checked above) and holds what was appended since
+        $all = $allAgain
     }
     # a FULL first page (100 rows = per_page) may be followed by a page that did not exist when it was read, and a new row there leaves page 1 unchanged: its tag is never kept, so the
     # next pass reads it unconditionally and sees the Link (pass 5 A5)
@@ -403,7 +413,12 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
         $last = $m.Index + $m.Length
     }
     [void]$sb.Append($Body, $last, $Body.Length - $last)
-    return $sb.ToString()
+    # a URL on ANY other host (not github.com / api.github.com, and not a look-alike such as github.com.example) names nothing on this PR either, and a comment link in it is a target
+    # that resolves nothing, never an id read out of its path (pass 6 A6)
+    $res = $sb.ToString()
+    $otherHost = '(?i)https?://(?!(?:www\.|api\.)?github\.com(?![\w.-]))[^\s<>()\[\]"'']*'
+    foreach ($m in [regex]::Matches($res, $otherHost)) { if ($m.Value -match '(?i)(issuecomment-|discussion_r|/comments/)\d') { $script:ForeignHit = $true } }
+    return [regex]::Replace($res, $otherHost, ' ')
 }
 # What the owner AUTHORED vs what the owner QUOTED (r6 B2): a line that starts with ">" (after whitespace) is quoted context, the same line test Get-LineHashes uses.
 # Ids, URLs and the marker are read from the authored lines only; a comment link inside a quote only marks the reply as targeted (qr), it never names an ask.
@@ -545,11 +560,17 @@ function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false) {
 # kind: answer (ACK: / DISTINGUISH: first, or the marker) beats ask (HasAskText, the scan's own test). A row of the wrong SHAPE is unparsable (the whole endpoint is UNKNOWN, never
 # "no asks") (A6): the id must be a JSON number, the times readable, user an object whose login is a string; for an owner row the body must be a string.
 function ConvertTo-OwnerRows($Rows, [long]$Pr) {
-    $byId = @{}; $sigById = @{}
+    $byId = @{}; $sigById = @{}; $loginById = @{}
     foreach ($c in $Rows) {
-        if (-not $c.PSObject.Properties['id'] -or $null -eq $c.id -or $c.id -is [string] -or $c.id -is [bool] -or ([string]$c.id) -notmatch '^\d{1,20}$') { return $null }
+        # the id is a JSON integer (not an array, a float or a string) and both stamps are JSON strings (pass 6 A9)
+        if (-not $c.PSObject.Properties['id'] -or ($c.id -isnot [int] -and $c.id -isnot [long]) -or ([string]$c.id) -notmatch '^\d{1,20}$') { return $null }
         $id = [string]$c.id
         if (-not $c.PSObject.Properties['user'] -or $c.user -isnot [pscustomobject] -or -not $c.user.PSObject.Properties['login'] -or $c.user.login -isnot [string]) { return $null }
+        if (($c.PSObject.Properties['created_at'] -and $c.created_at -isnot [string]) -or ($c.PSObject.Properties['updated_at'] -and $c.updated_at -isnot [string])) { return $null }
+        # two copies of one id under two logins are not one comment, whoever the owner is: the read is unreadable, not narrowed to the owner's copy (pass 6 A8)
+        $loginKey = $c.user.login.Trim().ToLowerInvariant()
+        if ($loginById.ContainsKey($id) -and $loginById[$id] -cne $loginKey) { return $null }
+        $loginById[$id] = $loginKey
         $created = if ($c.PSObject.Properties['created_at']) { ToUtc $c.created_at } else { $null }
         if ($null -eq $created) { return $null }
         # updated_at is required, readable and not before created_at: a missing, blank or reversed revision time is never replaced by the creation time (r5 pass 3 A15)
@@ -562,7 +583,8 @@ function ConvertTo-OwnerRows($Rows, [long]$Pr) {
         $kind = ''
         # a GitHub quote reply opens with its "> ..." lines: they are skipped before the ACK: / DISTINGUISH: first-line test (the scan, the merge gate, does not skip them)
         # the marker counts only in the lines the owner authored: a quote of an old answer is no answer (r6 B2)
-        if ($body -cmatch '^(?:[ \t]*>[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*\s*(ACK|DISTINGUISH):' -or $sp.authored.Contains($AckMarker, [StringComparison]::Ordinal)) { $kind = 'answer' }
+        # the first authored line is read from the authored text, so a lazy continuation of a quote ("> hi" then "ACK: ok") is no answer (pass 6 A1)
+        if ($sp.authored -cmatch '^\s*(ACK|DISTINGUISH):' -or $sp.authored.Contains($AckMarker, [StringComparison]::Ordinal)) { $kind = 'answer' }
         elseif (HasAskText $body) { $kind = 'ask' }
         # an owner comment that is neither may have been an ask at an earlier moment (edited later, or inside its own second, which the whole-second stamps cannot show): it is
         # kept as kind=edited (times only) so that Get-UnhandledAsks counts it among the comments a reply may have seen (A1; pass 3 A2); it is never reported as an ask itself
@@ -616,12 +638,14 @@ if (Test-Path -LiteralPath $stateFull -PathType Leaf) {
         } catch { $stateWarn = 'state-unreadable not-json' }
     }
 }
+# an assert never reads a directory (or any other non-file) as "no history": the history it would have held is unknown (pass 6 A3)
+elseif ($assertMode -and (Test-Path -LiteralPath $stateFull)) { $stateWarn = 'state-unreadable not-a-file' }
 # A cache (etag + classified rows) is reused only under the settings that built it (A6): owner login, ack marker, repo, the compiled ask function and the row shape. A 304 then
 # means "unchanged since a read made under THESE settings"; any other binding drops every etag and row (the emitted wake keys survive: they are about revisions, not settings).
 $ownerKey = $OwnerLogin.Trim().ToLowerInvariant()
 $askFnHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$askFnText))).Substring(0, 16).ToLowerInvariant()
-# each text is length-prefixed, so a marker that holds "|marker=" can never read as another field (r6 A9); v5: rows carry qr
-$binding = "rows.v5|owner=$($ownerKey.Length):$ownerKey|marker=$($AckMarker.Length):$AckMarker|repo=$($Repo.Length):$Repo|ask=$askFnHash"
+# each text is length-prefixed, so a marker that holds "|marker=" can never read as another field (r6 A9); v5: rows carry qr; v6: a full first page keeps no tag (a v5 cache may hold one)
+$binding = "rows.v6|owner=$($ownerKey.Length):$ownerKey|marker=$($AckMarker.Length):$AckMarker|repo=$($Repo.Length):$Repo|ask=$askFnHash"
 # Rows kept for HISTORY only (pass 3 A3): ids and times, no etag, kind=edited. They answer no 304 (etag '') and classify nothing; they only let the next full read see that
 # a comment the watcher saw before is gone (its tombstone), after a binding change or while a PR is closed.
 function ConvertTo-HistoryEntry($Entry) {
@@ -641,6 +665,9 @@ if ($state['binding'] -isnot [string] -or $state['binding'] -cne $binding) {
     foreach ($k in @($state['prs'].Keys)) { if ($state['prs'][$k] -is [hashtable]) { foreach ($ep in 'issues', 'pulls') { $state['prs'][$k][$ep] = ConvertTo-HistoryEntry $state['prs'][$k][$ep] } } }
     $state['binding'] = $binding
 }
+# PR numbers and comment ids belong to ONE repository: a state written for another repo is no history here, whatever else its binding says (pass 6 A17)
+if ($state['repo'] -is [string] -and $state['repo'] -cne $Repo) { $state['prs'] = @{}; $state['list'] = $null }
+$state['repo'] = $Repo
 function Save-State {
     if ($assertMode) { return $true }   # assert is read-only on the state: it never consumes a wake and never races the watcher's write
     try {
@@ -666,6 +693,9 @@ function Test-CachedRow($R, [string]$Shape) {
     foreach ($k in 'created', 'updated') { if ($R[$k] -isnot [string] -or $null -eq (ToUtc $R[$k]) -or (Fmt (ToUtc $R[$k])) -cne $R[$k]) { return $false } }
     if ((ToUtc $R['updated']) -lt (ToUtc $R['created'])) { return $false }
     foreach ($k in 'ids', 'qh') { if ($R[$k] -isnot [array]) { return $false } }
+    # a tombstone is a history row (kind=edited, nothing else), and no row holds more line hashes than the writer keeps (pass 6 A20)
+    if ($R['tomb'] -eq $true -and $R['kind'] -cne 'edited') { return $false }
+    if (@($R['qh']).Count -gt $script:LineCap) { return $false }
     foreach ($v in $R['ids']) { if ($v -isnot [string] -or $v -cnotmatch '^[irc]:\d{1,20}$') { return $false } }
     foreach ($v in $R['qh']) { if ($v -isnot [string] -or $v -cnotmatch '^[0-9a-f]{16}$') { return $false } }
     # qx and qr are written on every row of this binding: a row without them is not a row this watcher wrote (pass 5 A7)
@@ -700,7 +730,8 @@ function Invoke-Pass([int]$PassNo) {
     $passNow = [datetimeoffset]::UtcNow
     $script:calls = 0; $script:notmod = 0; $script:fxSeen = @{}
     $script:marks = [Collections.Generic.List[object]]::new()   # wake keys recorded this pass: rolled back when the state that records them cannot be saved (A9)
-    if ($stateWarn -and $PassNo -eq 1 -and -not $assertMode) { $out.Add("UNKNOWN pr=- reason=$stateWarn path=$stateFull (started from an empty state; every open ask is re-evaluated)"); $unknown++ }
+    # in assert mode too (pass 6 A3): a state that could not be understood is lost history, and an assert on lost history is not clean
+    if ($stateWarn -and $PassNo -eq 1) { $out.Add("UNKNOWN pr=- reason=$stateWarn path=$stateFull (started from an empty state; every open ask is re-evaluated)"); $unknown++ }
 
     # 1. open PR list (one conditional call)
     $listCache = Get-CachedEntry $state['list'] 'list'
@@ -714,7 +745,8 @@ function Invoke-Pass([int]$PassNo) {
         $prs = [Collections.Generic.List[object]]::new()
         $seen = @{}
         foreach ($r in $lr.rows) {
-            $okRow = $r.PSObject.Properties['number'] -and ($r.number -is [int] -or $r.number -is [long]) -and $r.number -gt 0 -and
+            # the number must also fit an int: every later step selects and compares the PR as [int], and a number that does not would be read as another PR (pass 6 A13)
+            $okRow = $r.PSObject.Properties['number'] -and ($r.number -is [int] -or $r.number -is [long]) -and $r.number -gt 0 -and $r.number -le [int]::MaxValue -and
                 $r.PSObject.Properties['head'] -and $r.head -is [pscustomobject] -and $r.head.PSObject.Properties['ref'] -and $r.head.ref -is [string]
             if (-not $okRow) { $prs = $null; break }
             # the same PR twice under one head ref is one PR; under two refs the branch filter cannot be applied to either copy, so the list is unreadable (pass 5 A17)
@@ -797,6 +829,8 @@ function Invoke-Pass([int]$PassNo) {
                 if ($hist) {
                     $freshIds = @{}; foreach ($x in $rowsOwner) { $freshIds[[string]$x.id] = $true }
                     $goneAt = [datetimeoffset]::UtcNow.AddSeconds(300)
+                    # ... and never earlier than any time this very read holds: a host clock that stepped back must not date the deletion before a reply the read shows (pass 6 A21)
+                    foreach ($x in $rowsOwner) { foreach ($tv in @((ToUtc $x.created), (ToUtc $x.updated))) { if ($null -ne $tv -and $tv -gt $goneAt) { $goneAt = $tv } } }
                     foreach ($old in @($hist['rows'])) {
                         if ($freshIds.ContainsKey([string]$old['id'])) { continue }
                         if ($old['tomb'] -eq $true) { $kept.Add($old); continue }

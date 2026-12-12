@@ -391,14 +391,14 @@ class TestInfrastructure(WatchCase):
 
     def test_live_path_reads_the_status_line_not_the_exit_code(self):
         # first a fixture run seeds etags and caches, then a fake gh.cmd answers 304 and exits 1 for every call (as the real gh does)
-        self.open_list((170, 'product/CARD-AB-1'))
+        self.open_list((170, 'product/CARD-AB-1'), etag='"e1"')
         self.issues(170, [comment(9950, OWNER, ASK)])
         self.pulls(170, [])
         code, out, err = self.watch()
         self.assertEqual(code, 10, out + err)
         fake = self.tmp / 'gh.cmd'
-        # (no Etag line: a 304 that echoes another tag than the one sent is refused, r6 H1; the three cached endpoints hold three different tags)
-        fake.write_text('@echo off\r\necho HTTP/2.0 304 Not Modified\r\necho.\r\nexit /b 1\r\n', encoding='ascii', newline='')
+        # the three cached endpoints hold the same tag ("e1"), so one fixed echo is the tag every request sent: a 304 that echoes another tag, or none, is refused (r6 H1, pass 6 A4)
+        fake.write_text('@echo off\r\necho HTTP/2.0 304 Not Modified\r\necho Etag: "e1"\r\necho.\r\nexit /b 1\r\n', encoding='ascii', newline='')
         code, out, err = self.run_watch('-GhExe', str(fake))
         self.assertEqual(code, 0, out + err)
         self.assertRegex(out, r'(?m)^WATCH_DONE new=0 unknown=0 .*not_modified=3\b')
@@ -1896,6 +1896,163 @@ class TestAdversaryR6Pass5(WatchCase):
         code, out, err = self.watch()
         self.assertEqual(code, 20, out + err)
         self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-unparsable')
+
+
+class TestAdversaryR6Iter2(WatchCase):
+    """Adversary pass on 1b003ca3 (A1-A6, A8, A9, A12, A13, A17, A20, A21): the first-line test follows the same quote flags as the rest; a recheck returns what it saw and refuses a
+    continuation it was not allowed to follow; an assert never goes on from a state it could not read; a 304 must echo the sent tag; a foreign host names no local ask;
+    copies of one id must agree on the login too; ids and stamps are scalars; one detector definition; PR numbers fit an int; a state of another repo is no history;
+    a tombstone is a history row and is dated no earlier than anything the read saw."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+    inm_of = TestAdversaryR4.inm_of
+    binding_for_current_settings = TestAdversaryR4.binding_for_current_settings
+    raw_watch = TestAdversaryR4.raw_watch
+    NEXT = '<https://api.github.com/x?page=2>; rel="next"'
+
+    def chat(self, i, base=4000000):
+        return comment(base + i, 'someone', f'chat {i}')
+
+    def test_r6i2_a1_an_ack_on_the_lazy_continuation_of_a_quote_is_no_answer(self):
+        self.open_list((640, 'product/CARD-T640'))
+        self.issues(640, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, '> hi\nACK: ok', created=T1)])
+        self.pulls(640, [])
+        self.both_modes(640, [ID_A])
+
+    def test_r6i2_a2_a_recheck_returns_the_rows_it_saw_and_refuses_a_continuation_it_may_not_follow(self):
+        pr = 641
+        self.open_list((pr, f'product/CARD-T{pr}'), (pr + 1, f'product/CARD-T{pr + 1}'))
+        self.issues(pr, [self.chat(i) for i in range(1, 101)], link=self.NEXT)
+        self.put(f'issues-{pr}.p2', resp([self.chat(101)]))
+        self.put(f'issues-{pr}.p2.r2', resp([self.chat(101), comment(4000102, OWNER, ASK, created=T0)]))
+        self.pulls(pr, [])
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), ['4000102'], out + err)
+        pr2 = pr + 1
+        self.issues(pr2, [self.chat(i) for i in range(1, 101)], link=self.NEXT)
+        self.put(f'issues-{pr2}.p2', resp([self.chat(i) for i in range(101, 201)]))
+        self.put(f'issues-{pr2}.p2.r2', resp([self.chat(i) for i in range(101, 201)], link=self.NEXT))
+        self.pulls(pr2, [])
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr2), '-MaxPages', '2')
+        self.assertEqual(code, 20, out + err)
+
+    def test_r6i2_a3_an_assert_never_goes_on_from_a_state_it_could_not_read(self):
+        self.open_list((643, 'product/CARD-T643'))
+        self.issues(643, [comment(ID_A, OWNER, ASK_A, created=T0)])
+        self.pulls(643, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text('{', encoding='utf-8')
+        code, out, err = self.watch('-AssertNoUnhandled', '643')
+        self.assertEqual(code, 20, 'a state that is not JSON: ' + out + err)
+        self.state.unlink()
+        self.state.mkdir()
+        code, out, err = self.watch('-AssertNoUnhandled', '643')
+        self.assertEqual(code, 20, 'a directory in place of the state: ' + out + err)
+
+    def test_r6i2_a4_a_304_without_an_etag_header_is_not_trusted(self):
+        pr = 644
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [], etag='"i1"')
+        self.pulls(pr, [])
+        self.watch()
+        self.put(f'issues-{pr}', 'HTTP/2.0 304 Not Modified\r\n\r\n')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+
+    def test_r6i2_a5_a_cache_written_before_the_full_page_rule_is_dropped(self):
+        pr = 645
+        old = 'rows.v5|' + self.binding_for_current_settings().split('|', 1)[1]
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, None, status='304 Not Modified', etag='"i1"', raw_body='')
+        self.pulls(pr, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({'schema': 'pr-ask-etag-state.v1', 'binding': old, 'list': None,
+                                          'prs': {str(pr): {'issues': {'etag': '"i1"', 'multipage': False, 'rows': []}, 'pulls': None, 'emitted': {}}}}), encoding='utf-8')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+
+    def test_r6i2_a6_a_url_on_another_host_names_no_local_ask(self):
+        self.two_asks(646, comment(5000003, OWNER, 'ACK: see https://example.com/comments/5000001', created=T2))
+        self.both_modes(646, [ID_A, ID_B])
+
+    def test_r6i2_a8_two_copies_of_one_id_with_different_logins_are_unknown(self):
+        for k, order in enumerate([('someone', OWNER), (OWNER, 'someone')]):
+            with self.subTest(order=order):
+                pr = 647 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, order[0], 'ACK: ok', created=T1), comment(5000003, order[1], 'ACK: ok', created=T1)])
+                self.pulls(pr, [])
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(code, 20, out + err)
+
+    def test_r6i2_a9_ids_and_stamps_must_be_scalars(self):
+        good = comment(5000003, OWNER, 'ACK: ok', created=T1)
+        for k, bad in enumerate([{**good, 'id': [5000003]}, {**good, 'id': 5000003.0}, {**good, 'created_at': [T1], 'updated_at': [T1]}]):
+            with self.subTest(k=k):
+                pr = 649 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), bad])
+                self.pulls(pr, [])
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(code, 20, out + err)
+
+    def test_r6i2_a12_two_detector_definitions_are_refused(self):
+        scan = self.tmp / 'scan-two-detectors.ps1'
+        # the tracked detector first (it passes the allowlist and would be the one extracted), a second definition after it (the one a normal run would leave in scope)
+        scan.write_text(SCAN.read_text(encoding='utf-8') + '\nfunction HasAskText([string]$Text) { return $false }\n', encoding='utf-8')
+        self.open_list((652, 'product/CARD-T652'))
+        self.issues(652, [comment(ID_A, OWNER, ASK_A, created=T0)])
+        self.pulls(652, [])
+        code, out, err = self.watch('-AssertNoUnhandled', '652', '-ScanScript', str(scan))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=ask-detector-missing')
+
+    def test_r6i2_a13_a_pr_number_beyond_int_range_is_unknown(self):
+        self.put('open-prs', resp([{'number': 42, 'head': {'ref': 'product/CARD-42'}}, {'number': 2147483648, 'head': {'ref': 'product/CARD-BIG'}}]))
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-unparsable')
+
+    def test_r6i2_a17_a_state_of_another_repo_is_no_history(self):
+        def run(repo):
+            cmd = [*PWSH, '-File', str(WATCHER), '-Repo', repo, '-OwnerLogin', OWNER, '-StateFile', str(self.state), '-FixtureDir', str(self.fx), '-AssertNoUnhandled', '42'] if repo == 'beta/two' \
+                else [*PWSH, '-File', str(WATCHER), '-Repo', repo, '-OwnerLogin', OWNER, '-StateFile', str(self.state), '-FixtureDir', str(self.fx)]
+            return subprocess.run(cmd, text=True, capture_output=True, timeout=300, cwd=str(self.tmp))
+        self.open_list((42, 'product/CARD-42'))
+        self.issues(42, [comment(ID_B, OWNER, ASK_B, created=T0)])
+        self.pulls(42, [])
+        run('alpha/one')
+        self.issues(42, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T1)], etag='"e2"')
+        r = run('beta/two')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_r6i2_a20_a_tombstone_that_is_not_a_history_row_is_no_cache(self):
+        pr = 653
+        self.two_asks(pr)
+        self.watch()
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0)], etag='"e2"')
+        self.watch()
+        st = json.loads(self.state.read_text(encoding='utf-8'))
+        tombs = [r for r in st['prs'][str(pr)]['issues']['rows'] if r.get('tomb')]
+        self.assertEqual(len(tombs), 1, st)
+        tombs[0]['kind'] = 'answer'
+        self.state.write_text(json.dumps(st), encoding='utf-8')
+        self.issues(pr, None, status='304 Not Modified', etag='"e2"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+
+    def test_r6i2_a21_a_tombstone_is_dated_after_everything_the_read_saw(self):
+        pr = 654
+        future_reply = '2099-06-01T00:00:00Z'
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T0), comment(5000003, OWNER, 'ACK: on it', created=future_reply)])
+        self.pulls(pr, [])
+        self.watch()
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=future_reply)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
 
 
 if __name__ == '__main__':
