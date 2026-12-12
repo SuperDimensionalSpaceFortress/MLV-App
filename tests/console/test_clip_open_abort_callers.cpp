@@ -730,12 +730,13 @@ TEST(ClipOpenAbortCallersWiring, EveryOpenCallerKeepsTheResult)
 
     const QString rename = bodyBetween(source, QStringLiteral("void MainWindow::renameActiveClip( void )"),
                                        QStringLiteral("void MainWindow::rightClickShowFile( void )"));
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1 r4 (adversary 7b5bdc50 A8): retried for every refusal but a stalled open
     ASSERT_TRUE(rename.contains(QStringLiteral(
-        "if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );")));
+        "if( clipOpenAbortRetriesLater( reopenResult ) ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );")));
     const QString exportEnd = bodyBetween(source, QStringLiteral("//Open last file which was opened before export"),
                                           QStringLiteral("//Unblock GUI"));
     ASSERT_TRUE(exportEnd.contains(QStringLiteral(
-        "if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort( m_lastClipBeforeExport );")));
+        "if( clipOpenAbortRetriesLater( reopenResult ) ) retryClipReopenAfterPrepAbort( m_lastClipBeforeExport );")));
     // the deferred retry runs through showFileInEditor only while that row is still the active one (r4: and
     // only under the clip-open generation it was scheduled for, outside any export)
     ASSERT_TRUE(rename.contains(QStringLiteral(
@@ -1375,16 +1376,20 @@ TEST(ClipOpenAbortWiring, R1_WaitHoldsFileOpenAndAdoptsOnlyIntoTheSameSession)
     const QString event = bodyBetween(source, QStringLiteral("bool MainWindow::event(QEvent *event)"),
                                       QStringLiteral("QFile(fileName).exists() && fileName.endsWith( \".masxml\""));
     ASSERT_FALSE(event.isEmpty());
-    const int hold = event.indexOf(QStringLiteral("if( m_clipLoader && m_clipLoader->inFlight() )"));
+    // r4 (adversary 7b5bdc50 A1/A9): held BY NAME for the whole open scope (no event copy, which is null on Qt 5)
+    const int hold = event.indexOf(QStringLiteral("if( clipOpenInProgress() )"));
     const int import = event.indexOf(QStringLiteral("importNewMlv( fileName )"));
     ASSERT_TRUE(hold >= 0);
     ASSERT_TRUE(import > hold);
-    ASSERT_TRUE(event.mid(hold, import - hold).contains(QStringLiteral("m_clipLoadHeldEvents.push_back( heldOpen );")));
+    ASSERT_TRUE(event.mid(hold, import - hold).contains(QStringLiteral("m_clipLoadHeldFileOpens.append( fileName );")));
+    ASSERT_FALSE(event.mid(hold, import - hold).contains(QStringLiteral("heldCopy")));
     const QString helper = bodyBetween(source, QStringLiteral("int MainWindow::loadClipOffGuiThread("),
-                                       QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"));
+                                       QStringLiteral("bool MainWindow::clipOpenInProgress() const"));
     const int wait = helper.indexOf(QStringLiteral("m_clipLoader->load( job, "));
-    const int repost = helper.indexOf(QStringLiteral("for( QEvent *held : m_clipLoadHeldEvents ) QCoreApplication::postEvent( this, held );"));
-    ASSERT_TRUE(wait >= 0 && repost > wait);
+    ASSERT_TRUE(wait >= 0);
+    // r4 (A1): nothing held is dispatched from inside the open (the install after the wait still pumps events)
+    ASSERT_FALSE(helper.contains(QStringLiteral("postEvent")));
+    ASSERT_FALSE(helper.contains(QStringLiteral("replayHeldFileOpens")));
     ASSERT_TRUE(helper.contains(QStringLiteral("&& sameSession();")));
     const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
                                         QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
@@ -1392,6 +1397,97 @@ TEST(ClipOpenAbortWiring, R1_WaitHoldsFileOpenAndAdoptsOnlyIntoTheSameSession)
     ASSERT_TRUE(preview.contains(QStringLiteral("MLV_VIDEO_CLASS_FLAG_MCRAW")));
     const QString resolve = bodyBetween(source, QStringLiteral("void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )"),
                                         QStringLiteral("void MainWindow::markActiveRawLevelsSource( int source )"));
-    ASSERT_TRUE(resolve.contains(QStringLiteral("clipload::statFingerprint( m_pMlvObject ) != prefetch->fingerprint")));
+    // r4 (adversary 7b5bdc50 A5): the GUI's staleness check is the bounded one; a timeout counts as stale
+    ASSERT_FALSE(resolve.contains(QStringLiteral("clipload::statFingerprint( m_pMlvObject )")));
+    ASSERT_TRUE(resolve.contains(QStringLiteral("clipload::statFingerprintBounded( ")));
+    ASSERT_TRUE(resolve.contains(QStringLiteral("if( statTimedOut || live != prefetch->fingerprint )")));
     ASSERT_TRUE(resolve.contains(QStringLiteral("replay.clock(), replay.keyProvider()")));
+}
+
+// r4 (adversary 7b5bdc50 A1/A9/A10): the open scope. Every open path that still uses the session it opens into holds the
+// scope; the two that replace the loaded clip refuse a nested open BEFORE their prep guard (A10: the guard has side
+// effects); the held names are replayed from a zero timer only once no open is in progress, through event() itself.
+TEST(ClipOpenAbortWiring, R4_HeldFileOpensReplayByNameAfterTheOutermostOpenScope)
+{
+    const QString source = mainWindowSource();
+    const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
+                                        QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
+    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"),
+                                     QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
+    for (const QString & body : {preview, full})
+    {
+        ASSERT_FALSE(body.isEmpty());
+        const int nested = body.indexOf(QStringLiteral("if( clipOpenRefusedAsNested( "));
+        const int scope = body.indexOf(QStringLiteral("const ClipOpenScope clipOpenScope( this, true );"));
+        const int guard = body.indexOf(QStringLiteral("if( !playbackPrepQuiescentBeforeClipReplacement( "));
+        ASSERT_TRUE(nested >= 0);
+        ASSERT_TRUE(scope > nested);
+        ASSERT_TRUE(guard > scope);
+        ASSERT_TRUE(body.mid(nested, scope - nested).contains(QStringLiteral("return kClipOpenAbortedLoadInFlight;")));
+    }
+    for (const QString & signature : {QStringLiteral("bool MainWindow::importNewMlv(QString fileName)"),
+                                      QStringLiteral("int MainWindow::showFileInEditor(int row)"),
+                                      QStringLiteral("void MainWindow::openSession(QString fileNameSession)")})
+    {
+        const int at = source.indexOf(signature);
+        ASSERT_TRUE(at >= 0);
+        const int scope = source.indexOf(QStringLiteral("const ClipOpenScope clipOpenScope( this );"), at);
+        const int close = source.indexOf(QStringLiteral("\n}\n"), at);
+        ASSERT_TRUE(scope > at && scope < close);
+    }
+    const QString scopeFns = bodyBetween(source, QStringLiteral("bool MainWindow::clipOpenInProgress() const"),
+                                         QStringLiteral("//Open MLV procedure"));
+    ASSERT_FALSE(scopeFns.isEmpty());
+    ASSERT_TRUE(scopeFns.contains(QStringLiteral("return m_clipOpenDepth > 0 || ( m_clipLoader && m_clipLoader->inFlight() );")));
+    ASSERT_TRUE(scopeFns.contains(QStringLiteral("if( !waiting && m_clipInstallDepth <= 0 ) return false;")));
+    ASSERT_TRUE(scopeFns.contains(QStringLiteral("QTimer::singleShot( 0, this, [this]()")));
+    ASSERT_TRUE(scopeFns.contains(QStringLiteral("if( clipOpenInProgress() || m_clipLoadHeldFileOpens.isEmpty() ) return;")));
+    ASSERT_TRUE(scopeFns.contains(QStringLiteral("QFileOpenEvent heldOpen( heldName );")));
+    ASSERT_TRUE(scopeFns.contains(QStringLiteral("event( &heldOpen );")));
+    ASSERT_FALSE(scopeFns.contains(QStringLiteral("postEvent")));
+    ASSERT_FALSE(scopeFns.contains(QStringLiteral("sendEvent")));
+    ASSERT_EQ(source.count(QStringLiteral("m_clipLoadHeldFileOpens.append(")), 1);
+    ASSERT_EQ(source.count(QStringLiteral("m_clipLoadHeldEvents")), 0);
+}
+
+// r4 (adversary 7b5bdc50 A8): a stalled file is reported and never retried automatically: not by the failure plan, not by
+// rename / the final export reopen / Open Session, not by a deferred reopen, and not by an open process showing its last row.
+TEST(ClipOpenAbort, R4_A8_StalledOpenIsNeverRetriedAutomatically)
+{
+    ASSERT_FALSE(clipOpenAbortRetriesLater(kClipOpenAbortedStalled));
+    ASSERT_TRUE(clipOpenAbortRetriesLater(kClipOpenAbortedPrepBusy));
+    ASSERT_TRUE(clipOpenAbortRetriesLater(kClipOpenAbortedPrepBusyAfterFree));
+    ASSERT_TRUE(clipOpenAbortRetriesLater(kClipOpenAbortedLoadInFlight));
+    ASSERT_FALSE(clipOpenAbortRetriesLater(0));
+    ASSERT_FALSE(clipOpenAbortRetriesLater(kMlvErrCorrupted));
+    // every plan input: a stalled open never schedules a retry, the other refusals keep their plan
+    for (int oldNeverLoaded = 0; oldNeverLoaded < 2; ++oldNeverLoaded)
+        for (int stillLoaded = 0; stillLoaded < 2; ++stillLoaded)
+            for (int alreadyDetached = 0; alreadyDetached < 2; ++alreadyDetached)
+                for (int oldActive = 0; oldActive < 3; ++oldActive)
+                    for (int row = 0; row < 3; ++row)
+                    {
+                        const ShowFileOpenFailurePlan stalled = showFileOpenFailurePlan(kClipOpenAbortedStalled, row, oldActive, 1, 3,
+                                                                                        oldNeverLoaded != 0, stillLoaded != 0, alreadyDetached != 0);
+                        ASSERT_FALSE(stalled.retryReopenLater);
+                    }
+    const ShowFileOpenFailurePlan busyDetached = showFileOpenFailurePlan(kClipOpenAbortedPrepBusy, 1, 0, 1, 2, false, true, true);
+    ASSERT_TRUE(busyDetached.retryReopenLater);
+    const QString source = mainWindowSource();
+    ASSERT_EQ(source.count(QStringLiteral("if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort(")), 0);
+    ASSERT_EQ(source.count(QStringLiteral("if( clipOpenAbortRetriesLater( reopenResult ) ) retryClipReopenAfterPrepAbort(")), 2);
+    ASSERT_TRUE(source.contains(QStringLiteral("if( clipOpenAbortRetriesLater( openResult ) ) prepRefusedClips.append( fileName );")));
+    const QString retry = bodyBetween(source, QStringLiteral("void MainWindow::scheduleClipReopenRetry("),
+                                      QStringLiteral("void MainWindow::rightClickShowFile( void )"));
+    const int stalledCheck = retry.indexOf(QStringLiteral("if( clipLoadStalledSinceLastOpen( GET_CLIP( row )->getPath() ) )"));
+    const int show = retry.indexOf(QStringLiteral("showFileInEditor( row );"));
+    ASSERT_TRUE(stalledCheck >= 0 && show > stalledCheck);
+    const QString showFn = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor(int row)"),
+                                       QStringLiteral("const int openResult = openMlv( GET_CLIP( row )->getPath(), GET_RECEIPT( row ) );"));
+    ASSERT_TRUE(showFn.contains(QStringLiteral("if( m_inOpeningProcess && row >= 0 && row < SESSION_CLIP_COUNT && clipLoadStalledSinceLastOpen( GET_CLIP( row )->getPath() ) )")));
+    const QString helper = bodyBetween(source, QStringLiteral("int MainWindow::loadClipOffGuiThread("),
+                                       QStringLiteral("bool MainWindow::clipOpenInProgress() const"));
+    ASSERT_TRUE(helper.contains(QStringLiteral("noteClipLoadStalled( fileName );")));
+    // r4 (advisory A11): the report follows the stall reason
+    ASSERT_TRUE(helper.contains(QStringLiteral("clipload::stallMessage( QFileInfo( fileName ).fileName(), loaded.stallReason,")));
 }
