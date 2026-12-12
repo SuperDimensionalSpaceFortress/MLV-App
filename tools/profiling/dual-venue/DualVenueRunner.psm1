@@ -1983,7 +1983,7 @@ function Get-DvInheritedWorkerOverrides {
     $parts = [System.Collections.Generic.List[string]]::new()
     if ($overrides.Count -gt 0) { $parts.Add("the leg's spec does not name $($overrides -join ', '), yet the app saw it in its environment (worker_threads=$($StartRead.fields['worker_threads'])); the venue's variable, not the leg, set a thread count, so it is not the arm its spec describes") }
     # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): an ambiguous start record (a second one, or a repeated session key) is named as such
-    if ($StartRead.unreadable -eq $true -and ($StartRead.count -gt 1 -or $StartRead.duplicates -contains 'session')) { $parts.Add("START_RECORD_AMBIGUOUS: the run log has $($StartRead.count) playback_smoke.start record(s) for the measured session (the app writes one) or one that names its session more than once, so whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
+    if ($StartRead.ambiguous -eq $true) { $parts.Add("START_RECORD_AMBIGUOUS: the run log has $($StartRead.count) playback_smoke.start record(s) that name the measured session (the app writes one) or one that names a session more than once, so whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
     elseif ($unreadable.Count -gt 0) { $parts.Add("the measured session's playback_smoke.start line carries the field for $($unreadable -join ', ') more than once, so whether the leg ran under an inherited thread-count variable is unreadable") }
     @{ overrides = $overrides; unreadable = $unreadable; reason = $(if ($parts.Count -gt 0) { 'INHERITED_WORKER_OVERRIDE: ' + ($parts -join '; ') } else { $null }) }
 }
@@ -2023,8 +2023,9 @@ function Get-DvWorkerThreadsEvidence {
         if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 20) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 20") }
         elseif (-not $read.found) { $problems.Add('the worker count is unreadable: the run log has no playback_smoke.start line for the measured session') }
         # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): a second start record or a repeated session key is ambiguous
-        elseif ($read.unreadable -and $read.count -ne 1) { $problems.Add("START_RECORD_AMBIGUOUS: the run log has $($read.count) playback_smoke.start records for the measured session (the app writes one), so the worker count is unreadable") }
-        elseif ($read.unreadable -and $read.duplicates -contains 'session') { $problems.Add("START_RECORD_AMBIGUOUS: the measured session's playback_smoke.start record names its session more than once, so the worker count is unreadable") }
+        elseif ($read.ambiguous -and $read.count -ne 1) { $problems.Add("START_RECORD_AMBIGUOUS: the run log has $($read.count) playback_smoke.start records that name the measured session (the app writes one), so the worker count is unreadable") }
+        elseif ($read.ambiguous) { $problems.Add("START_RECORD_AMBIGUOUS: the measured session's playback_smoke.start record names a session more than once (or not as its first field), so the worker count is unreadable") }
+        elseif ($read.unreadable) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start record is cut (its location is unreadable)") }
         elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once, so the worker count is unreadable (a second one can only come from a launcher env value)") }
         elseif ($null -eq $observed) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start line has no integer worker_threads= ('$($f['worker_threads'])')") }
         elseif ($observed -ne $requested) { $problems.Add("the measured session's playback_smoke.start says worker_threads=$observed, not the $requested the leg names") }
@@ -3187,26 +3188,41 @@ function Get-DvSmokeSessionLineRead {
     record's body only: (A2) tokens are read from the marker on, never from the log prefix's bracket groups (`[fixture worker_threads=16 end]` supplied a
     cap); (A1) a second record for the session, or a record that names its session more than once (`session=3 session=4`), is ambiguous and the read is
     UNREADABLE whole (every key a duplicate, `unreadable` true), never last-record-wins. `count` is the number of records for the session.
+    r2 pass 2 (adversary A1, A2 on b60505cb): a record of the marker CONCERNS the session when ANY session declaration in its body names it -- a declaration
+    is `session=` bounded by any non-name character (a tab, a Unicode space, a quote), in any case, its value compared as an integer (`03` is 3) -- so
+    `session=4 session=3` is a competing record, not another session's; and the one record is read only when it is exactly `<marker> session=<n>` with ONE
+    declaration (`session=3<TAB>session=4` is ambiguous). `ambiguous` says the read is unreadable for one of those reasons (not for a cut record).
     #>
     param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Marker)
     $fields = @{}
     # keys compare case-insensitively, like the @{} table every caller indexes
     $duplicates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $unreadableRecord = $false
+    $ambiguous = $false
     $found = $null
     $count = 0
     if (-not [string]::IsNullOrEmpty($LogText)) {
         $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
         if ($null -ne $session) {
             # r3 (r2 adversary pass 6 A3): the record only where it starts the record body
-            $pattern = $script:DvRecordStart + '(?<rec>playback_smoke\.' + $Marker + ' session=' + [regex]::Escape([string]$session) + ')(\s|$)'
             # r4 (r3 adversary A2 on #726): the marker is matched on each line's record body, so a later line whose build path holds
             # `playback_smoke.<Marker> session=<n>` is never selected
             # r13 (r12 adversary A1 sibling): culture-invariant ($script:DvCi)
             # F4A r2 (A2): $found is the body FROM THE MARKER on, so a prefix bracket group never adds a token; (A1) every record is counted
+            $markerRx = [regex]::new($script:DvRecordStart + '(?<rec>playback_smoke\.' + $Marker + ')(?=\s|$)', $script:DvCi)
+            $selectRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=' + [regex]::Escape([string]$session) + '(?: |\z)', $script:DvCi)
+            $declRx = [regex]::new('(?<!' + $script:DvNameChar + ')session=(?<v>\S*)', $script:DvCi)
+            $sessionKeyOf = { param([string]$v) $sv = [regex]::Match($v, '\A(?<s>[+\-]?)(?<d>[0-9]+)\z'); if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $v } }
+            $want = & $sessionKeyOf ([string]$session)
             foreach ($line in (Get-DvLogRecordBodies -LogText $LogText)) {
-                $hit = [regex]::Match($line, $pattern, $script:DvCi)
-                if ($hit.Success) { $count++; $found = $line.Substring($hit.Groups['rec'].Index) }
+                $hit = $markerRx.Match($line)
+                if (-not $hit.Success) { continue }
+                $body = $line.Substring($hit.Groups['rec'].Index)
+                $decls = @($declRx.Matches($body))
+                if (@($decls | Where-Object { (& $sessionKeyOf $_.Groups['v'].Value) -ceq $want }).Count -eq 0) { continue }
+                $count++
+                $found = $body
+                if ($decls.Count -ne 1 -or -not $selectRx.IsMatch($body)) { $ambiguous = $true }
             }
         }
     }
@@ -3228,12 +3244,16 @@ function Get-DvSmokeSessionLineRead {
         # r24 (r24 adversary pass 2 A1 sibling): a record that lost its tail to the LOCATION_UNREADABLE sentinel may have named any key there, so it is
         # UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as clean
         # (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too
-        if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
-        # F4A r2 (A1): more than one record for the session, or a repeated session key, is ambiguous: UNREADABLE whole, like the cut record above
-        if ($count -gt 1 -or $duplicates.Contains('session')) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
-        foreach ($k in $seen.Keys) { if (-not $duplicates.Contains($k)) { $fields[$k] = $seen[$k] } }
+        # F4A r2 pass 2 (advisory A3): a repeated or quote-masked session key is read BEFORE the cut rule below adds every key, so a cut record is not ambiguous
+        if ($count -gt 1 -or $duplicates.Contains('session')) { $ambiguous = $true }
+        # F4A r2 pass 2 (advisory A7, pre-existing): get_Keys(), never .Keys -- a `keys=` data key shadows Hashtable.Keys and dropped every other field
+        if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $unreadableRecord = $true; foreach ($k in @($seen.get_Keys())) { [void]$duplicates.Add($k) } }
+        # F4A r2 (A1): more than one record for the session, a record that is not exactly `<marker> session=<n>` with one declaration, or a repeated (or
+        # quote-masked) session key, is ambiguous: UNREADABLE whole, like the cut record above
+        if ($ambiguous) { $unreadableRecord = $true; foreach ($k in @($seen.get_Keys())) { [void]$duplicates.Add($k) } }
+        foreach ($k in @($seen.get_Keys())) { if (-not $duplicates.Contains($k)) { $fields[$k] = $seen[$k] } }
     }
-    @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord; count = $count }
+    @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord; ambiguous = [bool]$ambiguous; count = $count }
 }
 
 # r5 (sol r4 B1 on #726): what Get-DvLogRecordBody puts in place of a location it cannot read. It holds no `=` and no record marker, so no field or
