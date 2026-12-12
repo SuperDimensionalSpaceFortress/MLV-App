@@ -1397,11 +1397,15 @@ TEST(ClipOpenAbortWiring, R1_WaitHoldsFileOpenAndAdoptsOnlyIntoTheSameSession)
     ASSERT_TRUE(preview.contains(QStringLiteral("MLV_VIDEO_CLASS_FLAG_MCRAW")));
     const QString resolve = bodyBetween(source, QStringLiteral("void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )"),
                                         QStringLiteral("void MainWindow::markActiveRawLevelsSource( int source )"));
-    // r4 (adversary 7b5bdc50 A5): the GUI's staleness check is the bounded one; a timeout counts as stale
+    // r4 (adversary 7b5bdc50 A5) / r5 (opus key3 r4 B1): the staleness check and the resolve both go through
+    // clipload::resolveWithRecording, which defers the measure when the bounded stat did not answer. This function calls
+    // neither the stat nor the resolver itself, so no live key or frame read can follow a stat that timed out.
     ASSERT_FALSE(resolve.contains(QStringLiteral("clipload::statFingerprint( m_pMlvObject )")));
-    ASSERT_TRUE(resolve.contains(QStringLiteral("clipload::statFingerprintBounded( ")));
-    ASSERT_TRUE(resolve.contains(QStringLiteral("if( statTimedOut || live != prefetch->fingerprint )")));
-    ASSERT_TRUE(resolve.contains(QStringLiteral("replay.clock(), replay.keyProvider()")));
+    ASSERT_FALSE(resolve.contains(QStringLiteral("statFingerprintBounded")));
+    ASSERT_FALSE(resolve.contains(QStringLiteral("statTimedOut")));
+    ASSERT_FALSE(resolve.contains(QStringLiteral("rawlevels::resolveReceiptRawLevels(")));
+    ASSERT_TRUE(resolve.contains(QStringLiteral("clipload::resolveWithRecording( ")));
+    ASSERT_TRUE(resolve.contains(QStringLiteral(" offthread=%1\" ).arg( resolved.offthread )")));
 }
 
 // r4 (adversary 7b5bdc50 A1/A9/A10): the open scope. Every open path that still uses the session it opens into holds the

@@ -1041,3 +1041,369 @@ TEST(ClipLoadWorker, W9_DeadlineEnvOverride)
     ASSERT_EQ( clipload::kClipLoadStallDeadlineMs, clipload::clipLoadDeadlineMs() );
     qunsetenv( "MLVAPP_CLIP_LOAD_DEADLINE_MS" );
 }
+
+namespace
+{
+
+// r5: a fake steady clock for the GUI's stat wait (StatSeams::now / sleep are plain function pointers). sleep advances it by
+// exactly the span it was asked for; nothing in these rows sleeps for real.
+std::atomic<long long> g_statFakeNs{ 0 };
+std::chrono::steady_clock::time_point statFakeNow()
+{
+    return std::chrono::steady_clock::time_point( std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::nanoseconds( g_statFakeNs.load() ) ) );
+}
+void statFakeSleep( std::chrono::steady_clock::duration span )
+{
+    g_statFakeNs += std::chrono::duration_cast<std::chrono::nanoseconds>( span ).count();
+}
+void advanceStatFake( int ms )
+{
+    g_statFakeNs += static_cast<long long>( ms ) * 1000000LL;
+}
+
+clipload::StatSeams fakeClockSeams( clipload::StatFn stat, clipload::StartFn start = clipload::StartFn() )
+{
+    clipload::StatSeams seams;
+    seams.stat = std::move( stat );
+    seams.start = std::move( start );
+    seams.now = &statFakeNow;
+    seams.sleep = &statFakeSleep;
+    return seams;
+}
+
+// The stat "thread" runs to its end on the calling thread before the wait reads its first answer.
+void startInline( const std::function<void()> &work )
+{
+    work();
+}
+
+// No thread could start (std::thread's constructor throws it; the work never ran).
+void startFails( const std::function<void()> & )
+{
+    throw std::system_error( std::make_error_code( std::errc::resource_unavailable_try_again ) );
+}
+
+// When the row ends, even through a failed assertion: the stuck stats are let go and the row waits until they have left the
+// process-wide count, so the next row starts below the cap.
+struct StatDrain
+{
+    Latch &latch;
+    int baseline;
+    ~StatDrain()
+    {
+        latch.release();
+        pumpUntil( [this]() { return clipload::statThreadsRunning().load() <= baseline; }, 10000 );
+    }
+};
+
+// What the GUI thread read live during a resolve: frames through its reader, keys through its key provider.
+struct GuiReads
+{
+    std::atomic<int> reads{ 0 };
+    std::atomic<int> keys{ 0 };
+    rawlevels::FrameReader reader()
+    {
+        return [this]( uint32_t frame, uint16_t *buf ) -> bool
+        {
+            ++reads;
+            const std::vector<uint16_t> px = makeFrame( frame );
+            std::copy( px.begin(), px.end(), buf );
+            return true;
+        };
+    }
+    std::function<QString()> key()
+    {
+        return [this]() -> QString
+        {
+            ++keys;
+            return QStringLiteral( "gui-key" );
+        };
+    }
+};
+
+// A complete worker recording for a queued Auto-fix on the seeded clip (read with no path, so its fingerprint is empty).
+std::shared_ptr<const clipload::Prefetch> completeRecording( Clip &clip )
+{
+    CountingReader worker;
+    char *const path = clip.video.path;
+    clip.video.path = nullptr;
+    auto prefetch = clipload::prefetchRawLevels( queuedReceipt(), rawlevels::importPolicy( true ), &clip.video, worker.reader() );
+    clip.video.path = path;
+    return prefetch;
+}
+
+bool sameFields( const ResolvedFields &a, const ResolvedFields &b )
+{
+    return a.rawBlack == b.rawBlack && a.rawWhite == b.rawWhite && a.source == b.source && a.headerBlack == b.headerBlack
+        && a.headerWhite == b.headerWhite && a.measuredBlack == b.measuredBlack && a.measuredWhite == b.measuredWhite
+        && a.validatorVersion == b.validatorVersion && a.baselineBlack == b.baselineBlack && a.baselineWhite == b.baselineWhite
+        && a.verdict == b.verdict && a.clipKey == b.clipKey;
+}
+
+}
+
+// r5 (opus key3 r4 B1, fable H3): the worker's recording is complete, then the GUI's staleness stat does not answer within
+// its wait. The GUI thread reads no key and no frame of the clip: the measure is deferred (a queued Auto-fix stays queued,
+// saved levels and stamp stay), and the log names the reason. Controls: a stat that answers and matches replays with no
+// live read; one that answers with a changed file resolves live, as before (a real change, the declared behaviour).
+TEST(ClipLoadWorker, R5_B1_StatTimeoutDefersWithNoGuiKeyOrFrameRead)
+{
+    QByteArray path = QByteArrayLiteral( "seam:stat" );
+    Latch latch;
+    StatDrain drain{ latch, clipload::statThreadsRunning().load() };
+    Latch *const gate = &latch;
+    const clipload::StatFn stuck = [gate]( const QString &, int ) -> QString
+    {
+        gate->wait();
+        return QString();
+    };
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    {
+        Clip clip( 2174, 16200 );
+        clip.video.path = path.data();
+        clip.video.filenum = 1;
+        const auto recording = completeRecording( clip );
+        ASSERT_TRUE( recording != nullptr );
+        ReceiptSettings receipt = queuedReceipt();
+        const ResolvedFields before = fieldsOf( receipt );
+        GuiReads gui;
+        const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+            &receipt, &clip.video, policy, recording, gui.reader(), gui.key(), clipload::kStatFingerprintWaitMs, fakeClockSeams( stuck ) );
+        ASSERT_EQ( 0, gui.reads.load() );
+        ASSERT_EQ( 0, gui.keys.load() );
+        ASSERT_TRUE( resolved.offthread == QStringLiteral( "stat-timeout" ) );
+        ASSERT_TRUE( resolved.resolution.action == QStringLiteral( "deferred_unanswered" ) );
+        ASSERT_FALSE( resolved.resolution.measured );
+        ASSERT_EQ( rawlevels::kForcePendingVersion, receipt.rawLevelsValidatorVersion() );
+        ASSERT_TRUE( sameFields( before, fieldsOf( receipt ) ) );
+    }
+    {
+        // a stamped Auto receipt (nothing queued): its stamp check needs the key, so it is deferred too
+        Clip clip( 2174, 16200 );
+        CountingReader first;
+        ReceiptSettings receipt;
+        rawlevels::resolveReceiptRawLevels( &receipt, &clip.video, policy, first.reader() );
+        ASSERT_EQ( static_cast<int>( rawlevels::SourceAuto ), receipt.rawLevelsSource() );
+        const auto recording = completeRecording( clip );
+        clip.video.path = path.data();
+        clip.video.filenum = 1;
+        const ResolvedFields before = fieldsOf( receipt );
+        GuiReads gui;
+        const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+            &receipt, &clip.video, policy, recording, gui.reader(), gui.key(), clipload::kStatFingerprintWaitMs, fakeClockSeams( stuck ) );
+        clip.video.path = nullptr;
+        ASSERT_EQ( 0, gui.reads.load() );
+        ASSERT_EQ( 0, gui.keys.load() );
+        ASSERT_TRUE( resolved.offthread == QStringLiteral( "stat-timeout" ) );
+        ASSERT_TRUE( sameFields( before, fieldsOf( receipt ) ) );
+    }
+    {
+        // control: the stat answers in time with the recorded fingerprint -> replayed, no live read, measured
+        Clip clip( 2174, 16200 );
+        clip.video.path = path.data();
+        clip.video.filenum = 1;
+        const auto recording = completeRecording( clip );
+        ReceiptSettings receipt = queuedReceipt();
+        GuiReads gui;
+        const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+            &receipt, &clip.video, policy, recording, gui.reader(), gui.key(), clipload::kStatFingerprintWaitMs,
+            fakeClockSeams( []( const QString &, int ) { return QString(); }, &startInline ) );
+        ASSERT_EQ( 0, gui.reads.load() );
+        ASSERT_EQ( 0, gui.keys.load() );
+        ASSERT_TRUE( resolved.offthread == QStringLiteral( "hit" ) );
+        ASSERT_TRUE( resolved.resolution.measured );
+        ASSERT_TRUE( receipt.rawLevelsValidatorVersion() != rawlevels::kForcePendingVersion );
+    }
+    {
+        // control: the stat answers in time and the file changed -> the recording is dropped and the GUI resolves live
+        Clip clip( 2174, 16200 );
+        clip.video.path = path.data();
+        clip.video.filenum = 1;
+        const auto recording = completeRecording( clip );
+        ReceiptSettings receipt = queuedReceipt();
+        GuiReads gui;
+        const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+            &receipt, &clip.video, policy, recording, gui.reader(), gui.key(), clipload::kStatFingerprintWaitMs,
+            fakeClockSeams( []( const QString &, int ) { return QStringLiteral( "1:2" ); }, &startInline ) );
+        ASSERT_TRUE( gui.reads.load() > 0 );
+        ASSERT_TRUE( gui.keys.load() > 0 );
+        ASSERT_TRUE( resolved.offthread == QStringLiteral( "changed" ) );
+        ASSERT_TRUE( resolved.resolution.measured );
+    }
+}
+
+// r5 (opus key3 r4 B1, the cap): kMaxStatThreads earlier stats are still stuck, so a new check returns at once without a
+// thread. The GUI thread still reads no key and no frame; the log says stat-cap.
+TEST(ClipLoadWorker, R5_B1_StatCapDefersWithNoGuiKeyOrFrameRead)
+{
+    QByteArray path = QByteArrayLiteral( "seam:stat" );
+    Latch latch;
+    StatDrain drain{ latch, clipload::statThreadsRunning().load() };
+    Latch *const gate = &latch;
+    const clipload::StatFn stuck = [gate]( const QString &, int ) -> QString
+    {
+        gate->wait();
+        return QString();
+    };
+    for( int i = 0; i < clipload::kMaxStatThreads && clipload::statThreadsRunning().load() < clipload::kMaxStatThreads; ++i )
+    {
+        clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
+        clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, 0, &outcome, fakeClockSeams( stuck ) );
+        ASSERT_TRUE( outcome == clipload::StatOutcome::TimedOut );
+    }
+    ASSERT_EQ( clipload::kMaxStatThreads, clipload::statThreadsRunning().load() );
+    Clip clip( 2174, 16200 );
+    clip.video.path = path.data();
+    clip.video.filenum = 1;
+    const auto recording = completeRecording( clip );
+    ReceiptSettings receipt = queuedReceipt();
+    const ResolvedFields before = fieldsOf( receipt );
+    GuiReads gui;
+    std::atomic<int> stats{ 0 };
+    const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+        &receipt, &clip.video, rawlevels::importPolicy( true ), recording, gui.reader(), gui.key(), clipload::kStatFingerprintWaitMs,
+        fakeClockSeams( [&stats]( const QString &, int ) { ++stats; return QString(); } ) );
+    ASSERT_EQ( 0, stats.load() );
+    ASSERT_EQ( 0, gui.reads.load() );
+    ASSERT_EQ( 0, gui.keys.load() );
+    ASSERT_TRUE( resolved.offthread == QStringLiteral( "stat-cap" ) );
+    ASSERT_EQ( rawlevels::kForcePendingVersion, receipt.rawLevelsValidatorVersion() );
+    ASSERT_TRUE( sameFields( before, fieldsOf( receipt ) ) );
+}
+
+// r5 (opus key3 r4 B1, no thread): the stat thread cannot start. The GUI thread runs no stat itself and reads no key and no
+// frame; the count is restored and the log says stat-thread-fail.
+TEST(ClipLoadWorker, R5_B1_StatThreadFailureDefersWithNoGuiKeyOrFrameRead)
+{
+    QByteArray path = QByteArrayLiteral( "seam:stat" );
+    const int runningBefore = clipload::statThreadsRunning().load();
+    Clip clip( 2174, 16200 );
+    clip.video.path = path.data();
+    clip.video.filenum = 1;
+    const auto recording = completeRecording( clip );
+    ReceiptSettings receipt = queuedReceipt();
+    const ResolvedFields before = fieldsOf( receipt );
+    GuiReads gui;
+    std::atomic<int> stats{ 0 };
+    const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+        &receipt, &clip.video, rawlevels::importPolicy( true ), recording, gui.reader(), gui.key(), clipload::kStatFingerprintWaitMs,
+        fakeClockSeams( [&stats]( const QString &, int ) { ++stats; return QString(); }, &startFails ) );
+    ASSERT_EQ( 0, stats.load() );
+    ASSERT_EQ( 0, gui.reads.load() );
+    ASSERT_EQ( 0, gui.keys.load() );
+    ASSERT_EQ( runningBefore, clipload::statThreadsRunning().load() );
+    ASSERT_TRUE( resolved.offthread == QStringLiteral( "stat-thread-fail" ) );
+    ASSERT_EQ( rawlevels::kForcePendingVersion, receipt.rawLevelsValidatorVersion() );
+    ASSERT_TRUE( sameFields( before, fieldsOf( receipt ) ) );
+}
+
+// r5 (TIMING-BOUND SWEEP, opus key3 r4 hardening, fable H2): the stat's duration swept 0..500 ms in 25 ms steps against the
+// 250 ms wait on a fake steady clock. An answer published at or before the deadline is taken; one published after it is
+// not (timed out, empty), whatever the waiter sees later. And a stat that never answers: the wait swept 0..500 ms in 25 ms
+// steps ends exactly at its deadline on the steady clock (no requested sleep past it, no wall-clock wait).
+TEST(ClipLoadWorker, R5_StatWaitSweepTimesOutExactlyPastTheWait)
+{
+    const int wait = clipload::kStatFingerprintWaitMs;
+    int points = 0;
+    int mismatches = 0;
+    for( int d = 0; d <= 500; d += 25 )
+    {
+        const clipload::StatFn takes = [d]( const QString &, int ) -> QString
+        {
+            advanceStatFake( d );
+            return QStringLiteral( "1:2" );
+        };
+        clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
+        const QString print = clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, wait, &outcome,
+                                                                fakeClockSeams( takes, &startInline ) );
+        const bool timedOut = outcome == clipload::StatOutcome::TimedOut;
+        const bool expected = d > wait;
+        if( timedOut != expected || ( timedOut ? !print.isEmpty() : print != QStringLiteral( "1:2" ) ) )
+        {
+            ++mismatches;
+            std::printf( "    stat %d ms against %d ms: timedOut=%d expected=%d\n", d, wait, timedOut ? 1 : 0, expected ? 1 : 0 );
+        }
+        ++points;
+    }
+    for( int w = 0; w <= 500; w += 25 )
+    {
+        Latch latch;
+        StatDrain drain{ latch, clipload::statThreadsRunning().load() };
+        Latch *const gate = &latch;
+        const long long start = g_statFakeNs.load();
+        clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
+        clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, w, &outcome,
+                                          fakeClockSeams( [gate]( const QString &, int ) { gate->wait(); return QString(); } ) );
+        const long long waited = g_statFakeNs.load() - start;
+        if( outcome != clipload::StatOutcome::TimedOut || waited != static_cast<long long>( w ) * 1000000LL )
+        {
+            ++mismatches;
+            std::printf( "    stuck stat, wait %d ms: outcome=%d waited=%lld ns\n", w, static_cast<int>( outcome ), waited );
+        }
+        ++points;
+    }
+    std::printf( "    stat wait sweep: points=%d mismatches=%d\n", points, mismatches );
+    ASSERT_EQ( 42, points );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// r5 (sibling sweep of B1): with the clip's files unanswered (Policy::deferClipIo) the resolver reads no frame and no key in
+// ANY branch. A branch that reads nothing anyway resolves exactly as it does without the flag; a branch that would read
+// (a measurement or a stamp check) writes nothing at all, so the saved levels, stamp and queued Auto-fix stay.
+TEST(ClipLoadWorker, R5_DeferredResolveReadsNothingInAnyBranch)
+{
+    struct Case
+    {
+        int source;
+        int black;
+        int white;
+    };
+    const Case cases[] = { { rawlevels::SourceLegacy, -1, -1 },     { rawlevels::SourceLegacy, 21000, 15000 },
+                           { rawlevels::SourceUser, 21000, 15000 }, { rawlevels::SourceHeaderPinned, -1, -1 },
+                           { rawlevels::SourceValidationOff, -1, -1 }, { rawlevels::SourceAuto, 20480, 6000 },
+                           { rawlevels::SourcePasted, 21000, 15000 } };
+    int checked = 0;
+    int deferred = 0;
+    for( const Case &c : cases )
+        for( const bool enabled : { true, false } )
+            for( const bool queued : { false, true } )
+                for( const bool rawFix : { true, false } )
+                {
+                    Clip clip( 2174, 16200 );
+                    const auto make = [&]()
+                    {
+                        ReceiptSettings r;
+                        r.setRawLevelsSource( c.source );
+                        r.setRawBlack( c.black );
+                        r.setRawWhite( c.white );
+                        r.setRawFixesEnabled( rawFix );
+                        if( queued ) r.setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );
+                        return r;
+                    };
+                    rawlevels::Policy policy = rawlevels::importPolicy( enabled );
+                    policy.honourQueuedWhenDisabled = true;
+                    rawlevels::Policy deferPolicy = policy;
+                    deferPolicy.deferClipIo = true;
+                    ReceiptSettings withFlag = make();
+                    ReceiptSettings without = make();
+                    const ResolvedFields before = fieldsOf( withFlag );
+                    GuiReads flagged;
+                    GuiReads plain;
+                    rawlevels::resolveReceiptRawLevels( &withFlag, &clip.video, deferPolicy, flagged.reader(), rawlevels::Clock(), flagged.key() );
+                    rawlevels::resolveReceiptRawLevels( &without, &clip.video, policy, plain.reader(), rawlevels::Clock(), plain.key() );
+                    ASSERT_EQ( 0, flagged.reads.load() );
+                    ASSERT_EQ( 0, flagged.keys.load() );
+                    if( plain.reads.load() == 0 && plain.keys.load() == 0 )
+                        ASSERT_TRUE( sameFields( fieldsOf( withFlag ), fieldsOf( without ) ) );
+                    else
+                    {
+                        ASSERT_TRUE( sameFields( fieldsOf( withFlag ), before ) );
+                        ++deferred;
+                    }
+                    ++checked;
+                }
+    std::printf( "    deferred resolve: cases=%d deferred=%d\n", checked, deferred );
+    ASSERT_EQ( 56, checked );
+    ASSERT_TRUE( deferred > 0 );
+}
