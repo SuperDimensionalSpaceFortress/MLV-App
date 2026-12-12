@@ -78,9 +78,9 @@ class WatchCase(unittest.TestCase):
         return p.read_text(encoding='utf-8').splitlines() if p.exists() else []
 
     # ---- runner ----------------------------------------------------------------------------------------------------
-    def run_watch(self, *args, script=WATCHER, state=True, extra_env=None, timeout=300):
+    def run_watch(self, *args, script=WATCHER, state=True, extra_env=None, timeout=300, owner=OWNER):
         self.assertTrue(script.exists(), f'{script} does not exist')
-        cmd = [*PWSH, '-File', str(script), '-Repo', REPO, '-OwnerLogin', OWNER]
+        cmd = [*PWSH, '-File', str(script), '-Repo', REPO, '-OwnerLogin', owner]
         if state:
             cmd += ['-StateFile', str(self.state)]
         cmd += list(args)
@@ -680,6 +680,223 @@ if ($bad -gt 0) { exit 5 }
             self.assertEqual(code, 5, f'{name}: {lines}')
             self.assertTrue(any(l.startswith('VIOLATION') for l in lines), f'{name}: {lines}')
         self.assertEqual(self.ast_violations(SCAN), (0, ['OK']), 'the committed function is untouched')
+
+
+T3 = '2026-12-12T04:00:00Z'
+T4 = '2026-12-12T05:00:00Z'
+SHARED = 'The original blocker line appears in both asks, word for word.'
+
+
+class TestAdversaryR4(WatchCase):
+    """Adversary pass on 5c323aad (A1-A14): a history decision is made from the asks as they stood, never from their latest text; a cache is
+    bound to the settings that built it; one watcher per state file; a reply names a comment id exactly; every gh call obeys its bound."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+
+    # A1: an edit that turns B into a non-ask must not turn an earlier ambiguous bare ACK into an answer for A
+    def test_a1_b_edited_into_a_non_ask_after_a_bare_ack_leaves_a_open_on_the_issue_endpoint(self):
+        self.open_list((300, 'product/CARD-T300'))
+        self.issues(300, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, 'Status updated.', created=T1, updated=T4), comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(300, [])
+        self.both_modes(300, [ID_A])
+
+    def test_a1_b_edited_into_a_non_ask_after_a_bare_ack_leaves_a_open_on_the_review_endpoint(self):
+        self.open_list((301, 'product/CARD-T301'))
+        self.issues(301, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(301, [comment(ID_B, OWNER, 'Status updated.', created=T1, updated=T4)])
+        self.both_modes(301, [ID_A])
+
+    def test_a1_a_chatter_comment_edited_before_the_ack_does_not_make_it_ambiguous(self):
+        self.open_list((302, 'product/CARD-T302'))
+        self.issues(302, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, 'Status updated.', created=T0, updated=T1), comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(302, [])
+        self.both_modes(302, [])
+
+    # A2: a quote that two asks carried when it was posted cannot become a unique carrier by an edit of the other ask
+    def test_a2_an_edit_of_the_other_carrier_never_moves_an_ambiguous_quote_onto_a(self):
+        ask_a = ASK_A + '\n\n' + SHARED
+        b_new = ASK_B + '\n\nHere is a different blocker line, entirely new text.'
+        self.open_list((303, 'product/CARD-T303'))
+        self.issues(303, [comment(ID_A, OWNER, ask_a, created=T0), comment(ID_B, OWNER, b_new, created=T1, updated=T4), comment(5000003, OWNER, f'> {SHARED}\n\nACK: on it', created=T2)])
+        self.pulls(303, [])
+        self.both_modes(303, [ID_A, ID_B])
+
+    # A3: an answer edited after a later bare ACK was posted takes effect at its edit, not before that ACK
+    def test_a3_an_answer_edited_later_does_not_resolve_a_before_the_bare_ack_and_so_never_lets_it_resolve_b(self):
+        self.open_list((304, 'product/CARD-T304'))
+        self.issues(304, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T1),
+                          comment(5000003, OWNER, f'ACK: comment {ID_A} only', created=T2, updated=T4), comment(5000004, OWNER, 'ACK: on it', created=T3)])
+        self.pulls(304, [])
+        self.both_modes(304, [ID_B])
+
+    # A4: a comment id is matched whole, never as the front of a longer slug
+    def test_a4_a_longer_slug_never_names_a_comment(self):
+        for k, text in enumerate(['https://example.com/comments/5000001-notes', 'https://example.com/pull/200#issuecomment-5000001-notes', 'https://example.com/pull/200#discussion_r5000001-notes']):
+            with self.subTest(text=text):
+                pr = 310 + k
+                self.two_asks(pr, comment(5000003, OWNER, f'ACK: see {text}', created=T2))
+                self.both_modes(pr, [ID_A, ID_B])
+
+    def test_a4_the_exact_id_still_names_it_with_trailing_punctuation(self):
+        self.two_asks(313, comment(5000003, OWNER, f'ACK: see {LINK}{ID_A}.', created=T2))
+        self.both_modes(313, [ID_B])
+
+    # A5: a long line is hashed whole, never by its first 160 characters
+    def test_a5_two_long_lines_that_differ_after_160_characters_are_different_lines(self):
+        ask_a = ASK_A + '\n\n' + 'x' * 160 + ' alpha'
+        self.open_list((314, 'product/CARD-T314'))
+        self.issues(314, [comment(ID_A, OWNER, ask_a, created=T0), comment(ID_B, OWNER, ASK_B, created=T1), comment(5000003, OWNER, '> ' + 'x' * 160 + ' vendor\n\nACK: on it', created=T2)])
+        self.pulls(314, [])
+        self.both_modes(314, [ID_A, ID_B])
+
+    # A6: a 304 reuses a cache only when owner, ack marker and ask detector are the ones that built it
+    def raw_watch(self, *args, owner=OWNER):
+        return self.run_watch('-FixtureDir', str(self.fx), *args, owner=owner)
+
+    def inm_of(self, key):
+        return [l.split('inm=', 1)[1] for l in self.requests() if l.startswith(f'GET {key} ')]
+
+    def test_a6_a_changed_owner_login_drops_the_cache_before_a_304_is_trusted(self):
+        self.open_list((320, 'product/CARD-T320'))
+        self.issues(320, [comment(9001, OWNER, ASK)], etag='"i1"')
+        self.pulls(320, [])
+        code, out, err = self.raw_watch(owner='other-owner')
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.raw_watch()
+        self.assertEqual(self.inm_of('issues-320'), ['-', '-'], 'the cache built for another owner must not be sent as If-None-Match')
+        self.assertEqual(code, 10, out + err)
+
+    def test_a6_a_changed_ack_marker_drops_the_cache_before_a_304_is_trusted(self):
+        self.open_list((321, 'product/CARD-T321'))
+        self.issues(321, [comment(9001, OWNER, ASK)], etag='"i1"')
+        self.pulls(321, [])
+        code, out, err = self.raw_watch()
+        self.assertEqual(code, 10, out + err)
+        code, out, err = self.raw_watch('-AckMarker', 'another-marker')
+        self.assertEqual(self.inm_of('issues-321'), ['-', '-'], 'a cache built with another marker must not be sent as If-None-Match')
+
+    def test_a6_the_same_settings_still_use_the_cache(self):
+        self.open_list((322, 'product/CARD-T322'))
+        self.issues(322, [comment(9001, OWNER, ASK)], etag='"i1"')
+        self.pulls(322, [])
+        self.raw_watch()
+        self.raw_watch()
+        self.assertEqual(self.inm_of('issues-322'), ['-', '"i1"'])
+
+    # A7: cached rows that are not a list of well-formed rows are no cache at all
+    def test_a7_unreadable_cached_rows_never_become_a_clean_result_after_a_304(self):
+        binding = self.binding_for_current_settings()
+        self.open_list((323, 'product/CARD-T323'))
+        self.issues(323, None, status='304 Not Modified', etag='"i1"', raw_body='')
+        self.pulls(323, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({'schema': 'pr-ask-etag-state.v1', 'binding': binding, 'list': None, 'prs': {'323': {'issues': {'etag': '"i1"', 'multipage': False, 'rows': 'stale'}, 'pulls': None, 'emitted': {}}}}), encoding='utf-8')
+        code, out, err = self.raw_watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=323 reason=not-modified-without-cache endpoint=issues')
+
+    def binding_for_current_settings(self):
+        # run once on a clean state to learn the binding the watcher writes for these settings
+        self.open_list((399, 'product/CARD-T399'))
+        self.issues(399, [])
+        self.pulls(399, [])
+        probe_state = self.state
+        self.state = self.tmp / 'probe-state' / 'p.json'
+        try:
+            self.raw_watch()
+            return json.loads(self.state.read_text(encoding='utf-8')).get('binding', 'missing-binding')
+        finally:
+            self.state = probe_state
+
+    # A9: one watcher per state file; a wake is printed only after the state that records it is on disk
+    def test_a9_a_second_watcher_on_the_same_state_file_refuses_instead_of_waking_twice(self):
+        self.open_list((330, 'product/CARD-T330'))
+        self.issues(330, [comment(9001, OWNER, ASK)])
+        self.pulls(330, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        lock = f'{self.state}.lock'
+        holder = subprocess.Popen([*PWSH, '-Command', f"$f = [IO.File]::Open('{lock}', 'OpenOrCreate', 'ReadWrite', 'None'); Write-Output 'locked'; [Console]::Out.Flush(); Start-Sleep -Seconds 120"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), 'locked')
+        code, out, err = self.watch()
+        self.assertEqual(self.newasks(out), [], out + err)
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-locked')
+
+    def test_a9_a_wake_is_withheld_when_its_state_cannot_be_saved_and_comes_again_on_the_retry(self):
+        self.open_list((331, 'product/CARD-T331'))
+        self.issues(331, [comment(9001, OWNER, ASK)])
+        self.pulls(331, [])
+        self.state.mkdir(parents=True)          # a directory where the state file belongs: the move cannot replace it
+        code, out, err = self.watch()
+        self.assertEqual(self.newasks(out), [], 'no wake may be printed that the state file does not record: ' + out + err)
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-write-failed')
+        shutil.rmtree(self.state)
+        code, out, err = self.watch()
+        self.assertEqual(len(self.newasks(out)), 1, out + err)
+
+    # A10: a PR that closes and reopens does not wake again for a revision it already woke for
+    def test_a10_a_reopened_pr_does_not_wake_again_for_the_same_revision(self):
+        self.open_list((332, 'product/CARD-T332'))
+        self.issues(332, [comment(9001, OWNER, ASK)])
+        self.pulls(332, [])
+        code, out, err = self.watch()
+        self.assertEqual(len(self.newasks(out)), 1, out + err)
+        self.open_list((777, 'product/CARD-OTHER'), etag='"L2"')
+        self.issues(777, [])
+        self.pulls(777, [])
+        code, out, err = self.watch()
+        self.assertEqual(self.newasks(out), [], out + err)
+        self.open_list((332, 'product/CARD-T332'), etag='"L3"')
+        code, out, err = self.watch()
+        self.assertEqual(self.newasks(out), [], 'same comment id and updated_at: one wake only. ' + out + err)
+
+    # A11: every gh call obeys -GhTimeoutSec, also when a descendant keeps the pipes open after its parent exited
+    def test_a11_a_descendant_that_keeps_the_pipes_open_is_cut_at_the_call_bound(self):
+        fake = self.tmp / 'gh-orphan.cmd'
+        fake.write_text('@echo off\r\nstart /b ping -n 14 127.0.0.1 >nul\r\nexit /b 0\r\n', encoding='ascii', newline='')
+        outp = self.tmp / 'orphan.out'
+        with open(outp, 'w', encoding='utf-8') as fh:
+            t = time.time()
+            p = subprocess.Popen([*PWSH, '-File', str(WATCHER), '-Repo', REPO, '-OwnerLogin', OWNER, '-StateFile', str(self.state), '-GhExe', str(fake), '-GhTimeoutSec', '2'],
+                                 stdout=fh, stderr=subprocess.STDOUT, text=True, cwd=str(self.tmp))
+            code = p.wait(timeout=120)
+            took = time.time() - t
+        out = outp.read_text(encoding='utf-8')
+        self.assertEqual(code, 20, out)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-.*TIMEOUT')
+        self.assertLess(took, 9, f'a 2 s bound took {took:.1f}s: {out}')
+
+    # A13: an empty ack marker would classify every owner comment as an answer
+    def test_a13_an_empty_ack_marker_is_refused(self):
+        self.open_list((333, 'product/CARD-T333'))
+        self.issues(333, [comment(9001, OWNER, ASK)])
+        self.pulls(333, [])
+        code, out, err = self.watch('-AckMarker', '')
+        self.assertNotEqual(code, 0, 'an empty marker must not read as a clean pass: ' + out + err)
+        self.assertEqual(self.newasks(out), [])
+
+    # A14: the state file is compared by its physical location, not by its spelling
+    def test_a14_a_directory_junction_into_the_worktree_is_refused(self):
+        alias = self.tmp / 'lane-alias'
+        r = subprocess.run(['cmd', '/c', 'mklink', '/J', str(alias), str(ROOT)], capture_output=True, text=True)
+        if r.returncode != 0:
+            self.skipTest(f'cannot create a junction here: {r.stdout}{r.stderr}')
+        self.addCleanup(os.rmdir, alias)
+        probe_dir = ROOT / '.r4-junction-probe'
+        self.addCleanup(shutil.rmtree, probe_dir, True)
+        self.open_list((334, 'product/CARD-T334'))
+        self.issues(334, [])
+        self.pulls(334, [])
+        cmd =[*PWSH, '-File', str(WATCHER), '-Repo', REPO, '-OwnerLogin', OWNER, '-FixtureDir', str(self.fx), '-StateFile', str(alias / '.r4-junction-probe' / 'w.json')]
+        r = subprocess.run(cmd, text=True, capture_output=True, timeout=300, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r'ERROR state-file-inside-worktree')
+        self.assertFalse((probe_dir / 'w.json').exists())
 
 
 if __name__ == '__main__':
