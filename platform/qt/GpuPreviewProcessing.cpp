@@ -1118,17 +1118,23 @@ void applyPreviewProcessingPixel(const GpuPreviewProcessingConfig & config,
 
     if ( config.applyLut )
     {
-        /* LUT (.cube) is the LAST stage (cube_lut.c apply_lut, run last at
-         * raw_processing.c:3767). Domain-scaled index (note the 65536.0 divisor and
-         * the domain_min post-subtract), then 1D per-channel lerp or 3D TETRAHEDRAL
-         * interpolation (USE_TRILIN_INT is off in the engine), blended with the
-         * pre-LUT pixel by lutIntensity. Negative indices floor to 0 (the engine's
-         * (uint16_t) wrap differs only for domain_min>0 + dark pixels). */
+        /* LUT (.cube) is the LAST stage (cube_lut.c:527 apply_lut, run last at
+         * raw_processing.c:3767). Coordinates use 1/65535.0 normalization with
+         * domain_min subtraction and clamping to [0, dim - 1] (cube_lut.c:519-524
+         * lut_clamp_coord, :554-570, :615-617), then 1D per-channel lerp or 3D
+         * TETRAHEDRAL interpolation (USE_TRILIN_INT is off in the engine), blended
+         * with the pre-LUT pixel by lutIntensity. */
         const float * cube = reinterpret_cast<const float *>(config.lutCube.constData());
         const int dim = config.lutDimension;
-        const float red   = (outputPixel[0] / 65536.0f - config.lutDomainMin[0]) * (dim - 1) / (config.lutDomainMax[0] - config.lutDomainMin[0]);
-        const float green = (outputPixel[1] / 65536.0f - config.lutDomainMin[1]) * (dim - 1) / (config.lutDomainMax[1] - config.lutDomainMin[1]);
-        const float blue  = (outputPixel[2] / 65536.0f - config.lutDomainMin[2]) * (dim - 1) / (config.lutDomainMax[2] - config.lutDomainMin[2]);
+        const float maxCoord = static_cast<float>(dim - 1);
+        auto clampLutCoord = [maxCoord](float v) -> float {
+            if ( !(v >= 0.0f) ) return 0.0f;
+            if ( v > maxCoord ) return maxCoord;
+            return v;
+        };
+        const float red   = clampLutCoord((outputPixel[0] / 65535.0f - config.lutDomainMin[0]) * maxCoord / (config.lutDomainMax[0] - config.lutDomainMin[0]));
+        const float green = clampLutCoord((outputPixel[1] / 65535.0f - config.lutDomainMin[1]) * maxCoord / (config.lutDomainMax[1] - config.lutDomainMin[1]));
+        const float blue  = clampLutCoord((outputPixel[2] / 65535.0f - config.lutDomainMin[2]) * maxCoord / (config.lutDomainMax[2] - config.lutDomainMin[2]));
         int r0 = red   < 0.0f ? 0 : static_cast<int>(red);
         int g0 = green < 0.0f ? 0 : static_cast<int>(green);
         int b0 = blue  < 0.0f ? 0 : static_cast<int>(blue);
@@ -2549,8 +2555,8 @@ QByteArray gpuPreviewProcessingSubsetFragmentShaderSource(void)
         "    {\n"
         "        float dimF = previewLutDimension;\n"
         "        vec3 pixv = floor(result * 65535.0 + 0.5);\n"
-        "        vec3 sc = (pixv / 65536.0 - previewLutDomainMin) * (dimF - 1.0) / (previewLutDomainMax - previewLutDomainMin);\n"
-        "        vec3 base = max(floor(sc), vec3(0.0));\n"
+        "        vec3 sc = clamp((pixv / 65535.0 - previewLutDomainMin) * (dimF - 1.0) / (previewLutDomainMax - previewLutDomainMin), vec3(0.0), vec3(dimF - 1.0));\n"
+        "        vec3 base = floor(sc);\n"
         "        vec3 i0 = min(base, vec3(dimF - 1.0));\n"
         "        vec3 i1 = min(base + 1.0, vec3(dimF - 1.0));\n"
         "        vec3 outc;\n"
