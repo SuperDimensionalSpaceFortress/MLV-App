@@ -18,6 +18,7 @@
 #include <QTemporaryDir>
 
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <cstdint>
 #include <limits>
@@ -1396,6 +1397,142 @@ TEST(LookAssistDynamicPipeline, PrewarmWorkerBuildMatchesGuiThreadBuild)
     }
     ASSERT_TRUE(dualIsoCases >= 1);
     *srcProc->dual_iso = originalDualIso;
+    freeMlvObject(mlv);
+    processingFreeClone(srcProc);
+}
+
+// CPU-MASTER-BASELINE-FREEZE-1 r3 (SNAPSHOT_OVER_BUDGET): the playing snapshot is now
+// processingCloneForRenderOverrideOnOwnerThread (one copy, no fingerprint passes), and the worker clones that private
+// snapshot the same way (GpuPreviewDynamicOverrideSource::PrivateSnapshot). Both must be byte-identical to the
+// fingerprinted processingCloneForRenderOverride, and the worker build must equal the GUI-thread lazy build, with the
+// vignette and gradient masks on.
+TEST(LookAssistDynamicPipeline, OwnerThreadSnapshotMatchesFingerprintedCloneAndGuiBuild)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_FALSE(clipPath.isEmpty());
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    processingObject_t *srcProc = initProcessingObject();
+    ASSERT_TRUE(srcProc != nullptr);
+    setMlvProcessing(mlv, srcProc);
+    disableMlvCaching(mlv);
+    ASSERT_TRUE(srcProc->dual_iso != nullptr);
+
+    // Masks on, so the shared mask helper is exercised by both clones.
+    std::vector<float> vignette(64u * 48u);
+    for (size_t i = 0; i < vignette.size(); ++i) vignette[i] = static_cast<float>(i % 97) / 97.0f;
+    std::vector<uint16_t> gradient(64u * 48u);
+    for (size_t i = 0; i < gradient.size(); ++i) gradient[i] = static_cast<uint16_t>((i * 131u) & 0xFFFFu);
+    float *const savedVignette = srcProc->vignette_mask;
+    float *const savedVignetteEnd = srcProc->vignette_end;
+    const size_t savedVignettePixels = srcProc->vignette_mask_pixels;
+    const int8_t savedVignetteStrength = srcProc->vignette_strength;
+    uint16_t *const savedGradient = srcProc->gradient_mask;
+    const size_t savedGradientPixels = srcProc->gradient_mask_pixels;
+    const uint8_t savedGradientEnable = srcProc->gradient_enable;
+    srcProc->vignette_strength = 20;
+    srcProc->vignette_mask = vignette.data();
+    srcProc->vignette_end = vignette.data() + vignette.size();
+    srcProc->vignette_mask_pixels = vignette.size();
+    srcProc->gradient_enable = 1;
+    srcProc->gradient_mask = gradient.data();
+    srcProc->gradient_mask_pixels = gradient.size();
+
+    std::shared_ptr<processingObject_t> full(processingCloneForRenderOverride(srcProc), &processingFreeClone);
+    std::shared_ptr<processingObject_t> owner(processingCloneForRenderOverrideOnOwnerThread(srcProc), &processingFreeClone);
+    ASSERT_TRUE(full != nullptr);
+    ASSERT_TRUE(owner != nullptr);
+    ASSERT_TRUE(processingCloneForRenderOverrideOnOwnerThread(nullptr) == nullptr);
+
+    // Every table byte-identical, each clone owning its own copy.
+    for (int i = 0; i < 9; ++i)
+    {
+        ASSERT_TRUE(owner->pre_calc_matrix[i] != srcProc->pre_calc_matrix[i]);
+        ASSERT_EQ(0, std::memcmp(full->pre_calc_matrix[i], owner->pre_calc_matrix[i], 65536u * sizeof(int32_t)));
+        ASSERT_EQ(0, std::memcmp(full->pre_calc_matrix_gradient[i], owner->pre_calc_matrix_gradient[i], 65536u * sizeof(int32_t)));
+    }
+    for (int i = 0; i < 7; ++i)
+    {
+        if (full->cs_zone.pre_calc_rgb_to_YCbCr[i])
+        {
+            ASSERT_EQ(0, std::memcmp(full->cs_zone.pre_calc_rgb_to_YCbCr[i], owner->cs_zone.pre_calc_rgb_to_YCbCr[i], 65536u * sizeof(int32_t)));
+        }
+    }
+    for (int i = 0; i < 5; ++i)
+    {
+        if (full->cs_zone.pre_calc_YCbCr_to_rgb[i])
+        {
+            ASSERT_EQ(0, std::memcmp(full->cs_zone.pre_calc_YCbCr_to_rgb[i], owner->cs_zone.pre_calc_YCbCr_to_rgb[i], 65536u * sizeof(int32_t)));
+        }
+    }
+    // The inline parameter block (curves, HSL, pre_calc_* arrays, scalars) from kelvin up to transformation.
+    const size_t blockFrom = offsetof(processingObject_t, kelvin);
+    const size_t blockTo = offsetof(processingObject_t, transformation);
+    ASSERT_EQ(0, std::memcmp(reinterpret_cast<const char *>(full.get()) + blockFrom,
+                             reinterpret_cast<const char *>(owner.get()) + blockFrom, blockTo - blockFrom));
+    ASSERT_EQ(0, std::memcmp(full->gcurve_y, owner->gcurve_y, sizeof(full->gcurve_y)));
+    ASSERT_EQ(0, std::memcmp(full->hue_vs_hue, owner->hue_vs_hue, sizeof(full->hue_vs_hue)));
+    // The masks are deep copies, equal to the source.
+    ASSERT_TRUE(owner->vignette_mask != nullptr && owner->vignette_mask != srcProc->vignette_mask);
+    ASSERT_EQ(full->vignette_mask_pixels, owner->vignette_mask_pixels);
+    ASSERT_TRUE(owner->vignette_end == owner->vignette_mask + owner->vignette_mask_pixels);
+    ASSERT_EQ(0, std::memcmp(full->vignette_mask, owner->vignette_mask, owner->vignette_mask_pixels * sizeof(float)));
+    ASSERT_TRUE(owner->gradient_mask != nullptr && owner->gradient_mask != srcProc->gradient_mask);
+    ASSERT_EQ(full->gradient_mask_pixels, owner->gradient_mask_pixels);
+    ASSERT_EQ(0, std::memcmp(full->gradient_mask, owner->gradient_mask, owner->gradient_mask_pixels * sizeof(uint16_t)));
+    // Scratch / context pointers are cleared exactly as the fingerprinted clone clears them.
+    ASSERT_TRUE(owner->sharpen_mask_gray == nullptr && owner->denoiser_context == nullptr);
+    ASSERT_TRUE(owner->x_variable.address == &owner->x_value);
+    ASSERT_TRUE(owner->dual_iso == srcProc->dual_iso);
+
+    // The worker build from the private owner-thread snapshot equals the GUI-thread lazy build from the live object.
+    int dualIsoCopy = *srcProc->dual_iso;
+    owner->dual_iso = &dualIsoCopy;
+    struct Case { int exposure; int kelvin; int tint; };
+    const Case cases[] = { { 40, 5200, -2 }, { -15, 6400, 4 }, { 110, 5600, 0 } };
+    for (const Case &c : cases)
+    {
+        const double stops = receipt_grade::exposureStops(c.exposure);
+        const double tint = receipt_grade::tint(c.tint);
+        const GpuPreviewDynamicOverrideBuild gui = gpuPreviewBuildDynamicOverride(srcProc, stops, c.kelvin, tint);
+        GpuPreviewDynamicOverrideBuild worker;
+        std::thread t([&]() {
+            worker = gpuPreviewBuildDynamicOverride(owner.get(), stops, c.kelvin, tint,
+                                                    GpuPreviewDynamicOverrideSource::PrivateSnapshot);
+        });
+        t.join();
+        ASSERT_TRUE(gui.clone != nullptr && worker.clone != nullptr);
+        ASSERT_TRUE(worker.clone->dual_iso == &dualIsoCopy);
+        ASSERT_EQ(gui.config.enabled, worker.config.enabled);
+        ASSERT_EQ(gui.config.signature, worker.config.signature);
+        ASSERT_EQ(gui.config.rawLutSignature, worker.config.rawLutSignature);
+        for (int g = 0; g < GpuPreviewLutGroupCount; ++g)
+        {
+            ASSERT_EQ(gui.config.lutGroupDigests[g], worker.config.lutGroupDigests[g]);
+        }
+        ASSERT_TRUE(gui.reason == worker.reason);
+        for (int m = 0; m < 9; ++m)
+        {
+            ASSERT_EQ(0, std::memcmp(gui.clone->pre_calc_matrix[m], worker.clone->pre_calc_matrix[m], 65536u * sizeof(int32_t)));
+        }
+        ASSERT_EQ(0, std::memcmp(gui.clone->vignette_mask, worker.clone->vignette_mask, vignette.size() * sizeof(float)));
+        ASSERT_EQ(0, std::memcmp(gui.clone->gradient_mask, worker.clone->gradient_mask, gradient.size() * sizeof(uint16_t)));
+    }
+
+    srcProc->vignette_strength = savedVignetteStrength;
+    srcProc->vignette_mask = savedVignette;
+    srcProc->vignette_end = savedVignetteEnd;
+    srcProc->vignette_mask_pixels = savedVignettePixels;
+    srcProc->gradient_enable = savedGradientEnable;
+    srcProc->gradient_mask = savedGradient;
+    srcProc->gradient_mask_pixels = savedGradientPixels;
+    full.reset();
+    owner.reset();
     freeMlvObject(mlv);
     processingFreeClone(srcProc);
 }

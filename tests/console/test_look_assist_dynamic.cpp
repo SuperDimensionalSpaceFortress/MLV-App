@@ -11,6 +11,8 @@
 
 #include <QByteArray>
 #include <QFile>
+#include <QRegularExpression>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QXmlStreamWriter>
 
@@ -18,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -555,7 +558,8 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_EQ(0, defaultTempReceipt.tint());
 
     // Blocker #2 + Majors #3, #4, #5 + r4/r5 source pins in MainWindow.cpp.
-    ASSERT_TRUE(mwSource.contains(QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject )")));
+    // CPU-MASTER-BASELINE-FREEZE-1 r3: the playing prewarm snapshot is the owner-thread render-override clone.
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("processingCloneForRenderOverrideOnOwnerThread( m_pProcessingObject )")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("m_exportPendingDynamicTrims")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("m_lookAssistSafetyFallbackReceipts.remove( receiptTarget )")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("&& !m_exportQueue.first()->isExportSnapshot()")));
@@ -1084,7 +1088,7 @@ TEST(LookAssistDynamic, PrewarmWorkerBuildsOffGuiThreadInPlayheadOrder)
     ASSERT_FALSE(buildLambda.contains(QStringLiteral("ui->")));
     ASSERT_FALSE(buildLambda.contains(QStringLiteral("this")));
     // The snapshot's dual_iso points at the job's own copy, never at the clip's llrawproc.
-    ASSERT_TRUE(sched.contains(QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject )")));
+    ASSERT_TRUE(sched.contains(QStringLiteral("processingCloneForRenderOverrideOnOwnerThread( m_pProcessingObject )")));
     ASSERT_TRUE(sched.contains(QStringLiteral("->dual_iso = &job->dualIsoValue")));
 }
 
@@ -1325,4 +1329,374 @@ TEST(LookAssistDynamic, PrewarmWorkerStopJoinsWithBuildInFlightAndPostsNothingAf
     const int clearAt = barrier.indexOf(QStringLiteral("m_dynamicGpuConfigCache.clear();"));
     ASSERT_TRUE(cancelAt >= 0);
     ASSERT_TRUE(clearAt > cancelAt);
+}
+
+// CPU-MASTER-BASELINE-FREEZE-1 r3 (r2 PARTIAL SNAPSHOT_OVER_BUDGET; Grok G3 / G4, hub ACK on #1069).
+namespace
+{
+
+QString r3ReadRepoText(const char *relativePath)
+{
+    QFile file(repo_file_path(QString::fromLatin1(relativePath)));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return QString();
+    return QString::fromUtf8(file.readAll());
+}
+
+// One pointer-holding member of processingObject_t: its dotted path (cs_zone.pre_calc_rgb_to_YCbCr), whether it is an
+// array of pointers, and whether it is an aggregate that holds a pointer (te_variable::address).
+struct ProcessingPointerMember
+{
+    QString path;
+    bool array = false;
+    bool aggregate = false;
+};
+
+// Every pointer member declared in the processingObject_t typedef of processing_object.h, nested structs included.
+std::vector<ProcessingPointerMember> processingObjectPointerMembers(const QString &header)
+{
+    std::vector<ProcessingPointerMember> out;
+    const int endAt = header.indexOf(QStringLiteral("} processingObject_t;"));
+    if (endAt < 0) return out;
+    const int startAt = header.lastIndexOf(QStringLiteral("typedef struct {"), endAt);
+    if (startAt < 0) return out;
+    const QString body = header.mid(startAt + 16, endAt - startAt - 16);
+    const QRegularExpression pointerRe(QStringLiteral("^[A-Za-z_][\\w\\s]*\\*\\s*([A-Za-z_]\\w*)\\s*(\\[\\s*\\d+\\s*\\])?\\s*;$"));
+    const QRegularExpression aggregateRe(QStringLiteral("^te_variable\\s+([A-Za-z_]\\w*)\\s*;$"));
+    const QRegularExpression nestedEndRe(QStringLiteral("^\\}\\s*([A-Za-z_]\\w*)\\s*;$"));
+    bool inBlockComment = false;
+    bool nested = false;
+    std::vector<ProcessingPointerMember> pendingNested;
+    for (const QString &rawLine : body.split(QLatin1Char('\n')))
+    {
+        QString clean;
+        int i = 0;
+        while (i < rawLine.size())
+        {
+            if (inBlockComment)
+            {
+                const int close = rawLine.indexOf(QStringLiteral("*/"), i);
+                if (close < 0) { i = rawLine.size(); }
+                else { inBlockComment = false; i = close + 2; }
+                continue;
+            }
+            if (rawLine.mid(i, 2) == QStringLiteral("/*")) { inBlockComment = true; i += 2; continue; }
+            if (rawLine.mid(i, 2) == QStringLiteral("//")) break;
+            clean += rawLine.at(i);
+            ++i;
+        }
+        clean = clean.trimmed();
+        if (clean.isEmpty()) continue;
+        if (!nested && clean.startsWith(QStringLiteral("struct")) && clean.contains(QLatin1Char('{')))
+        {
+            nested = true;
+            pendingNested.clear();
+            continue;
+        }
+        if (nested)
+        {
+            const QRegularExpressionMatch close = nestedEndRe.match(clean);
+            if (close.hasMatch())
+            {
+                for (ProcessingPointerMember m : pendingNested)
+                {
+                    m.path = close.captured(1) + QLatin1Char('.') + m.path;
+                    out.push_back(m);
+                }
+                pendingNested.clear();
+                nested = false;
+                continue;
+            }
+        }
+        ProcessingPointerMember member;
+        const QRegularExpressionMatch p = pointerRe.match(clean);
+        const QRegularExpressionMatch a = aggregateRe.match(clean);
+        if (p.hasMatch())
+        {
+            member.path = p.captured(1);
+            member.array = !p.captured(2).isEmpty();
+        }
+        else if (a.hasMatch())
+        {
+            member.path = a.captured(1);
+            member.aggregate = true;
+        }
+        else
+        {
+            continue;
+        }
+        if (nested) pendingNested.push_back(member);
+        else out.push_back(member);
+    }
+    return out;
+}
+
+// True when the clone function body rebinds the member to clone-owned (or cleared) memory.
+bool processingCloneRebinds(const ProcessingPointerMember &m, const QString &cloneBody)
+{
+    if (m.aggregate) return cloneBody.contains(QStringLiteral("clone->") + m.path + QStringLiteral(".address ="));
+    if (cloneBody.contains(QStringLiteral("clone->") + m.path + QStringLiteral(" ="))) return true;
+    return m.array && cloneBody.contains(QStringLiteral("clone->") + m.path + QStringLiteral("[i] ="));
+}
+
+// True when the prewarm snapshot rebinds the member to the job's own copy and the insert handler rebinds the finished
+// clone back to the live processing object.
+bool processingPrewarmSnapshotRebinds(const ProcessingPointerMember &m, const QString &sched, const QString &handler)
+{
+    return sched.contains(QStringLiteral("job->snapshot->") + m.path + QStringLiteral(" = &job->"))
+        && handler.contains(QStringLiteral("->") + m.path + QStringLiteral(" = m_pProcessingObject->") + m.path);
+}
+
+// The static allow-list: members that point at process-lifetime tables, never at per-object memory.
+const QStringList &processingStaticPointerAllowList()
+{
+    static const QStringList allow = { QStringLiteral("image_profile") };
+    return allow;
+}
+
+QStringList unclassifiedProcessingPointerMembers(const std::vector<ProcessingPointerMember> &members,
+                                                 const QString &cloneBody, const QString &sched, const QString &handler)
+{
+    QStringList out;
+    for (const ProcessingPointerMember &m : members)
+    {
+        if (processingCloneRebinds(m, cloneBody)) continue;
+        if (processingPrewarmSnapshotRebinds(m, sched, handler)) continue;
+        if (processingStaticPointerAllowList().contains(m.path)) continue;
+        out << m.path;
+    }
+    return out;
+}
+
+} // namespace
+
+// SNAPSHOT_OVER_BUDGET: r2's GUI snapshot was processingCloneForRenderOverride, i.e. processingCloneForAnalysis, which
+// FNV-hashes the whole object (about 5.5 MB inline) and its 30 x 256 KB tables byte by byte before AND after the copy
+// to detect a writer on another thread: about 27 MB hashed per snapshot, 28-64 ms on Bachelor. The playing snapshot is
+// now one copy on the owner (GUI) thread, with no fingerprint passes, and the worker clones that private snapshot the
+// same way.
+TEST(LookAssistDynamic, PlayingPrewarmSnapshotIsOneOwnerThreadCopyWithoutFingerprintPasses)
+{
+    const QString raw = r3ReadRepoText("src/processing/raw_processing.c");
+    ASSERT_FALSE(raw.isEmpty());
+    const QString owner = prewarmFunctionBody(raw, QStringLiteral("processingObject_t * processingCloneForRenderOverrideOnOwnerThread(const processingObject_t * src)"));
+    ASSERT_FALSE(owner.isEmpty());
+    ASSERT_TRUE(owner.contains(QStringLiteral("processingCloneForAnalysisOnce(src)")));
+    ASSERT_FALSE(owner.contains(QStringLiteral("processingCloneForAnalysis(src)")));
+    ASSERT_FALSE(owner.contains(QStringLiteral("processing_analysis_source_fingerprint(")));
+    // The vignette / gradient mask copies are one shared helper, so the two clones cannot drift.
+    const QString full = prewarmFunctionBody(raw, QStringLiteral("processingObject_t * processingCloneForRenderOverride(const processingObject_t * src)"));
+    ASSERT_FALSE(full.isEmpty());
+    ASSERT_TRUE(full.contains(QStringLiteral("processingCloneForAnalysis(src)")));
+    ASSERT_TRUE(full.contains(QStringLiteral("processing_clone_attach_render_override_masks(")));
+    ASSERT_TRUE(owner.contains(QStringLiteral("processing_clone_attach_render_override_masks(")));
+
+    // Declared with explicit C linkage next to processingCloneForRenderOverride.
+    const QString header = r3ReadRepoText("src/processing/raw_processing.h");
+    const int externAt = header.indexOf(QStringLiteral("extern \"C\" {"));
+    const int declAt = header.indexOf(QStringLiteral("processingObject_t * processingCloneForRenderOverrideOnOwnerThread(const processingObject_t * processing);"));
+    const int closeAt = header.indexOf(QStringLiteral("#ifdef __cplusplus\n}"), externAt);
+    ASSERT_TRUE(externAt >= 0 && declAt > externAt && closeAt > declAt);
+
+    // MainWindow's playing branch takes the owner-thread snapshot; the worker's build marks its source private; the
+    // GUI-thread lazy build keeps the fingerprinted clone of the live object.
+    const QString mw = prewarmReadMainWindowSource();
+    ASSERT_FALSE(mw.isEmpty());
+    const QString sched = prewarmFunctionBody(mw, QStringLiteral("void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )"));
+    ASSERT_TRUE(sched.contains(QStringLiteral("processingCloneForRenderOverrideOnOwnerThread( m_pProcessingObject )")));
+    ASSERT_FALSE(sched.contains(QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject )")));
+    const int buildAt = sched.indexOf(QStringLiteral("::BuildFn build ="));
+    const int postAt = sched.indexOf(QStringLiteral("::PostFn post ="), buildAt);
+    ASSERT_TRUE(buildAt >= 0 && postAt > buildAt);
+    ASSERT_TRUE(sched.mid(buildAt, postAt - buildAt).contains(QStringLiteral("GpuPreviewDynamicOverrideSource::PrivateSnapshot")));
+    const QString entry = prewarmFunctionBody(mw, QStringLiteral("const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry("));
+    ASSERT_FALSE(entry.isEmpty());
+    ASSERT_FALSE(entry.contains(QStringLiteral("PrivateSnapshot")));
+    const QString gpp = r3ReadRepoText("platform/qt/GpuPreviewProcessing.cpp");
+    const QString build = prewarmFunctionBody(gpp, QStringLiteral("GpuPreviewDynamicOverrideBuild gpuPreviewBuildDynamicOverride("));
+    ASSERT_TRUE(build.contains(QStringLiteral("processingCloneForRenderOverrideOnOwnerThread( source )")));
+    ASSERT_TRUE(build.contains(QStringLiteral("processingCloneForRenderOverride( source )")));
+}
+
+// Grok G3 (b): a liveness cap. While a worker run is active, a pending miss renders the base look; once the run is older
+// than kDynamicPrewarmLivenessCapMs the miss builds lazily again, so posts that never arrive (a pump hold that never
+// releases, a lost queued call) cannot leave the base look up for the rest of the session. Swept with a fake clock.
+TEST(LookAssistDynamic, PrewarmLivenessCapBuildsMissesLazilyWhenPostsNeverArrive)
+{
+    using lookassist_prewarm::SerialPrewarmWorker;
+    using lookassist_prewarm::Tuple;
+    using lookassist_prewarm::deferMissToWorker;
+    using lookassist_prewarm::kDynamicPrewarmLivenessCapMs;
+    using lookassist_prewarm::tupleKey;
+
+    const std::vector<Tuple> order = prewarmTestOrder(13);
+    std::unordered_set<uint64_t> pending;
+    for (const Tuple &t : order) pending.insert(tupleKey(t));
+
+    // Posts never arrive: the worker builds every tuple but its post drops each result, so no key leaves pendingKeys.
+    std::atomic<int> builds{ 0 };
+    {
+        SerialPrewarmWorker<int> worker;
+        worker.start(order, [&](const Tuple &) { ++builds; return 1; }, [](uint64_t, const Tuple &, int &&) {});
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (builds.load() < static_cast<int>(order.size()) && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        worker.stopAndJoin();
+    }
+    ASSERT_EQ(static_cast<int>(order.size()), builds.load());
+    ASSERT_EQ(order.size(), pending.size());
+
+    // The cap is finite, longer than r2's slowest landing run (total_ms 2790) and shorter than a clip.
+    ASSERT_TRUE(kDynamicPrewarmLivenessCapMs >= 3000);
+    ASSERT_TRUE(kDynamicPrewarmLivenessCapMs <= 10000);
+
+    // Sweep: the run age from 0 to past twice the cap in 25 ms steps, against several caps, on both sides of the bound.
+    const int64_t caps[] = { 25, 250, 1000, kDynamicPrewarmLivenessCapMs, 2 * kDynamicPrewarmLivenessCapMs };
+    int points = 0;
+    for (const int64_t cap : caps)
+    {
+        for (int64_t elapsed = 0; elapsed <= 2 * cap + 50; elapsed += 25)
+        {
+            const Tuple &t = order[static_cast<size_t>(points) % order.size()];
+            ASSERT_EQ(elapsed < cap, deferMissToWorker(true, true, pending, t, elapsed, cap));
+            // Whatever the clock: never deferred while paused, without a run, or for a tuple the run will not deliver.
+            ASSERT_FALSE(deferMissToWorker(true, false, pending, t, elapsed, cap));
+            ASSERT_FALSE(deferMissToWorker(false, true, pending, t, elapsed, cap));
+            ASSERT_FALSE(deferMissToWorker(true, true, std::unordered_set<uint64_t>(), t, elapsed, cap));
+            ++points;
+        }
+        ASSERT_TRUE(deferMissToWorker(true, true, pending, order[0], cap - 1, cap));
+        ASSERT_FALSE(deferMissToWorker(true, true, pending, order[0], cap, cap));
+        ASSERT_FALSE(deferMissToWorker(true, true, pending, order[0], cap + 1, cap));
+    }
+    ASSERT_TRUE(points > 900);
+    // Fail toward liveness: a non-positive cap or a negative age never defers.
+    ASSERT_FALSE(deferMissToWorker(true, true, pending, order[0], 0, 0));
+    ASSERT_FALSE(deferMissToWorker(true, true, pending, order[0], 0, -5));
+    ASSERT_FALSE(deferMissToWorker(true, true, pending, order[0], -1, 1000));
+
+    // Source pin: dynamicOverrideCacheEntry passes the run's age and the cap, and counts the lazy builds after the cap.
+    const QString mw = prewarmReadMainWindowSource();
+    ASSERT_FALSE(mw.isEmpty());
+    const QString entry = prewarmFunctionBody(mw, QStringLiteral("const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry("));
+    ASSERT_FALSE(entry.isEmpty());
+    ASSERT_TRUE(entry.contains(QStringLiteral("m_dynamicPrewarmRun.clock.elapsed()")));
+    ASSERT_TRUE(entry.contains(QStringLiteral("lookassist_prewarm::kDynamicPrewarmLivenessCapMs")));
+    ASSERT_TRUE(entry.contains(QStringLiteral("++m_dynamicPrewarmRun.lazyAfterCap;")));
+    const QString finish = prewarmFunctionBody(mw, QStringLiteral("void MainWindow::finishDynamicGpuConfigCachePrewarmRun( bool aborted )"));
+    ASSERT_TRUE(finish.contains(QStringLiteral("lazy_after_cap=")));
+}
+
+// Grok G3 (a): every frame drawn with the base look because its tuple was deferred to the worker carries a per-frame
+// dynamic_deferred=1 marker, so the venue look verdict can exclude it from the dynamic-look frames.
+TEST(LookAssistDynamic, DeferredDynamicFrameCarriesPerFrameMarker)
+{
+    const QString rft = r3ReadRepoText("platform/qt/RenderFrameThread.h");
+    const int structAt = rft.indexOf(QStringLiteral("struct DynamicLookOverride"));
+    ASSERT_TRUE(structAt >= 0);
+    const QString ovStruct = rft.mid(structAt, rft.indexOf(QStringLiteral("};"), structAt) - structAt);
+    ASSERT_TRUE(ovStruct.contains(QStringLiteral("bool deferred = false;")));
+
+    const QString mw = prewarmReadMainWindowSource();
+    ASSERT_FALSE(mw.isEmpty());
+    const QString entry = prewarmFunctionBody(mw, QStringLiteral("const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry("));
+    ASSERT_TRUE(entry.contains(QStringLiteral("int exposure, int temperature, int tint, bool *deferred )")));
+    const int deferAt = entry.indexOf(QStringLiteral("lookassist_prewarm::deferMissToWorker("));
+    const int markAt = entry.indexOf(QStringLiteral("if( deferred ) *deferred = true;"), deferAt);
+    const int buildAt = entry.indexOf(QStringLiteral("gpuPreviewBuildDynamicOverride("));
+    ASSERT_TRUE(deferAt >= 0 && markAt > deferAt && buildAt > markAt);
+    ASSERT_TRUE(entry.indexOf(QStringLiteral("return nullptr;"), markAt) < buildAt);
+
+    const QString forFrame = prewarmFunctionBody(mw, QStringLiteral("RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( int frameIndex )"));
+    ASSERT_TRUE(forFrame.contains(QStringLiteral("dynamicOverrideCacheEntry( effExp, effTemp, effTint, &ov.deferred )")));
+
+    // drawFrame logs the marker for the frame it requests, with the frame number and the tuple.
+    const int drawAt = mw.indexOf(QStringLiteral("dynamicLookOverrideForFrame( requestedFrame );"));
+    ASSERT_TRUE(drawAt >= 0);
+    const QString draw = mw.mid(drawAt, 2500);
+    const int gateAt = draw.indexOf(QStringLiteral("if( dynamicLookOverride.deferred )"));
+    const int markerAt = draw.indexOf(QStringLiteral("frame=%1 dynamic_deferred=1"));
+    ASSERT_TRUE(gateAt >= 0 && markerAt > gateAt);
+    ASSERT_TRUE(draw.indexOf(QStringLiteral("++m_dynamicPrewarmRun.deferredFrames;"), gateAt) > gateAt);
+    const QString finish = prewarmFunctionBody(mw, QStringLiteral("void MainWindow::finishDynamicGpuConfigCachePrewarmRun( bool aborted )"));
+    ASSERT_TRUE(finish.contains(QStringLiteral("deferred_frames=")));
+}
+
+// Grok G4: every pointer member of processingObject_t is rebound by the clone (processingCloneForAnalysisOnce, which
+// both render-override clones share), rebound by the prewarm snapshot (and back on insert), or allow-listed as static.
+// A new pointer field that is none of these fails here instead of leaking a shared pointer into a worker build.
+TEST(LookAssistDynamic, EveryProcessingObjectPointerMemberIsClassified)
+{
+    const QString header = r3ReadRepoText("src/processing/processing_object.h");
+    ASSERT_FALSE(header.isEmpty());
+    const QString raw = r3ReadRepoText("src/processing/raw_processing.c");
+    const QString cloneBody = prewarmFunctionBody(raw, QStringLiteral("static processingObject_t * processingCloneForAnalysisOnce(const processingObject_t * src)"));
+    ASSERT_FALSE(cloneBody.isEmpty());
+    const QString mw = prewarmReadMainWindowSource();
+    const QString sched = prewarmFunctionBody(mw, QStringLiteral("void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )"));
+    const QString handler = prewarmFunctionBody(mw, QStringLiteral("void MainWindow::onDynamicPrewarmWorkerResult("));
+    ASSERT_FALSE(sched.isEmpty());
+    ASSERT_FALSE(handler.isEmpty());
+
+    const std::vector<ProcessingPointerMember> members = processingObjectPointerMembers(header);
+    // The census is not vacuous: the known members are found, nested and array ones included.
+    ASSERT_TRUE(members.size() >= 20);
+    QStringList paths;
+    for (const ProcessingPointerMember &m : members) paths << m.path;
+    for (const char *known : { "filter", "lut", "image_profile", "pre_calc_matrix", "pre_calc_matrix_gradient",
+                               "cs_zone.pre_calc_rgb_to_YCbCr", "cs_zone.pre_calc_YCbCr_to_rgb",
+                               "shadows_highlights.blur_image", "shadows_highlights.blur_image_half_in",
+                               "shadows_highlights.blur_image_half_out", "dual_iso", "denoiser_context",
+                               "gradient_mask", "vignette_mask", "vignette_end", "sharpen_mask_gray",
+                               "sharpen_mask_sobel_h", "sharpen_mask_sobel_v", "sharpen_mask_contour",
+                               "transfer_function_string", "transfer_function_string_formatted",
+                               "transfer_function", "x_variable" })
+    {
+        ASSERT_TRUE(paths.contains(QString::fromLatin1(known)));
+    }
+    ASSERT_FALSE(paths.contains(QStringLiteral("blur_image")));          // the commented-out cs_zone member is skipped
+    ASSERT_FALSE(paths.contains(QStringLiteral("cs_zone.blur_image")));
+
+    const QStringList unclassified = unclassifiedProcessingPointerMembers(members, cloneBody, sched, handler);
+    if (!unclassified.isEmpty()) std::fprintf(stderr, "unclassified processingObject_t pointers: %s\n", qPrintable(unclassified.join(QStringLiteral(", "))));
+    ASSERT_TRUE(unclassified.isEmpty());
+
+    // Each class is real: dual_iso is the snapshot's (the clone keeps the source pointer), the allow-list names live
+    // members the clone does not rebind.
+    for (const ProcessingPointerMember &m : members)
+    {
+        if (m.path == QStringLiteral("dual_iso"))
+        {
+            ASSERT_FALSE(processingCloneRebinds(m, cloneBody));
+            ASSERT_TRUE(processingPrewarmSnapshotRebinds(m, sched, handler));
+        }
+    }
+    for (const QString &allowed : processingStaticPointerAllowList())
+    {
+        ASSERT_TRUE(paths.contains(allowed));
+        for (const ProcessingPointerMember &m : members)
+        {
+            if (m.path == allowed)
+            {
+                ASSERT_FALSE(processingCloneRebinds(m, cloneBody));
+            }
+        }
+    }
+
+    // A new unclassified pointer field fails, top-level or nested.
+    QString mutatedTop = header;
+    mutatedTop.replace(QStringLiteral("} processingObject_t;"), QStringLiteral("    uint16_t * r3_new_scratch;\n} processingObject_t;"));
+    const QStringList topMiss = unclassifiedProcessingPointerMembers(processingObjectPointerMembers(mutatedTop), cloneBody, sched, handler);
+    ASSERT_EQ(1, static_cast<int>(topMiss.size()));
+    ASSERT_TRUE(topMiss.first() == QStringLiteral("r3_new_scratch"));
+    QString mutatedNested = header;
+    mutatedNested.replace(QStringLiteral("    } shadows_highlights;"), QStringLiteral("        float * r3_nested_scratch;\n    } shadows_highlights;"));
+    const QStringList nestedMiss = unclassifiedProcessingPointerMembers(processingObjectPointerMembers(mutatedNested), cloneBody, sched, handler);
+    ASSERT_EQ(1, static_cast<int>(nestedMiss.size()));
+    ASSERT_TRUE(nestedMiss.first() == QStringLiteral("shadows_highlights.r3_nested_scratch"));
+    // Removing a rebind from the clone body fails too.
+    QString cloneWithoutLut = cloneBody;
+    cloneWithoutLut.replace(QStringLiteral("clone->lut = clone_lut;"), QString());
+    ASSERT_TRUE(unclassifiedProcessingPointerMembers(members, cloneWithoutLut, sched, handler).contains(QStringLiteral("lut")));
 }
