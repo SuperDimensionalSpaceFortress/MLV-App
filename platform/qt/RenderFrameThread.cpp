@@ -2825,8 +2825,15 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         else
         {
             mlvDualIsoPreviewScaleRecon_t reducedPlan;
+            /* CPU-SCALE8-CONSUMER-SCOPE-1 (G1): planned at the scale this frame's
+             * consumer accepts. processed8 keeps the playback scale; only an
+             * admitted debayered16 request maps x8 to the x4 recon. */
+            const int cpuReducedPlanScale = cpuReducedReconPlanScale(
+                entry.request.outputMode == OutputDebayered16
+                    && reconContext.cpuDebayered16HonourScaleAdmitted,
+                reconContext.playbackScaleFactor );
             if( mlvDualIsoPreviewScaleReconPlan( m_pMlvObject,
-                                                 reconContext.playbackScaleFactor,
+                                                 cpuReducedPlanScale,
                                                  &reducedPlan ) )
             {
                 const size_t reducedWords =
@@ -5807,7 +5814,10 @@ bad_frame_redraw:
             inlineReduced.honourScaleAdmitted =
                 m_activePresentationContext.cpuDebayered16HonourScaleAdmitted;
             inlineReduced.playbackActive = m_activePresentationContext.playbackActive;
-            inlineReduced.scale = playbackScaleFactor;
+            inlineReduced.scale =
+                inlineReduced.honourScaleAdmitted
+                    ? debayered16HonourScaleReducedReconScale( playbackScaleFactor )
+                    : playbackScaleFactor;
             inlineReduced.frameCacheMayServe =
                 !m_pMlvObject || mlvRawDebayerCacheMayServeFrame( m_pMlvObject, frameNumber ) != 0;
             if ( debayered16InlineReducedReconWanted( inlineReduced ) )
@@ -5819,7 +5829,7 @@ bad_frame_redraw:
                 inlineReducedRecon = debayered16RunInlineReducedRecon(
                     m_pMlvObject,
                     frameNumber,
-                    playbackScaleFactor,
+                    inlineReduced.scale,
                     qMax( 1, m_pMlvObject->cpu_cores ),
                     slot.rawImage16.data(),
                     slot.rawImage16.size(),
@@ -5869,7 +5879,7 @@ bad_frame_redraw:
              * its request was admitted at the scale it was reconstructed at. */
             reuse.honourScaleAdmitted =
                 m_activePresentationContext.cpuDebayered16HonourScaleAdmitted
-                && slot.reducedReconScale == playbackScaleFactor
+                && slot.reducedReconScale == debayered16HonourScaleReducedReconScale( playbackScaleFactor )
                 && !slot.reducedReconOnGpu;
             const size_t reducedReconWords =
                 static_cast<size_t>( qMax( 0, slot.reducedReconWidth ) )
@@ -6385,10 +6395,13 @@ bad_frame_redraw:
     }
     if( debayered16ReducedReconConsumed )
     {
-        /* CPU-DEBAYERED16-HONOUR-SCALE-1: the scale the frame was reconstructed
-         * at. A refused frame keeps the requested scale: the prep box-reduces it
-         * to that scale, as before this card. */
-        playbackScaleFactorActive = slot.reducedReconScale;
+        /* CPU-DEBAYERED16-HONOUR-SCALE-1: the scale the frame is presented at.
+         * A refused frame keeps the requested scale: the prep box-reduces it to
+         * that scale, as before this card. CPU-SCALE8-CONSUMER-SCOPE-1 (G2): an
+         * honoured x8 frame is an x4 recon the prep box-reduces x2 more, so it
+         * reports 8, not 4 (never "clamped"); cpu_dualiso_recon_scale keeps 4. */
+        playbackScaleFactorActive =
+            debayered16HonourScalePresentedScale( slot.reducedReconScale, playbackScaleFactor );
     }
     slot.playbackScaleFactorActive = playbackScaleFactorActive;
     slot.stageTimingTelemetry.insert(

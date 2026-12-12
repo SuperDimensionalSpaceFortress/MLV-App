@@ -10303,13 +10303,17 @@ static int mlv_dualiso_preview_scale_recon_plan_internal(mlvObject_t * video,
     }
     else if (scale == 8)
     {
-        /* Same rule as the v4 x8 core: no cropped edge block at x8. */
-        if (!mlv_phase4bv4_x8_preview_compatible(video))
+        /* Deliberately unlike the in-render v4 x8 core (mlv_phase4bv4_x8_preview_compatible
+         * still requires height % 32): the reduced recon crops to whole 32-row blocks and its
+         * consumer repeats the last reconstructed row (bottom rows repeated), so the two x8
+         * routes can differ in the bottom rows of a non-32 height. Only the processed8 x8 plan
+         * reaches this branch from CPU playback (debayered16 plans x8 at x4). */
+        source_h = (full_h / 32) * 32;
+        if ((full_w % 16) != 0 || source_h < 32)
         {
-            plan->reason = "x8 needs width % 16 and height % 32";
+            plan->reason = "x8 needs width % 16 and height >= 32";
             return 0;
         }
-        source_h = full_h;
     }
     else
     {

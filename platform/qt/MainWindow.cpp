@@ -1896,6 +1896,12 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "FpmInstaller.h"
 #include "ScopesLabel.h"
 #include "avir/avirthreadpool.h"
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include "avir/avir_float4_sse.h"
+using PlaybackAvirResizer = avir::CImageResizer<avir::fpclass_float4>;
+#else
+using PlaybackAvirResizer = avir::CImageResizer<>;
+#endif
 #include "PlaybackPrepCpuRoute.h"
 #include "../../src/processing/ThreadExitCache.h"
 #include "MoveToTrash.h"
@@ -5532,17 +5538,17 @@ struct MainWindow::PlaybackPrepThreadState
     PlaybackPrepCpuWorkspace cpu;
     PlaybackPrepAvirPool avirPool;
     std::vector<uint8_t> avirPacked;
-    std::unique_ptr<avir::CImageResizer<>> avirResizer;
+    std::unique_ptr<PlaybackAvirResizer> avirResizer;
     avir_scale_thread_pool *scalingPool( int requestedThreads )
     {
         return avirPool.acquire( requestedThreads );
     }
-    avir::CImageResizer<> & resizer()
+    PlaybackAvirResizer & resizer()
     {
         if ( !avirResizer )
         {
-            avir::CImageResizerParamsUltra roptions;
-            avirResizer = std::make_unique<avir::CImageResizer<>>( 8, 0, roptions );
+            avir::CImageResizerParamsDef roptions;
+            avirResizer = std::make_unique<PlaybackAvirResizer>( 8, 0, roptions );
         }
         return *avirResizer;
     }
@@ -5777,6 +5783,8 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             playbackPrepDecideReduced( reducedInputs );
         // CPU-DEBAYERED16-HONOUR-SCALE-1: a frame the render debayered from the
         // reduced recon is processed at its size with the config reduced to it.
+        // CPU-SCALE8-CONSUMER-SCOPE-1 (adversary A2): one the prep reduces again (x8:
+        // an x4 source, x2 more) gets the config at the output geometry instead.
         GpuPreviewProcessingConfig reducedSourceConfig;
         const bool reducedSource =
             playbackPrepReducedSourceConfig( cpuWorkspace,
@@ -5800,7 +5808,8 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
                                      sourceWidth,
                                      sourceHeight,
                                      reducedDecision,
-                                     &cpuPreviewRgb8 );
+                                     &cpuPreviewRgb8,
+                                     reducedSource && reducedDecision.factor > 1 );
         displaySourceWidth = cpuRoute.processedWidth;
         displaySourceHeight = cpuRoute.processedHeight;
         result.processedWidth = displaySourceWidth;
@@ -5939,16 +5948,16 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             vars.ThreadPool = ( threadState && prepTier1 )
                 ? threadState->scalingPool( avirThreads )
                 : frameScalingPool.acquire( avirThreads );
-            std::unique_ptr<avir::CImageResizer<>> localResizer;
-            avir::CImageResizer<> * resizerPtr = nullptr;
+            std::unique_ptr<PlaybackAvirResizer> localResizer;
+            PlaybackAvirResizer * resizerPtr = nullptr;
             if ( threadState )
             {
                 resizerPtr = &threadState->resizer();
             }
             else
             {
-                avir::CImageResizerParamsUltra roptions;
-                localResizer = std::make_unique<avir::CImageResizer<>>( 8, 0, roptions );
+                avir::CImageResizerParamsDef roptions;
+                localResizer = std::make_unique<PlaybackAvirResizer>( 8, 0, roptions );
                 resizerPtr = localResizer.get();
             }
             std::vector<uint8_t> &backing = takeDisplayImageBacking();
@@ -6039,8 +6048,11 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             vars.ThreadPool = ( threadState && prepTier1 )
                 ? threadState->scalingPool( avirThreads )
                 : frameScalingPool.acquire( avirThreads );
-            avir::CImageResizerParamsUltra roptions;
-            avir::CImageResizer<> image_resizer( 8, 0, roptions );
+            /* CPU-SCALE8-CONSUMER-SCOPE-1 (G3): the same resizer and parameters as
+             * hq_avir, so both playback avir branches filter alike
+             * (PlaybackHqAvirQuality pins Def+float4 against Ultra, 1.5x up included). */
+            avir::CImageResizerParamsDef roptions;
+            PlaybackAvirResizer image_resizer( 8, 0, roptions );
             std::vector<uint8_t> &backing = takeDisplayImageBacking();
             backing.resize( static_cast<size_t>(sceneWidth) * static_cast<size_t>(sceneHeight) * 3u );
             image_resizer.resizeImage( rgb8DisplaySource,
@@ -9195,7 +9207,11 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         honourScale.gpuReconTextureRoute = requestContext.gpuPlaybackReconTexturePresentRequested;
         honourScale.debayerType = m_pMlvObject ? doesMlvAlwaysUseAmaze( m_pMlvObject ) : 0;
         honourScale.requestedScale = requestContext.playbackScaleFactor;
-        honourScale.prepFactor = playbackPrepDecideReduced( prepInputs ).factor;
+        /* CPU-SCALE8-CONSUMER-SCOPE-1 (adversary A1): the factor the prep path will
+         * present the full frame at, from the source the render hands it (x8: the x4
+         * reduced debayer's output, which the prep must reduce by 2 more). */
+        honourScale.prepFactor = playbackPrepHonourScaleOverallFactor(
+            prepInputs, debayered16HonourScaleReducedReconScale( requestContext.playbackScaleFactor ) );
         const Debayered16HonourScaleRefusal honourScaleRefusal =
             debayered16HonourScaleRefusal( honourScale );
         requestContext.cpuDebayered16HonourScaleRefusal = honourScaleRefusal;
