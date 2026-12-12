@@ -4518,19 +4518,26 @@ void GuiSmokeTest::gpuPreviewProcessing3dLutTetrahedralParity()
 
     auto referenceApply = [&](float intensity, bool assertNarrowedClamps, std::vector<uint16_t> &out) {
         out = input;
-        const float fA = (dim - 1) / 65536.0f / (config.lutDomainMax[0] - config.lutDomainMin[0]);
-        const float fB = (dim - 1) / 65536.0f / (config.lutDomainMax[1] - config.lutDomainMin[1]);
-        const float fC = (dim - 1) / 65536.0f / (config.lutDomainMax[2] - config.lutDomainMin[2]);
         const float f1 = intensity;
         const float f2 = 1.0f - f1;
+        auto computeLutCoord = [&config, dim](uint16_t pix, int ch) -> float {
+            const double minD = static_cast<double>(config.lutDomainMin[ch]);
+            const double maxD = static_cast<double>(config.lutDomainMax[ch]);
+            if (!(maxD > minD) || dim <= 1) return 0.0f;
+            const double maxCoordD = static_cast<double>(dim - 1);
+            const double v = (static_cast<double>(pix) / 65535.0 - minD) * maxCoordD / (maxD - minD);
+            if (!(v >= 0.0)) return 0.0f;
+            if (v > maxCoordD) return static_cast<float>(maxCoordD);
+            return static_cast<float>(v);
+        };
         for (int p = 0; p < pixelCount; ++p) {
             uint16_t *pix = out.data() + p * 3;
-            const float red   = pix[0] * fA - config.lutDomainMin[0];
-            const float green = pix[1] * fB - config.lutDomainMin[1];
-            const float blue  = pix[2] * fC - config.lutDomainMin[2];
-            int r0 = red   < 0.0f ? 0 : static_cast<int>(red);
-            int g0 = green < 0.0f ? 0 : static_cast<int>(green);
-            int b0 = blue  < 0.0f ? 0 : static_cast<int>(blue);
+            const float red   = computeLutCoord(pix[0], 0);
+            const float green = computeLutCoord(pix[1], 1);
+            const float blue  = computeLutCoord(pix[2], 2);
+            int r0 = static_cast<int>(red);
+            int g0 = static_cast<int>(green);
+            int b0 = static_cast<int>(blue);
             int r1 = r0 + 1, g1 = g0 + 1, b1 = b0 + 1;
             if (r0 >= dim) r0 = dim - 1;
             if (g0 >= dim) g0 = dim - 1;
@@ -4539,16 +4546,12 @@ void GuiSmokeTest::gpuPreviewProcessing3dLutTetrahedralParity()
             if (g1 >= dim) g1 = dim - 1;
             if (b1 >= dim) b1 = dim - 1;
             if (assertNarrowedClamps) {
-                // GPU-PREVIEW-LUT-DOMAIN-MIN-SCALING-1: locks in pre-fix `pix * fA - lutDomainMin` extrapolation
-                // (GpuPreviewProcessing.cpp:1132-1134); meant to change when GPU-PREVIEW-LUT-DOMAIN-MIN-SCALING-1 lands.
-                if (p == 10) { QVERIFY(red < 0.0f && green < 0.0f && blue < 0.0f); QCOMPARE(r0, 0); QCOMPARE(r1, 1); QCOMPARE(g0, 0); QCOMPARE(g1, 1); QCOMPARE(b0, 0); QCOMPARE(b1, 1); }
+                if (p == 10) { QCOMPARE(red, 0.0f); QCOMPARE(green, 0.0f); QCOMPARE(blue, 0.0f); QCOMPARE(r0, 0); QCOMPARE(r1, 1); QCOMPARE(g0, 0); QCOMPARE(g1, 1); QCOMPARE(b0, 0); QCOMPARE(b1, 1); }
                 if (p == 11) { QCOMPARE(r0, dim - 1); QCOMPARE(r0, r1); QCOMPARE(g0, dim - 1); QCOMPARE(g0, g1); QCOMPARE(b0, dim - 1); QCOMPARE(b0, b1); }
                 if (p == 12) { QCOMPARE(r0, dim - 1); QCOMPARE(r0, r1); }
                 if (p == 13) { QCOMPARE(g0, dim - 1); QCOMPARE(g0, g1); }
                 if (p == 14) { QCOMPARE(b0, dim - 1); QCOMPARE(b0, b1); }
-                // GPU-PREVIEW-LUT-DOMAIN-MIN-SCALING-1: locks in pre-fix `pix * fA - lutDomainMin` extrapolation
-                // (GpuPreviewProcessing.cpp:1132-1134); meant to change when GPU-PREVIEW-LUT-DOMAIN-MIN-SCALING-1 lands.
-                if (p == 15) { QVERIFY(red < 0.0f); QCOMPARE(r0, 0); QCOMPARE(r1, 1); }
+                if (p == 15) { QCOMPARE(red, 0.0f); QCOMPARE(r0, 0); QCOMPARE(r1, 1); }
             }
             const float rf = red - static_cast<float>(r0);
             const float gf = green - static_cast<float>(g0);
