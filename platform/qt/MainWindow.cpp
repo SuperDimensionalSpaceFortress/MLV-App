@@ -29592,7 +29592,8 @@ void MainWindow::seedPlaybackQualityActiveStateForCurrentContext( void )
         && m_pMlvObject
         && llrpGetDualIsoMode( m_pMlvObject ) != 0;
     m_playbackQualityActiveScale =
-        playbackQualityScaleFactorForMode( pqMode, dualIsoActive );
+        playbackQualityScaleFactorForMode(
+            pqMode, dualIsoActive, cudaPlaybackReconBackendUsable() );
     m_playbackQualityActiveHq = playbackQualityWantsHqMean23( pqMode );
     if( pqMode == PlaybackQualityMode::Auto
      && playback_auto_fast_path_diag_mode()

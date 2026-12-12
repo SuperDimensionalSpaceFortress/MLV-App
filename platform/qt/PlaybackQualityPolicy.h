@@ -651,7 +651,8 @@ inline bool playbackQualityWantsFastDualIsoHqPath( PlaybackQualityMode mode,
  * made by the cadence sampler; this returns the mode's *initial* scale
  * factor. */
 inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
-                                              bool dualIsoActive )
+                                              bool dualIsoActive,
+                                              bool cudaPlaybackAvailable = true )
 {
     /* Env var takes precedence. */
     const char * env = std::getenv("MLVAPP_PLAYBACK_SCALE_FACTOR");
@@ -660,6 +661,7 @@ inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
         const int v = std::atoi(env);
         if ( v == 1 || v == 2 || v == 4 || v == 8 ) return v;
     }
+    const int defaultScale = cudaPlaybackAvailable ? 4 : 2;
     switch ( mode )
     {
         case PlaybackQualityMode::Fast:
@@ -682,13 +684,13 @@ inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
              * can set MLVAPP_PLAYBACK_SCALE_FACTOR=1 (handled above). */
             return dualIsoActive ? 8 : 4;
         case PlaybackQualityMode::HighQuality:
-            return 4;
+            return defaultScale;
         case PlaybackQualityMode::Auto:
-            return 4; /* start optimistic; sampler may downgrade */
+            return defaultScale; /* start optimistic; sampler may downgrade */
         case PlaybackQualityMode::Phase3Fast:
-            return 4;
+            return defaultScale;
         case PlaybackQualityMode::Phase3HQ:
-            return 4;
+            return defaultScale;
     }
     (void)dualIsoActive;
     return 1;

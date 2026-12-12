@@ -77,7 +77,8 @@ PlaybackPrepReducedDecision playbackPrepDecideReduced(const PlaybackPrepReducedI
     if ( in.spatialPostPass ) return refuse(PlaybackPrepReducedRefusal::SpatialPostPass);
     if ( in.highlightReconExact ) return refuse(PlaybackPrepReducedRefusal::HighlightReconExact);
     if ( in.sourceWidth <= 0 || in.sourceHeight <= 0
-      || in.sourceWidth % d.residual != 0 || in.sourceHeight % d.residual != 0 )
+      || ( d.residual == 2 ? ( in.sourceWidth < 2 || in.sourceHeight < 2 )
+                           : ( in.sourceWidth % d.residual != 0 || in.sourceHeight % d.residual != 0 ) ) )
         return refuse(PlaybackPrepReducedRefusal::DimsNotDivisible);
     if ( in.shQuarterBlur && ( in.sourceWidth % 4 != 0 || in.sourceHeight % 4 != 0 ) )
         return refuse(PlaybackPrepReducedRefusal::ShQuarterDimsNotDivisible);
@@ -101,8 +102,10 @@ int playbackPrepHonourScaleOverallFactor(const PlaybackPrepReducedInputs & fullF
         in.sourceHeight = mlvHeight;
         return playbackPrepDecideReduced(in).factor;
     }
+    const bool x8FromQuarterRecon = ( reconScale == 4 && requested == 8 );
     if ( reconScale > requested || requested % reconScale != 0
-      || mlvWidth % requested != 0 || mlvHeight % requested != 0 )
+      || ( x8FromQuarterRecon ? ( mlvWidth % reconScale != 0 || mlvHeight % reconScale != 0 )
+                              : ( mlvWidth % requested != 0 || mlvHeight % requested != 0 ) ) )
     {
         return 1;
     }
@@ -327,9 +330,12 @@ bool playbackPrepBuildReducedConfig(PlaybackPrepCpuWorkspace & workspace,
                                     GpuPreviewProcessingConfig * reduced)
 {
     /* Factor 8 (CPU-SCALE8-CONSUMER-SCOPE-1 adversary A2): the output geometry of an x8
-     * frame the prep develops from an x4 source. */
-    if ( !reduced || (factor != 2 && factor != 4 && factor != 8)
-      || width <= 0 || height <= 0 || width % factor != 0 || height % factor != 0 )
+     * frame the prep develops from an x4 source. Allow non-8-divisible heights (e.g. 1808x2268
+     * -> 452x567 -> 226x283) as long as the x4 source dimensions are exact. */
+    const bool validDims = factor == 8
+        ? ( width >= 8 && height >= 8 && (width % 4) == 0 && (height % 4) == 0 )
+        : ( width > 0 && height > 0 && (width % factor) == 0 && (height % factor) == 0 );
+    if ( !reduced || (factor != 2 && factor != 4 && factor != 8) || !validDims )
     {
         return false;
     }
@@ -500,7 +506,8 @@ PlaybackPrepCpuRouteResult playbackPrepCpuRouteRun(PlaybackPrepCpuWorkspace & wo
     };
     const int factor = decision.factor;
     if ( factor > 1 && input16
-      && width % factor == 0 && height % factor == 0 )
+      && ( factor == 2 ? ( width >= 2 && height >= 2 )
+                       : ( width % factor == 0 && height % factor == 0 ) ) )
     {
         const int rw = width / factor;
         const int rh = height / factor;
