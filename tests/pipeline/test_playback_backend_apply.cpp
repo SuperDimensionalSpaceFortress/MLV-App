@@ -3447,7 +3447,9 @@ TEST(PlaybackBackendApply, TheFaultTimeIsCheckedAgainstTheReadingAfterTheGlReadA
             core::Loss only;
             ASSERT_TRUE(core::parse(recent.at(0).toStdString(), &only));
             ASSERT_EQ(tag + " loss=T+" + std::to_string(want - T), tag + " loss=T+" + std::to_string(only.utcMs - T));
-            faultTime += want == fault ? 1 : 0;
+            // The fault branch, not value equality: at postGl == fault the reading is taken, and it equals the fault time
+            // (adversary 4480d948:A1).
+            faultTime += fault < postGl ? 1 : 0;
             ++points;
         }
     }
