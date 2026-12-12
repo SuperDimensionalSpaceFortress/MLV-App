@@ -173,6 +173,9 @@ public:
         int temperature = 6000;
         int tint = 0;
         std::shared_ptr<processingObject_t> processingClone;
+        /* CPU-MASTER-BASELINE-FREEZE-1 r3: the tuple's config was deferred to the prewarm worker, so this frame
+         * renders with the base look (MainWindow logs dynamic_deferred=1 for it). */
+        bool deferred = false;
     };
 
     struct ReadyFrame

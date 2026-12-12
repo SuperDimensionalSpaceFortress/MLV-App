@@ -3780,11 +3780,14 @@ GpuPreviewDynamicOverrideBuild gpuPreviewBuildDynamicOverride(
     const processingObject_t * source,
     double exposureStops,
     double kelvin,
-    double tint)
+    double tint,
+    GpuPreviewDynamicOverrideSource sourceKind)
 {
     GpuPreviewDynamicOverrideBuild build;
     if ( !source ) return build;
-    processingObject_t * rawClone = processingCloneForRenderOverride( source );
+    processingObject_t * rawClone = sourceKind == GpuPreviewDynamicOverrideSource::PrivateSnapshot
+        ? processingCloneForRenderOverrideOnOwnerThread( source )
+        : processingCloneForRenderOverride( source );
     if ( !rawClone ) return build;
     std::shared_ptr<processingObject_t> clone( rawClone, &processingFreeClone );
     processingSetExposureStops( clone.get(), exposureStops );

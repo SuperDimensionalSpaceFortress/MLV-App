@@ -9227,6 +9227,19 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     const RenderFrameThread::DynamicLookOverride dynamicLookOverride =
         dynamicLookOverrideForFrame( requestedFrame );
     requestContext.dynamicLookOverride = dynamicLookOverride;
+    if( dynamicLookOverride.deferred )
+    {
+        // CPU-MASTER-BASELINE-FREEZE-1 r3 (Grok G3 a): this frame renders with the base look while its tuple is still
+        // on the prewarm worker; the venue look verdict excludes it from the dynamic-look frames.
+        ++m_dynamicPrewarmRun.deferredFrames;
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.frame"),
+            QStringLiteral("frame=%1 dynamic_deferred=1 exposure=%2 temperature=%3 tint=%4")
+                .arg( requestedFrame )
+                .arg( dynamicLookOverride.exposure )
+                .arg( dynamicLookOverride.temperature )
+                .arg( dynamicLookOverride.tint ) );
+    }
     if( dynamicLookOverride.active
      && ( m_renderThreadUsingGpuPreviewProcessing || m_renderThreadUsingCpuPreviewProcessing ) )
     {
@@ -26438,7 +26451,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
         ov.temperature = effTemp;
         ov.tint = effTint;
         if( const DynamicGpuConfigCacheEntry *entry =
-                dynamicOverrideCacheEntry( effExp, effTemp, effTint ) )
+                dynamicOverrideCacheEntry( effExp, effTemp, effTint, &ov.deferred ) )
         {
             ov.processingClone = entry->processingClone;
         }
@@ -26486,7 +26499,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
 }
 
 const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry(
-    int exposure, int temperature, int tint )
+    int exposure, int temperature, int tint, bool *deferred )
 {
     if( !m_pProcessingObject )
     {
@@ -26521,11 +26534,21 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
     missTuple.tint = tint;
     const bool workerRunCurrent = m_dynamicPrewarmRun.active
         && m_dynamicPrewarmRun.ticket.generation == m_dynamicPrewarmWorker.generation();
+    // r3 (Grok G3 b): only until the run is kDynamicPrewarmLivenessCapMs old; after that a pending miss builds lazily
+    // again, so a run whose results never arrive cannot keep the base look up.
+    const int64_t runElapsedMs = m_dynamicPrewarmRun.active ? static_cast<int64_t>( m_dynamicPrewarmRun.clock.elapsed() ) : 0;
+    if( lookassist_prewarm::deferMissToWorker( workerRunCurrent, ui->actionPlay->isChecked(),
+                                               m_dynamicPrewarmRun.pendingKeys, missTuple,
+                                               runElapsedMs, lookassist_prewarm::kDynamicPrewarmLivenessCapMs ) )
+    {
+        ++m_dynamicPrewarmRun.pendingMisses;
+        if( deferred ) *deferred = true;
+        return nullptr;
+    }
     if( lookassist_prewarm::deferMissToWorker( workerRunCurrent, ui->actionPlay->isChecked(),
                                                m_dynamicPrewarmRun.pendingKeys, missTuple ) )
     {
-        ++m_dynamicPrewarmRun.pendingMisses;
-        return nullptr;
+        ++m_dynamicPrewarmRun.lazyAfterCap;   // pending, but past the cap: build it here
     }
 
     GpuPreviewDynamicOverrideBuild build = gpuPreviewBuildDynamicOverride(
@@ -26703,11 +26726,13 @@ void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )
 
     // ONE snapshot per run, on the GUI thread. Its dual_iso points at the job's own copy, so the worker never reads
     // mlvObject memory (processing->dual_iso points into the clip's llrawproc, video_mlv.c:5909).
+    // r3 (SNAPSHOT_OVER_BUDGET): the owner-thread clone, one copy without the cross-thread fingerprint passes (~27 MB
+    // hashed, 28-64 ms on Bachelor): this thread is the one that writes m_pProcessingObject's parameters.
     std::shared_ptr<DynamicPrewarmJob> job = std::make_shared<DynamicPrewarmJob>();
     QElapsedTimer snapshotClock;
     snapshotClock.start();
     job->snapshot = std::shared_ptr<processingObject_t>(
-        processingCloneForRenderOverride( m_pProcessingObject ), &processingFreeClone );
+        processingCloneForRenderOverrideOnOwnerThread( m_pProcessingObject ), &processingFreeClone );
     job->dualIsoValue = m_pProcessingObject->dual_iso ? *m_pProcessingObject->dual_iso : 0;
     if( job->snapshot ) job->snapshot->dual_iso = &job->dualIsoValue;
     const double snapshotMs = static_cast<double>( snapshotClock.nsecsElapsed() ) / 1.0e6;
@@ -26749,8 +26774,10 @@ void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )
             const auto it = job->params.find( lookassist_prewarm::tupleKey( tuple ) );
             if( it != job->params.end() )
             {
+                // The job snapshot is private to the run, so its clone skips the cross-thread fingerprint passes.
                 result.build = gpuPreviewBuildDynamicOverride(
-                    job->snapshot.get(), it->second.stops, it->second.kelvin, it->second.tint );
+                    job->snapshot.get(), it->second.stops, it->second.kelvin, it->second.tint,
+                    GpuPreviewDynamicOverrideSource::PrivateSnapshot );
             }
             result.buildMs = static_cast<double>( buildClock.nsecsElapsed() ) / 1.0e6;
             return result;
@@ -26890,7 +26917,7 @@ void MainWindow::finishDynamicGpuConfigCachePrewarmRun( bool aborted )
         QStringLiteral("look_assist.dynamic.prewarm"),
         QStringLiteral("site=%1 mode=worker playing=1 entries=%2 order=%3 slices=%4 max_slice_ms=%5 snapshot_ms=%6 "
                        "max_insert_ms=%7 worker_build_max_ms=%8 pending_misses=%9 dropped_stale=%10 lazy_won=%11 "
-                       "build_failed=%12 total_ms=%13 aborted=%14")
+                       "build_failed=%12 total_ms=%13 aborted=%14 deferred_frames=%15 lazy_after_cap=%16")
             .arg( QString::fromLatin1( m_dynamicPrewarmRun.site ) )
             .arg( m_dynamicPrewarmRun.inserted )
             .arg( m_dynamicPrewarmRun.order )
@@ -26904,7 +26931,9 @@ void MainWindow::finishDynamicGpuConfigCachePrewarmRun( bool aborted )
             .arg( m_dynamicPrewarmRun.lazyWon )
             .arg( m_dynamicPrewarmRun.buildFailed )
             .arg( totalMs, 0, 'f', 1 )
-            .arg( aborted ? 1 : 0 ) );
+            .arg( aborted ? 1 : 0 )
+            .arg( m_dynamicPrewarmRun.deferredFrames )
+            .arg( m_dynamicPrewarmRun.lazyAfterCap ) );
     m_dynamicPrewarmRun.pendingKeys.clear();
 }
 

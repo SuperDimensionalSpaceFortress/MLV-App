@@ -22,6 +22,9 @@ processingObject_t * processingCloneForAnalysis(const processingObject_t * proce
 extern "C" {
 #endif
 processingObject_t * processingCloneForRenderOverride(const processingObject_t * processing);
+/* CPU-MASTER-BASELINE-FREEZE-1 r3: the same clone in one copy, without the cross-thread fingerprint passes. Only for the
+ * thread that owns the source's parameters (the GUI thread for the live object) or a private snapshot. */
+processingObject_t * processingCloneForRenderOverrideOnOwnerThread(const processingObject_t * processing);
 void processingFreeClone(processingObject_t * processing);
 #ifdef __cplusplus
 }

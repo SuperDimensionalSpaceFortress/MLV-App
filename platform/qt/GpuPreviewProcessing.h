@@ -265,11 +265,20 @@ struct GpuPreviewDynamicOverrideBuild
     GpuPreviewProcessingConfig config;
     QString reason;
 };
+/* CPU-MASTER-BASELINE-FREEZE-1 r3: LiveObject clones with processingCloneForRenderOverride (its fingerprint passes
+ * guard against another thread writing `source` mid-copy); PrivateSnapshot is for a snapshot no other thread holds
+ * (the prewarm worker's job snapshot) and clones it in one copy with processingCloneForRenderOverrideOnOwnerThread. */
+enum class GpuPreviewDynamicOverrideSource
+{
+    LiveObject,
+    PrivateSnapshot
+};
 GpuPreviewDynamicOverrideBuild gpuPreviewBuildDynamicOverride(
     const processingObject_t * source,
     double exposureStops,
     double kelvin,
-    double tint);
+    double tint,
+    GpuPreviewDynamicOverrideSource sourceKind = GpuPreviewDynamicOverrideSource::LiveObject);
 bool gpuPreviewProcessingNeedsShadowsHighlightsFrameState(
     const GpuPreviewProcessingConfig & config);
 bool gpuPreviewProcessingDisplayShaderUsesShadowsHighlightsFrameState(

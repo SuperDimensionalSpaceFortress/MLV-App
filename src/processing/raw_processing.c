@@ -6274,14 +6274,11 @@ processingObject_t * processingCloneForAnalysis(const processingObject_t * src)
     return NULL;
 }
 
-processingObject_t * processingCloneForRenderOverride(const processingObject_t * src)
+/* Deep-copies the vignette / gradient masks of src into clone (shared by both render-override clones). Returns clone,
+ * or frees it and returns NULL when an allocation fails. */
+static processingObject_t * processing_clone_attach_render_override_masks(processingObject_t * clone,
+                                                                          const processingObject_t * src)
 {
-    processingObject_t * clone = processingCloneForAnalysis(src);
-    if (!clone)
-    {
-        return NULL;
-    }
-
     if (src->vignette_strength != 0 && src->vignette_mask)
     {
         size_t vig_pixels = src->vignette_mask_pixels;
@@ -6328,6 +6325,36 @@ processingObject_t * processingCloneForRenderOverride(const processingObject_t *
     }
 
     return clone;
+}
+
+processingObject_t * processingCloneForRenderOverride(const processingObject_t * src)
+{
+    processingObject_t * clone = processingCloneForAnalysis(src);
+    if (!clone)
+    {
+        return NULL;
+    }
+    return processing_clone_attach_render_override_masks(clone, src);
+}
+
+/* CPU-MASTER-BASELINE-FREEZE-1 r3: the same clone in ONE copy, without processingCloneForAnalysis's before/after
+ * fingerprint passes (a byte-wise hash of the whole object and its 30 tables, ~27 MB per clone, 28-64 ms of the GUI
+ * thread on Bachelor). Those passes detect a writer on another thread changing the parameters mid-copy. Only the thread
+ * that owns src's parameters may call this: MainWindow's GUI thread for m_pProcessingObject (every parameter setter
+ * runs there), or any thread for a private snapshot nobody else holds. The render thread's scratch writes (blur and
+ * sharpen buffers, the quarter-blur state, x_value) land in members this clone rebinds or clears. */
+processingObject_t * processingCloneForRenderOverrideOnOwnerThread(const processingObject_t * src)
+{
+    if (!src)
+    {
+        return NULL;
+    }
+    processingObject_t * clone = processingCloneForAnalysisOnce(src);
+    if (!clone)
+    {
+        return NULL;
+    }
+    return processing_clone_attach_render_override_masks(clone, src);
 }
 
 void processingFreeClone(processingObject_t * processing)

@@ -109,6 +109,22 @@ inline bool deferMissToWorker( bool runActive, bool playing, const std::unordere
     return runActive && playing && pendingKeys.count( tupleKey( tuple ) ) != 0;
 }
 
+/* CPU-MASTER-BASELINE-FREEZE-1 r3 (Grok G3 b): the liveness cap. A run older than this builds its misses lazily again,
+ * so posts that never arrive (a pump hold that never releases, a lost queued call) cannot keep the base look up. Longer
+ * than r2's slowest landing run on Bachelor (total_ms 2790). */
+constexpr int64_t kDynamicPrewarmLivenessCapMs = 4000;
+
+/* deferMissToWorker with the run's age: deferred only while 0 <= runElapsedMs < livenessCapMs. A non-positive cap or a
+ * negative age never defers (fail toward liveness). */
+inline bool deferMissToWorker( bool runActive, bool playing, const std::unordered_set<uint64_t> &pendingKeys, const Tuple &tuple,
+                               int64_t runElapsedMs, int64_t livenessCapMs )
+{
+    return livenessCapMs > 0
+        && runElapsedMs >= 0
+        && runElapsedMs < livenessCapMs
+        && deferMissToWorker( runActive, playing, pendingKeys, tuple );
+}
+
 /* One background thread (started lazily) that builds an order of tuples serially and posts each result.
  *
  * start() supersedes the previous run (generation + 1) and replaces any job not yet picked up. The worker checks the

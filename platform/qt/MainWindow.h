@@ -2288,8 +2288,10 @@ private:
     std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
     uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
     uint64_t m_dynamicGpuConfigCachePrewarmedDigest = 0;
+    // r3 (Grok G3 a): *deferred (when given) is set true when the miss was deferred to the prewarm worker, i.e. the frame
+    // renders with the base look; it is left untouched otherwise.
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
-        int exposure, int temperature, int tint );
+        int exposure, int temperature, int tint, bool *deferred = nullptr );
     // Returns the number of tuples walked, or -1 when it did not run (guards failed, or this digest is already warm).
     int prewarmDynamicGpuConfigCacheForActiveCurve( void );
     // CPU-MASTER-BASELINE-FREEZE-1: the curve + base-config digest of the active dynamic curve; false when the prewarm
@@ -2343,6 +2345,8 @@ private:
         double workerBuildMaxMs = 0.0;
         int pendingMisses = 0;
         int droppedStale = 0;
+        int deferredFrames = 0;        // r3: drawn frames that carried dynamic_deferred=1
+        int lazyAfterCap = 0;          // r3: pending misses built lazily because the run passed the liveness cap
         QElapsedTimer clock;
     };
     DynamicPrewarmWorkerRun m_dynamicPrewarmRun;
