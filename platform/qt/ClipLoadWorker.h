@@ -122,7 +122,9 @@ inline QString statFingerprint( mlvObject_t *mlvObject )
 // the caller never replays an unverified recording, and (r5) never falls back to reading the clip on the GUI thread either.
 // r5 (fable H2): the wait is steady_poll::waitSteadyPolled on a deadline fixed before the thread starts, so a wall clock
 // stepped during the wait cannot stretch it (condition_variable::wait_for can become a wall-clock wait under MinGW), and an
-// answer counts only when it was published by the deadline. StatSeams are test seams; the app uses the defaults.
+// answer counts only when it was published by the deadline (r5b: judged by a steady_poll::PublishStamp the stat thread takes
+// right after publishing, so a waiter that oversleeps still takes a timely answer). A wait of 0 ms or less starts nothing.
+// StatSeams are test seams; the app uses the defaults.
 using StatFn = std::function<QString( const QString &base, int filenum )>;
 // Starts work on its own thread; throws (std::system_error, std::bad_alloc) only when the work never started.
 using StartFn = std::function<void( const std::function<void()> &work )>;
@@ -168,11 +170,18 @@ struct StatSeams
 inline QString statFingerprintChecked( const QString &base, int filenum, int waitMs, StatOutcome *outcome,
                                        const StatSeams &seams = StatSeams() )
 {
+    // r5b (adversary 22a419ce A11): a wait that has already expired starts no stat thread and takes no slot.
+    if( waitMs <= 0 )
+    {
+        if( outcome ) *outcome = StatOutcome::TimedOut;
+        return QString();
+    }
     StatOutcome result = StatOutcome::Answered;
     struct State
     {
         std::atomic<bool> done{ false };
-        QString print;   // written before done's release store; read only after its acquire load saw true
+        QString print;   // written before done's release store; read only after done (or stamp) was seen by an acquire load
+        steady_poll::PublishStamp stamp;   // r5b (adversary 22a419ce A4): stamped right after done's release store
     };
     const auto state = std::make_shared<State>();
     const StatFn fn = seams.stat ? seams.stat : StatFn( &statFingerprintOf );
@@ -190,10 +199,11 @@ inline QString statFingerprintChecked( const QString &base, int filenum, int wai
         bool started = true;
         try
         {
-            const std::function<void()> work = [state, fn, base, filenum]()
+            const std::function<void()> work = [state, fn, base, filenum, now]()
             {
                 state->print = fn( base, filenum );
                 state->done.store( true, std::memory_order_release );
+                state->stamp.stampAfterPublishing( now );
                 statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );
             };
             if( seams.start ) seams.start( work );
@@ -209,6 +219,10 @@ inline QString statFingerprintChecked( const QString &base, int filenum, int wai
         {
             if( steady_poll::waitSteadyPolled( [&state]() { return state->done.load( std::memory_order_acquire ); }, deadline,
                                                steady_poll::kSliceMs, now, sleep ) )
+                print = state->print;
+            // r5b (adversary 22a419ce A4): the poll judges when it SAW the answer; a waiter that overslept past the deadline
+            // still takes an answer whose stamp (taken after its publication) is at or before the deadline.
+            else if( state->stamp.publishedBy( deadline ) )
                 print = state->print;
             else result = StatOutcome::TimedOut;
         }
