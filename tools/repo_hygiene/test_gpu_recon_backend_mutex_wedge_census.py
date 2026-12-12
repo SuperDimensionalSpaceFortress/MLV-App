@@ -1303,5 +1303,124 @@ class BackendLockReleaseWakeTests(unittest.TestCase):
         self.assertRegex(helper_body(mutated), r"\bSleep\w*\s*\(")
 
 
+# PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 (#962 adversary pass 21 A8): every census verdict in one list, so a mutation that
+# hides a blocking acquisition, makes a guard dormant or makes a trylock loop's deadline dead reads RED here whichever part of
+# the census should have caught it. [] on the real source.
+def wedge_census_findings(source: str):
+    findings = list(unguarded(census(source)))
+    refusing = {}
+    for name, refuses in helper_sites(source):
+        refusing.setdefault(name, set()).add(refuses)
+        if not refuses:
+            findings.append("helper call does not refuse: " + name)
+    findings += ["no live refusing helper call in " + n for n in MUST_BE_GUARDED if refusing.get(n) != {True}]
+    if not helper_leaves_on_the_wedge(source):
+        findings.append("the helper never leaves on the wedge")
+    findings += ["unbounded trylock loop at llrawproc.c:%d" % line for line in unbounded_trylock_loops(source)]
+    return findings
+
+
+A8_MUTEX = "g_llrawproc_gpu_recon_backend_mutex"
+A8_RETAINED_CALL = "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;"
+A8_HELPER_EXIT = "        if(llrpGpuPlaybackReconWedged()) return 0;\n        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)\n"
+A8_DEADLINE = "if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;"
+
+
+def a8_new_site(body: str, prelude: str = "") -> str:
+    """A function appended to the unit that takes and releases the backend mutex as `body` says."""
+    return (prelude + "\nstatic int a8_new_site(void)\n{\n" + body +
+            "    pthread_mutex_unlock(&" + A8_MUTEX + ");\n    llrawproc_gpu_recon_wake_waiters();\n    return 0;\n}\n")
+
+
+def a8_mutants(source: str):
+    """(name, mutated source) for every A8 variant and its class siblings; each one must read RED."""
+    lock = "pthread_mutex_lock(&" + A8_MUTEX + ");\n"
+    spin = "    {\n        Sleep(1);\n    }\n"
+    rows = [
+        # (a) a dormant guard: the retained-count refusing call or the helper's own wedge exit never runs
+        ("retained call under if (0) at its indent", source.replace(A8_RETAINED_CALL, "    if (0)\n" + A8_RETAINED_CALL, 1)),
+        ("retained call under if (0) braced", source.replace(A8_RETAINED_CALL, "    if (0) {\n" + A8_RETAINED_CALL + "\n    }", 1)),
+        ("retained call under #if (0) after (void)0;",
+         source.replace(A8_RETAINED_CALL, "    (void)0;\n#if (0)\n" + A8_RETAINED_CALL + "\n#endif", 1)),
+        ("retained call under #if 0 after (void)0;",
+         source.replace(A8_RETAINED_CALL, "    (void)0;\n#if 0\n" + A8_RETAINED_CALL + "\n#endif", 1)),
+        ("retained call under #if 0 && X", source.replace(A8_RETAINED_CALL, "    (void)0;\n#if 0 && defined(_WIN32)\n" +
+                                                          A8_RETAINED_CALL + "\n#endif", 1)),
+        ("retained call under if (0 && x)", source.replace(A8_RETAINED_CALL, "    if (0 && x) {\n" + A8_RETAINED_CALL + "\n    }", 1)),
+        ("new site's refusing call under #if (0)", source + a8_new_site(
+            "    (void)0;\n#if (0)\n    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;\n#endif\n")),
+        ("new site's refusing call under if (0) braced", source + a8_new_site(
+            "    if (0) {\n        if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;\n    }\n")),
+        ("helper exit under #if (0) after (void)0;",
+         source.replace(A8_HELPER_EXIT, "        (void)0;\n#if (0)\n" + A8_HELPER_EXIT.split("\n")[0] + "\n#endif\n" +
+                        A8_HELPER_EXIT.split("\n")[1] + "\n", 1)),
+        ("helper exit under if (0) braced",
+         source.replace(A8_HELPER_EXIT, "        if (0) {\n" + A8_HELPER_EXIT.split("\n")[0] + "\n        }\n" +
+                        A8_HELPER_EXIT.split("\n")[1] + "\n", 1)),
+        # (b) grouping parentheses around the callee or the argument
+        ("((pthread_mutex_lock))(&M)", source + a8_new_site("    ((pthread_mutex_lock))(&" + A8_MUTEX + ");\n")),
+        ("pthread_mutex_lock((&M))", source + a8_new_site("    pthread_mutex_lock((&" + A8_MUTEX + "));\n")),
+        ("pthread_mutex_lock(&(M))", source + a8_new_site("    pthread_mutex_lock(&(" + A8_MUTEX + "));\n")),
+        # (c) a macro defined in the unit, or one the unit cannot see
+        ("RECON_LOCK(m) defined in the unit", source + a8_new_site("    RECON_LOCK(&" + A8_MUTEX + ");\n",
+                                                                   "\n#define RECON_LOCK(m) pthread_mutex_lock(m)\n")),
+        ("multi-line RECON_LOCK(m)", source + a8_new_site("    RECON_LOCK(&" + A8_MUTEX + ");\n",
+                                                          "\n#define RECON_LOCK(m) \\\n    pthread_mutex_lock(m)\n")),
+        ("object-like callee macro", source + a8_new_site("    RECON_LOCK_FN(&" + A8_MUTEX + ");\n",
+                                                          "\n#define RECON_LOCK_FN pthread_mutex_lock\n")),
+        ("object-like mutex macro", source + a8_new_site("    pthread_mutex_lock(&THE_RECON_MUTEX);\n",
+                                                         "\n#define THE_RECON_MUTEX " + A8_MUTEX + "\n")),
+        ("token-pasted callee", source + a8_new_site("    RECON_VIA(lock, &" + A8_MUTEX + ");\n",
+                                                     "\n#define RECON_VIA(op, m) pthread_mutex_##op(m)\n")),
+        ("RECON_LOCK(m) the unit cannot see", source + a8_new_site("    RECON_LOCK(&" + A8_MUTEX + ");\n")),
+        ("a mutex alias the unit cannot see", source + a8_new_site("    pthread_mutex_lock(&RECON_MUTEX_FROM_A_HEADER);\n")),
+        ("a pointer alias of the mutex", source + a8_new_site("    pthread_mutex_t * p = &" + A8_MUTEX + ";\n    pthread_mutex_lock(p);\n")),
+        # (d) a trylock loop the census did not recognise, or whose deadline is dead
+        ("while((trylock(&M)) != 0)", source + a8_new_site("    while((pthread_mutex_trylock(&" + A8_MUTEX + ")) != 0)\n" + spin)),
+        ("while(trylock(&M))", source + a8_new_site("    while(pthread_mutex_trylock(&" + A8_MUTEX + "))\n" + spin)),
+        ("while(0 != trylock(&M))", source + a8_new_site("    while(0 != pthread_mutex_trylock(&" + A8_MUTEX + "))\n" + spin)),
+        ("for(;trylock(&M) != 0;)", source + a8_new_site("    for(;pthread_mutex_trylock(&" + A8_MUTEX + ") != 0;)\n" + spin)),
+        ("do {} while(trylock(&M) != 0)", source + a8_new_site(
+            "    do\n    {\n        Sleep(1);\n    } while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0);\n")),
+        ("deadline exit under #if 0 in the loop", source + a8_new_site(
+            "    const ULONGLONG deadline = GetTickCount64() + 10;\n    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n    {\n"
+            "#if 0\n        " + A8_DEADLINE + "\n#endif\n        Sleep(1);\n    }\n")),
+        ("deadline exit under if (0) braced in the loop", source + a8_new_site(
+            "    const ULONGLONG deadline = GetTickCount64() + 10;\n    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n    {\n"
+            "        if (0) { " + A8_DEADLINE + " }\n        Sleep(1);\n    }\n")),
+        ("a deadline exit with no deadline set", source + a8_new_site(
+            "    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n    {\n        " + A8_DEADLINE + "\n        Sleep(1);\n    }\n")),
+        # (e) the real loops' deadline conditions prefixed with a constant false
+        ("0 && on the first loop's deadline", source.replace("if(GetTickCount64() >= deadline", "if(0 && GetTickCount64() >= deadline", 1)),
+        ("0 && on the second loop's deadline", (lambda at: source[:at] + source[at:].replace(
+            "if(GetTickCount64() >= deadline", "if(0 && GetTickCount64() >= deadline", 1))(
+                source.index("if(GetTickCount64() >= deadline") + 10)),
+        ("0 && around the whole deadline", source.replace(
+            "if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;",
+            "if(0 && (GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged())) return 0;", 1)),
+        ("a parenthesized blocking lock beside a seam", source.replace(
+            "    pthread_mutex_lock(&" + A8_MUTEX + ");\n", "    (pthread_mutex_lock)((&" + A8_MUTEX + "));\n", 1) + a8_new_site("    " + lock)),
+    ]
+    return rows
+
+
+class WedgeCensusA8MutationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+
+    def test_the_real_source_has_no_finding_and_keeps_its_six_seam_rows(self) -> None:
+        self.assertEqual([], wedge_census_findings(self.source))
+        rows = census(self.source)
+        self.assertEqual(sorted(TEST_SEAM_ALLOWLIST), sorted(name for _, name, _ in rows))
+        self.assertEqual({"allowlisted"}, {verdict for _, _, verdict in rows})
+
+    def test_every_a8_mutation_reads_red(self) -> None:
+        for name, mutated in a8_mutants(self.source):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.source, mutated)
+                self.assertNotEqual([], wedge_census_findings(mutated))
+
+
 if __name__ == "__main__":
     unittest.main()
