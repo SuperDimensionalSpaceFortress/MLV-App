@@ -413,6 +413,12 @@ class TestInfrastructure(WatchCase):
 
 
 LINK = 'https://github.com/SuperDimensionalSpaceFortress/MLV-App/pull/200#issuecomment-'
+
+
+def link(pr):
+    """A comment URL on PR <pr> of this repo: a URL that names another PR or repo names nothing here (r5 A3)."""
+    return f'https://github.com/{REPO}/pull/{pr}#issuecomment-'
+
 ASK_A = ('Dot ADVISORY first.\n\nBlocker alpha: the retry loop drops the first frame on resume.\n\n'
          'ACK required: reply with `ACK: <plan or ETA>` or DISTINGUISH.')
 ASK_B = ('Dot ADVISORY second.\n\nBlocker beta: the manifest hash ignores the trailing newline.\n\n'
@@ -462,12 +468,12 @@ class TestReplyTargeting(WatchCase):
         self.both_modes(203, [ID_A, ID_B])
 
     def test_a_ack_naming_both_asks_resolves_both(self):
-        self.two_asks(204, comment(5000003, OWNER, f'ACK: both, {LINK}{ID_A} and {LINK}{ID_B}', created=T2))
+        self.two_asks(204, comment(5000003, OWNER, f'ACK: both, {link(204)}{ID_A} and {link(204)}{ID_B}', created=T2))
         self.both_modes(204, [])
 
     def test_a_ack_naming_a_comment_that_is_not_an_ask_resolves_nothing_even_with_one_open_ask(self):
         self.open_list((205, 'product/CARD-T205'))
-        self.issues(205, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'ACK: see {LINK}7777777', created=T2)])
+        self.issues(205, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'ACK: see {link(205)}7777777', created=T2)])
         self.pulls(205, [])
         self.both_modes(205, [ID_A])
 
@@ -486,7 +492,7 @@ class TestReplyTargeting(WatchCase):
         self.both_modes(220, [])
 
     def test_c_an_untargeted_ack_resolves_the_sole_ask_left_after_a_targeted_ack_took_the_other(self):
-        self.two_asks(221, comment(5000003, OWNER, f'ACK: alpha first {LINK}{ID_A}', created=T2),
+        self.two_asks(221, comment(5000003, OWNER, f'ACK: alpha first {link(221)}{ID_A}', created=T2),
                       comment(5000004, OWNER, 'ACK: and the rest, ETA 2h', created='2026-12-12T04:00:00Z'))
         self.both_modes(221, [])
 
@@ -499,12 +505,12 @@ class TestReplyTargeting(WatchCase):
 
     def test_a_review_thread_ask_is_resolved_by_an_issue_ack_that_names_it(self):
         self.open_list((223, 'product/CARD-T223'))
-        self.issues(223, [comment(5000003, OWNER, f'ACK: inline one, {LINK}{ID_A}', created=T2)])
+        self.issues(223, [comment(5000003, OWNER, f'ACK: inline one, {link(223)}{ID_A}', created=T2)])
         self.pulls(223, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T1)])
         self.both_modes(223, [ID_B])
 
     def test_the_targets_survive_the_state_cache_on_a_304(self):
-        self.two_asks(224, comment(5000003, OWNER, f'ACK: beta only {LINK}{ID_B}', created=T2), etag='"i"')
+        self.two_asks(224, comment(5000003, OWNER, f'ACK: beta only {link(224)}{ID_B}', created=T2), etag='"i"')
         code, out, err = self.watch()
         self.assertEqual(self.woken(out), [str(ID_A)], out + err)
         self.issues(224, None, status='304 Not Modified', etag='"i"')
@@ -740,7 +746,7 @@ class TestAdversaryR4(WatchCase):
                 self.both_modes(pr, [ID_A, ID_B])
 
     def test_a4_the_exact_id_still_names_it_with_trailing_punctuation(self):
-        self.two_asks(313, comment(5000003, OWNER, f'ACK: see {LINK}{ID_A}.', created=T2))
+        self.two_asks(313, comment(5000003, OWNER, f'ACK: see {link(313)}{ID_A}.', created=T2))
         self.both_modes(313, [ID_B])
 
     # A5: a long line is hashed whole, never by its first 160 characters
@@ -897,6 +903,390 @@ class TestAdversaryR4(WatchCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertRegex(r.stdout, r'ERROR state-file-inside-worktree')
         self.assertFalse((probe_dir / 'w.json').exists())
+
+
+class TestAdversaryR5(WatchCase):
+    """Adversary pass 2 on 8ffafcf0 (A1-A17, A19-A21): the class sweep of r4's DEFECT_CLASS. History is judged from what may have stood at the time
+    (edited answers and deleted comments included, equal second stamps read as ambiguous); a cache is bound case-exactly and checked row by row;
+    a response or cache row of the wrong shape is UNKNOWN; every gh call and every caller budget is bounded; matching is whole-id and whole-line."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+    inm_of = TestAdversaryR4.inm_of
+    binding_for_current_settings = TestAdversaryR4.binding_for_current_settings
+    raw_watch = TestAdversaryR4.raw_watch
+
+    # A1: an answer edited after a bare ACK, or a comment deleted after it, may have been a standing ask when the ACK was posted
+    def test_a1_an_ask_edited_into_an_answer_after_a_bare_ack_keeps_a_open_on_the_issue_endpoint(self):
+        self.open_list((400, 'product/CARD-T400'))
+        self.issues(400, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, 'ACK: unrelated comment 7777777', created=T1, updated=T4),
+                          comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(400, [])
+        self.both_modes(400, [ID_A])
+
+    def test_a1_an_ask_edited_into_an_answer_after_a_bare_ack_keeps_a_open_on_the_review_endpoint(self):
+        self.open_list((401, 'product/CARD-T401'))
+        self.issues(401, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(401, [comment(ID_B, OWNER, 'ACK: unrelated comment 7777777', created=T1, updated=T4)])
+        self.both_modes(401, [ID_A])
+
+    def test_a1_a_quote_both_asks_carried_stays_ambiguous_after_b_is_edited_into_an_answer(self):
+        self.open_list((402, 'product/CARD-T402'))
+        self.issues(402, [comment(ID_A, OWNER, ASK_A + '\n\n' + SHARED, created=T0), comment(ID_B, OWNER, 'ACK: unrelated comment 7777777', created=T1, updated=T4),
+                          comment(5000003, OWNER, f'> {SHARED}\n\nACK: on it', created=T2)])
+        self.pulls(402, [])
+        self.both_modes(402, [ID_A])
+
+    def test_a1_a_comment_deleted_after_a_warm_pass_still_counts_among_the_asks_that_stood(self):
+        self.two_asks(403, comment(5000003, OWNER, 'ACK: on it', created=T2))
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_A), str(ID_B)], out + err)
+        self.issues(403, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', '403')
+        self.assertEqual(self.unhandled(out), [str(ID_A)], 'B was deleted after the bare ACK: A was never the sole ask it saw. ' + out + err)
+        self.assertEqual(code, 10, out + err)
+
+    # A2: GitHub stamps whole seconds, so an ask stamped in the reply's own second may have stood before it
+    def test_a2_an_ask_stamped_in_the_same_second_as_a_bare_ack_counts_as_standing(self):
+        self.open_list((404, 'product/CARD-T404'))
+        self.issues(404, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T2), comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(404, [])
+        self.both_modes(404, [ID_A, ID_B])
+
+    def test_a2_the_same_on_the_review_endpoint(self):
+        self.open_list((405, 'product/CARD-T405'))
+        self.issues(405, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(405, [comment(ID_B, OWNER, ASK_B, created=T2)])
+        self.both_modes(405, [ID_A, ID_B])
+
+    def test_a2_a_quote_shared_with_an_ask_stamped_in_the_reply_second_is_ambiguous(self):
+        self.open_list((406, 'product/CARD-T406'))
+        self.issues(406, [comment(ID_A, OWNER, ASK_A + '\n\n' + SHARED, created=T0), comment(ID_B, OWNER, ASK_B + '\n\n' + SHARED, created=T2),
+                          comment(5000003, OWNER, f'> {SHARED}\n\nACK: on it', created=T2)])
+        self.pulls(406, [])
+        self.both_modes(406, [ID_A, ID_B])
+
+    # A3: a comment reference is a whole token, and a URL naming another PR or repo names nothing on this one
+    def test_a3_a_partial_or_foreign_reference_names_nothing(self):
+        texts = ['notissuecomment-5000001', 'notdiscussion_r5000001', 'comment5000001',
+                 'https://github.com/SuperDimensionalSpaceFortress/MLV-App/pull/999#issuecomment-5000001',
+                 'https://github.com/someone/else/pull/407#issuecomment-5000001']
+        for k, text in enumerate(texts):
+            with self.subTest(text=text):
+                pr = 407 + k
+                self.two_asks(pr, comment(5000003, OWNER, f'ACK: see {text}', created=T2))
+                self.both_modes(pr, [ID_A, ID_B])
+
+    def test_a3_a_reference_with_a_separator_still_names_it(self):
+        for k, text in enumerate([f'comment {ID_A}', f'comment: {ID_A}', f'comment id {ID_A}', 'URL']):
+            pr = 415 + k
+            if text == 'URL':
+                text = f'{link(pr)}{ID_A}'
+            with self.subTest(text=text):
+                self.two_asks(pr, comment(5000003, OWNER, f'ACK: see {text}', created=T2))
+                self.both_modes(pr, [ID_B])
+
+    # A4: no cap drops a line an ask carries; past the cap an ask is an unsure carrier of every quote
+    def test_a4_a_shared_line_past_forty_lines_is_still_a_carrier(self):
+        b = ASK_B + '\n' + '\n'.join(f'Unique beta context line number {i:02d}' for i in range(1, 41)) + '\n' + SHARED
+        self.open_list((420, 'product/CARD-T420'))
+        self.issues(420, [comment(ID_A, OWNER, ASK_A + '\n\n' + SHARED, created=T0), comment(ID_B, OWNER, b, created=T1),
+                          comment(5000003, OWNER, f'> {SHARED}\n\nACK: on it', created=T2)])
+        self.pulls(420, [])
+        self.both_modes(420, [ID_A, ID_B])
+
+    def test_a4_an_ask_past_the_line_cap_is_an_unsure_carrier(self):
+        b = ASK_B + '\n' + '\n'.join(f'Unique beta context line number {i:04d}' for i in range(1, 700)) + '\n' + SHARED
+        self.open_list((421, 'product/CARD-T421'))
+        self.issues(421, [comment(ID_A, OWNER, ASK_A + '\n\n' + SHARED, created=T0), comment(ID_B, OWNER, b, created=T1),
+                          comment(5000003, OWNER, f'> {SHARED}\n\nACK: on it', created=T2)])
+        self.pulls(421, [])
+        self.both_modes(421, [ID_A, ID_B])
+
+    # A5: the binding is compared case-exactly, and the owner login is trimmed once for the cache and the classifier alike
+    def test_a5_an_ack_marker_that_differs_only_in_case_drops_the_cache(self):
+        self.open_list((422, 'product/CARD-T422'))
+        self.issues(422, [comment(9001, OWNER, ASK + ' MARK')], etag='"i1"')
+        self.pulls(422, [])
+        code, out, err = self.raw_watch('-AckMarker', 'MARK')
+        self.assertEqual(code, 0, 'the marker makes it an answer: ' + out + err)
+        self.issues(422, None, status='304 Not Modified', etag='"i1"', raw_body='')
+        code, out, err = self.raw_watch('-AckMarker', 'mark')
+        self.assertEqual(self.inm_of('issues-422'), ['-', '-'], 'a cache built under MARK must not answer for mark')
+        self.assertNotEqual(code, 0, out + err)
+
+    def test_a5_a_padded_owner_login_classifies_the_owner_rows(self):
+        self.open_list((423, 'product/CARD-T423'))
+        self.issues(423, [comment(9001, OWNER, ASK)], etag='"i1"')
+        self.pulls(423, [])
+        code, out, err = self.raw_watch(owner=f' {OWNER} ')
+        self.assertEqual(code, 10, out + err)
+        self.assertEqual(self.woken(out), ['9001'], out + err)
+
+    # A6: a 200 whose rows have the wrong shape is UNKNOWN, never zero asks
+    def test_a6_a_comment_row_of_the_wrong_shape_is_unknown(self):
+        good = {'id': 5000001, 'user': {'login': OWNER}, 'body': ASK, 'created_at': T0, 'updated_at': T0}
+        variants = {'body-object': {**good, 'body': {'text': ASK}}, 'body-null': {**good, 'body': None},
+                    'body-missing': {k: v for k, v in good.items() if k != 'body'}, 'user-empty': {**good, 'user': {}},
+                    'user-null': {**good, 'user': None}, 'login-number': {**good, 'user': {'login': 7}}}
+        for k, (name, row) in enumerate(variants.items()):
+            for ep in ('issues', 'pulls'):
+                with self.subTest(name=name, ep=ep):
+                    pr = 430 + 2 * k + (ep == 'pulls')
+                    self.open_list((pr, f'product/CARD-T{pr}'))
+                    getattr(self, ep)(pr, [row])
+                    getattr(self, 'pulls' if ep == 'issues' else 'issues')(pr, [])
+                    code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                    self.assertEqual(code, 20, out + err)
+                    self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=comments-unparsable endpoint={ep}')
+
+    def test_a6_an_open_list_row_without_a_head_ref_is_unknown(self):
+        self.put('open-prs', resp(None, raw_body='[{"number":200,"head":{}}]'))
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-unparsable')
+
+    def test_a6_a_four_digit_status_is_not_200(self):
+        self.put('open-prs', resp([], status='2009'))
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+
+    # A7: a cache row must be well formed in every field, and the state root must be one object
+    def test_a7_a_malformed_cache_row_is_no_cache(self):
+        binding = self.binding_for_current_settings()
+        ok_ask = {'id': '5000001', 'created': T0, 'updated': T0, 'kind': 'ask', 'ids': [], 'qh': []}
+        variants = {
+            'ids-null-element': [ok_ask, {'id': '5000003', 'created': T2, 'updated': T2, 'kind': 'answer', 'ids': [None], 'qh': []}],
+            'qh-number-element': [{**ok_ask, 'qh': [5]}],
+            'noncanonical-time': [{**ok_ask, 'created': '2026-12-12T01:00:00+00:00', 'updated': '2026-12-12T01:00:00+00:00'}],
+            'reversed-times': [{**ok_ask, 'created': T1, 'updated': T0}],
+            'id-not-digits': [{**ok_ask, 'id': 'abc'}],
+        }
+        for k, (name, rows) in enumerate(variants.items()):
+            with self.subTest(name=name):
+                pr = 445 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, None, status='304 Not Modified', etag='"i1"', raw_body='')
+                self.pulls(pr, [])
+                self.state.parent.mkdir(parents=True, exist_ok=True)
+                self.state.write_text(json.dumps({'schema': 'pr-ask-etag-state.v1', 'binding': binding, 'list': None,
+                                                  'prs': {str(pr): {'issues': {'etag': '"i1"', 'multipage': False, 'rows': rows}, 'pulls': None, 'emitted': {}}}}), encoding='utf-8')
+                code, out, err = self.raw_watch()
+                self.assertEqual(code, 20, out + err)
+                self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=not-modified-without-cache endpoint=issues')
+
+    def test_a7_a_multipage_flag_that_is_not_a_bool_is_no_cache(self):
+        binding = self.binding_for_current_settings()
+        self.open_list((451, 'product/CARD-T451'))
+        self.issues(451, None, status='304 Not Modified', etag='"i1"', raw_body='')
+        self.pulls(451, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({'schema': 'pr-ask-etag-state.v1', 'binding': binding, 'list': None,
+                                          'prs': {'451': {'issues': {'etag': '"i1"', 'multipage': 'no', 'rows': []}, 'pulls': None, 'emitted': {}}}}), encoding='utf-8')
+        code, out, err = self.raw_watch()
+        self.assertEqual(code, 20, out + err)
+
+    def test_a7_a_state_wrapped_in_a_one_element_array_is_not_a_state(self):
+        binding = self.binding_for_current_settings()
+        self.open_list((452, 'product/CARD-T452'))
+        self.issues(452, None, status='304 Not Modified', etag='"i1"', raw_body='')
+        self.pulls(452, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps([{'schema': 'pr-ask-etag-state.v1', 'binding': binding, 'list': None,
+                                           'prs': {'452': {'issues': {'etag': '"i1"', 'multipage': False, 'rows': []}, 'pulls': None, 'emitted': {}}}}]), encoding='utf-8')
+        code, out, err = self.raw_watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-unreadable')
+
+    # A8: a 304 is trusted only for the etag this pass sent, and never with a next-page link
+    def test_a8_a_304_with_a_next_link_is_not_trusted(self):
+        self.open_list((453, 'product/CARD-T453'))
+        self.issues(453, [], etag='"i1"')
+        self.pulls(453, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.put('issues-453', 'HTTP/2.0 304 Not Modified\r\nLink: <https://api.github.com/repos/o/r/issues/453/comments?page=2>; rel="next"\r\n\r\n')
+        self.put('issues-453.p2', resp([comment(9001, OWNER, ASK)]))
+        code, out, err = self.watch('-AssertNoUnhandled', '453')
+        self.assertNotEqual(code, 0, out + err)
+
+    def test_a8_a_304_to_an_unconditional_request_is_not_trusted(self):
+        self.open_list((454, 'product/CARD-T454'))
+        nxt = '<https://api.github.com/repos/o/r/issues/454/comments?page=2>; rel="next"'
+        self.issues(454, [], etag='"i1"', link=nxt)
+        self.put('issues-454.p2', resp([]))
+        self.pulls(454, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.issues(454, None, status='304 Not Modified', etag='"i1"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', '454')
+        self.assertEqual(self.inm_of('issues-454')[-1], '-', 'a multipage endpoint is read unconditionally')
+        self.assertEqual(code, 20, out + err)
+
+    # A9: an answer that completed after the bound is refused, measured by the call's own stopwatch
+    def test_a9_the_completed_branch_checks_the_call_stopwatch_first(self):
+        src = WATCHER.read_text(encoding='utf-8')
+        body = src[src.index('function Step-GhProcess'):src.index('# A raw `gh api -i` answer')]
+        self.assertNotIn('ExitTime', body, 'the root process lifetime is not the answer time')
+        done = body.index('IsCompleted')
+        self.assertIn('$H.sw.Elapsed', body[done:done + 300], 'the completed branch must test the stopwatch before it accepts the answer')
+
+    # A10: a timeout says plainly when a descendant may outlive the kill
+    def test_a10_a_timeout_after_the_root_exited_reports_that_a_descendant_may_survive(self):
+        fake = self.tmp / 'gh-orphan.cmd'
+        fake.write_text('@echo off\r\nstart /b ping -n 8 127.0.0.1 >nul\r\nexit /b 0\r\n', encoding='ascii', newline='')
+        t = time.time()
+        r = subprocess.run([*PWSH, '-File', str(WATCHER), '-Repo', REPO, '-OwnerLogin', OWNER, '-StateFile', str(self.state), '-GhExe', str(fake), '-GhTimeoutSec', '2'],
+                           text=True, capture_output=True, timeout=120, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 20, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r'(?m)^UNKNOWN pr=- reason=open-pr-list-.*TIMEOUT.*descendant-may-survive')
+
+    # A11: the lock is taken on the physical state file, so an alias cannot run a second watcher on it
+    def test_a11_a_symlink_alias_of_the_state_file_shares_its_lock(self):
+        self.open_list((455, 'product/CARD-T455'))
+        self.issues(455, [comment(9001, OWNER, ASK)])
+        self.pulls(455, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text('{}', encoding='utf-8')
+        alias = self.state.parent / 'alias.json'
+        try:
+            os.symlink(str(self.state), str(alias))
+        except OSError as e:
+            self.skipTest(f'cannot create a file symlink here: {e}')
+        lock = f'{self.state}.lock'
+        holder = subprocess.Popen([*PWSH, '-Command', f"$f = [IO.File]::Open('{lock}', 'OpenOrCreate', 'ReadWrite', 'None'); Write-Output 'locked'; [Console]::Out.Flush(); Start-Sleep -Seconds 120"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), 'locked')
+        cmd =[*PWSH, '-File', str(WATCHER), '-Repo', REPO, '-OwnerLogin', OWNER, '-FixtureDir', str(self.fx), '-StateFile', str(alias)]
+        r = subprocess.run(cmd, text=True, capture_output=True, timeout=300, cwd=str(self.tmp))
+        self.assertEqual(self.newasks(r.stdout), [], r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 20, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r'(?m)^UNKNOWN pr=- reason=state-locked')
+
+    # A12: a wake staged but not yet delivered is re-delivered (at least once), and a state file that cannot be read now is UNKNOWN, not empty
+    def test_a12_a_wake_saved_as_pending_but_never_delivered_comes_again(self):
+        self.open_list((456, 'product/CARD-T456'))
+        self.issues(456, [comment(9001, OWNER, ASK)])
+        self.pulls(456, [])
+        code, out, err = self.watch()
+        self.assertEqual(len(self.newasks(out)), 1, out + err)
+        st = json.loads(self.state.read_text(encoding='utf-8'))
+        em = st['prs']['456']['emitted']
+        self.assertEqual(len(em), 1, st)
+        for k in list(em):
+            em[k] = 'pending'            # the state a crash between the first save and the print leaves behind
+        self.state.write_text(json.dumps(st), encoding='utf-8')
+        code, out, err = self.watch()
+        self.assertEqual(len(self.newasks(out)), 1, 'a staged wake that was never printed must be printed: ' + out + err)
+        code, out, err = self.watch()
+        self.assertEqual(self.newasks(out), [], 'once delivered it is not printed again: ' + out + err)
+
+    def test_a12_a_state_file_that_cannot_be_read_now_is_unknown_and_left_alone(self):
+        self.open_list((457, 'product/CARD-T457'))
+        self.issues(457, [comment(9001, OWNER, ASK)])
+        self.pulls(457, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text('{"schema":"pr-ask-etag-state.v1"}', encoding='utf-8')
+        holder = subprocess.Popen([*PWSH, '-Command', f"$f = [IO.File]::Open('{self.state}', 'Open', 'Read', 'None'); Write-Output 'locked'; [Console]::Out.Flush(); Start-Sleep -Seconds 120"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), 'locked')
+        code, out, err = self.watch()
+        self.assertEqual(self.newasks(out), [], out + err)
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-read-failed')
+
+    # A14: the watcher itself runs the AST allowlist and refuses a scan file that does not parse cleanly
+    def test_a14_a_detector_outside_the_allowlist_is_refused(self):
+        bad = self.tmp / 'scan-copy.ps1'
+        bad.write_text('function HasAskText([string]$Text) { Write-Output $false }\n', encoding='utf-8')
+        self.open_list((458, 'product/CARD-T458'))
+        self.issues(458, [comment(9001, OWNER, ASK)])
+        self.pulls(458, [])
+        code, out, err = self.watch('-ScanScript', str(bad))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=ask-detector-missing')
+
+    def test_a14_a_scan_file_with_a_parse_error_is_refused(self):
+        bad = self.tmp / 'scan-broken.ps1'
+        bad.write_text(SCAN.read_text(encoding='utf-8') + '\nif (\n', encoding='utf-8')
+        self.open_list((459, 'product/CARD-T459'))
+        self.issues(459, [comment(9001, OWNER, ASK)])
+        self.pulls(459, [])
+        code, out, err = self.watch('-ScanScript', str(bad))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=ask-detector-missing')
+
+    # A15: -DateKind needs PowerShell 7.5; an older host is refused by name, not read as unparsable responses
+    def test_a15_the_watcher_refuses_a_powershell_older_than_7_5_by_name(self):
+        src = WATCHER.read_text(encoding='utf-8')
+        self.assertRegex(src, r"\$PSVersionTable\.PSVersion -lt \[version\]'7\.5'")
+        self.assertIn('reason=powershell-7.5-required', src)
+
+    # A16: every caller budget is range-checked before the first request
+    def test_a16_out_of_range_budgets_are_refused_before_any_request(self):
+        self.open_list((460, 'product/CARD-T460'))
+        self.issues(460, [])
+        self.pulls(460, [])
+        for args in (['-MaxPages', '0'], ['-MaxPages', '-1'], ['-GhTimeoutSec', '0'], ['-GhTimeoutSec', '-1'], ['-Concurrency', '0'], ['-IntervalSec', '-1'], ['-MaxPasses', '-1']):
+            with self.subTest(args=args):
+                log = self.fx / 'requests.log'
+                if log.exists():
+                    log.unlink()
+                code, out, err = self.watch(*args)
+                self.assertNotEqual(code, 0, out + err)
+                self.assertEqual(self.requests(), [], f'{args}: no request may be made under a refused budget')
+
+    # A17: an open PR listed twice (offset pages shift) is polled and counted once
+    def test_a17_a_pr_listed_on_two_pages_is_counted_once(self):
+        nxt = '<https://api.github.com/repos/o/r/pulls?state=open&page=2>; rel="next"'
+        rows = [{'number': 461, 'head': {'ref': 'product/CARD-T461'}}]
+        self.put('open-prs', resp(rows, link=nxt))
+        self.put('open-prs.p2', resp(rows))
+        self.issues(461, [comment(9001, OWNER, ASK)])
+        self.pulls(461, [])
+        code, out, err = self.watch('-AssertNoUnhandled', '461')
+        self.assertEqual(self.unhandled(out), ['9001'], out + err)
+        self.assertRegex(out, r'(?m)^ASSERT pr=461 unhandled=1 ')
+        self.assertEqual(len([l for l in self.requests() if l.startswith('GET issues-461 ')]), 1, self.requests())
+
+    # A19: the typed summary agrees with the outcome, in each mode
+    def test_a19_an_assert_that_cannot_read_the_open_list_ends_with_the_assert_summary(self):
+        self.put('open-prs', 'FAIL')
+        code, out, err = self.watch('-AssertNoUnhandled', '462')
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out.strip().splitlines()[-1], r'^ASSERT pr=462 unhandled=0 unknown=1$')
+
+    def test_a19_a_failed_save_is_counted_in_the_watch_summary(self):
+        self.open_list((463, 'product/CARD-T463'))
+        self.issues(463, [])
+        self.pulls(463, [])
+        self.state.mkdir(parents=True)
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out.strip().splitlines()[-1], r'^WATCH_DONE new=0 unknown=1 ')
+
+    # A20: an edit inside the same second is a new revision: the wake key carries the ask's line digest
+    def test_a20_a_same_second_edit_wakes_again(self):
+        self.open_list((464, 'product/CARD-T464'))
+        self.issues(464, [comment(9001, OWNER, 'Blocker alpha needs a decision.\n\nACK required: alpha blocker', created=T0, updated=T1)], etag='"i1"')
+        self.pulls(464, [])
+        code, out, err = self.watch()
+        self.assertEqual(len(self.newasks(out)), 1, out + err)
+        self.issues(464, [comment(9001, OWNER, 'Blocker beta needs a decision.\n\nACK required: beta blocker', created=T0, updated=T1)], etag='"i2"')
+        code, out, err = self.watch()
+        self.assertEqual(len(self.newasks(out)), 1, 'a new text under the same updated_at second is a new revision: ' + out + err)
+
+    # A21: assert is read-only on its state file, also under the fixture seam
+    def test_a21_a_state_file_that_is_the_fixture_request_log_is_refused(self):
+        self.open_list((465, 'product/CARD-T465'))
+        self.issues(465, [])
+        self.pulls(465, [])
+        self.state = self.fx / 'requests.log'
+        code, out, err = self.watch('-AssertNoUnhandled', '465')
+        self.assertEqual(code, 2, out + err)
 
 
 if __name__ == '__main__':
