@@ -11974,7 +11974,52 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertLess(past, mkdir_run, "the past-deadline refusal comes before -RunDir is created")
         self.assertGreater(t0, mkdir_jobs, "the run start ($t0, the 6 h default's anchor) is read after the run-dir setup, as on aec316cb")
         self.assertEqual(src.count("\n$t0 = [DateTime]::UtcNow\n"), 1, "one run-start read")
-        self.assertIn("$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })", src[t0:t0 + 400], "the deadline follows the run start directly")
+        self.assertIn("$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })", src[t0:t0 + 1600], "the deadline follows the run start")
+
+    def test_deadline_utc_that_passes_during_setup_is_refused_against_the_recorded_start_and_its_dirs_removed(self) -> None:
+        # adversary-5f1f722f.json A1 (introduced): the pre-write check could pass a deadline that then expired while -RunDir was set up (a suspended or slow setup); the run went
+        # on to a spec-read timeout with both directories written. The recorded start is checked again, and the directories this run created are removed (non-recursive).
+        src = RUNNER.read_text(encoding="utf-8")
+        t0 = src.index("\n$t0 = [DateTime]::UtcNow\n")
+        after = src[t0:src.index("\n$pwshExe = ", t0)]
+        self.assertIn("if ($null -ne $deadlineGiven -and $deadlineGiven -le $t0) {", after)
+        self.assertIn("[IO.Directory]::Delete($jobDir, $false)", after, "batch-jobs, when this run created it, is removed, non-recursively")
+        self.assertIn("[IO.Directory]::Delete($RunDir, $false)", after, "-RunDir, when this run created it, is removed, non-recursively")
+        self.assertIn("Stop-Usage \"DEADLINE_UTC_PAST ", after)
+        self.assertLess(after.index("Stop-Usage \"DEADLINE_UTC_PAST "), after.index("$deadline = "), "the refusal comes before the deadline is used")
+        pre = src[:src.index("New-Item -ItemType Directory -Force -Path $RunDir | Out-Null")]
+        self.assertIn("$dlRunDirExisted = Test-Path -LiteralPath $RunDir", pre, "whether -RunDir already existed is read before it is created")
+        # behaviour of the removal rule, on the runner's own lines: a dir this run created goes, a pre-existing one (or one another writer filled) stays
+        block = after[after.index("if ($null -ne $deadlineGiven"):]
+        block = block[:block.index("Stop-Usage")] + "}"   # (the outer if, cut before its refusal, is closed here)
+        made, kept = self.case / "made", self.case / "kept"
+        made.mkdir(); (made / "batch-jobs").mkdir(); kept.mkdir(); (kept / "batch-jobs").mkdir(); (kept / "batch-jobs" / "x.txt").write_text("x", encoding="utf-8")
+        script = "".join(
+            f"$RunDir = '{psq(d)}'; $jobDir = '{psq(d / 'batch-jobs')}'; $dlRunDirExisted = ${pre_exist}; $dlJobDirExisted = $false; "
+            f"$t0 = [DateTime]::UtcNow; $deadlineGiven = $t0.AddSeconds(-1); {block}\n" for d, pre_exist in ((made, 'false'), (kept, 'false'))) + "exit 0\n"
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertFalse(made.exists(), "the empty directories this run created are removed")
+        self.assertTrue((kept / "batch-jobs" / "x.txt").is_file(), "a directory another writer filled is never removed (non-recursive)")
+
+    def test_deadline_utc_refusal_is_one_line_whatever_the_value_carries(self) -> None:
+        # adversary-5f1f722f.json A5: only C0 controls were masked, so a U+0085 / U+2028 in the value split the typed refusal across lines
+        for value in ("x\u0085BATCH_USAGE y", "x y", "x​y"):
+            with self.subTest(value=repr(value)):
+                r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                lines = [ln for ln in r.stderr.splitlines() if "DEADLINE_UTC" in ln or "BATCH_USAGE" in ln]
+                self.assertEqual(len(lines), 1, repr(r.stderr))
+                self.assertIn("BATCH_USAGE DEADLINE_UTC_UNREADABLE ", lines[0])
+                self.assertFalse(self.run_dir.exists())
+
+    def test_deadline_utc_keeps_the_seventh_fraction_digit(self) -> None:
+        # adversary-5f1f722f.json A6: every accepted row carried a 0 in the 7th digit, so dropping it went unseen; a value with one is logged to the tick
+        want = (datetime.now(timezone.utc) + timedelta(seconds=240)).replace(microsecond=0)
+        value = want.strftime("%Y-%m-%dT%H:%M:%S") + ".1234567Z"
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f" START_CAP source=explicit capUtc={value} ", (self.run_dir / "batch.log").read_text(encoding="utf-8"))
 
     def test_deadline_utc_without_an_offset_is_refused_never_read_in_the_host_zone(self) -> None:
         # RED on aec316cb: an offsetless value was read in this host's local zone and converted, and the batch ran on that instant

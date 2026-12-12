@@ -395,7 +395,7 @@ else {
 $DeadlineUtc = $(if ($null -eq $DeadlineUtc) { '' } else { $DeadlineUtc.Trim() })
 $deadlineGiven = $null
 if ($DeadlineUtc) {
-    $dlShown = $DeadlineUtc -replace '[\x00-\x1f\x7f]', '?'
+    $dlShown = $DeadlineUtc -replace '[\p{C}\p{Zl}\p{Zp}]', '?'   # (adversary-5f1f722f.json A5: every control, format and line-break character, so the refusal stays one line)
     $dlDateTime = '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,7})?)?'
     $dlParsed = [DateTimeOffset]::MinValue
     if ($DeadlineUtc -cmatch "$dlDateTime(?:Z|[+-][0-9]{2}:[0-9]{2})\z" -and [DateTimeOffset]::TryParse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$dlParsed)) {
@@ -410,12 +410,21 @@ if ($DeadlineUtc) {
 # (adversary-0d1dfc34.json A2: the check reads its own clock; the run start $t0, the 6 h default's anchor, is read after the run-dir setup exactly as before this card)
 $dlCheckedUtc = [DateTime]::UtcNow
 if ($null -ne $deadlineGiven -and $deadlineGiven -le $dlCheckedUtc) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the run's start $($dlCheckedUtc.ToString('o'))" }
+$dlRunDirExisted = Test-Path -LiteralPath $RunDir
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 $jobDir = Join-Path $RunDir 'batch-jobs'
+$dlJobDirExisted = Test-Path -LiteralPath $jobDir
 New-Item -ItemType Directory -Force -Path $jobDir | Out-Null
 $batchLog = Join-Path $RunDir 'batch.log'
 $t0 = [DateTime]::UtcNow
+# (adversary-5f1f722f.json A1: a deadline that passed DURING the setup above is the same refusal against the recorded start; the two directories this run created are
+# removed again, non-recursively, so an empty one goes and anything another writer put there stays)
+if ($null -ne $deadlineGiven -and $deadlineGiven -le $t0) {
+    if (-not $dlJobDirExisted) { try { [IO.Directory]::Delete($jobDir, $false) } catch { } }
+    if (-not $dlRunDirExisted) { try { [IO.Directory]::Delete($RunDir, $false) } catch { } }
+    Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the run's start $($t0.ToString('o'))"
+}
 $deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath
 if (-not $Purpose) { $Purpose = "Invoke-VenueLeaseBatch $(Split-Path -Leaf $RunDir)" }
