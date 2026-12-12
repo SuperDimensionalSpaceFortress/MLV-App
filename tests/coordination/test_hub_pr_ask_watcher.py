@@ -1485,67 +1485,105 @@ class TestAdversaryR5Pass3(WatchCase):
                 self.assertEqual(code, 20, out + err)
 
 
-# A pwsh harness for the timeout loop: the REAL Stop-GhTree / Step-GhProcess / Invoke-Reqs (and any helper they call) are cut out of the watcher by AST and run against a
-# fake clock and fake processes, so the sweep needs no real sleep. Start-GhProcess, Start-Sleep, Stop-Process and Read-GhAnswer are replaced by functions (a function beats a
-# cmdlet), so no real process is ever started or stopped. Each fake call hangs until it is killed, then exits $script:ExitDelay seconds later.
+# A pwsh harness for the timeout loop: the REAL Request-GhKill / Step-GhProcess / Invoke-Reqs (and, when the watcher has them, Start-GhProcess / Stop-GhOrphans /
+# Invoke-GhKillWork) are cut out of the watcher by AST and run against a fake clock and fake processes, so the sweep needs no real sleep. No real process is ever started or stopped.
+# One physical model for every engine (pass 7 A11): a start costs $StartDelay and a tree kill costs $KillDelay on the THREAD THAT RUNS IT. An engine that starts or kills on
+# its loop thread (the legacy fake Start-GhProcess, a direct Kill) spends that time on the shared clock; an engine that hands the blocking step to Start-OffThread has it
+# modelled as concurrent work that completes $cost later. Each fake call hangs until it is killed, then exits $ExitDelay seconds after the kill took effect.
 TIMEOUT_HARNESS = r'''
-param([string]$Watcher)
+param([string]$Watcher, [string]$Mode = 'b7')
 $ErrorActionPreference = 'Stop'
 $tok = $null; $perr = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Watcher, [ref]$tok, [ref]$perr)
-foreach ($name in 'Stop-GhTree', 'Request-GhKill', 'Step-GhProcess', 'Invoke-Reqs') {
+$offThread = $null -ne $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Start-OffThread' }, $true)
+$names = if ($offThread) { 'Request-GhKill', 'Step-GhProcess', 'Invoke-Reqs', 'Start-GhProcess', 'Stop-GhOrphans', 'Invoke-GhKillWork' } else { 'Stop-GhTree', 'Request-GhKill', 'Step-GhProcess', 'Invoke-Reqs' }
+foreach ($name in $names) {
     $fn = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name }, $true)
     if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
-$script:clock = 0.0; $script:ExitDelay = 0.0; $script:TreeKillThrows = $false; $script:handles = @(); $script:pid_n = 2000000000
+$script:clock = 0.0; $script:ExitDelay = 0.0; $script:StartDelay = 0.0; $script:KillDelay = 0.0; $script:TreeKillThrows = $false
+$script:handles = [Collections.Generic.List[object]]::new(); $script:procs = [Collections.Generic.List[object]]::new(); $script:pid_n = 2000000000
+$script:orphans = [Collections.Generic.List[object]]::new()
 $GhExe = 'fake-gh'; $FixtureDir = ''; $script:calls = 0; $script:notmod = 0
 function Start-Sleep { param([int]$Milliseconds = 0, [int]$Seconds = 0) $script:clock += ($Milliseconds / 1000.0) + $Seconds }
 function Stop-Process { param($Id, [switch]$Force, $ErrorAction)
-    foreach ($h in $script:handles) { if ($h.p.Id -eq $Id -and $null -eq $h.p.killedAt) { $h.p.killedAt = $script:clock } } }
+    foreach ($p in $script:procs) { if ($p.Id -eq $Id -and $null -eq $p.killedAt) { $p.killedAt = $script:clock } } }
 function Read-GhAnswer($Res) { return @{ kind = 'fail'; err = ([string]$Res.err) } }
-function Start-GhProcess([string[]]$GhArgs) {
+function New-FakeClock {
+    $sw = [pscustomobject]@{ started = $script:clock }
+    Add-Member -InputObject $sw -MemberType ScriptProperty -Name Elapsed -Value { [timespan]::FromSeconds($script:clock - $this.started) }
+    return $sw
+}
+function New-FakeProc {
     $script:pid_n++
     $proc = [pscustomobject]@{ Id = $script:pid_n; killedAt = $null }
     Add-Member -InputObject $proc -MemberType ScriptProperty -Name HasExited -Value { ($null -ne $this.killedAt) -and (($script:clock - $this.killedAt) -ge $script:ExitDelay) }
     Add-Member -InputObject $proc -MemberType ScriptMethod -Name Kill -Value {
         param([bool]$tree)
+        $script:clock += $script:KillDelay
         if ($tree -and $script:TreeKillThrows) { throw 'tree kill refused' }
         if ($null -eq $this.killedAt) { $this.killedAt = $script:clock } }
-    Add-Member -InputObject $proc -MemberType ScriptMethod -Name WaitForExit -Value {
-        param([int]$ms)
-        $deadline = $script:clock + ($ms / 1000.0)
-        if ($null -eq $this.killedAt) { $script:clock = $deadline; return $false }
-        $exitAt = $this.killedAt + $script:ExitDelay
-        if ($exitAt -le $script:clock) { return $true }
-        if ($exitAt -le $deadline) { $script:clock = $exitAt; return $true }
-        $script:clock = $deadline; return $false }
-    $sw = [pscustomobject]@{ started = $script:clock }
-    Add-Member -InputObject $sw -MemberType ScriptProperty -Name Elapsed -Value { [timespan]::FromSeconds($script:clock - $this.started) }
-    $never = [pscustomobject]@{ IsCompleted = $false }
-    $h = [pscustomobject]@{ p = $proc; out = $never; err = $never; sw = $sw; started = $script:clock; _res = $null; finishedAt = $null; killAt = $null; rootGone = $false; treeKilled = $false }
-    Add-Member -InputObject $h -MemberType ScriptProperty -Name res -Value { $this._res } -SecondValue {
-        $this._res = $args[0]
-        if ($null -ne $args[0] -and $null -eq $this.finishedAt) { $this.finishedAt = $script:clock } }
-    $script:handles += $h
-    return $h
+    $script:procs.Add($proc)
+    return $proc
+}
+$never = [pscustomobject]@{ IsCompleted = $false }
+if ($offThread) {
+    function New-CallClock { return New-FakeClock }
+    function Invoke-GhStartWork([string]$Exe, [string[]]$GhArgs) { $script:clock += $script:StartDelay; return [pscustomobject]@{ p = (New-FakeProc); out = $never; err = $never; fail = '' } }
+    function Start-OffThread([string]$Function, [object[]]$ArgList) {
+        $t0 = $script:clock
+        $r = & $Function @ArgList
+        $cost = $script:clock - $t0
+        $script:clock = $t0
+        return [pscustomobject]@{ doneAt = $t0 + $cost; result = $r; done = $false }
+    }
+    function Test-OffThread($Op) { if ($null -eq $Op) { return $false }; return ($script:clock -ge $Op.doneAt) }
+    $script:realStart = ${function:Start-GhProcess}
+    function Start-GhProcess([string[]]$GhArgs) { $h = & $script:realStart $GhArgs; $script:handles.Add($h); return $h }
+} else {
+    # the legacy engine starts on its loop thread: its stopwatch starts first, then the start blocks for $StartDelay
+    function Start-GhProcess([string[]]$GhArgs) {
+        $sw = New-FakeClock
+        $script:clock += $script:StartDelay
+        $h = [pscustomobject]@{ p = (New-FakeProc); out = $never; err = $never; sw = $sw; res = $null; killAt = $null; rootGone = $false; treeKilled = $false }
+        $script:handles.Add($h)
+        return $h
+    }
+}
+$script:realStep = ${function:Step-GhProcess}
+function Step-GhProcess($H) {
+    $done = & $script:realStep $H
+    if ($done -and -not $H.PSObject.Properties['finishedAt']) { Add-Member -InputObject $H -NotePropertyName finishedAt -NotePropertyValue $script:clock }
+    return $done
 }
 $points = [Collections.Generic.List[object]]::new()
-function Measure-Point([double]$Timeout, [int]$N, [int]$Conc, [double]$Delay, [bool]$Throws) {
-    $script:GhTimeoutSecValue = $Timeout
+function Measure-Point([double]$Timeout, [int]$N, [int]$Conc, [double]$Delay, [bool]$Throws, [double]$StartDelay = 0.0, [double]$KillDelay = 0.0) {
     Set-Variable -Name GhTimeoutSec -Value $Timeout -Scope Script
     Set-Variable -Name Concurrency -Value $Conc -Scope Script
-    $script:clock = 0.0; $script:ExitDelay = $Delay; $script:TreeKillThrows = $Throws; $script:handles = @()
+    $script:clock = 0.0; $script:ExitDelay = $Delay; $script:StartDelay = $StartDelay; $script:KillDelay = $KillDelay; $script:TreeKillThrows = $Throws
+    $script:handles.Clear(); $script:procs.Clear(); $script:orphans.Clear()
     $reqs = @(1..$N | ForEach-Object { @{ key = "k$_"; page = 1; endpoint = 'e'; etag = ''; args = @('api', "ep$_") } })
     $answers = Invoke-Reqs $reqs
-    $durs = @($script:handles | ForEach-Object { $_.finishedAt - $_.started })
+    $durs = @($script:handles | ForEach-Object { $_.finishedAt - $_.sw.started })
     $errs = @($answers.Values | ForEach-Object { [string]$_.err })
-    $points.Add([pscustomobject]@{ timeout = $Timeout; n = $N; conc = $Conc; delay = $Delay; throws = $Throws; answered = $answers.Count
-            max = ($durs | Measure-Object -Maximum).Maximum; min = ($durs | Measure-Object -Minimum).Minimum; errs = $errs })
+    # drain: long after the pass, every process a call started must have been killed (an orphaned start included)
+    $script:clock += 60
+    if (Get-Command -Name Stop-GhOrphans -CommandType Function -ErrorAction SilentlyContinue) { Stop-GhOrphans }
+    $script:clock += 60
+    $unkilled = @($script:procs | Where-Object { $null -eq $_.killedAt }).Count
+    $points.Add([pscustomobject]@{ timeout = $Timeout; n = $N; conc = $Conc; delay = $Delay; throws = $Throws; start = $StartDelay; kill = $KillDelay; answered = $answers.Count
+            max = ($durs | Measure-Object -Maximum).Maximum; min = ($durs | Measure-Object -Minimum).Minimum; errs = $errs; unkilled = $unkilled; procs = $script:procs.Count })
 }
-foreach ($t in 1, 2) { foreach ($d in 0.0, 0.05, 0.5, 3.0) { foreach ($c in 1, 8, 64) { foreach ($n in 1, 2, 8, 32, 64) {
-                if ($c -eq 1 -and $n -gt 8) { continue }
-                Measure-Point $t $n $c $d $false } } } }
-foreach ($d in 0.0, 0.5) { foreach ($n in 1, 8) { Measure-Point 1 $n 8 $d $true } }
+if ($Mode -eq 'b7') {
+    foreach ($t in 1, 2) { foreach ($d in 0.0, 0.05, 0.5, 3.0) { foreach ($c in 1, 8, 64) { foreach ($n in 1, 2, 8, 32, 64) {
+                    if ($c -eq 1 -and $n -gt 8) { continue }
+                    Measure-Point $t $n $c $d $false } } } }
+    foreach ($d in 0.0, 0.5) { foreach ($n in 1, 8) { Measure-Point 1 $n 8 $d $true } }
+} else {
+    # pass 7 A11: start latency and kill latency, each swept across the bound (below, at and above it) against both exit delays, two widths and two loads
+    foreach ($t in 1, 2) { foreach ($s in 0.0, 0.5, 1.5, 5.0) { foreach ($k in 0.0, 2.0) { foreach ($d in 0.0, 0.5) { foreach ($c in 2, 8) { foreach ($n in 2, 8) {
+                            Measure-Point $t $n $c $d $false $s $k } } } } } }
+}
 $points | ConvertTo-Json -Depth 4 -Compress
 '''
 
@@ -2053,6 +2091,276 @@ class TestAdversaryR6Iter2(WatchCase):
         self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=future_reply)], etag='"e2"')
         code, out, err = self.watch('-AssertNoUnhandled', str(pr))
         self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+
+def resp_dated(body, date, etag='"e1"'):
+    """A 200 that carries the server's Date header (RFC 9110 IMF-fixdate)."""
+    return f'HTTP/2.0 200 OK\r\nDate: {date}\r\nEtag: {etag}\r\n\r\n' + json.dumps(body)
+
+
+class TestAdversaryR7(WatchCase):
+    """Adversary pass 7 on 2924f0a2 (A1-A13). One class: replay certainty drawn from history that may be incomplete, reordered or aliased. One rule closes it: a decision
+    is drawn only from evidence that existed, complete, when the reply was POSTED -- an edited untargeted reply resolves nothing; a deletion is dated by GitHub's Date header
+    (none: it may have stood at any later reply); unreadable history is UNKNOWN; history is bound to its owner and to the repository case-insensitively. Plus: whole-token
+    reference scoping, CommonMark quote interruption, whole-row duplicate comparison, int-range cached PR numbers, per-comment last-revision wakes, hard-linked state refused,
+    and blocking start/kill steps moved off the scheduling thread."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+    binding_for_current_settings = TestAdversaryR4.binding_for_current_settings
+    raw_watch = TestAdversaryR4.raw_watch
+    NEXT = '<https://api.github.com/x?page=2>; rel="next"'
+
+    def run_repo(self, repo, *args, owner=OWNER):
+        cmd = [*PWSH, '-File', str(WATCHER), '-Repo', repo, '-OwnerLogin', owner, '-StateFile', str(self.state), '-FixtureDir', str(self.fx), *args]
+        r = subprocess.run(cmd, text=True, capture_output=True, timeout=300, cwd=str(self.tmp))
+        return r.returncode, r.stdout, r.stderr
+
+    # A1: an edited bare ACK never supplies, by its edit time, a certainty it did not have when it was posted
+    def test_r7_a1_an_edited_bare_ack_resolves_nothing(self):
+        self.two_asks(700, comment(5000003, OWNER, 'ACK: on it, ETA tomorrow', created=T2, updated=T4), comment(5000004, OWNER, f'ACK: comment {ID_B}', created=T3))
+        self.both_modes(700, [ID_A])
+
+    def test_r7_a1_an_unedited_bare_ack_still_resolves_the_sole_ask(self):
+        self.open_list((701, 'product/CARD-T701'))
+        self.issues(701, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(701, [])
+        self.both_modes(701, [])
+
+    # A2: a deletion is dated by GitHub's clock (its Date header), never the host clock; without a Date it may have stood at any later reply
+    def test_r7_a2_a_review_deletion_with_no_server_date_keeps_the_issue_ask_open(self):
+        pr = 702
+        t0, ack = '2099-01-01T01:00:00Z', '2099-01-01T03:00:00Z'   # GitHub's clock ahead of the host's
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=t0)])
+        self.pulls(pr, [comment(ID_B, OWNER, ASK_B, created=t0)])
+        self.watch()
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=t0), comment(5000003, OWNER, 'ACK: on it', created=ack)], etag='"e2"')
+        self.pulls(pr, [], etag='"p2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    def test_r7_a2_the_server_date_bounds_the_deletion_both_ways(self):
+        t0, ack = '2099-01-01T01:00:00Z', '2099-01-01T03:00:00Z'
+        for k, (date, expect) in enumerate([('Thu, 01 Jan 2099 03:02:00 GMT', [ID_A]), ('Thu, 01 Jan 2099 02:00:00 GMT', [])]):
+            with self.subTest(date=date):
+                pr = 703 + k
+                self.state = self.tmp / 'state' / f'a2-{k}.json'
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=t0)])
+                self.pulls(pr, [comment(ID_B, OWNER, ASK_B, created=t0)])
+                self.watch()
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=t0), comment(5000003, OWNER, 'ACK: on it', created=ack)], etag='"e2"')
+                self.put(f'pulls-{pr}', resp_dated([], date, etag='"p2"'))
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(self.unhandled(out), [str(i) for i in expect], out + err)
+
+    # A3: history that cannot be read back is UNKNOWN, never skipped; a schema or kind that is an array is no string
+    def test_r7_a3_a_cached_rival_that_cannot_be_read_back_is_unknown(self):
+        pr = 705
+        self.two_asks(pr)
+        self.watch()
+        st = json.loads(self.state.read_text(encoding='utf-8'))
+        for row in st['prs'][str(pr)]['issues']['rows']:
+            if row['id'] == str(ID_B):
+                row['created'] = None
+        self.state.write_text(json.dumps(st), encoding='utf-8')
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=history-unreadable endpoint=issues')
+
+    def test_r7_a3_an_array_schema_is_not_a_state(self):
+        pr = 706
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)])
+        self.pulls(pr, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({'schema': ['other', 'pr-ask-etag-state.v1'], 'prs': {}}), encoding='utf-8')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+
+    def test_r7_a3_an_array_kind_is_no_cache(self):
+        pr = 707
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e1"')
+        self.pulls(pr, [])
+        self.watch()
+        st = json.loads(self.state.read_text(encoding='utf-8'))
+        for row in st['prs'][str(pr)]['issues']['rows']:
+            row['kind'] = [row['kind']]
+        self.state.write_text(json.dumps(st), encoding='utf-8')
+        self.issues(pr, None, status='304 Not Modified', etag='"e1"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+
+    # A4: another spelling of the same repository is the same history
+    def test_r7_a4_a_repo_spelled_in_another_case_keeps_its_history(self):
+        pr = 708
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T0)])
+        self.pulls(pr, [])
+        self.run_repo(REPO)
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.run_repo(REPO.lower(), '-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    # A5: rows of another owner are no history for this one (they would turn into tombstones of comments that still exist)
+    def test_r7_a5_another_owners_rows_never_become_tombstones(self):
+        pr = 709
+        alice_b = comment(ID_B, 'alice', ASK_B, created=T0)
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [alice_b])
+        self.pulls(pr, [])
+        self.run_repo(REPO, owner='alice')
+        self.issues(pr, [alice_b, comment(ID_A, 'bob', ASK_A, created=T0), comment(5000003, 'bob', 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.run_repo(REPO, '-AssertNoUnhandled', str(pr), owner='bob')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.unhandled(out), [], out + err)
+
+    # A6: a cached PR number must fit an int, like a fresh one
+    def test_r7_a6_a_cached_pr_number_beyond_int_range_is_no_cache(self):
+        binding = self.binding_for_current_settings()
+        self.put('open-prs', 'HTTP/2.0 304 Not Modified\r\nEtag: "L1"\r\n\r\n')
+        self.issues(42, [])
+        self.pulls(42, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({'schema': 'pr-ask-etag-state.v1', 'binding': binding, 'repo': REPO, 'prs': {},
+                                          'list': {'etag': '"L1"', 'multipage': False, 'rows': [{'n': 42, 'branch': 'product/CARD-42'}, {'n': 2147483648, 'branch': 'product/BIG'}]}}), encoding='utf-8')
+        code, out, err = self.watch('-AssertNoUnhandled', '42')
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-not-modified-without-cache')
+
+    # A7: a reference to another host, repository or PR names no local ask, however it is spelled (port, no scheme, relative API path, userinfo)
+    def test_r7_a7_every_spelling_of_a_foreign_reference_names_nothing(self):
+        refs = ['https://github.com:443/someone/else/pull/999#issuecomment-5000001',
+                'https://api.github.com:443/repos/someone/else/issues/comments/5000001',
+                'github.com/someone/else/pull/999#issuecomment-5000001',
+                'www.github.com/someone/else/pull/999#issuecomment-5000001',
+                'repos/someone/else/issues/comments/5000001',
+                'someone/else/pull/999#issuecomment-5000001',
+                'pull/999#issuecomment-5000001',
+                'https://user@github.com/SuperDimensionalSpaceFortress/MLV-App/pull/710#issuecomment-5000001',
+                'https://github.com./SuperDimensionalSpaceFortress/MLV-App/pull/710#issuecomment-5000001',
+                'example.com/pull/710#issuecomment-5000001']
+        for k, ref in enumerate(refs):
+            with self.subTest(ref=ref):
+                pr = 710 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'ACK: see {ref}', created=T2)])
+                self.pulls(pr, [])
+                self.both_modes(pr, [ID_A])
+
+    def test_r7_a7_a_local_reference_with_a_port_or_no_scheme_still_names_its_ask(self):
+        for k, ref in enumerate(['https://github.com:443/SuperDimensionalSpaceFortress/MLV-App/pull/{pr}#issuecomment-5000001',
+                                 'github.com/superdimensionalspacefortress/mlv-app/pull/{pr}#issuecomment-5000001',
+                                 'repos/SuperDimensionalSpaceFortress/MLV-App/issues/comments/5000001']):
+            with self.subTest(ref=ref):
+                pr = 725 + k
+                self.two_asks(pr, comment(5000003, OWNER, 'ACK: alpha ' + ref.format(pr=pr), created=T2))
+                self.both_modes(pr, [ID_B])
+
+    # A8: a block that interrupts the quote's paragraph is not a lazy continuation: an authored marker after it is an answer
+    def test_r7_a8_a_block_that_interrupts_the_quote_is_authored(self):
+        for k, body in enumerate([f'> Background\n# Resolution\n<!-- {MARKER} -->', f'> Background\n<!-- {MARKER} -->', f'> Background\n```\nlog\n```\n<!-- {MARKER} -->']):
+            with self.subTest(body=body):
+                pr = 730 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, body, created=T2)])
+                self.pulls(pr, [])
+                self.both_modes(pr, [])
+
+    def test_r7_a8_a_true_lazy_continuation_still_hides_the_marker(self):
+        self.open_list((733, 'product/CARD-T733'))
+        self.issues(733, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'> Background\nmore text <!-- {MARKER} -->', created=T2)])
+        self.pulls(733, [])
+        self.both_modes(733, [ID_A])
+
+    # A9: copies of one comment are compared whole (the body too), owner rows and others alike
+    def test_r7_a9_duplicate_copies_that_differ_only_in_body_are_unknown(self):
+        one, two = comment(5000003, OWNER, 'ACK: ETA one hour', created=T2), comment(5000003, OWNER, 'ACK: ETA two hours', created=T2)
+        chat1, chat2 = comment(4000001, 'someone', 'chat one'), comment(4000001, 'someone', 'chat two')
+        for k, rows in enumerate([[one, two], [two, one], [comment(5000004, OWNER, 'ACK: on it', created=T2), chat1, chat2]]):
+            with self.subTest(case=k):
+                pr = 735 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), *rows])
+                self.pulls(pr, [])
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(code, 20, out + err)
+                self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=comments-unparsable endpoint=issues')
+
+    # A10 (advisory): a multi-page recheck compares rows at full depth, never a truncated serialization
+    def test_r7_a10_a_deep_change_between_the_reads_is_unknown(self):
+        def deep(leaf):
+            v = {'leaf': [leaf]}
+            for _ in range(11):
+                v = {'node': v}
+            return v
+        pr = 738
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(4000000 + i, 'someone', f'chat {i}') for i in range(1, 101)], link=self.NEXT)
+        self.put(f'issues-{pr}.p2', resp([{**comment(4000101, 'someone', 'x'), 'metadata': deep('old')}]))
+        self.put(f'issues-{pr}.p2.r2', resp([{**comment(4000101, 'someone', 'x'), 'metadata': deep('new')}]))
+        self.pulls(pr, [])
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+
+    # A11: a slow start or a slow kill of one call never delays another call's cut-off (fake-clock sweep over start and kill latency)
+    def test_r7_a11_start_and_kill_latency_never_delay_another_calls_bound(self):
+        script = self.tmp / 'timeout-harness.ps1'
+        script.write_text(TIMEOUT_HARNESS, encoding='ascii', newline='\n')
+        r = subprocess.run([*PWSH, '-File', str(script), '-Watcher', str(WATCHER), '-Mode', 'a11'], text=True, capture_output=True, timeout=540, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        points = json.loads(r.stdout)
+        self.assertEqual(len(points), 128)
+        for p in points:
+            tag = f"timeout={p['timeout']} start={p['start']} kill={p['kill']} delay={p['delay']} conc={p['conc']} n={p['n']}"
+            self.assertEqual(p['answered'], p['n'], tag)
+            self.assertGreaterEqual(p['min'], p['timeout'], 'no call is cut off before its own bound: ' + tag)
+            self.assertLessEqual(p['max'], p['timeout'] + 0.25, 'every call is cut off within its own bound plus a fixed grace, whatever another call costs to start or kill: ' + tag)
+            for e in p['errs']:
+                self.assertIn(f"TIMEOUT {p['timeout']:g}s", e, tag)
+            self.assertEqual(p['unkilled'], 0, 'every process a call started is killed, an orphaned start included: ' + tag)
+        # scaling pin: the worst call at n=8 costs no more than at n=2, per start-latency and kill-latency class
+        for t in (1, 2):
+            for s in (0.0, 0.5, 1.5, 5.0):
+                for k in (0.0, 2.0):
+                    at = {p['n']: p['max'] for p in points if p['timeout'] == t and p['start'] == s and p['kill'] == k and p['conc'] == 2 and p['delay'] == 0.5}
+                    self.assertLessEqual(at[8] - at[2], 0.15, f'timeout={t} start={s} kill={k} {at}')
+
+    # A12: each new revision wakes, even a reversion to an earlier text, and a sub-second stamp is a revision
+    def test_r7_a12_a_reversion_inside_one_second_wakes_again(self):
+        pr = 740
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        for k, text in enumerate(['alpha', 'beta', 'alpha']):
+            self.issues(pr, [comment(ID_A, OWNER, ASK + f'\n\n{text}', created=T0, updated=T2)], etag=f'"r{k}"')
+            code, out, err = self.watch()
+            self.assertEqual(self.woken(out), [str(ID_A)], f'pass {k + 1} ({text}): ' + out + err)
+
+    def test_r7_a12_a_sub_second_revision_wakes_again(self):
+        pr = 741
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        for k, upd in enumerate(['2026-12-12T03:00:00.100Z', '2026-12-12T03:00:00.900Z']):
+            self.issues(pr, [comment(ID_A, OWNER, ASK, created=T0, updated=upd)], etag=f'"s{k}"')
+            code, out, err = self.watch()
+            self.assertEqual(self.woken(out), [str(ID_A)], f'pass {k + 1}: ' + out + err)
+
+    # A13: two names of one state file (an NTFS hard link) are refused, never two locks
+    def test_r7_a13_a_hard_linked_state_file_is_refused(self):
+        self.open_list((742, 'product/CARD-T742'))
+        self.issues(742, [comment(ID_A, OWNER, ASK_A, created=T0)])
+        self.pulls(742, [])
+        self.watch()
+        alias = self.state.parent / 'watch-alias.json'
+        os.link(self.state, alias)
+        self.state = alias
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-file-hard-linked')
 
 
 if __name__ == '__main__':
