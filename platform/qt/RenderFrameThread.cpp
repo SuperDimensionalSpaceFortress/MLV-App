@@ -2825,8 +2825,10 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         else
         {
             mlvDualIsoPreviewScaleRecon_t reducedPlan;
+            const int cpuReducedPlanScale =
+                debayered16HonourScaleReducedReconScale( reconContext.playbackScaleFactor );
             if( mlvDualIsoPreviewScaleReconPlan( m_pMlvObject,
-                                                 reconContext.playbackScaleFactor,
+                                                 cpuReducedPlanScale,
                                                  &reducedPlan ) )
             {
                 const size_t reducedWords =
@@ -5807,7 +5809,10 @@ bad_frame_redraw:
             inlineReduced.honourScaleAdmitted =
                 m_activePresentationContext.cpuDebayered16HonourScaleAdmitted;
             inlineReduced.playbackActive = m_activePresentationContext.playbackActive;
-            inlineReduced.scale = playbackScaleFactor;
+            inlineReduced.scale =
+                inlineReduced.honourScaleAdmitted
+                    ? debayered16HonourScaleReducedReconScale( playbackScaleFactor )
+                    : playbackScaleFactor;
             inlineReduced.frameCacheMayServe =
                 !m_pMlvObject || mlvRawDebayerCacheMayServeFrame( m_pMlvObject, frameNumber ) != 0;
             if ( debayered16InlineReducedReconWanted( inlineReduced ) )
@@ -5819,7 +5824,7 @@ bad_frame_redraw:
                 inlineReducedRecon = debayered16RunInlineReducedRecon(
                     m_pMlvObject,
                     frameNumber,
-                    playbackScaleFactor,
+                    inlineReduced.scale,
                     qMax( 1, m_pMlvObject->cpu_cores ),
                     slot.rawImage16.data(),
                     slot.rawImage16.size(),
@@ -5869,7 +5874,7 @@ bad_frame_redraw:
              * its request was admitted at the scale it was reconstructed at. */
             reuse.honourScaleAdmitted =
                 m_activePresentationContext.cpuDebayered16HonourScaleAdmitted
-                && slot.reducedReconScale == playbackScaleFactor
+                && slot.reducedReconScale == debayered16HonourScaleReducedReconScale( playbackScaleFactor )
                 && !slot.reducedReconOnGpu;
             const size_t reducedReconWords =
                 static_cast<size_t>( qMax( 0, slot.reducedReconWidth ) )

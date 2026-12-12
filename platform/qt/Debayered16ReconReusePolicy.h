@@ -156,6 +156,13 @@ inline bool debayered16HonourScaleKillSwitchSet( void )
     return value && value[0] == '0' && value[1] == '\0';
 }
 
+inline int debayered16HonourScaleReducedReconScale( int requestedScale )
+{
+    if( requestedScale == 2 || requestedScale == 4 ) return requestedScale;
+    if( requestedScale == 8 ) return 4;
+    return 1;
+}
+
 /*! \return None when the request may ask for the reduced recon, else why not. */
 inline Debayered16HonourScaleRefusal debayered16HonourScaleRefusal( const Debayered16HonourScaleInputs & in )
 {
@@ -166,8 +173,10 @@ inline Debayered16HonourScaleRefusal debayered16HonourScaleRefusal( const Debaye
     if( in.gpuAmazeDebayer || in.gpuBilinearDebayer ) return Debayered16HonourScaleRefusal::GpuDebayer;
     if( in.gpuReconTextureRoute ) return Debayered16HonourScaleRefusal::GpuReconTextureRoute;
     if( in.debayerType != 0 && in.debayerType != 1 ) return Debayered16HonourScaleRefusal::UnsupportedDebayer;
-    if( in.requestedScale != 2 && in.requestedScale != 4 ) return Debayered16HonourScaleRefusal::ScaleUnsupported;
-    if( in.prepFactor != in.requestedScale ) return Debayered16HonourScaleRefusal::PrepWouldNotReduce;
+    const int targetReconScale = debayered16HonourScaleReducedReconScale( in.requestedScale );
+    if( targetReconScale <= 1 ) return Debayered16HonourScaleRefusal::ScaleUnsupported;
+    if( in.prepFactor != targetReconScale && in.prepFactor != in.requestedScale )
+        return Debayered16HonourScaleRefusal::PrepWouldNotReduce;
     return Debayered16HonourScaleRefusal::None;
 }
 

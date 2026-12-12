@@ -9185,6 +9185,9 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         honourScale.gpuReconTextureRoute = requestContext.gpuPlaybackReconTexturePresentRequested;
         honourScale.debayerType = m_pMlvObject ? doesMlvAlwaysUseAmaze( m_pMlvObject ) : 0;
         honourScale.requestedScale = requestContext.playbackScaleFactor;
+        const int targetHonourScale = debayered16HonourScaleReducedReconScale( requestContext.playbackScaleFactor );
+        if( targetHonourScale > 1 )
+            prepInputs.requestedScale = targetHonourScale;
         honourScale.prepFactor = playbackPrepDecideReduced( prepInputs ).factor;
         const Debayered16HonourScaleRefusal honourScaleRefusal =
             debayered16HonourScaleRefusal( honourScale );

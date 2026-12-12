@@ -1039,7 +1039,11 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
         in = admittedHonourScaleInputs(2); in.debayerType = unsupported;
         expect(in, Debayered16HonourScaleRefusal::UnsupportedDebayer);
     }
-    for (const int scale : { 1, 8, 3, 0 })
+    in = admittedHonourScaleInputs(8);
+    in.prepFactor = 4;
+    expect(in, Debayered16HonourScaleRefusal::None);
+    ASSERT_EQ(4, debayered16HonourScaleReducedReconScale(8));
+    for (const int scale : { 1, 16, 3, 0 })
     {
         in = admittedHonourScaleInputs(scale);
         expect(in, Debayered16HonourScaleRefusal::ScaleUnsupported);
