@@ -13,6 +13,8 @@
 
 #include "../../src/batch/BatchTypes.h"
 
+#include <QByteArray>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
@@ -52,6 +54,9 @@ struct QueuedJob
      * DONE or FAIL that arrives with no clip open (the clip failed in its setup, before FILE) is a clip of its
      * own, so it never settles the clip before it. */
     bool clipOpen = false;
+    /* INAPP-BATCH-GUI-HARDENING-1 r2 (sol B5): a FILE event arrived in this run. Before the first FILE, FRAME and RESUME
+     * are keyed by clip name (as before this card), and a DONE or FAIL settles that name when it holds progress. */
+    bool clipFileSeen = false;
     QMap<QString, qint64> clipCredit; /* sol r5 A3: frames a resumed clip already had on disk */
     /* r4 B3 (adversary r2 A2): frames each clip's FRAME events reported in this run, the only source of the rate.
      * Work an earlier run left on disk (a resume credit, a clip RESUME found already complete and DONE skipped=N)
@@ -98,6 +103,12 @@ public:
     bool idInUse( const QString &id ) const;
     /* r8 A2: jobs/<id> or jobs/<id>.json is already on disk (ignoring case); newJobId never returns such an id */
     bool idTakenOnDisk( const QString &id ) const;
+    /* INAPP-BATCH-GUI-HARDENING-1 r2 (sol B3): the job document of every entry kept verbatim whose "job" still reads.
+     * Such an entry is not listed, but it may own its output, so the collision checks count it as an owner. */
+    const QList<BatchJob> &keptJobs() const { return m_keptJobs; }
+    /* r2 (sol B6): open path for reading only when it is a regular file, deciding on the OPENED file (POSIX: a
+     * non-blocking open, then fstat), so a FIFO swapped in after any earlier check is refused and never waited on. */
+    static bool openRegularFileForRead( const QString &path, QFile *file, QString *error );
     static bool sameJobId( const QString &a, const QString &b );
 
     /* Append a job (Queued, with framesTotal = estimatedFrames). The id must be set and unique. */
@@ -142,10 +153,15 @@ public:
 private:
     /* r16 item 6 (sol S5): an entry's state, counts, exit code, flags and message, each present key of its exact kind
      * (counts integral in [0, 2^53], the exit code in the int range); false leaves the entry for m_unreadable */
-    static bool readEntryFields( const QJsonObject &entry, QueuedJob *job );
+    /* r2 (sol B1): rawEntry is the entry's own text; each count is decided on its literal, exactly, never on Qt's double */
+    static bool readEntryFields( const QJsonObject &entry, const QByteArray &rawEntry, QueuedJob *job );
 
     QString m_directory;
     QList<QueuedJob> m_jobs;
+    /* r2 (sol B2): the text of each m_unreadable entry, as the file held it; save() writes this, never a re-serialized
+     * value, so a number Qt cannot hold exactly is not changed. Parallel to m_unreadable. */
+    QList<QByteArray> m_unreadableText;
+    QList<BatchJob> m_keptJobs; /* r2 (sol B3) */
     /* sol r6 A4: queue.json entries this build cannot read (not an object, a job fromJson refuses, an unsafe or
      * repeated id; r16 item 6: an unknown state, or a count, flag or message of the wrong kind). They are not
      * listed, but save() writes them back verbatim, so a save never erases them. */

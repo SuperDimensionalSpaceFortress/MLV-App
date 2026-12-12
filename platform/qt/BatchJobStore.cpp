@@ -18,27 +18,214 @@
 #include <cmath>
 #include <limits>
 
+#ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 /* INAPP-BATCH-GUI-HARDENING-1 (r16 item 6, sol S5): the largest count queue.json may hold. Every integer up to 2^53 is
  * exact as a JSON (double) number; a cast of a double past qint64's range is undefined behaviour. */
 constexpr qint64 kMaxStoredCount = qint64( 1 ) << 53;
 
-/* A present JSON value that is a finite whole number in [lo, hi]. A whole number Qt keeps as an integer (Qt 6) is read
- * exactly, so 2^53+1, which rounds to 2^53 as a double, is still out of range. */
-bool integralInRange( const QJsonValue &v, qint64 lo, qint64 hi, qint64 *out )
+/* INAPP-BATCH-GUI-HARDENING-1 r2 (sol B1, B2): QJsonDocument turns every JSON number into a double (or a qint64), so
+ * 1.00000000000000001 reads as 1 and 9223372036854775809 is rewritten as 9223372036854776000. This scanner walks text
+ * QJsonDocument has ALREADY accepted and returns the exact text of each value, so counts are decided on their literal
+ * and an entry kept verbatim is saved back as its own text. It never decides validity on its own: any text it cannot
+ * walk makes load() refuse the file (read-only, the file untouched). */
+struct JsonText
 {
-    if( !v.isDouble() ) return false;
-    const double d = v.toDouble();
-    if( !std::isfinite( d ) || std::trunc( d ) != d ) return false;
-    if( std::fabs( d ) > 2.0 * double( kMaxStoredCount ) ) return false; /* bounds wider than any caller's, exact below */
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    const qint64 n = v.toInteger();
-#else
-    const qint64 n = static_cast<qint64>( d );
-#endif
-    if( n < lo || n > hi ) return false;
-    *out = n;
+    const char *p;
+    const char *end;
+
+    void ws() { while( p < end && ( *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ) ) ++p; }
+    bool string()
+    {
+        if( p >= end || *p != '"' ) return false;
+        for( ++p; p < end; ++p )
+        {
+            if( *p == '\\' )
+            {
+                if( ++p >= end ) return false;
+                continue;
+            }
+            if( *p == '"' )
+            {
+                ++p;
+                return true;
+            }
+        }
+        return false;
+    }
+    bool value()
+    {
+        ws();
+        if( p >= end ) return false;
+        if( *p == '"' ) return string();
+        if( *p == '{' || *p == '[' )
+        {
+            const bool object = *p == '{';
+            const char close = object ? '}' : ']';
+            ++p;
+            ws();
+            if( p < end && *p == close )
+            {
+                ++p;
+                return true;
+            }
+            for( ;; )
+            {
+                if( object )
+                {
+                    ws();
+                    if( !string() ) return false;
+                    ws();
+                    if( p >= end || *p != ':' ) return false;
+                    ++p;
+                }
+                if( !value() ) return false;
+                ws();
+                if( p >= end ) return false;
+                if( *p == ',' ) { ++p; continue; }
+                if( *p == close ) { ++p; return true; }
+                return false;
+            }
+        }
+        /* a number, true, false or null: a run of literal characters */
+        const char *start = p;
+        while( p < end && ( ( *p >= '0' && *p <= '9' ) || ( *p >= 'a' && *p <= 'z' ) || ( *p >= 'A' && *p <= 'Z' )
+                            || *p == '-' || *p == '+' || *p == '.' ) ) ++p;
+        return p > start;
+    }
+};
+
+/* A quoted key's text (quotes included) as the string Qt reads from it */
+QString keyText( const char *b, const char *e )
+{
+    const QByteArray raw( b, int( e - b ) );
+    if( !raw.contains( '\\' ) ) return QString::fromUtf8( raw.constData() + 1, raw.size() - 2 );
+    return QJsonDocument::fromJson( "[" + raw + "]" ).array().at( 0 ).toString();
+}
+
+/* The members of the object written as text: key -> the value's exact text. False when the text is not one object, or
+ * when it names a key twice (Qt keeps only one of them, so the text would not say which value Qt read). */
+bool objectMembers( const QByteArray &text, QHash<QString, QByteArray> *members )
+{
+    JsonText t{ text.constData(), text.constData() + text.size() };
+    t.ws();
+    if( t.p >= t.end || *t.p != '{' ) return false;
+    ++t.p;
+    t.ws();
+    if( t.p < t.end && *t.p == '}' ) { ++t.p; t.ws(); return t.p == t.end; }
+    for( ;; )
+    {
+        t.ws();
+        const char *k = t.p;
+        if( !t.string() ) return false;
+        const QString key = keyText( k, t.p );
+        t.ws();
+        if( t.p >= t.end || *t.p != ':' ) return false;
+        ++t.p;
+        t.ws();
+        const char *v = t.p;
+        if( !t.value() ) return false;
+        if( members->contains( key ) ) return false;
+        members->insert( key, QByteArray( v, int( t.p - v ) ) );
+        t.ws();
+        if( t.p >= t.end ) return false;
+        if( *t.p == ',' ) { ++t.p; continue; }
+        if( *t.p != '}' ) return false;
+        ++t.p;
+        t.ws();
+        return t.p == t.end;
+    }
+}
+
+/* The elements of the array written as text, each as its exact text */
+bool arrayElements( const QByteArray &text, QList<QByteArray> *elements )
+{
+    JsonText t{ text.constData(), text.constData() + text.size() };
+    t.ws();
+    if( t.p >= t.end || *t.p != '[' ) return false;
+    ++t.p;
+    t.ws();
+    if( t.p < t.end && *t.p == ']' ) { ++t.p; t.ws(); return t.p == t.end; }
+    for( ;; )
+    {
+        t.ws();
+        const char *v = t.p;
+        if( !t.value() ) return false;
+        elements->append( QByteArray( v, int( t.p - v ) ) );
+        t.ws();
+        if( t.p >= t.end ) return false;
+        if( *t.p == ',' ) { ++t.p; continue; }
+        if( *t.p != ']' ) return false;
+        ++t.p;
+        t.ws();
+        return t.p == t.end;
+    }
+}
+
+/* r2 (sol B1): a JSON number LITERAL whose exact value is a whole number in [lo, hi], decided on its digits, never on a
+ * double: 12, 12.0, 1.2e1 and 120e-1 are 12; 1.00000000000000001 and 2147483647.00000001 are not whole. Every bound a
+ * caller passes is below 10^18 in size, so a value of 19 or more digits is out of range without being computed. */
+bool exactWholeNumber( const QByteArray &literal, qint64 lo, qint64 hi, qint64 *out )
+{
+    const int n = literal.size();
+    int i = 0;
+    const bool negative = i < n && literal.at( i ) == '-';
+    if( negative ) ++i;
+    auto isDigit = [&]( int k ) { return k < n && literal.at( k ) >= '0' && literal.at( k ) <= '9'; };
+    QByteArray digits;
+    qint64 exponent = 0;
+    if( !isDigit( i ) ) return false;
+    while( isDigit( i ) ) digits += literal.at( i++ );
+    if( i < n && literal.at( i ) == '.' )
+    {
+        ++i;
+        if( !isDigit( i ) ) return false;
+        while( isDigit( i ) )
+        {
+            digits += literal.at( i++ );
+            --exponent;
+        }
+    }
+    if( i < n && ( literal.at( i ) == 'e' || literal.at( i ) == 'E' ) )
+    {
+        ++i;
+        bool exponentNegative = false;
+        if( i < n && ( literal.at( i ) == '+' || literal.at( i ) == '-' ) ) exponentNegative = literal.at( i++ ) == '-';
+        if( !isDigit( i ) ) return false;
+        qint64 e = 0;
+        while( isDigit( i ) )
+        {
+            if( e < 100000000 ) e = e * 10 + ( literal.at( i ) - '0' ); /* saturates: past 10^8 the verdict is the same */
+            ++i;
+        }
+        exponent += exponentNegative ? -e : e;
+    }
+    if( i != n ) return false;
+    int last = digits.size();
+    while( last > 0 && digits.at( last - 1 ) == '0' )
+    {
+        --last;
+        ++exponent;
+    }
+    int first = 0;
+    while( first < last && digits.at( first ) == '0' ) ++first;
+    qint64 value = 0;
+    if( first < last )
+    {
+        if( exponent < 0 ) return false;                         /* a nonzero digit after the decimal point */
+        if( qint64( last - first ) + exponent > 18 ) return false; /* 10^18 or more: past every bound */
+        for( int k = first; k < last; ++k ) value = value * 10 + ( digits.at( k ) - '0' );
+        for( qint64 k = 0; k < exponent; ++k ) value *= 10;
+        if( negative ) value = -value;
+    }
+    if( value < lo || value > hi ) return false;
+    *out = value;
     return true;
 }
 
@@ -115,8 +302,12 @@ QueuedJobState BatchJobStore::stateFromName( const QString &name, bool *known )
     return QueuedJobState::Queued;
 }
 
-bool BatchJobStore::readEntryFields( const QJsonObject &o, QueuedJob *q )
+bool BatchJobStore::readEntryFields( const QJsonObject &o, const QByteArray &rawEntry, QueuedJob *q )
 {
+    /* r2 (sol B1): the entry's own text, so each count is read from its literal; an entry whose text names a key twice
+     * is not one this build reads */
+    QHash<QString, QByteArray> raw;
+    if( !objectMembers( rawEntry, &raw ) ) return false;
     /* INAPP-BATCH-GUI-HARDENING-1 (r16 item 6, sol S5): a key that is present must hold a value of its exact kind; an
      * absent key keeps its default. Anything else is an entry this build cannot interpret, so load() keeps it verbatim
      * rather than guessing (an unknown state read as Queued would run a job its writer had finished or held). */
@@ -142,7 +333,12 @@ bool BatchJobStore::readEntryFields( const QJsonObject &o, QueuedJob *q )
     for( const auto &n : numbers )
     {
         const QJsonValue v = o.value( QLatin1String( n.key ) );
-        if( !v.isUndefined() && !integralInRange( v, n.lo, n.hi, n.out ) ) return false;
+        if( v.isUndefined() ) continue;
+        /* r2 (sol B1): a number, whose LITERAL is exactly a whole number in range (Qt's double would round
+         * 1.00000000000000001 to 1) */
+        const auto literal = raw.constFind( QLatin1String( n.key ) );
+        if( !v.isDouble() || literal == raw.constEnd() || !exactWholeNumber( literal.value(), n.lo, n.hi, n.out ) )
+            return false;
     }
     bool flags[2] = { false, false };
     const char *flagKeys[2] = { "outputClaimed", "gpuExport" };
@@ -191,30 +387,75 @@ bool BatchJobStore::isFinished( QueuedJobState state )
     return state == QueuedJobState::Done || state == QueuedJobState::Failed || state == QueuedJobState::Cancelled;
 }
 
+bool BatchJobStore::openRegularFileForRead( const QString &path, QFile *file, QString *error )
+{
+#ifdef Q_OS_UNIX
+    /* r2 (sol B6): the type is decided on the OPENED descriptor. O_NONBLOCK makes open() of a FIFO with no writer return
+     * at once, and fstat then refuses it, so a regular file swapped for a FIFO after any check by path is never waited
+     * on. A symlink to a regular file is followed, as QFileInfo::isFile() follows it (the link policy is unchanged). */
+    const int fd = ::open( QFile::encodeName( path ).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC );
+    if( fd < 0 )
+    {
+        if( error ) *error = QStringLiteral("cannot read %1").arg( path );
+        return false;
+    }
+    struct stat st;
+    if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) )
+    {
+        ::close( fd );
+        if( error ) *error = QStringLiteral("%1 is not a regular file").arg( path );
+        return false;
+    }
+    const int flags = ::fcntl( fd, F_GETFL );
+    if( flags >= 0 ) ::fcntl( fd, F_SETFL, flags & ~O_NONBLOCK );
+    if( !file->open( fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle ) )
+    {
+        ::close( fd );
+        if( error ) *error = QStringLiteral("cannot read %1").arg( path );
+        return false;
+    }
+    return true;
+#else
+    /* Windows has no FIFO in the file namespace (a named pipe lives under \\.\pipe\, and opening one with no server
+     * fails at once), and opening a folder fails, so a plain open never blocks here. */
+    file->setFileName( path );
+    if( !file->open( QIODevice::ReadOnly ) )
+    {
+        if( error ) *error = QFileInfo( path ).isDir() ? QStringLiteral("%1 is not a regular file").arg( path )
+                                                       : QStringLiteral("cannot read %1").arg( path );
+        return false;
+    }
+    return true;
+#endif
+}
+
 bool BatchJobStore::load( QString *error )
 {
-    QFile file( queueFilePath() );
-    if( !file.exists() )
+    if( !QFile::exists( queueFilePath() ) )
     {
         m_jobs.clear();
         m_unreadable = QJsonArray();
+        m_unreadableText.clear();
+        m_keptJobs.clear();
         return true;
     }
     /* INAPP-BATCH-GUI-HARDENING-1 (r16 item 10, sol S9): a queue.json that is a folder, a FIFO or a device is refused
      * before open(), which would block on a FIFO with no writer. isFile() follows a symlink to a regular file, so the
-     * link policy is unchanged. BatchManager::loadQueue turns the refusal into read-only plus loadFailed. */
-    if( !QFileInfo( queueFilePath() ).isFile() )
+     * link policy is unchanged. BatchManager::loadQueue turns the refusal into read-only plus loadFailed.
+     * r2 (sol B6): this check by path only gives the early message; openRegularFileForRead decides again on the opened
+     * file, so a FIFO swapped in between is refused there too, never waited on. */
+    QFile file;
+    QString openError;
+    if( !QFileInfo( queueFilePath() ).isFile() || !openRegularFileForRead( queueFilePath(), &file, &openError ) )
     {
-        if( error ) *error = QStringLiteral("queue file %1 is not a regular file").arg( queueFilePath() );
+        if( error ) *error = openError.isEmpty() || openError.contains( QStringLiteral("is not a regular file") )
+            ? QStringLiteral("queue file %1 is not a regular file").arg( queueFilePath() ) : openError;
         return false;
     }
-    if( !file.open( QIODevice::ReadOnly ) )
-    {
-        if( error ) *error = QStringLiteral("cannot read %1").arg( queueFilePath() );
-        return false;
-    }
+    const QByteArray text = file.readAll();
+    file.close();
     QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson( file.readAll(), &parseError );
+    const QJsonDocument doc = QJsonDocument::fromJson( text, &parseError );
     if( !doc.isObject() )
     {
         if( error ) *error = QStringLiteral("queue file is not JSON (%1)").arg( parseError.errorString() );
@@ -234,18 +475,48 @@ bool BatchJobStore::load( QString *error )
         if( error ) *error = QStringLiteral("queue file has no list of jobs");
         return false;
     }
+    const QJsonArray jobs = jobsValue.toArray();
+    /* r2 (sol B1, B2): the exact text of every entry, from the same bytes Qt read. Text this scanner cannot walk to the
+     * same entries (a key the root names twice, so Qt kept one of them) refuses the file rather than guess. */
+    QList<QByteArray> entryTexts;
+    {
+        int bom = text.startsWith( "\xEF\xBB\xBF" ) ? 3 : 0;
+        QHash<QString, QByteArray> rootMembers;
+        const auto jobsText = objectMembers( text.mid( bom ), &rootMembers )
+            ? rootMembers.constFind( QStringLiteral("jobs") ) : rootMembers.constEnd();
+        if( jobsText == rootMembers.constEnd() || !arrayElements( jobsText.value(), &entryTexts )
+         || entryTexts.size() != jobs.size() )
+        {
+            if( error ) *error = QStringLiteral("queue file %1 names a key twice or cannot be read exactly").arg( queueFilePath() );
+            return false;
+        }
+    }
     /* sol r4b A4: the list is replaced only once the file has been read */
     m_jobs.clear();
     m_unreadable = QJsonArray();
-    const QJsonArray jobs = jobsValue.toArray();
+    m_unreadableText.clear();
+    m_keptJobs.clear();
+    auto keep = [this]( const QJsonValue &value, const QByteArray &entryText ) {
+        m_unreadable.append( value );
+        m_unreadableText.append( entryText );
+        /* r2 (sol B3): a kept entry whose job still reads may own that job's output */
+        const QJsonValue jobValue = value.toObject().value( QStringLiteral("job") );
+        BatchJob keptJob;
+        QString keptError;
+        if( jobValue.isObject() && batch_job::fromJson( QJsonDocument( jobValue.toObject() ).toJson(), &keptJob, &keptError ) )
+            m_keptJobs.append( keptJob );
+    };
     /* r8 (adversary 15437f24 A2): an unreadable entry reserves its id wherever it stands, so readable ones wait */
-    QList<QPair<QueuedJob, QJsonValue>> readable;
-    for( const QJsonValue &value : jobs )
+    struct Readable { QueuedJob job; QJsonValue value; QByteArray text; };
+    QList<Readable> readable;
+    for( int i = 0; i < jobs.size(); ++i )
     {
+        const QJsonValue value = jobs.at( i );
+        const QByteArray &entryText = entryTexts.at( i );
         /* sol r6 A4: an entry that cannot be read is not listed, but it is kept verbatim and saved back */
         if( !value.isObject() )
         {
-            m_unreadable.append( value );
+            keep( value, entryText );
             continue;
         }
         const QJsonObject o = value.toObject();
@@ -256,31 +527,31 @@ bool BatchJobStore::load( QString *error )
          || !batch_job::fromJson( QJsonDocument( jobValue.toObject() ).toJson(), &q.job, &jobError )
          || !isSafeJobId( q.job.id ) )
         {
-            m_unreadable.append( value );
+            keep( value, entryText );
             continue;
         }
         /* r16 item 6 (sol S5): an unknown state or a count, flag or message of the wrong kind is kept verbatim too */
-        if( !readEntryFields( o, &q ) )
+        if( !readEntryFields( o, entryText, &q ) )
         {
-            m_unreadable.append( value );
+            keep( value, entryText );
             continue;
         }
-        readable.append( qMakePair( q, value ) );
+        readable.append( Readable{ q, value, entryText } );
     }
     QHash<QString, int> uses; /* r8 pass 8 A1: an id two entries share names one document, so neither is listed */
-    for( const auto &entry : readable ) ++uses[entry.first.job.id.toLower()];
+    for( const auto &entry : readable ) ++uses[entry.job.job.id.toLower()];
     for( const auto &entry : readable )
     {
-        if( uses.value( entry.first.job.id.toLower() ) > 1 || idInUse( entry.first.job.id ) )
-            m_unreadable.append( entry.second ); /* r5 A3: ignores case */
-        else m_jobs.append( entry.first );
+        if( uses.value( entry.job.job.id.toLower() ) > 1 || idInUse( entry.job.job.id ) )
+            keep( entry.value, entry.text ); /* r5 A3: ignores case */
+        else m_jobs.append( entry.job );
     }
     return true;
 }
 
 bool BatchJobStore::save( QString *error ) const
 {
-    QJsonArray jobs;
+    QList<QByteArray> jobs;
     for( const QueuedJob &q : m_jobs )
     {
         QJsonObject o;
@@ -303,14 +574,24 @@ bool BatchJobStore::save( QString *error ) const
         o.insert( QStringLiteral("message"), q.message );
         o.insert( QStringLiteral("outputClaimed"), q.outputClaimed ); /* sol r8b A3 */
         o.insert( QStringLiteral("gpuExport"), q.gpuExport );
-        jobs.append( o );
+        jobs.append( QJsonDocument( o ).toJson( QJsonDocument::Indented ).trimmed() );
     }
-    for( const QJsonValue &kept : m_unreadable ) jobs.append( kept ); /* sol r6 A4 */
-    QJsonObject root;
-    root.insert( QStringLiteral("schema"), QLatin1String( kSchema ) );
-    root.insert( QStringLiteral("jobs"), jobs );
+    /* sol r6 A4: kept entries are saved back. r2 (sol B2): as the text the file held, never re-serialized through
+     * Qt's numbers (9223372036854775809 would come back as 9223372036854776000). */
+    for( const QByteArray &kept : m_unreadableText ) jobs.append( kept );
+    /* the same document QJsonDocument wrote (keys in order: "jobs", then "schema"), composed by hand so the kept text
+     * goes in byte for byte */
+    QByteArray text( "{\n    \"jobs\": [\n" );
+    for( int i = 0; i < jobs.size(); ++i )
+    {
+        if( i ) text += ",\n";
+        text += jobs.at( i );
+    }
+    text += "\n    ],\n    \"schema\": \"";
+    text += kSchema; /* letters, digits, '.', '-' and '/': nothing JSON escapes */
+    text += "\"\n}\n";
     QDir().mkpath( m_directory );
-    if( !writeAtomically( queueFilePath(), QJsonDocument( root ).toJson( QJsonDocument::Indented ) ) )
+    if( !writeAtomically( queueFilePath(), text ) )
     {
         if( error ) *error = QStringLiteral("cannot write %1").arg( queueFilePath() );
         return false;
@@ -439,6 +720,7 @@ void BatchJobStore::resetRun( QueuedJob *job )
     job->clipTotal.clear();
     job->clipOccurrence = 0;
     job->clipOpen = false;
+    job->clipFileSeen = false;
     job->clipCredit.clear();
     job->clipProcessed.clear();
     job->clipSettled.clear();
@@ -454,6 +736,16 @@ void BatchJobStore::resetRun( QueuedJob *job )
 }
 
 namespace {
+
+/* INAPP-BATCH-GUI-HARDENING-1 r2 (sol B4): the row ETA is the frames still to do at the current rate. It is refreshed
+ * whenever the totals change (FRAME, DONE, FAIL, RESUME, a stop), not only when a FRAME moves the rate, so the row never
+ * shows the time to frames a settled clip gave up. No rate yet: unchanged (-1 after resetRun). */
+void refreshEta( QueuedJob *job )
+{
+    if( !( job->fps > 0.0 ) ) return;
+    job->etaMs = BatchJobStore::frameFraction( *job ) >= 0.0 /* r8 A3: no ETA to an unknown total */
+        ? boundedMs( ( job->framesTotal - job->framesDone ) * 1000.0 / job->fps ) : -1;
+}
 
 /* The job's frames done and total from its per-clip counts. Clips the child has not reached yet keep their share
  * of the estimate. INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1): every event that changes a clip's count
@@ -491,6 +783,7 @@ void refreshTotals( QueuedJob *job )
         unknown = unknown || clipsSeen < clipCount;
     }
     job->framesTotal = unknown ? 0 : qMax( sumTotal, sumDone );
+    refreshEta( job );
 }
 
 } // namespace
@@ -518,6 +811,7 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     {
         job->clipOccurrence++;
         job->clipOpen = true;
+        job->clipFileSeen = true;
         return true;
     }
     /* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A1): a clip that fails in its setup (a missing receipt, an unreadable clip,
@@ -526,13 +820,22 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     /* INAPP-BATCH-GUI-HARDENING-1 (r16 item 8, sol S7): that holds before the first FILE too, so two setup failures
      * before any FILE are two clips ("#1", "#2"), not one "name:" key; the child prints FILE only once a clip opens
      * (BatchRunner.cpp exportSingleFile), after any setup refusal. A RESUME or FRAME never opens an occurrence. */
+    /* r2 (sol B5): ...but progress a clip reported before any FILE (a FRAME, a RESUME credit) is keyed by its name, as
+     * before this card, and that clip's own DONE or FAIL settles the same name key, never a fresh occurrence beside it
+     * (FRAME A 5/10 then DONE A exported=3 is 3 of 3, not 8 of 13). Only a DONE or FAIL with no clip open and nothing
+     * pending under its name is a clip of its own. */
+    /* r5 A1 (adversary f8b017a7 A1): occurrence keys and clip-name keys never share a spelling, so a name ("1") is never
+     * the key of an occurrence. */
     const bool settles = kind == QLatin1String("done") || kind == QLatin1String("fail");
-    if( settles && !job->clipOpen ) job->clipOccurrence++;
+    const QString nameKey = QStringLiteral("name:") + event.value( QStringLiteral("clip") ).toString();
+    const bool namePending = !job->clipFileSeen && !job->clipSettled.contains( nameKey )
+                          && ( job->clipDone.contains( nameKey ) || job->clipCredit.contains( nameKey ) );
+    QString clip;
+    if( settles && !job->clipOpen && !namePending ) job->clipOccurrence++; /* a clip of its own */
+    if( settles && !job->clipOpen && namePending ) clip = nameKey;
+    else if( settles || job->clipFileSeen ) clip = QStringLiteral("#%1").arg( job->clipOccurrence );
+    else clip = nameKey; /* FRAME or RESUME before any FILE */
     if( settles ) job->clipOpen = false;
-    /* r5 A1 (adversary f8b017a7 A1): occurrence keys and clip-name keys never share a spelling. A FAIL before any FILE is
-     * keyed by its clip's name; that name ("1") must not be the key of the next clip's first occurrence. */
-    const QString clip = job->clipOccurrence > 0 ? QStringLiteral("#%1").arg( job->clipOccurrence )
-                                                 : QStringLiteral("name:") + event.value( QStringLiteral("clip") ).toString();
     /* r4 B4: a DONE line settles its clip at what was written. A FAIL settles it only with its exported= count; a
      * FAIL without one leaves the clip's frames provisional, so an abnormal end still takes them back. */
     if( kind == QLatin1String("done")
@@ -590,8 +893,8 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
             else if( ms > job->rateStartMs )
             {
                 job->fps = ( processed - job->rateStartFrames ) * 1000.0 / double( ms - job->rateStartMs );
-                job->etaMs = job->fps > 0.0 && frameFraction( *job ) >= 0.0 /* r8 A3: no ETA to an unknown total */
-                    ? boundedMs( ( job->framesTotal - job->framesDone ) * 1000.0 / job->fps ) : -1;
+                job->etaMs = -1; /* no rate (fps 0): no ETA */
+                refreshEta( job ); /* r2 (sol B4): the one ETA rule */
             }
         }
         return true;

@@ -1336,10 +1336,11 @@ TEST(BatchJobStore, NumericQueueFieldsMatchAnExactConstructionOracle)
         add(sign + digits + ".000", true);
         add(sign + digits + ".0000000000000000000001", false);
         add(sign + digits + ".5", false);
-        add(sign + digits + "00000e-5", true);
-        add(sign + digits + "00001e-5", false);
-        add(sign + digits + "0000000000000000000000E-22", true);
-        add(sign + digits + "0000000000000000000001E-22", false);
+        /* JSON allows no leading zero, so 0 is spelled 0e-5, and its not-whole twin 1e-5 */
+        add(sign + (magnitude ? digits + "00000" : QByteArray("0")) + "e-5", true);
+        add(sign + (magnitude ? digits + "00001" : QByteArray("1")) + "e-5", false);
+        add(sign + (magnitude ? digits + "0000000000000000000000" : QByteArray("0")) + "E-22", true);
+        add(sign + (magnitude ? digits + "0000000000000000000001" : QByteArray("1")) + "E-22", false);
         for (int p = 1; p <= digits.size() + 2; ++p)
         {
             /* digits with the decimal point moved p places left, then an exponent of p moves it back */
@@ -1364,6 +1365,9 @@ TEST(BatchJobStore, NumericQueueFieldsMatchAnExactConstructionOracle)
         const Gen &gen = gens.at(g);
         expects << Expect{k, gen.value, gen.whole && gen.value >= lo && gen.value <= hi};
         entries << entryText("n" + QByteArray::number(g), "\"" + QByteArray(keys[k]) + "\":" + gen.text);
+        /* the generator writes only JSON: a spelling Qt refuses is a bug of this test, named here */
+        ASSERT_EQ(std::string(), QJsonDocument::fromJson(entries.last()).isObject() ? std::string()
+                                                                                    : entries.last().toStdString());
     }
 
     QTemporaryDir dir;
@@ -1371,7 +1375,8 @@ TEST(BatchJobStore, NumericQueueFieldsMatchAnExactConstructionOracle)
     BatchJobStore store(dir.path());
     ASSERT_TRUE(writeBytes(store.queueFilePath(), queueText(entries)));
     QString error;
-    ASSERT_TRUE(store.load(&error));
+    const bool loaded = store.load(&error);
+    ASSERT_EQ(std::string(), loaded ? std::string() : error.toStdString());
     ASSERT_TRUE(store.save(&error));
     const QByteArray savedBytes = readBytes(store.queueFilePath());
 
@@ -1496,6 +1501,22 @@ TEST(BatchJobStore, ProgressBeforeAnyFileSettlesWithItsOwnClip)
     ASSERT_EQ(3, (int)q->framesDone);
     ASSERT_EQ(3, (int)q->framesTotal);
 
+    /* FILE opens the clip after pre-FILE progress was settled: the next clip is its own occurrence, never the name key */
+    BatchJob ab2 = ab;
+    ab2.id = QStringLiteral("ab2");
+    ASSERT_TRUE(store.add(ab2, 0, &error));
+    q = store.find(QStringLiteral("ab2"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 5, 10, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "A", 5.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, batchEvent("file", "B")));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("B", 2, 4, 2000)));
+    ASSERT_EQ(7, (int)q->framesDone);
+    ASSERT_EQ(9, (int)q->framesTotal);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "B", 4.0)));
+    ASSERT_EQ(9, (int)q->framesDone);
+    ASSERT_EQ(9, (int)q->framesTotal);
+
     /* a stop after a pre-FILE FRAME (no DONE): the frame is provisional and drops back to 0 */
     ASSERT_TRUE(store.add(makeJob(QStringLiteral("s"), QStringLiteral("C:/clips/A")), 10, &error));
     q = store.find(QStringLiteral("s"));
@@ -1503,4 +1524,41 @@ TEST(BatchJobStore, ProgressBeforeAnyFileSettlesWithItsOwnClip)
     ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 5, 10, 1000)));
     BatchJobStore::settleUncommitted(q);
     ASSERT_EQ(0, (int)q->framesDone);
+}
+
+/* B6 (sol r1 B6): the queue file is opened by openRegularFileForRead, which decides the type on the OPENED file, so the
+ * isFile() check before it is only an early message: a FIFO swapped in after that check is refused, never waited on.
+ * Called here with no check before it. A regular file opens and reads; a folder is refused with the typed error. The
+ * writerless-FIFO case (a blocking open() would hang this test) builds only under Q_OS_UNIX; this Windows host and the
+ * hosted CI jobs do not run it. */
+TEST(BatchJobStore, TheQueueFileOpenDecidesItsTypeOnTheOpenedFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString regular = QDir(dir.path()).filePath(QStringLiteral("queue.json"));
+    ASSERT_TRUE(writeBytes(regular, QByteArray("{}")));
+    QString error;
+    {
+        QFile file;
+        ASSERT_TRUE(BatchJobStore::openRegularFileForRead(regular, &file, &error));
+        ASSERT_EQ(std::string("{}"), file.readAll().toStdString());
+    }
+    const QString folder = QDir(dir.path()).filePath(QStringLiteral("folder.json"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    {
+        QFile file;
+        error.clear();
+        ASSERT_TRUE(!BatchJobStore::openRegularFileForRead(folder, &file, &error));
+        ASSERT_TRUE(error.contains(QStringLiteral("is not a regular file")));
+    }
+#ifdef Q_OS_UNIX
+    const QString fifo = QDir(dir.path()).filePath(QStringLiteral("fifo.json"));
+    ASSERT_EQ(0, ::mkfifo(QFile::encodeName(fifo).constData(), 0600));
+    {
+        QFile file;
+        error.clear();
+        ASSERT_TRUE(!BatchJobStore::openRegularFileForRead(fifo, &file, &error)); /* returns: never blocks */
+        ASSERT_TRUE(error.contains(QStringLiteral("is not a regular file")));
+    }
+#endif
 }
