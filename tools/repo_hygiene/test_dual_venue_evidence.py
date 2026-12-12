@@ -25947,6 +25947,52 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
 
+    OMP_OFF = ("playback_smoke.omp_teams session=3 partition=off recon_omp=0 recon_cpu_cores=12 prep_omp=0 prep_pointwise=6 prefetch_decoders=2"
+               " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+
+    def team(self, log: str) -> dict:
+        proc, out = run_pwsh_json("(Get-DvTeamPartitionEvidence -Spec @{} -LogText $env:DVE_LOG) | ConvertTo-Json -Compress -Depth 4", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_r2b_a1_a_competing_record_that_names_the_session_after_another_is_counted(self) -> None:
+        # adversary r2 pass 2 A1 on b60505cb, its input verbatim: `session=4 session=3` was skipped (its first session is 4), so the clean second start
+        # supplied the cap and the inherited env_omp_num_threads=4 was missed
+        competing = "playback_smoke.start session=4 session=3 worker_threads=8 env_omp_num_threads=4"
+        log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        v = self.team(log)
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        w = self.workers({}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        for name, other in (("tab-glued", "playback_smoke.start session=4\tsession=3 worker_threads=8"),
+                            ("quote-glued", "playback_smoke.start session=4 x=\"a\"session=3 worker_threads=8"),
+                            ("upper-case key", "playback_smoke.start session=4 SESSION=3 worker_threads=8"),
+                            ("zero-padded", "playback_smoke.start session=4 session=03 worker_threads=8")):
+            with self.subTest(case=name):
+                v = self.team(self.wrap(other, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # a record of ANOTHER session alone (session=4, no mention of 3) is no competitor: the measured start still supplies the cap
+        v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8", "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r2b_a2_a_whitespace_glued_second_session_key_is_ambiguous(self) -> None:
+        # adversary r2 pass 2 A2 on b60505cb, its input: `session=3<TAB>session=4` -- the selector took the tab, the space-only tokenizer read one session
+        for sep in ("\t", "\v", "\f", "\u00a0", "\u2003"):
+            with self.subTest(sep=repr(sep)):
+                v = self.team(self.wrap(f"playback_smoke.start session=3{sep}session=4 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the reader names a cut record as cut, not as an ambiguous session (pass 2 advisory A3)
+        proc, out = run_pwsh_json("$r = Get-DvSmokeSessionLineRead -LogText $env:DVE_LOG -Marker 'start'\n"
+                                  "[ordered]@{ unreadable = [bool]$r.unreadable; ambiguous = [bool]$r.ambiguous } | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.start session=3 worker_threads=16 (C:/b x/MainWindow.cpp:%3)"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out, {"unreadable": True, "ambiguous": False})
+
+    def test_r2b_a7_a_keys_field_never_hides_another_field(self) -> None:
+        # pass 2 advisory A7 (pre-existing, in the reader this card changes): a `keys=` data key shadowed Hashtable.Keys, so every other field was dropped
+        w = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=16 env_omp_num_threads=4 keys=worker_threads"))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+
     def test_property_the_start_reader_matches_an_exact_oracle_on_generated_logs(self) -> None:
         # differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): generated logs with 0-3 prefix groups (some holding worker_threads=), 0-3 start records for
         # session 3 or another session, and an optional repeated session key. Oracle: the session-3 records are counted; exactly one is readable, and its
@@ -25959,19 +26005,22 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
             for _ in range(rng.choice((0, 1, 1, 1, 2, 3))):
                 session = rng.choice((3, 3, 3, 2))
                 body = f"playback_smoke.start session={session}"
+                sessions = [session]
                 repeat = rng.random() < 0.2
                 if repeat:
-                    body += f" session={rng.choice((3, 4))}"
+                    sessions.append(rng.choice((3, 4)))
+                    body += f"{rng.choice((' ', chr(9)))}session={sessions[-1]}"
                 wt = rng.choice((None, "16", "8"))
                 if wt is not None:
                     body += f" worker_threads={wt}"
                 if rng.random() < 0.15 and wt is not None:
                     body += f" worker_threads={wt}"
                 prefix = "".join(rng.choice(prefixes) for _ in range(rng.randint(0, 3)))
-                starts.append((prefix + body, session, body))
-                n3 += session == 3
+                starts.append((prefix + body, sessions, body))
+                n3 += 3 in sessions
             logs.append(self.wrap(*[s[0] for s in starts]))
-            mine = [s for s in starts if s[1] == 3]
+            # r2b (pass 2 A1): a record concerns session 3 when ANY of its session keys names it; one that names more than one session is ambiguous
+            mine = [s for s in starts if 3 in s[1]]
             if len(mine) == 0:
                 expected.append({"found": False, "unreadable": False, "wt": None})
                 continue
@@ -25979,8 +26028,7 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                 expected.append({"found": True, "unreadable": True, "wt": None})
                 continue
             tokens = [t.split("=", 1) for t in mine[0][2].split(" ") if "=" in t]
-            keys = [k.lower() for k, _ in tokens]
-            if keys.count("session") > 1:
+            if len(mine[0][1]) > 1:
                 expected.append({"found": True, "unreadable": True, "wt": None})
                 continue
             wts = [v for k, v in tokens if k == "worker_threads"]
