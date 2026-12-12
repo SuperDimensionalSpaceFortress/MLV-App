@@ -33,6 +33,14 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+
+def _ps_remove_with_retry(path_expr: str) -> str:
+    """Retry Remove-Item up to 20 times (21 attempts, 25ms backoff) for transient Windows file locks."""
+    return (
+        f"for ($ri = 0; $ri -lt 21; $ri++) {{ try {{ Remove-Item -LiteralPath {path_expr} -Force -ErrorAction Stop; break }} "
+        f"catch {{ if ($ri -eq 20) {{ throw }}; Start-Sleep -Milliseconds 25 }} }}"
+    )
+
 from tools.repo_hygiene import test_venue_chain_runner as base
 from tools.repo_hygiene.venue_fixture_modules import copy_with_siblings
 
@@ -241,13 +249,13 @@ $a2 = Request-VenueClaim -Venue bachelor -RunDir 'run-A' -ClaimDir $d -Ticket $A
         self.assertEqual((r["a2"], r["a2Granted"], r["sameTicket"], r["aPos"]), ("TAKEN", True, True, 1), "A got the claim again on its ORIGINAL ticket")
 
     def test_a_lost_ticket_is_retaken_at_the_back_of_the_line(self) -> None:
-        r = self.ps("""
+        r = self.ps(f"""
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d
 Start-Sleep -Milliseconds 30
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
-for ($ri = 0; $ri -lt 21; $ri++) { try { Remove-Item -LiteralPath $A.path -Force -ErrorAction Stop; break } catch { if ($ri -eq 20) { throw }; Start-Sleep -Milliseconds 25 } }
+{_ps_remove_with_retry('$A.path')}
 $a = Request-VenueClaim -Venue bachelor -RunDir 'run-A' -ClaimDir $d -Ticket $A
-[pscustomobject]@{ state = $a.state; pos = $a.position; renamed = ($a.ticket.name -cne $A.name) } | ConvertTo-Json -Compress
+[pscustomobject]@{{ state = $a.state; pos = $a.position; renamed = ($a.ticket.name -cne $A.name) }} | ConvertTo-Json -Compress
 """)
         self.assertEqual((r["state"], r["pos"], r["renamed"]), ("QUEUED", 2, True))
 
@@ -2986,17 +2994,17 @@ Wait-Job $job | Out-Null; Receive-Job $job | Out-Null; Remove-Job $job
         self.assertTrue(r["held"], "the real path did not get the lock")
         self.assertFalse(r["otherGotIt"], "the junction spelling of the same folder got the lock too")
 
-    SEAM_A2C = """
+    SEAM_A2C = f"""
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
-$job = Start-Job -ArgumentList $B, $d, '@@SEAMMOD@@' -ScriptBlock { param($B, $d, $m) Import-Module $m -Force -DisableNameChecking; Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B }
+$job = Start-Job -ArgumentList $B, $d, '@@SEAMMOD@@' -ScriptBlock {{ param($B, $d, $m) Import-Module $m -Force -DisableNameChecking; Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B }}
 $cp = Join-Path $d 'bachelor.claim.json'
 $t0 = [DateTime]::UtcNow
-while (-not (Test-Path -LiteralPath $cp) -and ([DateTime]::UtcNow - $t0).TotalSeconds -lt 60) { Start-Sleep -Milliseconds 5 }
+while (-not (Test-Path -LiteralPath $cp) -and ([DateTime]::UtcNow - $t0).TotalSeconds -lt 60) {{ Start-Sleep -Milliseconds 5 }}
 $first = (Get-Content -LiteralPath $cp -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue).nonce
-for ($ri = 0; $ri -lt 21; $ri++) { try { Remove-Item -LiteralPath $cp -Force -ErrorAction Stop; break } catch { if ($ri -eq 20) { throw }; Start-Sleep -Milliseconds 25 } }
+{_ps_remove_with_retry('$cp')}
 $other = Request-VenueClaim -Venue bachelor -RunDir 'run-X' -Purpose replacement -ClaimDir $d
 $r = Receive-Job $job -Wait -AutoRemoveJob
-[pscustomobject]@{ state = [string]$r.state; granted = [bool]$r.granted; otherGranted = [bool]$other.granted; holder = [string]$r.claim.runDir } | ConvertTo-Json -Compress
+[pscustomobject]@{{ state = [string]$r.state; granted = [bool]$r.granted; otherGranted = [bool]$other.granted; holder = [string]$r.claim.runDir }} | ConvertTo-Json -Compress
 """
 
     def test_a_grant_older_than_two_seconds_is_checked_to_still_name_this_owner_before_it_is_handed_over(self) -> None:

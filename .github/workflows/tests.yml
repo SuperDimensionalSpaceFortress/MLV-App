@@ -359,17 +359,23 @@ jobs:
           python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r .github/requirements/repo-hygiene.txt
           python -m pip check
 
-      - name: Run heavy coordination tests
+      - name: Run heavy coordination tests (part 1/2)
+        if: matrix.part == 1
         shell: pwsh
         run: |
-          $targets = @'
-          tests\coordination\test_doctrine_outbox.py
-          tests\coordination\test_doctrine_outbox_concerns.py
-          tests\coordination\test_doctrine_outbox_hooks.py
-          tests\coordination\test_retire_lane_worktree.py
-          '@ -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
-          $partTargets = if (${{ matrix.part }} -eq 1) { $targets[0, 1] } else { $targets[2, 3] }
-          python -m pytest @partTargets -q
+          python -m pytest `
+            tests\coordination\test_doctrine_outbox.py `
+            tests\coordination\test_doctrine_outbox_concerns.py `
+            -q
+
+      - name: Run heavy coordination tests (part 2/2)
+        if: matrix.part == 2
+        shell: pwsh
+        run: |
+          python -m pytest `
+            tests\coordination\test_doctrine_outbox_hooks.py `
+            tests\coordination\test_retire_lane_worktree.py `
+            -q
 
   repo-hygiene-python-windows-slot-heavy:
     # CI-TESTS-WALL-TIME-1. Shard 8's guardrails step ran 25-34 min (1500-2056 s over three green runs of
@@ -452,15 +458,15 @@ jobs:
           python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r .github/requirements/repo-hygiene.txt
           python -m pip check
 
-      - name: Run heavy guardrail tests
+      - name: Run heavy guardrail tests (part 1/2)
+        if: matrix.part == 1
         shell: pwsh
-        run: |
-          $targets = @'
-          tools\coordination\test_coordination_guardrails.py
-          tests\coordination\test_build_guard.py
-          '@ -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
-          $partTargets = @($targets[${{ matrix.part }} - 1])
-          python -m pytest @partTargets -q
+        run: python -m pytest tools\coordination\test_coordination_guardrails.py -q
+
+      - name: Run heavy guardrail tests (part 2/2)
+        if: matrix.part == 2
+        shell: pwsh
+        run: python -m pytest tests\coordination\test_build_guard.py -q
 
   repo-hygiene-python-windows-unittest-heavy:
     # The 7-way windows unittest partition was expected at 1439 of its 1440 s budget (48 % of

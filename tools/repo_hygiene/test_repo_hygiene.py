@@ -1656,10 +1656,10 @@ class RepoHygieneTests(unittest.TestCase):
         def strip_comments(text: str) -> str:
             return re.sub(r"(?m)^\s*#.*$", "", text)
 
-        # The heavy job runs exactly the four files shard 8 ignores, as named targets and nothing else.
+        # The heavy job runs exactly the four files shard 8 ignores, split across two literal pytest steps.
         heavy_tokens = strip_comments(heavy_job).replace("`", " ").split()
         self.assertEqual([t for t in heavy_tokens if t.startswith("tests\\")], heavy_paths)
-        self.assertEqual(sum(1 for t in heavy_tokens if t == "pytest"), 1)
+        self.assertEqual(sum(1 for t in heavy_tokens if t == "pytest"), 2)
         self.assertNotIn("--ignore", " ".join(heavy_tokens))
         for path in heavy_paths:
             self.assertIn(f"--ignore={path}", strip_comments(shard_job).replace("`", " ").split())
@@ -2034,11 +2034,14 @@ class RepoHygieneTests(unittest.TestCase):
         tokens = strip_comments(slot_job).replace("`", " ").split()
         self.assertEqual([t for t in tokens if t.startswith(("tests\\", "tools\\"))], SLOT_HEAVY_PATHS)
         self.assertEqual(sum(1 for t in tokens if t == "pytest"), 1)
-        command = tokens[tokens.index("pytest") + 1 :]
-        for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
-            self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
-        for narrowing in ("-k", "-m"):
-            self.assertNotIn(narrowing, command)
+        for idx, tok in enumerate(tokens):
+            if tok == "pytest":
+                end = tokens.index("-q", idx + 1) if "-q" in tokens[idx + 1 :] else len(tokens)
+                command = tokens[idx + 1 : end]
+                for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
+                    self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
+                for narrowing in ("-k", "-m"):
+                    self.assertNotIn(narrowing, command)
         shard_tokens = strip_comments(shard_job).replace("`", " ").split()
         for path in SLOT_HEAVY_PATHS:
             self.assertIn(f"--ignore={path}", shard_tokens)
@@ -2078,15 +2081,18 @@ class RepoHygieneTests(unittest.TestCase):
         def strip_comments(text: str) -> str:
             return re.sub(r"(?m)^\s*#.*$", "", text)
 
-        # The job runs exactly these two files as named targets, in one pytest command, with no filter.
+        # The job runs exactly these two files as literal targets across two matrix pytest steps, with no filter.
         tokens = strip_comments(guardrails_job).replace("`", " ").split()
         self.assertEqual([t for t in tokens if t.startswith(("tests\\", "tools\\"))], guardrails_paths)
-        self.assertEqual(sum(1 for t in tokens if t == "pytest"), 1)
-        command = tokens[tokens.index("pytest") + 1 :]
-        for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
-            self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
-        for narrowing in ("-k", "-m"):
-            self.assertNotIn(narrowing, command)
+        self.assertEqual(sum(1 for t in tokens if t == "pytest"), 2)
+        for idx, tok in enumerate(tokens):
+            if tok == "pytest":
+                end = tokens.index("-q", idx + 1) if "-q" in tokens[idx + 1 :] else len(tokens)
+                command = tokens[idx + 1 : end]
+                for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
+                    self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
+                for narrowing in ("-k", "-m"):
+                    self.assertNotIn(narrowing, command)
 
         # Shard 8 gave up exactly these two: the first is no longer a target, the second is ignored.
         shard_tokens = strip_comments(shard_job).replace("`", " ").split()
