@@ -1057,10 +1057,10 @@ class TestAdversaryR5(WatchCase):
     # A7: a cache row must be well formed in every field, and the state root must be one object
     def test_a7_a_malformed_cache_row_is_no_cache(self):
         binding = self.binding_for_current_settings()
-        ok_ask = {'id': '5000001', 'created': T0, 'updated': T0, 'kind': 'ask', 'ids': [], 'qh': [], 'qx': False, 'bh': '0123456789abcdef'}
+        ok_ask = {'id': '5000001', 'created': T0, 'updated': T0, 'kind': 'ask', 'ids': [], 'qh': [], 'qx': False, 'qr': False, 'bh': '0123456789abcdef'}
         variants = {
             'control-well-formed': [ok_ask],
-            'ids-null-element': [ok_ask, {'id': '5000003', 'created': T2, 'updated': T2, 'kind': 'answer', 'ids': [None], 'qh': []}],
+            'ids-null-element': [ok_ask, {'id': '5000003', 'created': T2, 'updated': T2, 'kind': 'answer', 'ids': [None], 'qh': [], 'qx': False, 'qr': False}],
             'qh-number-element': [{**ok_ask, 'qh': [5]}],
             'noncanonical-time': [{**ok_ask, 'created': '2026-12-12T01:00:00+00:00', 'updated': '2026-12-12T01:00:00+00:00'}],
             'reversed-times': [{**ok_ask, 'created': T1, 'updated': T0}],
@@ -1718,6 +1718,184 @@ class TestAdversaryR6(WatchCase):
                 at = {p['n']: p['max'] for p in points if p['timeout'] == t and p['delay'] == d and p['conc'] == 64 and not p['throws']}
                 self.assertLessEqual(at[64] - at[1], 0.15, f'timeout={t} delay={d} {at}')
                 self.assertLessEqual(at[64] / at[8], 1.1, f'timeout={t} delay={d} {at}')
+
+
+class TestAdversaryR6Pass5(WatchCase):
+    """Adversary pass on 6f93e6f3 (A1-A5, A7-A13, A17): the recheck compares whole rows; a state or cache that cannot be read keeps its tombstones; a quote's lazy
+    continuation is quoted; the extended path spelling is the same place; a full page is never trusted to a 304; every cached row carries every field; typed paths
+    are matched whole; an untyped id names only asks that stood; conflicting duplicates are refused; an empty echoed ETag is a contradiction; a tombstone is
+    never earlier than the row's own last revision; a profile owner must be a string; a PR listed twice with two branches is unknown."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+    inm_of = TestAdversaryR4.inm_of
+    NEXT = '<https://api.github.com/x?page=2>; rel="next"'
+
+    # A1: the recheck compares the whole row, so a same-second edit between the reads is seen
+    def test_r6p5_a1_a_same_second_edit_between_the_reads_is_unknown(self):
+        pr = 620
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0)], link=self.NEXT)
+        self.put(f'issues-{pr}.p2', resp([comment(5000003, OWNER, f'ACK: {link(pr)}{ID_A}', created=T1)]))
+        self.put(f'issues-{pr}.p2.r2', resp([comment(5000003, OWNER, 'Thanks', created=T1)]))
+        self.pulls(pr, [])
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+
+    # A2: an assert that cannot read its state, or a cache with one bad row, still remembers the rows that were there (tombstones)
+    def test_r6p5_a2_assert_with_an_unreadable_state_is_unknown(self):
+        pr = 621
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0)])
+        self.pulls(pr, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text('{"schema":"pr-ask-etag-state.v1"}', encoding='utf-8')
+        holder = subprocess.Popen([*PWSH, '-Command', f"$f = [IO.File]::Open('{self.state}', 'Open', 'Read', 'None'); Write-Output 'locked'; [Console]::Out.Flush(); Start-Sleep -Seconds 120"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), 'locked')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-read-failed')
+
+    def test_r6p5_a2_one_bad_cached_row_keeps_the_tombstone_of_a_deleted_rival(self):
+        pr = 622
+        self.two_asks(pr, comment(5000003, OWNER, 'ACK: on it', created=T2))
+        self.watch()
+        st = json.loads(self.state.read_text(encoding='utf-8'))
+        for row in st['prs'][str(pr)]['issues']['rows']:
+            if row['kind'] == 'answer':
+                row['qh'] = [5]
+        self.state.write_text(json.dumps(st), encoding='utf-8')
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    # A3: a line that continues a quote without its own ">" is still quoted (markdown lazy continuation)
+    def test_r6p5_a3_a_lazy_continuation_of_a_quote_is_quoted(self):
+        self.two_asks(623, comment(5000003, OWNER, 'ACK: ok\n\n> Quoted paragraph starts here.\ncomment 5000001', created=T2))
+        self.both_modes(623, [ID_A, ID_B])
+
+    # A4: the extended spelling of a worktree path is the worktree
+    def test_r6p5_a4_an_extended_length_state_path_inside_the_worktree_is_refused(self):
+        target = ROOT / 'r6-extended-spelling-state.json'
+        for p in (target, Path(f'{target}.lock')):
+            self.addCleanup(lambda p=p: p.exists() and p.unlink())
+        self.open_list((624, 'product/CARD-T624'))
+        self.issues(624, [])
+        self.pulls(624, [])
+        code, out, err = self.run_watch('-FixtureDir', str(self.fx), '-StateFile', '\\\\?\\' + str(target), state=False)
+        self.assertEqual(code, 2, out + err)
+        self.assertRegex(out, r'(?m)^ERROR state-file-inside-worktree')
+
+    # A5: a full page may be followed by a page that only now exists: it is never held to a 304
+    def test_r6p5_a5_a_full_first_page_is_read_unconditionally(self):
+        pr = 625
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        full = [comment(4000000 + i, 'someone', f'chat {i}') for i in range(1, 101)]
+        self.issues(pr, full, etag='"i1"')
+        self.pulls(pr, [])
+        self.watch()
+        self.issues(pr, None, status='304 Not Modified', etag='"i1"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.inm_of(f'issues-{pr}')[-1], '-', 'a full page must be sent without a validator')
+        self.assertNotEqual(code, 0, out + err)
+
+    # A7: a cached row without qx or qr is no cache
+    def test_r6p5_a7_a_cached_row_missing_a_flag_is_no_cache(self):
+        for k, field in enumerate(['qr', 'qx']):
+            with self.subTest(field=field):
+                pr = 626 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T1)], etag='"e1"')
+                self.pulls(pr, [])
+                self.watch()
+                st = json.loads(self.state.read_text(encoding='utf-8'))
+                for row in st['prs'][str(pr)]['issues']['rows']:
+                    row.pop(field, None)
+                self.state.write_text(json.dumps(st), encoding='utf-8')
+                self.issues(pr, None, status='304 Not Modified', etag='"e1"', raw_body='')
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(code, 20, out + err)
+
+    # A8: a typed path is matched whole on its left edge too
+    def test_r6p5_a8_a_longer_typed_path_names_nothing(self):
+        self.two_asks(628, comment(5000003, OWNER, 'ACK: notissues/comments/5000001', created=T2))
+        self.both_modes(628, [ID_A, ID_B])
+        self.open_list((629, 'product/CARD-T629'))
+        self.issues(629, [comment(5000003, OWNER, 'ACK: notpulls/comments/5000001', created=T2)])
+        self.pulls(629, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T0)])
+        code, out, err = self.watch('-AssertNoUnhandled', '629')
+        self.assertEqual(self.unhandled(out), [str(ID_A), str(ID_B)], out + err)
+
+    # A9: an untyped id names only the asks that existed when the reply was posted
+    def test_r6p5_a9_an_untyped_id_ignores_an_ask_posted_after_the_reply(self):
+        self.open_list((630, 'product/CARD-T630'))
+        self.issues(630, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'ACK: comment {ID_A}', created=T1)])
+        self.pulls(630, [comment(ID_A, OWNER, ASK_B, created=T3)])
+        code, out, err = self.watch('-AssertNoUnhandled', '630')
+        self.assertEqual(re.findall(r'(?m)^UNHANDLED pr=\d+ src=(\w+) comment=', out), ['review'], out + err)
+
+    # A10: copies of one comment that differ in any way are refused, whatever their stamps or order
+    def test_r6p5_a10_conflicting_duplicates_are_unknown_in_any_order(self):
+        for k, rows in enumerate([
+            [comment(ID_A, OWNER, ASK_A, created=T0, updated=T2), comment(ID_A, OWNER, ASK_B, created=T0, updated=T1), comment(ID_A, OWNER, 'Thanks', created=T0, updated=T1)],
+            [comment(ID_A, OWNER, ASK_A, created=T0, updated='2026-12-12T02:00:00.900Z'), comment(ID_A, OWNER, 'Thanks', created=T0, updated='2026-12-12T02:00:00.100Z')],
+        ]):
+            with self.subTest(case=k):
+                pr = 631 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, rows)
+                self.pulls(pr, [])
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(code, 20, out + err)
+                self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=comments-unparsable endpoint=issues')
+
+    # A11: an ETag header that is present but empty is a contradiction, not an omission
+    def test_r6p5_a11_an_empty_etag_echo_on_a_304_is_not_trusted(self):
+        pr = 633
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [], etag='"i1"')
+        self.pulls(pr, [])
+        self.watch()
+        self.put(f'issues-{pr}', 'HTTP/2.0 304 Not Modified\r\nETag: \r\n\r\n')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+
+    # A12: a tombstone is never dated before the row's own last revision
+    def test_r6p5_a12_a_tombstone_is_not_earlier_than_the_deleted_rows_last_edit(self):
+        pr = 634
+        future_reply, future_edit = '2099-06-01T00:00:00Z', '2099-07-01T00:00:00Z'
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T0, updated=future_edit), comment(5000003, OWNER, 'ACK: on it', created=future_reply)])
+        self.pulls(pr, [])
+        self.watch()
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=future_reply)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    # A13: the profile's owner login must be a string (a JSON true is not the login "True")
+    def test_r6p5_a13_a_non_string_profile_owner_is_unknown(self):
+        prof = json.loads((HUB / 'hub-profile.json').read_text(encoding='utf-8'))
+        prof['ownerLogin'] = True
+        path = self.tmp / 'profile-bool-owner.json'
+        path.write_text(json.dumps(prof), encoding='utf-8')
+        self.open_list((635, 'product/CARD-T635'))
+        self.issues(635, [comment(ID_A, OWNER, ASK_A, created=T0)])
+        self.pulls(635, [])
+        cmd = [*PWSH, '-File', str(WATCHER), '-StateFile', str(self.state), '-FixtureDir', str(self.fx), '-ProfilePath', str(path), '-AssertNoUnhandled', '635']
+        r = subprocess.run(cmd, text=True, capture_output=True, timeout=300, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 20, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r'(?m)^UNKNOWN pr=- reason=hub-profile-unreadable')
+
+    # A17: a PR listed twice with two different branches cannot be filtered by either
+    def test_r6p5_a17_a_pr_listed_with_two_branches_is_unknown(self):
+        self.put('open-prs', resp([{'number': 17, 'head': {'ref': 'feature/old'}}], link=self.NEXT))
+        self.put('open-prs.p2', resp([{'number': 17, 'head': {'ref': 'product/current'}}]))
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-unparsable')
 
 
 if __name__ == '__main__':
