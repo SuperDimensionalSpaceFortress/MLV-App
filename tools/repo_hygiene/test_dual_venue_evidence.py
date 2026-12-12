@@ -25988,6 +25988,36 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual(out, {"unreadable": True, "ambiguous": False})
 
+    def test_r2c_pass3_a1_a3_glued_quoted_or_colon_bounded_competitors_are_counted(self) -> None:
+        # adversary r2 pass 3 on 72be4cc3, each input verbatim: A1 `session=4/session=3`, A2 a quoted `'session=3'` (masked before the declaration search),
+        # A3 `playback_smoke.start: session=3`. Each competing record names session 3, so the start read is unreadable and the gates block.
+        for name, competing in (("A1 slash-glued", "playback_smoke.start session=4/session=3 worker_threads=8 env_omp_num_threads=4"),
+                                ("A2 quoted", "playback_smoke.start session=4 worker_threads=8 env_playback_scope_interval_ms='session=3' env_omp_num_threads=4"),
+                                ("A3 colon", "playback_smoke.start: session=3 worker_threads=8 env_omp_num_threads=4"),
+                                ("comma-glued", "playback_smoke.start session=4,session=3 worker_threads=8 env_omp_num_threads=4")):
+            log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+            with self.subTest(case=name, gate="team"):
+                v = self.team(log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(case=name, gate="worker control"):
+                w = self.workers({}, log)
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        # a quoted value never SUPPLIES a field: a quoted worker_threads is still no cap
+        v = self.team(self.wrap("playback_smoke.start session=3 x='worker_threads=16'", self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r2c_pass3_a4_a_team_override_variable_on_the_start_record_is_never_the_default_split(self) -> None:
+        # adversary r2 pass 3 A4 on 72be4cc3, its input: env_force_threads=16 makes both product counts the cap (override=1), so a 12/6 override=0
+        # record beside it contradicts the start record
+        for field in ("env_force_threads=16", "env_force_singlethread=1", "env_omp_num_threads=4", "env_force_threads=unset env_force_threads=16"):
+            with self.subTest(field=field):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {field}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        for field in ("env_force_threads=unset env_force_singlethread=unset env_omp_num_threads=unset", "env_force_threads=0 env_omp_num_threads=0"):
+            with self.subTest(field=field, clean=True):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {field}", self.OMP_OFF))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
     def test_r2b_a7_a_keys_field_never_hides_another_field(self) -> None:
         # pass 2 advisory A7 (pre-existing, in the reader this card changes): a `keys=` data key shadowed Hashtable.Keys, so every other field was dropped
         w = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=16 env_omp_num_threads=4 keys=worker_threads"))
@@ -26004,19 +26034,23 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
             starts, n3 = [], 0
             for _ in range(rng.choice((0, 1, 1, 1, 2, 3))):
                 session = rng.choice((3, 3, 3, 2))
-                body = f"playback_smoke.start session={session}"
+                # r2c (pass 3 A3): a colon-bounded marker is a record of the marker, read as ambiguous
+                colon = rng.random() < 0.1
+                body = f"playback_smoke.start{':' if colon else ''} session={session}"
                 sessions = [session]
-                repeat = rng.random() < 0.2
+                repeat = rng.random() < 0.25
                 if repeat:
                     sessions.append(rng.choice((3, 4)))
-                    body += f"{rng.choice((' ', chr(9)))}session={sessions[-1]}"
+                    # r2c (pass 3 A1, A2): a glued (`/`, `,`) or quoted second declaration counts like a spaced one
+                    glue = rng.choice((" ", chr(9), "/", ",", " q='"))
+                    body += f"{glue}session={sessions[-1]}" + ("'" if glue.endswith("'") else "")
                 wt = rng.choice((None, "16", "8"))
                 if wt is not None:
                     body += f" worker_threads={wt}"
                 if rng.random() < 0.15 and wt is not None:
                     body += f" worker_threads={wt}"
                 prefix = "".join(rng.choice(prefixes) for _ in range(rng.randint(0, 3)))
-                starts.append((prefix + body, sessions, body))
+                starts.append((prefix + body, sessions, body, colon))
                 n3 += 3 in sessions
             logs.append(self.wrap(*[s[0] for s in starts]))
             # r2b (pass 2 A1): a record concerns session 3 when ANY of its session keys names it; one that names more than one session is ambiguous
@@ -26028,7 +26062,7 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                 expected.append({"found": True, "unreadable": True, "wt": None})
                 continue
             tokens = [t.split("=", 1) for t in mine[0][2].split(" ") if "=" in t]
-            if len(mine[0][1]) > 1:
+            if len(mine[0][1]) > 1 or mine[0][3]:
                 expected.append({"found": True, "unreadable": True, "wt": None})
                 continue
             wts = [v for k, v in tokens if k == "worker_threads"]
