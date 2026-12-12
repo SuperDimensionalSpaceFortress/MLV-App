@@ -65,6 +65,7 @@
 #include "ReconWorkerSplit.h"
 #include "LookAssistFlavorUiLabels.h"
 #include "LookAssistAnalysisCache.h"
+#include "look_assist_dynamic_prewarm.h"            // lookassist_prewarm::Tuple / SliceCursor members below (CPU-MASTER-BASELINE-FREEZE-1)
 #include "../../src/mlv_include.h"
 #include "InfoDialog.h"
 #include "StatusDialog.h"
@@ -2287,7 +2288,31 @@ private:
     uint64_t m_dynamicGpuConfigCachePrewarmedDigest = 0;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
         int exposure, int temperature, int tint );
-    void prewarmDynamicGpuConfigCacheForActiveCurve( void );
+    // Returns the number of tuples walked, or -1 when it did not run (guards failed, or this digest is already warm).
+    int prewarmDynamicGpuConfigCacheForActiveCurve( void );
+    // CPU-MASTER-BASELINE-FREEZE-1: the curve + base-config digest of the active dynamic curve; false when the prewarm
+    // guards fail (no clip, no active dynamic receipt, curve not dynamic).
+    bool dynamicPrewarmDigestForActiveCurve( uint64_t *digest );
+    std::vector<lookassist_prewarm::Tuple> buildDynamicPrewarmOrderFrom( int startFrame );
+    // While playing, the prewarm runs in kDynamicPrewarmSliceBudgetMs slices, one per event-loop turn, so the landing
+    // of the dynamic curve no longer holds a frame for ~1 s (r22). Paused, it runs the synchronous prewarm as before.
+    void scheduleDynamicGpuConfigCachePrewarm( const char *site );
+    void queueDynamicGpuConfigCachePrewarmSlice( void );
+    void runDynamicGpuConfigCachePrewarmSlice( void );
+    void finishDynamicGpuConfigCachePrewarmRun( bool aborted );
+    static constexpr double kDynamicPrewarmSliceBudgetMs = 6.0;
+    struct DynamicPrewarmSlicedRun
+    {
+        bool active = false;
+        bool sliceQueued = false;      // one 0 ms timer at a time, shared across runs
+        const char *site = "";
+        std::vector<lookassist_prewarm::Tuple> order;
+        lookassist_prewarm::SliceCursor cursor;
+        int slices = 0;
+        double maxSliceMs = 0.0;
+        QElapsedTimer clock;
+    };
+    DynamicPrewarmSlicedRun m_dynamicPrewarmRun;
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;

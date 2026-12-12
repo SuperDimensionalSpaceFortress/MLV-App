@@ -8909,7 +8909,8 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
                 &m_lastQueuedPlaybackProcessingReason );
         if( playbackPolicyActive() )
         {
-            prewarmDynamicGpuConfigCacheForActiveCurve();
+            // CPU-MASTER-BASELINE-FREEZE-1: sliced while playing; a run in flight for the same digest just continues.
+            scheduleDynamicGpuConfigCachePrewarm( "queue" );
         }
     }
     if( playbackProcessingSelected
@@ -26349,19 +26350,9 @@ void MainWindow::invalidateGpuPreviewProcessingConfigCache( void )
 
 namespace
 {
-inline int quantizeSignedStep( int val, int step )
-{
-    if( step <= 1 ) return val;
-    const int half = step / 2;
-    return ( val >= 0 ? ( val + half ) / step : ( val - half ) / step ) * step;
-}
-
-inline void quantizePlaybackDynamicOverride( int &exp, int &temp, int &tint )
-{
-    exp = quantizeSignedStep( exp, 5 );
-    temp = quantizeSignedStep( temp, 25 );
-    tint = quantizeSignedStep( tint, 2 );
-}
+// CPU-MASTER-BASELINE-FREEZE-1: the one playback quantizer (steps 5 / 25 / 2) lives in look_assist_dynamic_prewarm.h,
+// where console_tests pins it next to the prewarm order built from it.
+using lookassist_prewarm::quantizePlaybackDynamicOverride;
 
 inline uint64_t computeDynamicBaseConfigDigest(
     const GpuPreviewProcessingConfig &baseCfg,
@@ -26568,16 +26559,16 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
     return gpuPreviewProcessingConfigForCurrentSettings( reason );
 }
 
-void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
+bool MainWindow::dynamicPrewarmDigestForActiveCurve( uint64_t *digest )
 {
     if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
-        return;
+        return false;
     if( m_activeDynamicLookReceipt != ACTIVE_RECEIPT
      || !ACTIVE_RECEIPT->lookAssistEnabled()
      || !ACTIVE_RECEIPT->lookAssistDynamic()
      || !m_activeDynamicLookCurve.isDynamic() )
     {
-        return;
+        return false;
     }
     const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
     const uint64_t baseGen = computeDynamicBaseConfigDigest(
@@ -26591,31 +26582,160 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
                             ^ ( static_cast<uint64_t>( static_cast<uint32_t>( kf.tint + 512 ) ) << 46 );
         curveAndBaseDigest *= 1099511628211ULL;
     }
+    *digest = curveAndBaseDigest;
+    return true;
+}
+
+std::vector<lookassist_prewarm::Tuple> MainWindow::buildDynamicPrewarmOrderFrom( int startFrame )
+{
+    const int totalF = m_pMlvObject ? static_cast<int>( getMlvFrames( m_pMlvObject ) ) : 0;
+    const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
+    return lookassist_prewarm::buildPrewarmOrder(
+        totalF,
+        startFrame,
+        [this]( int f )
+        {
+            const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( f );
+            lookassist_prewarm::Tuple t;
+            t.exposure = kf.exposure;
+            t.temperature = kf.temperature;
+            t.tint = kf.tint;
+            return t;
+        },
+        []( int &exp, int &temp, int &tint ) { quantizePlaybackDynamicOverride( exp, temp, tint ); },
+        maxPrewarm );
+}
+
+int MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
+{
+    uint64_t curveAndBaseDigest = 0;
+    if( !dynamicPrewarmDigestForActiveCurve( &curveAndBaseDigest ) )
+        return -1;
     if( curveAndBaseDigest != 0 && m_dynamicGpuConfigCachePrewarmedDigest == curveAndBaseDigest && !m_dynamicGpuConfigCache.empty() )
     {
-        return;
+        return -1;
     }
 
     const int totalF = static_cast<int>( getMlvFrames( m_pMlvObject ) );
-    if( totalF <= 0 ) return;
-    QSet<quint64> seenTuples;
-    const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
-    for( int f = 0; f < totalF && seenTuples.size() < static_cast<int>( maxPrewarm ); ++f )
+    if( totalF <= 0 ) return -1;
+    // From frame 0: the same unique-tuple walk and cap (capacity - 8) as always, now shared with the sliced runner.
+    const std::vector<lookassist_prewarm::Tuple> order = buildDynamicPrewarmOrderFrom( 0 );
+    for( const lookassist_prewarm::Tuple &t : order )
     {
-        const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( f );
-        int qExp = kf.exposure;
-        int qTemp = kf.temperature;
-        int qTint = kf.tint;
-        quantizePlaybackDynamicOverride( qExp, qTemp, qTint );
-        const quint64 tupleKey =
-            ( static_cast<quint64>( static_cast<uint32_t>( qExp + 32768 ) & 0xFFFFu ) << 32 )
-            | ( static_cast<quint64>( static_cast<uint32_t>( qTemp ) & 0xFFFFu ) << 16 )
-            | static_cast<quint64>( static_cast<uint32_t>( qTint + 32768 ) & 0xFFFFu );
-        if( seenTuples.contains( tupleKey ) ) continue;
-        seenTuples.insert( tupleKey );
-        dynamicOverrideCacheEntry( qExp, qTemp, qTint );
+        dynamicOverrideCacheEntry( t.exposure, t.temperature, t.tint );
     }
     m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
+    return static_cast<int>( order.size() );
+}
+
+void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )
+{
+    const char *siteName = site && *site ? site : "unspecified";
+    if( !ui->actionPlay->isChecked() )
+    {
+        // Paused: no frame is waiting on the GUI thread, so the synchronous prewarm runs as it always did. A sliced
+        // run still in flight is superseded by it.
+        finishDynamicGpuConfigCachePrewarmRun( true );
+        QElapsedTimer syncClock;
+        syncClock.start();
+        const int entries = prewarmDynamicGpuConfigCacheForActiveCurve();
+        if( entries >= 0 )
+        {
+            const double ms = static_cast<double>( syncClock.nsecsElapsed() ) / 1.0e6;
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.prewarm"),
+                QStringLiteral("site=%1 mode=sync playing=0 entries=%2 slices=1 max_slice_ms=%3 total_ms=%4 aborted=0")
+                    .arg( QString::fromLatin1( siteName ) )
+                    .arg( entries )
+                    .arg( ms, 0, 'f', 1 )
+                    .arg( ms, 0, 'f', 1 ) );
+        }
+        return;
+    }
+
+    uint64_t digest = 0;
+    if( !dynamicPrewarmDigestForActiveCurve( &digest ) )
+        return;   // a sliced run in flight sees the same failed guard on its next slice and aborts
+    const uint64_t runDigest = digest != 0 ? digest : 1ULL;
+    if( m_dynamicGpuConfigCachePrewarmedDigest == runDigest && !m_dynamicGpuConfigCache.empty() )
+        return;   // a finished run (sliced or sync) already warmed this curve + base config
+    if( m_dynamicPrewarmRun.active )
+    {
+        if( m_dynamicPrewarmRun.cursor.digest == runDigest )
+            return;   // the run in flight is for this digest; its slices continue
+        finishDynamicGpuConfigCachePrewarmRun( true );
+    }
+
+    // Order from the playhead, so the tuples the next frames need are built first.
+    m_dynamicPrewarmRun.order = buildDynamicPrewarmOrderFrom( ui->horizontalSliderPosition->value() );
+    m_dynamicPrewarmRun.cursor = lookassist_prewarm::SliceCursor();
+    lookassist_prewarm::syncCursorDigest( m_dynamicPrewarmRun.cursor, runDigest );
+    m_dynamicPrewarmRun.site = siteName;
+    m_dynamicPrewarmRun.slices = 0;
+    m_dynamicPrewarmRun.maxSliceMs = 0.0;
+    m_dynamicPrewarmRun.clock.start();
+    m_dynamicPrewarmRun.active = true;
+    queueDynamicGpuConfigCachePrewarmSlice();
+}
+
+void MainWindow::queueDynamicGpuConfigCachePrewarmSlice( void )
+{
+    if( m_dynamicPrewarmRun.sliceQueued ) return;
+    m_dynamicPrewarmRun.sliceQueued = true;
+    QTimer::singleShot( 0, this, [this]() { runDynamicGpuConfigCachePrewarmSlice(); } );
+}
+
+void MainWindow::runDynamicGpuConfigCachePrewarmSlice( void )
+{
+    m_dynamicPrewarmRun.sliceQueued = false;
+    if( !m_dynamicPrewarmRun.active ) return;
+    QElapsedTimer &clock = m_dynamicPrewarmRun.clock;
+    const double sliceStartMs = static_cast<double>( clock.nsecsElapsed() ) / 1.0e6;
+    // Same guards as the synchronous prewarm, plus an unchanged digest: a clip, receipt, curve or base-config change
+    // between slices ends this run cleanly.
+    uint64_t digest = 0;
+    if( !dynamicPrewarmDigestForActiveCurve( &digest )
+     || ( digest != 0 ? digest : 1ULL ) != m_dynamicPrewarmRun.cursor.digest )
+    {
+        finishDynamicGpuConfigCachePrewarmRun( true );
+        return;
+    }
+    const lookassist_prewarm::SliceResult r = lookassist_prewarm::runSlice(
+        m_dynamicPrewarmRun.order,
+        m_dynamicPrewarmRun.cursor,
+        [this]( const lookassist_prewarm::Tuple &t ) { dynamicOverrideCacheEntry( t.exposure, t.temperature, t.tint ); },
+        [&clock]() { return static_cast<double>( clock.nsecsElapsed() ) / 1.0e6; },
+        kDynamicPrewarmSliceBudgetMs );
+    ++m_dynamicPrewarmRun.slices;
+    const double handlerMs = static_cast<double>( clock.nsecsElapsed() ) / 1.0e6 - sliceStartMs;
+    m_dynamicPrewarmRun.maxSliceMs = std::max( m_dynamicPrewarmRun.maxSliceMs, handlerMs );
+    if( r.done )
+    {
+        // Re-armed only once every tuple is built, so the queue site does not restart a finished run.
+        m_dynamicGpuConfigCachePrewarmedDigest = m_dynamicPrewarmRun.cursor.digest;
+        finishDynamicGpuConfigCachePrewarmRun( false );
+        return;
+    }
+    queueDynamicGpuConfigCachePrewarmSlice();
+}
+
+void MainWindow::finishDynamicGpuConfigCachePrewarmRun( bool aborted )
+{
+    if( !m_dynamicPrewarmRun.active ) return;
+    m_dynamicPrewarmRun.active = false;
+    const double totalMs = static_cast<double>( m_dynamicPrewarmRun.clock.nsecsElapsed() ) / 1.0e6;
+    logInteractionEvent(
+        QStringLiteral("look_assist.dynamic.prewarm"),
+        QStringLiteral("site=%1 mode=sliced playing=1 entries=%2 slices=%3 max_slice_ms=%4 total_ms=%5 aborted=%6")
+            .arg( QString::fromLatin1( m_dynamicPrewarmRun.site ) )
+            .arg( static_cast<qulonglong>( m_dynamicPrewarmRun.cursor.next ) )
+            .arg( m_dynamicPrewarmRun.slices )
+            .arg( m_dynamicPrewarmRun.maxSliceMs, 0, 'f', 1 )
+            .arg( totalMs, 0, 'f', 1 )
+            .arg( aborted ? 1 : 0 ) );
+    m_dynamicPrewarmRun.order.clear();
+    m_dynamicPrewarmRun.order.shrink_to_fit();
+    m_dynamicPrewarmRun.cursor = lookassist_prewarm::SliceCursor();
 }
 
 void MainWindow::startDynamicLookAssistSamplingForReceipt(
@@ -26736,7 +26856,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )
             {
-                prewarmDynamicGpuConfigCacheForActiveCurve();
+                // CPU-MASTER-BASELINE-FREEZE-1: time-sliced while playing (r22: a ~1 s GUI block at the landing frame).
+                scheduleDynamicGpuConfigCachePrewarm( "landing" );
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
