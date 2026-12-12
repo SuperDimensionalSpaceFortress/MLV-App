@@ -2784,7 +2784,16 @@ function Get-DvTeamPartitionEvidence {
                 $startRead.fields.ContainsKey('worker_threads')) {
                 $rawCap = [string]$startRead.fields['worker_threads']
                 $capValue = ConvertTo-DvInt64 $rawCap
-                if ($rawCap -cmatch '\A[1-9][0-9]{0,8}\z' -and $null -ne $capValue -and $capValue -ge 1) { $playbackCap = [long]$capValue }
+                # r2 pass 3 (adversary A4 on 72be4cc3): the default split is the NO-override split, so the start record must show no team override
+                # variable (WorkerThreadCount.h: a positive MLVAPP_FORCE_THREADS, MLVAPP_FORCE_SINGLETHREAD or OMP_NUM_THREADS makes both counts the cap):
+                # each of those fields, where the build writes it, is exactly "unset" or "0" (Get-DvInheritedWorkerOverrides' accepted values)
+                $noOverride = $true
+                foreach ($k in @('env_force_threads', 'env_force_singlethread', 'env_omp_num_threads')) {
+                    # a duplicated (or quote-masked) field is unreadable, never absent
+                    if (@($startRead.duplicates) -contains $k) { $noOverride = $false }
+                    elseif ($startRead.fields.ContainsKey($k) -and [string]$startRead.fields[$k] -cnotin @('unset', '0')) { $noOverride = $false }
+                }
+                if ($noOverride -and $rawCap -cmatch '\A[1-9][0-9]{0,8}\z' -and $null -ne $capValue -and $capValue -ge 1) { $playbackCap = [long]$capValue }
             }
             foreach ($l in (Get-DvLogRecordBodies -LogText $LogText)) {
                 if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields)) { continue }
@@ -3209,16 +3218,24 @@ function Get-DvSmokeSessionLineRead {
             # `playback_smoke.<Marker> session=<n>` is never selected
             # r13 (r12 adversary A1 sibling): culture-invariant ($script:DvCi)
             # F4A r2 (A2): $found is the body FROM THE MARKER on, so a prefix bracket group never adds a token; (A1) every record is counted
-            $markerRx = [regex]::new($script:DvRecordStart + '(?<rec>playback_smoke\.' + $Marker + ')(?=\s|$)', $script:DvCi)
+            # r2 pass 3 (adversary A3 on 72be4cc3): the marker ends at any non-name character (`playback_smoke.start: session=3` is a record of the marker)
+            $markerRx = [regex]::new($script:DvRecordStart + '(?<rec>playback_smoke\.' + $Marker + ')(?!' + $script:DvNameChar + ')', $script:DvCi)
             $selectRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=' + [regex]::Escape([string]$session) + '(?: |\z)', $script:DvCi)
-            $declRx = [regex]::new('(?<!' + $script:DvNameChar + ')session=(?<v>\S*)', $script:DvCi)
-            $sessionKeyOf = { param([string]$v) $sv = [regex]::Match($v, '\A(?<s>[+\-]?)(?<d>[0-9]+)\z'); if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $v } }
+            # r2 pass 3 (adversary A1 on 72be4cc3): the value is read in a LOOKAHEAD, so a declaration glued to the previous one's value
+            # (`session=4/session=3`) is still found; the value is its leading integer
+            $declRx = [regex]::new('(?<!' + $script:DvNameChar + ')session=(?=(?<v>[+\-]?\d+))', $script:DvCi)
+            $sessionKeyOf = { param([string]$v) $sv = [regex]::Match($v, '\A(?<s>[+\-]?)(?<d>\d+)\z'); if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $v } }
             $want = & $sessionKeyOf ([string]$session)
-            foreach ($line in (Get-DvLogRecordBodies -LogText $LogText)) {
+            # r2 pass 3 (adversary A2 on 72be4cc3): declarations are found on the UNMASKED body (a quoted `'session=3'` still names the session and makes
+            # the record compete), while fields are read from the masked body (a quoted value never supplies a field); the two are index-aligned
+            $maskedBodies = Get-DvLogRecordBodies -LogText $LogText
+            $plainBodies = Get-DvLogRecordBodies -LogText $LogText -Unmasked
+            for ($li = 0; $li -lt $maskedBodies.Count; $li++) {
+                $line = $maskedBodies[$li]
                 $hit = $markerRx.Match($line)
                 if (-not $hit.Success) { continue }
                 $body = $line.Substring($hit.Groups['rec'].Index)
-                $decls = @($declRx.Matches($body))
+                $decls = @($declRx.Matches($plainBodies[$li].Substring($hit.Groups['rec'].Index)))
                 if (@($decls | Where-Object { (& $sessionKeyOf $_.Groups['v'].Value) -ceq $want }).Count -eq 0) { continue }
                 $count++
                 $found = $body
