@@ -30,6 +30,13 @@ inline bool clipOpenAbortedForPrep( int openResult )
         || openResult == kClipOpenAbortedLoadInFlight || openResult == kClipOpenAbortedStalled;
 }
 
+// r4 (adversary 7b5bdc50 A8): a refusal a later automatic retry may clear (a busy prep task, another load in flight). A
+// stalled open is never retried automatically: each retry would stall again on the same file (the open reported it).
+inline bool clipOpenAbortRetriesLater( int openResult )
+{
+    return clipOpenAbortedForPrep( openResult ) && openResult != kClipOpenAbortedStalled;
+}
+
 inline bool clipOpenAbortKeptRetainedClip( int openResult )
 {
     return openResult == kClipOpenAbortedPrepBusy || openResult == kClipOpenAbortedLoadInFlight
@@ -177,8 +184,9 @@ inline ShowFileOpenFailurePlan showFileOpenFailurePlan( int openResult, int row,
                             && clipOpenFailureKeptRetainedClip( openResult ) && oldClipStillLoaded );
     // r7 (adversary 7fd2d2f1 A1 sibling): an open inside openMlv's event pump can have detached the sliders already;
     // the restored clip is then reopened later too, or every later edit of it is dropped.
+    // r4 (adversary 7b5bdc50 A8): never after a stalled open
     plan.retryReopenLater = ( plan.detachSliders || slidersAlreadyDetached ) && !plan.reopenOld
-                            && clipOpenAbortedForPrep( openResult );
+                            && clipOpenAbortRetriesLater( openResult );
     return plan;
 }
 

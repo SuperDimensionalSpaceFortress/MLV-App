@@ -4484,6 +4484,16 @@
       ]
     },
     {
+      "path": "platform/qt/ClipLoadWorker.h",
+      "anchor": "return ok && ms > 0 ? ms : kClipLoadStallDeadlineMs ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GUI-CLIP-LOAD-IO-OFF-THREAD-1: clipLoadDeadlineMs takes the MLVAPP_CLIP_LOAD_DEADLINE_MS override only when it parsed as a positive integer, else the 20000 ms default. A config value select for the clip-load stall deadline, never whether any stage ran. The load's deadline comparisons themselves (clock() >= deadlineAt on the worker and the waiter, r4) compare two steady-clock points, not a duration with zero, and are pinned by test_clip_load_worker.cpp R4_A2_TimingSweepAdoptsOnlyAResultReadyBeforeTheDeadline.",
+      "lines": [
+        67
+      ]
+    },
+    {
       "path": "platform/qt/PlaybackAudioStartPolicy.h",
       "anchor": "+ ( ( std :: isfinite ( hostBufferMs ) && hostBufferMs > 0.0 ) ? hostBufferMs : 0.0 ) ;",
       "class": "value_fallback_select",

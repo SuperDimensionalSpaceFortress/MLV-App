@@ -107,6 +107,7 @@ class SourceWriteGuard;
 namespace clipload {
 class ClipLoader;
 struct Prefetch;
+struct StalledFiles;
 }
 
 class QAction;
@@ -1104,7 +1105,14 @@ private:
     // m_clipLoadGeneration is bumped by every load started. The raw-levels recording of the last adopted load is one-shot
     // and tagged with the object it was read from and the clip-open generation that installed it.
     std::unique_ptr<clipload::ClipLoader> m_clipLoader;
-    std::vector<QEvent *> m_clipLoadHeldEvents;   // r1 (A1): FileOpen events held during a load, posted after it
+    // r4 (adversary 7b5bdc50 A1/A9): FileOpen requests held BY NAME while a clip open is in progress, replayed through
+    // event() from a zero timer once the outermost open scope has ended (one name per turn).
+    QStringList m_clipLoadHeldFileOpens;
+    bool m_clipLoadReplayScheduled = false;
+    int m_clipOpenDepth = 0;      // open paths still using the session they open into (ClipOpenScope)
+    int m_clipInstallDepth = 0;   // of those, openMlv / openMlvForPreview (they replace the loaded clip)
+    // r4 (adversary 7b5bdc50 A8): files whose open stalled since the last successful open (never retried automatically)
+    std::unique_ptr<clipload::StalledFiles> m_clipLoadStalledFiles;
     unsigned long long m_clipLoadGeneration = 0;
     std::shared_ptr<const clipload::Prefetch> m_clipLoadPrefetch;
     const void *m_clipLoadPrefetchObject = nullptr;
@@ -2537,6 +2545,27 @@ private:
     int loadClipOffGuiThread( const QString &fileName, int mlvOpenMode, const ReceiptSettings *receiptHint,
                               const char *reason, mlvObject_t **newObject, int *mlvErr, char *mlvErrMsg,
                               std::shared_ptr<const clipload::Prefetch> *prefetch );
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1 r4 (adversary 7b5bdc50 A1/A9/A10): the clip-open scope and the held FileOpen replay.
+    bool clipOpenInProgress( void ) const;
+    bool clipOpenRefusedAsNested( const char *reason );
+    void leaveClipOpenScope( bool install );
+    void scheduleHeldFileOpenReplay( void );
+    void replayHeldFileOpens( void );
+    void noteClipLoadStalled( const QString &fileName );
+    bool clipLoadStalledSinceLastOpen( const QString &fileName ) const;
+    struct ClipOpenScope
+    {
+        MainWindow *window;
+        bool install;
+        explicit ClipOpenScope( MainWindow *w, bool isInstall = false ) : window( w ), install( isInstall )
+        {
+            ++window->m_clipOpenDepth;
+            if( install ) ++window->m_clipInstallDepth;
+        }
+        ~ClipOpenScope() { window->leaveClipOpenScope( install ); }
+        ClipOpenScope( const ClipOpenScope & ) = delete;
+        ClipOpenScope &operator=( const ClipOpenScope & ) = delete;
+    };
     void playbackHandling( int timeDiff );
     void initGui( void );
     void showPerformanceProfilingDialog( void );
