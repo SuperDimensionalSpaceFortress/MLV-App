@@ -1404,7 +1404,7 @@ TEST(ClipOpenAbortWiring, R1_WaitHoldsFileOpenAndAdoptsOnlyIntoTheSameSession)
     ASSERT_FALSE(resolve.contains(QStringLiteral("statFingerprintBounded")));
     ASSERT_FALSE(resolve.contains(QStringLiteral("statTimedOut")));
     ASSERT_FALSE(resolve.contains(QStringLiteral("rawlevels::resolveReceiptRawLevels(")));
-    ASSERT_TRUE(resolve.contains(QStringLiteral("clipload::resolveWithRecording( ")));
+    ASSERT_TRUE(resolve.contains(QStringLiteral("clipload::resolveWithRecording(")));
     ASSERT_TRUE(resolve.contains(QStringLiteral(" offthread=%1\" ).arg( resolved.offthread )")));
 }
 

@@ -856,26 +856,32 @@ TEST(ClipLoadWorker, R4_A5_TheGuiStalenessCheckIsBounded)
         return QStringLiteral( "late" );
     };
     const int runningBefore = clipload::statThreadsRunning().load();
+    const auto seamsFor = []( clipload::StatFn fn )
+    {
+        clipload::StatSeams seams;
+        seams.stat = std::move( fn );
+        return seams;
+    };
     for( int i = 0; i < clipload::kMaxStatThreads; ++i )
     {
-        bool timedOut = false;
-        const QString print = clipload::statFingerprintBounded( QStringLiteral( "seam:stat" ), 1, 10, &timedOut, stuck );
-        ASSERT_TRUE( timedOut );
+        clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
+        const QString print = clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, 10, &outcome, seamsFor( stuck ) );
+        ASSERT_TRUE( outcome == clipload::StatOutcome::TimedOut );
         ASSERT_TRUE( print.isEmpty() );
     }
-    bool capped = false;
+    clipload::StatOutcome capped = clipload::StatOutcome::Answered;
     std::atomic<int> calledPastCap{ 0 };
-    const QString none = clipload::statFingerprintBounded( QStringLiteral( "seam:stat" ), 1, 100000, &capped,
-                                                           [&calledPastCap]( const QString &, int ) { ++calledPastCap; return QString(); } );
-    ASSERT_TRUE( capped );   // returned at once (a 100 s wait would hang the row)
+    const QString none = clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, 100000, &capped,
+                                                           seamsFor( [&calledPastCap]( const QString &, int ) { ++calledPastCap; return QString(); } ) );
+    ASSERT_TRUE( capped == clipload::StatOutcome::Capped );   // returned at once (a 100 s wait would hang the row)
     ASSERT_TRUE( none.isEmpty() );
     ASSERT_EQ( 0, calledPastCap.load() );
     latch->release();
     ASSERT_TRUE( pumpUntil( [&]() { return clipload::statThreadsRunning().load() == runningBefore; }, 5000 ) );
-    bool fine = true;
-    const QString answered = clipload::statFingerprintBounded( QStringLiteral( "seam:stat" ), 1, 5000, &fine,
-                                                               []( const QString &, int ) { return QStringLiteral( "1:2" ); } );
-    ASSERT_FALSE( fine );
+    clipload::StatOutcome fine = clipload::StatOutcome::TimedOut;
+    const QString answered = clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, 5000, &fine,
+                                                               seamsFor( []( const QString &, int ) { return QStringLiteral( "1:2" ); } ) );
+    ASSERT_TRUE( fine == clipload::StatOutcome::Answered );
     ASSERT_TRUE( answered == QStringLiteral( "1:2" ) );
 }
 
@@ -1131,14 +1137,6 @@ std::shared_ptr<const clipload::Prefetch> completeRecording( Clip &clip )
     auto prefetch = clipload::prefetchRawLevels( queuedReceipt(), rawlevels::importPolicy( true ), &clip.video, worker.reader() );
     clip.video.path = path;
     return prefetch;
-}
-
-bool sameFields( const ResolvedFields &a, const ResolvedFields &b )
-{
-    return a.rawBlack == b.rawBlack && a.rawWhite == b.rawWhite && a.source == b.source && a.headerBlack == b.headerBlack
-        && a.headerWhite == b.headerWhite && a.measuredBlack == b.measuredBlack && a.measuredWhite == b.measuredWhite
-        && a.validatorVersion == b.validatorVersion && a.baselineBlack == b.baselineBlack && a.baselineWhite == b.baselineWhite
-        && a.verdict == b.verdict && a.clipKey == b.clipKey;
 }
 
 }

@@ -1037,6 +1037,16 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         r.action = QStringLiteral( "raw_fix_off" );
         return finish();
     }
+    /* GUI-CLIP-LOAD-IO-OFF-THREAD-1 r5 (opus key3 r4 B1): the clip's files did not answer the GUI's bounded check. Every
+     * branch below reads (the key for a stamp check, or a measurement) unless validation is off and nothing is queued; with
+     * validation off they read nothing and run as always. A deferred one writes nothing, like a Fast Open preview: a queued
+     * Auto-fix stays queued (kept_off, which reads and writes nothing, is reported as deferred too). */
+    if( policy.deferClipIo && ( forced || policy.enabled ) )
+    {
+        if( policy.forceRemeasure ) receipt->setRawLevelsValidatorVersion( kForcePendingVersion );
+        r.action = QStringLiteral( "deferred_unanswered" );
+        return finish();
+    }
 
     /* r17 (adversary 25011b28 A11): the key reads and hashes the sampled payload extents, so it is computed only where a
      * measurement or a stamp check needs it: --no-raw-levels-validate (and a receipt already "validation off") reads no

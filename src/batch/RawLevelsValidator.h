@@ -106,6 +106,11 @@ struct Policy
     /* The GUI that queued an Auto-fix (version kForcePendingVersion) honours it even with "Validate on import" off; a batch
      * run with --no-raw-levels-validate does not (r1 pass 2 A12). */
     bool honourQueuedWhenDisabled = false;
+    /* GUI-CLIP-LOAD-IO-OFF-THREAD-1 r5: the GUI's bounded check of the clip's files got no answer, so a key or frame read
+     * would block the GUI thread on the same share. Every branch that would read (a measurement or a stamp check) is
+     * deferred, writing nothing: the saved levels, source, stamp and a queued Auto-fix stay for the next open. Batch never
+     * sets it. */
+    bool deferClipIo = false;
 };
 
 /* The ONE policy builder: the GUI (QSettings rawLevelsValidateOnImport) and batch (BatchContext::rawLevelsValidate, i.e.

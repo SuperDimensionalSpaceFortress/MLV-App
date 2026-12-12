@@ -45863,35 +45863,17 @@ void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forc
         prefetch = m_clipLoadPrefetch;
     m_clipLoadPrefetch.reset();
     m_clipLoadPrefetchObject = nullptr;
-    // r1 (adversary 0debdc36 A8): a recording of files that changed since the worker read them is not replayed
+    // r1 (adversary 0debdc36 A8): a recording of files that changed since the worker read them is not replayed.
     // r4 (adversary 7b5bdc50 A5): the pathname metadata queries run on a detached thread that owns copies of the path and
-    // chunk count; this thread waits at most kStatFingerprintWaitMs, and an answer it did not get counts as stale.
-    bool prefetchStale = false;
-    if( prefetch )
-    {
-        bool statTimedOut = false;
-        const QString live = m_pMlvObject->path
-            ? clipload::statFingerprintBounded( QString::fromLocal8Bit( m_pMlvObject->path ), m_pMlvObject->filenum,
-                                                clipload::kStatFingerprintWaitMs, &statTimedOut )
-            : QString();
-        if( statTimedOut || live != prefetch->fingerprint )
-        {
-            prefetch.reset();
-            prefetchStale = true;
-        }
-    }
+    // chunk count; this thread waits at most kStatFingerprintWaitMs.
+    // r5 (opus key3 r4 B1): a stat that did not answer (timeout, the stat-thread cap, no thread) defers the measure for this
+    // load instead of reading the key and frames here on the share that just failed to answer; offthread= names the reason.
     mlvObject_t *const loadedClip = m_pMlvObject;
-    const size_t frameElems = loadedClip->RAWI.xRes > 0 && loadedClip->RAWI.yRes > 0
-                            ? static_cast<size_t>( loadedClip->RAWI.xRes ) * static_cast<size_t>( loadedClip->RAWI.yRes ) : 0;
-    clipload::Replay replay( prefetch, reader, [loadedClip]() { return rawlevels::clipKey( loadedClip ); }, frameElems );
-    const rawlevels::Resolution resolution = prefetch
-        ? rawlevels::resolveReceiptRawLevels( receipt, m_pMlvObject, rawLevelsImportPolicy( forceRemeasure ), replay.reader(),
-                                              replay.clock(), replay.keyProvider() )
-        : rawlevels::resolveReceiptRawLevels( receipt, m_pMlvObject, rawLevelsImportPolicy( forceRemeasure ), reader );
-    const QString offthread = prefetchStale ? QStringLiteral( "stale" )
-                            : !prefetch ? QStringLiteral( "none" ) : replay.missed() ? QStringLiteral( "miss" ) : QStringLiteral( "hit" );
+    const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+        receipt, loadedClip, rawLevelsImportPolicy( forceRemeasure ), prefetch, reader,
+        [loadedClip]() { return rawlevels::clipKey( loadedClip ); } );
     logInteractionEvent( QStringLiteral( "raw_levels.validate" ),
-                         rawlevels::formatRawLevelsFields( resolution ) + QStringLiteral( " offthread=%1" ).arg( offthread ) );
+                         rawlevels::formatRawLevelsFields( resolved.resolution ) + QStringLiteral( " offthread=%1" ).arg( resolved.offthread ) );
 }
 
 // RAW-LEVELS-AUTO-DETECT-1: a real user action on a RAW level (slider action or the numeric entry) owns the levels.

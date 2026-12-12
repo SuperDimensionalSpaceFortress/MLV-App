@@ -117,63 +117,104 @@ inline QString statFingerprint( mlvObject_t *mlvObject )
 }
 
 // r3 (adversary 7b5bdc50 A5): the GUI's staleness check. The pathname metadata queries run on a detached thread that owns
-// only copies of the path; the GUI waits for it at most waitMs on a condition variable (no event pump, no clip object
-// shared). Past that, or while kMaxStatThreads earlier checks are still stuck, *timedOut is set and the result is empty:
-// the caller treats the recording as unverified and does not replay it. statFn is a test seam (statFingerprintOf).
+// only copies of the path; the GUI waits for it at most waitMs (no event pump, no clip object shared). Past that, while
+// kMaxStatThreads earlier checks are still stuck, or when no thread can start, the result is empty and *outcome says which:
+// the caller never replays an unverified recording, and (r5) never falls back to reading the clip on the GUI thread either.
+// r5 (fable H2): the wait is steady_poll::waitSteadyPolled on a deadline fixed before the thread starts, so a wall clock
+// stepped during the wait cannot stretch it (condition_variable::wait_for can become a wall-clock wait under MinGW), and an
+// answer counts only when it was published by the deadline. StatSeams are test seams; the app uses the defaults.
 using StatFn = std::function<QString( const QString &base, int filenum )>;
+// Starts work on its own thread; throws (std::system_error, std::bad_alloc) only when the work never started.
+using StartFn = std::function<void( const std::function<void()> &work )>;
 constexpr int kStatFingerprintWaitMs = 250;
 constexpr int kMaxStatThreads = 4;
+enum class StatOutcome
+{
+    Answered,   // the stat answered by the deadline: the result is the files' fingerprint
+    TimedOut,   // it did not answer by the deadline
+    Capped,     // kMaxStatThreads earlier stats are still stuck: no thread started
+    NoThread    // the stat thread could not start
+};
+// The raw_levels.validate offthread= reason of an unanswered stat (DC-06: never the same word as a changed file).
+inline QString statOutcomeReason( StatOutcome outcome )
+{
+    switch( outcome )
+    {
+        case StatOutcome::TimedOut: return QStringLiteral( "stat-timeout" );
+        case StatOutcome::Capped: return QStringLiteral( "stat-cap" );
+        case StatOutcome::NoThread: return QStringLiteral( "stat-thread-fail" );
+        case StatOutcome::Answered: break;
+    }
+    return QString();
+}
 inline std::atomic<int> &statThreadsRunning()
 {
     static std::atomic<int> running{ 0 };
     return running;
 }
-inline QString statFingerprintBounded( const QString &base, int filenum, int waitMs, bool *timedOut,
-                                       const StatFn &statFn = StatFn() )
+// A detach that throws keeps the thread's handle for the life of the process instead of destroying it joinable
+// (DetachedThread.h), so it never calls std::terminate.
+inline void startDetachedStat( const std::function<void()> &work )
 {
-    if( timedOut ) *timedOut = false;
+    detachOrKeep( new std::thread( work ) );
+}
+struct StatSeams
+{
+    StatFn stat;                                       // statFingerprintOf when empty
+    StartFn start;                                     // startDetachedStat when empty
+    steady_poll::NowFn now = steady_poll::steadyNow;
+    steady_poll::SleepFn sleep = steady_poll::relativeSleep;
+};
+inline QString statFingerprintChecked( const QString &base, int filenum, int waitMs, StatOutcome *outcome,
+                                       const StatSeams &seams = StatSeams() )
+{
+    StatOutcome result = StatOutcome::Answered;
     struct State
     {
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool done = false;
-        QString print;
+        std::atomic<bool> done{ false };
+        QString print;   // written before done's release store; read only after its acquire load saw true
     };
     const auto state = std::make_shared<State>();
-    const StatFn fn = statFn ? statFn : StatFn( &statFingerprintOf );
+    const StatFn fn = seams.stat ? seams.stat : StatFn( &statFingerprintOf );
+    const steady_poll::NowFn now = seams.now ? seams.now : steady_poll::steadyNow;
+    const steady_poll::SleepFn sleep = seams.sleep ? seams.sleep : steady_poll::relativeSleep;
+    const std::chrono::steady_clock::time_point deadline = now() + std::chrono::milliseconds( std::max( 0, waitMs ) );
+    QString print;
     if( statThreadsRunning().fetch_add( 1, std::memory_order_acq_rel ) >= kMaxStatThreads )
     {
         statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );
-        if( timedOut ) *timedOut = true;   // earlier checks are still stuck on this share: unverified
-        return QString();
+        result = StatOutcome::Capped;   // earlier checks are still stuck: unverified, no thread
     }
-    try
+    else
     {
-        std::thread( [state, fn, base, filenum]()
+        bool started = true;
+        try
         {
-            const QString print = fn( base, filenum );
+            const std::function<void()> work = [state, fn, base, filenum]()
             {
-                std::lock_guard<std::mutex> lock( state->mutex );
-                state->print = print;
-                state->done = true;
-            }
-            state->cv.notify_all();
+                state->print = fn( base, filenum );
+                state->done.store( true, std::memory_order_release );
+                statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );
+            };
+            if( seams.start ) seams.start( work );
+            else startDetachedStat( work );
+        }
+        catch( ... )
+        {
             statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );
-        } ).detach();
+            started = false;
+            result = StatOutcome::NoThread;   // unverified, and never a blocking stat on this thread
+        }
+        if( started )
+        {
+            if( steady_poll::waitSteadyPolled( [&state]() { return state->done.load( std::memory_order_acquire ); }, deadline,
+                                               steady_poll::kSliceMs, now, sleep ) )
+                print = state->print;
+            else result = StatOutcome::TimedOut;
+        }
     }
-    catch( ... )
-    {
-        statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );
-        if( timedOut ) *timedOut = true;   // no thread: unverified, never a blocking stat here
-        return QString();
-    }
-    std::unique_lock<std::mutex> lock( state->mutex );
-    if( !state->cv.wait_for( lock, std::chrono::milliseconds( std::max( 0, waitMs ) ), [&state]() { return state->done; } ) )
-    {
-        if( timedOut ) *timedOut = true;
-        return QString();
-    }
-    return state->print;
+    if( outcome ) *outcome = result;
+    return print;
 }
 
 // Runs ON THE WORKER, against its private object: the sanitizer and the resolver setSliders runs, on a copy of the receipt,
@@ -333,6 +374,52 @@ private:
     int m_liveReads = 0;
     int m_liveKeys = 0;
 };
+
+// What the GUI's resolve did, and the raw_levels.validate offthread= field: hit / miss (replayed, from a miss on live),
+// none (no recording), changed (the files changed since the recording: resolved live), or the unanswered stat's reason.
+struct RecordedResolve
+{
+    rawlevels::Resolution resolution;
+    QString offthread;
+};
+
+// r5 (opus key3 r4 B1, fable H3): the GUI half of a clip load's raw-levels resolve, as resolveRawLevelsForReceipt runs it.
+// A recording is replayed only when the bounded stat answered with its fingerprint. A stat that did NOT answer (timed out,
+// the cap, no thread) proves the share is not answering pathname queries, and clipKey and every frame read would ask the
+// same share on this thread: the resolver then runs with Policy::deferClipIo, which reads nothing and keeps the receipt's
+// saved levels, stamp and queued Auto-fix for the next open. A real change (the stat answered with another fingerprint),
+// a Replay miss, and a load with no recording resolve live, as fork/master does. liveKey is clipKey on the loaded clip.
+inline RecordedResolve resolveWithRecording( ReceiptSettings *receipt, mlvObject_t *clip, rawlevels::Policy policy,
+                                             std::shared_ptr<const Prefetch> prefetch, const rawlevels::FrameReader &liveReader,
+                                             const std::function<QString()> &liveKey, int statWaitMs = kStatFingerprintWaitMs,
+                                             const StatSeams &seams = StatSeams() )
+{
+    RecordedResolve out;
+    if( !clip ) prefetch.reset();
+    if( prefetch )
+    {
+        StatOutcome outcome = StatOutcome::Answered;
+        const QString live = clip->path ? statFingerprintChecked( QString::fromLocal8Bit( clip->path ), clip->filenum, statWaitMs,
+                                                                  &outcome, seams )
+                                        : QString();
+        if( outcome != StatOutcome::Answered )
+        {
+            policy.deferClipIo = true;
+            out.offthread = statOutcomeReason( outcome );
+        }
+        else if( live != prefetch->fingerprint ) out.offthread = QStringLiteral( "changed" );
+        if( !out.offthread.isEmpty() ) prefetch.reset();
+    }
+    const size_t frameElems = clip && clip->RAWI.xRes > 0 && clip->RAWI.yRes > 0
+                            ? static_cast<size_t>( clip->RAWI.xRes ) * static_cast<size_t>( clip->RAWI.yRes ) : 0;
+    const std::function<QString()> key = liveKey ? liveKey : std::function<QString()>( [clip]() { return rawlevels::clipKey( clip ); } );
+    Replay replay( prefetch, liveReader, key, frameElems );
+    out.resolution = rawlevels::resolveReceiptRawLevels( receipt, clip, policy, replay.reader(),
+                                                         prefetch ? replay.clock() : rawlevels::Clock(), replay.keyProvider() );
+    if( out.offthread.isEmpty() )
+        out.offthread = !prefetch ? QStringLiteral( "none" ) : replay.missed() ? QStringLiteral( "miss" ) : QStringLiteral( "hit" );
+    return out;
+}
 
 struct Job
 {
