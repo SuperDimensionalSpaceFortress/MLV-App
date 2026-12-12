@@ -330,14 +330,17 @@ jobs:
     # ignores exactly these four files, so each is collected in exactly one job. The aggregate
     # `Repo Hygiene Python (windows-latest)` below requires this job, so a failed, cancelled or
     # skipped run still fails the required check.
-    name: Repo Hygiene Python windows coordination heavy
+    name: Repo Hygiene Python windows coordination heavy ${{ matrix.part }}/2
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
-    # About 16-20 min expected (14.4 min of tests plus setup); 45 leaves more than 2x for runner
-    # variance, the same margin as the lane containment job.
+    # About 10-15 min expected per part after splitting the 4 files 2+2; 45 leaves >3x for variance.
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -359,12 +362,14 @@ jobs:
       - name: Run heavy coordination tests
         shell: pwsh
         run: |
-          python -m pytest `
-            tests\coordination\test_doctrine_outbox.py `
-            tests\coordination\test_doctrine_outbox_concerns.py `
-            tests\coordination\test_doctrine_outbox_hooks.py `
-            tests\coordination\test_retire_lane_worktree.py `
-            -q
+          $targets = @'
+          tests\coordination\test_doctrine_outbox.py
+          tests\coordination\test_doctrine_outbox_concerns.py
+          tests\coordination\test_doctrine_outbox_hooks.py
+          tests\coordination\test_retire_lane_worktree.py
+          '@ -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          $partTargets = if (${{ matrix.part }} -eq 1) { $targets[0, 1] } else { $targets[2, 3] }
+          python -m pytest @partTargets -q
 
   repo-hygiene-python-windows-slot-heavy:
     # CI-TESTS-WALL-TIME-1. Shard 8's guardrails step ran 25-34 min (1500-2056 s over three green runs of
@@ -418,14 +423,17 @@ jobs:
     # ignores the second, so each file is collected in exactly one job. The aggregate
     # `Repo Hygiene Python (windows-latest)` below requires this job, so a failed, cancelled or
     # skipped run still fails the required check.
-    name: Repo Hygiene Python windows guardrails heavy
+    name: Repo Hygiene Python windows guardrails heavy ${{ matrix.part }}/2
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
-    # About 24-27 min expected (21-23 min of tests plus setup); 45 leaves more than 1.6x for runner
-    # variance, the same cap as the other two split-out coordination jobs.
+    # About 10-19 min expected per part after splitting the 2 files across 2 matrix runners; 45 leaves >2x for variance.
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -447,10 +455,12 @@ jobs:
       - name: Run heavy guardrail tests
         shell: pwsh
         run: |
-          python -m pytest `
-            tools\coordination\test_coordination_guardrails.py `
-            tests\coordination\test_build_guard.py `
-            -q
+          $targets = @'
+          tools\coordination\test_coordination_guardrails.py
+          tests\coordination\test_build_guard.py
+          '@ -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          $partTargets = @($targets[${{ matrix.part }} - 1])
+          python -m pytest @partTargets -q
 
   repo-hygiene-python-windows-unittest-heavy:
     # The 7-way windows unittest partition was expected at 1439 of its 1440 s budget (48 % of
