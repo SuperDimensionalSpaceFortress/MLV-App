@@ -25919,11 +25919,14 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
             with self.subTest(case=name):
                 v = self.workers(spec, self.wrap(*lines))
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                if name != "prefix cap":
+                    self.assertIn("START_RECORD_AMBIGUOUS", v["reason"])
 
     def test_worker_threads_control_reads_inherited_values_only_from_the_one_record(self) -> None:
         # a second start record (one of them carrying an inherited variable) is unreadable, never the clean last one
         v = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=4 env_omp_num_threads=4", "playback_smoke.start session=3 worker_threads=16"))
         self.assertEqual((v["verdict"], v["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), v)
+        self.assertIn("START_RECORD_AMBIGUOUS", v["reason"])
         # a prefix holding an env field is not the record: the clean body is NOT_REQUESTED
         v = self.workers({}, self.wrap("[x env_omp_num_threads=4] playback_smoke.start session=3 worker_threads=16 env_omp_num_threads=unset"))
         self.assertEqual((v["verdict"], v["blocks"]), ("NOT_REQUESTED", False), v)
