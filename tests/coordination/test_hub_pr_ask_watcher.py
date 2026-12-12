@@ -412,5 +412,135 @@ class TestInfrastructure(WatchCase):
         self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-.*TIMEOUT')
 
 
+LINK = 'https://github.com/SuperDimensionalSpaceFortress/MLV-App/pull/200#issuecomment-'
+ASK_A = ('Dot ADVISORY first.\n\nBlocker alpha: the retry loop drops the first frame on resume.\n\n'
+         'ACK required: reply with `ACK: <plan or ETA>` or DISTINGUISH.')
+ASK_B = ('Dot ADVISORY second.\n\nBlocker beta: the manifest hash ignores the trailing newline.\n\n'
+         'ACK required: reply with `ACK: <plan or ETA>` or DISTINGUISH.')
+ID_A, ID_B = 5000001, 5000002
+
+
+class TestReplyTargeting(WatchCase):
+    """Dot pr-1072 blocker: a reply resolves an ask only when it names that ask; a bare ACK resolves only the sole open ask before it."""
+
+    def woken(self, out):
+        return [re.search(r'comment=(\d+)', l).group(1) for l in self.newasks(out)]
+
+    def unhandled(self, out):
+        return re.findall(r'(?m)^UNHANDLED pr=\d+ src=\w+ comment=(\d+)', out)
+
+    def two_asks(self, pr, *answers, etag='"e1"'):
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        rows = [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T1), *answers]
+        self.issues(pr, rows, etag=etag)
+        self.pulls(pr, [])
+
+    def both_modes(self, pr, expect_open):
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(i) for i in expect_open], out + err)
+        self.assertEqual(code, 10 if expect_open else 0, out + err)
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(i) for i in expect_open], out + err)
+        self.assertEqual(code, 10 if expect_open else 0, out + err)
+
+    def test_a_two_asks_an_ack_naming_only_the_second_leaves_the_first_unhandled_by_url(self):
+        self.two_asks(200, comment(5000003, OWNER, f'ACK: fixing beta now, see {LINK}{ID_B}', created=T2))
+        self.both_modes(200, [ID_A])
+
+    def test_a_two_asks_an_ack_naming_only_the_second_leaves_the_first_unhandled_by_comment_id(self):
+        self.two_asks(201, comment(5000003, OWNER, f'ACK: plan for comment {ID_B}: one hour', created=T2))
+        self.both_modes(201, [ID_A])
+
+    def test_a_two_asks_an_ack_quoting_a_line_only_the_second_has_leaves_the_first_unhandled(self):
+        quoted = '> Blocker beta: the manifest hash ignores the trailing newline.\n\nACK: on it, ETA 1h'
+        self.two_asks(202, comment(5000003, OWNER, quoted, created=T2))
+        self.both_modes(202, [ID_A])
+
+    def test_a_ack_quoting_only_the_line_both_asks_share_is_ambiguous_and_resolves_neither(self):
+        quoted = '> ACK required: reply with `ACK: <plan or ETA>` or DISTINGUISH.\n\nACK: on it'
+        self.two_asks(203, comment(5000003, OWNER, quoted, created=T2))
+        self.both_modes(203, [ID_A, ID_B])
+
+    def test_a_ack_naming_both_asks_resolves_both(self):
+        self.two_asks(204, comment(5000003, OWNER, f'ACK: both, {LINK}{ID_A} and {LINK}{ID_B}', created=T2))
+        self.both_modes(204, [])
+
+    def test_a_ack_naming_a_comment_that_is_not_an_ask_resolves_nothing_even_with_one_open_ask(self):
+        self.open_list((205, 'product/CARD-T205'))
+        self.issues(205, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'ACK: see {LINK}7777777', created=T2)])
+        self.pulls(205, [])
+        self.both_modes(205, [ID_A])
+
+    def test_b_two_asks_one_untargeted_ack_keeps_both_open(self):
+        self.two_asks(210, comment(5000003, OWNER, 'ACK: on it, ETA 1h', created=T2))
+        self.both_modes(210, [ID_A, ID_B])
+
+    def test_b_a_marker_reply_without_a_target_is_also_untargeted(self):
+        self.two_asks(211, comment(5000003, OWNER, f'Done.\n\n<!-- {MARKER} -->', created=T2))
+        self.both_modes(211, [ID_A, ID_B])
+
+    def test_c_one_ask_one_untargeted_ack_is_resolved(self):
+        self.open_list((220, 'product/CARD-T220'))
+        self.issues(220, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it, ETA 1h', created=T2)])
+        self.pulls(220, [])
+        self.both_modes(220, [])
+
+    def test_c_an_untargeted_ack_resolves_the_sole_ask_left_after_a_targeted_ack_took_the_other(self):
+        self.two_asks(221, comment(5000003, OWNER, f'ACK: alpha first {LINK}{ID_A}', created=T2),
+                      comment(5000004, OWNER, 'ACK: and the rest, ETA 2h', created='2026-12-12T04:00:00Z'))
+        self.both_modes(221, [])
+
+    def test_c_an_untargeted_ack_older_than_a_second_ask_does_not_reach_it(self):
+        self.open_list((222, 'product/CARD-T222'))
+        self.issues(222, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: first one', created=T1),
+                          comment(ID_B, OWNER, ASK_B, created=T2)])
+        self.pulls(222, [])
+        self.both_modes(222, [ID_B])
+
+    def test_a_review_thread_ask_is_resolved_by_an_issue_ack_that_names_it(self):
+        self.open_list((223, 'product/CARD-T223'))
+        self.issues(223, [comment(5000003, OWNER, f'ACK: inline one, {LINK}{ID_A}', created=T2)])
+        self.pulls(223, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T1)])
+        self.both_modes(223, [ID_B])
+
+    def test_the_targets_survive_the_state_cache_on_a_304(self):
+        self.two_asks(224, comment(5000003, OWNER, f'ACK: beta only {LINK}{ID_B}', created=T2), etag='"i"')
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_A)], out + err)
+        self.issues(224, None, status='304 Not Modified', etag='"i"')
+        self.pulls(224, None, status='304 Not Modified', etag='"p0"')
+        self.open_list((224, 'product/CARD-T224'), status='304 Not Modified', etag='"L1"')
+        code, out, err = self.watch('-AssertNoUnhandled', '224')
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+        self.assertEqual(code, 10, out + err)
+
+    def test_d_an_ask_edited_after_it_was_emitted_wakes_again_once_per_revision(self):
+        self.open_list((230, 'product/CARD-T230'))
+        self.issues(230, [comment(ID_A, OWNER, ASK_A, created=T0)], etag='"r0"')
+        self.pulls(230, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        self.assertEqual(self.newasks(out), [f'NEWASK pr=230 branch=product/CARD-T230 src=issue comment={ID_A} created={T0} updated={T0}'])
+        code, out, err = self.watch()
+        self.assertEqual(self.newasks(out), [], 'same revision: no second wake')
+        self.issues(230, [comment(ID_A, OWNER, ASK_A + '\n\nEdited: one more blocker.', created=T0, updated=T1)], etag='"r1"')
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        self.assertEqual(self.newasks(out), [f'NEWASK pr=230 branch=product/CARD-T230 src=issue comment={ID_A} created={T0} updated={T1}'])
+        code, out, err = self.watch()
+        self.assertEqual(self.newasks(out), [], 'same revision again: still one wake')
+        self.issues(230, [comment(ID_A, OWNER, ASK_A + '\n\nEdited again.', created=T0, updated=T2)], etag='"r2"')
+        code, out, err = self.watch()
+        self.assertEqual(len(self.newasks(out)), 1, out)
+        self.assertIn(f'updated={T2}', self.newasks(out)[0])
+
+    def test_the_extracted_ask_function_runs_nothing(self):
+        # watch-pr-asks.ps1 compiles the scan's HasAskText from its text (the launcher census classifies that site on this premise)
+        text = SCAN.read_text(encoding='utf-8')
+        m = re.search(r'(?ms)^function HasAskText\b.*?^\}', text)
+        self.assertIsNotNone(m)
+        self.assertNotRegex(m.group(0), r'(?i)Start-Process|Invoke-|\biex\b|\bgh\b|\bgit\b|&\s*[\$\'"(]|AddScript|::Create|\bpwsh\b|Out-File|Set-Content')
+
+
 if __name__ == '__main__':
     unittest.main()

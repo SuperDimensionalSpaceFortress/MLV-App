@@ -4412,6 +4412,14 @@ UNRESOLVED_EXECUTED_SITES = {
          "the -Command build fragment its caller hands build-guard (mingw32-make / qmake lines), run in-process and waited on under the host "
          "memory guard; a tracked caller passes it as a literal, which rule S scans in the caller's own file"),
     ],
+    "tools/coordination/hub/watch-pr-asks.ps1": [
+        ("[scriptblock]::Create($fn.Extent.Text)",
+         "PR-ASK-ETAG-WATCHER-NEAR-REALTIME-1 r2: $fn is the HasAskText FunctionDefinitionAst that the script's AST parse of its -ScanScript "
+         "(default: the tracked cos-open-ask-scan.ps1 beside it) found; its text is compiled and dot-sourced so the watcher shares the scan's own ask test "
+         "instead of a second regex. The function is a pure string-matching loop (-split / -match / return) with no process, file or network call "
+         "(tests/coordination/test_hub_pr_ask_watcher.py::test_the_extracted_ask_function_runs_nothing); the parameter is a path the operator names, "
+         "and the watcher launches nothing else here (its only child process is gh api, started by Start-GhProcess with a fixed argument list)"),
+    ],
     "tests/coordination/heavy_slot_stub/heavy-slot.ps1": [
         ("& $command[0] -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '$ready'",
          "MLV-VM-HEAVY-SLOT-ADOPT-1 r3b: the stub's readyorphan mode stands in for a holder child that writes its ready file and "

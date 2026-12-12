@@ -3,7 +3,7 @@
 #   pwsh -NoProfile -File watch-pr-asks.ps1 -StateFile <json> -AssertNoUnhandled <pr>        (pre-push check; read-only on the state file)
 # Rule (mlv-app/near-realtime-pr-ask-ack-and-self-reply-filter): watch issues/<pr>/comments AND pulls/<pr>/comments of every open factory PR, bus file or not;
 # ignore self-replies by their ACK: / DISTINGUISH: first line or the mlvapp-factory-ack marker, NEVER by login (Dot, Grok and Muse post under the owner account);
-# dedupe by comment id; zero unhandled asks before every push.
+# dedupe by comment id + revision (updated_at); a reply resolves only the ask it names; zero unhandled asks before every push.
 #
 # Measured on this account (PR #1070, 2026-12-12): a conditional GET that answers 304 does not count against the primary rate limit, and `gh api` exits 1 on a 304, so every
 # call is decided by the status line of `gh api -i`, never by the exit code. A 304 carries no body, so each endpoint's owner rows (id, times, kind; no text) are cached in the state file.
@@ -11,8 +11,10 @@
 #
 # Ask test: the scan's own HasAskText, extracted from cos-open-ask-scan.ps1 by AST at start-up (-ScanScript). There is no second regex here, so the two cannot drift.
 #   An owner comment is an ANSWER when it starts (after whitespace) with ACK: or DISTINGUISH: (case-sensitive) or holds the marker; else an ASK when HasAskText matches (the scan's rule for an OPEN PR).
-#   An ask is dated by its newest edit (updated_at, as the scan does) and is HANDLED only by an owner ANSWER issue comment strictly newer than it; an ACK inside a review thread answers nothing (scan rule).
-#   Only owner-account rows count. A comment edited into an ask after its first sight still counts for -AssertNoUnhandled; the wake line is deduped by id.
+#   An ask is dated by its newest edit (updated_at, as the scan does) and is HANDLED only by an owner ANSWER issue comment strictly newer than it that NAMES it (its comment id or URL, or a quoted line only it carries);
+#   an answer that names nothing resolves the newest open ask before it only when exactly one ask is open (two or more stay open; a quoted line two asks share is ambiguous); an answer that names an id
+#   that is no ask here resolves nothing. An ACK inside a review thread answers nothing (scan rule). See Get-UnhandledAsks.
+#   Only owner-account rows count. A comment edited into an ask after its first sight still counts for -AssertNoUnhandled; the wake line is deduped by comment id + updated_at (once per revision).
 # Output (stdout, one typed line each):
 #   WATCH pass=<n> at=<utc> repo=<slug> prs=<polled>
 #   NEWASK pr=<n> branch=<head> src=<issue|review> comment=<id> created=<utc> updated=<utc>      (new, unhandled, first seen now)
@@ -242,6 +244,67 @@ function Resolve-Endpoint($Req, $First, [scriptblock]$ParseRows) {
     return @{ kind = 'ok'; rows = $all; etag = $(if ($multi) { '' } else { $First.etag }); multipage = $multi }
 }
 
+# ---------------------------------------------------------------- reply targeting (Dot pr-1072 blocker)
+# A reply names the ask it answers by comment id or URL (#issuecomment-<id>, #discussion_r<id>, /comments/<id>, "comment <id>" with 6+ digits) or by quoting one of its lines.
+function Get-NamedCommentIds([string]$Body) {
+    $ids = [Collections.Generic.List[string]]::new()
+    foreach ($pat in @('(?i)issuecomment-(\d+)', '(?i)discussion_r(\d+)', '(?i)/comments/(\d+)', '(?i)\bcomment(?:\s+id)?\s*[:#=]?\s*(\d{6,})\b')) {
+        foreach ($m in [regex]::Matches($Body, $pat)) { $v = $m.Groups[1].Value; if (-not $ids.Contains($v)) { $ids.Add($v) } }
+    }
+    return $ids.ToArray()
+}
+# Hashes of the comment's lines (>= 20 chars once lower-cased and whitespace-collapsed): its own lines when -Quoted is $false, the lines it quotes ("> ..." with the quote marks removed) when $true.
+function Get-LineHashes([string]$Body, [bool]$Quoted) {
+    $hs = [Collections.Generic.List[string]]::new()
+    foreach ($ln in ($Body -split '\r?\n')) {
+        $t = $ln.TrimStart()
+        $isQuote = $t.StartsWith('>')
+        if ($isQuote -ne $Quoted) { continue }
+        if ($isQuote) { $t = $t -replace '^(?:>\s*)+', '' }
+        $s = ($t.ToLowerInvariant() -replace '\s+', ' ').Trim()
+        if ($s.Length -lt 20) { continue }
+        if ($s.Length -gt 160) { $s = $s.Substring(0, 160) }
+        $h = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).Substring(0, 16).ToLowerInvariant()
+        if (-not $hs.Contains($h) -and $hs.Count -lt 40) { $hs.Add($h) }
+    }
+    return $hs.ToArray()
+}
+# The asks of one PR that no owner reply has resolved, issue asks first, then review asks (both modes read this one function).
+# A reply resolves an ask only when it is NEWER than the ask's last edit (strict) and either
+#   - names it (a comment id / URL in the reply, or a quoted line that only that ask carries): then it resolves exactly the asks it names, and one that names no ask here resolves nothing; or
+#   - names nothing: then it resolves the newest open ask before it, and only when exactly one ask is open at that moment (asks answered earlier, or newer than the reply, are not open); with two or more open it resolves none.
+# A quoted line that two asks share names neither (ambiguous). Every doubt keeps the ask open: a wake is cheap, a silence is not. Review-thread replies answer nothing (the scan's rule).
+function Get-UnhandledAsks($IssueRows, $PullRows) {
+    $asks = [Collections.Generic.List[object]]::new()
+    foreach ($c in @($IssueRows)) { if ($c.kind -eq 'ask') { $asks.Add(@{ src = 'issue'; row = $c; at = (ToUtc $c.updated); done = $false }) } }
+    foreach ($c in @($PullRows)) { if ($c.kind -eq 'ask') { $asks.Add(@{ src = 'review'; row = $c; at = (ToUtc $c.updated); done = $false }) } }
+    $carriers = @{}
+    foreach ($a in $asks) { foreach ($h in @($a.row.qh)) { if ($h) { if (-not $carriers.ContainsKey([string]$h)) { $carriers[[string]$h] = [Collections.Generic.List[object]]::new() }; $carriers[[string]$h].Add($a) } } }
+    $answers = @(@($IssueRows) | Where-Object { $_.kind -eq 'answer' } | Sort-Object { ToUtc $_.created }, { $_.id })
+    foreach ($r in $answers) {
+        $at = ToUtc $r.created
+        $named = [Collections.Generic.List[object]]::new()
+        $targeted = $false
+        foreach ($t in @($r.ids)) {
+            if (-not $t) { continue }
+            $targeted = $true
+            foreach ($a in $asks) { if ([string]$a.row.id -eq [string]$t -and -not $named.Contains($a)) { $named.Add($a) } }
+        }
+        foreach ($h in @($r.qh)) {
+            if (-not $h -or -not $carriers.ContainsKey([string]$h)) { continue }
+            $targeted = $true
+            if ($carriers[[string]$h].Count -eq 1 -and -not $named.Contains($carriers[[string]$h][0])) { $named.Add($carriers[[string]$h][0]) }
+        }
+        if ($targeted) {
+            foreach ($a in $named) { if ($a.at -lt $at) { $a.done = $true } }
+        } else {
+            $open = @($asks | Where-Object { -not $_.done -and $_.at -lt $at })
+            if ($open.Count -eq 1) { $open[0].done = $true }
+        }
+    }
+    return @($asks | Where-Object { -not $_.done })
+}
+
 # ---------------------------------------------------------------- comment rows -> compact owner rows (no text is kept)
 # kind: answer (ACK: / DISTINGUISH: first, or the marker) beats ask (HasAskText, the scan's own test). A row with no id or no usable time is unparsable.
 function ConvertTo-OwnerRows($Rows) {
@@ -263,10 +326,14 @@ function ConvertTo-OwnerRows($Rows) {
         if ($login.Trim() -ine $OwnerLogin) { continue }
         $body = if ($c.PSObject.Properties['body'] -and $null -ne $c.body) { [string]$c.body } else { '' }
         $kind = ''
-        if ($body -cmatch '^\s*(ACK|DISTINGUISH):' -or $body.Contains($AckMarker, [StringComparison]::Ordinal)) { $kind = 'answer' }
+        # a GitHub quote reply opens with its "> ..." lines: they are skipped before the ACK: / DISTINGUISH: first-line test (the scan, the merge gate, does not skip them)
+        if ($body -cmatch '^(?:[ \t]*>[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*\s*(ACK|DISTINGUISH):' -or $body.Contains($AckMarker, [StringComparison]::Ordinal)) { $kind = 'answer' }
         elseif (HasAskText $body) { $kind = 'ask' }
         if (-not $kind) { continue }
-        $row = @{ id = $id; created = (Fmt $created); updated = (Fmt $updated); kind = $kind }
+        $row = @{ id = $id; created = (Fmt $created); updated = (Fmt $updated); kind = $kind; ids = @(); qh = @() }
+        # reply targeting keeps hashes and ids only, never text: an answer names the comment ids it addresses and hashes the lines it quotes; an ask hashes its own lines
+        if ($kind -eq 'answer') { $row.ids = @(Get-NamedCommentIds $body); $row.qh = @(Get-LineHashes $body $true) }
+        else { $row.qh = @(Get-LineHashes $body $false) }
         if (-not $byId.ContainsKey($id) -or (ToUtc $byId[$id].updated) -lt $updated) { $byId[$id] = $row }
     }
     return , @($byId.Values | Sort-Object { ToUtc $_.created }, { $_.id })
@@ -381,17 +448,13 @@ function Invoke-Pass([int]$PassNo) {
             }
         }
         if (-not $okAll) { continue }
-        # handled = a later owner ANSWER issue comment (scan rule); asks from either endpoint
-        $answers2 = @($owner['issues'] | Where-Object { $_.kind -eq 'answer' } | ForEach-Object { ToUtc $_.created })
-        $asks = [Collections.Generic.List[object]]::new()
-        foreach ($c in $owner['issues']) { if ($c.kind -eq 'ask') { $asks.Add(@{ src = 'issue'; row = $c }) } }
-        foreach ($c in $owner['pulls']) { if ($c.kind -eq 'ask') { $asks.Add(@{ src = 'review'; row = $c }) } }
-        foreach ($a in $asks) {
+        # handled = a later owner ANSWER issue comment that names the ask, or the one untargeted ACK that can only mean it (Get-UnhandledAsks); asks from either endpoint
+        foreach ($a in (Get-UnhandledAsks $owner['issues'] $owner['pulls'])) {
             $askUtc = ToUtc $a.row.updated
-            if (@($answers2 | Where-Object { $_ -gt $askUtc }).Count -gt 0) { continue }
             $unhandledTotal++
             if ($assertMode) { $out.Add("UNHANDLED pr=$n src=$($a.src) comment=$($a.row.id) ask_utc=$(Fmt $askUtc)"); continue }
-            $ekey = "$($a.src):$($a.row.id)"
+            # wake dedupe = comment id + revision (updated_at): an ask edited after its wake wakes once more per edit
+            $ekey = "$($a.src):$($a.row.id)@$([string]$a.row.updated)"
             if ($pe['emitted'].ContainsKey($ekey)) { continue }
             $pe['emitted'][$ekey] = [string]$a.row.updated
             $new++
