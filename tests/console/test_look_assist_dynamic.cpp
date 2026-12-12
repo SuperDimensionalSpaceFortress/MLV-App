@@ -2,6 +2,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/ExportReceiptClone.h"
+#include "../../platform/qt/look_assist_dynamic_prewarm.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
@@ -776,4 +777,183 @@ TEST(LookAssistDynamic, RejectedPatchSolveFallsBackToNeutralBalanceWhiteBalance)
     const int semiPos = applierSrc.indexOf(QLatin1Char(';'), assignPos);
     ASSERT_TRUE(semiPos > assignPos);
     ASSERT_TRUE(applierSrc.mid(assignPos, semiPos - assignPos + 1).contains(QStringLiteral("!= 0 );")));
+}
+
+// CPU-MASTER-BASELINE-FREEZE-1: BACHELOR-MASTER-BASELINE-1 r22 showed one ~1.0-1.27 s present gap on every leg, at
+// the frame where the Dynamic Look Assist sampler landed during play. The landing lambda ran the dynamic GPU config
+// prewarm synchronously on the GUI thread (up to 248 tuples x ~4 ms each). While playing, the prewarm must now run in
+// time-boxed slices; the order starts at the current frame so the tuples the playhead reaches first are built first.
+TEST(LookAssistDynamic, PrewarmIsTimeSlicedDuringPlayback)
+{
+    using lookassist_prewarm::SliceCursor;
+    using lookassist_prewarm::SliceResult;
+    using lookassist_prewarm::Tuple;
+
+    // a) An r22-shaped curve: M16-1243 has 937 frames and the sampler landed 13 keyframes.
+    LookAssistKeyframeCurve curve;
+    curve.keyframes = {
+        {   0,  40, 5200, -2 }, {  78,  65, 5350,  0 }, { 156, 110, 5600,  3 }, { 234,  95, 5900,  5 },
+        { 312,  60, 6150,  2 }, { 390,  20, 6400, -1 }, { 468, -15, 6250, -4 }, { 546,  10, 6000, -2 },
+        { 624,  55, 5750,  1 }, { 702,  90, 5500,  4 }, { 780, 120, 5300,  6 }, { 858,  80, 5450,  2 },
+        { 936,  45, 5600,  0 }
+    };
+    ASSERT_TRUE(curve.isDynamic());
+    const int totalFrames = 937;
+    const size_t maxTuples = 256u - 8u; // kDynamicGpuConfigCacheCapacity - 8, as the synchronous prewarm caps it
+    const auto eval = [&curve](int f) {
+        const LookAssistKeyframe kf = curve.evaluate(f);
+        return Tuple{ kf.exposure, kf.temperature, kf.tint };
+    };
+    const auto quant = [](int &e, int &t, int &ti) { lookassist_prewarm::quantizePlaybackDynamicOverride(e, t, ti); };
+
+    // The quantizer is the playback one MainWindow uses: steps 5 / 25 / 2, rounding half away from zero.
+    int qe = 42, qt = 5212, qti = -3;
+    lookassist_prewarm::quantizePlaybackDynamicOverride(qe, qt, qti);
+    ASSERT_EQ(40, qe);
+    ASSERT_EQ(5200, qt);
+    ASSERT_EQ(-4, qti);
+    qe = -43; qt = 5238; qti = 3;
+    lookassist_prewarm::quantizePlaybackDynamicOverride(qe, qt, qti);
+    ASSERT_EQ(-45, qe);
+    ASSERT_EQ(5250, qt);
+    ASSERT_EQ(4, qti);
+
+    const int startFrame = 130; // r22 3ba8365a: the curve landed at position=130 with play on
+    const std::vector<Tuple> order = lookassist_prewarm::buildPrewarmOrder(totalFrames, startFrame, eval, quant, maxTuples);
+    ASSERT_TRUE(order.size() > 2);
+    ASSERT_TRUE(order.size() <= maxTuples);
+    Tuple first = eval(startFrame);
+    quant(first.exposure, first.temperature, first.tint);
+    ASSERT_EQ(first.exposure, order.front().exposure);
+    ASSERT_EQ(first.temperature, order.front().temperature);
+    ASSERT_EQ(first.tint, order.front().tint);
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        for (size_t j = i + 1; j < order.size(); ++j)
+        {
+            ASSERT_FALSE(order[i] == order[j]);
+        }
+    }
+    // Every quantized tuple the clip can reach is in the order (it is under the cap), in first-reach order from
+    // startFrame, wrapping past the last frame.
+    std::vector<Tuple> expected;
+    for (int i = 0; i < totalFrames; ++i)
+    {
+        Tuple t = eval((startFrame + i) % totalFrames);
+        quant(t.exposure, t.temperature, t.tint);
+        bool seen = false;
+        for (const Tuple &e : expected) seen = seen || e == t;
+        if (!seen) expected.push_back(t);
+    }
+    ASSERT_EQ(expected.size(), order.size());
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        ASSERT_TRUE(expected[i] == order[i]);
+    }
+    // From frame 0 the order is exactly what the synchronous prewarm walks today.
+    const std::vector<Tuple> fromZero = lookassist_prewarm::buildPrewarmOrder(totalFrames, 0, eval, quant, maxTuples);
+    ASSERT_EQ(order.size(), fromZero.size());
+    Tuple zero = eval(0);
+    quant(zero.exposure, zero.temperature, zero.tint);
+    ASSERT_TRUE(zero == fromZero.front());
+
+    // The cap holds on a curve that reaches more unique tuples than the cache can keep.
+    LookAssistKeyframeCurve wide;
+    wide.keyframes = { { 0, -400, 2000, -100 }, { 936, 400, 10000, 100 } };
+    const auto wideEval = [&wide](int f) {
+        const LookAssistKeyframe kf = wide.evaluate(f);
+        return Tuple{ kf.exposure, kf.temperature, kf.tint };
+    };
+    ASSERT_EQ(maxTuples, lookassist_prewarm::buildPrewarmOrder(totalFrames, 0, wideEval, quant, maxTuples).size());
+    // Degenerate inputs: no frames -> empty; an out-of-range start is clamped.
+    ASSERT_TRUE(lookassist_prewarm::buildPrewarmOrder(0, 0, eval, quant, maxTuples).empty());
+    ASSERT_TRUE(lookassist_prewarm::buildPrewarmOrder(totalFrames, 5000, eval, quant, maxTuples).size() == order.size());
+
+    // b) Fake clock, 4 ms per build, 6 ms budget: one slice builds at most 2 tuples, and the slices together build every
+    // tuple exactly once.
+    double fakeNowMs = 0.0;
+    std::vector<int> buildCounts(order.size(), 0);
+    const auto build = [&](const Tuple &t) {
+        for (size_t i = 0; i < order.size(); ++i)
+        {
+            if (order[i] == t) ++buildCounts[i];
+        }
+        fakeNowMs += 4.0;
+    };
+    const auto now = [&]() { return fakeNowMs; };
+    SliceCursor cursor;
+    lookassist_prewarm::syncCursorDigest(cursor, 0xC0FFEEULL);
+    SliceResult r = lookassist_prewarm::runSlice(order, cursor, build, now, 6.0);
+    ASSERT_TRUE(r.built >= 1 && r.built <= 2);
+    ASSERT_FALSE(r.done);
+    ASSERT_TRUE(r.sliceMs <= 8.0);
+    size_t slices = 1;
+    size_t totalBuilt = r.built;
+    while (!r.done && slices < order.size() + 2)
+    {
+        r = lookassist_prewarm::runSlice(order, cursor, build, now, 6.0);
+        ASSERT_TRUE(r.built >= 1 && r.built <= 2);
+        ASSERT_TRUE(r.sliceMs <= 8.0);
+        totalBuilt += r.built;
+        ++slices;
+    }
+    ASSERT_TRUE(r.done);
+    ASSERT_EQ(order.size(), totalBuilt);
+    ASSERT_EQ(order.size(), cursor.next);
+    for (int c : buildCounts) ASSERT_EQ(1, c);
+    // A finished cursor builds nothing more.
+    const SliceResult again = lookassist_prewarm::runSlice(order, cursor, build, now, 6.0);
+    ASSERT_EQ(static_cast<size_t>(0), again.built);
+    ASSERT_TRUE(again.done);
+    // A slow build still makes progress: always at least one per slice.
+    SliceCursor slow;
+    double slowNow = 0.0;
+    const SliceResult s = lookassist_prewarm::runSlice(order, slow, [&](const Tuple &) { slowNow += 50.0; },
+                                                       [&]() { return slowNow; }, 6.0);
+    ASSERT_EQ(static_cast<size_t>(1), s.built);
+    ASSERT_EQ(static_cast<size_t>(1), slow.next);
+
+    // c) The same digest keeps the cursor; a changed digest (curve, base config or clip changed) restarts at next=0.
+    ASSERT_FALSE(lookassist_prewarm::syncCursorDigest(cursor, 0xC0FFEEULL));
+    ASSERT_EQ(order.size(), cursor.next);
+    ASSERT_TRUE(lookassist_prewarm::syncCursorDigest(cursor, 0xBEEFULL));
+    ASSERT_EQ(static_cast<size_t>(0), cursor.next);
+    ASSERT_EQ(static_cast<uint64_t>(0xBEEFULL), cursor.digest);
+
+    // d) Source pins: both call sites route through the scheduler; the landing lambda no longer prewarms synchronously.
+    const QString mainWindowPath = repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp"));
+    QFile mwFile(mainWindowPath);
+    ASSERT_TRUE(mwFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString mw = QString::fromUtf8(mwFile.readAll());
+    const int fnAt = mw.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    ASSERT_TRUE(fnAt >= 0);
+    const int lambdaAt = mw.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), fnAt);
+    const int progressAt = mw.indexOf(QStringLiteral("[this]( int completed, int total )"), lambdaAt);
+    ASSERT_TRUE(lambdaAt > fnAt && progressAt > lambdaAt);
+    const QString landing = mw.mid(lambdaAt, progressAt - lambdaAt);
+    ASSERT_TRUE(landing.contains(QStringLiteral("scheduleDynamicGpuConfigCachePrewarm( \"landing\" );")));
+    ASSERT_FALSE(landing.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve();")));
+    // The prewarm is scheduled before sample_complete is logged, as the synchronous call was.
+    ASSERT_TRUE(landing.indexOf(QStringLiteral("scheduleDynamicGpuConfigCachePrewarm(")) <
+                landing.indexOf(QStringLiteral("look_assist.dynamic.sample_complete")));
+
+    const int queueAt = mw.indexOf(QStringLiteral("&m_lastQueuedPlaybackProcessingReason );"));
+    ASSERT_TRUE(queueAt >= 0);
+    const int queueEnd = mw.indexOf(QStringLiteral("if( playbackProcessingSelected"), queueAt);
+    ASSERT_TRUE(queueEnd > queueAt);
+    const QString queue = mw.mid(queueAt, queueEnd - queueAt);
+    ASSERT_TRUE(queue.contains(QStringLiteral("scheduleDynamicGpuConfigCachePrewarm( \"queue\" );")));
+    ASSERT_FALSE(queue.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve();")));
+
+    // The synchronous prewarm is reached only through the scheduler (definition + its one call there).
+    ASSERT_EQ(2, static_cast<int>(mw.count(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve("))));
+    const int schedAt = mw.indexOf(QStringLiteral("void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )"));
+    ASSERT_TRUE(schedAt >= 0);
+    const int schedEnd = mw.indexOf(QStringLiteral("\nvoid MainWindow::"), schedAt + 10);
+    ASSERT_TRUE(schedEnd > schedAt);
+    const QString sched = mw.mid(schedAt, schedEnd - schedAt);
+    ASSERT_TRUE(sched.contains(QStringLiteral("ui->actionPlay->isChecked()")));
+    ASSERT_TRUE(sched.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve(")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("look_assist.dynamic.prewarm")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("QTimer::singleShot( 0, this, [this]() { runDynamicGpuConfigCachePrewarmSlice(); } );")));
 }
