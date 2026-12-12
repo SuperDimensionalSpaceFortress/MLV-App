@@ -11942,6 +11942,8 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
         m = re.search(r" START_CAP source=explicit capUtc=(\S+) ", log)
         self.assertIsNotNone(m, "an accepted -DeadlineUtc is kept as the caller's deadline (START_CAP source=explicit): " + log)
+        # adversary-0d1dfc34.json A5: parse_utc keeps 6 fraction digits, so the 7th (one tick) is compared on the raw 'o' text the runner logged
+        self.assertRegex(m.group(1), r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z\Z", "the cap is logged as a UTC round-trip ('o') instant")
         return parse_utc(m.group(1))
 
     def test_deadline_utc_unreadable_is_a_typed_usage_refusal_before_any_write(self) -> None:
@@ -11953,6 +11955,26 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         r = self.run_batch(self.specs[:1], "-DeadlineUtc", "not-a-time")
         self.assertIn("BATCH_USAGE DEADLINE_UTC_UNREADABLE -DeadlineUtc must be an ISO 8601 time with Z or an explicit offset, got 'not-a-time'", r.stderr, r.stdout + r.stderr)
         self.assertFalse(self.run_dir.exists())
+
+    def test_deadline_utc_offsetless_with_an_impossible_field_is_unreadable_not_no_offset(self) -> None:
+        # adversary-0d1dfc34.json A1 (introduced): the offsetless branch checked the digit shape only, so an impossible date or clock field with no offset was typed
+        # DEADLINE_UTC_NO_OFFSET (whose remedy, adding Z, still leaves a value no parser reads). NO_OFFSET is now only a date-time that reads once Z is added.
+        for value in ("2099-02-29T18:00:00", "2099-12-12T24:00", "0000-00-00T99:99", "2099-13-01T00:00:00.1234567"):
+            with self.subTest(value=value):
+                self._assert_refused_before_any_write(value, "DEADLINE_UTC_UNREADABLE")
+
+    def test_deadline_utc_check_runs_before_the_first_write_and_the_run_start_stays_after_setup(self) -> None:
+        # adversary-0d1dfc34.json A2 (introduced): r1 moved $t0 above the -RunDir / batch-jobs setup to compare the deadline with it, so a slow or suspended setup moved the
+        # 6 h default (and every room counted from $t0) earlier than on aec316cb. The check reads its own clock before the first write; $t0 is read where it always was.
+        src = RUNNER.read_text(encoding="utf-8")
+        past = src.index("Stop-Usage \"DEADLINE_UTC_PAST ")
+        mkdir_run = src.index("New-Item -ItemType Directory -Force -Path $RunDir | Out-Null")
+        mkdir_jobs = src.index("New-Item -ItemType Directory -Force -Path $jobDir | Out-Null")
+        t0 = src.index("\n$t0 = [DateTime]::UtcNow\n")
+        self.assertLess(past, mkdir_run, "the past-deadline refusal comes before -RunDir is created")
+        self.assertGreater(t0, mkdir_jobs, "the run start ($t0, the 6 h default's anchor) is read after the run-dir setup, as on aec316cb")
+        self.assertEqual(src.count("\n$t0 = [DateTime]::UtcNow\n"), 1, "one run-start read")
+        self.assertIn("$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })", src[t0:t0 + 400], "the deadline follows the run start directly")
 
     def test_deadline_utc_without_an_offset_is_refused_never_read_in_the_host_zone(self) -> None:
         # RED on aec316cb: an offsetless value was read in this host's local zone and converted, and the batch ran on that instant
@@ -11992,6 +12014,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual([b["endReason"] for b in batch_result(r.stdout)["batches"]], ["ALL_LEGS_DONE"], r.stdout)
                 self.assertEqual(self._explicit_cap(), want, value)
+                self.assertIn(f" START_CAP source=explicit capUtc={want.strftime('%Y-%m-%dT%H:%M:%S')}.0000000Z ", (self.run_dir / "batch.log").read_text(encoding="utf-8"), value)
 
     def test_deadline_utc_padded_with_whitespace_is_trimmed_then_read(self) -> None:
         # the trim comes first: a valid 'Z' value with leading / trailing blanks is that instant, never a refusal
