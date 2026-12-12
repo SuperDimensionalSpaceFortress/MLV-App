@@ -13,6 +13,60 @@
 #include <QJsonParseError>
 #include <QPair>
 #include <QUuid>
+#include <QtGlobal>
+
+#include <cmath>
+#include <limits>
+
+namespace {
+
+/* INAPP-BATCH-GUI-HARDENING-1 (r16 item 6, sol S5): the largest count queue.json may hold. Every integer up to 2^53 is
+ * exact as a JSON (double) number; a cast of a double past qint64's range is undefined behaviour. */
+constexpr qint64 kMaxStoredCount = qint64( 1 ) << 53;
+
+/* A present JSON value that is a finite whole number in [lo, hi]. A whole number Qt keeps as an integer (Qt 6) is read
+ * exactly, so 2^53+1, which rounds to 2^53 as a double, is still out of range. */
+bool integralInRange( const QJsonValue &v, qint64 lo, qint64 hi, qint64 *out )
+{
+    if( !v.isDouble() ) return false;
+    const double d = v.toDouble();
+    if( !std::isfinite( d ) || std::trunc( d ) != d ) return false;
+    if( std::fabs( d ) > 2.0 * double( kMaxStoredCount ) ) return false; /* bounds wider than any caller's, exact below */
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const qint64 n = v.toInteger();
+#else
+    const qint64 n = static_cast<qint64>( d );
+#endif
+    if( n < lo || n > hi ) return false;
+    *out = n;
+    return true;
+}
+
+/* A count in a child's progress event: its whole part when it is a finite number within +-2^53, else the fallback.
+ * In range this is the cast the reader always made; out of range it is no longer undefined behaviour. */
+qint64 eventNumber( const QJsonValue &v, qint64 fallback )
+{
+    if( !v.isDouble() ) return fallback;
+    const double d = v.toDouble();
+    if( !std::isfinite( d ) || std::fabs( d ) > double( kMaxStoredCount ) ) return fallback;
+    return static_cast<qint64>( d );
+}
+
+/* An ETA in ms: a very slow rate makes the quotient leave qint64's range, where a cast is undefined behaviour. */
+qint64 boundedMs( double ms )
+{
+    if( !( ms > 0.0 ) ) return 0;
+    if( !std::isfinite( ms ) || ms > double( kMaxStoredCount ) ) return kMaxStoredCount;
+    return static_cast<qint64>( ms );
+}
+
+/* What save() writes for a count: within [0, 2^53], so the strict reader always lists what this build wrote. */
+double storedCount( qint64 v )
+{
+    return static_cast<double>( qBound<qint64>( 0, v, kMaxStoredCount ) );
+}
+
+} // namespace
 
 BatchJobStore::BatchJobStore( const QString &directory )
     : m_directory( directory )
@@ -48,14 +102,73 @@ QString BatchJobStore::stateName( QueuedJobState state )
     return QStringLiteral("queued");
 }
 
-QueuedJobState BatchJobStore::stateFromName( const QString &name )
+QueuedJobState BatchJobStore::stateFromName( const QString &name, bool *known )
 {
+    if( known ) *known = true;
+    if( name == QLatin1String("queued") )    return QueuedJobState::Queued;
     if( name == QLatin1String("running") )   return QueuedJobState::Running;
     if( name == QLatin1String("paused") )    return QueuedJobState::Paused;
     if( name == QLatin1String("done") )      return QueuedJobState::Done;
     if( name == QLatin1String("failed") )    return QueuedJobState::Failed;
     if( name == QLatin1String("cancelled") ) return QueuedJobState::Cancelled;
+    if( known ) *known = false; /* r16 item 6 (sol S5): not one of the six names, so not a state this build knows */
     return QueuedJobState::Queued;
+}
+
+bool BatchJobStore::readEntryFields( const QJsonObject &o, QueuedJob *q )
+{
+    /* INAPP-BATCH-GUI-HARDENING-1 (r16 item 6, sol S5): a key that is present must hold a value of its exact kind; an
+     * absent key keeps its default. Anything else is an entry this build cannot interpret, so load() keeps it verbatim
+     * rather than guessing (an unknown state read as Queued would run a job its writer had finished or held). */
+    const QJsonValue stateValue = o.value( QStringLiteral("state") );
+    QueuedJobState state = QueuedJobState::Queued; /* a missing state is Queued (AnUnreadableEntrySurvivesASave) */
+    if( !stateValue.isUndefined() )
+    {
+        bool known = false;
+        if( !stateValue.isString() ) return false;
+        state = stateFromName( stateValue.toString(), &known );
+        if( !known ) return false;
+    }
+    qint64 framesDone = 0;
+    qint64 framesTotal = 0;
+    qint64 estimateTotal = -1;
+    qint64 exitCode = -1;
+    const struct { const char *key; qint64 lo; qint64 hi; qint64 *out; } numbers[] = {
+        { "framesDone",    0, kMaxStoredCount, &framesDone },
+        { "framesTotal",   0, kMaxStoredCount, &framesTotal },
+        { "estimateTotal", 0, kMaxStoredCount, &estimateTotal },
+        { "exitCode",      std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), &exitCode },
+    };
+    for( const auto &n : numbers )
+    {
+        const QJsonValue v = o.value( QLatin1String( n.key ) );
+        if( !v.isUndefined() && !integralInRange( v, n.lo, n.hi, n.out ) ) return false;
+    }
+    bool flags[2] = { false, false };
+    const char *flagKeys[2] = { "outputClaimed", "gpuExport" };
+    for( int i = 0; i < 2; ++i )
+    {
+        const QJsonValue v = o.value( QLatin1String( flagKeys[i] ) );
+        if( v.isUndefined() ) continue;
+        if( !v.isBool() ) return false;
+        flags[i] = v.toBool();
+    }
+    const QJsonValue messageValue = o.value( QStringLiteral("message") );
+    if( !messageValue.isUndefined() && !messageValue.isString() ) return false;
+
+    q->state = state;
+    /* r17 (opus key3 B1): a saved running job launched, so it owns its output even when its claim was not saved */
+    const bool wasRunning = q->state == QueuedJobState::Running;
+    if( wasRunning ) q->state = QueuedJobState::Paused;
+    q->framesDone = framesDone;
+    q->framesTotal = framesTotal;
+    q->estimateTotal = estimateTotal >= 0 ? estimateTotal : framesTotal; /* absent: the total, as before */
+    q->exitCode = int( exitCode );
+    q->message = messageValue.toString();
+    /* sol r8b A3: a queue written before the flag existed still says a job wrote when it has frames done */
+    q->outputClaimed = flags[0] || q->framesDone > 0 || wasRunning;
+    q->gpuExport = flags[1];
+    return true;
 }
 
 bool BatchJobStore::isSafeJobId( const QString &id )
@@ -86,6 +199,14 @@ bool BatchJobStore::load( QString *error )
         m_jobs.clear();
         m_unreadable = QJsonArray();
         return true;
+    }
+    /* INAPP-BATCH-GUI-HARDENING-1 (r16 item 10, sol S9): a queue.json that is a folder, a FIFO or a device is refused
+     * before open(), which would block on a FIFO with no writer. isFile() follows a symlink to a regular file, so the
+     * link policy is unchanged. BatchManager::loadQueue turns the refusal into read-only plus loadFailed. */
+    if( !QFileInfo( queueFilePath() ).isFile() )
+    {
+        if( error ) *error = QStringLiteral("queue file %1 is not a regular file").arg( queueFilePath() );
+        return false;
     }
     if( !file.open( QIODevice::ReadOnly ) )
     {
@@ -138,18 +259,12 @@ bool BatchJobStore::load( QString *error )
             m_unreadable.append( value );
             continue;
         }
-        q.state = stateFromName( o.value( QStringLiteral("state") ).toString() );
-        /* r17 (opus key3 B1): a saved running job launched, so it owns its output even when its claim was not saved */
-        const bool wasRunning = q.state == QueuedJobState::Running;
-        if( wasRunning ) q.state = QueuedJobState::Paused;
-        q.framesDone = static_cast<qint64>( o.value( QStringLiteral("framesDone") ).toDouble() );
-        q.framesTotal = static_cast<qint64>( o.value( QStringLiteral("framesTotal") ).toDouble() );
-        q.estimateTotal = static_cast<qint64>( o.value( QStringLiteral("estimateTotal") ).toDouble( q.framesTotal ) );
-        q.exitCode = o.value( QStringLiteral("exitCode") ).toInt( -1 );
-        q.message = o.value( QStringLiteral("message") ).toString();
-        /* sol r8b A3: a queue written before the flag existed still says a job wrote when it has frames done */
-        q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0 || wasRunning;
-        q.gpuExport = o.value( QStringLiteral("gpuExport") ).toBool( false );
+        /* r16 item 6 (sol S5): an unknown state or a count, flag or message of the wrong kind is kept verbatim too */
+        if( !readEntryFields( o, &q ) )
+        {
+            m_unreadable.append( value );
+            continue;
+        }
         readable.append( qMakePair( q, value ) );
     }
     QHash<QString, int> uses; /* r8 pass 8 A1: an id two entries share names one document, so neither is listed */
@@ -180,9 +295,10 @@ bool BatchJobStore::save( QString *error ) const
             settleUncommitted( &committed );
         }
         const QueuedJob &saved = q.state == QueuedJobState::Running ? committed : q;
-        o.insert( QStringLiteral("framesDone"), static_cast<double>( saved.framesDone ) );
-        o.insert( QStringLiteral("framesTotal"), static_cast<double>( saved.framesTotal ) );
-        o.insert( QStringLiteral("estimateTotal"), static_cast<double>( q.estimateTotal ) );
+        /* r16 item 6 sibling: written within [0, 2^53], the range the strict reader lists */
+        o.insert( QStringLiteral("framesDone"), storedCount( saved.framesDone ) );
+        o.insert( QStringLiteral("framesTotal"), storedCount( saved.framesTotal ) );
+        o.insert( QStringLiteral("estimateTotal"), storedCount( q.estimateTotal ) );
         o.insert( QStringLiteral("exitCode"), q.exitCode );
         o.insert( QStringLiteral("message"), q.message );
         o.insert( QStringLiteral("outputClaimed"), q.outputClaimed ); /* sol r8b A3 */
@@ -347,25 +463,32 @@ void refreshTotals( QueuedJob *job )
 {
     qint64 sumDone = 0;
     for( qint64 v : job->clipDone ) sumDone += v;
+    /* INAPP-BATCH-GUI-HARDENING-1 (r16 item 7, sol S6): a clip is seen once it has a total of its own OR a DONE or FAIL
+     * settled it. A settled clip is complete at its settled frames (clipDone), not at its total: a DONE sets both
+     * equal, and a FAIL with exported= settles at what was committed. So a failed clip gives up its share of the
+     * estimate and the frames it never wrote, and a setup failure with no total still stops holding an estimate share. */
+    QSet<QString> seen = job->clipSettled;
+    for( auto it = job->clipTotal.constBegin(); it != job->clipTotal.constEnd(); ++it ) seen.insert( it.key() );
     qint64 sumTotal = 0;
-    for( qint64 v : job->clipTotal ) sumTotal += v;
-    const int clipsSeen = job->clipTotal.size();
-    const int clipCount = job->job.clips.size();
+    for( const QString &key : seen )
+        sumTotal += job->clipSettled.contains( key ) ? job->clipDone.value( key, 0 ) : job->clipTotal.value( key, 0 );
+    const qint64 clipsSeen = seen.size();
+    const qint64 clipCount = job->job.clips.size();
     if( clipCount > clipsSeen && job->estimateTotal > 0 && clipCount > 0 )
-        sumTotal += job->estimateTotal * ( clipCount - clipsSeen ) / clipCount;
+    {
+        /* estimate * unseen / clips, split so the product never leaves qint64 (estimate is at most 2^53) */
+        const qint64 unseen = clipCount - clipsSeen;
+        sumTotal += ( job->estimateTotal / clipCount ) * unseen + ( job->estimateTotal % clipCount ) * unseen / clipCount;
+    }
     job->framesDone = sumDone;
     /* r8 (adversary 15437f24 A3): with no estimate, a clip not reached or open with no total of its own leaves the
      * total unknown (0: no percent). A clip DONE or FAIL settled is complete at its count. */
     bool unknown = false;
     if( job->estimateTotal <= 0 )
     {
-        int counted = 0;
         for( auto it = job->clipDone.constBegin(); it != job->clipDone.constEnd(); ++it )
-        {
-            if( job->clipTotal.contains( it.key() ) || job->clipSettled.contains( it.key() ) ) ++counted;
-            else unknown = true;
-        }
-        unknown = unknown || counted < clipCount;
+            if( !seen.contains( it.key() ) ) unknown = true;
+        unknown = unknown || clipsSeen < clipCount;
     }
     job->framesTotal = unknown ? 0 : qMax( sumTotal, sumDone );
 }
@@ -375,7 +498,8 @@ void refreshTotals( QueuedJob *job )
 bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
 {
     const QString kind = event.value( QStringLiteral("event") ).toString();
-    const qint64 ms = static_cast<qint64>( event.value( QStringLiteral("ms") ).toDouble( -1 ) );
+    /* r16 item 6 sibling: every count an event carries is read through eventNumber, never an unchecked cast */
+    const qint64 ms = eventNumber( event.value( QStringLiteral("ms") ), -1 );
     if( kind == QLatin1String("gpu_fallback") )
     {
         const QString reason = event.value( QStringLiteral("reason") ).toString().trimmed();
@@ -399,8 +523,11 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     /* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A1): a clip that fails in its setup (a missing receipt, an unreadable clip,
      * a naming refusal) ends with FAIL and never had a FILE. Once FILE events key the counts, that FAIL (or DONE)
      * opens its own occurrence, so it settles that clip at its own count and the clip before it keeps its credit. */
+    /* INAPP-BATCH-GUI-HARDENING-1 (r16 item 8, sol S7): that holds before the first FILE too, so two setup failures
+     * before any FILE are two clips ("#1", "#2"), not one "name:" key; the child prints FILE only once a clip opens
+     * (BatchRunner.cpp exportSingleFile), after any setup refusal. A RESUME or FRAME never opens an occurrence. */
     const bool settles = kind == QLatin1String("done") || kind == QLatin1String("fail");
-    if( settles && job->clipOccurrence > 0 && !job->clipOpen ) job->clipOccurrence++;
+    if( settles && !job->clipOpen ) job->clipOccurrence++;
     if( settles ) job->clipOpen = false;
     /* r5 A1 (adversary f8b017a7 A1): occurrence keys and clip-name keys never share a spelling. A FAIL before any FILE is
      * keyed by its clip's name; that name ("1") must not be the key of the next clip's first occurrence. */
@@ -415,7 +542,7 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
      * they count as done, so a resume shows 91/200 rather than 1/110. */
     if( kind == QLatin1String("resume") )
     {
-        const qint64 credit = static_cast<qint64>( event.value( QStringLiteral("credit") ).toDouble( 0 ) );
+        const qint64 credit = eventNumber( event.value( QStringLiteral("credit") ), 0 );
         if( credit > 0 )
         {
             job->clipCredit.insert( clip, credit );
@@ -427,7 +554,7 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         /* r10 (adversary 27cc02ae A2): a clip found complete says existing=N and no credit; its N frames are on disk,
          * so it is settled at N at once (a stop or a save before its DONE keeps them). Its DONE skipped=N settles it
          * at N again, never 2N: the clip has no credit to add. */
-        const qint64 existing = static_cast<qint64>( event.value( QStringLiteral("existing") ).toDouble( 0 ) );
+        const qint64 existing = eventNumber( event.value( QStringLiteral("existing") ), 0 );
         if( event.value( QStringLiteral("state") ).toString() == QLatin1String("already_complete") && existing > 0 )
         {
             job->clipDone.insert( clip, existing );
@@ -440,8 +567,8 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     const qint64 credit = job->clipCredit.value( clip, 0 );
     if( kind == QLatin1String("frame") )
     {
-        const qint64 done = static_cast<qint64>( event.value( QStringLiteral("frame") ).toDouble() );
-        const qint64 total = static_cast<qint64>( event.value( QStringLiteral("total") ).toDouble() );
+        const qint64 done = eventNumber( event.value( QStringLiteral("frame") ), 0 );
+        const qint64 total = eventNumber( event.value( QStringLiteral("total") ), 0 );
         job->clipDone.insert( clip, credit + done );
         if( total > 0 ) job->clipTotal.insert( clip, credit + total );
         job->clipProcessed.insert( clip, qMax<qint64>( 0, done ) );
@@ -464,15 +591,15 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
             {
                 job->fps = ( processed - job->rateStartFrames ) * 1000.0 / double( ms - job->rateStartMs );
                 job->etaMs = job->fps > 0.0 && frameFraction( *job ) >= 0.0 /* r8 A3: no ETA to an unknown total */
-                    ? static_cast<qint64>( ( job->framesTotal - job->framesDone ) * 1000.0 / job->fps ) : -1;
+                    ? boundedMs( ( job->framesTotal - job->framesDone ) * 1000.0 / job->fps ) : -1;
             }
         }
         return true;
     }
     if( kind == QLatin1String("done") )
     {
-        const qint64 exported = static_cast<qint64>( event.value( QStringLiteral("exported") ).toDouble() );
-        const qint64 skipped = static_cast<qint64>( event.value( QStringLiteral("skipped") ).toDouble() );
+        const qint64 exported = eventNumber( event.value( QStringLiteral("exported") ), 0 );
+        const qint64 skipped = eventNumber( event.value( QStringLiteral("skipped") ), 0 );
         if( exported + skipped > 0 )
         {
             job->clipDone.insert( clip, credit + exported + skipped );
@@ -490,7 +617,7 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         const QJsonValue exportedValue = event.value( QStringLiteral("exported") );
         if( exportedValue.isDouble() )
         {
-            const qint64 exported = qMax<qint64>( 0, static_cast<qint64>( exportedValue.toDouble() ) );
+            const qint64 exported = qMax<qint64>( 0, eventNumber( exportedValue, 0 ) );
             job->clipDone.insert( clip, credit + exported );
             refreshTotals( job ); /* adversary df68a662 A1 sibling: the total follows too */
         }
@@ -584,5 +711,5 @@ qint64 BatchJobStore::cumulativeEtaMs( const QList<QueuedJob> &jobs )
     for( const QueuedJob &q : jobs ) if( q.state == QueuedJobState::Running ) fps += q.fps;
     if( fps <= 0.0 || cumulativeFraction( jobs ) < 0.0 ) return -1;
     const qint64 remaining = cumulativeFramesTotal( jobs ) - cumulativeFramesDone( jobs );
-    return remaining <= 0 ? 0 : static_cast<qint64>( remaining * 1000.0 / fps );
+    return remaining <= 0 ? 0 : boundedMs( remaining * 1000.0 / fps );
 }
