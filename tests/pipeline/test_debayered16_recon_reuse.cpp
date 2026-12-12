@@ -36,6 +36,8 @@
 #include "../common/repo_paths.h"
 #include "mlv_pipeline_fixture.h"
 #include "../../platform/qt/Debayered16ReconReusePolicy.h"
+#include "../../platform/qt/PlaybackInfoLabelPolicy.h"
+#include "../../platform/qt/PlaybackPrepCpuRoute.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
 #include <algorithm>
@@ -1085,4 +1087,46 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
     }
     ASSERT_EQ(static_cast<size_t>(Debayered16HonourScaleRefusal::Count), names.size());
     ASSERT_EQ(static_cast<size_t>(Debayered16HonourScaleRefusal::Count), reasons.size());
+}
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 G2: an honoured x8 debayered16 frame is reconstructed at x4 and the
+// playback prep box-reduces the remaining x2, so it is presented at x8. The render reports that
+// presented scale as its active scale (debayered16HonourScalePresentedScale), so the frame never reads
+// as clamped (render_thread_playback_scale_factor_clamped = active != requested); the recon scale stays
+// reported on its own in cpu_dualiso_recon_scale.
+TEST(Debayered16ReconReuse, HonouredScale8FrameReportsPresentedScale8AndIsNotClamped)
+{
+    const int fullWidth = 5760;
+    const int fullHeight = 3240;
+    for (const int scale : { 2, 4, 8 })
+    {
+        const int reconScale = debayered16HonourScaleReducedReconScale(scale);
+        const int active = debayered16HonourScalePresentedScale(reconScale, scale);
+        std::printf("[debayered16-honour-scale] x%d recon=%d active=%d clamped=%d\n",
+                    scale, reconScale, active, active != scale ? 1 : 0);
+        ASSERT_EQ(scale, active);
+        ASSERT_FALSE(active != scale);
+
+        // The presented scale is what the prep and the HUD label compute from the frame's own sizes:
+        // the render's output (full / reconScale) box-reduced by the prep's residual factor.
+        PlaybackPrepReducedInputs prep;
+        prep.playbackActive = true;
+        prep.zoomFit = true;
+        prep.requestedScale = scale;
+        prep.sourceWidth = fullWidth / reconScale;
+        prep.sourceHeight = fullHeight / reconScale;
+        prep.mlvWidth = fullWidth;
+        prep.mlvHeight = fullHeight;
+        const PlaybackPrepReducedDecision decision = playbackPrepDecideReduced(prep);
+        const int prepFactor = decision.factor;
+        ASSERT_EQ(scale, reconScale * prepFactor);
+        ASSERT_EQ(scale, playback_info_label::presentedScaleOfCpuPrepRoute(active, fullWidth,
+                                                                           prep.sourceWidth, prepFactor));
+    }
+    ASSERT_EQ(4, debayered16HonourScaleReducedReconScale(8));
+    // A recon at any other scale than the request's honour-scale recon scale reports itself.
+    ASSERT_EQ(2, debayered16HonourScalePresentedScale(2, 8));
+    ASSERT_EQ(1, debayered16HonourScalePresentedScale(1, 8));
+    ASSERT_EQ(2, debayered16HonourScalePresentedScale(2, 4));
+    ASSERT_EQ(4, debayered16HonourScalePresentedScale(4, 2));
 }

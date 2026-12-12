@@ -23,6 +23,7 @@
 #include "../../src/processing/playback_downsample.h"
 #include "playback_path_test_state.h"
 #include "../../platform/qt/PlaybackInfoLabelPolicy.h"
+#include "../../platform/qt/Debayered16ReconReusePolicy.h"
 
 #include <QDir>
 #include <QImage>
@@ -929,4 +930,135 @@ TEST(CpuDualIsoPreviewScale, Scale8CropsNonMultipleOf32Height)
     ASSERT_EQ(static_cast<int>((testHeight / 32) * 32), plan.sourceHeight);
     ASSERT_EQ(fixture.width() / 8, plan.reducedWidth);
     ASSERT_EQ(plan.sourceHeight / 8, plan.reducedHeight);
+}
+
+namespace {
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 G1: the two consumers of the recon worker's CPU reduced recon.
+enum class ReducedReconConsumer { Processed8, AdmittedDebayered16 };
+
+struct ReducedConsumerOutcome
+{
+    int planScale = 0;      // the scale the worker asked the plan for
+    bool planned = false;   // the plan admitted it
+    int plannedScale = 0;   // plan.scale
+    bool accepted = false;  // the consumer rendered from the reduced recon (renderedFromReducedRecon)
+};
+
+// What RenderFrameThread does for one frame of `consumer` at playback scale `playbackScale`: the
+// worker plans at cpuReducedReconPlanScale (reconFrameForWorker), runs the recon, and the consumer
+// either renders from it or declines. forcePlanScale > 0 overrides the plan scale (mutation rows).
+ReducedConsumerOutcome driveReducedConsumer(MlvPipelineFixture & fixture, uint64_t frame, int playbackScale,
+                                            ReducedReconConsumer consumer, int forcePlanScale = 0)
+{
+    ReducedConsumerOutcome outcome;
+    const bool admittedDebayered16 = consumer == ReducedReconConsumer::AdmittedDebayered16;
+    outcome.planScale = forcePlanScale > 0 ? forcePlanScale
+                                           : cpuReducedReconPlanScale(admittedDebayered16, playbackScale);
+    mlvDualIsoPreviewScaleRecon_t plan;
+    if (!mlvDualIsoPreviewScaleReconPlan(fixture.video(), outcome.planScale, &plan))
+    {
+        std::printf("[cpu-scale8-consumer] x%d plan x%d refused: %s\n", playbackScale, outcome.planScale, plan.reason);
+        return outcome;
+    }
+    outcome.planned = true;
+    outcome.plannedScale = plan.scale;
+    std::vector<uint16_t> raw = decodeRaw(fixture, frame);
+    if (raw.empty()) return outcome;
+    std::vector<uint16_t> reduced(static_cast<size_t>(plan.reducedWidth) * static_cast<size_t>(plan.reducedHeight));
+    WorkerState worker;
+    if (mlvDualIsoPreviewScaleReconRun(fixture.video(), &plan, raw.data(), reduced.data(),
+                                       &worker.state, 1, nullptr, nullptr) != 1)
+    {
+        std::printf("[cpu-scale8-consumer] x%d run at x%d declined\n", playbackScale, plan.scale);
+        return outcome;
+    }
+    if (!admittedDebayered16)
+    {
+        std::vector<uint8_t> out(outputBytes(fixture, playbackScale));
+        PreviewEnvelope envelope(playbackScale);
+        outcome.accepted = getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(
+                               fixture.video(), frame, reduced.data(), plan.reducedWidth, plan.reducedHeight,
+                               plan.scale, out.data(), 1, playbackScale) == 1;
+    }
+    else
+    {
+        // The render's reuse gate (reuse.honourScaleAdmitted) and then the reduced debayer.
+        const bool gate = plan.scale == debayered16HonourScaleReducedReconScale(playbackScale);
+        std::vector<uint16_t> out(static_cast<size_t>(fixture.width()) * static_cast<size_t>(fixture.height()) * 3u);
+        int outWidth = 0;
+        int outHeight = 0;
+        outcome.accepted = gate
+            && getMlvRawFrameDebayeredFromReducedReconnedRaw16(
+                   fixture.video(), frame, reduced.data(), plan.reducedWidth, plan.reducedHeight, plan.scale,
+                   out.data(), llrpHQDualIso(fixture.video()) ? 1 : 0, &outWidth, &outHeight) == 1;
+    }
+    std::printf("[cpu-scale8-consumer] x%d %s plan=x%d accepted=%d\n", playbackScale,
+                admittedDebayered16 ? "debayered16" : "processed8", plan.scale, outcome.accepted ? 1 : 0);
+    return outcome;
+}
+
+} // namespace
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 G1 (a): a processed8 request at x8 plans the reduced recon at x8 (the only
+// scale getMlvProcessedFrame8ScaledFromReducedReconnedRaw16 accepts at x8) and renders from it. On
+// 5624fe5f the worker mapped every x8 plan to x4 and processed8 threw the recon away.
+TEST(CpuDualIsoPreviewScale, Scale8Processed8PlansAtScale8AndRendersFromTheReducedRecon)
+{
+    KillSwitchGuard guard;
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openHqFixture(fixture, true));
+    ASSERT_TRUE(llrpHQDualIso(fixture.video()) != 0);
+    ASSERT_FALSE(fixture.renderFrame8(0).empty());
+
+    ASSERT_EQ(8, cpuReducedReconPlanScale(false, 8));
+    const ReducedConsumerOutcome outcome = driveReducedConsumer(fixture, 1, 8, ReducedReconConsumer::Processed8);
+    ASSERT_EQ(8, outcome.planScale);
+    ASSERT_TRUE(outcome.planned);
+    ASSERT_EQ(8, outcome.plannedScale);
+    ASSERT_TRUE(outcome.accepted);
+}
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 G1 (b), adversarial pairing: drive every reduced playback scale through BOTH
+// consumers and require the planned recon scale to be the scale that consumer accepts, and the consumer to
+// render from it. The mutation rows feed each consumer the other consumer's x8 plan and require a decline,
+// so a plan scale shared across consumers (the 5624fe5f defect) cannot pass.
+TEST(CpuDualIsoPreviewScale, EveryReducedScalePlansTheReconScaleEachConsumerAccepts)
+{
+    KillSwitchGuard guard;
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openHqFixture(fixture, true));
+    ASSERT_TRUE(llrpHQDualIso(fixture.video()) != 0);
+    ASSERT_FALSE(fixture.renderFrame8(0).empty());
+
+    for (const int scale : { 2, 4, 8 })
+    {
+        const ReducedConsumerOutcome processed8 =
+            driveReducedConsumer(fixture, 1, scale, ReducedReconConsumer::Processed8);
+        ASSERT_EQ(scale, processed8.planScale);
+        ASSERT_TRUE(processed8.planned);
+        ASSERT_EQ(scale, processed8.plannedScale);
+        ASSERT_TRUE(processed8.accepted);
+
+        const ReducedConsumerOutcome debayered16 =
+            driveReducedConsumer(fixture, 1, scale, ReducedReconConsumer::AdmittedDebayered16);
+        ASSERT_EQ(debayered16HonourScaleReducedReconScale(scale), debayered16.planScale);
+        ASSERT_TRUE(debayered16.planned);
+        ASSERT_EQ(debayered16HonourScaleReducedReconScale(scale), debayered16.plannedScale);
+        ASSERT_TRUE(debayered16.accepted);
+    }
+    // x8 only: the two consumers need different recon scales.
+    ASSERT_EQ(4, cpuReducedReconPlanScale(true, 8));
+    ASSERT_EQ(8, cpuReducedReconPlanScale(false, 8));
+    const ReducedConsumerOutcome processed8OnX4 =
+        driveReducedConsumer(fixture, 1, 8, ReducedReconConsumer::Processed8, 4);
+    ASSERT_TRUE(processed8OnX4.planned);
+    ASSERT_FALSE(processed8OnX4.accepted);
+    const ReducedConsumerOutcome debayered16OnX8 =
+        driveReducedConsumer(fixture, 1, 8, ReducedReconConsumer::AdmittedDebayered16, 8);
+    ASSERT_TRUE(debayered16OnX8.planned);
+    ASSERT_FALSE(debayered16OnX8.accepted);
+    // Scale 1 plans nothing for either consumer.
+    ASSERT_EQ(1, cpuReducedReconPlanScale(false, 1));
+    ASSERT_EQ(1, cpuReducedReconPlanScale(true, 1));
 }
