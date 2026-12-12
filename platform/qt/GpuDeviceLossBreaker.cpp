@@ -66,7 +66,13 @@ std::function<std::vector<core::GpuIdentity>()> g_cardReaderForTesting;
 std::function<core::CardRead()> g_cardInventoryReaderForTesting;
 std::function<GpuFieldTelemetry::GlIdentity()> g_glIdentityForTesting;
 std::function<void()> g_beforeRecentReadForTesting;
+std::function<long long()> g_clockForTesting;
 constexpr int kCardReadTimeoutMs = 2000;
+
+long long currentUtcMs()
+{
+    return g_clockForTesting ? g_clockForTesting() : QDateTime::currentMSecsSinceEpoch();
+}
 
 GpuFieldTelemetry::GlIdentity currentGlIdentity()
 {
@@ -158,24 +164,23 @@ void handleSessionLoss()
     const bool beforeApplication = g_sessionLossBeforeApplication.load();
     const GpuFieldTelemetry::GlIdentity id = beforeApplication ? GpuFieldTelemetry::GlIdentity() : currentGlIdentity();
     const ClipProfile clip = beforeApplication ? ClipProfile() : g_clip;
-    const long long now = QDateTime::currentMSecsSinceEpoch();
-    const long long faultUtcMs = g_sessionLossUtcMs.load();
     core::Loss loss;
-    // A fault time from before the window (a wrong clock) would keep every stored entry in it, and one ahead of the clock is
-    // not a time yet: both count as now.
-    loss.utcMs = faultUtcMs >= now - core::kWindowMs && faultUtcMs < now ? faultUtcMs : now;
     loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
                                 clip.bitsPerPixel, clip.compressed);
 
     if (g_beforeRecentReadForTesting) g_beforeRecentReadForTesting();
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     std::vector<core::Loss> recent = readRecent(*settings);
-    // PLAYBACK-BACKEND-R5-A1-CARRY-1: a stored entry later than the present (a clock step back, a restored store) is dropped.
-    // The bound is the present, not the fault time: a startup loss is handled up to kWindowMs after it, and a loss stored in
-    // between still counts. Adversary 37b4ee7a:A1: the present is read after the store, so a loss another instance stored
-    // after `now` was read, and before the store was, is not later than it.
-    const long long afterRead = QDateTime::currentMSecsSinceEpoch();
-    const core::RecordResult result = core::recordLoss(recent, loss, afterRead > now ? afterRead : now);
+    // PLAYBACK-BACKEND-R5-A1-CARRY-1: the clock is read once, after the store (adversary 37b4ee7a:A1, 4ba63ef8:A1). A loss
+    // another instance stored while this ran is not later than now, and after a clock step back neither is this loss.
+    const long long now = currentUtcMs();
+    const long long faultUtcMs = g_sessionLossUtcMs.load();
+    // A fault time from before the window (a wrong clock) would keep every stored entry in it, and one ahead of the clock is
+    // not a time yet: both count as now.
+    loss.utcMs = faultUtcMs >= now - core::kWindowMs && faultUtcMs < now ? faultUtcMs : now;
+    // A stored entry later than now (a clock step back, a restored store) is dropped. The bound is now, not the fault time: a
+    // startup loss is handled up to kWindowMs after it, and a loss stored in between still counts.
+    const core::RecordResult result = core::recordLoss(recent, loss, now);
     writeRecent(*settings, recent);
     GpuFieldTelemetry::noteRecovery("device_loss", "cuda_suppressed_session");
 
@@ -388,6 +393,7 @@ void resetForTesting()
     g_cardInventoryReaderForTesting = nullptr;
     g_glIdentityForTesting = nullptr;
     g_beforeRecentReadForTesting = nullptr;
+    g_clockForTesting = nullptr;
     g_sessionLossUtcMs.store(0);
     g_sessionLossBeforeApplication.store(false);
 }
@@ -416,6 +422,11 @@ void setApplicationAbsentForTesting(bool absent)
 void setBeforeRecentReadForTesting(std::function<void()> hook)
 {
     g_beforeRecentReadForTesting = std::move(hook);
+}
+
+void setClockForTesting(std::function<long long()> clock)
+{
+    g_clockForTesting = std::move(clock);
 }
 
 } // namespace GpuDeviceLossBreaker

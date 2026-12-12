@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -194,18 +195,48 @@ TEST(GpuDeviceLossBreaker, AStoredLossBetweenTheLossAndNowCountsAndOneAfterNowIs
 }
 
 // Adversary 37b4ee7a:A5: two counted losses are within kWindowMs of each other on either side. An entry up to the present but
-// more than kWindowMs after the loss is dropped; exactly kWindowMs after it still counts.
+// more than kWindowMs after the loss is not counted; exactly kWindowMs after it still counts. Adversary 4ba63ef8:A2: the
+// uncounted entry is a real loss (not later than the present), so it is kept.
 TEST(GpuDeviceLossBreaker, AStoredLossMoreThanTheWindowAfterTheLossDoesNotCount)
 {
     std::vector<core::Loss> recent = {{kT0 + core::kWindowMs + 1, "k"}};
     const core::RecordResult r = core::recordLoss(recent, {kT0, "k"}, kT0 + core::kWindowMs + 1);
     ASSERT_EQ(1, r.sameProfileInWindow);
     ASSERT_FALSE(r.setSafeStart);
-    ASSERT_EQ(1, (int)recent.size());
-    ASSERT_EQ(kT0, recent[0].utcMs);
+    ASSERT_EQ(2, (int)recent.size());
 
     recent = {{kT0 + core::kWindowMs, "k"}};
     ASSERT_TRUE(core::recordLoss(recent, {kT0, "k"}, kT0 + core::kWindowMs + 1).setSafeStart);
+}
+
+// Adversary 4ba63ef8:A2: a loss handled late on another profile keeps a real loss stored after it, and the next loss on that
+// entry's profile within the window still counts it.
+TEST(GpuDeviceLossBreaker, ALateLossOnAnotherProfileKeepsARealLossStoredAfterIt)
+{
+    const std::string nv = "NVIDIA GeForce RTX 3060;610.74;1920x1080x14c";
+    std::vector<core::Loss> recent = {{kT0 + 610000, nv}};
+    const core::RecordResult late = core::recordLoss(recent, {kT0, "unknown;unknown;unknown"}, kT0 + 611000);
+    ASSERT_FALSE(late.setSafeStart);
+    ASSERT_EQ(2, (int)recent.size());
+    const core::RecordResult next = core::recordLoss(recent, {kT0 + 620000, nv}, kT0 + 620000);
+    ASSERT_EQ(2, next.sameProfileInWindow);
+    ASSERT_TRUE(next.setSafeStart);
+}
+
+// Adversary 4ba63ef8:A3 (and 37b4ee7a:A6): the window compares never overflow, whatever values the caller passes.
+TEST(GpuDeviceLossBreaker, TheWindowComparesHoldAtTheExtremesOfTheTimestampRange)
+{
+    const long long kMax = std::numeric_limits<long long>::max();
+    std::vector<core::Loss> recent = {{kMax, "k"}};   // later than the loss by 2^63 ms
+    core::RecordResult r = core::recordLoss(recent, {-1, "k"}, kMax);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+
+    recent = {{-1, "k"}};   // earlier than the loss by 2^63 ms: pruned
+    r = core::recordLoss(recent, {kMax, "k"}, kMax);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
 }
 
 TEST(GpuDeviceLossBreaker, SerializeParseRoundTrip)

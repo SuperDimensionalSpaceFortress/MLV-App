@@ -24,6 +24,8 @@
 #include <QString>
 #include <QStringList>
 #include <QThread>
+
+#include <functional>
 #include <QUuid>
 
 #include <atomic>
@@ -2999,7 +3001,8 @@ TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTh
 // real loss another instance stored in between still counts.
 namespace
 {
-void deliverAStartupLossOverAStoredEntry(BreakerScope &breaker, const std::string &key, long long fault, long long storedUtcMs)
+void deliverAStartupLossOverAStoredEntry(BreakerScope &breaker, const std::string &key, long long fault, long long storedUtcMs,
+                                         const std::function<void()> &afterNewProcess = std::function<void()>())
 {
     namespace core = GpuDeviceLossBreakerCore;
     {
@@ -3012,6 +3015,7 @@ void deliverAStartupLossOverAStoredEntry(BreakerScope &breaker, const std::strin
         s->sync();
     }
     breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    if (afterNewProcess) afterNewProcess();
     GpuFieldTelemetry::CudaFault loss;
     loss.dll = "recon";
     loss.stage = "create:device_count";
@@ -3096,6 +3100,47 @@ TEST(PlaybackBackendApply, ALossAnotherInstanceStoresWhileTheHandlerRunsStillCou
     GpuDeviceLossBreaker::deliverPendingSessionLoss();
     QCoreApplication::processEvents();
     ASSERT_TRUE(otherStamp > 0);   // the hook ran
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(2, (int)storedRecentLosses().size());
+}
+
+// Adversary 4ba63ef8:A1: the clock steps back while the handler runs (5000 -> 2000 ms past a base, before the store is read). The
+// handler reads its clock once, after the store, so a stored row at 4000 is later than the present and is dropped; the loss
+// counts at its own fault time, 1000.
+TEST(PlaybackBackendApply, AClockStepBackWhileTheHandlerRunsStillDropsALaterStoredLoss)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long base = QDateTime::currentMSecsSinceEpoch() - 10000;
+    long long clock = base + 5000;
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, base + 1000, base + 4000, [&clock, base]() {
+        GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
+        GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&clock, base]() { clock = base + 2000; });
+    });
+    ASSERT_FALSE(storedSafeStart());
+    const QStringList recent = storedRecentLosses();
+    ASSERT_EQ(1, (int)recent.size());
+    core::Loss only;
+    ASSERT_TRUE(core::parse(recent.at(0).toStdString(), &only));
+    ASSERT_EQ(base + 1000, only.utcMs);
+}
+
+// Adversary 4ba63ef8:A7: the handler bounds stored losses by its own clock exactly. A deferred loss (fault 300 s before the
+// clock) counts a row stamped at the clock and drops one stamped a millisecond after it.
+TEST(PlaybackBackendApply, TheHandlerBoundsStoredLossesByItsOwnClockExactly)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long clock = QDateTime::currentMSecsSinceEpoch();
+    const auto fixClock = [clock]() { GpuDeviceLossBreaker::setClockForTesting([clock]() { return clock; }); };
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, clock - 300000, clock + 1, fixClock);
+    ASSERT_FALSE(storedSafeStart());
+    ASSERT_EQ(1, (int)storedRecentLosses().size());
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, clock - 300000, clock, fixClock);
     ASSERT_TRUE(storedSafeStart());
     ASSERT_EQ(2, (int)storedRecentLosses().size());
 }

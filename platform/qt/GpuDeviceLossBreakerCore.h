@@ -164,23 +164,32 @@ struct RecordResult
     bool setSafeStart = false;
 };
 
-/* Keeps only entries within kWindowMs of `loss` on either side and not later than the present, the later of nowMs and
+/* later - earlier <= kWindowMs for later >= earlier, with no signed overflow whatever the stored values (adversary
+ * 4ba63ef8:A3): the difference of two long longs, the later first, always fits an unsigned long long. */
+inline bool withinWindowAfter(long long later, long long earlier)
+{
+    return static_cast<unsigned long long>(later) - static_cast<unsigned long long>(earlier)
+        <= static_cast<unsigned long long>(kWindowMs);
+}
+
+/* Drops entries older than kWindowMs before `loss` and every entry later than the present, the later of nowMs and
  * loss.utcMs (PLAYBACK-BACKEND-R5-A1-CARRY-1). An entry stamped after the present (a clock step back, a restored or
- * hand-edited store) is dropped, never clamped or kept-but-uncounted: kept, it would count once real time passed it. An entry
- * more than kWindowMs after `loss` (adversary 37b4ee7a:A5: a loss handled late) is no repeat of it within the window.
- * Then appends `loss` and keeps the newest kMaxRecent. */
+ * hand-edited store) is dropped, never clamped or kept-but-uncounted: kept, it would count once real time passed it.
+ * Then appends `loss` and keeps the newest kMaxRecent. Counts the entries on the loss's profile within kWindowMs of it on
+ * either side: an entry up to the present but more than kWindowMs after a loss handled late (adversary 37b4ee7a:A5) is no
+ * repeat of it, yet it is a real loss and stays for the next one (adversary 4ba63ef8:A2). */
 inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
 {
     const long long present = nowMs > loss.utcMs ? nowMs : loss.utcMs;
     std::vector<Loss> kept;
     for (const Loss & e : recent)
-        if (e.utcMs <= present && loss.utcMs - e.utcMs <= kWindowMs && e.utcMs - loss.utcMs <= kWindowMs) kept.push_back(e);
+        if (e.utcMs <= present && (e.utcMs >= loss.utcMs || withinWindowAfter(loss.utcMs, e.utcMs))) kept.push_back(e);
     kept.push_back(loss);
     if (kept.size() > kMaxRecent) kept.erase(kept.begin(), kept.end() - static_cast<std::ptrdiff_t>(kMaxRecent));
     recent.swap(kept);
     RecordResult r;
     for (const Loss & e : recent)
-        if (e.key == loss.key) ++r.sameProfileInWindow;
+        if (e.key == loss.key && (e.utcMs <= loss.utcMs || withinWindowAfter(e.utcMs, loss.utcMs))) ++r.sameProfileInWindow;
     r.setSafeStart = r.sameProfileInWindow >= kThreshold;
     return r;
 }
