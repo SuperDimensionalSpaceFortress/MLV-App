@@ -539,8 +539,21 @@ TEST(DualIsoPipeline, CpuScale1AmazeAndWbProductionParityAndFailure)
     };
 
     // 1. Alternating dimensions + constrained OpenMP team byte-exact parity in debayerAmaze
-    const int prev_max_levels = omp_get_max_active_levels();
-    omp_set_max_active_levels(1);
+    struct ScopedCpu1xHooksAndOmp
+    {
+        int prev_max_levels;
+        ScopedCpu1xHooksAndOmp()
+            : prev_max_levels(omp_get_max_active_levels())
+        {
+            omp_set_max_active_levels(1);
+        }
+        ~ScopedCpu1xHooksAndOmp()
+        {
+            omp_set_max_active_levels(prev_max_levels);
+            debayerAmazeSetAuxAllocationFailureForTesting(-1);
+            amazeDemosaicSetAllocationFailureForTesting(0);
+        }
+    } scoped_hooks_and_omp;
     const int dims[][2] = { {128, 160}, {192, 192}, {128, 160} };
     for (const auto & d : dims)
     {
@@ -590,13 +603,41 @@ TEST(DualIsoPipeline, CpuScale1AmazeAndWbProductionParityAndFailure)
         ASSERT_EQ(1, ok_pthread);
         ASSERT_EQ(0u, amaze_partition_count_differing(out4, out_pthread));
     }
-    omp_set_max_active_levels(prev_max_levels);
 
     // 2. G8: Single OpenMP worker failure (enabled=3 fails only 2nd worker) in BOTH debayerAmaze
-    //    and dualiso amaze_plane_stage leaves output untouched and recovers.
+    //    and dualiso amaze_plane_stage leaves output untouched and recovers cleanly.
+    {
+        // Direct demosaic() sequence with enabled=3 (no reset between calls) proves
+        // single-call failure (1st succeeds, 2nd fails, 3rd succeeds) vs fail-all.
+        const int w = 64, h = 64;
+        std::vector<float> rawBuf(static_cast<size_t>(w) * h, 1000.0f);
+        std::vector<float> rBuf(static_cast<size_t>(w) * h, 0.0f);
+        std::vector<float> gBuf(static_cast<size_t>(w) * h, 0.0f);
+        std::vector<float> bBuf(static_cast<size_t>(w) * h, 0.0f);
+        std::vector<float *> rawRows(h), rRows(h), gRows(h), bRows(h);
+        for (int y = 0; y < h; ++y) {
+            rawRows[y] = rawBuf.data() + static_cast<size_t>(y) * w;
+            rRows[y] = rBuf.data() + static_cast<size_t>(y) * w;
+            gRows[y] = gBuf.data() + static_cast<size_t>(y) * w;
+            bRows[y] = bBuf.data() + static_cast<size_t>(y) * w;
+        }
+        amazeinfo_t info = { rawRows.data(), rRows.data(), gRows.data(), bRows.data(), 0, 0, w, h, 0, 0, 0, 1 };
+        amazeDemosaicSetAllocationFailureForTesting(3);
+        ASSERT_EQ(1, demosaic(&info));
+        ASSERT_EQ(0, demosaic(&info));
+        ASSERT_EQ(1, demosaic(&info));
+        amazeDemosaicSetAllocationFailureForTesting(0);
+    }
     {
         const int w = 128, h = 160;
         std::vector<float> bayer = makeBayer(w, h);
+        std::vector<uint16_t> clean(static_cast<size_t>(w) * h * 3, 0);
+        {
+            AmazePartitionOmpScope s4(4);
+            std::vector<float> bayer_clean = bayer;
+            ASSERT_EQ(1, debayerAmaze(clean.data(), bayer_clean.data(), w, h, 4, 800));
+        }
+
         std::vector<uint16_t> sentinel(static_cast<size_t>(w) * h * 3, 0xA55Au);
         std::vector<uint16_t> out = sentinel;
         AmazePartitionOmpScope s4(4);
@@ -608,19 +649,24 @@ TEST(DualIsoPipeline, CpuScale1AmazeAndWbProductionParityAndFailure)
 
         std::vector<uint16_t> recovered(static_cast<size_t>(w) * h * 3, 0);
         ASSERT_EQ(1, debayerAmaze(recovered.data(), bayer.data(), w, h, 4, 800));
+        ASSERT_EQ(0u, amaze_partition_count_differing(clean, recovered));
     }
     {
         struct raw_info raw = amaze_partition_synthetic_raw_info(256, 256);
         const std::vector<uint16_t> source = amaze_partition_synthetic_frame(raw);
+        std::vector<uint16_t> clean;
         std::vector<uint16_t> out;
         std::vector<uint16_t> recovered;
 
         AmazePartitionOmpScope s4(4);
+        ASSERT_TRUE(amaze_partition_run(raw, source, 4, 800, &clean));
         amazeDemosaicSetAllocationFailureForTesting(3);
         const bool ok = amaze_partition_run(raw, source, 4, 800, &out);
         amazeDemosaicSetAllocationFailureForTesting(0);
         ASSERT_FALSE(ok);
+        ASSERT_EQ(0u, amaze_partition_count_differing(source, out));
         ASSERT_TRUE(amaze_partition_run(raw, source, 4, 800, &recovered));
+        ASSERT_EQ(0u, amaze_partition_count_differing(clean, recovered));
     }
 
     // 3. wb_convert + wb_undo OpenMP team parity
