@@ -89,7 +89,8 @@ MIXED_CLOCK_WAIT_UNTIL_RX = re.compile(r"""['"]-WaitUntilUtc['"]\s*,|-WaitUntilU
 KNOWN_WALL_DEADLINES = frozenset({
     ("Invoke-VenueBaseline.ps1", "CAPTURED_WALL", "$deadline = $startedUtc.AddSeconds($MaxTotalSec)"),
     ("Invoke-VenueChain.ps1", "CAPTURED_WALL", "$deadline = $(if ($DeadlineUtc) { [DateTimeOffset]::Parse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { $t0.AddHours(6) })"),
-    ("Invoke-VenueLeaseBatch.ps1", "CAPTURED_WALL", "$deadline = $(if ($DeadlineUtc) { [DateTimeOffset]::Parse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { $t0.AddHours(6) })"),
+    # VENUE-LEASE-BATCH-DEADLINE-PARSE-1: the same 6 h default; the explicit value is now read (and refused) before -RunDir exists, and only the parsed instant is used here
+    ("Invoke-VenueLeaseBatch.ps1", "CAPTURED_WALL", "$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })"),
 })
 
 
@@ -6890,7 +6891,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = self.run_batch([spec], "-ExportBudgetScript", str(fake), "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=1)), FAKE_BUDGET_PID_FILE=str(pid_file))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         # r19 (adversary pass 22 A1): with no room left no spec read starts either, so the refusal can now come at the first read (SPEC_READ_TIMEOUT), before the budget's own
-        noroom = r"BATCH_USAGE (EXPORT_BUDGET_PREFLIGHT_TIMEOUT|SPEC_READ_TIMEOUT) "
+        # VENUE-LEASE-BATCH-DEADLINE-PARSE-1: and a deadline 1 s ahead is usually gone before pwsh reaches the -DeadlineUtc check, which refuses it DEADLINE_UTC_PAST before any write
+        noroom = r"BATCH_USAGE (EXPORT_BUDGET_PREFLIGHT_TIMEOUT|SPEC_READ_TIMEOUT|DEADLINE_UTC_PAST) "
         self.assertRegex(r.stderr, noroom)
         self.assertFalse(pid_file.exists(), "no preflight child was started with no room left")
         self.assertEqual(self.kinds(), [])
@@ -6902,15 +6904,17 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = self.run_batch([spec], "-ExportBudgetScript", str(fake), "-DeadlineUtc", "0001-01-01T00:00:00Z", FAKE_BUDGET_PID_FILE=str(pid_file))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         # adversary pass 22 A1: a deadline long gone starts NO read (a 1 s floor read the spec anyway and refused only at the budget): the first read is the typed refusal
-        self.assertIn("BATCH_USAGE SPEC_READ_TIMEOUT ", r.stderr)
+        # VENUE-LEASE-BATCH-DEADLINE-PARSE-1: it is now refused even earlier, at the -DeadlineUtc check, before -RunDir or any read (DEADLINE_UTC_PAST, still exit 2, still no child)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_PAST ", r.stderr)
         self.assertFalse(pid_file.exists(), "no preflight child was started with no room left")
         for p in (self.events, self.leg_args, self.claim_path):
             p.unlink(missing_ok=True)
         shutil.rmtree(self.run_dir, ignore_errors=True)
         r = self.run_plan(self.write_plan([self.item(spec, "A", self.commit_a)]), "-ExportBudgetScript", str(fake), "-DeadlineUtc", "0001-01-01T00:00:00Z", FAKE_BUDGET_PID_FILE=str(pid_file))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        # (r19: the plan file's own bounded read refuses first with no room: LEG_PLAN_UNREADABLE, still typed and never LEG_PLAN_INVALID)
-        self.assertRegex(r.stderr, r"LEG_PLAN_REFUSED reason=(EXPORT_BUDGET_PREFLIGHT_TIMEOUT item=1 |SPEC_READ_TIMEOUT item=1 |LEG_PLAN_UNREADABLE )")
+        # (r19: the plan file's own bounded read refuses first with no room: LEG_PLAN_UNREADABLE, still typed and never LEG_PLAN_INVALID; the -DeadlineUtc check now comes first of all)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_PAST ", r.stderr)
+        self.assertFalse(self.run_dir.exists(), "a deadline already past writes nothing")
         self.assertNotIn("LEG_PLAN_INVALID", r.stderr)
         self.assertFalse(pid_file.exists(), "no preflight child was started with no room left")
 
@@ -11900,6 +11904,101 @@ class LeaseEndUtcTimezoneTests(unittest.TestCase):
         for shape in ("null", "garbage", "number", "array"):
             with self.subTest(shape=shape):
                 self.assertIsNone(got[shape], f"{shape} is no instant: {got}")
+
+
+# VENUE-LEASE-BATCH-DEADLINE-PARSE-1 (#1002 adversary pass-6 A8 / Grok G9): -DeadlineUtc was parsed with a bare [DateTimeOffset]::Parse AFTER -RunDir and batch-jobs were
+# created, so a value it could not read threw an untyped exception (no BATCH_USAGE line, exit 1) and left both directories behind; an offsetless value was read in the HOST's
+# zone (the same text named different instants on different hosts); and a deadline already past was accepted. It is now read before anything is written: trimmed (blank = not
+# given, the default deadline), an ISO 8601 date-time with Z or +hh:mm / -hh:mm only, and a deadline at or before the run's start refused.
+@requires_windows_pwsh
+class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
+    """-DeadlineUtc is validated before -RunDir exists: typed BATCH_USAGE DEADLINE_UTC_* refusals (exit 2) and the accepted forms. Same fakes and harness as
+    VenueLeaseBatchRunnerTests (borrowed, not inherited, so its cases are not run a second time); nothing reaches a venue."""
+
+    setUpClass = VenueLeaseBatchRunnerTests.__dict__["setUpClass"]
+    tearDownClass = VenueLeaseBatchRunnerTests.__dict__["tearDownClass"]
+    setUp = VenueLeaseBatchRunnerTests.setUp
+    _init_case = VenueLeaseBatchRunnerTests._init_case
+    run_batch = VenueLeaseBatchRunnerTests.run_batch
+    batch_cmd = VenueLeaseBatchRunnerTests.batch_cmd
+    kinds = VenueLeaseBatchRunnerTests.kinds
+
+    def _assert_refused_before_any_write(self, value: str, code: str) -> None:
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        for p in (self.events, self.claim_path):
+            p.unlink(missing_ok=True)
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+        out = f"value={value!r}\n" + r.stdout + r.stderr
+        try:
+            self.assertEqual(r.returncode, 2, out)
+            self.assertIn(f"BATCH_USAGE {code} ", r.stderr, out)
+            self.assertFalse(self.run_dir.exists(), "a refused -DeadlineUtc left -RunDir behind: " + out)
+            self.assertEqual(self.kinds(), [], "nothing was submitted on a refused -DeadlineUtc")
+            self.assertFalse(self.claim_path.exists(), "no claim was written on a refused -DeadlineUtc")
+        finally:
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+
+    def _explicit_cap(self) -> datetime:
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        m = re.search(r" START_CAP source=explicit capUtc=(\S+) ", log)
+        self.assertIsNotNone(m, "an accepted -DeadlineUtc is kept as the caller's deadline (START_CAP source=explicit): " + log)
+        return parse_utc(m.group(1))
+
+    def test_deadline_utc_unreadable_is_a_typed_usage_refusal_before_any_write(self) -> None:
+        # RED on aec316cb: Parse threw (exit 1, no BATCH_USAGE line) after -RunDir and batch-jobs were created; and a space or a basic-format offset Parse reads was accepted
+        for value in ("not-a-time", "2026-13-01T00:00:00Z", "2026-12-12T24:00:00Z", "2026-12-12", "2099-12-12 18:00:00Z", "2099-12-12T18:00:00+0530",
+                      "2099-12-12T18:00:00+15:00", "2099-12-12t18:00:00z", "  x  ", "0001-01-01T00:00:00+01:00"):
+            with self.subTest(value=value):
+                self._assert_refused_before_any_write(value, "DEADLINE_UTC_UNREADABLE")
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", "not-a-time")
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_UNREADABLE -DeadlineUtc must be an ISO 8601 time with Z or an explicit offset, got 'not-a-time'", r.stderr, r.stdout + r.stderr)
+        self.assertFalse(self.run_dir.exists())
+
+    def test_deadline_utc_without_an_offset_is_refused_never_read_in_the_host_zone(self) -> None:
+        # RED on aec316cb: an offsetless value was read in this host's local zone and converted, and the batch ran on that instant
+        ahead = datetime.now(timezone.utc) + timedelta(hours=2)
+        for value in (ahead.strftime("%Y-%m-%dT%H:%M:%S"), ahead.strftime("%Y-%m-%dT%H:%M"), ahead.strftime("%Y-%m-%dT%H:%M:%S.%f") + "0"):
+            with self.subTest(value=value):
+                self._assert_refused_before_any_write(value, "DEADLINE_UTC_NO_OFFSET")
+
+    def test_deadline_utc_at_or_before_the_start_is_refused(self) -> None:
+        # RED on aec316cb: a deadline already past was accepted, -RunDir created, and the batch ran to its own DEADLINE / no-room refusal
+        past = datetime.now(timezone.utc) - timedelta(hours=1)
+        for value in (utc_iso(past), past.astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat(timespec="seconds"), "0001-01-01T00:00:00Z"):
+            with self.subTest(value=value):
+                self._assert_refused_before_any_write(value, "DEADLINE_UTC_PAST")
+
+    def test_deadline_utc_blank_is_not_given_and_the_default_deadline_runs(self) -> None:
+        # GUARD: an empty value was "not given" on aec316cb and still is; a whitespace-only one threw there (Parse of "   "), and is now trimmed to "not given" too
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([b["endReason"] for b in batch_result(r.stdout)["batches"]], ["ALL_LEGS_DONE"], r.stdout)
+                log =(self.run_dir / "batch.log").read_text(encoding="utf-8")
+                self.assertIn(" START_CAP source=", log)
+                self.assertNotIn("START_CAP source=explicit", log, "a blank -DeadlineUtc is not the caller's deadline")
+
+    def test_deadline_utc_with_z_or_an_offset_is_accepted_as_that_instant(self) -> None:
+        # GUARD (green on aec316cb and after): a 'Z' value (the seconds form callers pass, and the 7-digit round-trip form ToString('o') writes) and a +05:30 offset are accepted
+        # and the run's deadline is that exact UTC instant
+        want = (datetime.now(timezone.utc) + timedelta(seconds=240)).replace(microsecond=0)
+        for value in (utc_iso(want), want.strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z", want.astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat(timespec="seconds"),
+                      want.astimezone(timezone(timedelta(hours=-6))).isoformat(timespec="seconds")):
+            with self.subTest(value=value):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([b["endReason"] for b in batch_result(r.stdout)["batches"]], ["ALL_LEGS_DONE"], r.stdout)
+                self.assertEqual(self._explicit_cap(), want, value)
+
+    def test_deadline_utc_padded_with_whitespace_is_trimmed_then_read(self) -> None:
+        # the trim comes first: a valid 'Z' value with leading / trailing blanks is that instant, never a refusal
+        want = (datetime.now(timezone.utc) + timedelta(seconds=240)).replace(microsecond=0)
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", f"  {utc_iso(want)}\t")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._explicit_cap(), want)
 
 
 if __name__ == "__main__":

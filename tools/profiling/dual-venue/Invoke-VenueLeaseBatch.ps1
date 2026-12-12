@@ -387,13 +387,33 @@ else {
     $evCert = Test-DvLocalReceiptRoot -Path (Join-Path (Split-Path -Parent $ReceiptRoot) 'evidence')
     if (-not $evCert) { Stop-Usage 'RECEIPT_ROOT_MUST_STAY_LOCAL the evidence directory beside -ReceiptRoot must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: the run evidence names an owner clip''s run' }
 }
+# VENUE-LEASE-BATCH-DEADLINE-PARSE-1 (#1002 adversary pass-6 A8 / Grok G9): -DeadlineUtc is read BEFORE -RunDir or anything else is written. A bare Parse after the mkdir threw
+# an untyped exception on a value it could not read (and left -RunDir and batch-jobs behind), read an offsetless value in THIS host's zone, and took a deadline already past.
+# Trimmed first: blank is "not given" (the default deadline below), as an empty string always was. Otherwise only an ISO 8601 date-time with Z or +hh:mm / -hh:mm is read
+# (ASCII digits, upper-case T and Z, InvariantCulture, no AssumeLocal): an offsetless one is DEADLINE_UTC_NO_OFFSET, anything else (or a field out of range) is
+# DEADLINE_UTC_UNREADABLE, and an instant at or before the run's start is DEADLINE_UTC_PAST; each is BATCH_USAGE, exit 2, nothing written. An explicit value keeps no upper cap.
+$DeadlineUtc = $(if ($null -eq $DeadlineUtc) { '' } else { $DeadlineUtc.Trim() })
+$deadlineGiven = $null
+if ($DeadlineUtc) {
+    $dlShown = $DeadlineUtc -replace '[\x00-\x1f\x7f]', '?'
+    $dlDateTime = '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,7})?)?'
+    $dlParsed = [DateTimeOffset]::MinValue
+    if ($DeadlineUtc -cmatch "$dlDateTime(?:Z|[+-][0-9]{2}:[0-9]{2})\z" -and [DateTimeOffset]::TryParse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$dlParsed)) {
+        $deadlineGiven = $dlParsed.UtcDateTime
+    } elseif ($DeadlineUtc -cmatch "$dlDateTime\z") {
+        Stop-Usage "DEADLINE_UTC_NO_OFFSET -DeadlineUtc must carry Z or an explicit offset (+hh:mm or -hh:mm); '$dlShown' would be read in this host's time zone"
+    } else {
+        Stop-Usage "DEADLINE_UTC_UNREADABLE -DeadlineUtc must be an ISO 8601 time with Z or an explicit offset, got '$dlShown'"
+    }
+}
+$t0 = [DateTime]::UtcNow
+if ($null -ne $deadlineGiven -and $deadlineGiven -le $t0) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the run's start $($t0.ToString('o'))" }
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 $jobDir = Join-Path $RunDir 'batch-jobs'
 New-Item -ItemType Directory -Force -Path $jobDir | Out-Null
 $batchLog = Join-Path $RunDir 'batch.log'
-$t0 = [DateTime]::UtcNow
-$deadline = $(if ($DeadlineUtc) { [DateTimeOffset]::Parse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { $t0.AddHours(6) })
+$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath
 if (-not $Purpose) { $Purpose = "Invoke-VenueLeaseBatch $(Split-Path -Leaf $RunDir)" }
 
