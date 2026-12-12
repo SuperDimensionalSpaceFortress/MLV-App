@@ -61,6 +61,24 @@ struct LatchReleaser
     ~LatchReleaser() { latch.release(); }
 };
 
+// Pumps the test thread's queued events until pred() holds or ms elapse (a late wake-up post would land here).
+template <typename Pred>
+bool pumpUntil( Pred pred, int ms );
+
+// r4 (advisory A13): declared AFTER the loader (so destroyed before it and before every local the worker borrows): when the
+// row ends, even through a failed assertion, it opens the latch and waits until every abandoned worker has finished (an
+// abandoned worker leaves the count only after it freed its object), so no worker outlives the fixture it uses.
+struct DrainAtEnd
+{
+    Latch &latch;
+    clipload::ClipLoader &loader;
+    ~DrainAtEnd()
+    {
+        latch.release();
+        pumpUntil( [this]() { return loader.abandonedRunning() == 0; }, 10000 );
+    }
+};
+
 // What the free seam saw: each object at most once, and the thread that freed it.
 struct FreeLog
 {
@@ -230,6 +248,7 @@ TEST(ClipLoadWorker, W1_StalledOpenReturnsWithinDeadline)
     clipload::ClipLoader loader(
         [&]( const QString &, int, int *, char * ) -> mlvObject_t * { latch.wait(); return &clip.video; },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    DrainAtEnd drainAtEnd{ latch, loader };
     QElapsedTimer t;
     t.start();
     const clipload::Result res = loader.load( job( 1 ), 200 );
@@ -253,6 +272,7 @@ TEST(ClipLoadWorker, W2_LateResultOfAbandonedJobIsFreedOnceOnWorker)
     clipload::ClipLoader loader(
         [&]( const QString &, int, int *, char * ) -> mlvObject_t * { latch.wait(); return &clip.video; },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    DrainAtEnd drainAtEnd{ latch, loader };
     const int wakeupsBefore = clipload::ClipLoader::deliveredWakeups();
     const clipload::Result res = loader.load( job( 1 ), 100 );
     ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
@@ -279,6 +299,7 @@ TEST(ClipLoadWorker, W3_StaleGenerationResultIsDropped)
             return &clipB.video;
         },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    DrainAtEnd drainAtEnd{ slowA, loader };
     clipload::Job a = job( 1 );
     clipload::Job b = job( 2 );
     b.path = QStringLiteral( "seam:B" );
@@ -438,6 +459,7 @@ TEST(ClipLoadWorker, W7_ReentrantLoadIsRefusedAsInFlight)
     clipload::ClipLoader loader(
         [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; latch.wait(); return &clip.video; },
         []( mlvObject_t * ) {} );
+    DrainAtEnd drainAtEnd{ latch, loader };
     clipload::Result nested;
     bool nestedRan = false;
     // a timer that fires inside the wait (as a FileOpen or a playback tick would) asks for another load
@@ -459,6 +481,7 @@ TEST(ClipLoadWorker, W8_PastTheAbandonedCapANewLoadIsStalledWithoutStarting)
     clipload::ClipLoader loader(
         [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; latch.wait(); return &clip.video; },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    DrainAtEnd drainAtEnd{ latch, loader };
     for( int i = 0; i < clipload::kMaxAbandonedRunning; ++i )
         ASSERT_TRUE( loader.load( job( static_cast<unsigned long long>( i ), QStringLiteral( "seam:W8-%1" ).arg( i ) ), 30 ).outcome
                      == clipload::Outcome::Stalled );
@@ -492,6 +515,7 @@ TEST(ClipLoadWorker, W10_SameFileIsRefusedWhileItsAbandonedOpenRuns)
             return &stuck.video;
         },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    DrainAtEnd drainAtEnd{ latch, loader };
     ASSERT_TRUE( loader.load( job( 1 ), 50 ).outcome == clipload::Outcome::Stalled );
     ASSERT_TRUE( loader.load( job( 3 ), 5000 ).outcome == clipload::Outcome::Stalled );
 #ifdef Q_OS_WIN
@@ -545,6 +569,7 @@ TEST(ClipLoadWorker, W12_DotSegmentSpellingOfAStuckFileIsRefused)
     clipload::ClipLoader loader(
         [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; latch.wait(); return &clip.video; },
         []( mlvObject_t * ) {} );
+    DrainAtEnd drainAtEnd{ latch, loader };
     ASSERT_TRUE( loader.load( job( 1, QStringLiteral( "seam:dir/A" ) ), 50 ).outcome == clipload::Outcome::Stalled );
     ASSERT_TRUE( loader.load( job( 2, QStringLiteral( "seam:dir/./A" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
     ASSERT_TRUE( loader.load( job( 3, QStringLiteral( "seam:dir/x/../A" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
@@ -902,6 +927,7 @@ TEST(ClipLoadWorker, R4_A7_ASharedSidecarIsNeverOpenedTwice)
         clipload::ClipLoader loader(
             [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; latch.wait(); return &clip.video; },
             []( mlvObject_t * ) {} );
+        DrainAtEnd drainAtEnd{ latch, loader };
         // both folders resolve to one canonical folder (a junction)
         loader.setSidecarKey( []( const QString &path )
         {
@@ -981,6 +1007,7 @@ TEST(ClipLoadWorker, R4_A11_A8_StallReportAndStalledFileRecord)
         clipload::ClipLoader loader(
             [&]( const QString &, int, int *, char * ) -> mlvObject_t * { latch.wait(); return &clip.video; },
             []( mlvObject_t * ) {} );
+        DrainAtEnd drainAtEnd{ latch, loader };
         loader.setMaxAbandonedRunning( 1 );
         const clipload::Result first = loader.load( job( 1, QStringLiteral( "seam:cap-1" ) ), 20 );
         ASSERT_TRUE( first.stallReason == clipload::StallReason::Deadline );
