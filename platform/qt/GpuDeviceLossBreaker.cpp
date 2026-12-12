@@ -22,6 +22,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GpuDeviceLossBreaker {
@@ -64,6 +65,7 @@ core::CardRead g_cards;
 std::function<std::vector<core::GpuIdentity>()> g_cardReaderForTesting;
 std::function<core::CardRead()> g_cardInventoryReaderForTesting;
 std::function<GpuFieldTelemetry::GlIdentity()> g_glIdentityForTesting;
+std::function<void()> g_beforeRecentReadForTesting;
 constexpr int kCardReadTimeoutMs = 2000;
 
 GpuFieldTelemetry::GlIdentity currentGlIdentity()
@@ -165,11 +167,15 @@ void handleSessionLoss()
     loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
                                 clip.bitsPerPixel, clip.compressed);
 
+    if (g_beforeRecentReadForTesting) g_beforeRecentReadForTesting();
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     std::vector<core::Loss> recent = readRecent(*settings);
-    // PLAYBACK-BACKEND-R5-A1-CARRY-1: a stored entry later than now (a clock step back, a restored store) is dropped. The bound
-    // is now, not the fault time: a startup loss is handled up to kWindowMs after it, and a loss stored in between still counts.
-    const core::RecordResult result = core::recordLoss(recent, loss, now);
+    // PLAYBACK-BACKEND-R5-A1-CARRY-1: a stored entry later than the present (a clock step back, a restored store) is dropped.
+    // The bound is the present, not the fault time: a startup loss is handled up to kWindowMs after it, and a loss stored in
+    // between still counts. Adversary 37b4ee7a:A1: the present is read after the store, so a loss another instance stored
+    // after `now` was read, and before the store was, is not later than it.
+    const long long afterRead = QDateTime::currentMSecsSinceEpoch();
+    const core::RecordResult result = core::recordLoss(recent, loss, afterRead > now ? afterRead : now);
     writeRecent(*settings, recent);
     GpuFieldTelemetry::noteRecovery("device_loss", "cuda_suppressed_session");
 
@@ -381,6 +387,7 @@ void resetForTesting()
     g_cardReaderForTesting = nullptr;
     g_cardInventoryReaderForTesting = nullptr;
     g_glIdentityForTesting = nullptr;
+    g_beforeRecentReadForTesting = nullptr;
     g_sessionLossUtcMs.store(0);
     g_sessionLossBeforeApplication.store(false);
 }
@@ -404,6 +411,11 @@ void installWithCardInventoryForTesting(std::function<core::CardRead()> cardRead
 void setApplicationAbsentForTesting(bool absent)
 {
     g_applicationAbsentForTesting.store(absent);
+}
+
+void setBeforeRecentReadForTesting(std::function<void()> hook)
+{
+    g_beforeRecentReadForTesting = std::move(hook);
 }
 
 } // namespace GpuDeviceLossBreaker

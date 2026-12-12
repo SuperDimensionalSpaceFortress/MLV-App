@@ -193,6 +193,21 @@ TEST(GpuDeviceLossBreaker, AStoredLossBetweenTheLossAndNowCountsAndOneAfterNowIs
     ASSERT_TRUE(core::recordLoss(recent, {kT0, "k"}, kT0 - 5000).setSafeStart);
 }
 
+// Adversary 37b4ee7a:A5: two counted losses are within kWindowMs of each other on either side. An entry up to the present but
+// more than kWindowMs after the loss is dropped; exactly kWindowMs after it still counts.
+TEST(GpuDeviceLossBreaker, AStoredLossMoreThanTheWindowAfterTheLossDoesNotCount)
+{
+    std::vector<core::Loss> recent = {{kT0 + core::kWindowMs + 1, "k"}};
+    const core::RecordResult r = core::recordLoss(recent, {kT0, "k"}, kT0 + core::kWindowMs + 1);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0, recent[0].utcMs);
+
+    recent = {{kT0 + core::kWindowMs, "k"}};
+    ASSERT_TRUE(core::recordLoss(recent, {kT0, "k"}, kT0 + core::kWindowMs + 1).setSafeStart);
+}
+
 TEST(GpuDeviceLossBreaker, SerializeParseRoundTrip)
 {
     const core::Loss in{kT0, "NVIDIA|PCIe;610.74;1920x804x14c"};

@@ -107,6 +107,10 @@ void installWithCardInventoryForTesting(std::function<GpuDeviceLossBreakerCore::
  *  absent (a startup before main() constructs it). */
 void setApplicationAbsentForTesting(bool absent);
 
+/*! Test-only, PLAYBACK-BACKEND-R5-A1-CARRY-1 (adversary 37b4ee7a:A1): runs in the session-loss handler after it reads its
+ *  clock and before it opens the settings store (another instance storing a loss in between). Cleared by resetForTesting. */
+void setBeforeRecentReadForTesting(std::function<void()> hook);
+
 } // namespace GpuDeviceLossBreaker
 
 #endif // GPU_DEVICE_LOSS_BREAKER_H

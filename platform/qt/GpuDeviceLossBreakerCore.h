@@ -164,16 +164,17 @@ struct RecordResult
     bool setSafeStart = false;
 };
 
-/* Keeps only entries whose age before `loss` is at most kWindowMs and that are not later than the present, the later of
- * nowMs and loss.utcMs (PLAYBACK-BACKEND-R5-A1-CARRY-1). An entry stamped after the present (a clock step back, a restored
- * or hand-edited store) is dropped, never clamped or kept-but-uncounted: kept, it would count once real time passed it.
+/* Keeps only entries within kWindowMs of `loss` on either side and not later than the present, the later of nowMs and
+ * loss.utcMs (PLAYBACK-BACKEND-R5-A1-CARRY-1). An entry stamped after the present (a clock step back, a restored or
+ * hand-edited store) is dropped, never clamped or kept-but-uncounted: kept, it would count once real time passed it. An entry
+ * more than kWindowMs after `loss` (adversary 37b4ee7a:A5: a loss handled late) is no repeat of it within the window.
  * Then appends `loss` and keeps the newest kMaxRecent. */
 inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
 {
     const long long present = nowMs > loss.utcMs ? nowMs : loss.utcMs;
     std::vector<Loss> kept;
     for (const Loss & e : recent)
-        if (e.utcMs <= present && loss.utcMs - e.utcMs <= kWindowMs) kept.push_back(e);
+        if (e.utcMs <= present && loss.utcMs - e.utcMs <= kWindowMs && e.utcMs - loss.utcMs <= kWindowMs) kept.push_back(e);
     kept.push_back(loss);
     if (kept.size() > kMaxRecent) kept.erase(kept.begin(), kept.end() - static_cast<std::ptrdiff_t>(kMaxRecent));
     recent.swap(kept);

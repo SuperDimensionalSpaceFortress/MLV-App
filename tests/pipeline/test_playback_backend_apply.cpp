@@ -23,6 +23,7 @@
 #include <QSettings>
 #include <QString>
 #include <QStringList>
+#include <QThread>
 #include <QUuid>
 
 #include <atomic>
@@ -3052,6 +3053,49 @@ TEST(PlaybackBackendApply, ADeferredStartupLossStillCountsAStoredLossFromBeforeI
     const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
     const long long fault = QDateTime::currentMSecsSinceEpoch() - 300000;
     deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 60000);   // after the fault, before its handling
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(2, (int)storedRecentLosses().size());
+}
+
+// Adversary 37b4ee7a:A1: the present is read after the store. Another instance can store a real loss after the handler reads
+// its clock and before it reads the store; that loss is stamped later than the handler's first clock reading, and it counts.
+TEST(PlaybackBackendApply, ALossAnotherInstanceStoresWhileTheHandlerRunsStillCounts)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    {
+        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+        for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
+        s->remove(QString::fromLatin1(core::kKeyRecentLosses));
+        s->sync();
+    }
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    long long otherStamp = 0;
+    GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&otherStamp, &unknownKey]() {
+        QThread::msleep(50);   // past the handler's clock reading (Windows' wall clock ticks every 16 ms at worst)
+        core::Loss other;
+        other.utcMs = otherStamp = QDateTime::currentMSecsSinceEpoch();
+        other.key = unknownKey;
+        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(other))});
+        s->sync();
+    });
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "create:device_count";
+    loss.rc = -1;
+    loss.cudaCode = 719;
+    loss.cudaName = "cudaErrorLaunchFailure";
+    loss.site = "startup probe test";
+    loss.utcMs = static_cast<double>(QDateTime::currentMSecsSinceEpoch() - 1000);
+    GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
+    GpuDeviceLossBreaker::onFault(loss);
+    GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
+    GpuDeviceLossBreaker::deliverPendingSessionLoss();
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(otherStamp > 0);   // the hook ran
     ASSERT_TRUE(storedSafeStart());
     ASSERT_EQ(2, (int)storedRecentLosses().size());
 }
