@@ -3397,7 +3397,7 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     // a clip load (both open paths) restarts it, armed only while Play stays on (r5 hub ruling, adversary b99b193b A1);
     // the session's clear disarms it
     const QString playingRestart = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
-    const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"));
+    const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"));
     ASSERT_EQ(1, static_cast<int>(open.count(playingRestart)));
     ASSERT_FALSE(open.contains(QStringLiteral("restartDropFrameRunCount( false );")));
     ASSERT_TRUE(open.indexOf(playingRestart) > open.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( 0 );")));
@@ -3901,7 +3901,7 @@ TEST(PlaybackInfoLabel, DfCountR6A1AClipOpenedWhilePlayingKeepsCounting)
     // wiring: each open path restarts the run once, armed by the Play action, never disarmed outright
     const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString playingRestart = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
-    for ( const QString &signature : { QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    for ( const QString &signature : { QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"),
                                        QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)") } )
     {
         const QString body = functionBody(source, signature);

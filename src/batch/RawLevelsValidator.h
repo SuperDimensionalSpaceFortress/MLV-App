@@ -81,6 +81,9 @@ struct Verdict
 using FrameReader = std::function<bool( uint32_t frame, uint16_t *buf )>;
 /* Milliseconds from any fixed origin. */
 using Clock = std::function<double()>;
+/* GUI-CLIP-LOAD-IO-OFF-THREAD-1: the clip key the resolver records and compares (clipKey( mlvObject ) when empty). Called
+ * where the resolver needs the key before a measurement (or a stamp check) and once more after the measurement. */
+using KeyProvider = std::function<QString()>;
 
 /* 16 / 4 / 1 for 10 / 12 / 14-bit, 1 otherwise. */
 int levelScale( int bpp );
@@ -180,7 +183,8 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                                     mlvObject_t *mlvObject,
                                     const Policy &policy,
                                     const FrameReader &reader = FrameReader(),
-                                    const Clock &clock = Clock() );
+                                    const Clock &clock = Clock(),
+                                    const KeyProvider &keyProvider = KeyProvider() );
 
 /* r2 (adversary a054d98f A9): a DEFAULT receipt is a template, and RAW levels are clip-local: the levels (-1 = header) and
  * every provenance field go back to a fresh receipt's (source 0 legacy, no stamp), so another clip's hand-set / auto

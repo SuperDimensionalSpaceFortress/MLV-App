@@ -3297,3 +3297,85 @@ TEST(RawLevelsValidator, GuiK6_CompactXmlRescanFastOpenDeferPartialCacheAndMalfo
         ASSERT_TRUE( err.contains( QStringLiteral( "XML parse error" ) ) );
     }
 }
+
+// GUI-CLIP-LOAD-IO-OFF-THREAD-1: the key provider seam. The GUI resolves a clip a worker already keyed and read, so both
+// clipKey calls (the key before validate and the key after it) come from the provider, and the r17b stability check still
+// judges what the provider returns.
+TEST(RawLevelsValidator, R1_KeyProviderReplacesBothClipKeyCalls)
+{
+    Harness h;
+    h.scene = fieldScene();
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        r.setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );
+        int calls = 0;
+        rawlevels::resetClipKeyCountForTesting();
+        const rawlevels::Resolution res = rawlevels::resolveReceiptRawLevels(
+            &r, &clip.video, rawlevels::importPolicy( true ), h.reader(), fakeClock(),
+            [&calls]() { ++calls; return QStringLiteral( "K1" ); } );
+        ASSERT_TRUE( res.measured );
+        ASSERT_EQ( 0, rawlevels::clipKeyCountForTesting() );
+        ASSERT_EQ( 2, calls );
+        ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+        ASSERT_TRUE( r.rawLevelsClipKey() == QStringLiteral( "K1" ) );
+    }
+    {
+        // an explicit Auto-fix (forceRemeasure) on a fresh receipt; a queued one stays queued (-1) when it is not stable
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        int calls = 0;
+        rawlevels::resetClipKeyCountForTesting();
+        const rawlevels::Resolution res = rawlevels::resolveReceiptRawLevels(
+            &r, &clip.video, rawlevels::importPolicy( true, true ), h.reader(), fakeClock(),
+            [&calls]() { return ++calls == 1 ? QStringLiteral( "K1" ) : QStringLiteral( "K2" ); } );
+        ASSERT_TRUE( res.measured );
+        ASSERT_EQ( 0, rawlevels::clipKeyCountForTesting() );
+        ASSERT_EQ( 2, calls );
+        ASSERT_EQ( 0, r.rawLevelsValidatorVersion() );   // the payload changed during the measurement: no reusable stamp
+    }
+}
+
+TEST(RawLevelsValidator, R2_DefaultKeyProviderIsBitIdentical)
+{
+    Harness h;
+    h.scene = fieldScene();
+    std::vector<ReceiptSettings> receipts( 3 );
+    std::vector<rawlevels::Resolution> results;
+    std::vector<int> keyCalls;
+    for( size_t i = 0; i < receipts.size(); ++i )
+    {
+        Clip clip( 2174, 16200 );
+        receipts[i].setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );
+        rawlevels::resetClipKeyCountForTesting();
+        mlvObject_t *video = &clip.video;
+        if( i == 0 )
+            results.push_back( rawlevels::resolveReceiptRawLevels( &receipts[i], video, rawlevels::importPolicy( true ),
+                                                                   h.reader(), fakeClock() ) );
+        else if( i == 1 )
+            results.push_back( rawlevels::resolveReceiptRawLevels( &receipts[i], video, rawlevels::importPolicy( true ),
+                                                                   h.reader(), fakeClock(), rawlevels::KeyProvider() ) );
+        else
+            results.push_back( rawlevels::resolveReceiptRawLevels( &receipts[i], video, rawlevels::importPolicy( true ),
+                                                                   h.reader(), fakeClock(),
+                                                                   [video]() { return rawlevels::clipKey( video ); } ) );
+        keyCalls.push_back( rawlevels::clipKeyCountForTesting() );
+    }
+    ASSERT_EQ( 2, keyCalls[0] );   // the key before and the key after the measurement
+    for( size_t i = 1; i < receipts.size(); ++i )
+    {
+        ASSERT_EQ( keyCalls[0], keyCalls[i] );
+        ASSERT_TRUE( results[0].action == results[i].action );
+        ASSERT_TRUE( results[0].verdictText == results[i].verdictText );
+        ASSERT_EQ( receipts[0].rawBlack(), receipts[i].rawBlack() );
+        ASSERT_EQ( receipts[0].rawWhite(), receipts[i].rawWhite() );
+        ASSERT_EQ( receipts[0].rawLevelsSource(), receipts[i].rawLevelsSource() );
+        ASSERT_EQ( receipts[0].rawLevelsHeaderBlack(), receipts[i].rawLevelsHeaderBlack() );
+        ASSERT_EQ( receipts[0].rawLevelsHeaderWhite(), receipts[i].rawLevelsHeaderWhite() );
+        ASSERT_EQ( receipts[0].rawLevelsMeasuredBlack(), receipts[i].rawLevelsMeasuredBlack() );
+        ASSERT_EQ( receipts[0].rawLevelsMeasuredWhite(), receipts[i].rawLevelsMeasuredWhite() );
+        ASSERT_EQ( receipts[0].rawLevelsValidatorVersion(), receipts[i].rawLevelsValidatorVersion() );
+        ASSERT_TRUE( receipts[0].rawLevelsVerdict() == receipts[i].rawLevelsVerdict() );
+        ASSERT_TRUE( receipts[0].rawLevelsClipKey() == receipts[i].rawLevelsClipKey() );
+    }
+}

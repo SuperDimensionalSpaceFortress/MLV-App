@@ -662,7 +662,8 @@ TEST(ReceiptParityWiring, NoDialogOpensOnTheUnattendedReceiptPath)
 {
     const QString source = mainWindowSource();
     const char *sites[] = { "bool MainWindow::importNewMlv(QString fileName)", "int MainWindow::openMlvForPreview(QString fileName)",
-                            "int MainWindow::openMlv( QString fileName )", "void MainWindow::deleteFileFromSession( void )",
+                            "int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )", "void MainWindow::deleteFileFromSession( void )",
+                            "int MainWindow::loadClipOffGuiThread(",   // GUI-CLIP-LOAD-IO-OFF-THREAD-1: the stalled-open report
                             "void MainWindow::on_lineEditDarkFrameFile_textChanged(", "void MainWindow::on_lineEditLutName_textChanged(",
                             "void MainWindow::focusPixelCheckAndInstallation()" };
     for( const char *site : sites )

@@ -51,6 +51,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_stop_lifetime.cpp \
     $$REPO_ROOT/tests/console/test_playback_prep_inflight_gate.cpp \
     $$REPO_ROOT/tests/console/test_clip_open_abort_callers.cpp \
+    $$REPO_ROOT/tests/console/test_clip_load_worker.cpp \
     $$REPO_ROOT/tests/console/test_playback_rgb8_source.cpp \
     $$REPO_ROOT/tests/console/test_cpu_lut_and_gl_rgb_fastpath.cpp \
     $$REPO_ROOT/tests/console/test_export_dimensions.cpp \
@@ -206,6 +207,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackPrepInFlightGate.h \
     $$REPO_ROOT/platform/qt/PlaybackPrepOwnership.h \
     $$REPO_ROOT/platform/qt/ClipOpenAbortPolicy.h \
+    $$REPO_ROOT/platform/qt/ClipLoadWorker.h \
     $$REPO_ROOT/platform/qt/PlaybackGatePolicy.h \
     $$REPO_ROOT/platform/qt/AsyncH2dCounterContract.h \
     $$REPO_ROOT/platform/qt/GpuWindowSwapTelemetry.h \

@@ -430,6 +430,8 @@ HEADERS += MainWindow.h \
            PlaybackPrepInFlightGate.h \
            PlaybackPrepOwnership.h \
            ClipOpenAbortPolicy.h \
+           ClipLoadOpen.h \
+           ClipLoadWorker.h \
            PlaybackPresentTrace.h \
            PlaybackSlotRelease.h \
            PlaybackSwapInterval.h \

@@ -945,7 +945,8 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                                     mlvObject_t *mlvObject,
                                     const Policy &policy,
                                     const FrameReader &reader,
-                                    const Clock &clock )
+                                    const Clock &clock,
+                                    const KeyProvider &keyProvider )
 {
     Resolution r;
     if( !receipt || !mlvObject )
@@ -1046,7 +1047,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     {
         if( !keyComputed )
         {
-            keyValue = clipKey( mlvObject );
+            keyValue = keyProvider ? keyProvider() : clipKey( mlvObject );
             keyComputed = true;
         }
         return keyValue;
@@ -1073,7 +1074,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             r.verdict.whiteToApply = judged.headerWhite;
         }
         r.measured = true;
-        const QString keyAfter = clipKey( mlvObject );
+        const QString keyAfter = keyProvider ? keyProvider() : clipKey( mlvObject );
         measureStable = ( keyBefore == keyAfter );
         if( measureStable ) keyValue = keyAfter;
         const bool complete = verdictIsComplete( r.verdict, input.frameCount ) && measureStable;

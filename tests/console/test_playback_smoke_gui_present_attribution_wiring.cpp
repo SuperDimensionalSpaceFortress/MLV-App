@@ -1256,7 +1256,7 @@ TEST(PlaybackPrepOwnership, PresentingSlotsStayPinnedAndTheOneInitSiteIsDrained)
     for (const QString & file : { QStringLiteral("platform/qt/RenderFrameThread.cpp"), QStringLiteral("platform/qt/GpuDisplayWindow.cpp"),
                                   QStringLiteral("platform/qt/GpuDisplayViewport.cpp") })
         ASSERT_EQ(0, readRepoFile(file).count(QStringLiteral("->init( m_pMlvObject")));
-    const QString open = functionBody(mw, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString open = functionBody(mw, QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"),
                                       QStringLiteral("m_pendingPresentationRequests.clear();"));
     ASSERT_FALSE(open.isEmpty());
     const int quiescentAt = open.indexOf(QStringLiteral("if( !playbackPrepQuiescentBeforeClipReplacement( \"clip-open\" ) )\n    {\n        return kClipOpenAbortedPrepBusy;"));
