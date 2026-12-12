@@ -37,6 +37,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -25851,6 +25852,145 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
         self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
         self.assertIn("ROUTE_NOT_ENGAGED", v["reason"])
         self.assertIn("partition=off", v["reason"])
+
+    # r2 (adversary r1b on 3beb6e4a, A1-A3): the default split needs an unambiguous cap from the measured session's OWN start record body, and an
+    # override=0 record. Each input below is the json's verbatim; every one read observed=off NOT_REQUESTED blocks=false on 3beb6e4a.
+    F4A_OFF = "playback_smoke.omp_teams session=3 partition=off recon_omp=0 recon_cpu_cores=12 prep_omp=0 prep_pointwise=6 prefetch_decoders=2" \
+              " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0"
+
+    def test_r2_a1_a_second_start_record_or_a_repeated_session_key_is_no_cap(self) -> None:
+        cases = (("a second start=8 BEFORE the real start=16", self.log(self.F4A_OFF, start="playback_smoke.start session=3 worker_threads=8\n" + self.START)),
+                 ("a second start=16 AFTER a real start=8", self.log(self.F4A_OFF, start=self.START.replace("worker_threads=16", "worker_threads=8")
+                                                                      + "\nplayback_smoke.start session=3 worker_threads=16")),
+                 ("two identical start=16 records", self.log(self.F4A_OFF, start=self.START + "\n" + self.START)),
+                 ("start carries session=3 session=4", self.log(self.F4A_OFF, start="playback_smoke.start session=3 session=4 worker_threads=16")),
+                 ("start carries session=3 session=3", self.log(self.F4A_OFF, start="playback_smoke.start session=3 session=3 worker_threads=16")))
+        for spec in self.CONTROL_SPECS:
+            for name, log in cases:
+                with self.subTest(spec=spec, case=name):
+                    v = self.verdict(spec, log)
+                    self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r2_a2_a_cap_in_the_log_prefix_is_not_the_start_record_body(self) -> None:
+        for prefix in ("[fixture worker_threads=16 end] ", "[2026-12-12T00:00:00.000Z] [INFO] [worker_threads=16] ", "[worker_threads=16] [x] "):
+            for spec in self.CONTROL_SPECS:
+                with self.subTest(prefix=prefix, spec=spec):
+                    v = self.verdict(spec, self.log(self.F4A_OFF, start=prefix + "playback_smoke.start session=3"))
+                    self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the genuine record body with the ordinary log prefix still supplies the cap
+        v = self.verdict({}, self.log(self.F4A_OFF, start=self.PREFIX + self.START))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r2_a3_an_override_record_is_never_the_default_split(self) -> None:
+        # override=1 (OMP_NUM_THREADS) makes both product counts the playback cap, so an unequal override=1 off record contradicts itself
+        for spec in self.CONTROL_SPECS:
+            with self.subTest(spec=spec):
+                v = self.verdict(spec, self.log(self.F4A_OFF.replace("override=0", "override=1")))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the equal-counts off shape under override=1 is the base's contract and unchanged
+        v = self.verdict({}, self.log(self.record("off", "0", "0", cores="16", pointwise="16", override="1")))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+
+class SmokeSessionStartReadClassTests(unittest.TestCase):
+    """VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1/A2 siblings): every reader of a measured-session line (Get-DvSmokeSessionLineRead and
+    its callers: worker threads, inherited overrides, unpaced, matrix rates, team partition) takes fields from that session's ONE record body only."""
+
+    SUMMARY_OK = {"result": "PASS", "playbackMaxThreadsRequested": 16, "playbackMaxThreadsSmoke": 16, "playbackWorkerThreadsRead": 16}
+
+    @staticmethod
+    def wrap(*lines: str) -> str:
+        return "\n".join(["playback_smoke.measured_session id=3", *lines, "playback_smoke.summary session=3 reason=reached presented_frames=600"]) + "\n"
+
+    def workers(self, spec: dict, log: str) -> dict:
+        proc, out = run_pwsh_json("$s = $env:DVE_SPEC | ConvertFrom-Json\n$m = $env:DVE_SUMMARY | ConvertFrom-Json\n"
+                                  "(Get-DvWorkerThreadsEvidence -Spec $s -LogText $env:DVE_LOG -Summary $m) | ConvertTo-Json -Compress -Depth 4",
+                                  DVE_SPEC=json.dumps(spec), DVE_LOG=log, DVE_SUMMARY=json.dumps(self.SUMMARY_OK))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_worker_threads_requested_refuses_a_prefix_cap_a_second_start_or_a_repeated_session(self) -> None:
+        spec = {"generatorArgs": {"playbackMaxThreads": 16}}
+        ok = self.workers(spec, self.wrap("playback_smoke.start session=3 worker_threads=16"))
+        self.assertEqual((ok["verdict"], ok["blocks"]), ("HONOURED", False), ok)
+        for name, lines in (("prefix cap", ["[fixture worker_threads=16 end] playback_smoke.start session=3"]),
+                            ("second start before", ["playback_smoke.start session=3 worker_threads=8", "playback_smoke.start session=3 worker_threads=16"]),
+                            ("session=3 session=4", ["playback_smoke.start session=3 session=4 worker_threads=16"])):
+            with self.subTest(case=name):
+                v = self.workers(spec, self.wrap(*lines))
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+    def test_worker_threads_control_reads_inherited_values_only_from_the_one_record(self) -> None:
+        # a second start record (one of them carrying an inherited variable) is unreadable, never the clean last one
+        v = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=4 env_omp_num_threads=4", "playback_smoke.start session=3 worker_threads=16"))
+        self.assertEqual((v["verdict"], v["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), v)
+        # a prefix holding an env field is not the record: the clean body is NOT_REQUESTED
+        v = self.workers({}, self.wrap("[x env_omp_num_threads=4] playback_smoke.start session=3 worker_threads=16 env_omp_num_threads=unset"))
+        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_REQUESTED", False), v)
+
+    def test_unpaced_and_matrix_rates_refuse_a_second_record_and_a_prefix_field(self) -> None:
+        cases = (("second pace_unpaced", ["playback_smoke.pace_unpaced session=3 active=0 drop_frame=0", "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0"]),
+                 ("prefix active", ["[k active=1 drop_frame=0] playback_smoke.pace_unpaced session=3"]),
+                 ("repeated session", ["playback_smoke.pace_unpaced session=3 session=4 active=1 drop_frame=0"]))
+        for name, lines in cases:
+            with self.subTest(case=name):
+                proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                          DVE_LOG=self.wrap(*lines))
+                self.assertIsNotNone(out, proc.stdout + proc.stderr)
+                self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        log = self.wrap("playback_smoke.pace_summary session=3 timeline_fps_after_first_present=10", "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                        "[k avg_llrawproc_dual_iso_ms=9] playback_smoke.cpu_summary session=3")
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
+
+    def test_property_the_start_reader_matches_an_exact_oracle_on_generated_logs(self) -> None:
+        # differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): generated logs with 0-3 prefix groups (some holding worker_threads=), 0-3 start records for
+        # session 3 or another session, and an optional repeated session key. Oracle: the session-3 records are counted; exactly one is readable, and its
+        # fields come from the body from the marker on; a repeated session key makes it unreadable; worker_threads is read only when it appears once.
+        rng = random.Random(20261212)
+        prefixes = ("[2026-12-12T00:00:00.000Z] ", "[INFO] ", "[0x1a2b] ", "[fixture worker_threads=7 end] ", "[k worker_threads=9] ")
+        logs, expected = [], []
+        for _ in range(48):
+            starts, n3 = [], 0
+            for _ in range(rng.choice((0, 1, 1, 1, 2, 3))):
+                session = rng.choice((3, 3, 3, 2))
+                body = f"playback_smoke.start session={session}"
+                repeat = rng.random() < 0.2
+                if repeat:
+                    body += f" session={rng.choice((3, 4))}"
+                wt = rng.choice((None, "16", "8"))
+                if wt is not None:
+                    body += f" worker_threads={wt}"
+                if rng.random() < 0.15 and wt is not None:
+                    body += f" worker_threads={wt}"
+                prefix = "".join(rng.choice(prefixes) for _ in range(rng.randint(0, 3)))
+                starts.append((prefix + body, session, body))
+                n3 += session == 3
+            logs.append(self.wrap(*[s[0] for s in starts]))
+            mine = [s for s in starts if s[1] == 3]
+            if len(mine) == 0:
+                expected.append({"found": False, "unreadable": False, "wt": None})
+                continue
+            if len(mine) > 1:
+                expected.append({"found": True, "unreadable": True, "wt": None})
+                continue
+            tokens = [t.split("=", 1) for t in mine[0][2].split(" ") if "=" in t]
+            keys = [k.lower() for k, _ in tokens]
+            if keys.count("session") > 1:
+                expected.append({"found": True, "unreadable": True, "wt": None})
+                continue
+            wts = [v for k, v in tokens if k == "worker_threads"]
+            expected.append({"found": True, "unreadable": False, "wt": wts[0] if len(wts) == 1 else None})
+        proc, out = run_pwsh_json("$logs = $env:DVE_LOGS | ConvertFrom-Json\n"
+                                  "$o = foreach ($l in $logs) { $r = Get-DvSmokeSessionLineRead -LogText $l -Marker 'start'; "
+                                  "[ordered]@{ found = [bool]$r.found; unreadable = [bool]$r.unreadable; wt = $r.fields['worker_threads'] } }\n"
+                                  "ConvertTo-Json -InputObject @($o) -Compress -Depth 4", DVE_LOGS=json.dumps(logs))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for i, (got, want) in enumerate(zip(out, expected)):
+            with self.subTest(i=i, log=logs[i]):
+                self.assertEqual(got, want)
+        self.assertEqual(len(out), len(expected))
 
 
 if __name__ == "__main__":
