@@ -25904,7 +25904,8 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
 
     def workers(self, spec: dict, log: str) -> dict:
         proc, out = run_pwsh_json("$s = $env:DVE_SPEC | ConvertFrom-Json\n$m = $env:DVE_SUMMARY | ConvertFrom-Json\n"
-                                  "(Get-DvWorkerThreadsEvidence -Spec $s -LogText $env:DVE_LOG -Summary $m) | ConvertTo-Json -Compress -Depth 4",
+                                  # r3: the reason quotes a logged value, which may hold U+FE0F; escaped, so the harness's stdout decode never drops it
+                                  "(Get-DvWorkerThreadsEvidence -Spec $s -LogText $env:DVE_LOG -Summary $m) | ConvertTo-Json -Compress -Depth 4 -EscapeHandling EscapeNonAscii",
                                   DVE_SPEC=json.dumps(spec), DVE_LOG=log, DVE_SUMMARY=json.dumps(self.SUMMARY_OK))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         return out
