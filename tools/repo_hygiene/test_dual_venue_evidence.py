@@ -26126,6 +26126,88 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
 
     @staticmethod
+    def omp_off(logical: int, recon: int, prep: int) -> str:
+        return (f"playback_smoke.omp_teams session=3 partition=off recon_omp=0 recon_cpu_cores={recon} prep_omp=0 prep_pointwise={prep} prefetch_decoders=2"
+                f" logical_cpus={logical} thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+
+    def test_r3_pass5_a1_a_quoted_env_value_reading_session_keeps_the_record_readable(self) -> None:
+        # adversary r3 pass 5 A1 on 4421f5d8, its input: the measured start plus ` env_playback_scope_interval_ms='session=3' env_omp_num_threads=unset`.
+        # The quote-masked word `session` was read as a second declaration and the whole record discarded (the base kept the worker fields).
+        start = "playback_smoke.start session=3 worker_threads=16 env_playback_scope_interval_ms='session=3' env_omp_num_threads=unset"
+        log = self.wrap(start, self.OMP_OFF)
+        v = self.team(log)
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        w = self.workers({}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("NOT_REQUESTED", False), w)
+        w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("HONOURED", False), w)
+        self.assertEqual(self.start_read(log), {"found": True, "unreadable": False, "count": 1, "wt": "16"})
+        # a repeated declaration, quoted or not, is still ambiguous
+        self.assertEqual(self.start_read(self.wrap("playback_smoke.start session=3 session='3' worker_threads=16")),
+                         {"found": True, "unreadable": True, "count": 1, "wt": None})
+
+    def test_r3_pass5_a2_a_supplementary_plane_format_character_makes_the_record_unreadable(self) -> None:
+        # adversary r3 pass 5 A2 on 4421f5d8, its input ` probe=x` + U+E0001 (UTF-16 DB40 DC01): the regex saw two surrogates and no format character
+        for bad in ("\U000e0001", "\U0001d173", "\U000e007f"):
+            with self.subTest(bad=repr(bad), gate="worker requested"):
+                w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
+                self.assertIn("START_RECORD_UNREADABLE_CHARACTER", w["reason"])
+            with self.subTest(bad=repr(bad), gate="worker control"):
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+            with self.subTest(bad=repr(bad), gate="team"):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.pace_unpaced session=3 active=1 drop_frame=0 probe=x\U000e0001"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        # a supplementary-plane character that is no format, control or space character (U+1F600, So) stays readable
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16 env_preview_mode=x\U0001f600", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r3_pass5_a3_the_start_cap_must_be_the_one_the_product_derives(self) -> None:
+        # adversary r3 pass 5 A3 on 4421f5d8, its input: worker_threads=20 with every variable unset beside logical_cpus=32 and a 20/10 off record. With
+        # no override the product's cap is min(logical, MLVAPP_PLAYBACK_MAX_THREADS or 16) (WorkerThreadCount.h:38-85): 16 here, split 16/14.
+        unset = "env_force_threads=unset env_force_singlethread=unset env_disable_playback_thread_cap=unset env_omp_num_threads=unset"
+        for start, off in ((f"playback_smoke.start session=3 worker_threads=20 {unset} env_playback_max_threads=unset", self.omp_off(32, 20, 10)),
+                           (f"playback_smoke.start session=3 worker_threads=20 {unset}", self.omp_off(32, 20, 10)),
+                           (f"playback_smoke.start session=3 worker_threads=16 {unset} env_playback_max_threads=20", self.omp_off(32, 16, 14)),
+                           (f"playback_smoke.start session=3 worker_threads=20 {unset} env_playback_max_threads=0x14", self.omp_off(32, 20, 10)),
+                           (f"playback_smoke.start session=3 worker_threads=20 {unset} env_playback_max_threads=20 env_playback_max_threads=20", self.omp_off(32, 20, 10))):
+            with self.subTest(start=start, off=off):
+                v = self.team(self.wrap(start, off))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        for start, off in ((f"playback_smoke.start session=3 worker_threads=16 {unset} env_playback_max_threads=unset", self.omp_off(32, 16, 14)),
+                           (f"playback_smoke.start session=3 worker_threads=20 {unset} env_playback_max_threads=20", self.omp_off(32, 20, 10)),
+                           (f"playback_smoke.start session=3 worker_threads=8 {unset} env_playback_max_threads=0", self.omp_off(8, 4, 2))):
+            with self.subTest(start=start, off=off, clean=True):
+                v = self.team(self.wrap(start, off))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r3_pass5_a4_a_colon_glued_or_cut_competitor_is_counted(self) -> None:
+        # adversary r3 pass 5 A4 on 4421f5d8, each input verbatim, before the clean measured start: the colon-glued key was swallowed into the marker
+        # token, and the record cut to LOCATION_UNREADABLE kept only its foreign-looking session=4
+        for competing in ("playback_smoke.start:session=3 worker_threads=8 env_omp_num_threads=4",
+                          "playback_smoke.start session=4 worker_threads=8 (session=3 env_omp_num_threads=4",
+                          "playback_smoke.start session=4 worker_threads=8 x.session=3 env_omp_num_threads=4"):
+            log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+            with self.subTest(competing=competing, gate="team"):
+                v = self.team(log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(competing=competing, gate="worker control"):
+                w = self.workers({}, log)
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+
+    def test_r3_pass5_a7_the_default_split_helper_takes_any_long(self) -> None:
+        # adversary r3 pass 5 advisory A7 on 4421f5d8 (and r2 pass 4 A6): budget * 2 + 1 overflowed Int64 and the helper threw
+        proc, out = run_pwsh_json("[ordered]@{ a = (Get-DvDefaultPlaybackTeamPartition -LogicalCpus 9223372036854775807 -PlaybackCap 16)\n"
+                                  "  b = (Get-DvDefaultPlaybackTeamPartition -LogicalCpus 4611686018427387906 -PlaybackCap 16) } | ConvertTo-Json -Compress")
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out, {"a": {"recon": 16, "prep": 16}, "b": {"recon": 16, "prep": 16}})
+
+    @staticmethod
     def oracle_start_read(bodies: list) -> dict:
         """An independent Python reading of the r3 rule for one log's `playback_smoke.start` record bodies (from the marker on, unmasked)."""
         import unicodedata
@@ -26156,7 +26238,9 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                 if "=" not in t:
                     continue
                 k, v = t.split("=", 1)
-                if k.lower() == "session" and k.isascii():
+                # r3 pass 5 (A4): the key is the trailing ASCII name run before the first `=` (`start:session=3` declares, `x=session=3` does not)
+                km = re.search(r"[A-Za-z0-9_]+$", k)
+                if km and km.group(0).lower() == "session":
                     found.append(int(v) if re.fullmatch(r"[+-]?[0-9]+", v) else None)
             return found
 
@@ -26165,8 +26249,8 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
             return {"found": False, "unreadable": False, "wt": None}
         body = mine[0]
         masked = mask(body)
-        masked_session = any(m.group(1).lower() == "session" for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z0-9_]+)\x1a", masked))
-        if (len(mine) > 1 or bad(body) or len(decls(body)) != 1 or masked_session
+        # r3 pass 5 (A1): a quote-masked `session` is an env value, never a second declaration
+        if (len(mine) > 1 or bad(body) or len(decls(body)) != 1
                 or not re.match(r"playback_smoke\.start session=3(?: |$)", masked, re.IGNORECASE)):
             return {"found": True, "unreadable": True, "wt": None}
         keys: dict = {}
@@ -26188,7 +26272,7 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         prefixes = ("[2026-12-12T00:00:00.000Z] ", "[INFO] ", "[0x1a2b] ", "[fixture worker_threads=7 end] ", "[k worker_threads=9] ")
         glues = (" session={s}", "/session={s}", ",session={s}", " q='session={s}'", " session=\"{s}\"", " SESSION='0{s}'", " x=session={s}",
                  "\tsession={s}", " env_a=\"a b session={s}\"")
-        chars = ("\t", " ", " ", "​", "﻿", " ", "\u0085", "­", "️")
+        chars = ("\t", " ", " ", "​", "﻿", " ", "\u0085", "­", "️", "\U000e0001", "\U0001f600")
         logs, expected = [], []
         for _ in range(96):
             starts, bodies = [], []
@@ -26196,7 +26280,8 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                 session = rng.choice((3, 3, 3, 2))
                 # r2c (pass 3 A3): a colon-bounded marker is a record of the marker, read as ambiguous
                 colon = rng.random() < 0.1
-                body = f"playback_smoke.start{':' if colon else ''} session={session}"
+                # r3 pass 5 (A4): `start:session=` glued to the marker as well as `start: session=`
+                body = f"playback_smoke.start{rng.choice((': ', ':')) if colon else ' '}session={session}"
                 if rng.random() < 0.3:
                     body += rng.choice(glues).format(s=rng.choice((3, 4)))
                 wt = rng.choice((None, "16", "8"))
