@@ -148,6 +148,51 @@ TEST(GpuDeviceLossBreaker, AtMostEightRecentLossesAreKept)
     ASSERT_EQ(std::string("p19"), recent.back().key);
 }
 
+// PLAYBACK-BACKEND-R5-A1-CARRY-1 (#962 adversary a25d662a:A9 = 115f56f4:A8 = 73f48105:A11): a stored entry stamped later than
+// the present (a clock step back, a restored or hand-edited store) has a negative age. It is dropped, never counted, so one
+// real loss sets no safe start.
+TEST(GpuDeviceLossBreaker, AStoredLossLaterThanTheNewLossDoesNotCount)
+{
+    std::vector<core::Loss> recent = {{kT0 + 900000, "k"}};
+    const core::RecordResult r = core::recordLoss(recent, {kT0, "k"});
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0, recent[0].utcMs);
+}
+
+TEST(GpuDeviceLossBreaker, AFarFutureStoredLossDoesNotCountAndIsDropped)
+{
+    std::vector<core::Loss> recent = {{32503680000000LL, "k"}}; // the year 3000; parse accepts up to 18 digits
+    const core::RecordResult r = core::recordLoss(recent, {kT0, "k"});
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0, recent[0].utcMs);
+}
+
+// The 3-argument form: the present is the later of nowMs and the loss's time. A loss handled after its fault (a startup probe)
+// still counts an entry stored in (loss, now]; one later than now is dropped. RED on the base: no such overload (no compile).
+TEST(GpuDeviceLossBreaker, AStoredLossBetweenTheLossAndNowCountsAndOneAfterNowIsDropped)
+{
+    std::vector<core::Loss> recent = {{kT0 + 60000, "k"}};
+    const core::RecordResult counted = core::recordLoss(recent, {kT0, "k"}, kT0 + 120000);
+    ASSERT_EQ(2, counted.sameProfileInWindow);
+    ASSERT_TRUE(counted.setSafeStart);
+    ASSERT_EQ(2, (int)recent.size());
+
+    recent = {{kT0 + 60000, "k"}};
+    const core::RecordResult dropped = core::recordLoss(recent, {kT0, "k"}, kT0 + 30000);
+    ASSERT_EQ(1, dropped.sameProfileInWindow);
+    ASSERT_FALSE(dropped.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0, recent[0].utcMs);
+
+    // A nowMs earlier than the loss never moves the present before it: an entry at the loss's own time still counts.
+    recent = {{kT0, "k"}};
+    ASSERT_TRUE(core::recordLoss(recent, {kT0, "k"}, kT0 - 5000).setSafeStart);
+}
+
 TEST(GpuDeviceLossBreaker, SerializeParseRoundTrip)
 {
     const core::Loss in{kT0, "NVIDIA|PCIe;610.74;1920x804x14c"};

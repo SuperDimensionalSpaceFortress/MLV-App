@@ -167,7 +167,9 @@ void handleSessionLoss()
 
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     std::vector<core::Loss> recent = readRecent(*settings);
-    const core::RecordResult result = core::recordLoss(recent, loss);
+    // PLAYBACK-BACKEND-R5-A1-CARRY-1: a stored entry later than now (a clock step back, a restored store) is dropped. The bound
+    // is now, not the fault time: a startup loss is handled up to kWindowMs after it, and a loss stored in between still counts.
+    const core::RecordResult result = core::recordLoss(recent, loss, now);
     writeRecent(*settings, recent);
     GpuFieldTelemetry::noteRecovery("device_loss", "cuda_suppressed_session");
 

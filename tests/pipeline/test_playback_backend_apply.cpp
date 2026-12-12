@@ -2992,6 +2992,70 @@ TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTh
     ASSERT_TRUE(unset > 100);
 }
 
+// PLAYBACK-BACKEND-R5-A1-CARRY-1 (#962 adversary a25d662a:A9 = 115f56f4:A8 = 73f48105:A11): a stored entry stamped later than the
+// present has a negative age; it used to be kept and counted, so one real loss set the persisted safe start. It is now dropped.
+// The present is the handler's now, not the loss's fault time: a startup loss is handled up to kWindowMs after its fault, and a
+// real loss another instance stored in between still counts.
+namespace
+{
+void deliverAStartupLossOverAStoredEntry(BreakerScope &breaker, const std::string &key, long long fault, long long storedUtcMs)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    {
+        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+        for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
+        core::Loss stored;
+        stored.utcMs = storedUtcMs;
+        stored.key = key;
+        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(stored))});
+        s->sync();
+    }
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "create:device_count";
+    loss.rc = -1;
+    loss.cudaCode = 719;
+    loss.cudaName = "cudaErrorLaunchFailure";
+    loss.site = "startup probe test";
+    loss.utcMs = static_cast<double>(fault);
+    GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
+    GpuDeviceLossBreaker::onFault(loss);
+    GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
+    GpuDeviceLossBreaker::deliverPendingSessionLoss();
+    QCoreApplication::processEvents();
+}
+} // namespace
+
+TEST(PlaybackBackendApply, AStoredLossFromAfterTheClockStepsBackSetsNoSafeStart)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long fault = QDateTime::currentMSecsSinceEpoch() - 1;
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 900000);
+    ASSERT_FALSE(storedSafeStart());
+    const QStringList recent = storedRecentLosses();
+    ASSERT_EQ(1, (int)recent.size());
+    core::Loss only;
+    ASSERT_TRUE(core::parse(recent.at(0).toStdString(), &only));
+    ASSERT_EQ(fault, only.utcMs);
+    ASSERT_EQ(unknownKey, only.key);
+}
+
+TEST(PlaybackBackendApply, ADeferredStartupLossStillCountsAStoredLossFromBeforeItsHandling)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long fault = QDateTime::currentMSecsSinceEpoch() - 300000;
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 60000);   // after the fault, before its handling
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(2, (int)storedRecentLosses().size());
+}
+
 // r20 (adversary 6a14e44d:A9): a start flagged at 610.74 reads the card at 610.74; GL at clip open shows 611.02, so that flag
 // clears. A loss on 611.02 then sets a fresh flag in the same process. The next clip open used to check it against the start's
 // card read, which predates it: 610.74 read as "another driver" and the fresh flag was removed, so the next launch lost it.

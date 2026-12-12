@@ -164,13 +164,16 @@ struct RecordResult
     bool setSafeStart = false;
 };
 
-/* Drops entries older than kWindowMs before `loss`, appends it, keeps the
- * newest kMaxRecent. */
-inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss)
+/* Keeps only entries whose age before `loss` is at most kWindowMs and that are not later than the present, the later of
+ * nowMs and loss.utcMs (PLAYBACK-BACKEND-R5-A1-CARRY-1). An entry stamped after the present (a clock step back, a restored
+ * or hand-edited store) is dropped, never clamped or kept-but-uncounted: kept, it would count once real time passed it.
+ * Then appends `loss` and keeps the newest kMaxRecent. */
+inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
 {
+    const long long present = nowMs > loss.utcMs ? nowMs : loss.utcMs;
     std::vector<Loss> kept;
     for (const Loss & e : recent)
-        if (loss.utcMs - e.utcMs <= kWindowMs) kept.push_back(e);
+        if (e.utcMs <= present && loss.utcMs - e.utcMs <= kWindowMs) kept.push_back(e);
     kept.push_back(loss);
     if (kept.size() > kMaxRecent) kept.erase(kept.begin(), kept.end() - static_cast<std::ptrdiff_t>(kMaxRecent));
     recent.swap(kept);
@@ -179,6 +182,12 @@ inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss)
         if (e.key == loss.key) ++r.sameProfileInWindow;
     r.setSafeStart = r.sameProfileInWindow >= kThreshold;
     return r;
+}
+
+/* The present is the loss's own time: drops entries older than kWindowMs before `loss` or later than it. */
+inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss)
+{
+    return recordLoss(recent, loss, loss.utcMs);
 }
 
 /* "utcMs|key" (the key may itself hold '|': only the first one separates). */
