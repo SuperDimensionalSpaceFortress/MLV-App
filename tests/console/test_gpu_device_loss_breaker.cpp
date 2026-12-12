@@ -239,6 +239,79 @@ TEST(GpuDeviceLossBreaker, TheWindowComparesHoldAtTheExtremesOfTheTimestampRange
     ASSERT_EQ(1, (int)recent.size());
 }
 
+// r2 (adversary 99c885e3:A1, A7): the handler's fault-time check, core::lossTimeFor(fault, clock). A fault within kWindowMs
+// before the clock reading keeps its time; one at or after the reading, or more than kWindowMs before it, counts at the reading.
+// The compiler evaluates these, and it rejects a signed overflow in a constant expression: `clock - kWindowMs` at the bottom of
+// the range (the old check) does not compile here. RED on 99c885e3: no core::lossTimeFor (no compile).
+namespace
+{
+constexpr long long kLlMin = std::numeric_limits<long long>::min();
+constexpr long long kLlMax = std::numeric_limits<long long>::max();
+static_assert(core::lossTimeFor(kT0, kLlMin) == kLlMin, "a clock at the bottom of the range");
+static_assert(core::lossTimeFor(kLlMin, kLlMax) == kLlMax, "2^64 - 1 ms apart");
+static_assert(core::lossTimeFor(kLlMax - 1, kLlMax) == kLlMax - 1, "1 ms before the top of the range");
+static_assert(core::lossTimeFor(kLlMin, kLlMin + 1) == kLlMin, "1 ms after the bottom of the range");
+static_assert(core::lossTimeFor(kLlMax, kLlMin) == kLlMin, "a fault at the top, a clock at the bottom");
+
+__extension__ typedef __int128 Wide;
+
+// The exact oracle: the 128-bit difference never overflows.
+long long lossTimeOracle(long long fault, long long clock)
+{
+    const Wide d = static_cast<Wide>(clock) - static_cast<Wide>(fault);
+    return d >= 1 && d <= core::kWindowMs ? fault : clock;
+}
+} // namespace
+
+TEST(GpuDeviceLossBreaker, TheFaultTimeIsKeptOnlyWithinTheWindowBeforeTheClock)
+{
+    ASSERT_EQ(kT0, core::lossTimeFor(kT0, kT0 + core::kWindowMs));            // the 99c885e3:A1 reading before the store
+    ASSERT_EQ(kT0 + 600001, core::lossTimeFor(kT0, kT0 + 600001));           // one past the window counts at the reading
+    ASSERT_EQ(kT0, core::lossTimeFor(kT0, kT0 + 1));
+    ASSERT_EQ(kT0, core::lossTimeFor(kT0, kT0));                             // at the reading: the reading (the same time)
+    ASSERT_EQ(kT0, core::lossTimeFor(kT0 + 1, kT0));                         // ahead of the reading: not a time yet
+    ASSERT_EQ(kT0, core::lossTimeFor(0, kT0));                               // no fault time given
+    ASSERT_EQ(kLlMin, core::lossTimeFor(kT0, kLlMin));
+
+    // Property against the exact oracle: the range's edges and the window's edges, crossed with each other and with offsets
+    // around them, and pseudo-random 64-bit pairs.
+    std::vector<long long> anchors = {kLlMin, kLlMin + 1, -core::kWindowMs - 1, -1, 0, 1, core::kWindowMs, core::kWindowMs + 1,
+                                      kT0, kLlMax - core::kWindowMs - 1, kLlMax - 1, kLlMax};
+    int checked = 0;
+    for (const long long fault : anchors)
+    {
+        for (const long long clock : anchors)
+        {
+            ASSERT_EQ(lossTimeOracle(fault, clock), core::lossTimeFor(fault, clock));
+            ++checked;
+        }
+        for (const long long d : {-2LL, -1LL, 0LL, 1LL, 2LL, core::kWindowMs - 1, core::kWindowMs, core::kWindowMs + 1})
+        {
+            const long long clock = static_cast<long long>(static_cast<unsigned long long>(fault) + static_cast<unsigned long long>(d));
+            ASSERT_EQ(lossTimeOracle(fault, clock), core::lossTimeFor(fault, clock));
+            ++checked;
+        }
+    }
+    unsigned long long x = 0x9E3779B97F4A7C15ULL;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    for (int i = 0; i < 20000; ++i)
+    {
+        const long long fault = static_cast<long long>(next());
+        const long long clock = (i & 1) ? static_cast<long long>(next())
+                                        : static_cast<long long>(static_cast<unsigned long long>(fault)
+                                                                 + next() % static_cast<unsigned long long>(2 * core::kWindowMs + 5)
+                                                                 - 2);
+        ASSERT_EQ(lossTimeOracle(fault, clock), core::lossTimeFor(fault, clock));
+        ++checked;
+    }
+    ASSERT_EQ(12 * 12 + 12 * 8 + 20000, checked);
+}
+
 TEST(GpuDeviceLossBreaker, SerializeParseRoundTrip)
 {
     const core::Loss in{kT0, "NVIDIA|PCIe;610.74;1920x804x14c"};

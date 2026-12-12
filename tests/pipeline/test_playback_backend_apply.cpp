@@ -23,14 +23,13 @@
 #include <QSettings>
 #include <QString>
 #include <QStringList>
-#include <QThread>
-
-#include <functional>
 #include <QUuid>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
+#include <limits>
 #include <thread>
 #include <cstring>
 #include <memory>
@@ -2299,6 +2298,16 @@ bool storedSafeStart()
     const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
     return s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartEnabled), false).toBool();
 }
+
+// PLAYBACK-BACKEND-R5-A1-CARRY-1 r2 (adversary 99c885e3:A8): the session-loss handler's clock in the tests that assert on what
+// it counts. On the real wall clock, a step back between a stored stamp and the handler's reading drops the stored row (it is
+// later than the present), and an assertion that it counts would fail on a correct handler.
+constexpr long long kPinnedClockMs = 1760000000000LL;
+
+void pinTheHandlerClock(long long utcMs = kPinnedClockMs)
+{
+    GpuDeviceLossBreaker::setClockForTesting([utcMs]() { return utcMs; });
+}
 } // namespace
 
 TEST(PlaybackBackendApply, AStartupLossBeforeTheApplicationExistsIsHandledOnceTheApplicationExists)
@@ -2314,6 +2323,7 @@ TEST(PlaybackBackendApply, AStartupLossBeforeTheApplicationExistsIsHandledOnceTh
     for (int start = 1; start <= 2; ++start)   // two starts that each lose the device in the probe
     {
         GpuDeviceLossBreaker::resetForTesting();   // a new process: the settings store (RecentLosses) is kept
+        pinTheHandlerClock();
         QStringList notices;
         GpuDeviceLossBreaker::setNoticeSink([&notices](const QString &text) { notices << text; });
         GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);   // before MyApplication
@@ -2429,6 +2439,7 @@ void assertStillSafe(const BreakerScope &breaker)
 void loseTheDeviceInTheStartupProbe(BreakerScope &breaker)
 {
     breaker.newProcess({}, Card());
+    pinTheHandlerClock();
     GpuFieldTelemetry::CudaFault loss;
     loss.dll = "recon";
     loss.stage = "create:device_count";
@@ -2942,7 +2953,8 @@ TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTh
                     s->sync();
                 }
                 breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
-                const long long now = QDateTime::currentMSecsSinceEpoch();
+                const long long now = kPinnedClockMs;
+                pinTheHandlerClock(now);
                 const long long fault = lag == kFaultIn2001 ? 1000000000000LL : now - lag;
                 const long long seed = fault - d;
                 const bool faultTimeUsed = fault <= now && fault > now - core::kWindowMs;
@@ -2984,7 +2996,7 @@ TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTh
                 ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
                 ASSERT_EQ(unknownKey, last.key);
                 if (faultTimeUsed) ASSERT_EQ(fault, last.utcMs);
-                else ASSERT_TRUE(last.utcMs >= now && last.utcMs < now + 5000);
+                else ASSERT_EQ(now, last.utcMs);
                 ++(want ? set : unset);
                 ++points;
             }
@@ -3038,8 +3050,8 @@ TEST(PlaybackBackendApply, AStoredLossFromAfterTheClockStepsBackSetsNoSafeStart)
     Scope scope;
     BreakerScope breaker;
     const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
-    const long long fault = QDateTime::currentMSecsSinceEpoch() - 1;
-    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 900000);
+    const long long fault = kPinnedClockMs - 1;
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 900000, []() { pinTheHandlerClock(); });
     ASSERT_FALSE(storedSafeStart());
     const QStringList recent = storedRecentLosses();
     ASSERT_EQ(1, (int)recent.size());
@@ -3055,53 +3067,67 @@ TEST(PlaybackBackendApply, ADeferredStartupLossStillCountsAStoredLossFromBeforeI
     Scope scope;
     BreakerScope breaker;
     const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
-    const long long fault = QDateTime::currentMSecsSinceEpoch() - 300000;
-    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 60000);   // after the fault, before its handling
+    const long long fault = kPinnedClockMs - 300000;
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 60000,   // after the fault, before its handling
+                                        []() { pinTheHandlerClock(); });
     ASSERT_TRUE(storedSafeStart());
     ASSERT_EQ(2, (int)storedRecentLosses().size());
 }
 
 // Adversary 37b4ee7a:A1: the present is read after the store. Another instance can store a real loss after the handler reads
 // its clock and before it reads the store; that loss is stamped later than the handler's first clock reading, and it counts.
+// r2 (adversary 99c885e3:A8): on the handler's clock, never the wall clock. The clock reads T before the store; the other
+// instance stamps its loss T+50, and the clock reads T+50 after the store, so the row is not later than the present and counts.
+// The A8 input, the clock reading T+49 after the store (a step back between the stamp and the reading), makes the row later than
+// the present: it is dropped and no safe start is set, which the test now states instead of failing on.
 TEST(PlaybackBackendApply, ALossAnotherInstanceStoresWhileTheHandlerRunsStillCounts)
 {
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
     const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    for (const long long afterStore : {T + 50, T + 49})
     {
-        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
-        for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
-        s->remove(QString::fromLatin1(core::kKeyRecentLosses));
-        s->sync();
+        {
+            const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+            for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
+            s->remove(QString::fromLatin1(core::kKeyRecentLosses));
+            s->sync();
+        }
+        breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+        long long clock = T;
+        bool hookRan = false;
+        GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
+        GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&clock, &hookRan, &unknownKey, T, afterStore]() {
+            core::Loss other;
+            other.utcMs = T + 50;
+            other.key = unknownKey;
+            const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+            s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(other))});
+            s->sync();
+            clock = afterStore;
+            hookRan = true;
+        });
+        GpuFieldTelemetry::CudaFault loss;
+        loss.dll = "recon";
+        loss.stage = "create:device_count";
+        loss.rc = -1;
+        loss.cudaCode = 719;
+        loss.cudaName = "cudaErrorLaunchFailure";
+        loss.site = "startup probe test";
+        loss.utcMs = static_cast<double>(T - 1000);
+        GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
+        GpuDeviceLossBreaker::onFault(loss);
+        GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();
+        QCoreApplication::processEvents();
+        const bool counts = afterStore >= T + 50;
+        const std::string tag = "after store T+" + std::to_string(afterStore - T);
+        ASSERT_TRUE(hookRan);
+        ASSERT_EQ(tag + (counts ? " set" : " unset"), tag + (storedSafeStart() ? " set" : " unset"));
+        ASSERT_EQ(counts ? 2 : 1, (int)storedRecentLosses().size());
     }
-    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
-    long long otherStamp = 0;
-    GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&otherStamp, &unknownKey]() {
-        QThread::msleep(50);   // past the handler's clock reading (Windows' wall clock ticks every 16 ms at worst)
-        core::Loss other;
-        other.utcMs = otherStamp = QDateTime::currentMSecsSinceEpoch();
-        other.key = unknownKey;
-        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
-        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(other))});
-        s->sync();
-    });
-    GpuFieldTelemetry::CudaFault loss;
-    loss.dll = "recon";
-    loss.stage = "create:device_count";
-    loss.rc = -1;
-    loss.cudaCode = 719;
-    loss.cudaName = "cudaErrorLaunchFailure";
-    loss.site = "startup probe test";
-    loss.utcMs = static_cast<double>(QDateTime::currentMSecsSinceEpoch() - 1000);
-    GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
-    GpuDeviceLossBreaker::onFault(loss);
-    GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
-    GpuDeviceLossBreaker::deliverPendingSessionLoss();
-    QCoreApplication::processEvents();
-    ASSERT_TRUE(otherStamp > 0);   // the hook ran
-    ASSERT_TRUE(storedSafeStart());
-    ASSERT_EQ(2, (int)storedRecentLosses().size());
 }
 
 // Adversary 4ba63ef8:A1: the clock steps back while the handler runs (5000 -> 2000 ms past a base, before the store is read). The
@@ -3145,6 +3171,84 @@ TEST(PlaybackBackendApply, TheHandlerBoundsStoredLossesByItsOwnClockExactly)
     ASSERT_EQ(2, (int)storedRecentLosses().size());
 }
 
+// r2 (adversary 99c885e3:A1): the fault time is checked against the clock reading taken BEFORE the store, and only the reading
+// taken after it bounds the stored losses. A store read that ends past the window (T+599999 before it, T+600001 after it) used
+// to restamp the fault to the later reading, prune its T-1000 repeat as 601001 ms old and leave safe start unset.
+TEST(PlaybackBackendApply, ASlowStoreReadAcrossTheWindowKeepsTheFaultTime)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    long long clock = T + 599999;
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, T, T - 1000, [&clock, T]() {
+        GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
+        GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&clock, T]() { clock = T + 600001; });
+    });
+    ASSERT_TRUE(storedSafeStart());
+    const QStringList recent = storedRecentLosses();
+    ASSERT_EQ(2, (int)recent.size());
+    core::Loss last;
+    ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
+    ASSERT_EQ(T, last.utcMs);
+}
+
+// r2 TIMING_SWEEP (adversary 99c885e3:A1): the reading before the store swept across the window bound, T+599000 .. T+601000 in
+// 50 ms steps, against a reading after the store 3000 ms earlier (a clock step back), equal, and 1, 2 and 1000 ms later. The
+// fault time T is kept, and its T-1000 repeat counts, exactly when the first reading is within kWindowMs of the fault;
+// otherwise the loss counts at the first reading and the repeat is pruned. The reading after the store never decides it.
+TEST(PlaybackBackendApply, TheFaultTimeIsCheckedAgainstTheReadingBeforeTheStoreAcrossTheWindow)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    int points = 0, set = 0, unset = 0;
+    for (long long before = T + core::kWindowMs - 1000; before <= T + core::kWindowMs + 1000; before += 50)
+    {
+        for (const long long storeRead : {-3000LL, 0LL, 1LL, 2LL, 1000LL})
+        {
+            long long clock = before;
+            const long long after = before + storeRead;
+            deliverAStartupLossOverAStoredEntry(breaker, unknownKey, T, T - 1000, [&clock, after]() {
+                GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
+                GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&clock, after]() { clock = after; });
+            });
+            const bool want = before - T <= core::kWindowMs;
+            const std::string tag = "before=T+" + std::to_string(before - T) + " after=T+" + std::to_string(after - T);
+            ASSERT_EQ(tag + (want ? " set" : " unset"), tag + (storedSafeStart() ? " set" : " unset"));
+            const QStringList recent = storedRecentLosses();
+            ASSERT_EQ(want ? 2 : 1, (int)recent.size());
+            core::Loss last;
+            ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
+            ASSERT_EQ(tag + " loss=T+" + std::to_string((want ? T : before) - T),
+                      tag + " loss=T+" + std::to_string(last.utcMs - T));
+            ++(want ? set : unset);
+            ++points;
+        }
+    }
+    ASSERT_EQ(41 * 5, points);
+    ASSERT_EQ(21 * 5, set);
+    ASSERT_EQ(20 * 5, unset);
+}
+
+// r2 (adversary 99c885e3:A7): a clock at the bottom of the range checks the fault time with no signed overflow
+// (core::lossTimeFor). The loss counts at that clock, and the stored repeat, later than it, is dropped.
+TEST(PlaybackBackendApply, AClockAtTheBottomOfTheRangeIsHandledWithoutOverflow)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    deliverAStartupLossOverAStoredEntry(breaker, unknownKey, T, T - 1000,
+                                        []() { pinTheHandlerClock(std::numeric_limits<long long>::min()); });
+    ASSERT_FALSE(storedSafeStart());
+    ASSERT_EQ(1, (int)storedRecentLosses().size());
+}
+
 // r20 (adversary 6a14e44d:A9): a start flagged at 610.74 reads the card at 610.74; GL at clip open shows 611.02, so that flag
 // clears. A loss on 611.02 then sets a fresh flag in the same process. The next clip open used to check it against the start's
 // card read, which predates it: 610.74 read as "another driver" and the fresh flag was removed, so the next launch lost it.
@@ -3159,9 +3263,10 @@ TEST(PlaybackBackendApply, AFlagThisSessionSetSurvivesTheNextClipOpenAgainstTheS
     breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, Card{kStoredRenderer, "611.02"});
     ASSERT_FALSE(storedSafeStart());
     ASSERT_EQ(1, breaker.cardReads);
+    pinTheHandlerClock();
     {
         core::Loss earlier;
-        earlier.utcMs = QDateTime::currentMSecsSinceEpoch() - 60000;
+        earlier.utcMs = kPinnedClockMs - 60000;
         earlier.key = core::profileKey(kStoredRenderer, "611.02", 1920, 1080, 14, false);
         const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
         s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(earlier))});
