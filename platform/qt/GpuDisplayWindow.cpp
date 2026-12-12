@@ -2853,7 +2853,7 @@ bool GpuDisplayWindow::presentedSerialIfActive(quint64 *presentedSerial)
     return win->m_presentedSerialValid;
 }
 
-bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat)
+bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat, bool *pboSupported)
 {
     QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
@@ -2861,6 +2861,7 @@ bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPb
     if ( directRgb ) *directRgb = win->m_lastUploadDirectRgb;
     if ( usedPbo ) *usedPbo = win->m_lastUploadUsedPbo;
     if ( textureFormat ) *textureFormat = win->m_lastUploadTextureFormat;
+    if ( pboSupported ) *pboSupported = win->m_lastUploadPboSupported;
     return true;
 }
 
@@ -3189,6 +3190,7 @@ bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
     if ( !ctx ) return false;
     const bool canMapRange = ctx->format().version() >= qMakePair(3, 0)
         || ( !ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
+    m_lastUploadPboSupported = canMapRange;
     if ( !canMapRange ) return false;
     QOpenGLExtraFunctions *gl = ctx->extraFunctions();
     if ( !gl ) return false;

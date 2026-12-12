@@ -4353,15 +4353,13 @@ void GuiSmokeTest::gpuDisplayWindowDirectRgb888AndPboUpload()
     if (!GpuDisplayWindow::grabPresentedFramebufferIfActive(&grabbed, &reason) || grabbed.isNull()) {
         MLV_SKIP_OR_FAIL_IF_READBACK_FAILED("OpenGL framebuffer capture is unavailable in this environment");
     }
-    bool directRgb = false, usedPbo = false;
+    bool directRgb = false, usedPbo = false, pboSupported = false;
     int texFmt = 0;
-    QVERIFY(GpuDisplayWindow::lastUploadTelemetryIfActive(&directRgb, &usedPbo, &texFmt));
+    QVERIFY(GpuDisplayWindow::lastUploadTelemetryIfActive(&directRgb, &usedPbo, &texFmt, &pboSupported));
     QVERIFY(directRgb);
     QCOMPARE(texFmt, static_cast<int>(QOpenGLTexture::RGB8_UNorm));
-    if (QOpenGLContext *ctx = QOpenGLContext::currentContext()) {
-        if (ctx->format().version() >= qMakePair(3, 0) || (!ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")))) {
-            QVERIFY(usedPbo);
-        }
+    if (pboSupported) {
+        QVERIFY(usedPbo);
     }
     const QColor topLeft(grabbed.pixel(grabbed.width() / 2 - 4, grabbed.height() / 2 - 4));
     const QColor bottomRight(grabbed.pixel(grabbed.width() / 2 + 4, grabbed.height() / 2 + 4));

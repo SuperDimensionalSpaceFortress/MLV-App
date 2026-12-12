@@ -16,7 +16,11 @@
 #include <omp.h>
 #endif
 
-static int g_lastLutOmpThreadCount = 0;
+#ifdef _MSC_VER
+static __declspec(thread) int g_lastLutOmpThreadCount = 0;
+#else
+static __thread int g_lastLutOmpThreadCount = 0;
+#endif
 
 int cube_lut_last_omp_thread_count( void )
 {
@@ -573,12 +577,12 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
 
     if( lut->is3d == 0 )
     {
-        g_lastLutOmpThreadCount = 1;
+        int ompTeamSize = 1;
         #pragma omp parallel for schedule(static) if(pixelCount >= 16384)
         for (ptrdiff_t p = 0; p < pixelCount; ++p)
         {
 #ifdef _OPENMP
-            if ( p == 0 ) g_lastLutOmpThreadCount = omp_get_num_threads();
+            if ( p == 0 ) ompTeamSize = omp_get_num_threads();
 #endif
             uint16_t *pix = image + p * 3;
             const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
@@ -619,6 +623,7 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
                 pix[2] = (uint16_t)(pix[2] * factor2 + outB * factor1);
             }
         }
+        g_lastLutOmpThreadCount = ompTeamSize;
         return;
     }
 
@@ -626,12 +631,12 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
     const uint32_t stepG = 3u * dim;
     const uint32_t stepB = 3u * dim2;
 
-    g_lastLutOmpThreadCount = 1;
+    int ompTeamSize = 1;
     #pragma omp parallel for schedule(static) if(pixelCount >= 16384)
     for (ptrdiff_t p = 0; p < pixelCount; ++p)
     {
 #ifdef _OPENMP
-        if ( p == 0 ) g_lastLutOmpThreadCount = omp_get_num_threads();
+        if ( p == 0 ) ompTeamSize = omp_get_num_threads();
 #endif
         uint16_t *pix = image + p * 3;
         const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
@@ -747,4 +752,5 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
         }
 #endif
     }
+    g_lastLutOmpThreadCount = ompTeamSize;
 }
