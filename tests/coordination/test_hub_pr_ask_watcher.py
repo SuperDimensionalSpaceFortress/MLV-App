@@ -1294,5 +1294,194 @@ class TestAdversaryR5(WatchCase):
         self.assertEqual(code, 2, out + err)
 
 
+class TestAdversaryR5Pass3(WatchCase):
+    """Adversary pass 3 on d7502109 (A1-A15): the same-second, deletion and snapshot doubts closed class-wide; typed comment ids; strict cache and
+    response validators (link list, entity tag, duplicate keys, revision times); the wake mark is honoured only in its delivered form."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+    inm_of = TestAdversaryR4.inm_of
+    binding_for_current_settings = TestAdversaryR4.binding_for_current_settings
+    raw_watch = TestAdversaryR4.raw_watch
+
+    def now_iso(self, delta=0):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + delta))
+
+    # A1: a tombstone is dated after the read that missed it, so a reply posted after the pass started still sees the deleted ask
+    def test_p3_a1_a_reply_posted_just_before_the_deletion_still_sees_the_deleted_ask(self):
+        self.two_asks(500)
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_A), str(ID_B)], out + err)
+        reply_at = self.now_iso(5)            # stamped after this pass started (a few seconds of skew either way)
+        self.issues(500, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=reply_at)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', '500')
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    # A2: an owner comment stamped in the reply's own second may have been an ask edited inside that second
+    def test_p3_a2_a_same_second_comment_edited_into_an_answer_or_chatter_keeps_a_open(self):
+        for k, body in enumerate(['ACK: comment 7777777', 'ordinary chatter']):
+            for ep in ('issues', 'pulls'):
+                with self.subTest(body=body, ep=ep):
+                    pr = 501 + 2 * k + (ep == 'pulls')
+                    self.open_list((pr, f'product/CARD-T{pr}'))
+                    b = comment(ID_B, OWNER, body, created=T2)
+                    issue_rows = [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)]
+                    self.issues(pr, issue_rows + ([b] if ep == 'issues' else []))
+                    self.pulls(pr, [b] if ep == 'pulls' else [])
+                    self.both_modes(pr, [ID_A])
+
+    # A3: closing a PR or changing the binding keeps the comment ids as history, so a deletion while closed is still seen
+    def test_p3_a3_a_comment_deleted_while_the_pr_was_closed_is_still_seen_on_reopen(self):
+        self.two_asks(510, comment(5000003, OWNER, 'ACK: on it', created=T2))
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_A), str(ID_B)], out + err)
+        self.open_list((777, 'product/CARD-OTHER'), etag='"L2"')
+        self.issues(777, [])
+        self.pulls(777, [])
+        self.watch()
+        self.open_list((510, 'product/CARD-T510'), etag='"L3"')
+        self.issues(510, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e9"')
+        code, out, err = self.watch('-AssertNoUnhandled', '510')
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    def test_p3_a3_a_binding_change_keeps_the_comment_ids_as_history(self):
+        self.two_asks(511, comment(5000003, OWNER, 'ACK: on it', created=T2))
+        self.watch()
+        self.issues(511, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e9"')
+        code, out, err = self.watch('-AckMarker', 'factory-marker-v2')
+        self.assertEqual(self.woken(out), [], 'A already woke for this revision: ' + out + err)
+        code, out, err = self.watch('-AssertNoUnhandled', '511', '-AckMarker', 'factory-marker-v2')
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    # A4: a reply that points at a comment on another PR or repo is targeted: it never falls back to the bare-ACK rule
+    def test_p3_a4_a_foreign_comment_reference_never_resolves_the_sole_local_ask(self):
+        for k, url in enumerate(['https://github.com/SuperDimensionalSpaceFortress/MLV-App/pull/999#issuecomment-5000001',
+                                 'https://github.com/someone/else/pull/513#issuecomment-5000001']):
+            with self.subTest(url=url):
+                pr = 512 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'ACK: see {url}', created=T2)])
+                self.pulls(pr, [])
+                self.both_modes(pr, [ID_A])
+
+    # A5: a typed link names a comment in its own namespace only
+    def test_p3_a5_a_typed_link_resolves_only_its_namespace(self):
+        for k, (frag, expect_src) in enumerate([('issuecomment-', 'review'), ('discussion_r', 'issue')]):
+            with self.subTest(frag=frag):
+                pr = 514 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                url = f'https://github.com/{REPO}/pull/{pr}#{frag}{ID_A}'
+                self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'ACK: only {url}', created=T2)])
+                self.pulls(pr, [comment(ID_A, OWNER, ASK_B, created=T0)])
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(re.findall(r'(?m)^UNHANDLED pr=\d+ src=(\w+) comment=', out), [expect_src], out + err)
+
+    # A7: only the delivered form of a wake mark suppresses a wake
+    def test_p3_a7_a_malformed_wake_mark_never_suppresses_a_wake(self):
+        for k, mark in enumerate([None, False, 'garbage']):
+            with self.subTest(mark=mark):
+                pr = 516 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(9001, OWNER, ASK)])
+                self.pulls(pr, [])
+                self.watch()
+                st = json.loads(self.state.read_text(encoding='utf-8'))
+                em = st['prs'][str(pr)]['emitted']
+                for key in list(em):
+                    em[key] = mark
+                self.state.write_text(json.dumps(st), encoding='utf-8')
+                code, out, err = self.watch()
+                self.assertEqual(self.woken(out), ['9001'], out + err)
+
+    # A8: a cached list (or owner rows) with a repeated key is no cache
+    def test_p3_a8_a_cached_list_with_a_repeated_pr_is_no_cache(self):
+        binding = self.binding_for_current_settings()
+        self.open_list((520, 'product/CARD-T520'), status='304 Not Modified', etag='"L1"')
+        self.issues(520, [comment(9001, OWNER, ASK)])
+        self.pulls(520, [])
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        rows = [{'n': 520, 'branch': 'product/CARD-T520'}, {'n': 520, 'branch': 'product/CARD-T520'}]
+        self.state.write_text(json.dumps({'schema': 'pr-ask-etag-state.v1', 'binding': binding, 'list': {'etag': '"L1"', 'multipage': False, 'rows': rows}, 'prs': {}}), encoding='utf-8')
+        code, out, err = self.watch('-AssertNoUnhandled', '520')
+        self.assertNotRegex(out, r'unhandled=2', out + err)
+        self.assertNotEqual(code, 0, out + err)
+
+    # A9: a next link in any Link line or form keeps the endpoint multipage
+    def test_p3_a9_every_next_link_form_is_followed(self):
+        heads = ['Link: <https://api.github.com/x?page=2>; rel="next"\r\nLink: <https://api.github.com/x?page=2>; rel="last"',
+                 'Link: <https://api.github.com/x?page=2>; rel=next',
+                 'Link: <https://api.github.com/x?page=2>; title="Page 2"; rel="next"']
+        for k, h in enumerate(heads):
+            with self.subTest(head=h):
+                pr = 521 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.put(f'issues-{pr}', f'HTTP/2.0 200 OK\r\nEtag: "i1"\r\n{h}\r\n\r\n[]')
+                self.put(f'issues-{pr}.p2', resp([comment(9001, OWNER, ASK)]))
+                self.pulls(pr, [])
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(self.unhandled(out), ['9001'], out + err)
+
+    # A10: a wildcard entity tag is never sent or trusted
+    def test_p3_a10_a_wildcard_etag_is_never_a_validator(self):
+        self.open_list((524, 'product/CARD-T524'))
+        self.issues(524, [], etag='*')
+        self.pulls(524, [])
+        self.watch()
+        self.issues(524, None, status='304 Not Modified', etag='*', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', '524')
+        self.assertEqual(self.inm_of('issues-524'), ['-', '-'], 'a wildcard must never be sent as If-None-Match')
+        self.assertEqual(code, 20, out + err)
+
+    # A11: one start per loop turn, every active call stepped between starts
+    def test_p3_a11_active_calls_are_stepped_between_starts(self):
+        src = WATCHER.read_text(encoding='utf-8')
+        body = src[src.index('function Invoke-Reqs'):src.index('function Test-NextLink')]
+        self.assertNotRegex(body, r'while \(\$active\.Count -lt', 'a whole batch must not be started before any running call is stepped')
+
+    # A13: the same comment twice with different texts under one updated_at is unparsable, never resolved by picking one
+    def test_p3_a13_a_duplicate_comment_with_a_different_text_is_unknown(self):
+        self.open_list((525, 'product/CARD-T525'))
+        nxt = '<https://api.github.com/x?page=2>; rel="next"'
+        self.issues(525, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, 'ACK: comment 7777777', created=T1, updated=T2)], link=nxt)
+        self.put('issues-525.p2', resp([comment(ID_B, OWNER, ASK_B, created=T1, updated=T2), comment(5000003, OWNER, 'ACK: on it', created=T3)]))
+        self.pulls(525, [])
+        code, out, err = self.watch('-AssertNoUnhandled', '525')
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=525 reason=comments-unparsable endpoint=issues')
+
+    # A14: issues endpoints are read before any review endpoint; a multipage endpoint never lets a bare ACK resolve
+    def test_p3_a14_issues_are_read_before_reviews(self):
+        self.open_list((526, 'product/CARD-T526'), (527, 'product/CARD-T527'))
+        for pr in (526, 527):
+            self.issues(pr, [])
+            self.pulls(pr, [])
+        self.watch()
+        keys = [l.split()[1] for l in self.requests() if l.startswith('GET ') and not l.startswith('GET open-prs')]
+        first_pull = min(i for i, k in enumerate(keys) if k.startswith('pulls-'))
+        self.assertTrue(all(k.startswith('issues-') for k in keys[:first_pull]) and all(k.startswith('pulls-') for k in keys[first_pull:]), keys)
+
+    def test_p3_a14_a_bare_ack_on_a_multipage_read_resolves_nothing(self):
+        self.open_list((528, 'product/CARD-T528'))
+        nxt = '<https://api.github.com/x?page=2>; rel="next"'
+        self.issues(528, [comment(ID_A, OWNER, ASK_A, created=T0)], link=nxt)
+        self.put('issues-528.p2', resp([comment(5000003, OWNER, 'ACK: on it', created=T2)]))
+        self.pulls(528, [])
+        code, out, err = self.watch('-AssertNoUnhandled', '528')
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    # A15: a missing, blank or reversed revision time is unparsable, never replaced by the creation time
+    def test_p3_a15_a_bad_updated_at_is_unknown(self):
+        for k, upd in enumerate(['2026-12-12T00:59:59Z', None, ' ']):
+            with self.subTest(updated=upd):
+                pr = 530 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                a = {'id': ID_A, 'user': {'login': OWNER}, 'body': ASK_A, 'created_at': T0, 'updated_at': upd}
+                self.issues(pr, [a, comment(5000003, OWNER, 'ACK: on it', created=T2)])
+                self.pulls(pr, [])
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(code, 20, out + err)
+
+
 if __name__ == '__main__':
     unittest.main()
