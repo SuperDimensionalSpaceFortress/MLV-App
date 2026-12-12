@@ -6892,7 +6892,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         # r19 (adversary pass 22 A1): with no room left no spec read starts either, so the refusal can now come at the first read (SPEC_READ_TIMEOUT), before the budget's own
         # VENUE-LEASE-BATCH-DEADLINE-PARSE-1: and a deadline 1 s ahead is usually gone before pwsh reaches the -DeadlineUtc check, which refuses it DEADLINE_UTC_PAST before any write
-        noroom = r"BATCH_USAGE (EXPORT_BUDGET_PREFLIGHT_TIMEOUT|SPEC_READ_TIMEOUT|DEADLINE_UTC_PAST) "
+        # (r2: or, when it passes while -RunDir is set up, DEADLINE_UTC_EXPIRED_IN_SETUP; adversary-610009d2.json A6 stays ADVISORY: the preflight's own no-room window is
+        # 2 to 4.5 s of room at a pwsh startup no test controls)
+        noroom = r"BATCH_USAGE (EXPORT_BUDGET_PREFLIGHT_TIMEOUT|SPEC_READ_TIMEOUT|DEADLINE_UTC_PAST|DEADLINE_UTC_EXPIRED_IN_SETUP) "
         self.assertRegex(r.stderr, noroom)
         self.assertFalse(pid_file.exists(), "no preflight child was started with no room left")
         self.assertEqual(self.kinds(), [])
@@ -11906,6 +11908,41 @@ class LeaseEndUtcTimezoneTests(unittest.TestCase):
                 self.assertIsNone(got[shape], f"{shape} is no instant: {got}")
 
 
+def deadline_setup_expiry_sweep(rule_ps: str, work: Path) -> tuple[list, int]:
+    """VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 timing sweep (adversary-610009d2.json A4). rule_ps defines Test-DvDeadlinePassed(DeadlineUtc, CheckedUtc, Elapsed, NowUtc).
+    Every point is integer ticks: room = deadline - pre-write check (1 ms .. 600 s), d = true (monotonic) setup time, s = wall-clock step during setup. The exact oracle:
+    the deadline has passed iff d >= room (it passed in true time, whatever the wall clock says) or d + s >= room (the wall clock, the deadline's own reference, says so).
+    So: never let through on a step back, never refuse early with no step. Returns (wrong points, number of points). No sleep: a fake clock, one pwsh process."""
+    sec = 10_000_000
+    rooms = [10_000, sec // 2, sec, 30 * sec, 600 * sec]
+    steps = [k * 15 * sec for k in range(-8, 9)] + [-1, 1]
+    grid = []
+    for room in rooms:
+        for d in sorted({room * k // 20 for k in range(41)} | {room - 1, room + 1}):
+            for s in steps:
+                grid.append([room, d, s])
+    grid_file = work / "deadline-sweep-grid.json"
+    grid_file.write_text(json.dumps(grid), encoding="utf-8")
+    checked = 638_700_000_000_000_000
+    script = (rule_ps + "\n"
+              + f"$checked = [DateTime]::new({checked}L, [DateTimeKind]::Utc)\n"
+              + f"$rows = Get-Content -Raw -LiteralPath '{psq(grid_file)}' | ConvertFrom-Json -NoEnumerate\n"
+              + "$sb = [Text.StringBuilder]::new()\n"
+              + "foreach ($r in $rows) { $hit = Test-DvDeadlinePassed ($checked.AddTicks([long]$r[0])) $checked ([TimeSpan]::FromTicks([long]$r[1])) ($checked.AddTicks([long]$r[1] + [long]$r[2]))\n"
+              + "  $null = $sb.Append($(if ($hit -is [bool] -and $hit) { '1' } elseif ($hit -is [bool]) { '0' } else { '?' })) }\n"
+              + "[Console]::Out.Write($sb.ToString())\n")
+    out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+    got = out.stdout.strip()
+    if out.returncode != 0 or len(got) != len(grid):
+        return [("harness", out.returncode, out.stderr[-2000:], len(got), len(grid))], len(grid)
+    failures = []
+    for (room, d, s), g in zip(grid, got):
+        want = "1" if (d >= room or d + s >= room) else "0"
+        if g != want:
+            failures.append({"room_ticks": room, "setup_ticks": d, "step_ticks": s, "want": want, "got": g})
+    return failures, len(grid)
+
+
 # VENUE-LEASE-BATCH-DEADLINE-PARSE-1 (#1002 adversary pass-6 A8 / Grok G9): -DeadlineUtc was parsed with a bare [DateTimeOffset]::Parse AFTER -RunDir and batch-jobs were
 # created, so a value it could not read threw an untyped exception (no BATCH_USAGE line, exit 1) and left both directories behind; an offsetless value was read in the HOST's
 # zone (the same text named different instants on different hosts); and a deadline already past was accepted. It is now read before anything is written: trimmed (blank = not
@@ -11976,31 +12013,100 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(src.count("\n$t0 = [DateTime]::UtcNow\n"), 1, "one run-start read")
         self.assertIn("$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })", src[t0:t0 + 1600], "the deadline follows the run start")
 
-    def test_deadline_utc_that_passes_during_setup_is_refused_against_the_recorded_start_and_its_dirs_removed(self) -> None:
-        # adversary-5f1f722f.json A1 (introduced): the pre-write check could pass a deadline that then expired while -RunDir was set up (a suspended or slow setup); the run went
-        # on to a spec-read timeout with both directories written. The recorded start is checked again, and the directories this run created are removed (non-recursive).
+    def _run_setup_block(self, run_dir: Path, *, ahead_ms: int, spin_on: str, prelude: str = "") -> subprocess.CompletedProcess:
+        """The runner's OWN -DeadlineUtc / run-dir setup lines (from the parse to $pwshExe), run alone with a stub Stop-Usage and a New-Item that really makes the directory
+        and, on the call named by spin_on ('run' = -RunDir, 'jobs' = batch-jobs, 'none'), returns only once the deadline has passed (a slow or suspended setup, no sleep)."""
         src = RUNNER.read_text(encoding="utf-8")
-        t0 = src.index("\n$t0 = [DateTime]::UtcNow\n")
-        after = src[t0:src.index("\n$pwshExe = ", t0)]
-        self.assertIn("if ($null -ne $deadlineGiven -and $deadlineGiven -le $t0) {", after)
-        self.assertIn("[IO.Directory]::Delete($jobDir, $false)", after, "batch-jobs, when this run created it, is removed, non-recursively")
-        self.assertIn("[IO.Directory]::Delete($RunDir, $false)", after, "-RunDir, when this run created it, is removed, non-recursively")
-        self.assertIn("Stop-Usage \"DEADLINE_UTC_PAST ", after)
-        self.assertLess(after.index("Stop-Usage \"DEADLINE_UTC_PAST "), after.index("$deadline = "), "the refusal comes before the deadline is used")
-        pre = src[:src.index("New-Item -ItemType Directory -Force -Path $RunDir | Out-Null")]
-        self.assertIn("$dlRunDirExisted = Test-Path -LiteralPath $RunDir", pre, "whether -RunDir already existed is read before it is created")
-        # behaviour of the removal rule, on the runner's own lines: a dir this run created goes, a pre-existing one (or one another writer filled) stays
-        block = after[after.index("if ($null -ne $deadlineGiven"):]
-        block = block[:block.index("Stop-Usage")] + "}"   # (the outer if, cut before its refusal, is closed here)
-        made, kept = self.case / "made", self.case / "kept"
-        made.mkdir(); (made / "batch-jobs").mkdir(); kept.mkdir(); (kept / "batch-jobs").mkdir(); (kept / "batch-jobs" / "x.txt").write_text("x", encoding="utf-8")
-        script = "".join(
-            f"$RunDir = '{psq(d)}'; $jobDir = '{psq(d / 'batch-jobs')}'; $dlRunDirExisted = ${pre_exist}; $dlJobDirExisted = $false; "
-            f"$t0 = [DateTime]::UtcNow; $deadlineGiven = $t0.AddSeconds(-1); {block}\n" for d, pre_exist in ((made, 'false'), (kept, 'false'))) + "exit 0\n"
-        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        script = (
+            prelude
+            + "function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n"
+            + f"$script:spinOn = '{spin_on}'\n"
+            + "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) $null = [IO.Directory]::CreateDirectory($Path)\n"
+            + "  $which = $(if ($Path -like '*batch-jobs') { 'jobs' } else { 'run' }); if ($which -ceq $script:spinOn) { while ([DateTime]::UtcNow -le $deadlineGiven) { } }\n"
+            + "  return [IO.DirectoryInfo]::new($Path) }\n"
+            + f"$RunDir = '{psq(run_dir)}'\n"
+            + f"$DeadlineUtc = [DateTime]::UtcNow.AddMilliseconds({ahead_ms}).ToString('o')\n"
+            + block
+            + "\n[Console]::Out.WriteLine('DEADLINE=' + $deadline.ToString('o') + ' GIVEN=' + $deadlineGiven.ToString('o'))\nexit 0\n")
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+
+    def test_deadline_utc_that_passes_while_run_dir_is_made_is_refused_before_batch_jobs_and_nothing_is_removed(self) -> None:
+        # r2 (adversary-610009d2.json A2 + A3): the r1 rollback let the batch-jobs mkdir run after the deadline had passed, and removed only two of the directories New-Item may
+        # have made. A deadline that passes while -RunDir is made is now refused BEFORE batch-jobs is made, and nothing is removed: -RunDir and the missing parent New-Item made
+        # are left as they are, and the refusal says so.
+        run_dir = self.case / "missing-parent" / "run"
+        out = self._run_setup_block(run_dir, ahead_ms=400, spin_on="run")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", out.stderr)
+        self.assertIn("left as it is", out.stderr)
+        self.assertTrue(run_dir.is_dir(), "-RunDir is left as New-Item made it (never removed)")
+        self.assertFalse((run_dir / "batch-jobs").exists(), "batch-jobs is never made after the deadline has passed")
+
+    def test_deadline_utc_that_passes_while_run_dir_is_made_is_typed_even_when_batch_jobs_is_a_file(self) -> None:
+        # r2 (adversary-610009d2.json A2): with batch-jobs occupied by a plain file, the post-expiry mkdir threw an untyped error before the typed refusal
+        run_dir = self.case / "occupied"
+        run_dir.mkdir()
+        (run_dir / "batch-jobs").write_text("not a directory", encoding="utf-8")
+        out = self._run_setup_block(run_dir, ahead_ms=400, spin_on="run")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", out.stderr)
+        self.assertTrue((run_dir / "batch-jobs").is_file(), "the file is untouched")
+
+    def test_deadline_utc_that_passes_while_batch_jobs_is_made_is_refused_at_the_run_start_and_no_directory_is_ever_removed(self) -> None:
+        # r2 (adversary-610009d2.json A1 blocker): the r1 rollback deleted a directory when a pre-mkdir Test-Path read it absent; another writer could have made it after
+        # that read, and an inherited $PSDefaultParameterValues['Test-Path:PathType']='Leaf' read an existing directory as absent. No directory is ever removed now.
+        for name, pre_exist, prelude in (("fresh", False, ""), ("shared-empty", True, "$PSDefaultParameterValues['Test-Path:PathType'] = 'Leaf'\n")):
+            with self.subTest(name=name):
+                run_dir = self.case / f"jobs-{name}"
+                if pre_exist:
+                    (run_dir / "batch-jobs").mkdir(parents=True)
+                out = self._run_setup_block(run_dir, ahead_ms=400, spin_on="jobs", prelude=prelude)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", out.stderr)
+                self.assertIn("run's start", out.stderr)
+                self.assertTrue((run_dir / "batch-jobs").is_dir(), "batch-jobs is left as it is (never removed)")
+
+    def test_deadline_utc_setup_within_the_deadline_keeps_the_given_instant(self) -> None:
+        # GUARD: a setup that ends before the deadline runs on the caller's exact instant
+        run_dir = self.case / "in-time"
+        out = self._run_setup_block(run_dir, ahead_ms=60000, spin_on="none")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertFalse(made.exists(), "the empty directories this run created are removed")
-        self.assertTrue((kept / "batch-jobs" / "x.txt").is_file(), "a directory another writer filled is never removed (non-recursive)")
+        m = re.search(r"DEADLINE=(\S+) GIVEN=(\S+)", out.stdout)
+        self.assertIsNotNone(m, out.stdout)
+        self.assertEqual(m.group(1), m.group(2), "the run's deadline is the given instant")
+        self.assertTrue((run_dir / "batch-jobs").is_dir())
+
+    def test_deadline_utc_setup_expiry_sweep_on_both_clocks(self) -> None:
+        # r2 (adversary-610009d2.json A4) TIMING SWEEP: the setup-expiry rule read ONE wall clock, so a clock stepped back during setup let an expired deadline through. Swept
+        # over the room left at the pre-write check, the true (monotonic) setup time from 0 to 2x that room in 1/20 steps plus one tick either side of it, and a wall-clock step
+        # from -120 s to +120 s in 15 s steps plus one tick either side of 0, on the runner's own Test-DvDeadlinePassed, against an exact integer-tick oracle.
+        src = RUNNER.read_text(encoding="utf-8")
+        start = src.index("function Test-DvDeadlinePassed(")
+        rule = src[start:src.index("\n}\n", start) + 3]
+        failures, points = deadline_setup_expiry_sweep(rule, self.case)
+        self.assertGreater(points, 3000)
+        self.assertEqual(failures, [], f"{len(failures)} of {points} sweep points wrong, first: {failures[:5]}")
+
+    def test_deadline_utc_setup_checks_sit_before_each_later_write_and_read_both_clocks(self) -> None:
+        # r2: the two re-checks are where the sweep's rule is applied: after -RunDir is made (before batch-jobs) and at the recorded start; both pass the monotonic elapsed
+        # time; the Stopwatch starts before the pre-write clock read (so it can only over-count); and nothing in the setup reads Test-Path or deletes.
+        src = RUNNER.read_text(encoding="utf-8")
+        setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        sw = setup.index("$dlClock = [Diagnostics.Stopwatch]::StartNew()")
+        chk = setup.index("$dlCheckedUtc = [DateTime]::UtcNow")
+        mk_run = setup.index("New-Item -ItemType Directory -Force -Path $RunDir | Out-Null")
+        mk_jobs = setup.index("New-Item -ItemType Directory -Force -Path $jobDir | Out-Null")
+        t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
+        recheck_jobs = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $dlClock.Elapsed ([DateTime]::UtcNow))")
+        recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $dlClock.Elapsed $t0)")
+        self.assertLess(sw, chk, "the monotonic clock starts before the pre-write wall-clock read")
+        self.assertLess(mk_run, recheck_jobs)
+        self.assertLess(recheck_jobs, mk_jobs, "re-checked before batch-jobs is made")
+        self.assertLess(t0, recheck_t0)
+        self.assertLess(recheck_t0, setup.index("\n$deadline = "), "re-checked at the run start before the deadline is used")
+        for banned in ("Test-Path", "Delete(", "Remove-Item"):
+            self.assertNotIn(banned, setup, f"the setup never decides a removal ({banned})")
 
     def test_deadline_utc_refusal_is_one_line_whatever_the_value_carries(self) -> None:
         # adversary-5f1f722f.json A5: only C0 controls were masked, so a U+0085 / U+2028 in the value split the typed refusal across lines
@@ -12011,6 +12117,24 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                 lines = [ln for ln in r.stderr.splitlines() if "DEADLINE_UTC" in ln or "BATCH_USAGE" in ln]
                 self.assertEqual(len(lines), 1, repr(r.stderr))
                 self.assertIn("BATCH_USAGE DEADLINE_UTC_UNREADABLE ", lines[0])
+                self.assertFalse(self.run_dir.exists())
+                # r2 (adversary-610009d2.json A5): that filter counted only lines naming DEADLINE_UTC / BATCH_USAGE, so a break before a tail with neither went unseen. The
+                # refusal line (split on the newline Console.WriteLine writes) holds no Unicode line break at all and ends at the value's closing quote.
+                raw = [ln.rstrip("\r") for ln in r.stderr.split("\n") if "BATCH_USAGE" in ln]
+                self.assertEqual(len(raw), 1, repr(r.stderr))
+                self.assertEqual(len(raw[0].splitlines()), 1, "no Unicode line break survives in the refusal: " + repr(raw[0]))
+                self.assertTrue(raw[0].endswith("'"), "the refusal ends at the value's closing quote: " + repr(raw[0]))
+
+    def test_deadline_utc_refusal_holds_no_unicode_line_break(self) -> None:
+        # r2 (adversary-610009d2.json A5): every character Python's str.splitlines() breaks on, each before a tail naming neither code, stays inside the one refusal line
+        for brk in ("\u000b", "\u000c", "\u001c", "\u001d", "\u001e", "\u0085", " ", " "):
+            value = f"x{brk}y"
+            with self.subTest(value=repr(value)):
+                r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                raw = [ln.rstrip("\r") for ln in r.stderr.split("\n") if "BATCH_USAGE" in ln]
+                self.assertEqual(len(raw), 1, repr(r.stderr))
+                self.assertEqual(raw[0], "BATCH_USAGE DEADLINE_UTC_UNREADABLE -DeadlineUtc must be an ISO 8601 time with Z or an explicit offset, got 'x?y'", repr(r.stderr))
                 self.assertFalse(self.run_dir.exists())
 
     def test_deadline_utc_keeps_the_seventh_fraction_digit(self) -> None:

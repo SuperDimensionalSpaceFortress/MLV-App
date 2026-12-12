@@ -391,7 +391,8 @@ else {
 # an untyped exception on a value it could not read (and left -RunDir and batch-jobs behind), read an offsetless value in THIS host's zone, and took a deadline already past.
 # Trimmed first: blank is "not given" (the default deadline below), as an empty string always was. Otherwise only an ISO 8601 date-time with Z or +hh:mm / -hh:mm is read
 # (ASCII digits, upper-case T and Z, InvariantCulture, no AssumeLocal): an offsetless one is DEADLINE_UTC_NO_OFFSET, anything else (or a field out of range) is
-# DEADLINE_UTC_UNREADABLE, and an instant at or before the run's start is DEADLINE_UTC_PAST; each is BATCH_USAGE, exit 2, nothing written. An explicit value keeps no upper cap.
+# DEADLINE_UTC_UNREADABLE, and an instant at or before the pre-write check is DEADLINE_UTC_PAST; each is BATCH_USAGE, exit 2, nothing written. An explicit value keeps no upper
+# cap. One that passes during the -RunDir setup is DEADLINE_UTC_EXPIRED_IN_SETUP (BATCH_USAGE, exit 2), before the next write, with what New-Item made left in place.
 $DeadlineUtc = $(if ($null -eq $DeadlineUtc) { '' } else { $DeadlineUtc.Trim() })
 $deadlineGiven = $null
 if ($DeadlineUtc) {
@@ -407,23 +408,30 @@ if ($DeadlineUtc) {
         Stop-Usage "DEADLINE_UTC_UNREADABLE -DeadlineUtc must be an ISO 8601 time with Z or an explicit offset, got '$dlShown'"
     }
 }
+# r2 (adversary-610009d2.json A4): whether the deadline has passed since the pre-write check is read on BOTH clocks. The wall clock is the deadline's own reference, so a
+# wall instant at or past it has passed; the monotonic time since the check (a Stopwatch started BEFORE the check's wall read, so it can only over-count) catches a wall clock
+# stepped back during the setup, which alone let an expired deadline through. Passed iff CheckedUtc + Elapsed >= DeadlineUtc or NowUtc >= DeadlineUtc.
+function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [TimeSpan]$Elapsed, [DateTime]$NowUtc) {
+    return [bool](($CheckedUtc.Ticks + $Elapsed.Ticks) -ge $DeadlineUtc.Ticks -or $NowUtc.Ticks -ge $DeadlineUtc.Ticks)
+}
 # (adversary-0d1dfc34.json A2: the check reads its own clock; the run start $t0, the 6 h default's anchor, is read after the run-dir setup exactly as before this card)
+$dlClock = [Diagnostics.Stopwatch]::StartNew()
 $dlCheckedUtc = [DateTime]::UtcNow
-if ($null -ne $deadlineGiven -and $deadlineGiven -le $dlCheckedUtc) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the run's start $($dlCheckedUtc.ToString('o'))" }
-$dlRunDirExisted = Test-Path -LiteralPath $RunDir
+if ($null -ne $deadlineGiven -and $deadlineGiven -le $dlCheckedUtc) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check $($dlCheckedUtc.ToString('o')); nothing was written" }
+# r2 (adversary-610009d2.json A1-A3): a deadline that passes DURING the setup is refused BEFORE the next write and nothing is ever removed. The r1 rollback deleted a directory a
+# pre-mkdir read had seen absent (another writer, or an inherited PathType parameter default, could make that read wrong), missed the parents New-Item -Force made, swallowed a failed
+# delete, and still ran the batch-jobs mkdir after the deadline. No read before a mkdir proves what this run made, so whatever New-Item made stays, and the refusal says so.
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 $jobDir = Join-Path $RunDir 'batch-jobs'
-$dlJobDirExisted = Test-Path -LiteralPath $jobDir
+if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $dlClock.Elapsed ([DateTime]::UtcNow))) {
+    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir was made ($([Math]::Round($dlClock.Elapsed.TotalSeconds, 3)) s after the pre-write check); -RunDir is left as it is and batch-jobs was not made"
+}
 New-Item -ItemType Directory -Force -Path $jobDir | Out-Null
 $batchLog = Join-Path $RunDir 'batch.log'
 $t0 = [DateTime]::UtcNow
-# (adversary-5f1f722f.json A1: a deadline that passed DURING the setup above is the same refusal against the recorded start; the two directories this run created are
-# removed again, non-recursively, so an empty one goes and anything another writer put there stays)
-if ($null -ne $deadlineGiven -and $deadlineGiven -le $t0) {
-    if (-not $dlJobDirExisted) { try { [IO.Directory]::Delete($jobDir, $false) } catch { } }
-    if (-not $dlRunDirExisted) { try { [IO.Directory]::Delete($RunDir, $false) } catch { } }
-    Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the run's start $($t0.ToString('o'))"
+if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $dlClock.Elapsed $t0)) {
+    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the run's start $($t0.ToString('o')) ($([Math]::Round($dlClock.Elapsed.TotalSeconds, 3)) s after the pre-write check); -RunDir and batch-jobs are left as they are"
 }
 $deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath
