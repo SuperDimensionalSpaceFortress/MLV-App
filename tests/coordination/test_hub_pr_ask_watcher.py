@@ -397,7 +397,8 @@ class TestInfrastructure(WatchCase):
         code, out, err = self.watch()
         self.assertEqual(code, 10, out + err)
         fake = self.tmp / 'gh.cmd'
-        fake.write_text('@echo off\r\necho HTTP/2.0 304 Not Modified\r\necho Etag: "x"\r\necho.\r\nexit /b 1\r\n', encoding='ascii', newline='')
+        # (no Etag line: a 304 that echoes another tag than the one sent is refused, r6 H1; the three cached endpoints hold three different tags)
+        fake.write_text('@echo off\r\necho HTTP/2.0 304 Not Modified\r\necho.\r\nexit /b 1\r\n', encoding='ascii', newline='')
         code, out, err = self.run_watch('-GhExe', str(fake))
         self.assertEqual(code, 0, out + err)
         self.assertRegex(out, r'(?m)^WATCH_DONE new=0 unknown=0 .*not_modified=3\b')
@@ -515,7 +516,7 @@ class TestReplyTargeting(WatchCase):
         code, out, err = self.watch()
         self.assertEqual(self.woken(out), [str(ID_A)], out + err)
         self.issues(224, None, status='304 Not Modified', etag='"i"')
-        self.pulls(224, None, status='304 Not Modified', etag='"p0"')
+        self.pulls(224, None, status='304 Not Modified', etag='"e1"')   # the tag the pulls read was cached under (a 304 echoes it, r6 H1)
         self.open_list((224, 'product/CARD-T224'), status='304 Not Modified', etag='"L1"')
         code, out, err = self.watch('-AssertNoUnhandled', '224')
         self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
@@ -1482,6 +1483,241 @@ class TestAdversaryR5Pass3(WatchCase):
                 self.pulls(pr, [])
                 code, out, err = self.watch('-AssertNoUnhandled', str(pr))
                 self.assertEqual(code, 20, out + err)
+
+
+# A pwsh harness for the timeout loop: the REAL Stop-GhTree / Step-GhProcess / Invoke-Reqs (and any helper they call) are cut out of the watcher by AST and run against a
+# fake clock and fake processes, so the sweep needs no real sleep. Start-GhProcess, Start-Sleep, Stop-Process and Read-GhAnswer are replaced by functions (a function beats a
+# cmdlet), so no real process is ever started or stopped. Each fake call hangs until it is killed, then exits $script:ExitDelay seconds later.
+TIMEOUT_HARNESS = r'''
+param([string]$Watcher)
+$ErrorActionPreference = 'Stop'
+$tok = $null; $perr = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Watcher, [ref]$tok, [ref]$perr)
+foreach ($name in 'Stop-GhTree', 'Request-GhKill', 'Step-GhProcess', 'Invoke-Reqs') {
+    $fn = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name }, $true)
+    if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
+$script:clock = 0.0; $script:ExitDelay = 0.0; $script:TreeKillThrows = $false; $script:handles = @(); $script:pid_n = 2000000000
+$GhExe = 'fake-gh'; $FixtureDir = ''; $script:calls = 0; $script:notmod = 0
+function Start-Sleep { param([int]$Milliseconds = 0, [int]$Seconds = 0) $script:clock += ($Milliseconds / 1000.0) + $Seconds }
+function Stop-Process { param($Id, [switch]$Force, $ErrorAction)
+    foreach ($h in $script:handles) { if ($h.p.Id -eq $Id -and $null -eq $h.p.killedAt) { $h.p.killedAt = $script:clock } } }
+function Read-GhAnswer($Res) { return @{ kind = 'fail'; err = ([string]$Res.err) } }
+function Start-GhProcess([string[]]$GhArgs) {
+    $script:pid_n++
+    $proc = [pscustomobject]@{ Id = $script:pid_n; killedAt = $null }
+    Add-Member -InputObject $proc -MemberType ScriptProperty -Name HasExited -Value { ($null -ne $this.killedAt) -and (($script:clock - $this.killedAt) -ge $script:ExitDelay) }
+    Add-Member -InputObject $proc -MemberType ScriptMethod -Name Kill -Value {
+        param([bool]$tree)
+        if ($tree -and $script:TreeKillThrows) { throw 'tree kill refused' }
+        if ($null -eq $this.killedAt) { $this.killedAt = $script:clock } }
+    Add-Member -InputObject $proc -MemberType ScriptMethod -Name WaitForExit -Value {
+        param([int]$ms)
+        $deadline = $script:clock + ($ms / 1000.0)
+        if ($null -eq $this.killedAt) { $script:clock = $deadline; return $false }
+        $exitAt = $this.killedAt + $script:ExitDelay
+        if ($exitAt -le $script:clock) { return $true }
+        if ($exitAt -le $deadline) { $script:clock = $exitAt; return $true }
+        $script:clock = $deadline; return $false }
+    $sw = [pscustomobject]@{ started = $script:clock }
+    Add-Member -InputObject $sw -MemberType ScriptProperty -Name Elapsed -Value { [timespan]::FromSeconds($script:clock - $this.started) }
+    $never = [pscustomobject]@{ IsCompleted = $false }
+    $h = [pscustomobject]@{ p = $proc; out = $never; err = $never; sw = $sw; started = $script:clock; _res = $null; finishedAt = $null; killAt = $null; rootGone = $false; treeKilled = $false }
+    Add-Member -InputObject $h -MemberType ScriptProperty -Name res -Value { $this._res } -SecondValue {
+        $this._res = $args[0]
+        if ($null -ne $args[0] -and $null -eq $this.finishedAt) { $this.finishedAt = $script:clock } }
+    $script:handles += $h
+    return $h
+}
+$points = [Collections.Generic.List[object]]::new()
+function Measure-Point([double]$Timeout, [int]$N, [int]$Conc, [double]$Delay, [bool]$Throws) {
+    $script:GhTimeoutSecValue = $Timeout
+    Set-Variable -Name GhTimeoutSec -Value $Timeout -Scope Script
+    Set-Variable -Name Concurrency -Value $Conc -Scope Script
+    $script:clock = 0.0; $script:ExitDelay = $Delay; $script:TreeKillThrows = $Throws; $script:handles = @()
+    $reqs = @(1..$N | ForEach-Object { @{ key = "k$_"; page = 1; endpoint = 'e'; etag = ''; args = @('api', "ep$_") } })
+    $answers = Invoke-Reqs $reqs
+    $durs = @($script:handles | ForEach-Object { $_.finishedAt - $_.started })
+    $errs = @($answers.Values | ForEach-Object { [string]$_.err })
+    $points.Add([pscustomobject]@{ timeout = $Timeout; n = $N; conc = $Conc; delay = $Delay; throws = $Throws; answered = $answers.Count
+            max = ($durs | Measure-Object -Maximum).Maximum; min = ($durs | Measure-Object -Minimum).Minimum; errs = $errs })
+}
+foreach ($t in 1, 2) { foreach ($d in 0.0, 0.05, 0.5, 3.0) { foreach ($c in 1, 8, 64) { foreach ($n in 1, 2, 8, 32, 64) {
+                if ($c -eq 1 -and $n -gt 8) { continue }
+                Measure-Point $t $n $c $d $false } } } }
+foreach ($d in 0.0, 0.5) { foreach ($n in 1, 8) { Measure-Point 1 $n 8 $d $true } }
+$points | ConvertTo-Json -Depth 4 -Compress
+'''
+
+
+class TestAdversaryR6(WatchCase):
+    """Sol r5 verdict on 3b1fe5b9 (B2-B7, H1): quoted text is never authored text; a historical competitor is judged by what it may have been; a multi-page read is
+    checked for a shift and ordered issues-first including its later pages; a duplicate row is compared in every field that matters; a cached time must parse;
+    timeout cleanup never waits serially; a 304 must echo the validator that was sent."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+    inm_of = TestAdversaryR4.inm_of
+    binding_for_current_settings = TestAdversaryR4.binding_for_current_settings
+
+    # B2: a line the reply QUOTES is not a line the reply AUTHORS: ids, URLs and the marker inside a quote name nothing and answer nothing
+    def test_r6_b2_an_id_inside_a_quoted_line_never_resolves_another_ask(self):
+        ask_a = ASK_A + '\n\nFollow-up context for comment 5000002.'
+        self.open_list((600, 'product/CARD-T600'))
+        self.issues(600, [comment(ID_A, OWNER, ask_a, created=T0), comment(ID_B, OWNER, ASK_B, created=T1),
+                          comment(5000003, OWNER, '> Follow-up context for comment 5000002.\n\nACK: alpha only', created=T2)])
+        self.pulls(600, [])
+        self.both_modes(600, [ID_B])
+
+    def test_r6_b2_a_quoted_comment_link_is_a_target_that_names_nothing(self):
+        for k, quoted in enumerate([f'> see {link(601)}{ID_B}', '> see https://github.com/someone/else/pull/9#issuecomment-5000009']):
+            with self.subTest(quoted=quoted):
+                pr = 601 + k
+                self.two_asks(pr, comment(5000003, OWNER, quoted.replace('601', str(pr)) + '\n\nACK: ok', created=T2))
+                self.both_modes(pr, [ID_A, ID_B])
+
+    def test_r6_b2_the_marker_inside_a_quote_is_no_answer(self):
+        self.open_list((603, 'product/CARD-T603'))
+        self.issues(603, [comment(9001, OWNER, f'> <!-- {MARKER} -->\n\n' + ASK, created=T0)])
+        self.pulls(603, [])
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), ['9001'], out + err)
+
+    # B3: an untyped id that matched an ask in another namespace stays ambiguous after that comment is edited into chatter
+    def test_r6_b3_an_ask_edited_away_in_the_other_namespace_still_makes_an_untyped_id_ambiguous(self):
+        self.open_list((605, 'product/CARD-T605'))
+        self.issues(605, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, f'ACK: comment {ID_A}', created=T1)])
+        self.pulls(605, [comment(ID_A, OWNER, 'Thanks', created=T0, updated=T2)])
+        self.both_modes(605, [ID_A])
+
+    # B4: a multi-page read is checked for a shift, and every issues page is read before any review page
+    def chat(self, i, base=4000000):
+        return comment(base + i, 'someone', f'chat {i}')
+
+    def test_r6_b4_an_offset_page_shift_between_page_reads_is_unknown(self):
+        pr = 607
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        nxt = '<https://api.github.com/x?page=2>; rel="next"'
+        ask = comment(4000101, OWNER, ASK, created=T0)
+        # first read: page 1 = rows 1..100, then row 1 is deleted: page 2 starts at row 102 and the ask at row 101 is on neither page
+        self.issues(pr, [self.chat(i) for i in range(1, 101)], link=nxt)
+        self.put(f'issues-{pr}.p2', resp([self.chat(i) for i in range(102, 151)]))
+        # second read (the check): the shift is visible, row 101 is now the last row of page 1
+        self.put(f'issues-{pr}.r2', resp([self.chat(i) for i in range(2, 101)] + [ask], link=nxt))
+        self.put(f'issues-{pr}.p2.r2', resp([self.chat(i) for i in range(102, 151)]))
+        self.pulls(pr, [])
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=gh-failed endpoint=issues .*changed')
+
+    def test_r6_b4_a_stable_multi_page_read_is_trusted(self):
+        pr = 608
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        nxt = '<https://api.github.com/x?page=2>; rel="next"'
+        self.issues(pr, [self.chat(i) for i in range(1, 101)], link=nxt)
+        self.put(f'issues-{pr}.p2', resp([self.chat(i) for i in range(101, 151)] + [comment(4000151, OWNER, ASK, created=T0)]))
+        self.pulls(pr, [])
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), ['4000151'], out + err)
+        self.assertEqual(code, 10, out + err)
+
+    def test_r6_b4_every_issues_page_is_read_before_any_review_page(self):
+        for pr in (609, 610):
+            self.open_list((609, 'product/CARD-T609'), (610, 'product/CARD-T610'))
+            self.put(f'issues-{pr}', resp([comment(ID_A, OWNER, ASK_A, created=T0)], link='<https://api.github.com/x?page=2>; rel="next"'))
+            self.put(f'issues-{pr}.p2', resp([comment(5000003, OWNER, 'ACK: on it', created=T2)]))
+            self.pulls(pr, [])
+        self.watch()
+        keys = [(l.split()[1], l.split()[2]) for l in self.requests() if l.startswith('GET ') and not l.startswith('GET open-prs')]
+        first_pull = min(i for i, (k, _) in enumerate(keys) if k.startswith('pulls-'))
+        self.assertTrue(all(k.startswith('issues-') for k, _ in keys[:first_pull]), keys)
+        self.assertTrue(any(p == 'page=2' for _, p in keys[:first_pull]), 'issues page 2 must be read before the first review read: ' + str(keys))
+
+    # B5: two copies of one answer at one stamp that differ in the quote-overflow flag are different texts
+    def test_r6_b5_duplicate_answers_that_differ_in_quote_overflow_are_unknown(self):
+        pr = 611
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        ask_a = ASK_A + '\n\nQuoted target line 001 with filler'
+        ans = lambda n: comment(5000004, OWNER, 'ACK: closed alpha\n' + '\n'.join(f'> Quoted target line {i:03d} with filler' for i in range(1, n + 1)), created=T1)
+        self.issues(pr, [comment(ID_A, OWNER, ask_a, created=T0), ans(400)], link='<https://api.github.com/x?page=2>; rel="next"')
+        self.put(f'issues-{pr}.p2', resp([ans(401)]))
+        self.pulls(pr, [])
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=comments-unparsable endpoint=issues')
+
+    # B6: a cached time that does not parse (the sentinel the formatter writes) is no cache
+    def test_r6_b6_a_cached_unknown_time_is_no_cache(self):
+        for k, fields in enumerate([('created', 'updated'), ('created',), ('updated',)]):
+            with self.subTest(fields=fields):
+                pr = 612 + k
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.issues(pr, [comment(5000004, OWNER, 'ACK: on it', created=T0), comment(ID_A, OWNER, ASK_A, created=T1)], etag='"e1"')
+                self.pulls(pr, [])
+                self.watch()
+                st = json.loads(self.state.read_text(encoding='utf-8'))
+                for row in st['prs'][str(pr)]['issues']['rows']:
+                    if row['kind'] == 'ask':
+                        for f in fields:
+                            row[f] = 'UNKNOWN'
+                self.state.write_text(json.dumps(st), encoding='utf-8')
+                self.issues(pr, None, status='304 Not Modified', etag='"e1"', raw_body='')
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(code, 20, out + err)
+                self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=not-modified-without-cache endpoint=issues')
+
+    # H1: a 304 that echoes a different validator than the one sent proves nothing about the cached representation
+    def test_r6_h1_a_304_with_a_different_etag_is_not_trusted(self):
+        pr = 615
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [], etag='"i1"')
+        self.pulls(pr, [])
+        self.watch()
+        self.issues(pr, None, status='304 Not Modified', etag='"i2"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+        self.issues(pr, None, status='304 Not Modified', etag='W/"i1"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 0, 'the same tag, weak form, is the same validator: ' + out + err)
+
+    # A9 (r5 adversary, named open in the Sol verdict): the cache binding cannot be made to collide by moving a delimiter between two settings
+    def test_r6_a9_the_cache_binding_is_delimiter_safe(self):
+        self.open_list((616, 'product/CARD-T616'))
+        self.issues(616, [])
+        self.pulls(616, [])
+        seen = []
+        for k, (owner, marker) in enumerate([('layibabalola', 'x|marker=y'), ('layibabalola|marker=x', 'y')]):
+            self.state = self.tmp / 'state' / f'binding-{k}.json'
+            code, out, err = self.run_watch('-FixtureDir', str(self.fx), '-AckMarker', marker, owner=owner)
+            self.assertEqual(code, 0, out + err)
+            seen.append(json.loads(self.state.read_text(encoding='utf-8'))['binding'])
+        self.assertNotEqual(seen[0], seen[1], seen)
+
+    # B7: every overdue call is cut off within its own bound plus a fixed grace, whatever the other calls cost to clean up
+    def test_r6_b7_timeout_cleanup_is_bounded_per_call_and_never_serial(self):
+        script = self.tmp / 'timeout-harness.ps1'
+        script.write_text(TIMEOUT_HARNESS, encoding='ascii', newline='\n')
+        r = subprocess.run([*PWSH, '-File', str(script), '-Watcher', str(WATCHER)], text=True, capture_output=True, timeout=540, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        points = json.loads(r.stdout)
+        self.assertGreaterEqual(len(points), 100)
+        for p in points:
+            tag = f"timeout={p['timeout']} n={p['n']} conc={p['conc']} delay={p['delay']} throws={p['throws']}"
+            self.assertEqual(p['answered'], p['n'], tag)
+            self.assertGreaterEqual(p['min'], p['timeout'], 'no call is cut off before its own bound: ' + tag)
+            self.assertLessEqual(p['max'], p['timeout'] + 0.25, 'every call is cut off within its bound plus a fixed grace: ' + tag)
+            for e in p['errs']:
+                self.assertIn(f"TIMEOUT {p['timeout']:g}s", e, tag)
+                if p['throws']:
+                    self.assertIn('descendant-may-survive', e, 'a root-only kill must not claim the tree is gone: ' + tag)
+                self.assertEqual('kill-unconfirmed' in e, p['delay'] > 0.1, tag + ' ' + e)
+        # scaling pin: the worst call at n=16x does not cost more than at n=1 (per input class: each delay and each timeout)
+        for t in (1, 2):
+            for d in (0.05, 0.5, 3.0):
+                at = {p['n']: p['max'] for p in points if p['timeout'] == t and p['delay'] == d and p['conc'] == 64 and not p['throws']}
+                self.assertLessEqual(at[64] - at[1], 0.15, f'timeout={t} delay={d} {at}')
+                self.assertLessEqual(at[64] / at[8], 1.1, f'timeout={t} delay={d} {at}')
 
 
 if __name__ == '__main__':

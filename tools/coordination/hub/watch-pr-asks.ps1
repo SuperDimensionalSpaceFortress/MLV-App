@@ -27,6 +27,10 @@
 # Exit: 0 clean | 10 new ask(s) (watch) or unhandled ask(s) (assert) | 20 anything UNKNOWN (wins over 10) | 2 refused start (state file inside the worktree, or the fixture log).
 # Every gh call is bounded (-GhTimeoutSec 1..3600, process tree killed on overrun); -MaxPages 1..100, -Concurrency 1..64. ASCII only, PowerShell 7.5+ (refused by name below it).
 # -FixtureDir test seam: <key>.resp.txt holds the raw `gh api -i` text for key open-prs | issues-<n> | pulls-<n> (page N>1: <key>.p<N>); absent or FAIL = a failed call; requests are logged to requests.log.
+#   The k-th request (k >= 2, counted per pass) of one name reads <name>.r<k>.resp.txt when that file exists, so a fixture can change between two reads of the same page.
+# A multi-page endpoint is read twice and trusted only when the second read starts with the rows (id + updated_at) of the first (a deletion between page reads shifts a comment off both pages);
+# every issues endpoint is read completely, all its pages, before the first review endpoint. A line the owner QUOTES ("> ...") is never read for ids, URLs or the marker: it hashes to a
+# line and, when it holds a comment link, marks the reply as targeted without naming an ask. A 304 is trusted only when its ETag (if it has one) is the one that was sent.
 param(
     [Parameter(Mandatory = $true)][string]$StateFile,
     [string]$Repo,
@@ -164,7 +168,7 @@ function Fmt($d) { if ($null -eq $d) { 'UNKNOWN' } else { $d.UtcDateTime.ToStrin
 
 # One gh process, bounded; the whole process tree is killed on overrun.
 function Start-GhProcess([string[]]$GhArgs) {
-    $h = [pscustomobject]@{ p = $null; out = $null; err = $null; sw = [Diagnostics.Stopwatch]::StartNew(); res = $null }
+    $h = [pscustomobject]@{ p = $null; out = $null; err = $null; sw = [Diagnostics.Stopwatch]::StartNew(); res = $null; killAt = $null; rootGone = $false; treeKilled = $false }
     try {
         $psi = [Diagnostics.ProcessStartInfo]::new($GhExe)
         foreach ($a in $GhArgs) { $psi.ArgumentList.Add($a) }
@@ -175,36 +179,40 @@ function Start-GhProcess([string[]]$GhArgs) {
     } catch { $h.res = [pscustomobject]@{ text = ''; err = "EXEC_ERROR $($_.Exception.Message)" } }
     return $h
 }
-# Kill the process tree and confirm the root is gone; returns the suffix the TIMEOUT error carries. The confirmation wait is short (500 ms) so one stuck call does not hold up the others.
-# LIMIT (A10): when the root has already exited, Kill($true) can no longer find its descendants (Windows keeps no parent link to walk), so a descendant still holding a pipe may survive:
-# the error then says descendant-may-survive instead of claiming the tree was killed.
-function Stop-GhTree($H) {
-    $rootGone = $false
-    try { $rootGone = [bool]$H.p.HasExited } catch {}
-    try { $H.p.Kill($true) } catch {}
+# Kill the process tree WITHOUT waiting (r6 B7): every overdue call is cut off on the loop turn that sees it overdue, so no call waits behind another call's cleanup. The kill is then
+# CONFIRMED on later turns by Step-GhProcess (root gone, or a fixed 100 ms grace from the kill, which adds ' kill-unconfirmed'), never by a blocking wait here.
+# LIMIT (A10): when the root has already exited, Kill($true) can no longer find its descendants (Windows keeps no parent link to walk), so a descendant still holding a pipe may survive.
+# A tree kill that threw and fell back to the root alone (A13) may leave descendants alive just the same. In both cases the error says descendant-may-survive.
+function Request-GhKill($H) {
+    $H.rootGone = $false
+    try { $H.rootGone = [bool]$H.p.HasExited } catch {}
+    $H.treeKilled = $false
+    try { $H.p.Kill($true); $H.treeKilled = $true } catch {}
     try { if (-not $H.p.HasExited) { Stop-Process -Id $H.p.Id -Force -ErrorAction SilentlyContinue } } catch {}
-    $gone = $false
-    try { $gone = [bool]$H.p.WaitForExit(100) } catch {}
-    $suffix = ''
-    if (-not $gone) { $suffix += ' kill-unconfirmed' }
-    if ($rootGone) { $suffix += ' descendant-may-survive' }
-    return $suffix
+    $H.killAt = $H.sw.Elapsed.TotalSeconds
 }
 # Never blocks: one call is bounded by -GhTimeoutSec on its own stopwatch, from its start to the moment its answer (exit AND both pipes) is seen complete. The stopwatch is read
 # in the completed branch too, before the answer is accepted, so an answer seen after the bound is refused; the process's own start/exit clock is never used (A9).
+# An overdue call is killed on the turn that sees it (Request-GhKill) and finishes on a later turn: once its root is gone, or 100 ms after the kill, whichever comes first.
 function Step-GhProcess($H) {
     if ($null -ne $H.res) { return $true }
+    if ($null -ne $H.killAt) {
+        $rootExited = $false
+        try { $rootExited = [bool]$H.p.HasExited } catch { $rootExited = $true }
+        if (-not $rootExited -and ($H.sw.Elapsed.TotalSeconds - $H.killAt) -lt 0.1) { return $false }
+        $suffix = ''
+        if (-not $rootExited) { $suffix += ' kill-unconfirmed' }
+        if ($H.rootGone -or -not $H.treeKilled) { $suffix += ' descendant-may-survive' }
+        $H.res = [pscustomobject]@{ text = ''; err = "TIMEOUT ${GhTimeoutSec}s$suffix" }
+        return $true
+    }
     if ($H.p.HasExited -and $H.out.IsCompleted -and $H.err.IsCompleted) {
         # read AFTER completion was seen: the answer was complete no later than this reading, so a reading past the bound refuses it
         if ($H.sw.Elapsed.TotalSeconds -gt $GhTimeoutSec) { $H.res = [pscustomobject]@{ text = ''; err = "TIMEOUT ${GhTimeoutSec}s (answer completed late)" }; return $true }
         $H.res = [pscustomobject]@{ text = [string]$H.out.Result; err = [string]$H.err.Result }
         return $true
     }
-    if ($H.sw.Elapsed.TotalSeconds -gt $GhTimeoutSec) {
-        $suffix = Stop-GhTree $H
-        $H.res = [pscustomobject]@{ text = ''; err = "TIMEOUT ${GhTimeoutSec}s$suffix" }
-        return $true
-    }
+    if ($H.sw.Elapsed.TotalSeconds -gt $GhTimeoutSec) { Request-GhKill $H }
     return $false
 }
 
@@ -247,7 +255,7 @@ function New-Req([string]$Key, [string]$Endpoint, [int]$Page, [string]$Etag) {
     $a.Add("$Endpoint${sep}per_page=100&page=$Page")
     return @{ key = $Key; endpoint = $Endpoint; page = $Page; etag = $Etag; args = $a.ToArray() }
 }
-$script:calls = 0; $script:notmod = 0
+$script:calls = 0; $script:notmod = 0; $script:fxSeen = @{}
 function Invoke-Reqs([object[]]$Reqs) {
     # returns hashtable "<key>#<page>" -> answer
     $answers = @{}
@@ -257,7 +265,10 @@ function Invoke-Reqs([object[]]$Reqs) {
             $inm = if ($r.etag) { $r.etag } else { '-' }
             [IO.File]::AppendAllText((Join-Path $FixtureDir 'requests.log'), "GET $($r.key) page=$($r.page) inm=$inm`n")
             $name = if ($r.page -gt 1) { "$($r.key).p$($r.page)" } else { $r.key }
-            $f = Join-Path $FixtureDir "$name.resp.txt"
+            # the k-th request of one name (k >= 2) reads <name>.r<k>.resp.txt when it exists, so a fixture can change between two reads of the same page
+            $script:fxSeen[$name] = 1 + [int]$script:fxSeen[$name]
+            $f = Join-Path $FixtureDir "$name.r$($script:fxSeen[$name]).resp.txt"
+            if ($script:fxSeen[$name] -lt 2 -or -not (Test-Path -LiteralPath $f)) { $f = Join-Path $FixtureDir "$name.resp.txt" }
             $res = if (Test-Path -LiteralPath $f) { [pscustomobject]@{ text = [IO.File]::ReadAllText($f, [Text.Encoding]::UTF8); err = '' } } else { [pscustomobject]@{ text = ''; err = 'fixture-missing' } }
             $answers["$($r.key)#$($r.page)"] = Read-GhAnswer $res
         }
@@ -307,13 +318,27 @@ function ConvertTo-RowList([string]$Body) {
     return , $rows
 }
 
+# One row's identity in a page read: its id (or PR number) and its revision time. Two reads of the same pages are compared by these, never by text.
+function Get-RowSig($Row) {
+    $key = if ($Row.PSObject.Properties['id']) { $Row.id } else { $Row.number }
+    $upd = if ($Row.PSObject.Properties['updated_at']) { $Row.updated_at } else { '' }
+    return "$key|$upd"
+}
+# Same validator, weak or strong form: a 304 that echoes another entity tag than the one sent says nothing about the representation that is cached (r6 H1).
+function Test-SameEtag([string]$A, [string]$B) { return [bool]($A -and $B -and ($A -creplace '^W/', '') -ceq ($B -creplace '^W/', '')) }
 # Resolve one endpoint from its page-1 answer: follows `next` pages (unconditionally) up to -MaxPages.
 # Returns @{ kind = ok | notmod | fail; rows; etag; multipage; err }.
+# Offset pages are not one snapshot: a comment deleted between two page reads moves the next comment across the page boundary, so it is on neither page (r6 B4). A multi-page
+# read is therefore read a SECOND time, every page, and trusted only when the second read starts with exactly the rows (id + revision time) of the first (rows appended at the end
+# are fine: the list only grows there). LIMIT: this does not prove one instant; two deletions that cancel between the reads are not seen.
 function Resolve-Endpoint($Req, $First, [scriptblock]$ParseRows) {
     if ($First.kind -eq 'fail') { return @{ kind = 'fail'; err = $First.err } }
     # a 304 is trusted only as the answer to the If-None-Match THIS pass sent, and never with a next-page link (the list goes on past page 1) (A8); an untrusted 304 is
-    # reported by the caller as not-modified-without-cache (UNKNOWN), never answered from a cache
-    if ($First.kind -eq 'notmod') { return @{ kind = 'notmod'; etag = $Req.etag; trusted = [bool]($Req.etag -and -not (Test-NextLink $First.link)) } }
+    # reported by the caller as not-modified-without-cache (UNKNOWN), never answered from a cache. A 304 that carries a different entity tag is a contradiction (r6 H1).
+    if ($First.kind -eq 'notmod') {
+        $echoOk = (-not $First.etag) -or (Test-SameEtag ([string]$First.etag) ([string]$Req.etag))
+        return @{ kind = 'notmod'; etag = $Req.etag; trusted = [bool]($Req.etag -and $echoOk -and -not (Test-NextLink $First.link)) }
+    }
     $all = [Collections.Generic.List[object]]::new()
     $rows = & $ParseRows $First.body
     if ($null -eq $rows) { return @{ kind = 'fail'; err = 'unparsable'; unparsable = $true } }
@@ -330,6 +355,21 @@ function Resolve-Endpoint($Req, $First, [scriptblock]$ParseRows) {
         if ($null -eq $more) { return @{ kind = 'fail'; err = "page-$page-unparsable"; unparsable = $true } }
         foreach ($r in $more) { $all.Add($r) }
         $link = $ans.link
+    }
+    if ($multi) {
+        $sigs = @($all | ForEach-Object { Get-RowSig $_ })
+        $again = [Collections.Generic.List[string]]::new()
+        for ($pg = 1; $pg -le $page; $pg++) {
+            $rq2 = New-Req $Req.key $Req.endpoint $pg ''
+            $ans2 = (Invoke-Reqs @($rq2))["$($Req.key)#$pg"]
+            if ($ans2.kind -ne 'ok') { return @{ kind = 'fail'; err = "recheck-page-$pg-$($ans2.kind)-$($ans2.err)" } }
+            $more2 = & $ParseRows $ans2.body
+            if ($null -eq $more2) { return @{ kind = 'fail'; err = "recheck-page-$pg-unparsable"; unparsable = $true } }
+            foreach ($r in $more2) { $again.Add((Get-RowSig $r)) }
+        }
+        $same = ($again.Count -ge $sigs.Count)
+        for ($i = 0; $same -and $i -lt $sigs.Count; $i++) { if ($sigs[$i] -cne $again[$i]) { $same = $false } }
+        if (-not $same) { return @{ kind = 'fail'; err = 'pages-changed-during-read (a comment was deleted or moved between page reads)' } }
     }
     return @{ kind = 'ok'; rows = $all; etag = $(if ($multi -or -not (Test-EtagShape ([string]$First.etag))) { '' } else { $First.etag }); multipage = $multi }
 }
@@ -355,6 +395,16 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
     }
     [void]$sb.Append($Body, $last, $Body.Length - $last)
     return $sb.ToString()
+}
+# What the owner AUTHORED vs what the owner QUOTED (r6 B2): a line that starts with ">" (after whitespace) is quoted context, the same line test Get-LineHashes uses.
+# Ids, URLs and the marker are read from the authored lines only; a comment link inside a quote only marks the reply as targeted (qr), it never names an ask.
+function Split-AuthoredQuoted([string]$Body) {
+    $a = [Collections.Generic.List[string]]::new(); $q = [Collections.Generic.List[string]]::new()
+    foreach ($ln in ($Body -split '\r?\n')) {
+        $t = $ln.TrimStart()
+        if ($t.StartsWith('>')) { $q.Add(($t -replace '^(?:>\s*)+', '')) } else { $a.Add($ln) }
+    }
+    return @{ authored = ($a -join "`n"); quoted = ($q -join "`n") }
 }
 function Get-NamedCommentIds([string]$Body, [long]$Pr) {
     $ids = [Collections.Generic.List[string]]::new()
@@ -434,11 +484,17 @@ function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false) {
             $targeted = $true
             $ns, $tid = ([string]$t) -split ':', 2
             $hit = @($asks | Where-Object { $_.id -eq $tid -and ($ns -eq 'c' -or ($ns -eq 'i' -and $_.src -eq 'issue') -or ($ns -eq 'r' -and $_.src -eq 'review')) })
-            # an untyped id that is an ask in BOTH namespaces names neither (pass 3 A5)
+            # an untyped id that is an ask in BOTH namespaces names neither (pass 3 A5). It stays ambiguous when the same id in the OTHER namespace is a comment that is no ask NOW but
+            # may have been one when this reply was posted (edited since, or deleted: $edited holds both): a later edit of that comment never makes the id unique (r6 B3).
+            if ($ns -eq 'c' -and $hit.Count -eq 1) {
+                $rival = @($edited | Where-Object { $_.id -eq $tid -and $_.src -ne $hit[0].src -and $_.made -le $eff -and $_.at -ge $eff })
+                if ($rival.Count -gt 0) { continue }
+            }
             if ($hit.Count -eq 1 -and -not $named.Contains($hit[0])) { $named.Add($hit[0]) }
         }
         # an answer whose quoted lines overflow the cap quotes something: it is targeted, but its quotes name nothing for sure (A4)
-        if ($r['qx']) { $targeted = $true }
+        # an answer that quotes a comment link (qr) was pointed at something too: it is targeted, and the quoted link names nothing (r6 B2)
+        if ($r['qx'] -or $r['qr']) { $targeted = $true }
         foreach ($h in @($r.qh)) {
             if (-not $h -or $r['qx']) { continue }
             # a reliable carrier carried this line, unchanged, strictly before the reply's text existed
@@ -479,16 +535,23 @@ function ConvertTo-OwnerRows($Rows, [long]$Pr) {
         if ($c.user.login.Trim() -ine $OwnerLogin) { continue }
         if (-not $c.PSObject.Properties['body'] -or $c.body -isnot [string]) { return $null }
         $body = [string]$c.body
+        $sp = Split-AuthoredQuoted $body
         $kind = ''
         # a GitHub quote reply opens with its "> ..." lines: they are skipped before the ACK: / DISTINGUISH: first-line test (the scan, the merge gate, does not skip them)
-        if ($body -cmatch '^(?:[ \t]*>[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*\s*(ACK|DISTINGUISH):' -or $body.Contains($AckMarker, [StringComparison]::Ordinal)) { $kind = 'answer' }
+        # the marker counts only in the lines the owner authored: a quote of an old answer is no answer (r6 B2)
+        if ($body -cmatch '^(?:[ \t]*>[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*\s*(ACK|DISTINGUISH):' -or $sp.authored.Contains($AckMarker, [StringComparison]::Ordinal)) { $kind = 'answer' }
         elseif (HasAskText $body) { $kind = 'ask' }
         # an owner comment that is neither may have been an ask at an earlier moment (edited later, or inside its own second, which the whole-second stamps cannot show): it is
         # kept as kind=edited (times only) so that Get-UnhandledAsks counts it among the comments a reply may have seen (A1; pass 3 A2); it is never reported as an ask itself
         if (-not $kind) { $kind = 'edited' }
-        $row = @{ id = $id; created = (Fmt $created); updated = (Fmt $updated); kind = $kind; ids = @(); qh = @(); qx = $false }
-        # reply targeting keeps hashes and ids only, never text: an answer names the comment ids it addresses and hashes the lines it quotes; an ask hashes its own lines
-        if ($kind -eq 'answer') { $row.ids = @(Get-NamedCommentIds $body $Pr); $lh = Get-LineHashes $body $true; $row.qh = @($lh.h); $row.qx = [bool]$lh.over }
+        $row = @{ id = $id; created = (Fmt $created); updated = (Fmt $updated); kind = $kind; ids = @(); qh = @(); qx = $false; qr = $false }
+        # reply targeting keeps hashes and ids only, never text: an answer names the comment ids it addresses (in its AUTHORED lines) and hashes the lines it quotes; an ask hashes its own lines.
+        # A comment link inside the quote does not name an ask, but the reply was pointed at something: qr marks it targeted (it never falls back to the bare-ACK rule) (r6 B2).
+        if ($kind -eq 'answer') {
+            $row.ids = @(Get-NamedCommentIds $sp.authored $Pr)
+            $row.qr = [bool](@(Get-NamedCommentIds $sp.quoted $Pr).Count -gt 0)
+            $lh = Get-LineHashes $body $true; $row.qh = @($lh.h); $row.qx = [bool]$lh.over
+        }
         elseif ($kind -eq 'ask') {
             $lh = Get-LineHashes $body $false; $row.qh = @($lh.h); $row.qx = [bool]$lh.over
             # a digest of the whole body (never the text): the wake key tells two revisions apart even when they share an updated_at second (A20)
@@ -499,8 +562,9 @@ function ConvertTo-OwnerRows($Rows, [long]$Pr) {
         if ($byId.ContainsKey($id)) {
             $prev = $byId[$id]; $pu = ToUtc $prev.updated
             if ($pu -eq $updated) {
-                $sigPrev = "$($prev.kind)|$($prev['bh'])|$(@($prev.qh) -join ',')|$(@($prev.ids) -join ',')"
-                $sigRow = "$($row.kind)|$($row['bh'])|$(@($row.qh) -join ',')|$(@($row.ids) -join ',')"
+                # every field that changes a decision is compared: the creation time, the overflow and quoted-link flags too (r6 B5)
+                $sigPrev = "$($prev.kind)|$($prev.created)|$($prev['bh'])|$(@($prev.qh) -join ',')|$(@($prev.ids) -join ',')|qx=$($prev.qx)|qr=$($prev.qr)"
+                $sigRow = "$($row.kind)|$($row.created)|$($row['bh'])|$(@($row.qh) -join ',')|$(@($row.ids) -join ',')|qx=$($row.qx)|qr=$($row.qr)"
                 if ($sigPrev -cne $sigRow) { return $null }
                 continue
             }
@@ -538,7 +602,8 @@ if (Test-Path -LiteralPath $stateFull -PathType Leaf) {
 # means "unchanged since a read made under THESE settings"; any other binding drops every etag and row (the emitted wake keys survive: they are about revisions, not settings).
 $ownerKey = $OwnerLogin.Trim().ToLowerInvariant()
 $askFnHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$askFnText))).Substring(0, 16).ToLowerInvariant()
-$binding = "rows.v4|owner=$ownerKey|marker=$AckMarker|repo=$Repo|ask=$askFnHash"
+# each text is length-prefixed, so a marker that holds "|marker=" can never read as another field (r6 A9); v5: rows carry qr
+$binding = "rows.v5|owner=$($ownerKey.Length):$ownerKey|marker=$($AckMarker.Length):$AckMarker|repo=$($Repo.Length):$Repo|ask=$askFnHash"
 # Rows kept for HISTORY only (pass 3 A3): ids and times, no etag, kind=edited. They answer no 304 (etag '') and classify nothing; they only let the next full read see that
 # a comment the watcher saw before is gone (its tombstone), after a binding change or while a PR is closed.
 function ConvertTo-HistoryEntry($Entry) {
@@ -548,7 +613,7 @@ function ConvertTo-HistoryEntry($Entry) {
         if ($r -isnot [hashtable] -or $r['id'] -isnot [string] -or $r['id'] -notmatch '^\d{1,20}$') { continue }
         $c = ToUtc $r['created']; $u = ToUtc $r['updated']
         if ($null -eq $c -or $null -eq $u -or $u -lt $c) { continue }
-        $rows.Add(@{ id = $r['id']; created = (Fmt $c); updated = (Fmt $u); kind = 'edited'; ids = @(); qh = @(); qx = $false; tomb = ($r['tomb'] -eq $true) })
+        $rows.Add(@{ id = $r['id']; created = (Fmt $c); updated = (Fmt $u); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; tomb = ($r['tomb'] -eq $true) })
     }
     return @{ etag = ''; multipage = $false; rows = @($rows) }
 }
@@ -579,12 +644,13 @@ function Test-CachedRow($R, [string]$Shape) {
     # every field, every element (A7): id digits; times canonical (exactly what Fmt writes) and updated >= created; kind known; ids digit strings; qh 16-hex strings; flags bools
     if ($R['id'] -isnot [string] -or $R['id'] -notmatch '^\d{1,20}$') { return $false }
     if (@('ask', 'answer', 'edited') -cnotcontains $R['kind']) { return $false }
-    foreach ($k in 'created', 'updated') { if ($R[$k] -isnot [string] -or (Fmt (ToUtc $R[$k])) -cne $R[$k]) { return $false } }
+    # a time must PARSE: Fmt writes 'UNKNOWN' for an unreadable one, so the formatted text alone would pass the sentinel (r6 B6)
+    foreach ($k in 'created', 'updated') { if ($R[$k] -isnot [string] -or $null -eq (ToUtc $R[$k]) -or (Fmt (ToUtc $R[$k])) -cne $R[$k]) { return $false } }
     if ((ToUtc $R['updated']) -lt (ToUtc $R['created'])) { return $false }
     foreach ($k in 'ids', 'qh') { if ($R[$k] -isnot [array]) { return $false } }
     foreach ($v in $R['ids']) { if ($v -isnot [string] -or $v -cnotmatch '^[irc]:\d{1,20}$') { return $false } }
     foreach ($v in $R['qh']) { if ($v -isnot [string] -or $v -cnotmatch '^[0-9a-f]{16}$') { return $false } }
-    foreach ($k in 'qx', 'tomb') { if ($R.ContainsKey($k) -and $R[$k] -isnot [bool]) { return $false } }
+    foreach ($k in 'qx', 'qr', 'tomb') { if ($R.ContainsKey($k) -and $R[$k] -isnot [bool]) { return $false } }
     # an ask carries its body digest (the wake key needs it); no other row has one
     if ($R['kind'] -ceq 'ask') { if ($R['bh'] -isnot [string] -or $R['bh'] -cnotmatch '^[0-9a-f]{16}$') { return $false } }
     elseif ($R.ContainsKey('bh')) { return $false }
@@ -612,7 +678,7 @@ function Invoke-Pass([int]$PassNo) {
     $out = [Collections.Generic.List[string]]::new()
     $new = 0; $unknown = 0; $unhandledTotal = 0
     $passNow = [datetimeoffset]::UtcNow
-    $script:calls = 0; $script:notmod = 0
+    $script:calls = 0; $script:notmod = 0; $script:fxSeen = @{}
     $script:marks = [Collections.Generic.List[object]]::new()   # wake keys recorded this pass: rolled back when the state that records them cannot be saved (A9)
     if ($stateWarn -and $PassNo -eq 1 -and -not $assertMode) { $out.Add("UNKNOWN pr=- reason=$stateWarn path=$stateFull (started from an empty state; every open ask is re-evaluated)"); $unknown++ }
 
@@ -670,12 +736,15 @@ function Invoke-Pass([int]$PassNo) {
             $reqs.Add((New-Req "$ep-$($t.n)" "repos/$Repo/$ep/$($t.n)/comments" 1 $etag))
         }
     }
-    # every issues endpoint is read BEFORE any review endpoint (pass 3 A14): a reply seen on the issues endpoint was posted before the review read began, so an ask posted before
-    # that reply is in the review read. (Within one endpoint a single page is one snapshot; several pages are not, see -NoBare.)
-    $answers = @{}
+    # every issues endpoint is read COMPLETELY (all its pages, and the shift check of a multi-page read) BEFORE any review endpoint (pass 3 A14, r6 B4): a reply seen on the issues
+    # side was posted before the review read began, so an ask or a quote carrier posted before that reply is in the review read. (Within one endpoint a single page is one
+    # snapshot; several pages are not, see -NoBare and the recheck in Resolve-Endpoint.)
+    $resolved = @{}
     foreach ($ep in @('issues', 'pulls')) {
         $batch = @($reqs | Where-Object { $_.key -like "$ep-*" })
-        if ($batch.Count -gt 0) { $part = Invoke-Reqs $batch; foreach ($k in $part.Keys) { $answers[$k] = $part[$k] } }
+        if ($batch.Count -eq 0) { continue }
+        $part = Invoke-Reqs $batch
+        foreach ($rq in $batch) { $resolved[$rq.key] = Resolve-Endpoint $rq $part["$($rq.key)#1"] $ownerRowsParser }
     }
 
     # 4. evaluate each PR
@@ -689,8 +758,7 @@ function Invoke-Pass([int]$PassNo) {
         $owner = @{}
         $multi = $false
         foreach ($ep in @('issues', 'pulls')) {
-            $req = $reqs | Where-Object { $_.key -eq "$ep-$n" } | Select-Object -First 1
-            $res = Resolve-Endpoint $req $answers["$ep-$n#1"] $ownerRowsParser
+            $res = $resolved["$ep-$n"]
             $cache = Get-CachedEntry $pe[$ep]
             if ($res.kind -eq 'ok') {
                 $rowsOwner = ConvertTo-OwnerRows $res.rows $n
@@ -707,7 +775,7 @@ function Invoke-Pass([int]$PassNo) {
                         if ($freshIds.ContainsKey([string]$old['id'])) { continue }
                         if ($old['tomb'] -eq $true) { $kept.Add($old); continue }
                         $seenGone = if ($goneAt -gt (ToUtc $old['created'])) { $goneAt } else { ToUtc $old['created'] }
-                        $kept.Add(@{ id = [string]$old['id']; created = [string]$old['created']; updated = (Fmt $seenGone); kind = 'edited'; ids = @(); qh = @(); qx = $false; tomb = $true })
+                        $kept.Add(@{ id = [string]$old['id']; created = [string]$old['created']; updated = (Fmt $seenGone); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; tomb = $true })
                     }
                 }
                 $pe[$ep] = @{ etag = $res.etag; multipage = [bool]$res.multipage; rows = @($kept) }
