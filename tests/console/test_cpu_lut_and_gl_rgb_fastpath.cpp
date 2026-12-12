@@ -178,11 +178,32 @@ TEST(CpuLutAndGlRgbFastPath, OpenMpRuntimeEnabledForParallelLut)
     ASSERT_TRUE(false && "OpenMP must be enabled on Windows/Linux console_tests builds");
 #endif
 #else
-    if ( omp_get_num_procs() < 2 )
+    if ( omp_get_num_procs() < 2 || omp_get_max_threads() < 2 )
     {
-        SKIP_TEST("Single-processor host cannot verify multi-thread OpenMP runtime");
+        SKIP_TEST("Single-thread OpenMP environment cannot verify multi-thread LUT team");
     }
-    ASSERT_TRUE(omp_get_max_threads() > 1);
+    lut_t lut3d;
+    std::vector<float> storage3d;
+    buildSample3dLut(lut3d, storage3d, 5);
+    std::vector<uint16_t> smallImg(100u * 3u, 32768u);
+    apply_lut(&lut3d, 10, 10, smallImg.data());
+    ASSERT_EQ(cube_lut_last_omp_thread_count(), 1);
+
+    std::vector<uint16_t> large3d(128u * 128u * 3u, 32768u);
+    apply_lut(&lut3d, 128, 128, large3d.data());
+    ASSERT_TRUE(cube_lut_last_omp_thread_count() >= 2);
+
+    lut_t lut1d;
+    std::memset(&lut1d, 0, sizeof(lut1d));
+    lut1d.dimension = 17;
+    lut1d.domain_max[0] = lut1d.domain_max[1] = lut1d.domain_max[2] = 1.0f;
+    lut1d.is3d = 0;
+    lut1d.intensity = 100;
+    std::vector<float> storage1d(17u * 3u, 0.5f);
+    lut1d.cube = storage1d.data();
+    std::vector<uint16_t> large1d(128u * 128u * 3u, 32768u);
+    apply_lut(&lut1d, 128, 128, large1d.data());
+    ASSERT_TRUE(cube_lut_last_omp_thread_count() >= 2);
 #endif
 }
 

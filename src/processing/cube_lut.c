@@ -16,6 +16,13 @@
 #include <omp.h>
 #endif
 
+static int g_lastLutOmpThreadCount = 0;
+
+int cube_lut_last_omp_thread_count( void )
+{
+    return g_lastLutOmpThreadCount;
+}
+
 #define MIN(X, Y) (((X) < (Y)) ? (X) : (Y))
 #define MAX(X, Y) (((X) > (Y)) ? (X) : (Y))
 #define LIMIT16(X) MAX(MIN(X, 65535), 0)
@@ -566,9 +573,13 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
 
     if( lut->is3d == 0 )
     {
+        g_lastLutOmpThreadCount = 1;
         #pragma omp parallel for schedule(static) if(pixelCount >= 16384)
         for (ptrdiff_t p = 0; p < pixelCount; ++p)
         {
+#ifdef _OPENMP
+            if ( p == 0 ) g_lastLutOmpThreadCount = omp_get_num_threads();
+#endif
             uint16_t *pix = image + p * 3;
             const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
             const float green = lut_clamp_coord((double)pix[1] * scaleB + offsetB, maxCoord);
@@ -615,9 +626,13 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
     const uint32_t stepG = 3u * dim;
     const uint32_t stepB = 3u * dim2;
 
+    g_lastLutOmpThreadCount = 1;
     #pragma omp parallel for schedule(static) if(pixelCount >= 16384)
     for (ptrdiff_t p = 0; p < pixelCount; ++p)
     {
+#ifdef _OPENMP
+        if ( p == 0 ) g_lastLutOmpThreadCount = omp_get_num_threads();
+#endif
         uint16_t *pix = image + p * 3;
         const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
         const float green = lut_clamp_coord((double)pix[1] * scaleB + offsetB, maxCoord);

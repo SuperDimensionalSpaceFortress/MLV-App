@@ -4336,12 +4336,15 @@ void GuiSmokeTest::gpuDisplayWindowDirectRgb888AndPboUpload()
         QTest::qWait(10);
     }
 
-    // 1. Tightly-packed non-4-byte-aligned RGB888 (33 * 3 = 99 bytes/row) -> GL_UNPACK_ALIGNMENT=1 + PBO
+    // 1. Tightly-packed non-4-byte-aligned RGB888 (33 * 3 = 99 bytes/row) with row-varying gradient -> GL_UNPACK_ALIGNMENT=1 + PBO
     std::vector<uint8_t> tightRgb(33u * 33u * 3u);
-    for (size_t i = 0; i < 33u * 33u; ++i) {
-        tightRgb[i * 3u + 0u] = 20;
-        tightRgb[i * 3u + 1u] = 210;
-        tightRgb[i * 3u + 2u] = 40;
+    for (int y = 0; y < 33; ++y) {
+        for (int x = 0; x < 33; ++x) {
+            const size_t i = static_cast<size_t>(y * 33 + x) * 3u;
+            tightRgb[i + 0u] = static_cast<uint8_t>((y < 16) ? 20 : 210);
+            tightRgb[i + 1u] = static_cast<uint8_t>((y < 16) ? 210 : 30);
+            tightRgb[i + 2u] = static_cast<uint8_t>((x < 16) ? 40 : 180);
+        }
     }
     QImage tightWrapped(tightRgb.data(), 33, 33, 33 * 3, QImage::Format_RGB888);
     QVERIFY(GpuDisplayWindow::presentImageIfActive(tightWrapped, QSize(), 1));
@@ -4350,16 +4353,33 @@ void GuiSmokeTest::gpuDisplayWindowDirectRgb888AndPboUpload()
     if (!GpuDisplayWindow::grabPresentedFramebufferIfActive(&grabbed, &reason) || grabbed.isNull()) {
         MLV_SKIP_OR_FAIL_IF_READBACK_FAILED("OpenGL framebuffer capture is unavailable in this environment");
     }
-    const QColor c1(grabbed.pixel(grabbed.width() / 2, grabbed.height() / 2));
-    QVERIFY2(c1.green() > 160 && c1.red() < 80 && c1.blue() < 80,
-             qPrintable(QStringLiteral("Expected green RGB888 frame, got rgb(%1,%2,%3)")
-                        .arg(c1.red()).arg(c1.green()).arg(c1.blue())));
+    bool directRgb = false, usedPbo = false;
+    int texFmt = 0;
+    QVERIFY(GpuDisplayWindow::lastUploadTelemetryIfActive(&directRgb, &usedPbo, &texFmt));
+    QVERIFY(directRgb);
+    QCOMPARE(texFmt, static_cast<int>(QOpenGLTexture::RGB8_UNorm));
+    if (QOpenGLContext *ctx = QOpenGLContext::currentContext()) {
+        if (ctx->format().version() >= qMakePair(3, 0) || (!ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")))) {
+            QVERIFY(usedPbo);
+        }
+    }
+    const QColor topLeft(grabbed.pixel(grabbed.width() / 2 - 4, grabbed.height() / 2 - 4));
+    const QColor bottomRight(grabbed.pixel(grabbed.width() / 2 + 4, grabbed.height() / 2 + 4));
+    QVERIFY2(topLeft.green() > 160 && topLeft.red() < 80 && topLeft.blue() < 80,
+             qPrintable(QStringLiteral("Expected top-left green RGB888 quadrant, got rgb(%1,%2,%3)")
+                        .arg(topLeft.red()).arg(topLeft.green()).arg(topLeft.blue())));
+    QVERIFY2(bottomRight.red() > 160 && bottomRight.blue() > 130 && bottomRight.green() < 80,
+             qPrintable(QStringLiteral("Expected bottom-right magenta RGB888 quadrant, got rgb(%1,%2,%3)")
+                        .arg(bottomRight.red()).arg(bottomRight.green()).arg(bottomRight.blue())));
 
     // 2. Second RGB888 frame (exercises ping-pong PBO #2 + different dimensions)
     QImage rgb2(35, 35, QImage::Format_RGB888);
     rgb2.fill(qRgb(215, 25, 35));
     QVERIFY(GpuDisplayWindow::presentImageIfActive(rgb2, QSize(), 2));
     QVERIFY(GpuDisplayWindow::grabPresentedFramebufferIfActive(&grabbed, &reason));
+    QVERIFY(GpuDisplayWindow::lastUploadTelemetryIfActive(&directRgb, &usedPbo, &texFmt));
+    QVERIFY(directRgb);
+    QCOMPARE(texFmt, static_cast<int>(QOpenGLTexture::RGB8_UNorm));
     const QColor c2(grabbed.pixel(grabbed.width() / 2, grabbed.height() / 2));
     QVERIFY2(c2.red() > 160 && c2.green() < 80 && c2.blue() < 80,
              qPrintable(QStringLiteral("Expected red RGB888 frame, got rgb(%1,%2,%3)")
@@ -4370,6 +4390,9 @@ void GuiSmokeTest::gpuDisplayWindowDirectRgb888AndPboUpload()
     rgba.fill(QColor(25, 45, 220, 255));
     QVERIFY(GpuDisplayWindow::presentImageIfActive(rgba, QSize(), 3));
     QVERIFY(GpuDisplayWindow::grabPresentedFramebufferIfActive(&grabbed, &reason));
+    QVERIFY(GpuDisplayWindow::lastUploadTelemetryIfActive(&directRgb, &usedPbo, &texFmt));
+    QVERIFY(!directRgb);
+    QCOMPARE(texFmt, static_cast<int>(QOpenGLTexture::RGBA8_UNorm));
     const QColor c3(grabbed.pixel(grabbed.width() / 2, grabbed.height() / 2));
     QVERIFY2(c3.blue() > 160 && c3.red() < 80 && c3.green() < 90,
              qPrintable(QStringLiteral("Expected blue RGBA8888 frame, got rgb(%1,%2,%3)")
@@ -4380,6 +4403,9 @@ void GuiSmokeTest::gpuDisplayWindowDirectRgb888AndPboUpload()
     rgb3.fill(qRgb(200, 190, 20));
     QVERIFY(GpuDisplayWindow::presentImageIfActive(rgb3, QSize(), 4));
     QVERIFY(GpuDisplayWindow::grabPresentedFramebufferIfActive(&grabbed, &reason));
+    QVERIFY(GpuDisplayWindow::lastUploadTelemetryIfActive(&directRgb, &usedPbo, &texFmt));
+    QVERIFY(directRgb);
+    QCOMPARE(texFmt, static_cast<int>(QOpenGLTexture::RGB8_UNorm));
     const QColor c4(grabbed.pixel(grabbed.width() / 2, grabbed.height() / 2));
     QVERIFY2(c4.red() > 150 && c4.green() > 140 && c4.blue() < 80,
              qPrintable(QStringLiteral("Expected yellow RGB888 frame, got rgb(%1,%2,%3)")
@@ -4404,9 +4430,9 @@ void GuiSmokeTest::gpuPreviewProcessing3dLutTetrahedralParity()
                 const float rf = static_cast<float>(r) / static_cast<float>(dim - 1);
                 const float gf = static_cast<float>(g) / static_cast<float>(dim - 1);
                 const float bf = static_cast<float>(b) / static_cast<float>(dim - 1);
-                cube[idx + 0] = std::min(1.0f, rf * 0.78f + gf * 0.14f + bf * 0.08f);
-                cube[idx + 1] = std::min(1.0f, gf * 0.82f + bf * 0.12f + rf * 0.06f);
-                cube[idx + 2] = std::min(1.0f, bf * 0.75f + rf * 0.18f + gf * 0.07f);
+                cube[idx + 0] = std::min(1.0f, rf * rf * 0.55f + gf * bf * 0.35f + 0.10f * std::sin(rf * 3.14159f));
+                cube[idx + 1] = std::min(1.0f, gf * gf * 0.50f + rf * bf * 0.38f + 0.12f * std::sin(gf * 3.14159f));
+                cube[idx + 2] = std::min(1.0f, bf * bf * 0.52f + rf * gf * 0.34f + 0.14f * std::sin(bf * 3.14159f));
             }
         }
     }

@@ -2853,6 +2853,17 @@ bool GpuDisplayWindow::presentedSerialIfActive(quint64 *presentedSerial)
     return win->m_presentedSerialValid;
 }
 
+bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat)
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win ) return false;
+    if ( directRgb ) *directRgb = win->m_lastUploadDirectRgb;
+    if ( usedPbo ) *usedPbo = win->m_lastUploadUsedPbo;
+    if ( textureFormat ) *textureFormat = win->m_lastUploadTextureFormat;
+    return true;
+}
+
 bool GpuDisplayWindow::paintPendingForSerialIfActive(quint64 serial)
 {
     if ( serial == 0 ) return false;
@@ -3290,7 +3301,11 @@ void GpuDisplayWindow::updateTextureIfNeeded()
         m_pendingDisplayWidth = pendingDisplaySize.width();
         m_pendingDisplayHeight = pendingDisplaySize.height();
     }
-    if ( !uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment) )
+    const bool usedPbo = uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment);
+    m_lastUploadDirectRgb = directRgb;
+    m_lastUploadUsedPbo = usedPbo;
+    m_lastUploadTextureFormat = static_cast<int>(targetTexFormat);
+    if ( !usedPbo )
     {
         if ( directRgb )
         {

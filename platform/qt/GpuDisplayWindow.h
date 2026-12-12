@@ -202,6 +202,8 @@ public:
      * promoted (m_presentedSerial) -- a cheap read, no paint and no readback. Returns its validity; false when
      * no window is active. */
     static bool presentedSerialIfActive(quint64 *presentedSerial);
+    /* Records the most recent updateTextureIfNeeded() upload path (direct RGB888 vs RGBA8888, PBO vs fallback, texture format). */
+    static bool lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat);
     /* HFR-NATIVE-60FPS-FULLRES-1 r28 (adversary A1 on e052947c): whether the active window was handed a frame with
      * presentationSerial >= serial that its paintGL() has not drawn yet (a deferred paint still to come). False when no
      * window is active, serial is 0, or this window was never handed that frame. */
@@ -571,6 +573,9 @@ private:
     bool m_loggedPresented;
     bool m_loggedSetImage;
     bool m_loggedSetGpuTexture;
+    bool m_lastUploadDirectRgb = false;
+    bool m_lastUploadUsedPbo = false;
+    int m_lastUploadTextureFormat = 0;
     QString m_rendererDescription;
     // PLAYBACK-VSYNC-DEFAULT-1: wglGetSwapIntervalEXT, looked up in initializeGL().
     QFunctionPointer m_wglGetSwapIntervalExt = nullptr;
