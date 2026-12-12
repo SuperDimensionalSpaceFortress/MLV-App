@@ -1716,6 +1716,112 @@ TEST(Debayered16ReconReuse, HonourScalePrepReducedSourceConfigOnlyForAnExactlyRe
     ASSERT_FALSE(playbackPrepReducedSourceConfig(workspace, config, 1, d, 1808, 2268, 1808, 2268, nullptr));
 }
 
+// CPU-SCALE8-CONSUMER-SCOPE-1 r1 adversary A1: an x8 request was admitted when the prep could box-reduce
+// the FULL frame by 4, but the prep really receives the reduced debayer's output (full / 4) and must
+// reduce it by 2 more; on large_dual_iso (1808x2268) that source is 452x567, the odd height refuses the
+// x2, and the frame was presented at x4 while reported as x8. prepFactor is now the overall factor the
+// prep path presents the full frame at, so x8 needs 8.
+TEST(Debayered16ReconReuse, HonourScaleX8NeedsThePrepToPresentX8)
+{
+    Debayered16HonourScaleInputs in;
+    in.playbackActive = true;
+    in.cpuPreviewRoute = true;
+    in.requestedScale = 8;
+    in.prepFactor = 4;
+    ASSERT_TRUE(debayered16HonourScaleRefusal(in) == Debayered16HonourScaleRefusal::PrepWouldNotReduce);
+    in.prepFactor = 2;
+    ASSERT_TRUE(debayered16HonourScaleRefusal(in) == Debayered16HonourScaleRefusal::PrepWouldNotReduce);
+    in.prepFactor = 8;
+    ASSERT_TRUE(debayered16HonourScaleRefusal(in) == Debayered16HonourScaleRefusal::None);
+}
+
+namespace {
+
+// A gradient mask with zero weight through row lastZeroRow, full weight from row firstFullRow, linear between
+// (the shape processingSetGradientMask(p, w, h, 0, lastZeroRow, 0, firstFullRow) makes for a vertical gradient).
+std::vector<uint16_t> verticalGradientMask(int w, int h, int lastZeroRow, int firstFullRow)
+{
+    std::vector<uint16_t> mask(static_cast<size_t>(w) * static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y)
+    {
+        uint16_t v = 0;
+        if (y >= firstFullRow) v = 65535;
+        else if (y > lastZeroRow)
+            v = static_cast<uint16_t>((65535L * (y - lastZeroRow)) / (firstFullRow - lastZeroRow));
+        std::fill_n(mask.begin() + static_cast<ptrdiff_t>(y) * w, w, v);
+    }
+    return mask;
+}
+
+uint16_t boxMeanOfRows(const std::vector<uint16_t> & mask, int w, int firstRow, int rows)
+{
+    uint32_t sum = 0;
+    for (int r = 0; r < rows; ++r) sum += mask[static_cast<size_t>(firstRow + r) * w];
+    return static_cast<uint16_t>(sum / static_cast<uint32_t>(rows));
+}
+
+} // namespace
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 r1 adversary A2: the x8 route hands the prep an x4 source (480x272 for a
+// 1920x1088 clip) that it reduces by 2 more. Its decision is refusal None, so no reduced-source config was
+// built and the prep averaged the FULL-size gradient mask with the x4 stride: output pixel (120,100) read
+// full row 50 (weight 0) instead of rows 800-807 (weight 65535). The reduced-source config is now built
+// for that case too, at the output geometry (full / 8), and for a refused decision on an already reduced
+// source at the source's geometry.
+TEST(Debayered16ReconReuse, HonourScaleX8PrepMasksMatchTheReducedSourceGeometry)
+{
+    const int w = 1920;
+    const int h = 1088;
+    const std::vector<uint16_t> gradient = verticalGradientMask(w, h, 512, 520);
+    GpuPreviewProcessingConfig config;
+    config.enabled = true;
+    config.applyGradient = true;
+    config.gradientMaskData = gradient.data();
+
+    PlaybackPrepReducedInputs in;
+    in.playbackActive = true;
+    in.zoomFit = true;
+    in.requestedScale = 8;
+    in.sourceWidth = w / 4;
+    in.sourceHeight = h / 4;
+    in.mlvWidth = w;
+    in.mlvHeight = h;
+    const PlaybackPrepReducedDecision d = playbackPrepDecideReduced(in);
+    ASSERT_TRUE(d.refusal == PlaybackPrepReducedRefusal::None);
+    ASSERT_EQ(4, d.achievedScale);
+    ASSERT_EQ(2, d.factor);
+
+    PlaybackPrepCpuWorkspace workspace;
+    GpuPreviewProcessingConfig reduced;
+    ASSERT_TRUE(playbackPrepReducedSourceConfig(workspace, config, 1, d, w / 4, h / 4, w, h, &reduced));
+    ASSERT_TRUE(reduced.gradientMaskData != nullptr);
+    const int ow = w / 8;
+    const int oh = h / 8;
+    ASSERT_EQ(65535, static_cast<int>(reduced.gradientMaskData[static_cast<size_t>(100) * ow + 120]));
+    ASSERT_EQ(0, static_cast<int>(reduced.gradientMaskData[static_cast<size_t>(10) * ow + 120]));
+    for (int oy = 0; oy < oh; ++oy)
+    {
+        ASSERT_EQ(static_cast<int>(boxMeanOfRows(gradient, w, oy * 8, 8)),
+                  static_cast<int>(reduced.gradientMaskData[static_cast<size_t>(oy) * ow + 7]));
+    }
+
+    // A refused decision on the x4 source (scopes shown): the prep develops the x4 source as it is, so the
+    // config describes the x4 geometry.
+    in.scopesVisible = true;
+    const PlaybackPrepReducedDecision refused = playbackPrepDecideReduced(in);
+    ASSERT_TRUE(refused.refusal == PlaybackPrepReducedRefusal::ScopesVisible);
+    ASSERT_EQ(1, refused.factor);
+    ASSERT_EQ(4, refused.achievedScale);
+    PlaybackPrepCpuWorkspace workspace2;
+    GpuPreviewProcessingConfig atSource;
+    ASSERT_TRUE(playbackPrepReducedSourceConfig(workspace2, config, 1, refused, w / 4, h / 4, w, h, &atSource));
+    ASSERT_TRUE(atSource.gradientMaskData != nullptr);
+    const int sw = w / 4;
+    ASSERT_EQ(65535, static_cast<int>(atSource.gradientMaskData[static_cast<size_t>(200) * sw + 240]));
+    ASSERT_EQ(static_cast<int>(boxMeanOfRows(gradient, w, 128 * 4, 4)),
+              static_cast<int>(atSource.gradientMaskData[static_cast<size_t>(128) * sw + 3]));
+}
+
 // r2 B1 (Dot 4fcd6bc7, adversary A2): the policy admits odd reduced widths (4004x2268 at x4 is
 // 1001x564) and allocates exactly reducedWidth*reducedHeight words. The bilinear kernels read
 // the x+2 column, which at an odd width is past the row and, on the final row pair, one word

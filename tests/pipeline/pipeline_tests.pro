@@ -179,6 +179,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_gpu_dualiso_preview_scale.cpp \
     $$REPO_ROOT/tests/pipeline/test_debayered16_recon_reuse.cpp \
     $$REPO_ROOT/tests/pipeline/test_debayered16_honour_scale.cpp \
+    $$REPO_ROOT/tests/pipeline/test_playback_hq_avir_quality.cpp \
     $$REPO_ROOT/tests/pipeline/test_playback_prep_worker.cpp \
     $$REPO_ROOT/tests/pipeline/test_prep_pointwise_fast.cpp \
     $$REPO_ROOT/tests/pipeline/test_gpu_field_telemetry_capture.cpp \
