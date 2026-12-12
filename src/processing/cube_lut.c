@@ -12,6 +12,20 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#ifdef _MSC_VER
+static __declspec(thread) int g_lastLutOmpThreadCount = 0;
+#else
+static __thread int g_lastLutOmpThreadCount = 0;
+#endif
+
+int cube_lut_last_omp_thread_count( void )
+{
+    return g_lastLutOmpThreadCount;
+}
 
 #define MIN(X, Y) (((X) < (Y)) ? (X) : (Y))
 #define MAX(X, Y) (((X) > (Y)) ? (X) : (Y))
@@ -530,7 +544,7 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
     if( lut->intensity > 100 ) lut->intensity = 100;
     if( lut->intensity == 0 ) return;
 
-    uint16_t * end = image + ((size_t)width * (size_t)height * 3u);
+    const ptrdiff_t pixelCount = (ptrdiff_t)width * (ptrdiff_t)height;
     const float factor1 = (float)lut->intensity / 100.0f;
     const float factor2 = 1.0f - factor1;
     const int fullIntensity = (lut->intensity == 100);
@@ -563,8 +577,19 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
 
     if( lut->is3d == 0 )
     {
-        for (uint16_t * pix = image; pix < end; pix += 3)
+        int ompTeamSize = 1;
+        #pragma omp parallel if(pixelCount >= 16384)
         {
+#ifdef _OPENMP
+            #pragma omp single
+            {
+                ompTeamSize = omp_get_num_threads();
+            }
+#endif
+            #pragma omp for schedule(static)
+            for (ptrdiff_t p = 0; p < pixelCount; ++p)
+            {
+                uint16_t *pix = image + p * 3;
             const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
             const float green = lut_clamp_coord((double)pix[1] * scaleB + offsetB, maxCoord);
             const float blue  = lut_clamp_coord((double)pix[2] * scaleC + offsetC, maxCoord);
@@ -602,7 +627,9 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
                 pix[1] = (uint16_t)(pix[1] * factor2 + outG * factor1);
                 pix[2] = (uint16_t)(pix[2] * factor2 + outB * factor1);
             }
+            }
         }
+        g_lastLutOmpThreadCount = ompTeamSize;
         return;
     }
 
@@ -610,8 +637,19 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
     const uint32_t stepG = 3u * dim;
     const uint32_t stepB = 3u * dim2;
 
-    for (uint16_t * pix = image; pix < end; pix += 3)
+    int ompTeamSize = 1;
+    #pragma omp parallel if(pixelCount >= 16384)
     {
+#ifdef _OPENMP
+        #pragma omp single
+        {
+            ompTeamSize = omp_get_num_threads();
+        }
+#endif
+        #pragma omp for schedule(static)
+        for (ptrdiff_t p = 0; p < pixelCount; ++p)
+        {
+            uint16_t *pix = image + p * 3;
         const float red   = lut_clamp_coord((double)pix[0] * scaleA + offsetA, maxCoord);
         const float green = lut_clamp_coord((double)pix[1] * scaleB + offsetB, maxCoord);
         const float blue  = lut_clamp_coord((double)pix[2] * scaleC + offsetC, maxCoord);
@@ -724,5 +762,7 @@ void apply_lut(lut_t *lut, int width, int height, uint16_t *image)
             pix[2] = (uint16_t)(pix[2] * factor2 + outB * factor1);
         }
 #endif
+        }
     }
+    g_lastLutOmpThreadCount = ompTeamSize;
 }
