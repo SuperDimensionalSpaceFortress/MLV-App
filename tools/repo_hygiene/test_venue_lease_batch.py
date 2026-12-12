@@ -12110,9 +12110,12 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         # clocks (no sleep): each try reads mono, wall, mono; a try whose bracket is wider than TightTicks is taken again, at most Tries times. Swept: the number of stalled
         # tries before a tight one (0 .. Tries+2), the stall width (TightTicks+1, 10x, 2 s, 12 s), the tight width (0, 1, TightTicks-1, TightTicks), Tries in {1, 2, 20},
         # and the wall readings across the tries (rising; the first try 60 s ahead and then stepped back; the anchor try stepped back 120 s). Exact integer-tick oracle:
-        # the anchor is the FIRST tight try (or the last one in Tries when none is); its wall and width are that try's; maxWall is the greatest wall read of ALL tries taken
-        # (A4: an earlier read already past the deadline is never discarded); the elapsed time is counted from that try's bracket END when it is tight (late by at most
-        # TightTicks, never early) and from its bracket START when no try was tight (A3: never late, whatever the stall; it may refuse early in that pathological case).
+        # the anchor is the FIRST tight try (or the last one in Tries when none is); its wall and width are that try's; the elapsed time is counted from that try's bracket
+        # END when it is tight (late by at most TightTicks, never early) and from its bracket START when no try was tight (A3: never late, whatever the stall; it may refuse
+        # early in that pathological case). r4 (adversary-3fc7e0c4.json A1): checkedWall ages EVERY try's wall read from its OWN bracket (ref_k = its end when tight, its
+        # start when loose): checkedWall = max_k(wall_k - ref_k) + ref_last. So it is at least every wall read (A4), never late for any try by more than that try's own
+        # tight width (an earlier loose read 60 s ahead, then a wall step back, used to be aged only from the anchor's point: late by up to that try's width), and early by at
+        # most that try's own width.
         src = RUNNER.read_text(encoding="utf-8")
         start = src.index("function Get-DvClockAnchor(")
         fn = src[start:src.index("\n}\n", start) + 3]
@@ -12136,15 +12139,17 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                                 walls[n - 1] = base - 1_200_000_000
                             is_tight = widths[n - 1] <= tight
                             mono = seq[2 * n - 1] if is_tight else seq[2 * n - 2]
+                            refs = [seq[2 * k + 1] if widths[k] <= tight else seq[2 * k] for k in range(n)]
+                            checked = max(walls[k] - refs[k] for k in range(n)) + refs[n - 1]
                             cases.append([tries, seq, walls])
-                            want.append(([mono, widths[n - 1], n, walls[n - 1], max(walls[:n]), int(is_tight)], seq[2 * n - 2], seq[2 * n - 1]))
+                            want.append(([mono, widths[n - 1], n, walls[n - 1], checked, int(is_tight)], seq[2 * n - 2], seq[2 * n - 1]))
         grid = self.case / "anchor-grid.json"
         grid.write_text(json.dumps(cases), encoding="utf-8")
         script = (fn + f"$rows = Get-Content -Raw -LiteralPath '{psq(grid)}' | ConvertFrom-Json -NoEnumerate\n"
                   "$out = foreach ($r in $rows) { $script:q = [Collections.Generic.Queue[long]]::new(); foreach ($v in $r[1]) { $script:q.Enqueue([long]$v) }\n"
                   "  $script:w = [Collections.Generic.Queue[long]]::new(); foreach ($v in $r[2]) { $script:w.Enqueue([long]$v) }\n"
                   f"  $a = Get-DvClockAnchor {{ $script:q.Dequeue() }} {{ [DateTime]::new($script:w.Dequeue(), [DateTimeKind]::Utc) }} ([int]$r[0]) {tight}\n"
-                  "  '{0} {1} {2} {3} {4} {5}' -f $a.monoTicks, $a.widthTicks, $a.tries, $a.wall.Ticks, $a.maxWall.Ticks, [int][bool]$a.tight }\n"
+                  "  '{0} {1} {2} {3} {4} {5}' -f $a.monoTicks, $a.widthTicks, $a.tries, $a.wall.Ticks, $a.checkedWall.Ticks, [int][bool]$a.tight }\n"
                   "[Console]::Out.Write(($out -join \"`n\"))\n")
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
         self.assertEqual(out.returncode, 0, out.stderr[-2000:])
@@ -12166,7 +12171,59 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                 bad.append({"bound": "late by more than TightTicks", "got": g})
             if g[4] < max(walls[:g[2]]):
                 bad.append({"bound": "a wall read of an earlier try was discarded", "got": g})
+            # r4 (A1): at the anchor's point (ref_last = g[0]), try k's wall read is at least g[0] - seq[2k] old (read no earlier than its bracket start). checkedWall must
+            # cover that for EVERY try, short by at most that try's own width when it was tight, and exceed it by at most that try's own width.
+            n = g[2]
+            for k in range(n):
+                w_k = seq[2 * k + 1] - seq[2 * k]
+                oldest = walls[k] + (g[0] - seq[2 * k])
+                if g[4] < oldest - (w_k if w_k <= tight else 0):
+                    bad.append({"bound": "try k's wall read aged late by more than its own tight width", "k": k, "got": g, "oldest": oldest})
+            if g[4] > max(walls[k] + (g[0] - seq[2 * k]) for k in range(n)):
+                bad.append({"bound": "early by more than a try's own width", "got": g})
         self.assertEqual(bad, [], f"{len(bad)} wrong of {len(cases)}: {bad[:5]}")
+
+    def test_deadline_utc_anchor_ages_an_earlier_loose_wall_read_from_its_own_bracket(self) -> None:
+        # r4 (adversary-3fc7e0c4.json A1, its exact input): try 1 is loose, mono [0, 100000000], wall 18:00:00; the wall steps back 50 s; try 2 is tight, mono
+        # [100000001, 100000002], wall 17:59:10. Setup ends at mono 110000002, wall 17:59:11. Up to 11.0000002 s have passed since the 18:00:00 read, so a deadline of
+        # 18:00:10.5 has passed. 3fc7e0c4 aged that read from the anchor's point (1 s): both legs of Test-DvDeadlinePassed missed it.
+        src = RUNNER.read_text(encoding="utf-8")
+        fns = ""
+        for name in ("function Test-DvDeadlinePassed(", "function Get-DvClockAnchor("):
+            start = src.index(name)
+            fns += src[start:src.index("\n}\n", start) + 3]
+        t = lambda hms: f"[DateTime]::new(2026, 12, 12, {hms}, [DateTimeKind]::Utc)"
+        script = (fns + "$script:q = [Collections.Generic.Queue[long]]::new(); foreach ($v in 0, 100000000, 100000001, 100000002) { $script:q.Enqueue($v) }\n"
+                  + f"$script:w = [Collections.Generic.Queue[DateTime]]::new(); $script:w.Enqueue({t('18, 0, 0')}); $script:w.Enqueue({t('17, 59, 10')})\n"
+                  + "$a = Get-DvClockAnchor { $script:q.Dequeue() } { $script:w.Dequeue() } 20 10000\n"
+                  + "$dl = [DateTime]::new(2026, 12, 12, 18, 0, 10, 500, [DateTimeKind]::Utc)\n"
+                  + f"$passed = Test-DvDeadlinePassed $dl $a.checkedWall ([TimeSpan]::FromTicks(110000002 - $a.monoTicks)) ({t('17, 59, 11')})\n"
+                  + "[Console]::Out.Write(\"PASSED=$passed TRIES=$($a.tries) CHECKED=$($a.checkedWall.Ticks)\")\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        self.assertIn("PASSED=True TRIES=2 ", out.stdout, out.stdout + out.stderr)
+        want = int((datetime(2026, 12, 12, 18, 0, 0, tzinfo=timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).total_seconds()) * 10_000_000 + 100000002
+        self.assertIn(f"CHECKED={want}", out.stdout, "the 18:00:00 read, aged from its own bracket start to the anchor's point")
+
+    def test_deadline_utc_that_passes_during_the_anchor_sampling_is_refused_before_any_write(self) -> None:
+        # r4 (adversary-3fc7e0c4.json A2, its shape): tries 1-19 are loose (each stalls 2 ms after its wall read); try 20 reads the wall before the deadline and then stalls
+        # until the deadline has passed. The deadline passed BEFORE the pre-write check ran, so it is DEADLINE_UTC_PAST with no directory made. 3fc7e0c4 compared the
+        # deadline with the wall read alone, made -RunDir, and refused it only afterwards as DEADLINE_UTC_EXPIRED_IN_SETUP.
+        run_dir = self.case / "sampling-a2"
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        self.assertEqual(src.count(call), 1, "the runner's own anchor call")
+        wall = ("{ $script:wn++; $wr = [DateTime]::UtcNow; $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalMilliseconds -lt 2) { }; "
+                "if ($script:wn -ge 20) { while ([DateTime]::UtcNow -le $deadlineGiven) { } }; $wr }")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")].replace(call, "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } " + wall + " 20 10000")
+        script = ("function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n$script:wn = 0\n"
+                  + f"$RunDir = '{psq(run_dir)}'\n$DeadlineUtc = [DateTime]::UtcNow.AddMilliseconds(3000).ToString('o')\n" + block
+                  + "\n[Console]::Out.WriteLine('TRIES=' + $dlAnchor.tries + ' WALL=' + $dlAnchor.wall.ToString('o') + ' GIVEN=' + $deadlineGiven.ToString('o'))\nexit 0\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_PAST ", out.stderr, out.stdout + out.stderr)
+        self.assertIn("nothing was written", out.stderr)
+        self.assertFalse(run_dir.exists(), "a deadline gone before the pre-write check makes no directory")
 
     def test_deadline_utc_that_passes_while_batch_jobs_is_made_is_refused_at_the_run_start_and_no_directory_is_ever_removed(self) -> None:
         # r2 (adversary-610009d2.json A1 blocker): the r1 rollback deleted a directory when a pre-mkdir Test-Path read it absent; another writer could have made it after
@@ -12210,17 +12267,20 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         src = RUNNER.read_text(encoding="utf-8")
         setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
         # (r2, adversary-894a1026.json A3: the wall read is now bracketed by two monotonic reads; see the anchor sweep. r3, adversary-65e4787d.json A4: the pre-write check
-        # and every re-check read the greatest wall instant of all the anchor's tries, so a read already past the deadline is never discarded.)
+        # and every re-check read the greatest wall instant of all the anchor's tries, so a read already past the deadline is never discarded. r4, adversary-3fc7e0c4.json
+        # A1: that instant is checkedWall, each try's read aged from its own bracket. A2: the pre-write check also counts the time since the anchor, on both clocks.)
         chk_sw = ("\n$dlClock = [Diagnostics.Stopwatch]::StartNew()\n$dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000\n"
-                  "$dlCheckedUtc = $dlAnchor.maxWall\n")
+                  "$dlCheckedUtc = $dlAnchor.checkedWall\n")
         self.assertEqual(setup.count(chk_sw), 1, "the pre-write wall read is the bracketed anchor")
+        self.assertIn("if ($null -ne $deadlineGiven -and ($deadlineGiven -le $dlCheckedUtc -or (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) "
+                      "([DateTime]::UtcNow)))) { Stop-Usage \"DEADLINE_UTC_PAST ", setup, "the pre-write check counts the time spent sampling (A2)")
         self.assertIn("function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }", setup)
         self.assertEqual(setup.count("$dlClock = "), 1)
         self.assertNotIn("$dlClock.Elapsed $", setup, "every re-check counts from the anchor's end, never from the Stopwatch's start")
         past = setup.index("Stop-Usage \"DEADLINE_UTC_PAST ")
         mk = setup.index("try {\n    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null\n    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path\n}\ncatch {\n")
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
-        recheck_fail = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))")
+        recheck_fail = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))", mk)
         recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)")
         self.assertLess(setup.index(chk_sw), past)
         self.assertLess(past, mk, "the pre-write check comes before the one write")

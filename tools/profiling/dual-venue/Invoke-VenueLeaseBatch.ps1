@@ -396,7 +396,7 @@ else {
 # an untyped exception on a value it could not read (and left -RunDir and batch-jobs behind), read an offsetless value in THIS host's zone, and took a deadline already past.
 # Trimmed first: blank is "not given" (the default deadline below), as an empty string always was. Otherwise only an ISO 8601 date-time with Z or +hh:mm / -hh:mm is read
 # (ASCII digits, upper-case T and Z, InvariantCulture, no AssumeLocal): an offsetless one is DEADLINE_UTC_NO_OFFSET, anything else (or a field out of range) is
-# DEADLINE_UTC_UNREADABLE, and an instant at or before the pre-write check is DEADLINE_UTC_PAST; each is BATCH_USAGE, exit 2, nothing written. An explicit value keeps no upper
+# DEADLINE_UTC_UNREADABLE, and an instant at or before the pre-write check (its sampling time included) is DEADLINE_UTC_PAST; each is BATCH_USAGE, exit 2, nothing written. An explicit value keeps no upper
 # cap. One that passes during the -RunDir setup is DEADLINE_UTC_EXPIRED_IN_SETUP (BATCH_USAGE, exit 2), before the run starts, with what New-Item made left in place.
 $DeadlineUtc = $(if ($null -eq $DeadlineUtc) { '' } else { $DeadlineUtc.Trim() })
 $deadlineGiven = $null
@@ -425,26 +425,31 @@ function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [T
 # that unbounded, pass-5 A3: with the clock also stepped back, both legs missed an expired deadline).
 # r3 (adversary-65e4787d.json A3): when NO try is tight, the elapsed time is counted from the last bracket's START, which is at or before its wall read, so it can only
 # over-count and is never late, whatever the stall. In that pathological case (every one of $Tries brackets wider than 1 ms) it may refuse up to that bracket's width early.
-# r3 (adversary-65e4787d.json A4): maxWall is the greatest wall instant read by ANY try, so a read already at or past the deadline is never discarded when the wall clock
-# steps back before a later try. It is the check's wall instant; for a read taken by an earlier try, maxWall plus the time since the anchor is less than that try itself
-# would count (its read came before the anchor), so it adds no early refusal.
+# r3 (adversary-65e4787d.json A4) + r4 (adversary-3fc7e0c4.json A1): EVERY try's wall read is kept, each aged from its OWN bracket (its end when tight, its start when
+# loose), so a read already at or past the deadline is never discarded when the wall clock steps back before a later try, and an earlier loose read is never aged only
+# from the anchor's later point (that was late by up to the earlier bracket's width). checkedWall = max_k(wall_k - ref_k) + the anchor's ref: the check's wall instant at
+# monoTicks. It is never late for any try by more than that try's own tight width, and early by at most a loose try's own width (the same trade as a loose anchor, above).
 function Get-DvClockAnchor([scriptblock]$Mono, [scriptblock]$Wall, [int]$Tries, [long]$TightTicks) {
-    $maxWall = [DateTime]::MinValue
+    $aged = [long]::MinValue
     for ($i = 1; ; $i++) {
         $m1 = [long](& $Mono); $w = [DateTime](& $Wall); $m2 = [long](& $Mono)
-        if ($w.Ticks -gt $maxWall.Ticks) { $maxWall = $w }
         $tight = ($m2 - $m1 -le $TightTicks)
+        $ref = $(if ($tight) { $m2 } else { $m1 })
+        if ($w.Ticks - $ref -gt $aged) { $aged = $w.Ticks - $ref }
         if ($tight -or $i -ge $Tries) {
-            return [pscustomobject]@{ wall = $w; maxWall = $maxWall; monoTicks = $(if ($tight) { $m2 } else { $m1 }); widthTicks = $m2 - $m1; tries = $i; tight = $tight }
+            $checked = [DateTime]::new([Math]::Min($aged + $ref, [DateTime]::MaxValue.Ticks), [DateTimeKind]::Utc)
+            return [pscustomobject]@{ wall = $w; checkedWall = $checked; monoTicks = $ref; widthTicks = $m2 - $m1; tries = $i; tight = $tight }
         }
     }
 }
 # (adversary-0d1dfc34.json A2: the check reads its own clock; the run start $t0, the 6 h default's anchor, is read after the run-dir setup exactly as before this card)
 $dlClock = [Diagnostics.Stopwatch]::StartNew()
 $dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000
-$dlCheckedUtc = $dlAnchor.maxWall
+$dlCheckedUtc = $dlAnchor.checkedWall
 function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }
-if ($null -ne $deadlineGiven -and $deadlineGiven -le $dlCheckedUtc) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check $($dlCheckedUtc.ToString('o')); nothing was written" }
+# r4 (adversary-3fc7e0c4.json A2): the time spent sampling counts too, on both clocks, so a deadline that passed inside the anchor's last bracket is refused here, before
+# the mkdir, and not afterwards as EXPIRED_IN_SETUP.
+if ($null -ne $deadlineGiven -and ($deadlineGiven -le $dlCheckedUtc -or (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow)))) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check ($($dlCheckedUtc.ToString('o')) on the wall clock, then $([Math]::Round((Get-DvSinceCheck).TotalSeconds, 3)) s of sampling on the monotonic clock); nothing was written" }
 # r2 (adversary-610009d2.json A1-A3, adversary-86d0baab.json A1/A4): the setup is ONE write, made right after the check above: New-Item -Force makes batch-jobs and every
 # missing directory above it (-RunDir included) in one call, so no setup write is left to run after a later check has seen the deadline pass. A deadline that passes during
 # it is refused typed (DEADLINE_UTC_EXPIRED_IN_SETUP, exit 2) at the run start below, or at once when that write fails after it passed (a plain file named batch-jobs);
