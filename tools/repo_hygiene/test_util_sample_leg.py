@@ -2103,6 +2103,8 @@ Case 'r3SweepOwnedFile' {
         $o = New-UtilSampleOwnedFile $p (FakeDeadline $B) $script:siteCall
         $ok = $null -ne $o.hold; $why = [string]$o.reason
         if ($ok) { $o.hold.Dispose() }
+        # r4 adversary A4: a refusal leaves no file behind (a hold refused after the CreateNew removes the empty file that create made)
+        if (-not $ok -and (Test-Path -LiteralPath $p)) { $bad.Add("$site B=$B D=$D residue") }
         # the time passes between the guard and the dispatch: the guard reads again and refuses under 1000 ms (adversary A3), for both opens
         $e = Expect $B $D $false
         $issued = $script:siteHit -ge 0
@@ -2121,7 +2123,17 @@ Case 'r3SweepOwnedFile' {
         if ($why -cne $exp) { $bad.Add("occupied B=$B D=$D why=$why exp=$exp log=$($script:siteLog -join ';')") }
         if (($B - $D) -lt 1000 -and @(After).Count -gt 0) { $bad.Add("occupied B=$B D=$D issuedAfter=$(@(After) -join ';')") }
     } }
-    @{ points = $n; bad = @($bad | Select-Object -First 25); badCount = $bad.Count }
+    # r4 adversary A4: 1001 ms left at the CreateNew guard, 2 ms pass before the hold is issued, so the hold's guard refuses after the create; a
+    # retry on the same name with 15000 ms is held, never 'occupied' by the first attempt's residue
+    $rp = Join-Path $T 'of-retry.csv'; Arm '^hold ' 2
+    $o1 = New-UtilSampleOwnedFile $rp (FakeDeadline 1001) $script:siteCall
+    if ($null -ne $o1.hold) { $o1.hold.Dispose() }
+    $left1 = Test-Path -LiteralPath $rp
+    Arm '^none$' 0
+    $o2 = New-UtilSampleOwnedFile $rp (FakeDeadline 15000) $script:siteCall
+    $retry = @{ first = [string]$o1.reason; residue = $left1; second = $(if ($null -ne $o2.hold) { 'held' } else { [string]$o2.reason }) }
+    if ($null -ne $o2.hold) { $o2.hold.Dispose() }
+    @{ points = $n; bad = @($bad | Select-Object -First 25); badCount = $bad.Count; retry = $retry }
 }
 Case 'r3SweepStart' {
     $bad = [Collections.Generic.List[string]]::new(); $n = 0
@@ -2267,9 +2279,11 @@ Case 'r3AdvSwapDuringWalk' {
     $evx = StandIn 'aw-evil\NVSMI'; $evd = Split-Path -Parent $evx
     $script:awDone = 'not-tried'
     $script:fidHook = { param($path, $stream, $x) if ($script:awDone -eq 'not-tried' -and $path -eq $swd) { try { Rename-Item -LiteralPath $swd -NewName 'NVSMI-orig' -ErrorAction Stop; [void](New-Item -ItemType Junction -Path $swd -Target $evd -ErrorAction Stop); $script:awDone = 'swapped' } catch { $script:awDone = 'refused: ' + $_.Exception.Message } }; $x }
-    $o = Open-UtilSampleNvidiaSmi -Candidates @($swx)
+    # r4 adversary A5: the swap is refused before any open is issued (no handle, even a transient one, lands on the target behind the junction)
+    $awLog = [Collections.Generic.List[string]]::new()
+    $o = Open-UtilSampleNvidiaSmi -Candidates @($swx) -CallLog $awLog
     $script:fidHook = $null
-    $x = @{ swap = $script:awDone; reason = $o.reason; held = ($null -ne $o.hold); evilFree = (Free $evx) }; Drop $o; $x
+    $x = @{ swap = $script:awDone; reason = $o.reason; held = ($null -ne $o.hold); evilFree = (Free $evx); opens = @($awLog | Where-Object { $_ -like 'open *' }).Count }; Drop $o; $x
 }
 Case 'r3AdvImageGetterLate' {
     # adversary A2: the module read itself takes the time; no identity read, exit read or sleep follows it
@@ -2310,7 +2324,7 @@ Case 'r3AdvStopBytes' {
     $sc6 = Get-UtilSampleScalars $sum6 $null $false
     Drop $sSmi
     @{ a4first = @{ atStop = $a1.gpu.bytesAtStop; afterExit = $a1.gpu.bytesAfterExit }; a4second = @{ atStop = $a2.gpu.bytesAtStop; afterExit = $a2.gpu.bytesAfterExit; stopped = [bool]$a2.gpu.stopped }
-       a6 = @{ reason = $g6.reason; killed = [bool]$script:a6Proc.killed; atStop = $s6.gpu.bytesAtStop; afterExit = $s6.gpu.bytesAfterExit; scAtStop = $sc6['gpuTailBytesAtStop']; scAfterExit = $sc6['gpuTailBytesAfterExit'] } }
+       a6 = @{ reason = $g6.reason; killed = [bool]$script:a6Proc.killed; killedAtStart = [bool]$g6.killedAtStart; atStop = $s6.gpu.bytesAtStop; afterExit = $s6.gpu.bytesAfterExit; scAtStop = $sc6['gpuTailBytesAtStop']; scAfterExit = $sc6['gpuTailBytesAfterExit'] } }
 }
 Case 'r3AdvTailEdges' {
     # adversary A7: a tail-refused window publishes no cadence figures; A9: a lag of 500.0001 ms over a 500 ms limit is refused (raw, not rounded)
@@ -2335,6 +2349,82 @@ Case 'r3HelperBoundary' {
     @{ finiteEmpty = (ConvertTo-UtilSampleFinite ''); finiteFalse = (ConvertTo-UtilSampleFinite $false); finiteTrue = (ConvertTo-UtilSampleFinite $true); finiteText = (ConvertTo-UtilSampleFinite '12.5')
        finiteInt = (ConvertTo-UtilSampleFinite 7); finiteChar = (ConvertTo-UtilSampleFinite ([char]'A')); finiteEnum = (ConvertTo-UtilSampleFinite ([DayOfWeek]::Friday)); medianOfJunk = (Get-UtilSampleMedianMax @('', $false, 4.0)).median
        leftNoWatch = (Get-UtilSampleTimeLeftMs $wn); leftNoBudget = (Get-UtilSampleTimeLeftMs ([ordered]@{ watch = [Diagnostics.Stopwatch]::StartNew() })); devices = $dev }
+}
+Case 'r4AdvSummaryAfterRetry' {
+    # r4 adversary A2: the first stop leaves nvidia-smi running (Kill throws) at 20 bytes; the file grows to 30 and a Kill now works. The job's own
+    # region 3, lifted from the generator's emitted text, retries the stop BEFORE the summary, so the summary scalars carry 20 and 30
+    $genAst = [System.Management.Automation.Language.Parser]::ParseFile($env:US_GEN, [ref]$null, [ref]$null)
+    $region3 = @($genAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value } | Where-Object { $_.Contains('$utilSampleCpuParsed = ConvertFrom-UtilSampleCpuCsv') })[0]
+    $rcsv = Join-Path $T 'r4a2-gpu.csv'; [IO.File]::WriteAllText($rcsv, "0123456789012345678`n")
+    $rh = [IO.File]::Open($rcsv, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $rp = [pscustomobject]@{ exited = $false; allow = $false }
+    $rp | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $this.exited }
+    $rp | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { 1 }
+    $rp | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $this.exited }
+    $rp | Add-Member -MemberType ScriptMethod -Name Kill -Value { if (-not $this.allow) { throw [ComponentModel.Win32Exception]::new(5) }; $this.exited = $true }
+    $utilSampleGpuStart = [ordered]@{ status = 'running'; reason = $null; proc = $rp; pid = 4242; hold = $rh; smiHold = $null; owned = $true; bytesAtKill = $null; killedAtStart = $false }
+    $utilSampleCpuStart = [ordered]@{ status = 'unavailable'; reason = 'cpu-sampler-start-failed'; proc = $null; pid = $null }
+    $utilSampleStopRecord = Stop-UtilSampleAll $utilSampleGpuStart $utilSampleCpuStart { } 100
+    $first = @{ stopped = [bool]$utilSampleStopRecord.gpu.stopped; atStop = $utilSampleStopRecord.gpu.bytesAtStop; afterExit = $utilSampleStopRecord.gpu.bytesAfterExit }
+    $aw = [IO.File]::Open($rcsv, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $ab = [Text.Encoding]::ASCII.GetBytes("TAILROW-X`n"); $aw.Write($ab, 0, $ab.Length); $aw.Dispose()
+    $rp.allow = $true
+    $utilSampleStopped = Test-UtilSampleStopped $utilSampleStopRecord
+    $utilSampleGpuCsv = $rcsv; $utilSampleCpuCsv = Join-Path $T 'r4a2-cpu.csv'; $utilSampleStopFile = Join-Path $T 'r4a2.stop'; $Pub = $T
+    $rawLog = ''; $utilSampleZoneAtStart = $null; $utilSampleZoneAtStop = $null; $utilSampleScalars = $null
+    $script:r4a2Trace = [Collections.Generic.List[string]]::new()
+    function Write-JobTrace([string]$m) { $script:r4a2Trace.Add($m) }
+    function Publish-AttrCudaText([string]$Path, [string]$Value) { }
+    function Publish-UtilSampleFiles { }
+    . ([scriptblock]::Create($region3))
+    try { $rh.Dispose() } catch { }
+    @{ first = $first; stopped = [bool]$utilSampleStopRecord.gpu.stopped; scAtStop = $utilSampleScalars['gpuTailBytesAtStop']; scAfterExit = $utilSampleScalars['gpuTailBytesAfterExit']
+       summaryTraces = @($script:r4a2Trace | Where-Object { $_ -like 'step util-sample stop site=summary *' }).Count }
+}
+Case 'r4AdvChildKillBytes' {
+    # r4 adversary A3: the CPU child reaches its own deadline with nvidia-smi alive and gpu-util.csv at 640 bytes, and kills it; the parent then
+    # stops a process that already ended, with no read of its own: the child's pre-kill length is that kill's bytesAtStop
+    $kcsv = Join-Path $T 'r4a3-gpu.csv'; [IO.File]::WriteAllText($kcsv, ('k' * 639) + "`n")
+    $kh = [IO.File]::Open($kcsv, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $script:a3st = [DateTime]::new([int64]639293111400000000, [DateTimeKind]::Utc)
+    $script:a3w = [pscustomobject]@{ killed = 0; exited = $false }
+    $kres = & {
+        function Get-Process { [CmdletBinding()] param([int]$Id, [string]$Name)
+            if ($Id -ne 4343) { return }
+            $gp = [pscustomobject]@{}
+            $gp | Add-Member -MemberType ScriptProperty -Name Handle -Value { [IntPtr]1 }
+            $gp | Add-Member -MemberType ScriptProperty -Name StartTime -Value { $script:a3st }
+            $gp | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $script:a3w.exited }
+            $gp | Add-Member -MemberType ScriptMethod -Name Kill -Value { $script:a3w.killed++; $script:a3w.exited = $true }
+            $gp | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+            $gp }
+        Invoke-UtilSampleCpuLoop (Join-Path $T 'r4a3-cpu.csv') (Join-Path $T 'r4a3-none.stop') 'no-such-process-name-xyz' 200 300 { 5 } 0 0 4343 $script:a3st.Ticks $null '' { param($br, $sw) @{} } $kcsv
+    }
+    $kres = @($kres)[-1]
+    $kp = FakeProc; $kp.exited = $true
+    $kg = [ordered]@{ status = 'running'; reason = $null; proc = $kp; hold = $kh; smiHold = $null; owned = $true; bytesAtKill = $null; killedAtStart = $false }
+    $ks = Stop-UtilSampleAll $kg ([ordered]@{ proc = $null }) { } 100 -ChildKillBytesPath ($kcsv + '.killbytes')
+    # control: the same stop with no child kill (no sidecar) has no pre-kill length
+    $kn = Stop-UtilSampleAll $kg ([ordered]@{ proc = $null }) { } 100 -ChildKillBytesPath ($kcsv + '.no-such-killbytes')
+    try { $kh.Dispose() } catch { }
+    @{ endedBy = [string]$kres.endedBy; gpuKilled = [bool]$kres.gpuKilled; kills = $script:a3w.killed; atStop = $ks.gpu.bytesAtStop; afterExit = $ks.gpu.bytesAfterExit; controlAtStop = $kn.gpu.bytesAtStop }
+}
+Case 'r4AdvKilledAtStartUnknown' {
+    # r4 adversary A6: the start killed its process and that kill's pre-kill read was unknown (bytesAtKill $null, killedAtStart); the process is still
+    # alive at the stop and the hold now reads 30: bytesAtStop stays unknown, never that later read
+    $ucsv = Join-Path $T 'r4a6.csv'; [IO.File]::WriteAllText($ucsv, ('u' * 29) + "`n")
+    $uh = [IO.File]::Open($ucsv, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    $up = FakeProc
+    $ug = [ordered]@{ status = 'unavailable'; reason = 'nvidia-smi-image-unverified'; proc = $up; hold = $uh; smiHold = $null; owned = $true; bytesAtKill = $null; killedAtStart = $true }
+    $us = Stop-UtilSampleAll $ug ([ordered]@{ proc = $null }) { } 100
+    try { $uh.Dispose() } catch { }
+    @{ atStop = $us.gpu.bytesAtStop; afterExit = $us.gpu.bytesAfterExit; stopped = [bool]$us.gpu.stopped }
+}
+Case 'r4AdvGuardOneBool' {
+    # r4 adversary A8: a log whose Add returns a value (0) and advances the clock past the floor: the guard's output is exactly one $false
+    $gl = [pscustomobject]@{}
+    $gl | Add-Member -MemberType ScriptMethod -Name Add -Value { param($s) $script:fakeNow += 2; 0 }
+    $gres = @(Test-UtilSampleProbeLeft (FakeDeadline 1001) $gl 'drive C:')
+    @{ count = $gres.Count; isFalseBool = ($gres.Count -eq 1 -and $gres[0] -is [bool] -and -not $gres[0]) }
 }
 $r | ConvertTo-Json -Depth 8 -Compress
 """
@@ -2542,6 +2632,8 @@ class UtilSampleGpuClocksFlushTests(unittest.TestCase):
 
     def test_r3_tb01_sweep_owned_file_both_opens_and_the_occupied_probe(self) -> None:
         self.sweep("r3SweepOwnedFile", 3 * 28 * 4)
+        # r4 adversary A4: the refusal after the CreateNew left no file, so the retry on the same name is held, not 'occupied'
+        self.assertEqual(self.case("r3SweepOwnedFile")["retry"], {"first": "pre-launch-deadline", "residue": False, "second": "held"})
 
     def test_r3_tb01_sweep_start_dstate_csv_launch_and_image(self) -> None:
         self.sweep("r3SweepStart", 10 * 28 * 4)
@@ -2551,6 +2643,7 @@ class UtilSampleGpuClocksFlushTests(unittest.TestCase):
         self.assertEqual(got["swap"], "swapped", f"the fixture did not swap the directory mid-walk: {got}")
         self.assertIn(got["reason"], ("nvidia-smi-reparse", "nvidia-smi-identity-mismatch"), got)
         self.assertEqual((got["held"], got["evilFree"]), (False, True), got)
+        self.assertEqual(got["opens"], 0, f"r4 adversary A5: an open was issued on the target behind the swapped junction: {got}")
 
     def test_r3_adv_a2_a_late_module_read_issues_nothing_after_it(self) -> None:
         got = self.case("r3AdvImageGetterLate")
@@ -2561,18 +2654,57 @@ class UtilSampleGpuClocksFlushTests(unittest.TestCase):
         got = self.case("r3AdvStopBytes")
         self.assertEqual(got["a4first"], {"atStop": None, "afterExit": None}, got)
         self.assertEqual(got["a4second"], {"atStop": None, "afterExit": 20, "stopped": True}, got)
-        self.assertEqual(got["a6"], {"reason": "nvidia-smi-image-unverified", "killed": True, "atStop": 20, "afterExit": 20, "scAtStop": 20.0, "scAfterExit": 20.0}, got)
+        self.assertEqual(got["a6"], {"reason": "nvidia-smi-image-unverified", "killed": True, "killedAtStart": True, "atStop": 20, "afterExit": 20, "scAtStop": 20.0, "scAfterExit": 20.0}, got)
 
     def test_r3_adv_a7_a9_tail_refusal_has_no_cadence_and_compares_the_raw_lag(self) -> None:
         got = self.case("r3AdvTailEdges")
         self.assertEqual(got["a7"], {"status": "unavailable(gpu-tail-not-flushed)", "gapMedian": None, "gapMax": None}, got)
         self.assertEqual(got["a9"]["status"], "unavailable(gpu-tail-not-flushed)", got)
 
-    def test_r3_adv_a12_the_time_budget_counts_the_pre_launch_deadline(self) -> None:
+    def test_r4_adv_a1_g4_the_time_budget_is_the_sum_of_its_parts(self) -> None:
+        # r3 adversary A12, r4 adversary A1 and Grok G4: each part of utilSampleSec is pinned against the code it counts, and the sum
         gen = lf(self.generator)
-        self.assertIn("$utilSampleGpuPreLaunchMs = 15000", gen)
-        self.assertIn("$timeBudget['utilSampleSec'] = 60", gen)
-        self.assertIn("$timeBudget['jobTimeoutSec'] = [int]($timeBudget.jobTimeoutSec + 60)", gen)
+        m = re.search(r"\$usBudgetSec = \[ordered\]@\{ preLaunch = (\d+); refusedStartWait = (\d+); stopPasses = (\d+) \* (\d+); margin = (\d+) \}", gen)
+        self.assertIsNotNone(m, "the budget is not written as its named parts")
+        pre, wait, passes, per, margin = map(int, m.groups())
+
+        def fn(name: str) -> str:
+            at = gen.index(f"\nfunction {name}(")
+            return gen[at:gen.index("\nfunction ", at + 1)]
+
+        # preLaunch: the one deadline, and the image read's retries run inside it (each attempt consults it: r3ImageReadStopsAtDeadline)
+        self.assertIn(f"$utilSampleGpuPreLaunchMs = {pre * 1000}", gen)
+        self.assertIn("(Get-UtilSampleTimeLeftMs $Deadline) -lt 1000", fn("Get-UtilSampleImageId"))
+        # refusedStartWait: the one wait Start-UtilSampleGpu does, after the deadline, when it kills a refused start
+        self.assertEqual(re.findall(r"WaitForExit\((\d+)\)", fn("Start-UtilSampleGpu")), [str(wait * 1000)])
+        # per stop pass: the GPU side (Kill) waits once, the CPU side twice (its own exit, then after the kill), each $WaitMs = 5000 at every site
+        self.assertEqual(fn("Stop-UtilSampleProcess").count("WaitForExit($WaitMs)"), 2)
+        sites = re.findall(r"Stop-UtilSampleAll \$utilSampleGpuStart \$utilSampleCpuStart \{[^}]*\} (\d+)", gen)
+        self.assertEqual(sites, ["5000"] * 3, sites)
+        self.assertEqual(per, 3 * 5)
+        # passes: region 2 once, up to two GPU retries before the summary (r4 A2), up to two in the outer finally
+        self.assertIn("$utilSampleSummaryTry -lt 2", gen)
+        self.assertIn("$utilSampleTry -lt 2", gen)
+        self.assertEqual(passes, 1 + 2 + 2)
+        self.assertGreaterEqual(margin, 10, "no explicit margin for the synchronous work between the timed waits")
+        self.assertEqual(pre + wait + passes * per + margin, 105)
+        self.assertIn("$timeBudget['utilSampleSec'] = [int](($usBudgetSec.Values | Measure-Object -Sum).Sum)", gen)
+        self.assertIn("$timeBudget['jobTimeoutSec'] = [int]($timeBudget.jobTimeoutSec + $timeBudget['utilSampleSec'])", gen)
+
+    def test_r4_adv_a2_the_summary_carries_the_bytes_a_retry_observes(self) -> None:
+        got = self.case("r4AdvSummaryAfterRetry")
+        self.assertEqual(got["first"], {"stopped": False, "atStop": 20, "afterExit": None}, got)
+        self.assertEqual((got["stopped"], got["scAtStop"], got["scAfterExit"], got["summaryTraces"]), (True, 20.0, 30.0, 1), got)
+
+    def test_r4_adv_a3_a_child_deadline_kill_has_a_pre_kill_length(self) -> None:
+        got = self.case("r4AdvChildKillBytes")
+        self.assertEqual(got, {"endedBy": "deadline", "gpuKilled": True, "kills": 1, "atStop": 640, "afterExit": 640, "controlAtStop": None})
+
+    def test_r4_adv_a6_an_unknown_start_kill_read_stays_unknown(self) -> None:
+        self.assertEqual(self.case("r4AdvKilledAtStartUnknown"), {"atStop": None, "afterExit": 30, "stopped": True})
+
+    def test_r4_adv_a8_the_probe_guard_returns_one_boolean(self) -> None:
+        self.assertEqual(self.case("r4AdvGuardOneBool"), {"count": 1, "isFalseBool": True})
 
     def test_r3_tb01_image_read_retry_consults_the_deadline(self) -> None:
         self.assertEqual(self.case("r3ImageReadStopsAtDeadline"), {"attempts": 7, "isNull": True, "leftMs": 900.0})
@@ -2599,7 +2731,7 @@ class UtilSampleGpuClocksFlushTests(unittest.TestCase):
 
     def test_r3_s4_both_stop_sites_trace_the_byte_measurements(self) -> None:
         gen = lf(self.generator)
-        for site in ("site=smoke-launch-done", "site=finally"):
+        for site in ("site=smoke-launch-done", "site=summary", "site=finally"):
             with self.subTest(site=site):
                 lines = [line for line in gen.split("\n") if f"step util-sample stop {site}" in line and "error=" not in line]
                 self.assertEqual(len(lines), 1, lines)
