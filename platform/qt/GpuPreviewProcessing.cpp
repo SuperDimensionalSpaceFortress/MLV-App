@@ -1126,15 +1126,19 @@ void applyPreviewProcessingPixel(const GpuPreviewProcessingConfig & config,
          * with the pre-LUT pixel by lutIntensity. */
         const float * cube = reinterpret_cast<const float *>(config.lutCube.constData());
         const int dim = config.lutDimension;
-        const float maxCoord = static_cast<float>(dim - 1);
-        auto clampLutCoord = [maxCoord](float v) -> float {
-            if ( !(v >= 0.0f) ) return 0.0f;
-            if ( v > maxCoord ) return maxCoord;
-            return v;
+        auto computeLutCoord = [&config, dim](uint16_t pix, int ch) -> float {
+            const double minD = static_cast<double>(config.lutDomainMin[ch]);
+            const double maxD = static_cast<double>(config.lutDomainMax[ch]);
+            if (!(maxD > minD) || dim <= 1) return 0.0f;
+            const double maxCoordD = static_cast<double>(dim - 1);
+            const double v = (static_cast<double>(pix) / 65535.0 - minD) * maxCoordD / (maxD - minD);
+            if (!(v >= 0.0)) return 0.0f;
+            if (v > maxCoordD) return static_cast<float>(maxCoordD);
+            return static_cast<float>(v);
         };
-        const float red   = clampLutCoord((outputPixel[0] / 65535.0f - config.lutDomainMin[0]) * maxCoord / (config.lutDomainMax[0] - config.lutDomainMin[0]));
-        const float green = clampLutCoord((outputPixel[1] / 65535.0f - config.lutDomainMin[1]) * maxCoord / (config.lutDomainMax[1] - config.lutDomainMin[1]));
-        const float blue  = clampLutCoord((outputPixel[2] / 65535.0f - config.lutDomainMin[2]) * maxCoord / (config.lutDomainMax[2] - config.lutDomainMin[2]));
+        const float red   = computeLutCoord(outputPixel[0], 0);
+        const float green = computeLutCoord(outputPixel[1], 1);
+        const float blue  = computeLutCoord(outputPixel[2], 2);
         int r0 = red   < 0.0f ? 0 : static_cast<int>(red);
         int g0 = green < 0.0f ? 0 : static_cast<int>(green);
         int b0 = blue  < 0.0f ? 0 : static_cast<int>(blue);
@@ -2175,8 +2179,9 @@ QByteArray gpuPreviewProcessingSubsetFragmentShaderSource(void)
         "uniform float previewLut3d;\n"
         "uniform float previewLutDimension;\n"
         "uniform float previewLutIntensity;\n"
-        "uniform vec3 previewLutDomainMin;\n"
-        "uniform vec3 previewLutDomainMax;\n"
+        "uniform vec3 previewLutDomainMinPixHi;\n"
+        "uniform vec3 previewLutDomainMinPixLo;\n"
+        "uniform vec3 previewLutPixScale;\n"
         "uniform float previewUseCameraMatrix;\n"
         "uniform float previewApplyGamutCompression;\n"
         "uniform vec3 previewProperWbRow0;\n"
@@ -2555,7 +2560,7 @@ QByteArray gpuPreviewProcessingSubsetFragmentShaderSource(void)
         "    {\n"
         "        float dimF = previewLutDimension;\n"
         "        vec3 pixv = floor(result * 65535.0 + 0.5);\n"
-        "        vec3 sc = clamp((pixv / 65535.0 - previewLutDomainMin) * (dimF - 1.0) / (previewLutDomainMax - previewLutDomainMin), vec3(0.0), vec3(dimF - 1.0));\n"
+        "        vec3 sc = clamp(((pixv - previewLutDomainMinPixHi) - previewLutDomainMinPixLo) * previewLutPixScale, vec3(0.0), vec3(dimF - 1.0));\n"
         "        vec3 base = floor(sc);\n"
         "        vec3 i0 = min(base, vec3(dimF - 1.0));\n"
         "        vec3 i1 = min(base + 1.0, vec3(dimF - 1.0));\n"
@@ -6337,8 +6342,24 @@ bool gpuPreviewProcessingApplyGpuOffscreen(const GpuPreviewProcessingConfig & co
     program.setUniformValue("previewLut3d", lut3dActive ? 1.0f : 0.0f);
     program.setUniformValue("previewLutDimension", static_cast<float>(config.lutDimension));
     program.setUniformValue("previewLutIntensity", config.lutIntensity);
-    program.setUniformValue("previewLutDomainMin", QVector3D(config.lutDomainMin[0], config.lutDomainMin[1], config.lutDomainMin[2]));
-    program.setUniformValue("previewLutDomainMax", QVector3D(config.lutDomainMax[0], config.lutDomainMax[1], config.lutDomainMax[2]));
+    float lutMinPixHi[3]{};
+    float lutMinPixLo[3]{};
+    float lutPixScale[3]{};
+    for (int c = 0; c < 3; ++c)
+    {
+        const double minD = static_cast<double>(config.lutDomainMin[c]);
+        const double maxD = static_cast<double>(config.lutDomainMax[c]);
+        const double minPixD = minD * 65535.0;
+        const double hiD = std::round(minPixD);
+        lutMinPixHi[c] = static_cast<float>(hiD);
+        lutMinPixLo[c] = static_cast<float>(minPixD - hiD);
+        lutPixScale[c] = (config.lutDimension > 1 && maxD > minD)
+            ? static_cast<float>(static_cast<double>(config.lutDimension - 1) / ((maxD - minD) * 65535.0))
+            : 0.0f;
+    }
+    program.setUniformValue("previewLutDomainMinPixHi", QVector3D(lutMinPixHi[0], lutMinPixHi[1], lutMinPixHi[2]));
+    program.setUniformValue("previewLutDomainMinPixLo", QVector3D(lutMinPixLo[0], lutMinPixLo[1], lutMinPixLo[2]));
+    program.setUniformValue("previewLutPixScale", QVector3D(lutPixScale[0], lutPixScale[1], lutPixScale[2]));
     program.setUniformValue("previewApplyHueVs", config.applyHueVs ? 1.0f : 0.0f);
     program.setUniformValue("previewApplyInLoopContrast", config.applyInLoopContrast ? 1.0f : 0.0f);
     program.setUniformValue("previewApplyShadowsHighlights",

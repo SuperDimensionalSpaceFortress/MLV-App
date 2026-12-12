@@ -5968,6 +5968,66 @@ void GuiSmokeTest::gpuPreviewProcessingLutDomainMinScalingMatchesSpec()
             }
         }
     }
+
+    // Narrow LUT domain precision regression (double vs single-precision float cancellation)
+    {
+        constexpr int narrowDim = 2;
+        constexpr float narrowMin = 0.5019454956054688f;
+        constexpr float narrowMax = 0.5019455552101135f;
+
+        QByteArray narrowCubeBytes(narrowDim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+        float * narrowCube = reinterpret_cast<float *>(narrowCubeBytes.data());
+        for (int i = 0; i < narrowDim; ++i) {
+            const float val = static_cast<float>(i);
+            narrowCube[i * 3 + 0] = val;
+            narrowCube[i * 3 + 1] = val;
+            narrowCube[i * 3 + 2] = val;
+        }
+
+        GpuPreviewProcessingConfig narrowConfig;
+        narrowConfig.enabled = true;
+        narrowConfig.applyGamutCompression = false;
+        narrowConfig.levelsLut = make_identity_lut_bytes();
+        narrowConfig.matrixLutR = make_identity_lut_bytes();
+        narrowConfig.matrixLutG = make_identity_lut_bytes();
+        narrowConfig.matrixLutB = make_identity_lut_bytes();
+        narrowConfig.gammaLut = make_identity_lut_bytes();
+        narrowConfig.applyLut = true;
+        narrowConfig.lut3d = false;
+        narrowConfig.lutDimension = narrowDim;
+        narrowConfig.lutIntensity = 1.0f;
+        for (int c = 0; c < 3; ++c) {
+            narrowConfig.lutDomainMin[c] = narrowMin;
+            narrowConfig.lutDomainMax[c] = narrowMax;
+        }
+        narrowConfig.lutCube = narrowCubeBytes;
+
+        lut_t narrowEngineLut{};
+        narrowEngineLut.dimension = static_cast<uint16_t>(narrowDim);
+        narrowEngineLut.is3d = 0;
+        narrowEngineLut.intensity = 100;
+        for (int c = 0; c < 3; ++c) {
+            narrowEngineLut.domain_min[c] = narrowMin;
+            narrowEngineLut.domain_max[c] = narrowMax;
+        }
+        narrowEngineLut.cube = reinterpret_cast<float *>(narrowCubeBytes.data());
+
+        const std::vector<uint16_t> narrowIn = { 32894u, 32894u, 32894u, 32895u, 32895u, 32895u, 32896u, 32896u, 32896u };
+        std::vector<uint16_t> narrowRefOut(narrowIn.size(), 0);
+        std::vector<uint16_t> narrowEngineOut = narrowIn;
+        gpuPreviewProcessingApplyCpuReference(narrowConfig, narrowIn.data(), narrowRefOut.data(), 3, 1);
+        apply_lut(&narrowEngineLut, 3, 1, narrowEngineOut.data());
+
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const int actual = narrowRefOut[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                const int engine = narrowEngineOut[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                QVERIFY2(std::abs(actual - engine) <= 1,
+                         qPrintable(QStringLiteral("Narrow-domain CPU ref vs apply_lut mismatch at pixel %1 ch %2: got %3 engine %4")
+                                    .arg(i).arg(c).arg(actual).arg(engine)));
+            }
+        }
+    }
 }
 
 void GuiSmokeTest::gpuViewportLutDomainMinScalingMatchesEngine()
