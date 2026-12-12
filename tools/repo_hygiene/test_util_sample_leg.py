@@ -2020,14 +2020,25 @@ function FakeProc {
     $fp
 }
 Case 'r3SweepResolver' {
-    $sites = [ordered]@{ drive = '^drive '; walkRoot = '^fileid [A-Za-z]:\\$'; walkLeaf = ('^fileid ' + [regex]::Escape($realExe) + '$'); open = '^open '; holdId = '^fileid <hold>$' }
+    # pre: the time passes between the guard and the dispatch (at the log mark: the guard reads again and refuses, adversary A3);
+    # in: the time passes INSIDE the probe (the file-identity wrapper takes it), so its answer can come back after the deadline
+    $sites = [ordered]@{ drive = '^drive '; walkRoot = '^fileid [A-Za-z]:\\$'; walkLeaf = ('^fileid ' + [regex]::Escape($realExe) + '$'); open = '^open '; holdId = '^fileid <hold>$'
+        'in:walkRoot' = '^fileid [A-Za-z]:\\$'; 'in:walkLeaf' = ('^fileid ' + [regex]::Escape($realExe) + '$'); 'in:holdId' = '^fileid <(hold|stream)>$' }
     $bad = [Collections.Generic.List[string]]::new(); $n = 0; $order = $null
     foreach ($site in $sites.Keys) { foreach ($B in $SweepB) { foreach ($D in $SweepD) {
-        $n++; Arm $sites[$site] $D
+        $n++
+        $inProbe = $site.StartsWith('in:')
+        if ($inProbe) {
+            Arm $sites[$site] 0
+            $script:inRx = $(if ($site -eq 'in:holdId') { '^fileid <stream>$' } else { $sites[$site] }); $script:inMs = [double]$D; $script:inHit = $false
+            $script:fidHook = { param($path, $stream, $x) $tag = $(if ($null -ne $stream) { 'fileid <stream>' } else { "fileid $path" }); if (-not $script:inHit -and $tag -match $script:inRx) { $script:inHit = $true; $script:inAt = $script:siteLog.Count - 1; $script:fakeNow += $script:inMs }; $x }
+        } else { Arm $sites[$site] $D }
         $o = Open-UtilSampleNvidiaSmi -Candidates @($realExe) -Deadline (FakeDeadline $B) -CallLog $script:siteCall
+        $script:fidHook = $null
         $ok = ($null -eq $o.reason -and $null -ne $o.hold); $why = [string]$o.reason; Drop $o
         if ($null -eq $order -and $B -ge 3000 -and $D -eq 0) { $order = @($script:siteLog | ForEach-Object { ($_ -split ' ', 2)[0] }) }
-        $e = Expect $B $D ($site -eq 'holdId')
+        $e = Expect $B $D ($inProbe -and $site -eq 'in:holdId')
+        if ($inProbe) { $script:siteHit = $(if ($script:inHit) { $script:inAt } else { -1 }) }
         $issued = $script:siteHit -ge 0
         if ($issued -ne $e.issued) { $bad.Add("$site B=$B D=$D issued=$issued") }
         if ($ok -ne $e.ok) { $bad.Add("$site B=$B D=$D ok=$ok why=$why") }
@@ -2092,9 +2103,9 @@ Case 'r3SweepOwnedFile' {
         $o = New-UtilSampleOwnedFile $p (FakeDeadline $B) $script:siteCall
         $ok = $null -ne $o.hold; $why = [string]$o.reason
         if ($ok) { $o.hold.Dispose() }
-        $e = Expect $B $D ($site -eq 'hold')
+        # the time passes between the guard and the dispatch: the guard reads again and refuses under 1000 ms (adversary A3), for both opens
+        $e = Expect $B $D $false
         $issued = $script:siteHit -ge 0
-        if ($site -eq 'hold') { $e.issued = $B -ge 1000 }
         if ($issued -ne $e.issued) { $bad.Add("$site B=$B D=$D issued=$issued") }
         if ($ok -ne $e.ok) { $bad.Add("$site B=$B D=$D ok=$ok why=$why") }
         if (-not $e.ok -and $why -cne 'pre-launch-deadline') { $bad.Add("$site B=$B D=$D why=$why") }
@@ -2116,23 +2127,28 @@ Case 'r3SweepStart' {
     $bad = [Collections.Generic.List[string]]::new(); $n = 0
     $sSmi = Open-UtilSampleNvidiaSmi -Candidates @($realExe)
     $script:sId = $sSmi.id
-    $dsStub = { param($dl, $log) if ($null -ne $log) { $log.Add('dstate') }; @{ state = 'D0'; reason = $null } }
+    # in-probe time: the D-state, launch and image stubs take $script:inMs themselves when $script:inSite names them
+    $script:inSite = ''; $script:inMs = 0.0
+    $dsStub = { param($dl, $log) if ($null -ne $log) { $log.Add('dstate') }; if ($script:inSite -eq 'dstate') { $script:fakeNow += $script:inMs }; @{ state = 'D0'; reason = $null } }
     $script:lastProc = $null
-    $launch = { param($psi) $script:lastProc = FakeProc; $script:lastProc }
+    $launch = { param($psi) $script:lastProc = FakeProc; if ($script:inSite -eq 'start') { $script:fakeNow += $script:inMs }; $script:lastProc }
     $launchThrow = { param($psi) throw 'Process.Start: stub failure' }
-    foreach ($mode in @('answer', 'imageNull', 'startThrows')) {
-        $siteList = $(switch ($mode) { 'answer' { @('dstate', 'create', 'hold', 'start', 'image') } 'imageNull' { @('image') } 'startThrows' { @('start') } })
+    foreach ($mode in @('answer', 'inProbe', 'imageNull', 'startThrows')) {
+        $siteList = $(switch ($mode) { 'answer' { @('dstate', 'create', 'hold', 'start', 'image') } 'inProbe' { @('dstate', 'start', 'image') } 'imageNull' { @('image') } 'startThrows' { @('start') } })
         foreach ($site in $siteList) { foreach ($B in $SweepB) { foreach ($D in $SweepD) {
-            $n++; Arm ('^' + $site + '( |$)') $D; $script:lastProc = $null
+            $n++; $script:lastProc = $null
+            if ($mode -eq 'inProbe') { Arm ('^' + $site + '( |$)') 0; $script:inSite = $site; $script:inMs = [double]$D } else { Arm ('^' + $site + '( |$)') $D; $script:inSite = '' }
             $csv = Join-Path $T "st-$n.csv"
-            $img = $(if ($mode -eq 'imageNull') { { param($proc, $dl) $null } } else { { param($proc, $dl) $script:sId } })
+            $img = $(if ($mode -eq 'imageNull') { { param($proc, $dl) $null } } else { { param($proc, $dl) if ($script:inSite -eq 'image') { $script:fakeNow += $script:inMs }; $script:sId } })
             $g = Start-UtilSampleGpu 'cuda' $sSmi $csv $dsStub (FakeDeadline $B) $img $(if ($mode -eq 'startThrows') { $launchThrow } else { $launch }) $script:siteCall
             if ($null -ne $g.hold) { try { $g.hold.Dispose() } catch { } }
-            $e = Expect $B $D ($site -eq 'image')
+            $script:inSite = ''
+            # pre-dispatch time is refused by the second read of the guard at every site; in-probe time is late only at the last probe (image)
+            $e = Expect $B $D ($mode -eq 'inProbe' -and $site -eq 'image')
             $issued = $script:siteHit -ge 0
             if ($issued -ne $e.issued) { $bad.Add("$mode $site B=$B D=$D issued=$issued") }
             $running = $g.status -ceq 'running'
-            if ($mode -eq 'answer') {
+            if ($mode -eq 'answer' -or $mode -eq 'inProbe') {
                 if ($running -ne $e.ok) { $bad.Add("$mode $site B=$B D=$D status=$($g.status) why=$($g.reason)") }
                 if (-not $e.ok -and [string]$g.reason -cne 'pre-launch-deadline') { $bad.Add("$mode $site B=$B D=$D why=$($g.reason)") }
             } else {
@@ -2245,15 +2261,79 @@ Case 'r3TailIndependentOfUtil' {
        coveredScalars = @{ sm = $csc['gpuSmClockMhzMedian']; smMax = $csc['gpuSmClockMhzMax']; pw = $csc['gpuPowerWMean']; pwMax = $csc['gpuPowerWMax'] }
        early = @{ status = $early.status } }
 }
+Case 'r3AdvSwapDuringWalk' {
+    # adversary A1: NVSMI reads plain, then (before the leaf's read) it is replaced with a junction to another directory holding a plain exe
+    $swx = StandIn 'aw\NVIDIA Corporation\NVSMI'; $swd = Split-Path -Parent $swx
+    $evx = StandIn 'aw-evil\NVSMI'; $evd = Split-Path -Parent $evx
+    $script:awDone = 'not-tried'
+    $script:fidHook = { param($path, $stream, $x) if ($script:awDone -eq 'not-tried' -and $path -eq $swd) { try { Rename-Item -LiteralPath $swd -NewName 'NVSMI-orig' -ErrorAction Stop; [void](New-Item -ItemType Junction -Path $swd -Target $evd -ErrorAction Stop); $script:awDone = 'swapped' } catch { $script:awDone = 'refused: ' + $_.Exception.Message } }; $x }
+    $o = Open-UtilSampleNvidiaSmi -Candidates @($swx)
+    $script:fidHook = $null
+    $x = @{ swap = $script:awDone; reason = $o.reason; held = ($null -ne $o.hold); evilFree = (Free $evx) }; Drop $o; $x
+}
+Case 'r3AdvImageGetterLate' {
+    # adversary A2: the module read itself takes the time; no identity read, exit read or sleep follows it
+    $out = [ordered]@{}
+    foreach ($throws in @($false, $true)) {
+        $gp = [pscustomobject]@{ exitReads = 0; throws = $throws; exe = $realExe }
+        $gp | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
+        $gp | Add-Member -MemberType ScriptProperty -Name MainModule -Value { $script:fakeNow += 1002; if ($this.throws) { throw 'module read failed late' }; [pscustomobject]@{ FileName = $this.exe } }
+        $gp | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $this.exitReads++; $false }
+        $script:fidLog.Clear()
+        $id = Get-UtilSampleImageId $gp (FakeDeadline 1001)
+        $out[$(if ($throws) { 'throws' } else { 'returns' })] = @{ isNull = ($null -eq $id); fileIdReads = $script:fidLog.Count; exitReads = $gp.exitReads }
+    }
+    $out
+}
+Case 'r3AdvStopBytes' {
+    # adversary A4: the first stop's length read throws (unknown) and the kill fails; the retry keeps that unknown, never labels a later read as at-stop
+    $acsv = Join-Path $T 'adv-a4.csv'; [IO.File]::WriteAllText($acsv, "0123456789012345678`n")
+    $ah = [IO.File]::Open($acsv, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    # the first stop reads through a stream whose Length throws (a disposed one); the retry reads through the live hold
+    $ahw = [IO.File]::Open($acsv, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $ahw.Dispose()
+    $ap = [pscustomobject]@{ exited = $false }
+    $ap | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $this.exited }
+    $ap | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { 1 }
+    $ap | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $this.exited }
+    $ap | Add-Member -MemberType ScriptMethod -Name Kill -Value { throw [ComponentModel.Win32Exception]::new(5) }
+    $ag = [ordered]@{ status = 'running'; proc = $ap; hold = $ahw; smiHold = $null; owned = $true; bytesAtKill = $null }
+    $a1 = Stop-UtilSampleAll $ag ([ordered]@{ proc = $null }) { } 100
+    $ag.hold = $ah; $ap.exited = $true
+    $a2 = Stop-UtilSampleAll $ag ([ordered]@{ proc = $null }) { } 100 $a1
+    # adversary A6: a sampler Start-UtilSampleGpu refused and killed: its length before that kill is bytesAtStop, and the summary carries both
+    $sSmi = Open-UtilSampleNvidiaSmi -Candidates @($realExe)
+    $script:a6Proc = $null
+    $a6csv = Join-Path $T 'adv-a6.csv'
+    $g6 = Start-UtilSampleGpu 'cuda' $sSmi $a6csv { param($dl, $log) @{ state = 'D0'; reason = $null } } (New-UtilSampleDeadline 15000) { param($proc, $dl) $null } { param($psi) $script:a6Proc = FakeProc; $w = [IO.File]::Open($a6csv, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $b = [Text.Encoding]::ASCII.GetBytes("0123456789012345678`n"); $w.Write($b, 0, $b.Length); $w.Dispose(); $script:a6Proc }
+    $s6 = Stop-UtilSampleAll $g6 ([ordered]@{ proc = $null }) { } 100
+    $sum6 = Get-UtilSampleGpuSummary (ConvertFrom-UtilSampleGpuCsv '' ([TimeZoneInfo]::Utc)) $g6 $null $s6.gpu
+    $sc6 = Get-UtilSampleScalars $sum6 $null $false
+    Drop $sSmi
+    @{ a4first = @{ atStop = $a1.gpu.bytesAtStop; afterExit = $a1.gpu.bytesAfterExit }; a4second = @{ atStop = $a2.gpu.bytesAtStop; afterExit = $a2.gpu.bytesAfterExit; stopped = [bool]$a2.gpu.stopped }
+       a6 = @{ reason = $g6.reason; killed = [bool]$script:a6Proc.killed; atStop = $s6.gpu.bytesAtStop; afterExit = $s6.gpu.bytesAfterExit; scAtStop = $sc6['gpuTailBytesAtStop']; scAfterExit = $sc6['gpuTailBytesAfterExit'] } }
+}
+Case 'r3AdvTailEdges' {
+    # adversary A7: a tail-refused window publishes no cadence figures; A9: a lag of 500.0001 ms over a 500 ms limit is refused (raw, not rounded)
+    $z = [TimeZoneInfo]::Utc; $inv = [Globalization.CultureInfo]::InvariantCulture
+    $tws = [DateTime]::new(2026, 12, 12, 12, 0, 0, 0, [DateTimeKind]::Utc)
+    $run = [ordered]@{ status = 'running'; reason = $null }
+    $stop = [ordered]@{ stopped = $true; killed = $true; exitedBeforeStop = $false; exitCode = 1; why = $null; bytesAtStop = 10; bytesAfterExit = 10 }
+    $w3 = [ordered]@{ startUtc = $tws; endUtc = $tws.AddMilliseconds(3000); clockWhy = $null }
+    $a7 = Get-UtilSampleGpuSummary (ConvertFrom-UtilSampleGpuCsv ("2026/12/12 12:00:00.250, 50, 10, 1700, P2, 50`n2026/12/12 12:00:00.500, 60, 10, 1800, P2, 60`n") $z) $run $w3 $stop
+    $a7s = Get-UtilSampleScalars $a7 $null $true
+    $w9 = [ordered]@{ startUtc = $tws; endUtc = $tws.AddTicks(5000001); clockWhy = $null }
+    $a9 = Get-UtilSampleGpuSummary (ConvertFrom-UtilSampleGpuCsv ("2026/12/12 12:00:00.000, 50, 10, 1700, P2, 50`n") $z) $run $w9 $stop
+    @{ a7 = @{ status = $a7.status; gapMedian = $a7s['gpuRowGapMsMedian']; gapMax = $a7s['gpuRowGapMsMax'] }; a9 = @{ status = $a9.status } }
+}
 Case 'r3HelperBoundary' {
     # hardening: malformed helper inputs at the helper boundary
     $wn = [ordered]@{ watch = $null; budgetMs = 15000 }
     $log = [Collections.Generic.List[string]]::new()
-    $dev = @(foreach ($c in @('C:\NUL\nvidia-smi.exe', 'C:\Bench\nul.txt', 'C:\Bench\COM1.exe', 'C:\Bench\lpt9')) {
+    $dev = @(foreach ($c in @('C:\NUL\nvidia-smi.exe', 'C:\Bench\nul.txt', 'C:\Bench\COM1.exe', 'C:\Bench\lpt9', "C:\Bench\COM$([char]0xB9).txt", "C:\Bench\LPT$([char]0xB3)")) {
         $log.Clear(); $o = Open-UtilSampleNvidiaSmi -Candidates @($c) -CallLog $log
         @{ candidate = $c; reason = $o.reason; calls = @($log) }; Drop $o })
     @{ finiteEmpty = (ConvertTo-UtilSampleFinite ''); finiteFalse = (ConvertTo-UtilSampleFinite $false); finiteTrue = (ConvertTo-UtilSampleFinite $true); finiteText = (ConvertTo-UtilSampleFinite '12.5')
-       finiteInt = (ConvertTo-UtilSampleFinite 7); medianOfJunk = (Get-UtilSampleMedianMax @('', $false, 4.0)).median
+       finiteInt = (ConvertTo-UtilSampleFinite 7); finiteChar = (ConvertTo-UtilSampleFinite ([char]'A')); finiteEnum = (ConvertTo-UtilSampleFinite ([DayOfWeek]::Friday)); medianOfJunk = (Get-UtilSampleMedianMax @('', $false, 4.0)).median
        leftNoWatch = (Get-UtilSampleTimeLeftMs $wn); leftNoBudget = (Get-UtilSampleTimeLeftMs ([ordered]@{ watch = [Diagnostics.Stopwatch]::StartNew() })); devices = $dev }
 }
 $r | ConvertTo-Json -Depth 8 -Compress
@@ -2443,11 +2523,14 @@ class UtilSampleGpuClocksFlushTests(unittest.TestCase):
         self.assertEqual((got["badCount"], got["bad"]), (0, []), f"{name}: points off the deadline contract: {got}")
 
     def test_r3_tb01_sweep_resolver_every_probe_site(self) -> None:
-        self.sweep("r3SweepResolver", 5 * 28 * 4)
+        self.sweep("r3SweepResolver", 8 * 28 * 4)
         order = self.case("r3SweepResolver")["order"]
-        # S1: the no-follow walk (each component read as itself) comes before the link-following open; the held stream's identity is last
-        self.assertEqual((order[0], order[-2], order[-1]), ("drive", "open", "fileid"), order)
-        self.assertEqual(set(order[1:-2]), {"fileid"}, order)
+        # S1: the no-follow walk (each component read as itself) comes before the link-following open; adversary A1: the walk runs again after the
+        # open (k components each time), and the held stream's identity is last
+        self.assertEqual((order[0], order.count("open")), ("drive", 1), order)
+        at = order.index("open")
+        self.assertEqual(set(order[1:at]), {"fileid"}, order)
+        self.assertEqual(order[at + 1:], ["fileid"] * at, order)
 
     def test_r3_tb01_sweep_dgpu_both_cim_probes(self) -> None:
         self.sweep("r3SweepDgpu", 2 * 2 * 28 * 4)
@@ -2461,7 +2544,35 @@ class UtilSampleGpuClocksFlushTests(unittest.TestCase):
         self.sweep("r3SweepOwnedFile", 3 * 28 * 4)
 
     def test_r3_tb01_sweep_start_dstate_csv_launch_and_image(self) -> None:
-        self.sweep("r3SweepStart", 7 * 28 * 4)
+        self.sweep("r3SweepStart", 10 * 28 * 4)
+
+    def test_r3_adv_a1_a_junction_swapped_in_during_the_walk_is_refused(self) -> None:
+        got = self.case("r3AdvSwapDuringWalk")
+        self.assertEqual(got["swap"], "swapped", f"the fixture did not swap the directory mid-walk: {got}")
+        self.assertIn(got["reason"], ("nvidia-smi-reparse", "nvidia-smi-identity-mismatch"), got)
+        self.assertEqual((got["held"], got["evilFree"]), (False, True), got)
+
+    def test_r3_adv_a2_a_late_module_read_issues_nothing_after_it(self) -> None:
+        got = self.case("r3AdvImageGetterLate")
+        self.assertEqual(got["returns"], {"isNull": True, "fileIdReads": 0, "exitReads": 0}, got)
+        self.assertEqual(got["throws"], {"isNull": True, "fileIdReads": 0, "exitReads": 0}, got)
+
+    def test_r3_adv_a4_a6_stop_bytes_unknown_kept_and_refused_start_measured(self) -> None:
+        got = self.case("r3AdvStopBytes")
+        self.assertEqual(got["a4first"], {"atStop": None, "afterExit": None}, got)
+        self.assertEqual(got["a4second"], {"atStop": None, "afterExit": 20, "stopped": True}, got)
+        self.assertEqual(got["a6"], {"reason": "nvidia-smi-image-unverified", "killed": True, "atStop": 20, "afterExit": 20, "scAtStop": 20.0, "scAfterExit": 20.0}, got)
+
+    def test_r3_adv_a7_a9_tail_refusal_has_no_cadence_and_compares_the_raw_lag(self) -> None:
+        got = self.case("r3AdvTailEdges")
+        self.assertEqual(got["a7"], {"status": "unavailable(gpu-tail-not-flushed)", "gapMedian": None, "gapMax": None}, got)
+        self.assertEqual(got["a9"]["status"], "unavailable(gpu-tail-not-flushed)", got)
+
+    def test_r3_adv_a12_the_time_budget_counts_the_pre_launch_deadline(self) -> None:
+        gen = lf(self.generator)
+        self.assertIn("$utilSampleGpuPreLaunchMs = 15000", gen)
+        self.assertIn("$timeBudget['utilSampleSec'] = 60", gen)
+        self.assertIn("$timeBudget['jobTimeoutSec'] = [int]($timeBudget.jobTimeoutSec + 60)", gen)
 
     def test_r3_tb01_image_read_retry_consults_the_deadline(self) -> None:
         self.assertEqual(self.case("r3ImageReadStopsAtDeadline"), {"attempts": 7, "isNull": True, "leftMs": 900.0})
@@ -2508,6 +2619,8 @@ class UtilSampleGpuClocksFlushTests(unittest.TestCase):
         got = self.case("r3HelperBoundary")
         self.assertEqual((got["finiteEmpty"], got["finiteFalse"], got["finiteTrue"]), (None, None, None), got)
         self.assertEqual((got["finiteText"], got["finiteInt"], got["medianOfJunk"]), (12.5, 7.0, 4.0), got)
+        self.assertEqual((got["finiteChar"], got["finiteEnum"]), (None, None), "adversary A10: a char or an enum is not a number")
+        self.assertEqual(len(got["devices"]), 6, got)
         self.assertEqual(got["leftNoWatch"], -1.0, "a deadline with no stopwatch has no time left (fail closed)")
         self.assertLessEqual(got["leftNoBudget"], 0.0, got)
         for row in got["devices"]:
