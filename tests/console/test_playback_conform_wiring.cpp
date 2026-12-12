@@ -710,7 +710,7 @@ TEST(PlaybackConformWiring, AnEngineResetOrReinitForgetsTheAppliedSync)
     ASSERT_EQ(1, resets.size());
     ASSERT_EQ(1, inits.size());
     ASSERT_EQ(1, liveOccurrences(source, QStringLiteral("m_pAudioPlayback->shutdownWorkerThread(")).size());
-    const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"),
                                       QStringLiteral("m_pAudioPlayback->initAudioEngine( m_pMlvObject );"));
     ASSERT_FALSE(open.isEmpty());
     ASSERT_TRUE(open.contains(QStringLiteral("m_pAudioPlayback->resetAudioEngine();")));
@@ -774,7 +774,7 @@ TEST(PlaybackConformWiring, AdvA2ClipOpenRefreshesTheMuteTooltipOnceTheClipCount
 {
     const QString source = mainWindowSource();
     const QString open = functionBody(source,
-        QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+        QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"),
         QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
     ASSERT_FALSE(open.isEmpty());
     ASSERT_EQ(1, countOccurrences(open, QStringLiteral("m_fileLoaded = true;")));

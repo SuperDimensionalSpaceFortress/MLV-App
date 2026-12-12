@@ -1,0 +1,515 @@
+// GUI-CLIP-LOAD-IO-OFF-THREAD-1: a GUI clip load opens the clip (and reads the raw-levels key and sample frames) on a worker
+// that owns the clip object alone until it publishes. These rows drive platform/qt/ClipLoadWorker.h through its opener /
+// free / reader seams: no clip file is opened, so a stalled open is a latch the test holds.
+#include "../common/minitest.h"
+
+#include "../../platform/qt/ClipLoadWorker.h"
+#include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/RawLevelsValidator.h"
+
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QThread>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
+#include <thread>
+#include <vector>
+
+namespace
+{
+
+constexpr int kW = 128;
+constexpr int kH = 96;
+
+// A gate the opener seam blocks on until the test opens it (a stalled native read stands in for it).
+struct Latch
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool open = false;
+    void wait()
+    {
+        std::unique_lock<std::mutex> lock( m );
+        cv.wait( lock, [this]() { return open; } );
+    }
+    void release()
+    {
+        {
+            std::lock_guard<std::mutex> lock( m );
+            open = true;
+        }
+        cv.notify_all();
+    }
+};
+
+// Opens the latch when the row ends, whatever the row returned through, so no worker stays blocked behind a failure.
+struct LatchReleaser
+{
+    Latch &latch;
+    ~LatchReleaser() { latch.release(); }
+};
+
+// What the free seam saw: each object at most once, and the thread that freed it.
+struct FreeLog
+{
+    std::mutex m;
+    std::map<mlvObject_t *, int> frees;
+    std::vector<std::thread::id> threads;
+    void note( mlvObject_t *obj )
+    {
+        std::lock_guard<std::mutex> lock( m );
+        ++frees[obj];
+        threads.push_back( std::this_thread::get_id() );
+    }
+    int count( mlvObject_t *obj )
+    {
+        std::lock_guard<std::mutex> lock( m );
+        const auto it = frees.find( obj );
+        return it == frees.end() ? 0 : it->second;
+    }
+    int total()
+    {
+        std::lock_guard<std::mutex> lock( m );
+        int n = 0;
+        for( const auto &kv : frees ) n += kv.second;
+        return n;
+    }
+};
+
+// Pumps the test thread's queued events until pred() holds or ms elapse (a late wake-up post would land here).
+template <typename Pred>
+bool pumpUntil( Pred pred, int ms )
+{
+    QElapsedTimer t;
+    t.start();
+    while( !pred() && t.elapsed() < ms )
+    {
+        QCoreApplication::processEvents( QEventLoop::AllEvents, 5 );
+        QThread::msleep( 1 );
+    }
+    return pred();
+}
+
+// A seeded clip object, as test_raw_levels_validator.cpp builds it: no file, no path, so clipKey reads nothing.
+struct Clip
+{
+    mlvObject_t video{};
+    llrawprocObject_t llrawproc{};
+    Clip( int headerBlack, int headerWhite )
+    {
+        video.llrawproc = &llrawproc;
+        video.RAWI.raw_info.bits_per_pixel = 14;
+        video.RAWI.raw_info.black_level = headerBlack;
+        video.RAWI.raw_info.white_level = headerWhite;
+        video.RAWI.xRes = kW;
+        video.RAWI.yRes = kH;
+        video.original_black_level = headerBlack;
+        video.original_white_level = headerWhite;
+        video.IDNT.cameraModel = 0x80000285;
+        video.MLVI.videoClass = 1 | MLV_VIDEO_CLASS_FLAG_LJ92;
+        video.frames = 5;
+        video.rawi_block_count = 2;
+        video.rawi_first_black = 2047;
+        video.rawi_first_white = 6000;
+        video.rawi_last_black = headerBlack;
+        video.rawi_last_white = headerWhite;
+    }
+};
+
+// The field scene of test_raw_levels_validator.cpp (black 2048, a clipping patch at 6000 on frames 0, 2, 4).
+std::vector<uint16_t> makeFrame( uint32_t frame )
+{
+    std::mt19937 rng( 1234u + frame * 7919u );
+    std::normal_distribution<double> noise( 0.0, 6.0 );
+    std::uniform_real_distribution<double> unit( 0.0, 1.0 );
+    const bool clipHere = frame == 0 || frame == 2 || frame == 4;
+    std::vector<uint16_t> px( static_cast<size_t>( kW ) * kH );
+    for( size_t i = 0; i < px.size(); ++i )
+    {
+        double v;
+        const double u = unit( rng );
+        if( clipHere && u < 0.05 ) v = 6000 + static_cast<int>( rng() % 5 ) - 2;
+        else if( u < 0.3 ) v = 2048 + unit( rng ) * 20.0 + noise( rng );
+        else v = 2048 + unit( rng ) * 2500.0 + noise( rng );
+        px[i] = static_cast<uint16_t>( std::max( 0.0, std::min<double>( 16383, std::lround( v ) ) ) );
+    }
+    return px;
+}
+
+struct CountingReader
+{
+    std::atomic<int> calls{ 0 };
+    std::vector<uint32_t> frames;
+    std::mutex m;
+    rawlevels::FrameReader reader()
+    {
+        return [this]( uint32_t frame, uint16_t *buf ) -> bool
+        {
+            ++calls;
+            {
+                std::lock_guard<std::mutex> lock( m );
+                frames.push_back( frame );
+            }
+            const std::vector<uint16_t> px = makeFrame( frame );
+            std::copy( px.begin(), px.end(), buf );
+            return true;
+        };
+    }
+};
+
+// The path is an opaque job id here: the opener seam never opens a file.
+clipload::Job job( unsigned long long generation, const QString &path = QStringLiteral( "seam:A" ) )
+{
+    clipload::Job j;
+    j.generation = generation;
+    j.path = path;
+    j.openMode = 0;
+    return j;
+}
+
+ReceiptSettings queuedReceipt()
+{
+    ReceiptSettings r;
+    r.setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );   // an Auto-fix queued: the open measures
+    return r;
+}
+
+struct ResolvedFields
+{
+    int rawBlack, rawWhite, source, headerBlack, headerWhite, measuredBlack, measuredWhite, validatorVersion;
+    int baselineBlack, baselineWhite;
+    QString verdict, clipKey;
+};
+
+ResolvedFields fieldsOf( ReceiptSettings &r )   // ReceiptSettings' getters are not const
+{
+    ResolvedFields f;
+    f.rawBlack = r.rawBlack();
+    f.rawWhite = r.rawWhite();
+    f.source = r.rawLevelsSource();
+    f.headerBlack = r.rawLevelsHeaderBlack();
+    f.headerWhite = r.rawLevelsHeaderWhite();
+    f.measuredBlack = r.rawLevelsMeasuredBlack();
+    f.measuredWhite = r.rawLevelsMeasuredWhite();
+    f.validatorVersion = r.rawLevelsValidatorVersion();
+    f.baselineBlack = r.lookAssistBaselineRawBlack();
+    f.baselineWhite = r.lookAssistBaselineRawWhite();
+    f.verdict = r.rawLevelsVerdict();
+    f.clipKey = r.rawLevelsClipKey();
+    return f;
+}
+
+bool sameFields( const ResolvedFields &a, const ResolvedFields &b )
+{
+    return a.rawBlack == b.rawBlack && a.rawWhite == b.rawWhite && a.source == b.source && a.headerBlack == b.headerBlack
+        && a.headerWhite == b.headerWhite && a.measuredBlack == b.measuredBlack && a.measuredWhite == b.measuredWhite
+        && a.validatorVersion == b.validatorVersion && a.baselineBlack == b.baselineBlack
+        && a.baselineWhite == b.baselineWhite && a.verdict == b.verdict && a.clipKey == b.clipKey;
+}
+
+} // namespace
+
+TEST(ClipLoadWorker, W1_StalledOpenReturnsWithinDeadline)
+{
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    FreeLog freed;
+    Clip clip( 2048, 16200 );
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { latch.wait(); return &clip.video; },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    QElapsedTimer t;
+    t.start();
+    const clipload::Result res = loader.load( job( 1 ), 200 );
+    const qint64 ms = t.elapsed();
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( ms >= 150 && ms < 200 + 500 );
+    ASSERT_TRUE( res.object == nullptr );          // no object pointer reaches the waiter
+    ASSERT_TRUE( res.prefetch == nullptr );
+    ASSERT_EQ( 1, loader.abandonedRunning() );
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) );
+    ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+}
+
+TEST(ClipLoadWorker, W2_LateResultOfAbandonedJobIsFreedOnceOnWorker)
+{
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    FreeLog freed;
+    Clip clip( 2048, 16200 );
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { latch.wait(); return &clip.video; },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    const int wakeupsBefore = clipload::ClipLoader::deliveredWakeups();
+    const clipload::Result res = loader.load( job( 1 ), 100 );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() >= 1; }, 5000 ) );
+    pumpUntil( []() { return false; }, 100 );       // any late post would be delivered by now
+    ASSERT_EQ( 1, freed.count( &clip.video ) );
+    ASSERT_EQ( 1, freed.total() );
+    ASSERT_TRUE( freed.threads.at( 0 ) != std::this_thread::get_id() );
+    ASSERT_EQ( wakeupsBefore, clipload::ClipLoader::deliveredWakeups() );   // no callback for an abandoned job
+}
+
+TEST(ClipLoadWorker, W3_StaleGenerationResultIsDropped)
+{
+    Latch slowA;
+    LatchReleaser releaseAtEnd{ slowA };
+    FreeLog freed;
+    Clip clipA( 2048, 16200 );
+    Clip clipB( 2048, 16200 );
+    clipload::ClipLoader loader(
+        [&]( const QString &path, int, int *, char * ) -> mlvObject_t *
+        {
+            if( path == QStringLiteral( "seam:A" ) ) { slowA.wait(); return &clipA.video; }
+            return &clipB.video;
+        },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    clipload::Job a = job( 1 );
+    clipload::Job b = job( 2 );
+    b.path = QStringLiteral( "seam:B" );
+    unsigned long long current = 1;
+    const clipload::Result ra = loader.load( a, 100, [&]() { return current == a.generation; } );
+    ASSERT_TRUE( ra.outcome == clipload::Outcome::Stalled );
+    current = 2;
+    const clipload::Result rb = loader.load( b, 2000, [&]() { return current == b.generation; } );
+    ASSERT_TRUE( rb.outcome == clipload::Outcome::Adopted );
+    ASSERT_TRUE( rb.object == &clipB.video );
+    slowA.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.count( &clipA.video ) >= 1; }, 5000 ) );
+    pumpUntil( []() { return false; }, 50 );
+    ASSERT_EQ( 1, freed.count( &clipA.video ) );
+    ASSERT_EQ( 0, freed.count( &clipB.video ) );     // the adopted object belongs to the caller now
+
+    // A result that publishes in time but whose generation went stale during the wait is freed once, never adopted.
+    Clip clipC( 2048, 16200 );
+    clipload::ClipLoader stale(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { return &clipC.video; },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    const clipload::Result rc = stale.load( job( 3 ), 2000, []() { return false; } );
+    ASSERT_TRUE( rc.outcome == clipload::Outcome::Superseded );
+    ASSERT_TRUE( rc.object == nullptr );
+    ASSERT_EQ( 1, freed.count( &clipC.video ) );
+}
+
+TEST(ClipLoadWorker, W4_PublishAtDeadlineIsAdoptedXorFreed)
+{
+    constexpr int kIterations = 200;
+    constexpr int kDeadlineMs = 20;
+    std::vector<Clip *> clips;
+    for( int i = 0; i < kIterations; ++i ) clips.push_back( new Clip( 2048, 16200 ) );
+    FreeLog freed;
+    std::atomic<int> opened{ 0 };
+    std::set<mlvObject_t *> adopted;
+    int index = 0;
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            const int i = opened.fetch_add( 1 );
+            // the open ends from 4 ms before to 4 ms after the waiter's deadline
+            std::this_thread::sleep_for( std::chrono::milliseconds( kDeadlineMs - 4 + ( i % 9 ) ) );
+            return &clips[static_cast<size_t>( i )]->video;
+        },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    loader.setMaxAbandonedRunning( kIterations );
+    for( index = 0; index < kIterations; ++index )
+    {
+        // one id per iteration: an id whose abandoned open still runs is refused (W10)
+        const clipload::Result res = loader.load( job( static_cast<unsigned long long>( index ),
+                                                       QStringLiteral( "seam:W4-%1" ).arg( index ) ), kDeadlineMs );
+        if( res.outcome == clipload::Outcome::Adopted ) adopted.insert( res.object );
+        else ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled && res.object == nullptr );
+    }
+    ASSERT_EQ( kIterations, opened.load() );
+    ASSERT_TRUE( pumpUntil( [&]() { return static_cast<int>( adopted.size() ) + freed.total() == kIterations; }, 10000 ) );
+    pumpUntil( []() { return false; }, 50 );
+    for( Clip *c : clips )
+    {
+        const bool wasAdopted = adopted.count( &c->video ) == 1;
+        const int frees = freed.count( &c->video );
+        ASSERT_TRUE( wasAdopted ? frees == 0 : frees == 1 );   // adopted xor freed, never both, never neither
+    }
+    ASSERT_EQ( 0, loader.abandonedRunning() );
+    for( Clip *c : clips ) delete c;
+}
+
+TEST(ClipLoadWorker, W5_ReplayResolveEqualsSyncAndReadsNothingLive)
+{
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+
+    // today: the synchronous resolve on the GUI thread
+    Clip syncClip( 2174, 16200 );
+    CountingReader syncReader;
+    ReceiptSettings viaSync = queuedReceipt();
+    const rawlevels::Resolution sync =
+        rawlevels::resolveReceiptRawLevels( &viaSync, &syncClip.video, policy, syncReader.reader() );
+    ASSERT_TRUE( sync.measured );
+
+    // the worker opens the clip and prefetches against its private object
+    Clip clip( 2174, 16200 );
+    CountingReader workerReader;
+    FreeLog freed;
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { return &clip.video; },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); },
+        [&]( mlvObject_t * ) { return workerReader.reader(); } );
+    clipload::Job j = job( 1 );
+    j.hasReceipt = true;
+    j.receipt = queuedReceipt();
+    j.policy = policy;
+    const clipload::Result res = loader.load( j, 5000 );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Adopted );
+    ASSERT_TRUE( res.prefetch != nullptr );
+    ASSERT_TRUE( workerReader.calls.load() > 0 );
+
+    // the GUI resolves the real receipt from the replayed frames and keys: no live read, no clipKey
+    CountingReader liveReader;
+    ReceiptSettings viaReplay = queuedReceipt();
+    clipload::Replay replay( res.prefetch, liveReader.reader(), [&]() { return rawlevels::clipKey( &clip.video ); } );
+    rawlevels::resetClipKeyCountForTesting();
+    const rawlevels::Resolution gui = rawlevels::resolveReceiptRawLevels( &viaReplay, &clip.video, policy, replay.reader(),
+                                                                          rawlevels::Clock(), replay.keyProvider() );
+    ASSERT_EQ( 0, liveReader.calls.load() );
+    ASSERT_EQ( 0, rawlevels::clipKeyCountForTesting() );
+    ASSERT_FALSE( replay.missed() );
+    ASSERT_TRUE( gui.measured == sync.measured );
+    ASSERT_TRUE( gui.verdictText == sync.verdictText );
+    ASSERT_TRUE( sameFields( fieldsOf( viaSync ), fieldsOf( viaReplay ) ) );
+    ASSERT_EQ( rawlevels::kValidatorVersion, viaReplay.rawLevelsValidatorVersion() );
+    ASSERT_EQ( 0, freed.total() );
+}
+
+TEST(ClipLoadWorker, W6_ReplayMissFallsThroughToLiveReader)
+{
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    Clip syncClip( 2174, 16200 );
+    CountingReader syncReader;
+    ReceiptSettings viaSync = queuedReceipt();
+    rawlevels::resolveReceiptRawLevels( &viaSync, &syncClip.video, policy, syncReader.reader() );
+
+    // the receipt the worker saw needed no measurement (validation off), so it prefetched no frame
+    Clip clip( 2174, 16200 );
+    CountingReader workerReader;
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { return &clip.video; },
+        []( mlvObject_t * ) {},
+        [&]( mlvObject_t * ) { return workerReader.reader(); } );
+    clipload::Job j = job( 1 );
+    j.hasReceipt = true;
+    j.receipt = ReceiptSettings();
+    j.policy = rawlevels::importPolicy( false );
+    const clipload::Result res = loader.load( j, 5000 );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Adopted );
+    ASSERT_EQ( 0, workerReader.calls.load() );
+
+    // the receipt changed before the GUI resolved it: an Auto-fix is queued now
+    CountingReader liveReader;
+    ReceiptSettings viaReplay = queuedReceipt();
+    clipload::Replay replay( res.prefetch, liveReader.reader(), [&]() { return rawlevels::clipKey( &clip.video ); } );
+    rawlevels::resetClipKeyCountForTesting();
+    rawlevels::resolveReceiptRawLevels( &viaReplay, &clip.video, policy, replay.reader(), rawlevels::Clock(),
+                                        replay.keyProvider() );
+    ASSERT_TRUE( replay.missed() );
+    ASSERT_TRUE( liveReader.frames == syncReader.frames );   // the live reads are exactly the sampled frames
+    ASSERT_TRUE( rawlevels::clipKeyCountForTesting() >= 1 ); // keyAfter is computed live after a miss
+    ASSERT_TRUE( sameFields( fieldsOf( viaSync ), fieldsOf( viaReplay ) ) );
+}
+
+TEST(ClipLoadWorker, W7_ReentrantLoadIsRefusedAsInFlight)
+{
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    Clip clip( 2048, 16200 );
+    std::atomic<int> opens{ 0 };
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; latch.wait(); return &clip.video; },
+        []( mlvObject_t * ) {} );
+    clipload::Result nested;
+    bool nestedRan = false;
+    // a timer that fires inside the wait (as a FileOpen or a playback tick would) asks for another load
+    QTimer::singleShot( 20, [&]() { nested = loader.load( job( 2 ), 1000 ); nestedRan = true; latch.release(); } );
+    const clipload::Result outer = loader.load( job( 1 ), 3000 );
+    ASSERT_TRUE( nestedRan );
+    ASSERT_TRUE( nested.outcome == clipload::Outcome::InFlight );
+    ASSERT_TRUE( outer.outcome == clipload::Outcome::Adopted );
+    ASSERT_EQ( 1, opens.load() );
+}
+
+TEST(ClipLoadWorker, W8_PastTheAbandonedCapANewLoadIsStalledWithoutStarting)
+{
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    Clip clip( 2048, 16200 );
+    std::atomic<int> opens{ 0 };
+    FreeLog freed;
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; latch.wait(); return &clip.video; },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    for( int i = 0; i < clipload::kMaxAbandonedRunning; ++i )
+        ASSERT_TRUE( loader.load( job( static_cast<unsigned long long>( i ), QStringLiteral( "seam:W8-%1" ).arg( i ) ), 30 ).outcome
+                     == clipload::Outcome::Stalled );
+    ASSERT_EQ( clipload::kMaxAbandonedRunning, opens.load() );
+    QElapsedTimer t;
+    t.start();
+    ASSERT_TRUE( loader.load( job( 99, QStringLiteral( "seam:W8-new" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( t.elapsed() < 1000 );
+    ASSERT_EQ( clipload::kMaxAbandonedRunning, opens.load() );   // no fifth worker started
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+    ASSERT_EQ( clipload::kMaxAbandonedRunning, freed.total() );
+}
+
+// An abandoned open of a file may still be inside the loader (in MAPP mode it writes the clip's index): a new load of the
+// SAME path is refused as stalled without starting a second opener, until the abandoned worker has finished and freed its
+// object. Another path opens meanwhile. (Paths compare case-insensitively on Windows.)
+TEST(ClipLoadWorker, W10_SameFileIsRefusedWhileItsAbandonedOpenRuns)
+{
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    Clip stuck( 2048, 16200 );
+    Clip other( 2048, 16200 );
+    std::atomic<int> opensOfA{ 0 };
+    FreeLog freed;
+    clipload::ClipLoader loader(
+        [&]( const QString &path, int, int *, char * ) -> mlvObject_t *
+        {
+            if( path == QStringLiteral( "seam:B" ) ) return &other.video;
+            if( opensOfA.fetch_add( 1 ) == 0 ) latch.wait();
+            return &stuck.video;
+        },
+        [&]( mlvObject_t *obj ) { freed.note( obj ); } );
+    ASSERT_TRUE( loader.load( job( 1 ), 50 ).outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( loader.load( job( 3 ), 5000 ).outcome == clipload::Outcome::Stalled );
+#ifdef Q_OS_WIN
+    ASSERT_TRUE( loader.load( job( 2, QStringLiteral( "SEAM:a" ) ), 5000 ).outcome == clipload::Outcome::Stalled );
+#endif
+    ASSERT_EQ( 1, opensOfA.load() );   // no second opener of the stuck path
+    const clipload::Result b = loader.load( job( 4, QStringLiteral( "seam:B" ) ), 5000 );
+    ASSERT_TRUE( b.outcome == clipload::Outcome::Adopted && b.object == &other.video );
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+    ASSERT_EQ( 1, freed.count( &stuck.video ) );
+    const clipload::Result again = loader.load( job( 5 ), 5000 );
+    ASSERT_TRUE( again.outcome == clipload::Outcome::Adopted && again.object == &stuck.video );
+}
+
+TEST(ClipLoadWorker, W9_DeadlineEnvOverride)
+{
+    qunsetenv( "MLVAPP_CLIP_LOAD_DEADLINE_MS" );
+    ASSERT_EQ( clipload::kClipLoadStallDeadlineMs, clipload::clipLoadDeadlineMs() );
+    qputenv( "MLVAPP_CLIP_LOAD_DEADLINE_MS", "1234" );
+    ASSERT_EQ( 1234, clipload::clipLoadDeadlineMs() );
+    qputenv( "MLVAPP_CLIP_LOAD_DEADLINE_MS", "junk" );
+    ASSERT_EQ( clipload::kClipLoadStallDeadlineMs, clipload::clipLoadDeadlineMs() );
+    qputenv( "MLVAPP_CLIP_LOAD_DEADLINE_MS", "0" );
+    ASSERT_EQ( clipload::kClipLoadStallDeadlineMs, clipload::clipLoadDeadlineMs() );
+    qunsetenv( "MLVAPP_CLIP_LOAD_DEADLINE_MS" );
+}

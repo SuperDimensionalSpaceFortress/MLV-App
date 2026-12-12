@@ -104,6 +104,10 @@ class MainWindow;
 namespace visual_capture_source_difference {
 class SourceWriteGuard;
 }
+namespace clipload {
+class ClipLoader;
+struct Prefetch;
+}
 
 class QAction;
 class BatchManager;
@@ -1096,6 +1100,14 @@ private:
     // r4 (adversary A4): bumped by every successful clip open; a deferred reopen scheduled under an older value
     // is a no-op, and so is one that fires while an export holds a clip (GUI block to final reopen).
     unsigned long long m_clipOpenGeneration = 0;
+    // GUI-CLIP-LOAD-IO-OFF-THREAD-1: the clip open runs on a worker that owns the new object alone until it publishes;
+    // m_clipLoadGeneration is bumped by every load started. The raw-levels recording of the last adopted load is one-shot
+    // and tagged with the object it was read from and the clip-open generation that installed it.
+    std::unique_ptr<clipload::ClipLoader> m_clipLoader;
+    unsigned long long m_clipLoadGeneration = 0;
+    std::shared_ptr<const clipload::Prefetch> m_clipLoadPrefetch;
+    const void *m_clipLoadPrefetchObject = nullptr;
+    unsigned long long m_clipLoadPrefetchGeneration = 0;
     // RAW-LEVELS-AUTO-DETECT-1 r2 (adversary f89f0590 A10): bumped by every explicit RAW-level decision (Revert, Auto-fix,
     // double-click, numeric entry, setSliders); a slider mark queued under an older value is dropped.
     unsigned long long m_rawLevelsDecisionSerial = 0;
@@ -2520,7 +2532,10 @@ private:
     QString playbackProcessingLabel( void ) const;
     bool importNewMlv(QString fileName);
     int openMlvForPreview(QString fileName);
-    int openMlv(QString fileName);
+    int openMlv(QString fileName, const ReceiptSettings *receiptHint = nullptr);
+    int loadClipOffGuiThread( const QString &fileName, int mlvOpenMode, const ReceiptSettings *receiptHint,
+                              const char *reason, mlvObject_t **newObject, int *mlvErr, char *mlvErrMsg,
+                              std::shared_ptr<const clipload::Prefetch> *prefetch );
     void playbackHandling( int timeDiff );
     void initGui( void );
     void showPerformanceProfilingDialog( void );

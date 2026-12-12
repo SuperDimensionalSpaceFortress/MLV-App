@@ -540,7 +540,7 @@ TEST(VisualCaptureSourceDifferenceWiring, EveryClipOpenStampsItsFilesBeforeAnyFr
         "    recordClipOpenSourceStamp();\n");
     ASSERT_EQ(2, source.count(assign));
     ASSERT_EQ(2, source.count(QStringLiteral("m_pMlvObject = new_MlvObject;")));
-    const int openMlvAt = source.indexOf(QStringLiteral("int MainWindow::openMlv( QString fileName )"));
+    const int openMlvAt = source.indexOf(QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"));
     ASSERT_TRUE(openMlvAt >= 0);
     const int stampAt = source.indexOf(assign, openMlvAt);
     const int processingAt = source.indexOf(QStringLiteral("setMlvProcessing( m_pMlvObject, m_pProcessingObject );"), openMlvAt);
