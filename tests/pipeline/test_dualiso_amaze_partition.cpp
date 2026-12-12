@@ -539,34 +539,68 @@ TEST(DualIsoPipeline, CpuScale1AmazeAndWbProductionParityAndFailure)
     };
 
     // 1. Alternating dimensions + constrained OpenMP team byte-exact parity in debayerAmaze
-    const int dims[][2] = { {128, 96}, {192, 128}, {128, 96} };
+    const int prev_max_levels = omp_get_max_active_levels();
+    omp_set_max_active_levels(1);
+    const int dims[][2] = { {128, 160}, {192, 192}, {128, 160} };
     for (const auto & d : dims)
     {
         const int w = d[0], h = d[1];
         std::vector<float> bayer4 = makeBayer(w, h);
-        std::vector<float> bayer2of4 = bayer4;
+        std::vector<float> bayer_constrained = bayer4;
         std::vector<uint16_t> out4(static_cast<size_t>(w) * h * 3, 0);
-        std::vector<uint16_t> out2of4(static_cast<size_t>(w) * h * 3, 0);
+        std::vector<uint16_t> out_constrained(static_cast<size_t>(w) * h * 3, 0);
 
         {
             AmazePartitionOmpScope s4(4);
+            int probe_team = 0;
+            #pragma omp parallel num_threads(4)
+            {
+                if (omp_get_thread_num() == 0) probe_team = omp_get_num_threads();
+            }
+            ASSERT_EQ(4, probe_team);
             ASSERT_EQ(1, debayerAmaze(out4.data(), bayer4.data(), w, h, 4, 800));
         }
         {
-            AmazePartitionOmpScope s2(2);
-            ASSERT_EQ(1, debayerAmaze(out2of4.data(), bayer2of4.data(), w, h, 4, 800));
+            // Outer active (>1 thread) parallel region with max_active_levels=1 constrains
+            // inner `#pragma omp parallel for num_threads(4)` to 1 worker while keeping 4 stripes.
+            int inner_team = 0;
+            int ok_constrained = 0;
+            #pragma omp parallel num_threads(2)
+            {
+                if (omp_get_thread_num() == 0)
+                {
+                    #pragma omp parallel num_threads(4)
+                    {
+                        if (omp_get_thread_num() == 0) inner_team = omp_get_num_threads();
+                    }
+                    ok_constrained = debayerAmaze(out_constrained.data(), bayer_constrained.data(), w, h, 4, 800);
+                }
+            }
+            ASSERT_EQ(1, inner_team);
+            ASSERT_EQ(1, ok_constrained);
         }
-        ASSERT_EQ(0u, amaze_partition_count_differing(out4, out2of4));
-    }
+        ASSERT_EQ(0u, amaze_partition_count_differing(out4, out_constrained));
 
-    // 2. OpenMP worker failure path in debayerAmaze leaves output untouched and recovers
+        // G7: OpenMP vs pthread golden check (aux hook 99 routes to pthread without failing any alloc)
+        std::vector<float> bayer_pthread = bayer4;
+        std::vector<uint16_t> out_pthread(static_cast<size_t>(w) * h * 3, 0);
+        debayerAmazeSetAuxAllocationFailureForTesting(99);
+        const int ok_pthread = debayerAmaze(out_pthread.data(), bayer_pthread.data(), w, h, 4, 800);
+        debayerAmazeSetAuxAllocationFailureForTesting(-1);
+        ASSERT_EQ(1, ok_pthread);
+        ASSERT_EQ(0u, amaze_partition_count_differing(out4, out_pthread));
+    }
+    omp_set_max_active_levels(prev_max_levels);
+
+    // 2. G8: Single OpenMP worker failure (enabled=3 fails only 2nd worker) in BOTH debayerAmaze
+    //    and dualiso amaze_plane_stage leaves output untouched and recovers.
     {
-        const int w = 128, h = 96;
+        const int w = 128, h = 160;
         std::vector<float> bayer = makeBayer(w, h);
         std::vector<uint16_t> sentinel(static_cast<size_t>(w) * h * 3, 0xA55Au);
         std::vector<uint16_t> out = sentinel;
         AmazePartitionOmpScope s4(4);
-        amazeDemosaicSetAllocationFailureForTesting(1);
+        amazeDemosaicSetAllocationFailureForTesting(3);
         const int ok = debayerAmaze(out.data(), bayer.data(), w, h, 4, 800);
         amazeDemosaicSetAllocationFailureForTesting(0);
         ASSERT_EQ(0, ok);
@@ -574,6 +608,19 @@ TEST(DualIsoPipeline, CpuScale1AmazeAndWbProductionParityAndFailure)
 
         std::vector<uint16_t> recovered(static_cast<size_t>(w) * h * 3, 0);
         ASSERT_EQ(1, debayerAmaze(recovered.data(), bayer.data(), w, h, 4, 800));
+    }
+    {
+        struct raw_info raw = amaze_partition_synthetic_raw_info(256, 256);
+        const std::vector<uint16_t> source = amaze_partition_synthetic_frame(raw);
+        std::vector<uint16_t> out;
+        std::vector<uint16_t> recovered;
+
+        AmazePartitionOmpScope s4(4);
+        amazeDemosaicSetAllocationFailureForTesting(3);
+        const bool ok = amaze_partition_run(raw, source, 4, 800, &out);
+        amazeDemosaicSetAllocationFailureForTesting(0);
+        ASSERT_FALSE(ok);
+        ASSERT_TRUE(amaze_partition_run(raw, source, 4, 800, &recovered));
     }
 
     // 3. wb_convert + wb_undo OpenMP team parity

@@ -118,6 +118,7 @@
 
 
     static int g_amaze_force_allocation_failure_for_testing = 0;
+    static int g_amaze_allocation_failure_call_index = 0;
 
     static pthread_once_t g_amaze_tile_buf_key_once = PTHREAD_ONCE_INIT;
     static pthread_key_t g_amaze_tile_buf_key;
@@ -131,7 +132,8 @@
 
     void amazeDemosaicSetAllocationFailureForTesting(int enabled)
     {
-        g_amaze_force_allocation_failure_for_testing = enabled ? 1 : 0;
+        g_amaze_force_allocation_failure_for_testing = enabled > 0 ? enabled : 0;
+        __atomic_store_n(&g_amaze_allocation_failure_call_index, 0, __ATOMIC_SEQ_CST);
     }
 
     int demosaic(amazeinfo_t * inputdata) /* All arguments in 1 struct for posix */
@@ -270,8 +272,15 @@
         const size_t amaze_buf_size =
             22*sizeof(float)*TS*TS + sizeof(char)*TS*TSH + 23*CLF*64 + 63;
         int buffer_owned_locally = 0;
-        if (g_amaze_force_allocation_failure_for_testing)
+        if (g_amaze_force_allocation_failure_for_testing == 1)
             return 0;
+        if (g_amaze_force_allocation_failure_for_testing > 1)
+        {
+            const int call_idx =
+                __atomic_fetch_add(&g_amaze_allocation_failure_call_index, 1, __ATOMIC_SEQ_CST) + 1;
+            if (call_idx == g_amaze_force_allocation_failure_for_testing - 1)
+                return 0;
+        }
         pthread_once(&g_amaze_tile_buf_key_once, amaze_tile_buf_key_init);
         if (g_amaze_tile_buf_key_ready)
         {
