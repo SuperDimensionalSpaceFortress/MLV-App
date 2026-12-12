@@ -2687,6 +2687,35 @@ function Get-DvDueWakeDeliveryEvidence {
     [ordered]@{ requested = $requested; observed = $observed; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
+function Get-DvDefaultPlaybackTeamPartition {
+    <#
+    .SYNOPSIS
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: the product's no-knob playback OpenMP split (Wave F4a, 286059d82), an exact port of
+    src/batch/WorkerThreadCount.h mlvappDefaultPlaybackTeamPartition with C++ integer division. Returns @{ recon; prep } for the run's logical CPU count and
+    its playback cap (the start line's worker_threads). tests/console/test_worker_thread_count.cpp's auto partition table pins both sides
+    (TeamPartitionEvidenceTests R4 parses it). Pure.
+    #>
+    param([Parameter(Mandatory)][long]$LogicalCpus, [Parameter(Mandatory)][long]$PlaybackCap)
+    # C++ integer division of non-negative operands, never PowerShell's rounding [long] cast of a fraction
+    $div = { param([long]$a, [long]$b) [long][math]::Floor([decimal]$a / [decimal]$b) }
+    $bound = { param([long]$lo, [long]$v, [long]$hi) [long][math]::Max($lo, [math]::Min($v, $hi)) }
+    $cap = [long][math]::Max(1L, $PlaybackCap)
+    $cpus = $(if ($LogicalCpus -gt 0) { $LogicalCpus } else { $cap })
+    $recon = $cap
+    $prep = $cap
+    if ($cpus -ge 4) {
+        $reserve = $(if ($cpus -ge 8) { 2L } else { 1L })
+        $budget = [long][math]::Max(2L, $cpus - $reserve)
+        $recon = & $bound 1 (& $div ($budget * 2 + 1) 3) $cap
+        $prep = & $bound 1 ($budget - $recon) $cap
+    }
+    elseif ($cpus -ge 2) {
+        $recon = & $bound 1 ($cpus - 1) $cap
+        $prep = & $bound 1 ($cpus - $recon) $cap
+    }
+    @{ recon = [long]$recon; prep = [long]$prep }
+}
+
 function Get-DvTeamPartitionEvidence {
     <#
     .SYNOPSIS
@@ -2698,8 +2727,10 @@ function Get-DvTeamPartitionEvidence {
     is no such record (a binary before this card emits none), the record is unreadable, not unique or internally inconsistent, or it reports anything but
     partition=r+p, recon_omp=r, prep_omp=p and override=0; or when the spec names only one of the two. A leg that does not ask blocks only when the app reports
     a partition (the control arm inherited a variable: TEAM_PARTITION_INHERITED) or a record is present but unreadable; with no record (a control binary
-    before this card, which reads neither variable), or a clean partition=off, it is unchanged. observed is the record's partition text ('off' or 'r+p') or
-    $null. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it from the hashed run log.
+    before this card, which reads neither variable), or a clean partition=off, it is unchanged. A clean partition=off is recon_omp=0 prep_omp=0 and either
+    equal counts, or the product's default split (Wave F4a, Get-DvDefaultPlaybackTeamPartition) for logical_cpus and the start line's worker_threads
+    (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1); a leg that asks for r+p and gets partition=off still blocks (ROUTE_NOT_ENGAGED). observed is the record's
+    partition text ('off' or 'r+p') or $null. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it from the hashed run log.
     #>
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
     $ga = Get-DvProp $Spec 'generatorArgs'
@@ -2731,8 +2762,18 @@ function Get-DvTeamPartitionEvidence {
             $n = '(?:0|[1-9][0-9]{0,8})'
             $p = '(?:[1-9][0-9]{0,8})'
             $fields = "partition=(?<part>off|(?<pr>$n)\+(?<pp>$n)) recon_omp=(?<r>$n) recon_cpu_cores=(?<rc>$p) prep_omp=(?<q>$n) prep_pointwise=(?<qp>$p)" +
-                " prefetch_decoders=$n logical_cpus=$p thread_limit=(?<tl>[1-9][0-9]{0,9}) max_active_levels=(?<ml>(?:0|[1-9][0-9]{0,9})) dynamic=(?<dy>[01]) override=(?<o>[01])"
+                " prefetch_decoders=$n logical_cpus=(?<lc>$p) thread_limit=(?<tl>[1-9][0-9]{0,9}) max_active_levels=(?<ml>(?:0|[1-9][0-9]{0,9})) dynamic=(?<dy>[01]) override=(?<o>[01])"
             $whole = Get-DvCanonicalRecordPattern -Marker 'playback_smoke.omp_teams' -Session ([regex]::Escape([string]$session)) -Fields $fields
+            # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: the playback cap of the Wave F4a default split is the MEASURED session's start-line worker_threads
+            # (mlvappEffectivePlaybackWorkerThreadCount), readable only when the line is there, carries the key once, and its value is a canonical whole
+            # number >= 1; otherwise $null, and only the equal-counts off shape is available (fail closed).
+            $playbackCap = $null
+            $startRead = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'start'
+            if ($startRead.found -and @($startRead.duplicates) -notcontains 'worker_threads' -and $startRead.fields.ContainsKey('worker_threads')) {
+                $rawCap = [string]$startRead.fields['worker_threads']
+                $capValue = ConvertTo-DvInt64 $rawCap
+                if ($rawCap -cmatch '\A[1-9][0-9]{0,8}\z' -and $null -ne $capValue -and $capValue -ge 1) { $playbackCap = [long]$capValue }
+            }
             foreach ($l in (Get-DvLogRecordBodies -LogText $LogText)) {
                 if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields)) { continue }
                 $mentions++
@@ -2742,12 +2783,17 @@ function Get-DvTeamPartitionEvidence {
                     $rec = [ordered]@{ part = $m.Groups['part'].Value; reconReq = $m.Groups['pr'].Value; prepReq = $m.Groups['pp'].Value
                                        recon = [long]$m.Groups['r'].Value; prep = [long]$m.Groups['q'].Value; cores = [long]$m.Groups['rc'].Value
                                        pointwise = [long]$m.Groups['qp'].Value; limit = [decimal]$m.Groups['tl'].Value; levels = [decimal]$m.Groups['ml'].Value
-                                       dynamic = [int]$m.Groups['dy'].Value; override = [int]$m.Groups['o'].Value }
-                    # adversary A2 on 84d66a4b: the record is read whole. off = no team effective (0 / 0) and both counts the one playback count; r+p = each
-                    # effective team at most its request and each named side's count exactly its request. Pass 2 on 95d5498e (A1, A3): each effective team
-                    # is also at most thread_limit, and at most 1 when max_active_levels=0 (OpenMP then runs every region on one thread).
+                                       dynamic = [int]$m.Groups['dy'].Value; override = [int]$m.Groups['o'].Value; logical = [long]$m.Groups['lc'].Value }
+                    # adversary A2 on 84d66a4b: the record is read whole. off = no team effective (0 / 0) and both counts the one playback count, or
+                    # (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1) the product's default split (Wave F4a) for logical_cpus and the start line's worker_threads;
+                    # r+p = each effective team at most its request and each named side's count exactly its request. Pass 2 on 95d5498e (A1, A3): each
+                    # effective team is also at most thread_limit, and at most 1 when max_active_levels=0 (OpenMP then runs every region on one thread).
                     $cap = $(if ($rec.levels -eq 0) { [decimal]1 } else { $rec.limit })
-                    $consistent = $(if ($rec.part -ceq 'off') { $rec.recon -eq 0 -and $rec.prep -eq 0 -and $rec.cores -eq $rec.pointwise }
+                    $defaultSplit = $(if ($null -ne $playbackCap) { Get-DvDefaultPlaybackTeamPartition -LogicalCpus $rec.logical -PlaybackCap $playbackCap } else { $null })
+                    $consistent = $(if ($rec.part -ceq 'off') {
+                                        $rec.recon -eq 0 -and $rec.prep -eq 0 -and ($rec.cores -eq $rec.pointwise -or
+                                            ($null -ne $defaultSplit -and $rec.cores -eq $defaultSplit.recon -and $rec.pointwise -eq $defaultSplit.prep))
+                                    }
                                     else {
                                         $rr = [long]$rec.reconReq; $pq = [long]$rec.prepReq
                                         ($rr -gt 0 -or $pq -gt 0) -and $rec.recon -le $rr -and $rec.prep -le $pq -and ($rr -eq 0 -or $rec.cores -eq $rr) -and ($pq -eq 0 -or $rec.pointwise -eq $pq) -and
@@ -2760,7 +2806,7 @@ function Get-DvTeamPartitionEvidence {
     if ($records -ne 1 -or $mentions -ne 1 -or -not $consistent) { $rec = $null }
     # observed is the EFFECTIVE split ("off", or "<recon_omp>+<prep_omp>"), never the request text (adversary A1 on 84d66a4b)
     if ($null -ne $rec) { $observed = $(if ($rec.part -ceq 'off') { 'off' } else { "$($rec.recon)+$($rec.prep)" }) }
-    $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one'
+    $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one (off = 0/0 with equal counts, or the product''s default split (Wave F4a) for logical_cpus and the start line''s worker_threads)'
     if ($requested) {
         $verdict = 'NOT_HONOURED'
         if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 20 (both or neither)" }
@@ -9711,7 +9757,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText
