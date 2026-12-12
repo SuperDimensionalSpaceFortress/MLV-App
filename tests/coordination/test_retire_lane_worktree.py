@@ -4420,6 +4420,12 @@ UNRESOLVED_EXECUTED_SITES = {
          "(tests/coordination/test_hub_pr_ask_watcher.py::test_the_extracted_ask_function_runs_nothing); since r5 the watcher itself refuses to compile it "
          "unless the file parses with no error and the function passes the same AST allowlist (Test-AskFunctionAst); the parameter is a path the operator names, "
          "and the watcher launches nothing else here (its only child process is gh api, started by Start-GhProcess with a fixed argument list)"),
+        ('[void]$ps.AddScript((Get-Item -LiteralPath "function:$Function").ScriptBlock.ToString())',
+         "PR-ASK-ETAG-WATCHER-NEAR-REALTIME-1 r7 (pass 7 A11): Start-OffThread runs one of the watcher's OWN functions in a runspace-pool runspace so a "
+         "stalled Process.Start or tree kill never blocks the bound check of another call. $Function is only ever one of two literal names passed by the "
+         "watcher's own call sites, 'Invoke-GhStartWork' (starts $GhExe with the fixed gh api argument list, the same child Start-GhProcess always started) "
+         "and 'Invoke-GhKillWork' (Kill($true) of that child); the executed text is that function's own { } body from this file, which rule S scans here "
+         "(test_launcher_census_r7b_watcher_off_thread_site_runs_only_its_two_own_functions)"),
     ],
     "tests/coordination/heavy_slot_stub/heavy-slot.ps1": [
         ("& $command[0] -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '$ready'",
@@ -4633,6 +4639,22 @@ def test_launcher_census_every_executed_string_built_at_run_time_is_classified()
     problems = _census_problems(src, {}, {}, kinds=("unresolved",), unresolved_inventory=UNRESOLVED_EXECUTED_SITES)
     assert not problems, ("\n".join(problems) + "\nBuild the executed string from literals the census can read, or classify the site in "
                           "UNRESOLVED_EXECUTED_SITES with what the string is built from (drop an entry whose site is gone).")
+
+
+def test_launcher_census_r7b_watcher_off_thread_site_runs_only_its_two_own_functions():
+    """PR-ASK-ETAG-WATCHER-NEAR-REALTIME-1 r7b (pass 8 A1): the watcher's two executed strings are classified one by one, the off-thread site
+    runs only the two named functions of this file, and one more executed string in it still fails the census."""
+    path = "tools/coordination/hub/watch-pr-asks.ps1"
+    text = (REPO / path).read_text(encoding="utf-8")
+    inventory = {path: UNRESOLVED_EXECUTED_SITES[path]}
+    assert len(inventory[path]) == 2
+    assert not _census_problems({path: text}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
+    calls = re.findall(r"Start-OffThread\s+(\S+)", text)
+    assert calls and set(calls) == {"'Invoke-GhStartWork'", "'Invoke-GhKillWork'"}, calls
+    for name in ("Invoke-GhStartWork", "Invoke-GhKillWork"):
+        assert text.count(f"function {name}(") == 1, f"{name} has one definition in the watcher"
+    third = text + "\n. ([scriptblock]::Create($env:PR_ASK_THIRD))\n"
+    assert _census_problems({path: third}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory), "a third executed string must fail"
 
 
 def test_launcher_census_the_lease_batch_probe_seams_are_classified_per_site_and_a_third_executed_string_still_fails():
