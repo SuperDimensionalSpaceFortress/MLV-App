@@ -1208,7 +1208,9 @@ class UtilSamplePureHelperTests(unittest.TestCase):
         self.assertEqual(self.r["gpuEmpty"], "unavailable(nvidia-smi-no-rows)")
         self.assertEqual(self.r["gpuMissingFile"], "unavailable(gpu-util-missing)")
         self.assertEqual(self.r["gpuGarbage"], "unavailable(nvidia-smi-unparseable)")
-        self.assertEqual(self.r["gpuAllNa"], "unavailable(not-supported)")
+        # r3 (sol S5): this one row lags the window's end by 700 ms (> 500), and the tail gate now precedes the utilization-support return; the
+        # covered-window not-supported case is test_r3_s5_tail_gate_and_clock_power_do_not_depend_on_utilization
+        self.assertEqual(self.r["gpuAllNa"], "unavailable(gpu-tail-not-flushed)")
         self.assertEqual(self.r["gpuSkipped"], "skipped_wake_risk")
         self.assertEqual(self.r["gpuStartFailed"], "unavailable(nvidia-smi-missing)")
 
