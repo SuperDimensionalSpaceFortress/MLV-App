@@ -4471,13 +4471,13 @@ void GuiSmokeTest::gpuPreviewProcessing3dLutTetrahedralParity()
     // and boundary values (0, 65535). On [0, 1] domain 65535*(dim-1)/65536 < dim-1, so
     // true r0==r1 / g0==g1 / b0==b1 clamps are exercised in the narrowed [0.25, 0.75] pass below.
     const std::vector<uint16_t> input = {
-        // 6 tetrahedra (interior)
-        10000, 50000, 30000, // T1: gf >= bf >= rf
-        30000, 10000, 50000, // T2: bf > rf > gf
-        10000, 30000, 50000, // T3: bf > gf >= rf
-        50000, 30000, 10000, // T4: rf >= gf > bf
-        30000, 50000, 10000, // T5: gf > rf >= bf
-        50000, 10000, 30000, // T6: rf >= bf > gf
+        // 6 interior pixels covering all 6 fractional tetrahedra (dim=5, [0,1] -> coord = pix*(4/65536))
+        10000, 50000, 30000, // bf > rf > gf (0.831 > 0.610 > 0.052)
+        30000, 10000, 50000, // rf > gf > bf (0.831 > 0.610 > 0.052)
+        10000, 30000, 50000, // gf > rf > bf (0.831 > 0.610 > 0.052)
+        50000, 30000, 10000, // gf > bf > rf (0.831 > 0.610 > 0.052)
+        30000, 50000, 10000, // rf > bf > gf (0.831 > 0.610 > 0.052)
+        50000, 10000, 30000, // bf > gf > rf (0.831 > 0.610 > 0.052)
         // Tie cases
         10000, 30000, 30000, // gf == bf
         30000, 10000, 30000, // bf == rf
@@ -4580,27 +4580,69 @@ void GuiSmokeTest::gpuPreviewProcessing3dLutTetrahedralParity()
         }
     }
 
-    // G15 mutation proof: verify the nonlinear cube distinguishes tetrahedra by swapping
-    // T1 (v2=q011) with q001 on pixel 3 (50000, 30000, 10000) where gf0 >= bf0 >= rf0 and
-    // asserting the mutated output differs from actual.
+    // G15/G19 mutation proof: swap two tetrahedron branches (gf>=bf>=rf vs bf>rf>gf) in a copy
+    // of the reference across all 6 interior pixels:
+    // - On the nonlinear cube, swapped branches must mismatch baseline (catches tetrahedron bugs).
+    // - On a strictly affine/linear cube, swapped branches still match (proving why linear cubes hide the bug).
+    auto runSwappedRef = [&](const std::vector<float> &c, std::vector<uint16_t> &out) {
+        out = input;
+        const float fA0 = (dim - 1) / 65536.0f;
+        for (int p = 0; p < 6; ++p) {
+            uint16_t *pix = out.data() + p * 3;
+            const float red = pix[0] * fA0, green = pix[1] * fA0, blue = pix[2] * fA0;
+            const int r0 = static_cast<int>(red), g0 = static_cast<int>(green), b0 = static_cast<int>(blue);
+            const int r1 = std::min(dim - 1, r0 + 1), g1 = std::min(dim - 1, g0 + 1), b1 = std::min(dim - 1, b0 + 1);
+            const float rf = red - r0, gf = green - g0, bf = blue - b0;
+            for (int i = 0; i < 3; ++i) {
+                const float q000 = c[(r0 + g0 * dim + b0 * dim2) * 3 + i];
+                const float q001 = c[(r0 + g0 * dim + b1 * dim2) * 3 + i];
+                const float q010 = c[(r0 + g1 * dim + b0 * dim2) * 3 + i];
+                const float q011 = c[(r0 + g1 * dim + b1 * dim2) * 3 + i];
+                const float q100 = c[(r1 + g0 * dim + b0 * dim2) * 3 + i];
+                const float q101 = c[(r1 + g0 * dim + b1 * dim2) * 3 + i];
+                const float q110 = c[(r1 + g1 * dim + b0 * dim2) * 3 + i];
+                const float q111 = c[(r1 + g1 * dim + b1 * dim2) * 3 + i];
+                float o;
+                // Intentionally swapped T1 and T2 bodies:
+                if (gf >= bf && bf >= rf)      o = (1.0f - bf) * q000 + (bf - rf) * q001 + (rf - gf) * q101 + gf * q111;
+                else if (bf > rf && rf > gf)   o = (1.0f - gf) * q000 + (gf - bf) * q010 + (bf - rf) * q011 + rf * q111;
+                else if (bf > gf && gf >= rf)  o = (1.0f - bf) * q000 + (bf - gf) * q001 + (gf - rf) * q011 + rf * q111;
+                else if (rf >= gf && gf > bf)  o = (1.0f - rf) * q000 + (rf - gf) * q100 + (gf - bf) * q110 + bf * q111;
+                else if (gf > rf && rf >= bf)  o = (1.0f - gf) * q000 + (gf - rf) * q010 + (rf - bf) * q110 + bf * q111;
+                else                           o = (1.0f - rf) * q000 + (rf - bf) * q100 + (bf - gf) * q101 + gf * q111;
+                pix[i] = static_cast<uint16_t>(std::max(0.0f, std::min(65535.0f, o * 65535.0f)));
+            }
+        }
+    };
     config.lutDomainMin[0] = config.lutDomainMin[1] = config.lutDomainMin[2] = 0.0f;
     config.lutDomainMax[0] = config.lutDomainMax[1] = config.lutDomainMax[2] = 1.0f;
     config.lutIntensity = 1.0f;
-    std::vector<uint16_t> baseline(input.size(), 0);
+    std::vector<uint16_t> baseline(input.size(), 0), swappedNonlinear;
     gpuPreviewProcessingApplyCpuReference(config, input.data(), baseline.data(), pixelCount, 1);
-    const float fA0 = (dim - 1) / 65536.0f;
-    const float red0 = input[9] * fA0, green0 = input[10] * fA0, blue0 = input[11] * fA0;
-    const int r0 = static_cast<int>(red0), g0 = static_cast<int>(green0), b0 = static_cast<int>(blue0);
-    const int r1 = std::min(dim - 1, r0 + 1), g1 = std::min(dim - 1, g0 + 1), b1 = std::min(dim - 1, b0 + 1);
-    const float rf0 = red0 - r0, gf0 = green0 - g0, bf0 = blue0 - b0;
-    QVERIFY(gf0 >= bf0 && bf0 >= rf0);
-    const float q000 = cube[(r0 + g0 * dim + b0 * dim2) * 3];
-    const float q010 = cube[(r0 + g1 * dim + b0 * dim2) * 3];
-    const float q001 = cube[(r0 + g0 * dim + b1 * dim2) * 3]; // wrong vertex (true T1 uses q011)
-    const float q111 = cube[(r1 + g1 * dim + b1 * dim2) * 3];
-    const uint16_t mutatedRed = static_cast<uint16_t>(
-        ((1.0f - gf0) * q000 + (gf0 - bf0) * q010 + (bf0 - rf0) * q001 + rf0 * q111) * 65535.0f);
-    QVERIFY2(mutatedRed != baseline[9], "Nonlinear cube must distinguish swapped tetrahedron vertex");
+    runSwappedRef(cube, swappedNonlinear);
+    bool nonlinearCaught = false;
+    for (size_t i = 0; i < 6u * 3u; ++i) {
+        if (swappedNonlinear[i] != baseline[i]) { nonlinearCaught = true; break; }
+    }
+    QVERIFY2(nonlinearCaught, "Nonlinear cube must catch swapped tetrahedron branches");
+
+    std::vector<float> affineCube(cube.size());
+    for (int b = 0; b < dim; ++b)
+        for (int g = 0; g < dim; ++g)
+            for (int r = 0; r < dim; ++r) {
+                const size_t idx = (static_cast<size_t>(r) + static_cast<size_t>(g) * dim + static_cast<size_t>(b) * dim2) * 3u;
+                const float rf = static_cast<float>(r) / (dim - 1), gf = static_cast<float>(g) / (dim - 1), bf = static_cast<float>(b) / (dim - 1);
+                affineCube[idx + 0] = rf * 0.78f + gf * 0.14f + bf * 0.08f;
+                affineCube[idx + 1] = gf * 0.82f + bf * 0.12f + rf * 0.06f;
+                affineCube[idx + 2] = bf * 0.75f + rf * 0.18f + gf * 0.07f;
+            }
+    config.lutCube = QByteArray(reinterpret_cast<const char *>(affineCube.data()), static_cast<int>(affineCube.size() * sizeof(float)));
+    std::vector<uint16_t> affineBaseline(input.size(), 0), swappedAffine;
+    gpuPreviewProcessingApplyCpuReference(config, input.data(), affineBaseline.data(), pixelCount, 1);
+    runSwappedRef(affineCube, swappedAffine);
+    for (size_t i = 0; i < 6u * 3u; ++i) {
+        QVERIFY(std::abs(static_cast<int>(swappedAffine[i]) - static_cast<int>(affineBaseline[i])) <= 1);
+    }
 }
 
 void GuiSmokeTest::gpuDisplayWindowCapturePresentsPendingFrameAsRealPaint()

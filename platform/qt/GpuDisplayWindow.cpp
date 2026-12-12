@@ -3170,6 +3170,13 @@ void GpuDisplayWindow::applySamplingMode(GpuDisplayViewport::SamplingMode sampli
     m_texture->setMinMagFilters(filter, filter);
 }
 
+static bool contextSupportsPboMapRange(QOpenGLContext *ctx)
+{
+    if ( !ctx ) return false;
+    return ctx->format().version() >= qMakePair(3, 0)
+        || ( !ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
+}
+
 bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
                                            bool directRgb,
                                            int rgbAlignment)
@@ -3188,10 +3195,7 @@ bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
 #endif
     if ( !m_texture || uploadImage.isNull() ) return false;
     QOpenGLContext *ctx = QOpenGLContext::currentContext();
-    if ( !ctx ) return false;
-    const bool canMapRange = ctx->format().version() >= qMakePair(3, 0)
-        || ( !ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
-    if ( !canMapRange ) return false;
+    if ( !contextSupportsPboMapRange(ctx) ) return false;
     QOpenGLExtraFunctions *gl = ctx->extraFunctions();
     if ( !gl ) return false;
 
@@ -3308,10 +3312,16 @@ void GpuDisplayWindow::updateTextureIfNeeded()
     m_lastUploadTextureFormat = static_cast<int>(targetTexFormat);
     QOpenGLContext *uploadCtx = QOpenGLContext::currentContext();
     m_lastUploadPboEvaluated = ( uploadCtx != nullptr );
-    m_lastUploadPboSupported = m_lastUploadPboEvaluated && (
-        uploadCtx->format().version() >= qMakePair(3, 0)
-        || ( !uploadCtx->isOpenGLES() && uploadCtx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) )
-    );
+    m_lastUploadPboSupported = contextSupportsPboMapRange(uploadCtx);
+    if ( m_lastUploadPboEvaluated && !m_lastUploadPboSupported )
+    {
+        static bool loggedUnsupportedPbo = false;
+        if ( !loggedUnsupportedPbo )
+        {
+            loggedUnsupportedPbo = true;
+            qInfo().noquote() << QStringLiteral("gpu_window: PBO map_buffer_range unsupported on this GL context; using synchronous texture upload fallback.");
+        }
+    }
     const bool usedPbo = uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment);
     m_lastUploadUsedPbo = usedPbo;
     if ( !usedPbo )
