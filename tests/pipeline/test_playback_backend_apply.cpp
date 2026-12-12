@@ -3131,8 +3131,8 @@ TEST(PlaybackBackendApply, ALossAnotherInstanceStoresWhileTheHandlerRunsStillCou
 }
 
 // Adversary 4ba63ef8:A1: the clock steps back while the handler runs (5000 -> 2000 ms past a base, before the store is read). The
-// handler reads its clock once, after the store, so a stored row at 4000 is later than the present and is dropped; the loss
-// counts at its own fault time, 1000.
+// fault time is checked against the first reading, 5000, and kept (1000); the present is the reading after the store, 2000, never
+// the later of the two, so a stored row at 4000 is later than the present and is dropped.
 TEST(PlaybackBackendApply, AClockStepBackWhileTheHandlerRunsStillDropsALaterStoredLoss)
 {
     namespace core = GpuDeviceLossBreakerCore;

@@ -166,10 +166,20 @@ struct RecordResult
 
 /* later - earlier <= kWindowMs for later >= earlier, with no signed overflow whatever the stored values (adversary
  * 4ba63ef8:A3): the difference of two long longs, the later first, always fits an unsigned long long. */
-inline bool withinWindowAfter(long long later, long long earlier)
+constexpr bool withinWindowAfter(long long later, long long earlier)
 {
     return static_cast<unsigned long long>(later) - static_cast<unsigned long long>(earlier)
         <= static_cast<unsigned long long>(kWindowMs);
+}
+
+/* The time a loss counts at: its fault time when that is within kWindowMs before the clock reading, else the reading. A fault
+ * time from before the window (a wrong clock) would keep every stored entry in it, and one at or ahead of the reading is not a
+ * time yet. The handler passes the reading it took BEFORE it read the store (PLAYBACK-BACKEND-R5-A1-CARRY-1 r2, adversary
+ * 99c885e3:A1): a slow store read must not push a fault out of its window. No signed overflow at any value (99c885e3:A7):
+ * faultUtcMs < clockMs comes first, so withinWindowAfter gets its later value first. */
+constexpr long long lossTimeFor(long long faultUtcMs, long long clockMs)
+{
+    return faultUtcMs < clockMs && withinWindowAfter(clockMs, faultUtcMs) ? faultUtcMs : clockMs;
 }
 
 /* Drops entries older than kWindowMs before `loss` and every entry later than the present, the later of nowMs and

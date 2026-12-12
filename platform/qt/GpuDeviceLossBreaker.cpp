@@ -168,19 +168,21 @@ void handleSessionLoss()
     loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
                                 clip.bitsPerPixel, clip.compressed);
 
+    // PLAYBACK-BACKEND-R5-A1-CARRY-1 r2: two clock readings, each with one job. The fault time is checked against the reading
+    // taken before the store (adversary 99c885e3:A1: a slow store read must not push the fault out of its window), and only
+    // the reading taken after the store bounds the stored losses (adversary 37b4ee7a:A1: a loss another instance stored while
+    // this ran is not later than it; 4ba63ef8:A1: never the later of the two, so after a clock step back a stored loss later
+    // than the clock still drops).
+    const long long beforeStore = currentUtcMs();
+    loss.utcMs = core::lossTimeFor(g_sessionLossUtcMs.load(), beforeStore);
     if (g_beforeRecentReadForTesting) g_beforeRecentReadForTesting();
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     std::vector<core::Loss> recent = readRecent(*settings);
-    // PLAYBACK-BACKEND-R5-A1-CARRY-1: the clock is read once, after the store (adversary 37b4ee7a:A1, 4ba63ef8:A1). A loss
-    // another instance stored while this ran is not later than now, and after a clock step back neither is this loss.
-    const long long now = currentUtcMs();
-    const long long faultUtcMs = g_sessionLossUtcMs.load();
-    // A fault time from before the window (a wrong clock) would keep every stored entry in it, and one ahead of the clock is
-    // not a time yet: both count as now.
-    loss.utcMs = faultUtcMs >= now - core::kWindowMs && faultUtcMs < now ? faultUtcMs : now;
-    // A stored entry later than now (a clock step back, a restored store) is dropped. The bound is now, not the fault time: a
-    // startup loss is handled up to kWindowMs after it, and a loss stored in between still counts.
-    const core::RecordResult result = core::recordLoss(recent, loss, now);
+    const long long afterStore = currentUtcMs();
+    // A stored entry later than the present, the later of afterStore and the loss's time (a clock step back, a restored store),
+    // is dropped. The bound is not the fault time: a startup loss is handled up to kWindowMs after it, and a loss stored in
+    // between still counts.
+    const core::RecordResult result = core::recordLoss(recent, loss, afterStore);
     writeRecent(*settings, recent);
     GpuFieldTelemetry::noteRecovery("device_loss", "cuda_suppressed_session");
 
