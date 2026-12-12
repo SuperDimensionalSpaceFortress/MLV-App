@@ -144,9 +144,11 @@ struct Debayered16HonourScaleInputs
     int debayerType = 0;
     /*! PresentationContext::playbackScaleFactor. */
     int requestedScale = 1;
-    /*! playbackPrepDecideReduced(...).factor with the prep's own inputs but the
-     *  full-resolution clip dims as the source: what the prep would box-reduce the
-     *  full frame by. */
+    /*! playbackPrepHonourScaleOverallFactor(...): the factor the prep path presents
+     *  the full frame at, with the prep's own inputs. x2/x4: what the prep would
+     *  box-reduce the full frame by. x8 (CPU-SCALE8-CONSUMER-SCOPE-1 adversary A1):
+     *  4 times what the prep does with the x4 reduced debayer's output, so an x8
+     *  frame the prep would leave at x4 is not admitted. */
     int prepFactor = 1;
 };
 
@@ -205,8 +207,7 @@ inline Debayered16HonourScaleRefusal debayered16HonourScaleRefusal( const Debaye
     if( in.debayerType != 0 && in.debayerType != 1 ) return Debayered16HonourScaleRefusal::UnsupportedDebayer;
     const int targetReconScale = debayered16HonourScaleReducedReconScale( in.requestedScale );
     if( targetReconScale <= 1 ) return Debayered16HonourScaleRefusal::ScaleUnsupported;
-    if( in.prepFactor != targetReconScale && in.prepFactor != in.requestedScale )
-        return Debayered16HonourScaleRefusal::PrepWouldNotReduce;
+    if( in.prepFactor != in.requestedScale ) return Debayered16HonourScaleRefusal::PrepWouldNotReduce;
     return Debayered16HonourScaleRefusal::None;
 }
 

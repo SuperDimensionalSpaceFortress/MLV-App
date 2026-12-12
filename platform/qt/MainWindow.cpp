@@ -5767,6 +5767,8 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             playbackPrepDecideReduced( reducedInputs );
         // CPU-DEBAYERED16-HONOUR-SCALE-1: a frame the render debayered from the
         // reduced recon is processed at its size with the config reduced to it.
+        // CPU-SCALE8-CONSUMER-SCOPE-1 (adversary A2): one the prep reduces again (x8:
+        // an x4 source, x2 more) gets the config at the output geometry instead.
         GpuPreviewProcessingConfig reducedSourceConfig;
         const bool reducedSource =
             playbackPrepReducedSourceConfig( cpuWorkspace,
@@ -5790,7 +5792,8 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
                                      sourceWidth,
                                      sourceHeight,
                                      reducedDecision,
-                                     &cpuPreviewRgb8 );
+                                     &cpuPreviewRgb8,
+                                     reducedSource && reducedDecision.factor > 1 );
         displaySourceWidth = cpuRoute.processedWidth;
         displaySourceHeight = cpuRoute.processedHeight;
         result.processedWidth = displaySourceWidth;
@@ -9188,10 +9191,11 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         honourScale.gpuReconTextureRoute = requestContext.gpuPlaybackReconTexturePresentRequested;
         honourScale.debayerType = m_pMlvObject ? doesMlvAlwaysUseAmaze( m_pMlvObject ) : 0;
         honourScale.requestedScale = requestContext.playbackScaleFactor;
-        const int targetHonourScale = debayered16HonourScaleReducedReconScale( requestContext.playbackScaleFactor );
-        if( targetHonourScale > 1 )
-            prepInputs.requestedScale = targetHonourScale;
-        honourScale.prepFactor = playbackPrepDecideReduced( prepInputs ).factor;
+        /* CPU-SCALE8-CONSUMER-SCOPE-1 (adversary A1): the factor the prep path will
+         * present the full frame at, from the source the render hands it (x8: the x4
+         * reduced debayer's output, which the prep must reduce by 2 more). */
+        honourScale.prepFactor = playbackPrepHonourScaleOverallFactor(
+            prepInputs, debayered16HonourScaleReducedReconScale( requestContext.playbackScaleFactor ) );
         const Debayered16HonourScaleRefusal honourScaleRefusal =
             debayered16HonourScaleRefusal( honourScale );
         requestContext.cpuDebayered16HonourScaleRefusal = honourScaleRefusal;
