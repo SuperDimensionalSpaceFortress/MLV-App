@@ -100,11 +100,15 @@ TEST(Debayered16HonourScaleWiring, Processed8ReducedPlanAndRunBlockIsUnchanged)
     // SHA-256 of the same span at b77baaf0 (LF line endings). Re-pinned by PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: the
     // reduced-recon fallback re-decode now reads the resolved SOURCE frame and records its status
     // (slot.rawImage16SourceFrame / acquisitionSucceeded); the plan and run calls are unchanged.
+    // Re-pinned by CPU-SCALE8-CONSUMER-SCOPE-1 r1: the plan's scale is now cpuReducedPlanScale
+    // (cpuReducedReconPlanScale, which keeps the playback scale for processed8: the block's processed8
+    // behaviour is unchanged; WorkerPlansTheReducedReconAtTheScaleItsConsumerAccepts pins the call and
+    // CpuDualIsoPreviewScale.EveryReducedScalePlansTheReconScaleEachConsumerAccepts drives it).
     const QByteArray digest =
         QCryptographicHash::hash(block.toUtf8(), QCryptographicHash::Sha256).toHex();
-    ASSERT_EQ(std::string("ef3371a630c76d99ccf704b9c70cece188d49f85f449548afd9c03479eab6bf5"),
+    ASSERT_EQ(std::string("c179bf6e83e40d3116a22bef9ae41f03899215e569cd1be6217fb8ada0d608b0"),
               std::string(digest.constData()));
-    ASSERT_EQ(2870, static_cast<int>(block.size()));
+    ASSERT_EQ(3345, static_cast<int>(block.size()));
 }
 
 TEST(Debayered16HonourScaleWiring, RenderConsumesAReducedSlotOnlyForAnAdmittedRequestAtItsScale)

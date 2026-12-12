@@ -2825,8 +2825,13 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         else
         {
             mlvDualIsoPreviewScaleRecon_t reducedPlan;
-            const int cpuReducedPlanScale =
-                debayered16HonourScaleReducedReconScale( reconContext.playbackScaleFactor );
+            /* CPU-SCALE8-CONSUMER-SCOPE-1 (G1): planned at the scale this frame's
+             * consumer accepts. processed8 keeps the playback scale; only an
+             * admitted debayered16 request maps x8 to the x4 recon. */
+            const int cpuReducedPlanScale = cpuReducedReconPlanScale(
+                entry.request.outputMode == OutputDebayered16
+                    && reconContext.cpuDebayered16HonourScaleAdmitted,
+                reconContext.playbackScaleFactor );
             if( mlvDualIsoPreviewScaleReconPlan( m_pMlvObject,
                                                  cpuReducedPlanScale,
                                                  &reducedPlan ) )
@@ -6390,10 +6395,13 @@ bad_frame_redraw:
     }
     if( debayered16ReducedReconConsumed )
     {
-        /* CPU-DEBAYERED16-HONOUR-SCALE-1: the scale the frame was reconstructed
-         * at. A refused frame keeps the requested scale: the prep box-reduces it
-         * to that scale, as before this card. */
-        playbackScaleFactorActive = slot.reducedReconScale;
+        /* CPU-DEBAYERED16-HONOUR-SCALE-1: the scale the frame is presented at.
+         * A refused frame keeps the requested scale: the prep box-reduces it to
+         * that scale, as before this card. CPU-SCALE8-CONSUMER-SCOPE-1 (G2): an
+         * honoured x8 frame is an x4 recon the prep box-reduces x2 more, so it
+         * reports 8, not 4 (never "clamped"); cpu_dualiso_recon_scale keeps 4. */
+        playbackScaleFactorActive =
+            debayered16HonourScalePresentedScale( slot.reducedReconScale, playbackScaleFactor );
     }
     slot.playbackScaleFactorActive = playbackScaleFactorActive;
     slot.stageTimingTelemetry.insert(

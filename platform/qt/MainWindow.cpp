@@ -6029,8 +6029,11 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
             vars.ThreadPool = ( threadState && prepTier1 )
                 ? threadState->scalingPool( avirThreads )
                 : frameScalingPool.acquire( avirThreads );
-            avir::CImageResizerParamsUltra roptions;
-            avir::CImageResizer<> image_resizer( 8, 0, roptions );
+            /* CPU-SCALE8-CONSUMER-SCOPE-1 (G3): the same resizer and parameters as
+             * hq_avir, so both playback avir branches filter alike
+             * (PlaybackHqAvirQuality pins Def+float4 against Ultra, 1.5x up included). */
+            avir::CImageResizerParamsDef roptions;
+            PlaybackAvirResizer image_resizer( 8, 0, roptions );
             std::vector<uint8_t> &backing = takeDisplayImageBacking();
             backing.resize( static_cast<size_t>(sceneWidth) * static_cast<size_t>(sceneHeight) * 3u );
             image_resizer.resizeImage( rgb8DisplaySource,

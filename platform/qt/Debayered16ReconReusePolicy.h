@@ -118,7 +118,7 @@ inline const char * debayered16HonourScaleRefusalReason( Debayered16HonourScaleR
     case Debayered16HonourScaleRefusal::UnsupportedDebayer:
         return "debayered16 reduced recon: the debayer is neither bilinear nor AMaZE";
     case Debayered16HonourScaleRefusal::ScaleUnsupported:
-        return "debayered16 reduced recon: preview scale is not 2 or 4";
+        return "debayered16 reduced recon: preview scale is not 2, 4 or 8";
     case Debayered16HonourScaleRefusal::PrepWouldNotReduce:
         return "debayered16 reduced recon: the playback prep would not box-reduce this frame to the preview scale";
     case Debayered16HonourScaleRefusal::Count: break;
@@ -156,11 +156,41 @@ inline bool debayered16HonourScaleKillSwitchSet( void )
     return value && value[0] == '0' && value[1] == '\0';
 }
 
+/*! The scale an admitted debayered16 request's reduced recon is made at: x2 and x4 as asked;
+ *  x8 at x4 (getMlvRawFrameDebayeredFromReducedReconnedRaw16 debayers only x2/x4 recons), and
+ *  the playback prep box-reduces the remaining x2. 1 = no reduced recon. */
 inline int debayered16HonourScaleReducedReconScale( int requestedScale )
 {
     if( requestedScale == 2 || requestedScale == 4 ) return requestedScale;
     if( requestedScale == 8 ) return 4;
     return 1;
+}
+
+/*! CPU-SCALE8-CONSUMER-SCOPE-1 (G1): the scale the recon worker plans its CPU reduced dual-ISO
+ *  recon at, for the consumer that will read it. Only an admitted debayered16 request maps the
+ *  playback scale through debayered16HonourScaleReducedReconScale (x8 -> x4). The processed8
+ *  consumer (getMlvProcessedFrame8ScaledFromReducedReconnedRaw16) accepts only a recon made at
+ *  the playback scale itself, so it plans at that scale: an x4 plan for an x8 processed8 frame
+ *  would be thrown away and the frame rebuilt by the full in-render pipeline. */
+inline int cpuReducedReconPlanScale( bool admittedDebayered16Consumer, int playbackScale )
+{
+    return admittedDebayered16Consumer
+        ? debayered16HonourScaleReducedReconScale( playbackScale )
+        : playbackScale;
+}
+
+/*! CPU-SCALE8-CONSUMER-SCOPE-1 (G2): the scale a consumed reduced debayered16 recon is presented
+ *  at, which the render reports as its active scale. The render debayers the recon at
+ *  reducedReconScale and the prep box-reduces the residual (requested / reducedReconScale; x8:
+ *  an x4 recon, then x2), so a recon at the request's honour-scale recon scale is presented at the
+ *  requested scale and does not read as clamped. The recon scale itself stays reported in
+ *  cpu_dualiso_recon_scale. Any other recon scale reports itself. */
+inline int debayered16HonourScalePresentedScale( int reducedReconScale, int playbackScale )
+{
+    return ( reducedReconScale > 1
+             && reducedReconScale == debayered16HonourScaleReducedReconScale( playbackScale ) )
+        ? playbackScale
+        : reducedReconScale;
 }
 
 /*! \return None when the request may ask for the reduced recon, else why not. */
