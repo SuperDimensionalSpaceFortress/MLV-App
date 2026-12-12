@@ -1247,7 +1247,7 @@ TEST(ClipLoadWorker, R5_B1_StatCapDefersWithNoGuiKeyOrFrameRead)
     for( int i = 0; i < clipload::kMaxStatThreads && clipload::statThreadsRunning().load() < clipload::kMaxStatThreads; ++i )
     {
         clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
-        clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, 0, &outcome, fakeClockSeams( stuck ) );
+        clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, 1, &outcome, fakeClockSeams( stuck ) );
         ASSERT_TRUE( outcome == clipload::StatOutcome::TimedOut );
     }
     ASSERT_EQ( clipload::kMaxStatThreads, clipload::statThreadsRunning().load() );
@@ -1344,6 +1344,100 @@ TEST(ClipLoadWorker, R5_StatWaitSweepTimesOutExactlyPastTheWait)
     std::printf( "    stat wait sweep: points=%d mismatches=%d\n", points, mismatches );
     ASSERT_EQ( 42, points );
     ASSERT_EQ( 0, mismatches );
+}
+
+namespace
+{
+// r5b (adversary 22a419ce A4): a stat "thread" that publishes at a chosen fake instant, inside the waiter's sleep that spans
+// it, and a sleep that returns late (scheduler delay) by a chosen amount once the stat has published.
+std::function<void()> g_deferredStat;
+long long g_deferredAtNs = 0;
+long long g_oversleepNs = 0;
+void startDeferred( const std::function<void()> &work )
+{
+    g_deferredStat = work;
+}
+void deferredSleep( std::chrono::steady_clock::duration span )
+{
+    const long long end = g_statFakeNs.load() + std::chrono::duration_cast<std::chrono::nanoseconds>( span ).count();
+    if( g_deferredStat && end >= g_deferredAtNs )
+    {
+        g_statFakeNs = g_deferredAtNs;
+        const std::function<void()> work = g_deferredStat;
+        g_deferredStat = nullptr;
+        work();   // publishes (and stamps) at g_deferredAtNs
+        g_statFakeNs = std::max( g_statFakeNs.load(), end ) + g_oversleepNs;
+        return;
+    }
+    g_statFakeNs = end;
+}
+}
+
+// r5b (adversary 22a419ce A4, TIMING-BOUND SWEEP): an answer PUBLISHED by the deadline is answered even when the waiter's last
+// sleep returns after the deadline; one published after it times out. Publication 0..500 ms in 25 ms steps plus 249/250/251 ms,
+// against the 250 ms wait, with the waiter's sleep returning 0, 3 or 20 ms late. Fake clock, no real sleep.
+TEST(ClipLoadWorker, R5b_A4_AnAnswerPublishedByTheDeadlineCountsWhenSeenLate)
+{
+    const int wait = clipload::kStatFingerprintWaitMs;
+    const int runningBefore = clipload::statThreadsRunning().load();
+    std::vector<int> publishAt;
+    for( int p = 0; p <= 500; p += 25 ) publishAt.push_back( p );
+    publishAt.push_back( 249 );
+    publishAt.push_back( 251 );
+    int points = 0;
+    int mismatches = 0;
+    for( const int late : { 0, 3, 20 } )
+    {
+        for( const int p : publishAt )
+        {
+            const long long start = g_statFakeNs.load();
+            g_deferredAtNs = start + static_cast<long long>( p ) * 1000000LL;
+            g_oversleepNs = static_cast<long long>( late ) * 1000000LL;
+            clipload::StatSeams seams = fakeClockSeams( []( const QString &, int ) { return QStringLiteral( "1:2" ); }, &startDeferred );
+            seams.sleep = &deferredSleep;
+            clipload::StatOutcome outcome = clipload::StatOutcome::TimedOut;
+            const QString print = clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, wait, &outcome, seams );
+            if( g_deferredStat )
+            {
+                const std::function<void()> work = g_deferredStat;   // never published within the wait: let it end now
+                g_deferredStat = nullptr;
+                work();
+            }
+            const bool answered = outcome == clipload::StatOutcome::Answered;
+            const bool expected = p <= wait;
+            if( answered != expected || ( answered ? print != QStringLiteral( "1:2" ) : !print.isEmpty() ) )
+            {
+                ++mismatches;
+                std::printf( "    published %d ms, sleep %d ms late: answered=%d expected=%d\n", p, late, answered ? 1 : 0, expected ? 1 : 0 );
+            }
+            ++points;
+        }
+    }
+    std::printf( "    published-by-deadline sweep: points=%d mismatches=%d\n", points, mismatches );
+    ASSERT_EQ( runningBefore, clipload::statThreadsRunning().load() );
+    ASSERT_EQ( 69, points );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// r5b (adversary 22a419ce A11, the stat helper): a wait that has already expired (0 ms, or negative) starts no stat thread and
+// takes no slot: TimedOut at once, the stat never runs.
+TEST(ClipLoadWorker, R5b_A11_AnExpiredWaitStartsNoStat)
+{
+    const int runningBefore = clipload::statThreadsRunning().load();
+    for( const int w : { 0, -1, -250 } )
+    {
+        std::atomic<int> stats{ 0 };
+        std::atomic<int> starts{ 0 };
+        clipload::StatSeams seams = fakeClockSeams( [&stats]( const QString &, int ) { ++stats; return QStringLiteral( "1:2" ); } );
+        seams.start = [&starts]( const std::function<void()> &work ) { ++starts; work(); };
+        clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
+        const QString print = clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, w, &outcome, seams );
+        ASSERT_TRUE( outcome == clipload::StatOutcome::TimedOut );
+        ASSERT_TRUE( print.isEmpty() );
+        ASSERT_EQ( 0, starts.load() );
+        ASSERT_EQ( 0, stats.load() );
+        ASSERT_EQ( runningBefore, clipload::statThreadsRunning().load() );
+    }
 }
 
 // r5 (sibling sweep of B1): with the clip's files unanswered (Policy::deferClipIo) the resolver reads no frame and no key in
