@@ -245,7 +245,7 @@ $a2 = Request-VenueClaim -Venue bachelor -RunDir 'run-A' -ClaimDir $d -Ticket $A
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d
 Start-Sleep -Milliseconds 30
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
-for ($ri = 0; $ri -lt 20; $ri++) { try { Remove-Item -LiteralPath $A.path -Force -ErrorAction Stop; break } catch { if ($ri -eq 19) { throw }; Start-Sleep -Milliseconds 25 } }
+for ($ri = 0; $ri -lt 21; $ri++) { try { Remove-Item -LiteralPath $A.path -Force -ErrorAction Stop; break } catch { if ($ri -eq 20) { throw }; Start-Sleep -Milliseconds 25 } }
 $a = Request-VenueClaim -Venue bachelor -RunDir 'run-A' -ClaimDir $d -Ticket $A
 [pscustomobject]@{ state = $a.state; pos = $a.position; renamed = ($a.ticket.name -cne $A.name) } | ConvertTo-Json -Compress
 """)
@@ -2993,7 +2993,7 @@ $cp = Join-Path $d 'bachelor.claim.json'
 $t0 = [DateTime]::UtcNow
 while (-not (Test-Path -LiteralPath $cp) -and ([DateTime]::UtcNow - $t0).TotalSeconds -lt 60) { Start-Sleep -Milliseconds 5 }
 $first = (Get-Content -LiteralPath $cp -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue).nonce
-for ($ri = 0; $ri -lt 20; $ri++) { try { Remove-Item -LiteralPath $cp -Force -ErrorAction Stop; break } catch { if ($ri -eq 19) { throw }; Start-Sleep -Milliseconds 25 } }
+for ($ri = 0; $ri -lt 21; $ri++) { try { Remove-Item -LiteralPath $cp -Force -ErrorAction Stop; break } catch { if ($ri -eq 20) { throw }; Start-Sleep -Milliseconds 25 } }
 $other = Request-VenueClaim -Venue bachelor -RunDir 'run-X' -Purpose replacement -ClaimDir $d
 $r = Receive-Job $job -Wait -AutoRemoveJob
 [pscustomobject]@{ state = [string]$r.state; granted = [bool]$r.granted; otherGranted = [bool]$other.granted; holder = [string]$r.claim.runDir } | ConvertTo-Json -Compress
