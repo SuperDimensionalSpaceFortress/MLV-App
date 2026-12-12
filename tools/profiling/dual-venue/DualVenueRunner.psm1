@@ -1832,11 +1832,14 @@ function Get-DvUnpacedEvidence {
     $verdict = 'NOT_REQUESTED'
     $reason = $null
     if ($requested) {
-        $f = Get-DvSmokeSessionLineFields -LogText $LogText -Marker 'pace_unpaced'
+        $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'pace_unpaced'
+        $f = $read.fields
         $active = ConvertTo-DvInt64 $f['active']
         $dropFrame = ConvertTo-DvInt64 $f['drop_frame']
         $verdict = 'NOT_HONOURED'
-        if ($f.Count -eq 0) { $reason = 'the run log has no playback_smoke.pace_unpaced line for the measured session, so the app never lifted its pace guard' }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): a second record or a repeated session key is refused by name, not as absent
+        if ($read.unreadable) { $reason = "the measured session's playback_smoke.pace_unpaced record is unreadable ($($read.count) records for the session, a repeated session key, or a cut record), so whether the app lifted its pace guard is unreadable" }
+        elseif ($f.Count -eq 0) { $reason = 'the run log has no playback_smoke.pace_unpaced line for the measured session, so the app never lifted its pace guard' }
         elseif ($active -ne 1) { $reason = "playback_smoke.pace_unpaced says active=$($f['active']) (the app did not lift its pace guard)" }
         elseif ($dropFrame -ne 0) { $reason = "playback_smoke.pace_unpaced says drop_frame=$($f['drop_frame']) (drop-frame mode skips frames instead of rendering them)" }
         else { $verdict = 'HONOURED' }
@@ -2017,6 +2020,9 @@ function Get-DvWorkerThreadsEvidence {
         $problems = [System.Collections.Generic.List[string]]::new()
         if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 20) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 20") }
         elseif (-not $read.found) { $problems.Add('the worker count is unreadable: the run log has no playback_smoke.start line for the measured session') }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): a second start record or a repeated session key is ambiguous
+        elseif ($read.unreadable -and $read.count -ne 1) { $problems.Add("START_RECORD_AMBIGUOUS: the run log has $($read.count) playback_smoke.start records for the measured session (the app writes one), so the worker count is unreadable") }
+        elseif ($read.unreadable -and $read.duplicates -contains 'session') { $problems.Add("START_RECORD_AMBIGUOUS: the measured session's playback_smoke.start record names its session more than once, so the worker count is unreadable") }
         elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once, so the worker count is unreadable (a second one can only come from a launcher env value)") }
         elseif ($null -eq $observed) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start line has no integer worker_threads= ('$($f['worker_threads'])')") }
         elseif ($observed -ne $requested) { $problems.Add("the measured session's playback_smoke.start says worker_threads=$observed, not the $requested the leg names") }
@@ -2767,9 +2773,12 @@ function Get-DvTeamPartitionEvidence {
             # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: the playback cap of the Wave F4a default split is the MEASURED session's start-line worker_threads
             # (mlvappEffectivePlaybackWorkerThreadCount), readable only when the line is there, carries the key once, and its value is a canonical whole
             # number >= 1; otherwise $null, and only the equal-counts off shape is available (fail closed).
+            # r2 (adversary r1b A1, A2): the cap comes from the session's ONE start record body (Get-DvSmokeSessionLineRead reads from the marker on and
+            # refuses a second record or a repeated session key as unreadable), so an ambiguous or prefix-supplied cap is no cap.
             $playbackCap = $null
             $startRead = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'start'
-            if ($startRead.found -and @($startRead.duplicates) -notcontains 'worker_threads' -and $startRead.fields.ContainsKey('worker_threads')) {
+            if ($startRead.found -and -not $startRead.unreadable -and $startRead.count -eq 1 -and @($startRead.duplicates) -notcontains 'worker_threads' -and
+                $startRead.fields.ContainsKey('worker_threads')) {
                 $rawCap = [string]$startRead.fields['worker_threads']
                 $capValue = ConvertTo-DvInt64 $rawCap
                 if ($rawCap -cmatch '\A[1-9][0-9]{0,8}\z' -and $null -ne $capValue -and $capValue -ge 1) { $playbackCap = [long]$capValue }
@@ -2789,7 +2798,9 @@ function Get-DvTeamPartitionEvidence {
                     # r+p = each effective team at most its request and each named side's count exactly its request. Pass 2 on 95d5498e (A1, A3): each
                     # effective team is also at most thread_limit, and at most 1 when max_active_levels=0 (OpenMP then runs every region on one thread).
                     $cap = $(if ($rec.levels -eq 0) { [decimal]1 } else { $rec.limit })
-                    $defaultSplit = $(if ($null -ne $playbackCap) { Get-DvDefaultPlaybackTeamPartition -LogicalCpus $rec.logical -PlaybackCap $playbackCap } else { $null })
+                    # r2 (adversary r1b A3): the default split is the product's NO-KNOB split; under override=1 (OMP_NUM_THREADS) both counts are the
+                    # playback cap, so an unequal override=1 off record contradicts itself and only the equal-counts shape can apply
+                    $defaultSplit = $(if ($null -ne $playbackCap -and $rec.override -eq 0) { Get-DvDefaultPlaybackTeamPartition -LogicalCpus $rec.logical -PlaybackCap $playbackCap } else { $null })
                     $consistent = $(if ($rec.part -ceq 'off') {
                                         $rec.recon -eq 0 -and $rec.prep -eq 0 -and ($rec.cores -eq $rec.pointwise -or
                                             ($null -ne $defaultSplit -and $rec.cores -eq $defaultSplit.recon -and $rec.pointwise -eq $defaultSplit.prep))
@@ -3155,9 +3166,9 @@ function Get-DvLegSetPlan {
 function Get-DvSmokeSessionLineFields {
     <#
     .SYNOPSIS
-    The key=value fields of the LAST `playback_smoke.<Marker> session=<n>` line of the MEASURED session in the app's run log (the session Get-DvSmokeSummaryFields picks),
-    or an empty table. Marker is e.g. 'pace_summary' or 'cpu_summary'. A key the line carries more than once is left out (Get-DvSmokeSessionLineRead), so it
-    reads as absent: fail closed, never last-key-wins.
+    The key=value fields of the ONE `playback_smoke.<Marker> session=<n>` record of the MEASURED session in the app's run log (the session Get-DvSmokeSummaryFields
+    picks), or an empty table. Marker is e.g. 'pace_summary' or 'cpu_summary'. A key the line carries more than once is left out (Get-DvSmokeSessionLineRead), so it
+    reads as absent: fail closed, never last-key-wins; a second record for the session (or a repeated session key) leaves the table empty (F4A r2, A1).
     #>
     param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Marker)
     (Get-DvSmokeSessionLineRead -LogText $LogText -Marker $Marker).fields
@@ -3170,6 +3181,10 @@ function Get-DvSmokeSessionLineRead {
     key=value tokens separated by single ASCII spaces. Returns @{ found = the line was there; fields = each key seen ONCE; duplicates = the keys seen more than
     once }. A launcher env value that an app before r2 let through with a CR/LF (or a Unicode space a \S+ reader splits on) could add a second worker_threads=
     after the genuine one, and the old reader kept the last; a duplicated key is now dropped from `fields` and named in `duplicates` so a caller can refuse it.
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1, A2 on 3beb6e4a): the app writes ONE such record per session, so fields come from that one
+    record's body only: (A2) tokens are read from the marker on, never from the log prefix's bracket groups (`[fixture worker_threads=16 end]` supplied a
+    cap); (A1) a second record for the session, or a record that names its session more than once (`session=3 session=4`), is ambiguous and the read is
+    UNREADABLE whole (every key a duplicate, `unreadable` true), never last-record-wins. `count` is the number of records for the session.
     #>
     param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Marker)
     $fields = @{}
@@ -3177,15 +3192,20 @@ function Get-DvSmokeSessionLineRead {
     $duplicates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $unreadableRecord = $false
     $found = $null
+    $count = 0
     if (-not [string]::IsNullOrEmpty($LogText)) {
         $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
         if ($null -ne $session) {
             # r3 (r2 adversary pass 6 A3): the record only where it starts the record body
-            $pattern = $script:DvRecordStart + 'playback_smoke\.' + $Marker + ' session=' + [regex]::Escape([string]$session) + '(\s|$)'
+            $pattern = $script:DvRecordStart + '(?<rec>playback_smoke\.' + $Marker + ' session=' + [regex]::Escape([string]$session) + ')(\s|$)'
             # r4 (r3 adversary A2 on #726): the marker is matched on each line's record body, so a later line whose build path holds
             # `playback_smoke.<Marker> session=<n>` is never selected
             # r13 (r12 adversary A1 sibling): culture-invariant ($script:DvCi)
-            foreach ($line in (Get-DvLogRecordBodies -LogText $LogText)) { if ([regex]::IsMatch($line, $pattern, $script:DvCi)) { $found = $line } }
+            # F4A r2 (A2): $found is the body FROM THE MARKER on, so a prefix bracket group never adds a token; (A1) every record is counted
+            foreach ($line in (Get-DvLogRecordBodies -LogText $LogText)) {
+                $hit = [regex]::Match($line, $pattern, $script:DvCi)
+                if ($hit.Success) { $count++; $found = $line.Substring($hit.Groups['rec'].Index) }
+            }
         }
     }
     if ($null -ne $found) {
@@ -3207,9 +3227,11 @@ function Get-DvSmokeSessionLineRead {
         # UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as clean
         # (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too
         if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
+        # F4A r2 (A1): more than one record for the session, or a repeated session key, is ambiguous: UNREADABLE whole, like the cut record above
+        if ($count -gt 1 -or $duplicates.Contains('session')) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
         foreach ($k in $seen.Keys) { if (-not $duplicates.Contains($k)) { $fields[$k] = $seen[$k] } }
     }
-    @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord }
+    @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord; count = $count }
 }
 
 # r5 (sol r4 B1 on #726): what Get-DvLogRecordBody puts in place of a location it cannot read. It holds no `=` and no record marker, so no field or
