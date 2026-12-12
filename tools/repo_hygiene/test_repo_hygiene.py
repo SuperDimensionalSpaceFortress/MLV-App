@@ -1650,10 +1650,8 @@ class RepoHygieneTests(unittest.TestCase):
                 len(tokens),
             )
             command = tokens[idx + 1 : step_end]
-            for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
+            for narrowing in ("--ignore", "--deselect", "--ignore-glob", "-k", "-m"):
                 self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
-            for narrowing in ("-k", "-m"):
-                self.assertNotIn(narrowing, command)
 
     def test_heavy_coordination_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -2130,9 +2128,10 @@ class RepoHygieneTests(unittest.TestCase):
             "- name: part2 run: python -m pytest b.py -q"
         ).split()
         self._assert_pytest_commands_unfiltered(base_tokens, expected_count=2)
-        for flag in ("-k", "-m", "--ignore=foo"):
+        after_part1_q = base_tokens.index("-q") + 1
+        for flag in ("-k", "-kfoo", "-m", "-m=slow", "--ignore=foo"):
             with self.subTest(part=1, flag=flag):
-                mutated = base_tokens[:7] + [flag] + base_tokens[7:]
+                mutated = base_tokens[:after_part1_q] + [flag] + base_tokens[after_part1_q:]
                 with self.assertRaises(AssertionError):
                     self._assert_pytest_commands_unfiltered(mutated, expected_count=2)
             with self.subTest(part=2, flag=flag):
