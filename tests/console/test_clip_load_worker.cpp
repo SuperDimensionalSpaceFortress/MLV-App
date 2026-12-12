@@ -16,6 +16,9 @@
 #include <QTimer>
 
 #include <cstdio>
+#include <cstring>
+
+#include <QDir>
 
 #include <atomic>
 #include <chrono>
@@ -1498,4 +1501,238 @@ TEST(ClipLoadWorker, R5_DeferredResolveReadsNothingInAnyBranch)
     std::printf( "    deferred resolve: cases=%d deferred=%d\n", checked, deferred );
     ASSERT_EQ( 56, checked );
     ASSERT_TRUE( deferred > 0 );
+}
+
+namespace
+{
+// r7 (adversary 22a419ce A2): the exact oracle, the index name the native loader writes and reads (video_mlv.c save_mapp /
+// load_mapp: memcpy the path, strrchr for its LAST '.', overwrite from there with ".MAPP"); a path with no dot keeps its
+// spelling. Then the one normalization the key adds (separators, "." / ".." segments, case on Windows and macOS).
+QString oracleIndexKey( const QString &path )
+{
+    const QByteArray raw = path.toUtf8();
+    std::vector<char> buf( static_cast<size_t>( raw.size() ) + 8, 0 );
+    std::memcpy( buf.data(), raw.constData(), static_cast<size_t>( raw.size() ) );
+    char *dot = std::strrchr( buf.data(), '.' );
+    if( dot ) std::memcpy( dot, ".MAPP\0", 6 );
+    QString key = QDir::cleanPath( QDir::fromNativeSeparators( QString::fromUtf8( buf.data() ) ) );
+#if defined( Q_OS_WIN ) || defined( Q_OS_MACOS )
+    key = key.toCaseFolded();
+#endif
+    return key;
+}
+}
+
+// r7 (adversary 22a419ce A2, differential against the exact oracle): two paths share a sidecar key exactly when the native
+// loader would write one index file for both. 400 generated paths (dotted folders, dot-files, dotless files, "." / ".."
+// segments, both separators, drive and root prefixes): every key equals the oracle's, and every one of the 79800 pairs
+// agrees. Plus the adversary's two shapes: two dot-files in one folder, and two dotless files in one dotted folder.
+TEST(ClipLoadWorker, R7_A2_SidecarKeyIsTheIndexNameTheLoaderWrites)
+{
+    ASSERT_TRUE( clipload::sidecarStemKey( QStringLiteral( "C:/Clips/! Shoot/.abc" ) )
+                 == clipload::sidecarStemKey( QStringLiteral( "C:/Clips/! Shoot/.xyz" ) ) );
+    ASSERT_TRUE( clipload::sidecarStemKey( QStringLiteral( "C:/Clips/d.e/f" ) )
+                 == clipload::sidecarStemKey( QStringLiteral( "C:/Clips/d.e/g" ) ) );
+    ASSERT_TRUE( clipload::sidecarStemKey( QStringLiteral( "C:/Clips/noext" ) )
+                 != clipload::sidecarStemKey( QStringLiteral( "C:/Clips/other" ) ) );
+    const char *const segments[] = { "a", "B", "a.b", ".x", ".y", "..", ".", "c.d", "f", "! S", "A.B" };
+    const char *const prefixes[] = { "", "C:/", "/", "C:\\" };
+    std::mt19937 rng( 20261212u );
+    std::vector<QString> paths;
+    for( int i = 0; i < 400; ++i )
+    {
+        QString p = QString::fromLatin1( prefixes[rng() % 4] );
+        const int n = 1 + static_cast<int>( rng() % 4 );
+        for( int s = 0; s < n; ++s )
+        {
+            if( s ) p += ( rng() % 2 ) ? QLatin1Char( '/' ) : QLatin1Char( '\\' );
+            p += QString::fromLatin1( segments[rng() % ( sizeof( segments ) / sizeof( segments[0] ) )] );
+        }
+        paths.push_back( p );
+    }
+    int keyMismatches = 0;
+    for( const QString &p : paths )
+    {
+        if( clipload::sidecarStemKey( p ) == oracleIndexKey( p ) ) continue;
+        if( ++keyMismatches <= 5 )
+            std::printf( "    key mismatch: path=%s key=%s oracle=%s\n", qPrintable( p ), qPrintable( clipload::sidecarStemKey( p ) ),
+                         qPrintable( oracleIndexKey( p ) ) );
+    }
+    int pairs = 0;
+    int shared = 0;
+    int pairMismatches = 0;
+    for( size_t i = 0; i < paths.size(); ++i )
+        for( size_t j = i + 1; j < paths.size(); ++j )
+        {
+            const bool oracleSame = oracleIndexKey( paths[i] ) == oracleIndexKey( paths[j] );
+            const bool keySame = clipload::sidecarStemKey( paths[i] ) == clipload::sidecarStemKey( paths[j] );
+            if( oracleSame ) ++shared;
+            if( oracleSame != keySame ) ++pairMismatches;
+            ++pairs;
+        }
+    std::printf( "    sidecar key differential: paths=%d pairs=%d shared=%d keyMismatches=%d pairMismatches=%d\n",
+                 static_cast<int>( paths.size() ), pairs, shared, keyMismatches, pairMismatches );
+    ASSERT_EQ( 79800, pairs );
+    ASSERT_TRUE( shared > 0 );
+    ASSERT_EQ( 0, keyMismatches );
+    ASSERT_EQ( 0, pairMismatches );
+}
+
+namespace
+{
+// r7 (adversary 22a419ce A3): a clock whose next read ON THE WORKER returns the value it holds and then jumps: the worker's
+// last clock read before its exchange is early, the exchange itself (and every later read) is late.
+struct JumpClock
+{
+    std::atomic<qint64> now{ 0 };
+    std::atomic<qint64> jumpTo{ 0 };
+    std::atomic<bool> armed{ false };
+    std::mutex m;
+    std::thread::id worker;
+    void arm( qint64 early, qint64 late )
+    {
+        {
+            std::lock_guard<std::mutex> lock( m );
+            worker = std::this_thread::get_id();
+        }
+        now.store( early, std::memory_order_release );
+        jumpTo.store( late, std::memory_order_release );
+        armed.store( true, std::memory_order_release );
+    }
+    clipload::MonoClock fn()
+    {
+        return [this]() -> qint64
+        {
+            const qint64 v = now.load( std::memory_order_acquire );
+            if( !armed.load( std::memory_order_acquire ) ) return v;
+            {
+                std::lock_guard<std::mutex> lock( m );
+                if( worker != std::this_thread::get_id() ) return v;
+            }
+            bool expected = true;
+            if( armed.compare_exchange_strong( expected, false, std::memory_order_acq_rel ) )
+                now.store( jumpTo.load( std::memory_order_acquire ), std::memory_order_release );
+            return v;
+        };
+    }
+};
+}
+
+// r7 (adversary 22a419ce A3, TIMING-BOUND SWEEP): the worker's last clock read before its exchange reads tPub - 6 ms and the
+// exchange lands at tPub. Swept tPub 0..400 ms in 25 ms steps plus 190..210 ms in 1 ms steps (37 points) against a 200 ms
+// deadline, fake clock. Oracle: adopted iff tPub < 200; every other point is Stalled (deadline) and its object is freed
+// exactly once, nothing reaching the waiter.
+TEST(ClipLoadWorker, R7_A3_OnlyAPublicationBeforeTheDeadlineIsAdopted)
+{
+    constexpr qint64 kDeadline = 200;
+    std::set<qint64> points;
+    for( qint64 t = 0; t <= 400; t += 25 ) points.insert( t );
+    for( qint64 t = 190; t <= 210; ++t ) points.insert( t );
+    int n = 0;
+    int adopted = 0;
+    int mismatches = 0;
+    for( const qint64 tPub : points )
+    {
+        JumpClock clock;
+        FreeLog freed;
+        Clip clip( 2174, 16200 );
+        clipload::ClipLoader loader(
+            [&clock, &clip, tPub]( const QString &, int, int *, char * ) -> mlvObject_t *
+            {
+                clock.arm( tPub - 6, tPub );
+                return &clip.video;
+            },
+            [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
+        loader.setClock( clock.fn() );
+        const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A3-pub-%1" ).arg( tPub ) ), static_cast<int>( kDeadline ) );
+        const bool expectAdopted = tPub < kDeadline;
+        ++n;
+        if( expectAdopted )
+        {
+            ++adopted;
+            if( !( res.outcome == clipload::Outcome::Adopted && res.object == &clip.video ) ) ++mismatches;
+        }
+        else
+        {
+            if( !( res.outcome == clipload::Outcome::Stalled && res.object == nullptr
+                   && res.stallReason == clipload::StallReason::Deadline ) )
+            {
+                ++mismatches;
+                std::printf( "    tPub=%lld outcome=%s\n", static_cast<long long>( tPub ), clipload::outcomeName( res.outcome ) );
+            }
+            if( !pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) ) ++mismatches;
+        }
+        ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+        if( res.outcome == clipload::Outcome::Adopted ) ASSERT_EQ( 0, freed.total() );
+    }
+    std::printf( "    publication sweep: points=%d adopted=%d mismatches=%d\n", n, adopted, mismatches );
+    ASSERT_EQ( 37, n );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// r7 (adversary 22a419ce A8): a recorded frame entry that is empty or of another length supplies no pixels: it is a miss,
+// read live, never a replayed hit.
+TEST(ClipLoadWorker, R7_A8_AnEmptyOrShortRecordedFrameIsAMiss)
+{
+    const size_t elems = static_cast<size_t>( kW ) * kH;
+    for( const int variant : { 0, 1 } )
+    {
+        auto data = std::make_shared<clipload::Prefetch>();
+        data->frameElems = elems;
+        data->frames[0] = makeFrame( 0 );
+        if( variant == 0 ) data->frames[1] = std::vector<uint16_t>();
+        else data->frames[1] = std::vector<uint16_t>( elems / 2, 7 );
+        CountingReader live;
+        clipload::Replay replay( data, live.reader(), []() { return QString(); }, elems );
+        const rawlevels::FrameReader read = replay.reader();
+        std::vector<uint16_t> buf( elems, 0 );
+        ASSERT_TRUE( read( 0, buf.data() ) );
+        ASSERT_EQ( 1, replay.replayedFrames() );
+        ASSERT_TRUE( read( 1, buf.data() ) );
+        ASSERT_EQ( 1, replay.replayedFrames() );
+        ASSERT_EQ( 1, replay.liveReads() );
+        ASSERT_TRUE( replay.missed() );
+        ASSERT_TRUE( buf == makeFrame( 1 ) );
+    }
+}
+
+// r7 (adversary 22a419ce A12): a worker that gives itself up past its deadline is counted among the abandoned workers until
+// its cleanup ends. Blocked in its free, it counts 1; with the cap at 1 the next load is Busy without starting a worker.
+TEST(ClipLoadWorker, R7_A12_ASelfAbandonedWorkerCountsUntilItsFreeEnds)
+{
+    FakeClock clock;
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    FreeLog freed;
+    Clip clip( 2174, 16200 );
+    std::atomic<bool> inFree{ false };
+    std::atomic<int> opens{ 0 };
+    clipload::ClipLoader loader(
+        [&clock, &clip, &opens]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            ++opens;
+            clock.now.store( 250, std::memory_order_release );   // the open returns past the 200 ms deadline
+            return &clip.video;
+        },
+        [&inFree, &latch, &freed]( mlvObject_t *obj )
+        {
+            inFree = true;
+            latch.wait();   // the free blocks (a file handle closing on a share)
+            freed.note( obj );
+        } );
+    DrainAtEnd drainAtEnd{ latch, loader };
+    loader.setClock( clock.fn() );
+    const clipload::Result first = loader.load( job( 1, QStringLiteral( "seam:A12-first" ) ), 200 );
+    ASSERT_TRUE( first.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( first.stallReason == clipload::StallReason::Deadline );
+    ASSERT_TRUE( pumpUntil( [&]() { return inFree.load(); }, 5000 ) );
+    ASSERT_EQ( 1, loader.abandonedRunning() );
+    loader.setMaxAbandonedRunning( 1 );
+    const clipload::Result second = loader.load( job( 2, QStringLiteral( "seam:A12-second" ) ), 200 );
+    ASSERT_TRUE( second.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( second.stallReason == clipload::StallReason::Busy );
+    ASSERT_EQ( 1, opens.load() );
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) );
+    ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
 }
