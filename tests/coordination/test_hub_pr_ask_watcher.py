@@ -505,7 +505,8 @@ class TestReplyTargeting(WatchCase):
 
     def test_a_review_thread_ask_is_resolved_by_an_issue_ack_that_names_it(self):
         self.open_list((223, 'product/CARD-T223'))
-        self.issues(223, [comment(5000003, OWNER, f'ACK: inline one, {link(223)}{ID_A}', created=T2)])
+        # a review comment's URL fragment is #discussion_r<id> (r5 pass 3 A5: an #issuecomment- link names an issue comment only)
+        self.issues(223, [comment(5000003, OWNER, f'ACK: inline one, https://github.com/{REPO}/pull/223#discussion_r{ID_A}', created=T2)])
         self.pulls(223, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T1)])
         self.both_modes(223, [ID_B])
 
