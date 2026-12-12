@@ -12,6 +12,7 @@ else in a tool names a project.
 | `cos-open-ask-scan.ps1` | Reads the Chief-of-Staff feedback files on the bus ref and reports every open ACK ask (exit 0 none, 10 unanswered, 20 blind). |
 | `Test-CosOpenAskScan.ps1` + `cos-scan-fixtures-bus/` | Its fixture-driven suite (`TESTS passed=<n> failed=0`). |
 | `hub-profile.json`, `HubProfile.psm1` | The profile and its loader (`Get-HubProfile`). |
+| `watch-pr-asks.ps1` | PR-ASK-ETAG-WATCHER-NEAR-REALTIME-1. ETag watcher over `issues/<pr>/comments` and `pulls/<pr>/comments` of every open `product/` PR: one `NEWASK` line per new, unhandled owner-account ask (self-replies filtered by the `ACK:` / `DISTINGUISH:` first line or the `mlvapp-factory-ack` marker, never by login; dedupe by comment id; ask test = the scan's own `HasAskText`, extracted by AST). `-AssertNoUnhandled <pr>` is the pre-push check (exit 10 unhandled, 20 unknown). Its state file lives under the board's `.claude-state`, never in a worktree. Tests: `tests/coordination/test_hub_pr_ask_watcher.py`. Not wired into the hub tick or any push path yet. |
 
 CI runs `tests/coordination/test_hub_cos_open_ask_scan.py`, which runs the suite and the profile rows.
 

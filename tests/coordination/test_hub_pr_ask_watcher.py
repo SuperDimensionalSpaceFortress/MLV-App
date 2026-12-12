@@ -1,0 +1,416 @@
+"""Contract tests for the near-realtime PR ask watcher (PR-ASK-ETAG-WATCHER-NEAR-REALTIME-1).
+
+tools/coordination/hub/watch-pr-asks.ps1 polls issues/<pr>/comments and pulls/<pr>/comments for every open factory PR with
+per-endpoint ETags and prints one NEWASK line per new, unhandled owner-account ask. Every scenario runs against raw
+`gh api -i` response fixtures written under a temp dir (or a fake gh.cmd); GitHub is never read and nothing is posted.
+One scenario per filter case: owner ask, ACK: self-reply, DISTINGUISH:, marker, non-owner, duplicate id, 304 with no new
+comments, unreadable call.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HUB = ROOT / 'tools' / 'coordination' / 'hub'
+WATCHER = HUB / 'watch-pr-asks.ps1'
+SCAN = HUB / 'cos-open-ask-scan.ps1'
+
+PWSH = ['pwsh.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass']
+REPO = 'SuperDimensionalSpaceFortress/MLV-App'
+OWNER = 'layibabalola'
+MARKER = 'mlvapp-factory-ack'
+T0 = '2026-12-12T01:00:00Z'
+T1 = '2026-12-12T02:00:00Z'
+T2 = '2026-12-12T03:00:00Z'
+ASK = 'Dot ADVISORY.\n\nACK required: reply with `ACK: <plan or ETA>` or DISTINGUISH.'
+
+
+def comment(cid, login, body, created=T0, updated=None):
+    return {'id': cid, 'user': {'login': login}, 'body': body, 'created_at': created, 'updated_at': updated or created}
+
+
+def resp(body, status='200 OK', etag='"e1"', link=None, raw_body=None):
+    head = f'HTTP/2.0 {status}\r\nEtag: {etag}\r\nX-Ratelimit-Remaining: 4999\r\n'
+    if link:
+        head += f'Link: {link}\r\n'
+    payload = raw_body if raw_body is not None else ('' if body is None else json.dumps(body))
+    return head + '\r\n' + payload
+
+
+def scratch_base():
+    """A temp base OUTSIDE the worktree: the watcher refuses a state file inside it, and a lane's TEMP can sit under the worktree."""
+    base = Path(tempfile.gettempdir()).resolve()
+    if base == ROOT or ROOT in base.parents:
+        base = ROOT.parent
+    return base
+
+
+class WatchCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='pr-ask-watch-test-', dir=str(scratch_base())))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fx = self.tmp / 'fx'
+        self.fx.mkdir()
+        self.state = self.tmp / 'state' / 'watch-state.json'
+
+    # ---- fixture writers -------------------------------------------------------------------------------------------
+    def put(self, name, text):
+        (self.fx / f'{name}.resp.txt').write_text(text, encoding='utf-8', newline='')
+
+    def open_list(self, *prs, status='200 OK', etag='"L1"'):
+        rows = [{'number': n, 'head': {'ref': ref}} for n, ref in prs]
+        self.put('open-prs', resp(rows if status.startswith('200') else None, status=status, etag=etag))
+
+    def issues(self, n, rows, **kw):
+        self.put(f'issues-{n}', resp(rows if kw.get('status', '200').startswith('200') else None, **kw))
+
+    def pulls(self, n, rows, **kw):
+        self.put(f'pulls-{n}', resp(rows if kw.get('status', '200').startswith('200') else None, **kw))
+
+    def requests(self):
+        p = self.fx / 'requests.log'
+        return p.read_text(encoding='utf-8').splitlines() if p.exists() else []
+
+    # ---- runner ----------------------------------------------------------------------------------------------------
+    def run_watch(self, *args, script=WATCHER, state=True, extra_env=None, timeout=300):
+        self.assertTrue(script.exists(), f'{script} does not exist')
+        cmd = [*PWSH, '-File', str(script), '-Repo', REPO, '-OwnerLogin', OWNER]
+        if state:
+            cmd += ['-StateFile', str(self.state)]
+        cmd += list(args)
+        env = {**os.environ, 'GH_TOKEN': 'invalid-token-hermetic-suite', 'GITHUB_TOKEN': 'invalid-token-hermetic-suite'}
+        env.update(extra_env or {})
+        r = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, cwd=str(self.tmp), env=env)
+        return r.returncode, r.stdout, r.stderr
+
+    def watch(self, *args, **kw):
+        return self.run_watch('-FixtureDir', str(self.fx), *args, **kw)
+
+    def newasks(self, out):
+        return [l for l in out.splitlines() if l.startswith('NEWASK ')]
+
+
+class TestFilterCases(WatchCase):
+    def test_owner_ask_wakes_once_with_typed_line(self):
+        self.open_list((101, 'product/CARD-A-1'))
+        self.issues(101, [comment(9001, OWNER, ASK)])
+        self.pulls(101, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        self.assertEqual(self.newasks(out), [
+            f'NEWASK pr=101 branch=product/CARD-A-1 src=issue comment=9001 created={T0} updated={T0}'])
+        self.assertRegex(out, r'(?m)^WATCH_DONE new=1 unknown=0 ')
+
+    def test_self_reply_with_ack_prefix_is_not_an_ask(self):
+        self.open_list((102, 'product/CARD-B-1'))
+        self.issues(102, [comment(9002, OWNER, 'ACK: plan below. The ask said ACK required and DISTINGUISH.')])
+        self.pulls(102, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.newasks(out), [])
+
+    def test_self_reply_with_distinguish_prefix_is_not_an_ask(self):
+        self.open_list((103, 'product/CARD-C-1'))
+        self.issues(103, [comment(9003, OWNER, '  \nDISTINGUISH: ACK required does not apply here.')])
+        self.pulls(103, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.newasks(out), [])
+
+    def test_factory_marker_is_not_an_ask_even_when_it_quotes_one(self):
+        self.open_list((104, 'product/CARD-D-1'))
+        body = f'Summary of the reply\n\n> ACK required: ACK: <plan or ETA>\n\n<!-- {MARKER} -->'
+        self.issues(104, [comment(9004, OWNER, body)])
+        self.pulls(104, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.newasks(out), [])
+
+    def test_non_owner_comment_is_ignored_and_login_alone_never_filters_the_owner(self):
+        self.open_list((105, 'product/CARD-E-1'))
+        self.issues(105, [comment(9005, 'someone-else', ASK), comment(9006, OWNER, ASK, created=T1)])
+        self.pulls(105, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        self.assertEqual([l.split()[4] for l in self.newasks(out)], ['comment=9006'])
+
+    def test_duplicate_id_in_one_response_and_across_runs_wakes_once(self):
+        self.open_list((106, 'product/CARD-F-1'))
+        dup = comment(9007, OWNER, ASK)
+        self.issues(106, [dup, dup])
+        self.pulls(106, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        self.assertEqual(len(self.newasks(out)), 1, out)
+        # second run, same content but a new etag (so a 200 again): the id is already emitted
+        self.issues(106, [dup, dup], etag='"e2"')
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.newasks(out), [])
+
+    def test_304_with_no_new_comments_sends_the_etag_and_wakes_nothing(self):
+        self.open_list((107, 'product/CARD-G-1'))
+        self.issues(107, [comment(9008, OWNER, ASK)], etag='"iss-7"')
+        self.pulls(107, [], etag='"pul-7"')
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        (self.fx / 'requests.log').unlink()
+        self.open_list((107, 'product/CARD-G-1'), status='304 Not Modified', etag='"L1"')
+        self.issues(107, None, status='304 Not Modified', etag='"iss-7"')
+        self.pulls(107, None, status='304 Not Modified', etag='"pul-7"')
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.newasks(out), [])
+        self.assertRegex(out, r'(?m)^WATCH_DONE new=0 unknown=0 .*not_modified=3\b')
+        reqs = self.requests()
+        self.assertIn('GET issues-107 page=1 inm="iss-7"', reqs)
+        self.assertIn('GET pulls-107 page=1 inm="pul-7"', reqs)
+        self.assertIn('GET open-prs page=1 inm="L1"', reqs)
+
+    def test_unreadable_call_is_unknown_never_no_asks(self):
+        self.open_list((108, 'product/CARD-H-1'))
+        self.issues(108, [])
+        self.put('pulls-108', 'FAIL')
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=108 reason=\S+')
+        self.assertEqual(self.newasks(out), [])
+
+    def test_missing_fixture_and_error_status_are_unknown(self):
+        self.open_list((109, 'product/CARD-I-1'))
+        self.issues(109, [], status='502 Bad Gateway')
+        # pulls-109 file absent
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=109 reason=')
+
+    def test_open_list_failure_is_blind_exit_20(self):
+        self.put('open-prs', 'FAIL')
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-')
+
+    def test_304_without_a_cached_body_is_unknown(self):
+        self.open_list((110, 'product/CARD-J-1'))
+        self.issues(110, None, status='304 Not Modified')
+        self.pulls(110, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=110 reason=not-modified-without-cache')
+
+    def test_unparsable_body_and_row_without_time_are_unknown(self):
+        self.open_list((111, 'product/CARD-K-1'), (112, 'product/CARD-L-1'))
+        self.put('issues-111', resp(None, raw_body='{"message":"Not Found"}'))
+        self.pulls(111, [])
+        bad = comment(9009, OWNER, ASK)
+        del bad['created_at']
+        self.issues(112, [bad])
+        self.pulls(112, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=111 reason=comments-unparsable')
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=112 reason=comments-unparsable')
+        self.assertEqual(self.newasks(out), [])
+
+
+class TestHandledAndSurfaces(WatchCase):
+    def test_ask_answered_by_a_later_owner_ack_is_not_woken(self):
+        self.open_list((120, 'product/CARD-M-1'))
+        self.issues(120, [comment(9100, OWNER, ASK, created=T0), comment(9101, OWNER, 'ACK: on it, ETA 1h', created=T1)])
+        self.pulls(120, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.newasks(out), [])
+
+    def test_an_ack_older_than_the_ask_does_not_answer_it(self):
+        self.open_list((121, 'product/CARD-N-1'))
+        self.issues(121, [comment(9102, OWNER, 'ACK: earlier plan', created=T0), comment(9103, OWNER, ASK, created=T1)])
+        self.pulls(121, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        self.assertEqual(len(self.newasks(out)), 1)
+
+    def test_inline_review_comment_ask_wakes_and_an_issue_ack_answers_it(self):
+        self.open_list((122, 'product/CARD-O-1'))
+        self.issues(122, [])
+        self.pulls(122, [comment(9200, OWNER, ASK, created=T0)])
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        self.assertIn(f'NEWASK pr=122 branch=product/CARD-O-1 src=review comment=9200 created={T0} updated={T0}', out)
+        self.issues(122, [comment(9201, OWNER, 'ACK: fixing in next push', created=T1)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', '122')
+        self.assertEqual(code, 0, out + err)
+
+    def test_an_ack_inside_a_review_thread_does_not_answer(self):
+        self.open_list((123, 'product/CARD-P-1'))
+        self.issues(123, [])
+        self.pulls(123, [comment(9300, OWNER, ASK, created=T0), comment(9301, OWNER, 'ACK: in thread', created=T1)])
+        code, out, err = self.watch('-AssertNoUnhandled', '123')
+        self.assertEqual(code, 10, out + err)
+        self.assertRegex(out, r'(?m)^UNHANDLED pr=123 src=review comment=9300 ask_utc=')
+
+    def test_branch_filter_polls_only_factory_branches(self):
+        self.open_list((130, 'product/CARD-Q-1'), (131, 'feature/by-hand'))
+        self.issues(130, [])
+        self.pulls(130, [])
+        self.issues(131, [comment(9400, OWNER, ASK)])
+        self.pulls(131, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse([r for r in self.requests() if '131' in r], self.requests())
+        code, out, err = self.watch('-BranchPrefix', 'feature/')
+        self.assertEqual(code, 10, out + err)
+        self.assertIn('pr=131', out)
+
+    def test_multi_page_endpoint_reads_every_page_and_is_never_trusted_to_a_304(self):
+        self.open_list((140, 'product/CARD-R-1'))
+        self.put('issues-140', resp([comment(9500, OWNER, 'ACK: first page', created=T0)],
+                                    link='<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=2>; rel="last"'))
+        self.put('issues-140.p2', resp([comment(9501, OWNER, ASK, created=T1)]))
+        self.pulls(140, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        self.assertIn('comment=9501', out)
+        (self.fx / 'requests.log').unlink()
+        self.watch()
+        self.assertIn('GET issues-140 page=1 inm=-', self.requests())
+
+    def test_a_truncated_page_chain_is_unknown(self):
+        self.open_list((141, 'product/CARD-S-1'))
+        self.put('issues-141', resp([], link='<https://api.github.com/x?page=2>; rel="next"'))
+        # page 2 absent = unreadable
+        self.pulls(141, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=141 reason=')
+
+
+class TestAssertMode(WatchCase):
+    def test_assert_exits_10_while_an_ask_is_unanswered_and_0_after_the_ack(self):
+        self.open_list((150, 'product/CARD-T-1'))
+        self.issues(150, [comment(9600, OWNER, ASK)])
+        self.pulls(150, [])
+        code, out, err = self.watch('-AssertNoUnhandled', '150')
+        self.assertEqual(code, 10, out + err)
+        self.assertRegex(out, rf'(?m)^UNHANDLED pr=150 src=issue comment=9600 ask_utc={T0}')
+        self.assertRegex(out, r'(?m)^ASSERT pr=150 unhandled=1 unknown=0$')
+        self.issues(150, [comment(9600, OWNER, ASK), comment(9601, OWNER, 'DISTINGUISH: not applicable', created=T1)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', '150')
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(out, r'(?m)^ASSERT pr=150 unhandled=0 unknown=0$')
+
+    def test_assert_is_unknown_not_clean_when_a_call_fails(self):
+        self.open_list((151, 'product/CARD-U-1'))
+        self.issues(151, [])
+        self.put('pulls-151', 'FAIL')
+        code, out, err = self.watch('-AssertNoUnhandled', '151')
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^ASSERT pr=151 unhandled=0 unknown=1$')
+
+    def test_assert_works_from_the_cache_on_a_304_and_does_not_touch_the_state_or_the_wake_dedupe(self):
+        self.open_list((152, 'product/CARD-V-1'))
+        self.issues(152, [comment(9700, OWNER, ASK)], etag='"i"')
+        self.pulls(152, [], etag='"p"')
+        # assert first, with no state file: it must not create one
+        code, out, err = self.watch('-AssertNoUnhandled', '152')
+        self.assertEqual(code, 10, out + err)
+        self.assertFalse(self.state.exists())
+        # the watcher still wakes (assert did not consume the wake), then 304s keep the assert honest from the cache
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        before = self.state.read_bytes()
+        self.issues(152, None, status='304 Not Modified', etag='"i"')
+        self.pulls(152, None, status='304 Not Modified', etag='"p"')
+        code, out, err = self.watch('-AssertNoUnhandled', '152')
+        self.assertEqual(code, 10, out + err)
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_assert_on_a_pr_that_is_not_open_is_unknown(self):
+        self.open_list((153, 'product/CARD-W-1'))
+        code, out, err = self.watch('-AssertNoUnhandled', '999')
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=999 reason=pr-not-open')
+
+
+class TestInfrastructure(WatchCase):
+    def test_state_file_inside_the_worktree_is_refused(self):
+        self.open_list()
+        code, out, err = self.run_watch('-FixtureDir', str(self.fx), '-StateFile', str(ROOT / 'tmp-watch-state.json'), state=False)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn('state-file-inside-worktree', out + err)
+        self.assertFalse((ROOT / 'tmp-watch-state.json').exists())
+
+    def test_the_ask_test_is_the_scans_own_function_not_a_second_regex(self):
+        # a copy of the scan whose HasAskText never matches: an owner ask must then not wake
+        text = SCAN.read_text(encoding='utf-8')
+        patched = re.sub(r'(function HasAskText\(\[string\]\$Text, \[switch\]\$ExplicitOnly\) \{)', r'\1\n    return $false', text, count=1)
+        self.assertNotEqual(text, patched)
+        scan_copy = self.tmp / 'scan-never-asks.ps1'
+        scan_copy.write_text(patched, encoding='utf-8', newline='\n')
+        self.open_list((160, 'product/CARD-X-1'))
+        self.issues(160, [comment(9800, OWNER, ASK)])
+        self.pulls(160, [])
+        code, out, err = self.watch('-ScanScript', str(scan_copy))
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.newasks(out), [])
+        code, out, err = self.watch('-ScanScript', str(SCAN), '-AssertNoUnhandled', '160')
+        self.assertEqual(code, 10, out + err)
+
+    def test_a_scan_without_hasasktext_is_blind(self):
+        scan_copy = self.tmp / 'scan-empty.ps1'
+        scan_copy.write_text('# no ask test here\nexit 0\n', encoding='utf-8')
+        self.open_list((161, 'product/CARD-Y-1'))
+        code, out, err = self.watch('-ScanScript', str(scan_copy))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=ask-detector-missing')
+
+    def test_loop_dedupes_inside_one_process(self):
+        self.open_list((162, 'product/CARD-Z-1'))
+        self.issues(162, [comment(9900, OWNER, ASK)])
+        self.pulls(162, [])
+        code, out, err = self.watch('-Loop', '-IntervalSec', '0', '-MaxPasses', '2')
+        self.assertEqual(len(self.newasks(out)), 1, out)
+        self.assertEqual(len(re.findall(r'(?m)^WATCH ', out)), 2, out)
+
+    def test_an_unreadable_state_file_is_reported_and_replaced(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text('{not json', encoding='utf-8')
+        self.open_list((163, 'product/CARD-AA-1'))
+        self.issues(163, [])
+        self.pulls(163, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-unreadable')
+        json.loads(self.state.read_text(encoding='utf-8'))
+
+    def test_live_path_reads_the_status_line_not_the_exit_code(self):
+        # first a fixture run seeds etags and caches, then a fake gh.cmd answers 304 and exits 1 for every call (as the real gh does)
+        self.open_list((170, 'product/CARD-AB-1'))
+        self.issues(170, [comment(9950, OWNER, ASK)])
+        self.pulls(170, [])
+        code, out, err = self.watch()
+        self.assertEqual(code, 10, out + err)
+        fake = self.tmp / 'gh.cmd'
+        fake.write_text('@echo off\r\necho HTTP/2.0 304 Not Modified\r\necho Etag: "x"\r\necho.\r\nexit /b 1\r\n', encoding='ascii', newline='')
+        code, out, err = self.run_watch('-GhExe', str(fake))
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(out, r'(?m)^WATCH_DONE new=0 unknown=0 .*not_modified=3\b')
+
+    def test_a_hung_gh_is_killed_and_reported_unknown(self):
+        fake = self.tmp / 'gh-hang.cmd'
+        fake.write_text('@echo off\r\nping -n 60 127.0.0.1 >nul\r\n', encoding='ascii', newline='')
+        t = time.time()
+        code, out, err = self.run_watch('-GhExe', str(fake), '-GhTimeoutSec', '2')
+        self.assertLess(time.time() - t, 45)
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=open-pr-list-.*TIMEOUT')
+
+
+if __name__ == '__main__':
+    unittest.main()
