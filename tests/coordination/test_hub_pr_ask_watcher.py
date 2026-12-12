@@ -534,12 +534,152 @@ class TestReplyTargeting(WatchCase):
         self.assertEqual(len(self.newasks(out)), 1, out)
         self.assertIn(f'updated={T2}', self.newasks(out)[0])
 
+    # ---- Dot r2 B2: a bare ACK is judged against the asks as they stood when it was posted ---------------------------------
+    def test_e_ambiguous_bare_ack_then_edit_b_keeps_a_open_and_wakes_only_the_new_b_revision(self):
+        # A and B open -> bare ACK (two asks stood: it resolves neither) -> edit B: A must stay open (the old ACK never transfers to it)
+        # and B's new revision wakes once; A, already woken, does not wake again.
+        T_EDIT = '2026-12-12T05:00:00Z'
+        self.two_asks(240, comment(5000003, OWNER, 'ACK: on it, ETA 1h', created=T2), etag='"b0"')
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_A), str(ID_B)], out + err)
+        self.issues(240, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B + '\n\nEdited: one more blocker.', created=T1, updated=T_EDIT),
+                          comment(5000003, OWNER, 'ACK: on it, ETA 1h', created=T2)], etag='"b1"')
+        code, out, err = self.watch('-AssertNoUnhandled', '240')
+        self.assertEqual(self.unhandled(out), [str(ID_A), str(ID_B)], out + err)
+        self.assertEqual(code, 10, out + err)
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_B)], 'only the new B revision wakes: ' + out + err)
+        self.assertIn(f'updated={T_EDIT}', self.newasks(out)[0])
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [], 'same revisions: no further wake')
+        code, out, err = self.watch('-AssertNoUnhandled', '240')
+        self.assertEqual(self.unhandled(out), [str(ID_A), str(ID_B)], out + err)
+
+    def test_e_a_second_bare_ack_after_the_edit_still_resolves_neither(self):
+        T_EDIT = '2026-12-12T05:00:00Z'
+        self.open_list((241, 'product/CARD-T241'))
+        self.issues(241, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B + '\n\nEdited.', created=T1, updated=T_EDIT),
+                          comment(5000003, OWNER, 'ACK: on it, ETA 1h', created=T2), comment(5000004, OWNER, 'ACK: again, ETA 2h', created='2026-12-12T06:00:00Z')])
+        self.pulls(241, [])
+        self.both_modes(241, [ID_A, ID_B])
+
+    def test_e_a_bare_ack_never_resolves_the_edited_sole_ask_it_stood_before(self):
+        # one ask, a bare ACK, then the ask is edited: the ACK answered the old revision only
+        self.open_list((242, 'product/CARD-T242'))
+        self.issues(242, [comment(ID_A, OWNER, ASK_A + '\n\nEdited.', created=T0, updated='2026-12-12T05:00:00Z'), comment(5000003, OWNER, 'ACK: on it, ETA 1h', created=T2)])
+        self.pulls(242, [])
+        self.both_modes(242, [ID_A])
+
+    def test_e_the_same_holds_when_b_is_a_review_thread_ask(self):
+        T_EDIT = '2026-12-12T05:00:00Z'
+        self.open_list((243, 'product/CARD-T243'))
+        self.issues(243, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it, ETA 1h', created=T2)])
+        self.pulls(243, [comment(ID_B, OWNER, ASK_B + '\n\nEdited.', created=T1, updated=T_EDIT)])
+        self.both_modes(243, [ID_A, ID_B])
+
+    def test_e_an_ack_quoting_a_line_that_b_edited_away_is_untargeted_and_never_lands_on_a(self):
+        # the ACK quoted B's old blocker line; B was then rewritten, so the line no longer names any ask: it reads as a bare ACK over the two asks that stood
+        T_EDIT = '2026-12-12T05:00:00Z'
+        self.open_list((245, 'product/CARD-T245'))
+        b_new = 'Dot ADVISORY second, revised.\n\nBlocker gamma: the lock file is never released on abort.\n\nACK required: reply with `ACK: <plan or ETA>` or DISTINGUISH.'
+        quoted = '> Blocker beta: the manifest hash ignores the trailing newline.\n\nACK: on it, ETA 1h'
+        self.issues(245, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, b_new, created=T1, updated=T_EDIT), comment(5000003, OWNER, quoted, created=T2)])
+        self.pulls(245, [])
+        self.both_modes(245, [ID_A, ID_B])
+
+    def test_e_an_ask_posted_after_the_bare_ack_is_not_counted_among_the_asks_that_stood(self):
+        # A (T0), bare ACK (T1), B (T2): only A stood when the ACK was posted, so it resolves A and never reaches B
+        self.open_list((244, 'product/CARD-T244'))
+        self.issues(244, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: first one', created=T1), comment(ID_B, OWNER, ASK_B, created=T2)])
+        self.pulls(244, [])
+        self.both_modes(244, [ID_B])
+
+    # ---- G4: the answer test is NOT shared with the scan, so the divergence is pinned (successor COS-SCAN-QUOTE-REPLY-ACK-1) ----
+    QUOTE_REPLY_ACK = '> Blocker alpha: the retry loop drops the first frame on resume.\n\nACK: on it, ETA 1h'
+    LIVE_SCAN = Path(r'C:\!Layi Wkspc\MLV-App\.claude-state\fleet-runs\hub-tools\cos-open-ask-scan.ps1')
+
+    def scan_answer_patterns(self, script):
+        """Every string literal in <script> that is an ACK/DISTINGUISH answer test, and whether `-cmatch` on QUOTE_REPLY_ACK accepts it (what the scan decides)."""
+        ps = r'''
+$tok = $null; $perr = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:AST_FILE, [ref]$tok, [ref]$perr)
+foreach ($s in $ast.FindAll({ param($a) $a -is [Management.Automation.Language.StringConstantExpressionAst] -and $a.Value -like '*(ACK|DISTINGUISH):*' }, $true)) {
+    "PATTERN@@$($s.Value)@@$($env:QUOTE_REPLY_BODY -cmatch $s.Value)"
+}
+'''
+        r = subprocess.run([*PWSH, '-Command', ps], text=True, capture_output=True, timeout=120,
+                           env={**os.environ, 'AST_FILE': str(script), 'QUOTE_REPLY_BODY': self.QUOTE_REPLY_ACK})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return [tuple(l.split("@@")[1:]) for l in r.stdout.splitlines() if l.startswith("PATTERN@@")]
+
+    def test_g4_pin_the_scan_does_not_skip_quote_lines_but_the_watcher_does(self):
+        scans = [SCAN] + ([self.LIVE_SCAN] if self.LIVE_SCAN.exists() else [])
+        for scan in scans:
+            pats = self.scan_answer_patterns(scan)
+            self.assertGreaterEqual(len(pats), 1, f"{scan}: no inline answer test found: {pats}")
+            for pat, accepts in pats:
+                self.assertEqual(pat, r'^\s*(ACK|DISTINGUISH):', f'{scan}: the scan answer test changed: successor COS-SCAN-QUOTE-REPLY-ACK-1 may be done; retire this pin')
+                self.assertEqual(accepts, 'False', f'{scan}: the scan now reads a quote-reply ACK as an answer; retire this pin (COS-SCAN-QUOTE-REPLY-ACK-1)')
+        # the watcher, on the very same body, reads it as an answer to the ask whose line it quotes
+        self.open_list((250, 'product/CARD-T250'))
+        self.issues(250, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, self.QUOTE_REPLY_ACK, created=T2)])
+        self.pulls(250, [])
+        code, out, err = self.watch('-AssertNoUnhandled', '250')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.unhandled(out), [])
+
+    # ---- G5: the extracted ask function is checked by an AST allowlist, never by a text denylist ---------------------------
+    def ast_violations(self, script):
+        """Run the allowlist over HasAskText in <script>; returns (exit code, violation lines)."""
+        ps = r'''
+$tok = $null; $perr = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:AST_FILE, [ref]$tok, [ref]$perr)
+if ($perr.Count -gt 0) { 'VIOLATION parse-error'; exit 4 }
+$fn = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'HasAskText' }, $true)
+if (-not $fn) { 'VIOLATION HasAskText-missing'; exit 3 }
+$allowedTypes = @('FunctionDefinitionAst','ScriptBlockAst','ParamBlockAst','ParameterAst','TypeConstraintAst','NamedBlockAst','StatementBlockAst','ForEachStatementAst','IfStatementAst','ReturnStatementAst','PipelineAst','CommandExpressionAst','ParenExpressionAst','VariableExpressionAst')
+$allowedOps = @('Isplit','Split','Imatch','Cmatch','Match','And','Or')
+$bad = 0
+foreach ($n in $fn.FindAll({ $true }, $true)) {
+    $t = $n.GetType().Name
+    if ($t -eq 'BinaryExpressionAst') { if ($allowedOps -notcontains [string]$n.Operator) { "VIOLATION BinaryExpressionAst operator=$($n.Operator)"; $bad++ } }
+    elseif ($t -eq 'UnaryExpressionAst') { if ([string]$n.TokenKind -ne 'Not') { "VIOLATION UnaryExpressionAst kind=$($n.TokenKind)"; $bad++ } }
+    elseif ($t -eq 'StringConstantExpressionAst') { }   # a literal; an expandable string ($() inside) is a different type and fails below
+    elseif ($t -eq 'ConstantExpressionAst') { }          # a number literal
+    elseif ($allowedTypes -notcontains $t) { "VIOLATION $t"; $bad++ }
+}
+if ($bad -gt 0) { exit 5 }
+'OK'
+'''
+        r = subprocess.run([*PWSH, '-Command', ps], text=True, capture_output=True, timeout=120, env={**os.environ, 'AST_FILE': str(script)})
+        return r.returncode, [l for l in r.stdout.splitlines() if l.startswith('VIOLATION') or l == 'OK']
+
     def test_the_extracted_ask_function_runs_nothing(self):
-        # watch-pr-asks.ps1 compiles the scan's HasAskText from its text (the launcher census classifies that site on this premise)
+        # watch-pr-asks.ps1 compiles the scan's HasAskText from its text (the launcher census classifies that site on this premise).
+        # Allowlist over the parsed function: only -split, -match, foreach, if, return, literals and variables; a CommandAst or an InvokeMemberExpressionAst fails.
+        code, lines = self.ast_violations(SCAN)
+        self.assertEqual((code, lines), (0, ['OK']))
+
+    def test_the_ast_allowlist_fails_on_a_planted_command_or_method_call_in_a_scratch_copy(self):
         text = SCAN.read_text(encoding='utf-8')
-        m = re.search(r'(?ms)^function HasAskText\b.*?^\}', text)
-        self.assertIsNotNone(m)
-        self.assertNotRegex(m.group(0), r'(?i)Start-Process|Invoke-|\biex\b|\bgh\b|\bgit\b|&\s*[\$\'"(]|AddScript|::Create|\bpwsh\b|Out-File|Set-Content')
+        marker = '    foreach ($line in ($Text -split "\\r?\\n")) {'
+        self.assertEqual(text.count(marker), 1)
+        planted = {
+            'CommandAst': '    Start-Process calc.exe',
+            'CommandAst-alias': '    iex "1"',
+            'InvokeMemberExpressionAst': '    [void]$Text.ToString()',
+            'InvokeMemberExpressionAst-static': '    [void][IO.File]::Exists("x")',
+            'ExpandableStringExpressionAst': '    $z = "$(Get-Date)"',
+            'ScriptBlockExpressionAst': '    $z = { 1 }',
+            'AssignmentStatementAst': '    $z = 1',
+        }
+        for name, line in planted.items():
+            scratch = self.tmp / f'scan-planted-{name}.ps1'
+            scratch.write_text(text.replace(marker, line + '\n' + marker, 1), encoding='utf-8', newline='\n')
+            code, lines = self.ast_violations(scratch)
+            self.assertEqual(code, 5, f'{name}: {lines}')
+            self.assertTrue(any(l.startswith('VIOLATION') for l in lines), f'{name}: {lines}')
+        self.assertEqual(self.ast_violations(SCAN), (0, ['OK']), 'the committed function is untouched')
 
 
 if __name__ == '__main__':

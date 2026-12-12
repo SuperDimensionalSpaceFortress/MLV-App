@@ -12,7 +12,7 @@
 # Ask test: the scan's own HasAskText, extracted from cos-open-ask-scan.ps1 by AST at start-up (-ScanScript). There is no second regex here, so the two cannot drift.
 #   An owner comment is an ANSWER when it starts (after whitespace) with ACK: or DISTINGUISH: (case-sensitive) or holds the marker; else an ASK when HasAskText matches (the scan's rule for an OPEN PR).
 #   An ask is dated by its newest edit (updated_at, as the scan does) and is HANDLED only by an owner ANSWER issue comment strictly newer than it that NAMES it (its comment id or URL, or a quoted line only it carries);
-#   an answer that names nothing resolves the newest open ask before it only when exactly one ask is open (two or more stay open; a quoted line two asks share is ambiguous); an answer that names an id
+#   an answer that names nothing resolves the one ask that stood when it was posted (created before it, edits ignored) only when exactly one stood and that ask was not edited after it (two or more stay open; a quoted line two asks share is ambiguous); an answer that names an id
 #   that is no ask here resolves nothing. An ACK inside a review thread answers nothing (scan rule). See Get-UnhandledAsks.
 #   Only owner-account rows count. A comment edited into an ask after its first sight still counts for -AssertNoUnhandled; the wake line is deduped by comment id + updated_at (once per revision).
 # Output (stdout, one typed line each):
@@ -272,12 +272,12 @@ function Get-LineHashes([string]$Body, [bool]$Quoted) {
 # The asks of one PR that no owner reply has resolved, issue asks first, then review asks (both modes read this one function).
 # A reply resolves an ask only when it is NEWER than the ask's last edit (strict) and either
 #   - names it (a comment id / URL in the reply, or a quoted line that only that ask carries): then it resolves exactly the asks it names, and one that names no ask here resolves nothing; or
-#   - names nothing: then it resolves the newest open ask before it, and only when exactly one ask is open at that moment (asks answered earlier, or newer than the reply, are not open); with two or more open it resolves none.
+#   - names nothing: then it resolves the one ask that stood when it was posted (created before it; asks answered earlier or posted after it do not stand; a later edit does not remove an ask from the set it saw), and only when exactly one stood and its revision is not newer than the reply; with two or more it resolves none, and an edit of B never lets the old reply transfer to A (Dot r2 B2).
 # A quoted line that two asks share names neither (ambiguous). Every doubt keeps the ask open: a wake is cheap, a silence is not. Review-thread replies answer nothing (the scan's rule).
 function Get-UnhandledAsks($IssueRows, $PullRows) {
     $asks = [Collections.Generic.List[object]]::new()
-    foreach ($c in @($IssueRows)) { if ($c.kind -eq 'ask') { $asks.Add(@{ src = 'issue'; row = $c; at = (ToUtc $c.updated); done = $false }) } }
-    foreach ($c in @($PullRows)) { if ($c.kind -eq 'ask') { $asks.Add(@{ src = 'review'; row = $c; at = (ToUtc $c.updated); done = $false }) } }
+    foreach ($c in @($IssueRows)) { if ($c.kind -eq 'ask') { $asks.Add(@{ src = 'issue'; row = $c; made = (ToUtc $c.created); at = (ToUtc $c.updated); done = $false }) } }
+    foreach ($c in @($PullRows)) { if ($c.kind -eq 'ask') { $asks.Add(@{ src = 'review'; row = $c; made = (ToUtc $c.created); at = (ToUtc $c.updated); done = $false }) } }
     $carriers = @{}
     foreach ($a in $asks) { foreach ($h in @($a.row.qh)) { if ($h) { if (-not $carriers.ContainsKey([string]$h)) { $carriers[[string]$h] = [Collections.Generic.List[object]]::new() }; $carriers[[string]$h].Add($a) } } }
     $answers = @(@($IssueRows) | Where-Object { $_.kind -eq 'answer' } | Sort-Object { ToUtc $_.created }, { $_.id })
@@ -298,8 +298,11 @@ function Get-UnhandledAsks($IssueRows, $PullRows) {
         if ($targeted) {
             foreach ($a in $named) { if ($a.at -lt $at) { $a.done = $true } }
         } else {
-            $open = @($asks | Where-Object { -not $_.done -and $_.at -lt $at })
-            if ($open.Count -eq 1) { $open[0].done = $true }
+            # The asks that STOOD when this reply was posted are the ones that already existed then (created before it), whatever their later edits: an ask edited after the reply
+            # still counted as one of the asks the reply saw. Counting by the ask's current updated time let an edit of B make A look like the sole ask (Dot r2 B2).
+            $standing = @($asks | Where-Object { -not $_.done -and $_.made -lt $at })
+            # the reply answers the one standing ask only for the revision it saw: an edit after the reply keeps that ask open (the old reply never answers the new revision)
+            if ($standing.Count -eq 1 -and $standing[0].at -lt $at) { $standing[0].done = $true }
         }
     }
     return @($asks | Where-Object { -not $_.done })
