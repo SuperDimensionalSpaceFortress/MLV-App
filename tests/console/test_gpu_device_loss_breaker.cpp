@@ -364,6 +364,47 @@ TEST(GpuDeviceLossBreaker, TheHandlersFormDropsEveryStoredLossLaterThanItsClock)
     ASSERT_EQ(20000, checked);
 }
 
+// r2 (adversary 30ef1b44:A1 = 99c885e3:A3): the count comes before the kMaxRecent cap, and the cap keeps the newest entries by
+// time. The 30ef1b44:A1 input: the loss keeps its fault time T (first reading T+599999, after the store T+600001), so the T-1
+// row stays in its window; with the K repeat stored first and six other profiles after, nine entries reach the cap. A cap by
+// stored position evicted the K repeat and counted one. RED on 30ef1b44: sameProfileInWindow 1.
+TEST(GpuDeviceLossBreaker, TheCapNeverEvictsARepeatBeforeItIsCountedAndKeepsTheNewestByTime)
+{
+    const std::string k = "NVIDIA GeForce RTX 3060;610.74;1920x1080x14u";
+    std::vector<core::Loss> recent = {{kT0 + 100, k}, {kT0 - 1, "unknown;unknown;unknown"}};
+    for (int i = 0; i < 6; ++i)
+        recent.push_back({kT0 + 200 + 100 * i, "NVIDIA GeForce RTX 3060;610.74;" + std::to_string(1280 + i) + "x720x14u"});
+    const core::RecordResult r = core::recordHandledLoss(recent, {kT0, k}, kT0 + 600001);
+    ASSERT_EQ(2, r.sameProfileInWindow);
+    ASSERT_TRUE(r.setSafeStart);
+    ASSERT_EQ((int)core::kMaxRecent, (int)recent.size());
+    ASSERT_EQ(kT0 + 100, recent.front().utcMs);   // the oldest by time, T-1, went; the rest keep their stored order
+    ASSERT_EQ(k, recent.front().key);
+    ASSERT_EQ(kT0, recent.back().utcMs);          // the new loss is always kept
+    for (const core::Loss & e : recent) ASSERT_TRUE(e.utcMs != kT0 - 1);
+
+    // An older entry stored after newer ones: still counted (before the cap), and it is the one the cap drops.
+    recent.clear();
+    for (int i = 0; i < 7; ++i) recent.push_back({kT0 + 500 + 100 * i, "p" + std::to_string(i)});
+    recent.push_back({kT0 - 100, "k"});
+    const core::RecordResult late = core::recordLoss(recent, {kT0, "k"}, kT0 + 2000);
+    ASSERT_EQ(2, late.sameProfileInWindow);
+    ASSERT_TRUE(late.setSafeStart);
+    ASSERT_EQ((int)core::kMaxRecent, (int)recent.size());
+    ASSERT_EQ(std::string("p0"), recent.front().key);
+    ASSERT_EQ(std::string("k"), recent.back().key);
+    ASSERT_EQ(kT0, recent.back().utcMs);
+
+    // A loss older than every stored entry is still kept (and counted once).
+    recent.clear();
+    for (int i = 0; i < 8; ++i) recent.push_back({kT0 + 100 + i, "p" + std::to_string(i)});
+    const core::RecordResult oldest = core::recordLoss(recent, {kT0, "k"}, kT0 + 1000);
+    ASSERT_EQ(1, oldest.sameProfileInWindow);
+    ASSERT_EQ((int)core::kMaxRecent, (int)recent.size());
+    ASSERT_EQ(std::string("p1"), recent.front().key);
+    ASSERT_EQ(kT0, recent.back().utcMs);
+}
+
 TEST(GpuDeviceLossBreaker, SerializeParseRoundTrip)
 {
     const core::Loss in{kT0, "NVIDIA|PCIe;610.74;1920x804x14c"};
