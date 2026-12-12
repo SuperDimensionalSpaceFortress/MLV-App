@@ -3457,6 +3457,40 @@ TEST(PlaybackBackendApply, TheFaultTimeIsCheckedAgainstTheReadingAfterTheGlReadA
     ASSERT_EQ(2 * 6, faultTime);
 }
 
+// r4 (sol r3c B1): the handler's form takes the loss by reference and prunes the history before recordLoss reads it. The sol
+// input: the loss supplied is recent[0] (K at T) over a P at T-1, handled at T-1. The prune drops K, and the in-place remove_if
+// moved P into the slot the reference names, so the loss read as P: two P rows were stored and the safe start was set. The loss
+// is now copied before anything is pruned: P then K are stored, the K loss counts once and no safe start is set. RED on 3ed06090.
+TEST(PlaybackBackendApply, TheHandlersFormRecordsALossThatIsARowOfTheHistoryItPrunes)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    const long long T = kPinnedClockMs;
+    std::vector<core::Loss> recent = {{T, "K"}, {T - 1, "P"}};
+    const core::RecordResult r = core::recordHandledLoss(recent, recent[0], T - 1);
+    ASSERT_EQ(2, (int)recent.size());
+    ASSERT_EQ(std::string("P,K"), recent[0].key + "," + recent[1].key);
+    ASSERT_EQ(T - 1, recent[0].utcMs);
+    ASSERT_EQ(T, recent[1].utcMs);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+}
+
+// r4 (sol r3c B1, reversed rows): the loss supplied is recent[1], the row the prune erases. Read after the erase it was a
+// dangling reference (undefined behaviour); copied first, the result is the same as for the rows in the other order.
+TEST(PlaybackBackendApply, TheHandlersFormRecordsALossThatIsTheHistoryRowItErases)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    const long long T = kPinnedClockMs;
+    std::vector<core::Loss> recent = {{T - 1, "P"}, {T, "K"}};
+    const core::RecordResult r = core::recordHandledLoss(recent, recent[1], T - 1);
+    ASSERT_EQ(2, (int)recent.size());
+    ASSERT_EQ(std::string("P,K"), recent[0].key + "," + recent[1].key);
+    ASSERT_EQ(T - 1, recent[0].utcMs);
+    ASSERT_EQ(T, recent[1].utcMs);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+}
+
 // r20 (adversary 6a14e44d:A9): a start flagged at 610.74 reads the card at 610.74; GL at clip open shows 611.02, so that flag
 // clears. A loss on 611.02 then sets a fresh flag in the same process. The next clip open used to check it against the start's
 // card read, which predates it: 610.74 read as "another driver" and the fresh flag was removed, so the next launch lost it.

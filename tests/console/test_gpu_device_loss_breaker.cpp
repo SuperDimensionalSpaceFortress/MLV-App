@@ -493,6 +493,72 @@ TEST(GpuDeviceLossBreaker, TheCountComesBeforeAPositionalCapAgainstAnExactOracle
     ASSERT_TRUE(capped > 100);
 }
 
+// r4 (sol r3c B1; class sweep): a loss that is a row of the history is recorded exactly as a copy of that row. Every form
+// (the handler's, the 3-argument and the 2-argument) over generated histories of up to twelve rows, at and past the cap, with
+// the loss taken from each row in turn and a clock drawn across the window's edges: the aliased call and the call with a copy
+// give the same count, the same safe-start decision and the same stored list. Before r4 the handler's form pruned first and read
+// the moved or erased row (sol's input: recent={{T,K},{T-1,P}}, loss recent[0], clock T-1 stored P,P and set the safe start).
+TEST(GpuDeviceLossBreaker, ALossThatIsARowOfTheHistoryIsRecordedAsACopyOfThatRow)
+{
+    unsigned long long x = 0x9E3779B97F4A7C15ULL;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    const long long offsets[] = {-core::kWindowMs - 1, -core::kWindowMs, -1, 0, 1, core::kWindowMs, core::kWindowMs + 1, -4000,
+                                 2500, 300000, -300000, 60000};
+    int checked = 0, pruned = 0;
+    for (int i = 0; i < 6000; ++i)
+    {
+        const int form = i % 3;   // 0 handler, 1 three-argument, 2 two-argument
+        const long long base = kT0 + static_cast<long long>(next() % 5000);
+        std::vector<core::Loss> stored;
+        const int n = 1 + static_cast<int>(next() % 12);
+        for (int j = 0; j < n; ++j)
+            stored.push_back({base + offsets[next() % 12] + static_cast<long long>(next() % 3) - 1,
+                              (next() % 3 == 0) ? "k" : "p" + std::to_string(next() % 3)});
+        const long long nowMs = base + offsets[next() % 12];
+        for (int j = 0; j < n; ++j)
+        {
+            std::vector<core::Loss> aliased = stored;
+            std::vector<core::Loss> copied = stored;
+            const core::Loss copy = stored[j];
+            core::RecordResult a, c;
+            if (form == 0)
+            {
+                a = core::recordHandledLoss(aliased, aliased[j], nowMs);
+                c = core::recordHandledLoss(copied, copy, nowMs);
+            }
+            else if (form == 1)
+            {
+                a = core::recordLoss(aliased, aliased[j], nowMs);
+                c = core::recordLoss(copied, copy, nowMs);
+            }
+            else
+            {
+                a = core::recordLoss(aliased, aliased[j]);
+                c = core::recordLoss(copied, copy);
+            }
+            ASSERT_EQ(c.sameProfileInWindow, a.sameProfileInWindow);
+            ASSERT_EQ(c.setSafeStart, a.setSafeStart);
+            ASSERT_EQ((int)copied.size(), (int)aliased.size());
+            for (std::size_t m = 0; m < copied.size(); ++m)
+            {
+                ASSERT_EQ(copied[m].utcMs, aliased[m].utcMs);
+                ASSERT_EQ(copied[m].key, aliased[m].key);
+            }
+            ASSERT_EQ(copy.utcMs, aliased.back().utcMs);   // the supplied loss is the one appended
+            ASSERT_EQ(copy.key, aliased.back().key);
+            if (form == 0 && copy.utcMs > nowMs) ++pruned;   // the supplied row itself is one the handler's prune drops
+            ++checked;
+        }
+    }
+    ASSERT_TRUE(checked > 6000);
+    ASSERT_TRUE(pruned > 100);
+}
+
 TEST(GpuDeviceLossBreaker, SerializeParseRoundTrip)
 {
     const core::Loss in{kT0, "NVIDIA|PCIe;610.74;1920x804x14c"};
