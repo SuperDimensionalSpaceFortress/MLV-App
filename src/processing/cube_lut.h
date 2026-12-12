@@ -25,5 +25,6 @@ void free_lut( lut_t *lut );
 int load_lut(lut_t *lut, char *filename, char *error_message);
 void unload_lut( lut_t *lut );
 void apply_lut( lut_t *lut, int width, int height, uint16_t * image );
+int cube_lut_last_omp_thread_count( void );
 
 #endif // CUBE_LUT_H

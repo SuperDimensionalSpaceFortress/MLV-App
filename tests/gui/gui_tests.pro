@@ -11,6 +11,7 @@ TARGET = gui_tests
 win32: LIBS += -llibgomp-1 -lole32
 
 SOURCES += \
+    $$REPO_ROOT/src/processing/cube_lut.c \
     $$REPO_ROOT/platform/qt/ColorToolButton.cpp \
     $$REPO_ROOT/platform/qt/GpuDebayer.cpp \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.cpp \
@@ -32,6 +33,7 @@ SOURCES += \
     $$REPO_ROOT/platform/qt/ToggleSettingsDialog.cpp
 
 HEADERS += \
+    $$REPO_ROOT/src/processing/cube_lut.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/ColorToolButton.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \

@@ -1118,20 +1118,27 @@ void applyPreviewProcessingPixel(const GpuPreviewProcessingConfig & config,
 
     if ( config.applyLut )
     {
-        /* LUT (.cube) is the LAST stage (cube_lut.c apply_lut, run last at
-         * raw_processing.c:3767). Domain-scaled index (note the 65536.0 divisor and
-         * the domain_min post-subtract), then 1D per-channel lerp or 3D TETRAHEDRAL
-         * interpolation (USE_TRILIN_INT is off in the engine), blended with the
-         * pre-LUT pixel by lutIntensity. Negative indices floor to 0 (the engine's
-         * (uint16_t) wrap differs only for domain_min>0 + dark pixels). */
+        /* LUT (.cube) is the LAST stage (cube_lut.c:527 apply_lut, run last at
+         * raw_processing.c:3767). Coordinates use 1/65535.0 normalization with
+         * domain_min subtraction and clamping to [0, dim - 1] (cube_lut.c:519-524
+         * lut_clamp_coord, :554-570, :615-617), then 1D per-channel lerp or 3D
+         * TETRAHEDRAL interpolation (USE_TRILIN_INT is off in the engine), blended
+         * with the pre-LUT pixel by lutIntensity. */
         const float * cube = reinterpret_cast<const float *>(config.lutCube.constData());
         const int dim = config.lutDimension;
-        const float fA = (dim - 1) / 65536.0f / (config.lutDomainMax[0] - config.lutDomainMin[0]);
-        const float fB = (dim - 1) / 65536.0f / (config.lutDomainMax[1] - config.lutDomainMin[1]);
-        const float fC = (dim - 1) / 65536.0f / (config.lutDomainMax[2] - config.lutDomainMin[2]);
-        const float red   = outputPixel[0] * fA - config.lutDomainMin[0];
-        const float green = outputPixel[1] * fB - config.lutDomainMin[1];
-        const float blue  = outputPixel[2] * fC - config.lutDomainMin[2];
+        auto computeLutCoord = [&config, dim](uint16_t pix, int ch) -> float {
+            const double minD = static_cast<double>(config.lutDomainMin[ch]);
+            const double maxD = static_cast<double>(config.lutDomainMax[ch]);
+            if (!(maxD > minD) || dim <= 1) return 0.0f;
+            const double maxCoordD = static_cast<double>(dim - 1);
+            const double v = (static_cast<double>(pix) / 65535.0 - minD) * maxCoordD / (maxD - minD);
+            if (!(v >= 0.0)) return 0.0f;
+            if (v > maxCoordD) return static_cast<float>(maxCoordD);
+            return static_cast<float>(v);
+        };
+        const float red   = computeLutCoord(outputPixel[0], 0);
+        const float green = computeLutCoord(outputPixel[1], 1);
+        const float blue  = computeLutCoord(outputPixel[2], 2);
         int r0 = red   < 0.0f ? 0 : static_cast<int>(red);
         int g0 = green < 0.0f ? 0 : static_cast<int>(green);
         int b0 = blue  < 0.0f ? 0 : static_cast<int>(blue);
@@ -1157,25 +1164,50 @@ void applyPreviewProcessingPixel(const GpuPreviewProcessingConfig & config,
             const float rf = red - static_cast<float>(r0);
             const float gf = green - static_cast<float>(g0);
             const float bf = blue - static_cast<float>(b0);
-            for (int i = 0; i < 3; ++i)
+            const float * v0 = cube + ((r0) + (g0) * dim + (b0) * dim2) * 3;
+            const float * v3 = cube + ((r1) + (g1) * dim + (b1) * dim2) * 3;
+            const float * v1;
+            const float * v2;
+            float w0, w1, w2, w3;
+            if ( gf >= bf && bf >= rf )
             {
-                const float q000 = cube[((r0) + (g0) * dim + (b0) * dim2) * 3 + i];
-                const float q001 = cube[((r0) + (g0) * dim + (b1) * dim2) * 3 + i];
-                const float q010 = cube[((r0) + (g1) * dim + (b0) * dim2) * 3 + i];
-                const float q011 = cube[((r0) + (g1) * dim + (b1) * dim2) * 3 + i];
-                const float q100 = cube[((r1) + (g0) * dim + (b0) * dim2) * 3 + i];
-                const float q101 = cube[((r1) + (g0) * dim + (b1) * dim2) * 3 + i];
-                const float q110 = cube[((r1) + (g1) * dim + (b0) * dim2) * 3 + i];
-                const float q111 = cube[((r1) + (g1) * dim + (b1) * dim2) * 3 + i];
-                float o;
-                if ( gf >= bf && bf >= rf )      o = (1.0f - gf) * q000 + (gf - bf) * q010 + (bf - rf) * q011 + rf * q111;
-                else if ( bf > rf && rf > gf )   o = (1.0f - bf) * q000 + (bf - rf) * q001 + (rf - gf) * q101 + gf * q111;
-                else if ( bf > gf && gf >= rf )  o = (1.0f - bf) * q000 + (bf - gf) * q001 + (gf - rf) * q011 + rf * q111;
-                else if ( rf >= gf && gf > bf )  o = (1.0f - rf) * q000 + (rf - gf) * q100 + (gf - bf) * q110 + bf * q111;
-                else if ( gf > rf && rf >= bf )  o = (1.0f - gf) * q000 + (gf - rf) * q010 + (rf - bf) * q110 + bf * q111;
-                else                             o = (1.0f - rf) * q000 + (rf - bf) * q100 + (bf - gf) * q101 + gf * q111;
-                outC[i] = o;
+                v1 = cube + ((r0) + (g1) * dim + (b0) * dim2) * 3;
+                v2 = cube + ((r0) + (g1) * dim + (b1) * dim2) * 3;
+                w0 = 1.0f - gf; w1 = gf - bf; w2 = bf - rf; w3 = rf;
             }
+            else if ( bf > rf && rf > gf )
+            {
+                v1 = cube + ((r0) + (g0) * dim + (b1) * dim2) * 3;
+                v2 = cube + ((r1) + (g0) * dim + (b1) * dim2) * 3;
+                w0 = 1.0f - bf; w1 = bf - rf; w2 = rf - gf; w3 = gf;
+            }
+            else if ( bf > gf && gf >= rf )
+            {
+                v1 = cube + ((r0) + (g0) * dim + (b1) * dim2) * 3;
+                v2 = cube + ((r0) + (g1) * dim + (b1) * dim2) * 3;
+                w0 = 1.0f - bf; w1 = bf - gf; w2 = gf - rf; w3 = rf;
+            }
+            else if ( rf >= gf && gf > bf )
+            {
+                v1 = cube + ((r1) + (g0) * dim + (b0) * dim2) * 3;
+                v2 = cube + ((r1) + (g1) * dim + (b0) * dim2) * 3;
+                w0 = 1.0f - rf; w1 = rf - gf; w2 = gf - bf; w3 = bf;
+            }
+            else if ( gf > rf && rf >= bf )
+            {
+                v1 = cube + ((r0) + (g1) * dim + (b0) * dim2) * 3;
+                v2 = cube + ((r1) + (g1) * dim + (b0) * dim2) * 3;
+                w0 = 1.0f - gf; w1 = gf - rf; w2 = rf - bf; w3 = bf;
+            }
+            else
+            {
+                v1 = cube + ((r1) + (g0) * dim + (b0) * dim2) * 3;
+                v2 = cube + ((r1) + (g0) * dim + (b1) * dim2) * 3;
+                w0 = 1.0f - rf; w1 = rf - bf; w2 = bf - gf; w3 = gf;
+            }
+            outC[0] = w0 * v0[0] + w1 * v1[0] + w2 * v2[0] + w3 * v3[0];
+            outC[1] = w0 * v0[1] + w1 * v1[1] + w2 * v2[1] + w3 * v3[1];
+            outC[2] = w0 * v0[2] + w1 * v1[2] + w2 * v2[2] + w3 * v3[2];
         }
         for (int channel = 0; channel < 3; ++channel)
         {
@@ -2147,8 +2179,9 @@ QByteArray gpuPreviewProcessingSubsetFragmentShaderSource(void)
         "uniform float previewLut3d;\n"
         "uniform float previewLutDimension;\n"
         "uniform float previewLutIntensity;\n"
-        "uniform vec3 previewLutDomainMin;\n"
-        "uniform vec3 previewLutDomainMax;\n"
+        "uniform vec3 previewLutDomainMinPixHi;\n"
+        "uniform vec3 previewLutDomainMinPixLo;\n"
+        "uniform vec3 previewLutPixScale;\n"
         "uniform float previewUseCameraMatrix;\n"
         "uniform float previewApplyGamutCompression;\n"
         "uniform vec3 previewProperWbRow0;\n"
@@ -2527,9 +2560,8 @@ QByteArray gpuPreviewProcessingSubsetFragmentShaderSource(void)
         "    {\n"
         "        float dimF = previewLutDimension;\n"
         "        vec3 pixv = floor(result * 65535.0 + 0.5);\n"
-        "        vec3 fABC = vec3(dimF - 1.0) / 65536.0 / (previewLutDomainMax - previewLutDomainMin);\n"
-        "        vec3 sc = pixv * fABC - previewLutDomainMin;\n"
-        "        vec3 base = max(floor(sc), vec3(0.0));\n"
+        "        vec3 sc = clamp(((pixv - previewLutDomainMinPixHi) - previewLutDomainMinPixLo) * previewLutPixScale, vec3(0.0), vec3(dimF - 1.0));\n"
+        "        vec3 base = floor(sc);\n"
         "        vec3 i0 = min(base, vec3(dimF - 1.0));\n"
         "        vec3 i1 = min(base + 1.0, vec3(dimF - 1.0));\n"
         "        vec3 outc;\n"
@@ -6310,8 +6342,24 @@ bool gpuPreviewProcessingApplyGpuOffscreen(const GpuPreviewProcessingConfig & co
     program.setUniformValue("previewLut3d", lut3dActive ? 1.0f : 0.0f);
     program.setUniformValue("previewLutDimension", static_cast<float>(config.lutDimension));
     program.setUniformValue("previewLutIntensity", config.lutIntensity);
-    program.setUniformValue("previewLutDomainMin", QVector3D(config.lutDomainMin[0], config.lutDomainMin[1], config.lutDomainMin[2]));
-    program.setUniformValue("previewLutDomainMax", QVector3D(config.lutDomainMax[0], config.lutDomainMax[1], config.lutDomainMax[2]));
+    float lutMinPixHi[3]{};
+    float lutMinPixLo[3]{};
+    float lutPixScale[3]{};
+    for (int c = 0; c < 3; ++c)
+    {
+        const double minD = static_cast<double>(config.lutDomainMin[c]);
+        const double maxD = static_cast<double>(config.lutDomainMax[c]);
+        const double minPixD = minD * 65535.0;
+        const double hiD = std::round(minPixD);
+        lutMinPixHi[c] = static_cast<float>(hiD);
+        lutMinPixLo[c] = static_cast<float>(minPixD - hiD);
+        lutPixScale[c] = (config.lutDimension > 1 && maxD > minD)
+            ? static_cast<float>(static_cast<double>(config.lutDimension - 1) / ((maxD - minD) * 65535.0))
+            : 0.0f;
+    }
+    program.setUniformValue("previewLutDomainMinPixHi", QVector3D(lutMinPixHi[0], lutMinPixHi[1], lutMinPixHi[2]));
+    program.setUniformValue("previewLutDomainMinPixLo", QVector3D(lutMinPixLo[0], lutMinPixLo[1], lutMinPixLo[2]));
+    program.setUniformValue("previewLutPixScale", QVector3D(lutPixScale[0], lutPixScale[1], lutPixScale[2]));
     program.setUniformValue("previewApplyHueVs", config.applyHueVs ? 1.0f : 0.0f);
     program.setUniformValue("previewApplyInLoopContrast", config.applyInLoopContrast ? 1.0f : 0.0f);
     program.setUniformValue("previewApplyShadowsHighlights",

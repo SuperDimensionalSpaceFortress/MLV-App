@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <pthread.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "debayer.h"
 #include "librtprocesswrapper.h"
@@ -642,6 +645,124 @@ static void * debayer_amaze_thread(void * opaque)
     return NULL;
 }
 
+typedef struct
+{
+    float ** imagefloat2d;
+    float * red1d;
+    float ** red2d;
+    float * green1d;
+    float ** green2d;
+    float * blue1d;
+    float ** blue2d;
+    size_t pixel_capacity;
+    size_t row_capacity;
+    const float * last_bayerdata;
+    int last_width;
+    int last_height;
+} debayer_amaze_scratch_t;
+
+static pthread_once_t g_debayer_amaze_scratch_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_debayer_amaze_scratch_key;
+static int g_debayer_amaze_scratch_key_ready = 0;
+
+static void debayer_amaze_scratch_destroy(void * ptr)
+{
+    debayer_amaze_scratch_t * s = (debayer_amaze_scratch_t *)ptr;
+    if (!s) return;
+    free(s->red1d);
+    free(s->red2d);
+    free(s->green1d);
+    free(s->green2d);
+    free(s->blue1d);
+    free(s->blue2d);
+    free(s->imagefloat2d);
+    free(s);
+}
+
+static void debayer_amaze_scratch_key_init(void)
+{
+    if (pthread_key_create(&g_debayer_amaze_scratch_key, debayer_amaze_scratch_destroy) == 0)
+        g_debayer_amaze_scratch_key_ready = 1;
+}
+
+static int debayer_amaze_ensure_scratch(debayer_amaze_scratch_t * s,
+                                        size_t checked_pixels,
+                                        size_t checked_height,
+                                        const float * bayerdata,
+                                        int width,
+                                        int height)
+{
+    int need_row_update = (s->last_bayerdata != bayerdata || s->last_width != width || s->last_height != height);
+    if (checked_pixels > s->pixel_capacity)
+    {
+        float * new_red = (float *)malloc(checked_pixels * sizeof(float));
+        float * new_green = (float *)malloc(checked_pixels * sizeof(float));
+        float * new_blue = (float *)malloc(checked_pixels * sizeof(float));
+        if (!new_red || !new_green || !new_blue)
+        {
+            free(new_red);
+            free(new_green);
+            free(new_blue);
+            return 0;
+        }
+        free(s->red1d);
+        free(s->green1d);
+        free(s->blue1d);
+        s->red1d = new_red;
+        s->green1d = new_green;
+        s->blue1d = new_blue;
+        s->pixel_capacity = checked_pixels;
+        s->last_bayerdata = NULL;
+        s->last_width = 0;
+        s->last_height = 0;
+        need_row_update = 1;
+    }
+    if (checked_height > s->row_capacity)
+    {
+        float ** new_img2d = (float **)malloc(checked_height * sizeof(float *));
+        float ** new_red2d = (float **)malloc(checked_height * sizeof(float *));
+        float ** new_green2d = (float **)malloc(checked_height * sizeof(float *));
+        float ** new_blue2d = (float **)malloc(checked_height * sizeof(float *));
+        if (!new_img2d || !new_red2d || !new_green2d || !new_blue2d)
+        {
+            free(new_img2d);
+            free(new_red2d);
+            free(new_green2d);
+            free(new_blue2d);
+            return 0;
+        }
+        free(s->imagefloat2d);
+        free(s->red2d);
+        free(s->green2d);
+        free(s->blue2d);
+        s->imagefloat2d = new_img2d;
+        s->red2d = new_red2d;
+        s->green2d = new_green2d;
+        s->blue2d = new_blue2d;
+        s->row_capacity = checked_height;
+        need_row_update = 1;
+    }
+    if (need_row_update)
+    {
+        const size_t w = (size_t)width;
+        float * r1 = s->red1d;
+        float * g1 = s->green1d;
+        float * b1 = s->blue1d;
+        for (int y = 0; y < height; ++y)
+        {
+            const size_t off = (size_t)y * w;
+            s->imagefloat2d[y] = (float *)bayerdata + off;
+            s->red2d[y] = r1 + off;
+            s->green2d[y] = g1 + off;
+            s->blue2d[y] = b1 + off;
+        }
+        s->last_bayerdata = bayerdata;
+        s->last_width = width;
+        s->last_height = height;
+    }
+    return 1;
+}
+
 /* AmAZeMEmE debayer easier to use. Returns zero without publishing output if
  * any allocation or worker fails. */
 int debayerAmaze(uint16_t * __restrict debayerto, float * __restrict bayerdata, int width, int height, int threads, int blacklevel)
@@ -673,33 +794,61 @@ int debayerAmaze(uint16_t * __restrict debayerto, float * __restrict bayerdata, 
 
     /* AmAZeMEmE wants an image as floating points and 2d arrey as well */
     const int force_allocation_failure = g_debayer_amaze_allocation_failure_for_testing;
-    float ** __restrict imagefloat2d = force_allocation_failure ? NULL : (float **)malloc(checked_height * sizeof(float *));
+    if (force_allocation_failure)
+        return 0;
 
-    /* AmAZe also wants to return floats, so heres memeory 4 it */
-    float  * __restrict red1d = force_allocation_failure ? NULL : (float *)malloc(checked_pixels * sizeof(float));
-    float ** __restrict red2d = force_allocation_failure ? NULL : (float **)malloc(checked_height * sizeof(float *));
-    float  * __restrict green1d = force_allocation_failure ? NULL : (float *)malloc(checked_pixels * sizeof(float));
-    float ** __restrict green2d = force_allocation_failure ? NULL : (float **)malloc(checked_height * sizeof(float *));
-    float  * __restrict blue1d = force_allocation_failure ? NULL : (float *)malloc(checked_pixels * sizeof(float));
-    float ** __restrict blue2d = force_allocation_failure ? NULL : (float **)malloc(checked_height * sizeof(float *));
-    if (!imagefloat2d || !red1d || !red2d || !green1d || !green2d || !blue1d || !blue2d)
+    debayer_amaze_scratch_t local_scratch = {0};
+    debayer_amaze_scratch_t * scratch = NULL;
+    int scratch_owned_locally = 0;
+
+    pthread_once(&g_debayer_amaze_scratch_key_once, debayer_amaze_scratch_key_init);
+    if (g_debayer_amaze_scratch_key_ready)
     {
-        free(red1d);
-        free(red2d);
-        free(green1d);
-        free(green2d);
-        free(blue1d);
-        free(blue2d);
-        free(imagefloat2d);
+        scratch = (debayer_amaze_scratch_t *)pthread_getspecific(g_debayer_amaze_scratch_key);
+        if (!scratch)
+        {
+            scratch = (debayer_amaze_scratch_t *)calloc(1, sizeof(debayer_amaze_scratch_t));
+            if (!scratch)
+                return 0;
+            if (pthread_setspecific(g_debayer_amaze_scratch_key, scratch) != 0)
+                scratch_owned_locally = 1;
+        }
+    }
+    else
+    {
+        scratch = &local_scratch;
+        scratch_owned_locally = 1;
+    }
+
+    if (!debayer_amaze_ensure_scratch(scratch, checked_pixels, checked_height, bayerdata, width, height))
+    {
+        if (scratch_owned_locally)
+        {
+            if (scratch == &local_scratch)
+            {
+                free(local_scratch.red1d);
+                free(local_scratch.red2d);
+                free(local_scratch.green1d);
+                free(local_scratch.green2d);
+                free(local_scratch.blue1d);
+                free(local_scratch.blue2d);
+                free(local_scratch.imagefloat2d);
+            }
+            else
+            {
+                debayer_amaze_scratch_destroy(scratch);
+            }
+        }
         return 0;
     }
-    for (int y = 0; y < height; ++y)
-    {
-        imagefloat2d[y] = bayerdata + (size_t)y * checked_width;
-        red2d[y] = red1d + (size_t)y * checked_width;
-        green2d[y] = green1d + (size_t)y * checked_width;
-        blue2d[y] = blue1d + (size_t)y * checked_width;
-    }
+
+    float ** __restrict imagefloat2d = scratch->imagefloat2d;
+    float  * __restrict red1d = scratch->red1d;
+    float ** __restrict red2d = scratch->red2d;
+    float  * __restrict green1d = scratch->green1d;
+    float ** __restrict green2d = scratch->green2d;
+    float  * __restrict blue1d = scratch->blue1d;
+    float ** __restrict blue2d = scratch->blue2d;
 
     int succeeded = 1;
 
@@ -720,6 +869,70 @@ int debayerAmaze(uint16_t * __restrict debayerto, float * __restrict bayerdata, 
     }
 
     /* Else do multithreading */
+    else if (g_debayer_amaze_thread_create_failure_for_testing < 0
+          && g_debayer_amaze_aux_allocation_failure_for_testing < 0)
+    {
+        /* How big each thread's chunk is, multiple of 2 - or debayer
+         * would start on wrong pixel and magenta stripes appear */
+        int chunk_height = height / threads;
+        chunk_height -= chunk_height % 2;
+
+        /* To small chunk heights bring AMaZE module to crash */
+        while( chunk_height <= 32 )
+        {
+            if( threads <= 1 ) break;
+            threads--;
+            chunk_height = height / threads;
+            chunk_height -= chunk_height % 2;
+        }
+
+        if (threads < 2)
+        {
+            succeeded = demosaic( & (amazeinfo_t) {
+                      imagefloat2d,
+                      red2d,
+                      green2d,
+                      blue2d,
+                      0, 0,
+                      width, height,
+                      0,
+                      blacklevel,
+                      0, 0 } );
+        }
+        else
+        {
+            int startchunk_y[DEBAYER_AMAZE_MAX_THREADS];
+            int endchunk_y[DEBAYER_AMAZE_MAX_THREADS];
+            int worker_ok[DEBAYER_AMAZE_MAX_THREADS];
+            for (int i = 0; i < threads; ++i)
+            {
+                startchunk_y[i] = chunk_height * i;
+                endchunk_y[i] = (i == threads - 1) ? height : chunk_height * (i + 1);
+                worker_ok[i] = 0;
+            }
+            #pragma omp parallel for schedule(static, 1) num_threads(threads)
+            for (int i = 0; i < threads; ++i)
+            {
+                amazeinfo_t info = {
+                    imagefloat2d,
+                    red2d,
+                    green2d,
+                    blue2d,
+                    0, startchunk_y[i],
+                    width, (endchunk_y[i] - startchunk_y[i]),
+                    0,
+                    blacklevel,
+                    0, 0
+                };
+                worker_ok[i] = demosaic(&info);
+            }
+            for (int i = 0; i < threads; ++i)
+            {
+                if (!worker_ok[i])
+                    succeeded = 0;
+            }
+        }
+    }
     else
     {
         const size_t thread_count = (size_t)threads;
@@ -830,22 +1043,34 @@ int debayerAmaze(uint16_t * __restrict debayerto, float * __restrict bayerdata, 
     /* Give back as RGB only after every worker completed successfully. */
     if (succeeded)
     {
-        for (size_t i = 0; i < checked_pixels; i++)
+        const ptrdiff_t n_pix = (ptrdiff_t)checked_pixels;
+        #pragma omp parallel for schedule(static) if(threads > 1 && checked_pixels >= 65536) num_threads(threads)
+        for (ptrdiff_t i = 0; i < n_pix; i++)
         {
-            const size_t j = i * 3u;
+            const size_t j = (size_t)i * 3u;
             debayerto[ j ] = LIMIT16((uint32_t)red1d[i]);
             debayerto[j+1] = LIMIT16((uint32_t)green1d[i]);
             debayerto[j+2] = LIMIT16((uint32_t)blue1d[i]);
         }
     }
 
-    free(red1d);
-    free(red2d);
-    free(green1d);
-    free(green2d);
-    free(blue1d);
-    free(blue2d);
-    free(imagefloat2d);
+    if (scratch_owned_locally)
+    {
+        if (scratch == &local_scratch)
+        {
+            free(local_scratch.red1d);
+            free(local_scratch.red2d);
+            free(local_scratch.green1d);
+            free(local_scratch.green2d);
+            free(local_scratch.blue1d);
+            free(local_scratch.blue2d);
+            free(local_scratch.imagefloat2d);
+        }
+        else
+        {
+            debayer_amaze_scratch_destroy(scratch);
+        }
+    }
     return succeeded;
 }
 

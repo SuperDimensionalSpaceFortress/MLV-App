@@ -27,6 +27,7 @@
 #include "../../src/mlv/llrawproc/dualiso.h"
 extern "C" {
 #include "../../src/debayer/debayer.h"
+#include "../../src/debayer/wb_conversion.h"
 }
 
 #include <algorithm>
@@ -524,5 +525,180 @@ TEST(DualIsoAmazePartition, RealFrameEvidenceOptIn)
             const qint64 bytes = static_cast<qint64>(out.size() * sizeof(uint16_t));
             ASSERT_EQ(bytes, f.write(reinterpret_cast<const char *>(out.data()), bytes));
         }
+    }
+}
+
+TEST(DualIsoPipeline, CpuScale1AmazeAndWbProductionParityAndFailure)
+{
+    auto makeBayer = [](int w, int h) {
+        std::vector<float> buf(static_cast<size_t>(w) * static_cast<size_t>(h));
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                buf[static_cast<size_t>(y) * w + x] = static_cast<float>(900 + ((x * 37 + y * 53) & 0x3FF));
+        return buf;
+    };
+
+    // 1. Alternating dimensions + constrained OpenMP team byte-exact parity in debayerAmaze
+    struct ScopedCpu1xHooksAndOmp
+    {
+        int prev_max_levels;
+        ScopedCpu1xHooksAndOmp()
+            : prev_max_levels(omp_get_max_active_levels())
+        {
+            omp_set_max_active_levels(1);
+        }
+        ~ScopedCpu1xHooksAndOmp()
+        {
+            omp_set_max_active_levels(prev_max_levels);
+            debayerAmazeSetAuxAllocationFailureForTesting(-1);
+            amazeDemosaicSetAllocationFailureForTesting(0);
+        }
+    } scoped_hooks_and_omp;
+    const int dims[][2] = { {128, 160}, {192, 192}, {128, 160} };
+    for (const auto & d : dims)
+    {
+        const int w = d[0], h = d[1];
+        std::vector<float> bayer4 = makeBayer(w, h);
+        std::vector<float> bayer_constrained = bayer4;
+        std::vector<uint16_t> out4(static_cast<size_t>(w) * h * 3, 0);
+        std::vector<uint16_t> out_constrained(static_cast<size_t>(w) * h * 3, 0);
+
+        {
+            AmazePartitionOmpScope s4(4);
+            int probe_team = 0;
+            #pragma omp parallel num_threads(4)
+            {
+                if (omp_get_thread_num() == 0) probe_team = omp_get_num_threads();
+            }
+            ASSERT_EQ(4, probe_team);
+            ASSERT_EQ(1, debayerAmaze(out4.data(), bayer4.data(), w, h, 4, 800));
+        }
+        {
+            // Outer active (>1 thread) parallel region with max_active_levels=1 constrains
+            // inner `#pragma omp parallel for num_threads(4)` to 1 worker while keeping 4 stripes.
+            int inner_team = 0;
+            int ok_constrained = 0;
+            #pragma omp parallel num_threads(2)
+            {
+                if (omp_get_thread_num() == 0)
+                {
+                    #pragma omp parallel num_threads(4)
+                    {
+                        if (omp_get_thread_num() == 0) inner_team = omp_get_num_threads();
+                    }
+                    ok_constrained = debayerAmaze(out_constrained.data(), bayer_constrained.data(), w, h, 4, 800);
+                }
+            }
+            ASSERT_EQ(1, inner_team);
+            ASSERT_EQ(1, ok_constrained);
+        }
+        ASSERT_EQ(0u, amaze_partition_count_differing(out4, out_constrained));
+
+        // G7: OpenMP vs pthread golden check (aux hook 99 routes to pthread without failing any alloc)
+        std::vector<float> bayer_pthread = bayer4;
+        std::vector<uint16_t> out_pthread(static_cast<size_t>(w) * h * 3, 0);
+        debayerAmazeSetAuxAllocationFailureForTesting(99);
+        const int ok_pthread = debayerAmaze(out_pthread.data(), bayer_pthread.data(), w, h, 4, 800);
+        debayerAmazeSetAuxAllocationFailureForTesting(-1);
+        ASSERT_EQ(1, ok_pthread);
+        ASSERT_EQ(0u, amaze_partition_count_differing(out4, out_pthread));
+    }
+
+    // 2. G8: Single OpenMP worker failure (enabled=3 fails only 2nd worker) in BOTH debayerAmaze
+    //    and dualiso amaze_plane_stage leaves output untouched and recovers cleanly.
+    {
+        // Direct demosaic() sequence with enabled=3 (no reset between calls) proves
+        // single-call failure (1st succeeds, 2nd fails, 3rd succeeds) vs fail-all.
+        const int w = 64, h = 64;
+        std::vector<float> rawBuf(static_cast<size_t>(w) * h, 1000.0f);
+        std::vector<float> rBuf(static_cast<size_t>(w) * h, 0.0f);
+        std::vector<float> gBuf(static_cast<size_t>(w) * h, 0.0f);
+        std::vector<float> bBuf(static_cast<size_t>(w) * h, 0.0f);
+        std::vector<float *> rawRows(h), rRows(h), gRows(h), bRows(h);
+        for (int y = 0; y < h; ++y) {
+            rawRows[y] = rawBuf.data() + static_cast<size_t>(y) * w;
+            rRows[y] = rBuf.data() + static_cast<size_t>(y) * w;
+            gRows[y] = gBuf.data() + static_cast<size_t>(y) * w;
+            bRows[y] = bBuf.data() + static_cast<size_t>(y) * w;
+        }
+        amazeinfo_t info = { rawRows.data(), rRows.data(), gRows.data(), bRows.data(), 0, 0, w, h, 0, 0, 0, 1 };
+        amazeDemosaicSetAllocationFailureForTesting(3);
+        ASSERT_EQ(1, demosaic(&info));
+        ASSERT_EQ(0, demosaic(&info));
+        ASSERT_EQ(1, demosaic(&info));
+        amazeDemosaicSetAllocationFailureForTesting(0);
+    }
+    {
+        const int w = 128, h = 160;
+        std::vector<float> bayer = makeBayer(w, h);
+        std::vector<uint16_t> clean(static_cast<size_t>(w) * h * 3, 0);
+        {
+            AmazePartitionOmpScope s4(4);
+            std::vector<float> bayer_clean = bayer;
+            ASSERT_EQ(1, debayerAmaze(clean.data(), bayer_clean.data(), w, h, 4, 800));
+        }
+
+        std::vector<uint16_t> sentinel(static_cast<size_t>(w) * h * 3, 0xA55Au);
+        std::vector<uint16_t> out = sentinel;
+        AmazePartitionOmpScope s4(4);
+        amazeDemosaicSetAllocationFailureForTesting(3);
+        const int ok = debayerAmaze(out.data(), bayer.data(), w, h, 4, 800);
+        amazeDemosaicSetAllocationFailureForTesting(0);
+        ASSERT_EQ(0, ok);
+        ASSERT_EQ(0u, amaze_partition_count_differing(sentinel, out));
+
+        std::vector<uint16_t> recovered(static_cast<size_t>(w) * h * 3, 0);
+        ASSERT_EQ(1, debayerAmaze(recovered.data(), bayer.data(), w, h, 4, 800));
+        ASSERT_EQ(0u, amaze_partition_count_differing(clean, recovered));
+    }
+    {
+        struct raw_info raw = amaze_partition_synthetic_raw_info(256, 256);
+        const std::vector<uint16_t> source = amaze_partition_synthetic_frame(raw);
+        std::vector<uint16_t> clean;
+        std::vector<uint16_t> out;
+        std::vector<uint16_t> recovered;
+
+        AmazePartitionOmpScope s4(4);
+        ASSERT_TRUE(amaze_partition_run(raw, source, 4, 800, &clean));
+        amazeDemosaicSetAllocationFailureForTesting(3);
+        const bool ok = amaze_partition_run(raw, source, 4, 800, &out);
+        amazeDemosaicSetAllocationFailureForTesting(0);
+        ASSERT_FALSE(ok);
+        ASSERT_EQ(0u, amaze_partition_count_differing(source, out));
+        ASSERT_TRUE(amaze_partition_run(raw, source, 4, 800, &recovered));
+        ASSERT_EQ(0u, amaze_partition_count_differing(clean, recovered));
+    }
+
+    // 3. wb_convert + wb_undo OpenMP team parity
+    {
+        const int w = 128, h = 96;
+        std::vector<float> f1 = makeBayer(w, h);
+        std::vector<float> f4 = f1;
+        wb_convert_info_t wb1{ 1.85f, 1.0f, 1.42f };
+        wb_convert_info_t wb4 = wb1;
+        {
+            AmazePartitionOmpScope s1(1);
+            wb_convert(&wb1, f1.data(), w, h, 800);
+        }
+        {
+            AmazePartitionOmpScope s4(4);
+            wb_convert(&wb4, f4.data(), w, h, 800);
+        }
+        ASSERT_EQ(0, std::memcmp(f1.data(), f4.data(), f1.size() * sizeof(float)));
+
+        std::vector<uint16_t> u1(static_cast<size_t>(w) * h * 3);
+        std::vector<uint16_t> u4(static_cast<size_t>(w) * h * 3);
+        for (size_t i = 0; i < u1.size(); ++i) {
+            u1[i] = u4[i] = static_cast<uint16_t>(1000 + (i % 50000));
+        }
+        {
+            AmazePartitionOmpScope s1(1);
+            wb_undo(&wb1, u1.data(), w, h, 800);
+        }
+        {
+            AmazePartitionOmpScope s4(4);
+            wb_undo(&wb4, u4.data(), w, h, 800);
+        }
+        ASSERT_EQ(0u, amaze_partition_count_differing(u1, u4));
     }
 }

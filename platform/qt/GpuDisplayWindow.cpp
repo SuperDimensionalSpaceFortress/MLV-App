@@ -1404,6 +1404,15 @@ GpuDisplayWindow::~GpuDisplayWindow()
     }
 }
 
+bool GpuDisplayWindow::supportsDirectRgb8Upload(const QImage &image)
+{
+    return !image.isNull()
+        && image.format() == QImage::Format_RGB888
+        && image.width() > 0
+        && image.height() > 0
+        && gpu_image_upload::directRgb888UnpackAlignment(image.width(), image.bytesPerLine()) != 0;
+}
+
 void GpuDisplayWindow::setPresentedImage(const QImage &image,
                                          const QSize &displaySize,
                                          quint64 presentationSerial)
@@ -1422,7 +1431,7 @@ void GpuDisplayWindow::setPresentedImageInternal(const QImage &image,
     const QSize previousImageSize = m_pendingImage.size();
     const QSize previousTextureSize(m_pendingTextureWidth,
                                     m_pendingTextureHeight);
-    const int rgbAlignment = ( image.format() == QImage::Format_RGB888 )
+    const int rgbAlignment = supportsDirectRgb8Upload(image)
         ? gpu_image_upload::directRgb888UnpackAlignment(image.width(), image.bytesPerLine())
         : 0;
     const bool keepFormat = ( image.format() == QImage::Format_RGBA8888 ) || ( rgbAlignment != 0 );
@@ -2844,6 +2853,19 @@ bool GpuDisplayWindow::presentedSerialIfActive(quint64 *presentedSerial)
     return win->m_presentedSerialValid;
 }
 
+bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat, bool *pboSupported, bool *pboEvaluated)
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win ) return false;
+    if ( directRgb ) *directRgb = win->m_lastUploadDirectRgb;
+    if ( usedPbo ) *usedPbo = win->m_lastUploadUsedPbo;
+    if ( textureFormat ) *textureFormat = win->m_lastUploadTextureFormat;
+    if ( pboSupported ) *pboSupported = win->m_lastUploadPboSupported;
+    if ( pboEvaluated ) *pboEvaluated = win->m_lastUploadPboEvaluated;
+    return true;
+}
+
 bool GpuDisplayWindow::paintPendingForSerialIfActive(quint64 serial)
 {
     if ( serial == 0 ) return false;
@@ -3148,6 +3170,13 @@ void GpuDisplayWindow::applySamplingMode(GpuDisplayViewport::SamplingMode sampli
     m_texture->setMinMagFilters(filter, filter);
 }
 
+static bool contextSupportsPboMapRange(QOpenGLContext *ctx)
+{
+    if ( !ctx ) return false;
+    return ctx->format().version() >= qMakePair(3, 0)
+        || ( !ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
+}
+
 bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
                                            bool directRgb,
                                            int rgbAlignment)
@@ -3166,10 +3195,7 @@ bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
 #endif
     if ( !m_texture || uploadImage.isNull() ) return false;
     QOpenGLContext *ctx = QOpenGLContext::currentContext();
-    if ( !ctx ) return false;
-    const bool canMapRange = ctx->format().version() >= qMakePair(3, 0)
-        || ( !ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
-    if ( !canMapRange ) return false;
+    if ( !contextSupportsPboMapRange(ctx) ) return false;
     QOpenGLExtraFunctions *gl = ctx->extraFunctions();
     if ( !gl ) return false;
 
@@ -3281,7 +3307,24 @@ void GpuDisplayWindow::updateTextureIfNeeded()
         m_pendingDisplayWidth = pendingDisplaySize.width();
         m_pendingDisplayHeight = pendingDisplaySize.height();
     }
-    if ( !uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment) )
+    m_lastUploadDirectRgb = directRgb;
+    m_lastUploadUsedPbo = false;
+    m_lastUploadTextureFormat = static_cast<int>(targetTexFormat);
+    QOpenGLContext *uploadCtx = QOpenGLContext::currentContext();
+    m_lastUploadPboEvaluated = ( uploadCtx != nullptr );
+    m_lastUploadPboSupported = contextSupportsPboMapRange(uploadCtx);
+    if ( m_lastUploadPboEvaluated && !m_lastUploadPboSupported )
+    {
+        static bool loggedUnsupportedPbo = false;
+        if ( !loggedUnsupportedPbo )
+        {
+            loggedUnsupportedPbo = true;
+            qInfo().noquote() << QStringLiteral("gpu_window: PBO map_buffer_range unsupported on this GL context; using synchronous texture upload fallback.");
+        }
+    }
+    const bool usedPbo = uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment);
+    m_lastUploadUsedPbo = usedPbo;
+    if ( !usedPbo )
     {
         if ( directRgb )
         {
