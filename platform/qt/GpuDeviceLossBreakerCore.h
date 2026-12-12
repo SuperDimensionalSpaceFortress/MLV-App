@@ -16,10 +16,12 @@
 
 #include "GpuFieldTelemetryCore.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GpuDeviceLossBreakerCore
@@ -185,9 +187,11 @@ constexpr long long lossTimeFor(long long faultUtcMs, long long clockMs)
 /* Drops entries older than kWindowMs before `loss` and every entry later than the present, the later of nowMs and
  * loss.utcMs (PLAYBACK-BACKEND-R5-A1-CARRY-1). An entry stamped after the present (a clock step back, a restored or
  * hand-edited store) is dropped, never clamped or kept-but-uncounted: kept, it would count once real time passed it.
- * Then appends `loss` and keeps the newest kMaxRecent. Counts the entries on the loss's profile within kWindowMs of it on
- * either side: an entry up to the present but more than kWindowMs after a loss handled late (adversary 37b4ee7a:A5) is no
- * repeat of it, yet it is a real loss and stays for the next one (adversary 4ba63ef8:A2). */
+ * Then appends `loss`. Counts the entries on the loss's profile within kWindowMs of it on either side: an entry up to the
+ * present but more than kWindowMs after a loss handled late (adversary 37b4ee7a:A5) is no repeat of it, yet it is a real loss
+ * and stays for the next one (adversary 4ba63ef8:A2). The count comes before the kMaxRecent cap, and the cap keeps the newest
+ * entries by time, the new loss always (r2, adversary 30ef1b44:A1 = 99c885e3:A3): a cap by stored position could evict an
+ * in-window repeat of this very loss, or the newest entry when an older one was stored after it. */
 inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
 {
     const long long present = nowMs > loss.utcMs ? nowMs : loss.utcMs;
@@ -195,25 +199,39 @@ inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, lo
     for (const Loss & e : recent)
         if (e.utcMs <= present && (e.utcMs >= loss.utcMs || withinWindowAfter(loss.utcMs, e.utcMs))) kept.push_back(e);
     kept.push_back(loss);
-    if (kept.size() > kMaxRecent) kept.erase(kept.begin(), kept.end() - static_cast<std::ptrdiff_t>(kMaxRecent));
-    recent.swap(kept);
     RecordResult r;
-    for (const Loss & e : recent)
+    for (const Loss & e : kept)
         if (e.key == loss.key && (e.utcMs <= loss.utcMs || withinWindowAfter(e.utcMs, loss.utcMs))) ++r.sameProfileInWindow;
     r.setSafeStart = r.sameProfileInWindow >= kThreshold;
+    if (kept.size() > kMaxRecent)
+    {
+        // Drop the oldest stored entries by time (the earlier position first on a tie); keep the rest in their stored order.
+        const std::size_t stored = kept.size() - 1;
+        std::vector<std::size_t> byTime(stored);
+        for (std::size_t i = 0; i < stored; ++i) byTime[i] = i;
+        std::stable_sort(byTime.begin(), byTime.end(),
+                         [&kept](std::size_t a, std::size_t b) { return kept[a].utcMs < kept[b].utcMs; });
+        std::vector<bool> drop(kept.size(), false);
+        for (std::size_t i = 0; i < kept.size() - kMaxRecent; ++i) drop[byTime[i]] = true;
+        std::vector<Loss> capped;
+        capped.reserve(kMaxRecent);
+        for (std::size_t i = 0; i < kept.size(); ++i)
+            if (!drop[i]) capped.push_back(std::move(kept[i]));
+        kept.swap(capped);
+    }
+    recent.swap(kept);
     return r;
 }
 
 /* The session-loss handler's form (PLAYBACK-BACKEND-R5-A1-CARRY-1 r2, adversary d6aac082:A1): every stored entry later than
  * nowMs, the clock reading taken after the store, is dropped whatever the loss's own time, then recordLoss. The loss's time was
  * checked against an earlier reading, so after a clock step back it can be later than nowMs; it must not lift the bound to
- * itself and keep a stored entry ahead of the clock. The loss keeps its time (as the base stamped it). */
+ * itself and keep a stored entry ahead of the clock. The loss keeps its time (as the base stamped it). The drop is in place
+ * (adversary 30ef1b44:A2): no stored entry is copied before recordLoss prunes it. */
 inline RecordResult recordHandledLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
 {
-    std::vector<Loss> notLater;
-    for (const Loss & e : recent)
-        if (e.utcMs <= nowMs) notLater.push_back(e);
-    recent.swap(notLater);
+    recent.erase(std::remove_if(recent.begin(), recent.end(), [nowMs](const Loss & e) { return e.utcMs > nowMs; }),
+                 recent.end());
     return recordLoss(recent, loss, nowMs);
 }
 
