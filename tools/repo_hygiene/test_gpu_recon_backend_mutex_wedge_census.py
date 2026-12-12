@@ -17,6 +17,7 @@ the test seams there is no blocking acquisition at all: every app site takes the
 llrawproc_gpu_recon_lock_unless_wedged (timed slices that read the wedge between them) and refuses when it answers 0.
 """
 
+import functools
 import re
 import unittest
 from pathlib import Path
@@ -299,6 +300,7 @@ def drop_grouping_parens(code: str) -> str:
         code = changed
 
 
+@functools.lru_cache(maxsize=8)   # census, helper_sites, the helper and the loop scan each read the same view of one source
 def census_view(source: str) -> str:
     """The unit as the census reads it: comments and dead conditional regions blanked, the macros that can name a census name
     expanded, every preprocessor line blanked, grouping parentheses around a census name dropped. Line numbers are kept."""
