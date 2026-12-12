@@ -78,7 +78,8 @@ public:
     QString receiptPathFor( const QString &id, int clipIndex ) const;
 
     /* Load queue.json. A job that was Running when the app stopped comes back Paused (it resumes with
-     * --resume). A missing file is an empty queue, not an error. */
+     * --resume). A missing file is an empty queue, not an error; r16 item 10: one that is not a regular file (a
+     * folder, a FIFO) is refused before it is opened, with an error that says "is not a regular file". */
     bool load( QString *error );
     /* Write queue.json atomically. */
     bool save( QString *error ) const;
@@ -132,15 +133,22 @@ public:
     static qint64 cumulativeEtaMs( const QList<QueuedJob> &jobs );
 
     static QString stateName( QueuedJobState state );
-    static QueuedJobState stateFromName( const QString &name );
+    /* r16 item 6 (sol S5): *known (when given) says the name is one of the six stateName() writes; any other name
+     * returns Queued with *known false */
+    static QueuedJobState stateFromName( const QString &name, bool *known = nullptr );
     static bool isFinished( QueuedJobState state );
     static bool isSafeJobId( const QString &id ); /* sol r5 A2: letters, digits, '-', '_' */
 
 private:
+    /* r16 item 6 (sol S5): an entry's state, counts, exit code, flags and message, each present key of its exact kind
+     * (counts integral in [0, 2^53], the exit code in the int range); false leaves the entry for m_unreadable */
+    static bool readEntryFields( const QJsonObject &entry, QueuedJob *job );
+
     QString m_directory;
     QList<QueuedJob> m_jobs;
     /* sol r6 A4: queue.json entries this build cannot read (not an object, a job fromJson refuses, an unsafe or
-     * repeated id). They are not listed, but save() writes them back verbatim, so a save never erases them. */
+     * repeated id; r16 item 6: an unknown state, or a count, flag or message of the wrong kind). They are not
+     * listed, but save() writes them back verbatim, so a save never erases them. */
     QJsonArray m_unreadable;
 };
 

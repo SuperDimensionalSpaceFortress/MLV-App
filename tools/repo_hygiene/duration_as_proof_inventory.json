@@ -3829,6 +3829,16 @@
       ]
     },
     {
+      "path": "platform/qt/BatchJobStore.cpp",
+      "anchor": "if ( ! ( ms > 0.0 ) ) return 0 ;",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "INAPP-BATCH-GUI-HARDENING-1 r1: boundedMs converts an already-computed ETA quotient (remaining frames * 1000 / fps) to the qint64 the Batch Queue panel shows; a non-positive or NaN quotient becomes 0 and one past 2^53 is capped, so the cast is never undefined behaviour. Pure conversion of a displayed estimate; frame progress comes from event counts, never from a duration.",
+      "lines": [
+        58
+      ]
+    },
+    {
       "path": "platform/qt/BatchPanel.cpp",
       "anchor": "if ( ms < 0 ) return QStringLiteral ( \"-\" ) ;",
       "class": "display_or_format",
