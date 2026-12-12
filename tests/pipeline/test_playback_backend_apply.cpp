@@ -3249,6 +3249,118 @@ TEST(PlaybackBackendApply, AClockAtTheBottomOfTheRangeIsHandledWithoutOverflow)
     ASSERT_EQ(1, (int)storedRecentLosses().size());
 }
 
+// r2 (adversary d6aac082:A1): the clock steps back while the handler runs (T+5000 before the store, T+2000 after it) and the
+// fault time, T+4500, is within the window before the first reading, so the loss keeps it. A stored row at T+4000 is later than
+// the reading after the store and is dropped: the loss's own time never lifts the bound. The second shape, a fault at T+6000
+// (ahead of the first reading), counts at T+5000 and drops the row the same way.
+TEST(PlaybackBackendApply, ALossTimeLaterThanTheClockAfterAStepBackNeverKeepsALaterStoredLoss)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    for (const long long fault : {T + 4500, T + 6000})
+    {
+        long long clock = T + 5000;
+        deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, T + 4000, [&clock, T]() {
+            GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
+            GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&clock, T]() { clock = T + 2000; });
+        });
+        const std::string tag = "fault=T+" + std::to_string(fault - T);
+        ASSERT_EQ(tag + " unset", tag + (storedSafeStart() ? " set" : " unset"));
+        const QStringList recent = storedRecentLosses();
+        ASSERT_EQ(1, (int)recent.size());
+        core::Loss only;
+        ASSERT_TRUE(core::parse(recent.at(0).toStdString(), &only));
+        ASSERT_EQ(fault < T + 5000 ? fault : T + 5000, only.utcMs);
+    }
+}
+
+// r2 TIMING_SWEEP (adversary d6aac082:A1): a clock step back swept. The first reading is T+5000; the reading after the store is
+// swept T+1000 .. T+6000 in 250 ms steps; the fault is T+1000 (before both), T+4500 (between them) or T+6000 (ahead of both,
+// counted at T+5000); a row is stored at T+4000. The row counts exactly when it is not later than the reading after the store.
+TEST(PlaybackBackendApply, AStoredLossCountsExactlyWhenItIsNotLaterThanTheClockAfterTheStore)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    int points = 0, set = 0, unset = 0;
+    for (long long after = T + 1000; after <= T + 6000; after += 250)
+    {
+        for (const long long fault : {T + 1000, T + 4500, T + 6000})
+        {
+            long long clock = T + 5000;
+            deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, T + 4000, [&clock, after]() {
+                GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
+                GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&clock, after]() { clock = after; });
+            });
+            const bool want = T + 4000 <= after;
+            const std::string tag = "after=T+" + std::to_string(after - T) + " fault=T+" + std::to_string(fault - T);
+            ASSERT_EQ(tag + (want ? " set" : " unset"), tag + (storedSafeStart() ? " set" : " unset"));
+            const QStringList recent = storedRecentLosses();
+            ASSERT_EQ(want ? 2 : 1, (int)recent.size());
+            core::Loss last;
+            ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
+            ASSERT_EQ(fault < T + 5000 ? fault : T + 5000, last.utcMs);
+            ++(want ? set : unset);
+            ++points;
+        }
+    }
+    ASSERT_EQ(21 * 3, points);
+    ASSERT_EQ(9 * 3, set);
+    ASSERT_EQ(12 * 3, unset);
+}
+
+// r2 (adversary d6aac082:A2): the first clock reading is the handler's first act. A loss handled after the application exists
+// reads the GL identity first; here that read takes the clock from T+599999 to T+600001. The fault at T keeps its time and its
+// T-1000 repeat counts; with the reading taken after the GL read, the fault was restamped past the window and the repeat pruned.
+TEST(PlaybackBackendApply, TheFirstClockReadingComesBeforeTheHandlersOwnWork)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    {
+        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+        for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
+        core::Loss stored;
+        stored.utcMs = T - 1000;
+        stored.key = unknownKey;
+        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(stored))});
+        s->sync();
+    }
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    long long clock = T + 599999;
+    int glReads = 0;
+    GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
+    GpuDeviceLossBreaker::installForTesting([]() { return std::vector<Card>(); }, [&clock, &glReads, T]() {
+        clock = T + 600001;   // a slow GL identity read
+        ++glReads;
+        return GpuFieldTelemetry::GlIdentity();
+    });
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "recon:run";
+    loss.rc = -1;
+    loss.cudaCode = 719;
+    loss.cudaName = "cudaErrorLaunchFailure";
+    loss.site = "first clock reading test";
+    loss.utcMs = static_cast<double>(T);
+    GpuDeviceLossBreaker::onFault(loss);
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(glReads > 0);
+    ASSERT_TRUE(storedSafeStart());
+    const QStringList recent = storedRecentLosses();
+    ASSERT_EQ(2, (int)recent.size());
+    core::Loss last;
+    ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
+    ASSERT_EQ(T, last.utcMs);
+}
+
 // r20 (adversary 6a14e44d:A9): a start flagged at 610.74 reads the card at 610.74; GL at clip open shows 611.02, so that flag
 // clears. A loss on 611.02 then sets a fresh flag in the same process. The next clip open used to check it against the start's
 // card read, which predates it: 610.74 read as "another driver" and the fresh flag was removed, so the next launch lost it.
