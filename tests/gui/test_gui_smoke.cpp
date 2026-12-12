@@ -6121,6 +6121,78 @@ void GuiSmokeTest::gpuViewportLutDomainMinScalingMatchesEngine()
                                 .arg(i).arg(c).arg(actual).arg(engine)));
         }
     }
+
+    // Narrow LUT domain precision regression in GLSL (Hi/Lo split vs single-precision float cancellation)
+    {
+        constexpr int narrowDim = 2;
+        constexpr float narrowMin = 0.5019454956054688f;
+        constexpr float narrowMax = 0.5019455552101135f;
+
+        QByteArray narrowCubeBytes(narrowDim * narrowDim * narrowDim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+        float * narrowCube = reinterpret_cast<float *>(narrowCubeBytes.data());
+        for (int b = 0; b < narrowDim; ++b) {
+            for (int g = 0; g < narrowDim; ++g) {
+                for (int r = 0; r < narrowDim; ++r) {
+                    const int idx = (r + g * narrowDim + b * narrowDim * narrowDim) * 3;
+                    narrowCube[idx + 0] = static_cast<float>(r);
+                    narrowCube[idx + 1] = static_cast<float>(g);
+                    narrowCube[idx + 2] = static_cast<float>(b);
+                }
+            }
+        }
+
+        GpuPreviewProcessingConfig narrowProcessing;
+        narrowProcessing.enabled = true;
+        narrowProcessing.applyGamutCompression = false;
+        narrowProcessing.levelsLut = make_identity_lut_bytes();
+        narrowProcessing.matrixLutR = make_identity_lut_bytes();
+        narrowProcessing.matrixLutG = make_identity_lut_bytes();
+        narrowProcessing.matrixLutB = make_identity_lut_bytes();
+        narrowProcessing.gammaLut = make_identity_lut_bytes();
+        narrowProcessing.applyLut = true;
+        narrowProcessing.lut3d = true;
+        narrowProcessing.lutDimension = narrowDim;
+        narrowProcessing.lutIntensity = 1.0f;
+        for (int c = 0; c < 3; ++c) {
+            narrowProcessing.lutDomainMin[c] = narrowMin;
+            narrowProcessing.lutDomainMax[c] = narrowMax;
+        }
+        narrowProcessing.lutCube = narrowCubeBytes;
+        narrowProcessing.signature = 2;
+
+        const std::vector<uint16_t> narrowRgb16 = {
+            32894u, 32894u, 32894u,
+            32895u, 32895u, 32895u,
+            32896u, 32896u, 32896u
+        };
+        std::vector<uint16_t> narrowEngine16 = narrowRgb16;
+        lut_t narrowEngineLut{};
+        narrowEngineLut.dimension = static_cast<uint16_t>(narrowDim);
+        narrowEngineLut.is3d = 1;
+        narrowEngineLut.intensity = 100;
+        for (int c = 0; c < 3; ++c) {
+            narrowEngineLut.domain_min[c] = narrowMin;
+            narrowEngineLut.domain_max[c] = narrowMax;
+        }
+        narrowEngineLut.cube = reinterpret_cast<float *>(narrowCubeBytes.data());
+        apply_lut(&narrowEngineLut, 3, 1, narrowEngine16.data());
+
+        std::vector<uint16_t> narrowGpu16(narrowRgb16.size(), 0);
+        QString narrowReason;
+        QString narrowRenderer;
+        QVERIFY2(gpuPreviewProcessingApplyGpuOffscreen(narrowProcessing, narrowRgb16.data(), narrowGpu16.data(), 3, 1, &narrowReason, &narrowRenderer),
+                 qPrintable(QStringLiteral("GL offscreen shader failed for narrow-domain case: %1").arg(narrowReason)));
+
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const int actual = narrowGpu16[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                const int engine = narrowEngine16[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                QVERIFY2(std::abs(actual - engine) <= 2,
+                         qPrintable(QStringLiteral("GLSL narrow-domain 3D LUT vs apply_lut mismatch at pixel %1 ch %2: got %3 engine %4")
+                                    .arg(i).arg(c).arg(actual).arg(engine)));
+            }
+        }
+    }
 }
 
 void GuiSmokeTest::histogramRegressionMatchesGolden()
