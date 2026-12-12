@@ -2847,12 +2847,11 @@ static int match_exposures(struct raw_info raw_info,
         }
         else
         {
-            const double dark_offset = -_black_delta + (_black_delta * factor);
             for (int x = 0; x < w; x ++)
             {
                 int p = (int)row[x];
                 if (p == 0) continue;
-                p = (int)(p + dark_offset);
+                p = (p - _black_delta) + (_black_delta * factor);
                 row[x] = (uint32_t)COERCE(p, 0, (1<<20)-1);
             }
         }

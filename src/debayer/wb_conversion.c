@@ -230,7 +230,6 @@ void wb_convert(wb_convert_info_t * wb_info, float * rawData, int width, int hei
     get_kelvin_multipliers_rgb(6500, wb_multipliers);
     double max_wb = MAX( wb_multipliers[0], MAX( wb_multipliers[1], wb_multipliers[2] ) );
     for( int i = 0; i < 3; i++ ) wb_multipliers[i] /= max_wb;
-    const double bl = (double)blacklevel;
     {
 #pragma omp parallel for schedule(static)
         for (int y = 0; y < height; ++y)
@@ -241,12 +240,12 @@ void wb_convert(wb_convert_info_t * wb_info, float * rawData, int width, int hei
             int x = 0;
             for (; x + 1 < width; x += 2)
             {
-                row[x]     = (float)((row[x]     - bl) * m0);
-                row[x + 1] = (float)((row[x + 1] - bl) * m1);
+                row[x]     = (float)((row[x]     - blacklevel) * m0);
+                row[x + 1] = (float)((row[x + 1] - blacklevel) * m1);
             }
             if (x < width)
             {
-                row[x] = (float)((row[x] - bl) * m0);
+                row[x] = (float)((row[x] - blacklevel) * m0);
             }
         }
     }

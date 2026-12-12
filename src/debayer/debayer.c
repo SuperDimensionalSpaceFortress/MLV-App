@@ -712,6 +712,9 @@ static int debayer_amaze_ensure_scratch(debayer_amaze_scratch_t * s,
         s->green1d = new_green;
         s->blue1d = new_blue;
         s->pixel_capacity = checked_pixels;
+        s->last_bayerdata = NULL;
+        s->last_width = 0;
+        s->last_height = 0;
         need_row_update = 1;
     }
     if (checked_height > s->row_capacity)
@@ -898,34 +901,30 @@ int debayerAmaze(uint16_t * __restrict debayerto, float * __restrict bayerdata, 
         }
         else
         {
+            int startchunk_y[DEBAYER_AMAZE_MAX_THREADS];
+            int endchunk_y[DEBAYER_AMAZE_MAX_THREADS];
             int worker_ok[DEBAYER_AMAZE_MAX_THREADS];
-            for (int i = 0; i < threads; ++i) worker_ok[i] = 1;
-            #pragma omp parallel num_threads(threads)
+            for (int i = 0; i < threads; ++i)
             {
-#ifdef _OPENMP
-                const int actual_threads = omp_get_num_threads();
-                const int tid = omp_get_thread_num();
-#else
-                const int actual_threads = 1;
-                const int tid = 0;
-#endif
-                int t_chunk = height / actual_threads;
-                t_chunk -= t_chunk % 2;
-                const int start_y = t_chunk * tid;
-                const int end_y = (tid == actual_threads - 1) ? height : t_chunk * (tid + 1);
+                startchunk_y[i] = chunk_height * i;
+                endchunk_y[i] = (i == threads - 1) ? height : chunk_height * (i + 1);
+                worker_ok[i] = 0;
+            }
+            #pragma omp parallel for schedule(static, 1) num_threads(threads)
+            for (int i = 0; i < threads; ++i)
+            {
                 amazeinfo_t info = {
                     imagefloat2d,
                     red2d,
                     green2d,
                     blue2d,
-                    0, start_y,
-                    width, (end_y - start_y),
+                    0, startchunk_y[i],
+                    width, (endchunk_y[i] - startchunk_y[i]),
                     0,
                     blacklevel,
                     0, 0
                 };
-                if (tid < DEBAYER_AMAZE_MAX_THREADS)
-                    worker_ok[tid] = demosaic(&info);
+                worker_ok[i] = demosaic(&info);
             }
             for (int i = 0; i < threads; ++i)
             {
