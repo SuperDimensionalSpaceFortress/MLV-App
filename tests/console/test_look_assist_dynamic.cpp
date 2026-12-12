@@ -2,6 +2,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/ExportReceiptClone.h"
+#include "../../platform/qt/look_assist_dynamic_prewarm.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
@@ -13,8 +14,15 @@
 #include <QTemporaryDir>
 #include <QXmlStreamWriter>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace lookassist;
@@ -776,4 +784,545 @@ TEST(LookAssistDynamic, RejectedPatchSolveFallsBackToNeutralBalanceWhiteBalance)
     const int semiPos = applierSrc.indexOf(QLatin1Char(';'), assignPos);
     ASSERT_TRUE(semiPos > assignPos);
     ASSERT_TRUE(applierSrc.mid(assignPos, semiPos - assignPos + 1).contains(QStringLiteral("!= 0 );")));
+}
+
+// CPU-MASTER-BASELINE-FREEZE-1: BACHELOR-MASTER-BASELINE-1 r22 showed one ~1.0-1.27 s present gap on every leg, at
+// the frame where the Dynamic Look Assist sampler landed during play. The landing lambda ran the dynamic GPU config
+// prewarm synchronously on the GUI thread. While playing, the prewarm order starts at the current frame so the tuples
+// the playhead reaches first are built first, and it is capped as the synchronous prewarm always was. (r2: the build
+// itself moved to a worker thread; see the PrewarmWorker* tests below.)
+TEST(LookAssistDynamic, PrewarmOrderStartsAtPlayheadAndIsCapped)
+{
+    using lookassist_prewarm::Tuple;
+
+    // a) An r22-shaped curve: M16-1243 has 937 frames and the sampler landed 13 keyframes.
+    LookAssistKeyframeCurve curve;
+    curve.keyframes = {
+        {   0,  40, 5200, -2 }, {  78,  65, 5350,  0 }, { 156, 110, 5600,  3 }, { 234,  95, 5900,  5 },
+        { 312,  60, 6150,  2 }, { 390,  20, 6400, -1 }, { 468, -15, 6250, -4 }, { 546,  10, 6000, -2 },
+        { 624,  55, 5750,  1 }, { 702,  90, 5500,  4 }, { 780, 120, 5300,  6 }, { 858,  80, 5450,  2 },
+        { 936,  45, 5600,  0 }
+    };
+    ASSERT_TRUE(curve.isDynamic());
+    const int totalFrames = 937;
+    const size_t maxTuples = 256u - 8u; // kDynamicGpuConfigCacheCapacity - 8, as the synchronous prewarm caps it
+    const auto eval = [&curve](int f) {
+        const LookAssistKeyframe kf = curve.evaluate(f);
+        return Tuple{ kf.exposure, kf.temperature, kf.tint };
+    };
+    const auto quant = [](int &e, int &t, int &ti) { lookassist_prewarm::quantizePlaybackDynamicOverride(e, t, ti); };
+
+    // The quantizer is the playback one MainWindow uses: steps 5 / 25 / 2, rounding half away from zero.
+    int qe = 42, qt = 5212, qti = -3;
+    lookassist_prewarm::quantizePlaybackDynamicOverride(qe, qt, qti);
+    ASSERT_EQ(40, qe);
+    ASSERT_EQ(5200, qt);
+    ASSERT_EQ(-4, qti);
+    qe = -43; qt = 5238; qti = 3;
+    lookassist_prewarm::quantizePlaybackDynamicOverride(qe, qt, qti);
+    ASSERT_EQ(-45, qe);
+    ASSERT_EQ(5250, qt);
+    ASSERT_EQ(4, qti);
+
+    const int startFrame = 130; // r22 3ba8365a: the curve landed at position=130 with play on
+    const std::vector<Tuple> order = lookassist_prewarm::buildPrewarmOrder(totalFrames, startFrame, eval, quant, maxTuples);
+    ASSERT_TRUE(order.size() > 2);
+    ASSERT_TRUE(order.size() <= maxTuples);
+    Tuple first = eval(startFrame);
+    quant(first.exposure, first.temperature, first.tint);
+    ASSERT_EQ(first.exposure, order.front().exposure);
+    ASSERT_EQ(first.temperature, order.front().temperature);
+    ASSERT_EQ(first.tint, order.front().tint);
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        for (size_t j = i + 1; j < order.size(); ++j)
+        {
+            ASSERT_FALSE(order[i] == order[j]);
+        }
+    }
+    // Every quantized tuple the clip can reach is in the order (it is under the cap), in first-reach order from
+    // startFrame, wrapping past the last frame.
+    std::vector<Tuple> expected;
+    for (int i = 0; i < totalFrames; ++i)
+    {
+        Tuple t = eval((startFrame + i) % totalFrames);
+        quant(t.exposure, t.temperature, t.tint);
+        bool seen = false;
+        for (const Tuple &e : expected) seen = seen || e == t;
+        if (!seen) expected.push_back(t);
+    }
+    ASSERT_EQ(expected.size(), order.size());
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        ASSERT_TRUE(expected[i] == order[i]);
+    }
+    // From frame 0 the order is exactly what the synchronous prewarm walks today.
+    const std::vector<Tuple> fromZero = lookassist_prewarm::buildPrewarmOrder(totalFrames, 0, eval, quant, maxTuples);
+    ASSERT_EQ(order.size(), fromZero.size());
+    Tuple zero = eval(0);
+    quant(zero.exposure, zero.temperature, zero.tint);
+    ASSERT_TRUE(zero == fromZero.front());
+
+    // The cap holds on a curve that reaches more unique tuples than the cache can keep.
+    LookAssistKeyframeCurve wide;
+    wide.keyframes = { { 0, -400, 2000, -100 }, { 936, 400, 10000, 100 } };
+    const auto wideEval = [&wide](int f) {
+        const LookAssistKeyframe kf = wide.evaluate(f);
+        return Tuple{ kf.exposure, kf.temperature, kf.tint };
+    };
+    ASSERT_EQ(maxTuples, lookassist_prewarm::buildPrewarmOrder(totalFrames, 0, wideEval, quant, maxTuples).size());
+    // Degenerate inputs: no frames -> empty; an out-of-range start is clamped.
+    ASSERT_TRUE(lookassist_prewarm::buildPrewarmOrder(0, 0, eval, quant, maxTuples).empty());
+    ASSERT_TRUE(lookassist_prewarm::buildPrewarmOrder(totalFrames, 5000, eval, quant, maxTuples).size() == order.size());
+
+    // d) Source pins: both call sites route through the scheduler; the landing lambda no longer prewarms synchronously.
+    const QString mainWindowPath = repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp"));
+    QFile mwFile(mainWindowPath);
+    ASSERT_TRUE(mwFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString mw = QString::fromUtf8(mwFile.readAll());
+    const int fnAt = mw.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    ASSERT_TRUE(fnAt >= 0);
+    const int lambdaAt = mw.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), fnAt);
+    const int progressAt = mw.indexOf(QStringLiteral("[this]( int completed, int total )"), lambdaAt);
+    ASSERT_TRUE(lambdaAt > fnAt && progressAt > lambdaAt);
+    const QString landing = mw.mid(lambdaAt, progressAt - lambdaAt);
+    ASSERT_TRUE(landing.contains(QStringLiteral("scheduleDynamicGpuConfigCachePrewarm( \"landing\" );")));
+    ASSERT_FALSE(landing.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve();")));
+    // The prewarm is scheduled before sample_complete is logged, as the synchronous call was.
+    ASSERT_TRUE(landing.indexOf(QStringLiteral("scheduleDynamicGpuConfigCachePrewarm(")) <
+                landing.indexOf(QStringLiteral("look_assist.dynamic.sample_complete")));
+
+    const int queueAt = mw.indexOf(QStringLiteral("&m_lastQueuedPlaybackProcessingReason );"));
+    ASSERT_TRUE(queueAt >= 0);
+    const int queueEnd = mw.indexOf(QStringLiteral("if( playbackProcessingSelected"), queueAt);
+    ASSERT_TRUE(queueEnd > queueAt);
+    const QString queue = mw.mid(queueAt, queueEnd - queueAt);
+    ASSERT_TRUE(queue.contains(QStringLiteral("scheduleDynamicGpuConfigCachePrewarm( \"queue\" );")));
+    ASSERT_FALSE(queue.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve();")));
+
+    // The synchronous prewarm is reached only through the scheduler (definition + its one call there).
+    ASSERT_EQ(2, static_cast<int>(mw.count(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve("))));
+    const int schedAt = mw.indexOf(QStringLiteral("void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )"));
+    ASSERT_TRUE(schedAt >= 0);
+    const int schedEnd = mw.indexOf(QStringLiteral("\nvoid MainWindow::"), schedAt + 10);
+    ASSERT_TRUE(schedEnd > schedAt);
+    const QString sched = mw.mid(schedAt, schedEnd - schedAt);
+    ASSERT_TRUE(sched.contains(QStringLiteral("ui->actionPlay->isChecked()")));
+    ASSERT_TRUE(sched.contains(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve(")));
+    ASSERT_TRUE(mw.contains(QStringLiteral("look_assist.dynamic.prewarm")));
+    // r2: the 0 ms QTimer slice chain is gone; the build runs on m_dynamicPrewarmWorker instead.
+    ASSERT_FALSE(mw.contains(QStringLiteral("QTimer::singleShot( 0, this, [this]() { runDynamicGpuConfigCachePrewarmSlice(); } );")));
+}
+
+// CPU-MASTER-BASELINE-FREEZE-1 r2: r1's 0 ms slice chain still held presentation, because one dynamic config build costs
+// 70-135 ms on Bachelor and a slice always builds at least one (5aabf5ff: max_slice_ms=78.6, ui_latency 475 ms at frame
+// 98). While playing, the configs are now built on lookassist_prewarm::SerialPrewarmWorker from one GUI-thread snapshot,
+// and the GUI thread only inserts the finished results.
+namespace
+{
+
+struct PrewarmGate
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool open = false;
+    void release()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            open = true;
+        }
+        cv.notify_all();
+    }
+    void wait()
+    {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [this]() { return open; });
+    }
+};
+
+// Declared AFTER the worker it guards, so it runs first during unwinding and a failed assertion never leaves the worker
+// joined on a build that is still waiting for the gate.
+struct PrewarmGateReleaser
+{
+    PrewarmGate &gate;
+    ~PrewarmGateReleaser() { gate.release(); }
+};
+
+struct PrewarmPostLog
+{
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<uint64_t> generations;
+    std::vector<lookassist_prewarm::Tuple> tuples;
+    std::vector<int> results;
+    void add(uint64_t gen, const lookassist_prewarm::Tuple &t, int result)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            generations.push_back(gen);
+            tuples.push_back(t);
+            results.push_back(result);
+        }
+        cv.notify_all();
+    }
+    bool waitForCount(size_t n, int timeoutMs)
+    {
+        std::unique_lock<std::mutex> lock(m);
+        return cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() { return tuples.size() >= n; });
+    }
+    size_t count()
+    {
+        std::lock_guard<std::mutex> lock(m);
+        return tuples.size();
+    }
+};
+
+std::vector<lookassist_prewarm::Tuple> prewarmTestOrder(int n)
+{
+    std::vector<lookassist_prewarm::Tuple> order;
+    for (int i = 0; i < n; ++i)
+    {
+        order.push_back(lookassist_prewarm::Tuple{ -30 + 5 * i, 5200 + 25 * i, -4 + 2 * (i % 5) });
+    }
+    return order;
+}
+
+bool waitForFlag(const std::atomic<bool> &flag, int timeoutMs)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!flag.load())
+    {
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+QString prewarmReadMainWindowSource()
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return QString();
+    return QString::fromUtf8(file.readAll());
+}
+
+// The text of a MainWindow.cpp function from its signature to its closing brace at column 0 (empty when absent).
+QString prewarmFunctionBody(const QString &src, const QString &signature)
+{
+    const int at = src.indexOf(signature);
+    if (at < 0) return QString();
+    const int end = src.indexOf(QStringLiteral("\n}\n"), at);
+    if (end < 0) return QString();
+    return src.mid(at, end - at + 2);
+}
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmWorkerBuildsOffGuiThreadInPlayheadOrder)
+{
+    using lookassist_prewarm::SerialPrewarmWorker;
+    using lookassist_prewarm::Tuple;
+
+    const std::vector<Tuple> order = prewarmTestOrder(13);   // the owner curve has 13-15 unique tuples
+    const std::thread::id testThread = std::this_thread::get_id();
+    std::mutex buildMutex;
+    std::vector<std::thread::id> buildThreads;
+    std::vector<Tuple> built;
+    std::atomic<int> threadStarts{ 0 };
+    PrewarmPostLog log;
+    uint64_t gen = 0;
+    {
+        SerialPrewarmWorker<int> worker;
+        worker.setOnThreadStart([&]() { ++threadStarts; });
+        gen = worker.start(
+            order,
+            [&](const Tuple &t) {
+                std::lock_guard<std::mutex> lock(buildMutex);
+                buildThreads.push_back(std::this_thread::get_id());
+                built.push_back(t);
+                return t.exposure * 1000 + t.tint;
+            },
+            [&](uint64_t g, const Tuple &t, int &&result) { log.add(g, t, result); });
+        ASSERT_TRUE(gen != 0);
+        ASSERT_EQ(gen, worker.generation());
+        ASSERT_TRUE(log.waitForCount(order.size(), 20000));
+        worker.stopAndJoin();
+    }
+    ASSERT_EQ(1, threadStarts.load());
+    ASSERT_EQ(order.size(), built.size());
+    ASSERT_EQ(order.size(), log.tuples.size());
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        ASSERT_TRUE(buildThreads[i] != testThread);
+        ASSERT_TRUE(buildThreads[i] == buildThreads[0]);   // one serial worker thread
+        ASSERT_TRUE(built[i] == order[i]);                  // each tuple built exactly once, in playhead order
+        ASSERT_TRUE(log.tuples[i] == order[i]);             // one post per tuple, in order
+        ASSERT_EQ(gen, log.generations[i]);
+        ASSERT_EQ(order[i].exposure * 1000 + order[i].tint, log.results[i]);
+    }
+
+    // Source pins: the playing branch starts the worker, the 0 ms slice timer is gone, and the build lambda reads only
+    // the run's snapshot (never the live processing object, the clip, the UI or MainWindow).
+    const QString mw = prewarmReadMainWindowSource();
+    ASSERT_FALSE(mw.isEmpty());
+    const QString sched = prewarmFunctionBody(mw, QStringLiteral("void MainWindow::scheduleDynamicGpuConfigCachePrewarm( const char *site )"));
+    ASSERT_FALSE(sched.isEmpty());
+    const int pausedAt = sched.indexOf(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve("));
+    const int startAt = sched.indexOf(QStringLiteral("m_dynamicPrewarmWorker.start("));
+    ASSERT_TRUE(pausedAt >= 0);
+    ASSERT_TRUE(startAt > pausedAt);
+    ASSERT_FALSE(mw.contains(QStringLiteral("QTimer::singleShot( 0, this, [this]() { runDynamicGpuConfigCachePrewarmSlice(); } );")));
+    ASSERT_FALSE(mw.contains(QStringLiteral("runDynamicGpuConfigCachePrewarmSlice")));
+    const int buildAt = sched.indexOf(QStringLiteral("::BuildFn build ="));
+    const int postAt = sched.indexOf(QStringLiteral("::PostFn post ="), buildAt);
+    ASSERT_TRUE(buildAt >= 0 && postAt > buildAt && startAt > postAt);
+    const QString buildLambda = sched.mid(buildAt, postAt - buildAt);
+    ASSERT_TRUE(buildLambda.contains(QStringLiteral("[job]")));
+    ASSERT_TRUE(buildLambda.contains(QStringLiteral("gpuPreviewBuildDynamicOverride(")));
+    ASSERT_FALSE(buildLambda.contains(QStringLiteral("m_pProcessingObject")));
+    ASSERT_FALSE(buildLambda.contains(QStringLiteral("m_pMlvObject")));
+    ASSERT_FALSE(buildLambda.contains(QStringLiteral("ui->")));
+    ASSERT_FALSE(buildLambda.contains(QStringLiteral("this")));
+    // The snapshot's dual_iso points at the job's own copy, never at the clip's llrawproc.
+    ASSERT_TRUE(sched.contains(QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject )")));
+    ASSERT_TRUE(sched.contains(QStringLiteral("->dual_iso = &job->dualIsoValue")));
+}
+
+TEST(LookAssistDynamic, PrewarmLateWorkerResultIsDroppedAfterDigestOrGenerationChange)
+{
+    using lookassist_prewarm::RunTicket;
+    using lookassist_prewarm::SerialPrewarmWorker;
+    using lookassist_prewarm::Tuple;
+    using lookassist_prewarm::acceptResult;
+
+    // Truth table: accepted only with the guards holding, the same nonzero generation and the same digest.
+    const RunTicket ticket{ 7, 0xABCULL };
+    ASSERT_TRUE(acceptResult(ticket, 7, true, 0xABCULL));
+    ASSERT_FALSE(acceptResult(ticket, 7, false, 0xABCULL));
+    ASSERT_FALSE(acceptResult(ticket, 8, true, 0xABCULL));
+    ASSERT_FALSE(acceptResult(ticket, 6, true, 0xABCULL));
+    ASSERT_FALSE(acceptResult(ticket, 7, true, 0xABDULL));
+    ASSERT_FALSE(acceptResult(ticket, 8, false, 0xABDULL));
+    ASSERT_FALSE(acceptResult(RunTicket{ 0, 0xABCULL }, 0, true, 0xABCULL));
+
+    const std::vector<Tuple> order = prewarmTestOrder(13);
+
+    // a) A gen1 build is in flight when the curve changes and gen2 starts: no gen1 result reaches the cache, every gen2
+    // result does, in order.
+    {
+        PrewarmGate gate;
+        std::atomic<bool> gen1Building{ false };
+        std::atomic<uint64_t> currentDigest{ 0xA1ULL };
+        std::mutex cacheMutex;
+        std::vector<std::pair<uint64_t, Tuple>> cache;
+        std::atomic<int> dropped{ 0 };
+        std::condition_variable cacheCv;
+        SerialPrewarmWorker<int> worker;
+        PrewarmGateReleaser releaser{ gate };
+        // Stands in for the GUI insert handler: the same acceptResult gate before the insert.
+        const auto deliverFor = [&](uint64_t runDigest) {
+            return [&, runDigest](uint64_t g, const Tuple &t, int &&) {
+                if (acceptResult(RunTicket{ g, runDigest }, worker.generation(), true, currentDigest.load()))
+                {
+                    std::lock_guard<std::mutex> lock(cacheMutex);
+                    cache.push_back({ g, t });
+                    cacheCv.notify_all();
+                }
+                else
+                {
+                    ++dropped;
+                }
+            };
+        };
+        const uint64_t gen1 = worker.start(
+            order,
+            [&](const Tuple &) {
+                gen1Building = true;
+                gate.wait();
+                return 1;
+            },
+            deliverFor(0xA1ULL));
+        ASSERT_TRUE(waitForFlag(gen1Building, 10000));
+        currentDigest = 0xB2ULL;
+        const uint64_t gen2 = worker.start(order, [](const Tuple &) { return 2; }, deliverFor(0xB2ULL));
+        ASSERT_TRUE(gen2 > gen1);
+        gate.release();
+        {
+            std::unique_lock<std::mutex> lock(cacheMutex);
+            ASSERT_TRUE(cacheCv.wait_for(lock, std::chrono::seconds(20), [&]() { return cache.size() >= order.size(); }));
+        }
+        worker.stopAndJoin();
+        ASSERT_EQ(order.size(), cache.size());
+        for (size_t i = 0; i < cache.size(); ++i)
+        {
+            ASSERT_EQ(gen2, cache[i].first);
+            ASSERT_TRUE(cache[i].second == order[i]);
+        }
+    }
+
+    // b) cancel() while a gen1 build is in flight: nothing is posted at all.
+    {
+        PrewarmGate gate;
+        std::atomic<bool> building{ false };
+        PrewarmPostLog log;
+        SerialPrewarmWorker<int> worker;
+        PrewarmGateReleaser releaser{ gate };
+        const uint64_t gen1 = worker.start(
+            order,
+            [&](const Tuple &) {
+                building = true;
+                gate.wait();
+                return 1;
+            },
+            [&](uint64_t g, const Tuple &t, int &&r) { log.add(g, t, r); });
+        ASSERT_TRUE(waitForFlag(building, 10000));
+        const uint64_t afterCancel = worker.cancel();
+        ASSERT_TRUE(afterCancel > gen1);
+        ASSERT_EQ(afterCancel, worker.generation());
+        gate.release();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        worker.stopAndJoin();
+        ASSERT_EQ(static_cast<size_t>(0), log.count());
+    }
+
+    // c) Results already queued to the GUI thread before the change (posted, not yet handled) are dropped at the
+    // handler: a digest change alone drops them, and so does a generation change alone.
+    {
+        PrewarmPostLog queued;
+        SerialPrewarmWorker<int> worker;
+        const uint64_t digest = 0xC3ULL;
+        const uint64_t gen1 = worker.start(order, [](const Tuple &t) { return t.exposure; },
+                                           [&](uint64_t g, const Tuple &t, int &&r) { queued.add(g, t, r); });
+        ASSERT_TRUE(queued.waitForCount(order.size(), 20000));
+        int acceptedSameRun = 0;
+        int acceptedAfterDigestChange = 0;
+        for (uint64_t g : queued.generations)
+        {
+            ASSERT_EQ(gen1, g);
+            if (acceptResult(RunTicket{ g, digest }, worker.generation(), true, digest)) ++acceptedSameRun;
+            if (acceptResult(RunTicket{ g, digest }, worker.generation(), true, digest + 1)) ++acceptedAfterDigestChange;
+        }
+        ASSERT_EQ(static_cast<int>(order.size()), acceptedSameRun);
+        ASSERT_EQ(0, acceptedAfterDigestChange);
+        worker.cancel();
+        int acceptedAfterCancel = 0;
+        for (uint64_t g : queued.generations)
+        {
+            if (acceptResult(RunTicket{ g, digest }, worker.generation(), true, digest)) ++acceptedAfterCancel;
+        }
+        ASSERT_EQ(0, acceptedAfterCancel);
+        worker.stopAndJoin();
+    }
+
+    // Source pin: the MainWindow insert handler re-checks the guards and digest, then the worker generation, before it
+    // inserts, and rebinds the clone's dual_iso to the live processing object (never the job's copy).
+    const QString mw = prewarmReadMainWindowSource();
+    ASSERT_FALSE(mw.isEmpty());
+    const QString handler = prewarmFunctionBody(mw, QStringLiteral("void MainWindow::onDynamicPrewarmWorkerResult("));
+    ASSERT_FALSE(handler.isEmpty());
+    const int digestAt = handler.indexOf(QStringLiteral("dynamicPrewarmDigestForActiveCurve("));
+    const int acceptAt = handler.indexOf(QStringLiteral("lookassist_prewarm::acceptResult("));
+    const int genAt = handler.indexOf(QStringLiteral("m_dynamicPrewarmWorker.generation()"));
+    const int rebindAt = handler.indexOf(QStringLiteral("->dual_iso = m_pProcessingObject->dual_iso"));
+    const int insertAt = handler.indexOf(QStringLiteral("insertDynamicGpuConfigCacheEntry("));
+    ASSERT_TRUE(digestAt >= 0);
+    ASSERT_TRUE(acceptAt > digestAt);
+    ASSERT_TRUE(genAt > digestAt);
+    ASSERT_TRUE(rebindAt > acceptAt);
+    ASSERT_TRUE(insertAt > rebindAt);
+}
+
+TEST(LookAssistDynamic, PrewarmPendingTupleMissDefersToWorkerWhilePlaying)
+{
+    using lookassist_prewarm::Tuple;
+    using lookassist_prewarm::deferMissToWorker;
+    using lookassist_prewarm::tupleKey;
+
+    const std::vector<Tuple> order = prewarmTestOrder(13);
+    std::unordered_set<uint64_t> pending;
+    for (size_t i = 0; i < 5; ++i) pending.insert(tupleKey(order[i]));
+
+    ASSERT_TRUE(deferMissToWorker(true, true, pending, order[0]));
+    ASSERT_TRUE(deferMissToWorker(true, true, pending, order[4]));
+    ASSERT_FALSE(deferMissToWorker(false, true, pending, order[0]));   // no run in flight
+    ASSERT_FALSE(deferMissToWorker(true, false, pending, order[0]));   // paused: the lazy build runs as before
+    ASSERT_FALSE(deferMissToWorker(false, false, pending, order[0]));
+    ASSERT_FALSE(deferMissToWorker(true, true, pending, order[7]));    // the run will not deliver this tuple
+    ASSERT_FALSE(deferMissToWorker(true, true, std::unordered_set<uint64_t>(), order[0]));
+    pending.erase(tupleKey(order[0]));                                  // landed: a later miss builds lazily
+    ASSERT_FALSE(deferMissToWorker(true, true, pending, order[0]));
+
+    // Source pin: dynamicOverrideCacheEntry defers before its lazy build, and the lazy build is the shared
+    // gpuPreviewBuildDynamicOverride (one copy of the build for both paths).
+    const QString mw = prewarmReadMainWindowSource();
+    ASSERT_FALSE(mw.isEmpty());
+    const QString entry = prewarmFunctionBody(mw, QStringLiteral("const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry("));
+    ASSERT_FALSE(entry.isEmpty());
+    const int deferAt = entry.indexOf(QStringLiteral("lookassist_prewarm::deferMissToWorker("));
+    const int buildAt = entry.indexOf(QStringLiteral("gpuPreviewBuildDynamicOverride("));
+    ASSERT_TRUE(deferAt >= 0);
+    ASSERT_TRUE(buildAt > deferAt);
+    ASSERT_TRUE(entry.indexOf(QStringLiteral("return nullptr;"), deferAt) < buildAt);
+    ASSERT_FALSE(entry.contains(QStringLiteral("processingCloneForRenderOverride(")));
+    ASSERT_TRUE(entry.contains(QStringLiteral("insertDynamicGpuConfigCacheEntry(")));
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerStopJoinsWithBuildInFlightAndPostsNothingAfter)
+{
+    using lookassist_prewarm::SerialPrewarmWorker;
+    using lookassist_prewarm::Tuple;
+
+    const std::vector<Tuple> order = prewarmTestOrder(13);
+    PrewarmGate gate;
+    std::atomic<bool> building{ false };
+    PrewarmPostLog log;
+    std::unique_ptr<SerialPrewarmWorker<int>> worker(new SerialPrewarmWorker<int>());
+    PrewarmGateReleaser releaser{ gate };
+    worker->start(
+        order,
+        [&](const Tuple &) {
+            building = true;
+            gate.wait();
+            return 1;
+        },
+        [&](uint64_t g, const Tuple &t, int &&r) { log.add(g, t, r); });
+    ASSERT_TRUE(waitForFlag(building, 10000));
+    std::thread opener([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        gate.release();
+    });
+    worker->stopAndJoin();   // returns once the in-flight build is released and the thread exits
+    opener.join();
+    ASSERT_EQ(static_cast<size_t>(0), log.count());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ASSERT_EQ(static_cast<size_t>(0), log.count());
+    worker->stopAndJoin();   // idempotent
+    const uint64_t genAfterStop = worker->generation();
+    ASSERT_EQ(genAfterStop, worker->start(order, [](const Tuple &) { return 3; },
+                                          [&](uint64_t g, const Tuple &t, int &&r) { log.add(g, t, r); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_EQ(static_cast<size_t>(0), log.count());
+    worker.reset();          // the destructor is a no-op after stopAndJoin
+    ASSERT_EQ(static_cast<size_t>(0), log.count());
+    {
+        SerialPrewarmWorker<int> neverStarted;
+        neverStarted.stopAndJoin();
+        neverStarted.stopAndJoin();
+    }
+
+    // Source pins: ~MainWindow joins the worker next to the sampler, and the clip lifecycle barrier cancels it before
+    // the dynamic config cache is cleared.
+    const QString mw = prewarmReadMainWindowSource();
+    ASSERT_FALSE(mw.isEmpty());
+    const int samplerJoinAt = mw.indexOf(QStringLiteral("m_dynamicLookAssistSampler.stopAndJoin();"));
+    const int workerJoinAt = mw.indexOf(QStringLiteral("m_dynamicPrewarmWorker.stopAndJoin();"));
+    ASSERT_TRUE(samplerJoinAt >= 0);
+    ASSERT_TRUE(workerJoinAt > samplerJoinAt && workerJoinAt - samplerJoinAt < 400);
+    const int freeAt = mw.indexOf(QStringLiteral("QStringLiteral(\"clip_lifecycle.free\")"));
+    ASSERT_TRUE(freeAt > 600);
+    const QString barrier = mw.mid(freeAt - 600, 600);
+    const int cancelAt = barrier.indexOf(QStringLiteral("m_dynamicPrewarmWorker.cancel();"));
+    const int clearAt = barrier.indexOf(QStringLiteral("m_dynamicGpuConfigCache.clear();"));
+    ASSERT_TRUE(cancelAt >= 0);
+    ASSERT_TRUE(clearAt > cancelAt);
 }

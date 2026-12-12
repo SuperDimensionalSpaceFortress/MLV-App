@@ -249,6 +249,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackWorkerJoin.h \
     $$REPO_ROOT/platform/qt/PlaybackFirstPresentIdentity.h \
     $$REPO_ROOT/platform/qt/PlaybackRoutePrewarmPolicy.h \
+    $$REPO_ROOT/platform/qt/look_assist_dynamic_prewarm.h \
     $$REPO_ROOT/platform/qt/PlaybackRouteStagedSlotPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackReconWarmRunPolicy.h \
     $$REPO_ROOT/platform/qt/ResizeStillDrawingWait.h \

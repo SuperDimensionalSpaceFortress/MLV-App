@@ -19,6 +19,8 @@
 #include <QProcess>
 #include <QVector>
 #include <QElapsedTimer>
+#include <unordered_map>
+#include <unordered_set>
 #include <QJsonObject>
 #include <QMap>
 #include <QImage>
@@ -65,6 +67,7 @@
 #include "ReconWorkerSplit.h"
 #include "LookAssistFlavorUiLabels.h"
 #include "LookAssistAnalysisCache.h"
+#include "look_assist_dynamic_prewarm.h"            // lookassist_prewarm::Tuple / SerialPrewarmWorker members below (CPU-MASTER-BASELINE-FREEZE-1)
 #include "../../src/mlv_include.h"
 #include "InfoDialog.h"
 #include "StatusDialog.h"
@@ -2287,7 +2290,63 @@ private:
     uint64_t m_dynamicGpuConfigCachePrewarmedDigest = 0;
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
         int exposure, int temperature, int tint );
-    void prewarmDynamicGpuConfigCacheForActiveCurve( void );
+    // Returns the number of tuples walked, or -1 when it did not run (guards failed, or this digest is already warm).
+    int prewarmDynamicGpuConfigCacheForActiveCurve( void );
+    // CPU-MASTER-BASELINE-FREEZE-1: the curve + base-config digest of the active dynamic curve; false when the prewarm
+    // guards fail (no clip, no active dynamic receipt, curve not dynamic).
+    bool dynamicPrewarmDigestForActiveCurve( uint64_t *digest );
+    std::vector<lookassist_prewarm::Tuple> buildDynamicPrewarmOrderFrom( int startFrame );
+    // r2: while playing, the GUI thread takes ONE processing snapshot and m_dynamicPrewarmWorker builds every tuple's
+    // config from it on its own thread, in playhead order; the GUI thread only inserts the results
+    // (onDynamicPrewarmWorkerResult), so the landing of the dynamic curve never holds a frame behind a config build
+    // (r22: ~1 s synchronous; r1: one 70-135 ms build per 0 ms slice). Paused, it runs the synchronous prewarm as before.
+    void scheduleDynamicGpuConfigCachePrewarm( const char *site );
+    void finishDynamicGpuConfigCachePrewarmRun( bool aborted );
+    // The insert / LRU tail shared by the lazy path and the worker results. The vector is reserved to capacity, so an
+    // insert never moves the entries an earlier lookup returned.
+    const DynamicGpuConfigCacheEntry *insertDynamicGpuConfigCacheEntry( DynamicGpuConfigCacheEntry &&entry );
+    struct DynamicPrewarmJob   // owned by the worker run; the build reads only this
+    {
+        struct Params
+        {
+            double stops = 0.0;
+            double kelvin = 6000.0;
+            double tint = 0.0;
+        };
+        std::shared_ptr<processingObject_t> snapshot;   // dual_iso rebound to &dualIsoValue
+        int dualIsoValue = 0;
+        std::unordered_map<uint64_t, Params> params;    // by lookassist_prewarm::tupleKey
+    };
+    struct DynamicPrewarmWorkerResult
+    {
+        GpuPreviewDynamicOverrideBuild build;
+        double buildMs = 0.0;
+    };
+    void onDynamicPrewarmWorkerResult( const lookassist_prewarm::RunTicket &ticket,
+                                       const lookassist_prewarm::Tuple &tuple,
+                                       DynamicPrewarmWorkerResult &result );
+    struct DynamicPrewarmWorkerRun
+    {
+        bool active = false;
+        const char *site = "";
+        lookassist_prewarm::RunTicket ticket;
+        uint64_t baseGen = 0;
+        std::unordered_set<uint64_t> pendingKeys;   // tuples the worker has not delivered yet
+        int order = 0;
+        int inserted = 0;
+        int lazyWon = 0;
+        int buildFailed = 0;
+        int slices = 0;                // GUI-thread handlers: the start and each result
+        double maxSliceMs = 0.0;       // the longest of those, the snapshot included
+        double snapshotMs = 0.0;
+        double maxInsertMs = 0.0;
+        double workerBuildMaxMs = 0.0;
+        int pendingMisses = 0;
+        int droppedStale = 0;
+        QElapsedTimer clock;
+    };
+    DynamicPrewarmWorkerRun m_dynamicPrewarmRun;
+    lookassist_prewarm::SerialPrewarmWorker<DynamicPrewarmWorkerResult> m_dynamicPrewarmWorker;
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;
