@@ -1126,9 +1126,6 @@ void applyPreviewProcessingPixel(const GpuPreviewProcessingConfig & config,
          * (uint16_t) wrap differs only for domain_min>0 + dark pixels). */
         const float * cube = reinterpret_cast<const float *>(config.lutCube.constData());
         const int dim = config.lutDimension;
-        const float fA = (dim - 1) / 65536.0f / (config.lutDomainMax[0] - config.lutDomainMin[0]);
-        const float fB = (dim - 1) / 65536.0f / (config.lutDomainMax[1] - config.lutDomainMin[1]);
-        const float fC = (dim - 1) / 65536.0f / (config.lutDomainMax[2] - config.lutDomainMin[2]);
         const float red   = (outputPixel[0] / 65536.0f - config.lutDomainMin[0]) * (dim - 1) / (config.lutDomainMax[0] - config.lutDomainMin[0]);
         const float green = (outputPixel[1] / 65536.0f - config.lutDomainMin[1]) * (dim - 1) / (config.lutDomainMax[1] - config.lutDomainMin[1]);
         const float blue  = (outputPixel[2] / 65536.0f - config.lutDomainMin[2]) * (dim - 1) / (config.lutDomainMax[2] - config.lutDomainMin[2]);
@@ -2552,8 +2549,7 @@ QByteArray gpuPreviewProcessingSubsetFragmentShaderSource(void)
         "    {\n"
         "        float dimF = previewLutDimension;\n"
         "        vec3 pixv = floor(result * 65535.0 + 0.5);\n"
-        "        vec3 fABC = vec3(dimF - 1.0) / 65536.0 / (previewLutDomainMax - previewLutDomainMin);\n"
-        "        vec3 sc = pixv * fABC - previewLutDomainMin;\n"
+        "        vec3 sc = (pixv / 65536.0 - previewLutDomainMin) * (dimF - 1.0) / (previewLutDomainMax - previewLutDomainMin);\n"
         "        vec3 base = max(floor(sc), vec3(0.0));\n"
         "        vec3 i0 = min(base, vec3(dimF - 1.0));\n"
         "        vec3 i1 = min(base + 1.0, vec3(dimF - 1.0));\n"

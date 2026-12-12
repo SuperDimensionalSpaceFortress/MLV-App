@@ -768,6 +768,7 @@ private slots:
     void gpuViewportRefusesReconTextureDrawWhenLutReadinessIsFalse();
     void gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown();
     void gpuPreviewProcessingCpuReferenceCorrectsPostWbUndoGreenCast();
+    void gpuPreviewProcessingLutDomainMinScalingMatchesSpec();
     void histogramRegressionMatchesGolden();
     void vectorScopeRegressionMatchesGolden();
     void waveformRegressionMatchesGolden();
@@ -5827,6 +5828,120 @@ void GuiSmokeTest::gpuPreviewProcessingCpuReferenceCorrectsPostWbUndoGreenCast()
                  qPrintable(QStringLiteral("Expected the WB-correcting CPU reference to turn a pre-WB green "
                                             "cast into red > green (the corrected picture, not the dark-green "
                                             "regression); got r=%1 g=%2").arg(r).arg(g)));
+    }
+}
+
+void GuiSmokeTest::gpuPreviewProcessingLutDomainMinScalingMatchesSpec()
+{
+    constexpr int dim = 5;
+    constexpr float domainMin = 0.25f;
+    constexpr float domainMax = 0.75f;
+
+    auto makeBaseConfig = [&]() {
+        GpuPreviewProcessingConfig config;
+        config.enabled = true;
+        config.applyGamutCompression = false;
+        config.levelsLut = make_identity_lut_bytes();
+        config.matrixLutR = make_identity_lut_bytes();
+        config.matrixLutG = make_identity_lut_bytes();
+        config.matrixLutB = make_identity_lut_bytes();
+        config.gammaLut = make_identity_lut_bytes();
+        config.applyLut = true;
+        config.lutDimension = dim;
+        config.lutIntensity = 1.0f;
+        for (int c = 0; c < 3; ++c) {
+            config.lutDomainMin[c] = domainMin;
+            config.lutDomainMax[c] = domainMax;
+        }
+        config.signature = 1;
+        return config;
+    };
+
+    // 1D LUT with linear ramp [0.0 .. 1.0] across dim=5 entries.
+    {
+        GpuPreviewProcessingConfig config = makeBaseConfig();
+        config.lut3d = false;
+        QByteArray cubeBytes(dim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+        float * cube = reinterpret_cast<float *>(cubeBytes.data());
+        for (int i = 0; i < dim; ++i) {
+            const float val = static_cast<float>(i) / static_cast<float>(dim - 1);
+            cube[i * 3 + 0] = val;
+            cube[i * 3 + 1] = val;
+            cube[i * 3 + 2] = val;
+        }
+        config.lutCube = cubeBytes;
+
+        // Inputs spanning [domainMin, domainMax]: 0.25, 0.3125, 0.50, 0.625, 0.75
+        const uint16_t inputs[] = { 16384u, 20480u, 32768u, 40960u, 49152u };
+        constexpr int count = static_cast<int>(sizeof(inputs) / sizeof(inputs[0]));
+        std::vector<uint16_t> inRgb(static_cast<std::size_t>(count) * 3, 0);
+        std::vector<uint16_t> outRgb(static_cast<std::size_t>(count) * 3, 0);
+        for (int i = 0; i < count; ++i) {
+            inRgb[static_cast<std::size_t>(i) * 3 + 0] = inputs[i];
+            inRgb[static_cast<std::size_t>(i) * 3 + 1] = inputs[i];
+            inRgb[static_cast<std::size_t>(i) * 3 + 2] = inputs[i];
+        }
+
+        gpuPreviewProcessingApplyCpuReference(config, inRgb.data(), outRgb.data(), count, 1);
+
+        for (int i = 0; i < count; ++i) {
+            const float specIdx = (inputs[i] / 65536.0f - domainMin) * (dim - 1) / (domainMax - domainMin);
+            const float expectedNorm = specIdx / static_cast<float>(dim - 1);
+            const int expectedU16 = static_cast<int>(expectedNorm * 65535.0f);
+            for (int c = 0; c < 3; ++c) {
+                const int actual = outRgb[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                QVERIFY2(std::abs(actual - expectedU16) <= 1,
+                         qPrintable(QStringLiteral("1D LUT DOMAIN_MIN scaling mismatch at pixel %1 ch %2: got %3 expected %4")
+                                    .arg(i).arg(c).arg(actual).arg(expectedU16)));
+            }
+        }
+    }
+
+    // 3D LUT with linear ramp [0.0 .. 1.0] per axis across dim=5^3 entries.
+    {
+        GpuPreviewProcessingConfig config = makeBaseConfig();
+        config.lut3d = true;
+        QByteArray cubeBytes(dim * dim * dim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+        float * cube = reinterpret_cast<float *>(cubeBytes.data());
+        for (int b = 0; b < dim; ++b) {
+            for (int g = 0; g < dim; ++g) {
+                for (int r = 0; r < dim; ++r) {
+                    const int idx = (r + g * dim + b * dim * dim) * 3;
+                    cube[idx + 0] = static_cast<float>(r) / static_cast<float>(dim - 1);
+                    cube[idx + 1] = static_cast<float>(g) / static_cast<float>(dim - 1);
+                    cube[idx + 2] = static_cast<float>(b) / static_cast<float>(dim - 1);
+                }
+            }
+        }
+        config.lutCube = cubeBytes;
+
+        // Distinct per-channel inputs in [domainMin, domainMax] exercising fractional tetrahedral weights.
+        const uint16_t inPixels[3][3] = {
+            { 16384u, 24576u, 32768u }, // indices (0.0, 1.0, 2.0)
+            { 20480u, 28672u, 36864u }, // indices (0.5, 1.5, 2.5)
+            { 22528u, 34816u, 49152u }, // indices (0.75, 2.25, 4.0)
+        };
+        std::vector<uint16_t> inRgb(9, 0);
+        std::vector<uint16_t> outRgb(9, 0);
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                inRgb[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)] = inPixels[i][c];
+            }
+        }
+
+        gpuPreviewProcessingApplyCpuReference(config, inRgb.data(), outRgb.data(), 3, 1);
+
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const float specIdx = (inPixels[i][c] / 65536.0f - domainMin) * (dim - 1) / (domainMax - domainMin);
+                const float expectedNorm = specIdx / static_cast<float>(dim - 1);
+                const int expectedU16 = static_cast<int>(expectedNorm * 65535.0f);
+                const int actual = outRgb[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                QVERIFY2(std::abs(actual - expectedU16) <= 1,
+                         qPrintable(QStringLiteral("3D LUT DOMAIN_MIN scaling mismatch at pixel %1 ch %2: got %3 expected %4")
+                                    .arg(i).arg(c).arg(actual).arg(expectedU16)));
+            }
+        }
     }
 }
 
