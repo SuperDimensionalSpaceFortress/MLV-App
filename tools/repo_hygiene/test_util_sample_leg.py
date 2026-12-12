@@ -257,7 +257,7 @@ foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Lan
 # BENCH-GPU-CLOCKS-FLUSH-1: the resolver reads file identities through the job's embedded Get-AttrCudaFileId (AttrCudaArtifacts.psm1), lifted the same way
 MODULE_LIFT = r"""
 $mast = [System.Management.Automation.Language.Parser]::ParseFile($env:US_MOD, [ref]$null, [ref]$null)
-foreach ($f in $mast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Initialize-AttrCudaFileIdNative', 'ConvertTo-AttrCudaFileIdObject', 'Get-AttrCudaFileId') }, $true)) {
+foreach ($f in $mast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Initialize-AttrCudaFileIdNative', 'ConvertTo-AttrCudaFileIdObject', 'Get-AttrCudaFileId', 'Remove-AttrCudaFileByProof', 'Remove-AttrCudaFileById') }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
 """

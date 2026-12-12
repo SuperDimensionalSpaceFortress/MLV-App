@@ -8162,17 +8162,15 @@ function New-UtilSampleOwnedFile([string]$Path, $Deadline = $null, $CallLog = $n
         if ($null -ne $c) {
             # r4 adversary A4: a refusal after this CreateNew (the hold refused, failed or answered after the deadline) removes the empty file it
             # made, so it never leaves a gpu-util.csv behind and a retry on the name is not 'occupied'. Only the file this create made: its identity
-            # is read through the create handle (which shares no write or delete, so nothing else can have changed it) and the name must still be
-            # that file, as itself (no reparse point), and empty
+            # is read through the create handle (which shares no write or delete, so nothing else can have changed it), and the delete goes through
+            # Remove-AttrCudaFileById, which removes the name only if it is still that exact object (never a pathname delete)
             $cid = $null
             if ($null -eq $o.hold) { try { $cid = Get-AttrCudaFileId -Stream $c } catch { } }
             $c.Dispose()
             if ($null -ne $cid) {
-                try {
-                    $nid = Get-AttrCudaFileId -Path $Path
-                    if (-not $nid.IsReparsePoint -and $nid.VolumeSerialNumber -eq $cid.VolumeSerialNumber -and $nid.FileIndexHigh -eq $cid.FileIndexHigh -and $nid.FileIndexLow -eq $cid.FileIndexLow -and ([IO.FileInfo]::new($Path)).Length -eq 0) { [IO.File]::Delete($Path) }
-                    else { $o.why = (([string]$o.why + ' residue-kept: not the file this create made').Trim()) }
-                } catch { $o.why = (([string]$o.why + ' residue-kept: ' + ([string]$_.Exception.Message -replace '\s+', ' ')).Trim()) }
+                $rm = 'LEFT_UNAVAILABLE'
+                try { $rm = [string](Remove-AttrCudaFileById -Path $Path -FileId $cid) } catch { }
+                if ($rm -cne 'DELETED') { $o.why = (([string]$o.why + " residue-kept: $rm").Trim()) }
             }
         }
     }
