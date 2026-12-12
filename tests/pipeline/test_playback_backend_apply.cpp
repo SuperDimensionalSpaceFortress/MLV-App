@@ -3314,34 +3314,37 @@ TEST(PlaybackBackendApply, AStoredLossCountsExactlyWhenItIsNotLaterThanTheClockA
     ASSERT_EQ(12 * 3, unset);
 }
 
-// r2 (adversary d6aac082:A2): the first clock reading is the handler's first act. A loss handled after the application exists
-// reads the GL identity first; here that read takes the clock from T+599999 to T+600001. The fault at T keeps its time and its
-// T-1000 repeat counts; with the reading taken after the GL read, the fault was restamped past the window and the repeat pruned.
-TEST(PlaybackBackendApply, TheFirstClockReadingComesBeforeTheHandlersOwnWork)
+// r3 (adversary 27c55f81:A1): a session loss handled after the application exists, as a new process over the kept store. The
+// handler's clock reads `entry` until its GL identity read sets it to `postGl`; nothing moves it after that. `clock` and
+// `glReads` belong to the caller and outlive the queued handler.
+namespace
+{
+void seedRecentLosses(const std::vector<GpuDeviceLossBreakerCore::Loss> &rows)
 {
     namespace core = GpuDeviceLossBreakerCore;
-    Scope scope;
-    BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
-    const long long T = kPinnedClockMs;
-    {
-        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
-        for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
-        core::Loss stored;
-        stored.utcMs = T - 1000;
-        stored.key = unknownKey;
-        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(stored))});
-        s->sync();
-    }
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
+    QStringList list;
+    for (const core::Loss &row : rows) list << QString::fromStdString(core::serialize(row));
+    if (list.isEmpty())
+        s->remove(QString::fromLatin1(core::kKeyRecentLosses));
+    else
+        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), list);
+    s->sync();
+}
+
+void deliverASessionLossWithAGlRead(BreakerScope &breaker, long long &clock, int &glReads, long long fault, long long entry,
+                                    long long postGl)
+{
     breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
-    long long clock = T + 599999;
-    int glReads = 0;
-    GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
-    GpuDeviceLossBreaker::installForTesting([]() { return std::vector<Card>(); }, [&clock, &glReads, T]() {
-        clock = T + 600001;   // a slow GL identity read
+    GpuDeviceLossBreaker::installForTesting([]() { return std::vector<Card>(); }, [&clock, &glReads, postGl]() {
+        clock = postGl;
         ++glReads;
         return GpuFieldTelemetry::GlIdentity();
     });
+    clock = entry;
+    glReads = 0;
+    GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
     GpuFieldTelemetry::CudaFault loss;
     loss.dll = "recon";
     loss.stage = "recon:run";
@@ -3349,16 +3352,107 @@ TEST(PlaybackBackendApply, TheFirstClockReadingComesBeforeTheHandlersOwnWork)
     loss.cudaCode = 719;
     loss.cudaName = "cudaErrorLaunchFailure";
     loss.site = "first clock reading test";
-    loss.utcMs = static_cast<double>(T);
+    loss.utcMs = static_cast<double>(fault);
     GpuDeviceLossBreaker::onFault(loss);
     QCoreApplication::processEvents();
+}
+} // namespace
+
+// r3 (adversary 27c55f81:A1, which replaces r2's d6aac082:A2 row): the first clock reading is taken where the base took it,
+// after the handler's GL identity read and its clip snapshot. The 27c55f81:A1 input: launch 1 faults at T+4500, is handled at
+// T+5000, and the clock steps back to T+2000 during the GL identity read; the fault is ahead of that reading, so the loss counts
+// at T+2000. Launch 2 faults at T+2500 and reads T+2600: the T+2000 loss is not later than its clock and the two set the safe
+// start. With the reading taken before the GL read, launch 1 stored T+4500, launch 2 dropped it as later than its clock and
+// counted one. RED on 27c55f81.
+TEST(PlaybackBackendApply, TheFirstClockReadingIsTakenAfterTheGlIdentityRead)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    long long clock = 0;
+    int glReads = 0;
+    BreakerScope breaker;
+    const long long T = kPinnedClockMs;
+    seedRecentLosses({});
+    deliverASessionLossWithAGlRead(breaker, clock, glReads, T + 4500, T + 5000, T + 2000);
+    ASSERT_TRUE(glReads > 0);
+    ASSERT_FALSE(storedSafeStart());
+    QStringList recent = storedRecentLosses();
+    ASSERT_EQ(1, (int)recent.size());
+    core::Loss first;
+    ASSERT_TRUE(core::parse(recent.at(0).toStdString(), &first));
+    ASSERT_EQ(std::string("launch 1 loss=T+2000"), "launch 1 loss=T+" + std::to_string(first.utcMs - T));
+
+    deliverASessionLossWithAGlRead(breaker, clock, glReads, T + 2500, T + 2600, T + 2600);
     ASSERT_TRUE(glReads > 0);
     ASSERT_TRUE(storedSafeStart());
-    const QStringList recent = storedRecentLosses();
+    recent = storedRecentLosses();
     ASSERT_EQ(2, (int)recent.size());
     core::Loss last;
     ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
-    ASSERT_EQ(T, last.utcMs);
+    ASSERT_EQ(T + 2500, last.utcMs);
+}
+
+// r3 TIMING_SWEEP (adversary 27c55f81:A1, d6aac082:A2): the fault time is checked against the reading taken after the GL identity
+// read, swept across each bound against a handler-entry reading on either side that never decides it.
+// Family 1, the window bound: fault T over a stored T-1000 repeat; entry T+599000 (inside) or T+601000 (outside); the post-GL
+// reading swept T+599000 .. T+601000 in 50 ms steps. The fault keeps its time, and the repeat counts, exactly when the post-GL
+// reading is within kWindowMs of the fault; otherwise the loss counts at that reading and the repeat is pruned.
+// Family 2, the fault-ahead bound: no stored row; fault T+4500; entry T+1000 or T+5000 (before or after the fault); the post-GL
+// reading swept T+1000 .. T+6000 in 250 ms steps. The loss counts at its fault time exactly when the fault is before the post-GL
+// reading, else at that reading. RED on 27c55f81 (the entry reading decided both families).
+TEST(PlaybackBackendApply, TheFaultTimeIsCheckedAgainstTheReadingAfterTheGlReadAcrossEachBound)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    long long clock = 0;
+    int glReads = 0;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    int points = 0, set = 0, faultTime = 0;
+    for (const long long entry : {T + core::kWindowMs - 1000, T + core::kWindowMs + 1000})
+    {
+        for (long long postGl = T + core::kWindowMs - 1000; postGl <= T + core::kWindowMs + 1000; postGl += 50)
+        {
+            seedRecentLosses({core::Loss{T - 1000, unknownKey}});
+            deliverASessionLossWithAGlRead(breaker, clock, glReads, T, entry, postGl);
+            const bool want = postGl - T <= core::kWindowMs;
+            const std::string tag = "entry=T+" + std::to_string(entry - T) + " postGl=T+" + std::to_string(postGl - T);
+            ASSERT_TRUE(glReads > 0);
+            ASSERT_EQ(tag + (want ? " set" : " unset"), tag + (storedSafeStart() ? " set" : " unset"));
+            const QStringList recent = storedRecentLosses();
+            ASSERT_EQ(want ? 2 : 1, (int)recent.size());
+            core::Loss last;
+            ASSERT_TRUE(core::parse(recent.last().toStdString(), &last));
+            ASSERT_EQ(tag + " loss=T+" + std::to_string((want ? T : postGl) - T), tag + " loss=T+" + std::to_string(last.utcMs - T));
+            set += want ? 1 : 0;
+            ++points;
+        }
+    }
+    ASSERT_EQ(2 * 41, points);
+    ASSERT_EQ(2 * 21, set);
+    for (const long long entry : {T + 1000, T + 5000})
+    {
+        for (long long postGl = T + 1000; postGl <= T + 6000; postGl += 250)
+        {
+            const long long fault = T + 4500;
+            seedRecentLosses({});
+            deliverASessionLossWithAGlRead(breaker, clock, glReads, fault, entry, postGl);
+            const long long want = fault < postGl && postGl - fault <= core::kWindowMs ? fault : postGl;
+            const std::string tag = "entry=T+" + std::to_string(entry - T) + " postGl=T+" + std::to_string(postGl - T);
+            ASSERT_TRUE(glReads > 0);
+            ASSERT_FALSE(storedSafeStart());
+            const QStringList recent = storedRecentLosses();
+            ASSERT_EQ(1, (int)recent.size());
+            core::Loss only;
+            ASSERT_TRUE(core::parse(recent.at(0).toStdString(), &only));
+            ASSERT_EQ(tag + " loss=T+" + std::to_string(want - T), tag + " loss=T+" + std::to_string(only.utcMs - T));
+            faultTime += want == fault ? 1 : 0;
+            ++points;
+        }
+    }
+    ASSERT_EQ(2 * 41 + 2 * 21, points);
+    ASSERT_EQ(2 * 6, faultTime);
 }
 
 // r20 (adversary 6a14e44d:A9): a start flagged at 610.74 reads the card at 610.74; GL at clip open shows 611.02, so that flag
