@@ -14,15 +14,18 @@
 #   An ask is dated by its newest edit (updated_at, as the scan does) and is HANDLED only by an owner ANSWER issue comment strictly newer than it that NAMES it (its comment id or URL, or a quoted line only it carries);
 #   an answer that names nothing resolves the one ask that stood when it was posted (created before it, edits ignored) only when exactly one stood and that ask was not edited after it (two or more stay open; a quoted line two asks share is ambiguous); an answer that names an id
 #   that is no ask here resolves nothing. An ACK inside a review thread answers nothing (scan rule). See Get-UnhandledAsks.
-#   Only owner-account rows count. A comment edited into an ask after its first sight still counts for -AssertNoUnhandled; the wake line is deduped by comment id + updated_at (once per revision).
+#   Only owner-account rows count. A comment edited into an ask after its first sight still counts for -AssertNoUnhandled; the wake line is deduped by comment id + updated_at + a body
+#   digest (once per revision, at least once: a wake is saved 'pending' before it is printed and 'delivered' after).
+#   History doubt keeps asks open: a comment edited (or deleted, once a warm pass saw it) after a reply may have been an ask when the reply was posted; a time in the reply's own second
+#   may be before or after it. LIMITS: a comment deleted before the watcher first saw it leaves no trace; a descendant of gh that outlives its exited parent may survive the kill.
 # Output (stdout, one typed line each):
 #   WATCH pass=<n> at=<utc> repo=<slug> prs=<polled>
 #   NEWASK pr=<n> branch=<head> src=<issue|review> comment=<id> created=<utc> updated=<utc>      (new, unhandled, first seen now)
 #   UNKNOWN pr=<n|-> reason=<why>                                                              (a failed or unreadable call is never "no asks")
-#   WATCH_DONE new=<n> unknown=<n> unhandled=<n> calls=<n> not_modified=<n>
+#   WATCH_DONE new=<n> unknown=<n> unhandled=<n> calls=<n> not_modified=<n>                       (last line of a watch pass; WARN state-delivered-mark-not-saved may follow it)
 #   -AssertNoUnhandled: UNHANDLED pr=<n> src=<issue|review> comment=<id> ask_utc=<utc> ... then ASSERT pr=<n> unhandled=<k> unknown=<u>
-# Exit: 0 clean | 10 new ask(s) (watch) or unhandled ask(s) (assert) | 20 anything UNKNOWN (wins over 10) | 2 refused start (state file inside the worktree).
-# Every gh call is bounded (-GhTimeoutSec, process tree killed on overrun). ASCII only, PowerShell 7.
+# Exit: 0 clean | 10 new ask(s) (watch) or unhandled ask(s) (assert) | 20 anything UNKNOWN (wins over 10) | 2 refused start (state file inside the worktree, or the fixture log).
+# Every gh call is bounded (-GhTimeoutSec 1..3600, process tree killed on overrun); -MaxPages 1..100, -Concurrency 1..64. ASCII only, PowerShell 7.5+ (refused by name below it).
 # -FixtureDir test seam: <key>.resp.txt holds the raw `gh api -i` text for key open-prs | issues-<n> | pulls-<n> (page N>1: <key>.p<N>); absent or FAIL = a failed call; requests are logged to requests.log.
 param(
     [Parameter(Mandatory = $true)][string]$StateFile,
@@ -31,20 +34,29 @@ param(
     [string[]]$BranchPrefix = @('product/'),
     [int]$AssertNoUnhandled = 0,
     [switch]$Loop,
-    [int]$IntervalSec = 30,
-    [int]$MaxPasses = 0,
+    [ValidateRange(0, 86400)][int]$IntervalSec = 30,
+    [ValidateRange(0, 2147483647)][int]$MaxPasses = 0,
     [ValidateNotNullOrEmpty()][ValidatePattern('\S')][string]$AckMarker = 'mlvapp-factory-ack',
     [string]$ScanScript = (Join-Path $PSScriptRoot 'cos-open-ask-scan.ps1'),
     [string]$FixtureDir = '',
     [string]$GhExe = 'gh',
-    [int]$GhTimeoutSec = 60,
-    [int]$Concurrency = 8,
-    [int]$MaxPages = 10,
+    [ValidateRange(1, 3600)][int]$GhTimeoutSec = 60,
+    [ValidateRange(1, 64)][int]$Concurrency = 8,
+    [ValidateRange(1, 100)][int]$MaxPages = 10,
     [string]$ProfilePath = (Join-Path $PSScriptRoot 'hub-profile.json')
 )
 $ErrorActionPreference = 'Continue'
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $assertMode = $PSBoundParameters.ContainsKey('AssertNoUnhandled')
+# An early stop prints the one typed summary of its mode (A19): ASSERT for -AssertNoUnhandled, WATCH_DONE otherwise.
+function Stop-Early([string]$Line, [int]$Code = 20) {
+    Write-Output $Line
+    if ($assertMode) { Write-Output "ASSERT pr=$AssertNoUnhandled unhandled=0 unknown=1" }
+    else { Write-Output 'WATCH_DONE new=0 unknown=1 unhandled=0 calls=0 not_modified=0' }
+    exit $Code
+}
+# ConvertFrom-Json -DateKind (every response and the state file) needs PowerShell 7.5 (A15): an older host is refused by name, never read as unparsable responses.
+if ($PSVersionTable.PSVersion -lt [version]'7.5') { Stop-Early "UNKNOWN pr=- reason=powershell-7.5-required version=$($PSVersionTable.PSVersion)" }
 
 # ---------------------------------------------------------------- the state file must live outside the worktree
 # Compared by PHYSICAL location: every existing link or junction in either path is replaced by its final target, so an alias into the worktree is still inside it (A14).
@@ -76,18 +88,23 @@ if ($repoRoot) {
         exit 2
     }
 }
+# From here on the state is read, locked and written at its PHYSICAL path, so an alias (a symlink to the same file) shares one lock and one file (A11).
+$stateFull = Resolve-RealPath $stateFull
+# The fixture seam logs every request to <FixtureDir>\requests.log: a state file there would be written by assert too (A21).
+if ($FixtureDir -and [string]::Equals($stateFull, (Resolve-RealPath (Join-Path $FixtureDir 'requests.log')), [StringComparison]::OrdinalIgnoreCase)) {
+    Write-Output "ERROR state-file-is-the-fixture-request-log state=$stateFull"
+    exit 2
+}
 
 # One watcher per state file (A9): an exclusive lock held for the life of the process. Assert mode is read-only on the state and takes none.
 $lockStream = $null
-if (-not $PSBoundParameters.ContainsKey('AssertNoUnhandled')) {
+if (-not $assertMode) {
     try {
         $lockDir = Split-Path -Parent $stateFull
         if ($lockDir -and -not (Test-Path -LiteralPath $lockDir)) { New-Item -ItemType Directory -Path $lockDir -Force | Out-Null }
         $lockStream = [IO.File]::Open("$stateFull.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     } catch {
-        Write-Output "UNKNOWN pr=- reason=state-locked path=$stateFull.lock (another watcher holds this state file, or it cannot be locked)"
-        Write-Output 'WATCH_DONE new=0 unknown=1 unhandled=0 calls=0 not_modified=0'
-        exit 20
+        Stop-Early "UNKNOWN pr=- reason=state-locked path=$stateFull.lock (another watcher holds this state file, or it cannot be locked)"
     }
 }
 
@@ -99,25 +116,40 @@ if (-not $Repo -or -not $OwnerLogin) {
         if (-not $Repo) { $Repo = [string]$hubProfile.repoSlug }
         if (-not $OwnerLogin) { $OwnerLogin = [string]$hubProfile.ownerLogin }
     } catch {
-        Write-Output "UNKNOWN pr=- reason=hub-profile-unreadable path=$ProfilePath"
-        Write-Output 'WATCH_DONE new=0 unknown=1 unhandled=0 calls=0 not_modified=0'
-        exit 20
+        Stop-Early "UNKNOWN pr=- reason=hub-profile-unreadable path=$ProfilePath"
     }
 }
+# trimmed ONCE, so the cache binding and the row classifier read the same login (A5)
+$OwnerLogin = ([string]$OwnerLogin).Trim()
+$Repo = ([string]$Repo).Trim()
+if (-not $OwnerLogin -or $Repo -notmatch '^[\w.-]+/[\w.-]+$') { Stop-Early "UNKNOWN pr=- reason=repo-or-owner-missing repo=$Repo" }
 
 # ---------------------------------------------------------------- the ask test is the scan's own function
+# Before it is compiled, the function must parse with no error and pass the AST allowlist (A14): only -split / -match / -and / -or / -not, foreach, if, return,
+# literals and variables. A CommandAst, a method call, a type literal, an expandable string, a script block or an assignment is refused, so the compiled text runs nothing.
+function Test-AskFunctionAst($Fn) {
+    $allowedTypes = @('FunctionDefinitionAst', 'ScriptBlockAst', 'ParamBlockAst', 'ParameterAst', 'TypeConstraintAst', 'NamedBlockAst', 'StatementBlockAst', 'ForEachStatementAst',
+        'IfStatementAst', 'ReturnStatementAst', 'PipelineAst', 'CommandExpressionAst', 'ParenExpressionAst', 'VariableExpressionAst', 'StringConstantExpressionAst', 'ConstantExpressionAst')
+    foreach ($n in $Fn.FindAll({ $true }, $true)) {
+        $t = $n.GetType().Name
+        if ($t -eq 'BinaryExpressionAst') { if (@('Isplit', 'Split', 'Imatch', 'Cmatch', 'Match', 'And', 'Or') -notcontains [string]$n.Operator) { return $false } }
+        elseif ($t -eq 'UnaryExpressionAst') { if ([string]$n.TokenKind -ne 'Not') { return $false } }
+        elseif ($allowedTypes -notcontains $t) { return $false }
+    }
+    return $true
+}
 $askLoaded = $false
 try {
     $tok = $null; $perr = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($ScanScript, [ref]$tok, [ref]$perr)
     $fn = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'HasAskText' }, $true)
-    if ($fn) { $askFnText = [string]$fn.Extent.Text; . ([scriptblock]::Create($askFnText)); $askLoaded = $true }
+    if ($fn -and @($perr).Count -eq 0 -and (Test-AskFunctionAst $fn)) {
+        $askFnText = [string]$fn.Extent.Text
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $askLoaded = $true
+    }
 } catch { $askLoaded = $false }
-if (-not $askLoaded) {
-    Write-Output "UNKNOWN pr=- reason=ask-detector-missing scan=$ScanScript"
-    Write-Output 'WATCH_DONE new=0 unknown=1 unhandled=0 calls=0 not_modified=0'
-    exit 20
-}
+if (-not $askLoaded) { Stop-Early "UNKNOWN pr=- reason=ask-detector-missing scan=$ScanScript (absent, unparsable, or outside the AST allowlist)" }
 
 # ---------------------------------------------------------------- helpers
 function ToUtc($v) {
@@ -143,26 +175,34 @@ function Start-GhProcess([string[]]$GhArgs) {
     } catch { $h.res = [pscustomobject]@{ text = ''; err = "EXEC_ERROR $($_.Exception.Message)" } }
     return $h
 }
-# Kill the process tree and confirm the process is gone; returns $false when it could not be confirmed.
+# Kill the process tree and confirm the root is gone; returns the suffix the TIMEOUT error carries. The confirmation wait is short (500 ms) so one stuck call does not hold up the others.
+# LIMIT (A10): when the root has already exited, Kill($true) can no longer find its descendants (Windows keeps no parent link to walk), so a descendant still holding a pipe may survive:
+# the error then says descendant-may-survive instead of claiming the tree was killed.
 function Stop-GhTree($H) {
+    $rootGone = $false
+    try { $rootGone = [bool]$H.p.HasExited } catch {}
     try { $H.p.Kill($true) } catch {}
     try { if (-not $H.p.HasExited) { Stop-Process -Id $H.p.Id -Force -ErrorAction SilentlyContinue } } catch {}
-    try { return [bool]$H.p.WaitForExit(3000) } catch { return $false }
+    $gone = $false
+    try { $gone = [bool]$H.p.WaitForExit(500) } catch {}
+    $suffix = ''
+    if (-not $gone) { $suffix += ' kill-unconfirmed' }
+    if ($rootGone) { $suffix += ' descendant-may-survive' }
+    return $suffix
 }
-# Never blocks: one call is bounded by -GhTimeoutSec from its start to the moment its answer (exit AND both pipes) is complete, so a descendant that keeps a pipe open after its parent
-# exited is cut at the same bound, and an answer that completed late is not accepted (A11).
+# Never blocks: one call is bounded by -GhTimeoutSec on its own stopwatch, from its start to the moment its answer (exit AND both pipes) is seen complete. The stopwatch is read
+# in the completed branch too, before the answer is accepted, so an answer seen after the bound is refused; the process's own start/exit clock is never used (A9).
 function Step-GhProcess($H) {
     if ($null -ne $H.res) { return $true }
     if ($H.p.HasExited -and $H.out.IsCompleted -and $H.err.IsCompleted) {
-        $ran = 0.0
-        try { $ran = ($H.p.ExitTime - $H.p.StartTime).TotalSeconds } catch {}
-        if ($ran -gt $GhTimeoutSec) { $H.res = [pscustomobject]@{ text = ''; err = "TIMEOUT ${GhTimeoutSec}s (answer completed late)" }; return $true }
+        # read AFTER completion was seen: the answer was complete no later than this reading, so a reading past the bound refuses it
+        if ($H.sw.Elapsed.TotalSeconds -gt $GhTimeoutSec) { $H.res = [pscustomobject]@{ text = ''; err = "TIMEOUT ${GhTimeoutSec}s (answer completed late)" }; return $true }
         $H.res = [pscustomobject]@{ text = [string]$H.out.Result; err = [string]$H.err.Result }
         return $true
     }
     if ($H.sw.Elapsed.TotalSeconds -gt $GhTimeoutSec) {
-        $gone = Stop-GhTree $H
-        $H.res = [pscustomobject]@{ text = ''; err = "TIMEOUT ${GhTimeoutSec}s$(if (-not $gone) { ' kill-unconfirmed' })" }
+        $suffix = Stop-GhTree $H
+        $H.res = [pscustomobject]@{ text = ''; err = "TIMEOUT ${GhTimeoutSec}s$suffix" }
         return $true
     }
     return $false
@@ -179,7 +219,7 @@ function Read-GhAnswer($Res) {
     $head = if ($m.Success) { $text.Substring(0, $m.Index) } else { $text }
     $body = if ($m.Success) { $text.Substring($m.Index + $m.Length) } else { '' }
     $lines = $head -split '\r?\n'
-    $sm = [regex]::Match($lines[0], '^HTTP/\S+\s+(\d{3})')
+    $sm = [regex]::Match($lines[0], '^HTTP/\S+\s+(\d{3})(?:\s|$)')   # exactly three digits: "2009" is no 200 (A6)
     if (-not $sm.Success) { return @{ kind = 'fail'; err = 'no-status-line' } }
     $hdr = @{}
     foreach ($l in ($lines | Select-Object -Skip 1)) {
@@ -258,7 +298,9 @@ function ConvertTo-RowList([string]$Body) {
 # Returns @{ kind = ok | notmod | fail; rows; etag; multipage; err }.
 function Resolve-Endpoint($Req, $First, [scriptblock]$ParseRows) {
     if ($First.kind -eq 'fail') { return @{ kind = 'fail'; err = $First.err } }
-    if ($First.kind -eq 'notmod') { return @{ kind = 'notmod'; etag = $Req.etag } }
+    # a 304 is trusted only as the answer to the If-None-Match THIS pass sent, and never with a next-page link (the list goes on past page 1) (A8); an untrusted 304 is
+    # reported by the caller as not-modified-without-cache (UNKNOWN), never answered from a cache
+    if ($First.kind -eq 'notmod') { return @{ kind = 'notmod'; etag = $Req.etag; trusted = [bool]($Req.etag -and -not (Test-NextLink $First.link)) } }
     $all = [Collections.Generic.List[object]]::new()
     $rows = & $ParseRows $First.body
     if ($null -eq $rows) { return @{ kind = 'fail'; err = 'unparsable'; unparsable = $true } }
@@ -281,17 +323,40 @@ function Resolve-Endpoint($Req, $First, [scriptblock]$ParseRows) {
 
 # ---------------------------------------------------------------- reply targeting (Dot pr-1072 blocker)
 # A reply names the ask it answers by comment id or URL (#issuecomment-<id>, #discussion_r<id>, /comments/<id>, "comment <id>" with 6+ digits) or by quoting one of its lines.
-function Get-NamedCommentIds([string]$Body) {
+# A github.com / api.github.com URL that names another repository, or another PR or issue number of this one, names nothing on PR <Pr>: it is blanked before the id scan (A3).
+function Remove-ForeignRefs([string]$Body, [long]$Pr) {
+    $sb = [Text.StringBuilder]::new(); $last = 0
+    foreach ($m in [regex]::Matches($Body, '(?i)https?://(?:www\.|api\.)?github\.com/(?:repos/)?([\w.-]+)/([\w.-]+)([^\s<>()\[\]"'']*)')) {
+        $foreign = -not [string]::Equals("$($m.Groups[1].Value)/$($m.Groups[2].Value)", $Repo, [StringComparison]::OrdinalIgnoreCase)
+        if (-not $foreign) {
+            $pm = [regex]::Match($m.Groups[3].Value, '(?i)^/(?:pull|pulls|issues)/(\d+)(?!\d)')
+            if ($pm.Success -and $pm.Groups[1].Value -ne [string]$Pr) { $foreign = $true }
+        }
+        [void]$sb.Append($Body, $last, $m.Index - $last)
+        [void]$sb.Append($(if ($foreign) { ' ' } else { $m.Value }))
+        $last = $m.Index + $m.Length
+    }
+    [void]$sb.Append($Body, $last, $Body.Length - $last)
+    return $sb.ToString()
+}
+function Get-NamedCommentIds([string]$Body, [long]$Pr) {
     $ids = [Collections.Generic.List[string]]::new()
-    # an id is matched whole: digits followed by a word character or a hyphen are the front of a longer slug ("comments/5000001-notes"), never that comment (A4)
-    foreach ($pat in @('(?i)issuecomment-(\d+)(?![\w\-])', '(?i)discussion_r(\d+)(?![\w\-])', '(?i)/comments/(\d+)(?![\w\-])', '(?i)\bcomment(?:\s+id)?\s*[:#=]?\s*(\d{6,})(?![\w\-])')) {
+    $Body = Remove-ForeignRefs $Body $Pr
+    # an id is a whole token on BOTH sides: a word character or hyphen before the fragment ("notissuecomment-") or after the digits ("comments/5000001-notes") makes it part of
+    # something longer (A3, r4 A4); the prose form needs a separator between "comment" and the digits ("comment5000001" names nothing)
+    foreach ($pat in @('(?i)(?<![\w-])issuecomment-(\d+)(?![\w\-])', '(?i)(?<![\w-])discussion_r(\d+)(?![\w\-])', '(?i)/comments/(\d+)(?![\w\-])',
+            '(?i)(?<![\w-])comment(?:\s+id)?(?:\s*[:#=]\s*|\s+)(\d{6,})(?![\w\-])')) {
         foreach ($m in [regex]::Matches($Body, $pat)) { $v = $m.Groups[1].Value; if (-not $ids.Contains($v)) { $ids.Add($v) } }
     }
     return $ids.ToArray()
 }
 # Hashes of the comment's lines (>= 20 chars once lower-cased and whitespace-collapsed): its own lines when -Quoted is $false, the lines it quotes ("> ..." with the quote marks removed) when $true.
+# Returns @{ h = <hashes>; over = <bool> }. At most $script:LineCap distinct hashes are kept; past it `over` is set and the row is read as a carrier of ANY quoted line (an ask) or as
+# a quote that names nothing for sure (an answer), so no line is ever silently dropped (A4).
+$script:LineCap = 400
 function Get-LineHashes([string]$Body, [bool]$Quoted) {
     $hs = [Collections.Generic.List[string]]::new()
+    $over = $false
     foreach ($ln in ($Body -split '\r?\n')) {
         $t = $ln.TrimStart()
         $isQuote = $t.StartsWith('>')
@@ -301,9 +366,11 @@ function Get-LineHashes([string]$Body, [bool]$Quoted) {
         if ($s.Length -lt 20) { continue }
         # the whole line is hashed: two long lines that differ only after some prefix are different lines (A5)
         $h = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($s))).Substring(0, 16).ToLowerInvariant()
-        if (-not $hs.Contains($h) -and $hs.Count -lt 40) { $hs.Add($h) }
+        if ($hs.Contains($h)) { continue }
+        if ($hs.Count -ge $script:LineCap) { $over = $true; continue }
+        $hs.Add($h)
     }
-    return $hs.ToArray()
+    return @{ h = $hs.ToArray(); over = $over }
 }
 # The asks of one PR that no owner reply has resolved, issue asks first, then review asks (both modes read this one function).
 # A reply resolves an ask only when it is NEWER than the ask's last edit (strict) and either
@@ -314,19 +381,28 @@ function Get-UnhandledAsks($IssueRows, $PullRows) {
     # Only the CURRENT text of each comment is known. A comment edited after a reply (updated later than the reply) may have said something else when that reply was posted: it may have been
     # an ask, and its lines may have been others. So such a comment never narrows a decision about the reply: it counts as a possible standing ask and a possible carrier of any quoted line
     # ($unsure below), which keeps asks open (A1, A2). An answer edited after it was first posted is judged as of its last edit (A3): that is when its current text came into being.
+    # r5: the comments that may have said something else are ALL owner rows edited after they were posted (kind=edited, an EDITED ANSWER on either endpoint, and the tombstone of a
+    # comment deleted since an earlier pass, dated when its absence was first seen) (A1). GitHub stamps whole seconds, so every comparison with the reply's time is CONSERVATIVE:
+    # a comment stamped in the reply's own second may have come before it (stands, may carry) and may have been edited after it (unsure) (A2). Only "strictly older" is reliable.
     $asks = [Collections.Generic.List[object]]::new()
     $edited = [Collections.Generic.List[object]]::new()
     foreach ($pair in @(@('issue', $IssueRows), @('review', $PullRows))) {
         foreach ($c in @($pair[1])) {
-            if ($c.kind -eq 'ask') { $asks.Add(@{ src = $pair[0]; row = $c; made = (ToUtc $c.created); at = (ToUtc $c.updated); done = $false }) }
-            elseif ($c.kind -eq 'edited') { $edited.Add(@{ made = (ToUtc $c.created); at = (ToUtc $c.updated) }) }
+            $made = ToUtc $c.created; $upd = ToUtc $c.updated
+            if ($c.kind -eq 'ask') { $asks.Add(@{ src = $pair[0]; id = [string]$c.id; row = $c; made = $made; at = $upd; done = $false; over = [bool]$c['qx'] }) }
+            elseif ($c.kind -eq 'edited' -or ($c.kind -eq 'answer' -and $upd -gt $made)) { $edited.Add(@{ src = $pair[0]; id = [string]$c.id; made = $made; at = $upd }) }
         }
     }
     $answers = @(@($IssueRows) | Where-Object { $_.kind -eq 'answer' } | Sort-Object { ToUtc $_.updated }, { ToUtc $_.created }, { $_.id })
     foreach ($r in $answers) {
         $at = ToUtc $r.created      # an ask resolves only when its last edit is older than the reply was first posted
         $eff = ToUtc $r.updated     # the moment this reply's current text existed: the asks that stood and the lines they carried are judged at this time
-        $unsure = @(@($asks) + @($edited) | Where-Object { $_.made -lt $eff -and $_.at -gt $eff }).Count
+        $self = [string]$r.id
+        # may have existed by then (made at or before) and may have changed since (updated at or after); the reply itself is not one of them
+        $others = @(@($asks) + @($edited) | Where-Object { -not ($_.src -eq 'issue' -and $_.id -eq $self) })
+        $unsure = @($others | Where-Object { $_.made -le $eff -and $_.at -ge $eff }).Count
+        # an ask past the line cap may carry any quoted line (A4)
+        $unsureQ = $unsure + @($asks | Where-Object { $_.over -and $_.made -le $eff -and $_.at -lt $eff }).Count
         $named = [Collections.Generic.List[object]]::new()
         $targeted = $false
         foreach ($t in @($r.ids)) {
@@ -334,12 +410,15 @@ function Get-UnhandledAsks($IssueRows, $PullRows) {
             $targeted = $true
             foreach ($a in $asks) { if ([string]$a.row.id -eq [string]$t -and -not $named.Contains($a)) { $named.Add($a) } }
         }
+        # an answer whose quoted lines overflow the cap quotes something: it is targeted, but its quotes name nothing for sure (A4)
+        if ($r['qx']) { $targeted = $true }
         foreach ($h in @($r.qh)) {
-            if (-not $h) { continue }
-            $reliable = @($asks | Where-Object { $_.made -lt $eff -and $_.at -le $eff -and @($_.row.qh) -contains [string]$h })
-            if ($reliable.Count -eq 0 -and $unsure -eq 0) { continue }
+            if (-not $h -or $r['qx']) { continue }
+            # a reliable carrier carried this line, unchanged, strictly before the reply's text existed
+            $reliable = @($asks | Where-Object { $_.at -lt $eff -and @($_.row.qh) -contains [string]$h })
+            if ($reliable.Count -eq 0 -and $unsureQ -eq 0) { continue }
             $targeted = $true
-            if ($reliable.Count -eq 1 -and $unsure -eq 0 -and -not $named.Contains($reliable[0])) { $named.Add($reliable[0]) }
+            if ($reliable.Count -eq 1 -and $unsureQ -eq 0 -and -not $named.Contains($reliable[0])) { $named.Add($reliable[0]) }
         }
         if ($targeted) {
             foreach ($a in $named) { if ($a.at -lt $at) { $a.done = $true } }
@@ -347,8 +426,8 @@ function Get-UnhandledAsks($IssueRows, $PullRows) {
             # The asks that STOOD when this reply was posted are the ones that already existed then (created before it), whatever their later edits: an ask edited after the reply
             # still counted as one of the asks the reply saw, and so does a comment that was edited into something else after it (A1). Counting by the ask's current updated time let an edit
             # of B make A look like the sole ask (Dot r2 B2).
-            $standing = @($asks | Where-Object { -not $_.done -and $_.made -lt $eff })
-            $phantom = @($edited | Where-Object { $_.made -lt $eff -and $_.at -gt $eff }).Count
+            $standing = @($asks | Where-Object { -not $_.done -and $_.made -le $eff })
+            $phantom = @($edited | Where-Object { -not ($_.src -eq 'issue' -and $_.id -eq $self) -and $_.made -le $eff -and $_.at -ge $eff }).Count
             # the reply answers the one standing ask only for the revision it saw: an edit after the reply keeps that ask open (the old reply never answers the new revision)
             if ($standing.Count -eq 1 -and $phantom -eq 0 -and $standing[0].at -lt $at) { $standing[0].done = $true }
         }
@@ -357,13 +436,14 @@ function Get-UnhandledAsks($IssueRows, $PullRows) {
 }
 
 # ---------------------------------------------------------------- comment rows -> compact owner rows (no text is kept)
-# kind: answer (ACK: / DISTINGUISH: first, or the marker) beats ask (HasAskText, the scan's own test). A row with no id or no usable time is unparsable.
-function ConvertTo-OwnerRows($Rows) {
+# kind: answer (ACK: / DISTINGUISH: first, or the marker) beats ask (HasAskText, the scan's own test). A row of the wrong SHAPE is unparsable (the whole endpoint is UNKNOWN, never
+# "no asks") (A6): the id must be a JSON number, the times readable, user an object whose login is a string; for an owner row the body must be a string.
+function ConvertTo-OwnerRows($Rows, [long]$Pr) {
     $byId = @{}
     foreach ($c in $Rows) {
-        $id = ''
-        if ($c.PSObject.Properties['id'] -and $null -ne $c.id) { $id = [string]$c.id }
-        if (-not $id) { return $null }
+        if (-not $c.PSObject.Properties['id'] -or $null -eq $c.id -or $c.id -is [string] -or $c.id -is [bool] -or ([string]$c.id) -notmatch '^\d{1,20}$') { return $null }
+        $id = [string]$c.id
+        if (-not $c.PSObject.Properties['user'] -or $c.user -isnot [pscustomobject] -or -not $c.user.PSObject.Properties['login'] -or $c.user.login -isnot [string]) { return $null }
         $created = if ($c.PSObject.Properties['created_at']) { ToUtc $c.created_at } else { $null }
         if ($null -eq $created) { return $null }
         $updated = $created
@@ -372,10 +452,9 @@ function ConvertTo-OwnerRows($Rows) {
             if ($null -eq $u) { return $null }
             if ($u -gt $created) { $updated = $u }
         }
-        $login = ''
-        if ($c.PSObject.Properties['user'] -and $c.user -and $c.user.PSObject.Properties['login']) { $login = [string]$c.user.login }
-        if ($login.Trim() -ine $OwnerLogin) { continue }
-        $body = if ($c.PSObject.Properties['body'] -and $null -ne $c.body) { [string]$c.body } else { '' }
+        if ($c.user.login.Trim() -ine $OwnerLogin) { continue }
+        if (-not $c.PSObject.Properties['body'] -or $c.body -isnot [string]) { return $null }
+        $body = [string]$c.body
         $kind = ''
         # a GitHub quote reply opens with its "> ..." lines: they are skipped before the ACK: / DISTINGUISH: first-line test (the scan, the merge gate, does not skip them)
         if ($body -cmatch '^(?:[ \t]*>[^\r\n]*(?:\r?\n|$)|[ \t]*\r?\n)*\s*(ACK|DISTINGUISH):' -or $body.Contains($AckMarker, [StringComparison]::Ordinal)) { $kind = 'answer' }
@@ -383,10 +462,14 @@ function ConvertTo-OwnerRows($Rows) {
         # an owner comment that is neither, but was edited after it was posted, may have been an ask at an earlier moment: it is kept as kind=edited (times only) so that
         # Get-UnhandledAsks counts it among the comments a later-dated reply may have seen (A1); it is never reported as an ask itself
         if (-not $kind) { if ($updated -gt $created) { $kind = 'edited' } else { continue } }
-        $row = @{ id = $id; created = (Fmt $created); updated = (Fmt $updated); kind = $kind; ids = @(); qh = @() }
+        $row = @{ id = $id; created = (Fmt $created); updated = (Fmt $updated); kind = $kind; ids = @(); qh = @(); qx = $false }
         # reply targeting keeps hashes and ids only, never text: an answer names the comment ids it addresses and hashes the lines it quotes; an ask hashes its own lines
-        if ($kind -eq 'answer') { $row.ids = @(Get-NamedCommentIds $body); $row.qh = @(Get-LineHashes $body $true) }
-        elseif ($kind -eq 'ask') { $row.qh = @(Get-LineHashes $body $false) }
+        if ($kind -eq 'answer') { $row.ids = @(Get-NamedCommentIds $body $Pr); $lh = Get-LineHashes $body $true; $row.qh = @($lh.h); $row.qx = [bool]$lh.over }
+        elseif ($kind -eq 'ask') {
+            $lh = Get-LineHashes $body $false; $row.qh = @($lh.h); $row.qx = [bool]$lh.over
+            # a digest of the whole body (never the text): the wake key tells two revisions apart even when they share an updated_at second (A20)
+            $row.bh = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($body))).Substring(0, 16).ToLowerInvariant()
+        }
         if (-not $byId.ContainsKey($id) -or (ToUtc $byId[$id].updated) -lt $updated) { $byId[$id] = $row }
     }
     return , @($byId.Values | Sort-Object { ToUtc $_.created }, { $_.id })
@@ -397,19 +480,31 @@ $ownerRowsParser = { param($b) ConvertTo-RowList $b }
 function New-State { return @{ schema = 'pr-ask-etag-state.v1'; list = $null; prs = @{} } }
 $stateWarn = ''
 $state = New-State
-if (Test-Path -LiteralPath $stateFull) {
-    try {
-        $loaded = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($stateFull, [Text.Encoding]::UTF8)) -AsHashtable -DateKind String -ErrorAction Stop
-        if ($loaded -is [hashtable] -and $loaded['schema'] -eq 'pr-ask-etag-state.v1' -and $loaded['prs'] -is [hashtable]) { $state = $loaded }
-        else { $stateWarn = 'state-unreadable not-a-state-file' }
-    } catch { $stateWarn = 'state-unreadable not-json' }
+if (Test-Path -LiteralPath $stateFull -PathType Leaf) {
+    # (a directory in its place is no state file: the pass runs from empty and its save then fails as state-write-failed)
+    # A state file that EXISTS but cannot be read right now (locked, permission, I/O) is not an empty state: starting from empty would stage every open ask again and then overwrite
+    # the real state once it is readable. The watch stops UNKNOWN and leaves the file alone (A12). Assert only reads the state as a cache, so it goes on from an empty one.
+    $stateText = $null
+    try { $stateText = [IO.File]::ReadAllText($stateFull, [Text.Encoding]::UTF8) }
+    catch {
+        if (-not $assertMode) { Stop-Early "UNKNOWN pr=- reason=state-read-failed path=$stateFull ($($_.Exception.GetType().Name); the state is left as it is)" }
+    }
+    if ($null -ne $stateText) {
+        try {
+            # -NoEnumerate: a one-element array root stays an array and is refused, never unwrapped into a state (A7)
+            $loaded = ConvertFrom-Json -InputObject $stateText -AsHashtable -NoEnumerate -DateKind String -ErrorAction Stop
+            if ($loaded -is [hashtable] -and $loaded['schema'] -ceq 'pr-ask-etag-state.v1' -and $loaded['prs'] -is [hashtable]) { $state = $loaded }
+            else { $stateWarn = 'state-unreadable not-a-state-file' }
+        } catch { $stateWarn = 'state-unreadable not-json' }
+    }
 }
 # A cache (etag + classified rows) is reused only under the settings that built it (A6): owner login, ack marker, repo, the compiled ask function and the row shape. A 304 then
 # means "unchanged since a read made under THESE settings"; any other binding drops every etag and row (the emitted wake keys survive: they are about revisions, not settings).
 $ownerKey = $OwnerLogin.Trim().ToLowerInvariant()
 $askFnHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$askFnText))).Substring(0, 16).ToLowerInvariant()
-$binding = "rows.v2|owner=$ownerKey|marker=$AckMarker|repo=$Repo|ask=$askFnHash"
-if ($state['binding'] -ne $binding) {
+$binding = "rows.v3|owner=$ownerKey|marker=$AckMarker|repo=$Repo|ask=$askFnHash"
+# compared CASE-EXACTLY (-cne): the marker test is ordinal, so a cache built under MARK never answers for mark (A5)
+if ($state['binding'] -isnot [string] -or $state['binding'] -cne $binding) {
     $state['list'] = $null
     foreach ($k in @($state['prs'].Keys)) { if ($state['prs'][$k] -is [hashtable]) { $state['prs'][$k]['issues'] = $null; $state['prs'][$k]['pulls'] = $null } }
     $state['binding'] = $binding
@@ -430,17 +525,25 @@ function Save-State {
 function Test-CachedRow($R, [string]$Shape) {
     if ($R -isnot [hashtable]) { return $false }
     if ($Shape -eq 'list') {
-        return ($R.ContainsKey('n') -and ($R['n'] -is [int] -or $R['n'] -is [long]) -and $R.ContainsKey('branch') -and $R['branch'] -is [string])
+        return ($R.ContainsKey('n') -and ($R['n'] -is [int] -or $R['n'] -is [long]) -and $R['n'] -gt 0 -and $R.ContainsKey('branch') -and $R['branch'] -is [string])
     }
-    foreach ($k in 'id', 'created', 'updated', 'kind') { if (-not $R.ContainsKey($k) -or $R[$k] -isnot [string] -or [string]::IsNullOrWhiteSpace($R[$k])) { return $false } }
-    if (@('ask', 'answer', 'edited') -notcontains $R['kind']) { return $false }
-    if ($null -eq (ToUtc $R['created']) -or $null -eq (ToUtc $R['updated'])) { return $false }
-    foreach ($k in 'ids', 'qh') { if ($R.ContainsKey($k) -and $null -ne $R[$k] -and $R[$k] -isnot [array]) { return $false } }
+    # every field, every element (A7): id digits; times canonical (exactly what Fmt writes) and updated >= created; kind known; ids digit strings; qh 16-hex strings; flags bools
+    if ($R['id'] -isnot [string] -or $R['id'] -notmatch '^\d{1,20}$') { return $false }
+    if (@('ask', 'answer', 'edited') -cnotcontains $R['kind']) { return $false }
+    foreach ($k in 'created', 'updated') { if ($R[$k] -isnot [string] -or (Fmt (ToUtc $R[$k])) -cne $R[$k]) { return $false } }
+    if ((ToUtc $R['updated']) -lt (ToUtc $R['created'])) { return $false }
+    foreach ($k in 'ids', 'qh') { if ($R[$k] -isnot [array]) { return $false } }
+    foreach ($v in $R['ids']) { if ($v -isnot [string] -or $v -notmatch '^\d{1,20}$') { return $false } }
+    foreach ($v in $R['qh']) { if ($v -isnot [string] -or $v -cnotmatch '^[0-9a-f]{16}$') { return $false } }
+    foreach ($k in 'qx', 'tomb') { if ($R.ContainsKey($k) -and $R[$k] -isnot [bool]) { return $false } }
+    # an ask carries its body digest (the wake key needs it); no other row has one
+    if ($R['kind'] -ceq 'ask') { if ($R['bh'] -isnot [string] -or $R['bh'] -cnotmatch '^[0-9a-f]{16}$') { return $false } }
+    elseif ($R.ContainsKey('bh')) { return $false }
     return $true
 }
 function Get-CachedEntry($Entry, [string]$Shape = 'owner') {
     if ($Entry -isnot [hashtable] -or -not $Entry.ContainsKey('rows') -or $Entry['rows'] -isnot [array]) { return $null }
-    if ($Entry.ContainsKey('etag') -and $null -ne $Entry['etag'] -and $Entry['etag'] -isnot [string]) { return $null }
+    if ($Entry['etag'] -isnot [string] -or $Entry['multipage'] -isnot [bool]) { return $null }
     foreach ($r in $Entry['rows']) { if (-not (Test-CachedRow $r $Shape)) { return $null } }
     return $Entry
 }
@@ -449,6 +552,7 @@ function Get-CachedEntry($Entry, [string]$Shape = 'owner') {
 function Invoke-Pass([int]$PassNo) {
     $out = [Collections.Generic.List[string]]::new()
     $new = 0; $unknown = 0; $unhandledTotal = 0
+    $passNow = [datetimeoffset]::UtcNow
     $script:calls = 0; $script:notmod = 0
     $script:marks = [Collections.Generic.List[object]]::new()   # wake keys recorded this pass: rolled back when the state that records them cannot be saved (A9)
     if ($stateWarn -and $PassNo -eq 1 -and -not $assertMode) { $out.Add("UNKNOWN pr=- reason=$stateWarn path=$stateFull (started from an empty state; every open ask is re-evaluated)"); $unknown++ }
@@ -461,14 +565,20 @@ function Invoke-Pass([int]$PassNo) {
     $lr = Resolve-Endpoint $listReq $first $listParser
     $prs = $null
     if ($lr.kind -eq 'ok') {
+        # every row needs a positive integer number and a head object with a string ref (A6); a PR listed twice (offset pages shift while they are read) is kept once (A17)
         $prs = [Collections.Generic.List[object]]::new()
+        $seen = @{}
         foreach ($r in $lr.rows) {
-            $ref = ''
-            if ($r.PSObject.Properties['head'] -and $r.head -and $r.head.PSObject.Properties['ref']) { $ref = [string]$r.head.ref }
-            if ($null -ne $r.number) { $prs.Add(@{ n = [int]$r.number; branch = $ref }) }
+            $okRow = $r.PSObject.Properties['number'] -and ($r.number -is [int] -or $r.number -is [long]) -and $r.number -gt 0 -and
+                $r.PSObject.Properties['head'] -and $r.head -is [pscustomobject] -and $r.head.PSObject.Properties['ref'] -and $r.head.ref -is [string]
+            if (-not $okRow) { $prs = $null; break }
+            if ($seen.ContainsKey([string]$r.number)) { continue }
+            $seen[[string]$r.number] = $true
+            $prs.Add(@{ n = [long]$r.number; branch = [string]$r.head.ref })
         }
-        $state['list'] = @{ etag = $lr.etag; multipage = [bool]$lr.multipage; rows = @($prs) }
-    } elseif ($lr.kind -eq 'notmod' -and $listCache) {
+        if ($null -ne $prs) { $state['list'] = @{ etag = $lr.etag; multipage = [bool]$lr.multipage; rows = @($prs) } }
+        else { $out.Add('UNKNOWN pr=- reason=open-pr-list-unparsable (a row without a number or a head ref)'); $unknown++ }
+    } elseif ($lr.kind -eq 'notmod' -and $lr.trusted -and $listCache) {
         $prs = @($listCache['rows'])
     } elseif ($lr.kind -eq 'notmod') {
         $out.Add('UNKNOWN pr=- reason=open-pr-list-not-modified-without-cache'); $unknown++
@@ -476,7 +586,8 @@ function Invoke-Pass([int]$PassNo) {
         $out.Add("UNKNOWN pr=- reason=open-pr-list-$($lr.err)"); $unknown++
     }
     if ($null -eq $prs) {
-        $out.Add("WATCH_DONE new=0 unknown=$unknown unhandled=0 calls=$($script:calls) not_modified=$($script:notmod)")
+        if ($assertMode) { $out.Add("ASSERT pr=$AssertNoUnhandled unhandled=0 unknown=$unknown") }
+        else { $out.Add("WATCH_DONE new=0 unknown=$unknown unhandled=0 calls=$($script:calls) not_modified=$($script:notmod)") }
         return @{ lines = $out; new = 0; unknown = $unknown; unhandled = 0 }
     }
 
@@ -516,12 +627,24 @@ function Invoke-Pass([int]$PassNo) {
             $res = Resolve-Endpoint $req $answers["$ep-$n#1"] $ownerRowsParser
             $cache = Get-CachedEntry $pe[$ep]
             if ($res.kind -eq 'ok') {
-                $rowsOwner = ConvertTo-OwnerRows $res.rows
+                $rowsOwner = ConvertTo-OwnerRows $res.rows $n
                 if ($null -eq $rowsOwner) { $out.Add("UNKNOWN pr=$n reason=comments-unparsable endpoint=$ep"); $unknown++; $okAll = $false; continue }
-                $pe[$ep] = @{ etag = $res.etag; multipage = [bool]$res.multipage; rows = @($rowsOwner) }
-                $owner[$ep] = @($rowsOwner)
+                # a cached owner row missing from a fresh full read was DELETED: its tombstone (times only, kind=edited, updated = when its absence was first seen) keeps it among the
+                # comments an earlier reply may have seen (A1). LIMIT: a cold start, or a comment deleted before the watcher first saw it, has no tombstone.
+                $kept = [Collections.Generic.List[object]]::new(); foreach ($x in $rowsOwner) { $kept.Add($x) }
+                if ($cache) {
+                    $freshIds = @{}; foreach ($x in $rowsOwner) { $freshIds[[string]$x.id] = $true }
+                    foreach ($old in @($cache['rows'])) {
+                        if ($freshIds.ContainsKey([string]$old['id'])) { continue }
+                        if ($old['tomb'] -eq $true) { $kept.Add($old); continue }
+                        $seenGone = if ($passNow -gt (ToUtc $old['created'])) { $passNow } else { ToUtc $old['created'] }
+                        $kept.Add(@{ id = [string]$old['id']; created = [string]$old['created']; updated = (Fmt $seenGone); kind = 'edited'; ids = @(); qh = @(); qx = $false; tomb = $true })
+                    }
+                }
+                $pe[$ep] = @{ etag = $res.etag; multipage = [bool]$res.multipage; rows = @($kept) }
+                $owner[$ep] = @($kept)
             } elseif ($res.kind -eq 'notmod') {
-                if ($null -eq $cache) { $out.Add("UNKNOWN pr=$n reason=not-modified-without-cache endpoint=$ep"); $unknown++; $okAll = $false; continue }
+                if ($null -eq $cache -or -not $res.trusted) { $out.Add("UNKNOWN pr=$n reason=not-modified-without-cache endpoint=$ep"); $unknown++; $okAll = $false; continue }
                 $owner[$ep] = @($cache['rows'])
             } elseif ($res.unparsable) {
                 $out.Add("UNKNOWN pr=$n reason=comments-unparsable endpoint=$ep"); $unknown++; $okAll = $false
@@ -535,11 +658,12 @@ function Invoke-Pass([int]$PassNo) {
             $askUtc = ToUtc $a.row.updated
             $unhandledTotal++
             if ($assertMode) { $out.Add("UNHANDLED pr=$n src=$($a.src) comment=$($a.row.id) ask_utc=$(Fmt $askUtc)"); continue }
-            # wake dedupe = comment id + revision (updated_at): an ask edited after its wake wakes once more per edit
-            $ekey = "$($a.src):$($a.row.id)@$([string]$a.row.updated)"
-            if ($pe['emitted'].ContainsKey($ekey)) { continue }
-            $pe['emitted'][$ekey] = [string]$a.row.updated
-            $script:marks.Add(@{ pe = $pe; key = $ekey })
+            # wake dedupe = comment id + revision: updated_at AND a digest of the ask's line hashes, since two edits inside one second share an updated_at (A20)
+            $ekey = "$($a.src):$($a.row.id)@$([string]$a.row.updated)#$([string]$a.row['bh'])"
+            # a mark saved as 'pending' was staged but its print was never confirmed (the process stopped between the save and the print): it is delivered again (A12, at least once)
+            if ($pe['emitted'].ContainsKey($ekey) -and $pe['emitted'][$ekey] -cne 'pending') { continue }
+            $pe['emitted'][$ekey] = 'pending'
+            $script:marks.Add(@{ pe = $pe; key = $ekey; value = [string]$a.row.updated })
             $new++
             $out.Add("NEWASK pr=$n branch=$($t.branch) src=$($a.src) comment=$($a.row.id) created=$($a.row.created) updated=$($a.row.updated)")
         }
@@ -568,16 +692,24 @@ $worst = 0; $pass = 0
 while ($true) {
     $pass++
     $r = Invoke-Pass $pass
-    # a state that cannot be saved loses the dedupe and the etags: say so (UNKNOWN, exit 20), never carry on silently. The wake lines are printed only AFTER the state that records
-    # them is on disk: a wake whose record was lost is withheld and its mark rolled back, so the retry wakes once (A9).
+    # a state that cannot be saved loses the dedupe and the etags: say so (UNKNOWN, exit 20), never carry on silently. Delivery is AT LEAST ONCE per revision (A12): each new
+    # wake is first saved as 'pending', then printed, then saved as delivered. A save that fails before the print withholds the wake and rolls its mark back (the retry wakes);
+    # a stop between the first save and the print leaves 'pending', which the next pass prints again; a stop after the print may print it once more. Never zero times.
     $saved = Save-State
     if (-not $saved) {
         foreach ($m in $script:marks) { $m.pe['emitted'].Remove($m.key) }
         $r.lines = @($r.lines | Where-Object { $_ -notlike 'NEWASK *' } | ForEach-Object { if ($_ -like 'WATCH_DONE *') { $_ -replace 'new=\d+', 'new=0' } else { $_ } })
         $r.new = 0
+        # the failure is counted in the pass's own summary line, which stays the last line (A19)
+        $r.unknown++
+        $r.lines = @($r.lines | ForEach-Object {
+                if ($_ -like 'WATCH_DONE *') { "UNKNOWN pr=- reason=state-write-failed path=$stateFull"; ($_ -replace 'unknown=\d+', "unknown=$($r.unknown)") } else { $_ } })
     }
     foreach ($l in $r.lines) { Write-Output $l }
-    if (-not $saved) { Write-Output "UNKNOWN pr=- reason=state-write-failed path=$stateFull"; $r.unknown++ }
+    if ($saved -and @($script:marks).Count -gt 0) {
+        foreach ($m in $script:marks) { $m.pe['emitted'][$m.key] = $m.value }
+        if (-not (Save-State)) { Write-Output "WARN pr=- reason=state-delivered-mark-not-saved path=$stateFull (the wake(s) above stay pending and are printed once more next pass)" }
+    }
     $code = if ($r.unknown -gt 0) { 20 } elseif ($r.new -gt 0 -or ($assertMode -and $r.unhandled -gt 0)) { 10 } else { 0 }
     if ($code -gt $worst) { $worst = $code }
     if ($assertMode -or -not $Loop) { break }

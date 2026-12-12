@@ -1055,8 +1055,9 @@ class TestAdversaryR5(WatchCase):
     # A7: a cache row must be well formed in every field, and the state root must be one object
     def test_a7_a_malformed_cache_row_is_no_cache(self):
         binding = self.binding_for_current_settings()
-        ok_ask = {'id': '5000001', 'created': T0, 'updated': T0, 'kind': 'ask', 'ids': [], 'qh': []}
+        ok_ask = {'id': '5000001', 'created': T0, 'updated': T0, 'kind': 'ask', 'ids': [], 'qh': [], 'qx': False, 'bh': '0123456789abcdef'}
         variants = {
+            'control-well-formed': [ok_ask],
             'ids-null-element': [ok_ask, {'id': '5000003', 'created': T2, 'updated': T2, 'kind': 'answer', 'ids': [None], 'qh': []}],
             'qh-number-element': [{**ok_ask, 'qh': [5]}],
             'noncanonical-time': [{**ok_ask, 'created': '2026-12-12T01:00:00+00:00', 'updated': '2026-12-12T01:00:00+00:00'}],
@@ -1073,6 +1074,9 @@ class TestAdversaryR5(WatchCase):
                 self.state.write_text(json.dumps({'schema': 'pr-ask-etag-state.v1', 'binding': binding, 'list': None,
                                                   'prs': {str(pr): {'issues': {'etag': '"i1"', 'multipage': False, 'rows': rows}, 'pulls': None, 'emitted': {}}}}), encoding='utf-8')
                 code, out, err = self.raw_watch()
+                if name.startswith('control'):
+                    self.assertEqual((code, self.woken(out)), (10, ['5000001']), 'a well-formed cache answers the 304: ' + out + err)
+                    continue
                 self.assertEqual(code, 20, out + err)
                 self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=not-modified-without-cache endpoint=issues')
 
@@ -1266,6 +1270,7 @@ class TestAdversaryR5(WatchCase):
         self.state.mkdir(parents=True)
         code, out, err = self.watch()
         self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-write-failed')
         self.assertRegex(out.strip().splitlines()[-1], r'^WATCH_DONE new=0 unknown=1 ')
 
     # A20: an edit inside the same second is a new revision: the wake key carries the ask's line digest

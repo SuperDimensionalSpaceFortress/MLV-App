@@ -4417,7 +4417,8 @@ UNRESOLVED_EXECUTED_SITES = {
          "PR-ASK-ETAG-WATCHER-NEAR-REALTIME-1 r2: $fn is the HasAskText FunctionDefinitionAst that the script's AST parse of its -ScanScript "
          "(default: the tracked cos-open-ask-scan.ps1 beside it) found; its text is compiled and dot-sourced so the watcher shares the scan's own ask test "
          "instead of a second regex. The function is a pure string-matching loop (-split / -match / return) with no process, file or network call "
-         "(tests/coordination/test_hub_pr_ask_watcher.py::test_the_extracted_ask_function_runs_nothing); the parameter is a path the operator names, "
+         "(tests/coordination/test_hub_pr_ask_watcher.py::test_the_extracted_ask_function_runs_nothing); since r5 the watcher itself refuses to compile it "
+         "unless the file parses with no error and the function passes the same AST allowlist (Test-AskFunctionAst); the parameter is a path the operator names, "
          "and the watcher launches nothing else here (its only child process is gh api, started by Start-GhProcess with a fixed argument list)"),
     ],
     "tests/coordination/heavy_slot_stub/heavy-slot.ps1": [
