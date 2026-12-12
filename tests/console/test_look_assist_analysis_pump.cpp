@@ -603,8 +603,15 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     // BatchManager::persistFailed -> the batch queue warning (which runs through runOrHold, held), and
     // seedR16AmazeTextureAdmissionIfNeeded -> R16 probe completion (harmless to analysis: updates
     // m_r16AdmissionSeedState, reaps m_r16SeedThread, and refreshes the non-modal quality indicator
-    // without mutating MLV/processing state or dispatching frames).
-    ASSERT_EQ( 5, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    // without mutating MLV/processing state or dispatching frames), and
+    // CPU-MASTER-BASELINE-FREEZE-1 r2: the dynamic GPU config prewarm worker's result -> onDynamicPrewarmWorkerResult
+    // (which runs through runOrHold, held).
+    ASSERT_EQ( 6, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    const QString prewarmSched = functionBody( source, QStringLiteral( "void MainWindow::scheduleDynamicGpuConfigCachePrewarm(" ) );
+    ASSERT_TRUE( !prewarmSched.isEmpty() );
+    const int prewarmHold = prewarmSched.indexOf( QStringLiteral( "guard->m_lookAssistPump.runOrHold(" ) );
+    ASSERT_TRUE( prewarmHold >= 0 );
+    ASSERT_TRUE( prewarmHold < prewarmSched.indexOf( QStringLiteral( "guard->onDynamicPrewarmWorkerResult(" ) ) );
     const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
     ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
     ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );

@@ -11,6 +11,7 @@
 #include <QVector2D>
 
 #include <cstdint>
+#include <memory>
 
 /* PLAYBACK-GL-PRESENT-SETUP-STALL-1: the config fields `signature` hashes, split into
  * groups so a LUT texture-set rebuild can name what moved (the first group whose digest
@@ -252,6 +253,23 @@ bool gpuPreviewProcessingIsSupported(const processingObject_t * processing,
 GpuPreviewProcessingConfig gpuPreviewProcessingBuildConfig(
     const processingObject_t * processing,
     QString * reason = nullptr);
+/* CPU-MASTER-BASELINE-FREEZE-1 r2: one Dynamic Look Assist override build -- a render-override clone of `source`
+ * with the tuple's exposure and white balance applied, and the GPU preview config built from that clone. MainWindow's
+ * lazy cache path and its playback prewarm worker both call this, so there is one copy of the build.
+ * It reads only `source`, writes only the new clone, and needs no GL context, so it may run on any thread; `source`
+ * must not be mutated concurrently (the prewarm worker passes its own snapshot). The clone inherits source->dual_iso.
+ * config.gradientMaskData points into the clone, so keep the two together. clone is null when the clone failed. */
+struct GpuPreviewDynamicOverrideBuild
+{
+    std::shared_ptr<processingObject_t> clone;
+    GpuPreviewProcessingConfig config;
+    QString reason;
+};
+GpuPreviewDynamicOverrideBuild gpuPreviewBuildDynamicOverride(
+    const processingObject_t * source,
+    double exposureStops,
+    double kelvin,
+    double tint);
 bool gpuPreviewProcessingNeedsShadowsHighlightsFrameState(
     const GpuPreviewProcessingConfig & config);
 bool gpuPreviewProcessingDisplayShaderUsesShadowsHighlightsFrameState(

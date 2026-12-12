@@ -15,9 +15,17 @@ void freeProcessingObject(processingObject_t * processing);
 processingObject_t * processingCloneForAnalysis(const processingObject_t * processing);
 /* Deep clone for per-frame CPU render overrides (e.g. Dynamic Look Assist):
  * extends processingCloneForAnalysis by also cloning vignette_mask / vignette_end
- * and gradient_mask so CPU preview matches rendered export 1:1. Free with processingFreeClone(). */
+ * and gradient_mask so CPU preview matches rendered export 1:1. Free with processingFreeClone().
+ * Explicit C linkage (CPU-MASTER-BASELINE-FREEZE-1 r2): the GPU-preview TU includes this header without an
+ * extern "C" wrap and calls these from gpuPreviewBuildDynamicOverride. */
+#ifdef __cplusplus
+extern "C" {
+#endif
 processingObject_t * processingCloneForRenderOverride(const processingObject_t * processing);
 void processingFreeClone(processingObject_t * processing);
+#ifdef __cplusplus
+}
+#endif
 
 
 /* Set processing gamut */
@@ -476,8 +484,14 @@ void processingSetCamMatrix(processingObject_t * processing, double * camMatrix,
 
 
 
-/* Sets a processing object's Exposure: 0 = no adjustment */
+/* Sets a processing object's Exposure: 0 = no adjustment. Explicit C linkage: see processingCloneForRenderOverride. */
+#ifdef __cplusplus
+extern "C" {
+#endif
 void processingSetExposureStops(processingObject_t * processing, double exposureStops);
+#ifdef __cplusplus
+}
+#endif
 /* Gets a processing object's exposure value in stops */
 #define processingGetExposureStops(processing) (processing)->exposure_stops
 
@@ -496,8 +510,15 @@ void processingSetClarity(processingObject_t * processing, double value);
 /* Calculate contrast exposure LUT */
 void processing_update_clarity_curve(processingObject_t * processing);
 
-/* Set white balance by kelvin and/or tint value; Kelvin range: 2500-10000, tint -10 to +10 */
+/* Set white balance by kelvin and/or tint value; Kelvin range: 2500-10000, tint -10 to +10.
+ * processingSetWhiteBalance has explicit C linkage: see processingCloneForRenderOverride. */
+#ifdef __cplusplus
+extern "C" {
+#endif
 void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin, double WBTint);
+#ifdef __cplusplus
+}
+#endif
 void processingSetWhiteBalanceKelvin(processingObject_t * processing, double WBKelvin);
 void processingSetWhiteBalanceTint(processingObject_t * processing, double WBTint);
 /* Fit a DNG AsShotNeutral triplet to the existing receipt Kelvin/tint model.
