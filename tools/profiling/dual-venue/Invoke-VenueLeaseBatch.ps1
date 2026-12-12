@@ -288,7 +288,9 @@ $ErrorActionPreference = 'Stop'
 # raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
 $PSNativeCommandUseErrorActionPreference = $false
 # VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 (adversary-86d0baab.json A3): a caller's $PSDefaultParameterValues is inherited by `& script` too, and an entry such as
-# 'Resolve-Path:OutVariable'='deadlineGiven' overwrote this script's own variables from any cmdlet call. This script uses no caller default, so its scope starts with none.
+# 'Resolve-Path:OutVariable'='deadlineGiven' overwrote this script's own variables from any cmdlet call. The cmdlets this script calls use no caller default, so its scope
+# starts with none. (adversary-894a1026.json A1: a default naming one of THIS script's own parameters was bound before this line; it is refused below, once Stop-Usage exists.)
+$dlCallerDefaults = $PSDefaultParameterValues
 $PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
@@ -304,6 +306,18 @@ $ThermalDispatchGraceSec = 1
 $script:summaryBeforeExit = $null   # r3: set once a refusal ends a run that already has a batch receipt; the typed refusal prints the summary just before its exit 2
 # LEASE-BATCH-CLAIM-WAIT-GUARD-READ-REFUSAL-1 r3 (fable r2): a claim wait can go on past a read given up on, so a later usage stop must not wait out that stuck read, as Stop-PlanRefused does not
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("BATCH_USAGE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }
+# VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 (adversary-894a1026.json A1): a caller's $PSDefaultParameterValues entry that names one of this script's own (non-common) parameters
+# was bound as if passed (a profile-wide '*:DeadlineUtc' silently became the batch deadline, reported as explicit). Every argument of this runner is passed explicitly.
+if ($dlCallerDefaults -is [Collections.IDictionary] -and $dlCallerDefaults.Count -gt 0 -and -not $dlCallerDefaults['Disabled']) {
+    $dlCommon = @([Management.Automation.PSCmdlet]::CommonParameters) + @([Management.Automation.PSCmdlet]::OptionalCommonParameters)
+    $dlOwn = @($MyInvocation.MyCommand.Parameters.Keys | Where-Object { $_ -notin $dlCommon })
+    foreach ($dlKey in @($dlCallerDefaults.Keys)) {
+        $dlParts = "$dlKey" -split ':', 2
+        if ($dlParts.Count -eq 2 -and $MyInvocation.MyCommand.Name -like $dlParts[0].Trim() -and $dlParts[1].Trim() -in $dlOwn) {
+            Stop-Usage "CALLER_PARAMETER_DEFAULT a caller `$PSDefaultParameterValues entry '$("$dlKey" -replace '[\p{C}\p{Zl}\p{Zp}]', '?')' supplies -$($dlParts[1].Trim()) to this script; pass every argument explicitly"
+        }
+    }
+}
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json is split on commas (an entry that is itself an existing path is kept whole;
 # PWSH-FILE-ARRAY-PASSTHRU-1, test_pwsh_string_array_file_params.py).
@@ -413,34 +427,49 @@ if ($DeadlineUtc) {
 }
 # r2 (adversary-610009d2.json A4): whether the deadline has passed since the pre-write check is read on BOTH clocks. The wall clock is the deadline's own reference, so a
 # wall instant at or past it has passed; the monotonic time since the check catches a wall clock stepped back during the setup, which alone let an expired deadline through.
-# Passed iff CheckedUtc + Elapsed >= DeadlineUtc or NowUtc >= DeadlineUtc. (adversary-86d0baab.json A2: the Stopwatch starts right AFTER the check's wall read, so the elapsed
-# time can only under-count it and never refuses a deadline early; the wall leg covers that gap unless the clock is also stepped back inside it.)
+# Passed iff CheckedUtc + Elapsed >= DeadlineUtc or NowUtc >= DeadlineUtc.
 function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [TimeSpan]$Elapsed, [DateTime]$NowUtc) {
     return [bool](($CheckedUtc.Ticks + $Elapsed.Ticks) -ge $DeadlineUtc.Ticks -or $NowUtc.Ticks -ge $DeadlineUtc.Ticks)
 }
+# (adversary-86d0baab.json A2 + adversary-894a1026.json A3): no two clocks can be read at one instant, so the check's wall read is BRACKETED by two monotonic reads and taken
+# again until the bracket is at most $TightTicks wide (1 ms), at most $Tries times. The elapsed time is counted from the bracket's END, so it can only under-count and never
+# refuses a deadline early (a stall before the wall read over-counted, pass-4 A2); the most it under-counts is the bracket's width, 1 ms unless every try was stalled, which
+# is what a stall after the wall read used to make unbounded (pass-5 A3: with the clock also stepped back, both legs missed an expired deadline).
+function Get-DvClockAnchor([scriptblock]$Mono, [scriptblock]$Wall, [int]$Tries, [long]$TightTicks) {
+    for ($i = 1; ; $i++) {
+        $m1 = [long](& $Mono); $w = [DateTime](& $Wall); $m2 = [long](& $Mono)
+        if ($m2 - $m1 -le $TightTicks -or $i -ge $Tries) { return [pscustomobject]@{ wall = $w; monoTicks = $m2; widthTicks = $m2 - $m1; tries = $i } }
+    }
+}
 # (adversary-0d1dfc34.json A2: the check reads its own clock; the run start $t0, the 6 h default's anchor, is read after the run-dir setup exactly as before this card)
-$dlCheckedUtc = [DateTime]::UtcNow
 $dlClock = [Diagnostics.Stopwatch]::StartNew()
+$dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000
+$dlCheckedUtc = $dlAnchor.wall
+function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }
 if ($null -ne $deadlineGiven -and $deadlineGiven -le $dlCheckedUtc) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check $($dlCheckedUtc.ToString('o')); nothing was written" }
 # r2 (adversary-610009d2.json A1-A3, adversary-86d0baab.json A1/A4): the setup is ONE write, made right after the check above: New-Item -Force makes batch-jobs and every
 # missing directory above it (-RunDir included) in one call, so no setup write is left to run after a later check has seen the deadline pass. A deadline that passes during
 # it is refused typed (DEADLINE_UTC_EXPIRED_IN_SETUP, exit 2) at the run start below, or at once when that write fails after it passed (a plain file named batch-jobs);
 # a failure with the deadline still ahead is the write's own error, as before this card. Nothing is ever removed: the r1 rollback deleted a directory a pre-mkdir read had
 # seen absent (another writer, or an inherited PathType parameter default, could make that read wrong), missed parents New-Item made and swallowed a failed delete.
-try { New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null }
+# A check cannot stop a write that starts after it (a stall between the check and the call): such a write is refused at the next check, with what it made left in place.
+# (adversary-894a1026.json A4: the -RunDir resolution is inside the same catch, so a setup that fails there after the deadline passed is typed too.)
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null
+    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
+}
 catch {
-    if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $dlClock.Elapsed ([DateTime]::UtcNow))) {
-        Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round($dlClock.Elapsed.TotalSeconds, 3)) s after the pre-write check), and that write then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
+    if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))) {
+        Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round((Get-DvSinceCheck).TotalSeconds, 3)) s after the pre-write check), and the setup then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
     }
     throw
 }
-$RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 $jobDir = Join-Path $RunDir 'batch-jobs'
 $batchLog = Join-Path $RunDir 'batch.log'
 $t0 = [DateTime]::UtcNow
-if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $dlClock.Elapsed $t0)) {
+if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)) {
     # (adversary-86d0baab.json A5: the refusal names both clocks, since a wall clock stepped back can put the run's start before the deadline it passed)
-    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round($dlClock.Elapsed.TotalSeconds, 3)) s after the pre-write check $($dlCheckedUtc.ToString('o')) on the monotonic clock, the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
+    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round((Get-DvSinceCheck).TotalSeconds, 3)) s after the pre-write check $($dlCheckedUtc.ToString('o')) on the monotonic clock, the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
 }
 $deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath

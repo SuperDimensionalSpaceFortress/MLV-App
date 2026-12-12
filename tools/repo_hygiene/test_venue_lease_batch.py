@@ -12024,7 +12024,9 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             + f"$script:spinOn = '{spin_on}'\n"
             + "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path)\n"
             + "  $which = $(if ($Path -like '*batch-jobs') { 'jobs' } else { 'run' }); if ($which -ceq $script:spinOn) { while ([DateTime]::UtcNow -le $deadlineGiven) { } }\n"
-            + "  $null = [IO.Directory]::CreateDirectory($Path); return [IO.DirectoryInfo]::new($Path) }\n"
+            + "  $null = [IO.Directory]::CreateDirectory($Path)\n"
+            + "  if ($script:spinOn -ceq 'jobs-vanish') { while ([DateTime]::UtcNow -le $deadlineGiven) { }; [IO.Directory]::Move($RunDir, \"$RunDir.moved\") }\n"
+            + "  return [IO.DirectoryInfo]::new($Path) }\n"
             + f"$RunDir = '{psq(run_dir)}'\n"
             + f"$DeadlineUtc = [DateTime]::UtcNow.AddMilliseconds({ahead_ms}).ToString('o')\n"
             + block
@@ -12059,11 +12061,23 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                     lines = [ln for ln in out.stderr.splitlines() if "BATCH_USAGE" in ln]
                     self.assertEqual(len(lines), 1, out.stderr)
                     self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", lines[0])
-                    self.assertIn("that write then failed", lines[0])
+                    self.assertIn("the setup then failed", lines[0])
                 else:
                     self.assertNotIn("BATCH_USAGE", out.stderr, "a failed write with the deadline ahead keeps its own error")
                     self.assertIn("batch-jobs", out.stderr)
                 self.assertTrue((run_dir / "batch-jobs").is_file(), "the file is untouched")
+
+    def test_deadline_utc_that_passes_before_run_dir_vanishes_under_the_setup_is_typed(self) -> None:
+        # r2 (adversary-894a1026.json A4): the write succeeded, the deadline passed, and another writer moved -RunDir away before it was resolved; Resolve-Path threw outside
+        # the catch (exit 1, untyped). The resolution is inside the same catch, so the failure is the typed refusal.
+        run_dir = self.case / "vanish"
+        out = self._run_setup_block(run_dir, ahead_ms=400, spin_on="jobs-vanish", prelude="$ErrorActionPreference = 'Stop'\n")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        lines = [ln for ln in out.stderr.splitlines() if "BATCH_USAGE" in ln]
+        self.assertEqual(len(lines), 1, out.stderr)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", lines[0])
+        self.assertIn("the setup then failed", lines[0])
+        self.assertTrue((self.case / "vanish.moved" / "batch-jobs").is_dir(), "nothing is removed")
 
     def test_deadline_utc_survives_an_inherited_out_variable_default(self) -> None:
         # r2 (adversary-86d0baab.json A3): a caller's $PSDefaultParameterValues['Resolve-Path:OutVariable']='deadlineGiven' is inherited by `& script`, overwrote the parsed
@@ -12071,13 +12085,75 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "2099-12-12T18:00:00Z")
         i = args.index("-File")
         call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
-        script = "$PSDefaultParameterValues['Resolve-Path:OutVariable'] = 'deadlineGiven'\n" + call + "\nexit $LASTEXITCODE\n"
+        # (a profile-wide default for a parameter this script does not have is no caller argument: GUARD for the CALLER_PARAMETER_DEFAULT refusal below)
+        script = "$PSDefaultParameterValues['Resolve-Path:OutVariable'] = 'deadlineGiven'\n$PSDefaultParameterValues['*:Encoding'] = 'utf8'\n" + call + "\nexit $LASTEXITCODE\n"
         r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
         self.assertNotIn("ArrayList", r.stdout + r.stderr)
         self.assertTrue((self.run_dir / "batch.log").is_file(), r.stdout + r.stderr)
         self.assertEqual(self._explicit_cap(), datetime(2099, 12, 12, 18, 0, 0, tzinfo=timezone.utc), r.stdout + r.stderr)
         src = RUNNER.read_text(encoding="utf-8")
         self.assertLess(src.index("\n$PSDefaultParameterValues = @{}\n"), src.index("\n$deadlineGiven = $null\n"), "the reset comes before any cmdlet the setup calls")
+
+    def test_deadline_utc_from_a_caller_default_for_this_scripts_own_parameter_is_refused(self) -> None:
+        # r2 (adversary-894a1026.json A1): a caller default naming one of THIS script's parameters is bound before the body runs, so the reset cannot undo it; a profile-wide
+        # '*:DeadlineUtc' silently became the batch deadline, reported as explicit. It is refused (exit 2) before -RunDir exists.
+        for key in ("Invoke-VenueLeaseBatch.ps1:DeadlineUtc", "*:DeadlineUtc", "Invoke-Venue*:ClaimTtlSec"):
+            with self.subTest(key=key):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                value = "86400" if key.endswith("ClaimTtlSec") else "2099-12-12T18:00:00Z"
+                args, e = self.batch_cmd(self.specs[:1], OMIT_DEFAULTS="-DeadlineUtc")
+                i = args.index("-File")
+                call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+                script = f"$PSDefaultParameterValues['{key}'] = '{value}'\n" + call + "\nexit $LASTEXITCODE\n"
+                r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"BATCH_USAGE CALLER_PARAMETER_DEFAULT a caller $PSDefaultParameterValues entry '{key}' supplies -", r.stderr)
+                self.assertFalse(self.run_dir.exists(), "refused before -RunDir exists")
+
+    def test_deadline_utc_clock_anchor_sweep(self) -> None:
+        # r2 (adversary-86d0baab.json A2 + adversary-894a1026.json A3) TIMING SWEEP of the runner's own Get-DvClockAnchor, on fake clocks (no sleep): each try reads mono,
+        # wall, mono; a try whose bracket is wider than TightTicks is taken again, at most Tries times. Swept: the number of stalled tries before a tight one (0 .. Tries+2),
+        # the stall width (TightTicks+1, 10x, 2 s) and the tight width (0, 1, TightTicks-1, TightTicks), for Tries in {1, 2, 20}. Oracle: the anchor is the FIRST tight
+        # try's end (or the last try's, when none in Tries is tight); its width is that try's; the elapsed time counted from it never exceeds the true time since the wall read.
+        src = RUNNER.read_text(encoding="utf-8")
+        start = src.index("function Get-DvClockAnchor(")
+        fn = src[start:src.index("\n}\n", start) + 3]
+        tight = 10_000
+        cases, want = [], []
+        for tries in (1, 2, 20):
+            for stalled in range(0, tries + 3):
+                for stall_w in (tight + 1, 10 * tight, 20_000_000):
+                    for tight_w in (0, 1, tight - 1, tight):
+                        seq, t, widths = [], 1_000_000, []
+                        for k in range(stalled + 1):
+                            w = stall_w if k < stalled else tight_w
+                            seq += [t, t + w]; widths.append(w); t += w + 7
+                        n = min(stalled + 1, tries)
+                        cases.append([tries, seq])
+                        want.append((seq[2 * n - 1], widths[n - 1], n, seq[2 * n - 2]))
+        grid = self.case / "anchor-grid.json"
+        grid.write_text(json.dumps(cases), encoding="utf-8")
+        script = (fn + f"$rows = Get-Content -Raw -LiteralPath '{psq(grid)}' | ConvertFrom-Json -NoEnumerate\n"
+                  "$out = foreach ($r in $rows) { $script:q = [Collections.Generic.Queue[long]]::new(); foreach ($v in $r[1]) { $script:q.Enqueue([long]$v) }\n"
+                  f"  $a = Get-DvClockAnchor {{ $script:q.Dequeue() }} {{ [DateTime]::new(638700000000000000L, [DateTimeKind]::Utc) }} ([int]$r[0]) {tight}\n"
+                  "  '{0} {1} {2}' -f $a.monoTicks, $a.widthTicks, $a.tries }\n"
+                  "[Console]::Out.Write(($out -join \"`n\"))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), len(cases), out.stderr[-2000:])
+        self.assertGreater(len(cases), 300)
+        bad = []
+        for (tries, seq), (end, width, n, begin), line in zip(cases, want, got):
+            g = [int(x) for x in line.split()]
+            if g != [end, width, n]:
+                bad.append({"tries": tries, "seq": seq[:6], "want": [end, width, n], "got": g})
+            # the wall read lies inside [begin, end]; elapsed = now - end <= now - (any instant in it): never an early refusal
+            if g[0] < begin or g[0] > end:
+                bad.append({"never_early": False, "got": g})
+            if any(seq[2 * k + 1] - seq[2 * k] <= tight for k in range(min(len(seq) // 2, tries))) and g[1] > tight:
+                bad.append({"bound": "a tight try existed within Tries but the anchor is wider than TightTicks", "got": g})
+        self.assertEqual(bad, [], f"{len(bad)} wrong of {len(cases)}: {bad[:5]}")
 
     def test_deadline_utc_that_passes_while_batch_jobs_is_made_is_refused_at_the_run_start_and_no_directory_is_ever_removed(self) -> None:
         # r2 (adversary-610009d2.json A1 blocker): the r1 rollback deleted a directory when a pre-mkdir Test-Path read it absent; another writer could have made it after
@@ -12120,14 +12196,18 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         # Test-Path or deletes.
         src = RUNNER.read_text(encoding="utf-8")
         setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
-        chk_sw = "\n$dlCheckedUtc = [DateTime]::UtcNow\n$dlClock = [Diagnostics.Stopwatch]::StartNew()\n"
-        self.assertEqual(setup.count(chk_sw), 1, "the Stopwatch starts on the line right after the pre-write wall read")
+        # (r2, adversary-894a1026.json A3: the wall read is now bracketed by two monotonic reads and the elapsed time counted from the bracket's end; see the anchor sweep)
+        chk_sw = ("\n$dlClock = [Diagnostics.Stopwatch]::StartNew()\n$dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000\n"
+                  "$dlCheckedUtc = $dlAnchor.wall\n")
+        self.assertEqual(setup.count(chk_sw), 1, "the pre-write wall read is the bracketed anchor")
+        self.assertIn("function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }", setup)
         self.assertEqual(setup.count("$dlClock = "), 1)
+        self.assertNotIn("$dlClock.Elapsed $", setup, "every re-check counts from the anchor's end, never from the Stopwatch's start")
         past = setup.index("Stop-Usage \"DEADLINE_UTC_PAST ")
-        mk = setup.index("try { New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null }\ncatch {\n")
+        mk = setup.index("try {\n    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null\n    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path\n}\ncatch {\n")
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
-        recheck_fail = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $dlClock.Elapsed ([DateTime]::UtcNow))")
-        recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $dlClock.Elapsed $t0)")
+        recheck_fail = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))")
+        recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)")
         self.assertLess(setup.index(chk_sw), past)
         self.assertLess(past, mk, "the pre-write check comes before the one write")
         self.assertLess(mk, recheck_fail, "a failed write is judged against the deadline in its catch")
