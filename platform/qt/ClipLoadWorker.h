@@ -90,30 +90,46 @@ struct Prefetch
     std::vector<double> clockReads;
     QString fingerprint;                 // r1 (A8): statFingerprint, equal before and after the recording (r3 A4)
     size_t frameElems = 0;
+    // r6 (adversary 22a419ce A6): the worker's resolve asked for no key and no frame, so no stat was taken (fingerprint
+    // empty). The GUI replays it without a stat: any read its own resolve asks for misses and runs live, as fork/master.
+    bool ioFree = false;
 };
 
 // r1 (adversary 0debdc36 A8): the size and modification time of the clip file and every chunk (the metadata half of
 // rawlevels::clipKey, without its payload reads). A recording whose files changed since it was made is not replayed.
 // r3 (adversary 7b5bdc50 A5): from copies of the path and chunk count, so it can run on a thread that owns nothing else.
-inline QString statFingerprintOf( const QString &base, int filenum )
+// r6 (adversary 22a419ce A6): test counter, the stats taken (one per statFingerprintOf call on a non-empty path).
+inline std::atomic<int> &statFingerprintCallsForTesting()
+{
+    static std::atomic<int> calls{ 0 };
+    return calls;
+}
+// r6 (adversary 22a419ce A11): cancelled (empty = never) is asked before every file's query, so a stat of a split clip
+// started for a load that then passed its deadline starts no further chunk query (the caller drops the partial result).
+inline QString statFingerprintOf( const QString &base, int filenum, const std::function<bool()> &cancelled = std::function<bool()>() )
 {
     if( base.isEmpty() ) return QString();
+    statFingerprintCallsForTesting().fetch_add( 1, std::memory_order_acq_rel );
     auto one = []( const QString &file ) -> QString
     {
         const QFileInfo info( file );
         return info.exists() ? QStringLiteral( "%1:%2" ).arg( info.size() ).arg( info.lastModified().toMSecsSinceEpoch() )
                              : QStringLiteral( "-" );
     };
+    if( cancelled && cancelled() ) return QString();
     QString print = one( base );
     for( int i = 1; i < filenum && base.size() >= 2; ++i )
+    {
+        if( cancelled && cancelled() ) return QString();
         print += QLatin1Char( '|' ) + one( base.left( base.size() - 2 ) + QStringLiteral( "%1" ).arg( i - 1, 2, 10, QLatin1Char( '0' ) ) );
+    }
     return print;
 }
 
-inline QString statFingerprint( mlvObject_t *mlvObject )
+inline QString statFingerprint( mlvObject_t *mlvObject, const std::function<bool()> &cancelled = std::function<bool()>() )
 {
     if( !mlvObject || !mlvObject->path ) return QString();
-    return statFingerprintOf( QString::fromLocal8Bit( mlvObject->path ), mlvObject->filenum );
+    return statFingerprintOf( QString::fromLocal8Bit( mlvObject->path ), mlvObject->filenum, cancelled );
 }
 
 // r3 (adversary 7b5bdc50 A5): the GUI's staleness check. The pathname metadata queries run on a detached thread that owns
@@ -184,7 +200,7 @@ inline QString statFingerprintChecked( const QString &base, int filenum, int wai
         steady_poll::PublishStamp stamp;   // r5b (adversary 22a419ce A4): stamped right after done's release store
     };
     const auto state = std::make_shared<State>();
-    const StatFn fn = seams.stat ? seams.stat : StatFn( &statFingerprintOf );
+    const StatFn fn = seams.stat ? seams.stat : StatFn( []( const QString &b, int n ) { return statFingerprintOf( b, n ); } );
     const steady_poll::NowFn now = seams.now ? seams.now : steady_poll::steadyNow;
     const steady_poll::SleepFn sleep = seams.sleep ? seams.sleep : steady_poll::relativeSleep;
     const std::chrono::steady_clock::time_point deadline = now() + std::chrono::milliseconds( std::max( 0, waitMs ) );
@@ -250,20 +266,41 @@ inline std::shared_ptr<Prefetch> prefetchRawLevels( ReceiptSettings receipt, con
                        ? static_cast<size_t>( mlvObject->RAWI.xRes ) * static_cast<size_t>( mlvObject->RAWI.yRes ) : 0;
     prefetch->frameElems = elems;
     Prefetch *p = prefetch.get();
-    const rawlevels::FrameReader recording = [p, elems, &live, &stop, &now]( uint32_t frame, uint16_t *buf ) -> bool
+    // r6 (adversary 22a419ce A6): the "before" fingerprint is taken when the resolver first asks for a key or a frame, not
+    // up front: a resolve that reads nothing (validation off, not applicable, Raw Fix off) takes no stat at all, so a
+    // stalled pathname query can never abandon an open that needed no raw-levels I/O.
+    QString before;
+    bool touched = false;
+    const std::function<bool()> touch = [&before, &touched, mlvObject, &stop]() -> bool
     {
-        if( stop() ) return false;   // abandoned: no read starts (the recording is dropped below)
+        if( !touched )
+        {
+            touched = true;
+            before = statFingerprint( mlvObject, stop );
+        }
+        return !stop();
+    };
+    const rawlevels::FrameReader recording = [p, elems, &live, &stop, &now, &touch]( uint32_t frame, uint16_t *buf ) -> bool
+    {
+        if( stop() || !touch() ) return false;   // abandoned: no read starts (the recording is dropped below)
         const qint64 started = now();
         const bool ok = live ? live( frame, buf ) : false;
         p->readMs[frame] = static_cast<double>( now() - started );
         if( !ok ) p->unreadable.push_back( frame );
-        else if( buf && elems ) p->frames[frame].assign( buf, buf + elems );
+        else if( buf && elems )
+        {
+            // r6 (adversary 22a419ce A8): the copy is made BEFORE the map entry exists, so an allocation failure leaves no
+            // entry (a miss on replay), never an empty one that would replay as a hit
+            std::vector<uint16_t> copy( buf, buf + elems );
+            p->frames[frame] = std::move( copy );
+        }
         return ok;
     };
-    const rawlevels::KeyProvider keys = [p, mlvObject, &stop]() -> QString
+    const rawlevels::KeyProvider keys = [p, mlvObject, &stop, &touch]() -> QString
     {
-        if( stop() ) return QString();   // abandoned: no key read starts
-        const QString key = rawlevels::clipKey( mlvObject );
+        if( stop() || !touch() ) return QString();   // abandoned: no key read starts
+        // r6 (adversary 22a419ce A11): the key's chunk queries and sampled payload reads stop at the deadline too
+        const QString key = rawlevels::clipKey( mlvObject, stop );
         p->keys.push_back( key );
         return key;
     };
@@ -285,11 +322,14 @@ inline std::shared_ptr<Prefetch> prefetchRawLevels( ReceiptSettings receipt, con
     }
     receiptSanitizeClipLocalDualIsoState( &receipt, mlvObject );
     if( stop() ) return nullptr;
-    const QString before = statFingerprint( mlvObject );   // r3 (A4): before the first key or frame read
-    if( stop() ) return nullptr;
     rawlevels::resolveReceiptRawLevels( &receipt, mlvObject, policy, recording, recordingClock, keys );
     if( stop() ) return nullptr;
-    const QString after = statFingerprint( mlvObject );
+    if( !touched )
+    {
+        prefetch->ioFree = true;   // r6 (A6): no key, no frame, no stat; the GUI replays it without a stat either
+        return prefetch;
+    }
+    const QString after = statFingerprint( mlvObject, stop );   // r3 (A4): before (at the first read) and after the last
     if( stop() || before != after ) return nullptr;   // the files changed during the recording
     if( p->keys.size() >= 2 && p->keys.front() != p->keys.back() ) return nullptr;
     prefetch->fingerprint = after;
@@ -299,12 +339,20 @@ inline std::shared_ptr<Prefetch> prefetchRawLevels( ReceiptSettings receipt, con
 // The GUI half: serves the recorded frames and keys in order. The first frame the recording lacks is a miss; from then on
 // every frame is read live and every key is computed live, so a miss resolves exactly as today (keyAfter follows the live
 // reads). expectedElems (0 = unchecked) guards against a recording of a different geometry: it then misses at once.
+// r6 (adversary 22a419ce A9): the replay's live clock in milliseconds (a test seam; steady_clock in the app).
+using LiveClockMs = std::function<double()>;
+inline double steadyNowMsF()
+{
+    return std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now().time_since_epoch() ).count();
+}
+
 class Replay
 {
 public:
     Replay( std::shared_ptr<const Prefetch> data, rawlevels::FrameReader live, std::function<QString()> liveKey,
-            size_t expectedElems = 0 )
-        : m_data( std::move( data ) ), m_live( std::move( live ) ), m_liveKey( std::move( liveKey ) )
+            size_t expectedElems = 0, LiveClockMs liveClock = LiveClockMs() )
+        : m_data( std::move( data ) ), m_live( std::move( live ) ), m_liveKey( std::move( liveKey ) ),
+          m_liveNow( liveClock ? std::move( liveClock ) : LiveClockMs( &steadyNowMsF ) )
     {
         if( m_data && expectedElems && m_data->frameElems != expectedElems ) m_data.reset();
         if( !m_data ) m_missed = true;
@@ -323,12 +371,8 @@ public:
                 m_lastClock = m_data->clockReads[m_clockIndex++];
                 return m_lastClock;
             }
-            if( !m_liveClockStarted )
-            {
-                m_clock.start();
-                m_liveClockStarted = true;
-            }
-            return m_lastClock + static_cast<double>( m_clock.nsecsElapsed() ) / 1.0e6;
+            startLiveClock();
+            return m_lastClock + ( m_liveNow() - m_liveStart );
         };
     }
 
@@ -339,7 +383,8 @@ public:
             if( !m_missed && buf )
             {
                 const auto hit = m_data->frames.find( frame );
-                if( hit != m_data->frames.end() )
+                // r6 (adversary 22a419ce A8): a hit supplies every pixel; an entry of another size is a miss
+                if( hit != m_data->frames.end() && !hit->second.empty() && hit->second.size() == m_data->frameElems )
                 {
                     std::copy( hit->second.begin(), hit->second.end(), buf );
                     ++m_replayed;
@@ -352,6 +397,9 @@ public:
                 }
             }
             m_missed = true;
+            // r6 (adversary 22a419ce A9): the live clock runs from BEFORE the first live read, so the read that missed is
+            // charged against the 2000 ms budget (it started only at the next clock call before)
+            startLiveClock();
             ++m_liveReads;
             return m_live ? m_live( frame, buf ) : false;
         };
@@ -362,6 +410,8 @@ public:
         return [this]() -> QString
         {
             if( !m_missed && m_keyIndex < m_data->keys.size() ) return m_data->keys[m_keyIndex++];
+            m_missed = true;      // r6 (A9 sibling): a live key is live I/O too, charged from before it starts
+            startLiveClock();
             ++m_keyIndex;
             ++m_liveKeys;
             return m_liveKey ? m_liveKey() : QString();
@@ -375,11 +425,19 @@ public:
     int liveKeys() const { return m_liveKeys; }
 
 private:
+    void startLiveClock()
+    {
+        if( m_liveClockStarted ) return;
+        m_liveStart = m_liveNow();
+        m_liveClockStarted = true;
+    }
+
     std::shared_ptr<const Prefetch> m_data;
     rawlevels::FrameReader m_live;
     std::function<QString()> m_liveKey;
+    LiveClockMs m_liveNow;
+    double m_liveStart = 0.0;
     bool m_missed = false;
-    QElapsedTimer m_clock;
     bool m_liveClockStarted = false;
     double m_lastClock = 0.0;
     size_t m_clockIndex = 0;
@@ -410,7 +468,8 @@ inline RecordedResolve resolveWithRecording( ReceiptSettings *receipt, mlvObject
 {
     RecordedResolve out;
     if( !clip ) prefetch.reset();
-    if( prefetch )
+    // r6 (adversary 22a419ce A6): a recording that read nothing needs no staleness stat (there is nothing to replay)
+    if( prefetch && !prefetch->ioFree )
     {
         StatOutcome outcome = StatOutcome::Answered;
         const QString live = clip->path ? statFingerprintChecked( QString::fromLocal8Bit( clip->path ), clip->filenum, statWaitMs,
@@ -515,35 +574,55 @@ inline QString stallMessage( const QString &name, StallReason reason, int deadli
 // the sidecar after the clip with its extension replaced, so a second file with the same stem in the same folder writes
 // the same sidecar. The key is the folder plus the stem: separators and "." / ".." segments normalized, and compared
 // without case on Windows and macOS. Lexical, so the GUI thread can use it without a filesystem call.
+// r6 (adversary 22a419ce A2): the key IS the index file's name as save_mapp / load_mapp form it (video_mlv.c: strrchr on
+// the whole path for its LAST '.', replaced by ".MAPP"), then normalized: a file named ".mlv" and one named ".mcraw" in one
+// folder share ".MAPP", and so do two dotless files in one dotted folder. A path with no dot keeps its whole spelling.
 inline QString sidecarStemKey( const QString &path )
 {
-    QString key = QDir::cleanPath( QDir::fromNativeSeparators( path ) );
-    const int slash = key.lastIndexOf( QLatin1Char( '/' ) );
-    const int dot = key.lastIndexOf( QLatin1Char( '.' ) );
-    if( dot > slash + 1 ) key.truncate( dot );
+    const QString native = QDir::fromNativeSeparators( path );
+    const int dot = native.lastIndexOf( QLatin1Char( '.' ) );
+    QString key = QDir::cleanPath( dot >= 0 ? native.left( dot ) + QStringLiteral( ".MAPP" ) : native );
 #if defined( Q_OS_WIN ) || defined( Q_OS_MACOS )
     key = key.toCaseFolded();
 #endif
     return key;
 }
 
+// r7b (r6 fix of adversary 22a419ce A2, incomplete): the lexical identity of the file itself: separators and "." / ".."
+// segments normalized, compared without case on Windows and macOS. The index name alone lost it ("dir/./A" names the index
+// "dir/.MAPP", "dir/A" keeps its spelling), and two spellings of one file must still compare equal (r1 adversary 0debdc36 A6).
+inline QString fileSpellingKey( const QString &path )
+{
+    QString key = QDir::cleanPath( QDir::fromNativeSeparators( path ) );
+#if defined( Q_OS_WIN ) || defined( Q_OS_MACOS )
+    key = key.toCaseFolded();
+#endif
+    return key;
+}
+
+// r7b: two paths are one file, or two files that write one index sidecar. Lexical, no filesystem call.
+inline bool sameFileOrSidecar( const QString &a, const QString &b )
+{
+    return fileSpellingKey( a ) == fileSpellingKey( b ) || sidecarStemKey( a ) == sidecarStemKey( b );
+}
+
 // r4 (adversary 7b5bdc50 A8): the files whose open stalled since the clip-open generation they were noted under (the GUI
 // bumps it on every successful open). An automatic retry (a deferred reopen, an open process showing its last row) asks
-// holds() first and never reopens such a file; the user can still select it. Lexical (sidecarStemKey), no filesystem call.
+// holds() first and never reopens such a file; the user can still select it. Lexical (sameFileOrSidecar), no filesystem call.
 struct StalledFiles
 {
     unsigned long long generation = 0;
-    std::vector<QString> keys;
+    std::vector<QString> paths;
     void note( const QString &path, unsigned long long currentGeneration )
     {
-        if( generation != currentGeneration ) keys.clear();
+        if( generation != currentGeneration ) paths.clear();
         generation = currentGeneration;
-        const QString key = sidecarStemKey( path );
-        if( std::find( keys.begin(), keys.end(), key ) == keys.end() ) keys.push_back( key );
+        if( !holds( path, currentGeneration ) ) paths.push_back( path );
     }
     bool holds( const QString &path, unsigned long long currentGeneration ) const
     {
-        return generation == currentGeneration && std::find( keys.begin(), keys.end(), sidecarStemKey( path ) ) != keys.end();
+        if( generation != currentGeneration ) return false;
+        return std::any_of( paths.begin(), paths.end(), [&path]( const QString &p ) { return sameFileOrSidecar( p, path ); } );
     }
 };
 
@@ -555,6 +634,56 @@ inline QString canonicalSidecarKey( const QString &path )
     QString canonical = info.canonicalFilePath();
     if( canonical.isEmpty() ) canonical = info.absoluteFilePath();
     return sidecarStemKey( canonical );
+}
+
+// r6 (adversary 22a419ce A10): a worker may outlive the application object (the waiter claims a publication without its
+// wake, then main unwinds). Every wake is posted through this gate, under its mutex, and only to the application that is
+// still registered: the gate closes from a Qt post routine, which ~QCoreApplication runs first, before the object goes, so
+// a worker that resumes after that posts nothing. The gate is never destroyed (a detached worker may run past exit).
+struct WakeGate
+{
+    std::mutex mutex;
+    QObject *receiver = nullptr;
+    QObject *registeredFor = nullptr;
+};
+inline WakeGate &wakeGate()
+{
+    static WakeGate *const gate = new WakeGate;
+    return *gate;
+}
+inline void closeWakeGate()
+{
+    WakeGate &gate = wakeGate();
+    std::lock_guard<std::mutex> lock( gate.mutex );
+    gate.receiver = nullptr;
+    gate.registeredFor = nullptr;
+}
+// GUI thread: opens the gate to the current application (registering its close once per application) and returns it.
+inline QObject *openWakeGate()
+{
+    QObject *const app = QCoreApplication::instance();
+    WakeGate &gate = wakeGate();
+    bool registerClose = false;
+    {
+        std::lock_guard<std::mutex> lock( gate.mutex );
+        if( app && gate.registeredFor != app )
+        {
+            gate.registeredFor = app;
+            registerClose = true;
+        }
+        gate.receiver = app;
+    }
+    if( registerClose ) qAddPostRoutine( &closeWakeGate );
+    return app;
+}
+// Any thread: runs fn on receiver's thread when the gate is still open to receiver; false (nothing posted) otherwise.
+inline bool postThroughWakeGate( QObject *receiver, const std::function<void()> &fn )
+{
+    if( !receiver ) return false;
+    WakeGate &gate = wakeGate();
+    std::lock_guard<std::mutex> lock( gate.mutex );
+    if( gate.receiver != receiver ) return false;
+    return QMetaObject::invokeMethod( receiver, fn, Qt::QueuedConnection );
 }
 
 struct Result
@@ -631,7 +760,7 @@ public:
         const SidecarKeyFn sidecarKey = m_sidecarKey;
         const MonoClock clock = m_clock;
         const std::shared_ptr<Abandoned> abandoned = m_abandoned;
-        QObject *const receiver = QCoreApplication::instance();
+        QObject *const receiver = openWakeGate();   // r6 (A10): every wake of this load goes through the gate
         // r3 (adversary 7b5bdc50 A2): the absolute deadline, fixed BEFORE the worker starts, so time the worker spends
         // before the GUI timer is armed counts against it.
         const qint64 deadlineAt = clock() + std::max( 0, deadlineMs );
@@ -716,6 +845,21 @@ public:
         }
         // state == kPublished, and only this thread moves it on
         shared->state.store( kClaimed, std::memory_order_release );
+        // r6 (adversary 22a419ce A3): the worker's last clock read before its exchange can be early while the exchange
+        // itself is late. The worker stamps the clock right AFTER the exchange; a stamp at or past the deadline proves
+        // nothing about the exchange, so the publication is not adopted. Before the stamp lands this thread's own clock
+        // read (later than the exchange) stands in for it. A late object is freed here, once (the worker no longer owns it).
+        const qint64 publishedBy = shared->stamped.load( std::memory_order_acquire ) ? shared->publishedAt : clock();
+        if( publishedBy >= deadlineAt )
+        {
+            if( !shared->busy && shared->object && m_freer ) m_freer( shared->object );
+            shared->object = nullptr;
+            shared->prefetch.reset();
+            result.outcome = Outcome::Stalled;
+            result.stallReason = StallReason::Deadline;
+            result.elapsedMs = elapsed.elapsed();
+            return result;
+        }
         if( shared->busy )
         {
             // r3 (A7): the worker found the file's canonical sidecar held by an abandoned open and never entered the loader
@@ -761,6 +905,10 @@ private:
         QString errMsg;
         std::shared_ptr<const Prefetch> prefetch;
         bool busy = false;           // r3 (A7): published without opening, the canonical sidecar was held
+        // r6 (A3): the load clock read right after the worker's Running -> Published exchange (publishedAt is written
+        // before stamped's release store and read only after its acquire load)
+        qint64 publishedAt = 0;
+        std::atomic<bool> stamped{ false };
         Freer freer;
         QPointer<QEventLoop> loop;   // GUI thread only
     };
@@ -779,7 +927,7 @@ private:
         // thread); links, junctions and short names are unified by the worker's canonical claim.
         static bool samePath( const QString &a, const QString &b )
         {
-            return sidecarStemKey( a ) == sidecarStemKey( b );
+            return sameFileOrSidecar( a, b );   // r7b: one file, or one index sidecar
         }
         bool claim( const QString &key )
         {
@@ -828,12 +976,18 @@ private:
 
     static void postWake( const std::shared_ptr<Shared> &shared, QObject *receiver )
     {
-        if( receiver )
-            QMetaObject::invokeMethod( receiver, [shared]()
-            {
-                wakeups().fetch_add( 1, std::memory_order_acq_rel );
-                if( shared->loop ) shared->loop->quit();
-            }, Qt::QueuedConnection );
+        // r6 (adversary 22a419ce A10): never through a raw pointer to an application that may be gone
+        postThroughWakeGate( receiver, [shared]()
+        {
+            wakeups().fetch_add( 1, std::memory_order_acq_rel );
+            if( shared->loop ) shared->loop->quit();
+        } );
+    }
+
+    static void stampPublished( const std::shared_ptr<Shared> &shared, const MonoClock &clock )
+    {
+        shared->publishedAt = clock();
+        shared->stamped.store( true, std::memory_order_release );
     }
 
     static void runWorker( const std::shared_ptr<Shared> &shared, const Job &job, const Opener &opener,
@@ -847,23 +1001,54 @@ private:
         const auto pastDeadline = [&clock, deadlineAt]() { return clock() >= deadlineAt; };
         // r3 (A2): this worker gives itself up (Running -> Abandoned) and wakes the waiter, which reports Stalled. False:
         // the waiter abandoned the job first, and registered the path this worker must remove when it is done.
-        const auto giveUp = [&shared, receiver]() -> bool
+        // r6 (adversary 22a419ce A12): a worker that gives itself up is registered in the abandoned set (and so counted in
+        // the cap) BEFORE its exchange, exactly like the waiter's abandon, so every abandoned worker is counted until its
+        // cleanup ends. Either way exactly one registration exists afterwards, and the worker removes it when it is done.
+        const auto giveUp = [&shared, &abandoned, &job, receiver]() -> bool
         {
+            abandoned->add( job.path );
             int expected = kRunning;
-            if( !shared->state.compare_exchange_strong( expected, kAbandoned, std::memory_order_acq_rel ) ) return false;
+            if( !shared->state.compare_exchange_strong( expected, kAbandoned, std::memory_order_acq_rel ) )
+            {
+                abandoned->remove( job.path );   // the waiter abandoned first: its own registration stands
+                return false;
+            }
             postWake( shared, receiver );
             return true;
         };
+        // r6 (adversary 22a419ce A11): a job abandoned, or past its deadline, before this worker's first step starts no
+        // pathname query at all (the canonical sidecar key below is one).
+        if( !running() )
+        {
+            abandoned->remove( job.path );
+            return;
+        }
+        if( pastDeadline() )
+        {
+            giveUp();
+            abandoned->remove( job.path );
+            return;
+        }
         // r3 (adversary 7b5bdc50 A7): claim the file's canonical sidecar (a filesystem call, on this thread) before the
         // loader. Held by an abandoned open (another spelling, a link or junction, or a second file with the same stem):
         // the loader is never entered and the waiter reports the file busy.
         const QString key = sidecarKey ? sidecarKey( job.path ) : canonicalSidecarKey( job.path );
         if( !abandoned->claim( key ) )
         {
+            // r6 (A3 sibling): a canonical query that returned past the deadline reports the deadline, not Busy
+            if( pastDeadline() )
+            {
+                giveUp();
+                abandoned->remove( job.path );
+                return;
+            }
             shared->busy = true;
             int expected = kRunning;
             if( shared->state.compare_exchange_strong( expected, kPublished, std::memory_order_acq_rel ) )
+            {
+                stampPublished( shared, clock );
                 postWake( shared, receiver );
+            }
             else abandoned->remove( job.path );
             return;
         }
@@ -879,8 +1064,9 @@ private:
         }
         if( pastDeadline() )
         {
+            giveUp();
             abandoned->unclaim( key );
-            if( !giveUp() ) abandoned->remove( job.path );
+            abandoned->remove( job.path );
             return;
         }
         mlvObject_t *obj = opener ? opener( job.path, job.openMode, &err, msg ) : nullptr;
@@ -910,6 +1096,7 @@ private:
             int expected = kRunning;
             if( shared->state.compare_exchange_strong( expected, kPublished, std::memory_order_acq_rel ) )
             {
+                stampPublished( shared, clock );   // r6 (A3): the waiter adopts only a stamp before the deadline
                 abandoned->unclaim( key );   // the loader has returned: the object is the waiter's, its sidecar written
                 postWake( shared, receiver );
                 return;
@@ -920,10 +1107,10 @@ private:
         shared->object = nullptr;
         shared->prefetch.reset();
         prefetch.reset();
-        const bool gaveUp = giveUp();
+        giveUp();
         if( obj && shared->freer ) shared->freer( obj );
         abandoned->unclaim( key );
-        if( !gaveUp ) abandoned->remove( job.path );   // after the free: a retry of this file starts only once nothing holds it
+        abandoned->remove( job.path );   // after the free: a retry of this file starts only once nothing holds it
     }
 
     Opener m_opener;

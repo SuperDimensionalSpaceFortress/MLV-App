@@ -156,6 +156,10 @@ bool clipIsValidatable( mlvObject_t *mlvObject );
 /* The clip identity a reusable stamp must match: "<file name>|<frames>|<w>x<h>" (adversary A7: a receipt carried to
  * another clip with the same header is re-measured; a Fast Open view with fewer frames is too). */
 QString clipKey( mlvObject_t *mlvObject );
+/* GUI-CLIP-LOAD-IO-OFF-THREAD-1 r6 (adversary 22a419ce A11): the same key, asking cancelled (empty = never) before every
+ * chunk query and every sampled payload read. A cancelled key is incomplete (its payload part reads "|h!"): the caller
+ * that cancelled it discards it. */
+QString clipKey( mlvObject_t *mlvObject, const std::function<bool()> &cancelled );
 /* r17 (adversary 25011b28 A11): how many clip keys were computed since the last reset (each one reads the sampled payload
  * extents of a clip on disk); tests prove the validation opt-out reads none. */
 int clipKeyCountForTesting();

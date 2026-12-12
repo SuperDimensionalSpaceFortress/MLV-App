@@ -1561,6 +1561,7 @@ TEST(ClipLoadWorker, R7_A2_SidecarKeyIsTheIndexNameTheLoaderWrites)
     int pairs = 0;
     int shared = 0;
     int pairMismatches = 0;
+    int relationMismatches = 0;
     for( size_t i = 0; i < paths.size(); ++i )
         for( size_t j = i + 1; j < paths.size(); ++j )
         {
@@ -1568,6 +1569,14 @@ TEST(ClipLoadWorker, R7_A2_SidecarKeyIsTheIndexNameTheLoaderWrites)
             const bool keySame = clipload::sidecarStemKey( paths[i] ) == clipload::sidecarStemKey( paths[j] );
             if( oracleSame ) ++shared;
             if( oracleSame != keySame ) ++pairMismatches;
+            // r7b: the stalled-file and abandoned-path relation is one file OR one index (spellings of a file still match)
+            QString fa = QDir::cleanPath( QDir::fromNativeSeparators( paths[i] ) );
+            QString fb = QDir::cleanPath( QDir::fromNativeSeparators( paths[j] ) );
+#if defined( Q_OS_WIN ) || defined( Q_OS_MACOS )
+            fa = fa.toCaseFolded();
+            fb = fb.toCaseFolded();
+#endif
+            if( clipload::sameFileOrSidecar( paths[i], paths[j] ) != ( oracleSame || fa == fb ) ) ++relationMismatches;
             ++pairs;
         }
     std::printf( "    sidecar key differential: paths=%d pairs=%d shared=%d keyMismatches=%d pairMismatches=%d\n",
@@ -1576,6 +1585,12 @@ TEST(ClipLoadWorker, R7_A2_SidecarKeyIsTheIndexNameTheLoaderWrites)
     ASSERT_TRUE( shared > 0 );
     ASSERT_EQ( 0, keyMismatches );
     ASSERT_EQ( 0, pairMismatches );
+    ASSERT_EQ( 0, relationMismatches );
+    clipload::StalledFiles stalled;
+    stalled.note( QStringLiteral( "C:/Clips/d.e/f" ), 3 );
+    ASSERT_TRUE( stalled.holds( QStringLiteral( "C:/Clips/d.e/./f" ), 3 ) );   // a spelling of the file
+    ASSERT_TRUE( stalled.holds( QStringLiteral( "C:/Clips/d.e/g" ), 3 ) );     // shares its index "C:/Clips/d.MAPP"
+    ASSERT_FALSE( stalled.holds( QStringLiteral( "C:/Clips/other" ), 3 ) );
 }
 
 namespace
@@ -1735,4 +1750,213 @@ TEST(ClipLoadWorker, R7_A12_ASelfAbandonedWorkerCountsUntilItsFreeEnds)
     latch.release();
     ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) );
     ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+}
+
+// r7b (adversary 22a419ce A6): a worker resolve that asks for no key and no frame takes no stat (the recording says ioFree),
+// and the GUI replays it without a staleness stat either. Control: a queued Auto-fix reads, so the worker stats twice
+// (before, at its first read, and after its last) and the GUI once.
+TEST(ClipLoadWorker, R7_A6_AResolveThatReadsNothingTakesNoStat)
+{
+    QByteArray path = QByteArrayLiteral( "seam:stat" );
+    {
+        Clip clip( 2174, 16200 );
+        clip.video.path = path.data();
+        clip.video.filenum = 1;
+        CountingReader worker;
+        const int statsBefore = clipload::statFingerprintCallsForTesting().load();
+        rawlevels::resetClipKeyCountForTesting();
+        const auto recording = clipload::prefetchRawLevels( ReceiptSettings(), rawlevels::importPolicy( false ), &clip.video, worker.reader() );
+        ASSERT_TRUE( recording != nullptr );
+        ASSERT_TRUE( recording->ioFree );
+        ASSERT_EQ( 0, worker.calls.load() );
+        ASSERT_EQ( 0, rawlevels::clipKeyCountForTesting() );
+        ASSERT_EQ( statsBefore, clipload::statFingerprintCallsForTesting().load() );
+        ReceiptSettings receipt;
+        GuiReads gui;
+        std::atomic<int> guiStats{ 0 };
+        clipload::resolveWithRecording( &receipt, &clip.video, rawlevels::importPolicy( false ), recording, gui.reader(), gui.key(),
+                                        clipload::kStatFingerprintWaitMs,
+                                        fakeClockSeams( [&guiStats]( const QString &, int ) { ++guiStats; return QString(); }, &startInline ) );
+        ASSERT_EQ( 0, guiStats.load() );
+        ASSERT_EQ( 0, gui.reads.load() );
+        ASSERT_EQ( 0, gui.keys.load() );
+        clip.video.path = nullptr;
+    }
+    {
+        Clip clip( 2174, 16200 );
+        clip.video.path = path.data();
+        clip.video.filenum = 1;
+        CountingReader worker;
+        const int statsBefore = clipload::statFingerprintCallsForTesting().load();
+        const auto recording = clipload::prefetchRawLevels( queuedReceipt(), rawlevels::importPolicy( true ), &clip.video, worker.reader() );
+        ASSERT_TRUE( recording != nullptr );
+        ASSERT_FALSE( recording->ioFree );
+        ASSERT_TRUE( worker.calls.load() > 0 );
+        ASSERT_EQ( statsBefore + 2, clipload::statFingerprintCallsForTesting().load() );
+        ReceiptSettings receipt = queuedReceipt();
+        GuiReads gui;
+        std::atomic<int> guiStats{ 0 };
+        const QString print = recording->fingerprint;
+        const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+            &receipt, &clip.video, rawlevels::importPolicy( true ), recording, gui.reader(), gui.key(), clipload::kStatFingerprintWaitMs,
+            fakeClockSeams( [&guiStats, print]( const QString &, int ) { ++guiStats; return print; }, &startInline ) );
+        ASSERT_EQ( 1, guiStats.load() );
+        ASSERT_TRUE( resolved.offthread == QStringLiteral( "hit" ) );
+        ASSERT_EQ( 0, gui.reads.load() );
+        clip.video.path = nullptr;
+    }
+}
+
+// r7b (adversary 22a419ce A9, TIMING-BOUND SWEEP): the live read that missed is charged to the resolver's budget. The
+// recorded clock reads 10 and 40; frame 0 replays, frame 1 misses and its live read takes d ms on a fake clock, swept
+// 0..3000 ms in 100 ms steps (31 points). Oracle: the next clock value is 40 + d (before the fix it read 40: the live clock
+// started at the next clock call, after the read). Sibling: a live key's time counts the same way (40 + 500).
+TEST(ClipLoadWorker, R7_A9_TheLiveReadThatMissedIsChargedToTheBudget)
+{
+    const size_t elems = static_cast<size_t>( kW ) * kH;
+    int points = 0;
+    int mismatches = 0;
+    for( int d = 0; d <= 3000; d += 100 )
+    {
+        auto data = std::make_shared<clipload::Prefetch>();
+        data->frameElems = elems;
+        data->frames[0] = makeFrame( 0 );
+        data->clockReads = { 10.0, 40.0 };
+        double fake = 1000.0;
+        const rawlevels::FrameReader live = [&fake, d]( uint32_t frame, uint16_t *buf ) -> bool
+        {
+            fake += d;
+            const std::vector<uint16_t> px = makeFrame( frame );
+            std::copy( px.begin(), px.end(), buf );
+            return true;
+        };
+        clipload::Replay replay( data, live, []() { return QString(); }, elems, [&fake]() { return fake; } );
+        const rawlevels::Clock clock = replay.clock();
+        const rawlevels::FrameReader read = replay.reader();
+        std::vector<uint16_t> buf( elems, 0 );
+        ASSERT_TRUE( clock() == 10.0 );
+        ASSERT_TRUE( clock() == 40.0 );
+        ASSERT_TRUE( read( 0, buf.data() ) );
+        ASSERT_TRUE( read( 1, buf.data() ) );
+        ASSERT_EQ( 1, replay.liveReads() );
+        const double next = clock();
+        if( next != 40.0 + d )
+        {
+            ++mismatches;
+            std::printf( "    d=%d next=%.1f\n", d, next );
+        }
+        ++points;
+    }
+    std::printf( "    live-read sweep: points=%d mismatches=%d\n", points, mismatches );
+    ASSERT_EQ( 31, points );
+    ASSERT_EQ( 0, mismatches );
+    {
+        auto data = std::make_shared<clipload::Prefetch>();
+        data->frameElems = elems;
+        data->clockReads = { 40.0 };
+        double fake = 1000.0;
+        clipload::Replay replay( data, rawlevels::FrameReader(), [&fake]() { fake += 500.0; return QStringLiteral( "live-key" ); },
+                                 elems, [&fake]() { return fake; } );
+        const rawlevels::Clock clock = replay.clock();
+        const rawlevels::KeyProvider key = replay.keyProvider();
+        ASSERT_TRUE( clock() == 40.0 );
+        ASSERT_TRUE( key() == QStringLiteral( "live-key" ) );
+        ASSERT_EQ( 1, replay.liveKeys() );
+        ASSERT_TRUE( clock() == 540.0 );
+    }
+}
+
+// r7b (adversary 22a419ce A10): the wake gate closes (as ~QCoreApplication's post routine closes it) while the worker is
+// inside the loader. Its publication posts nothing (no delivered wake), the waiter still adopts the object at its own
+// check, a direct post through the closed gate is refused, and the next load's open of the gate makes posting work again.
+TEST(ClipLoadWorker, R7_A10_AWakeAfterTheGateClosedIsNeverPosted)
+{
+    Clip clip( 2174, 16200 );
+    FreeLog freed;
+    clipload::ClipLoader loader(
+        [&clip]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            clipload::closeWakeGate();
+            return &clip.video;
+        },
+        [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
+    const int before = clipload::ClipLoader::deliveredWakeups();
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A10-gate" ) ), 1000 );
+    pumpUntil( []() { return false; }, 100 );   // any late post would be delivered by now
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Adopted );
+    ASSERT_TRUE( res.object == &clip.video );
+    ASSERT_EQ( before, clipload::ClipLoader::deliveredWakeups() );
+    ASSERT_EQ( 0, freed.total() );
+    QObject *const app = QCoreApplication::instance();
+    std::atomic<int> ran{ 0 };
+    ASSERT_FALSE( clipload::postThroughWakeGate( app, [&ran]() { ++ran; } ) );
+    ASSERT_TRUE( clipload::openWakeGate() == app );
+    ASSERT_TRUE( clipload::postThroughWakeGate( app, [&ran]() { ++ran; } ) );
+    ASSERT_TRUE( pumpUntil( [&]() { return ran.load() == 1; }, 5000 ) );
+}
+
+// r7b (adversary 22a419ce A11): (a) a load already past its deadline when the worker starts runs no pathname query (no
+// sidecar key, no open); (b) a split clip's stat asks cancel before every file and stops at the first yes; (c) clipKey asks
+// cancel before every sampled payload read, and a cancelled key ends "|h!" (the control key, uncancelled, does not).
+TEST(ClipLoadWorker, R7_A11_NoPathnameQueryStartsPastTheDeadlineOrOnceCancelled)
+{
+    {
+        FakeClock clock;
+        Clip clip( 2174, 16200 );
+        std::atomic<int> sidecarQueries{ 0 };
+        std::atomic<int> opens{ 0 };
+        clipload::ClipLoader loader(
+            [&clip, &opens]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; return &clip.video; },
+            []( mlvObject_t * ) {} );
+        loader.setClock( clock.fn() );
+        loader.setSidecarKey( [&sidecarQueries]( const QString &p )
+        {
+            ++sidecarQueries;
+            return clipload::sidecarStemKey( p );
+        } );
+        const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A11-late" ) ), 0 );
+        ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+        ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+        pumpUntil( []() { return false; }, 50 );
+        ASSERT_EQ( 0, sidecarQueries.load() );
+        ASSERT_EQ( 0, opens.load() );
+    }
+    {
+        std::atomic<int> asks{ 0 };
+        const QString cut = clipload::statFingerprintOf( QStringLiteral( "seam-a11-chunks.idx" ), 5, [&asks]() { return ++asks >= 2; } );
+        ASSERT_TRUE( cut.isEmpty() );
+        ASSERT_EQ( 2, asks.load() );
+        const QString whole = clipload::statFingerprintOf( QStringLiteral( "seam-a11-chunks.idx" ), 5 );
+        ASSERT_EQ( 4, static_cast<int>( whole.count( QLatin1Char( '|' ) ) ) );
+    }
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE( dir.isValid() );
+        const QString file = dir.filePath( QStringLiteral( "seam-a11-payload.bin" ) );
+        {
+            QFile f( file );
+            ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+            f.write( QByteArray( 65536, 'p' ) );
+        }
+        QByteArray pathBytes = file.toLocal8Bit();
+        Clip clip( 2174, 16200 );
+        std::vector<frame_index_t> index( 5 );
+        for( frame_index_t &e : index )
+        {
+            e.chunk_num = 0;
+            e.frame_offset = 0;
+            e.frame_size = 21504;
+        }
+        clip.video.path = pathBytes.data();
+        clip.video.filenum = 1;
+        clip.video.video_index = index.data();
+        const QString whole = rawlevels::clipKey( &clip.video );
+        std::atomic<int> asks{ 0 };
+        const QString cut = rawlevels::clipKey( &clip.video, [&asks]() { return ++asks >= 2; } );
+        clip.video.video_index = nullptr;
+        clip.video.path = nullptr;
+        ASSERT_FALSE( whole.endsWith( QStringLiteral( "|h!" ) ) );
+        ASSERT_TRUE( cut.endsWith( QStringLiteral( "|h!" ) ) );
+        ASSERT_EQ( 2, asks.load() );
+    }
 }

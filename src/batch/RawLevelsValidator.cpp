@@ -762,7 +762,7 @@ uint64_t uncompressedPackedBytes( mlvObject_t *mlvObject )
          * static_cast<uint64_t>( bpp ) / 8u;
 }
 
-QString payloadDigest( mlvObject_t *mlvObject )
+QString payloadDigest( mlvObject_t *mlvObject, const std::function<bool()> &cancelled )
 {
     if( !mlvObject->path || !mlvObject->video_index ) return QString();
     const QString base = QString::fromLocal8Bit( mlvObject->path );
@@ -770,6 +770,7 @@ QString payloadDigest( mlvObject_t *mlvObject )
     const QString unreadable = QStringLiteral( "|h!" );
     for( const uint32_t f : sampleFrames( getMlvFrames( mlvObject ) ) )
     {
+        if( cancelled && cancelled() ) return unreadable;   /* r6 (A11): no sampled read starts once cancelled */
         const frame_index_t &entry = mlvObject->video_index[f];
         QString file;
         if( entry.chunk_num == 0 ) file = base;
@@ -786,6 +787,7 @@ QString payloadDigest( mlvObject_t *mlvObject )
         qint64 left = static_cast<qint64>( extent );
         while( left > 0 )
         {
+            if( cancelled && cancelled() ) return unreadable;
             const QByteArray block = in.read( std::min<qint64>( left, 1 << 20 ) );
             if( block.isEmpty() ) return unreadable;
             hash.addData( block );
@@ -817,6 +819,11 @@ void resetClipKeyCountForTesting() { g_clipKeyCount.store( 0 ); }
 
 QString clipKey( mlvObject_t *mlvObject )
 {
+    return clipKey( mlvObject, std::function<bool()>() );
+}
+
+QString clipKey( mlvObject_t *mlvObject, const std::function<bool()> &cancelled )
+{
     if( !mlvObject ) return QString();
     ++g_clipKeyCount;
     /* r1 pass 2 A1 (a054d98f): the identity is the recording's MLVI file GUID (not the file name, which another clip or
@@ -836,6 +843,7 @@ QString clipKey( mlvObject_t *mlvObject )
         const QString base = QString::fromLocal8Bit( mlvObject->path );
         for( int i = 1; i < mlvObject->filenum && base.size() >= 2; ++i )
         {
+            if( cancelled && cancelled() ) break;   /* r6 (A11): no chunk query starts once cancelled */
             const QFileInfo chunk( base.left( base.size() - 2 ) + QStringLiteral( "%1" ).arg( i - 1, 2, 10, QLatin1Char( '0' ) ) );
             chunks += QStringLiteral( "|c%1:%2:%3" ).arg( QString::number( i ),
                                                           chunk.exists() ? QString::number( chunk.size() ) : QString(),
@@ -858,7 +866,7 @@ QString clipKey( mlvObject_t *mlvObject )
           * against (canonicalBlack: 1792 or 2048 at 14 bits) */
          + QStringLiteral( "|m%1" ).arg( QString::number( static_cast<qulonglong>( getMlvCameraModel( mlvObject ) ), 16 ) )
          + linearisationDigest( mlvObject )
-         + payloadDigest( mlvObject ); /* "|h!" stays last: stampMatches tests the key's end */
+         + payloadDigest( mlvObject, cancelled ); /* "|h!" stays last: stampMatches tests the key's end */
 }
 
 bool clipIsValidatable( mlvObject_t *mlvObject )

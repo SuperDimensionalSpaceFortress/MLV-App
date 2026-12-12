@@ -14509,6 +14509,14 @@ bool MainWindow::clipLoadStalledSinceLastOpen( const QString &fileName ) const
 //Open MLV procedure
 int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )
 {
+    // r6 (adversary 22a419ce A7): while an export runs every open is automatic (each job, the final reopen of the clip
+    // open before the export; the window is disabled). A file whose open stalled since the last successful open is not
+    // contacted again: the stall's code returns at once (already reported; never retried, clipOpenAbortRetriesLater).
+    if( m_exportInProgress && clipLoadStalledSinceLastOpen( fileName ) )
+    {
+        logInteractionEvent( QStringLiteral( "clip_load.offthread" ), QStringLiteral( "phase=auto-reopen outcome=skipped_stalled site=export" ) );
+        return kClipOpenAbortedStalled;
+    }
     //Select open mode
     int mlvOpenMode;
     if( ui->actionCreateMappFiles->isChecked() ) mlvOpenMode = MLV_OPEN_MAPP;
@@ -25170,7 +25178,7 @@ int MainWindow::showFileInEditor(int row)
         // r6 (adversary 7354a575 A1): openMlv's error dialog runs an event loop, and a FileOpen there can load
         // another clip; the sliders then describe that clip, so they are detached before the old row is reopened.
         const bool oldClipStillLoaded = loadedClipIsRow( oldActive );
-        const ShowFileOpenFailurePlan plan = showFileOpenFailurePlan(
+        ShowFileOpenFailurePlan plan = showFileOpenFailurePlan(
             openResult, row, oldActive, selectedClipsList().size(), SESSION_CLIP_COUNT,
             oldActive >= 0 && oldActive < SESSION_CLIP_COUNT && GET_RECEIPT( oldActive )->wasNeverLoaded(),
             oldClipStillLoaded, m_slidersDetachedFromReceipt );
@@ -25183,6 +25191,14 @@ int MainWindow::showFileInEditor(int row)
         if( plan.reselectOld )
         {
             m_pSelectionModel->setCurrentIndex( m_pProxyModel->mapFromSource( m_pModel->index( oldActive, 0, QModelIndex() ) ), QItemSelectionModel::ClearAndSelect );
+        }
+        // r6 (adversary 22a419ce A7): the old row's file stalled since the last successful open: not reopened automatically
+        if( plan.reopenOld && oldActive >= 0 && oldActive < SESSION_CLIP_COUNT
+         && clipLoadStalledSinceLastOpen( GET_CLIP( oldActive )->getPath() ) )
+        {
+            logInteractionEvent( QStringLiteral( "clip_load.offthread" ),
+                                 QStringLiteral( "phase=auto-reopen outcome=skipped_stalled site=reopen-old row=%1" ).arg( oldActive ) );
+            plan.reopenOld = false;
         }
         if( plan.reopenOld ) showFileInEditor( oldActive );
         return 1;
