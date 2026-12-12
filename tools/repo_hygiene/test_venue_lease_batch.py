@@ -12085,7 +12085,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "2099-12-12T18:00:00Z")
         i = args.index("-File")
         call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
-        # (a profile-wide default for a parameter this script does not have is no caller argument: GUARD for the CALLER_PARAMETER_DEFAULT refusal below)
+        # (a profile-wide default for a parameter this script does not have reaches none of the cmdlets it calls either)
         script = "$PSDefaultParameterValues['Resolve-Path:OutVariable'] = 'deadlineGiven'\n$PSDefaultParameterValues['*:Encoding'] = 'utf8'\n" + call + "\nexit $LASTEXITCODE\n"
         r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
         self.assertNotIn("ArrayList", r.stdout + r.stderr)
@@ -12094,65 +12094,78 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         src = RUNNER.read_text(encoding="utf-8")
         self.assertLess(src.index("\n$PSDefaultParameterValues = @{}\n"), src.index("\n$deadlineGiven = $null\n"), "the reset comes before any cmdlet the setup calls")
 
-    def test_deadline_utc_from_a_caller_default_for_this_scripts_own_parameter_is_refused(self) -> None:
-        # r2 (adversary-894a1026.json A1): a caller default naming one of THIS script's parameters is bound before the body runs, so the reset cannot undo it; a profile-wide
-        # '*:DeadlineUtc' silently became the batch deadline, reported as explicit. It is refused (exit 2) before -RunDir exists.
-        for key in ("Invoke-VenueLeaseBatch.ps1:DeadlineUtc", "*:DeadlineUtc", "Invoke-Venue*:ClaimTtlSec"):
-            with self.subTest(key=key):
-                shutil.rmtree(self.run_dir, ignore_errors=True)
-                value = "86400" if key.endswith("ClaimTtlSec") else "2099-12-12T18:00:00Z"
-                args, e = self.batch_cmd(self.specs[:1], OMIT_DEFAULTS="-DeadlineUtc")
-                i = args.index("-File")
-                call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
-                script = f"$PSDefaultParameterValues['{key}'] = '{value}'\n" + call + "\nexit $LASTEXITCODE\n"
-                r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
-                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-                self.assertIn(f"BATCH_USAGE CALLER_PARAMETER_DEFAULT a caller $PSDefaultParameterValues entry '{key}' supplies -", r.stderr)
-                self.assertFalse(self.run_dir.exists(), "refused before -RunDir exists")
+    def test_deadline_utc_caller_default_for_this_scripts_own_parameter_is_a_caller_argument_not_detected_in_the_body(self) -> None:
+        # r3 (adversary-65e4787d.json A1/A2, DISTINGUISH of adversary-894a1026.json A1): a caller $PSDefaultParameterValues entry for one of THIS script's own parameters is
+        # a caller argument, bound by PowerShell before any script line runs (true on base aec316cb for every parameter). The r2 in-body detector was defeated by wildcard
+        # parameter names ('*:Deadline*'), invocation aliases ('vlb:DeadlineUtc') and a scriptblock default that set 'Disabled' before the check ran, so it is gone; only the
+        # script-scope reset stays (it stops caller defaults reaching the cmdlets this script calls, adversary-86d0baab.json A3).
+        src = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("CALLER_PARAMETER_DEFAULT", src, "no in-body detector of caller defaults for this script's own parameters")
+        self.assertNotIn("$dlCallerDefaults", src)
+        self.assertEqual(src.count("\n$PSDefaultParameterValues = @{}\n"), 1, "the script-scope reset stays")
+        self.assertLess(src.index("\n$PSDefaultParameterValues = @{}\n"), src.index("\nImport-Module "), "the reset comes before the first cmdlet the script calls")
 
     def test_deadline_utc_clock_anchor_sweep(self) -> None:
-        # r2 (adversary-86d0baab.json A2 + adversary-894a1026.json A3) TIMING SWEEP of the runner's own Get-DvClockAnchor, on fake clocks (no sleep): each try reads mono,
-        # wall, mono; a try whose bracket is wider than TightTicks is taken again, at most Tries times. Swept: the number of stalled tries before a tight one (0 .. Tries+2),
-        # the stall width (TightTicks+1, 10x, 2 s) and the tight width (0, 1, TightTicks-1, TightTicks), for Tries in {1, 2, 20}. Oracle: the anchor is the FIRST tight
-        # try's end (or the last try's, when none in Tries is tight); its width is that try's; the elapsed time counted from it never exceeds the true time since the wall read.
+        # r2 (adversary-86d0baab.json A2 + adversary-894a1026.json A3) + r3 (adversary-65e4787d.json A3/A4) TIMING SWEEP of the runner's own Get-DvClockAnchor, on fake
+        # clocks (no sleep): each try reads mono, wall, mono; a try whose bracket is wider than TightTicks is taken again, at most Tries times. Swept: the number of stalled
+        # tries before a tight one (0 .. Tries+2), the stall width (TightTicks+1, 10x, 2 s, 12 s), the tight width (0, 1, TightTicks-1, TightTicks), Tries in {1, 2, 20},
+        # and the wall readings across the tries (rising; the first try 60 s ahead and then stepped back; the anchor try stepped back 120 s). Exact integer-tick oracle:
+        # the anchor is the FIRST tight try (or the last one in Tries when none is); its wall and width are that try's; maxWall is the greatest wall read of ALL tries taken
+        # (A4: an earlier read already past the deadline is never discarded); the elapsed time is counted from that try's bracket END when it is tight (late by at most
+        # TightTicks, never early) and from its bracket START when no try was tight (A3: never late, whatever the stall; it may refuse early in that pathological case).
         src = RUNNER.read_text(encoding="utf-8")
         start = src.index("function Get-DvClockAnchor(")
         fn = src[start:src.index("\n}\n", start) + 3]
         tight = 10_000
+        base = 638_700_000_000_000_000
         cases, want = [], []
         for tries in (1, 2, 20):
             for stalled in range(0, tries + 3):
-                for stall_w in (tight + 1, 10 * tight, 20_000_000):
+                for stall_w in (tight + 1, 10 * tight, 20_000_000, 120_000_000):
                     for tight_w in (0, 1, tight - 1, tight):
-                        seq, t, widths = [], 1_000_000, []
-                        for k in range(stalled + 1):
-                            w = stall_w if k < stalled else tight_w
-                            seq += [t, t + w]; widths.append(w); t += w + 7
-                        n = min(stalled + 1, tries)
-                        cases.append([tries, seq])
-                        want.append((seq[2 * n - 1], widths[n - 1], n, seq[2 * n - 2]))
+                        for walls_kind in ("rising", "ahead-then-back", "back-at-anchor"):
+                            seq, t, widths = [], 1_000_000, []
+                            for k in range(stalled + 1):
+                                w = stall_w if k < stalled else tight_w
+                                seq += [t, t + w]; widths.append(w); t += w + 7
+                            n = min(stalled + 1, tries)
+                            walls = [base + 1000 * k for k in range(stalled + 1)]
+                            if walls_kind == "ahead-then-back":
+                                walls[0] = base + 600_000_000
+                            elif walls_kind == "back-at-anchor":
+                                walls[n - 1] = base - 1_200_000_000
+                            is_tight = widths[n - 1] <= tight
+                            mono = seq[2 * n - 1] if is_tight else seq[2 * n - 2]
+                            cases.append([tries, seq, walls])
+                            want.append(([mono, widths[n - 1], n, walls[n - 1], max(walls[:n]), int(is_tight)], seq[2 * n - 2], seq[2 * n - 1]))
         grid = self.case / "anchor-grid.json"
         grid.write_text(json.dumps(cases), encoding="utf-8")
         script = (fn + f"$rows = Get-Content -Raw -LiteralPath '{psq(grid)}' | ConvertFrom-Json -NoEnumerate\n"
                   "$out = foreach ($r in $rows) { $script:q = [Collections.Generic.Queue[long]]::new(); foreach ($v in $r[1]) { $script:q.Enqueue([long]$v) }\n"
-                  f"  $a = Get-DvClockAnchor {{ $script:q.Dequeue() }} {{ [DateTime]::new(638700000000000000L, [DateTimeKind]::Utc) }} ([int]$r[0]) {tight}\n"
-                  "  '{0} {1} {2}' -f $a.monoTicks, $a.widthTicks, $a.tries }\n"
+                  "  $script:w = [Collections.Generic.Queue[long]]::new(); foreach ($v in $r[2]) { $script:w.Enqueue([long]$v) }\n"
+                  f"  $a = Get-DvClockAnchor {{ $script:q.Dequeue() }} {{ [DateTime]::new($script:w.Dequeue(), [DateTimeKind]::Utc) }} ([int]$r[0]) {tight}\n"
+                  "  '{0} {1} {2} {3} {4} {5}' -f $a.monoTicks, $a.widthTicks, $a.tries, $a.wall.Ticks, $a.maxWall.Ticks, [int][bool]$a.tight }\n"
                   "[Console]::Out.Write(($out -join \"`n\"))\n")
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
         self.assertEqual(out.returncode, 0, out.stderr[-2000:])
         got = out.stdout.strip().splitlines()
         self.assertEqual(len(got), len(cases), out.stderr[-2000:])
-        self.assertGreater(len(cases), 300)
+        self.assertGreater(len(cases), 1000)
         bad = []
-        for (tries, seq), (end, width, n, begin), line in zip(cases, want, got):
-            g = [int(x) for x in line.split()]
-            if g != [end, width, n]:
-                bad.append({"tries": tries, "seq": seq[:6], "want": [end, width, n], "got": g})
-            # the wall read lies inside [begin, end]; elapsed = now - end <= now - (any instant in it): never an early refusal
-            if g[0] < begin or g[0] > end:
-                bad.append({"never_early": False, "got": g})
-            if any(seq[2 * k + 1] - seq[2 * k] <= tight for k in range(min(len(seq) // 2, tries))) and g[1] > tight:
-                bad.append({"bound": "a tight try existed within Tries but the anchor is wider than TightTicks", "got": g})
+        for (tries, seq, walls), (exp, begin, end), line in zip(cases, want, got):
+            try:
+                g = [int(x) for x in line.split()]
+            except ValueError:
+                bad.append({"tries": tries, "unparsable": line[:200]})
+                continue
+            if g != exp:
+                bad.append({"tries": tries, "seq": seq[:6], "walls": walls[:3], "want": exp, "got": g})
+                continue
+            # the wall read lies inside [begin, end]: counted from begin, elapsed >= the true time since it (never late); counted from end, late by at most the width
+            if not begin <= g[0] <= end or (g[0] == end and end - begin > tight):
+                bad.append({"bound": "late by more than TightTicks", "got": g})
+            if g[4] < max(walls[:g[2]]):
+                bad.append({"bound": "a wall read of an earlier try was discarded", "got": g})
         self.assertEqual(bad, [], f"{len(bad)} wrong of {len(cases)}: {bad[:5]}")
 
     def test_deadline_utc_that_passes_while_batch_jobs_is_made_is_refused_at_the_run_start_and_no_directory_is_ever_removed(self) -> None:
@@ -12196,9 +12209,10 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         # Test-Path or deletes.
         src = RUNNER.read_text(encoding="utf-8")
         setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
-        # (r2, adversary-894a1026.json A3: the wall read is now bracketed by two monotonic reads and the elapsed time counted from the bracket's end; see the anchor sweep)
+        # (r2, adversary-894a1026.json A3: the wall read is now bracketed by two monotonic reads; see the anchor sweep. r3, adversary-65e4787d.json A4: the pre-write check
+        # and every re-check read the greatest wall instant of all the anchor's tries, so a read already past the deadline is never discarded.)
         chk_sw = ("\n$dlClock = [Diagnostics.Stopwatch]::StartNew()\n$dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000\n"
-                  "$dlCheckedUtc = $dlAnchor.wall\n")
+                  "$dlCheckedUtc = $dlAnchor.maxWall\n")
         self.assertEqual(setup.count(chk_sw), 1, "the pre-write wall read is the bracketed anchor")
         self.assertIn("function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }", setup)
         self.assertEqual(setup.count("$dlClock = "), 1)
