@@ -312,6 +312,58 @@ TEST(GpuDeviceLossBreaker, TheFaultTimeIsKeptOnlyWithinTheWindowBeforeTheClock)
     ASSERT_EQ(12 * 12 + 12 * 8 + 20000, checked);
 }
 
+// r2 (adversary d6aac082:A1): the handler's form drops every stored entry later than nowMs whatever the loss's own time. After a
+// clock step back the loss (checked against an earlier reading) is later than nowMs; it keeps its time and lifts no bound.
+// RED on d6aac082: no core::recordHandledLoss (no compile); the pipeline rows show the handler's behaviour.
+TEST(GpuDeviceLossBreaker, TheHandlersFormDropsEveryStoredLossLaterThanItsClock)
+{
+    std::vector<core::Loss> recent = {{kT0 + 4000, "k"}};
+    core::RecordResult r = core::recordHandledLoss(recent, {kT0 + 4500, "k"}, kT0 + 2000);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0 + 4500, recent[0].utcMs);
+
+    recent = {{kT0 + 2000, "k"}};   // at the clock: counts
+    ASSERT_TRUE(core::recordHandledLoss(recent, {kT0 + 4500, "k"}, kT0 + 2000).setSafeStart);
+
+    // Differential against an exact oracle: up to six stored entries (under the kMaxRecent cap) around a loss and a clock drawn
+    // across the window's edges. An entry counts when it is on the loss's profile, not later than the clock, and within
+    // kWindowMs of the loss on either side (128-bit differences); the result is the 2-argument count with nothing later kept.
+    unsigned long long x = 0xD1B54A32D192ED03ULL;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    const long long offsets[] = {-core::kWindowMs - 1, -core::kWindowMs, -1, 0, 1, core::kWindowMs, core::kWindowMs + 1, -4000,
+                                 2500, 300000};
+    int checked = 0;
+    for (int i = 0; i < 20000; ++i)
+    {
+        const long long lossMs = kT0 + static_cast<long long>(next() % 5000);
+        const long long nowMs = lossMs + offsets[next() % 10];
+        std::vector<core::Loss> stored;
+        const int n = static_cast<int>(next() % 7);
+        for (int j = 0; j < n; ++j)
+            stored.push_back({lossMs + offsets[next() % 10] + static_cast<long long>(next() % 3) - 1, (next() & 1) ? "k" : "p"});
+        int want = 1;
+        for (const core::Loss & e : stored)
+        {
+            const Wide d = static_cast<Wide>(e.utcMs) - static_cast<Wide>(lossMs);
+            if (e.key == "k" && e.utcMs <= nowMs && d >= -core::kWindowMs && d <= core::kWindowMs) ++want;
+        }
+        std::vector<core::Loss> recent = stored;
+        const core::RecordResult got = core::recordHandledLoss(recent, {lossMs, "k"}, nowMs);
+        ASSERT_EQ(want, got.sameProfileInWindow);
+        ASSERT_EQ(want >= core::kThreshold, got.setSafeStart);
+        for (const core::Loss & e : recent) ASSERT_TRUE(e.utcMs <= nowMs || (e.utcMs == lossMs && e.key == "k"));
+        ++checked;
+    }
+    ASSERT_EQ(20000, checked);
+}
+
 TEST(GpuDeviceLossBreaker, SerializeParseRoundTrip)
 {
     const core::Loss in{kT0, "NVIDIA|PCIe;610.74;1920x804x14c"};

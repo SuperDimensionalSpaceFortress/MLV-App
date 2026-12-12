@@ -204,6 +204,19 @@ inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, lo
     return r;
 }
 
+/* The session-loss handler's form (PLAYBACK-BACKEND-R5-A1-CARRY-1 r2, adversary d6aac082:A1): every stored entry later than
+ * nowMs, the clock reading taken after the store, is dropped whatever the loss's own time, then recordLoss. The loss's time was
+ * checked against an earlier reading, so after a clock step back it can be later than nowMs; it must not lift the bound to
+ * itself and keep a stored entry ahead of the clock. The loss keeps its time (as the base stamped it). */
+inline RecordResult recordHandledLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
+{
+    std::vector<Loss> notLater;
+    for (const Loss & e : recent)
+        if (e.utcMs <= nowMs) notLater.push_back(e);
+    recent.swap(notLater);
+    return recordLoss(recent, loss, nowMs);
+}
+
 /* The present is the loss's own time: drops entries older than kWindowMs before `loss` or later than it. */
 inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss)
 {

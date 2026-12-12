@@ -157,6 +157,9 @@ bool clearSafeStartIfIdentityChanged(QSettings & settings)
 /* GUI thread, queued by onFault once per session. */
 void handleSessionLoss()
 {
+    // PLAYBACK-BACKEND-R5-A1-CARRY-1 r2 (adversary d6aac082:A2): the first clock reading is the handler's first act, ahead of
+    // the GL identity read and the profile key, so no work of the handler's own can push the fault out of its window.
+    const long long beforeStore = currentUtcMs();
     const std::string codeName = core::cudaNameForCode(g_sessionLossCode.load());
     // Blank for a startup-probe loss (no GL surface yet): stored as it is, read back as UNKNOWN (core::checkIdentity).
     // r20 (adversary a3ad0e1d:A8): a loss that came before the application existed is recorded as it was then (no GL surface,
@@ -169,20 +172,18 @@ void handleSessionLoss()
                                 clip.bitsPerPixel, clip.compressed);
 
     // PLAYBACK-BACKEND-R5-A1-CARRY-1 r2: two clock readings, each with one job. The fault time is checked against the reading
-    // taken before the store (adversary 99c885e3:A1: a slow store read must not push the fault out of its window), and only
-    // the reading taken after the store bounds the stored losses (adversary 37b4ee7a:A1: a loss another instance stored while
-    // this ran is not later than it; 4ba63ef8:A1: never the later of the two, so after a clock step back a stored loss later
-    // than the clock still drops).
-    const long long beforeStore = currentUtcMs();
+    // taken first (adversary 99c885e3:A1: a slow store read must not push the fault out of its window), and only the reading
+    // taken after the store bounds the stored losses (adversary 37b4ee7a:A1: a loss another instance stored while this ran is
+    // not later than it; 4ba63ef8:A1 and d6aac082:A1: never the later of the two, nor the loss's own time, so after a clock
+    // step back a stored loss later than the clock still drops).
     loss.utcMs = core::lossTimeFor(g_sessionLossUtcMs.load(), beforeStore);
     if (g_beforeRecentReadForTesting) g_beforeRecentReadForTesting();
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     std::vector<core::Loss> recent = readRecent(*settings);
     const long long afterStore = currentUtcMs();
-    // A stored entry later than the present, the later of afterStore and the loss's time (a clock step back, a restored store),
-    // is dropped. The bound is not the fault time: a startup loss is handled up to kWindowMs after it, and a loss stored in
-    // between still counts.
-    const core::RecordResult result = core::recordLoss(recent, loss, afterStore);
+    // A stored entry later than afterStore (a clock step back, a restored store) is dropped. The bound is not the fault time:
+    // a startup loss is handled up to kWindowMs after it, and a loss stored in between still counts.
+    const core::RecordResult result = core::recordHandledLoss(recent, loss, afterStore);
     writeRecent(*settings, recent);
     GpuFieldTelemetry::noteRecovery("device_loss", "cuda_suppressed_session");
 
