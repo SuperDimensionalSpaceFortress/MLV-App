@@ -115,7 +115,16 @@ STATE_FULL_BINDING_RE = re.compile(
     r"|\b(?:Set|New)-Variable\b[^\n]*\bstateFull\b"
     r"|-(?:Out|Pipeline|Error|Warning|Information)Variable\s*:?\s*['\"]?stateFull\b"
     r"|\[ref\]\s*\$stateFull\b"
-    r"|\bparam\s*\([^)]*\$stateFull\b",
+    r"|\bparam\s*\([^)]*\$stateFull\b"
+    # sol r8 hardening (r11): a variable cmdlet or its alias can bind any name (computed, splatted), so the watcher
+    # may use none of them; a common -*Variable parameter (any abbreviation or alias) must name a literal other
+    # than stateFull; the braced, variable: provider and PSVariable API spellings are bindings too.
+    r"|(?<![\w$-])(?:Set-Variable|New-Variable|Clear-Variable|Remove-Variable|sv|nv|set|clv|rv)(?![\w-])"
+    r"|-(?:ov|pv|ev|wv|iv|(?:Out|Pipeline|Error|Warning|Information)V\w*)\b"
+    r"(?!\s*:?\s*(['\"]?)\+?(?!stateFull\b)[A-Za-z_]\w*\1(?=[\s;)}|]|$))"
+    r"|\$\{(?:\w+:)?stateFull\}"
+    r"|\bvariable:\\?stateFull\b"
+    r"|\bPSVariable\b",
     re.IGNORECASE,
 )
 
@@ -362,6 +371,19 @@ class NoHardLinkCreationTests(unittest.TestCase):
             "script_scope": text + "\n$script:stateFull = $diagnosticFile\n",
             "third_assignment": text + "\n$stateFull = Get-PlainFullPath $StateFile\n",
             "out_variable": text + "\nGet-Item $diagnosticFile -OutVariable stateFull\n",
+            # sol r8 hardening (r11): the alias, computed-name, abbreviated-parameter and provider spellings of the same rebinding
+            "sv_alias": text + "\nsv -Name stateFull -Value $diagnosticFile\n",
+            "nv_alias": text + "\nnv stateFull $diagnosticFile -Force\n",
+            "set_alias": text + "\nset stateFull $diagnosticFile\n",
+            "set_variable_computed": text + "\nSet-Variable -Name ('state'+'Full') -Value $diagnosticFile\n",
+            "out_variable_computed": text + "\nGet-Item $diagnosticFile -OutVariable ('state'+'Full')\n",
+            "ov_alias": text + "\nGet-Item $diagnosticFile -ov stateFull\n",
+            "out_variable_abbreviated": text + "\nGet-Item $diagnosticFile -OutVar stateFull\n",
+            "out_variable_colon_quoted": text + "\nGet-Item $diagnosticFile -OutVariable:'stateFull'\n",
+            "braced_name": text + "\n${stateFull} = $diagnosticFile\n",
+            "variable_drive": text + "\nSet-Content -Path variable:stateFull -Value $diagnosticFile\n",
+            "psvariable_api": text + "\n$ExecutionContext.SessionState.PSVariable.Set('stateFull', $diagnosticFile)\n",
+            "remove_variable": text + "\nRemove-Variable stateFull\n",
             "creation": text + "\nNew-Item -ItemType HardLink -Path $a -Value $b\n",
             "read_of_other": text.replace("(Get-Item -LiteralPath $stateFull -Force).LinkType",
                                           "(Get-Item -LiteralPath $diagnosticFile -Force).LinkType", 1),
@@ -370,6 +392,11 @@ class NoHardLinkCreationTests(unittest.TestCase):
             with self.subTest(variant=name):
                 self.assertNotEqual(variant, text)
                 self.assertTrue(watcher_link_type_pin_violations(variant), f"the watcher pin accepted: {name}")
+        # control: a common variable parameter bound to another literal name is not a rebinding of $stateFull
+        for name, extra in {"out_variable_other": "\nGet-Item $diagnosticFile -OutVariable other\n",
+                            "error_variable_append": "\nGet-Item $diagnosticFile -ErrorVariable +errs\n"}.items():
+            with self.subTest(control=name):
+                self.assertEqual(watcher_link_type_pin_violations(text + extra), [], name)
 
     def test_the_watcher_link_type_pin_refuses_a_creation(self) -> None:
         read = "try { return [bool]((Get-Item -LiteralPath $stateFull -Force).LinkType -eq 'HardLink') } catch { return $true }"

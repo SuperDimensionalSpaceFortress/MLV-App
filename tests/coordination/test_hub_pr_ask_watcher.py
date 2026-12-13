@@ -1496,14 +1496,15 @@ $ErrorActionPreference = 'Stop'
 $tok = $null; $perr = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Watcher, [ref]$tok, [ref]$perr)
 $offThread = $null -ne $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Start-OffThread' }, $true)
-$names = if ($offThread) { 'Request-GhKill', 'Step-GhProcess', 'Invoke-Reqs', 'Start-GhProcess', 'Stop-GhOrphans', 'Invoke-GhKillWork' } else { 'Stop-GhTree', 'Request-GhKill', 'Step-GhProcess', 'Invoke-Reqs' }
+$names = if ($offThread) { 'Request-GhKill', 'Step-GhProcess', 'Invoke-Reqs', 'Start-GhProcess', 'Stop-GhOrphans', 'Wait-GhOrphans', 'Invoke-GhKillWork' } else { 'Stop-GhTree', 'Request-GhKill', 'Step-GhProcess', 'Invoke-Reqs' }
 foreach ($name in $names) {
     $fn = $ast.Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name }, $true)
     if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
-$script:clock = 0.0; $script:ExitDelay = 0.0; $script:StartDelay = 0.0; $script:KillDelay = 0.0; $script:TreeKillThrows = $false
+$script:clock = 0.0; $script:ExitDelay = 0.0; $script:StartDelay = 0.0; $script:KillDelay = 0.0; $script:TreeKillThrows = $false; $script:KillDispatchThrows = $false
 $script:handles = [Collections.Generic.List[object]]::new(); $script:procs = [Collections.Generic.List[object]]::new(); $script:pid_n = 2000000000
 $script:orphans = [Collections.Generic.List[object]]::new()
+$script:killRetries = [Collections.Generic.List[object]]::new()
 $GhExe = 'fake-gh'; $FixtureDir = ''; $script:calls = 0; $script:notmod = 0
 function Start-Sleep { param([int]$Milliseconds = 0, [int]$Seconds = 0) $script:clock += ($Milliseconds / 1000.0) + $Seconds }
 function Stop-Process { param($Id, [switch]$Force, $ErrorAction)
@@ -1531,6 +1532,7 @@ if ($offThread) {
     function New-CallClock { return New-FakeClock }
     function Invoke-GhStartWork([string]$Exe, [string[]]$GhArgs) { $script:clock += $script:StartDelay; return [pscustomobject]@{ p = (New-FakeProc); out = $never; err = $never; fail = '' } }
     function Start-OffThread([string]$Function, [object[]]$ArgList) {
+        if ($Function -eq 'Invoke-GhKillWork' -and $script:KillDispatchThrows) { throw 'kill dispatch refused' }
         $t0 = $script:clock
         $r = & $Function @ArgList
         $cost = $script:clock - $t0
@@ -1574,7 +1576,29 @@ function Measure-Point([double]$Timeout, [int]$N, [int]$Conc, [double]$Delay, [b
     $points.Add([pscustomobject]@{ timeout = $Timeout; n = $N; conc = $Conc; delay = $Delay; throws = $Throws; start = $StartDelay; kill = $KillDelay; answered = $answers.Count
             max = ($durs | Measure-Object -Maximum).Maximum; min = ($durs | Measure-Object -Minimum).Minimum; errs = $errs; unkilled = $unkilled; procs = $script:procs.Count })
 }
-if ($Mode -eq 'b7') {
+# Sol r8 (B6): the kill dispatch itself may throw, a root kill may be slow, and a start may return after the last poll. Pending = orphans still waiting for their start when Invoke-Reqs returns.
+function Measure-R9([double]$Timeout, [int]$N, [double]$StartDelay, [double]$KillDelay, [bool]$Throws) {
+    Set-Variable -Name GhTimeoutSec -Value $Timeout -Scope Script
+    Set-Variable -Name Concurrency -Value 8 -Scope Script
+    $script:clock = 0.0; $script:ExitDelay = 0.0; $script:StartDelay = $StartDelay; $script:KillDelay = $KillDelay; $script:TreeKillThrows = $false; $script:KillDispatchThrows = $Throws
+    $script:handles.Clear(); $script:procs.Clear(); $script:orphans.Clear()
+    $reqs = @(1..$N | ForEach-Object { @{ key = "k$_"; page = 1; endpoint = 'e'; etag = ''; args = @('api', "ep$_") } })
+    $answers = Invoke-Reqs $reqs
+    $pending = $script:orphans.Count
+    $durs = @($script:handles | ForEach-Object { $_.finishedAt - $_.sw.started })
+    $errs = @($answers.Values | ForEach-Object { [string]$_.err })
+    $script:KillDispatchThrows = $false
+    $script:clock += 60
+    Stop-GhOrphans
+    $script:clock += 60
+    $unkilled = @($script:procs | Where-Object { $null -eq $_.killedAt }).Count
+    $points.Add([pscustomobject]@{ timeout = $Timeout; n = $N; start = $StartDelay; kill = $KillDelay; throws = $Throws; answered = $answers.Count
+            max = ($durs | Measure-Object -Maximum).Maximum; min = ($durs | Measure-Object -Minimum).Minimum; errs = $errs; pending = $pending; unkilled = $unkilled })
+}
+if ($Mode -eq 'r9') {
+    foreach ($t in 1, 2) { foreach ($s in 0.0, 0.5, 1.5, 1.9, 5.0) { foreach ($k in 0.0, 2.0) { foreach ($th in $false, $true) { foreach ($n in 2, 8) {
+                    Measure-R9 $t $n ($s * $t) $k $th } } } } }
+} elseif ($Mode -eq 'b7') {
     foreach ($t in 1, 2) { foreach ($d in 0.0, 0.05, 0.5, 3.0) { foreach ($c in 1, 8, 64) { foreach ($n in 1, 2, 8, 32, 64) {
                     if ($c -eq 1 -and $n -gt 8) { continue }
                     Measure-Point $t $n $c $d $false } } } }
@@ -2361,6 +2385,226 @@ class TestAdversaryR7(WatchCase):
         code, out, err = self.watch()
         self.assertEqual(code, 20, out + err)
         self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-file-hard-linked')
+
+
+class TestAdversaryR9(WatchCase):
+    """Sol r8 verdict on 7966d1ef (B2-B7; B1, the worker wake and the pre-push call, is the hub cutover the README names and stays OPEN). One class per finding:
+    B2 lost history is never silence; B3 a reply's text at posting is unknown after an unseen edit; B4 only a canonical local reference names a comment; B5 a quote that holds no
+    paragraph ends at its last line, and the census wording of an ask is an ask; B6 a failed cleanup never blocks the polling thread and a late start is still reaped; B7 a
+    retired wake mark is forgotten, a state file with two names is never a log, and the host is part of the binding."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    two_asks = TestReplyTargeting.two_asks
+    both_modes = TestReplyTargeting.both_modes
+    GH = 'https://github.com/' + REPO
+
+    def warm_state(self):
+        return json.loads(self.state.read_text(encoding='utf-8'))
+
+    def write_state(self, st):
+        self.state.write_text(json.dumps(st), encoding='utf-8')
+
+    # B2: a PR entry that cannot be read back is lost history, whatever shape it has
+    def test_r9_b2_a_pr_entry_that_is_not_a_table_is_unknown_not_clean(self):
+        pr = 800
+        self.two_asks(pr)
+        self.watch()
+        st = self.warm_state()
+        st['prs'][str(pr)] = 'unreadable'
+        self.write_state(st)
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=history-unreadable')
+
+    def test_r9_b2_an_entry_marked_lost_never_answers_a_304(self):
+        pr = 801
+        self.two_asks(pr)
+        self.watch()
+        st = self.warm_state()
+        st['prs'][str(pr)]['issues']['lost'] = True
+        self.write_state(st)
+        self.issues(pr, None, status='304 Not Modified', etag='"e1"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=(?:history-unreadable|not-modified-without-cache) endpoint=issues')
+
+    # B3: a reply that changed text inside one stamp second has an unknown text at posting
+    def test_r9_b3_a_same_second_edit_of_a_reply_never_closes_the_ask(self):
+        pr = 802
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: comment 7777777', created=T2)], etag='"e1"')
+        self.watch()
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)], etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+
+    def test_r9_b3_an_unchanged_bare_reply_still_closes_the_sole_ask_across_passes(self):
+        pr = 803
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        rows = [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T2)]
+        self.issues(pr, rows, etag='"e1"')
+        self.watch()
+        self.issues(pr, rows, etag='"e2"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [], out + err)
+
+    def test_r9_b3_an_edit_of_a_quote_reply_never_moves_the_carrier_cutoff_past_a_rival_edit(self):
+        pr = 804
+        shared = 'Blocker gamma: the shared quoted line is long enough to be hashed.'
+        tail = '\n\nACK required: reply with `ACK: <plan or ETA>` or DISTINGUISH.'
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        rows = [comment(ID_A, OWNER, f'Dot ADVISORY first.\n\n{shared}{tail}', created=T0),
+                comment(ID_B, OWNER, f'Dot ADVISORY second.{tail}', created=T1, updated=T3),   # edited at T3: it held the shared line when the reply was posted at T2
+                comment(5000003, OWNER, f'> {shared}\n\nACK: noted', created=T2, updated=T4)]
+        self.issues(pr, rows)
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A), str(ID_B)], out + err)
+
+    # B4: only a canonical local reference names a comment
+    def test_r9_b4_a_reference_that_is_not_a_canonical_local_address_names_nothing(self):
+        refs = [f'{self.GH}/pull/{{pr}}?hint=issuecomment-5000001',
+                'https://example.com/(notes)#issuecomment-5000001',
+                '(notes)#issuecomment-5000001',
+                f'{self.GH}/pull/%39%39%39#issuecomment-5000001',
+                f'{self.GH}/pull/{{pr}}/(x)#issuecomment-5000001']
+        for k, ref in enumerate(refs):
+            with self.subTest(ref=ref):
+                pr = 810 + k
+                self.two_asks(pr, comment(5000003, OWNER, 'ACK: notes ' + ref.format(pr=pr), created=T2))
+                self.both_modes(pr, [ID_A, ID_B])
+
+    def test_r9_b4_a_canonical_local_reference_still_names_its_ask(self):
+        refs = [f'{self.GH}/pull/{{pr}}?notification_referrer_id=NT_1#issuecomment-5000001',
+                f'[alpha]({self.GH}/pull/{{pr}}#issuecomment-5000001)',
+                f'<{self.GH}/pull/{{pr}}#issuecomment-5000001>',
+                f'(see {self.GH}/pull/{{pr}}#issuecomment-5000001)']
+        for k, ref in enumerate(refs):
+            with self.subTest(ref=ref):
+                pr = 820 + k
+                self.two_asks(pr, comment(5000003, OWNER, 'ACK: alpha ' + ref.format(pr=pr), created=T2))
+                self.both_modes(pr, [ID_B])
+
+    # B5: a quote that ends in no paragraph has nothing to continue; an authored ACK after it is an answer
+    def test_r9_b5_a_quote_that_holds_no_paragraph_does_not_swallow_the_next_line(self):
+        bodies = ['>\nACK: comment 5000001', '> # Heading\nACK: comment 5000001', '> ---\nACK: comment 5000001',
+                  '> ```\n> code\n> ```\nACK: comment 5000001']
+        for k, body in enumerate(bodies):
+            with self.subTest(body=body):
+                pr = 830 + k
+                self.two_asks(pr, comment(5000003, OWNER, body, created=T2))
+                self.both_modes(pr, [ID_B])
+
+    def test_r9_b5_a_true_lazy_continuation_is_still_quoted(self):
+        pr = 835
+        self.two_asks(pr, comment(5000003, OWNER, f'> hi there\nACK: comment {ID_A}', created=T2))
+        self.both_modes(pr, [ID_A, ID_B])
+
+    def test_r9_b5_a_cos_ask_heading_is_an_ask_and_a_publication_is_not(self):
+        pr = 836
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        self.issues(pr, [comment(ID_A, OWNER, '## CoS ask\n\nPlease reconsider the retry bound.', created=T0),
+                         comment(ID_B, OWNER, '## Adversary verdict, pass 3, head `c1c92dd5` (published for CoS ask G1)\n\nCLEAN', created=T0),
+                         comment(5000003, OWNER, '## CARD r4: head abcdef12 (answers the CoS ask G3)\n\nfixed', created=T0)])
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_A)], out + err)
+
+    # B7: a wake mark is forgotten once its comment stops being an unhandled ask
+    def test_r9_b7_an_ask_that_became_chatter_and_came_back_wakes_again(self):
+        pr = 840
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        for k, (text, expect) in enumerate([('alpha', [ID_A]), ('Thanks', []), ('alpha', [ID_A])]):
+            body = (ASK + f'\n\n{text}') if text == 'alpha' else text
+            self.issues(pr, [comment(ID_A, OWNER, body, created=T0, updated=T2)], etag=f'"w{k}"')
+            code, out, err = self.watch()
+            self.assertEqual(self.woken(out), [str(i) for i in expect], f'pass {k + 1} ({text}): ' + out + err)
+
+    def test_r9_b7_a_state_file_with_a_second_name_is_never_a_fixture_log(self):
+        pr = 841
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0)])
+        self.pulls(pr, [])
+        self.watch()
+        log = self.fx / 'requests.log'
+        log.unlink()
+        os.link(self.state, log)
+        before = self.state.read_bytes()
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.state.read_bytes(), before, 'the fixture request log appended to the state file through its second name')
+        self.assertEqual(code, 20, out + err)
+
+    def test_r9_b7_a_cache_built_on_one_host_never_answers_for_another(self):
+        pr = 842
+        self.two_asks(pr)
+        self.watch()
+        self.issues(pr, None, status='304 Not Modified', etag='"e1"', raw_body='')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr), extra_env={'GH_HOST': 'github.example.com'})
+        self.assertEqual(code, 20, out + err)
+        self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=not-modified-without-cache endpoint=issues')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(code, 10, 'the same host keeps its cache: ' + out + err)
+
+    # r11: a link on the state path whose target cannot be resolved (a junction loop) has no known physical place: the start is refused, never run on the unresolved spelling
+    def test_r11_a_state_path_link_that_cannot_be_resolved_refuses_the_start(self):
+        l1, l2 = self.tmp / 'loop1', self.tmp / 'loop2'
+        for a, b in ((l1, l2), (l2, l1)):
+            r = subprocess.run(['cmd', '/c', 'mklink', '/J', str(a), str(b)], capture_output=True, text=True)
+            if r.returncode != 0:
+                self.skipTest(f'cannot create a junction here: {r.stdout}{r.stderr}')
+            self.addCleanup(os.rmdir, a)
+        self.open_list((843, 'product/CARD-T843'))
+        self.issues(843, [comment(ID_A, OWNER, ASK_A, created=T0)])
+        self.pulls(843, [])
+        cmd = [*PWSH, '-File', str(WATCHER), '-Repo', REPO, '-OwnerLogin', OWNER, '-FixtureDir', str(self.fx), '-StateFile', str(l1 / 'w.json')]
+        r = subprocess.run(cmd, text=True, capture_output=True, timeout=300, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r'(?m)^ERROR state-path-link-unresolved ')
+
+    # r11: the wake-mark forget is per comment: an ask that stays an ask keeps its mark (no second wake), one that turned into an answer loses it
+    def test_r11_a_standing_ask_keeps_its_mark_while_a_retired_one_is_forgotten(self):
+        pr = 844
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T1)], etag='"m1"')
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [str(ID_A), str(ID_B)], out + err)
+        self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, 'ACK: retracted, no ask here', created=T1)], etag='"m2"')
+        code, out, err = self.watch()
+        self.assertEqual(self.woken(out), [], out + err)
+        st = self.warm_state()['prs'][str(pr)]['emitted']
+        self.assertIn(f'issue:{ID_A}', st)
+        self.assertNotIn(f'issue:{ID_B}', st)
+
+    # B6: the timing sweep (fake clock): a start stalled past the bound, a kill dispatch that throws and a root kill that is slow, each swept across the bound
+    def test_r9_b6_cleanup_failures_never_delay_another_call_and_a_late_start_is_reaped(self):
+        script = self.tmp / 'timeout-harness.ps1'
+        script.write_text(TIMEOUT_HARNESS, encoding='ascii', newline='\n')
+        r = subprocess.run([*PWSH, '-File', str(script), '-Watcher', str(WATCHER), '-Mode', 'r9'], text=True, capture_output=True, timeout=540, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        points = json.loads(r.stdout)
+        self.assertEqual(len(points), 80)
+        for p in points:
+            tag = f"timeout={p['timeout']} start={p['start']} kill={p['kill']} throws={p['throws']} n={p['n']}"
+            self.assertEqual(p['answered'], p['n'], tag)
+            self.assertGreaterEqual(p['min'], p['timeout'], 'no call is cut off before its own bound: ' + tag)
+            self.assertLessEqual(p['max'], p['timeout'] + 0.25, 'a failed or slow cleanup never holds the polling thread past a call bound: ' + tag)
+            for e in p['errs']:
+                self.assertTrue(e.startswith(f"TIMEOUT {p['timeout']:g}s"), f'{e} {tag}')
+            if not p['throws']:
+                self.assertEqual(p['unkilled'], 0, 'every process a call started is killed: ' + tag)
+                if p['start'] <= 1.9 * p['timeout']:
+                    self.assertEqual(p['pending'], 0, 'a start that returns within twice the bound has its process reaped before Invoke-Reqs returns: ' + tag)
+        for t in (1, 2):
+            for s in (0.0, 0.5, 1.5, 1.9, 5.0):
+                for k in (0.0, 2.0):
+                    for th in (False, True):
+                        at = {p['n']: p['max'] for p in points if p['timeout'] == t and p['start'] == s * t and p['kill'] == k and p['throws'] == th}
+                        self.assertLessEqual(at[8] - at[2], 0.15, f'timeout={t} start={s * t} kill={k} throws={th} {at}')
 
 
 if __name__ == '__main__':
