@@ -21,7 +21,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <thread>
 #include <vector>
 
@@ -73,17 +72,11 @@ bool waitCacheIdle( mlvObject_t *video, int timeoutMs )
 // and passes when ONE trial holds every bound, against the LOWEST clean render of that trial and every earlier one, so
 // a retry can only tighten the reference. A stall is a code path, so it recurs in every trial and still fails the row;
 // a contention spike on one trial does not. A trial that did not exercise the cache path or the known-bad path is
-// refused outright (r4_trial_policy.h, adversary A1-A3 on 5c647142).
-// MLV_R4_TRIALS=1 runs the one-trial policy the rows had before (the RED of this card, from the same binary). Only the
-// exact values "1", "2" and "3" are read (adversary A5 on 5c647142: atoi wraps out-of-range text differently per CRT);
-// anything else is the stated budget, 3. The override can only tighten the rows, never add trials past the budget.
-int r4TrialBudget()
-{
-    const char *value = std::getenv( "MLV_R4_TRIALS" );
-    if( value && value[0] >= '1' && value[0] <= '3' && value[1] == '\0' ) return value[0] - '0';
-    return 3;
-}
-const int kR4Trials = r4TrialBudget();
+// refused outright, and a retry whose bad frame was already known bad before its timed first visit when the first
+// trial's was not (or the reverse) is not counted (r4_trial_policy.h; adversary A1-A3 on 5c647142, A1-A4 on b21ab6aa).
+// The budget is a constant: the env override r1 had (MLV_R4_TRIALS) made the recorded-sample row fail by construction
+// (pass-2 A3 on b21ab6aa) and is gone; the one-trial RED lives in the run dir's standalone driver.
+const int kR4Trials = 3;
 using r4policy::firstTrialWithinBounds;
 using r4policy::entryBoundsHold;
 using r4policy::spanBoundsHold;
@@ -110,13 +103,14 @@ struct LiveR4Ops
     }
     bool knownBad( uint64_t frame ) { return mlvFrameIsKnownBad( video, frame ) != 0; }
     uint64_t frames() { return getMlvFrames( video ); }
-    // Good frames a cache worker published (read before disableMlvCaching, which marks every frame uncached).
-    uint64_t cachedGoodFrames()
+    // A cache worker published this frame. Read under g_mutexFind, the lock the workers publish under (pass-2 A2 on
+    // b21ab6aa), and before disableMlvCaching, which marks every frame uncached.
+    bool isCached( uint64_t frame )
     {
-        uint64_t n = 0;
-        for( uint64_t i = 0; i < getMlvFrames( video ); ++i )
-            if( !knownBad( i ) && video->cached_frames[i] == MLV_FRAME_IS_CACHED ) ++n;
-        return n;
+        pthread_mutex_lock( &video->g_mutexFind );
+        const bool cached = video->cached_frames[frame] == MLV_FRAME_IS_CACHED;
+        pthread_mutex_unlock( &video->g_mutexFind );
+        return cached;
     }
     mlvObject_t *video;
     std::vector<uint16_t> out;
@@ -419,7 +413,7 @@ TEST(CorruptFramePlayback, R4_A2_ATrialThatDidNotExerciseTheCacheIsRefused)
 
     FakeR4Ops noWorkers = noBlock;
     noWorkers.cacheHolds = true;
-    noWorkers.cached = 0;
+    noWorkers.cacheEverything = false;
     noWorkers.next = 0;
     noWorkers.visitsToBad.clear();
     ASSERT_TRUE( r4policy::runEntryTrial( noWorkers, 4, &reference, &s ) == r4policy::Outcome::NoCache );
@@ -428,11 +422,80 @@ TEST(CorruptFramePlayback, R4_A2_ATrialThatDidNotExerciseTheCacheIsRefused)
     spanNoWorkers.clean = 391.8;
     spanNoWorkers.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
     spanNoWorkers.damaged = { 4, 5, 6, 7 };
-    spanNoWorkers.cached = 0;
+    spanNoWorkers.cacheEverything = false;
     r4policy::Reference spanReference;
     r4policy::SpanSample span;
     ASSERT_TRUE( r4policy::runSpanTrial( spanNoWorkers, 4, 7, 12, &spanReference, &span ) ==
                  r4policy::Outcome::NoCache );
+}
+
+// Adversary A1 on b21ab6aa (pure, its input): a worker published only frame 0, which neither row times, then the
+// workers exited; entry [356.6, 3, 3.2, 400] and span worst 400 / seek 400 are within bounds. Only a TIMED good frame
+// served by a cache worker counts, so both trials are refused.
+TEST(CorruptFramePlayback, R4_A1b_OnlyAnUntimedFrameCachedIsRefused)
+{
+    FakeR4Ops entry;
+    entry.clean = 356.6;
+    entry.visits = { 3.0, 3.2, 400.0 };
+    entry.damaged = { 4 };
+    entry.cacheEverything = false;
+    entry.cachedOnly = { 0 };
+    r4policy::Reference reference;
+    r4policy::EntrySample s;
+    ASSERT_TRUE( r4policy::runEntryTrial( entry, 4, &reference, &s ) == r4policy::Outcome::NoCache );
+
+    FakeR4Ops span;
+    span.clean = 356.6;
+    span.visits = { 400.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    span.damaged = { 4, 5, 6, 7 };
+    span.cacheEverything = false;
+    span.cachedOnly = { 0 };
+    r4policy::Reference spanReference;
+    r4policy::SpanSample spanSample;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &spanSample ) ==
+                 r4policy::Outcome::NoCache );
+    span.cachedOnly = { 12 };   // the seek target was served by a worker: counted
+    span.next = 0;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &spanSample ) == r4policy::Outcome::Held );
+}
+
+// Adversary A4 on b21ab6aa (pure, its input): a delayed BAD mark (800 ms) is timed in trial 1 (frame 4 unknown before
+// its first visit: out of bounds); in trial 2 the open's prefetch already marked frame 4, so the same delay ran untimed
+// and the trial's timings fit. A retry is counted only when the bad frame's state before its first visit matches the
+// first trial's, so the row fails; trials in the first trial's state still count.
+TEST(CorruptFramePlayback, R4_A4_ARetryThatSkippedTheTimedFirstDecodeIsNotCounted)
+{
+    FakeR4Ops trials[3];
+    trials[0].visits = { 803.0, 3.2, 400.0 };
+    trials[1].visits = { 3.0, 3.2, 400.0 };
+    trials[1].badBeforeVisits = true;
+    trials[2] = trials[1];
+    for( FakeR4Ops &t : trials )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4 };
+    }
+    r4policy::Reference reference;
+    std::vector<r4policy::Outcome> outcomes;
+    const int passing = firstTrialWithinBounds( kR4Trials, [&]( int trial ) -> bool
+    {
+        r4policy::EntrySample s;
+        outcomes.push_back( r4policy::runEntryTrial( trials[trial], 4, &reference, &s ) );
+        return outcomes.back() == r4policy::Outcome::Held;
+    } );
+    std::fprintf( stderr, "R4 A4: passing trial %d after %zu trial(s)\n", passing, outcomes.size() );
+    ASSERT_EQ( -1, passing );
+    ASSERT_TRUE( outcomes[0] == r4policy::Outcome::OutOfBounds );
+    ASSERT_TRUE( outcomes[1] == r4policy::Outcome::NotComparable );
+
+    FakeR4Ops same = trials[1];   // the first trial's state (prefetch-marked) in both: the retry counts
+    same.next = 0;
+    FakeR4Ops slow = same;
+    slow.visits = { 3.0, 3.2, 900.0 };
+    r4policy::Reference sameReference;
+    r4policy::EntrySample s;
+    ASSERT_TRUE( r4policy::runEntryTrial( slow, 4, &sameReference, &s ) == r4policy::Outcome::OutOfBounds );
+    ASSERT_TRUE( r4policy::runEntryTrial( same, 4, &sameReference, &s ) == r4policy::Outcome::Held );
 }
 
 // Adversary A3 on 5c647142 (pure, its input): visit 1 leaves frame 4 UNKNOWN (its encoded-input malloc failed) and visit
