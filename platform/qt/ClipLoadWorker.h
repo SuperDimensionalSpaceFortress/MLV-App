@@ -29,6 +29,9 @@
 #include <QString>
 #include <QTimer>
 #include <QtGlobal>
+#ifdef Q_OS_WIN
+#include <QtCore/qt_windows.h>   // r8 (A2): GetFinalPathNameByHandleW resolves junctions (finalPathOf)
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -626,14 +629,56 @@ struct StalledFiles
     }
 };
 
+// r8 (adversary d6f72f9e A2): the final path of an existing file or folder, every link, junction and short name resolved;
+// empty when it cannot be opened. QFileInfo::canonicalFilePath resolves symbolic links but NOT junctions on Windows (R8_A2
+// measured it: "Alias/Take.dat" stayed "alias/take.mapp" with Alias a junction to Real), so Windows asks the handle.
+// Worker only (it opens the path).
+inline QString finalPathOf( const QString &path )
+{
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators( QFileInfo( path ).absoluteFilePath() );
+    const HANDLE h = CreateFileW( reinterpret_cast<const wchar_t *>( native.utf16() ), 0,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_BACKUP_SEMANTICS, nullptr );
+    if( h == INVALID_HANDLE_VALUE ) return QString();
+    std::vector<wchar_t> buf( 32768 );
+    const DWORD n = GetFinalPathNameByHandleW( h, buf.data(), static_cast<DWORD>( buf.size() ),
+                                               FILE_NAME_NORMALIZED | VOLUME_NAME_DOS );
+    CloseHandle( h );
+    if( n == 0 || n >= buf.size() ) return QString();
+    QString s = QString::fromWCharArray( buf.data(), static_cast<int>( n ) );
+    if( s.startsWith( QStringLiteral( "\\\\?\\UNC\\" ) ) ) s = QStringLiteral( "\\\\" ) + s.mid( 8 );
+    else if( s.startsWith( QStringLiteral( "\\\\?\\" ) ) ) s = s.mid( 4 );
+    return QDir::fromNativeSeparators( s );
+#else
+    return QFileInfo( path ).canonicalFilePath();
+#endif
+}
+
 // The same key from the file's canonical path (links, junctions and short names resolved). It touches the filesystem, so
 // it runs ON THE WORKER only, before the worker may enter the loader.
 inline QString canonicalSidecarKey( const QString &path )
 {
     const QFileInfo info( path );
-    QString canonical = info.canonicalFilePath();
+    QString canonical = finalPathOf( path );   // r8 (A2): junctions too
+    if( canonical.isEmpty() ) canonical = info.canonicalFilePath();
     if( canonical.isEmpty() ) canonical = info.absoluteFilePath();
     return sidecarStemKey( canonical );
+}
+
+// r8 (adversary d6f72f9e A2): the index file the native loader actually writes. It names the index from the REQUESTED
+// spelling (strrchr '.' replaced by ".MAPP", video_mlv.c) in the requested folder, so a file link resolves to another
+// canonical file while its index stays beside the link. The key is that index path with its FOLDER resolved (junctions,
+// links, short names) and its file name kept, normalized like fileSpellingKey. Worker only (a filesystem call).
+inline QString canonicalIndexKey( const QString &path )
+{
+    const QString native = QDir::fromNativeSeparators( path );
+    const int dot = native.lastIndexOf( QLatin1Char( '.' ) );
+    const QFileInfo index( dot >= 0 ? native.left( dot ) + QStringLiteral( ".MAPP" ) : native );
+    QString folder = finalPathOf( index.absolutePath() );
+    if( folder.isEmpty() ) folder = QFileInfo( index.absolutePath() ).canonicalFilePath();
+    if( folder.isEmpty() ) folder = index.absolutePath();
+    return fileSpellingKey( folder + QLatin1Char( '/' ) + index.fileName() );
 }
 
 // r6 (adversary 22a419ce A10): a worker may outlive the application object (the waiter claims a publication without its
@@ -711,15 +756,22 @@ public:
           m_readerFactory( readerFactory ? std::move( readerFactory ) : ReaderFactory( &rawlevels::defaultReader ) ),
           m_clock( &steadyNowMs ),
           m_sidecarKey( &canonicalSidecarKey ),
+          m_indexKey( &canonicalIndexKey ),
           m_abandoned( std::make_shared<Abandoned>() )
     {
     }
 
     void setMaxAbandonedRunning( int cap ) { m_maxAbandoned = cap; }
-    // Test seams: the load's monotonic clock (ms) and the worker's canonical sidecar key.
+    // Test seams: the load's monotonic clock (ms), the worker's canonical sidecar key and its written-index key.
     void setClock( MonoClock clock ) { m_clock = clock ? std::move( clock ) : MonoClock( &steadyNowMs ); }
     void setSidecarKey( SidecarKeyFn fn ) { m_sidecarKey = fn ? std::move( fn ) : SidecarKeyFn( &canonicalSidecarKey ); }
+    void setIndexKey( SidecarKeyFn fn ) { m_indexKey = fn ? std::move( fn ) : SidecarKeyFn( &canonicalIndexKey ); }
     int abandonedRunning() const { return m_abandoned->count.load( std::memory_order_acquire ); }
+    // r8 (adversary d6f72f9e A9): GUI thread. An object this loader handed out (or one it will not hand out) that nobody
+    // adopts is freed on another thread: freeing a full open waits for its cache workers, which can be stalled in a share
+    // read. It counts among the abandoned workers (the cap, and holds() for its path) until its free ends. Only when no
+    // thread can be started is it freed here, as before.
+    void retire( mlvObject_t *object, const QString &path ) { retireObject( m_abandoned, m_freer, object, path ); }
     bool inFlight() const { return m_inFlight; }
     // Test counter: wake-up posts delivered to the GUI thread (an abandoned job never posts one).
     static int deliveredWakeups() { return wakeups().load( std::memory_order_acquire ); }
@@ -758,6 +810,7 @@ public:
         const Opener opener = m_opener;
         const ReaderFactory readerFactory = m_readerFactory;
         const SidecarKeyFn sidecarKey = m_sidecarKey;
+        const SidecarKeyFn indexKey = m_indexKey;
         const MonoClock clock = m_clock;
         const std::shared_ptr<Abandoned> abandoned = m_abandoned;
         QObject *const receiver = openWakeGate();   // r6 (A10): every wake of this load goes through the gate
@@ -767,9 +820,10 @@ public:
         std::thread *worker = nullptr;
         try
         {
-            worker = new std::thread( [shared, job, opener, readerFactory, sidecarKey, abandoned, receiver, clock, deadlineAt]()
+            worker = new std::thread( [shared, job, opener, readerFactory, sidecarKey, indexKey, abandoned, receiver, clock,
+                                       deadlineAt]()
             {
-                runWorker( shared, job, opener, readerFactory, sidecarKey, abandoned, receiver, clock, deadlineAt );
+                runWorker( shared, job, opener, readerFactory, sidecarKey, indexKey, abandoned, receiver, clock, deadlineAt );
             } );
         }
         catch( const std::system_error & ) { worker = nullptr; }
@@ -847,12 +901,16 @@ public:
         shared->state.store( kClaimed, std::memory_order_release );
         // r6 (adversary 22a419ce A3): the worker's last clock read before its exchange can be early while the exchange
         // itself is late. The worker stamps the clock right AFTER the exchange; a stamp at or past the deadline proves
-        // nothing about the exchange, so the publication is not adopted. Before the stamp lands this thread's own clock
-        // read (later than the exchange) stands in for it. A late object is freed here, once (the worker no longer owns it).
-        const qint64 publishedBy = shared->stamped.load( std::memory_order_acquire ) ? shared->publishedAt : clock();
+        // nothing about the exchange, so the publication is not adopted.
+        // r8 (adversary d6f72f9e A4/A9): the stamp alone is the judge. This thread's own clock read never stands in for it
+        // (that read can be later than a timely exchange): the worker stores the stamp right after its exchange with no I/O
+        // in between, so the wait for it is a scheduling gap only. A late object is retired (freed OFF this thread and
+        // counted until its free ends), never freed here: the free waits for cache workers that can be stalled in a read.
+        while( !shared->stamped.load( std::memory_order_acquire ) ) std::this_thread::yield();
+        const qint64 publishedBy = shared->publishedAt;
         if( publishedBy >= deadlineAt )
         {
-            if( !shared->busy && shared->object && m_freer ) m_freer( shared->object );
+            if( !shared->busy && shared->object ) retire( shared->object, job.path );
             shared->object = nullptr;
             shared->prefetch.reset();
             result.outcome = Outcome::Stalled;
@@ -877,7 +935,7 @@ public:
         result.elapsedMs = elapsed.elapsed();
         if( stillCurrent && !stillCurrent() )
         {
-            if( result.object && m_freer ) m_freer( result.object );
+            if( result.object ) retire( result.object, job.path );   // r8 (A9): never freed on this thread
             result.object = nullptr;
             result.prefetch.reset();
             result.outcome = Outcome::Superseded;
@@ -936,6 +994,22 @@ private:
             claimed.push_back( key );
             return true;
         }
+        // r8 (adversary d6f72f9e A2): both keys of one open (its canonical file's index and the index it really writes),
+        // claimed together under one lock: either one held refuses the open, and nothing is claimed then.
+        bool claimBoth( const QString &a, const QString &b )
+        {
+            std::lock_guard<std::mutex> lock( mutex );
+            if( std::find( claimed.begin(), claimed.end(), a ) != claimed.end() ) return false;
+            if( std::find( claimed.begin(), claimed.end(), b ) != claimed.end() ) return false;
+            claimed.push_back( a );
+            if( b != a ) claimed.push_back( b );
+            return true;
+        }
+        void unclaimBoth( const QString &a, const QString &b )
+        {
+            unclaim( a );
+            if( b != a ) unclaim( b );
+        }
         void unclaim( const QString &key )
         {
             std::lock_guard<std::mutex> lock( mutex );
@@ -990,10 +1064,36 @@ private:
         shared->stamped.store( true, std::memory_order_release );
     }
 
+    // r8 (A9): registered as abandoned BEFORE the thread starts, removed after the free, so the cap and holds() see it.
+    static void retireObject( const std::shared_ptr<Abandoned> &abandoned, const Freer &freer, mlvObject_t *object,
+                              const QString &path )
+    {
+        if( !object || !freer ) return;
+        abandoned->add( path );
+        std::thread *t = nullptr;
+        try
+        {
+            t = new std::thread( [abandoned, freer, object, path]()
+            {
+                freer( object );
+                abandoned->remove( path );
+            } );
+        }
+        catch( const std::system_error & ) { t = nullptr; }
+        catch( const std::bad_alloc & ) { t = nullptr; }
+        if( !t )
+        {
+            freer( object );   // no thread: freed here, as before r8
+            abandoned->remove( path );
+            return;
+        }
+        detachOrKeep( t );
+    }
+
     static void runWorker( const std::shared_ptr<Shared> &shared, const Job &job, const Opener &opener,
                            const ReaderFactory &readerFactory, const SidecarKeyFn &sidecarKey,
-                           const std::shared_ptr<Abandoned> &abandoned, QObject *receiver, const MonoClock &clock,
-                           qint64 deadlineAt )
+                           const SidecarKeyFn &indexKey, const std::shared_ptr<Abandoned> &abandoned, QObject *receiver,
+                           const MonoClock &clock, qint64 deadlineAt )
     {
         int err = 0;
         char msg[256] = { 0 };
@@ -1032,8 +1132,12 @@ private:
         // r3 (adversary 7b5bdc50 A7): claim the file's canonical sidecar (a filesystem call, on this thread) before the
         // loader. Held by an abandoned open (another spelling, a link or junction, or a second file with the same stem):
         // the loader is never entered and the waiter reports the file busy.
+        // r8 (adversary d6f72f9e A2): and the index the loader really writes (the requested spelling's index, its folder
+        // resolved): a file link resolves elsewhere while its index stays beside the link, so the two keys can differ, and
+        // a junction makes two folders' indexes one file. Both are claimed together; either one held refuses the open.
         const QString key = sidecarKey ? sidecarKey( job.path ) : canonicalSidecarKey( job.path );
-        if( !abandoned->claim( key ) )
+        const QString written = indexKey ? indexKey( job.path ) : canonicalIndexKey( job.path );
+        if( !abandoned->claimBoth( key, written ) )
         {
             // r6 (A3 sibling): a canonical query that returned past the deadline reports the deadline, not Busy
             if( pastDeadline() )
@@ -1058,14 +1162,14 @@ private:
         // loader, which cannot be interrupted without touching video_mlv.c (successor GUI-CLIP-LOAD-CANCEL-1).
         if( !running() )
         {
-            abandoned->unclaim( key );
+            abandoned->unclaimBoth( key, written );
             abandoned->remove( job.path );
             return;
         }
         if( pastDeadline() )
         {
             giveUp();
-            abandoned->unclaim( key );
+            abandoned->unclaimBoth( key, written );
             abandoned->remove( job.path );
             return;
         }
@@ -1097,7 +1201,7 @@ private:
             if( shared->state.compare_exchange_strong( expected, kPublished, std::memory_order_acq_rel ) )
             {
                 stampPublished( shared, clock );   // r6 (A3): the waiter adopts only a stamp before the deadline
-                abandoned->unclaim( key );   // the loader has returned: the object is the waiter's, its sidecar written
+                abandoned->unclaimBoth( key, written );   // the loader has returned: the object is the waiter's, its sidecar written
                 postWake( shared, receiver );
                 return;
             }
@@ -1109,7 +1213,7 @@ private:
         prefetch.reset();
         giveUp();
         if( obj && shared->freer ) shared->freer( obj );
-        abandoned->unclaim( key );
+        abandoned->unclaimBoth( key, written );
         abandoned->remove( job.path );   // after the free: a retry of this file starts only once nothing holds it
     }
 
@@ -1118,6 +1222,7 @@ private:
     ReaderFactory m_readerFactory;
     MonoClock m_clock;
     SidecarKeyFn m_sidecarKey;
+    SidecarKeyFn m_indexKey;
     std::shared_ptr<Abandoned> m_abandoned;
     int m_maxAbandoned = kMaxAbandonedRunning;
     bool m_inFlight = false;

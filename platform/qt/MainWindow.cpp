@@ -14157,7 +14157,7 @@ int MainWindow::openMlvForPreview(QString fileName)
         // object (as delete-clip does) and abort before setMlvProcessing.
         logInteractionEvent( QStringLiteral("playback_prep.mutation_aborted"),
                              QStringLiteral("reason=clip-open-preview stage=after-free") );
-        freeMlvObject( new_MlvObject );
+        m_clipLoader->retire( new_MlvObject, fileName );   // r8 (A9): never freed on the GUI thread
         m_pMlvObject = initMlvObject();
         m_clipLifecycleBarrier.reopen();
         m_slidersDetachedFromReceipt = true; // r4: an empty object is loaded; no receipt is sanitized against it
@@ -14425,7 +14425,8 @@ int MainWindow::loadClipOffGuiThread( const QString &fileName, int mlvOpenMode, 
     if( !playbackPrepQuiescentBeforeClipReplacement( reason ) )
     {
         logInteractionEvent( QStringLiteral( "clip_load.offthread" ), fields + QStringLiteral( " refused=prep_busy_after_wait" ) );
-        if( loaded.object ) freeMlvObject( loaded.object );
+        // r8 (adversary d6f72f9e A9): freed off this thread (its cache workers may be stalled in a read), counted until done
+        if( loaded.object ) m_clipLoader->retire( loaded.object, fileName );
         return kClipOpenAbortedPrepBusy;
     }
     if( !loaded.object )
@@ -14580,7 +14581,7 @@ int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )
         // object (as delete-clip does) and abort before setMlvProcessing.
         logInteractionEvent( QStringLiteral("playback_prep.mutation_aborted"),
                              QStringLiteral("reason=clip-open stage=after-free") );
-        freeMlvObject( new_MlvObject );
+        m_clipLoader->retire( new_MlvObject, fileName );   // r8 (A9): never freed on the GUI thread
         m_pMlvObject = initMlvObject();
         m_clipLifecycleBarrier.reopen();
         m_slidersDetachedFromReceipt = true; // r4: an empty object is loaded; no receipt is sanitized against it
@@ -32979,6 +32980,9 @@ void MainWindow::renameActiveClip( void )
     }
 
     //Open the clip again without rendering
+    // r8 (adversary d6f72f9e A7): FileOpen requests stay held through the reopen AND the slider writes after it (setSliders
+    // can open a modal loop, an invalid LUT's warning); they replay once this function returns
+    const ClipOpenScope clipOpenScope( this );
     const int reopenResult = openMlv( ACTIVE_CLIP->getPath(), ACTIVE_RECEIPT );
     m_frameChanged = false;
     // A refused reopen applies nothing to the empty object; the sliders were saved into this receipt above.
@@ -46098,6 +46102,9 @@ void MainWindow::on_actionHelp_triggered()
 //"one of the most important features": creating batch MAPP files
 void MainWindow::on_actionCreateAllMappFilesNow_triggered()
 {
+    // r8 (adversary d6f72f9e A7): FileOpen requests stay held until this batch has finished with the session and its row
+    // indices (the loop pumps events between rows; a replayed session open would replace the model it still indexes)
+    const ClipOpenScope clipOpenScope( this );
     //Save current clip, to get back to this clip when ready
     int lastClip = SESSION_ACTIVE_CLIP_ROW;
     bool mapp = ui->actionCreateMappFiles->isChecked();
@@ -46117,7 +46124,8 @@ void MainWindow::on_actionCreateAllMappFilesNow_triggered()
     for( int i = 0; i < SESSION_CLIP_COUNT; i++ )
     {
         qApp->processEvents();
-        showFileInEditor( i );
+        // r8 (adversary d6f72f9e A8): an automatic open never contacts a file whose open stalled since the last success
+        if( !clipLoadStalledSinceLastOpen( GET_CLIP( i )->getPath() ) ) showFileInEditor( i );
         m_pStatusDialog->ui->progressBar->setValue( 100 * i / SESSION_CLIP_COUNT );
     }
 
@@ -46126,7 +46134,10 @@ void MainWindow::on_actionCreateAllMappFilesNow_triggered()
     m_pStatusDialog->ui->pushButtonAbort->setVisible( true );
 
     //Go back to where we started
-    showFileInEditor( lastClip );
+    // r8 (adversary d6f72f9e A7/A8): only a row the live session still has, and never a file whose open stalled since the
+    // last successful open (this restore is automatic; the stall was reported)
+    if( lastClip >= 0 && lastClip < SESSION_CLIP_COUNT && !clipLoadStalledSinceLastOpen( GET_CLIP( lastClip )->getPath() ) )
+        showFileInEditor( lastClip );
     ui->actionCreateMappFiles->setChecked( mapp );
 
     //Unblock GUI

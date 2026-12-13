@@ -329,6 +329,8 @@ TEST(ClipLoadWorker, W3_StaleGenerationResultIsDropped)
     const clipload::Result rc = stale.load( job( 3 ), 2000, []() { return false; } );
     ASSERT_TRUE( rc.outcome == clipload::Outcome::Superseded );
     ASSERT_TRUE( rc.object == nullptr );
+    // r8 (adversary d6f72f9e A9): retired, so freed once on another thread (R8_A9 checks the thread and the count)
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.count( &clipC.video ) >= 1 && stale.abandonedRunning() == 0; }, 5000 ) );
     ASSERT_EQ( 1, freed.count( &clipC.video ) );
 }
 
@@ -2000,6 +2002,9 @@ TEST(ClipLoadWorker, R8_A2_AJunctionAndAFileLinkThatWriteOneIndexAreNeverOpenedT
     }
     ASSERT_TRUE( makeLink( root + QStringLiteral( "/Real/Take.bin" ), root + QStringLiteral( "/Sources/Original.bin" ), false ) );
     ASSERT_TRUE( makeLink( root + QStringLiteral( "/Alias" ), root + QStringLiteral( "/Real" ), true ) );
+    for( const QString &p : { root + QStringLiteral( "/Real/Take.bin" ), root + QStringLiteral( "/Alias/Take.dat" ) } )
+        std::printf( "    keys: path=%s file=%s index=%s\n", qPrintable( p ), qPrintable( clipload::canonicalSidecarKey( p ) ),
+                     qPrintable( clipload::canonicalIndexKey( p ) ) );
     Latch latch;
     LatchReleaser releaseAtEnd{ latch };
     Clip clipA( 2174, 16200 );
