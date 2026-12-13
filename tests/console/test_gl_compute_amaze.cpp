@@ -1108,6 +1108,9 @@ TEST(GlComputeAmazeR4, ReinitializeBeforeHybridSubmitAndRetryLostUploads)
 
 TEST(GlComputeAmazeR4, AcquisitionAndPendingPaintFailClosed)
 {
+    const auto amaze = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    ASSERT_TRUE(amaze.contains("GL_TEXTURE_SPARSE_ARB, &sparse"));
+    ASSERT_TRUE(amaze.contains("&& sparse == GL_FALSE"));
     const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
     const auto vp = readRepoText("platform/qt/GpuDisplayViewport.cpp");
     ASSERT_FALSE(win.contains("makeCurrent(), true"));

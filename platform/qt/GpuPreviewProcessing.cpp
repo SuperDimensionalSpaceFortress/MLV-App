@@ -1,4 +1,5 @@
 #include "GpuPreviewProcessing.h"
+#include "GpuCleanupContext.h"
 
 #include "../../src/processing/raw_processing.h"
 #include "../../src/processing/ThreadExitCache.h"
@@ -2714,6 +2715,7 @@ QOpenGLTexture * gpuPreviewProcessingCreateOrResizeLookupTexture(QOpenGLTexture 
 
 void gpuPreviewProcessingDestroyLutTextureSet(GpuPreviewProcessingLutTextureSet & set)
 {
+    const GpuCleanupContext cleanupContext(set.shadowsHighlightsBlurPboOwner.data());
     delete set.levels;
     delete set.matrixR;
     delete set.matrixG;

@@ -7,6 +7,9 @@
 
 #include <string>
 
+#ifndef GL_TEXTURE_SPARSE_ARB
+#define GL_TEXTURE_SPARSE_ARB 0x91A6
+#endif
 #ifndef GL_READ_ONLY
 #define GL_READ_ONLY 0x88B8
 #endif
@@ -1752,7 +1755,9 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
                                              QString *reason)
 {
     QOpenGLExtraFunctions *gl = ctx.gl();
-    if (!gl) return false;
+    if (!gl || !ctx.isCurrent()) return false;
+    const bool supportsSparse = QOpenGLContext::currentContext()->hasExtension(
+        QByteArrayLiteral("GL_ARB_sparse_texture"));
     ctx.drainGlErrors(); // r1c A29: an earlier, unrelated error is not this check's failure
     GLint previous = 0;
     gl->glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
@@ -1765,7 +1770,10 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
         GLint maxLevel = -1;
         GLint baseLevel = -1;
         GLint border = -1;
+        GLint sparse = GL_FALSE;
         gl->glBindTexture(GL_TEXTURE_2D, texture);
+        if (supportsSparse)
+            gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SPARSE_ARB, &sparse);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &tf);
@@ -1774,6 +1782,7 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
         gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &maxLevel);
         gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &baseLevel);
         return textureExtentMatches(tw, th, tf, width, height, internalFormat)
+            && sparse == GL_FALSE
             && level0IsTheBaseLevel(baseLevel) // r2b A34
             && level0HasNoBorder(border)       // r2c A39
             && level0OnlyTextureComplete(minFilter, maxLevel);

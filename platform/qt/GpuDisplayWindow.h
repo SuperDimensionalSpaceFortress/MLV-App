@@ -566,6 +566,7 @@ private:
     // Only a completed CPU upload owns the packed pixels. A GPU-only frame
     // must never replay scratch from a previous submission.
     QSize m_retainedRgb16Size;
+    bool m_replayRetryPending = false;
     quint64 m_pendingPresentationSerial;
     bool m_pendingPresentationSerialValid;
     quint64 m_presentedSerial;

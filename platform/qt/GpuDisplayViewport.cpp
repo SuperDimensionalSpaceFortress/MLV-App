@@ -6,6 +6,7 @@
  */
 
 #include "GpuDisplayViewport.h"
+#include "GpuCleanupContext.h"
 #include "GpuDisplayWindow.h"
 #include "GpuFieldTelemetry.h"
 #include "LogLineField.h"
@@ -587,7 +588,10 @@ bool GpuDisplayViewport::readPresentedBayer16Texture(QGraphicsView *view,
     return fail(QStringLiteral("GL texture readback via glGetTexImage is unavailable on OpenGL ES"));
 #else
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (viewport->makeCurrent(), true) : false;
+    if ( needsCurrent ) viewport->makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
 
     const int texWidth = viewport->m_pendingTextureWidth;
     const int texHeight = viewport->m_pendingTextureHeight;
@@ -682,7 +686,10 @@ bool GpuDisplayViewport::readGpuReconSourceBayer16Texture(QGraphicsView *view,
     return fail(QStringLiteral("GL texture readback via glGetTexImage is unavailable on OpenGL ES"));
 #else
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (viewport->makeCurrent(), true) : false;
+    if ( needsCurrent ) viewport->makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
 
     const int texWidth = viewport->m_pendingTextureWidth;
     const int texHeight = viewport->m_pendingTextureHeight;
@@ -1257,6 +1264,15 @@ void GpuDisplayViewport::cleanupGLResources()
         m_textureDirty = true;
         m_processingTexturesDirty = true;
     }
+    else
+    {
+        m_presentationOptions.presentationSerial = 0;
+        m_pendingTextureFromGpuAmaze = false;
+        m_pendingTextureFromGpuRecon = false;
+        m_pendingTextureWidth = m_pendingTextureHeight = 0;
+        m_pendingTextureBytes.clear();
+        m_pendingImage = QImage();
+    }
 
     QOpenGLContext *glContext = context();
     if ( !glContext )
@@ -1274,6 +1290,7 @@ void GpuDisplayViewport::cleanupGLResources()
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
     if ( needsCurrent && glContext->isValid() ) makeCurrent();
     const bool madeCurrent = needsCurrent && QOpenGLContext::currentContext() == glContext;
+    const GpuCleanupContext cleanupContext(glContext);
 
     destroyTexture();
     destroyProcessingTextures();
@@ -1430,7 +1447,10 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconTexture(
 
     const double contextStartMs = elapsedMs();
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
     contextMs = elapsedMs() - contextStartMs;
 
     // PLAYBACK-GL-PRESENT-SETUP-STALL-1: the setupMs block split into parts (wall time
@@ -1674,7 +1694,10 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
 
     const double contextStartMs = elapsedMs();
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
     contextMs = elapsedMs() - contextStartMs;
 
     // PLAYBACK-GL-PRESENT-SETUP-STALL-1: the setupMs block split into parts (wall time
@@ -2037,7 +2060,10 @@ bool GpuDisplayViewport::setPresentedAmazePostWbTexture(const float *rawFrame,
     }
 
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
 
     ensureProgram();
     if ( !m_program )

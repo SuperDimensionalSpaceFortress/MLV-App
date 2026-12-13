@@ -6,6 +6,7 @@
  */
 
 #include "GpuDisplayWindow.h"
+#include "GpuCleanupContext.h"
 #include "GpuImageUploadPolicy.h"
 #include "GpuDebayer.h"
 #include "GpuFieldTelemetry.h"
@@ -1068,6 +1069,7 @@ bool GpuDisplayWindow::warmStagedReconSlotFromDeviceBayer16(const uint16_t *devi
     }
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
     if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext ) return false;
     GpuAmazeDebayerBackendTiming timing;
     QString amazeReason;
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row 0: this AMaZE run is probed (SM MHz, device time)
@@ -1169,6 +1171,8 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
     auto nowMs = [&clock]() { return static_cast<double>(clock.nsecsElapsed()) / 1000000.0; };
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
     if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext ) return false;
+    if ( !m_glInitialized ) initializeGL();
 
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row A: a pair staged by an earlier warm goes first (CUDA reset,
     // then delete), so at most one staged pair is ever held.
@@ -1406,12 +1410,7 @@ GpuDisplayWindow::~GpuDisplayWindow()
     gpuAmazeDebayerClockKickEnd();
     // Tear down GL objects only while the context is valid (makeCurrent() is void on
     // QOpenGLWindow); anything missed here is reclaimed when the context is destroyed.
-    if ( isValid() )
-    {
-        makeCurrent();
-        cleanupGLResources();
-        doneCurrent();
-    }
+    if ( context() ) cleanupGLResources();
 }
 
 bool GpuDisplayWindow::supportsDirectRgb8Upload(const QImage &image)
@@ -1543,19 +1542,8 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
     }
     const bool madeCurrent = needsCurrent;
 
-    if ( !m_glInitialized )
-    {
-        const GLubyte *currentRenderer = glGetString(GL_RENDERER);
-        m_rendererDescription = currentRenderer
-            ? QString::fromLatin1(reinterpret_cast<const char *>(currentRenderer))
-            : QStringLiteral("unknown");
-        const QSurfaceFormat currentFormat = glContext->format();
-        m_glVersionMajor = currentFormat.majorVersion();
-        m_glVersionMinor = currentFormat.minorVersion();
-        m_isSoftwareRenderer = gpuPreviewProcessingRendererIsSoftware(m_rendererDescription);
-        m_isCoreProfile = (currentFormat.profile() == QSurfaceFormat::CoreProfile);
-        m_glInitialized = true;
-    }
+    // A hybrid submit can arrive before the first paint in a replacement context.
+    if ( !m_glInitialized ) initializeGL();
 
     ensurePreviewProcessingProgram();
     const char *shaderRefusal = playback_backend::openGlDisplayShaderRefusalReason(
@@ -1682,6 +1670,7 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
 
     if ( !replayPackedFrame && swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
     m_retainedRgb16Size = QSize(width, height);
+    m_replayRetryPending = false;
     m_pendingImage = QImage();
     m_pendingTextureWidth = width;
     m_pendingTextureHeight = height;
@@ -1760,7 +1749,10 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     }
 
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
 
     ensurePreviewProcessingProgram();
     if ( !m_previewProcessingProgram )
@@ -2031,7 +2023,10 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
 
     const double contextStartMs = elapsedMs();
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
     contextMs = elapsedMs() - contextStartMs;
 
     // PLAYBACK-GL-PRESENT-SETUP-STALL-1: the setupMs block split into parts (wall time
@@ -2677,7 +2672,10 @@ bool GpuDisplayWindow::readGpuReconSourceBayer16Texture(QByteArray *textureBytes
         return fail(QStringLiteral("GPU window recon-source texture readback requires an initialized OpenGL context"));
     }
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
     QOpenGLFunctions *gl = glContext->functions();
     if ( !gl )
     {
@@ -2954,10 +2952,11 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
     {
         QMutexLocker lock(&g_activeMutex);
         GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
-        // A frame is pending when a submit's serial has not yet been promoted by paintGL().
+        // An offscreen readback may have drawn without a successful swap.
         const bool pending = win
-            && ( win->m_pendingPresentationSerialValid != win->m_presentedSerialValid
-              || win->m_pendingPresentationSerial != win->m_presentedSerial );
+            && ( win->m_pendingPresentationSerialValid
+                 ? win->m_composedPaint.pendingFor(win->m_pendingPresentationSerial, win->m_pendingPresentationSerial)
+                 : win->m_presentedSerialValid || win->m_pendingPresentationSerial != win->m_presentedSerial );
         QOpenGLContext *glContext = win ? win->context() : nullptr;
         if ( pending && glContext && QThread::currentThread() == win->thread()
           && win->isExposed() && win->isValid() )
@@ -3178,6 +3177,7 @@ void GpuDisplayWindow::cleanupGLResources()
     const bool needsCurrent = glContext && QOpenGLContext::currentContext() != glContext;
     if ( needsCurrent && glContext->isValid() ) makeCurrent();
     const bool madeCurrent = needsCurrent && QOpenGLContext::currentContext() == glContext;
+    const GpuCleanupContext cleanupContext(glContext);
 
     // Row A: a staged prewarm pair is context-bound too (a window/fullscreen toggle or context loss frees it)
     m_glComputeAmaze.cleanup(m_glComputeContext);
@@ -3210,6 +3210,8 @@ void GpuDisplayWindow::cleanupGLResources()
     m_previewProcessingShaderRefused = false;
     m_programLinkFailed = false;
     m_glInitialized = false;
+    m_wglGetSwapIntervalExt = nullptr;
+    m_replayRetryPending = false;
     m_isCoreProfile = false;
     // The label's image is kept: the next paint re-uploads it into the new context.
     delete m_lookLabelTexture;
@@ -3240,6 +3242,11 @@ void GpuDisplayWindow::cleanupGLResources()
         m_pendingDisplayWidth = retainedDisplaySize.width();
         m_pendingDisplayHeight = retainedDisplaySize.height();
         m_textureDirty = true;
+    }
+    else
+    {
+        m_pendingPresentationSerial = 0;
+        m_pendingPresentationSerialValid = false;
     }
 }
 
@@ -3361,7 +3368,19 @@ void GpuDisplayWindow::updateTextureIfNeeded()
         {
             m_pendingDisplayWidth = display.width();
             m_pendingDisplayHeight = display.height();
-            m_textureDirty = true;
+            // One asynchronous retry for a transient allocation failure.
+            // An unrecoverable failure must not produce an endless repaint loop.
+            if ( !m_replayRetryPending )
+            {
+                m_replayRetryPending = true;
+                m_textureDirty = true;
+                update();
+            }
+            else
+            {
+                m_pendingPresentationSerialValid = false;
+                scheduleFailClosedToCpuView();
+            }
         }
         return;
     }

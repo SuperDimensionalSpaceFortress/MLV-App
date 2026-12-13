@@ -162,6 +162,7 @@ GpuGlComputeContext::~GpuGlComputeContext()
 
 void GpuGlComputeContext::watchNativeContext(QOpenGLContext *context)
 {
+    if (m_ready && context != m_context) reset();
     QObject::disconnect(m_nativeContextWatch);
     m_nativeContextWatch = QMetaObject::Connection();
     if (!context) return;
@@ -314,7 +315,7 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
                                                   const char *glslSource,
                                                   QString *logOut)
 {
-    if (!isReady() || !glslSource || glslSource[0] == '\0')
+    if (!isReady() || !isCurrent() || !glslSource || glslSource[0] == '\0')
     {
         if (logOut) *logOut = QStringLiteral("Compute context not ready or empty shader source");
         return 0;
