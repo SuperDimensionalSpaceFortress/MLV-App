@@ -472,6 +472,45 @@ TEST(GpuDualIsoPreviewScale, SameDimsClipChangeKeepsAnInUseRetainedToken)
     ASSERT_NE(0, llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(next.token));
 }
 
+TEST(GpuDualIsoPreviewScale, OpenGlPrepareOnlyUsesHostInputWithoutCuda)
+{
+    GpuReconEnv env(false);
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openGpuEligibleFixture(fixture));
+    ASSERT_FALSE(fixture.renderFrame8(0).empty());
+    const TextureRouteThreadOptIn optIn;
+    struct RestoreRoute
+    {
+        int previous = llrpSetOpenGlReconRouteForCurrentThread(1);
+        ~RestoreRoute() { llrpSetOpenGlReconRouteForCurrentThread(previous); }
+    } restore;
+    for (const int scale : { 2, 4 })
+    {
+        mlvDualIsoPreviewScaleRecon_t plan{};
+        ASSERT_TRUE(mlvDualIsoGpuPreviewScaleReconPlan(fixture.video(), scale, 1, &plan));
+        ASSERT_EQ(scale, plan.scale);
+        auto raw = decodeRaw(fixture, 1);
+        ASSERT_FALSE(raw.empty());
+        std::vector<uint16_t> prepared(size_t(plan.reducedWidth) * plan.reducedHeight);
+        WorkerState worker;
+        mlv_pipeline_capture_set_current_frame(1);
+        ASSERT_EQ(1, mlvDualIsoGpuPreviewScaleReconRun(fixture.video(), &plan, raw.data(),
+                                                       prepared.data(), &worker.state, 1, nullptr, nullptr));
+        llrpGpuPlaybackReconState_t state{};
+        ASSERT_TRUE(llrpGpuPlaybackReconGetLastPreparedState(&state));
+        ASSERT_EQ(1, state.reduced_iso_notch);
+        ASSERT_EQ(plan.reducedWidth, state.width);
+        ASSERT_EQ(plan.reducedHeight, state.height);
+        ASSERT_TRUE(llrpGpuPlaybackReconLastPrepareOnlyForTesting());
+        llrpGpuPlaybackRetainedDeviceBayer16_t retained{};
+        ASSERT_FALSE(llrpGpuPlaybackReconGetLastRetainedDeviceBayer16(&retained));
+    }
+    GPU_DUALISO_TEST_SETENV("MLVAPP_GPU_PLAYBACK_RECON", "1");
+    ASSERT_EQ(1, llrpSetOpenGlReconRouteForCurrentThread(-1));
+    mlvDualIsoPreviewScaleRecon_t refused{};
+    ASSERT_FALSE(mlvDualIsoGpuPreviewScaleReconPlan(fixture.video(), 2, 1, &refused));
+}
+
 // The route: x2 and x4 reconstruct exactly the reduced prepared Bayer on the
 // backend, at the reduced dims, publishing nothing to the shared state.
 TEST(GpuDualIsoPreviewScale, ReducedTextureRouteReconstructsTheReducedBayer)

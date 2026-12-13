@@ -1,4 +1,5 @@
 #include "../../src/mlv/llrawproc/llrawproc.h"
+#include "../../platform/qt/PlaybackBackend.h"
 
 #include <cstring>
 
@@ -206,4 +207,18 @@ extern "C" uint64_t mlvDualIsoPhaseTentShrinkFrames(void)
 extern "C" uint64_t mlvDualIsoPhaseTentShrinkMicros(void)
 {
     return 0;
+}
+
+extern "C" int llrpGpuPlaybackReconBackendInstalled(void)
+{
+    return 0;
+}
+
+namespace playback_backend
+{
+const Decision &sessionDecision()
+{
+    static const Decision kDefaultDecision{};
+    return kDefaultDecision;
+}
 }

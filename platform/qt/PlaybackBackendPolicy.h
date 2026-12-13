@@ -541,6 +541,36 @@ inline bool openGlDisplayShaderEligible( int glMajorVersion,
         glMajorVersion, glMinorVersion, isSoftwareRenderer, gpuSuppressed, displayShaderCompiled, isCoreProfile )[0] == '\0';
 }
 
+/*! \brief Pure fail-closed eligibility gate for the OpenGL 4.3+ compute shader
+ *  Dual-ISO + AMaZE zero-readback route. Rejects GPU-suppressed sessions,
+ *  software OpenGL renderers, OpenGL Core Profile contexts, OpenGL contexts
+ *  below 4.3, and compute shader compile/link failures. */
+inline const char *openGlComputeReconRefusalReason( int glMajorVersion,
+                                                    int glMinorVersion,
+                                                    bool isSoftwareRenderer,
+                                                    bool gpuSuppressed,
+                                                    bool computeShaderCompiled,
+                                                    bool isCoreProfile = false )
+{
+    if( gpuSuppressed ) return "gpu_suppressed";
+    if( isSoftwareRenderer ) return "software_renderer";
+    if( isCoreProfile ) return "core_profile_unsupported";
+    if( glMajorVersion < 4 || ( glMajorVersion == 4 && glMinorVersion < 3 ) ) return "opengl_below_4_3";
+    if( !computeShaderCompiled ) return "shader_compile_failed";
+    return "";
+}
+
+inline bool openGlComputeReconEligible( int glMajorVersion,
+                                        int glMinorVersion,
+                                        bool isSoftwareRenderer,
+                                        bool gpuSuppressed,
+                                        bool computeShaderCompiled,
+                                        bool isCoreProfile = false )
+{
+    return openGlComputeReconRefusalReason(
+        glMajorVersion, glMinorVersion, isSoftwareRenderer, gpuSuppressed, computeShaderCompiled, isCoreProfile )[0] == '\0';
+}
+
 /*! \brief Pure gate for skipping CPU RGB16->RGB8 reference grading & software upscale on the playback-prep
  *  worker when GpuDisplayWindow's OpenGL display shader will process and present the RGB16 frame directly.
  *  \a openGlRgb16ShaderEligible MUST be snapshotted on the GUI thread when constructing the prep task
