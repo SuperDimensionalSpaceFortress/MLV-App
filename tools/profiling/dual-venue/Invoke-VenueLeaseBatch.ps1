@@ -460,13 +460,15 @@ if ($null -ne $deadlineGiven -and ($deadlineGiven -le $dlCheckedUtc -or (Test-Dv
 # r5 (keys r4b B1, adversary r4c A2): -RunDir is resolved to its provider path FIRST, against the PowerShell location, and the write and every later path are built from that
 # one value. Joined raw, a bare drive spec ('C:') made C:\batch-jobs at the drive root while Resolve-Path named the drive's current directory as the run dir.
 # (adversary-e8faec83.json A1: a -RunDir on another provider, HKCU:\Software or Env:\x, resolves to a bare provider path the write would read relative to the file-system
-# location; one whose provider path is not a fully qualified file-system path is refused typed, before the write.)
+# location; one whose provider path is not a fully qualified file-system path is refused typed, before the write. adversary-8b676e8a.json A1: the write and the
+# resolution then name the FileSystem provider and join natively, so a non-file-system PowerShell location, Env: for one, cannot re-read a \\?\ or UNC run dir in its
+# own provider; ProviderPath is the native path every later .NET call opens.)
 try {
     $rdShown = $RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null
     $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
     if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-Usage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
-    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null
-    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
+    New-Item -ItemType Directory -Force -Path "Microsoft.PowerShell.Core\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))" | Out-Null
+    $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
 }
 catch {
     if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))) {
@@ -474,8 +476,8 @@ catch {
     }
     throw
 }
-$jobDir = Join-Path $RunDir 'batch-jobs'
-$batchLog = Join-Path $RunDir 'batch.log'
+$jobDir = [IO.Path]::Combine($RunDir, 'batch-jobs')   # (r5, adversary-8b676e8a.json A1 sibling: joined natively, as the write above, whatever the PowerShell location)
+$batchLog = [IO.Path]::Combine($RunDir, 'batch.log')
 $t0 = [DateTime]::UtcNow
 if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)) {
     # (adversary-86d0baab.json A5: the refusal names both clocks, since a wall clock stepped back can put the run's start before the deadline it passed)

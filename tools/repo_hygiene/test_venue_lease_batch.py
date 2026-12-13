@@ -5955,7 +5955,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     # ask. A new writer that is neither fails this test, so the next unguarded writer is found here, not by a reviewer.
     _R7_UNGUARDED_OK = {
         # VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 (adversary-86d0baab.json A1): one write now makes both
-        "New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs')": "creates -RunDir and batch-jobs (one write) before any input is accepted",
+        # (r5, keys r4b B1 + adversary-8b676e8a.json A1: built from the resolved, file-system-qualified -RunDir)
+        "New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\"": "creates -RunDir and batch-jobs (one write) before any input is accepted",
         "$null = New-Item -ItemType Directory -Path $redirect": "the output redirect: a NEW folder under TEMP, never -RunDir",
         "[IO.File]::Open($f, [IO.FileMode]::CreateNew": "the job file: CreateNew in a folder the guard just asked about (or the TEMP redirect); it never opens an existing file",
         "[IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read": "a read",
@@ -12009,7 +12010,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         # 6 h default (and every room counted from $t0) earlier than on aec316cb. The check reads its own clock before the first write; $t0 is read where it always was.
         src = RUNNER.read_text(encoding="utf-8")
         past = src.index("Stop-Usage \"DEADLINE_UTC_PAST ")
-        mkdir_run = mkdir_jobs = src.index("New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null")   # (r2: one write makes both)
+        mkdir_run = mkdir_jobs = src.index("New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null")   # (r2: one write makes both)
         t0 = src.index("\n$t0 = [DateTime]::UtcNow\n")
         self.assertLess(past, mkdir_run, "the past-deadline refusal comes before -RunDir is created")
         self.assertGreater(t0, mkdir_jobs, "the run start ($t0, the 6 h default's anchor) is read after the run-dir setup, as on aec316cb")
@@ -12032,7 +12033,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             + f"$script:spinOn = '{spin_on}'\n"
             + "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path)\n"
             + "  $which = $(if ($Path -like '*batch-jobs') { 'jobs' } else { 'run' }); if ($which -ceq $script:spinOn) { " + dl_at_write + " }\n"
-            + "  $null = [IO.Directory]::CreateDirectory($Path)\n"
+            + "  $Path = $Path -replace '^Microsoft\\.PowerShell\\.Core\\\\FileSystem::', ''; $null = [IO.Directory]::CreateDirectory($Path)\n"
             + "  if ($script:spinOn -ceq 'jobs-vanish') { " + dl_at_write + "; [IO.Directory]::Move($RunDir, \"$RunDir.moved\") }\n"
             + "  return [IO.DirectoryInfo]::new($Path) }\n"
             + f"$RunDir = '{psq(run_dir)}'\n"
@@ -12281,19 +12282,29 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             root = self.case / f"drv-{i}"
             (root / "sub").mkdir(parents=True)
             rows.append((i, root, spec_t, None))
+        # r5 adversary-8b676e8a.json A1 (introduced by 8b676e8a): from a PowerShell location on another provider (Env:), Join-Path, New-Item and Resolve-Path re-read a
+        # \\?\ (or UNC) run dir in THAT provider, so batch-jobs was never made under it. Run from Env:, a FileSystem-qualified \\?\ spelling and a plain absolute one.
+        env_loc = set()
+        for name, prefix in (("q1", "FileSystem::\\\\?\\"), ("q2", "")):
+            i = len(rows)
+            root = self.case / f"drv-{i}"
+            (root / "sub").mkdir(parents=True)
+            rows.append((i, root, f"{prefix}{root}\\{name}", root / name))
+            env_loc.add(i)
         script = ("function Stop-Usage([string]$Message) { throw \"BATCH_USAGE $Message\" }\n"
                   "function Invoke-Setup([string]$Spec) { $RunDir = $Spec; $DeadlineUtc = ''\n" + block + "\nreturn $RunDir + '|' + $jobDir }\n")
         for i, root, spec, _ in rows:
-            script += (f"$null = New-PSDrive -Name 'VLB{i}' -PSProvider FileSystem -Root '{psq(root)}' -Scope Global; Set-Location -LiteralPath 'VLB{i}:\\sub'\n"
+            loc = "Env:" if i in env_loc else f"VLB{i}:\\sub"
+            script += (f"$null = New-PSDrive -Name 'VLB{i}' -PSProvider FileSystem -Root '{psq(root)}' -Scope Global; Set-Location -LiteralPath '{loc}'\n"
                        f"try {{ [Console]::Out.WriteLine('ROW|{i}|' + (Invoke-Setup '{psq(spec)}')) }} catch {{ [Console]::Out.WriteLine('ERR|{i}|' + $_.Exception.Message) }}\n")
         script += ("$unc = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('\\\\srv\\share\\run')\n"
-                   "[Console]::Out.WriteLine('UNC|' + $unc + '|' + (Join-Path $unc 'batch-jobs'))\n")
+                   "[Console]::Out.WriteLine('UNC|' + $unc + '|' + [IO.Path]::Combine($unc, 'batch-jobs'))\n")
         ps1 = self.case / "setup-paths.ps1"
         ps1.write_text(script, encoding="utf-8-sig")
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         got = {int(ln.split("|")[1]): ln.split("|")[2:] for ln in out.stdout.splitlines() if ln.startswith(("ROW|", "ERR|"))}
-        norm = lambda p: os.path.normcase(str(p).rstrip("\\/"))
+        norm = lambda p: os.path.normcase(re.sub(r"\A\\\\\?\\", "", str(p)).rstrip("\\/"))
         bad = []
         for i, root, spec, want in rows:
             made = sorted(norm(p) for p in root.rglob("batch-jobs"))
@@ -12365,7 +12376,8 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         mk = setup.index("try {\n    $rdShown = $RunDir -replace '[\\p{C}\\p{Zl}\\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null\n"
                          "    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)\n"
                          "    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-Usage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ")
-        nk = setup.index("    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null\n    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path\n}\ncatch {\n")
+        nk = setup.index("    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n"
+                         "    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n}\ncatch {\n")
         self.assertEqual(setup[mk:nk].count("\n"), 4, "nothing but the resolution and its refusal stands between the try and the write")
         mk = nk
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
