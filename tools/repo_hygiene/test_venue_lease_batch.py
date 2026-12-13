@@ -9673,7 +9673,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "    if ($floor -lt 1) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'not started' } }\n"
                   "    $script:fake = $script:fake.AddSeconds([Math]::Min($script:recheckSec, $floor + $script:CommittedSpecCheckCleanupMs / 1000.0))\n"
                   "    if ($script:recheckSec -gt $floor) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'killed' } }\n"
-                  "    if ($script:recheckRefuses) { return [pscustomobject]@{ code = 'LEG_SPEC_NOT_COMMITTED'; legs = @([pscustomobject]@{ planItem = 1 }); detail = 'NOT-COMMITTED; no claim or lease is taken' } }\n"
+                  "    if ($script:recheckRefuses) { return [pscustomobject]@{ code = 'LEG_SPEC_NOT_COMMITTED'; legs = @([pscustomobject]@{ planItem = 1 }); detail = 'NOT-COMMITTED; no claim or lease is taken on it (commit the spec first)' } }\n"
                   "    $null }\n"
                   "function Stop-PlanRefused { param($Code, $Item, $Detail) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"PLAN $Code $Detail\"; throw 'REFUSED' }\n"
                   "function Stop-Usage { param($m) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"USAGE $m\"; throw 'REFUSED' }\n"
@@ -9821,6 +9821,19 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN ", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_r4_pass3_a2_a_leg_checkout_under_a_non_ascii_folder_is_gated(self) -> None:
+        # adversary-c364ba7c.json A2: the child decoded git's UTF-8 --show-toplevel with the console's OEM code page, so a leg checkout under a non-ASCII folder compared unequal to
+        # itself, ls-tree was skipped and the gate read NO_CHECK with the consent working file absent (HEAD commits both admission files). The child decodes git as UTF-8: the gate
+        # is on and the uncommitted spec is refused.
+        repo, _specs, leg = self.committed_spec_leg_checkout("leg-café")
+        (repo / "tools" / "profiling" / "dual-venue" / "venue-clip-consent.json").unlink()
+        loose = self.uncommitted_spec("cs-loose")
+        r = self.run_plan_with_leg(self.write_plan([self.item(loose, "A", self.commit_a)]), leg)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_", r.stderr)
         self.assertEqual(self.kinds(), [])
         self.assertFalse(self.claim_path.exists())
 
