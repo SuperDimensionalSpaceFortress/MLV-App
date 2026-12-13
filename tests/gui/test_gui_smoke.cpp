@@ -5898,8 +5898,17 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     // The real teardown the aboutToBeDestroyed handler runs on a genuine context
     // recreation -- destroys the GL texture/programs/LUT set, and (this round's fix)
     // re-arms m_textureDirty because m_pendingImage (frame A) is still retained.
-    win->makeCurrent();
+    QOffscreenSurface foreignSurface;
+    foreignSurface.create();
+    QOpenGLContext foreign;
+    foreign.setFormat(foreignSurface.requestedFormat());
+    QVERIFY(foreign.create() && foreign.makeCurrent(&foreignSurface));
     emit win->context()->aboutToBeDestroyed();
+    QCOMPARE(QOpenGLContext::currentContext(), &foreign);
+    QCOMPARE(foreign.surface(), static_cast<QSurface *>(&foreignSurface));
+    foreign.doneCurrent();
+    win->makeCurrent();
+    win->context()->functions()->glPixelStorei(GL_UNPACK_ROW_LENGTH, 256);
     win->doneCurrent();
     QVERIFY2(rgb16 || !win->m_pendingImage.isNull(),
              "Test setup expected frame A to still be retained in m_pendingImage after teardown");
@@ -5911,6 +5920,12 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     quint64 forced = 0;
     QVERIFY(GpuDisplayWindow::paintPendingNowIfActive(&forced));
     QCOMPARE(forced, serialA);
+    win->makeCurrent();
+    GLint rowLength = 0;
+    win->context()->functions()->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
+    QCOMPARE(rowLength, 256);
+    win->context()->functions()->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    win->doneCurrent();
     QVERIFY(win->m_texturePresentationActive);
     QVERIFY(!GpuDisplayWindow::paintPendingForSerialIfActive(serialA));
 

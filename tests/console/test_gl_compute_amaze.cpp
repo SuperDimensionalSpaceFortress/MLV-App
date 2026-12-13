@@ -1106,6 +1106,20 @@ TEST(GlComputeAmazeR4, ReinitializeBeforeHybridSubmitAndRetryLostUploads)
     ASSERT_TRUE(upload.contains("update();"));
 }
 
+TEST(GlComputeAmazeR5, RetainedUploadsRefuseLostContextsOrFailedTransfers)
+{
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const auto vp = readRepoText("platform/qt/GpuDisplayViewport.cpp");
+    ASSERT_FALSE(win.contains("while ( glGetError() != GL_NO_ERROR )"));
+    for (const auto &src : {win, vp})
+    {
+        ASSERT_TRUE(src.contains("GpuPixelUnpackScope unpack"));
+        ASSERT_TRUE(src.contains("!unpack.succeeded()"));
+        ASSERT_TRUE(src.contains("GpuCurrentContextRestorer restore"));
+    }
+    ASSERT_TRUE(vp.contains("!viewport->hasPendingFrame()"));
+}
+
 TEST(GlComputeAmazeR4, AcquisitionAndPendingPaintFailClosed)
 {
     const auto amaze = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
