@@ -112,6 +112,10 @@ void setApplicationAbsentForTesting(bool absent);
  *  runs). Cleared by resetForTesting. */
 void setBeforeRecentReadForTesting(std::function<void()> hook);
 
+/*! Test-only, r4 (sol r3c H1): runs at the end of the session-loss handler's read of the stored losses, after every row is read
+ *  and before the handler's second clock reading (the clock moving while the store is read). Cleared by resetForTesting. */
+void setEndOfRecentReadForTesting(std::function<void()> hook);
+
 /*! Test-only (adversary 4ba63ef8:A1, A7): the session-loss handler's wall clock, in UTC ms; empty = the real one. Cleared by
  *  resetForTesting. */
 void setClockForTesting(std::function<long long()> clock);

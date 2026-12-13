@@ -3130,6 +3130,72 @@ TEST(PlaybackBackendApply, ALossAnotherInstanceStoresWhileTheHandlerRunsStillCou
     }
 }
 
+// r4 (sol r3c H1, fable r3c hardening 1) TIMING_SWEEP: the second clock reading is pinned to the END of the store read. Another
+// instance stores a loss at T+50 before the read (the before-read hook), and the hook leaves the clock at `before`; the clock then
+// reads `end` at the end of the store read. `before` is T+40, T+49, T+50 or T+60 and `end` is swept T+40 .. T+60 in 1 ms steps,
+// so each side of the stored row's time is crossed in both directions (a clock that moves on, and one that steps back). The row
+// counts, and the safe start is set, exactly when `end` is not before T+50: `before` never decides it. A reading taken right
+// after the before-read hook (sol's mutation) reads `before` and fails 40 of the 84 points.
+TEST(PlaybackBackendApply, TheSecondClockReadingIsTakenAtTheEndOfTheStoreRead)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const long long T = kPinnedClockMs;
+    int points = 0, set = 0, endRan = 0;
+    for (const long long before : {T + 40, T + 49, T + 50, T + 60})
+    {
+        for (long long end = T + 40; end <= T + 60; ++end)
+        {
+            {
+                const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+                for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
+                s->remove(QString::fromLatin1(core::kKeyRecentLosses));
+                s->sync();
+            }
+            breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+            long long clock = T;
+            GpuDeviceLossBreaker::setClockForTesting([&clock]() { return clock; });
+            GpuDeviceLossBreaker::setBeforeRecentReadForTesting([&clock, &unknownKey, T, before]() {
+                core::Loss other;
+                other.utcMs = T + 50;
+                other.key = unknownKey;
+                const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+                s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{QString::fromStdString(core::serialize(other))});
+                s->sync();
+                clock = before;
+            });
+            GpuDeviceLossBreaker::setEndOfRecentReadForTesting([&clock, &endRan, end]() {
+                clock = end;
+                ++endRan;
+            });
+            GpuFieldTelemetry::CudaFault loss;
+            loss.dll = "recon";
+            loss.stage = "create:device_count";
+            loss.rc = -1;
+            loss.cudaCode = 719;
+            loss.cudaName = "cudaErrorLaunchFailure";
+            loss.site = "end of store read test";
+            loss.utcMs = static_cast<double>(T - 1000);
+            GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);
+            GpuDeviceLossBreaker::onFault(loss);
+            GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);
+            GpuDeviceLossBreaker::deliverPendingSessionLoss();
+            QCoreApplication::processEvents();
+            const bool want = end >= T + 50;
+            const std::string tag = "before=T+" + std::to_string(before - T) + " end=T+" + std::to_string(end - T);
+            ASSERT_EQ(tag + (want ? " set" : " unset"), tag + (storedSafeStart() ? " set" : " unset"));
+            ASSERT_EQ(want ? 2 : 1, (int)storedRecentLosses().size());
+            set += want ? 1 : 0;
+            ++points;
+        }
+    }
+    ASSERT_EQ(4 * 21, points);
+    ASSERT_EQ(4 * 21, endRan);
+    ASSERT_EQ(4 * 11, set);
+}
+
 // Adversary 4ba63ef8:A1: the clock steps back while the handler runs (5000 -> 2000 ms past a base, before the store is read). The
 // fault time is checked against the first reading, 5000, and kept (1000); the present is the reading after the store, 2000, never
 // the later of the two, so a stored row at 4000 is later than the present and is dropped.

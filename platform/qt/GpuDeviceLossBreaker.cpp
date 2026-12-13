@@ -66,6 +66,7 @@ std::function<std::vector<core::GpuIdentity>()> g_cardReaderForTesting;
 std::function<core::CardRead()> g_cardInventoryReaderForTesting;
 std::function<GpuFieldTelemetry::GlIdentity()> g_glIdentityForTesting;
 std::function<void()> g_beforeRecentReadForTesting;
+std::function<void()> g_endOfRecentReadForTesting;
 std::function<long long()> g_clockForTesting;
 constexpr int kCardReadTimeoutMs = 2000;
 
@@ -95,6 +96,7 @@ std::vector<core::Loss> readRecent(QSettings & settings)
         core::Loss loss;
         if (core::parse(entry.toStdString(), &loss)) recent.push_back(loss);
     }
+    if (g_endOfRecentReadForTesting) g_endOfRecentReadForTesting();
     return recent;
 }
 
@@ -181,6 +183,7 @@ void handleSessionLoss()
     if (g_beforeRecentReadForTesting) g_beforeRecentReadForTesting();
     std::unique_ptr<QSettings> settings = automation_settings::openAppSettings();
     std::vector<core::Loss> recent = readRecent(*settings);
+    // r4 (sol r3c H1): the second reading is taken at the END of the store read, so the clock movement during the read counts.
     const long long afterStore = currentUtcMs();
     // A stored entry later than afterStore (a clock step back, a restored store) is dropped. The bound is not the fault time:
     // a startup loss is handled up to kWindowMs after it, and a loss stored in between still counts.
@@ -397,6 +400,7 @@ void resetForTesting()
     g_cardInventoryReaderForTesting = nullptr;
     g_glIdentityForTesting = nullptr;
     g_beforeRecentReadForTesting = nullptr;
+    g_endOfRecentReadForTesting = nullptr;
     g_clockForTesting = nullptr;
     g_sessionLossUtcMs.store(0);
     g_sessionLossBeforeApplication.store(false);
@@ -426,6 +430,11 @@ void setApplicationAbsentForTesting(bool absent)
 void setBeforeRecentReadForTesting(std::function<void()> hook)
 {
     g_beforeRecentReadForTesting = std::move(hook);
+}
+
+void setEndOfRecentReadForTesting(std::function<void()> hook)
+{
+    g_endOfRecentReadForTesting = std::move(hook);
 }
 
 void setClockForTesting(std::function<long long()> clock)
