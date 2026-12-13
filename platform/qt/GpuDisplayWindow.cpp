@@ -1820,14 +1820,15 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     }
     applySamplingMode(options.samplingMode);
 
-    // GL-COMPUTE-AMAZE-PHASE1-1 r1 (A1/A3/G5): one named decision, off until admission is wired
-    // (see GpuGlComputeAmaze::kPresentRouteAdmitted). Suppression refuses, never falls back to GL
-    // compute, and no CUDA backend probe runs per presented frame.
-    const bool useGl43Compute = GpuGlComputeAmaze::presentRouteSelected(
-        GpuGlComputeAmaze::kPresentRouteAdmitted,
-        m_supportsGl43Compute,
-        m_gl43ComputeShaderFailed,
-        llrpGpuCudaSuppressed() != 0);
+    const bool glComputeBackendRequested =
+        qEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON_BACKEND").trimmed()
+            .compare(QLatin1String("opengl"), Qt::CaseInsensitive) == 0;
+    const bool useGl43Compute =
+        m_supportsGl43Compute
+        && !m_gl43ComputeShaderFailed
+        && (glComputeBackendRequested
+            || llrpGpuCudaSuppressed() != 0
+            || !gpuAmazeDebayerProbeBackend().available);
     bool ok = false;
     if ( useGl43Compute )
     {
@@ -2203,11 +2204,15 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     // R4: the device input of a reused frame, for the identity check after the swap (identity legs only)
     const uint16_t *reusedDeviceBayer16 = nullptr;
 
+    const bool glComputeBackendRequested =
+        qEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON_BACKEND").trimmed()
+            .compare(QLatin1String("opengl"), Qt::CaseInsensitive) == 0;
     const bool useGl43ComputeRecon =
         m_supportsGl43Compute
         && !m_gl43ComputeShaderFailed
         && !retainedDeviceValid
-        && (llrpGpuCudaSuppressed() != 0
+        && (glComputeBackendRequested
+            || llrpGpuCudaSuppressed() != 0
             || llrpGpuPlaybackReconBackendInstalled() == 0
             || !gpuAmazeDebayerProbeR16TextureBackend().available);
     if ( useGl43ComputeRecon )
