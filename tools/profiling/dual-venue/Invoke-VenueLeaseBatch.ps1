@@ -339,10 +339,6 @@ $legCheckout = try { [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([IO.
 if ($CommittedSpecRepoRoot -and ($umRunIsReal -or ([bool]$legCheckout -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venues.json') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venue-clip-consent.json') -PathType Leaf)))) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
 $script:CommittedSpecRepo = $(if ($CommittedSpecRepoRoot) { $CommittedSpecRepoRoot } else { $legCheckout })
 $script:CommittedSpecLegRepo = $legCheckout
-# r2 (adversary-b8d83682.json A4): the lookups run with the module beside -LegScript, the one that leg imports (Invoke-VenueLeg.ps1:97), when there is one (the child looks; nothing is
-# probed here); else, and always under the seam, with this runner's own
-$script:CommittedSpecLegModule = $(if ($CommittedSpecRepoRoot) { '' } else { try { Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($LegScript))) 'DualVenueRunner.psm1' } catch { '' } })
-$script:CommittedSpecChecked = $false   # r2: set when a check RAN (the gate was on); only then is it repeated after the claim is taken
 $script:SpecBudgetLegSpecSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # spec digest key -> Get-DvLegSpecSha256 of the bytes the export budget preflight judged
 $script:CommittedSpecCheckCapSec = 300   # the bounded child's hard cap (the first lookup reads every committed leg blob once: about 21 s for 195 legs on this host)
 $script:CommittedSpecCheckReserveSec = 2
@@ -1737,83 +1733,116 @@ function Get-UncommittedLegRefusal([object[]]$Legs) {
         $want[$lf].Add($leg)
     }
     $unknown = { param([string]$Why) [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = "whether the planned leg specs are committed at the checkout '$($script:CommittedSpecRepo)' the leg reads is unknown: $Why; no claim or lease is taken" } }
-    # r1 fix 2 (adversary-03615f38.json A5): a PowerShell single-quoted literal also ends at U+2018-U+201B, so every one of them is doubled, as the ASCII quote is
-    $q = { param([string]$s) "'" + [regex]::Replace($s, "['‘’‚‛]", { param($m) $m.Value + $m.Value }) + "'" }
     $pwshExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $shas = @($want.Keys)
     $missingShas = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $unreadable = [Collections.Generic.List[string]]::new()
     $headSha = $null
-    # r1 fix 2 (adversary-03615f38.json A3): at most 150 digests per child (about 10 KB of -Command text, far under the 32767-character command line), so a plan of any size launches;
-    # every child must report the SAME HEAD at its start and its end. r2: at least one child runs (it decides the gate) even when no digest was recorded.
+    # r2 fix 1 (adversary-b2f435be.json A4, A10): the child's program is ONE constant text: nothing is substituted into it (a value carrying a placeholder name rewrote a later field) and
+    # no path or digest rides on its command line (a long checkout path pushed it past 32767 characters). Every input reaches it in an MLV_CSC_* environment variable of this process,
+    # set for the launch and removed after it (each value is far under the 32767-character variable limit). The child's program:
+    # - drops every inherited GIT_* variable and forces the trace variables off, as Invoke-DvGit does (A7: a GIT_TRACE2_EVENT naming an input file made the direct git calls append to it);
+    # - asks the absolute -DeadlineUtc before EVERY read (adversary-b8d83682.json A6, adversary-b2f435be.json A8): nothing is read at or after it;
+    # - decides the gate (adversary-b8d83682.json A1, A2, A8; adversary-b2f435be.json A1): both admission files on disk, OR the checkout is its own git top level and HEAD commits both,
+    #   is GATE_ON. NO_CHECK only on positive evidence the real leg could not pass its admission read (no such folder; git says "not a git repository"; a top level whose HEAD lacks
+    #   them; a folder inside another repository). Any other git answer (a malformed config, a corrupt HEAD) is GATE_UNKNOWN, which fails closed;
+    # - A7 of 79b2c54e: a digest the lookup does not find is looked up once more; and (adversary-b8d83682.json A5, adversary-b2f435be.json A6) when one is still missing, every committed
+    #   leg blob at that HEAD is read again with the module's own Get-DvBlobById and hashed with its own Get-DvLegSpecSha256: a blob that cannot be read is BLOB_UNREADABLE and a
+    #   missing digest that this second read finds is FOUND_LATE; either one makes the answer UNKNOWN, so "not committed" is said only when every committed leg blob was read.
+    # The lookups use THIS runner's DualVenueRunner.psm1 for both identities (the working copy's digest, judged above, and the committed blobs'): one digest authority (adversary-b2f435be.json
+    # A5: a lookup with the leg's sibling module split it; adversary-b8d83682.json A4 is answered in the PR body, DISTINGUISH).
+    $childProgram = @'
+$ErrorActionPreference = 'Stop'
+foreach ($n in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'GIT_*' } | ForEach-Object { $_.Name })) { Remove-Item -LiteralPath "Env:$n" }
+foreach ($n in 'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF') { Set-Item -LiteralPath "Env:$n" -Value '0' }
+$env:GIT_TERMINAL_PROMPT = '0'; $env:GIT_NO_LAZY_FETCH = '1'; $env:LC_ALL = 'C'; $env:LANGUAGE = 'C'
+$deadlineUtc = [DateTime]::Parse($env:MLV_CSC_DEADLINE, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+    function Assert-Room { if ([DateTime]::UtcNow -ge $deadlineUtc) { 'PAST_DEADLINE'; exit 0 } }
+Assert-Room
+$legRepo = [string]$env:MLV_CSC_LEGREPO; $repo = [string]$env:MLV_CSC_REPO; $seam = $env:MLV_CSC_SEAM -ceq '1'
+$gate = 'off'
+if ($legRepo) {
+    $dv = Join-Path $legRepo 'tools\profiling\dual-venue'
+    if ((Test-Path -LiteralPath (Join-Path $dv 'venues.json') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $dv 'venue-clip-consent.json') -PathType Leaf)) { $gate = 'on' }
+    elseif (Test-Path -LiteralPath $legRepo -PathType Container) {
+        Assert-Room
+        $top = @(& git --no-replace-objects -C $legRepo rev-parse --show-toplevel 2>&1); $topExit = $LASTEXITCODE
+        if ($topExit -ne 0) { if (-not (($top -join ' ') -match 'not a git repository')) { $gate = 'unknown: ' + (($top -join ' ') -replace '\s+', ' ') } }
+        elseif ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([string]$top[-1])) -ieq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($legRepo))) {
+            Assert-Room
+            $ls = @(& git --no-replace-objects -C $legRepo ls-tree --name-only HEAD -- tools/profiling/dual-venue/venues.json tools/profiling/dual-venue/venue-clip-consent.json 2>&1)
+            if ($LASTEXITCODE -ne 0) { $gate = 'unknown: ' + (($ls -join ' ') -replace '\s+', ' ') }
+            elseif (@($ls | Where-Object { [string]$_ -ceq 'tools/profiling/dual-venue/venues.json' -or [string]$_ -ceq 'tools/profiling/dual-venue/venue-clip-consent.json' }).Count -eq 2) { $gate = 'on' }
+        }
+    }
+}
+if ($gate -cne 'on' -and $gate -cne 'off') { 'GATE_UNKNOWN ' + $gate; exit 0 }
+if ($seam) { if ($gate -ceq 'on') { 'SEAM_REFUSED'; exit 0 } } elseif ($gate -ceq 'off') { 'NO_CHECK'; exit 0 }
+'GATE_ON'
+Assert-Room
+Import-Module $env:MLV_CSC_MODULE -Force -DisableNameChecking
+Assert-Room
+$s1 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
+if (-not $s1.ok) { 'SOURCES_NOT_OK ' + [string]$s1.reason; exit 0 }
+$head = [string]$s1.headCommit
+'HEAD ' + $head
+$miss = [Collections.Generic.List[string]]::new()
+foreach ($sha in @(([string]$env:MLV_CSC_SHAS) -split ',' | Where-Object { $_ })) {
+    Assert-Room
+    if (-not (Find-DvCommittedLegSpec -RepoRoot $repo -Commit $head -LegSpecSha256 $sha).ok) { Assert-Room; if (-not (Find-DvCommittedLegSpec -RepoRoot $repo -Commit $head -LegSpecSha256 $sha).ok) { $miss.Add($sha) } }
+}
+foreach ($sha in $miss) { 'MISSING ' + $sha }
+if ($miss.Count) {
+    Assert-Room
+    $tree = @(& git --no-replace-objects -c core.quotePath=false -C $repo ls-tree -r -z $head -- tools/profiling/dual-venue/legs 2>$null)
+    if ($LASTEXITCODE -ne 0) { 'BLOB_UNREADABLE tree' } else {
+        foreach ($rec in @(($tree -join "`n") -split "`0")) {
+            if ($rec.Trim() -cnotmatch '^[0-7]{6} blob (?<id>[0-9a-f]{40})\t(?<p>.+)$' -or -not $Matches['p'].EndsWith('.json', [StringComparison]::Ordinal)) { continue }
+            $id = $Matches['id']
+            Assert-Room
+            $b = Get-DvBlobById -RepoRoot $repo -BlobSha $id
+            if (-not $b.ok) { 'BLOB_UNREADABLE ' + $id; continue }
+            $d = Get-DvLegSpecSha256 $b.bytes
+            if ($miss.Contains($d)) { 'FOUND_LATE ' + $d }
+        }
+    }
+}
+Assert-Room
+$s2 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
+'HEAD_END ' + $(if ($s2.ok) { [string]$s2.headCommit } else { 'unreadable ' + [string]$s2.reason })
+Assert-Room
+'DONE'
+'@
+    # r1 fix 2 (adversary-03615f38.json A3): at most 150 digests per child, so a plan of any size launches; every child must report the SAME HEAD at its start and its end.
+    # r2: at least one child runs (it decides the gate) even when no digest was recorded; and every chunk must see the SAME gate (adversary-b2f435be.json A2: a later chunk's NO_CHECK
+    # returned from the whole function and discarded an earlier chunk's miss).
+    $gateSeen = $null
     for ($at = 0; $at -lt [Math]::Max(1, $shas.Count); $at += 150) {
         $chunkEnd = $at + 150; if ($chunkEnd -gt $shas.Count) { $chunkEnd = $shas.Count }
         $chunk = @(if ($chunkEnd -gt $at) { $shas[$at..($chunkEnd - 1)] })
-        # A7: a digest the lookup does not find is looked up once more before it is reported missing (a transient read of one blob reads as no match in Find-DvCommittedLegSpec, as in the leg)
-        # r2 (adversary-b8d83682.json A5): and when one is still missing, every committed leg blob at that HEAD is asked once more (one git cat-file --batch-check); a blob git cannot
-        # read is BLOB_UNREADABLE, so "not found" is never reported for a spec whose committed bytes could not be read (UNKNOWN, not NOT_COMMITTED).
-        # r2 (adversary-b8d83682.json A6): the child carries the absolute -DeadlineUtc, answers PAST_DEADLINE instead of reading past it, and asks again before its DONE.
-        $child = @'
-$ErrorActionPreference = 'Stop'
-$deadlineUtc = [DateTime]::Parse(__DEADLINE__, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-if ([DateTime]::UtcNow -ge $deadlineUtc) { 'PAST_DEADLINE'; exit 0 }
-$legRepo = __LEGREPO__
-$repo = __REPO__
-$seam = __SEAM__
-$gate = $false
-if ($legRepo) {
-    $dv = Join-Path $legRepo 'tools\profiling\dual-venue'
-    $gate = (Test-Path -LiteralPath (Join-Path $dv 'venues.json') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $dv 'venue-clip-consent.json') -PathType Leaf)
-    if (-not $gate -and (Test-Path -LiteralPath $legRepo -PathType Container)) {
-        $top = [string](& git -C $legRepo rev-parse --show-toplevel 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $top -and [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($top)) -ieq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($legRepo))) {
-            $null = & git -C $legRepo cat-file -e 'HEAD:tools/profiling/dual-venue/venues.json' 2>$null
-            if ($LASTEXITCODE -eq 0) { $null = & git -C $legRepo cat-file -e 'HEAD:tools/profiling/dual-venue/venue-clip-consent.json' 2>$null; $gate = $LASTEXITCODE -eq 0 }
-        }
-    }
-}
-if ($seam) { if ($gate) { 'SEAM_REFUSED'; exit 0 } } elseif (-not $gate) { 'NO_CHECK'; exit 0 }
-'GATE_ON'
-$legModule = __LEGMODULE__
-Import-Module $(if ($legModule -and (Test-Path -LiteralPath $legModule -PathType Leaf)) { $legModule } else { __OWNMODULE__ }) -Force -DisableNameChecking
-$s1 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
-if (-not $s1.ok) { 'SOURCES_NOT_OK ' + [string]$s1.reason; exit 0 }
-'HEAD ' + [string]$s1.headCommit
-$miss = @(foreach ($sha in @(__SHAS__)) { if (-not (Find-DvCommittedLegSpec -RepoRoot $repo -Commit ([string]$s1.headCommit) -LegSpecSha256 $sha).ok -and -not (Find-DvCommittedLegSpec -RepoRoot $repo -Commit ([string]$s1.headCommit) -LegSpecSha256 $sha).ok) { $sha } })
-foreach ($sha in $miss) { 'MISSING ' + $sha }
-if ($miss.Count) {
-    $tree = @(& git -C $repo ls-tree -r -z ([string]$s1.headCommit) -- tools/profiling/dual-venue/legs 2>$null)
-    if ($LASTEXITCODE -ne 0) { 'BLOB_UNREADABLE tree' } else {
-        $ids = @(($tree -join "`n") -split "`0" | ForEach-Object { if ($_.Trim() -cmatch '^[0-7]{6} blob (?<id>[0-9a-f]{40})\t(?<p>.+)$' -and $Matches['p'].EndsWith('.json', [StringComparison]::Ordinal)) { $Matches['id'] } })
-        if ($ids.Count) {
-            $rows = @($ids | & git -C $repo cat-file --batch-check 2>$null)
-            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-            foreach ($row in $rows) { if ([string]$row -cmatch '^(?<id>[0-9a-f]{40}) blob [0-9]+$') { [void]$seen.Add($Matches['id']) } }
-            foreach ($id in $ids) { if (-not $seen.Contains($id)) { 'BLOB_UNREADABLE ' + $id } }
-        }
-    }
-}
-$s2 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
-'HEAD_END ' + $(if ($s2.ok) { [string]$s2.headCommit } else { 'unreadable ' + [string]$s2.reason })
-if ([DateTime]::UtcNow -ge $deadlineUtc) { 'PAST_DEADLINE'; exit 0 }
-'DONE'
-'@
-        $child = $child.Replace('__DEADLINE__', (& $q $deadline.ToUniversalTime().ToString('o'))).Replace('__LEGREPO__', (& $q ([string]$script:CommittedSpecLegRepo))).Replace('__REPO__', (& $q $script:CommittedSpecRepo)).Replace('__SEAM__', $(if ($CommittedSpecRepoRoot) { '$true' } else { '$false' })).Replace('__LEGMODULE__', (& $q ([string]$script:CommittedSpecLegModule))).Replace('__OWNMODULE__', (& $q (Join-Path $here 'DualVenueRunner.psm1'))).Replace('__SHAS__', ((@($chunk) | ForEach-Object { "'$_'" }) -join ', '))
+        $childEnv = [ordered]@{ MLV_CSC_DEADLINE = $deadline.ToUniversalTime().ToString('o'); MLV_CSC_LEGREPO = [string]$script:CommittedSpecLegRepo; MLV_CSC_REPO = [string]$script:CommittedSpecRepo
+            MLV_CSC_SEAM = $(if ($CommittedSpecRepoRoot) { '1' } else { '0' }); MLV_CSC_MODULE = (Join-Path $here 'DualVenueRunner.psm1'); MLV_CSC_SHAS = (@($chunk) -join ',') }
         # A6 (both passes): the bound is what is left before -DeadlineUtc, read in the statement that starts the child, less the reserve and the cleanup budget; no room starts nothing
         $boundFloor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))
         if ($boundFloor -lt 1) { return (& $unknown "the check was not started: under $($script:CommittedSpecCheckReserveSec) s and the cleanup budget were left before -DeadlineUtc") }
         # r2 (adversary-b8d83682.json A7): a child that cannot be started (Process.Start throwing: quota, ERROR_NOT_ENOUGH_QUOTA) is the typed UNKNOWN, never an untyped exit
         try {
-            $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $child) -TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs
+            foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [string]$childEnv[$k]) }
+            $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $childProgram) -TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs
         } catch { return (& $unknown "the check could not be started ($($_.Exception.Message -replace '\s+', ' '))") }
+        finally { foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $null) } }
         # r2 (adversary-b8d83682.json A6): an answer that lands at or after -DeadlineUtc (a parent suspended past it, whatever the child's own bound) is not acted on
         if ([DateTime]::UtcNow -ge $deadline) { return (& $unknown "the check answered at or after -DeadlineUtc $($deadline.ToUniversalTime().ToString('o'))") }
         if ($bp.timedOut) { return (& $unknown "the check did not answer in $([int]$boundFloor) s ($(if ($bp.started -eq $false) { 'not started' } elseif ($bp.killConfirmed) { 'killed, kill confirmed' } else { 'killed, kill UNCONFIRMED' }))") }
         $lines = @(([string]$bp.stdout) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        if ($bp.exit -eq 0 -and $lines.Count -ge 1 -and $lines[-1] -ceq 'NO_CHECK' -and $lines.Count -eq 1) { return $null }
-        if ($bp.exit -eq 0 -and $lines.Count -ge 1 -and $lines[-1] -ceq 'SEAM_REFUSED' -and $lines.Count -eq 1) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
         if (@($lines | Where-Object { $_ -ceq 'PAST_DEADLINE' }).Count) { return (& $unknown "the check reached -DeadlineUtc $($deadline.ToUniversalTime().ToString('o')) before it could answer") }
-        $script:CommittedSpecChecked = $true
+        $gateUnknown = @($lines | Where-Object { $_.StartsWith('GATE_UNKNOWN ', [StringComparison]::Ordinal) })
+        if ($gateUnknown.Count) { return (& $unknown "whether the leg checkout '$($script:CommittedSpecLegRepo)' is one the leg can read could not be decided ($($gateUnknown[0].Substring(13)))") }
+        $chunkGate = $(if ($bp.exit -eq 0 -and $lines.Count -eq 1 -and $lines[0] -ceq 'NO_CHECK') { 'off' } elseif ($bp.exit -eq 0 -and $lines.Count -eq 1 -and $lines[0] -ceq 'SEAM_REFUSED') { 'seam' } elseif (@($lines | Where-Object { $_ -ceq 'GATE_ON' }).Count) { 'on' } else { '' })
+        if ($null -ne $gateSeen -and $chunkGate -cne $gateSeen) { return (& $unknown "the leg checkout's gate changed between the check's children ($gateSeen, then $(if ($chunkGate) { $chunkGate } else { 'no answer' }))") }
+        if ($chunkGate -ceq 'off') { return $null }   # only the FIRST child can say so (a later one is compared above), so no earlier miss is discarded
+        if ($chunkGate -ceq 'seam') { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
+        $gateSeen = $chunkGate
         if ($null -ne $unrecorded) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @($unrecorded); detail = "'$($unrecorded.spec)' cannot be run: no line-ending-normalised identity of its judged bytes was recorded, so whether it is committed is unknown; no claim or lease is taken on it" } }
         $notOk = @($lines | Where-Object { $_.StartsWith('SOURCES_NOT_OK', [StringComparison]::Ordinal) })
         if ($notOk.Count) { return (& $unknown "the leg's admission sources (its consent file and venue table, committed and clean at HEAD) cannot be read: $($notOk[0])") }
@@ -1828,8 +1857,9 @@ if ([DateTime]::UtcNow -ge $deadlineUtc) { 'PAST_DEADLINE'; exit 0 }
         $headSha = $chunkHead
         foreach ($m in @($lines | Where-Object { $_ -cmatch '^MISSING [0-9a-f]{64}\z' })) { [void]$missingShas.Add($m.Substring(8)) }
         foreach ($m in @($lines | Where-Object { $_.StartsWith('BLOB_UNREADABLE ', [StringComparison]::Ordinal) })) { $unreadable.Add($m.Substring(16)) }
+        foreach ($m in @($lines | Where-Object { $_.StartsWith('FOUND_LATE ', [StringComparison]::Ordinal) })) { $unreadable.Add("found on a second read: $($m.Substring(11))") }
     }
-    if ($missingShas.Count -and $unreadable.Count) { return (& $unknown "$($missingShas.Count) planned leg spec(s) were not found at HEAD $headSha, and git could not read $($unreadable.Count) committed leg blob(s) there ($((@($unreadable) | Select-Object -First 3) -join ', ')), so a committed spec may be among them") }
+    if ($missingShas.Count -and $unreadable.Count) { return (& $unknown "$($missingShas.Count) planned leg spec(s) were not found at HEAD $headSha, and a second read of every committed leg blob there could not confirm it ($((@($unreadable) | Select-Object -First 3) -join ', ')): a committed blob was unreadable or answered differently, so a committed spec may be among them") }
     $missing = [Collections.Generic.List[object]]::new()
     foreach ($sha in $shas) { if ($missingShas.Contains($sha)) { foreach ($leg in $want[$sha]) { $missing.Add([pscustomobject]@{ leg = $leg; sha = $sha }) } } }
     if ($missing.Count -eq 0) { return $null }
@@ -2241,6 +2271,14 @@ function Submit-AgentJob([string]$JobId, [string]$Body, [int]$TimeoutSec, [int]$
     }
     # r8: the dispatch itself. A refusal found since the ask above (by nothing on this thread today) still sends nothing; the job file stays here, never handed to um-run.
     if ($Open) { $script:openRefusal = Get-OpenDispatchRefusal $NotAfterUtc; if ($script:openRefusal) { throw "the open was refused at its dispatch: $($script:openRefusal.detail)" } }
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r2 (adversary-03615f38.json A4; adversary-b8d83682.json A3; adversary-b2f435be.json A2, A3): the pre-claim verdict was judged at the HEAD
+    # of its time, and the claim wait (a foreign holder, minutes), the sidecar and its read-back can all pass while HEAD moves. Every open asks again HERE, the last statement before
+    # um-run is called, for every leg still pending, whatever the pre-claim gate said (a checkout can gain its admission files meanwhile). A refusal sends nothing: the typed pre-open
+    # stop (the batch catch), the claim is released, the job file stays here. The leg's own read inside the lease comes after the agent admits the open; no batch-side read can bind it.
+    if ($Open) {
+        $rejudge = Get-UncommittedLegRefusal @($pending)
+        if ($null -ne $rejudge) { $script:openRefusal = [pscustomobject]@{ reason = $rejudge.code; code = 2; detail = "re-checked after the claim was taken, right before the open was handed to um-run: $($rejudge.detail)" }; throw "the open was refused at its dispatch: $($script:openRefusal.detail)" }
+    }
     try {
         $script:umRunCalled[$JobId] = $true
         $o = @(& $UmRunScript -ScriptPath $f -JobId $JobId -AgentShare $AgentShare -TimeoutSec $TimeoutSec -MaxQueueWaitSec $WaitSec -MaxClaimedWaitSec 300 -MaxAdmissionWaitSec $WaitSec @bound 6>$null)
@@ -2908,13 +2946,6 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # the batch ends in that typed stop (the catch below), the claim is released and nothing was sent. r8 (Dot residual B2): asked through the dispatch predicate, which
         # Submit-AgentJob asks again at the dispatch itself (a refusal found by a log line below, or by the open's job folder, ends the batch the same way)
         $script:openRefusal = Get-OpenDispatchRefusal $deadline.ToString('o'); if ($script:openRefusal) { throw "the open was refused before its sidecar: $($script:openRefusal.detail)" }
-        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r2 (adversary-03615f38.json A4, adversary-b8d83682.json A3): the pre-claim verdict was judged at the HEAD of its time, and the claim wait
-        # (a foreign holder, minutes) can move HEAD to a commit without the spec. Each batch asks again HERE, with the claim held and before its open is submitted, for every leg still
-        # pending; a refusal ends the batch in the typed pre-open stop (the catch: nothing was sent, the claim is released). Only a run whose pre-claim check RAN asks again.
-        if ($script:CommittedSpecChecked) {
-            $rejudge = Get-UncommittedLegRefusal @($pending)
-            if ($null -ne $rejudge) { $script:openRefusal = [pscustomobject]@{ reason = $rejudge.code; code = 2; detail = "re-checked after the claim was taken: $($rejudge.detail)" }; throw "the open was refused before its sidecar: $($script:openRefusal.detail)" }
-        }
         $b.openJobId = "lease-batch-open-$stamp-lb$token"
         $wait = [int][Math]::Max(60.0, [Math]::Min([double]$OpenAdmissionWaitSec, ($deadline - [DateTime]::UtcNow).TotalSeconds))
         L "BATCH_OPEN_SUBMIT batch=$batchNo token=$token job=$($b.openJobId) admissionWaitSec=$wait (the agent requests the lease; heavy-slot.py's cooldown is waited out there)"
