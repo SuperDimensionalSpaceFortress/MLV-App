@@ -4325,7 +4325,9 @@ ENCODED_LAUNCH_SITES = {
          "Kill($true) on overrun). The decoded program is the single-quoted here-string $child in the same function: it reads "
          "its request on stdin, dot-sources this file, calls Find-CodexRolloutProviderEventKind (directory listing and one "
          "file read under the codex sessions root) and writes the kind or nothing. It is waited for or killed before the "
-         "runner goes on, launches nothing, takes no lane worktree and is never a lane driver the retire guard has to find"),
+         "runner goes on; a child whose kill cannot be confirmed is named in the receipt's refusalLookupUnconfirmed list "
+         "(NARROWED-1 r1, adversary A6). It launches nothing, takes no lane worktree and is never a lane driver the retire "
+         "guard has to find"),
     ],
     "tools/profiling/bachelor/playback-attr-3-cuda-job.ps1": [
         ("-EncodedCommand $CorePartitionHelperEncoded",

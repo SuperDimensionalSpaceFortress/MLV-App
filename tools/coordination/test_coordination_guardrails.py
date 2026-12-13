@@ -3136,7 +3136,8 @@ def _oracle_stderr_session_id(text):
     # NARROWED-1 r1 (ADVERSARY-CF-REFUSAL-TYPED-AS-STDERR-COPY-1): codex 0.177.3 prints an approval WARNING block
     # ("WARNING: ..." then "- ..." lines) before its banner. Lines of that block do not count toward the bound; at most 3
     # OTHER lines may precede the first rule, and a blank or any other line ends the block.
-    lines = re.split(r"\r\n|[\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", text)
+    # NARROWED-1 r1 (adversary A3): the header splits on CRLF, LF and CR only (U+2028 may sit inside a workdir name).
+    lines = re.split(r"\r\n|\n|\r", text)
     rules, found = 0, []
     in_warn, other = False, 0
     for i, line in enumerate(lines):
@@ -3451,6 +3452,104 @@ def test_nr1_a2_a_result_observed_after_the_deadline_reads_null_sweep(tmp_path):
         rows.append((c, r))
     bad = [(c, r) for c, r in rows if (r == "ok") != (c <= T)]
     assert not bad, (bad, rows)
+
+
+# ---- NARROWED-1 r1, adversary pass 1 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1-r1-495c6662) ----
+def test_nr1_adv_a1_a_proven_content_filter_outranks_an_earlier_legacy_line(tmp_path):
+    first = REAL_CODEX_CONTENT_FILTER_STDERR.index(REAL_CODEX_CONTENT_FILTER_LINE)
+    recovered = (REAL_CODEX_CONTENT_FILTER_STDERR[:first] + "ERROR: upstream probe returned 429; recovered\n"
+                 + REAL_CODEX_CONTENT_FILTER_STDERR[first:])
+    suffixed = REAL_CODEX_CONTENT_FILTER_STDERR.replace(REAL_CODEX_CONTENT_FILTER_LINE, REAL_CODEX_CONTENT_FILTER_LINE + " HTTP 429")
+    for label, stderr in (("earlier 429", recovered), ("429 on the line", suffixed)):
+        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="", provider_event="provider-content-filter")
+        assert r is not None and r["kind"] == "provider-content-filter", (label, r)
+        # with no provider event the legacy kind still stands
+        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="")
+        assert r is not None and r["kind"] == "provider-rate-limit", (label, r)
+
+
+def test_nr1_adv_a2_no_step_starts_after_the_deadline_and_cleanup_shares_one_grace(tmp_path):
+    # (i) the deadline already spent before Start: the child is never started (so never killed)
+    line = _nr1_pwsh(tmp_path, "a2-start.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:killed = 0\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) $script:killed++; $proc.Kill($tree) }\n"
+        "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) 1e9 }\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 30') -StdinText 'x' -TimeoutMs 3000\n"
+        "'R=' + [string]($null -eq $r) + '|K=' + $script:killed\n"))
+    assert line == "R=True|K=0", line
+    # (ii) two kill attempts that each take 300 ms and fail, the child alive for both reaps: one 2000 ms grace in total
+    line = _nr1_pwsh(tmp_path, "a2-grace.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) Start-Sleep -Milliseconds 300; throw 'Access is denied' }\n"
+        "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'test'\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|MS=' + $ms\n"))
+    ok, ms = line.split("|")
+    assert ok == "OK=False", line
+    assert int(ms[len("MS="):]) <= 2000 + 250, line
+
+
+def test_nr1_adv_a3_a_line_separator_inside_the_workdir_keeps_the_session(tmp_path):
+    _, workdir, sid, tokens = REAL_CODEX_0177_ATTEMPTS[0]
+    text = _codex_0177_stderr("C:\\mlvtmp\\a\u2028b", sid, tokens)
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+    assert _oracle_stderr_session_id(text) == sid
+    assert _rollout_event_kind(tmp_path, text, root) == "provider-content-filter"
+
+
+def test_nr1_adv_a4_the_lookup_binds_no_parameter_powershell_7_4_lacks():
+    # ConvertFrom-Json -DateKind exists only from PowerShell 7.5; the launcher has no 7.5 gate, so 7.4 would bind-fail
+    code = [l for l in REFUSAL_HELPER.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#")]
+    assert not [l for l in code if "-DateKind" in l]
+
+
+def test_nr1_adv_a5_a_mixed_separator_unc_root_never_starts_the_child(tmp_path):
+    marker = tmp_path / "child-started.txt"
+    prelude = tmp_path / "prelude.ps1"
+    prelude.write_text(f"[IO.File]::WriteAllText('{marker}', 'x')", encoding="utf-8")
+    (tmp_path / "a5-stderr.txt").write_text(REAL_CODEX_CONTENT_FILTER_STDERR, encoding="utf-8", newline="")
+    for home in ("/\\127.0.0.1\\share\\codex", "\\/127.0.0.1\\share\\codex"):
+        if marker.exists():
+            marker.unlink()
+        got = _nr1_pwsh(tmp_path, "a5.ps1", (
+            f"Remove-Item Env:MLV_CODEX_SESSIONS_DIR -ErrorAction SilentlyContinue; $env:CODEX_HOME = '{home}'; . '{REFUSAL_HELPER}'\n"
+            f"$t = [IO.File]::ReadAllText('{tmp_path / 'a5-stderr.txt'}')\n"
+            "$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)) "
+            f"-TestChildPrelude ([IO.File]::ReadAllText('{prelude}')) -TimeoutMs 3000 -ErrorAction Stop\n"
+            f"$f = Find-CodexRolloutProviderEventKind -SessionId '{REAL_CODEX_CONTENT_FILTER_SID}' -Root '{home}\\sessions' -NotBefore ([datetime]::UtcNow)\n"
+            "'KIND=' + [string]$k + '|FIND=' + [string]$f\n"))
+        assert got == "KIND=|FIND=" and not marker.exists(), (home, got)
+
+
+def test_nr1_adv_a6_an_unconfirmed_lookup_child_is_named_in_the_receipt():
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    assert "refusalLookupUnconfirmed = @(foreach ($u in @($script:LANE_BOUNDED_CHILD_UNCONFIRMED))" in src
+
+
+def test_nr1_adv_a7_the_candidate_scan_is_linear_in_the_repeated_lines(tmp_path):
+    # scaling-ratio pin: n, 2n, 4n repeated filter lines before the genuine tail; quadratic gives ~16x at 4n, linear ~4x
+    _, workdir, sid, tokens = REAL_CODEX_0177_ATTEMPTS[0]
+    head = CODEX_0177_WARNING_BLOCK + _codex_0177_header(workdir, sid) + "Review PR\n"
+    rep = "ERROR: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.\n"
+    times = {}
+    for n in (1500, 3000, 6000):
+        (tmp_path / f"a7-{n}.txt").write_text(head + rep * n + "codex\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n12\n",
+                                             encoding="utf-8", newline="")
+        line = _nr1_pwsh(tmp_path, f"a7-{n}.ps1", (
+            f". '{REFUSAL_HELPER}'\n$t = [IO.File]::ReadAllText('{tmp_path / f'a7-{n}.txt'}')\n"
+            "$null = @(Get-LaneNoAnswerCandidateKinds -Text $t -Prompt 'Review PR')\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$k = @(Get-LaneNoAnswerCandidateKinds -Text $t -Prompt 'Review PR')\n"
+            "'K=' + ($k -join ',') + '|MS=' + $sw.Elapsed.TotalMilliseconds\n"))
+        k, ms = line.split("|")
+        assert k == "K=provider-content-filter", line
+        times[n] = float(ms[len("MS="):])
+    assert times[6000] / max(times[1500], 1.0) < 9, times
 
 
 def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_session(tmp_path):
