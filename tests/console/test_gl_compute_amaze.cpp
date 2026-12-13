@@ -4,7 +4,10 @@
 #include "../../platform/qt/GpuGlComputeAmaze.h"
 #include "../../platform/qt/GpuGlComputeContext.h"
 
+#include <QByteArray>
+#include <QDataStream>
 #include <QFile>
+#include <QIODevice>
 #include <QString>
 
 #include <climits>
@@ -445,4 +448,123 @@ TEST(GlComputeAmazeR1, A16DispatchRoundUpDoesNotUseSignedAddition)
     ASSERT_FALSE(ctxCpp.contains(QStringLiteral("(width + localSizeX - 1)")));
     ASSERT_FALSE(ctxCpp.contains(QStringLiteral("(height + localSizeY - 1)")));
     ASSERT_FALSE(ctxCpp.contains(QStringLiteral("(count + localSizeX - 1)")));
+}
+
+/* ---- r1 decision rows for the seams the fix adds (exhaustive or generated against an exact
+ * oracle, FIX-ROUND-CLASS-SWEEP-1 item 4). ---- */
+
+TEST(GlComputeAmazeR1, A1A3PresentRouteDecisionTruthTable)
+{
+    for (int bits = 0; bits < 16; ++bits)
+    {
+        const bool admitted = (bits & 1) != 0;
+        const bool supports = (bits & 2) != 0;
+        const bool failed = (bits & 4) != 0;
+        const bool suppressed = (bits & 8) != 0;
+        const bool expected = admitted && supports && !failed && !suppressed;
+        ASSERT_EQ(expected, GpuGlComputeAmaze::presentRouteSelected(admitted, supports, failed, suppressed));
+        // A3: suppression never selects the GL compute route.
+        if (suppressed) ASSERT_FALSE(GpuGlComputeAmaze::presentRouteSelected(admitted, supports, failed, suppressed));
+        // A1 scope: phase 1 does not admit the route, so no input selects it.
+        ASSERT_FALSE(GpuGlComputeAmaze::presentRouteSelected(
+            GpuGlComputeAmaze::kPresentRouteAdmitted, supports, failed, suppressed));
+    }
+    static_assert(!GpuGlComputeAmaze::kPresentRouteAdmitted,
+                  "GL compute present route must stay off until admission is wired (A1_SCOPE)");
+}
+
+TEST(GlComputeAmazeR1, A5EffectiveBlackLevelMatchesCudaConventionOverRange)
+{
+    for (int b = -70000; b <= 70000; b += 7)
+    {
+        const int oracle = (b < 1000) ? -1000 : b;
+        ASSERT_EQ(oracle, GpuGlComputeAmaze::effectiveBlackLevel(b));
+    }
+    ASSERT_EQ(-1000, GpuGlComputeAmaze::effectiveBlackLevel(999));
+    ASSERT_EQ(1000, GpuGlComputeAmaze::effectiveBlackLevel(1000));
+    // The adversary's site: post-WB 4096, black 0, WB 1 undoes to 3096 (CUDA), not 4096.
+    const double undone = 4096.0 / 1.0 + static_cast<double>(GpuGlComputeAmaze::effectiveBlackLevel(0));
+    ASSERT_EQ(3096, static_cast<int>(undone));
+}
+
+TEST(GlComputeAmazeR1, A6GeometryGateMatchesCudaBound)
+{
+    for (int w = -2; w <= 70; ++w)
+    {
+        for (int h = -2; h <= 70; ++h)
+        {
+            ASSERT_EQ(w > 32 && h > 32, GpuGlComputeAmaze::inputGeometryAccepted(w, h));
+        }
+    }
+}
+
+TEST(GlComputeAmazeR1, A16DispatchGroupCountMatchesWideOracle)
+{
+    const int counts[] = { 1, 2, 15, 16, 17, 255, 256, 257, 512, 4096, 1 << 20,
+                           INT_MAX - 256, INT_MAX - 255, INT_MAX - 1, INT_MAX };
+    const int locals[] = { 1, 2, 3, 16, 64, 255, 256, 1024 };
+    for (int c : counts)
+    {
+        for (int l : locals)
+        {
+            const long long oracle = (static_cast<long long>(c) + l - 1) / l;
+            ASSERT_EQ(static_cast<unsigned long long>(oracle),
+                      static_cast<unsigned long long>(GpuGlComputeContext::dispatchGroupCount(c, l)));
+        }
+    }
+    unsigned int seed = 12345u;
+    for (int i = 0; i < 20000; ++i)
+    {
+        seed = seed * 1103515245u + 12345u;
+        const int c = static_cast<int>(seed & 0x7fffffffu);
+        seed = seed * 1103515245u + 12345u;
+        const int l = 1 + static_cast<int>(seed % 4096u);
+        const long long oracle = (static_cast<long long>(c) + l - 1) / l;
+        ASSERT_EQ(static_cast<unsigned long long>(oracle),
+                  static_cast<unsigned long long>(GpuGlComputeContext::dispatchGroupCount(c, l)));
+    }
+    ASSERT_EQ(0u, GpuGlComputeContext::dispatchGroupCount(0, 256));
+    ASSERT_EQ(0u, GpuGlComputeContext::dispatchGroupCount(-5, 256));
+    ASSERT_EQ(0u, GpuGlComputeContext::dispatchGroupCount(5, 0));
+}
+
+TEST(GlComputeAmazeR1, A8CacheRecordRefusesAnotherProgramsBinary)
+{
+    const QByteArray clearBinary("clear-tile-binary-bytes");
+    const QString clearId = GpuGlComputeContext::computeCacheHash(
+        QStringLiteral("GPU"), 4, 6, QStringLiteral("k_clear_tile"), "src-clear", QStringLiteral("4.6 drv 1"));
+    const QString loadId = GpuGlComputeContext::computeCacheHash(
+        QStringLiteral("GPU"), 4, 6, QStringLiteral("k_tile_load_float"), "src-load", QStringLiteral("4.6 drv 1"));
+    const QByteArray record = GpuGlComputeContext::encodeProgramBinaryCacheRecord(clearId, 0x1234u, clearBinary);
+
+    quint32 format = 0;
+    QByteArray binary;
+    ASSERT_TRUE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(record, clearId, &format, &binary));
+    ASSERT_EQ(0x1234u, format);
+    ASSERT_TRUE(binary == clearBinary);
+
+    // The adversary's case: k_tile_load_float's file holds k_clear_tile's record.
+    ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(record, loadId, &format, &binary));
+    ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(record, QString(), &format, &binary));
+    // Truncated and trailing-garbage records are refused.
+    ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(record.left(record.size() - 3), clearId, &format, &binary));
+    ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(record + QByteArray("x"), clearId, &format, &binary));
+    // A v1 record (magic, version 1, format, binary; no identity) is refused.
+    QByteArray v1;
+    {
+        QDataStream s(&v1, QIODevice::WriteOnly);
+        s.setVersion(QDataStream::Qt_5_15);
+        s << quint32(0x4D4C5643u) << quint32(1u) << quint32(0x1234u) << clearBinary;
+    }
+    ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(v1, clearId, &format, &binary));
+}
+
+TEST(GlComputeAmazeR1, G7DriverVersionChangesTheCacheHash)
+{
+    const char *src = "#version 430\nlayout(local_size_x = 16) in; void main() {}\n";
+    const QString a = GpuGlComputeContext::computeCacheHash(
+        QStringLiteral("GPU"), 4, 6, QStringLiteral("k"), src, QStringLiteral("4.6.0 Driver 31.0.101"));
+    const QString b = GpuGlComputeContext::computeCacheHash(
+        QStringLiteral("GPU"), 4, 6, QStringLiteral("k"), src, QStringLiteral("4.6.0 Driver 31.0.102"));
+    ASSERT_NE(a.toStdString(), b.toStdString());
 }

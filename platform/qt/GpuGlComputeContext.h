@@ -10,6 +10,7 @@
 #ifndef GPUGLCOMPUTECONTEXT_H
 #define GPUGLCOMPUTECONTEXT_H
 
+#include <QByteArray>
 #include <QOpenGLContext>
 #include <QOpenGLExtraFunctions>
 #include <QString>
@@ -85,20 +86,42 @@ public:
     void memoryBarrierSsbo();
     void memoryBarrierImage();
 
+    /* Drains every pending GL error. Returns true when none was pending (r1 A4: a failed
+     * allocation, upload or dispatch must refuse the frame, never be cached or presented). */
+    bool drainGlErrors();
+
+    /* ceil(count / localSize) without a signed overflow (r1 A16); 0 for a non-positive input. */
+    static GLuint dispatchGroupCount(int count, int localSize);
+
     static QString binaryCacheDirectory();
+    /* Every field is length-prefixed, so distinct tuples never encode to the same bytes (r1 A13);
+     * driverVersion is GL_VERSION, so a driver update misses the stale binary (Grok G7). */
     static QString computeCacheHash(const QString &rendererDescription,
                                     int glMajor,
                                     int glMinor,
                                     const QString &cacheKey,
-                                    const char *glslSource);
+                                    const char *glslSource,
+                                    const QString &driverVersion = QString());
+
+    /* Program-binary cache record (r1 A8). The record names the identity (the cache hash) it was
+     * saved for; decode refuses a record whose identity is not the requested one, so a file that
+     * holds another program's binary is never linked in its place. */
+    static QByteArray encodeProgramBinaryCacheRecord(const QString &identity,
+                                                     quint32 binaryFormat,
+                                                     const QByteArray &binary);
+    static bool decodeProgramBinaryCacheRecord(const QByteArray &record,
+                                               const QString &expectedIdentity,
+                                               quint32 *binaryFormat,
+                                               QByteArray *binary);
 
 private:
-    bool tryLoadProgramBinary(GLuint program, const QString &cacheFilePath);
-    void saveProgramBinary(GLuint program, const QString &cacheFilePath);
+    bool tryLoadProgramBinary(GLuint program, const QString &cacheFilePath, const QString &expectedIdentity);
+    void saveProgramBinary(GLuint program, const QString &cacheFilePath, const QString &identity);
 
     QOpenGLContext *m_context = nullptr;
     QOpenGLExtraFunctions *m_gl = nullptr;
     QString m_rendererDescription;
+    QString m_driverVersion;
     int m_glMajorVersion = 0;
     int m_glMinorVersion = 0;
     bool m_supportsProgramBinary = false;

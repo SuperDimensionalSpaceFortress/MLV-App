@@ -41,6 +41,41 @@ public:
     GpuGlComputeAmaze(const GpuGlComputeAmaze &) = delete;
     GpuGlComputeAmaze &operator=(const GpuGlComputeAmaze &) = delete;
 
+    /* GL-COMPUTE-AMAZE-PHASE1-1 r1 (adversary A1/A3, Grok G1/G5): the GL 4.3 compute present route
+     * is NOT admitted in phase 1. Its only producer, the render-thread texture-present candidate
+     * (RenderFrameThread.cpp, gpuAmazeTexturePresentCandidate), is set only when the CUDA AMaZE
+     * backend is available, and the CUDA-suppressed gates in MainWindow.cpp and
+     * MainWindowGpuPreviewPolicy.h drop the AMaZE request, so no non-CUDA frame can reach this
+     * route; the old selector only fired in the device-loss race. Admission needs: a candidate
+     * that does not require the CUDA backend, a backend tag on the candidate chosen by the
+     * producer, the suppressed-session gates taught about GL compute, and a parity proof on a
+     * non-NVIDIA GL 4.3 device. Until then the route stays off and the CUDA path is unchanged. */
+    static constexpr bool kPresentRouteAdmitted = false;
+
+    /* The one present-route decision. Device-loss suppression always refuses GPU display-shader
+     * work (A3): it never selects this route as a fallback. */
+    static constexpr bool presentRouteSelected(bool routeAdmitted,
+                                               bool contextSupportsGl43Compute,
+                                               bool shaderFailed,
+                                               bool cudaSuppressed)
+    {
+        return routeAdmitted && contextSupportsGl43Compute && !shaderFailed && !cudaSuppressed;
+    }
+
+    /* The CUDA backend's convention at every GL-texture entry (igpu_amaze_debayer_cuda.cu): a
+     * black level below 1000 is treated as -1000 for both the load and the WB undo (A5). */
+    static constexpr int effectiveBlackLevel(int blackLevel)
+    {
+        return blackLevel < 1000 ? -1000 : blackLevel;
+    }
+
+    /* The reflected 16-px halo stays inside the image only above 32 px per axis, the same bound
+     * the CUDA backend refuses at (A6). */
+    static constexpr bool inputGeometryAccepted(int width, int height)
+    {
+        return width > 2 * kTileHalo && height > 2 * kTileHalo;
+    }
+
     /* Compile all AMaZE compute shaders against ctx. Fails closed (returns false
      * and sets shaderFailed()) if any shader fails to compile or link. */
     bool ensurePrograms(GpuGlComputeContext &ctx, QString *reason = nullptr);

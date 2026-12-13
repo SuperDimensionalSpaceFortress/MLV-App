@@ -5,8 +5,6 @@
 #include "GpuGlComputeAmaze.h"
 #include "GpuDebayer.h"
 
-#include <QElapsedTimer>
-
 #ifndef GL_READ_ONLY
 #define GL_READ_ONLY 0x88B8
 #endif
@@ -80,9 +78,9 @@ constexpr int kUintWsCount = 9 * GpuGlComputeAmaze::kHalfTileSamples;
 #define OFF_VAR_H_CHOICE 655360
 #define OFF_VAR_V_CHOICE 917504
 
-layout(std430, binding = 0) buffer WsFloat0 { float f0[]; };
-layout(std430, binding = 1) buffer WsFloat1 { float f1[]; };
-layout(std430, binding = 2) buffer WsUint   { uint  u0[]; };
+layout(std430, binding = 0) coherent buffer WsFloat0 { float f0[]; };
+layout(std430, binding = 1) coherent buffer WsFloat1 { float f1[]; };
+layout(std430, binding = 2) coherent buffer WsUint   { uint  u0[]; };
 
 int reflect_index(int value, int limit)
 {
@@ -256,8 +254,8 @@ void main()
     int channel = fc_rggb(row, col);
     double wb = (channel == 0) ? double(uWbR) : ((channel == 2) ? double(uWbB) : double(uWbG));
     int srcIdx = row * uWidth + col;
-    uint packed = inBayer16[uint(srcIdx) >> 1u];
-    uint rawU16 = (packed >> ((uint(srcIdx) & 1u) * 16u)) & 0xffffu;
+    uint packedPair = inBayer16[uint(srcIdx) >> 1u];
+    uint rawU16 = (packedPair >> ((uint(srcIdx) & 1u) * 16u)) & 0xffffu;
     float normalized = float((double(rawU16) - double(uBlackLevel)) * wb) / 65535.0;
     int idx = rr * TILE_SIZE + cc;
     f0[OFF_CFA + idx] = normalized;
@@ -288,7 +286,7 @@ void main()
     int col = reflect_index(uLeft + cc, uWidth);
     int channel = fc_rggb(row, col);
     double wb = (channel == 0) ? double(uWbR) : ((channel == 2) ? double(uWbB) : double(uWbG));
-    double rawVal = double(imageLoad(uInR16, ivec2(col, row)).r) * 65535.0;
+    double rawVal = round(double(imageLoad(uInR16, ivec2(col, row)).r) * 65535.0);
     float normalized = float((rawVal - double(uBlackLevel)) * wb) / 65535.0;
     int idx = rr * TILE_SIZE + cc;
     f0[OFF_CFA + idx] = normalized;
@@ -1553,6 +1551,16 @@ void setUniform1f(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, floa
     if (loc >= 0) gl->glUniform1f(loc, val);
 }
 
+/* r1 A10 (Grok G4): the GL calls return before the kernels run, so a CPU stopwatch around them
+ * measures submission, not execution. Phase 1 has no GL_TIME_ELAPSED query, so it publishes no
+ * timing at all rather than CPU submit time under the kernel field. */
+void markGpuTimingUnmeasured(GpuAmazeDebayerBackendTiming *timing)
+{
+    if (!timing) return;
+    *timing = GpuAmazeDebayerBackendTiming();
+    timing->available = false;
+}
+
 } // namespace
 
 const std::vector<GpuGlComputeAmaze::ShaderSpec> &GpuGlComputeAmaze::shaderSpecs()
@@ -1623,9 +1631,11 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
                 ? QStringLiteral("Failed to compile AMaZE compute shader %1")
                       .arg(QString::fromLatin1(specs[static_cast<size_t>(i)].name))
                 : log;
-            m_shaderFailed = true;
+            // cleanup() resets the sticky state; keep the failure and its diagnostic (A12, Grok G3).
+            const QString failure = m_lastError;
             cleanup(ctx);
-            m_shaderFailed = true; // preserve sticky failure across cleanup
+            m_shaderFailed = true;
+            m_lastError = failure;
             if (reason) *reason = m_lastError;
             return false;
         }
@@ -1669,6 +1679,7 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
 {
     QOpenGLExtraFunctions *gl = ctx.gl();
     if (!gl) return false;
+    ctx.drainGlErrors(); // an earlier, unrelated error must not refuse this frame
 
     m_wsFloat0.bindBase(ctx, 0);
     m_wsFloat1.bindBase(ctx, 1);
@@ -1803,7 +1814,8 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
     }
 
     ctx.useProgram(0);
-    return true;
+    // r1 A4: a bind, uniform or dispatch that raised a GL error refuses the frame.
+    return ctx.drainGlErrors();
 }
 
 bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
@@ -1817,14 +1829,12 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
                                               QString *rendererDescription,
                                               GpuAmazeDebayerBackendTiming *timing)
 {
-    if (!rawFrame || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    if (!rawFrame || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height) || !wbMultipliers)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid input");
         return false;
     }
-
-    QElapsedTimer totalTimer;
-    totalTimer.start();
+    blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
     if (!ensureWorkspaceBuffers(ctx))
@@ -1834,20 +1844,14 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
     }
 
     const size_t inputBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(float);
-    QElapsedTimer uploadTimer;
-    uploadTimer.start();
     if (!m_inputSsbo.upload(ctx, inputBytes, rawFrame))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE input SSBO upload failed");
         return false;
     }
-    const double uploadMs = static_cast<double>(uploadTimer.nsecsElapsed()) / 1000000.0;
 
-    QElapsedTimer kernelTimer;
-    kernelTimer.start();
     const bool ok = executeTilePipeline(
         ctx, kTileLoadFloat, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, 0);
-    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
     if (!ok)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE tile dispatch failed");
@@ -1858,14 +1862,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    if (timing)
-    {
-        timing->available = true;
-        timing->uploadMs = uploadMs;
-        timing->kernelMs = kernelMs;
-        timing->downloadMs = 0.0;
-        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
-    }
+    markGpuTimingUnmeasured(timing);
     if (reason) reason->clear();
     return true;
 }
@@ -1881,14 +1878,13 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContex
                                                               QString *rendererDescription,
                                                               GpuAmazeDebayerBackendTiming *timing)
 {
-    if (inR16GlTexture == 0 || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    if (inR16GlTexture == 0 || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height)
+        || !wbMultipliers)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid R16 texture input");
         return false;
     }
-
-    QElapsedTimer totalTimer;
-    totalTimer.start();
+    blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
     if (!ensureWorkspaceBuffers(ctx))
@@ -1897,11 +1893,8 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContex
         return false;
     }
 
-    QElapsedTimer kernelTimer;
-    kernelTimer.start();
     const bool ok = executeTilePipeline(
         ctx, kTileLoadBayer16ImagePostWb, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, inR16GlTexture);
-    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
     if (!ok)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE R16 tile dispatch failed");
@@ -1912,14 +1905,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContex
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    if (timing)
-    {
-        timing->available = true;
-        timing->uploadMs = 0.0;
-        timing->kernelMs = kernelMs;
-        timing->downloadMs = 0.0;
-        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
-    }
+    markGpuTimingUnmeasured(timing);
     if (reason) reason->clear();
     return true;
 }
@@ -1935,14 +1921,12 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
                                                          QString *rendererDescription,
                                                          GpuAmazeDebayerBackendTiming *timing)
 {
-    if (!bayer16 || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    if (!bayer16 || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height) || !wbMultipliers)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid Bayer16 input");
         return false;
     }
-
-    QElapsedTimer totalTimer;
-    totalTimer.start();
+    blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
     if (!ensureWorkspaceBuffers(ctx))
@@ -1953,21 +1937,15 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
 
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t uintCount = (pixelCount + 1u) / 2u;
-    QElapsedTimer uploadTimer;
-    uploadTimer.start();
     if (!m_inputSsbo.ensureAllocated(ctx, uintCount * sizeof(uint32_t))
         || !m_inputSsbo.upload(ctx, pixelCount * sizeof(uint16_t), bayer16))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE Bayer16 SSBO upload failed");
         return false;
     }
-    const double uploadMs = static_cast<double>(uploadTimer.nsecsElapsed()) / 1000000.0;
 
-    QElapsedTimer kernelTimer;
-    kernelTimer.start();
     const bool ok = executeTilePipeline(
         ctx, kTileLoadBayer16SsboPostWb, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, 0);
-    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
     if (!ok)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE Bayer16 tile dispatch failed");
@@ -1978,14 +1956,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    if (timing)
-    {
-        timing->available = true;
-        timing->uploadMs = uploadMs;
-        timing->kernelMs = kernelMs;
-        timing->downloadMs = 0.0;
-        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
-    }
+    markGpuTimingUnmeasured(timing);
     if (reason) reason->clear();
     return true;
 }
