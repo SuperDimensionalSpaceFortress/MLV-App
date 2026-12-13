@@ -63,13 +63,22 @@ def clip_report(token: str, **over: str) -> str:
 
 
 def summary(**over: str) -> str:
-    f = {"clips_tested": "1", "fallbacks": "0", "zero_source_frames": "0", "total_dropped": "0"}
+    # MainWindow.cpp: clips_tested fallbacks total_dropped landed_session_clips=a/n graded_thumbnails=b/n zero_source_frames
+    f = {"clips_tested": "1", "fallbacks": "0", "total_dropped": "0", "landed_session_clips": "1/1", "graded_thumbnails": "1/1", "zero_source_frames": "0"}
     f.update(over)
     return "auto_session_smoke.summary " + " ".join(f"{k}={v}" for k, v in f.items() if v is not None)
 
 
-def run_log(token: str, backend: str | None = "default", report: str | None = "default", summ: str | None = "default", extra: tuple[str, ...] = ()) -> str:
-    lines = ["auto_session_smoke.begin clips=1 play_sec=25"]
+def begin(**over: str) -> str:
+    # MainWindow.cpp: auto_session_smoke.begin dir= imported= target_clips= play_sec= flavor= (dir is the run-local clip view directory, a placeholder here)
+    f = {"dir": "C:/run/clipview", "imported": "1", "target_clips": "1", "play_sec": "25", "flavor": "cinematic"}
+    f.update(over)
+    return "auto_session_smoke.begin " + " ".join(f"{k}={v}" for k, v in f.items() if v is not None)
+
+
+def run_log(token: str, backend: str | None = "default", report: str | None = "default", summ: str | None = "default", extra: tuple[str, ...] = (),
+            start: str | None = "default") -> str:
+    lines = [] if start is None else [begin() if start == "default" else start]
     if backend is not None:
         lines.insert(0, BACKEND_LINE[token] if backend == "default" else backend)
     if report is not None:
@@ -85,7 +94,7 @@ def case(token: str, log: str, exit_code=0, thumbs: int = 1, clip: str = CLIP, c
 
 
 EVIDENCE_CALL = ("Get-DvAutoSessionEvidence -Backend ([string]$c.backend) -LogText ([string]$c.log) -ClipFileName ([string]$c.clip) "
-                 "-AppExitCode $c.exit -ThumbCount ([int]$c.thumbs)")
+                 "-AppExitCode $c.exit -ThumbCount ([int]$c.thumbs) -PlaySeconds 25 -LookFlavor 'cinematic'")
 
 
 def run_cases(cases: list[dict]):
@@ -94,6 +103,8 @@ def run_cases(cases: list[dict]):
         path.write_text(json.dumps(cases), encoding="utf-8")
         return run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json -NoEnumerate\n"
                              f"@($cases | ForEach-Object {{ $c = $_; $e = {EVIDENCE_CALL}; "
+                             # (adversary-ddbc1624 A11: a case may force the evidence verdict to probe the outcome rule alone)
+                             "if ($c.forceVerdict) { $e = [pscustomobject]@{ verdict = [string]$c.forceVerdict; invalid = @(); failures = @(); metrics = $e.metrics } }; "
                              "$o = Get-DvAutoSessionOutcome -ResultToken 'AUTO_SESSION_CAPTURED' -ExitCode 0 -Evidence $e -Criteria @($c.criteria); "
                              "[ordered]@{ verdict = $e.verdict; invalid = @($e.invalid); failures = @($e.failures); metrics = $e.metrics; outcome = $o.outcome; detail = $o.detail } }) "
                              "| ConvertTo-Json -Compress -Depth 8 -AsArray", DVE_CASES=str(path))
@@ -211,6 +222,8 @@ class AutoDefaultVenueProofShapeTests(unittest.TestCase):
             "an unknown flavor": dict(good, autoSession={"lookFlavor": "neon"}),
             "auto on a look leg": dict(look, backends=["auto"]),
             "autoSession on a look leg": dict(look, autoSession={"lookFlavor": "cinematic"}),
+            # adversary-ddbc1624 A5: a bare string backend is read through @(...) as a one-element list by every consumer, so it is checked too
+            "auto as a bare string on a look leg": dict(look, backends="auto"),
         })
         for label, r in got.items():
             with self.subTest(case=label):
@@ -223,6 +236,35 @@ class AutoDefaultVenueProofShapeTests(unittest.TestCase):
         # the leg refuses before it picks a backend or a generator
         self.assertLess(leg_text.index("Get-DvAutoSessionRunRefusal"), leg_text.index("$isExport = ($spec.legType -ceq 'export')"))
         self.assertEqual(len(re.findall(r"Get-DvAutoSessionRunRefusal -Spec \$spec", batch_text)), 2, "Get-LegSpecRefusal and Get-ScalarLegShapeRefusal")
+        # adversary-ddbc1624 A2: the chain refuses a planned auto-session cell at planning, before it queues, probes or claims
+        chain_text = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"Get-DvAutoSessionRunRefusal -Spec \$eSpec", chain_text)), 1)
+        self.assertLess(chain_text.index("Get-DvAutoSessionRunRefusal -Spec $eSpec"), chain_text.index("$plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq"))
+        # adversary-ddbc1624 A3: the setting token binds on the leg, chain and batch, so a planned auto cell reaches the typed refusal, never a binding error
+        for name, text in (("Invoke-VenueLeg.ps1", leg_text), ("Invoke-VenueChain.ps1", chain_text), ("Invoke-VenueLeaseBatch.ps1", batch_text)):
+            self.assertIn("[ValidateSet('cuda', 'cpu', 'auto')][string]$Backend", text, name)
+
+    def test_adversary_ddbc1624_a4_the_planner_refuses_an_auto_session_spec_off_its_shape(self) -> None:
+        good = leg("m16-1243-backend-auto-session-fullscreen-s1")
+        name = good["legId"]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "legs").mkdir()
+            (root / "legsets").mkdir()
+            cases = {"control": good, "route token, scale 2, windowed": dict(good, backends=["cuda"], scaleFactor=2, displayMode="windowed")}
+            out = {}
+            for label, spec in cases.items():
+                (root / "legs" / f"{name}.json").write_text(json.dumps(spec), encoding="utf-8", newline="")
+                (root / "legsets" / "x.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": "auto-x", "card": CARD, "clipId": "M16-1243",
+                                                                     "legs": [f"legs/{name}.json"]}), encoding="utf-8")
+                proc, got = run_pwsh_json(f"Import-Module '{DV / 'VenueChain.psm1'}' -Function Get-VenuePlannedLegType -DisableNameChecking\n"
+                                          f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{root / 'legsets' / 'x.json'}' -Repeats 1; [ordered]@{{ refused = $false; cells = @($p.cells | ForEach-Object {{ $_.cellId }}); message = '' }} | ConvertTo-Json -Compress }} "
+                                          "catch { [ordered]@{ refused = $true; cells = @(); message = [string]$_.Exception.Message } | ConvertTo-Json -Compress }")
+                self.assertIsNotNone(got, proc.stdout + proc.stderr)
+                out[label] = got
+        self.assertEqual((out["control"]["refused"], out["control"]["cells"]), (False, ["auto-auto-session-s1"]), out)
+        self.assertTrue(out["route token, scale 2, windowed"]["refused"], out)
+        self.assertIn("is not a valid auto-session leg", out["route token, scale 2, windowed"]["message"])
 
 
 @requires_windows_pwsh
@@ -277,7 +319,32 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             "cpu pipeline on cuda": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline='"CUDA (Auto): GPU processing . Full"'))),
             "clips tested 2": case("auto", run_log("auto", summ=summary(clips_tested="2"))),
             "summary fallbacks": case("auto", run_log("auto", summ=summary(fallbacks="1"))),
-            "summary zero source frames": case("auto", run_log("auto", summ=summary(zero_source_frames="1"))),
+            "summary zero source frames": case("auto", run_log("auto", summ=summary(zero_source_frames="1")), exit_code=2),
+            # ---- adversary-ddbc1624 rows (r2 fix iteration 1)
+            # A6: the session start binds the leg (one begin, imported/target 1, play_sec = playSeconds, flavor = lookFlavor)
+            "A6 begin absent": case("auto", run_log("auto", start=None)),
+            "A6 begin play_sec 1": case("auto", run_log("auto", start=begin(play_sec="1"))),
+            "A6 begin flavor classic": case("auto", run_log("auto", start=begin(flavor="classic"))),
+            "A6 begin imported 2": case("auto", run_log("auto", start=begin(imported="2"))),
+            "A6 two begins": case("auto", run_log("auto", extra=(begin(),))),
+            # A7: fields are consumed whole and the Qt location suffix is ignored
+            "A7 reason with trailing garbage": case("auto", run_log("auto", backend=BACKEND_LINE["auto"].replace('"cuda usable"', '"cuda usable"garbage'))),
+            "A7 clip with trailing quote": case("auto", run_log("auto", report=clip_report("auto", clip=f'{CLIP}"OTHER"'))),
+            "A7 probe_ms garbage": case("auto", run_log("auto", backend=BACKEND_LINE["auto"].replace("probe_ms=14", "probe_ms=garbage"))),
+            "A7 bare pipeline prefix": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): "'))),
+            # (the clip_report line carries the adversary's legal location suffix as its ONE suffix, as the app's log line does)
+            "A7 location suffix control": case("auto", "\n".join([rec(BACKEND_LINE["auto"], 0), rec(begin(), 1),
+                                                                   "[2026-12-13T03:00:02.000Z] [info] [main] " + clip_report("auto") + " (C:/rig source_frames=0/qt/MainWindow.cpp:32120)",
+                                                                   rec(summary(), 3)]) + "\n"),
+            # A8: exit 2 exactly when zero_source_frames > 0, else 0; anything else contradicts the summary
+            "A8 exit 2 with clean summary and a fullscreen failure": case("auto", run_log("auto", report=clip_report("auto", fullscreen="0")), exit_code=2),
+            "A8 exit 0 with zero source frames": case("auto", run_log("auto", report=clip_report("auto", source_frames="0"), summ=summary(zero_source_frames="1")), exit_code=0),
+            # A9: the summary's final grade ratios must be 1/1 too
+            "A9 summary graded 0/1": case("auto", run_log("auto", summ=summary(graded_thumbnails="0/1"))),
+            "A9 summary landed 0/1": case("auto", run_log("auto", summ=summary(landed_session_clips="0/1"))),
+            "A9 summary grades absent": case("auto", run_log("auto", summ=summary(landed_session_clips=None, graded_thumbnails=None))),
+            # A11: only an explicit PASS verdict reaches the criteria
+            "A11 unknown verdict": dict(case("auto", run_log("auto")), forceVerdict="UNKNOWN"),
         }
         for c in rows.values():
             c["criteria"] = cls.criteria[c["backend"]]
@@ -334,6 +401,26 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
         for label in ("look assist landed 0/1", "look assist landed absent", "graded thumbnails 0/1", "graded thumbnails absent", "empty look"):
             with self.subTest(case=label):
                 self.verdict(label, "INVALID", "LOOK_ASSIST_NOT_PROVEN_ON" if "absent" not in label else None)
+
+    def test_adversary_ddbc1624_rows_fail_closed(self) -> None:
+        for label, reason in (("A6 begin absent", "SESSION_UNBOUND"), ("A6 begin play_sec 1", "SESSION_UNBOUND"), ("A6 begin flavor classic", "SESSION_UNBOUND"),
+                              ("A6 begin imported 2", "SESSION_UNBOUND"), ("A6 two begins", "SESSION_UNBOUND"),
+                              ("A7 reason with trailing garbage", "BACKEND_LINE_UNREADABLE"), ("A7 clip with trailing quote", "CLIP_REPORT_UNREADABLE"),
+                              ("A7 probe_ms garbage", "BACKEND_LINE_UNREADABLE"),
+                              ("A8 exit 2 with clean summary and a fullscreen failure", "APP_EXIT_CONTRADICTS_SUMMARY"),
+                              ("A8 exit 0 with zero source frames", "APP_EXIT_CONTRADICTS_SUMMARY"),
+                              ("A9 summary graded 0/1", "LOOK_ASSIST_NOT_PROVEN_ON"), ("A9 summary landed 0/1", "LOOK_ASSIST_NOT_PROVEN_ON"),
+                              ("A9 summary grades absent", "LOOK_ASSIST_NOT_PROVEN_ON")):
+            with self.subTest(case=label):
+                self.verdict(label, "INVALID", reason)
+        with self.subTest(case="A7 bare pipeline prefix"):
+            self.verdict("A7 bare pipeline prefix", "FAIL")
+        with self.subTest(case="A7 location suffix control"):
+            r = self.got["A7 location suffix control"]
+            self.assertEqual((r["verdict"], r["outcome"]), ("PASS", "PASS"), r)
+            self.assertEqual(r["metrics"]["clipReportSourceFrames"], 600, r)
+        with self.subTest(case="A11 unknown verdict"):
+            self.assertEqual(self.got["A11 unknown verdict"]["outcome"], "INVALID", self.got["A11 unknown verdict"])
 
     def test_the_owner_shape_and_the_pipeline_backend_fail_closed(self) -> None:
         for label in ("fallback", "not full screen", "zero source frames", "auto pipeline on cpu", "cpu pipeline on cuda", "clips tested 2", "summary fallbacks",

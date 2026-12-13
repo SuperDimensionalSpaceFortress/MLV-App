@@ -75,7 +75,7 @@ param(
     [Parameter(ParameterSetName = 'Chain')][string[]]$LegSpec = @(),
     [Parameter(ParameterSetName = 'Chain')][string]$LegSet = '',
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(1, 20)][int]$Repeats = 1,
-    [Parameter(ParameterSetName = 'Chain')][ValidateSet('cuda', 'cpu')][string]$Backend,
+    [Parameter(ParameterSetName = 'Chain')][ValidateSet('cuda', 'cpu', 'auto')][string]$Backend,   # 'auto': an auto-session leg's setting token (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1)
     [Parameter(ParameterSetName = 'Chain', Mandatory = $true)][string]$RunDir,
     [Parameter(ParameterSetName = 'Chain', Mandatory = $true)][ValidatePattern('^[0-9a-f]{40}\z')][string]$SourceCommit,
     [Parameter(ParameterSetName = 'Chain', Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$BuildManifestSha256,
@@ -199,6 +199,11 @@ if ($LegSet) {
     # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 (sol r6 INV-3 sibling): each entry keeps the sha256 of the spec bytes the set planner judged (Get-DvLegSetPlan), and every leg child
     # below is bound to it with -ExpectSpecSha256, so bytes swapped in after planning (a committed visual twin's) are refused by the leg, never run in the planned speed slot
     foreach ($e in $sp.plan) {
+        # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2 (adversary-ddbc1624 A2): an auto-session cell has no venue job yet; the leg's typed refusal is applied HERE, at
+        # planning, so the chain never queues, probes or claims for it (select the D4 cuda cells with -Backend cuda until the auto-session job is wired)
+        $eSpec = try { [IO.File]::ReadAllText($e.specPath) | ConvertFrom-Json -NoEnumerate } catch { $null }
+        $eAutoRefusal = Get-DvAutoSessionRunRefusal -Spec $eSpec
+        if ($null -ne $eAutoRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$($e.legId)' ($($e.backend)): $eAutoRefusal" }
         $ePlanned = $(if ($null -ne $e.PSObject.Properties['plannedLegType']) { $e.PSObject.Properties['plannedLegType'].Value } else { $null })
         $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend; specSha256 = [string]$e.specSha256
             plannedLegType = $(if ($ePlanned -is [string] -and ($ePlanned -ceq 'export' -or $ePlanned -ceq 'playback')) { $ePlanned } else { 'unknown' }) })
