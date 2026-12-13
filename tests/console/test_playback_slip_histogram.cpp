@@ -2976,6 +2976,9 @@ TEST(PlaybackSlipHistogram, ThePresenterAllocationSpansTakeNoGlQuery)
             const int from = static_cast<int>( source->lastIndexOf( QStringLiteral( "new QOpenGLTexture(" ), at ) );
             ASSERT_TRUE( from > 0 && at - from < 2000 );
             const QString span = blankCommentsAndLiterals( source->mid( from, at - from ) );
+            // Count the guard at each measured allocation, not arbitrary
+            // storage checks elsewhere (such as the retained-image uploader).
+            ASSERT_EQ( 1, static_cast<int>( span.count( QStringLiteral( "isStorageAllocated()" ) ) ) );
             if( span.contains( glCall ) || span.contains( QStringLiteral( "functions()" ) ) )
                 offenders += std::string( source == &window ? "window:" : "viewport:" )
                            + std::to_string( lineAt( *source, at ) ) + ";";
@@ -2984,9 +2987,8 @@ TEST(PlaybackSlipHistogram, ThePresenterAllocationSpansTakeNoGlQuery)
     }
     ASSERT_EQ( 5, spans );
     ASSERT_EQ( std::string(), offenders );
-    // the guard is the GL-free Qt test at all five sets
-    ASSERT_EQ( 2, static_cast<int>( window.count( QStringLiteral( "isStorageAllocated()" ) ) ) );
-    ASSERT_EQ( 3, static_cast<int>( viewport.count( QStringLiteral( "isStorageAllocated()" ) ) ) );
+    ASSERT_EQ( 2, static_cast<int>( window.count( set ) ) );
+    ASSERT_EQ( 3, static_cast<int>( viewport.count( set ) ) );
 }
 
 // r5 iteration 1 (r5 adversary pass 11 A2, the pass's own input): frame 0 is a reported pre-allocation refusal (total 0,

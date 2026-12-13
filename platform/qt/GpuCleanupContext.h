@@ -4,6 +4,7 @@
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
+#include <QSurfaceFormat>
 #include <QThread>
 #include <memory>
 
@@ -28,15 +29,41 @@ private:
 class GpuPixelUnpackScope final
 {
 public:
-    GpuPixelUnpackScope()
+    static bool discardPriorErrors(QOpenGLFunctions *gl)
     {
-        if (!gl || gl->glGetError() != GL_NO_ERROR) return;
-        gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
-        for (int i = 0; i < count; ++i) gl->glGetIntegerv(names[i], &values[i]);
+        if (!gl) return false;
+        for (int attempt = 0; attempt < 16; ++attempt)
+        {
+            const auto error = gl->glGetError();
+            if (error == GL_NO_ERROR) return true;
+            if (error == 0x0507) return false; // GL_CONTEXT_LOST
+        }
+        return false;
+    }
+
+    explicit GpuPixelUnpackScope(int alignment = 4)
+    {
+        if (!discardPriorErrors(gl)) return;
+        const auto format = owner->format();
+        const bool es = owner->isOpenGLES();
+        const int major = format.majorVersion();
+        const int minor = format.minorVersion();
+        const bool rowState = !es || major >= 3 || owner->hasExtension("GL_EXT_unpack_subimage");
+        const int pboCore = es ? 30 : 21;
+        pboSupported = major * 10 + minor >= pboCore
+            || owner->hasExtension("GL_ARB_pixel_buffer_object")
+            || owner->hasExtension("GL_EXT_pixel_buffer_object");
+        if (pboSupported) gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+        for (int i = 0; i < count; ++i)
+        {
+            active[i] = i == 0 || (i == count - 1 ? !es : rowState);
+            if (active[i]) gl->glGetIntegerv(names[i], &values[i]);
+        }
         if (gl->glGetError() != GL_NO_ERROR) return;
         saved = true;
-        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-        for (int i = 0; i < count; ++i) gl->glPixelStorei(names[i], i == 0 ? 4 : 0);
+        if (pboSupported) gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        for (int i = 0; i < count; ++i)
+            if (active[i]) gl->glPixelStorei(names[i], i == 0 ? alignment : 0);
         valid = gl->glGetError() == GL_NO_ERROR;
     }
     bool ready() const { return valid; }
@@ -44,8 +71,9 @@ public:
     void restore()
     {
         if (!saved || QOpenGLContext::currentContext() != owner) return;
-        for (int i = 0; i < count; ++i) gl->glPixelStorei(names[i], values[i]);
-        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(pbo));
+        for (int i = 0; i < count; ++i)
+            if (active[i]) gl->glPixelStorei(names[i], values[i]);
+        if (pboSupported) gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(pbo));
         saved = false;
     }
     ~GpuPixelUnpackScope() { restore(); }
@@ -56,7 +84,9 @@ private:
     const GLenum names[count] = {GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS,
                                  GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SWAP_BYTES};
     GLint values[count] = {};
+    bool active[count] = {};
     GLint pbo = 0;
+    bool pboSupported = false;
     bool valid = false;
     bool saved = false;
 };

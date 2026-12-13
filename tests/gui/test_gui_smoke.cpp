@@ -5908,7 +5908,12 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     QCOMPARE(foreign.surface(), static_cast<QSurface *>(&foreignSurface));
     foreign.doneCurrent();
     win->makeCurrent();
-    win->context()->functions()->glPixelStorei(GL_UNPACK_ROW_LENGTH, 256);
+    auto *gl = win->context()->functions();
+    GLuint unpackBuffer = 0;
+    gl->glGenBuffers(1, &unpackBuffer);
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
+    gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, 16, nullptr, GL_STATIC_DRAW);
+    gl->glPixelStorei(GL_UNPACK_ROW_LENGTH, 256);
     win->doneCurrent();
     QVERIFY2(rgb16 || !win->m_pendingImage.isNull(),
              "Test setup expected frame A to still be retained in m_pendingImage after teardown");
@@ -5924,7 +5929,12 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     GLint rowLength = 0;
     win->context()->functions()->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
     QCOMPARE(rowLength, 256);
-    win->context()->functions()->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    GLint boundBuffer = 0;
+    gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &boundBuffer);
+    QCOMPARE(static_cast<GLuint>(boundBuffer), unpackBuffer);
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    gl->glDeleteBuffers(1, &unpackBuffer);
+    gl->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     win->doneCurrent();
     QVERIFY(win->m_texturePresentationActive);
     QVERIFY(!GpuDisplayWindow::paintPendingForSerialIfActive(serialA));

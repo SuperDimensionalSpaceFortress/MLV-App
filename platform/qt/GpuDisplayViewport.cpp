@@ -2196,12 +2196,11 @@ void GpuDisplayViewport::updateTextureIfNeeded()
         return;
     }
 
-    GpuPixelUnpackScope unpack;
+    GpuPixelUnpackScope unpack(m_pendingTextureIsBayer16 ? 2 : 4);
     if (!unpack.ready())
     {
-        destroyTexture();
-        m_presentationOptions.presentationSerial = 0;
-        if (m_fallbackItem) m_fallbackItem->setVisible(true);
+        unpack.restore();
+        clearPresentedImage();
         return;
     }
     updateProcessingTexturesIfNeeded();
@@ -2270,9 +2269,8 @@ void GpuDisplayViewport::updateTextureIfNeeded()
     }
     if (!unpack.succeeded() || !m_texture->isStorageAllocated())
     {
-        destroyTexture();
-        m_presentationOptions.presentationSerial = 0;
-        if (m_fallbackItem) m_fallbackItem->setVisible(true);
+        unpack.restore();
+        clearPresentedImage();
         return;
     }
     m_textureDirty = false;

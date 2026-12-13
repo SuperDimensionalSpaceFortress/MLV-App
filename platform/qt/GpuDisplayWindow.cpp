@@ -1581,10 +1581,20 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
         if ( madeCurrent ) doneCurrent();
         return false;
     }
+    GpuPixelUnpackScope unpack;
+    const auto releaseUploadContext = [&]() {
+        unpack.restore();
+        if (madeCurrent) doneCurrent();
+    };
+    if (!unpack.ready())
+    {
+        releaseUploadContext();
+        return false;
+    }
     gpuPreviewProcessingUpdateLutTextureSet(m_lutSet, options.previewProcessing);
     if ( !gpuPreviewProcessingLutTextureSetReady(m_lutSet, options.previewProcessing) )
     {
-        if ( madeCurrent ) doneCurrent();
+        releaseUploadContext();
         return false;
     }
     if ( options.previewProcessing.applyShadowsHighlights )
@@ -1594,7 +1604,7 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
                  m_lutSet, options.previewProcessing, width, height) )
         {
             gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
-            if ( madeCurrent ) doneCurrent();
+            releaseUploadContext();
             return false;
         }
     }
@@ -1620,14 +1630,6 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
         }
     }
     const uint16_t *rgba = m_rgb16UploadScratch.data();
-
-    GpuPixelUnpackScope unpack;
-    if (!unpack.ready())
-    {
-        unpack.restore();
-        if (madeCurrent) doneCurrent();
-        return false;
-    }
 
     if ( m_textureFromGpuRecon
       || !m_texture
@@ -3334,12 +3336,14 @@ bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
     if ( !mapped )
     {
         gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        GpuPixelUnpackScope::discardPriorErrors(gl);
         return false;
     }
     std::memcpy(mapped, uploadImage.constBits(), static_cast<size_t>(totalBytes));
     if ( gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) != GL_TRUE )
     {
         gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        GpuPixelUnpackScope::discardPriorErrors(gl);
         return false;
     }
 
@@ -3362,7 +3366,10 @@ bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
     }
     m_texture->release();
     gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    return true;
+    const GLenum uploadError = glGetError();
+    if (uploadError != GL_NO_ERROR)
+        GpuPixelUnpackScope::discardPriorErrors(gl);
+    return uploadError == GL_NO_ERROR;
 }
 
 void GpuDisplayWindow::updateTextureIfNeeded()
