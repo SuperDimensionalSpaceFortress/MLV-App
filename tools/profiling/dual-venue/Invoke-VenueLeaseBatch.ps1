@@ -331,7 +331,8 @@ if (-not $ExportBudgetScript) { $ExportBudgetScript = Join-Path $here '..\bachel
 # that). The leg reaches LEG_SPEC_NOT_COMMITTED only after its admission read, which refuses first unless its checkout has BOTH admission files on disk (Get-DvCommittedFile: a missing
 # working file is ADMISSION_SOURCE_DIRTY). So the check runs exactly when -LegScript's checkout (three folders above it) has both files, whatever the script is, and then fails closed.
 # A run whose um-run.ps1 is the real one, or whose leg checkout has them, may not name -CommittedSpecRepoRoot. Nothing here reads a file's bytes. '' = no check.
-$legCheckout = try { [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($LegScript))) '..\..\..')) } catch { '' }
+# r2 fix 2 (adversary-8278018d.json A11): .NET path calls only, so no caller's $PSDefaultParameterValues (Split-Path:Resolve on a name with wildcard characters) can empty it
+$legCheckout = try { [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($LegScript)), '..', '..', '..')) } catch { '' }
 # r2 (adversary-b8d83682.json A1, A2, A8): the production gate is no longer decided here. A startup Test-Path obeyed a caller's $PSDefaultParameterValues (A1), cached a file briefly
 # missing at startup for the whole run (A2), and could stall on an SMB checkout before any deadline applied (A8). The bounded child decides it at the check itself (Get-UncommittedLegRefusal):
 # the check runs when the leg checkout holds both admission files on disk OR commits both at its HEAD (a file missing then is the leg's unreadable source: fail closed). Here only the
@@ -1753,18 +1754,22 @@ function Get-UncommittedLegRefusal([object[]]$Legs) {
     # A5: a lookup with the leg's sibling module split it; adversary-b8d83682.json A4 is answered in the PR body, DISTINGUISH).
     $childProgram = @'
 $ErrorActionPreference = 'Stop'
-foreach ($n in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'GIT_*' } | ForEach-Object { $_.Name })) { Remove-Item -LiteralPath "Env:$n" }
+    function Get-CscInput([string]$Name) { [string][Environment]::GetEnvironmentVariable("MLV_CSC_$($csc)_$Name") }
+# r2 fix 2 (adversary-8278018d.json A6): exactly the variables Invoke-DvGit drops (DualVenueRunner.psm1:517), so a GIT_CONFIG_* the leg inherits (and its git honours) is honoured here too
+foreach ($n in @(Get-ChildItem Env: | ForEach-Object { $_.Name } | Where-Object { $_ -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$' -or $_ -match '^GIT_TRACE' -or $_ -match '^GIT_REDIRECT_' })) { Remove-Item -LiteralPath "Env:$n" }
 foreach ($n in 'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF') { Set-Item -LiteralPath "Env:$n" -Value '0' }
 $env:GIT_TERMINAL_PROMPT = '0'; $env:GIT_NO_LAZY_FETCH = '1'; $env:LC_ALL = 'C'; $env:LANGUAGE = 'C'
-$deadlineUtc = [DateTime]::Parse($env:MLV_CSC_DEADLINE, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+$deadlineUtc = [DateTime]::Parse((Get-CscInput 'DEADLINE'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
     function Assert-Room { if ([DateTime]::UtcNow -ge $deadlineUtc) { 'PAST_DEADLINE'; exit 0 } }
 Assert-Room
-$legRepo = [string]$env:MLV_CSC_LEGREPO; $repo = [string]$env:MLV_CSC_REPO; $seam = $env:MLV_CSC_SEAM -ceq '1'
+$legRepo = Get-CscInput 'LEGREPO'; $repo = Get-CscInput 'REPO'; $seam = (Get-CscInput 'SEAM') -ceq '1'
 $gate = 'off'
 if ($legRepo) {
-    $dv = Join-Path $legRepo 'tools\profiling\dual-venue'
-    if ((Test-Path -LiteralPath (Join-Path $dv 'venues.json') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $dv 'venue-clip-consent.json') -PathType Leaf)) { $gate = 'on' }
-    elseif (Test-Path -LiteralPath $legRepo -PathType Container) {
+    $dv = [IO.Path]::Combine($legRepo, 'tools', 'profiling', 'dual-venue')
+    $onDisk = Test-Path -LiteralPath ([IO.Path]::Combine($dv, 'venues.json')) -PathType Leaf
+    Assert-Room
+    if ($onDisk -and (Test-Path -LiteralPath ([IO.Path]::Combine($dv, 'venue-clip-consent.json')) -PathType Leaf)) { $gate = 'on' }
+    elseif ($(Assert-Room; Test-Path -LiteralPath $legRepo -PathType Container)) {
         Assert-Room
         $top = @(& git --no-replace-objects -C $legRepo rev-parse --show-toplevel 2>&1); $topExit = $LASTEXITCODE
         if ($topExit -ne 0) { if (-not (($top -join ' ') -match 'not a git repository')) { $gate = 'unknown: ' + (($top -join ' ') -replace '\s+', ' ') } }
@@ -1780,14 +1785,14 @@ if ($gate -cne 'on' -and $gate -cne 'off') { 'GATE_UNKNOWN ' + $gate; exit 0 }
 if ($seam) { if ($gate -ceq 'on') { 'SEAM_REFUSED'; exit 0 } } elseif ($gate -ceq 'off') { 'NO_CHECK'; exit 0 }
 'GATE_ON'
 Assert-Room
-Import-Module $env:MLV_CSC_MODULE -Force -DisableNameChecking
+Import-Module (Get-CscInput 'MODULE') -Force -DisableNameChecking
 Assert-Room
 $s1 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
 if (-not $s1.ok) { 'SOURCES_NOT_OK ' + [string]$s1.reason; exit 0 }
 $head = [string]$s1.headCommit
 'HEAD ' + $head
 $miss = [Collections.Generic.List[string]]::new()
-foreach ($sha in @(([string]$env:MLV_CSC_SHAS) -split ',' | Where-Object { $_ })) {
+foreach ($sha in @((Get-CscInput 'SHAS') -split ',' | Where-Object { $_ })) {
     Assert-Room
     if (-not (Find-DvCommittedLegSpec -RepoRoot $repo -Commit $head -LegSpecSha256 $sha).ok) { Assert-Room; if (-not (Find-DvCommittedLegSpec -RepoRoot $repo -Commit $head -LegSpecSha256 $sha).ok) { $miss.Add($sha) } }
 }
@@ -1820,15 +1825,18 @@ Assert-Room
     for ($at = 0; $at -lt [Math]::Max(1, $shas.Count); $at += 150) {
         $chunkEnd = $at + 150; if ($chunkEnd -gt $shas.Count) { $chunkEnd = $shas.Count }
         $chunk = @(if ($chunkEnd -gt $at) { $shas[$at..($chunkEnd - 1)] })
-        $childEnv = [ordered]@{ MLV_CSC_DEADLINE = $deadline.ToUniversalTime().ToString('o'); MLV_CSC_LEGREPO = [string]$script:CommittedSpecLegRepo; MLV_CSC_REPO = [string]$script:CommittedSpecRepo
-            MLV_CSC_SEAM = $(if ($CommittedSpecRepoRoot) { '1' } else { '0' }); MLV_CSC_MODULE = (Join-Path $here 'DualVenueRunner.psm1'); MLV_CSC_SHAS = (@($chunk) -join ',') }
+        # r2 fix 2 (adversary-8278018d.json A7): the variable names carry a fresh id for THIS child (32 hex digits, the program's only per-launch text), so another runspace of the same
+        # process launching its own check can neither overwrite nor remove these inputs
+        $csc = [guid]::NewGuid().ToString('N')
+        $childEnv = [ordered]@{ "MLV_CSC_$($csc)_DEADLINE" = $deadline.ToUniversalTime().ToString('o'); "MLV_CSC_$($csc)_LEGREPO" = [string]$script:CommittedSpecLegRepo; "MLV_CSC_$($csc)_REPO" = [string]$script:CommittedSpecRepo
+            "MLV_CSC_$($csc)_SEAM" = $(if ($CommittedSpecRepoRoot) { '1' } else { '0' }); "MLV_CSC_$($csc)_MODULE" = [IO.Path]::Combine($here, 'DualVenueRunner.psm1'); "MLV_CSC_$($csc)_SHAS" = (@($chunk) -join ',') }
         # A6 (both passes): the bound is what is left before -DeadlineUtc, read in the statement that starts the child, less the reserve and the cleanup budget; no room starts nothing
         $boundFloor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))
         if ($boundFloor -lt 1) { return (& $unknown "the check was not started: under $($script:CommittedSpecCheckReserveSec) s and the cleanup budget were left before -DeadlineUtc") }
         # r2 (adversary-b8d83682.json A7): a child that cannot be started (Process.Start throwing: quota, ERROR_NOT_ENOUGH_QUOTA) is the typed UNKNOWN, never an untyped exit
         try {
             foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [string]$childEnv[$k]) }
-            $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $childProgram) -TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs
+            $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', ("`$csc = '$csc'`n" + $childProgram)) -TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs
         } catch { return (& $unknown "the check could not be started ($($_.Exception.Message -replace '\s+', ' '))") }
         finally { foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $null) } }
         # r2 (adversary-b8d83682.json A6): an answer that lands at or after -DeadlineUtc (a parent suspended past it, whatever the child's own bound) is not acted on
@@ -2271,14 +2279,6 @@ function Submit-AgentJob([string]$JobId, [string]$Body, [int]$TimeoutSec, [int]$
     }
     # r8: the dispatch itself. A refusal found since the ask above (by nothing on this thread today) still sends nothing; the job file stays here, never handed to um-run.
     if ($Open) { $script:openRefusal = Get-OpenDispatchRefusal $NotAfterUtc; if ($script:openRefusal) { throw "the open was refused at its dispatch: $($script:openRefusal.detail)" } }
-    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r2 (adversary-03615f38.json A4; adversary-b8d83682.json A3; adversary-b2f435be.json A2, A3): the pre-claim verdict was judged at the HEAD
-    # of its time, and the claim wait (a foreign holder, minutes), the sidecar and its read-back can all pass while HEAD moves. Every open asks again HERE, the last statement before
-    # um-run is called, for every leg still pending, whatever the pre-claim gate said (a checkout can gain its admission files meanwhile). A refusal sends nothing: the typed pre-open
-    # stop (the batch catch), the claim is released, the job file stays here. The leg's own read inside the lease comes after the agent admits the open; no batch-side read can bind it.
-    if ($Open) {
-        $rejudge = Get-UncommittedLegRefusal @($pending)
-        if ($null -ne $rejudge) { $script:openRefusal = [pscustomobject]@{ reason = $rejudge.code; code = 2; detail = "re-checked after the claim was taken, right before the open was handed to um-run: $($rejudge.detail)" }; throw "the open was refused at its dispatch: $($script:openRefusal.detail)" }
-    }
     try {
         $script:umRunCalled[$JobId] = $true
         $o = @(& $UmRunScript -ScriptPath $f -JobId $JobId -AgentShare $AgentShare -TimeoutSec $TimeoutSec -MaxQueueWaitSec $WaitSec -MaxClaimedWaitSec 300 -MaxAdmissionWaitSec $WaitSec @bound 6>$null)
@@ -2843,6 +2843,20 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         elseif ($retryGrantNoRoom) { $hit = $unfinishedHit; $hit.why = "$($hit.why) ($retryGrantNoRoom) $(Get-ClaimWaitUnfinishedText $unfinished $noAnswers)" } else {
             $script:guardBudget = $(if ($req.granted) { New-GuardBudget $claimGuardSec $claimGuardWhat 'SHARE_UNREACHABLE' $false 'claim' }
                 else { New-GuardBudget $script:ClaimWaitGuardSec "the claim wait (no claim held: locations, specs and manifests only, $($script:ClaimWaitGuardSec) s)" 'SHARE_UNREACHABLE' $false 'claim' $true })
+            # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r2 (adversary-03615f38.json A4, adversary-b8d83682.json A3, adversary-b2f435be.json A2/A3, adversary-8278018d.json A1/A2/A5): the
+            # pre-claim verdict was judged at the HEAD of its time, and the claim wait (a foreign holder, minutes) can move HEAD. Each claim granted asks again HERE, for every leg still
+            # pending, whatever the pre-claim gate said: BEFORE the claim guard re-reads every input's bytes (so an input edited during this check is still caught there), before the
+            # claim-age margin below is measured (so a check that outlasts the claim's renewal margin lets the claim go and asks again), and before the keeper, the sidecar and the open's
+            # submit time (so neither the sidecar's read-back nor the claim's renewal can go stale behind it, and the ledger's open time excludes it). A refusal releases the claim and is the
+            # typed pre-claim refusal (exit 2, no batch.log line). The leg's own read inside the lease comes after the agent admits the open: no batch-side read can bind that later read.
+            if ($req.granted) {
+                $rejudge = Get-UncommittedLegRefusal @($pending)
+                if ($null -ne $rejudge) {
+                    try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { }
+                    $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $($rejudge.detail)"
+                    if ($legPlanMode) { Stop-PlanRefused $rejudge.code $(if (@($rejudge.legs).Count) { [int]@($rejudge.legs)[0].planItem } else { 0 }) $rejudgeDetail } else { Stop-Usage "$($rejudge.code) $rejudgeDetail" }
+                }
+            }
             # r4 (key3 H3): this runs before the batch try below, so a throw here once the claim is granted releases the claim and ends typed (exit 2), never an exit 1 with the claim held to its TTL
             try { $hit = Invoke-InputGuard }
             catch {
