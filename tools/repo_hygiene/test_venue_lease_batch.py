@@ -4257,6 +4257,128 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 self.assertIn(f"LEG_PLAN_REFUSED reason={reason} item=2 ", r.stderr)
                 self.assertEqual(self.kinds(), [])
 
+    # ---------------------------------------------------------------- VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1
+    # 2026-12-12T23:47Z (receipt f53762f1): a Bachelor plan of leg specs nobody had committed was accepted, and Invoke-VenueLeg refused its first leg
+    # LEG_SPEC_NOT_COMMITTED (Invoke-VenueLeg.ps1:559) only INSIDE the open lease: one lease and a 300 s cooldown spent on a refusal known in advance. The plan
+    # check now asks the leg's own question (Find-DvCommittedLegSpec over Get-DvLegSpecSha256, at the HEAD Resolve-DvAdmissionSources reads) for every leg
+    # before any claim. -CommittedSpecRepoRoot is the offline seam naming the repository it reads; with the real leg script it reads that leg's own checkout.
+    def committed_spec_repo(self) -> tuple[Path, dict[str, Path]]:
+        """A temp repo with a committed consent file, venue table and two committed leg specs (LF blobs, core.autocrlf=false); returns it and the specs."""
+        repo = self.case / "spec-repo"
+        dv = repo / "tools" / "profiling" / "dual-venue"
+        (dv / "legs").mkdir(parents=True)
+        (dv / "venues.json").write_bytes(b"{}\n")
+        (dv / "venue-clip-consent.json").write_bytes(b"{}\n")
+        specs = {}
+        for name in ("cs-a", "cs-b"):
+            p = dv / "legs" / f"{name}.json"
+            body = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": name, "backends": ["cpu", "cuda"], "scaleFactor": 1}
+            p.write_bytes((json.dumps(body, indent=2) + "\n").encode("utf-8"))
+            specs[name] = p
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, timeout=120)
+        git("init", "-q")
+        git("config", "user.email", "unit@example.invalid")
+        git("config", "user.name", "unit")
+        git("config", "core.autocrlf", "false")
+        git("add", "tools")
+        git("commit", "-q", "-m", "committed leg specs")
+        return repo, specs
+
+    def uncommitted_spec(self, name: str) -> Path:
+        p = self.case / f"{name}.json"
+        p.write_bytes((json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": name, "backends": ["cpu", "cuda"], "scaleFactor": 1}) + "\n").encode("utf-8"))
+        return p
+
+    def test_committed_spec_one_uncommitted_leg_refuses_the_whole_plan_before_any_claim(self) -> None:
+        # (a) three items, the MIDDLE one uncommitted: the whole plan is refused at plan time, naming item 2 and its spec, and nothing is claimed, ticketed or leased
+        repo, specs = self.committed_spec_repo()
+        loose = self.uncommitted_spec("cs-loose")
+        a, b = self.commit_a, self.commit_b
+        plan = self.write_plan([self.item(specs["cs-a"], "A", a), self.item(loose, "B", b, "cuda"), self.item(specs["cs-b"], "A", a)])
+        r = self.run_plan(plan, "-CommittedSpecRepoRoot", str(repo))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=2 ", r.stderr)
+        self.assertIn(str(loose), r.stderr, "the refusal names the leg spec")
+        self.assertEqual(self.kinds(), [], "nothing is submitted: no open, no probe, no leg")
+        self.assertEqual(self.leg_calls(), [])
+        self.assertFalse((self.run_dir / "batches.jsonl").exists(), "no lease was opened")
+        self.assertFalse(self.claim_path.exists(), "no claim was written")
+        self.assertEqual([p.name for p in self.claims.glob("*")] if self.claims.exists() else [], [], "no claim or ticket file at all")
+
+    def test_committed_spec_a_working_copy_that_differs_only_by_crlf_passes(self) -> None:
+        # (b) the leg hashes line-ending-normalised bytes (Invoke-VenueLeg.ps1:316, fable r1 B2): a CRLF working copy of an LF blob is the committed spec
+        repo, specs = self.committed_spec_repo()
+        p = specs["cs-a"]
+        p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+        self.assertIn(b"\r\n", p.read_bytes())
+        r = self.run_plan(self.write_plan([self.item(p, "A", self.commit_a)]), "-CommittedSpecRepoRoot", str(repo))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stdout + r.stderr)
+        self.assertEqual([c["leaf"] for c in self.leg_calls()], ["cs-a"])
+
+    def test_committed_spec_committed_specs_run_as_before(self) -> None:
+        # (c) every item committed: the plan runs as it did, one lease, every leg
+        repo, specs = self.committed_spec_repo()
+        a, b = self.commit_a, self.commit_b
+        plan = self.write_plan([self.item(specs["cs-a"], "A", a), self.item(specs["cs-b"], "B", b, "cuda")])
+        r = self.run_plan(plan, "-CommittedSpecRepoRoot", str(repo))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [bt] = self.batches()
+        self.assertEqual((bt["endReason"], bt["legsRan"]), ("ALL_LEGS_DONE", 2))
+
+    def test_committed_spec_an_edited_working_copy_of_a_committed_spec_is_refused(self) -> None:
+        # the committed bytes are what count, not the file name: a committed spec edited in place (any change past line endings) is not the committed spec
+        repo, specs = self.committed_spec_repo()
+        p = specs["cs-a"]
+        p.write_bytes(p.read_bytes().replace(b'"scaleFactor": 1', b'"scaleFactor": 2'))
+        self.assert_whole_plan_refused_with(self.write_plan([self.item(p, "A", self.commit_a)]), "LEG_SPEC_NOT_COMMITTED item=1 ", "-CommittedSpecRepoRoot", str(repo))
+
+    def test_committed_spec_the_scalar_and_the_list_forms_refuse_too(self) -> None:
+        # -LegSpec reaches the same leg: an uncommitted spec in the list is refused before any claim, typed, as the plan form refuses it
+        repo, specs = self.committed_spec_repo()
+        loose = self.uncommitted_spec("cs-loose")
+        r = self.run_batch([specs["cs-a"], loose], "-CommittedSpecRepoRoot", str(repo))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("BATCH_USAGE LEG_SPEC_NOT_COMMITTED", r.stderr)
+        self.assertIn(str(loose), r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+        ok = self.run_batch([specs["cs-a"], specs["cs-b"]], "-CommittedSpecRepoRoot", str(repo))
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_committed_spec_with_the_real_leg_script_the_check_reads_that_leg_checkout(self) -> None:
+        # production wiring, no seam: the real Invoke-VenueLeg.ps1 reads its own checkout (..\..\.. of the script), so an uncommitted spec is refused there.
+        # The plan's build is not staged either: the committed-spec check is a local read and comes before the share probes, so it is the refusal named
+        # (on a runner without the check this plan ends BUILD_NOT_STAGED, still before any claim: the real leg never runs here).
+        loose = self.uncommitted_spec("cs-loose")
+        plan = self.write_plan([self.item(loose, "A", "3" * 40, manifest="c" * 64)])
+        args, e = self.plan_cmd(plan)
+        args[args.index("-LegScript") + 1] = str(LEG)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_the_seam_is_refused_with_the_real_um_run(self) -> None:
+        repo, specs = self.committed_spec_repo()
+        args, e = self.batch_cmd([specs["cs-a"]], "-CommittedSpecRepoRoot", str(repo))
+        args[args.index("-UmRunScript") + 1] = str(RUNNER.parent.parent / "um-run.ps1")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-CommittedSpecRepoRoot is an offline test seam", r.stderr)
+        self.assertEqual(self.kinds(), [])
+
+    def assert_whole_plan_refused_with(self, plan: Path, want: str, *extra: str) -> None:
+        r = self.run_plan(plan, *extra)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"LEG_PLAN_REFUSED reason={want}", r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing is submitted: no open, no probe, no leg")
+        self.assertEqual(self.leg_calls(), [])
+        self.assertFalse(self.claim_path.exists(), "no claim was written")
+
     def write_raw_plan(self, doc: object) -> Path:
         p = self.case / "plan.json"
         p.write_text(json.dumps(doc), encoding="utf-8")

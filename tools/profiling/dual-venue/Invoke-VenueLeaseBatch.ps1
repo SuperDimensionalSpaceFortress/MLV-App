@@ -281,7 +281,10 @@ param(
     [string]$GuardReadDelay = '',
     # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1: '<n>:<ms>[,<n>:<ms>...]' makes the n-th file-system key lookup of the run (Get-SpecDigestKey's LocateWithin; counted from 1, one per spelled
     # path, as the memo answers every later call) answer <ms> late, so a test can time out one lookup (its bound is 1 s) while the others answer. Offline only: refused with the real um-run.ps1.
-    [string]$SpecDigestKeyDelay = ''
+    [string]$SpecDigestKeyDelay = '',
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: the repository whose HEAD the committed-leg-spec preflight reads (Get-LegSpecNotCommittedRefusal), in place of the leg script's own
+    # checkout, so a test can commit specs in a temp repo while a stub leg runs. Offline only: refused with the real um-run.ps1.
+    [string]$CommittedSpecRepoRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
@@ -321,7 +324,16 @@ if ($umRunIsReal -and ($StagedBuildProbeScript -or $ArtifactProbeScript)) { Stop
 if ($umRunIsReal -and $ExportBudgetScript) { Stop-Usage '-ExportBudgetScript is an offline test seam: with the real um-run.ps1 the export budget is always read from the real export generator' }
 if ($umRunIsReal -and $ExportBudgetSpecReadFault) { Stop-Usage '-ExportBudgetSpecReadFault is an offline test seam: with the real um-run.ps1 the export budget preflight reads the spec as it is' }
 if ($umRunIsReal -and $ExportBudgetSpecReadDelaySec -gt 0) { Stop-Usage '-ExportBudgetSpecReadDelaySec is an offline test seam: with the real um-run.ps1 the export budget preflight reads the spec as it is' }
+if ($umRunIsReal -and $CommittedSpecRepoRoot) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1 the committed leg specs are read from the leg script''s own checkout' }
 if (-not $ExportBudgetScript) { $ExportBudgetScript = Join-Path $here '..\bachelor\export-stage-job.ps1' }
+# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 (receipt f53762f1): the real Invoke-VenueLeg refuses a leg spec that is not committed (LEG_SPEC_NOT_COMMITTED, Invoke-VenueLeg.ps1:559) inside the
+# open lease; the preflight asks it the same question first, of the checkout that leg reads (its own default -RepoRoot, three folders above the script). A stub leg makes no such
+# refusal, so with one nothing is checked unless the -CommittedSpecRepoRoot seam names a repo. '' = no check.
+$legScriptReal = Join-Path $here 'Invoke-VenueLeg.ps1'
+$legScriptIsReal = ([IO.Path]::GetFullPath($LegScript) -ieq [IO.Path]::GetFullPath($legScriptReal)) -or ((Test-Path -LiteralPath $legScriptReal -PathType Leaf) -and (Get-FileHash -LiteralPath $LegScript).Hash -ceq (Get-FileHash -LiteralPath $legScriptReal).Hash)
+$script:CommittedSpecRepo = $(if ($CommittedSpecRepoRoot) { $CommittedSpecRepoRoot } elseif ($legScriptIsReal) { (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($LegScript))) '..\..\..')).Path } else { '' })
+$script:CommittedSpecHead = $null   # resolved once, at the first leg checked (Get-LegSpecNotCommittedRefusal)
+$script:SpecBudgetLegSpecSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # spec digest key -> Get-DvLegSpecSha256 of the bytes the export budget preflight judged
 # r11 (sol r9 B1): the export-budget preflight child's bounds (Get-ExportBudgetRefusal): a hard cap per child, and the seconds kept back from the room before -DeadlineUtc for the typed refusal
 $script:ExportBudgetPreflightCapSec = 120
 $script:ExportBudgetPreflightReserveSec = 2
@@ -1567,8 +1579,9 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # Same reads as Invoke-VenueLeg: the file's bytes as UTF-8, ConvertFrom-Json, the schema, then the backend against the spec's own list.
     # sol r3 second pass A1: then the spec fields Invoke-VenueLeg casts or validates BEFORE its terminal try (playSeconds, visualCapture and its opt-out reason,
     # scaleFactor and acceptedEffectiveScale, displayMode), by calling the functions it calls. r5 (key3 F2): and the card and legId it binds to New-DvReceipt's
-    # Mandatory [string] parameters. NOT mirrored: the leg's pre-submit REFUSALS (LEG_SPEC_NOT_COMMITTED, the playSeconds floor, clipId admission; OPEN
-    # LEASE-BATCH-PLAN-PREFLIGHT-ADMISSION-PARITY-1) and the generatorArgs casts, which sit inside the leg's try and end as a typed receipt.
+    # Mandatory [string] parameters. NOT mirrored: the leg's other pre-submit REFUSALS (the playSeconds floor, clipId admission; OPEN
+    # LEASE-BATCH-PLAN-PREFLIGHT-ADMISSION-PARITY-1) and the generatorArgs casts, which sit inside the leg's try and end as a typed receipt. LEG_SPEC_NOT_COMMITTED is
+    # mirrored by Get-LegSpecNotCommittedRefusal (VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1), which every form calls after the export budget read.
     # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r6 (adversary r5 A1): the leg's root, control-container and look.pairedSeekFrames refusals, by the SAME
     # module predicate the leg calls (Get-DvLegSpecShapeRefusal), and -NoEnumerate as the leg reads it (a one-element array root is an array).
     # r19 (sol r18 B2 sibling :1340): the read is bounded (Read-SpecBytesWithin), by what is left before -DeadlineUtc or by the caller's guard budget; no answer in it is the typed
@@ -1631,6 +1644,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
         return 'SPEC_CHANGED_AFTER_PREFLIGHT', "'$Path' cannot be run: the leg spec changed between the preflight's shape check (sha256 $($script:SpecShapeSha256[$digestKey])) and its export budget read (sha256 $judgedSha); no claim or lease is taken on bytes no single check judged"
     }
     $script:SpecBudgetSha256[$digestKey] = $judgedSha
+    $script:SpecBudgetLegSpecSha256[$digestKey] = Get-DvLegSpecSha256 $specBytes   # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: the leg's own identity of THESE bytes (line endings normalised)
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6 (adversary-fa329743.json A3/A4): the planned leg type is judged HERE, from the judged bytes, and recorded; the
     # host-load read after the leg uses the record and never reopens the spec (no unbounded read at classification, no later file change can grant or revoke)
     $script:SpecPlannedLegType[$digestKey] = Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specBytes).TrimStart([char]0xFEFF))
@@ -1684,6 +1698,24 @@ function Get-ExportBudgetRefusal([string]$Path) {
         return 'EXPORT_BUDGET_PREFLIGHT_FAILED', "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor could not be evaluated (exit $($fp.exit)$(if ($firstLine.Count) { ': ' + ($firstLine[0] -replace '\s+', ' ') })), so its job budget is unchecked; no claim or lease is taken on it"
     }
     return '', ''
+}
+
+function Get-LegSpecNotCommittedRefusal([string]$Path) {
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 (receipt f53762f1, 2026-12-12T23:47Z: a plan of uncommitted specs was accepted and its first leg was refused LEG_SPEC_NOT_COMMITTED inside the
+    # open Bachelor lease, one lease and a cooldown spent): '' when the leg would find these bytes committed, else the refusal text. It asks the leg's OWN question with the leg's own
+    # module functions, never a second implementation: Find-DvCommittedLegSpec at the HEAD Resolve-DvAdmissionSources reads, over Get-DvLegSpecSha256 of the bytes the export budget
+    # preflight judged (line endings normalised, so a CRLF working copy of an LF blob is the committed spec: Invoke-VenueLeg.ps1:316). Admission sources the leg cannot read (no
+    # HEAD, a dirty consent file or venue table) are the leg's own EARLIER refusal, not mirrored here (OPEN LEASE-BATCH-PLAN-PREFLIGHT-ADMISSION-PARITY-1): nothing is judged then.
+    if (-not $script:CommittedSpecRepo) { return '' }
+    if ($null -eq $script:CommittedSpecHead) {
+        $sources = Resolve-DvAdmissionSources -RepoRoot $script:CommittedSpecRepo
+        $script:CommittedSpecHead = $(if ($sources.ok) { [string]$sources.headCommit } else { '' })
+    }
+    if (-not $script:CommittedSpecHead) { return '' }
+    $lfSha = [string]$script:SpecBudgetLegSpecSha256[(Get-SpecDigestKey $Path)]
+    $found = Find-DvCommittedLegSpec -RepoRoot $script:CommittedSpecRepo -Commit $script:CommittedSpecHead -LegSpecSha256 $lfSha
+    if ($found.ok) { return '' }
+    "'$Path' cannot be run: its bytes (sha256 '$lfSha', line endings normalised) are not a leg spec committed under tools/profiling/dual-venue/legs/ at HEAD $($script:CommittedSpecHead) of '$($script:CommittedSpecRepo)', so Invoke-VenueLeg would refuse it LEG_SPEC_NOT_COMMITTED inside the lease; no claim or lease is taken on it (commit the spec first)"
 }
 
 function Get-ScalarLegShapeRefusal([string]$Path) {
@@ -1754,6 +1786,8 @@ if ($legPlanMode) {
             if ($specRefusal[0]) { Stop-PlanRefused $specRefusal[0] $n $specRefusal[1] }
             $budgetRefusal = Get-ExportBudgetRefusal $path   # r8 (adversary r7 A3): an export window the agent's job cap refuses is refused HERE, before any claim or lease
             if ($budgetRefusal[0]) { Stop-PlanRefused $budgetRefusal[0] $n $budgetRefusal[1] }
+            $specNotCommitted = Get-LegSpecNotCommittedRefusal $path   # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: every item, before the share probes and any claim
+            if ($specNotCommitted) { Stop-PlanRefused 'LEG_SPEC_NOT_COMMITTED' $n $specNotCommitted }
             $items.Add([pscustomobject]@{ item = $n; legId = (Get-LegSpecId $path); spec = $path; backend = $be.ToLowerInvariant(); arm = $arm; sourceCommit = $sc.ToLowerInvariant(); buildManifestSha256 = $ms.ToLowerInvariant()
                     specSha256 = [string]$script:SpecBudgetSha256[(Get-SpecDigestKey $path)] })   # r2 (adversary A1 class): THIS item's judged bytes
         }
@@ -1829,6 +1863,8 @@ if ($legPlanMode) {
         if ($entryBoundSha -cne [string]$e.specSha256) {
             Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT '$($e.specPath)' cannot be run: the leg spec read as sha256 $entryBoundSha after the leg-set planner judged sha256 $($e.specSha256) (planned_sha256=$($e.specSha256)); no claim or lease is taken on bytes the planner did not judge"
         }
+        $specNotCommitted = Get-LegSpecNotCommittedRefusal ([string]$e.specPath)   # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: as -LegPlan does
+        if ($specNotCommitted) { Stop-Usage "LEG_SPEC_NOT_COMMITTED $specNotCommitted (planned_sha256=$($e.specSha256))" }
         $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend; specSha256 = [string]$e.specSha256 })
     }
 } else {
@@ -1846,6 +1882,8 @@ if ($legPlanMode) {
         if ($shapeRefusal) { Stop-Usage "LEG_SPEC_INVALID '$path' cannot be run: $shapeRefusal" }
         $budgetRefusal = Get-ExportBudgetRefusal $path   # r8 (adversary r7 A3): before any claim or lease, as -LegPlan does
         if ($budgetRefusal[0]) { Stop-Usage "$($budgetRefusal[0]) $($budgetRefusal[1])" }
+        $specNotCommitted = Get-LegSpecNotCommittedRefusal $path   # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: as -LegPlan does
+        if ($specNotCommitted) { Stop-Usage "LEG_SPEC_NOT_COMMITTED $specNotCommitted" }
         $legId = Get-LegSpecId $path
         $judgedSha = [string]$script:SpecBudgetSha256[(Get-SpecDigestKey $path)]   # r2 (adversary A1 class): THIS entry's judged bytes
         for ($r = 1; $r -le $Repeats; $r++) {
