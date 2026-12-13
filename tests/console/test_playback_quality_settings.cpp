@@ -263,6 +263,24 @@ TEST(PlaybackQualitySettings, ScaleFactorForMode)
     ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, true,  false, 3840, 2160 ) );
 }
 
+/* CPU-AUTO-RESOLUTION-CADENCE-1 r1c (A6): an env value the GUI parser rejects ("4junk") is ignored by the seed too,
+ * so the resolution-aware non-CUDA seed applies; trimmed exact values still win. */
+TEST(PlaybackQualitySettings, ScaleFactorEnvSuffixIgnoredLikeTheGuiParser)
+{
+    unsetEnv();
+    for ( const char * junk : { "4junk", "2x", "8 8", "+2", "-4", "04x" } )
+    {
+        setScaleEnv( junk );
+        ASSERT_EQ( 1, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 ) );
+        ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::Auto, false, false, 3840, 2160 ) );
+    }
+    setScaleEnv( " 4 " );
+    ASSERT_EQ( 4, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 ) );
+    setScaleEnv( "8" );
+    ASSERT_EQ( 8, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 ) );
+    unsetEnv();
+}
+
 TEST(PlaybackQualitySettings, ScaleFactorEnvAllowsEight)
 {
     if ( !QCoreApplication::instance() ) SKIP_TEST( "Requires QCoreApplication" );

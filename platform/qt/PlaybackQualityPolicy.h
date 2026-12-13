@@ -659,11 +659,24 @@ inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
                                               int clipHeight = 0 )
 {
     /* Env var takes precedence. */
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r1c (A6): the same acceptance as MainWindow's playback_scale_factor_env_override
+     * -- surrounding whitespace trimmed, the WHOLE value one of 1/2/4/8 -- so "4junk" is ignored here as it is
+     * there, and the resolution-aware seed below applies. */
     const char * env = std::getenv("MLVAPP_PLAYBACK_SCALE_FACTOR");
     if ( env && *env )
     {
-        const int v = std::atoi(env);
-        if ( v == 1 || v == 2 || v == 4 || v == 8 ) return v;
+        const char * p = env;
+        while ( *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ) ++p;
+        int v = 0;
+        bool digits = false;
+        while ( *p >= '0' && *p <= '9' && v < 1000 )
+        {
+            v = v * 10 + ( *p - '0' );
+            digits = true;
+            ++p;
+        }
+        while ( *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ) ++p;
+        if ( digits && *p == '\0' && ( v == 1 || v == 2 || v == 4 || v == 8 ) ) return v;
     }
     int defaultScale = 4;
     if ( !cudaPlaybackAvailable )
@@ -946,6 +959,10 @@ struct PlaybackQualityCpuAutoScaleController
     /* Post-warmup presentations in a row whose achieved scale is finer than the rung before that rung is
      * retired (the warmup already covers the frames in flight at the old scale). */
     static constexpr int kUnpresentableSamples = 3;
+    /* A retired coarse rung is re-probed after this many presentations, so a live route change (zebras, scopes
+     * or Zoom Fit turned off) can restore it in the same play (r1c A1). A still-unpresentable rung is retired
+     * again after kWarmupFrames + kUnpresentableSamples frames. */
+    static constexpr int kCapReprobeFrames = 240;
 
     /* Full reset: a new play session (play start/stop, clip open, a workload change). */
     void reset()
@@ -954,18 +971,19 @@ struct PlaybackQualityCpuAutoScaleController
         m_upgradeCooldown = 0;
         m_minAllowedScale = 1;
         m_maxScale = 8;
+        m_capAgeFrames = 0;
         m_lastBudgetMs = 0.0;
+        clearProbation();
     }
 
-    /* Sample windows only: keeps the session floor and cap (a mid-session change that keeps the workload,
-     * r1 A6). An upgrade probation does not survive it (r1b A5): a downgrade after it is not that upgrade's. */
+    /* Sample windows only: keeps the session floor, cap and any upgrade probation (a mid-session change that keeps
+     * the workload, r1 A6, r1c A3). A frame-budget change voids the probation and floor on the next sample
+     * (r1b A5). */
     void resetWindows()
     {
         m_workWindow.clear();
         m_presentWindow.clear();
         m_warmupRemaining = kWarmupFrames;
-        m_lastUpgradedTargetScale = 0;
-        m_framesSinceUpgrade = -1;
         m_unpresentableRun = 0;
     }
 
@@ -988,15 +1006,18 @@ struct PlaybackQualityCpuAutoScaleController
         if ( m_lastBudgetMs > 0.0 && std::fabs( budgetMs - m_lastBudgetMs ) > 1e-6 )
         {
             m_minAllowedScale = 1;
-            m_lastUpgradedTargetScale = 0;
-            m_framesSinceUpgrade = -1;
+            clearProbation();
         }
         m_lastBudgetMs = budgetMs;
         if ( m_framesSinceUpgrade >= 0 ) ++m_framesSinceUpgrade;
         if ( m_framesSinceUpgrade > kUpgradeProbationFrames )
         {
-            m_lastUpgradedTargetScale = 0;
-            m_framesSinceUpgrade = -1;
+            clearProbation();
+        }
+        if ( m_maxScale < 8 && ++m_capAgeFrames >= kCapReprobeFrames )
+        {
+            m_maxScale = 8;
+            m_capAgeFrames = 0;
         }
         if ( currentScale > m_maxScale )
         {
@@ -1015,8 +1036,10 @@ struct PlaybackQualityCpuAutoScaleController
             if ( ++m_unpresentableRun >= kUnpresentableSamples )
             {
                 m_maxScale = currentScale / 2;
+                m_capAgeFrames = 0;
                 if ( m_minAllowedScale > m_maxScale ) m_minAllowedScale = m_maxScale;
                 resetWindows();
+                clearProbation();
                 return m_maxScale;
             }
         }
@@ -1065,6 +1088,7 @@ struct PlaybackQualityCpuAutoScaleController
                     m_minAllowedScale = nextScale;
                 }
                 resetWindows();
+                clearProbation();
                 m_upgradeCooldown = kUpgradeCooldownFrames;
                 return nextScale;
             }
@@ -1100,6 +1124,12 @@ struct PlaybackQualityCpuAutoScaleController
     int maxScale() const { return m_maxScale; }
 
 private:
+    void clearProbation()
+    {
+        m_lastUpgradedTargetScale = 0;
+        m_framesSinceUpgrade = -1;
+    }
+
     /* Mean of the last kDowngradeWindow presented intervals (0 when fewer) = the delivered throughput, so a
      * few long gaps among on-time frames still read as the miss they are (r1b A7). */
     double tailMeanPresentMs() const
@@ -1117,6 +1147,7 @@ private:
     int m_upgradeCooldown = 0;
     int m_minAllowedScale = 1;
     int m_maxScale = 8;
+    int m_capAgeFrames = 0;
     double m_lastBudgetMs = 0.0;
     int m_lastUpgradedTargetScale = 0;
     int m_framesSinceUpgrade = -1;

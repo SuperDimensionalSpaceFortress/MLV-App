@@ -793,16 +793,67 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A3NeverHoldsAnUnpresentableRung)
         int scale = 2;
         int achieved = std::min( 2, route.finestPresentable );
         int maxSeenAfterCap = 0;
-        for ( int i = 0; i < 300; ++i )
+        for ( int i = 0; i < 260; ++i )
         {
             scale = ctrl.recordFrameAndDecide( scale, 80.0, 80.0, budgetMs, achieved );
             achieved = std::min( scale, route.finestPresentable );   /* next presented frame */
-            if ( i >= 200 && scale > maxSeenAfterCap ) maxSeenAfterCap = scale;
+            if ( i >= 200 && i < 230 && scale > maxSeenAfterCap ) maxSeenAfterCap = scale;
         }
         ASSERT_EQ( route.expectFinal, scale );
         ASSERT_EQ( route.expectFinal, maxSeenAfterCap );
         ASSERT_EQ( route.expectFinal, ctrl.maxScale() );
     }
+}
+
+/* r1c (A1): a rung retired while the route could not reduce (zebras on) is re-probed in the same play once the
+ * route can reduce again (zebras off), so sustained overload is not stuck at Full. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1cA1RetiredRungIsReprobedAfterARouteChange)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    int scale = 2;
+    int finestPresentable = 1;
+    int achieved = 1;
+    for ( int i = 0; i < 20; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budgetMs, achieved );
+        achieved = std::min( scale, finestPresentable );
+    }
+    ASSERT_EQ( 1, scale );
+    ASSERT_EQ( 1, ctrl.maxScale() );
+    finestPresentable = 8;   /* zebras turned off without stopping */
+    int coarsest = 1;
+    for ( int i = 0; i < PlaybackQualityCpuAutoScaleController::kCapReprobeFrames + 40; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budgetMs, achieved );
+        achieved = std::min( scale, finestPresentable );
+        if ( scale > coarsest ) coarsest = scale;
+    }
+    ASSERT_TRUE( coarsest >= 2 );
+    ASSERT_EQ( 8, ctrl.maxScale() );
+}
+
+/* r1c (A3): a keep-floor window reset at the SAME budget (conform pick that leaves a native 24 fps clip at 24 fps,
+ * re-selecting the active quality mode or Auto target) keeps the upgrade probation, so the failed upgrade still
+ * locks. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1cA3SameBudgetWindowResetKeepsProbation)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    int scale = 2;
+    for ( int i = 0; i < 28; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 42.0, budgetMs );
+    ASSERT_EQ( 1, scale );
+    ctrl.resetWindows();
+    for ( int i = 0; i < 14; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budgetMs );
+    ASSERT_EQ( 2, scale );
+    ASSERT_EQ( 2, ctrl.minAllowedScale() );
+    for ( int i = 0; i < 200; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 42.0, budgetMs );
+    ASSERT_EQ( 2, scale );
 }
 
 /* r1b (A5): a conform pick right after an upgrade voids that upgrade's probation; a downgrade under the new
