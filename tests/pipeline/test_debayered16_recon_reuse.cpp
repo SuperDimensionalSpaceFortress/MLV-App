@@ -1105,9 +1105,13 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
 TEST(Debayered16ReconReuse, HonourScaleAmazeAdmissionMatchesTheReducedConsumer)
 {
     HonourScaleSwitchGuard guard;
+    // r3 (adversary r3 A1): the consumer sees the PLANNER's dims, not full / reconScale: the planner crops the source
+    // height to whole blocks of 8 rows (x2) or 16 rows (x4) before reducing (video_mlv.c reduced plan, source_h).
     const auto consumerAccepts = [](int fullW, int fullH, int reconScale, double caRed, double caBlue) {
+        const int block = reconScale == 2 ? 8 : 16;
+        const int sourceH = (fullH / block) * block;
         const int outW = fullW / reconScale;
-        const int outH = fullH / reconScale;
+        const int outH = sourceH / reconScale;
         return !(outW < 36 || outH < 36 || (outW & 1) != 0 || (outH & 1) != 0
                  || caRed <= -0.1 || caRed >= 0.1 || caBlue <= -0.1 || caBlue >= 0.1);
     };
@@ -1144,6 +1148,19 @@ TEST(Debayered16ReconReuse, HonourScaleAmazeAdmissionMatchesTheReducedConsumer)
     unknown.debayerType = 1;
     unknown.fullWidth = 0;
     ASSERT_TRUE(debayered16HonourScaleRefusal(unknown) == Debayered16HonourScaleRefusal::AmazeReducedGeometry);
+    // r3 (adversary r3 A1) rows: 1808x2268 at x4 / x8 is planned 452x564 (2256 source rows) and admitted;
+    // 1920x146 at x2 is planned 960x72 (144 source rows) and admitted; 1804x2268 stays refused (451 is odd).
+    for (const int scale : { 4, 8 })
+    {
+        Debayered16HonourScaleInputs row = admittedHonourScaleInputs(scale);
+        row.debayerType = 1; row.fullWidth = 1808; row.fullHeight = 2268;
+        ASSERT_TRUE(debayered16HonourScaleRefusal(row) == Debayered16HonourScaleRefusal::None);
+        row.fullWidth = 1804;
+        ASSERT_TRUE(debayered16HonourScaleRefusal(row) == Debayered16HonourScaleRefusal::AmazeReducedGeometry);
+    }
+    Debayered16HonourScaleInputs x2 = admittedHonourScaleInputs(2);
+    x2.debayerType = 1; x2.fullWidth = 1920; x2.fullHeight = 146;
+    ASSERT_TRUE(debayered16HonourScaleRefusal(x2) == Debayered16HonourScaleRefusal::None);
 }
 
 // CPU-SCALE8-CONSUMER-SCOPE-1 G2: an honoured x8 debayered16 frame is reconstructed at x4 and the

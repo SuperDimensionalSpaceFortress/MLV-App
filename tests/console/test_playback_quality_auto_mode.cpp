@@ -1399,10 +1399,107 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A2GuiSpansTileDrawReadyToPendingS
         source, QStringLiteral( "void MainWindow::enqueuePlaybackPrepTask(" ),
         QStringLiteral( "void MainWindow::invalidatePlaybackPrepForDisplayChange(" ) );
     ASSERT_FALSE( enqueue.isEmpty() );
-    const int store = enqueue.indexOf( QStringLiteral( "m_playbackPrepPending = std::move( ownedTask );" ) );
+    /* r3 (adversary r3 A3): the tail closes BEFORE the pending mutex, so lock contention is not work. */
+    const int ownedMove = enqueue.indexOf( QStringLiteral( "PlaybackPrepTask ownedTask = std::move( task );" ) );
     const int tailKey = enqueue.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep_dispatch_tail_ms\")" ) );
-    ASSERT_TRUE( store >= 0 && tailKey > store );
-    ASSERT_TRUE( enqueue.contains( QStringLiteral( "( dispatchTailEnd - m_playbackPrepPending.enqueueTime ) * 1000.0" ) ) );
+    const int lock = enqueue.indexOf( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) );
+    ASSERT_TRUE( ownedMove >= 0 && tailKey > ownedMove && lock > tailKey );
+    ASSERT_TRUE( enqueue.contains( QStringLiteral( "( dispatchTailEnd - ownedTask.enqueueTime ) * 1000.0" ) ) );
+}
+
+/* r3 wiring pins for adversary r3 on d75059fc. A2: the worker's build span opens before the task copy (a deep copy
+ * of the owned RGB16 frame). A3: the Phase3 decode span excludes the raw-prefetch in-flight wait. A4: SuppressFast
+ * seeds the x4 diagnostic control scale like ForceFast. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3bWiringA2A3A4)
+{
+    const QString source = cpuAutoScaleSourceFile( "platform/qt/MainWindow.cpp" );
+    ASSERT_FALSE( source.isEmpty() );
+    const QString build = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult(" ),
+        QStringLiteral( "QElapsedTimer prepSpanClock;" ) );
+    ASSERT_FALSE( build.isEmpty() );
+    const int imageStart = build.indexOf( QStringLiteral( "const double image_start = mlv_stage_timing_now();" ) );
+    const int taskCopy = build.indexOf( QStringLiteral( "result.task = task;" ) );
+    ASSERT_TRUE( imageStart >= 0 && taskCopy > imageStart );
+
+    const QString seed = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::seedPlaybackQualityActiveStateForCurrentContext( void )" ),
+        QStringLiteral( "void MainWindow::resetPlaybackQualityAutoRunState(" ) );
+    ASSERT_FALSE( seed.isEmpty() );
+    const int suppress = seed.indexOf( QStringLiteral( "== PlaybackAutoFastPathDiagnosticMode::SuppressFast )" ) );
+    ASSERT_TRUE( suppress >= 0 );
+    ASSERT_TRUE( seed.indexOf( QStringLiteral( "m_playbackQualityActiveScale = 4;" ), suppress ) > suppress );
+
+    const QString render = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.cpp" );
+    const QString decode = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::decodeFrameForWorker(" ),
+        QStringLiteral( "void RenderFrameThread::signalDecodeDoneFromWorker(" ) );
+    ASSERT_FALSE( decode.isEmpty() );
+    const int capture = decode.indexOf( QStringLiteral( "captureRawUint16DecodeTelemetry( slot.rawDecodeTelemetry," ) );
+    const int active = decode.indexOf( QStringLiteral( "slot.phase3DecodeActiveMs =" ) );
+    ASSERT_TRUE( capture >= 0 && active > capture );
+    ASSERT_TRUE( decode.mid( active, 400 ).contains( QStringLiteral( "slot.rawDecodeTelemetry.inflightWaitMs" ) ) );
+}
+
+/* r3 (adversary r3 A6): a budget change re-opens retired rungs. 3840x2160 at 60 fps retires x2, x4 and x8 (all
+ * presented at x1); a 24 fps conform with Zoom Fit then makes x2 presentable: under 50 ms overload x2 is tried at the
+ * first downgrade window (warmup + 10 samples), not after the 240-frame re-probe. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A6BudgetChangeReopensRetiredRungs)
+{
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    int scale = 2;
+    int achieved = 1;
+    for ( int i = 0; i < 40; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, 1000.0 / 60.0, achieved );
+        achieved = 1;
+    }
+    ASSERT_EQ( 1, scale );
+    ASSERT_EQ( 1, ctrl.maxScale() );
+    ctrl.resetWindows();   /* the conform pick keeps the floor (resetPlaybackQualityAutoRunState( true )) */
+    int firstX2 = -1;
+    for ( int i = 0; i < 60; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, 1000.0 / 24.0, achieved );
+        achieved = std::min( scale, 2 );
+        if ( scale == 2 && firstX2 < 0 ) firstX2 = i;
+    }
+    ASSERT_TRUE( firstX2 >= 0 && firstX2 <= 14 );
+}
+
+/* r3 (adversary r3 A5) differential test against an exact oracle: the seed's env acceptance equals the request
+ * parser's, QString::trimmed().toInt() with the value one of 1/2/4/8, over generated prefixes, values and suffixes. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A5SeedEnvParserMatchesTheRequestParser)
+{
+    const QByteArray saved = qgetenv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    const bool hadSaved = qEnvironmentVariableIsSet( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    qunsetenv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    const int fallback = playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 );
+    int points = 0;
+    int accepted = 0;
+    for ( const char *pre : { "", " ", "\t", "\v", "\f", "+", " +", "++", "-", "0", "00", "+0", " \r\n" } )
+    {
+        for ( const char *val : { "1", "2", "4", "8", "3", "16", "x", "" } )
+        {
+            for ( const char *post : { "", " ", "\n", "\v", "junk", "+" } )
+            {
+                const QByteArray raw = QByteArray( pre ) + val + post;
+                if ( raw.isEmpty() ) continue;
+                ++points;
+                bool ok = false;
+                const int parsed = QString::fromLatin1( raw ).trimmed().toInt( &ok );
+                const bool oracle = ok && ( parsed == 1 || parsed == 2 || parsed == 4 || parsed == 8 );
+                qputenv( "MLVAPP_PLAYBACK_SCALE_FACTOR", raw );
+                const int seed =
+                    playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 );
+                ASSERT_EQ( oracle ? parsed : fallback, seed );
+                if ( oracle ) ++accepted;
+            }
+        }
+    }
+    if ( hadSaved ) qputenv( "MLVAPP_PLAYBACK_SCALE_FACTOR", saved ); else qunsetenv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    ASSERT_TRUE( points > 500 && accepted > 0 );
 }
 
 /* r3 (adversary r2 A2) behaviour + timing sweep: the adversary's frames -- 38 ms in the r2 spans, 42 ms cadence --
