@@ -3133,8 +3133,12 @@ def _oracle_stderr_session_id(text):
     sid_re = re.compile(r"^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
     key_re = re.compile(r"^[A-Za-z][A-Za-z ]*:( |$)")
     roles = {"user", "exec", "codex", "tool", "assistant", "thinking"}
+    # NARROWED-1 r1 (ADVERSARY-CF-REFUSAL-TYPED-AS-STDERR-COPY-1): codex 0.177.3 prints an approval WARNING block
+    # ("WARNING: ..." then "- ..." lines) before its banner. Lines of that block do not count toward the bound; at most 3
+    # OTHER lines may precede the first rule, and a blank or any other line ends the block.
     lines = re.split(r"\r\n|[\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", text)
     rules, found = 0, []
+    in_warn, other = False, 0
     for i, line in enumerate(lines):
         if i >= 40:
             return None
@@ -3142,7 +3146,7 @@ def _oracle_stderr_session_id(text):
         if t == "--------":
             rules += 1
             if rules == 1:
-                if i > 3:
+                if other > 3:
                     return None
                 continue
             if len(found) != 1 or i + 1 >= len(lines):
@@ -3151,6 +3155,12 @@ def _oracle_stderr_session_id(text):
         if rules == 0:
             if t in roles:
                 return None
+            if line.startswith("WARNING: "):
+                in_warn = True
+                continue
+            if in_warn and line.startswith("- "):
+                continue
+            in_warn, other = False, other + 1
             continue
         if not t:
             continue
@@ -3198,7 +3208,7 @@ def test_content_filter_r5_a1_session_id_parser_matches_an_exact_oracle_on_gener
     inside = ["workdir: C:\\x", "model: m", "reasoning effort: high", "session id: " + sids[0], "session id: " + sids[1], "",
               "session id: NOT-AN-ID", "not a key line", "exec"]
     for _ in range(300):
-        pre = [rng.choice(["OpenAI Codex v0.168.0", "Reading prompt from stdin...", "user", "WARNING: x"]) for _ in range(rng.randint(0, 5))]
+        pre = [rng.choice(["OpenAI Codex v0.168.0", "Reading prompt from stdin...", "user", "WARNING: x", "- y", " - z", "WARNING:x"]) for _ in range(rng.randint(0, 7))]
         body = [rng.choice(inside) for _ in range(rng.randint(0, 6))]
         if rng.random() < 0.8:
             body.insert(rng.randint(0, len(body)), "session id: " + sids[rng.randint(0, 1)])
@@ -3230,6 +3240,217 @@ def test_content_filter_r5_h1_the_public_timeout_override_never_exceeds_the_envi
     assert kind is None, kind
     assert 3000 <= ms < 3000 + 4000, ms
     assert alive == "False", alive
+
+
+# ---- PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1 r1 ----
+# The four real codex 0.177.3 content-filter refusals (#1079, #1071), copied from fleet-runs (read-only originals):
+#   review-adversary-PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1-r2-a2a357ea\sol-001.err.txt and sol-002.err.txt
+#   review-adversary-VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1-r3-a88c17bd\sol-001.err.txt and sol-002.err.txt
+# Lines 1-17 (the WARNING block, banner and header) and the last 4 lines (both ERROR lines and the footer) are verbatim;
+# the long prompt echo and tool output between them are cut to one line. In each, the first rule is at line index 5.
+CODEX_0177_WARNING_BLOCK = (
+    "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately "
+    "rejects approval requests it receives.\n"
+    "- To review requests yourself, run this turn from the TUI.\n"
+    "- To change the thread's saved reviewer, pass `--config 'approvals_reviewer=\"auto_review\"'` to `codex exec resume`.\n"
+    "- To disable approval prompts for this and future turns, pass `--config 'approval_policy=\"never\"'` to `codex exec resume`.\n"
+)
+REAL_CODEX_0177_ATTEMPTS = (
+    ("a2a357ea sol-001", "C:\\mlvtmp\\lane-PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1-20261212", "01a26d05-5fda-7bb2-be68-22e535e9b2bb", "89,186"),
+    ("a2a357ea sol-002", "C:\\mlvtmp\\lane-PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1-20261212", "01a26d0b-1ee3-7f73-ac5b-745beb435209", "32,482"),
+    ("a88c17bd sol-001", "C:\\mlvtmp\\lane-VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1-20261212", "01a26a77-9e05-7901-a3c0-cbf11662bdba", "119,055"),
+    ("a88c17bd sol-002", "C:\\mlvtmp\\lane-VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1-20261212", "01a26a7d-32a0-7381-b952-0a6377dffbdb", "113,339"),
+)
+
+
+def _codex_0177_header(workdir, sid):
+    return ("OpenAI Codex v0.177.3\n--------\nworkdir: " + workdir + "\nmodel: gpt-6.2-sol\nprovider: openai\n"
+            "approval: on-request\nsandbox: read-only\nreasoning effort: high\nreasoning summaries: none\n"
+            "session id: " + sid + "\n--------\nuser\n")
+
+
+def _codex_0177_stderr(workdir, sid, tokens, prompt="subject ADVERSARY PASS (SHIFT-LEFT-ADVERSARY-PASS-1)"):
+    return (CODEX_0177_WARNING_BLOCK + _codex_0177_header(workdir, sid) + prompt + "\n\n"
+            + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n" + tokens + "\n")
+
+
+def _nr1_pwsh(tmp_path, name, script):
+    # runs a PowerShell script file (never stdin) and returns its last stdout line
+    path = tmp_path / name
+    path.write_text(script, encoding="utf-8")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(path)], text=True,
+                         capture_output=True, timeout=300)
+    assert out.returncode == 0, out.stderr + out.stdout
+    return out.stdout.strip().splitlines()[-1]
+
+
+def test_nr1_b_codex_0177_warning_preamble_still_names_this_runs_session(tmp_path):
+    # (b) each real 0.177.3 refusal: the header read names its session, and its cyber_policy rollout proves the kind
+    for label, workdir, sid, tokens in REAL_CODEX_0177_ATTEMPTS:
+        text = _codex_0177_stderr(workdir, sid, tokens)
+        root = tmp_path / ("sessions-" + sid[:8])
+        _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+        assert _oracle_stderr_session_id(text) == sid, label
+        assert _rollout_event_kind(tmp_path, text, root) == "provider-content-filter", label
+        assert _rollout_event_kind(tmp_path, text.replace("\n", "\r\n"), root) == "provider-content-filter", label
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", text, "subject ADVERSARY PASS (SHIFT-LEFT-ADVERSARY-PASS-1)",
+                                          exit_code=1, receipt=True, rollout=_content_filter_rollout(sid=sid))
+        assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", (label, w)
+        assert w["state"] == "refused" and w["exit"] == 125, (label, w)
+    # the bound still holds for every OTHER line: four of them before the rule read null, as do "- " lines with no
+    # WARNING line above them, a role marker in the preamble, and a WARNING block broken by a blank line
+    _, workdir, sid, tokens = REAL_CODEX_0177_ATTEMPTS[0]
+    header = _codex_0177_header(workdir, sid)
+    root = tmp_path / "sessions-neg"
+    _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+    tail = "x\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n" + tokens + "\n"
+    for label, bad in (("four other lines", "a\nb\nc\n" + CODEX_0177_WARNING_BLOCK + header),
+                       ("dash without warning", CODEX_0177_WARNING_BLOCK.split("\n", 1)[1] + header),
+                       ("role marker", CODEX_0177_WARNING_BLOCK + "exec\n" + header),
+                       ("blank ends the block", "WARNING: x\n\n- a\n- b\n- c\n" + header)):
+        assert _oracle_stderr_session_id(bad) is None, label
+        assert _rollout_event_kind(tmp_path, bad + tail, root) is None, label
+
+
+def test_nr1_a6_a_claude_error_quoting_the_filter_sentence_keeps_its_claude_classification(tmp_path):
+    # sol r5b A6, its exact input: a Claude error envelope quoting the OpenAI filter sentence is not a codex NO-ANSWER kind
+    quoted = ("A fixture said: This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+              "rephrasing your request.")
+    env500 = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                         "api_error_status": 500, "result": quoted}) + "\n"
+    assert _classify(tmp_path, "", "claude", answer=env500) is None
+    env429 = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                         "api_error_status": 429, "result": quoted}) + "\n"
+    r = _classify(tmp_path, "", "claude", answer=env429)
+    assert r is not None and r["kind"] == "provider-rate-limit", r
+    # a quoted filter sentence beside a real Claude kind keeps the Claude kind
+    env_usage = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                            "api_error_status": None, "result": quoted + " You've hit your usage limit"}) + "\n"
+    r = _classify(tmp_path, "", "claude", answer=env_usage)
+    assert r is not None and r["kind"] == "provider-usage-limit", r
+
+
+def test_nr1_a7_no_lookup_starts_when_its_result_cannot_change_the_receipt(tmp_path):
+    # sol r5b A7: the sentence only in the echoed prompt, or followed by more work (no terminal footer): no child starts
+    _, workdir, sid, tokens = REAL_CODEX_0177_ATTEMPTS[0]
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+    marker = tmp_path / "child-started.txt"
+    prelude = tmp_path / "prelude.ps1"
+    prelude.write_text(f"[IO.File]::WriteAllText('{marker}', 'x')", encoding="utf-8")
+    prompt = "Review this log:\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n" + tokens
+    head = CODEX_0177_WARNING_BLOCK + _codex_0177_header(workdir, sid)
+    cases = {
+        "prompt only": (head + prompt + "\ncodex\nNo answer yet.\n", prompt),
+        "not terminal": (head + "Review PR\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ncodex\nstill working\n", "Review PR"),
+        "control": (_codex_0177_stderr(workdir, sid, tokens, prompt="Review PR"), "Review PR"),
+    }
+    for label, (stderr, p) in cases.items():
+        if marker.exists():
+            marker.unlink()
+        (tmp_path / "a7-stderr.txt").write_text(stderr, encoding="utf-8", newline="")
+        (tmp_path / "a7-prompt.txt").write_text(p, encoding="utf-8", newline="")
+        got = _nr1_pwsh(tmp_path, "a7.ps1", (
+            f"$env:MLV_CODEX_SESSIONS_DIR = '{root}'; . '{REFUSAL_HELPER}'\n"
+            f"$t = [IO.File]::ReadAllText('{tmp_path / 'a7-stderr.txt'}'); $p = [IO.File]::ReadAllText('{tmp_path / 'a7-prompt.txt'}')\n"
+            f"$k = Get-CodexRolloutProviderEventKind -Text $t -Prompt $p -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)) "
+            f"-TestChildPrelude ([IO.File]::ReadAllText('{prelude}')) -ErrorAction Stop\n"
+            "'KIND=' + [string]$k\n"))
+        if label == "control":
+            assert got == "KIND=provider-content-filter" and marker.exists(), (label, got)
+        else:
+            assert got == "KIND=" and not marker.exists(), (label, got)
+
+
+def _nr1_find(tmp_path, root, sid, not_before_iso, culture=None):
+    # the filesystem half in-process (no child), so a culture set on this thread reaches the day-folder formatter
+    cult = f"[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('{culture}')\n" if culture else ""
+    return _nr1_pwsh(tmp_path, "find.ps1", (
+        f". '{REFUSAL_HELPER}'\n{cult}"
+        f"$nb = [DateTimeOffset]::Parse('{not_before_iso}', [Globalization.CultureInfo]::InvariantCulture).UtcDateTime\n"
+        f"$k = Find-CodexRolloutProviderEventKind -SessionId '{sid}' -Root '{root}' -NotBefore $nb\n"
+        "'KIND=' + [string]$k\n"))
+
+
+def test_nr1_a4_the_day_folder_is_gregorian_under_any_culture(tmp_path):
+    # sol r5b A4: th-TH formats yyyy as the Buddhist year (2569), so the 2026\12\04 rollout was never found
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    now = datetime.now()
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+    nb = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for culture in (None, "th-TH", "ar-SA", "ja-JP"):
+        assert _nr1_find(tmp_path, root, sid, nb, culture) == "KIND=provider-content-filter", (culture, now)
+
+
+def test_nr1_a5_the_session_start_is_compared_as_the_exact_utc_instant(tmp_path):
+    # sol r5b A5: the timestamp was cast to a culture string (milliseconds and offset lost) before the one-day allowance
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    nb = "2026-12-04T12:00:00.500Z"
+    for label, ts, expect in (("utc .600 inside", "2026-12-03T12:00:00.600Z", "KIND=provider-content-filter"),
+                              ("offset .600 inside", "2026-12-03T13:00:00.600+01:00", "KIND=provider-content-filter"),
+                              ("utc .400 outside", "2026-12-03T12:00:00.400Z", "KIND="),
+                              ("offset .400 outside", "2026-12-03T13:00:00.400+01:00", "KIND="),
+                              ("not a timestamp", "yesterday", "KIND=")):
+        root = tmp_path / ("ts-" + label.replace(" ", "-").replace(".", ""))
+        day = root / "2026" / "12" / "03"
+        day.mkdir(parents=True)
+        _, text = _content_filter_rollout(sid=sid)
+        rows = [json.loads(r) for r in text.splitlines()]
+        rows[0]["payload"]["timestamp"] = ts
+        (day / f"rollout-2026-12-03T12-00-00-{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
+                                                                       encoding="utf-8", newline="")
+        assert _nr1_find(tmp_path, root, sid, nb) == expect, label
+
+
+def test_nr1_a3_a_non_ascii_sessions_root_survives_the_child_boundary(tmp_path):
+    # sol r5b A3: the request crossed the child's stdin in the console input code page, so "Ren\u00e9" became mojibake
+    root = tmp_path / "Ren\u00e9 \u5b9f" / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, root) == "provider-content-filter"
+
+
+def _nr1_bounded(tmp_path, name, exe_args, stdin_bytes, timeout_ms, clock):
+    # Invoke-LaneBoundedChild directly, with the in-process clock seam; returns (result or None, wall ms of the call)
+    args = ", ".join("'" + a.replace("'", "''") + "'" for a in exe_args)
+    line = _nr1_pwsh(tmp_path, name + ".ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        f"$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = {clock}\n"
+        f"$in = 'x' * {stdin_bytes}\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        f"$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @({args}) -StdinText $in -TimeoutMs {timeout_ms}\n"
+        "'R=' + $(if ($null -eq $r) { '<null>' } else { $r }) + '|MS=' + $sw.ElapsedMilliseconds\n"))
+    r, ms = line.split("|")
+    r = r[len("R="):]
+    return (None if r == "<null>" else r), int(ms[len("MS="):])
+
+
+def test_nr1_a1_startup_stdin_and_exit_share_one_deadline_sweep(tmp_path):
+    # sol r5b A1: TimeoutMs=T, setup already consumed O ms, stdin pending (a child that never reads a 1 MiB request).
+    # Sweep O across the deadline: the call must end within max(0, T - O) plus the kill/reap time, never T + more.
+    T = 1500
+    slack = 900  # process kill + reap of a sleeping pwsh, and this host's scheduling noise
+    rows = []
+    for o in (0, 300, 600, 900, 1200, 1400, 1500, 1800):
+        r, ms = _nr1_bounded(tmp_path, f"a1-{o}", ["-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+                             1024 * 1024, T, "{ param($realMs, $point) $realMs + " + str(o) + " }")
+        rows.append((o, r, ms))
+    bad = [(o, r, ms) for o, r, ms in rows if r is not None or ms > max(0, T - o) + slack]
+    assert not bad, (bad, rows)
+
+
+def test_nr1_a2_a_result_observed_after_the_deadline_reads_null_sweep(tmp_path):
+    # sol r5b A2: the acceptance check reads the clock AFTER the output is decoded, at sub-millisecond precision.
+    # Sweep the clock reading at that last check across the deadline T: accepted iff it is <= T.
+    T = 20000
+    rows = []
+    for c in (T - 2, T - 1, T - 0.25, T, T + 0.25, T + 0.75, T + 1, T + 2):
+        clock = "{ param($realMs, $point) if ($point -ceq 'accept') { " + repr(float(c)) + " } else { $realMs } }"
+        r, _ = _nr1_bounded(tmp_path, f"a2-{c}", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"],
+                            1, T, clock)
+        rows.append((c, r))
+    bad = [(c, r) for c, r in rows if (r == "ok") != (c <= T)]
+    assert not bad, (bad, rows)
 
 
 def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_session(tmp_path):
