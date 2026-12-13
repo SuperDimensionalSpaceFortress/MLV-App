@@ -7119,6 +7119,18 @@ function Get-DvAutoSessionShapeRefusal {
     $null
 }
 
+function Get-DvAutoSessionRunRefusal {
+    # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2: the auto-session leg's venue job (its generator, the run-local clip view and settings store, and the run-log
+    # collection) is not wired into the route yet. Until it is, an auto-session leg is refused TYPED before anything is generated, submitted or leased: without this
+    # its 'cpu' token would fall through to the playback generator and run --gui-smoke-playback, the very start that cannot show the setting resolving.
+    # The leg (Invoke-VenueLeg) and both lease-batch preflights call it. Returns the refusal text, or $null for every other leg type.
+    param($Spec)
+    if ($Spec -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+    $legType = $Spec.PSObject.Properties['legType']
+    if ($null -eq $legType -or -not ($legType.Value -is [string] -and [string]::Equals($legType.Value, 'auto-session', [StringComparison]::Ordinal))) { return $null }
+    'AUTO_SESSION_ROUTE_NOT_WIRED: an auto-session leg has no venue job yet (its generator and run-log collection land in a later round of PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1); it is never run through the playback generator'
+}
+
 function ConvertFrom-DvAutoSessionFields {
     # The key=value fields of one app message (`key=value` or `key="quoted value"`, separated by spaces). A key written twice is AMBIGUOUS: it is left out and
     # named in `repeated`, so a reader fails closed on it, never last-key-wins. Text after the fields (the Qt location suffix ` (<file>:<line>)`) is ignored.
@@ -7138,14 +7150,17 @@ function Get-DvAutoSessionMessages {
     # `[<utc>] [<level>] [<thread>] <message>[ (<file>:<line>)]`; a bare message line (no prefix) is read as the message itself.
     param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][string]$Marker)
     $out = [System.Collections.Generic.List[string]]::new()
-    if ([string]::IsNullOrEmpty($LogText)) { return ,@() }
+    # r2 (its own RED rows): the messages are written to the pipeline one by one, never as one `,@(...)` object: a wrapped EMPTY array reached every
+    # `@(Get-DvAutoSessionMessages ...)` caller as ONE element, so a clean log counted an auto_session_smoke.error and a timeout line, and an absent clip_report or
+    # summary counted once. Callers wrap the call in @(...), so no match is an empty array and one match is a one-element array.
+    if ([string]::IsNullOrEmpty($LogText)) { return }
     foreach ($line in ($LogText -split "`r?`n")) {
         $msg = $line
         $pm = [regex]::Match($line, '^\[[^\]]*\] \[[^\]]*\] \[[^\]]*\] (?<m>.*)$')
         if ($pm.Success) { $msg = $pm.Groups['m'].Value }
         if ($msg.StartsWith($Marker + ' ', [StringComparison]::Ordinal) -or [string]::Equals($msg, $Marker, [StringComparison]::Ordinal)) { $out.Add($msg) }
     }
-    ,@($out.ToArray())
+    foreach ($m in $out) { $m }
 }
 
 function Get-DvAutoSessionInt([AllowNull()][string]$Text) {
@@ -10095,4 +10110,4 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText,
-    Get-DvAutoSessionShapeRefusal, Get-DvAutoSessionEvidence, Get-DvAutoSessionOutcome, Get-DvAutoSessionMessages, ConvertFrom-DvAutoSessionFields
+    Get-DvAutoSessionShapeRefusal, Get-DvAutoSessionRunRefusal, Get-DvAutoSessionEvidence, Get-DvAutoSessionOutcome, Get-DvAutoSessionMessages, ConvertFrom-DvAutoSessionFields

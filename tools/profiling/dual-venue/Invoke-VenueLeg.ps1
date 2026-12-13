@@ -322,6 +322,9 @@ $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumer
 # refuses is refused here, typed and naming the field, before anything is generated or submitted.
 $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
 if ($null -ne $shapeRefusal) { throw "DVE_LEG_SPEC_INVALID $shapeRefusal" }
+# PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2: an auto-session leg is refused typed until its venue job is wired (Get-DvAutoSessionRunRefusal)
+$autoSessionRunRefusal = Get-DvAutoSessionRunRefusal -Spec $spec
+if ($null -ne $autoSessionRunRefusal) { throw "DVE_LEG_SPEC_INVALID $autoSessionRunRefusal" }
 if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
 if ([string]::IsNullOrWhiteSpace($Backend)) { $Backend = [string]@($spec.backends)[0] }
 if ($Backend -notin @($spec.backends)) { throw "DVE_LEG_SPEC_INVALID backend '$Backend' is not one of this leg's backends ($(@($spec.backends) -join ', '))" }

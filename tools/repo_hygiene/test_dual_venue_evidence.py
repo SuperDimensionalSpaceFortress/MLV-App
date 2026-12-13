@@ -366,6 +366,14 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the two auto-session legs (the Playback Backend setting's Auto default and its CPU control, legType auto-session) and
+# the six cuda look twins of the display matrix this card's legset names (legId, card, backends ["cuda"] and the cuda-only criteria differ from the source);
+# AutoDefaultVenueProofTests pins their shape.
+AUTO_DEFAULT_PROOF_CARD = "PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1"
+AUTO_DEFAULT_SESSION_LEGS = {"legs/m16-1243-backend-auto-session-fullscreen-s1.json": "auto", "legs/m16-1243-backend-cpu-session-fullscreen-s1.json": "cpu"}
+AUTO_DEFAULT_CUDA_TWIN_LEGS = {f"legs/m16-1243-backend-proof-cuda-display-{mode}-s{scale}.json": f"legs/m16-1243-display-{mode}-s{scale}.json"
+                               for mode in ("fullscreen", "windowed") for scale in (1, 2, 4)}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *AUTO_DEFAULT_SESSION_LEGS, *AUTO_DEFAULT_CUDA_TWIN_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9484,6 +9492,8 @@ class LegSpecSchemaTests(unittest.TestCase):
             gen_args = spec.get("generatorArgs") or {}
             if spec["legType"] == "speed" and gen_args.get("forceLookAssist"):   # a capture-free pace leg forces its flavor through generatorArgs
                 flavor = gen_args.get("lookFlavor", "classic")
+            if spec["legType"] == "auto-session":   # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the app's auto-session smoke grades with MLVAPP_AUTO_SESSION_SMOKE_FLAVOR
+                flavor = (spec.get("autoSession") or {}).get("lookFlavor", "classic")
             if flavor == "classic":
                 self.assertNotRegex(path.read_text(encoding="utf-8").lower(), r"cinematic", f"{path.name} is a classic/speed leg and mentions the cinematic flavor")
                 continue
@@ -9653,6 +9663,19 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["legId"], path.stem, path.name)
                 self.assertEqual(spec["legType"], "speed", path.name)
                 self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
+            elif spec["card"] == AUTO_DEFAULT_PROOF_CARD:   # the auto-session legs and the cuda look twins of the display matrix (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1)
+                self.assertIn("legs/" + path.name, (*AUTO_DEFAULT_SESSION_LEGS, *AUTO_DEFAULT_CUDA_TWIN_LEGS), path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                if spec["legType"] == "auto-session":
+                    # the auto-session smoke writes no applied-flavor token; Look Assist ON is proven by lookAssistOn (landed 1/1, graded 1/1, a non-empty look)
+                    # and the fall back to the baseline grade by clipReportFallback, in every criteria list
+                    for role, per_backend in spec["criteria"].items():
+                        self.assertTrue(per_backend, f"{path.name}: {role} has no criteria")
+                        for backend, criteria in per_backend.items():
+                            self.assertIn({"metric": "lookAssistOn", "op": "eq", "value": True}, criteria, f"{path.name} {role}/{backend}")
+                            self.assertIn({"metric": "clipReportFallback", "op": "eq", "value": 0}, criteria, f"{path.name} {role}/{backend}")
+                    continue
+                self.assertRegex(spec["legId"], r"^m16-1243-backend-proof-cuda-display-(fullscreen|windowed)-s[124]$", path.name)
             else:   # the scale-4 flavored look leg, or its scale-2 twin (LOOK-ASSIST-CINEMATIC-BENCH-PAIR-1), or that twin's AgX-off copy (LOOK-ASSIST-FILM-FLAVOR-2 r2)
                 self.assertIn(spec["legId"], (f"m16-1243-look-{flavor}", f"m16-1243-look-scale2-{flavor}", f"m16-1243-look-scale2-{flavor}-agxoff"), path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)

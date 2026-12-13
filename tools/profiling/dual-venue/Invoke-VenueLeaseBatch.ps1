@@ -1589,6 +1589,9 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     if ($script:SpecShapeSha256 -is [hashtable]) { $script:SpecShapeSha256[(Get-SpecDigestKey $Path)] = $judgedSha }   # (R9-R2 A3: keyed by the file's canonical name)
     $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
     if ($null -ne $shapeRefusal) { return 'LEG_SPEC_INVALID', "'$Path' cannot be run: $shapeRefusal" }
+    # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2: the leg's typed auto-session refusal, mirrored before any claim (Get-DvAutoSessionRunRefusal)
+    $autoSessionRunRefusal = Get-DvAutoSessionRunRefusal -Spec $spec
+    if ($null -ne $autoSessionRunRefusal) { return 'LEG_SPEC_INVALID', "'$Path' cannot be run: $autoSessionRunRefusal" }
     if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { return 'LEG_SPEC_INVALID', "'$Path' schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
     if ($Backend -notin @($spec.backends)) { return 'BAD_BACKEND', "backend '$Backend' is not one of this leg's backends ($(@($spec.backends) -join ', ')) in '$Path'" }
     try {
@@ -1707,6 +1710,8 @@ function Get-ScalarLegShapeRefusal([string]$Path) {
     if ($null -eq $refusal -and [string]::Equals((Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))), 'unknown', [StringComparison]::Ordinal)) {
         return "the leg spec cannot be run: its legType cannot be judged by the strict spec reader (a member repeated in any spelling): a spec whose legType is ambiguous is never planned or run"
     }
+    # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2: the leg's typed auto-session refusal on the -LegSpec / -LegSet modes too, before any claim (Get-DvAutoSessionRunRefusal)
+    if ($null -eq $refusal) { try { $refusal = Get-DvAutoSessionRunRefusal -Spec $spec } catch { return "the leg spec cannot be shape-checked ($($_.Exception.Message -replace '\s+', ' '))" } }
     $(if ($null -ne $refusal) { [string]$refusal } else { '' })
 }
 

@@ -10,13 +10,13 @@
     "schema": { "const": "mlv-app/dual-venue-leg/v1" },
     "legId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,62}$" },
     "card": { "type": "string", "pattern": "^[A-Z0-9][A-Z0-9-]{1,80}$", "description": "The card that declares this leg; venues.json roles are keyed by it." },
-    "legType": { "enum": ["speed", "look", "export"] },
+    "legType": { "enum": ["speed", "look", "export", "auto-session"] },
     "clipId": { "type": "string", "pattern": "^[A-Za-z][0-9]{2}-[0-9]{3,4}$", "description": "A CONSENTED CLIP ID (never a path, never a tracked fixture: the fixtures are 2 and 16 frames and can never satisfy the owner's 20 s of real footage, so a fixture id is refused by the runner's admission gate, typed, and cannot even be written in a tracked leg). The runner also refuses a venue that has no owner-typed record for this id in venue-clip-consent.json." },
     "playSeconds": { "type": "integer", "minimum": 10, "maximum": 3600, "default": 25, "description": "The settled-playback window the job plays (generator -PlaySeconds). The owner's floor is 20 s, 10 s for a clip of 50 fps or more (HFR-10S-1, owner 2026-10-15); a leg cannot see the clip's fps, so the schema admits the lowest floor and the venue's runner and the app refuse a window under the clip's own. The clip must cover it and the run must advance that many distinct source frames, or the receipt is INVALID." },
     "backends": {
       "type": "array", "minItems": 1, "uniqueItems": true,
-      "items": { "enum": ["cuda", "cpu"] },
-      "description": "Every playback leg runs as cuda AND cpu on EVERY venue (Amendment 1 A1). 'gl' is reserved and not yet runnable."
+      "items": { "enum": ["cuda", "cpu", "auto"] },
+      "description": "Every playback leg runs as cuda AND cpu on EVERY venue (Amendment 1 A1). 'gl' is reserved and not yet runnable. PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: on an auto-session leg (only) the tokens are the PERSISTED Playback Backend setting values the job seeds ('auto' = a fresh store, 'cpu' = Playback/Backend=cpu), never a route; 'auto' on any other leg type is refused."
     },
     "scaleFactor": { "type": "integer", "minimum": 1, "maximum": 16, "description": "The playback scale the leg REQUESTS. The receipt also records the scale the app actually rendered at (effectiveScale, read from the app's own run log); a leg whose run rendered at any other scale than the accepted one ends SCALE_NOT_HONOURED, never PASS." },
     "displayMode": { "enum": ["fullscreen", "windowed"], "description": "OPTIONAL (DUAL-VENUE-DISPLAY-MATRIX-1). The display mode the leg REQUESTS: 'fullscreen' (the default when the field is absent, so every existing leg is unchanged) or 'windowed' (the app's own --windowed: a normal maximized window with chrome). The receipt's display block carries the requested AND the observed mode (read from the app's own gui_smoke.window_placement line) and the window it presented in. FAIL CLOSED: a leg that ran in a different mode than it names (a requested-windowed leg that ran full screen), or that names a mode the run log cannot confirm, ends INVALID (DISPLAY_MODE_NOT_HONOURED), never PASS or FAIL." },
@@ -108,6 +108,13 @@
       },
       "description": "Required when legType is 'export' (EXPORT-VENUE-LEG-1), refused on any other leg. An export leg runs one headless CPU batch export of the clip on the venue and publishes only its batch log, its stage profile or stage-timing log, an output manifest and summary.json; the exported frames never leave the venue. For an export leg playSeconds is the clip-length floor (the length gate the job applies to the clip, nothing is played) and maxFrames is the measured window."
     },
+    "autoSession": {
+      "type": "object", "required": ["lookFlavor"], "additionalProperties": false,
+      "properties": {
+        "lookFlavor": { "enum": ["classic", "cinematic", "film", "vision50d", "alexa"], "description": "MLVAPP_AUTO_SESSION_SMOKE_FLAVOR: the Look Assist flavor the app's auto-session smoke grades the clip with (Look Assist is always on in that smoke)." }
+      },
+      "description": "Required when legType is 'auto-session' (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1), refused on any other leg. An auto-session leg runs the app's own auto-session smoke (MainWindow::maybeStartAutoSessionSmokeFromEnv): no argument and no automation flag, so main.cpp's normal_gui is true and playback_backend::applyAtStartup resolves the persisted setting on a run-scoped settings store. The smoke forces Full preview, scale 1 and full screen; a one-clip session runs no mid-clip windowed toggle (MainWindow.cpp: the toggle runs only on rows 2 and 5). The evidence is the run log's playback_backend start record, one auto_session_smoke.clip_report and one summary, read fail closed."
+    },
     "criteria": {
       "type": "object", "required": ["acceptance", "supplementary"], "additionalProperties": false,
       "description": "Per venue ROLE (P3) and per backend: criteria evaluated against the metrics copied verbatim from summary.json. An empty list is informational (no gating).",
@@ -123,6 +130,10 @@
       "then": { "required": ["export"], "properties": { "backends": { "const": ["cpu"] }, "scaleFactor": { "const": 1 }, "generatorArgs": { "propertyNames": { "enum": ["cpuQuiescenceThresholdPercent"] } } },
                 "not": { "anyOf": [ { "required": ["look"] }, { "required": ["displayMode"] }, { "required": ["visualCapture"] }, { "required": ["visualCaptureOptOutReason"] }, { "required": ["acceptedEffectiveScale"] }, { "required": ["presentTearingExpectedReason"] } ] } },
       "else": { "not": { "required": ["export"] } } },
+    { "if": { "properties": { "legType": { "const": "auto-session" } }, "required": ["legType"] },
+      "then": { "required": ["autoSession"], "properties": { "backends": { "items": { "enum": ["auto", "cpu"] } }, "scaleFactor": { "const": 1 } },
+                "not": { "anyOf": [ { "required": ["look"] }, { "required": ["export"] }, { "required": ["displayMode"] }, { "required": ["generatorArgs"] }, { "required": ["visualCapture"] }, { "required": ["visualCaptureOptOutReason"] }, { "required": ["acceptedEffectiveScale"] }, { "required": ["presentTearingExpectedReason"] } ] } },
+      "else": { "not": { "required": ["autoSession"] }, "properties": { "backends": { "items": { "enum": ["cuda", "cpu"] } } } } },
     { "if": { "properties": { "visualCapture": { "const": false } }, "required": ["visualCapture"] }, "then": { "required": ["visualCaptureOptOutReason"] }, "else": { "not": { "required": ["visualCaptureOptOutReason"] } } },
     { "if": { "required": ["presentTearingExpectedReason"] }, "then": { "required": ["generatorArgs"], "properties": { "generatorArgs": { "required": ["unpaced", "swapInterval"], "properties": { "unpaced": { "const": true }, "swapInterval": { "const": 0 } } } } } },
     { "if": { "required": ["generatorArgs"], "properties": { "generatorArgs": { "required": ["midPlayWindowToggles"], "properties": { "midPlayWindowToggles": { "const": true } } } } }, "then": { "required": ["displayMode"], "properties": { "displayMode": { "const": "windowed" } } } },
@@ -131,7 +142,7 @@
   "$defs": {
     "perBackend": {
       "type": "object", "additionalProperties": false,
-      "properties": { "cuda": { "$ref": "#/$defs/criteriaList" }, "cpu": { "$ref": "#/$defs/criteriaList" } }
+      "properties": { "cuda": { "$ref": "#/$defs/criteriaList" }, "cpu": { "$ref": "#/$defs/criteriaList" }, "auto": { "$ref": "#/$defs/criteriaList" } }
     },
     "criteriaList": {
       "type": "array",
