@@ -4447,7 +4447,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # adversary-79b2c54e.json A5: HEAD is read before and after the lookups in that child, and a HEAD that moved is not judged
         self.assertIn("HEAD moved while the specs were checked", body)
         # adversary-03615f38.json A3: the digests go to children in chunks of at most 150, so no command line nears the 32767-character limit
-        self.assertIn("for ($at = 0; $at -lt $shas.Count; $at += 150) {", body)
+        self.assertIn("for ($at = 0; $at -lt [Math]::Max(1, $shas.Count); $at += 150) {", body)
         self.assertNotIn("-EncodedCommand", body)
         # adversary-03615f38.json A2: the two committed-spec refusals write no batch.log line
         self.assertIn("'OUTPUT_ZONE_UNRESOLVED', 'LEG_SPEC_NOT_COMMITTED', 'LEG_SPEC_COMMIT_UNKNOWN')) {", text)
@@ -4490,6 +4490,172 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("-CommittedSpecRepoRoot is an offline test seam", r.stderr)
         self.assertEqual(self.kinds(), [])
+
+    # ---------------------------------------------------------------- r2 (adversary-b8d83682.json A1-A8, adversary-03615f38.json A4)
+    def committed_spec_leg_checkout(self, name: str = "leg-checkout") -> tuple[Path, dict[str, Path], Path]:
+        """committed_spec_repo plus a stub leg script inside it (tools\\profiling\\dual-venue), so the leg checkout three folders above the script IS that repo."""
+        repo, specs = self.committed_spec_repo(name)
+        leg = repo / "tools" / "profiling" / "dual-venue" / "fake-leg-args.ps1"
+        leg.write_bytes((self.tmp / "fake-leg-args.ps1").read_bytes())
+        return repo, specs, leg
+
+    def run_plan_with_leg(self, plan: Path, leg: Path, *extra: str) -> subprocess.CompletedProcess:
+        args, e = self.plan_cmd(plan, *extra)
+        args[args.index("-LegScript") + 1] = str(leg)
+        return subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+
+    def test_committed_spec_r2_a2_a_committed_admission_file_missing_on_disk_fails_closed(self) -> None:
+        # adversary-b8d83682.json A2 (and A8): the gate was a startup Test-Path of the leg checkout's admission files, cached for the run. A consent file briefly absent then (an editor's
+        # save-as-rename) meant "no check", and the real leg, finding it restored, refused inside the lease. The gate is now decided in the bounded child at the check itself, and a
+        # checkout that COMMITS both admission files at its HEAD is checked whatever is on disk: the missing working file is an unreadable admission source, so the typed UNKNOWN.
+        repo, _specs, leg = self.committed_spec_leg_checkout()
+        (repo / "tools" / "profiling" / "dual-venue" / "venue-clip-consent.json").unlink()
+        loose = self.uncommitted_spec("cs-loose")
+        r = self.run_plan_with_leg(self.write_plan([self.item(loose, "A", self.commit_a)]), leg)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN ", r.stderr)
+        self.assertIn("ADMISSION_SOURCE_DIRTY", r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing is submitted")
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_r2_a1_a_callers_test_path_default_cannot_turn_the_gate_off(self) -> None:
+        # adversary-b8d83682.json A1: a caller's $PSDefaultParameterValues['Test-Path:PathType'] = 'Container' made the startup admission-file probe false, so no check ran. No startup
+        # probe decides the gate now: a fresh -NoProfile child does, so the uncommitted spec is refused of the leg's checkout before any claim.
+        repo, _specs, leg = self.committed_spec_leg_checkout()
+        loose = self.uncommitted_spec("cs-loose")
+        args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]))
+        args[args.index("-LegScript") + 1] = str(leg)
+        runner_args = " ".join(a if a.startswith("-") and " " not in a else f"'{psq(a)}'" for a in args[args.index("-File") + 2:])
+        script = ("$PSDefaultParameterValues['Test-Path:PathType'] = 'Container'\n"
+                  f"& '{psq(args[args.index('-File') + 1])}' {runner_args}\nexit $LASTEXITCODE\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stdout + r.stderr)
+        self.assertIn(f"of '{repo}'", r.stdout + r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_r2_a5_a_committed_spec_whose_blob_cannot_be_read_is_unknown_not_uncommitted(self) -> None:
+        # adversary-b8d83682.json A5: Find-DvCommittedLegSpec reads a blob it cannot read as "no match", so a committed spec whose loose blob was held (FileShare.None) through both
+        # lookups was refused LEG_SPEC_NOT_COMMITTED ("commit the spec first"). A spec still missing now makes the child ask git for every committed leg blob at that HEAD, and one git
+        # cannot read turns the answer into the typed LEG_SPEC_COMMIT_UNKNOWN.
+        repo, specs = self.committed_spec_repo()
+        blob = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD:tools/profiling/dual-venue/legs/cs-a.json"], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+        obj = repo / ".git" / "objects" / blob[:2] / blob[2:]
+        self.assertTrue(obj.is_file(), "the premise: the fixture's blob is loose")
+        os.chmod(obj, 0o644)   # git writes loose objects read-only; the hold opens it for read and write with no sharing
+        hold = ExclusiveHold(obj)
+        try:
+            r = self.run_plan(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]), "-CommittedSpecRepoRoot", str(repo))
+        finally:
+            hold.release()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN", r.stderr)
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stderr)
+        self.assertEqual(self.kinds(), [])
+
+    def test_committed_spec_r2_a4_the_lookup_uses_the_module_beside_the_leg_script(self) -> None:
+        # adversary-b8d83682.json A4: the lookups ran with THIS runner's DualVenueRunner.psm1, while the leg imports the module beside itself (Invoke-VenueLeg.ps1:97); an alternate
+        # checkout whose module answers differently was judged by the wrong reader. Here the leg checkout's module finds nothing, so a spec this runner's module finds is refused.
+        repo, specs, leg = self.committed_spec_leg_checkout()
+        own = (RUNNER.parent / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        override = ("\nfunction Find-DvCommittedLegSpec {\n    param([string]$RepoRoot, [string]$Commit, [string]$LegSpecSha256)\n"
+                    "    [pscustomobject]@{ ok = $false; relativePath = $null; blobSha = $null; text = $null }\n}\n")
+        (repo / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1").write_text(own + override, encoding="utf-8")
+        r = self.run_plan_with_leg(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]), leg)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stderr)
+        self.assertEqual(self.kinds(), [])
+
+    def test_committed_spec_r2_03615f38_a4_head_moving_during_the_claim_wait_is_rechecked_before_the_open(self) -> None:
+        # adversary-03615f38.json A4 (and b8d83682 A3): the pre-claim verdict was judged at HEAD A; during a foreign-claim wait HEAD moved to B, which drops the committed spec, and the
+        # batch opened a lease in which the real leg refused LEG_SPEC_NOT_COMMITTED. Each batch now asks again with the claim held, before its open: nothing is sent, the claim is let go.
+        repo, specs = self.committed_spec_repo()
+        self._fresh_run_dir()
+        self._foreign_live_claim()
+        args, e = self.plan_cmd(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]), "-CommittedSpecRepoRoot", str(repo))
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+        try:
+            self._wait_for_log("CLAIM_HELD")
+            # HEAD B: the spec is no longer committed (its working file stays, byte-identical, so every raw-byte input guard still passes)
+            subprocess.run(["git", "-C", str(repo), "rm", "-q", "--cached", "tools/profiling/dual-venue/legs/cs-a.json"], capture_output=True, text=True, check=True, timeout=60)
+            subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "drop cs-a"], capture_output=True, text=True, check=True, timeout=60)
+            self.claim_path.unlink()   # the foreign owner lets go: this run takes the claim next poll
+            so, se = p.communicate(timeout=300)
+        finally:
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, text=True, timeout=60)
+                p.wait(timeout=60)
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
+        self.assertEqual(p.returncode, 2, so + se + log)
+        self.assertIn("CLAIM_TAKEN", log, "the claim was taken after the wait")
+        self.assertIn("LEG_SPEC_NOT_COMMITTED", so + se + log)
+        self.assertIn("re-checked after the claim was taken", so + se + log)
+        self.assertEqual(self.kinds(), [], "no open was submitted: nothing ran")
+        self.assertEqual(self.leg_calls(), [])
+        self.assertFalse(self.claim_path.exists(), "the claim taken after the wait was released")
+
+    def test_committed_spec_r2_a6_a7_deadline_sweep_with_a_fake_clock(self) -> None:
+        # adversary-b8d83682.json A6 / A7, TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1: Get-UncommittedLegRefusal is run in-process with a FAKE clock ([DateTime]::UtcNow replaced in its
+        # text) and a fake Invoke-VenueBoundedProcess that advances it: the room before -DeadlineUtc is swept 0..12 s in 0.25 s steps, against child durations 0.5, 3 and 9 s and a
+        # parent suspension of 0, 5 or 11 s between the bound and the child's own stopwatch. Invariants at every point: no verdict is accepted at or after the deadline; no child starts
+        # when the bound is under 1 s; a refusal is the typed LEG_SPEC_COMMIT_UNKNOWN; with no suspension and room to spare the check passes. A7: a launch that throws is typed too.
+        text = RUNNER.read_text(encoding="utf-8")
+        body = text[text.index("function Get-UncommittedLegRefusal"):]
+        body = body[:body.index("\nfunction ")].replace("[DateTime]::UtcNow", "(Get-FakeNow)")
+        fn = self.case / "uncommitted-fn.ps1"
+        fn.write_text(body + "\n", encoding="utf-8")
+        head = "c" * 40
+        sweep = self.case / "sweep.ps1"
+        sweep.write_text(f"""$ErrorActionPreference = 'Stop'
+$base = [DateTime]::new(2027, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
+$script:fake = $base
+function Get-FakeNow {{ $script:fake }}
+function Get-SpecDigestKey([string]$p) {{ $p }}
+function Stop-Usage([string]$m) {{ throw "USAGE $m" }}
+$here = '{psq(RUNNER.parent)}'
+$CommittedSpecRepoRoot = ''
+$script:CommittedSpecRepo = 'C:\\fake-checkout'; $script:CommittedSpecLegRepo = 'C:\\fake-checkout'; $script:CommittedSpecLegModule = ''
+$script:CommittedSpecCheckCapSec = 300; $script:CommittedSpecCheckReserveSec = 2; $script:CommittedSpecCheckCleanupMs = 1500
+$script:SpecBudgetLegSpecSha256 = @{{ 'a.json' = ('a' * 64) }}
+$script:CommittedSpecChecked = $false
+function Invoke-VenueBoundedProcess {{
+    param($FilePath, $ArgumentList, $TimeoutSec, $CleanupWaitMs)
+    $script:calls++
+    if ($script:throwStart) {{ throw 'Exception calling Start: Not enough quota is available to process this command (1816)' }}
+    $script:fake = $script:fake.AddSeconds($script:suspend)
+    if ($script:dur -gt $TimeoutSec) {{ $script:fake = $script:fake.AddSeconds($TimeoutSec + $CleanupWaitMs / 1000.0); return [pscustomobject]@{{ timedOut = $true; started = $true; killConfirmed = $true; exit = $null; stdout = ''; stderr = '' }} }}
+    $script:fake = $script:fake.AddSeconds($script:dur)
+    [pscustomobject]@{{ timedOut = $false; started = $true; killConfirmed = $null; exit = 0; stdout = "GATE_ON`nHEAD {head}`nHEAD_END {head}`nDONE`n"; stderr = '' }}
+}}
+. '{psq(fn)}'
+$leg = [pscustomobject]@{{ spec = 'a.json'; name = 'a' }}
+$rows = foreach ($q4 in 0..48) {{ foreach ($dur in 0.5, 3, 9) {{ foreach ($suspend in 0, 5, 11) {{
+    $room = $q4 / 4.0
+    $script:fake = $base; $deadline = $base.AddSeconds($room); $script:calls = 0; $script:dur = $dur; $script:suspend = $suspend; $script:throwStart = $false
+    $r = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ code = 'THREW ' + $_.Exception.Message }} }}
+    [pscustomobject]@{{ room = $room; dur = $dur; suspend = $suspend; calls = $script:calls; accepted = ($null -eq $r); code = $(if ($r) {{ [string]$r.code }} else {{ '' }}); answeredAfterDeadlineSec = ($script:fake - $deadline).TotalSeconds }}
+}} }} }}
+$script:fake = $base; $deadline = $base.AddSeconds(60); $script:calls = 0; $script:dur = 0.5; $script:suspend = 0; $script:throwStart = $true
+$t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ code = 'THREW ' + $_.Exception.Message }} }}
+[pscustomobject]@{{ rows = @($rows); throwCode = $(if ($t) {{ [string]$t.code }} else {{ 'ACCEPTED' }}) }} | ConvertTo-Json -Depth 4 -Compress
+""", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sweep)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        rows = out["rows"]
+        self.assertEqual(len(rows), 49 * 3 * 3)
+        for row in rows:
+            with self.subTest(room=row["room"], dur=row["dur"], suspend=row["suspend"]):
+                if row["accepted"]:
+                    self.assertLess(row["answeredAfterDeadlineSec"], 0, f"a verdict was accepted at or after -DeadlineUtc: {row}")
+                else:
+                    self.assertEqual(row["code"], "LEG_SPEC_COMMIT_UNKNOWN", row)
+                if row["room"] - 2 - 1.5 < 1:
+                    self.assertEqual(row["calls"], 0, f"a child was started with a bound under 1 s: {row}")
+                if row["suspend"] == 0 and row["room"] >= row["dur"] + 5:
+                    self.assertTrue(row["accepted"], f"with no suspension and room to spare the check must pass: {row}")
+        self.assertEqual(out["throwCode"], "LEG_SPEC_COMMIT_UNKNOWN", "a child launch that throws is the typed UNKNOWN, never an untyped exit (A7)")
 
     def assert_whole_plan_refused_with(self, plan: Path, want: str, *extra: str) -> None:
         r = self.run_plan(plan, *extra)
