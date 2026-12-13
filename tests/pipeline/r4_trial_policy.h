@@ -26,14 +26,15 @@ inline bool spanBoundsHold( double refMs, double worstSpanMs, double seekMs )
     return worstSpanMs <= 2.0 * refMs + kSlackMs && seekMs <= 2.0 * refMs + kSlackMs;
 }
 
-// The clean reference a trial is held to.
+// The clean reference a trial is held to: the lowest clean render of this trial and every earlier one. A retry can only
+// tighten the bound; a slow (contended) clean render on a retry never loosens it (adversary A1 on 5c647142).
 struct Reference
 {
     double ms = 0.0;
     bool seen = false;
     double admit( double cleanMs )
     {
-        ms = cleanMs;
+        if( !seen || cleanMs < ms ) ms = cleanMs;
         seen = true;
         return ms;
     }
@@ -92,8 +93,12 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     EntrySample s;
     s.cleanMs = ops.cleanRender();
     s.refMs = ref->admit( s.cleanMs );
-    (void)ops.startCache();
+    *out = s;
+    if( !ops.startCache() ) return Outcome::NoCache;   // A2: the cache holds no frame
     s.badFirstMs = ops.visit( k );
+    *out = s;
+    // A3: the second visit measures the known-bad path (no decode, no cache wait) only if the first visit marked it.
+    if( !ops.knownBad( k ) ) return Outcome::BadFrameNotKnownBad;
     s.badSecondMs = ops.visit( k );
     for( uint64_t i = k + 1; i < ops.frames(); ++i )
     {
@@ -102,7 +107,7 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     }
     s.cachedGood = ops.cachedGoodFrames();
     *out = s;
-    if( !ops.knownBad( k ) ) return Outcome::BadFrameNotKnownBad;
+    if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2: no good frame came from a cache worker
     return entryBoundsHold( s.refMs, s.badFirstMs, s.badSecondMs, s.worstGoodMs ) ? Outcome::Held
                                                                                   : Outcome::OutOfBounds;
 }
@@ -115,7 +120,8 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     SpanSample s;
     s.cleanMs = ops.cleanRender();
     s.refMs = ref->admit( s.cleanMs );
-    (void)ops.startCache();
+    *out = s;
+    if( !ops.startCache() ) return Outcome::NoCache;   // A2 sibling
     for( uint64_t i = spanFirst - 1; i <= spanLast; ++i )
     {
         const double ms = ops.visit( i );
@@ -126,6 +132,7 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     *out = s;
     for( uint64_t i = spanFirst; i <= spanLast; ++i )
         if( !ops.knownBad( i ) ) return Outcome::SpanNotKnownBad;
+    if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2 sibling: no good frame came from a cache worker
     return spanBoundsHold( s.refMs, s.worstSpanMs, s.seekMs ) ? Outcome::Held : Outcome::OutOfBounds;
 }
 
