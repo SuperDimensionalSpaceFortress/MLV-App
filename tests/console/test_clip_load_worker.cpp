@@ -2035,6 +2035,43 @@ TEST(ClipLoadWorker, R8_A2_AJunctionAndAFileLinkThatWriteOneIndexAreNeverOpenedT
     ASSERT_TRUE( third.outcome == clipload::Outcome::Adopted );
 }
 
+// r8 (adversary d6f72f9e A10): the application quits just before the deadline. QCoreApplication::exit makes the running
+// exec return the exit code (0), not -1, and the clock has reached the deadline by the next turn: the wait still reports
+// Quitting (no stall dialog on the shutdown path), never Deadline. Fake clock: the quit callback moves it to the deadline.
+TEST(ClipLoadWorker, R8_A10_AQuitAtTheDeadlineIsQuittingNotDeadline)
+{
+    auto latch = std::make_shared<Latch>();
+    Clip clip( 2048, 16200 );
+    std::atomic<int> freed{ 0 };
+    FakeClock clock;
+    clipload::ClipLoader loader(
+        [latch, &clip]( const QString &, int, int *, char * ) -> mlvObject_t * { latch->wait(); return &clip.video; },
+        [&freed]( mlvObject_t * ) { ++freed; } );
+    loader.setClock( clock.fn() );
+    auto stopWatchdog = std::make_shared<Latch>();
+    std::thread watchdog( [latch, stopWatchdog]()
+    {
+        std::unique_lock<std::mutex> lock( stopWatchdog->m );
+        stopWatchdog->cv.wait_for( lock, std::chrono::milliseconds( 3000 ), [&stopWatchdog]() { return stopWatchdog->open; } );
+        lock.unlock();
+        latch->release();
+    } );
+    QTimer::singleShot( 20, [&clock]()
+    {
+        clock.now.store( 60000, std::memory_order_release );   // the deadline, as the quit lands
+        QCoreApplication::exit( 0 );
+    } );
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:quit-at-deadline" ) ), 60000 );
+    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
+    QCoreApplication::exec();
+    stopWatchdog->release();
+    watchdog.join();
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.load() == 1 && loader.abandonedRunning() == 0; }, 5000 ) );
+    std::printf( "    quit at deadline: outcome=%s stall=%s\n", clipload::outcomeName( res.outcome ), clipload::stallReasonName( res.stallReason ) );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
+}
+
 // r8 (adversary d6f72f9e A9): an object the waiter does not adopt (a publication stamped at or past the deadline, or one
 // superseded during the wait) is never freed on the waiter's thread: freeing a full open waits for its cache workers, which
 // can be stalled in a share read. It is freed on another thread and counted among the abandoned workers until the free ends.

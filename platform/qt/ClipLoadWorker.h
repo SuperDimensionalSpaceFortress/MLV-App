@@ -893,6 +893,9 @@ public:
         if( state == kAbandoned )
         {
             result.outcome = Outcome::Stalled;
+            // r8 (adversary d6f72f9e A10): QCoreApplication::exit makes the running exec return the exit code (0, not -1),
+            // so a quit just before the deadline left the loop through the clock or the timer; ask before saying Deadline
+            if( !quitting ) quitting = applicationQuitting();
             result.stallReason = quitting ? StallReason::Quitting : StallReason::Deadline;
             result.elapsedMs = elapsed.elapsed();
             return result;
@@ -1062,6 +1065,16 @@ private:
     {
         shared->publishedAt = clock();
         shared->stamped.store( true, std::memory_order_release );
+    }
+
+    // r8 (A10): true once the application is quitting. A probe loop's exec returns -1 at once then (quitNow) and runs
+    // nothing; otherwise it runs one turn of queued events (as the wait itself does) and returns 1.
+    static bool applicationQuitting()
+    {
+        if( !QCoreApplication::instance() ) return true;
+        QEventLoop probe;
+        QTimer::singleShot( 0, &probe, [&probe]() { probe.exit( 1 ); } );
+        return probe.exec( QEventLoop::ExcludeUserInputEvents ) < 0;
     }
 
     // r8 (A9): registered as abandoned BEFORE the thread starts, removed after the free, so the cap and holds() see it.
