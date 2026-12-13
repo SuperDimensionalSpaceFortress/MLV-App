@@ -567,7 +567,7 @@ TEST(GlComputeAmazeR1, A8CacheRecordRefusesAnotherProgramsBinary)
     QByteArray v1;
     {
         QDataStream s(&v1, QIODevice::WriteOnly);
-        s.setVersion(QDataStream::Qt_5_15);
+        s.setVersion(QDataStream::Qt_5_12);
         s << quint32(0x4D4C5643u) << quint32(1u) << quint32(0x1234u) << clearBinary;
     }
     ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(v1, clearId, &format, &binary));

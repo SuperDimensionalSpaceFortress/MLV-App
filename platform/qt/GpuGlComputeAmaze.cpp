@@ -5,6 +5,8 @@
 #include "GpuGlComputeAmaze.h"
 #include "GpuDebayer.h"
 
+#include <string>
+
 #ifndef GL_READ_ONLY
 #define GL_READ_ONLY 0x88B8
 #endif
@@ -43,7 +45,10 @@ constexpr int kFloatWs0Count = 13 * GpuGlComputeAmaze::kTileSamples;
 constexpr int kFloatWs1Count = 13 * GpuGlComputeAmaze::kTileSamples;
 constexpr int kUintWsCount = 9 * GpuGlComputeAmaze::kHalfTileSamples;
 
-#define GLSL_AMAZE_COMMON_HEADER R"GLSL(
+/* r2 A32: the shared header is a plain raw string, never a macro. GCC 8 (the Qt 5.15.2 +
+ * MinGW 8.1 release toolchain) rejects a multi-line raw string inside a #define. Each kSrc*
+ * below is a shader BODY only; shaderSpecs() builds header + body once. */
+const char kGlslAmazeCommonHeader[] = R"GLSL(
 #version 430
 #define TILE_SIZE 512
 #define TILE_HALF 256
@@ -184,9 +189,9 @@ float gauss_seven(int index)
 {
     return (index == 0) ? 0.13719494435797422 : 0.05640252782101291;
 }
-)GLSL"
+)GLSL";
 
-const char *kSrcClearTile = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcClearTile = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main()
 {
@@ -203,7 +208,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcClearNyquistScratch = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcClearNyquistScratch = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main()
 {
@@ -224,7 +229,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcTileLoadFloat = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcTileLoadFloat = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 3) readonly buffer InputFloat { float inRaw[]; };
 uniform int uWidth;
@@ -248,7 +253,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcTileLoadBayer16SsboPostWb = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcTileLoadBayer16SsboPostWb = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 3) readonly buffer InputBayer16 { uint inBayer16[]; };
 uniform int uWidth;
@@ -281,7 +286,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcTileLoadBayer16ImagePostWb = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcTileLoadBayer16ImagePostWb = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 1, r16) readonly uniform image2D uInR16;
 uniform int uWidth;
@@ -312,7 +317,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcGradients = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcGradients = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -337,7 +342,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcDiagonalPrecursors = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcDiagonalPrecursors = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -377,7 +382,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcGreenInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcGreenInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -448,7 +453,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceCandidateFinals = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceCandidateFinals = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -551,7 +556,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceBuildMaps = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceBuildMaps = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -613,7 +618,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceHRowPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceHRowPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -681,7 +686,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceVColumnPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceVColumnPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -749,7 +754,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceFinalizePrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceFinalizePrefix = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -770,7 +775,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcHvwtAdaptiveWeights = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcHvwtAdaptiveWeights = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -838,7 +843,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcNyquistTest = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcNyquistTest = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -895,7 +900,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcNyquistRefineRowPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcNyquistRefineRowPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1000,7 +1005,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcNyquistAreaInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcNyquistAreaInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1049,7 +1054,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcGreenPlaneHvwtRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcGreenPlaneHvwtRefinement = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1081,7 +1086,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcGreenPlaneAssemblyGrid = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcGreenPlaneAssemblyGrid = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1116,7 +1121,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcNyquistGreenRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcNyquistGreenRefinement = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1161,7 +1166,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcDiagonalRbInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcDiagonalRbInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1255,7 +1260,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcPmwtRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcPmwtRefinement = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1290,7 +1295,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcRbintAssemblyGrid = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcRbintAssemblyGrid = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1311,7 +1316,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcDiagonalGreenCorrection = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcDiagonalGreenCorrection = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1385,7 +1390,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcChrominanceCosetSplit = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcChrominanceCosetSplit = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1416,7 +1421,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcFancyChrominanceInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcFancyChrominanceInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1461,7 +1466,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcFinalOutputPlanes = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcFinalOutputPlanes = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1501,7 +1506,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcStoreTileRgba16PostWbUndo = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcStoreTileRgba16PostWbUndo = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 0, rgba16) writeonly uniform image2D uOutRgba16;
 uniform int uWidth;
@@ -1589,7 +1594,7 @@ void markGpuTimingUnmeasured(GpuAmazeDebayerBackendTiming *timing)
 
 const std::vector<GpuGlComputeAmaze::ShaderSpec> &GpuGlComputeAmaze::shaderSpecs()
 {
-    static const std::vector<ShaderSpec> specs = {
+    static const ShaderSpec bodies[] = {
         { "k_clear_tile", kSrcClearTile },
         { "k_clear_nyquist_scratch", kSrcClearNyquistScratch },
         { "k_tile_load_float", kSrcTileLoadFloat },
@@ -1619,6 +1624,26 @@ const std::vector<GpuGlComputeAmaze::ShaderSpec> &GpuGlComputeAmaze::shaderSpecs
         { "k_final_output_planes", kSrcFinalOutputPlanes },
         { "k_store_tile_rgba16_post_wb_undo", kSrcStoreTileRgba16PostWbUndo }
     };
+    // r2 A32: each full source is the common header followed by its body, built once. The
+    // static strings own the bytes for the life of the process, so the specs' pointers stay valid.
+    static const std::vector<std::string> sources = []()
+    {
+        std::vector<std::string> out;
+        for (const ShaderSpec &body : bodies)
+        {
+            out.push_back(std::string(kGlslAmazeCommonHeader) + body.source);
+        }
+        return out;
+    }();
+    static const std::vector<ShaderSpec> specs = []()
+    {
+        std::vector<ShaderSpec> out;
+        for (size_t i = 0; i < sources.size(); ++i)
+        {
+            out.push_back({ bodies[i].name, sources[i].c_str() });
+        }
+        return out;
+    }();
     return specs;
 }
 

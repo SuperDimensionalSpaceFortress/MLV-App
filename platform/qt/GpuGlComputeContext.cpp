@@ -194,7 +194,7 @@ QByteArray GpuGlComputeContext::encodeProgramBinaryCacheRecord(const QString &id
 {
     QByteArray record;
     QDataStream stream(&record, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_5_15);
+    stream.setVersion(QDataStream::Qt_5_12); // r2 A31: exists in the documented Qt 5.13.2 minimum
     stream << kProgramBinaryCacheMagic << kProgramBinaryCacheVersion << identity.toUtf8() << binaryFormat << binary;
     return record;
 }
@@ -206,7 +206,7 @@ bool GpuGlComputeContext::decodeProgramBinaryCacheRecord(const QByteArray &recor
 {
     if (expectedIdentity.isEmpty()) return false;
     QDataStream stream(record);
-    stream.setVersion(QDataStream::Qt_5_15);
+    stream.setVersion(QDataStream::Qt_5_12); // r2 A31: same format as the encoder
     quint32 magic = 0;
     quint32 version = 0;
     QByteArray identity;
