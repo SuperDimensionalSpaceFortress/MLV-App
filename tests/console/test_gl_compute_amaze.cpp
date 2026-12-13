@@ -90,6 +90,16 @@ std::set<std::string> glslIdentifierTokens(const char *source)
     return tokens;
 }
 
+/* True when every field equals a default-constructed GpuAmazeDebayerBackendTiming. */
+bool timingEqualsDefault(const GpuAmazeDebayerBackendTiming &t)
+{
+    const GpuAmazeDebayerBackendTiming d;
+    return t.available == d.available && t.uploadMs == d.uploadMs && t.kernelMs == d.kernelMs
+        && t.downloadMs == d.downloadMs && t.totalMs == d.totalMs && t.probeAvailable == d.probeAvailable
+        && t.probeValid == d.probeValid && t.smMhzBefore == d.smMhzBefore && t.smMhzAfter == d.smMhzAfter
+        && t.deviceMs == d.deviceMs;
+}
+
 const char *shaderSource(const char *name)
 {
     for (const auto &spec : GpuGlComputeAmaze::shaderSpecs())
@@ -712,7 +722,8 @@ TEST(GlComputeAmazeR1b, A22FailedRenderClearsEarlierRendererAndTiming)
         ASSERT_FALSE(ok);
         ASSERT_TRUE(renderer.isEmpty());
         ASSERT_FALSE(timing.available);
-        ASSERT_EQ(0.0, timing.kernelMs);
+        // The earlier frame's fields are reset (a reset check, not a duration claim).
+        ASSERT_TRUE(timingEqualsDefault(timing));
     }
 }
 
