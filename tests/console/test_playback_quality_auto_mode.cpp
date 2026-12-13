@@ -985,3 +985,51 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A6FloorSurvivesWindowResetAndFoll
     ctrl.reset();
     ASSERT_EQ( 1, ctrl.minAllowedScale() );
 }
+
+/* r2 wiring pins (adversary r1c A2 and A5 on 23409b9c). A2: the work sample counts the Phase3 workers' decode and
+ * recon (stamped at every telemetry level, not only under smoke timeline telemetry), the non-CUDA RGB16 present
+ * call (the prep GPU region, timed before the present span), the GUI pre-enqueue work and the tail advance that
+ * runs after the decision. A5: an ignored GUI scale override or preview mode (an env override has precedence)
+ * keeps the learned floor instead of taking the full reset. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2WiringA2A5)
+{
+    const QString source = cpuAutoScaleSourceFile( "platform/qt/MainWindow.cpp" );
+    ASSERT_FALSE( source.isEmpty() );
+    const QString finish = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+        QStringLiteral( "splitStep( playback_startup_split::StepAuto );" ) );
+    ASSERT_FALSE( finish.isEmpty() );
+    for ( const char *key : { "phase3_decode_active_ms", "phase3_recon_active_ms", "playback_prep_region_gpu_ms",
+                              "playback_prep_pre_enqueue_ms", "playback_prep_region_setup_ms" } )
+    {
+        ASSERT_TRUE( finish.contains( QString::fromLatin1( key ) ) );
+    }
+    ASSERT_TRUE( finish.contains( QStringLiteral( "m_cpuAutoScalePendingTailAdvanceMs" ) ) );
+    ASSERT_TRUE( source.contains( QStringLiteral( "m_cpuAutoScalePendingTailAdvanceMs = m_lastDrawFrameReadyAdvanceMs;" ) ) );
+    const QString render = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.cpp" );
+    ASSERT_FALSE( render.isEmpty() );
+    ASSERT_TRUE( render.contains( QStringLiteral( "slot.phase3DecodeActiveMs =" ) ) );
+    ASSERT_TRUE( render.contains( QStringLiteral( "slot.phase3ReconActiveMs =" ) ) );
+    ASSERT_TRUE( render.contains( QStringLiteral( "QStringLiteral(\"phase3_decode_active_ms\"), workerDecodeActiveMs" ) ) );
+    ASSERT_TRUE( render.contains( QStringLiteral( "QStringLiteral(\"phase3_recon_active_ms\"), workerReconActiveMs" ) ) );
+    const QString header = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.h" );
+    ASSERT_TRUE( header.contains( QStringLiteral( "phase3DecodeActiveMs = 0.0;" ) ) );
+    ASSERT_TRUE( header.contains( QStringLiteral( "phase3ReconActiveMs = 0.0;" ) ) );
+
+    const QString scaleOverride = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::applyPlaybackScaleFactorOverride( int scaleFactor, bool persist )" ),
+        QStringLiteral( "const int newEffectiveScale = effectivePlaybackScaleFactorForRequest();" ) );
+    ASSERT_FALSE( scaleOverride.isEmpty() );
+    ASSERT_FALSE( scaleOverride.contains( QStringLiteral( "resetPlaybackQualityAutoRunState();" ) ) );
+    ASSERT_TRUE( scaleOverride.contains(
+        QStringLiteral( "playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( playback_scale_factor_env_override() )" ) ) );
+    const QString previewMode = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::applyPlaybackPreviewMode(" ),
+        QStringLiteral( "void MainWindow::applyPlaybackPreviewResolution(" ) );
+    ASSERT_FALSE( previewMode.isEmpty() );
+    ASSERT_FALSE( previewMode.contains( QStringLiteral( "resetPlaybackQualityAutoRunState();" ) ) );
+    const int before = previewMode.indexOf( QStringLiteral( "const int effectiveAggressiveBefore = mlvPlaybackAggressivePreviewMode();" ) );
+    const int set = previewMode.indexOf( QStringLiteral( "mlvSetPlaybackAggressivePreviewMode(" ) );
+    ASSERT_TRUE( before >= 0 && set > before );
+    ASSERT_TRUE( previewMode.contains( QStringLiteral( "playbackPreviewModeChangeKeepsCpuAutoScaleFloor( effectiveAggressiveBefore," ) ) );
+}
