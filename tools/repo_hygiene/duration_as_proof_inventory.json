@@ -404,46 +404,6 @@
       ]
     },
     {
-      "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "|| budgetMs <= 0.0",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() ignores samples when frame budget is non-positive; a validity guard, not a run-proof.",
-      "lines": [
-        950
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "|| workMs <= 0.0 )",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() ignores non-positive CPU work durations before computing rolling averages; a sample-validity filter.",
-      "lines": [
-        951
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "if ( presentIntervalMs > 0.0 && presentIntervalMs <= 500.0 )",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() filters out non-positive or >500ms pause/seek gaps from the rolling present-interval window.",
-      "lines": [
-        969
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "|| ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() only applies the present-interval downgrade check when valid present-interval samples have been collected (>0.0).",
-      "lines": [
-        1000
-      ]
-    },
-    {
       "path": "platform/qt/RenderFrameThread.cpp",
       "anchor": "if ( ! std :: isfinite ( ms ) || ms <= 0.0 ) return 0 ;",
       "class": "display_or_format",
