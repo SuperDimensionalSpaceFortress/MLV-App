@@ -890,3 +890,81 @@ TEST(GlComputeAmazeR2, A32EverySourceIsTheCommonHeaderFollowedByItsBody)
         ASSERT_TRUE(again[i].source == specs[i].source);
     }
 }
+
+/* ---- r2b rows: adversary pass r2 on 199fdb70 (A33, A34, A35). ---- */
+
+TEST(GlComputeAmazeR2b, A33OnlyTheQt56StreamVersionAndNoApiNewerThanQt56)
+{
+    // docs/02-developer-guide.md: Qt 5.6 is the macOS/Linux minimum, so the only QDataStream
+    // version the card may name is Qt_5_6 (quint32 and QByteArray serialise the same way from
+    // Qt 5.6 to Qt 6), and no Qt API added after 5.6 may appear in the card's units.
+    const QRegularExpression anyVersion(QStringLiteral("QDataStream::Qt_\\w+"));
+    // Each name is split so this file does not match its own list.
+    const QString newerThanQt56[] = {
+        QStringLiteral("qsize") + QStringLiteral("type"),         // Qt 5.10
+        QStringLiteral("QString") + QStringLiteral("View"),       // Qt 5.10
+        QStringLiteral("QByteArray") + QStringLiteral("View"),    // Qt 6
+        QStringLiteral("qAs") + QStringLiteral("Const"),          // Qt 5.7
+        QStringLiteral("QOver") + QStringLiteral("load"),         // Qt 5.7
+        QStringLiteral("qOver") + QStringLiteral("load"),         // Qt 5.7
+        QStringLiteral("QRecursive") + QStringLiteral("Mutex"),   // Qt 5.14
+        QStringLiteral("SkipEmpty") + QStringLiteral("Parts"),    // Qt::SkipEmptyParts, Qt 5.14
+        QStringLiteral("QRandom") + QStringLiteral("Generator"),  // Qt 5.10
+        QStringLiteral("horizontal") + QStringLiteral("Advance"), // Qt 5.11
+    };
+    for (const char *path : kGlComputeCardFiles)
+    {
+        const QString text = readRepoText(path);
+        ASSERT_FALSE(text.isEmpty());
+        QRegularExpressionMatchIterator it = anyVersion.globalMatch(text);
+        while (it.hasNext())
+        {
+            const QString version = it.next().captured(0);
+            if (version != QStringLiteral("QDataStream::Qt_5_6"))
+            {
+                std::fprintf(stderr, "A33: %s uses %s\n", path, version.toLatin1().constData());
+            }
+            ASSERT_TRUE(version == QStringLiteral("QDataStream::Qt_5_6"));
+        }
+        for (const QString &name : newerThanQt56)
+        {
+            const bool found = text.contains(QRegularExpression(QStringLiteral("\\b") + name + QStringLiteral("\\b")));
+            if (found)
+            {
+                std::fprintf(stderr, "A33: %s uses %s\n", path, name.toLatin1().constData());
+            }
+            ASSERT_FALSE(found);
+        }
+    }
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    ASSERT_EQ(2, ctxCpp.count(QStringLiteral("stream.setVersion(QDataStream::Qt_5_6);")));
+}
+
+TEST(GlComputeAmazeR2b, A34TextureCheckRequiresLevel0ToBeTheBaseLevel)
+{
+    // Image units bind level 0; with GL_TEXTURE_BASE_LEVEL above 0 the stores are ignored and
+    // the loads read zero while no GL error is raised, so the check must read the base level.
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString body = functionBody(amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::texturesMatchRequest("));
+    const int query = body.indexOf(QStringLiteral("glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &baseLevel)"));
+    const int decision = body.indexOf(QStringLiteral("level0IsTheBaseLevel(baseLevel)"));
+    ASSERT_TRUE(query >= 0 && decision > query);
+    ASSERT_TRUE(body.contains(QStringLiteral("GLint baseLevel = -1;")));
+}
+
+TEST(GlComputeAmazeR2b, A35WrapperResetsWhenItsNativeContextIsDestroyed)
+{
+    // QOpenGLContext::create() on a created context destroys the native context first (emitting
+    // aboutToBeDestroyed) and keeps the same QObject address, so the wrapper must drop its
+    // generation on that signal instead of trusting the pointer.
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    ASSERT_TRUE(ctxCpp.contains(QStringLiteral("&QOpenGLContext::aboutToBeDestroyed")));
+    const QString init = functionBody(ctxCpp, QStringLiteral("bool GpuGlComputeContext::initialize("));
+    const int watch = init.indexOf(QStringLiteral("watchNativeContext(context);"));
+    const int ready = init.indexOf(QStringLiteral("m_ready = true;"));
+    ASSERT_TRUE(watch >= 0 && ready > watch);
+    const QString reset = functionBody(ctxCpp, QStringLiteral("void GpuGlComputeContext::reset("));
+    ASSERT_TRUE(reset.contains(QStringLiteral("QObject::disconnect(m_nativeContextWatch);")));
+    const QString dtor = functionBody(ctxCpp, QStringLiteral("GpuGlComputeContext::~GpuGlComputeContext("));
+    ASSERT_TRUE(dtor.contains(QStringLiteral("QObject::disconnect(m_nativeContextWatch);")));
+}
