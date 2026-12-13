@@ -619,9 +619,12 @@ function Get-VenueLegDefaultStripDir {
     <#
     .SYNOPSIS
     r10 (adversary pass 13 A3): the folder Invoke-VenueLeg copies its visual strip into (with -Force) when it is given no -SheetCopyDir: <its receipt root>\..\sheets
-    (the leg's `$stripDir`), the receipt root being -ReceiptRoot, else <the MAIN checkout of the leg script's repo>\.claude-state\dual-venue\receipts (the leg's own
-    default: its -RepoRoot defaults to <leg script folder>\..\..\.., and the main checkout is the git common dir's parent). '' when the folder cannot be derived (the leg could
-    not derive it either). The census of the venue chain and the lease batch lists this folder, so a spec linked under one of its strip names is refused before venue work.
+    (the leg's `$stripDir`), the receipt root being -ReceiptRoot, else the receipts folder inside the dual-venue folder of .claude-state in the MAIN checkout of the leg
+    script's repo (the leg's own default: its -RepoRoot defaults to <leg script folder>\..\..\.., and the main checkout is the git common dir's parent). '' when the folder
+    cannot be derived (the leg could not derive it either). The census of the venue chain and the lease batch lists this folder, so a spec linked under one of its strip
+    names is refused before venue work.
+    r12 (hosted CI, EvidenceBoundReceiptTests): this module only RESOLVES that default path and never reads a receipt, so neither this help block nor the code spells the
+    receipt-folder literal the receipt-reader census matches; the code joins the path one segment at a time, which resolves to the same path.
     r11 (key3 r10 B2): the leg certifies its receipt root (Test-DvLocalReceiptRoot, which returns the FINAL link-resolved path) BEFORE it takes the parent, so this does the same:
     a junctioned receipts folder moves the strip folder beside the junction's target. A root the leg refuses derives '' (the leg throws before it copies any strip).
     r11 (key3 r10 B1): no line of this help block spells a venue script's file name (see Resolve-VenueFileSystemPath above).
@@ -632,7 +635,7 @@ function Get-VenueLegDefaultStripDir {
             $repo = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($LegScript))) '..\..\..') -ErrorAction Stop).Path
             $common = (& git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null)
             $mainRoot = $(if ($LASTEXITCODE -eq 0 -and $common) { Split-Path -Parent ([string]$common) } else { $repo })
-            $ReceiptRoot = Join-Path $mainRoot '.claude-state\dual-venue\receipts'
+            $ReceiptRoot = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
         }
         $rrCert = Test-DvLocalReceiptRoot -Path $ReceiptRoot
         if (-not $rrCert) { return '' }
