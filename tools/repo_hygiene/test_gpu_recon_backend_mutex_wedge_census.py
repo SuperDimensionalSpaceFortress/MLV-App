@@ -2169,5 +2169,116 @@ class WedgeCensusA8MutationTests(unittest.TestCase):
                 self.assertIs(want, const_value(expr))
 
 
+# r2: the inputs of r1 adversary pass 3 (93e02a27), A1-A13, A15, A16, A18, A19, A20, fed in memory.
+A8_LOCK_SEQUENCE = ("    pthread_mutex_lock(&" + A8_MUTEX + ");\n    pthread_mutex_unlock(&" + A8_MUTEX + ");\n"
+                    "    llrawproc_gpu_recon_wake_waiters();\n")
+A8_UNLOCK_WAKE = "    pthread_mutex_unlock(&" + A8_MUTEX + ");\n    llrawproc_gpu_recon_wake_waiters();\n"
+A8_DEADLINE_DECLARATION = "    const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(wait_ms > 0 ? wait_ms : 0);\n"
+
+
+def a8_second(source: str, old: str, new: str) -> str:
+    """source with the SECOND occurrence of old replaced by new."""
+    at = source.index(old, source.index(old) + len(old))
+    return source[:at] + new + source[at + len(old):]
+
+
+def pass3_red_mutants(s: str):
+    """(name, mutated source) for each pass-3 input that hid a blocking acquisition, a dormant guard or a dead deadline."""
+    call = A8_RETAINED_CALL
+    at_call = lambda text: s.replace(call, text + call, 1)
+    return [
+        ("A1 C remainder", at_call("#if (3 % -2) == 1\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A1 unsigned wrap", at_call("#if (0U - 1U) > 0\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A1 ULL overflow", at_call("#if 18446744073709551615ULL + 1ULL == 0\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A1 integer division", at_call("#if 9007199254740993LL / 1 == 9007199254740993LL\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A2 #if expands a flag macro", "#define A8_FLAG 0 || 1\n" + at_call("#if 0 && A8_FLAG\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+        ("A3 #elif after an unknown arm", s.replace(call, "#if defined(_WIN32)\n    (void)0;\n#elif 1\n" + call + "\n#endif", 1)),
+        ("A3 #elif after #ifdef __GNUC__", s.replace(call, "#ifdef __GNUC__\n    (void)0;\n#elif 1\n" + call + "\n#endif", 1)),
+        ("A4 a later definition", "static void a8_consume(int n) { (void)n; }\n" + at_call(
+            "    a8_consume(pthread_mutex_lock(&" + A8_MUTEX + "));\n" + A8_UNLOCK_WAKE) +
+         "\n#define a8_consume(x) ((void)sizeof(\"pthread_mutex_lock\"))\n"),
+        ("A5 nested pasting macros", "#define A8_OP lock\n#define A8_SUFFIX mutex\n"
+         "#define A8_JOIN(op, suffix) pthread_mutex_ ## op(&g_llrawproc_gpu_recon_backend_ ## suffix)\n"
+         "#define A8_APPLY(op, suffix) A8_JOIN(op, suffix)\n" + at_call("    A8_APPLY(A8_OP, A8_SUFFIX);\n" + A8_UNLOCK_WAKE)),
+        ("A6 trigraph splice", at_call("    pthread_mutex_l??/\nock(&g_llrawproc_gpu_recon_backend_mu??/\ntex);\n" + A8_UNLOCK_WAKE)),
+        ("A6 backslash-space splice", at_call("    pthread_mutex_l\\ \nock(&g_llrawproc_gpu_recon_backend_mu\\ \ntex);\n" +
+                                              A8_UNLOCK_WAKE)),
+        ("A7 if (0,0)", s.replace(call, "    if (0,0) {\n" + call + "\n    }", 1)),
+        ("A7 if (A8_SKIP)", "#define A8_SKIP 0\n" + s.replace(call, "    if (A8_SKIP) {\n" + call + "\n    }", 1)),
+        ("A7 switch (0)", s.replace(call, "    switch (0) { case 1: ;\n" + call + "\n    }", 1)),
+        ("A9 return under #ifdef A8_UNSET", s.replace(call, "    if(!llrawproc_gpu_recon_lock_unless_wedged()) {\n#ifdef A8_UNSET\n"
+                                                      "        return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;\n#endif\n    }", 1)),
+        ("A9 deadline exit under #ifdef A8_UNSET", s.replace("        " + A8_DEADLINE, "#ifdef A8_UNSET\n        " + A8_DEADLINE +
+                                                             "\n#endif\n", 1)),
+        ("A10 continue before the helper's wedge exit", s.replace("        if(llrpGpuPlaybackReconWedged()) return 0;\n        if(!g_llrawproc",
+                                                                  "        if (slice == 0) { continue; }\n"
+                                                                  "        if(llrpGpuPlaybackReconWedged()) return 0;\n        if(!g_llrawproc", 1)),
+        ("A11 one-shot trylock retried by a caller", at_call(
+            "    if(pthread_mutex_trylock(&" + A8_MUTEX + ") == 0) { pthread_mutex_unlock(&" + A8_MUTEX + "); "
+            "llrawproc_gpu_recon_wake_waiters(); } else { return llrpGpuPlaybackReconRetainedOutstandingCount(); }\n")),
+        ("A12 wait_ms rewritten, first loop", s.replace(A8_DEADLINE_DECLARATION, "    wait_ms = 60000;\n" + A8_DEADLINE_DECLARATION, 1)),
+        ("A12 wait_ms rewritten, second loop", a8_second(s, A8_DEADLINE_DECLARATION, "    wait_ms = 60000;\n" + A8_DEADLINE_DECLARATION)),
+        ("A13 GetTickCount64() defined to 0", s.replace(A8_DEADLINE_DECLARATION, "#define GetTickCount64() 0ULL\n" +
+                                                        A8_DEADLINE_DECLARATION, 1)),
+        ("A13 Sleep(ms) defined long", s.replace(A8_DEADLINE_DECLARATION, "#define Sleep(ms) Sleep((ms) * 60000)\n" +
+                                                 A8_DEADLINE_DECLARATION, 1)),
+        ("A18 100 nested parentheses", at_call("#if " + "(" * 100 + "1" + ")" * 100 + "\n" + A8_LOCK_SEQUENCE + "#endif\n")),
+    ]
+
+
+class WedgeCensusPass3Tests(unittest.TestCase):
+    """r2: the census is a digest pin over every segment of llrawproc.c that names the backend mutex or its wedge machinery,
+    so an edit there reads RED as a re-pin row, and an edit elsewhere that leaves those segments alone reads clean."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = LLRAWPROC_C.read_text(encoding="utf-8", errors="replace")
+
+    def test_every_pass3_input_reads_red(self) -> None:
+        for name, mutated in pass3_red_mutants(self.source):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(self.source, mutated)
+                self.assertNotEqual([], wedge_census_findings(mutated))
+
+    def test_an_edit_inside_a_pinned_segment_reads_as_a_re_pin_not_as_a_verdict(self) -> None:
+        # A8, A15, A20 inside the count reader: a behaviour-neutral edit there is not UNRESOLVED; it is a re-pin row
+        s, call = self.source, A8_RETAINED_CALL
+        for name, mutated in (
+                ("A8 refusal in the else of if (0)", s.replace(call, "    if (0) { (void)0; } else {\n" + call + "\n    }", 1)),
+                ("A15 goto in a string", s.replace(call, "    (void)\"goto\";\n" + call, 1)),
+                ("A20 a block-local mutex", s.replace(call, "    pthread_mutex_t local = PTHREAD_MUTEX_INITIALIZER; "
+                                                      "pthread_mutex_lock(&local); pthread_mutex_unlock(&local);\n" + call, 1))):
+            with self.subTest(mutant=name):
+                rows = wedge_census_findings(mutated)
+                self.assertTrue(rows)
+                self.assertTrue(all("re-pin" in row for row in rows), rows)
+
+    def test_whitespace_and_unrelated_code_stay_clean(self) -> None:
+        # A16: 4001 spaces inside the seam's call; A15 and A20 in a function that never names the mutex
+        s = self.source
+        seam = "    pthread_mutex_lock(&" + A8_MUTEX + ");\n"
+        for name, mutated in (
+                ("A16 4001 spaces", s.replace(seam, "    pthread_mutex_lock(&" + " " * 4001 + A8_MUTEX + ");\n", 1)),
+                ("A16 a long blanked comment", s.replace(seam, "    pthread_mutex_lock(&/*" + "x" * 4001 + "*/" + A8_MUTEX + ");\n", 1)),
+                ("A15 goto in a string elsewhere", s + "\nstatic void a8_quiet(void)\n{\n    (void)\"goto\";\n}\n"),
+                ("A20 a local mutex elsewhere", s + "\nstatic void a8_local_lock(void)\n{\n    pthread_mutex_t local = "
+                                                    "PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&local); pthread_mutex_unlock(&local);\n}\n")):
+            with self.subTest(shape=name):
+                self.assertNotEqual(s, mutated)
+                rows = wedge_census_findings(mutated)
+                if name == "A16 a long blanked comment":
+                    self.assertTrue(rows and all("re-pin" in row for row in rows), rows)   # a comment is pinned text
+                else:
+                    self.assertEqual([], rows)
+
+    def test_a_growing_self_referential_macro_settles(self) -> None:
+        # A19: C does not rescan a macro inside its own expansion; the census must answer, never grow without bound
+        mutated = ("static int (A8_BOMB)(void) { return 0; }\n"
+                   "#define A8_BOMB() (A8_BOMB() + A8_BOMB() + (int)sizeof(\"pthread_mutex_lock\"))\n" +
+                   self.source.replace(A8_RETAINED_CALL, "    (void)A8_BOMB();\n" + A8_RETAINED_CALL, 1))
+        self.assertNotEqual([], wedge_census_findings(mutated))
+        census(mutated)   # the review census answers too
+
+
 if __name__ == "__main__":
     unittest.main()
