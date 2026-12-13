@@ -1,6 +1,7 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
+#include "../../platform/qt/GpuDebayer.h"
 #include "../../platform/qt/GpuGlComputeAmaze.h"
 #include "../../platform/qt/GpuGlComputeContext.h"
 
@@ -8,9 +9,11 @@
 #include <QDataStream>
 #include <QFile>
 #include <QIODevice>
+#include <QRegularExpression>
 #include <QString>
 
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <set>
@@ -567,4 +570,160 @@ TEST(GlComputeAmazeR1, G7DriverVersionChangesTheCacheHash)
     const QString b = GpuGlComputeContext::computeCacheHash(
         QStringLiteral("GPU"), 4, 6, QStringLiteral("k"), src, QStringLiteral("4.6.0 Driver 31.0.102"));
     ASSERT_NE(a.toStdString(), b.toStdString());
+}
+
+/* ---- r1b rows: adversary pass 2 on 7f874116 (A17..A25). ---- */
+
+TEST(GlComputeAmazeR1b, A17TextureExtentMustMatchTheRequest)
+{
+    const int rgba16 = 0x805B;
+    const int r16 = 0x822A;
+    ASSERT_TRUE(GpuGlComputeAmaze::textureExtentMatches(64, 64, rgba16, 64, 64, rgba16));
+    ASSERT_FALSE(GpuGlComputeAmaze::textureExtentMatches(48, 64, rgba16, 64, 64, rgba16));
+    ASSERT_FALSE(GpuGlComputeAmaze::textureExtentMatches(64, 48, rgba16, 64, 64, rgba16));
+    ASSERT_FALSE(GpuGlComputeAmaze::textureExtentMatches(96, 64, rgba16, 64, 64, rgba16));
+    ASSERT_FALSE(GpuGlComputeAmaze::textureExtentMatches(64, 64, r16, 64, 64, rgba16));
+    ASSERT_TRUE(GpuGlComputeAmaze::textureExtentMatches(64, 64, r16, 64, 64, r16));
+
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const char *entries[] = {
+        "bool GpuGlComputeAmaze::renderPostWbGlTexture(",
+        "bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(",
+        "bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(",
+    };
+    for (const char *entry : entries)
+    {
+        const QString body = functionBody(amazeCpp, QString::fromLatin1(entry));
+        const int check = body.indexOf(QStringLiteral("texturesMatchRequest(ctx, outRgba16GlTexture"));
+        const int dispatch = body.indexOf(QStringLiteral("executeTilePipeline("));
+        ASSERT_TRUE(check >= 0 && dispatch > check);
+    }
+    const QString r16 = functionBody(
+        amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture("));
+    ASSERT_TRUE(r16.contains(QStringLiteral("texturesMatchRequest(ctx, outRgba16GlTexture, inR16GlTexture")));
+}
+
+TEST(GlComputeAmazeR1b, A18OutputImageStoresAreOrderedAfterEarlierFetches)
+{
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString body = functionBody(
+        amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::executeTilePipeline("));
+    const int barrier = body.indexOf(QStringLiteral("ctx.memoryBarrierImage();"));
+    const int firstDispatch = body.indexOf(QStringLiteral("ctx.dispatch"));
+    ASSERT_TRUE(barrier >= 0 && firstDispatch > barrier);
+}
+
+TEST(GlComputeAmazeR1b, A19ResourcesAreUsedAndDeletedOnlyInTheirOwnContext)
+{
+    int a = 0;
+    int b = 0;
+    ASSERT_TRUE(GpuGlComputeAmaze::resourcesUsableIn(nullptr, &a));
+    ASSERT_TRUE(GpuGlComputeAmaze::resourcesUsableIn(&a, &a));
+    ASSERT_FALSE(GpuGlComputeAmaze::resourcesUsableIn(&a, &b));
+    ASSERT_FALSE(GpuGlComputeAmaze::resourcesUsableIn(&a, nullptr));
+
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString ensure = functionBody(amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::ensurePrograms("));
+    const int ownerCheck = ensure.indexOf(QStringLiteral("resourcesUsableIn(m_ownerContext, ctx.glContext())"));
+    const int readyShortcut = ensure.indexOf(QStringLiteral("if (m_programsReady)"));
+    ASSERT_TRUE(ownerCheck >= 0 && readyShortcut > ownerCheck);
+    const QString cleanup = functionBody(amazeCpp, QStringLiteral("void GpuGlComputeAmaze::cleanup("));
+    const int guard = cleanup.indexOf(QStringLiteral("resourcesUsableIn(m_ownerContext, ctx.glContext())"));
+    const int del = cleanup.indexOf(QStringLiteral("ctx.deleteProgram("));
+    ASSERT_TRUE(guard >= 0 && del > guard);
+}
+
+TEST(GlComputeAmazeR1b, A20WbGainsKeepTheirDoubleValueAndNonPositiveGainsAreRefused)
+{
+    const double ok[3] = { 1.0, 1.0 + 1.0 / 33554432.0, 1.0 };
+    const double zero[3] = { 1.0, 0.0, 1.0 };
+    const double negative[3] = { 1.0, 1.0, -2.0 };
+    const double nan[3] = { 1.0, std::nan(""), 1.0 };
+    ASSERT_TRUE(GpuGlComputeAmaze::wbGainsAccepted(ok));
+    ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(zero));
+    ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(negative));
+    ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(nan));
+    ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(nullptr));
+
+    // Exact bit transport, checked against the reconstructed double (oracle: memcpy back).
+    unsigned long long seed = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 20000; ++i)
+    {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        const double value = (i == 0) ? ok[1] : 0.25 + static_cast<double>(seed % 1000000007ull) / 1000000007.0 * 8.0;
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+        GpuGlComputeAmaze::doubleBitsWords(value, &lo, &hi);
+        const uint64_t bits = (static_cast<uint64_t>(hi) << 32) | lo;
+        double back = 0.0;
+        std::memcpy(&back, &bits, sizeof(back));
+        ASSERT_TRUE(back == value);
+    }
+
+    // No shader narrows a gain to float.
+    for (const auto &spec : GpuGlComputeAmaze::shaderSpecs())
+    {
+        ASSERT_FALSE(QString::fromUtf8(spec.source).contains(QStringLiteral("uniform float uWb")));
+    }
+    ASSERT_TRUE(QString::fromUtf8(shaderSource("k_store_tile_rgba16_post_wb_undo"))
+                    .contains(QStringLiteral("packDouble2x32(uWbG)")));
+
+    // A zero gain is refused at the entry, never replaced by 1.
+    GpuGlComputeContext ctx;
+    GpuGlComputeAmaze amaze;
+    std::vector<float> raw(64 * 64, 4096.0f);
+    QString reason;
+    ASSERT_FALSE(amaze.renderPostWbGlTexture(ctx, raw.data(), 1u, 64, 64, 2048, zero, &reason, nullptr, nullptr));
+    ASSERT_TRUE(reason.contains(QStringLiteral("invalid")));
+}
+
+TEST(GlComputeAmazeR1b, A22FailedRenderClearsEarlierRendererAndTiming)
+{
+    GpuGlComputeContext ctx;
+    GpuGlComputeAmaze amaze;
+    std::vector<float> raw(64 * 64, 4096.0f);
+    std::vector<uint16_t> bayer(64 * 64, 6144u);
+    const double wb[3] = { 1.0, 1.0, 1.0 };
+    for (int route = 0; route < 3; ++route)
+    {
+        QString renderer = QStringLiteral("CUDA fixture");
+        GpuAmazeDebayerBackendTiming timing;
+        timing.available = true;
+        timing.kernelMs = 17.0;
+        QString reason;
+        bool ok = true;
+        if (route == 0)
+            ok = amaze.renderPostWbGlTexture(ctx, raw.data(), 1u, 64, 64, 2048, wb, &reason, &renderer, &timing);
+        else if (route == 1)
+            ok = amaze.renderPostWbGlTextureFromR16GlTexture(ctx, 1u, 2u, 64, 64, 2048, wb, &reason, &renderer, &timing);
+        else
+            ok = amaze.renderPostWbGlTextureFromBayer16(ctx, bayer.data(), 1u, 64, 64, 2048, wb, &reason, &renderer, &timing);
+        ASSERT_FALSE(ok);
+        ASSERT_TRUE(renderer.isEmpty());
+        ASSERT_FALSE(timing.available);
+        ASSERT_EQ(0.0, timing.kernelMs);
+    }
+}
+
+TEST(GlComputeAmazeR1b, A24SourceGuardsAreNotDefeatedBySpacingOrAnEntryOnlyDrain)
+{
+    const QString winCpp = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const QString present = functionBody(
+        winCpp, QStringLiteral("bool GpuDisplayWindow::setPresentedAmazePostWbTexture("));
+    ASSERT_FALSE(present.contains(QRegularExpression(QStringLiteral("gpuAmazeDebayerProbeBackend\\s*\\("))));
+
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString pipeline = functionBody(
+        amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::executeTilePipeline("));
+    ASSERT_TRUE(pipeline.trimmed().endsWith(QStringLiteral("return ctx.drainGlErrors();\n}")));
+}
+
+TEST(GlComputeAmazeR1b, A25LoneSurrogateKeysHashDistinctly)
+{
+    const char *src = "#version 430\nlayout(local_size_x = 16) in; void main() {}\n";
+    const QString k1(QChar(static_cast<char16_t>(0xD800)));
+    const QString k2(QChar(static_cast<char16_t>(0xD801)));
+    const QString h1 = GpuGlComputeContext::computeCacheHash(QStringLiteral("GPU"), 4, 6, k1, src, QStringLiteral("4.6"));
+    const QString h2 = GpuGlComputeContext::computeCacheHash(QStringLiteral("GPU"), 4, 6, k2, src, QStringLiteral("4.6"));
+    ASSERT_NE(h1.toStdString(), h2.toStdString());
 }
