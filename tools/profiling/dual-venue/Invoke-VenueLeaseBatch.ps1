@@ -1772,7 +1772,9 @@ if ($legRepo) {
     elseif ($(Assert-Room; Test-Path -LiteralPath $legRepo -PathType Container)) {
         Assert-Room
         $top = @(& git --no-replace-objects -C $legRepo rev-parse --show-toplevel 2>&1); $topExit = $LASTEXITCODE
-        if ($topExit -ne 0) { if (-not (($top -join ' ') -match 'not a git repository')) { $gate = 'unknown: ' + (($top -join ' ') -replace '\s+', ' ') } }
+        # r3 (adversary-32aedc36.json A7): only a line that STARTS with git's own "fatal: not a git repository" (LC_ALL=C above) is no repository; an error that merely quotes the
+        # phrase (a config key or value of that text: "fatal: bad boolean config value 'not a git repository' for 'core.bare'") is GATE_UNKNOWN and fails closed
+        if ($topExit -ne 0) { if (-not @($top | Where-Object { ([string]$_).StartsWith('fatal: not a git repository', [StringComparison]::Ordinal) }).Count) { $gate = 'unknown: ' + (($top -join ' ') -replace '\s+', ' ') } }
         elseif ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([string]$top[-1])) -ieq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($legRepo))) {
             Assert-Room
             $ls = @(& git --no-replace-objects -C $legRepo ls-tree --name-only HEAD -- tools/profiling/dual-venue/venues.json tools/profiling/dual-venue/venue-clip-consent.json 2>&1)
@@ -2844,6 +2846,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             if ($null -ne $rejudge) {
                 try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { }
                 $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $($rejudge.detail)"
+                # r3 (adversary-32aedc36.json A4): once a batch receipt exists this refusal ends the run like the claim guard's below: the stop is set and the summary (LEASE_BATCH_RESULT,
+                # prior results, pending legs NOT_RUN) prints right before the typed exit 2
+                if ($batches.Count -gt 0) { Set-Stop $rejudge.code 2; $script:summaryBeforeExit = { Write-RunSummary } }
                 if ($legPlanMode) { Stop-PlanRefused $rejudge.code $(if (@($rejudge.legs).Count) { [int]@($rejudge.legs)[0].planItem } else { 0 }) $rejudgeDetail } else { Stop-Usage "$($rejudge.code) $rejudgeDetail" }
             }
         }
