@@ -9078,8 +9078,15 @@ class LegSpecSchemaTests(unittest.TestCase):
             consumer = "subset" if "-cpu-subset-" in rel else "receipt"
             self.assertEqual(spec["generatorArgs"]["playbackProcessing"], consumer, rel)
             self.assertEqual(spec["generatorArgs"], dict(source["generatorArgs"], playbackProcessing=consumer), rel)
+            # r1 (adversary A1 on 997174ac): a subset leg also gates on the Debayered16 route (no Processed8 or Processed16 stage measured), appended to every
+            # criteria list; a receipt leg keeps its source's criteria (the job refuses a receipt run that missed Processed8). CpuScale8SubsetConsumerGateTests
+            # evaluates them.
+            route_gates = ([{"metric": "processed8MeasuredFrames", "op": "eq", "value": 0}, {"metric": "processed16MeasuredFrames", "op": "eq", "value": 0}]
+                           if consumer == "subset" else [])
+            self.assertEqual(spec["criteria"], {role: {backend: [*criteria, *route_gates] for backend, criteria in per.items()}
+                                                for role, per in source["criteria"].items()}, rel)
             for key in set(spec) | set(source):
-                if key not in ("legId", "card", "scaleFactor", "generatorArgs"):
+                if key not in ("legId", "card", "scaleFactor", "generatorArgs", "criteria"):
                     self.assertEqual(spec.get(key), source.get(key), f"{rel}: {key}")
         # A card venues.json does not name takes defaultRole supplementary on BOTH venues (adversary A1 on 17a37331), so no s8 leg could supply
         # acceptance evidence: the card declares the roles of the s4 card it copies.
@@ -14296,6 +14303,62 @@ def write_self_heal_evidence(root: Path, case: str = "good") -> None:
                                      + ("SafeStartEnabled=true\n" if case == "flag-kept-l4" else ""), encoding="utf-8")
     (main / "settings-dir.json").write_text(json.dumps({"schema": "mlv-app/gpu-self-heal-settings-dir/v1", "treeRemoved": True, "filesRemoved": 1, "left": 0,
                                                         "stillExists": False}), encoding="utf-8")
+
+
+@requires_windows_pwsh
+class CpuScale8SubsetConsumerGateTests(unittest.TestCase):
+    """CPU-SCALE8-X8-LEG-SPEC-1 r1 (adversary A1 on 997174ac): a -cpu-subset- s8 leg names the Debayered16 consumer, but the job refuses a wrong route only for a
+    receipt leg (PROCESSED8_ROUTE_NOT_TAKEN), so a subset run whose frames all went down Processed8 (processed8_measured_frames=600) passed on the look criteria
+    alone. On a Debayered16 draw neither stage flag is set (RenderFrameThread.cpp: processed8_stage_measured / processed16_stage_measured), so the subset legs gate
+    on processed8MeasuredFrames eq 0 and processed16MeasuredFrames eq 0 (the job's summary.json keys, read from the measured session's processed8_cache_summary);
+    an absent value (no summary line) FAILS the criterion. Evaluated by the runner's own Test-DvCriteria on the metrics a receipt reads."""
+
+    # case -> (processed8MeasuredFrames, processed16MeasuredFrames); None = the job could not read the summary line (the key is null)
+    CASES = {"adversary-a1-processed8": (600, 600), "processed16-route": (0, 600), "summary-missing": (None, None), "debayered16": (0, 0)}
+
+    def evaluate(self) -> dict:
+        legs = ", ".join(f"'{DV / rel}'" for rel in CPU_SCALE8_LEGS)
+        cases = "; ".join(f"'{case}' = @({'$null' if p8 is None else p8}, {'$null' if p16 is None else p16})" for case, (p8, p16) in self.CASES.items())
+        script = (f"$ErrorActionPreference = 'Stop'; Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                  f"$cases = [ordered]@{{ {cases} }}\n"
+                  "$out = [ordered]@{}\n"
+                  f"foreach ($path in @({legs})) {{\n"
+                  "  $spec = [IO.File]::ReadAllText($path) | ConvertFrom-Json\n"
+                  "  $per = [ordered]@{}\n"
+                  "  foreach ($case in $cases.Keys) {\n"
+                  "    $summary = [ordered]@{ result = 'MEASUREMENT_CAPTURED'; lookAssistForced = $true; lookFlavorReported = 'cinematic';\n"
+                  "                           processed8MeasuredFrames = $cases[$case][0]; processed16MeasuredFrames = $cases[$case][1] }\n"
+                  "    $metrics = Get-DvVerbatimMetrics -Summary (($summary | ConvertTo-Json -Depth 4) | ConvertFrom-Json) -EvidenceManifest $null\n"
+                  "    $a = Test-DvCriteria -Criteria $spec.criteria.acceptance.cpu -Metrics $metrics\n"
+                  "    $s = Test-DvCriteria -Criteria $spec.criteria.supplementary.cpu -Metrics $metrics\n"
+                  "    $per[$case] = [ordered]@{ pass = $a.pass; supplementaryPass = $s.pass; failures = @($a.failures) }\n"
+                  "  }\n"
+                  "  $out[[string]$spec.legId] = $per\n"
+                  "}\n"
+                  "$out | ConvertTo-Json -Depth 6 -Compress")
+        proc = run_pwsh(["-Command", script])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_a_subset_leg_passes_only_on_a_debayered16_run(self) -> None:
+        out = self.evaluate()
+        for leg_id, per in out.items():
+            if "-cpu-subset-" not in leg_id:
+                continue
+            for case in self.CASES:
+                with self.subTest(leg=leg_id, case=case):
+                    want = case == "debayered16"
+                    self.assertEqual((per[case]["pass"], per[case]["supplementaryPass"]), (want, want), per[case]["failures"])
+
+    def test_a_receipt_leg_keeps_its_look_criteria_and_leaves_the_route_to_the_job(self) -> None:
+        """The -cpu-reduced- pair is unchanged from its s4 source: the job itself refuses a receipt run that did not take Processed8 (exit 33), so its criteria
+        judge the look only and a Processed8 run (the A1 metrics) passes them."""
+        out = self.evaluate()
+        for leg_id, per in out.items():
+            if "-cpu-reduced-" not in leg_id:
+                continue
+            with self.subTest(leg=leg_id):
+                self.assertTrue(per["adversary-a1-processed8"]["pass"] and per["adversary-a1-processed8"]["supplementaryPass"], per["adversary-a1-processed8"]["failures"])
 
 
 @requires_windows_pwsh

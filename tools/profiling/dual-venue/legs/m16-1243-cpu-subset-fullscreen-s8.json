@@ -15,13 +15,17 @@
     "acceptance": {
       "cpu": [
         { "metric": "lookAssistForced", "op": "eq", "value": true },
-        { "metric": "lookFlavorReported", "op": "eq", "value": "cinematic" }
+        { "metric": "lookFlavorReported", "op": "eq", "value": "cinematic" },
+        { "metric": "processed8MeasuredFrames", "op": "eq", "value": 0 },
+        { "metric": "processed16MeasuredFrames", "op": "eq", "value": 0 }
       ]
     },
     "supplementary": {
       "cpu": [
         { "metric": "lookAssistForced", "op": "eq", "value": true },
-        { "metric": "lookFlavorReported", "op": "eq", "value": "cinematic" }
+        { "metric": "lookFlavorReported", "op": "eq", "value": "cinematic" },
+        { "metric": "processed8MeasuredFrames", "op": "eq", "value": 0 },
+        { "metric": "processed16MeasuredFrames", "op": "eq", "value": 0 }
       ]
     }
   }
