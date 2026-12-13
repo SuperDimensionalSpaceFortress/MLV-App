@@ -246,7 +246,8 @@ class ExportLegSchemaTests(unittest.TestCase):
             self.jsonschema.validate(spec, self.schema)
 
     def test_the_four_committed_export_legs_validate_and_bind_their_receipt(self) -> None:
-        self.assertEqual(self.schema["properties"]["legType"]["enum"], ["speed", "look", "export"])
+        # (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 added the auto-session leg type; test_dual_venue_auto_session_leg pins it)
+        self.assertEqual(self.schema["properties"]["legType"]["enum"], ["speed", "look", "export", "auto-session"])
         for name in EXPORT_LEGS:
             spec = leg(name)
             self.jsonschema.validate(spec, self.schema)
