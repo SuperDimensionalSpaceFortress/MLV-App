@@ -153,6 +153,9 @@ public:
     /* Standalone non-Dual-ISO GPU AMaZE zero-readback presentation from post-WB
      * float raw frame into an existing GL_RGBA16 texture.
      *
+     * All three entries require exclusive access to the input and output textures.
+     * The presenter owns them on the GL thread. A sharing context must not change
+     * their storage, parameters or contents between validation and completion.
      * Precondition (r2c A40): no conditional render is active (no glBeginConditionalRender
      * without its glEndConditionalRender) when any render entry below is called. GL discards
      * compute dispatches inside a conditional render whose query passed no samples, without an

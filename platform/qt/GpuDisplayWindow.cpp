@@ -1390,6 +1390,8 @@ void GpuDisplayWindow::noteQtPaintSwap()
 
 GpuDisplayWindow::~GpuDisplayWindow()
 {
+    if (context())
+        disconnect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &GpuDisplayWindow::cleanupGLResources);
     {
         // Clear the active handle under the same lock the present path uses, so a
         // render-thread present cannot post to this window after it is cleared/freed.
@@ -2963,10 +2965,9 @@ void GpuDisplayWindow::initializeGL()
     // them instead of rebuilding against the new context.
     if ( context() )
     {
-        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this]()
-        {
-            cleanupGLResources();
-        }, Qt::UniqueConnection);
+        // Qt rejects UniqueConnection for lambdas. Use the member directly.
+        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this,
+                &GpuDisplayWindow::cleanupGLResources, Qt::UniqueConnection);
     }
     // PLAYBACK-VSYNC-DEFAULT-1: refreshed on every (re)initialization, read with the context current.
     m_wglGetSwapIntervalExt = context() ? context()->getProcAddress("wglGetSwapIntervalEXT") : nullptr;

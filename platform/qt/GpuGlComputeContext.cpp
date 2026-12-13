@@ -96,12 +96,15 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
                                      bool isSoftwareRenderer,
                                      QString *reason)
 {
-    reset();
-    if (!context || !context->isValid())
+    if (!context || !context->isValid() || context != QOpenGLContext::currentContext())
     {
-        if (reason) *reason = QStringLiteral("OpenGL context is invalid");
+        if (reason) *reason = QStringLiteral("OpenGL context is invalid or not current");
         return false;
     }
+    // Reinitialization of the same live native context must not orphan its
+    // objects. The destruction signal resets the token even on QObject reuse.
+    const quint64 liveGeneration = context == m_context && isReady() ? m_generation : 0;
+    reset();
 
     const QSurfaceFormat fmt = context->format();
     const int major = fmt.majorVersion();
@@ -145,7 +148,7 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
         && (numFormats > 0) && context->hasExtension(QByteArrayLiteral("GL_ARB_get_program_binary"));
 
     static std::atomic<quint64> s_generation{ 0 };
-    m_generation = ++s_generation;
+    m_generation = liveGeneration ? liveGeneration : ++s_generation;
     watchNativeContext(context);
     m_ready = true;
     if (reason) reason->clear();
@@ -481,12 +484,14 @@ bool GpuGlComputeContext::Ssbo::ensureAllocated(GpuGlComputeContext &ctx,
                                               const void *initialData,
                                               GLenum usage)
 {
-    if (!ctx.isReady() || bytes == 0) return false;
+    if (!ctx.isReady() || !ctx.isCurrent() || bytes == 0 || bytes > size_t(PTRDIFF_MAX)) return false;
+    if (id && ownerGeneration != ctx.generation()) return false;
     QOpenGLExtraFunctions *gl = ctx.gl();
     if (id == 0)
     {
         gl->glGenBuffers(1, &id);
         if (id == 0) return false;
+        ownerGeneration = ctx.generation();
     }
     if (byteSize < bytes || initialData != nullptr)
     {
@@ -514,7 +519,7 @@ bool GpuGlComputeContext::Ssbo::upload(GpuGlComputeContext &ctx,
                                      const void *data,
                                      size_t offset)
 {
-    if (!ctx.isReady() || !data || bytes == 0) return false;
+    if (!ctx.isReady() || !data || !uploadFits(byteSize, offset, bytes)) return false;
     if (!ensureAllocated(ctx, offset + bytes)) return false;
     QOpenGLExtraFunctions *gl = ctx.gl();
     ctx.drainGlErrors();
@@ -529,7 +534,7 @@ bool GpuGlComputeContext::Ssbo::upload(GpuGlComputeContext &ctx,
 
 void GpuGlComputeContext::Ssbo::bindBase(GpuGlComputeContext &ctx, GLuint bindingIndex) const
 {
-    if (ctx.isReady() && id != 0)
+    if (ctx.isReady() && ctx.isCurrent() && ownerGeneration == ctx.generation() && id != 0)
     {
         ctx.gl()->glBindBufferBase(GL_SHADER_STORAGE_BUFFER, bindingIndex, id);
     }
@@ -537,10 +542,12 @@ void GpuGlComputeContext::Ssbo::bindBase(GpuGlComputeContext &ctx, GLuint bindin
 
 void GpuGlComputeContext::Ssbo::destroy(GpuGlComputeContext &ctx)
 {
+    if (!ctx.isCurrent() || ownerGeneration != ctx.generation()) return;
     if (id != 0 && ctx.gl())
     {
         ctx.gl()->glDeleteBuffers(1, &id);
     }
     id = 0;
     byteSize = 0;
+    ownerGeneration = 0;
 }

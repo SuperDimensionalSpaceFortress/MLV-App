@@ -367,7 +367,7 @@ TEST(GlComputeAmazeR1, A7ShippedShadersUseNoGlsl430ReservedWord)
         "this", "packed", "resource", "goto", "inline", "noinline", "public", "static", "extern",
         "external", "interface", "long", "short", "half", "fixed", "unsigned", "superp", "input",
         "output", "hvec2", "hvec3", "hvec4", "fvec2", "fvec3", "fvec4", "sampler3DRect",
-        "filter", "sizeof", "cast", "namespace", "using",
+        "filter", "sizeof", "cast", "namespace", "using", "row_major",
     };
     for (const auto &spec : GpuGlComputeAmaze::shaderSpecs())
     {
@@ -802,6 +802,33 @@ TEST(GlComputeAmazeR1c, A21A30BinaryCacheIsNeitherReadNorWritten)
     const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
     const QString init = functionBody(ctxCpp, QStringLiteral("bool GpuGlComputeContext::initialize("));
     ASSERT_TRUE(init.contains(QStringLiteral("m_supportsProgramBinary = kProgramBinaryCacheEnabled")));
+}
+
+TEST(GlComputeAmazeR3, NativeResourceAndPresentationLifetime)
+{
+    const QString ctx = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    const QString destroy = functionBody(ctx, QStringLiteral("void GpuGlComputeContext::Ssbo::destroy("));
+    ASSERT_TRUE(destroy.contains(QStringLiteral("ctx.isCurrent()")));
+    ASSERT_TRUE(destroy.contains(QStringLiteral("ownerGeneration != ctx.generation()")));
+    for (const char *name : { "GpuDisplayWindow", "GpuDisplayViewport" })
+    {
+        const QString path = QStringLiteral("platform/qt/") + QString::fromLatin1(name) + QStringLiteral(".cpp");
+        const QString source = readRepoText(path.toLatin1().constData());
+        const QString slot = QStringLiteral("&") + QString::fromLatin1(name) + QStringLiteral("::cleanupGLResources");
+        ASSERT_TRUE(source.contains(slot + QStringLiteral(", Qt::UniqueConnection")));
+        ASSERT_TRUE(source.contains(slot + QStringLiteral(");")));
+    }
+}
+
+TEST(GlComputeAmazeR3, PartialWritesMustFitTheExistingStore)
+{
+    using Buffer = GpuGlComputeContext::Ssbo;
+    ASSERT_TRUE(Buffer::uploadFits(4, 0, 5));
+    ASSERT_TRUE(Buffer::uploadFits(4, 1, 3));
+    ASSERT_FALSE(Buffer::uploadFits(4, 4, 1));
+    ASSERT_FALSE(Buffer::uploadFits(4, 1, size_t(-1)));
+    ASSERT_FALSE(Buffer::uploadFits(4, size_t(-1), 1));
+    ASSERT_FALSE(Buffer::uploadFits(4, 0, 0));
 }
 
 /* ---- r2 rows: adversary pass 4 on b064c142 (A31, A32): toolchain portability. ---- */

@@ -25,6 +25,14 @@ public:
     {
         GLuint id = 0;
         size_t byteSize = 0;
+        quint64 ownerGeneration = 0;
+
+        // Only a full upload may replace the store. Never discard a prefix
+        // during an offset update, or add untrusted sizes before checking.
+        static constexpr bool uploadFits(size_t capacity, size_t offset, size_t bytes)
+        {
+            return bytes && (offset == 0 || (offset < capacity && bytes <= capacity - offset));
+        }
 
         bool ensureAllocated(GpuGlComputeContext &ctx,
                              size_t bytes,
@@ -78,7 +86,7 @@ public:
     static constexpr bool kProgramBinaryCacheEnabled = false;
 
     bool isReady() const { return m_ready && m_gl != nullptr; }
-    /* r1c A27: a fresh token per successful initialize(), so resources made before a native
+    /* r1c A27: a fresh token per native context lifetime, so resources made before a native
      * context was re-created (same QOpenGLContext object) are never taken for the new one. */
     quint64 generation() const { return m_generation; }
     /* GL calls run in the current context; true only when that is this wrapper's context. */

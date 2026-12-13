@@ -437,6 +437,8 @@ GpuDisplayViewport::GpuDisplayViewport(QWidget *parent)
 
 GpuDisplayViewport::~GpuDisplayViewport()
 {
+    if (context())
+        disconnect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &GpuDisplayViewport::cleanupGLResources);
     cleanupGLResources();
 }
 
@@ -1004,10 +1006,9 @@ void GpuDisplayViewport::initializeGL()
 
     if ( context() )
     {
-        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this]()
-        {
-            cleanupGLResources();
-        }, Qt::UniqueConnection);
+        // Qt rejects UniqueConnection for lambdas. Use the member directly.
+        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this,
+                &GpuDisplayViewport::cleanupGLResources, Qt::UniqueConnection);
     }
 
     if ( viewportAbPrimeEnabled() && !m_abPrimed )
