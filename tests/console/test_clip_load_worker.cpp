@@ -11,6 +11,8 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -1958,5 +1960,114 @@ TEST(ClipLoadWorker, R7_A11_NoPathnameQueryStartsPastTheDeadlineOrOnceCancelled)
         ASSERT_FALSE( whole.endsWith( QStringLiteral( "|h!" ) ) );
         ASSERT_TRUE( cut.endsWith( QStringLiteral( "|h!" ) ) );
         ASSERT_EQ( 2, asks.load() );
+    }
+}
+
+namespace
+{
+// r8: a real filesystem link (a file or a folder link), made without elevation.
+bool makeLink( const QString &link, const QString &target, bool folder )
+{
+#ifdef Q_OS_WIN
+    QStringList args{ QStringLiteral( "/c" ), QStringLiteral( "mklink" ) };
+    if( folder ) args << QStringLiteral( "/J" );
+    args << QDir::toNativeSeparators( link ) << QDir::toNativeSeparators( target );
+    return QProcess::execute( QStringLiteral( "cmd" ), args ) == 0 && QFileInfo( link ).exists();
+#else
+    Q_UNUSED( folder );
+    return QFile::link( target, link );
+#endif
+}
+}
+
+// r8 (adversary d6f72f9e A2): the native loader names the index from the REQUESTED spelling (its suffix replaced) in the
+// requested folder. Real/Take.bin is a file link to Sources/Original.bin, and Alias is a junction to Real: the open of
+// Real/Take.bin and the open of Alias/Take.dat both write Real/Take.MAPP. The second open must be refused (Busy) while the
+// first, abandoned, may still be in the loader; it never enters the loader. The canonical FILE key alone gave
+// Sources/Original.MAPP and Real/Take.MAPP, two different claims.
+TEST(ClipLoadWorker, R8_A2_AJunctionAndAFileLinkThatWriteOneIndexAreNeverOpenedTogether)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString root = QDir::fromNativeSeparators( dir.path() );
+    ASSERT_TRUE( QDir( root ).mkpath( QStringLiteral( "Real" ) ) );
+    ASSERT_TRUE( QDir( root ).mkpath( QStringLiteral( "Sources" ) ) );
+    for( const QString &name : { QStringLiteral( "Sources/Original.bin" ), QStringLiteral( "Real/Take.dat" ) } )
+    {
+        QFile f( root + QLatin1Char( '/' ) + name );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 64, 'x' ) );
+    }
+    ASSERT_TRUE( makeLink( root + QStringLiteral( "/Real/Take.bin" ), root + QStringLiteral( "/Sources/Original.bin" ), false ) );
+    ASSERT_TRUE( makeLink( root + QStringLiteral( "/Alias" ), root + QStringLiteral( "/Real" ), true ) );
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    Clip clipA( 2174, 16200 );
+    Clip clipB( 2174, 16200 );
+    std::atomic<int> opens{ 0 };
+    clipload::ClipLoader loader(
+        [&]( const QString &path, int, int *, char * ) -> mlvObject_t *
+        {
+            ++opens;
+            if( path.endsWith( QStringLiteral( "Take.bin" ) ) ) { latch.wait(); return &clipA.video; }
+            return &clipB.video;
+        },
+        []( mlvObject_t * ) {} );
+    DrainAtEnd drainAtEnd{ latch, loader };
+    const clipload::Result first = loader.load( job( 1, root + QStringLiteral( "/Real/Take.bin" ) ), 150 );
+    ASSERT_TRUE( first.outcome == clipload::Outcome::Stalled );
+    ASSERT_EQ( 1, opens.load() );
+    const clipload::Result second = loader.load( job( 2, root + QStringLiteral( "/Alias/Take.dat" ) ), 3000 );
+    std::printf( "    junction + file link: second=%s stall=%s opens=%d\n", clipload::outcomeName( second.outcome ),
+                 clipload::stallReasonName( second.stallReason ), opens.load() );
+    ASSERT_TRUE( second.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( second.stallReason == clipload::StallReason::Busy );
+    ASSERT_EQ( 1, opens.load() );   // the loader was never entered for the second spelling
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+    // once nothing holds the index, the same open goes through
+    const clipload::Result third = loader.load( job( 3, root + QStringLiteral( "/Alias/Take.dat" ) ), 3000 );
+    ASSERT_TRUE( third.outcome == clipload::Outcome::Adopted );
+}
+
+// r8 (adversary d6f72f9e A9): an object the waiter does not adopt (a publication stamped at or past the deadline, or one
+// superseded during the wait) is never freed on the waiter's thread: freeing a full open waits for its cache workers, which
+// can be stalled in a share read. It is freed on another thread and counted among the abandoned workers until the free ends.
+TEST(ClipLoadWorker, R8_A9_AnObjectThatIsNotAdoptedIsFreedOffTheWaiterAndCounted)
+{
+    for( const int variant : { 0, 1 } )   // 0: published late (stamp 205 ms, deadline 200 ms); 1: superseded
+    {
+        JumpClock clock;
+        Clip clip( 2174, 16200 );
+        clipload::ClipLoader *self = nullptr;
+        std::atomic<int> frees{ 0 };
+        std::atomic<int> countAtFree{ -1 };
+        std::atomic<bool> onWaiter{ false };
+        const std::thread::id waiter = std::this_thread::get_id();
+        clipload::ClipLoader loader(
+            [&clock, &clip, variant]( const QString &, int, int *, char * ) -> mlvObject_t *
+            {
+                if( variant == 0 ) clock.arm( 199, 205 );
+                return &clip.video;
+            },
+            [&]( mlvObject_t * )
+            {
+                if( std::this_thread::get_id() == waiter ) onWaiter = true;
+                countAtFree = self ? self->abandonedRunning() : -1;
+                ++frees;
+            } );
+        self = &loader;
+        loader.setClock( clock.fn() );
+        const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A9-%1" ).arg( variant ) ), 200,
+                                                  [variant]() { return variant == 0; } );
+        ASSERT_TRUE( res.object == nullptr );
+        ASSERT_TRUE( res.outcome == ( variant == 0 ? clipload::Outcome::Stalled : clipload::Outcome::Superseded ) );
+        ASSERT_TRUE( pumpUntil( [&]() { return frees.load() == 1; }, 5000 ) );
+        ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+        pumpUntil( []() { return false; }, 30 );
+        std::printf( "    variant=%d onWaiter=%d countAtFree=%d frees=%d\n", variant, onWaiter.load() ? 1 : 0, countAtFree.load(), frees.load() );
+        ASSERT_FALSE( onWaiter.load() );
+        ASSERT_EQ( 1, countAtFree.load() );
+        ASSERT_EQ( 1, frees.load() );
     }
 }

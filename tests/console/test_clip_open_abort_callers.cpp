@@ -1495,3 +1495,57 @@ TEST(ClipOpenAbort, R4_A8_StalledOpenIsNeverRetriedAutomatically)
     // r4 (advisory A11): the report follows the stall reason
     ASSERT_TRUE(helper.contains(QStringLiteral("clipload::stallMessage( QFileInfo( fileName ).fileName(), loaded.stallReason,")));
 }
+
+// r8 (adversary d6f72f9e A7): a FileOpen held during the Create-MAPP batch stays held until the batch has finished with the
+// session and its row indices (the loop pumps events between rows, and a replayed session open would replace the model the
+// loop still indexes). The scope opens before the loop and the final restore checks its row against the live session.
+// Rename: the scope covers the reopen AND the slider writes that follow it (setSliders can open a modal loop).
+TEST(ClipOpenAbortR8Wiring, A7_TheMappBatchAndRenameHoldFileOpensUntilTheyAreDoneWithTheSession)
+{
+    const QString source = mainWindowSource();
+    const QString batch = bodyBetween(source, QStringLiteral("void MainWindow::on_actionCreateAllMappFilesNow_triggered()"),
+                                      QStringLiteral("void MainWindow::on_actionShowInFinder_triggered( void )"));
+    ASSERT_FALSE(batch.isEmpty());
+    const int scope = batch.indexOf(QStringLiteral("const ClipOpenScope clipOpenScope( this );"));
+    const int pump = batch.indexOf(QStringLiteral("qApp->processEvents();"));
+    const int restore = batch.indexOf(QStringLiteral("showFileInEditor( lastClip );"));
+    ASSERT_TRUE(scope >= 0);
+    ASSERT_TRUE(pump > scope);
+    ASSERT_TRUE(restore > pump);
+    ASSERT_TRUE(batch.mid(pump, restore - pump).contains(QStringLiteral("lastClip < SESSION_CLIP_COUNT")));
+    const QString rename = bodyBetween(source, QStringLiteral("void MainWindow::renameActiveClip( void )"),
+                                       QStringLiteral("void MainWindow::markClipOpenSucceeded( void )"));
+    ASSERT_FALSE(rename.isEmpty());
+    const int renameScope = rename.indexOf(QStringLiteral("const ClipOpenScope clipOpenScope( this );"));
+    const int reopen = rename.indexOf(QStringLiteral("const int reopenResult = openMlv( ACTIVE_CLIP->getPath(), ACTIVE_RECEIPT );"));
+    const int sliders = rename.indexOf(QStringLiteral("setSliders( ACTIVE_RECEIPT, false );"));
+    ASSERT_TRUE(renameScope >= 0);
+    ASSERT_TRUE(reopen > renameScope);
+    ASSERT_TRUE(sliders > reopen);
+}
+
+// r8 (adversary d6f72f9e A9): an adopted object the caller then refuses (prep busy after the wait, or after the old clip was
+// freed) is retired through the loader, which frees it off the GUI thread and counts it as abandoned until the free ends;
+// freeMlvObject on the GUI thread would wait for its cache workers, which can be stalled in a share read.
+TEST(ClipOpenAbortR8Wiring, A9_ARefusedAdoptedObjectIsRetiredOffTheGuiThread)
+{
+    const QString source = mainWindowSource();
+    const QString helper = bodyBetween(source, QStringLiteral("int MainWindow::loadClipOffGuiThread("),
+                                       QStringLiteral("bool MainWindow::clipOpenInProgress() const"));
+    ASSERT_FALSE(helper.isEmpty());
+    ASSERT_TRUE(helper.contains(QStringLiteral("if( loaded.object ) m_clipLoader->retire( loaded.object, fileName );")));
+    ASSERT_FALSE(helper.contains(QStringLiteral("freeMlvObject( loaded.object )")));
+    const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
+                                        QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
+    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName, const ReceiptSettings *receiptHint )"),
+                                     QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
+    for (const QString & body : {preview, full})
+    {
+        ASSERT_FALSE(body.isEmpty());
+        const int after = body.indexOf(QStringLiteral("if( !freeActiveMlvObjectAfterLifecycleBarrier( "));
+        const int empty = body.indexOf(QStringLiteral("m_pMlvObject = initMlvObject();"), after);
+        ASSERT_TRUE(after >= 0 && empty > after);
+        ASSERT_TRUE(body.mid(after, empty - after).contains(QStringLiteral("m_clipLoader->retire( new_MlvObject, fileName );")));
+        ASSERT_FALSE(body.mid(after, empty - after).contains(QStringLiteral("freeMlvObject( new_MlvObject );")));
+    }
+}
