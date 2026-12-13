@@ -4639,24 +4639,62 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # adversary-b2f435be.json A3: the post-claim check ran before the open's sidecar and read-back, an interval in which HEAD could still move. It is now the last statement before
         # um-run is called (after the dispatch's own Get-OpenDispatchRefusal). A10 / A4: the child's program is one constant text (no placeholder, no input on its command line).
         # A8: the child asks the absolute deadline before every read.
+        # r2 fix 2 (adversary-8278018d.json A1, A2, A5): at the dispatch the check delayed the open AFTER the claim's renewal margin, the sidecar's read-back and the input guard had
+        # been judged. It now runs once per claim granted, before the claim guard re-reads the inputs, before the claim-age margin, the keeper, the sidecar and the open's submit time.
         text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual(text.count("Get-UncommittedLegRefusal @($pending)"), 1, "one post-claim check")
+        recheck = text.index("$rejudge = Get-UncommittedLegRefusal @($pending)")
+        self.assertLess(text.rindex("if ($req.granted) {", 0, recheck), recheck)
+        self.assertLess(recheck, text.index("try { $hit = Invoke-InputGuard }", recheck), "before the claim guard re-reads the inputs")
+        for later in ("$guardSec = ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds", "Start-VenueClaimKeeper -Venue", "CLAIM_TAKEN batch=", "$openLive = Start-VenueJobLiveness", "$openSubmitUtc = [DateTime]::UtcNow"):
+            self.assertLess(recheck, text.index(later, recheck), later)
         sub = text[text.index("function Submit-AgentJob"):]
-        sub = sub[:sub.index("\nfunction ")]
-        last_dispatch = sub.rindex("if ($Open) { $script:openRefusal = Get-OpenDispatchRefusal $NotAfterUtc;")
-        recheck = sub.index("$rejudge = Get-UncommittedLegRefusal @($pending)")
-        um_run = sub.index("$o = @(& $UmRunScript")
-        self.assertLess(last_dispatch, recheck)
-        self.assertLess(recheck, um_run)
-        self.assertEqual(text.count("Get-UncommittedLegRefusal @($pending)"), 1, "one post-claim check, at the dispatch")
+        self.assertNotIn("Get-UncommittedLegRefusal", sub[:sub.index("\nfunction ")])
         body = text[text.index("function Get-UncommittedLegRefusal"):]
         body = body[:body.index("\nfunction ")]
         prog = body[body.index("$childProgram = @'"):body.index("\n'@")]
         self.assertNotRegex(prog, r"__[A-Z]+__", "no placeholder in the child's text")
         self.assertNotIn(".Replace(", body)
-        self.assertIn("-Command', $childProgram)", body)
-        for read in ("Import-Module $env:MLV_CSC_MODULE", "$s1 = Resolve-DvAdmissionSources", "$b = Get-DvBlobById", "$s2 = Resolve-DvAdmissionSources"):
+        for read in ("Import-Module (Get-CscInput 'MODULE')", "$s1 = Resolve-DvAdmissionSources", "$b = Get-DvBlobById", "$s2 = Resolve-DvAdmissionSources"):
             at = prog.index(read)
             self.assertEqual(prog[:at].rstrip().splitlines()[-1].strip().endswith("Assert-Room"), True, f"the deadline is asked right before: {read}")
+        # adversary-8278018d.json A4: and between the two admission-file probes (a slow first probe cannot carry the second past the deadline)
+        first = prog.index("$onDisk = Test-Path")
+        self.assertIn("Assert-Room", prog[first:prog.index("venue-clip-consent.json')) -PathType Leaf", first)])
+        # adversary-8278018d.json A7: every input variable is named with a fresh per-child id, never a fixed process-wide name
+        self.assertIn('$csc = [guid]::NewGuid().ToString(\'N\')', body)
+        self.assertNotIn("$env:MLV_CSC_", prog)
+        self.assertIn('("`$csc = \'$csc\'`n" + $childProgram)', body)
+
+    def test_committed_spec_r2_fix2_a6_a_git_config_the_leg_honours_is_honoured_by_the_check(self) -> None:
+        # adversary-8278018d.json A6: the child dropped EVERY GIT_* variable, so a GIT_CONFIG_COUNT/KEY/VALUE the leg inherits (core.autocrlf=true: CRLF working admission files hash
+        # to their LF blobs) was dropped too, and clean sources read ADMISSION_SOURCE_DIRTY. The child drops exactly what Invoke-DvGit drops: the committed spec runs.
+        repo, specs = self.committed_spec_repo()
+        dv = repo / "tools" / "profiling" / "dual-venue"
+        for name in ("venues.json", "venue-clip-consent.json"):
+            (dv / name).write_bytes((dv / name).read_bytes().replace(b"\n", b"\r\n"))
+        args, e = self.plan_cmd(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]), "-CommittedSpecRepoRoot", str(repo))
+        e = dict(e); e.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf", "GIT_CONFIG_VALUE_0": "true"})
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertNotIn("LEG_SPEC_COMMIT_UNKNOWN", r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_committed_spec_r2_fix2_a11_a_callers_split_path_default_cannot_empty_the_leg_checkout(self) -> None:
+        # adversary-8278018d.json A11: the leg checkout was derived with Split-Path / Join-Path, so a caller's $PSDefaultParameterValues['Split-Path:Resolve'] = $true on a leg script
+        # whose name holds wildcard characters made it empty, and no check ran. .NET path calls derive it now.
+        repo, _specs, leg = self.committed_spec_leg_checkout()
+        bracketed = leg.with_name("fake-leg[1].ps1")
+        bracketed.write_bytes(leg.read_bytes())
+        loose = self.uncommitted_spec("cs-loose")
+        args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]))
+        args[args.index("-LegScript") + 1] = str(bracketed)
+        runner_args = " ".join(a if a.startswith("-") and " " not in a else f"'{psq(a)}'" for a in args[args.index("-File") + 2:])
+        script = ("$PSDefaultParameterValues['Split-Path:Resolve'] = $true\n"
+                  f"& '{psq(args[args.index('-File') + 1])}' {runner_args}\nexit $LASTEXITCODE\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, env=e)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.kinds(), [])
 
     def test_committed_spec_r2_03615f38_a4_head_moving_during_the_claim_wait_is_rechecked_before_the_open(self) -> None:
         # adversary-03615f38.json A4 (and b8d83682 A3): the pre-claim verdict was judged at HEAD A; during a foreign-claim wait HEAD moved to B, which drops the committed spec, and the
@@ -4679,7 +4717,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 p.wait(timeout=60)
         log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
         self.assertEqual(p.returncode, 2, so + se + log)
-        self.assertIn("CLAIM_TAKEN", log, "the claim was taken after the wait")
+        # r2 fix 2 (adversary-8278018d.json A1/A2/A5): the check runs once the claim is GRANTED, before its guard and the keeper, so it refuses before any CLAIM_TAKEN line
+        self.assertNotIn("CLAIM_TAKEN", log)
         self.assertIn("LEG_SPEC_NOT_COMMITTED", so + se + log)
         self.assertIn("re-checked after the claim was taken", so + se + log)
         self.assertEqual(self.kinds(), [], "no open was submitted: nothing ran")
