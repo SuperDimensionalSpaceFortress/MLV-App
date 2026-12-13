@@ -93,6 +93,9 @@ static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_inflight_wait_ms = 0.
  * Neither is ever reset (not in MLV_LAST_RAW_STAGE_TELEMETRY), so a span takes the difference of two reads and keeps
  * every wait inside it, whichever entry, recovery read or classification produced it. */
 static MLV_STAGE_THREAD_LOCAL double g_mlv_thread_wait_total_ms = 0.0;
+/* r4 (adversary r4 A3): the prefetch WORKER decode the caller's last getMlvRawFrameUint16 took over from a slot and no
+ * consumer was charged for before (0 for a direct decode, a foreground-stored slot or a slot already copied). */
+static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_producer_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL uint64_t g_mlv_thread_raw_read_count = 0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_llrawproc_ms = 0.0;
 /* LOOK-ASSIST-DYNAMIC-1: thread-local processing override (non-NULL only during a
@@ -270,7 +273,8 @@ static uint64_t file_get_pos(FILE *stream)
     X(int, g_mlv_last_raw_uint16_prefetch_hit, 0) \
     X(int, g_mlv_last_raw_uint16_source, MLV_RAW_UINT16_SOURCE_NONE) \
     X(double, g_mlv_last_raw_uint16_frame_lj92_ms, 0.0) \
-    X(double, g_mlv_last_raw_uint16_inflight_wait_ms, 0.0)
+    X(double, g_mlv_last_raw_uint16_inflight_wait_ms, 0.0) \
+    X(double, g_mlv_last_raw_uint16_producer_ms, 0.0)
 
 static void mlv_reset_last_raw_stage_telemetry(void)
 {
@@ -1535,6 +1539,7 @@ static void mlv_reset_raw_uint16_prefetch_locked(mlvObject_t * video)
         video->raw_uint16_prefetch_slot_frame[slot] = 0;
         video->raw_uint16_prefetch_slot_generation[slot] = 0;
         video->raw_uint16_prefetch_slot_decode_ms[slot] = 0.0;
+        video->raw_uint16_prefetch_slot_uncharged_ms[slot] = 0.0;
         video->raw_uint16_prefetch_slot_consumed[slot] = 0;
     }
     video->raw_uint16_prefetch_next_slot = 0;
@@ -1750,6 +1755,8 @@ static void mlv_raw_uint16_prefetch_store_frame(mlvObject_t * video,
                 video->raw_uint16_prefetch_slot_frame[slot] = frameIndex;
                 video->raw_uint16_prefetch_slot_generation[slot] = generation;
                 video->raw_uint16_prefetch_slot_decode_ms[slot] = decodeMs;
+                /* r4 (adversary r4 A3): a foreground reader's decode is charged in that reader's span. */
+                video->raw_uint16_prefetch_slot_uncharged_ms[slot] = 0.0;
                 video->raw_uint16_prefetch_slot_consumed[slot] = 0;
             }
         }
@@ -1835,6 +1842,9 @@ static int mlv_raw_uint16_prefetch_try_copy(mlvObject_t * video,
         ++video->raw_uint16_prefetch_stats.fg_hits;
         video->raw_uint16_prefetch_slot_consumed[slot] = 1;
         *frameLj92Ms = video->raw_uint16_prefetch_slot_decode_ms[slot];
+        /* r4 (adversary r4 A3): this copy takes the worker decode no consumer was charged for (once). */
+        g_mlv_last_raw_uint16_producer_ms = video->raw_uint16_prefetch_slot_uncharged_ms[slot];
+        video->raw_uint16_prefetch_slot_uncharged_ms[slot] = 0.0;
     }
     else if (!video->raw_uint16_prefetch_stop && !mlv_raw_uint16_prefetch_frame_in_flight_locked(video, frameIndex))
     {
@@ -1983,6 +1993,7 @@ static void * mlv_raw_uint16_prefetch_thread_main(void * opaque)
         video->raw_uint16_prefetch_slot_frame[slot] = targetFrame;
         video->raw_uint16_prefetch_slot_generation[slot] = generation;
         video->raw_uint16_prefetch_slot_decode_ms[slot] = 0.0;
+        video->raw_uint16_prefetch_slot_uncharged_ms[slot] = 0.0;
         video->raw_uint16_prefetch_slot_consumed[slot] = 0;
         ++video->raw_uint16_prefetch_worker_busy;
         pthread_mutex_unlock(&video->raw_uint16_prefetch_mutex);
@@ -2029,6 +2040,8 @@ static void * mlv_raw_uint16_prefetch_thread_main(void * opaque)
             }
             video->raw_uint16_prefetch_slot_state[slot] = state;
             video->raw_uint16_prefetch_slot_decode_ms[slot] = workerLj92Ms;
+            /* r4 (adversary r4 A3): a WORKER decode, charged to no consumer span yet. */
+            video->raw_uint16_prefetch_slot_uncharged_ms[slot] = workerLj92Ms;
             video->raw_uint16_prefetch_slot_consumed[slot] = 0;
         }
         /* Wake a foreground reader waiting for this frame (mlv_raw_uint16_prefetch_try_copy) and idle workers. */
@@ -5578,6 +5591,7 @@ int getMlvRawFrameUint16(mlvObject_t * video, uint64_t frameIndex, uint16_t * un
     g_mlv_last_raw_uint16_source = MLV_RAW_UINT16_SOURCE_NONE;
     g_mlv_last_raw_uint16_frame_lj92_ms = 0.0;
     g_mlv_last_raw_uint16_inflight_wait_ms = 0.0;
+    g_mlv_last_raw_uint16_producer_ms = 0.0;
     double hitLj92Ms = 0.0;
     double inflightWaitMs = -1.0;
     int claimIndex = -1;
@@ -10896,6 +10910,11 @@ double getMlvLastRawUint16FrameLj92Milliseconds(void)
 double getMlvLastRawUint16InflightWaitMilliseconds(void)
 {
     return g_mlv_last_raw_uint16_inflight_wait_ms;
+}
+
+double getMlvLastRawUint16ProducerMilliseconds(void)
+{
+    return g_mlv_last_raw_uint16_producer_ms;
 }
 
 double getMlvThreadWaitTotalMilliseconds(void)

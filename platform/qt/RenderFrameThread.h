@@ -606,6 +606,8 @@ private:
             int source = 0;
             double frameLj92Ms = 0.0;
             double inflightWaitMs = 0.0;
+            /* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r4 A3): the uncharged prefetch-worker decode taken over. */
+            double producerMs = 0.0;
             double rawUint16Ms = 0.0;
             double diskReadMs = 0.0;
             double decompressMs = 0.0;
