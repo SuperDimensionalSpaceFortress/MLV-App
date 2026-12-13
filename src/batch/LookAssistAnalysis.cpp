@@ -4393,7 +4393,15 @@ void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scen
     // turned a BrightSun exposure of 114 into 0.
     // Every flavor has its own row (LOOK-ASSIST-FLAVOR-DISTINCT-1): Film's and Vision50d's tone used to be Cinematic's, and
     // the three graded flavors read as one look.
-    const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
+    LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
+    if( flavor == LookAssistFlavor::Cinematic && scene == LookAssistScene::Night
+     && preset->protectNightShadows )
+    {
+        // The normal -50 would turn the night rescue into shadow suppression.
+        // Retain half the recovered lift and keep the S-curve at half strength.
+        d.shadows = qMax( d.shadows, -preset->shadows / 2 );
+        d.contrast /= 2;
+    }
     preset->contrast += d.contrast;
     preset->pivot += d.pivot;
     preset->shadows += d.shadows;
@@ -5054,6 +5062,10 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
     }
 
     preset.exposure = exposure;
+    preset.protectNightShadows = floorLiftedNightThumbnail && displayStats
+        && displayStats->median > 0.0 && displayStats->median <= 4.0
+        && displayStats->p99 > 16.0 && displayStats->p99 <= 210.0
+        && displayStats->aboveVideoWhite <= 0.002 && !nightNeonSpike;
 
     if( stats.dynamicRange < 100.0 ) preset.contrast += 6;
     else if( stats.dynamicRange < 130.0 ) preset.contrast += 3;

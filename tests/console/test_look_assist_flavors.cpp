@@ -146,6 +146,46 @@ TEST(LookAssistFlavors, ClassicIsMastersPresetOnTheWholeGrid)
     ASSERT_TRUE( byDefault == byExplicit );
 }
 
+TEST(LookAssistFlavors, CinematicKeepsRecoveredNightShadowsOnDarkBacklitFrames)
+{
+    LookAssistStats raw;
+    raw.p05 = raw.median = 32;
+    raw.p95 = 45;
+    raw.p99 = 54;
+    raw.dynamicRange = 13;
+    raw.sceneRecoveryStops = 3;
+    LookAssistStats display;
+    display.median = 1;
+    display.p95 = 44;
+    display.p99 = 96;
+    const auto scene = LookAssistScene::Night;
+    const auto base = presetForLookAssistScene( scene, raw, nullptr, &display );
+    const auto graded = presetForLookAssistScene( scene, raw, nullptr, &display, LookAssistFlavor::Cinematic );
+    ASSERT_TRUE( base.shadows >= 32 );
+    ASSERT_TRUE( graded.shadows >= base.shadows / 2 );
+    ASSERT_TRUE( graded.shadows < base.shadows );
+    ASSERT_TRUE( graded.contrast > base.contrast && graded.contrast < base.contrast + 60 );
+    ASSERT_EQ( base.exposure, graded.exposure );
+    ASSERT_EQ( base.temperatureDelta, graded.temperatureDelta );
+    ASSERT_EQ( base.tintDelta, graded.tintDelta );
+    ASSERT_EQ( base.highlights - 15, graded.highlights );
+    auto overlay = base;
+    lookAssistApplyFlavorDeltas( &overlay, scene, LookAssistFlavor::Cinematic );
+    ASSERT_EQ( graded.shadows, overlay.shadows );
+    ASSERT_EQ( graded.contrast, overlay.contrast );
+
+    // Bright midtones and genuinely clipped lights keep the authored table.
+    for( bool clipped : { false, true } )
+    {
+        display.median = clipped ? 1 : 42;
+        display.aboveVideoWhite = clipped ? 0.04 : 0.0;
+        const auto plain = presetForLookAssistScene( scene, raw, nullptr, &display );
+        const auto cine = presetForLookAssistScene( scene, raw, nullptr, &display, LookAssistFlavor::Cinematic );
+        ASSERT_EQ( plain.shadows - 50, cine.shadows );
+        ASSERT_EQ( plain.contrast + 60, cine.contrast );
+    }
+}
+
 TEST(LookAssistFlavors, CinematicTableIsPinned)
 {
     struct Row { LookAssistScene scene; int exposure, contrast, pivot, shadows, highlights, vibrance; };

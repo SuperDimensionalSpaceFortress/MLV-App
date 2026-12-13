@@ -105,6 +105,8 @@ struct LookAssistPreset
     int vibrance = 0;
     int temperatureDelta = 0;
     int tintDelta = 0;
+    // Keep the metering decision when the GUI overlays a flavor after its WB pass.
+    bool protectNightShadows = false;
 };
 
 struct LookAssistAutoWhiteBalancePatch

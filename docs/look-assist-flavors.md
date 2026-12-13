@@ -44,7 +44,10 @@ Intent, column by column:
 * **Pivot -**: gives back a little of the mid-tone brightness the contrast takes (measured on the fixtures: a
   lower pivot brightens, a higher one darkens).
 * **Shadows -**: lifted-but-not-milky blacks. Classic lifts the shadows (that is what makes a dark clip visible);
-  Cinematic lifts them less. Night keeps most of its rescue lift.
+  Cinematic lifts them less. On a Night frame with a flat RAW floor and a display median of 1–4,
+  Cinematic keeps half of the recovered shadows and adds 30 contrast points. This requires visible
+  highlight detail (p99 above 16 and at most 210), no neon spike and at most 0.2% above video white.
+  Exposure, white balance, highlight roll-off and color follow the usual rules.
 * **Highlights -**: highlights rolled off harder than Classic: controlled, not clipped-looking.
 * **Vibrance +**: modest. Richer colour, never a saturation push.
 * **Exposure 0**: deliberately held at Classic's. The white-balance refinement renders the picture at the preset's
