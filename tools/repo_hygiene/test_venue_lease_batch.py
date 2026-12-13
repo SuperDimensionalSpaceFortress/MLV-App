@@ -4665,6 +4665,26 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual((result["exitCode"], result["stopReason"], result["ran"], result["notRun"]), (2, "LEG_SPEC_NOT_COMMITTED", 1, 1), result)
         self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 1, "no lease is opened for batch 2")
 
+    def test_committed_spec_r4_a2_a_recheck_refusal_after_a_batch_writes_nothing_more_into_the_run_dir(self) -> None:
+        # adversary-67b88b8a.json A2: r3's summary on that refusal (A4 above) went through Write-RunSummary's write guards, which re-read every accepted input with no bound (a stalled
+        # spec share held LEASE_BATCH_RESULT and the exit 2 past the refusal's time), and appended NOT_RUN lines and the result line to batch.log after a check that ran for seconds
+        # (Stop-PlanRefused's own rule for the committed-spec refusals: an alias can be retargeted onto batch.log while it runs). The refusal now turns the write suppression on
+        # first, as the claim guard's no-room refusal does: the summary is on stdout only, BATCH_RESULT_NOT_LOGGED says so, and batch.log ends where batch 1 left it.
+        repo, specs = self.committed_spec_repo()
+        args, e = self.plan_cmd(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a), self.item(specs["cs-b"], "A", self.commit_a)]),
+                                "-CommittedSpecRepoRoot", str(repo), FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600")
+        rel = specs["cs-b"].relative_to(repo).as_posix()
+        inject = (f"& git -C '{psq(repo)}' rm -q --cached '{rel}' | Out-Null; & git -C '{psq(repo)}' -c commit.gpgsign=false -c user.name=t -c user.email=t@t commit -q -m 'cs-b out' | Out-Null")
+        r = self._r5_run(args, e, self._FINAL_RECEIPT, inject, batch=1)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=2 ", r.stderr)
+        result = batch_result(r.stdout)
+        self.assertEqual((result["exitCode"], result["stopReason"], result["ran"], result["notRun"]), (2, "LEG_SPEC_NOT_COMMITTED", 1, 1), result)
+        self.assertIn("BATCH_RESULT_NOT_LOGGED", r.stderr, "the summary after the re-check refusal went through the write guard into -RunDir")
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
+        self.assertNotIn("LEASE_BATCH_RESULT=", log, "the result line was appended to batch.log after the re-check refusal")
+        self.assertNotIn("NOT_RUN LEG_SPEC_NOT_COMMITTED", log, "a NOT_RUN line was appended to batch.log after the re-check refusal")
+
     def test_committed_spec_r2_fix1_a3_a8_a10_the_recheck_is_the_last_step_before_um_run_and_the_child_text_is_constant(self) -> None:
         # adversary-b2f435be.json A3: the post-claim check ran before the open's sidecar and read-back, an interval in which HEAD could still move. It is now the last statement before
         # um-run is called (after the dispatch's own Get-OpenDispatchRefusal). A10 / A4: the child's program is one constant text (no placeholder, no input on its command line).
@@ -9614,6 +9634,154 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                     self.assertLessEqual(d["budget"], d["guardRoom"] - 1.5 + 1e-6, f"the guard was cut from the room before the re-check, not from the room it started with: {d}")
                     self.assertEqual(d["refused"], "GRANTED-GUARD", d)
         self.assertGreater(guarded, 50, "the sweep must reach the rows where a guard runs after the re-check")
+
+    def _r4_inline_grant_loop(self, points: list) -> list:
+        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r4: the runner's own claim loop on a FAKE clock (as the r3 sweep above), the run's FIRST request granted inline. Each point is
+        # [ttl, renew, recheckSec, guardSec, recheckRefuses, guardMode, releaseAnswer, claimAgeSec]: the re-check takes recheckSec, bounded as the runner's child is (its 300 s cap, the
+        # -CapSec the caller passes, the room before -DeadlineUtc less 2 s, plus the 1.5 s cleanup); a 'time' guard answers clean in guardSec when that fits its budget, else waits
+        # the worker's wait (the budget plus 0.5 s, or 2 s under 2 s) and refuses; 'throw' and 'hit' guards throw or refuse at once. Every release answers releaseAnswer. A request
+        # after the third ends the run (the fake clock jumps to -DeadlineUtc), so a loop that keeps re-asking shows as requests > 1, never as a hang.
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$loop = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.WhileStatementAst] -and $x.Body.Extent.Text.Contains('Request-VenueClaim') }, $true) | Select-Object -Last 1\n"
+                  "$loopFake = $loop.Extent.Text.Replace('[DateTime]::UtcNow', '(Get-FakeNow)'); if ($loopFake -match '(?i)UtcNow') { throw 'a clock read in the loop the fake does not cover' }\n"
+                  "foreach ($n in 'Test-ClaimWaitRetryRoom', 'Get-ClaimWaitUnfinishedText') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and ($a.Left.Extent.Text -clike '$script:ClaimRetry*' -or $a.Left.Extent.Text -clike '$script:CommittedSpecCheck*' -or $a.Left.Extent.Text -ceq '$script:GuardReadMinSec')) { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  "$base = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)\n"
+                  "function Get-FakeNow { $script:fake }\n"
+                  "function Request-VenueClaim { $script:requests++; if ($script:requests -gt 3) { $script:fake = $deadline; return [pscustomobject]@{ granted = $false; broken = @(); claim = $null; state = 'held' } }\n"
+                  "    $script:grantAt = $script:fake; [pscustomobject]@{ granted = $true; broken = @(); claim = [pscustomobject]@{ nonce = 'i-n' }; state = 'TAKEN' } }\n"
+                  "function Invoke-ClaimRetryRequest { param($DeadlineUtc, $RequestArgs) throw 'no retry in this harness' }\n"
+                  "function Invoke-ClaimRetryRelease { param($d, $n) $script:releases++; $script:release }\n"
+                  "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir, $MaxAttempts) $script:releases++; $script:release }\n"
+                  "function Get-VenueClaimAgeSec { param($Claim) $script:claimAge }\n"
+                  "function New-GuardBudget { param($a, $b, $c, $d, $e, $f) $script:budget = [double]$a; [pscustomobject]@{} }\n"
+                  "function Invoke-InputGuard { if (-not $req.granted) { return $null }\n"
+                  "    $script:guards++; $script:guardBudget2 = $script:budget\n"
+                  "    if ($script:guardMode -ceq 'throw') { throw 'the guard went' }\n"
+                  "    if ($script:guardMode -ceq 'hit') { return [pscustomobject]@{ kind = 'content'; item = 1; code = 'LEG_SPEC_INVALID'; why = 'GUARD-HIT' } }\n"
+                  "    if ($script:guardSec -le $script:budget) { $script:fake = $script:fake.AddSeconds($script:guardSec); return $null }\n"
+                  "    $script:fake = $script:fake.AddSeconds($(if ($script:budget -lt 2) { 2.0 } else { $script:budget + 0.5 }))\n"
+                  "    [pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; why = 'GRANTED-GUARD' } }\n"
+                  "function Get-UncommittedLegRefusal { param($Legs, [double]$CapSec = [double]::PositiveInfinity) $script:rechecks++\n"
+                  "    $floor = [Math]::Floor([Math]::Min([Math]::Min([double]$script:CommittedSpecCheckCapSec, $CapSec), ($deadline - $script:fake).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))\n"
+                  "    if ($floor -lt 1) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'not started' } }\n"
+                  "    $script:fake = $script:fake.AddSeconds([Math]::Min($script:recheckSec, $floor + $script:CommittedSpecCheckCleanupMs / 1000.0))\n"
+                  "    if ($script:recheckSec -gt $floor) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'killed' } }\n"
+                  "    if ($script:recheckRefuses) { return [pscustomobject]@{ code = 'LEG_SPEC_NOT_COMMITTED'; legs = @([pscustomobject]@{ planItem = 1 }); detail = 'NOT-COMMITTED' } }\n"
+                  "    $null }\n"
+                  "function Stop-PlanRefused { param($Code, $Item, $Detail) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"PLAN $Code $Detail\"; throw 'REFUSED' }\n"
+                  "function Stop-Usage { param($m) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"USAGE $m\"; throw 'REFUSED' }\n"
+                  "function Stop-InputIsOutput { param($h) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"HIT $($h.code) $($h.why)\"; throw 'REFUSED' }\n"
+                  "function Set-Stop { param($c, $n) }\n"
+                  "function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) $script:fake = $script:fake.AddSeconds($Seconds + $Milliseconds / 1000.0) }\n"
+                  "function Invoke-StrandedTicketRetry { param($w) }\n"
+                  "function Test-AliasHit { param($h) $false }\n"
+                  "function LogBest { param($m) if ($m -clike 'CLAIM_LAPSED_IN_GUARD*') { $script:lapses++; if (-not $script:lapseLine) { $script:lapseLine = $m } } }\n"
+                  "$script:ClaimWaitUnfinishedMax = 3; $script:ClaimWaitGuardSec = 0; $legPlanMode = $true; $pending = @([pscustomobject]@{ spec = 's'; name = 'n'; planItem = 1 })\n"
+                  "$batchNo = 1; $Venue = 'bachelor'; $RunDir = 'r'; $Purpose = 'p'; $ClaimDir = 'c'; $ClaimPollSec = 1; $batches = @()\n"
+                  f"$points = ConvertFrom-Json '{json.dumps(points)}'\n"
+                  "$out = foreach ($p in $points) {\n"
+                  "    $ClaimTtlSec = [int]$p[0]; $ClaimRenewSec = [int]$p[1]; $script:recheckSec = [double]$p[2]; $script:guardSec = [double]$p[3]; $script:recheckRefuses = [bool]$p[4]; $script:guardMode = [string]$p[5]\n"
+                  "    $script:release = [string]$p[6]; $script:claimAge = $(if ($null -ne $p[7]) { [double]$p[7] } else { $null })\n"
+                  "    $script:fake = $base; $deadline = $base.AddSeconds(3600); $script:grantAt = $null\n"
+                  "    $script:requests = 0; $script:guards = 0; $script:rechecks = 0; $script:releases = 0; $script:lapses = 0; $script:lapseLine = ''; $script:refused = ''; $script:refusedLeft = $null; $script:budget = $null; $script:guardBudget2 = $null\n"
+                  "    $claim = $null; $lastHolder = ''; $unfinished = 0; $noAnswers = 0; $script:receiptGuardHit = $null; $script:claimWait = @{ denied = 0; startUtc = $null; endUtc = $null }; $thrown = ''\n"
+                  "    try { . ([scriptblock]::Create($loopFake)) } catch { if ($_.Exception.Message -cne 'REFUSED') { $thrown = $_.Exception.Message } }\n"
+                  "    [pscustomobject]@{ p = $p; requests = $script:requests; rechecks = $script:rechecks; guards = $script:guards; releases = $script:releases; lapses = $script:lapses; lapseLine = $script:lapseLine\n"
+                  "        refused = $script:refused; refusedLeft = $script:refusedLeft; budget = $script:guardBudget2; claim = $(if ($claim) { [string]$claim.nonce }); thrown = $thrown\n"
+                  "        keeperAge = $(if ($claim -and $script:grantAt) { ($script:fake - $script:grantAt).TotalSeconds }) }\n"
+                  "}\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 5 -InputObject @($out))); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(got), len(points), got[:3])
+        return got
+
+    def test_committed_spec_r4_a5_a_recheck_past_the_renewal_margin_never_loops_fake_clock_sweep(self) -> None:
+        # adversary-67b88b8a.json A5 (= 32aedc36 A2; TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the re-check on each claim granted ran with no bound but -DeadlineUtc, and the claim guard
+        # kept its whole budget (-ClaimTtlSec less -ClaimRenewSec and 1 s) after it. A re-check plus guard at or past the renewal margin let the claim go (CLAIM_LAPSED_IN_GUARD), asked
+        # again, re-checked again, and lapsed again until -DeadlineUtc. Now the re-check is bounded by the margin less the guard's minimum and the cleanup budget, and the guard by what
+        # the re-check left: every point either takes the claim on the FIRST request, younger than its margin when the keeper would start, or ends in one typed refusal with the claim
+        # released. Swept: re-check 0..45 s against guards of 0.2..20 s, under margins of 10, 30, 60 and 585 s.
+        settings = [(40, 30), (60, 30), (90, 30), (600, 15)]
+        rechecks = [0.0, 0.5, 1.0, 2.0, 5.0, 5.5, 6.0, 10.0, 15.0, 20.0, 24.0, 25.0, 25.5, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 35.0, 45.0]
+        guards = [0.2, 1.0, 3.0, 8.0, 20.0]
+        points = [[t, n, rc, g, 0, "time", "RELEASED", None] for t, n in settings for rc in rechecks for g in guards]
+        got = self._r4_inline_grant_loop(points)
+        taken = 0
+        for d in got:
+            ttl, renew, rc, g = d["p"][0], d["p"][1], d["p"][2], d["p"][3]
+            margin = ttl - renew
+            with self.subTest(ttl=ttl, renew=renew, recheck=rc, guard=g):
+                self.assertEqual(d["thrown"], "", d)
+                self.assertEqual((d["requests"], d["lapses"]), (1, 0), f"the claim lapsed and was asked for again: {d}")
+                self.assertEqual(d["rechecks"], 1, d)
+                if d["claim"]:
+                    taken += 1
+                    self.assertLess(d["keeperAge"], margin, f"the claim reached the keeper past its renewal margin: {d}")
+                    self.assertEqual(d["releases"], 0, d)
+                else:
+                    self.assertTrue(d["refused"], d)
+                    self.assertEqual(d["releases"], 1, f"a refused grant was not released once: {d}")
+                # progress (INV-1): a re-check that fits under the margin less 1 s, the guard's 2 s minimum and the 1.5 s cleanup, followed by a guard that fits what is left, takes the claim
+                cap_floor = int(margin - 1 - 2 - 1.5) if margin - 4.5 >= 1 else 0
+                if rc <= cap_floor and g <= margin - 1 - rc:
+                    self.assertEqual(d["claim"], "i-n", f"a re-check and guard that fit the margin did not take the claim: {d}")
+        self.assertGreater(taken, 150, "the sweep must reach the rows that take the claim")
+
+    def test_committed_spec_r4_a6_every_granted_claim_let_go_says_whether_it_was_released(self) -> None:
+        # adversary-67b88b8a.json A6 and its siblings (:2872 the guard threw, :2900 the guard refused, :2921 the claim lapsed): each let a granted claim go and DROPPED the release's
+        # answer, so a release a reader refused (BUSY: the claim still names this batch until its expiry) was reported as nothing at all, and the re-check's refusal still said "no
+        # claim or lease is taken". Each now says when the claim was NOT confirmed let go, and the answer; a release that answers RELEASED adds nothing (the control).
+        rows = [("recheck", [600, 15, 0.0, 0.2, 1, "time"], "PLAN LEG_SPEC_NOT_COMMITTED re-checked after the claim was taken, before its guard and any open: NOT-COMMITTED"),
+                ("threw", [600, 15, 0.0, 0.2, 0, "throw"], "PLAN LEG_PLAN_INVALID the plan could not be re-validated once the claim was held: the guard went"),
+                ("hit", [600, 15, 0.0, 0.2, 0, "hit"], "HIT LEG_SPEC_INVALID GUARD-HIT"),
+                ("lapsed", [600, 15, 0.0, 0.2, 0, "time"], "CLAIM_LAPSED_IN_GUARD batch=1 ")]
+        points = [p + [ans, (5000 if site == "lapsed" else None)] for site, p, _start in rows for ans in ("BUSY", "RELEASED")]
+        got = self._r4_inline_grant_loop(points)
+        for i, (site, _p, start) in enumerate(rows):
+            for j, ans in enumerate(("BUSY", "RELEASED")):
+                d = got[2 * i + j]
+                with self.subTest(site=site, release=ans):
+                    text = d["lapseLine"] if site == "lapsed" else d["refused"]
+                    self.assertTrue(text.startswith(start), d)
+                    self.assertGreaterEqual(d["releases"], 1, d)
+                    if ans == "BUSY":
+                        self.assertIn("NOT confirmed let go", text, f"a release answered BUSY and the line did not say so: {d}")
+                        self.assertIn("BUSY", text, d)
+                    else:
+                        self.assertNotIn("NOT confirmed", text, d)
+
+    def test_committed_spec_r4_a3_gits_colon_no_repository_form_fails_closed(self) -> None:
+        # adversary-67b88b8a.json A3: a linked worktree whose .git names a gitdir that does not exist makes git say "fatal: not a git repository: <path>", which r3's prefix match read as
+        # "no repository" (NO_CHECK), so an uncommitted spec was accepted with the consent file absent. Only git's discovery message, "fatal: not a git repository (or any ...", is
+        # positive evidence of no checkout; the colon form is GATE_UNKNOWN and fails closed. A git.cmd ahead of git on PATH answers --show-toplevel with the colon form (this host's
+        # git prints "gitfile does not point to a valid repository" for the real input) and hands every other call to the real git.
+        repo, _specs, leg = self.committed_spec_leg_checkout()
+        (repo / "tools" / "profiling" / "dual-venue" / "venue-clip-consent.json").unlink()
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        shim = Path(tempfile.mkdtemp(prefix="git-colon-", dir=self.case))
+        (shim / "git.cmd").write_text(
+            "@echo off\r\n"
+            "echo %* | findstr /C:\"--show-toplevel\" >nul\r\n"
+            "if not errorlevel 1 (\r\n"
+            "  echo fatal: not a git repository: C:/mlvtmp/__nonexistent_worktree_admin__ 1>&2\r\n"
+            "  exit /b 128\r\n"
+            ")\r\n"
+            f"\"{real_git}\" %*\r\n"
+            "exit /b %ERRORLEVEL%\r\n", encoding="ascii")
+        loose = self.uncommitted_spec("cs-loose")
+        args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]))
+        args[args.index("-LegScript") + 1] = str(leg)
+        e = dict(e); e["PATH"] = str(shim) + os.pathsep + e.get("PATH", os.environ.get("PATH", ""))
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN ", r.stderr)
+        self.assertIn("fatal: not a git repository: C:/mlvtmp/__nonexistent_worktree_admin__", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
 
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
