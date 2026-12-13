@@ -14,6 +14,7 @@
 #include <QStandardPaths>
 #include <QSurfaceFormat>
 
+#include <atomic>
 #include <cstring>
 
 #ifndef GL_COMPUTE_SHADER
@@ -138,9 +139,11 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
 
     GLint numFormats = 0;
     m_gl->glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &numFormats);
-    m_supportsProgramBinary =
-        (numFormats > 0) && context->hasExtension(QByteArrayLiteral("GL_ARB_get_program_binary"));
+    m_supportsProgramBinary = kProgramBinaryCacheEnabled
+        && (numFormats > 0) && context->hasExtension(QByteArrayLiteral("GL_ARB_get_program_binary"));
 
+    static std::atomic<quint64> s_generation{ 0 };
+    m_generation = ++s_generation;
     m_ready = true;
     if (reason) reason->clear();
     return true;
@@ -152,6 +155,7 @@ void GpuGlComputeContext::reset()
     m_gl = nullptr;
     m_rendererDescription.clear();
     m_driverVersion.clear();
+    m_generation = 0;
     m_glMajorVersion = 0;
     m_glMinorVersion = 0;
     m_supportsProgramBinary = false;
@@ -247,7 +251,10 @@ bool GpuGlComputeContext::tryLoadProgramBinary(GLuint program,
                           static_cast<GLsizei>(binaryData.size()));
     GLint linkStatus = GL_FALSE;
     m_gl->glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
-    return linkStatus == GL_TRUE;
+    // r1c A29: a rejected binary (e.g. GL_INVALID_ENUM for an unsupported format) must not leave
+    // an error pending for a later, unrelated check to consume.
+    const bool clean = drainGlErrors();
+    return clean && linkStatus == GL_TRUE;
 }
 
 void GpuGlComputeContext::saveProgramBinary(GLuint program,

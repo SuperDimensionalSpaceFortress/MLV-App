@@ -62,7 +62,17 @@ public:
                     QString *reason = nullptr);
     void reset();
 
+    /* r1c A21/A30: a cache record is self-labelled, so a record written into the cache directory
+     * with the right label and another program's binary would link in its place. Until a loaded
+     * program can be verified against its source, the binary cache is neither read nor written. */
+    static constexpr bool kProgramBinaryCacheEnabled = false;
+
     bool isReady() const { return m_ready && m_gl != nullptr; }
+    /* r1c A27: a fresh token per successful initialize(), so resources made before a native
+     * context was re-created (same QOpenGLContext object) are never taken for the new one. */
+    quint64 generation() const { return m_generation; }
+    /* GL calls run in the current context; true only when that is this wrapper's context. */
+    bool isCurrent() const { return m_context != nullptr && QOpenGLContext::currentContext() == m_context; }
     QOpenGLContext *glContext() const { return m_context; }
     QOpenGLExtraFunctions *gl() const { return m_gl; }
     bool supportsProgramBinary() const { return m_supportsProgramBinary; }
@@ -122,6 +132,7 @@ private:
     QOpenGLExtraFunctions *m_gl = nullptr;
     QString m_rendererDescription;
     QString m_driverVersion;
+    quint64 m_generation = 0;
     int m_glMajorVersion = 0;
     int m_glMinorVersion = 0;
     bool m_supportsProgramBinary = false;

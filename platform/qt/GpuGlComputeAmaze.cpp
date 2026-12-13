@@ -29,6 +29,12 @@
 #ifndef GL_TEXTURE_INTERNAL_FORMAT
 #define GL_TEXTURE_INTERNAL_FORMAT 0x1003
 #endif
+#ifndef GL_TEXTURE_MIN_FILTER
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#endif
+#ifndef GL_TEXTURE_MAX_LEVEL
+#define GL_TEXTURE_MAX_LEVEL 0x813D
+#endif
 
 namespace
 {
@@ -1629,7 +1635,7 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
         if (reason) *reason = m_lastError;
         return false;
     }
-    if (!resourcesUsableIn(m_ownerContext, ctx.glContext()))
+    if (!resourcesUsableIn(m_ownerGeneration, ctx.generation(), ctx.isCurrent()))
     {
         // r1b A19: the cached names belong to another context; never use them here.
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE programs belong to another GL context");
@@ -1640,7 +1646,7 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
         if (reason) reason->clear();
         return true;
     }
-    m_ownerContext = ctx.glContext();
+    m_ownerGeneration = ctx.generation();
 
     const auto &specs = shaderSpecs();
     for (int i = 0; i < kKernelCount; ++i)
@@ -1673,7 +1679,7 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
 
 void GpuGlComputeAmaze::cleanup(GpuGlComputeContext &ctx)
 {
-    if (resourcesUsableIn(m_ownerContext, ctx.glContext()))
+    if (resourcesUsableIn(m_ownerGeneration, ctx.generation(), ctx.isCurrent()))
     {
         for (int i = 0; i < kKernelCount; ++i)
         {
@@ -1694,7 +1700,7 @@ void GpuGlComputeAmaze::cleanup(GpuGlComputeContext &ctx)
         m_wsUint = GpuGlComputeContext::Ssbo();
         m_inputSsbo = GpuGlComputeContext::Ssbo();
     }
-    m_ownerContext = nullptr;
+    m_ownerGeneration = 0;
     m_programsReady = false;
     m_shaderFailed = false;
     m_lastError.clear();
@@ -1716,6 +1722,7 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
 {
     QOpenGLExtraFunctions *gl = ctx.gl();
     if (!gl) return false;
+    ctx.drainGlErrors(); // r1c A29: an earlier, unrelated error is not this check's failure
     GLint previous = 0;
     gl->glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
     auto level0Matches = [&](GLuint texture, int internalFormat)
@@ -1723,11 +1730,16 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
         GLint tw = 0;
         GLint th = 0;
         GLint tf = 0;
+        GLint minFilter = 0;
+        GLint maxLevel = -1;
         gl->glBindTexture(GL_TEXTURE_2D, texture);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &tf);
-        return textureExtentMatches(tw, th, tf, width, height, internalFormat);
+        gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minFilter);
+        gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &maxLevel);
+        return textureExtentMatches(tw, th, tf, width, height, internalFormat)
+            && level0OnlyTextureComplete(minFilter, maxLevel);
     };
     const bool outOk = level0Matches(outRgba16GlTexture, GL_RGBA16);
     const bool inOk = inR16GlTexture == 0 || level0Matches(inR16GlTexture, GL_R16);
@@ -1891,6 +1903,9 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
             setUniformDoubleBits(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbB", wbB);
             ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
             ctx.memoryBarrierImage();
+            // r1c A28: the store reads this tile's planes from the workspace SSBOs; the next
+            // tile's clear must not overwrite them first.
+            ctx.memoryBarrierSsbo();
         }
     }
 

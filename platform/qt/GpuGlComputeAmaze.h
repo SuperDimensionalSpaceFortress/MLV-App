@@ -105,11 +105,24 @@ public:
         return textureWidth == width && textureHeight == height && textureInternalFormat == internalFormat;
     }
 
-    /* r1b A19: programs and SSBOs belong to the context they were created in; a different
-     * context neither uses nor deletes them. */
-    static constexpr bool resourcesUsableIn(const void *ownerContext, const void *currentContext)
+    /* r1b A19 / r1c A27: programs and SSBOs belong to the wrapper initialisation (generation) they
+     * were created under, and GL calls run in the current context. They are used or deleted only
+     * when the wrapper's context is the current one and its generation is the owner's (0 = no
+     * resources yet); a re-created native context gets a new generation. */
+    static constexpr bool resourcesUsableIn(quint64 ownerGeneration,
+                                            quint64 currentGeneration,
+                                            bool wrapperContextIsCurrent)
     {
-        return ownerContext == nullptr || ownerContext == currentContext;
+        return wrapperContextIsCurrent && currentGeneration != 0
+            && (ownerGeneration == 0 || ownerGeneration == currentGeneration);
+    }
+
+    /* r1c A26: image loads and stores on an incomplete texture are ignored or read zero. With only
+     * level 0 defined the texture is complete only under a non-mipmap minification filter or a
+     * max level of 0 (fails closed on anything else, e.g. a full mip chain). */
+    static constexpr bool level0OnlyTextureComplete(int minFilter, int maxLevel)
+    {
+        return minFilter == 0x2600 /* GL_NEAREST */ || minFilter == 0x2601 /* GL_LINEAR */ || maxLevel == 0;
     }
 
     /* Compile all AMaZE compute shaders against ctx. Fails closed (returns false
@@ -219,7 +232,7 @@ private:
     bool m_programsReady = false;
     bool m_shaderFailed = false;
     QString m_lastError;
-    const void *m_ownerContext = nullptr; // r1b A19: the context the programs and SSBOs live in
+    quint64 m_ownerGeneration = 0; // r1b A19 / r1c A27: the wrapper generation the resources live in
 
     GpuGlComputeContext::Ssbo m_wsFloat0;
     GpuGlComputeContext::Ssbo m_wsFloat1;
