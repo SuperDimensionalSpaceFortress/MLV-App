@@ -835,11 +835,13 @@ def helper_leaves_on_the_wedge(source: str) -> bool:
                 and first_line + body.count("\n", 0, m.start()) not in guard_dead):
             continue
         between = body[slice_at: m.start()]
-        while True:
+        for _ in range(GROUP_PASSES):   # r4: one nesting level per pass, so a deeper nest than any real helper is not read
             flat = re.sub(r"\{[^{}]*\}", "", between)
             if flat == between:
                 break
             between = flat
+        else:
+            continue
         if not re.search(r"\b(continue|break|goto|return)\b", between):
             return True
     return False
@@ -2911,6 +2913,14 @@ class WedgeCensusPass3Tests(unittest.TestCase):
         rows = census(mutated)
         self.assertLess(time.monotonic() - started, 30)
         self.assertTrue([r for r in rows if r[2] == "UNRESOLVED"], rows[-3:])
+        # the same class in the review aid's brace strip (helper_leaves_on_the_wedge): a deep brace nest between the slice
+        # and the wedge exit is not read, so the helper does not count as leaving on the wedge, and it answers in bounded time
+        exit_line = "        if(llrpGpuPlaybackReconWedged()) return 0;\n"
+        self.assertEqual(1, self.source.count(exit_line))
+        deep = self.source.replace(exit_line, "        " + "{" * 20000 + "}" * 20000 + "\n" + exit_line, 1)
+        started = time.monotonic()
+        self.assertFalse(helper_leaves_on_the_wedge(deep))
+        self.assertLess(time.monotonic() - started, 30)
 
     def test_property_any_edit_inside_a_pinned_segment_reads_red(self) -> None:
         # the gate's claim as a property: a deterministic sample of single-character insertions and deletions at
