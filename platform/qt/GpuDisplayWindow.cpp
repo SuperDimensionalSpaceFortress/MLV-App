@@ -91,14 +91,16 @@ class WindowFramebufferScope final
 {
 public:
     explicit WindowFramebufferScope(QOpenGLContext *context)
-        : owner(context), gl(context->functions()),
-          separateTargets(context->format().majorVersion() >= 3
-              || context->hasExtension("GL_ARB_framebuffer_object")
-              || context->hasExtension("GL_EXT_framebuffer_blit")
-              || context->hasExtension("GL_ANGLE_framebuffer_blit")
-              || context->hasExtension("GL_NV_framebuffer_blit"))
+        : owner(context)
     {
         if (QOpenGLContext::currentContext() != owner) return;
+        gl = owner->functions();
+        separateTargets = owner->format().majorVersion() >= 3
+            || owner->hasExtension("GL_ARB_framebuffer_object")
+            || owner->hasExtension("GL_EXT_framebuffer_blit")
+            || owner->hasExtension("GL_ANGLE_framebuffer_blit")
+            || owner->hasExtension("GL_NV_framebuffer_blit")
+            || owner->hasExtension("GL_APPLE_framebuffer_multisample");
         gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw);
         if (separateTargets) gl->glGetIntegerv(readBinding, &read);
         saved = true;
@@ -106,7 +108,7 @@ public:
 
     void bindWindow(const QOpenGLWindow &window)
     {
-        gl->glBindFramebuffer(GL_FRAMEBUFFER, window.defaultFramebufferObject());
+        owner->functions()->glBindFramebuffer(GL_FRAMEBUFFER, window.defaultFramebufferObject());
     }
 
     ~WindowFramebufferScope()
@@ -125,8 +127,8 @@ public:
 
 private:
     QOpenGLContext *owner;
-    QOpenGLFunctions *gl;
-    bool separateTargets;
+    QOpenGLFunctions *gl = nullptr;
+    bool separateTargets = false;
     bool saved = false;
     GLint draw = 0;
     GLint read = 0;
@@ -2917,8 +2919,8 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
     WindowFramebufferScope framebuffer(glContext);
     const GpuCurrentContextRestorer restore;
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext || glContext->surface() != win;
-    if ( needsCurrent ) win->makeCurrent();
-    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext || glContext->surface() != win )
+    if ( !glContext->isValid() || (needsCurrent && !glContext->makeCurrent(win))
+         || QOpenGLContext::currentContext() != glContext || glContext->surface() != win )
     {
         if ( reason ) *reason = QStringLiteral("GPU window readback failed to acquire its OpenGL context");
         return false;
@@ -3028,8 +3030,8 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
             WindowFramebufferScope framebuffer(glContext);
             const GpuCurrentContextRestorer restore;
             const bool needsCurrent = QOpenGLContext::currentContext() != glContext || glContext->surface() != win;
-            if ( needsCurrent ) win->makeCurrent();
-            if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext || glContext->surface() != win )
+            if ( !glContext->isValid() || (needsCurrent && !glContext->makeCurrent(win))
+                 || QOpenGLContext::currentContext() != glContext || glContext->surface() != win )
             {
                 if ( presentedSerial ) *presentedSerial = 0;
                 return false;

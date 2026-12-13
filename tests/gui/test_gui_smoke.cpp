@@ -5988,8 +5988,18 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     gl->glClear(GL_COLOR_BUFFER_BIT);
     QOpenGLFramebufferObject readScratch(16, 16);
     QVERIFY(readScratch.isValid());
-    gl->glBindFramebuffer(GL_DRAW_FRAMEBUFFER, scratch.handle());
-    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, readScratch.handle());
+    const bool separateTargets = win->context()->format().majorVersion() >= 3;
+    const auto restoreScratchTargets = [&]() {
+        QVERIFY(scratch.bind());
+        if (separateTargets) gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, readScratch.handle());
+    };
+    const auto checkReadTarget = [&]() {
+        if (!separateTargets) return;
+        GLint boundReadFramebuffer = 0;
+        gl->glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &boundReadFramebuffer);
+        QCOMPARE(static_cast<GLuint>(boundReadFramebuffer), readScratch.handle());
+    };
+    restoreScratchTargets();
     gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
     quint64 forced = 0;
     QVERIFY(GpuDisplayWindow::paintPendingNowIfActive(&forced));
@@ -5998,15 +6008,13 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     GLint boundFramebuffer = 0;
     gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFramebuffer);
     QCOMPARE(static_cast<GLuint>(boundFramebuffer), scratch.handle());
-    GLint boundReadFramebuffer = 0;
-    gl->glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &boundReadFramebuffer);
-    QCOMPARE(static_cast<GLuint>(boundReadFramebuffer), readScratch.handle());
+    checkReadTarget();
     unsigned char pixel[4] = {};
-    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, scratch.handle());
+    QVERIFY(scratch.bind());
     gl->glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
     QCOMPARE(pixel[0], static_cast<unsigned char>(255));
     QCOMPARE(pixel[1], static_cast<unsigned char>(0));
-    gl->glBindFramebuffer(GL_READ_FRAMEBUFFER, readScratch.handle());
+    restoreScratchTargets();
     QCOMPARE(GpuDisplayWindow::lookLabelDrawnTextIfActive(), QStringLiteral("Look"));
     QImage grabbedAfter;
     QString reasonAfter;
@@ -6017,8 +6025,7 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     QCOMPARE(win->context()->surface(), static_cast<QSurface *>(&foreignSurface));
     gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFramebuffer);
     QCOMPARE(static_cast<GLuint>(boundFramebuffer), scratch.handle());
-    gl->glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &boundReadFramebuffer);
-    QCOMPARE(static_cast<GLuint>(boundReadFramebuffer), readScratch.handle());
+    checkReadTarget();
     scratch.release();
     win->doneCurrent();
     win->makeCurrent();

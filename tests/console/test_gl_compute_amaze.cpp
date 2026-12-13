@@ -1142,6 +1142,12 @@ TEST(GlComputeAmazeR4, AcquisitionAndPendingPaintFailClosed)
     const auto vp = readRepoText("platform/qt/GpuDisplayViewport.cpp");
     ASSERT_FALSE(win.contains("makeCurrent(), true"));
     ASSERT_FALSE(vp.contains("makeCurrent(), true"));
+    const auto framebuffer = win.section("explicit WindowFramebufferScope(", 1, 1)
+        .section("void bindWindow(", 0, 0);
+    const int ownerCheck = framebuffer.indexOf("QOpenGLContext::currentContext() != owner");
+    ASSERT_TRUE(ownerCheck >= 0);
+    ASSERT_TRUE(framebuffer.indexOf("owner->functions()") > ownerCheck);
+    ASSERT_TRUE(framebuffer.indexOf("owner->hasExtension(") > ownerCheck);
     ASSERT_TRUE(win.section("bool GpuDisplayWindow::paintPendingNowIfActive(", 1, 1)
                    .section("void GpuDisplayWindow::exposeEvent(", 0, 0).contains("m_composedPaint.pendingFor("));
 }
