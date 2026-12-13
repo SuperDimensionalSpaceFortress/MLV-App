@@ -4111,10 +4111,10 @@ void GpuDisplayWindow::paintGL()
     }
     if ( !m_texture || !activeProgram || width() <= 0 || height() <= 0 || reconRefused )
     {
-        if (g_swapTelemetrySessionActive && presentingReconTexture) g_openGlPresentFailed = true;
         m_texturePresentationActive = false;
         m_presentedSerialValid = false;
         m_composedPaint.noteCleared();   // r30: a composed paint that drew no frame
+        if (g_swapTelemetrySessionActive && presentingReconTexture) g_openGlPresentFailed = true;
         m_lookLabelDrawnText.clear();
         if ( m_captureReadbackRequested )
         {
@@ -4186,8 +4186,10 @@ void GpuDisplayWindow::paintGL()
     {
         gpuPreviewProcessingReleaseDisplayTextures(m_lutSet, reconLutsReady);
     }
-    if (presentingReconTexture && playback_backend::openGlComputeRequested()
-        && (glGetError() != GL_NO_ERROR || llrpGpuCudaSuppressed()))
+    // QImage fallback draws under GL can also carry the pending audio serial.
+    // A failed draw must never promote that serial or earn swap credit.
+    if (playback_backend::openGlComputeRequested()
+        && (glGetError() != GL_NO_ERROR || (presentingReconTexture && llrpGpuCudaSuppressed())))
     {
         activeProgram->release();
         m_captureReadbackSucceeded = false;

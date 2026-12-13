@@ -287,6 +287,12 @@ TEST(GlComputeRecon, QtPaintCreditsComputeOnlyAfterTheNativeSwap)
     ASSERT_TRUE(win.contains("m_qtComputePaintPending = (playback_backend::openGlComputeRequested() || m_textureFromOpenGlRecon)"));
     ASSERT_TRUE(win.contains("if (g_swapTelemetrySessionActive && presentingReconTexture) g_openGlPresentFailed = true;"));
     ASSERT_TRUE(win.contains("g_openGlPresentFailed = false;"));
+    const auto draw = win.section("void GpuDisplayWindow::paintGL()", 1, 1);
+    const int error = draw.indexOf("if (playback_backend::openGlComputeRequested()\n        && (glGetError() != GL_NO_ERROR");
+    ASSERT_TRUE(error > draw.indexOf("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);"));
+    const int drop = draw.indexOf("scheduleFailClosedToCpuView();", error);
+    const int stop = draw.indexOf("return;", drop);
+    ASSERT_TRUE(drop > error && stop > drop && stop < draw.indexOf("m_texturePresentationActive = true;"));
     const int ready = credit.indexOf("if (!manualPaintReadyForSwap()) return false;");
     ASSERT_TRUE(ready >= 0);
     ASSERT_TRUE(credit.indexOf("++g_openGlReconSwaps") > ready);

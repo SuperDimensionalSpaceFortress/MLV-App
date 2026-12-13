@@ -196,7 +196,16 @@ foreach ($failed in 1, 'missing', $null, -1) {
     $computeSummary | Add-Member -Force -NotePropertyName opengl_present_failed -NotePropertyValue $failed
     Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'opengl_present_failed') 'A failed draw or missing failure signal is not healthy coalescing.'
 }
+$computeSummary.opengl_present_failed = @(0)
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'opengl_present_failed') 'A singleton array is not a scalar counter.'
 $computeSummary.opengl_present_failed = 0
+$proof = Convert-GuiSmokeProofRecord 'playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=0 gpu_texture_no_readback_frames=3 opengl_recon_no_readback_frames=3 opengl_recon_new_frame_swaps=2 opengl_present_failed=1 (C:/build (dev)/ opengl_present_failed=0 archive/MainWindow.cpp:38818)'
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $proof -PlaybackSummary $primary) -match 'opengl_present_failed') 'A Qt source location cannot overwrite a failure.'
+$proof = Convert-GuiSmokeProofRecord 'playback_smoke.summary session=7 label="FPS (live)" present_nothing_drops=1 (C:/build/ present_nothing_drops=0 src/file.cpp:1)'
+Assert-True ($proof.present_nothing_drops -eq 1) 'Preserve quoted parentheses before a real count.'
+$ambientGl.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
+Set-GuiSmokeEffectivePreviewProcessing -Environment $ambientGl -PreviewProcessing 'cpu' -CliArguments @("--gpu-preview-processing=`ngpu")
+Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $ambientGl) 'Match the trimmed multiline option as Qt does.'
 Assert-True ($null -eq (Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary)) 'Allow coalescing with zero refused frames.'
 Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'session') `
     'A missing primary summary cannot establish delivery.'

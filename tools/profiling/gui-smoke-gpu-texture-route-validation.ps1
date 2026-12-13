@@ -15,6 +15,11 @@ function Get-GuiSmokeGpuTextureRouteObjectPropertyValue {
     )
     if ($null -eq $Object) { return $null }
     $property = $Object.PSObject.Properties[$Name]
+    # Both PowerShell pipeline enumeration and [string] casts can turn a
+    # singleton collection into an apparently valid numeric field.
+    if ($property -and $property.Value -is [System.Collections.IEnumerable] -and $property.Value -isnot [string]) {
+        return 'invalid_collection'
+    }
     if ($property) { return $property.Value }
     $null
 }
@@ -125,7 +130,7 @@ function Set-GuiSmokeEffectivePreviewProcessing {
     for ($i = 0; $i -lt $CliArguments.Count; $i++) {
         $arg = $CliArguments[$i]
         if ($arg -ceq '--') { break }
-        if ($arg -cmatch '^--gpu-preview-processing=(.*)$') {
+        if ($arg -cmatch '(?s)^--gpu-preview-processing=(.*)\z') {
             $PreviewProcessing = $Matches[1].Trim()
         } elseif ($arg -ceq '--gpu-preview-processing' -and $i + 1 -lt $CliArguments.Count) {
             $PreviewProcessing = $CliArguments[++$i].Trim()
@@ -139,6 +144,20 @@ function Set-GuiSmokeEffectivePreviewProcessing {
     if ($PreviewProcessing -eq 'cpu') {
         $Environment['MLVAPP_EXPERIMENTAL_GPU_PROCESSING'] = '0'
     }
+}
+
+function Convert-GuiSmokeProofRecord {
+    param([string]$Line)
+    # CrashForensics appends " (<source path>:<line>)". Even when the
+    # path contains spaces and key=value text, only the message is evidence.
+    # Skip quoted fields so parentheses inside a status label are preserved.
+    foreach ($token in [regex]::Matches($Line, '"[^"]*"| \(')) {
+        if ($token.Value -ceq ' (') {
+            $Line = $Line.Substring(0, $token.Index)
+            break
+        }
+    }
+    Convert-PlaybackLogLineToObject $Line
 }
 
 function Select-GuiSmokeSessionRecords {
