@@ -68,6 +68,8 @@ quint64 g_swapTelemetrySessionId = 0;
 bool g_swapTelemetrySessionActive = false;
 double g_swapTelemetrySessionBeginQpcMs = 0.0;
 quint64 g_openGlReconSwaps = 0;
+// Session latch. A refused draw and its recovery can report the same fault.
+bool g_openGlPresentFailed = false;
 quint64 g_lastOpenGlReconSwapSerial = 0;
 
 // GL reads rows bottom-up; QImage rows are top-down. QImage::flipped() is Qt 6.9+; on an older
@@ -379,6 +381,7 @@ void GpuDisplayWindow::resetSwapTelemetry(quint64 sessionId)
     g_swapTelemetrySessionActive = true;
     g_swapTelemetrySessionBeginQpcMs = mlv_stage_timing_now() * 1000.0;
     g_openGlReconSwaps = 0;
+    g_openGlPresentFailed = false;
     g_lastOpenGlReconSwapSerial = 0;
 
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
@@ -436,6 +439,11 @@ GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()
     snapshot.summary = GpuWindowSwapTelemetryPolicy::summarize(
         win->m_swapTelemetryCounters, g_swapTelemetrySessionBeginQpcMs, gateQpcMs, &win->m_presentFateSlot );
     return snapshot;
+}
+
+bool GpuDisplayWindow::openGlPresentFailed(quint64 sessionId)
+{
+    return g_swapTelemetrySessionActive && sessionId == g_swapTelemetrySessionId && g_openGlPresentFailed;
 }
 
 quint64 GpuDisplayWindow::confirmedOpenGlReconSwaps(quint64 sessionId)
@@ -807,6 +815,7 @@ QString GpuDisplayWindow::failClosedReason() const
 
 void GpuDisplayWindow::scheduleFailClosedToCpuView()
 {
+    if (g_swapTelemetrySessionActive) g_openGlPresentFailed = true;
     if ( m_restoreScheduled || m_restoredToCpuView ) return;
     m_restoreScheduled = true;
     // Lock-free clear: scheduleFailClosedToCpuView() can run inside paintGL() -> ensureProgram(),
@@ -1558,9 +1567,9 @@ void GpuDisplayWindow::noteQtPaintSwap()
 void GpuDisplayWindow::recordQtFrameSwap()
 {
     const bool sampling = g_swapTelemetrySessionActive;
-    const double swapReturnStageTime = sampling ? mlv_stage_timing_now() : 0.0;
+    const double swapReturnStageTime = (sampling || m_qtComputePaintPending) ? mlv_stage_timing_now() : 0.0;
     if (swapTelemetryEnabled()) noteQtPaintSwap();
-    finishQtComputeSwap();
+    finishQtComputeSwap(swapReturnStageTime);
     if (sampling) noteRealSwap(swapReturnStageTime);
 }
 
@@ -2068,7 +2077,7 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
         m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();
         const double swapCallMs = elapsedMs() - swapCallStartMs;
         const qint64 tailSwapReturnNs = m_tailClock.nsecsElapsed();
-        const bool credited = creditManualSwap();
+        const bool credited = creditManualSwap(m_lastPresentTailTiming.swap_return_stage_time);
         if ( swapTelemetryEnabled() )
         {
             noteSwapCall(swapCallMs);
@@ -2785,7 +2794,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11: the A/V hand-off
         const double swapCallMs = elapsedMs() - swapCallStartMs;
         const qint64 tailSwapReturnNs = m_tailClock.nsecsElapsed();
-        const bool credited = creditManualSwap();
+        const bool credited = creditManualSwap(m_lastPresentTailTiming.swap_return_stage_time);
         if ( swapTelemetryEnabled() )
         {
             noteSwapCall(swapCallMs);
@@ -3131,11 +3140,12 @@ bool GpuDisplayWindow::manualPaintReadyForSwap()
         && !((m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader)
              && playback_backend::openGlComputeRequested() && llrpGpuCudaSuppressed()))
         return true;
+    if (g_swapTelemetrySessionActive) g_openGlPresentFailed = true;
     clearPresented();
     return false;
 }
 
-bool GpuDisplayWindow::creditManualSwap()
+bool GpuDisplayWindow::creditManualSwap(double swapReturnStageTime)
 {
     // A fault during the driver call cannot undo the swap. Do not export
     // the serial, give paint credit or let a capture reuse the frame.
@@ -3147,17 +3157,17 @@ bool GpuDisplayWindow::creditManualSwap()
         g_lastOpenGlReconSwapSerial = m_presentedSerial;
         ++g_openGlReconSwaps;
     }
-    if (m_presentedSerialValid) playback_paint_credit::notePainted(m_presentedSerial);
+    if (m_presentedSerialValid) playback_paint_credit::notePainted(m_presentedSerial, swapReturnStageTime);
     m_composedPaint.notePaint(m_presentedSerialValid ? m_presentedSerial : 0);
     if (swapTelemetryEnabled() && playback_paint_credit::paintIsComposed()) notePaintFate(true);
     return true;
 }
 
-void GpuDisplayWindow::finishQtComputeSwap()
+void GpuDisplayWindow::finishQtComputeSwap(double swapReturnStageTime)
 {
     if (!m_qtComputePaintPending) return;
     m_qtComputePaintPending = false;
-    if (!creditManualSwap())
+    if (!creditManualSwap(swapReturnStageTime))
         scheduleFailClosedToCpuView();
 }
 
@@ -3267,7 +3277,7 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
         return false;
     }
     swapOutsidePaintEventAndRecord(win, glContext);
-    if (!win->creditManualSwap())
+    if (!win->creditManualSwap(win->m_lastPresentTailTiming.swap_return_stage_time))
     {
         if ( madeCurrent ) win->doneCurrent();
         if ( reason ) *reason = QStringLiteral("GPU window capture invalidated during swap");
@@ -3356,7 +3366,7 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
             const double swapStart = mlv_stage_timing_now();
             swapOutsidePaintEventAndRecord(win, glContext);
             const double swapEnd = win->m_lastPresentTailTiming.swap_return_stage_time;
-            const bool credited = win->creditManualSwap();
+            const bool credited = win->creditManualSwap(win->m_lastPresentTailTiming.swap_return_stage_time);
             if ( madeCurrent ) win->doneCurrent();
             if (!credited)
             {
@@ -4101,6 +4111,7 @@ void GpuDisplayWindow::paintGL()
     }
     if ( !m_texture || !activeProgram || width() <= 0 || height() <= 0 || reconRefused )
     {
+        if (g_swapTelemetrySessionActive && presentingReconTexture) g_openGlPresentFailed = true;
         m_texturePresentationActive = false;
         m_presentedSerialValid = false;
         m_composedPaint.noteCleared();   // r30: a composed paint that drew no frame
@@ -4202,8 +4213,8 @@ void GpuDisplayWindow::paintGL()
     // route that produced this content did not supply a presentationSerial.
     m_presentedSerial = m_pendingPresentationSerial;
     m_presentedSerialValid = m_pendingPresentationSerialValid;
-    m_qtComputePaintPending = ((presentingReconTexture && m_textureFromOpenGlRecon)
-        || (m_textureUsesPreviewProcessingShader && playback_backend::openGlComputeRequested()))
+    // Audio may be waiting on any GL-window serial, including a QImage fallback.
+    m_qtComputePaintPending = (playback_backend::openGlComputeRequested() || m_textureFromOpenGlRecon)
         && playback_paint_credit::paintIsComposed();
     // HFR-NATIVE-60FPS-FULLRES-1 r29 (adversary A1 on cf403dba): this paint drew that serial; the conform tracker credits it now
     if (!m_qtComputePaintPending)

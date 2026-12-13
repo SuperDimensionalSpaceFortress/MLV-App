@@ -934,8 +934,20 @@ TEST(PlaybackSourceAdvanceTracker, R29A1SupersededWrapsCarryAndUnverifiedSubmiss
 
 // The surfaces report through one sink; without one, a paint report is a no-op.
 namespace {
-struct R29SinkProbe { uint64_t last = 0; int calls = 0; };
-void r29Sink(void *context, uint64_t serial) { auto *p = static_cast<R29SinkProbe *>(context); p->last = serial; ++p->calls; }
+struct R29SinkProbe { double swapTime = 0.0; uint64_t last = 0; int calls = 0; };
+void r29Sink(void *context, uint64_t serial, double stamp) { auto *p = static_cast<R29SinkProbe *>(context); p->swapTime = stamp; p->last = serial; ++p->calls; }
+}
+TEST(PlaybackSourceAdvanceTracker, NativeStampSurvivesUntilTheSinkAndDoesNotLeakIntoPaint)
+{
+    R29SinkProbe probe;
+    playback_paint_credit::setSink(&r29Sink, &probe);
+    playback_paint_credit::notePainted(41, 1.125);
+    const double swapTime = probe.swapTime;
+    playback_paint_credit::notePainted(42);
+    playback_paint_credit::setSink(nullptr, nullptr);
+    ASSERT_EQ(1.125, swapTime);
+    ASSERT_EQ(0.0, probe.swapTime);
+    ASSERT_EQ(2, probe.calls);
 }
 TEST(PlaybackSourceAdvanceTracker, R29A1PaintCreditSinkRoutesEverySurfaceReport)
 {

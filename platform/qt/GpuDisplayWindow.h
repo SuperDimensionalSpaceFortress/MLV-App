@@ -291,6 +291,7 @@ public:
     static void resetSwapTelemetry(quint64 sessionId);
     static GpuWindowSwapTelemetrySnapshot swapTelemetrySnapshot(void);
     static quint64 confirmedOpenGlReconSwaps(quint64 sessionId);
+    static bool openGlPresentFailed(quint64 sessionId);
 
     /* PLAYER-FULLSCREEN-CONTROL-BAR-1: the fullscreen control bar paintGL() draws over the bottom of the frame
      * (drawControlBar). shown/feed as MainWindow's idle clock and feed decide; a feed is ignored while hidden. A show
@@ -397,8 +398,8 @@ private:
     /* The ONE manual swap site (real swap path 2 of 3): swaps a frame painted outside Qt's paint-event cycle
      * (grabPresentedFramebufferIfActive, paintPendingNowIfActive) and records it. Context already current. */
     bool manualPaintReadyForSwap();
-    bool creditManualSwap();
-    void finishQtComputeSwap();
+    bool creditManualSwap(double swapReturnStageTime);
+    void finishQtComputeSwap(double swapReturnStageTime);
     static void swapOutsidePaintEventAndRecord(GpuDisplayWindow *win, QOpenGLContext *glContext);
     /* Fate telemetry (CUDA-PLAYBACK-PRESENT-CADENCE-1; GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1):
      * the ACCEPT hook, called by setPresentedImage() at its top and by

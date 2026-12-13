@@ -114,6 +114,14 @@ function Set-GuiSmokeEffectivePreviewProcessing {
     param($Environment, [string]$PreviewProcessing, [string[]]$CliArguments = @())
 
     # QCommandLineParser uses the last occurrence, including pass-through options.
+    # Value-taking GUI options consume the next token even if it looks
+    # like another option. Keep in sync with runGuiSmokePlayback in main.cpp.
+    $valueOptions = @('-r', '--r', '--receipt', '--drop-frame-mode', '--settle-ms',
+        '--settle-cpu-percent', '--settle-cpu-stable-ms', '--settle-cpu-max-ms',
+        '--screenshot-output', '--window-screenshot-output', '--contact-sheet-dir',
+        '--contact-sheet-frames', '--contact-sheet-seek-dir', '--contact-sheet-seek-frames',
+        '--visual-capture-dir', '--scope', '--playback-debayer', '--playback-processing',
+        '--gpu-bilinear-debayer', '--gpu-amaze-debayer', '--display-prefer', '--stage-log')
     for ($i = 0; $i -lt $CliArguments.Count; $i++) {
         $arg = $CliArguments[$i]
         if ($arg -ceq '--') { break }
@@ -121,6 +129,8 @@ function Set-GuiSmokeEffectivePreviewProcessing {
             $PreviewProcessing = $Matches[1].Trim()
         } elseif ($arg -ceq '--gpu-preview-processing' -and $i + 1 -lt $CliArguments.Count) {
             $PreviewProcessing = $CliArguments[++$i].Trim()
+        } elseif ($arg -cin $valueOptions) {
+            ++$i
         }
     }
 
@@ -134,7 +144,7 @@ function Set-GuiSmokeEffectivePreviewProcessing {
 function Select-GuiSmokeSessionRecords {
     param($Lines, [string]$Record, [string]$Session)
     if ($Session -cnotmatch '^[0-9]+$') { return }
-    $pattern = '(?:^|\s)playback_smoke\.' + [regex]::Escape($Record) + '\s+session=' + $Session + '(?:\s|$)'
+    $pattern = '^\s*(?:\[[0-9T:Z.+-]+\]\s+\[INFO\]\s+\[0x[0-9a-fA-F]+\]\s+)?playback_smoke\.' + [regex]::Escape($Record) + '\s+session=' + $Session + '(?:\s|$)'
     $Lines | Where-Object { $_ -cmatch $pattern }
 }
 
@@ -184,17 +194,6 @@ function Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure {
         return "gpu_texture_route_readback_regression: requested route has no gpu_texture_no_readback frames."
     }
     if ($glRequested) {
-        if ($PSBoundParameters.ContainsKey('PlaybackSummary')) {
-            $session = [string](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $PlaybackSummary 'session')
-            if ($session -cnotmatch '^[0-9]+$' -or $session -cne [string](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary 'session')) {
-                return 'gpu_texture_route_readback_regression: OpenGL proof must match the playback session.'
-            }
-            $drops = Get-GuiSmokeExactCounter -Min 0 -Value (
-                Get-GuiSmokeGpuTextureRouteObjectPropertyValue $PlaybackSummary 'present_nothing_drops')
-            if (-not $drops.ok -or -not $drops.present -or $drops.value -ne 0) {
-                return 'gpu_texture_route_readback_regression: OpenGL proof requires zero present_nothing_drops.'
-            }
-        }
         foreach ($name in $fallbackCounters) {
             if ($null -eq (Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary $name)) {
                 return "gpu_texture_route_readback_regression: OpenGL proof is missing $name."
@@ -209,6 +208,20 @@ function Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure {
             Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary 'opengl_recon_new_frame_swaps')
         if (-not $swaps.ok -or -not $swaps.present -or $swaps.value -lt 2 -or $swaps.value -gt $opengl.value) {
             return "gpu_texture_route_readback_regression: OpenGL proof needs at least two confirmed new frame swaps within its submission count."
+        }
+        $session = [string](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $PlaybackSummary 'session')
+        if ($session -cnotmatch '^[0-9]+$' -or $session -cne [string](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary 'session')) {
+            return 'gpu_texture_route_readback_regression: OpenGL proof must match the playback session.'
+        }
+        $drops = Get-GuiSmokeExactCounter -Min 0 -Value (
+            Get-GuiSmokeGpuTextureRouteObjectPropertyValue $PlaybackSummary 'present_nothing_drops')
+        if (-not $drops.ok -or -not $drops.present -or $drops.value -ne 0) {
+            return 'gpu_texture_route_readback_regression: OpenGL proof requires zero present_nothing_drops.'
+        }
+        $failed = Get-GuiSmokeExactCounter -Min 0 -Value (
+            Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary 'opengl_present_failed')
+        if (-not $failed.ok -or -not $failed.present -or $failed.value -ne 0) {
+            return 'gpu_texture_route_readback_regression: OpenGL proof requires opengl_present_failed=0.'
         }
     }
     return $null

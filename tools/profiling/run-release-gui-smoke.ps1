@@ -2266,7 +2266,7 @@ $playbackStartLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.start*" } |
     Select-Object -Last 1
 $summaryLine = $recentLines |
-    Where-Object { $_ -cmatch '(?:^|\s)playback_smoke\.summary(?:\s|$)' } |
+    Where-Object { $_ -cmatch '^\s*(?:\[[0-9T:Z.+-]+\]\s+\[INFO\]\s+\[0x[0-9a-fA-F]+\]\s+)?playback_smoke\.summary(?:\s|$)' } |
     Select-Object -Last 1
 $cpuSummaryLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.cpu_summary *" } |

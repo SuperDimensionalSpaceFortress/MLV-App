@@ -1430,7 +1430,7 @@ TEST(GpuPresentTailTiming, TailMarkersTakeNoGlCallAndNoAllocation)
                                         QStringLiteral("GpuDisplayWindow::~GpuDisplayWindow()"));
     const int sampleAt = qtSwap.indexOf(QStringLiteral("mlv_stage_timing_now()"));
     const int pairAt = qtSwap.indexOf(QStringLiteral("noteQtPaintSwap()"));
-    const int creditAt = qtSwap.indexOf(QStringLiteral("finishQtComputeSwap()"));
+    const int creditAt = qtSwap.indexOf(QStringLiteral("finishQtComputeSwap(swapReturnStageTime)"));
     const int recorderAt = qtSwap.indexOf(QStringLiteral("noteRealSwap(swapReturnStageTime)"));
     ASSERT_TRUE(sampleAt >= 0 && pairAt > sampleAt && creditAt > pairAt && recorderAt > creditAt);
     // r3-r5: the path-1 paint stamp, its frameSwapped slot and the dispatcher idle lambdas.

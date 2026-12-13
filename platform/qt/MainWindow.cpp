@@ -25777,20 +25777,20 @@ void MainWindow::noteAvSyncResyncRefused( int displayFrame, double nowMs )
 
 // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (adversary A5 on 2a06342c): a surface painted \a serial; the deferred check of the frame
 // handed over under it runs once that paint is on screen.
-void MainWindow::noteAvSyncPainted( uint64_t serial )
+void MainWindow::noteAvSyncPainted( uint64_t serial, double swapStageTime )
 {
     if( QThread::currentThread() != thread() ) return;
-    if (serial != 0 && serial == m_deferredGlAudioSerial)
+    if (swapStageTime > 0.0 && serial != 0 && serial == m_deferredGlAudioSerial)
     {
         m_deferredGlAudioSerial = 0;
         if (serial == m_lastDisplayedPlaybackSerial && m_deferredGlAudioFrame == m_lastDisplayedPlaybackFrame)
         {
-            m_lastPlaybackPresentEndStageTime = mlv_stage_timing_now();
+            m_lastPlaybackPresentEndStageTime = swapStageTime;
             syncAudioAtPresentation(m_deferredGlAudioFrame, false);
         }
     }
     double paintReportMs = 0.0;
-    if( !m_avSyncShown.atPaint( serial, mlv_stage_timing_now() * 1000.0, &paintReportMs ) ) return;
+    if( !m_avSyncShown.atPaint( serial, (swapStageTime > 0.0 ? swapStageTime : mlv_stage_timing_now()) * 1000.0, &paintReportMs ) ) return;
     const int frame = m_avSyncDeferredFrame;
     m_avSyncDeferredFrame = -1;
     if( frame < 0 ) return;
@@ -35076,12 +35076,12 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 
 // HFR-NATIVE-60FPS-FULLRES-1 r29 (adversary A1 on cf403dba, A2 on 4201a437): a display surface painted the frame it was handed under
 // \a serial. The surfaces paint on the GUI thread; a report from any other thread is dropped, which only ever withholds a credit.
-void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial )
+void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial, double swapStageTime )
 {
     if( !context ) return;
     MainWindow *window = static_cast<MainWindow *>( context );
     window->notePlaybackSmokePainted( serial );
-    window->noteAvSyncPainted( serial );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): a deferred drift check runs at its paint
+    window->noteAvSyncPainted( serial, swapStageTime );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): a deferred drift check runs at its paint
 }
 
 void MainWindow::notePlaybackSmokePainted( uint64_t serial )
@@ -38820,7 +38820,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                "playback_smoke.gpu_summary session=%1 cpu_frames=%2 "
                "gpu_preview_frames=%3 gpu_recon_readback_frames=%4 "
                "gpu_texture_readback_frames=%5 gpu_texture_no_readback_frames=%6 "
-               "opengl_recon_no_readback_frames=%7 opengl_recon_new_frame_swaps=%8" )
+               "opengl_recon_no_readback_frames=%7 opengl_recon_new_frame_swaps=%8 opengl_present_failed=%9" )
                .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
                .arg( m_playbackSmokeGpuStatusCpuFrames )
                .arg( m_playbackSmokeGpuStatusPreviewFrames )
@@ -38828,7 +38828,8 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( m_playbackSmokeGpuStatusTextureReadbackFrames )
                .arg( m_playbackSmokeGpuStatusTextureNoReadbackFrames )
                .arg( m_playbackSmokeOpenGlReconNoReadbackFrames )
-               .arg( GpuDisplayWindow::confirmedOpenGlReconSwaps( m_playbackSmokeSessionId ) );
+               .arg( GpuDisplayWindow::confirmedOpenGlReconSwaps( m_playbackSmokeSessionId ) )
+               .arg( GpuDisplayWindow::openGlPresentFailed( m_playbackSmokeSessionId ) ? 1 : 0 );
 
     // PLAYBACK-DECODE-RENDER-OVERLAP-1: the engagement counter. overlap_fraction_of_render is the share of
     // render-busy time some decode/recon ran under (0 = one frame in flight, stages in series).

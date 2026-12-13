@@ -540,7 +540,7 @@ TEST(PlaybackConformWiring, PlayStartLoopWrapSeekAndCutInPathsAllRouteThroughThe
     ASSERT_EQ(1, countOccurrences(finishToConsumer, QStringLiteral("runAvSyncPresentCheck(")));
     const QString avSyncCheck = functionBody(source,
         QStringLiteral("void MainWindow::runAvSyncPresentCheck("),
-        QStringLiteral("void MainWindow::noteAvSyncPainted( uint64_t serial )"));
+        QStringLiteral("void MainWindow::noteAvSyncPainted( uint64_t serial, double swapStageTime )"));
     ASSERT_EQ(1, countOccurrences(avSyncCheck, QStringLiteral("requestPlaybackAudioSync();")));
     const QString dropFrameToggle = functionBody(source,
         QStringLiteral("connect( ui->actionDropFrameMode,"),
@@ -989,12 +989,12 @@ TEST(PlaybackConformWiring, R29IterationTwoOffscreenGrabPaintsNeverCredit)
         "    }")));
     const int swapAt = grabBody.indexOf(QStringLiteral("    swapOutsidePaintEventAndRecord(win, glContext);"));
     ASSERT_TRUE(swapAt > 0);
-    ASSERT_TRUE(grabBody.indexOf(QStringLiteral("    if (!win->creditManualSwap())"), swapAt) > swapAt);
-    const int credit = windowSrc.indexOf(QStringLiteral("bool GpuDisplayWindow::creditManualSwap()"));
+    ASSERT_TRUE(grabBody.indexOf(QStringLiteral("    if (!win->creditManualSwap(win->m_lastPresentTailTiming.swap_return_stage_time))"), swapAt) > swapAt);
+    const int credit = windowSrc.indexOf(QStringLiteral("bool GpuDisplayWindow::creditManualSwap(double swapReturnStageTime)"));
     ASSERT_TRUE(credit > 0);
     const auto helper = windowSrc.mid(credit).section(QStringLiteral("\n}\n"), 0, 0);
     const int check = helper.indexOf(QStringLiteral("if (!manualPaintReadyForSwap()) return false;"));
-    ASSERT_TRUE(check > 0 && helper.indexOf(QStringLiteral("playback_paint_credit::notePainted(m_presentedSerial)")) > check);
+    ASSERT_TRUE(check > 0 && helper.indexOf(QStringLiteral("playback_paint_credit::notePainted(m_presentedSerial, swapReturnStageTime)")) > check);
     ASSERT_EQ(1, countOccurrences(grabBody, QStringLiteral("win->paintGL();")));
 }
 
@@ -1039,11 +1039,11 @@ TEST(PlaybackConformWiring, R30TheConformGateReadsAComposedPaintNeverARawPainted
     const QString grabBody = windowSrc.mid(grab, windowSrc.indexOf(QStringLiteral("\n}\n"), grab) - grab);
     const int failAt = grabBody.indexOf(QStringLiteral("    if ( !win->m_captureReadbackSucceeded )"));
     const int swapAt = grabBody.indexOf(QStringLiteral("    swapOutsidePaintEventAndRecord(win, glContext);"));
-    const int composeAt = grabBody.indexOf(QStringLiteral("    if (!win->creditManualSwap())"));
+    const int composeAt = grabBody.indexOf(QStringLiteral("    if (!win->creditManualSwap(win->m_lastPresentTailTiming.swap_return_stage_time))"));
     ASSERT_TRUE(failAt > 0 && swapAt > failAt && composeAt > swapAt);
-    ASSERT_EQ(1, countOccurrences(grabBody, QStringLiteral("creditManualSwap()")));
+    ASSERT_EQ(1, countOccurrences(grabBody, QStringLiteral("creditManualSwap(")));
     ASSERT_EQ(0, countOccurrences(grabBody, QStringLiteral("m_composedPaint.")));
-    const int manual = windowSrc.indexOf(QStringLiteral("bool GpuDisplayWindow::creditManualSwap()"));
+    const int manual = windowSrc.indexOf(QStringLiteral("bool GpuDisplayWindow::creditManualSwap(double swapReturnStageTime)"));
     ASSERT_TRUE(manual > 0);
     ASSERT_TRUE(windowSrc.mid(manual).section(QStringLiteral("\n}\n"), 0, 0)
         .contains(QStringLiteral("m_composedPaint.notePaint(m_presentedSerialValid ? m_presentedSerial : 0);")));

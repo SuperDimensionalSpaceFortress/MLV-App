@@ -168,7 +168,16 @@ foreach ($cli in @(@('--gpu-preview-processing=cpu','--windowed'), @('--gpu-prev
     Set-GuiSmokeEffectivePreviewProcessing -Environment $ambientGl -PreviewProcessing 'gpu' -CliArguments $cli
     Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $ambientGl)) 'Honor the final CPU option.'
 }
-$lines = @('playback_smoke.gpu_summary session=7 marker=right',
+foreach ($cli in @(@('--display-prefer','--gpu-preview-processing=cpu'),
+                   @('--display-prefer','--gpu-preview-processing','cpu'),
+                   @('--screenshot-output','--gpu-preview-processing=cpu'))) {
+    $ambientGl.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
+    Set-GuiSmokeEffectivePreviewProcessing -Environment $ambientGl -PreviewProcessing 'gpu' -CliArguments $cli
+    Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $ambientGl) 'A value is not a CPU option.'
+}
+$lines = @('[2026-12-13T19:58:04.268Z] [INFO] [0x4dcc] playback_smoke.gpu_summary session=7 marker=right',
+           'trace text="prefix playback_smoke.gpu_summary session=7 marker=wrong"',
+           'other text="prefix playback_smoke.gl_probe session=7 marker=wrong"',
            'playback_smoke.gpu_summary session=70 marker=wrong',
            'playback_smoke.gl_probe session=8 marker=wrong')
 $selected = @(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gpu_summary' -Session '7')
@@ -183,9 +192,14 @@ foreach ($drops in 1, -1, 'missing', $null) {
     Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'present_nothing_drops') 'Refused frames cannot count as coalesced.'
 }
 $primary.present_nothing_drops = 0
+foreach ($failed in 1, 'missing', $null, -1) {
+    $computeSummary | Add-Member -Force -NotePropertyName opengl_present_failed -NotePropertyValue $failed
+    Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'opengl_present_failed') 'A failed draw or missing failure signal is not healthy coalescing.'
+}
+$computeSummary.opengl_present_failed = 0
 Assert-True ($null -eq (Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary)) 'Allow coalescing with zero refused frames.'
-Assert-True ($null -eq (Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary)) `
-    'Qt can coalesce accepted frames while presenting several unique OpenGL frames.'
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'session') `
+    'A missing primary summary cannot establish delivery.'
 $managedWithCudaFlags = New-LaunchEnv @{
     MLVAPP_GPU_PLAYBACK_RECON_BACKEND='opengl'
     MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED='1'

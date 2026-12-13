@@ -254,7 +254,7 @@ TEST(GlComputeRecon, ManualSwapsDeferCreditUntilAfterSuppressionChecks)
     ASSERT_EQ(4, int(src.count("OffscreenPaintScope offscreen;")));
     ASSERT_EQ(2, int(src.count("if ( !manualPaintReadyForSwap() )")));
     ASSERT_EQ(2, int(src.count("if ( !win->manualPaintReadyForSwap() )")));
-    ASSERT_EQ(2, int(src.count("const bool credited = creditManualSwap();")));
+    ASSERT_EQ(2, int(src.count("const bool credited = creditManualSwap(m_lastPresentTailTiming.swap_return_stage_time);")));
     ASSERT_TRUE(src.contains("if ( playback_paint_credit::paintIsComposed() )"));
 }
 
@@ -274,15 +274,19 @@ TEST(GlComputeRecon, QtPaintCreditsComputeOnlyAfterTheNativeSwap)
     const auto callback = win.section("void GpuDisplayWindow::recordQtFrameSwap()", 1, 1)
         .section("GpuDisplayWindow::~GpuDisplayWindow()", 0, 0);
     const int timestamp = callback.indexOf("mlv_stage_timing_now()");
-    const int creditAt = callback.indexOf("finishQtComputeSwap()");
+    const int creditAt = callback.indexOf("finishQtComputeSwap(swapReturnStageTime)");
     ASSERT_TRUE(timestamp >= 0);
     ASSERT_TRUE(creditAt > timestamp);
     ASSERT_TRUE(callback.indexOf("noteRealSwap(swapReturnStageTime)") > creditAt);
     ASSERT_TRUE(win.contains("if (!m_qtComputePaintPending)"));
-    const auto credit = win.section("bool GpuDisplayWindow::creditManualSwap()", 1, 1)
-        .section("void GpuDisplayWindow::finishQtComputeSwap()", 0, 0);
+    const auto credit = win.section("bool GpuDisplayWindow::creditManualSwap(double swapReturnStageTime)", 1, 1)
+        .section("void GpuDisplayWindow::finishQtComputeSwap(double swapReturnStageTime)", 0, 0);
     ASSERT_TRUE(credit.contains("m_textureFromGpuRecon && m_textureFromOpenGlRecon"));
     ASSERT_TRUE(credit.contains("GpuWindowSwapTelemetryPolicy::isNewFrameSwap("));
+    ASSERT_TRUE(credit.contains("notePainted(m_presentedSerial, swapReturnStageTime)"));
+    ASSERT_TRUE(win.contains("m_qtComputePaintPending = (playback_backend::openGlComputeRequested() || m_textureFromOpenGlRecon)"));
+    ASSERT_TRUE(win.contains("if (g_swapTelemetrySessionActive && presentingReconTexture) g_openGlPresentFailed = true;"));
+    ASSERT_TRUE(win.contains("g_openGlPresentFailed = false;"));
     const int ready = credit.indexOf("if (!manualPaintReadyForSwap()) return false;");
     ASSERT_TRUE(ready >= 0);
     ASSERT_TRUE(credit.indexOf("++g_openGlReconSwaps") > ready);
@@ -295,6 +299,8 @@ TEST(GlComputeRecon, AudioFenceRequiresTheSwappedSerial)
     ASSERT_TRUE(main.contains("GpuDisplayWindow::paintPendingForSerialIfActive(m_lastDisplayedPlaybackSerial)"));
     ASSERT_TRUE(main.contains("m_deferredGlAudioSerial = m_lastDisplayedPlaybackSerial"));
     const auto fence = main.section("void MainWindow::noteAvSyncPainted(", 1, 1).section("double paintReportMs", 0, 0);
+    ASSERT_TRUE(fence.contains("swapStageTime > 0.0"));
+    ASSERT_TRUE(fence.contains("m_lastPlaybackPresentEndStageTime = swapStageTime;"));
     ASSERT_TRUE(fence.contains("serial == m_deferredGlAudioSerial"));
     ASSERT_TRUE(fence.contains("serial == m_lastDisplayedPlaybackSerial"));
     ASSERT_TRUE(fence.contains("m_deferredGlAudioFrame == m_lastDisplayedPlaybackFrame"));
