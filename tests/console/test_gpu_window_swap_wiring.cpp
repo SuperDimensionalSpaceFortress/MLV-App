@@ -813,7 +813,7 @@ TEST(GpuWindowSwapWiring, ReconAmazeSubmitPaintsSynchronouslyBehindTheExposedVal
     // opt-out, and never during a non-exposed/mid-transition window (#171's own invariant --
     // Qt reports a window as not exposed during a fullscreen enter/exit).
     const int guardAt = body.indexOf(
-        QStringLiteral("if ( paintPerSubmitEnabled() && isExposed() && isValid() )"));
+        QStringLiteral("if ( paintPerSubmitEnabled() && isExposed() && isValid() && glContext->surface() == this )"));
     ASSERT_TRUE(guardAt >= 0);
     const int paintAt = body.indexOf(QStringLiteral("paintGL();"), guardAt);
     const int swapAt = body.indexOf(QStringLiteral("glContext->swapBuffers(this);"), guardAt);

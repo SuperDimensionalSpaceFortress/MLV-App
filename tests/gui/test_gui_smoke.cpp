@@ -773,6 +773,7 @@ private slots:
     void gpuViewportRearmsRetainedPixelsAfterContextLoss();
     void gpuWindowTeardownWithNoOwnerPreservesForeignBuffers();
     void gpuTeardownReleasesSharedBuffers();
+    void gpuComputeRefusalPreservesTheLiveResourceGeneration();
     void gpuTeardownDisarmsLostGpuSerial();
     void gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown_data();
     void gpuViewportTeardownWithNoOwnerPreservesForeignBuffers();
@@ -5270,11 +5271,25 @@ void GuiSmokeTest::gpuPreviewProcessingLutTextureSetFailsClosedOnMissingUploadAn
     gpuPreviewProcessingUpdateLutTextureSet(set, validConfig);
     QVERIFY(gpuPreviewProcessingLutTextureSetReady(set, validConfig));
 
+    // Lose the native gamma storage while keeping the Qt wrapper and key so
+    // the next refresh enters the incremental transfer path.
+    const GLuint oldGamma = set.gamma->textureId();
+    context.functions()->glDeleteTextures(1, &oldGamma);
+    QVERIFY(!context.functions()->glIsTexture(oldGamma));
+    GpuPreviewProcessingConfig newGamma = validConfig;
+    ++newGamma.signature;
+    ++newGamma.lutGroupDigests[GpuPreviewLutGroupGamma];
+    gpuPreviewProcessingUpdateLutTextureSet(set, newGamma);
+    QVERIFY(!gpuPreviewProcessingLutTextureSetReady(set, newGamma));
+    QVERIFY(!set.gamma);
+    gpuPreviewProcessingUpdateLutTextureSet(set, newGamma);
+    QVERIFY(gpuPreviewProcessingLutTextureSetReady(set, newGamma));
+
     // Missing upload: undersized LUT bytes (as if the source LUT was never populated)
     // must be refused rather than silently keeping the previous upload's readiness.
     GpuPreviewProcessingConfig missingUploadConfig = validConfig;
     missingUploadConfig.gammaLut.clear();
-    missingUploadConfig.signature = validConfig.signature + 1;
+    missingUploadConfig.signature = newGamma.signature + 1;
     gpuPreviewProcessingUpdateLutTextureSet(set, missingUploadConfig);
     QVERIFY(!gpuPreviewProcessingLutTextureSetReady(set, missingUploadConfig));
 
@@ -5767,6 +5782,38 @@ void GuiSmokeTest::gpuTeardownDisarmsLostGpuSerial()
     viewport.cleanupGLResources();
     QCOMPARE(viewport.m_presentationOptions.presentationSerial, quint64(0));
     QVERIFY(!viewport.m_pendingTextureFromGpuRecon);
+}
+
+void GuiSmokeTest::gpuComputeRefusalPreservesTheLiveResourceGeneration()
+{
+    MLV_SKIP_OR_FAIL_IF_OFFSCREEN("Compute ownership needs desktop GL");
+    QSurfaceFormat format;
+    format.setVersion(4, 3);
+    format.setProfile(QSurfaceFormat::CompatibilityProfile);
+    format.setOption(QSurfaceFormat::DeprecatedFunctions);
+    QOpenGLContext native;
+    native.setFormat(format);
+    if (!native.create()) QSKIP("Desktop GL 4.3 compatibility context is unavailable");
+    QOffscreenSurface surface;
+    surface.setFormat(native.format());
+    surface.create();
+    if (!surface.isValid() || !native.makeCurrent(&surface))
+        QSKIP("Desktop GL compute context could not be bound");
+
+    GpuGlComputeContext compute;
+    QString reason;
+    if (!compute.initialize(&native, QStringLiteral("ownership test"), false, &reason))
+        QSKIP(qPrintable(reason));
+    const quint64 generation = compute.generation();
+    GpuGlComputeContext::Ssbo buffer;
+    const uint32_t value = 42;
+    QVERIFY(buffer.upload(compute, sizeof(value), &value));
+    const GLuint name = buffer.id;
+    QVERIFY(!compute.initialize(&native, QStringLiteral("ownership test"), true, &reason));
+    QVERIFY(compute.initialize(&native, QStringLiteral("ownership test"), false, &reason));
+    QCOMPARE(compute.generation(), generation);
+    buffer.destroy(compute);
+    QVERIFY(!native.functions()->glIsBuffer(name));
 }
 
 void GuiSmokeTest::gpuTeardownReleasesSharedBuffers()

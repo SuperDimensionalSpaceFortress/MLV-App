@@ -1111,6 +1111,9 @@ TEST(LookAssistAnalysisPumpWiring, DisplayMeterProgressCallbackDispatchesViaQueu
     const int progressAt = meterBlock.indexOf( QStringLiteral( "updateLookAssistProgress(" ) );
     ASSERT_TRUE( invokeAt > 0 );
     ASSERT_TRUE( progressAt > invokeAt );
+    const int queuedInactiveCheck = meterBlock.indexOf(
+        QStringLiteral( "if( !meterActive->load( std::memory_order_acquire ) ) return;" ), invokeAt );
+    ASSERT_TRUE( queuedInactiveCheck > invokeAt && queuedInactiveCheck < progressAt );
     ASSERT_TRUE( meterBlock.contains( QStringLiteral( "Qt::QueuedConnection" ) ) );
     ASSERT_TRUE( meterBlock.contains( QStringLiteral( "meterActive" ) ) );
     ASSERT_TRUE( meterBlock.contains( QStringLiteral( "m_lookAssistPump" ) ) );

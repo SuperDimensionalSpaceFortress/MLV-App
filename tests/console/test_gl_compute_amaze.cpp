@@ -572,6 +572,9 @@ TEST(GlComputeAmazeR1, A8CacheRecordRefusesAnotherProgramsBinary)
         s << quint32(0x4D4C5643u) << quint32(1u) << quint32(0x1234u) << clearBinary;
     }
     ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(v1, clearId, &format, &binary));
+    const QString malformedIdentity(1, QChar(0xD800));
+    ASSERT_TRUE(GpuGlComputeContext::encodeProgramBinaryCacheRecord(malformedIdentity, 1u, clearBinary).isEmpty());
+    ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(record, malformedIdentity, &format, &binary));
 }
 
 TEST(GlComputeAmazeR1, G7DriverVersionChangesTheCacheHash)

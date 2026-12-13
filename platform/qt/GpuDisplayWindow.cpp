@@ -1878,7 +1878,7 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     m_pendingPresentationSerialValid = options.presentationSerial != 0;
 
     bool paintedSynchronously = false;
-    if ( paintPerSubmitEnabled() && isExposed() && isValid() )
+    if ( paintPerSubmitEnabled() && isExposed() && isValid() && glContext->surface() == this )
     {
         const double postPaintStartMs = elapsedMs();
         paintGL();
@@ -2493,7 +2493,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     // still current from the render above (see madeCurrent), so paintGL() and the manual
     // swap below run against it directly, with no further makeCurrent().
     bool paintedSynchronously = false;
-    if ( paintPerSubmitEnabled() && isExposed() && isValid() )
+    if ( paintPerSubmitEnabled() && isExposed() && isValid() && glContext->surface() == this )
     {
         const double postPaintStartMs = elapsedMs();   // PLAYBACK-PRESENT-TAIL-TIMING-1
         paintGL();
@@ -3883,6 +3883,8 @@ void GpuDisplayWindow::drawControlBar(int fbw, int fbh)
         m_controlBarTexture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8, m_controlBarImage.constBits());
         if (!unpack.succeeded() || !m_controlBarTexture->isStorageAllocated())
         {
+            delete m_controlBarTexture;
+            m_controlBarTexture = nullptr;
             m_controlBar.dropRaster();
             return;
         }

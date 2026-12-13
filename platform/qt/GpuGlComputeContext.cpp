@@ -104,7 +104,6 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
     // Reinitialization of the same live native context must not orphan its
     // objects. The destruction signal resets the token even on QObject reuse.
     const quint64 liveGeneration = context == m_context && isReady() ? m_generation : 0;
-    reset();
 
     const QSurfaceFormat fmt = context->format();
     const int major = fmt.majorVersion();
@@ -132,6 +131,7 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
         return false;
     }
 
+    reset();
     m_context = context;
     m_gl = extra;
     m_rendererDescription = rendererDescription;
@@ -218,10 +218,12 @@ QByteArray GpuGlComputeContext::encodeProgramBinaryCacheRecord(const QString &id
                                                                quint32 binaryFormat,
                                                                const QByteArray &binary)
 {
+    const QByteArray utf8Identity = identity.toUtf8();
+    if (QString::fromUtf8(utf8Identity) != identity) return {};
     QByteArray record;
     QDataStream stream(&record, QIODevice::WriteOnly);
     stream.setVersion(QDataStream::Qt_5_6); // r2 A31/A33: exists from the documented Qt 5.6 minimum
-    stream << kProgramBinaryCacheMagic << kProgramBinaryCacheVersion << identity.toUtf8() << binaryFormat << binary;
+    stream << kProgramBinaryCacheMagic << kProgramBinaryCacheVersion << utf8Identity << binaryFormat << binary;
     return record;
 }
 
@@ -231,6 +233,8 @@ bool GpuGlComputeContext::decodeProgramBinaryCacheRecord(const QByteArray &recor
                                                          QByteArray *binary)
 {
     if (expectedIdentity.isEmpty()) return false;
+    const QByteArray utf8Identity = expectedIdentity.toUtf8();
+    if (QString::fromUtf8(utf8Identity) != expectedIdentity) return false;
     QDataStream stream(record);
     stream.setVersion(QDataStream::Qt_5_6); // r2 A31/A33: same format as the encoder
     quint32 magic = 0;
@@ -246,7 +250,7 @@ bool GpuGlComputeContext::decodeProgramBinaryCacheRecord(const QByteArray &recor
     }
     stream >> identity >> format >> data;
     if (stream.status() != QDataStream::Ok || !stream.atEnd() || data.isEmpty()
-        || identity != expectedIdentity.toUtf8())
+        || identity != utf8Identity)
     {
         return false;
     }
