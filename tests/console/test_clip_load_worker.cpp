@@ -2270,3 +2270,169 @@ TEST(ClipLoadWorker, R8_A9_AnObjectThatIsNotAdoptedIsFreedOffTheWaiterAndCounted
         ASSERT_EQ( 1, frees.load() );
     }
 }
+
+namespace
+{
+// r11 (adversary b4b0f82c A2/A4): after arm(), the worker's first clock read (its check right before the exchange) returns
+// `early` and moves the clock to `late`; its second read (the stamp right after the exchange) waits on `gate` when
+// blockStamp is set (the worker descheduled between its exchange and its stamp), then returns `late`. Reads on any other
+// thread return the clock as it is. Held by shared_ptr: the worker can still be inside a read when the row's loop moves on.
+struct StampClock
+{
+    std::atomic<qint64> now{ 0 };
+    std::atomic<qint64> late{ 0 };
+    std::atomic<int> workerReads{ -1 };   // -1: not armed
+    std::atomic<bool> blockStamp{ false };
+    std::atomic<bool> stampTaken{ false };
+    std::mutex m;
+    std::thread::id worker;
+    Latch gate;
+    void arm( qint64 earlyValue, qint64 lateValue )
+    {
+        {
+            std::lock_guard<std::mutex> lock( m );
+            worker = std::this_thread::get_id();
+        }
+        now.store( earlyValue, std::memory_order_release );
+        late.store( lateValue, std::memory_order_release );
+        workerReads.store( 0, std::memory_order_release );
+    }
+};
+
+clipload::MonoClock stampClockFn( const std::shared_ptr<StampClock> &clock )
+{
+    return [clock]() -> qint64
+    {
+        if( clock->workerReads.load( std::memory_order_acquire ) < 0 ) return clock->now.load( std::memory_order_acquire );
+        {
+            std::lock_guard<std::mutex> lock( clock->m );
+            if( clock->worker != std::this_thread::get_id() ) return clock->now.load( std::memory_order_acquire );
+        }
+        const int k = clock->workerReads.fetch_add( 1, std::memory_order_acq_rel );
+        if( k == 0 )
+        {
+            const qint64 v = clock->now.load( std::memory_order_acquire );
+            clock->now.store( clock->late.load( std::memory_order_acquire ), std::memory_order_release );
+            return v;
+        }
+        if( k == 1 && clock->blockStamp.load( std::memory_order_acquire ) ) clock->gate.wait();
+        const qint64 v = clock->now.load( std::memory_order_acquire );
+        if( k == 1 ) clock->stampTaken.store( true, std::memory_order_release );
+        return v;
+    };
+}
+}
+
+// r11 (adversary b4b0f82c A2, TIMING-BOUND SWEEP): once the waiter saw Published, its wait for the worker's stamp is
+// bounded. The worker's check right before its exchange reads tCheck and the exchange lands at tCheck + 6 ms (the waiter's
+// own clock reads tCheck + 6 from then on). Swept tCheck 150..250 ms in 5 ms steps against a 200 ms deadline, with the stamp
+// prompt and with the worker descheduled between its exchange and its stamp until a 1500 ms watchdog (42 points). Oracle:
+// the load always returns BEFORE the watchdog releases the worker; adopted iff tCheck + 6 < 200 (the waiter's own read after
+// seeing Published proves the exchange came before it); every other point is Stalled (deadline) and its object is freed
+// exactly once, off the waiter (a publication whose stamp is late or missing proves nothing and is not adopted).
+TEST(ClipLoadWorker, R11_A2_TheWaitAfterAPublicationIsBoundedWhenTheStampIsLate)
+{
+    constexpr qint64 kDeadline = 200;
+    int points = 0;
+    int adopted = 0;
+    int mismatches = 0;
+    for( const bool block : { false, true } )
+    {
+        for( qint64 tCheck = 150; tCheck <= 250; tCheck += 5 )
+        {
+            auto clock = std::make_shared<StampClock>();
+            clock->blockStamp.store( block, std::memory_order_release );
+            FreeLog freed;
+            Clip clip( 2174, 16200 );
+            clipload::ClipLoader loader(
+                [clock, &clip, tCheck]( const QString &, int, int *, char * ) -> mlvObject_t *
+                {
+                    clock->arm( tCheck, tCheck + 6 );
+                    return &clip.video;
+                },
+                [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
+            loader.setClock( stampClockFn( clock ) );
+            auto stop = std::make_shared<Latch>();
+            auto fired = std::make_shared<std::atomic<bool>>( false );
+            std::thread watchdog( [clock, stop, fired]()
+            {
+                std::unique_lock<std::mutex> lock( stop->m );
+                if( !stop->cv.wait_for( lock, std::chrono::milliseconds( 1500 ), [&stop]() { return stop->open; } ) )
+                    fired->store( true, std::memory_order_release );
+                lock.unlock();
+                clock->gate.release();
+            } );
+            const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A2-stamp-%1-%2" ).arg( block ).arg( tCheck ) ),
+                                                      static_cast<int>( kDeadline ) );
+            const bool bounded = !fired->load( std::memory_order_acquire );
+            stop->release();
+            watchdog.join();
+            const bool expectAdopted = tCheck + 6 < kDeadline;
+            ++points;
+            bool ok = bounded;
+            if( expectAdopted )
+            {
+                ++adopted;
+                ok = ok && res.outcome == clipload::Outcome::Adopted && res.object == &clip.video;
+            }
+            else
+            {
+                ok = ok && res.outcome == clipload::Outcome::Stalled && res.object == nullptr
+                     && res.stallReason == clipload::StallReason::Deadline;
+                if( !pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) ) ok = false;
+            }
+            if( !ok )
+            {
+                ++mismatches;
+                std::printf( "    A2 block=%d tCheck=%lld bounded=%d outcome=%s stall=%s\n", block ? 1 : 0,
+                             static_cast<long long>( tCheck ), bounded ? 1 : 0, clipload::outcomeName( res.outcome ),
+                             clipload::stallReasonName( res.stallReason ) );
+            }
+            // the worker is done with the clock (and this row's clip) before the next point
+            if( tCheck < kDeadline ) ASSERT_TRUE( pumpUntil( [&]() { return clock->stampTaken.load(); }, 5000 ) );
+            ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+            if( res.outcome == clipload::Outcome::Adopted ) ASSERT_EQ( 0, freed.total() );
+        }
+    }
+    std::printf( "    stamp-wait sweep: points=%d adopted=%d mismatches=%d\n", points, adopted, mismatches );
+    ASSERT_EQ( 42, points );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// r11 (adversary b4b0f82c A4): the worker publishes at 199 ms and stamps at 200 ms (deadline 200 ms), and the application
+// quits while the wait is in exec. QCoreApplication::exit makes that exec return 0, so the loop leaves on Published; the
+// late publication is not adopted, and the wait reports Quitting (no stall dialog on the shutdown path), never Deadline.
+TEST(ClipLoadWorker, R11_A4_AQuitAfterALatePublicationIsQuittingNotDeadline)
+{
+    auto clock = std::make_shared<StampClock>();
+    auto opened = std::make_shared<Latch>();
+    Clip clip( 2048, 16200 );
+    FreeLog freed;
+    clipload::ClipLoader loader(
+        [clock, opened, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            opened->wait();
+            clock->arm( 199, 200 );
+            return &clip.video;
+        },
+        [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
+    loader.setClock( stampClockFn( clock ) );
+    QTimer::singleShot( 20, [clock, opened]()
+    {
+        opened->release();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+        while( !clock->stampTaken.load( std::memory_order_acquire ) && std::chrono::steady_clock::now() < until )
+            std::this_thread::yield();
+        QCoreApplication::exit( 0 );
+    } );
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A4-quit-after-publish" ) ), 200 );
+    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
+    QCoreApplication::exec();
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1 && loader.abandonedRunning() == 0; }, 5000 ) );
+    std::printf( "    quit after late publish: outcome=%s stall=%s stamped=%d\n", clipload::outcomeName( res.outcome ),
+                 clipload::stallReasonName( res.stallReason ), clock->stampTaken.load() ? 1 : 0 );
+    ASSERT_TRUE( clock->stampTaken.load() );
+    ASSERT_TRUE( res.object == nullptr );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
+}
