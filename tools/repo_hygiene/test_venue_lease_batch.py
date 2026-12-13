@@ -4580,6 +4580,20 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(self.kinds(), [])
         self.assertFalse(self.claim_path.exists())
 
+    def test_committed_spec_r3_a7_only_gits_own_no_repository_line_is_no_check(self) -> None:
+        # adversary-32aedc36.json A7: the child read ANY git discovery failure whose text CONTAINED "not a git repository" as NO_CHECK. A git error that merely quotes the phrase (a
+        # malformed config key of that name, or here a config value of it: "fatal: bad boolean config value 'not a git repository' for 'core.bare'") turned the gate off, and an
+        # uncommitted spec was accepted. Only a line that starts with git's own "fatal: not a git repository" is NO_CHECK; this is the typed UNKNOWN.
+        repo, _specs, leg = self.committed_spec_leg_checkout()
+        (repo / "tools" / "profiling" / "dual-venue" / "venue-clip-consent.json").unlink()
+        subprocess.run(["git", "-C", str(repo), "config", "core.bare", "not a git repository"], capture_output=True, text=True, check=True, timeout=60)
+        loose = self.uncommitted_spec("cs-loose")
+        r = self.run_plan_with_leg(self.write_plan([self.item(loose, "A", self.commit_a)]), leg)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN ", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
     def test_committed_spec_r2_fix1_a4_a_path_carrying_a_placeholder_name_is_read_as_given(self) -> None:
         # adversary-b2f435be.json A4: b2f435be substituted its inputs into the child's text one after another, so a checkout path containing '__SEAM__' was rewritten by the next
         # substitution, the child probed a folder that does not exist and said NO_CHECK. The child's text is constant now and every input travels in an environment variable.
@@ -4634,6 +4648,22 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertIn("LEG_SPEC_NOT_COMMITTED", so + se + log)
         self.assertEqual(self.kinds(), [], "no open was handed to um-run")
         self.assertEqual(self.leg_calls(), [])
+
+    def test_committed_spec_r3_a4_a_recheck_refusal_after_a_batch_prints_the_batch_result(self) -> None:
+        # adversary-32aedc36.json A4: once a batch receipt exists, a later refusal prints LEASE_BATCH_RESULT (prior results, pending legs NOT_RUN) before its exit 2, as the claim
+        # guard's refusal does. The re-check's refusal on batch 2's grant called Stop-PlanRefused with no summary, so the run's machine-readable result was lost. Batch 1 runs cs-a;
+        # cs-b is removed from the committed tree (its working file kept) at batch 1's final receipt write (the _r5_run seam), before batch 2's claim.
+        repo, specs = self.committed_spec_repo()
+        args, e = self.plan_cmd(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a), self.item(specs["cs-b"], "A", self.commit_a)]),
+                                "-CommittedSpecRepoRoot", str(repo), FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600")
+        rel = specs["cs-b"].relative_to(repo).as_posix()
+        inject = (f"& git -C '{psq(repo)}' rm -q --cached '{rel}' | Out-Null; & git -C '{psq(repo)}' -c commit.gpgsign=false -c user.name=t -c user.email=t@t commit -q -m 'cs-b out' | Out-Null")
+        r = self._r5_run(args, e, self._FINAL_RECEIPT, inject, batch=1)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=2 ", r.stderr)
+        result = batch_result(r.stdout)
+        self.assertEqual((result["exitCode"], result["stopReason"], result["ran"], result["notRun"]), (2, "LEG_SPEC_NOT_COMMITTED", 1, 1), result)
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 1, "no lease is opened for batch 2")
 
     def test_committed_spec_r2_fix1_a3_a8_a10_the_recheck_is_the_last_step_before_um_run_and_the_child_text_is_constant(self) -> None:
         # adversary-b2f435be.json A3: the post-claim check ran before the open's sidecar and read-back, an interval in which HEAD could still move. It is now the last statement before
