@@ -32,7 +32,9 @@
  * mode if there is headroom.
  */
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -918,39 +920,80 @@ private:
 };
 
 /* CPU-agnostic, future-proof auto-resolution controller for non-CUDA playback
- * when ScaleFactorOverride == auto. Steps across 1 <-> 2 <-> 4 <-> 8 using
- * actual CPU render/present work time vs. the clip's frame budget so:
+ * when the scale is automatic (GUI Auto with no fixed env value, or the env
+ * auto alias). Steps across 1 <-> 2 <-> 4 <-> 8 using actual CPU render/prep/
+ * present work time and the presented cadence vs. the clip's frame budget so:
  *  - weaker CPUs step down (1 -> 2 -> 4 -> 8) until real-time holds,
- *  - faster/future CPUs or lighter clips step up (8 -> 4 -> 2 -> 1) toward Full,
- *  - failed upgrades lock m_minAllowedScale for the play session to prevent oscillation. */
+ *  - faster/future CPUs or lighter scenes step up (8 -> 4 -> 2 -> 1) toward Full,
+ *  - a transient overload steps down and recovers once headroom is sustained,
+ *    never inside the kUpgradeCooldownFrames hysteresis window,
+ *  - only a FAILED upgrade (a downgrade from the rung just upgraded to, within
+ *    kUpgradeProbationFrames) locks minAllowedScale, for this play session and
+ *    this frame budget (CPU-AUTO-RESOLUTION-CADENCE-1 r1: A2, A13, Dot b, G10).
+ * maxScale caps the coarsest rung at what the prep can present (r1 A3). */
 struct PlaybackQualityCpuAutoScaleController
 {
     static constexpr size_t kDowngradeWindow = 10;
     static constexpr size_t kUpgradeWindow = 24;
     static constexpr int kWarmupFrames = 4;
     static constexpr int kUpgradeCooldownFrames = 48;
+    static constexpr int kUpgradeProbationFrames = 48;
+    static constexpr double kDowngradeWorkFraction = 0.95;
+    static constexpr double kUpgradeWorkFraction = 0.42;
+    static constexpr double kCadenceMissFraction = 1.10;
+    /* A presented interval longer than this is clamped (a pause the timer missed), never dropped: a long
+     * interval is overload evidence, not headroom (r1 A13). */
+    static constexpr double kMaxPresentIntervalMs = 10000.0;
 
-    void reset( int initialScale = 2 )
+    /* Full reset: a new play session (play start/stop, clip open, a workload change). */
+    void reset()
     {
-        (void)initialScale;
+        resetWindows();
+        m_upgradeCooldown = 0;
+        m_minAllowedScale = 1;
+        m_floorBudgetMs = 0.0;
+        m_lastUpgradedTargetScale = 0;
+        m_framesSinceUpgrade = -1;
+    }
+
+    /* Sample windows only: keeps the session floor (a mid-session change that keeps the workload, r1 A6). */
+    void resetWindows()
+    {
         m_workWindow.clear();
         m_presentWindow.clear();
         m_warmupRemaining = kWarmupFrames;
-        m_upgradeCooldown = 0;
-        m_minAllowedScale = 1;
-        m_lastUpgradedTargetScale = 0;
     }
 
     int recordFrameAndDecide( int currentScale,
                               double workMs,
                               double presentIntervalMs,
-                              double budgetMs )
+                              double budgetMs,
+                              int maxScale = 8 )
     {
         if ( ( currentScale != 1 && currentScale != 2 && currentScale != 4 && currentScale != 8 )
-          || budgetMs <= 0.0
-          || workMs <= 0.0 )
+          || !( budgetMs > 0.0 ) || !std::isfinite( budgetMs )
+          || !( workMs > 0.0 ) || !std::isfinite( workMs ) )
         {
             return currentScale;
+        }
+        if ( maxScale != 1 && maxScale != 2 && maxScale != 4 && maxScale != 8 ) maxScale = 8;
+        /* The floor belongs to the budget it was learned at: a new frame budget re-opens every rung. */
+        if ( m_minAllowedScale > 1 && std::fabs( budgetMs - m_floorBudgetMs ) > 1e-6 )
+        {
+            m_minAllowedScale = 1;
+            m_floorBudgetMs = 0.0;
+        }
+        if ( m_framesSinceUpgrade >= 0 ) ++m_framesSinceUpgrade;
+        if ( m_framesSinceUpgrade > kUpgradeProbationFrames )
+        {
+            m_lastUpgradedTargetScale = 0;
+            m_framesSinceUpgrade = -1;
+        }
+        if ( currentScale > maxScale )
+        {
+            /* The prep cannot present this rung: it develops at a finer size anyway. */
+            resetWindows();
+            return maxScale;
         }
         if ( m_warmupRemaining > 0 )
         {
@@ -966,9 +1009,9 @@ struct PlaybackQualityCpuAutoScaleController
         {
             m_workWindow.pop_front();
         }
-        if ( presentIntervalMs > 0.0 && presentIntervalMs <= 500.0 )
+        if ( presentIntervalMs > 0.0 && std::isfinite( presentIntervalMs ) )
         {
-            m_presentWindow.push_back( presentIntervalMs );
+            m_presentWindow.push_back( std::min( presentIntervalMs, kMaxPresentIntervalMs ) );
             if ( m_presentWindow.size() > kUpgradeWindow )
             {
                 m_presentWindow.pop_front();
@@ -976,37 +1019,29 @@ struct PlaybackQualityCpuAutoScaleController
         }
 
         const size_t workCount = m_workWindow.size();
-        if ( workCount >= kDowngradeWindow && currentScale < 8 )
+        const double cadenceMs = tailMedianPresentMs();
+        const bool cadenceMissed = cadenceMs > budgetMs * kCadenceMissFraction;
+        if ( workCount >= kDowngradeWindow && currentScale * 2 <= maxScale )
         {
             double workSum = 0.0;
-            const size_t tailCount = kDowngradeWindow;
-            for ( size_t i = workCount - tailCount; i < workCount; ++i )
+            for ( size_t i = workCount - kDowngradeWindow; i < workCount; ++i )
             {
                 workSum += m_workWindow[i];
             }
-            const double avgWorkMs = workSum / static_cast<double>( tailCount );
-            double avgPresentMs = 0.0;
-            if ( m_presentWindow.size() >= tailCount )
-            {
-                double presentSum = 0.0;
-                const size_t pCount = m_presentWindow.size();
-                for ( size_t i = pCount - tailCount; i < pCount; ++i )
-                {
-                    presentSum += m_presentWindow[i];
-                }
-                avgPresentMs = presentSum / static_cast<double>( tailCount );
-            }
-            if ( avgWorkMs > budgetMs * 0.95
-              || ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )
+            const double avgWorkMs = workSum / static_cast<double>( kDowngradeWindow );
+            if ( avgWorkMs > budgetMs * kDowngradeWorkFraction || cadenceMissed )
             {
                 const int nextScale = currentScale * 2;
-                if ( nextScale > m_minAllowedScale )
+                const bool failedUpgrade =
+                    m_lastUpgradedTargetScale == currentScale && m_framesSinceUpgrade >= 0;
+                if ( failedUpgrade && nextScale > m_minAllowedScale )
                 {
                     m_minAllowedScale = nextScale;
+                    m_floorBudgetMs = budgetMs;
                 }
-                m_workWindow.clear();
-                m_presentWindow.clear();
-                m_warmupRemaining = kWarmupFrames;
+                m_lastUpgradedTargetScale = 0;
+                m_framesSinceUpgrade = -1;
+                resetWindows();
                 m_upgradeCooldown = kUpgradeCooldownFrames;
                 return nextScale;
             }
@@ -1014,7 +1049,10 @@ struct PlaybackQualityCpuAutoScaleController
 
         if ( workCount >= kUpgradeWindow
           && m_upgradeCooldown == 0
-          && currentScale > m_minAllowedScale )
+          && currentScale > 1
+          && currentScale > m_minAllowedScale
+          && m_presentWindow.size() >= kDowngradeWindow
+          && !cadenceMissed )
         {
             double workSum = 0.0;
             for ( const double v : m_workWindow )
@@ -1022,13 +1060,12 @@ struct PlaybackQualityCpuAutoScaleController
                 workSum += v;
             }
             const double avgWorkMs = workSum / static_cast<double>( workCount );
-            if ( avgWorkMs < budgetMs * 0.42 )
+            if ( avgWorkMs < budgetMs * kUpgradeWorkFraction )
             {
                 const int nextScale = currentScale / 2;
-                m_workWindow.clear();
-                m_presentWindow.clear();
-                m_warmupRemaining = kWarmupFrames;
+                resetWindows();
                 m_lastUpgradedTargetScale = nextScale;
+                m_framesSinceUpgrade = 0;
                 return nextScale;
             }
         }
@@ -1039,13 +1076,72 @@ struct PlaybackQualityCpuAutoScaleController
     int minAllowedScale() const { return m_minAllowedScale; }
 
 private:
+    /* Median of the last kDowngradeWindow presented intervals (0 when fewer): one seek or GC hitch does not
+     * read as a cadence miss, a persistent miss does. */
+    double tailMedianPresentMs() const
+    {
+        const size_t n = m_presentWindow.size();
+        if ( n < kDowngradeWindow ) return 0.0;
+        double tail[kDowngradeWindow];
+        for ( size_t i = 0; i < kDowngradeWindow; ++i ) tail[i] = m_presentWindow[n - kDowngradeWindow + i];
+        std::sort( tail, tail + kDowngradeWindow );
+        return 0.5 * ( tail[kDowngradeWindow / 2 - 1] + tail[kDowngradeWindow / 2] );
+    }
+
     std::deque<double> m_workWindow;
     std::deque<double> m_presentWindow;
     int m_warmupRemaining = kWarmupFrames;
     int m_upgradeCooldown = 0;
     int m_minAllowedScale = 1;
+    double m_floorBudgetMs = 0.0;
     int m_lastUpgradedTargetScale = 0;
+    int m_framesSinceUpgrade = -1;
 };
+
+/* r1 (A7): the controller's frame budget is the clip's own playback rate; 24 fps only when the rate is unknown. */
+inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
+{
+    return ( playbackFps > 0.0 && std::isfinite( playbackFps ) ) ? 1000.0 / playbackFps : 1000.0 / 24.0;
+}
+
+/* r1 (A5): the work sample is active work only -- render-thread work, the prep worker's build, the GUI present
+ * and the finish tail -- never the queue wait between the draw-ready stamp and the prep. Non-finite or negative
+ * parts count as zero. */
+inline double playbackCpuAutoScaleWorkMs( double renderWorkMs, double prepBuildMs, double presentMs, double finishMs )
+{
+    double sum = 0.0;
+    for ( const double v : { renderWorkMs, prepBuildMs, presentMs, finishMs } )
+    {
+        if ( v > 0.0 && std::isfinite( v ) ) sum += v;
+    }
+    return sum;
+}
+
+/* r1 (A11): the request policy pins x8 for Fast (or Auto + aggressive preview) Dual ISO under automatic scale.
+ * Shared by playbackScaleFactorPolicyDecision() and the controller ownership gate so they cannot disagree. */
+inline bool playbackScalePolicyPinsFastDualIsoX8( bool scalePolicyAuto,
+                                                 PlaybackQualityMode mode,
+                                                 bool aggressivePreview,
+                                                 bool dualIsoClip )
+{
+    return scalePolicyAuto
+        && dualIsoClip
+        && ( mode == PlaybackQualityMode::Fast
+          || ( mode == PlaybackQualityMode::Auto && aggressivePreview ) );
+}
+
+/* r1 (A1 / Dot a / G8, A4, A11): the CPU controller owns the active scale on a non-CUDA machine while playing
+ * whenever the scale is automatic -- every quality mode, Auto included -- unless the request policy pins x8.
+ * envScaleOverride: 1/2/4/8 fixed, -1 the env auto alias, 0 unset or invalid (GUI decides). */
+inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
+                                                    bool cudaReconUsable,
+                                                    int envScaleOverride,
+                                                    int guiScaleOverride,
+                                                    bool fastDualIsoX8Pinned )
+{
+    const bool scaleAuto = envScaleOverride == -1 || ( envScaleOverride == 0 && guiScaleOverride == 0 );
+    return playing && !cudaReconUsable && scaleAuto && !fastDualIsoX8Pinned;
+}
 
 struct PlaybackQualityAutoCapabilityTracker
 {

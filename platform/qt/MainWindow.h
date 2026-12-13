@@ -1198,6 +1198,7 @@ private:
     PlaybackQualityAutoSampler m_playbackQualitySampler;
     PlaybackQualityCpuAutoScaleController m_cpuAutoScaleController;
     double m_cpuAutoScaleLastPresentTime = 0.0;
+    bool m_cpuAutoScaleX8Presentable = false;   // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A3): set per request in drawFrame()
     // LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: writes look_assist.apply.timing when the outermost apply returns.
     class LookAssistApplyTimingScope
     {
@@ -2550,7 +2551,7 @@ private:
     bool freeActiveMlvObjectAfterLifecycleBarrier( const char *reason );
     void initPlaybackScaleFactorFromSettings( void );
     void seedPlaybackQualityActiveStateForCurrentContext( void );
-    void resetPlaybackQualityAutoRunState( void );
+    void resetPlaybackQualityAutoRunState( bool keepCpuAutoScaleFloor = false );
     void applyPlaybackQualityMode( int mode, bool persist, bool forceRefresh );
     void applyPlaybackPreviewMode( int mode, bool persist, bool forceRefresh );
     void applyPlaybackPreviewResolution( int res, bool persist, bool forceRefresh );
@@ -2570,6 +2571,7 @@ private:
     int  effectivePlaybackScaleFactorForRequest( void ) const;
     int  gpuReducedReconHonouredSessionScale( void ) const;
     int  playbackScaleFactorPolicyDecision( void ) const;
+    bool playbackScalePolicyPinsFastDualIsoX8Now( void ) const;
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool hasNextVisibleClipInSession( void ) const;
     void scheduleAutoPlayNextClip( void );
