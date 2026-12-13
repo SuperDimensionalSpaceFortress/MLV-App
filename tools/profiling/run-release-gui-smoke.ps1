@@ -1965,7 +1965,7 @@ foreach ($name in @('MLVAPP_GPU_PLAYBACK_RECON_BACKEND','MLVAPP_GPU_PLAYBACK_REC
         $effectiveGpuRouteEnvironment[$name] = $envBlock[$name]
     }
 }
-Set-GuiSmokeEffectivePreviewProcessing -Environment $effectiveGpuRouteEnvironment -PreviewProcessing $GpuPreviewProcessing
+Set-GuiSmokeEffectivePreviewProcessing -Environment $effectiveGpuRouteEnvironment -PreviewProcessing $GpuPreviewProcessing -CliArguments $AdditionalArgs
 
 $preLaunchSystemCpuSettle = Wait-SystemCpuSettle `
     -ThresholdPercent $SystemSettleCpuPercent `
@@ -2271,9 +2271,10 @@ $summaryLine = $recentLines |
 $cpuSummaryLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.cpu_summary *" } |
     Select-Object -Last 1
-$gpuSummaryLine = $recentLines |
-    Where-Object { $_ -like "*playback_smoke.gpu_summary*" } |
-    Select-Object -Last 1
+$playbackSummary = if ($summaryLine) { Convert-PlaybackLogLineToObject $summaryLine } else { $null }
+$proofSession = [string](Get-ObjectPropertyValue $playbackSummary "session")
+$gpuLines = @(Select-GuiSmokeSessionRecords -Lines $recentLines -Record 'gpu_summary' -Session $proofSession)
+$gpuSummaryLine = if ($gpuLines.Count -eq 1) { $gpuLines[0] } else { $null }
 # Round-4: fields that used to sit beyond QString::arg's %99 limit (garbage)
 # now arrive on a continuation line; merged into the same cpuSummary object.
 $cpuSummaryExtLine = $recentLines |
@@ -2345,8 +2346,7 @@ $windowScreenshotLine = $recentLines |
 $screenshotLine = $recentLines |
     Where-Object { $_ -like "*gui_smoke.screenshot*" } |
     Select-Object -Last 1
-$glProbeLines = @($recentLines |
-    Where-Object { $_ -like "*playback_smoke.gl_probe*" })
+$glProbeLines = @(Select-GuiSmokeSessionRecords -Lines $recentLines -Record 'gl_probe' -Session $proofSession)
 
 $runMetadata = $null
 if ($runMetadataLine -and $runMetadataLine -match 'run_metadata=(?<json>\{.*\})') {
@@ -2365,7 +2365,6 @@ else {
 }
 
 $playbackStart = if ($playbackStartLine) { Convert-PlaybackLogLineToObject $playbackStartLine } else { $null }
-$playbackSummary = if ($summaryLine) { Convert-PlaybackLogLineToObject $summaryLine } else { $null }
 $cpuSummary = if ($cpuSummaryLine) { Convert-PlaybackLogLineToObject $cpuSummaryLine } else { $null }
 $gpuSummary = if ($gpuSummaryLine) { Convert-PlaybackLogLineToObject $gpuSummaryLine } else { $null }
 if ($cpuSummary -and $cpuSummaryExtLine) {
@@ -2763,7 +2762,7 @@ if ($glOutputValidationRequested) {
 }
 $gpuTextureRouteReadbackRegressionFailure =
     Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $effectiveGpuRouteEnvironment `
-        -GpuSummary $gpuSummary
+        -GpuSummary $gpuSummary -PlaybackSummary $playbackSummary
 if ($null -ne $gpuTextureRouteReadbackRegressionFailure) {
     $validationFailures += $gpuTextureRouteReadbackRegressionFailure
 }

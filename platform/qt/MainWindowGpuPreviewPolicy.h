@@ -28,6 +28,13 @@ enum class GpuPreviewProcessingBackendRequest
     Gpu
 };
 
+inline GpuPreviewProcessingBackendRequest mainWindowEffectivePreviewRequest(
+    GpuPreviewProcessingBackendRequest cli, bool explicitGl, bool processingSet, bool processingEnabled)
+{
+    return explicitGl && processingSet && !processingEnabled
+        ? GpuPreviewProcessingBackendRequest::Cpu : cli;
+}
+
 enum class GpuBilinearDebayerBackendRequest
 {
     Auto = 0,

@@ -1084,6 +1084,9 @@ private:
     bool m_fpsOverride;
     double m_frameRate;
     bool m_tryToSyncAudio;
+    quint64 m_deferredGlAudioSerial = 0;
+    int m_deferredGlAudioFrame = -1;
+    void syncAudioAtPresentation(int displayFrame, bool splitFirst);
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;

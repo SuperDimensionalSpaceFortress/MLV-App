@@ -26,7 +26,8 @@ private:
 
 // Qt and raw PBO uploads share context-global pixel store state. Host pointers
 // must not be interpreted as offsets, nor rows as a caller's padded stride.
-class GpuPixelUnpackScope final
+template<bool Pack>
+class GpuPixelTransferScope final
 {
 public:
     static bool discardPriorErrors(QOpenGLFunctions *gl)
@@ -41,19 +42,19 @@ public:
         return false;
     }
 
-    explicit GpuPixelUnpackScope(int alignment = 4)
+    explicit GpuPixelTransferScope(int alignment = Pack ? 1 : 4)
     {
         if (!discardPriorErrors(gl)) return;
         const auto format = owner->format();
         const bool es = owner->isOpenGLES();
         const int major = format.majorVersion();
         const int minor = format.minorVersion();
-        const bool rowState = !es || major >= 3 || owner->hasExtension("GL_EXT_unpack_subimage");
+        const bool rowState = !es || major >= 3 || (!Pack && owner->hasExtension("GL_EXT_unpack_subimage"));
         const int pboCore = es ? 30 : 21;
         pboSupported = major * 10 + minor >= pboCore
             || owner->hasExtension("GL_ARB_pixel_buffer_object")
             || owner->hasExtension("GL_EXT_pixel_buffer_object");
-        if (pboSupported) gl->glGetIntegerv(unpackBufferBinding, &pbo);
+        if (pboSupported) gl->glGetIntegerv(bufferBinding, &pbo);
         for (int i = 0; i < count; ++i)
         {
             active[i] = i == 0 || (i == count - 1 ? !es : rowState);
@@ -61,7 +62,7 @@ public:
         }
         if (gl->glGetError() != GL_NO_ERROR) return;
         saved = true;
-        if (pboSupported) gl->glBindBuffer(unpackBufferTarget, 0);
+        if (pboSupported) gl->glBindBuffer(bufferTarget, 0);
         for (int i = 0; i < count; ++i)
             if (active[i]) gl->glPixelStorei(names[i], i == 0 ? alignment : 0);
         valid = gl->glGetError() == GL_NO_ERROR;
@@ -73,18 +74,19 @@ public:
         if (!saved || QOpenGLContext::currentContext() != owner) return;
         for (int i = 0; i < count; ++i)
             if (active[i]) gl->glPixelStorei(names[i], values[i]);
-        if (pboSupported) gl->glBindBuffer(unpackBufferTarget, static_cast<GLuint>(pbo));
+        if (pboSupported) gl->glBindBuffer(bufferTarget, static_cast<GLuint>(pbo));
         saved = false;
     }
-    ~GpuPixelUnpackScope() { restore(); }
+    ~GpuPixelTransferScope() { restore(); }
 private:
     QOpenGLContext *owner = QOpenGLContext::currentContext();
     QOpenGLFunctions *gl = owner ? owner->functions() : nullptr;
     static constexpr int count = 5;
     // GLES-only headers do not declare all the desktop pixel-store names.
-    static constexpr GLenum unpackBufferBinding = 0x88EF; // GL_PIXEL_UNPACK_BUFFER_BINDING
-    static constexpr GLenum unpackBufferTarget = 0x88EC; // GL_PIXEL_UNPACK_BUFFER
-    const GLenum names[count] = {GL_UNPACK_ALIGNMENT, 0x0CF2, 0x0CF3, 0x0CF4, 0x0CF0};
+    static constexpr GLenum bufferBinding = Pack ? 0x88ED : 0x88EF;
+    static constexpr GLenum bufferTarget = Pack ? 0x88EB : 0x88EC;
+    static constexpr GLenum pixelBase = Pack ? 0x0D00 : 0x0CF0;
+    const GLenum names[count] = {pixelBase + 5, pixelBase + 2, pixelBase + 3, pixelBase + 4, pixelBase};
     // In order: alignment, row length, skip rows, skip pixels, swap bytes.
     GLint values[count] = {};
     bool active[count] = {};
@@ -93,6 +95,9 @@ private:
     bool valid = false;
     bool saved = false;
 };
+
+using GpuPixelUnpackScope = GpuPixelTransferScope<false>;
+using GpuPixelPackScope = GpuPixelTransferScope<true>;
 
 // A native window surface may already be unusable in aboutToBeDestroyed.
 // Try the owner on an independent surface before giving up shared GL names.

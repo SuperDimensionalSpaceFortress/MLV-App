@@ -5958,6 +5958,11 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     QOpenGLContext foreign;
     foreign.setFormat(foreignSurface.requestedFormat());
     QVERIFY(foreign.create() && foreign.makeCurrent(&foreignSurface));
+    // An unsuccessful replacement may have discarded the texture already.
+    win->makeCurrent();
+    win->destroyTexture();
+    QCOMPARE(QSize(win->m_pendingDisplayWidth, win->m_pendingDisplayHeight), displaySize);
+    QVERIFY(foreign.makeCurrent(&foreignSurface));
     emit win->context()->aboutToBeDestroyed();
     QCOMPARE(QOpenGLContext::currentContext(), &foreign);
     QCOMPARE(foreign.surface(), static_cast<QSurface *>(&foreignSurface));
@@ -6020,8 +6025,27 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     QString reasonAfter;
     quint64 serialAfter = 0;
     bool serialValidAfter = false;
+    gl->glBindBuffer(GL_PIXEL_PACK_BUFFER, unpackBuffer);
+    gl->glPixelStorei(GL_PACK_ALIGNMENT, 8);
+    gl->glPixelStorei(GL_PACK_ROW_LENGTH, 1024);
+    if (!win->context()->isOpenGLES()) gl->glPixelStorei(GL_PACK_SWAP_BYTES, 1);
     QVERIFY2(GpuDisplayWindow::grabPresentedFramebufferIfActive(
         &grabbedAfter, &reasonAfter, &serialAfter, &serialValidAfter), qPrintable(reasonAfter));
+    GLint packed = 0;
+    gl->glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packed);
+    QCOMPARE(GLuint(packed), unpackBuffer);
+    gl->glGetIntegerv(GL_PACK_ALIGNMENT, &packed);
+    QCOMPARE(packed, 8);
+    gl->glGetIntegerv(GL_PACK_ROW_LENGTH, &packed);
+    QCOMPARE(packed, 1024);
+    if (!win->context()->isOpenGLES()) {
+        gl->glGetIntegerv(GL_PACK_SWAP_BYTES, &packed);
+        QCOMPARE(packed, 1);
+        gl->glPixelStorei(GL_PACK_SWAP_BYTES, 0);
+    }
+    gl->glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    gl->glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    gl->glPixelStorei(GL_PACK_ALIGNMENT, 4);
     QCOMPARE(win->context()->surface(), static_cast<QSurface *>(&foreignSurface));
     gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFramebuffer);
     QCOMPARE(static_cast<GLuint>(boundFramebuffer), scratch.handle());

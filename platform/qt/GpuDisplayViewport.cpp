@@ -619,14 +619,22 @@ bool GpuDisplayViewport::readPresentedBayer16Texture(QGraphicsView *view,
     }
 
     textureBytes->resize(static_cast<int>(byteCount));
+    GpuPixelPackScope pack;
+    if (!pack.ready())
+    {
+        pack.restore();
+        textureBytes->clear();
+        if (madeCurrent) viewport->doneCurrent();
+        return fail(QStringLiteral("Cannot prepare GPU viewport readback"));
+    }
     viewport->m_texture->bind(0);
-    gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glGetTexImageProc(GL_TEXTURE_2D,
                       0,
                       GL_RED,
                       GL_UNSIGNED_SHORT,
                       textureBytes->data());
     const GLenum error = gl->glGetError();
+    pack.restore();
     viewport->m_texture->release();
     if ( madeCurrent ) viewport->doneCurrent();
 
@@ -717,14 +725,22 @@ bool GpuDisplayViewport::readGpuReconSourceBayer16Texture(QGraphicsView *view,
     }
 
     textureBytes->resize(static_cast<int>(byteCount));
+    GpuPixelPackScope pack;
+    if (!pack.ready())
+    {
+        pack.restore();
+        textureBytes->clear();
+        if (madeCurrent) viewport->doneCurrent();
+        return fail(QStringLiteral("Cannot prepare GPU viewport readback"));
+    }
     viewport->m_gpuReconSourceTexture->bind(0);
-    gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glGetTexImageProc(GL_TEXTURE_2D,
                       0,
                       GL_RED,
                       GL_UNSIGNED_SHORT,
                       textureBytes->data());
     const GLenum error = gl->glGetError();
+    pack.restore();
     viewport->m_gpuReconSourceTexture->release();
     if ( madeCurrent ) viewport->doneCurrent();
 

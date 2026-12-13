@@ -140,6 +140,33 @@ private:
     static constexpr GLenum readBinding = 0x8CAA; // GL_READ_FRAMEBUFFER_BINDING
 };
 
+static GLenum readWindowPixels(QImage &image)
+{
+    GpuPixelPackScope pack;
+    if (!pack.ready() || image.isNull()) return GL_INVALID_OPERATION;
+    auto *ctx = QOpenGLContext::currentContext();
+    auto *gl = ctx->extraFunctions();
+    // The caller may have selected the previous front buffer for reads.
+    // Capture from the same buffer that received the draw, then restore it.
+    const bool selectable = !ctx->isOpenGLES() || ctx->format().majorVersion() >= 3;
+    GLint previous = 0, drawn = 0;
+    if (selectable)
+    {
+        gl->glGetIntegerv(0x0C02, &previous); // GL_READ_BUFFER
+        gl->glGetIntegerv(ctx->isOpenGLES() ? 0x8825 : 0x0C01, &drawn); // DRAW_BUFFER0 / DRAW_BUFFER
+        if (gl->glGetError() != GL_NO_ERROR || drawn == GL_NONE) return GL_INVALID_OPERATION;
+        if (previous != drawn)
+        {
+            gl->glReadBuffer(static_cast<GLenum>(drawn));
+            if (gl->glGetError() != GL_NO_ERROR) return GL_INVALID_OPERATION;
+        }
+    }
+    gl->glReadPixels(0, 0, image.width(), image.height(), GL_RGBA, GL_UNSIGNED_BYTE, image.bits());
+    const GLenum error = gl->glGetError();
+    if (previous != drawn) gl->glReadBuffer(static_cast<GLenum>(previous));
+    return error != GL_NO_ERROR ? error : gl->glGetError();
+}
+
 // Same env var and the same "set and not literally 0" semantics as MainWindow's
 // playbackSmokeFrameTelemetryEnabled() -- deliberately reused rather than a new flag, so
 // one env var opts into both the frame-submission and the real-swap telemetry together.
@@ -2026,6 +2053,8 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     {
         const double postPaintStartMs = elapsedMs();
         {
+            WindowFramebufferScope framebuffer(glContext);
+            framebuffer.bindWindow(*this);
             const playback_paint_credit::OffscreenPaintScope offscreen;
             paintGL();
         }
@@ -2283,8 +2312,11 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             m_texturePresentationActive = false;
             m_pendingTextureWidth = 0;
             m_pendingTextureHeight = 0;
-            m_pendingDisplayWidth = 0;
-            m_pendingDisplayHeight = 0;
+            if (m_pendingImage.isNull() && m_retainedRgb16Size.isEmpty())
+            {
+                m_pendingDisplayWidth = 0;
+                m_pendingDisplayHeight = 0;
+            }
             gpuPresentEventNoteTextureRealloc("window_recon_slot_adopted", texWidth, texHeight);
             setupTiming.slot = playback_route_staged_slot::decisionName(stagedSlot);
         }
@@ -2738,6 +2770,8 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     {
         const double postPaintStartMs = elapsedMs();   // PLAYBACK-PRESENT-TAIL-TIMING-1
         {
+            WindowFramebufferScope framebuffer(glContext);
+            framebuffer.bindWindow(*this);
             const playback_paint_credit::OffscreenPaintScope offscreen;
             paintGL();
         }
@@ -2869,7 +2903,14 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
     const size_t words = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     std::vector<uint16_t> kept(words, 0);
     std::vector<uint16_t> again(words, 0);
-    gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    GpuPixelPackScope pack;
+    if (!pack.ready())
+    {
+        gpuAmazeDebayerResetR16TextureBackendResources();
+        delete scratch;
+        line(0, -1, -1, QStringLiteral("could not prepare texture readback"));
+        return static_cast<double>(clock.nsecsElapsed()) / 1000000.0;
+    }
     m_texture->bind(0);
     glGetTexImageProc(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_SHORT, kept.data());
     m_texture->release();
@@ -2969,14 +3010,22 @@ bool GpuDisplayWindow::readGpuReconSourceBayer16Texture(QByteArray *textureBytes
         return fail(QStringLiteral("GPU window recon-source texture is too large to read back"));
     }
     textureBytes->resize(static_cast<int>(byteCount));
+    GpuPixelPackScope pack;
+    if (!pack.ready())
+    {
+        pack.restore();
+        textureBytes->clear();
+        if (madeCurrent) doneCurrent();
+        return fail(QStringLiteral("Cannot prepare GPU window readback"));
+    }
     m_gpuReconSourceTexture->bind(0);
-    gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glGetTexImageProc(GL_TEXTURE_2D,
                       0,
                       GL_RED,
                       GL_UNSIGNED_SHORT,
                       textureBytes->data());
     const GLenum error = gl->glGetError();
+    pack.restore();
     m_gpuReconSourceTexture->release();
     if ( madeCurrent ) doneCurrent();
     if ( error != GL_NO_ERROR )
@@ -3491,8 +3540,13 @@ void GpuDisplayWindow::destroyTexture()
     m_texturePresentationActive = false;
     m_pendingTextureWidth = 0;
     m_pendingTextureHeight = 0;
-    m_pendingDisplayWidth = 0;
-    m_pendingDisplayHeight = 0;
+    // Failed GPU replacement can destroy the texture while the last
+    // host-backed frame still owns its display geometry and serial.
+    if (m_pendingImage.isNull() && m_retainedRgb16Size.isEmpty())
+    {
+        m_pendingDisplayWidth = 0;
+        m_pendingDisplayHeight = 0;
+    }
 }
 
 void GpuDisplayWindow::clearStagedReconWarmKey()
@@ -4148,7 +4202,8 @@ void GpuDisplayWindow::paintGL()
     // route that produced this content did not supply a presentationSerial.
     m_presentedSerial = m_pendingPresentationSerial;
     m_presentedSerialValid = m_pendingPresentationSerialValid;
-    m_qtComputePaintPending = presentingReconTexture && m_textureFromOpenGlRecon
+    m_qtComputePaintPending = ((presentingReconTexture && m_textureFromOpenGlRecon)
+        || (m_textureUsesPreviewProcessingShader && playback_backend::openGlComputeRequested()))
         && playback_paint_credit::paintIsComposed();
     // HFR-NATIVE-60FPS-FULLRES-1 r29 (adversary A1 on cf403dba): this paint drew that serial; the conform tracker credits it now
     if (!m_qtComputePaintPending)
@@ -4185,9 +4240,7 @@ void GpuDisplayWindow::paintGL()
         else
         {
             QImage grabbed(fbw, fbh, QImage::Format_RGBA8888);
-            glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels(0, 0, fbw, fbh, GL_RGBA, GL_UNSIGNED_BYTE, grabbed.bits());
-            const GLenum readbackError = glGetError();
+            const GLenum readbackError = readWindowPixels(grabbed);
             if ( readbackError != GL_NO_ERROR )
             {
                 m_captureReadbackSucceeded = false;
@@ -4216,7 +4269,7 @@ void GpuDisplayWindow::paintGL()
         if ( rbCounter < 24 && fbw > 0 && fbh > 0 )
         {
             QImage out(fbw, fbh, QImage::Format_RGBA8888);
-            glReadPixels(0, 0, fbw, fbh, GL_RGBA, GL_UNSIGNED_BYTE, out.bits());
+            if (readWindowPixels(out) != GL_NO_ERROR) return;
             static const bool mk = QDir().mkpath(QString::fromLocal8Bit(rbDir));
             Q_UNUSED(mk);
             const QString p = QString::fromLocal8Bit(rbDir)

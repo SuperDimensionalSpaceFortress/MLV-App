@@ -773,7 +773,10 @@ TEST( PlaybackAvSyncPolicy, R10_MainWindowWiring )
     // the consumer's applied branches (legacy and worker) anchor the controller
     const int consumerEnd = source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt );
     ASSERT_TRUE( consumerEnd > overlayAt );
-    const QString consumer = source.mid( overlayAt, consumerEnd - overlayAt );
+    ASSERT_TRUE( source.mid( overlayAt, consumerEnd - overlayAt ).contains(
+        QStringLiteral( "syncAudioAtPresentation(static_cast<int>(displayFrame), splitFirst);" ) ) );
+    const QString consumer = bodyBetween( source, QStringLiteral( "void MainWindow::syncAudioAtPresentation(" ),
+                                         QStringLiteral( "void MainWindow::finishPresentedFrame(" ) );
     ASSERT_EQ( 2, consumer.count( QStringLiteral( "m_avSync.anchor(" ) ) );
     // the grant line carries the catch-up inside the guard's grant
     const QString handling = bodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
@@ -943,7 +946,10 @@ TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
               "A3 resync booked when it lands" );
     AV_CHECK( finish.contains( QStringLiteral( "settleAvSyncResyncAwait();" ) ), "A3 settled at the present" );
     const int overlayAt = source.indexOf( QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
-    const QString consumer = source.mid( overlayAt, source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt ) - overlayAt );
+    const QString delivery = source.mid( overlayAt, source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt ) - overlayAt );
+    AV_CHECK( delivery.contains( QStringLiteral( "syncAudioAtPresentation(static_cast<int>(displayFrame), splitFirst);" ) ), "audio consumer at handoff" );
+    const QString consumer = bodyBetween( source, QStringLiteral( "void MainWindow::syncAudioAtPresentation(" ),
+                                         QStringLiteral( "void MainWindow::finishPresentedFrame(" ) );
     AV_CHECK( consumer.contains( QStringLiteral( "m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );" ) ),
               "A3 the resync's ticket is awaited" );
     // A7 (2e678116), superseded by A5 (2a06342c): the present's drift is read when the frame is shown

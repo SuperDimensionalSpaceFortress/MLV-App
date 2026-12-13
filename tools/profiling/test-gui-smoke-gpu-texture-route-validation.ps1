@@ -162,6 +162,28 @@ $computeSummary.opengl_recon_new_frame_swaps = 6L
 Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'confirmed new frame swaps') `
     'More confirmed frames than submissions cannot establish valid playback.'
 $computeSummary.opengl_recon_new_frame_swaps = 3L
+$ambientGl = New-LaunchEnv @{ MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl' }
+foreach ($cli in @(@('--gpu-preview-processing=cpu','--windowed'), @('--gpu-preview-processing','CPU'))) {
+    $ambientGl.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
+    Set-GuiSmokeEffectivePreviewProcessing -Environment $ambientGl -PreviewProcessing 'gpu' -CliArguments $cli
+    Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $ambientGl)) 'Honor the final CPU option.'
+}
+$lines = @('playback_smoke.gpu_summary session=7 marker=right',
+           'playback_smoke.gpu_summary session=70 marker=wrong',
+           'playback_smoke.gl_probe session=8 marker=wrong')
+$selected = @(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gpu_summary' -Session '7')
+Assert-True ($selected.Count -eq 1 -and $selected[0] -match 'right') 'Require the exact playback session.'
+Assert-True (@(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gl_probe' -Session '7').Count -eq 0) 'Ignore unrelated probes.'
+$primary = [pscustomobject]@{session=7; present_nothing_drops=0}
+$computeSummary | Add-Member -Force -NotePropertyName session -NotePropertyValue 8
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'session') 'Reject mixed sessions.'
+$computeSummary.session = 7
+foreach ($drops in 1, -1, 'missing', $null) {
+    $primary.present_nothing_drops = $drops
+    Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'present_nothing_drops') 'Refused frames cannot count as coalesced.'
+}
+$primary.present_nothing_drops = 0
+Assert-True ($null -eq (Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary)) 'Allow coalescing with zero refused frames.'
 Assert-True ($null -eq (Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary)) `
     'Qt can coalesce accepted frames while presenting several unique OpenGL frames.'
 $managedWithCudaFlags = New-LaunchEnv @{

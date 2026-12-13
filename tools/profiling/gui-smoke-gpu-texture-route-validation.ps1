@@ -111,7 +111,18 @@ function Test-GuiSmokeGpuReconTexturePresentRouteRequested {
 # returns $null when the route was not requested, or was requested and every
 # frame reached gpu_texture_no_readback.
 function Set-GuiSmokeEffectivePreviewProcessing {
-    param($Environment, [string]$PreviewProcessing)
+    param($Environment, [string]$PreviewProcessing, [string[]]$CliArguments = @())
+
+    # QCommandLineParser uses the last occurrence, including pass-through options.
+    for ($i = 0; $i -lt $CliArguments.Count; $i++) {
+        $arg = $CliArguments[$i]
+        if ($arg -ceq '--') { break }
+        if ($arg -cmatch '^--gpu-preview-processing=(.*)$') {
+            $PreviewProcessing = $Matches[1].Trim()
+        } elseif ($arg -ceq '--gpu-preview-processing' -and $i + 1 -lt $CliArguments.Count) {
+            $PreviewProcessing = $CliArguments[++$i].Trim()
+        }
+    }
 
     # The application's explicit processing opt-out still blocks OpenGL
     # reconstruction when the CLI selects GPU preview or standalone AMaZE.
@@ -120,8 +131,15 @@ function Set-GuiSmokeEffectivePreviewProcessing {
     }
 }
 
+function Select-GuiSmokeSessionRecords {
+    param($Lines, [string]$Record, [string]$Session)
+    if ($Session -cnotmatch '^[0-9]+$') { return }
+    $pattern = '(?:^|\s)playback_smoke\.' + [regex]::Escape($Record) + '\s+session=' + $Session + '(?:\s|$)'
+    $Lines | Where-Object { $_ -cmatch $pattern }
+}
+
 function Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure {
-    param($LaunchEnv, $ClearedEnvironment = @(), $GpuSummary, $AmbientEnvironment = $null)
+    param($LaunchEnv, $ClearedEnvironment = @(), $GpuSummary, $AmbientEnvironment = $null, $PlaybackSummary)
 
     if (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested `
             -LaunchEnv $LaunchEnv -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment)) {
@@ -166,6 +184,17 @@ function Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure {
         return "gpu_texture_route_readback_regression: requested route has no gpu_texture_no_readback frames."
     }
     if ($glRequested) {
+        if ($PSBoundParameters.ContainsKey('PlaybackSummary')) {
+            $session = [string](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $PlaybackSummary 'session')
+            if ($session -cnotmatch '^[0-9]+$' -or $session -cne [string](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary 'session')) {
+                return 'gpu_texture_route_readback_regression: OpenGL proof must match the playback session.'
+            }
+            $drops = Get-GuiSmokeExactCounter -Min 0 -Value (
+                Get-GuiSmokeGpuTextureRouteObjectPropertyValue $PlaybackSummary 'present_nothing_drops')
+            if (-not $drops.ok -or -not $drops.present -or $drops.value -ne 0) {
+                return 'gpu_texture_route_readback_regression: OpenGL proof requires zero present_nothing_drops.'
+            }
+        }
         foreach ($name in $fallbackCounters) {
             if ($null -eq (Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary $name)) {
                 return "gpu_texture_route_readback_regression: OpenGL proof is missing $name."

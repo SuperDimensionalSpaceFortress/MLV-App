@@ -292,12 +292,18 @@ TEST(GlComputeRecon, QtPaintCreditsComputeOnlyAfterTheNativeSwap)
 TEST(GlComputeRecon, AudioFenceRequiresTheSwappedSerial)
 {
     const auto main = readRepoText("platform/qt/MainWindow.cpp");
-    const auto fence = main.section("const auto completeOpenGlPaintForAudio =", 1, 1).section("};", 0, 0);
-    ASSERT_TRUE(fence.contains("m_tryToSyncAudio"));
-    ASSERT_TRUE(fence.contains("paintPendingForSerialIfActive(task.requestSerial)"));
-    ASSERT_TRUE(fence.contains("paintPendingNowIfActive(&shownSerial)"));
-    ASSERT_TRUE(fence.contains("shownSerial == task.requestSerial"));
-    ASSERT_EQ(2, int(main.count("completeOpenGlPaintForAudio(")));
+    ASSERT_TRUE(main.contains("GpuDisplayWindow::paintPendingForSerialIfActive(m_lastDisplayedPlaybackSerial)"));
+    ASSERT_TRUE(main.contains("m_deferredGlAudioSerial = m_lastDisplayedPlaybackSerial"));
+    const auto fence = main.section("void MainWindow::noteAvSyncPainted(", 1, 1).section("double paintReportMs", 0, 0);
+    ASSERT_TRUE(fence.contains("serial == m_deferredGlAudioSerial"));
+    ASSERT_TRUE(fence.contains("serial == m_lastDisplayedPlaybackSerial"));
+    ASSERT_TRUE(fence.contains("m_deferredGlAudioFrame == m_lastDisplayedPlaybackFrame"));
+    ASSERT_TRUE(fence.contains("syncAudioAtPresentation(m_deferredGlAudioFrame, false)"));
+    ASSERT_FALSE(main.contains("completeOpenGlPaintForAudio("));
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    ASSERT_EQ(2, int(win.count("framebuffer.bindWindow(*this)")));
+    ASSERT_TRUE(win.contains("GpuPixelPackScope pack"));
+    ASSERT_EQ(6, int(main.count("effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest)")));
 }
 
 TEST(GlComputeRecon, PromotionKeepsTheMatchingFactorAtCpuPrecision)

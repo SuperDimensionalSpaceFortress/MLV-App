@@ -2625,6 +2625,15 @@ static bool playbackPreviewRequested()
     return playbackFeatureRequested(gpuPreviewProcessingEnvironmentVariableName(), gpuPreviewProcessingRequestedByEnvironment());
 }
 
+static GpuPreviewProcessingBackendRequest effectivePreviewRequest(GpuPreviewProcessingBackendRequest request)
+{
+    // Preserve an explicit processing opt-out even when --gpu-amaze-debayer
+    // implies a GPU preview request. CUDA retains its existing CLI precedence.
+    return mainWindowEffectivePreviewRequest(request, playback_backend::openGlComputeRequested(),
+        qEnvironmentVariableIsSet(gpuPreviewProcessingEnvironmentVariableName()),
+        gpuPreviewProcessingRequestedByEnvironment());
+}
+
 static bool playbackAmazeRequested()
 {
     return playbackFeatureRequested(gpuAmazeDebayerEnvironmentVariableName(), gpuAmazeDebayerRequestedByEnvironment());
@@ -5322,6 +5331,7 @@ void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )
     // guard so the next (correct) frame is shown regardless of the previous run.
     m_lastPresentedPlaybackFrame = -1;
     m_lastDisplayedPlaybackFrame = -1;
+    m_deferredGlAudioSerial = 0;
     std::vector<uint64_t> serialsToRelease;
     bool droppedPending = false;
     size_t droppedResults = 0;
@@ -6889,20 +6899,6 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         if( presented ) presentHandOffStageTime = mlv_stage_timing_now();
         return presented;
     };
-    const auto completeOpenGlPaintForAudio = [&](bool submitted) {
-        if (!submitted || !playback_backend::openGlComputeRequested()
-            || !m_tryToSyncAudio || !m_pAudioPlayback || !m_pAudioPlayback->hasValidAudio()
-            || !ui->actionAudioOutput->isChecked() || !ui->actionPlay->isChecked()
-            || !ui->actionDropFrameMode->isChecked() || !playback_conform::audioSyncAllowed(playbackConformActive())
-            || !GpuDisplayWindow::paintPendingForSerialIfActive(task.requestSerial))
-            return submitted;
-
-        // An audio start or resync needs a real swap timestamp. Otherwise
-        // preserve the selected deferred-paint behavior.
-        quint64 shownSerial = 0;
-        return GpuDisplayWindow::paintPendingNowIfActive(&shownSerial)
-            && shownSerial == task.requestSerial;
-    };
     const size_t expectedAmazeTextureRawFloats =
         static_cast<size_t>( sourceWidth ) * static_cast<size_t>( sourceHeight );
     const bool gpuAmazeTexturePresentRequested =
@@ -6947,7 +6943,6 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 &textureReason,
                 &textureRenderer,
                 &textureTiming );
-            presentedAmazeTexture = completeOpenGlPaintForAudio(presentedAmazeTexture);
             m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();
             m_lastPresentTailTimingKnown = true;
             if( presentedAmazeTexture )
@@ -7257,7 +7252,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         textureDisplaySourceHeight,
                         task.stretchX,
                         task.stretchY );
-                framePresentedByViewport = notePresentHandOff(completeOpenGlPaintForAudio(
+                framePresentedByViewport = notePresentHandOff(
                     GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive(
                         task.gpuPlaybackReconTextureInputBayerFrame,
                         task.gpuPlaybackReconTextureInputBayerFrameSize,
@@ -7274,7 +7269,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         task.gpuPlaybackReconTextureRetainedDeviceHeight,
                         textureDisplaySize.width(),
                         textureDisplaySize.height(),
-                        task.requestSerial ) ));
+                        task.requestSerial ) );
                 texturePresentSetupTiming =
                     GpuDisplayWindow::lastPresentSetupTimingIfActive();
                 texturePresentSetupTimingKnown = true;
@@ -8908,7 +8903,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     renderPolicy.gpuViewportInstalled = gpuPreviewSurfaceActive();
     renderPolicy.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
-    renderPolicy.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
+    renderPolicy.gpuPreviewProcessingBackendRequest = effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     renderPolicy.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             playbackPreviewRequested(),
@@ -25594,6 +25589,7 @@ void MainWindow::requestPlaybackAudioSync( void )
     // supersedes an A/V resync still waiting for the consumer, which then books it only if the A/V check asked last
     m_avSyncResyncRequested = false;
     if( !playback_conform::audioSyncAllowed( playbackConformActive() ) ) return;
+    m_deferredGlAudioSerial = 0;
     m_tryToSyncAudio = true;
 }
 
@@ -25784,6 +25780,15 @@ void MainWindow::noteAvSyncResyncRefused( int displayFrame, double nowMs )
 void MainWindow::noteAvSyncPainted( uint64_t serial )
 {
     if( QThread::currentThread() != thread() ) return;
+    if (serial != 0 && serial == m_deferredGlAudioSerial)
+    {
+        m_deferredGlAudioSerial = 0;
+        if (serial == m_lastDisplayedPlaybackSerial && m_deferredGlAudioFrame == m_lastDisplayedPlaybackFrame)
+        {
+            m_lastPlaybackPresentEndStageTime = mlv_stage_timing_now();
+            syncAudioAtPresentation(m_deferredGlAudioFrame, false);
+        }
+    }
     double paintReportMs = 0.0;
     if( !m_avSyncShown.atPaint( serial, mlv_stage_timing_now() * 1000.0, &paintReportMs ) ) return;
     const int frame = m_avSyncDeferredFrame;
@@ -27115,7 +27120,7 @@ bool MainWindow::shouldUseGpuPreviewProcessingPath( void ) const
     policyState.gpuViewportInstalled = gpuPreviewSurfaceActive();
     policyState.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
-    policyState.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
+    policyState.gpuPreviewProcessingBackendRequest = effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             playbackPreviewRequested(),
@@ -27142,7 +27147,7 @@ bool MainWindow::shouldUseGpuBilinearDebayerPath( void ) const
     policyState.gpuViewportInstalled = gpuPreviewSurfaceActive();
     policyState.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
-    policyState.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
+    policyState.gpuPreviewProcessingBackendRequest = effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             playbackPreviewRequested(),
@@ -27174,7 +27179,7 @@ bool MainWindow::shouldUseGpuAmazeDebayerPath( void ) const
     policyState.gpuViewportInstalled = gpuPreviewSurfaceActive();
     policyState.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
-    policyState.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
+    policyState.gpuPreviewProcessingBackendRequest = effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             playbackPreviewRequested(),
@@ -30928,7 +30933,7 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
     policyState.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
     policyState.gpuPreviewProcessingBackendRequest =
-        m_gpuPreviewProcessingBackendRequest;
+        effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest);
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             playbackPreviewRequested(),
@@ -31296,7 +31301,7 @@ bool MainWindow::gpuTextureNoReadbackInfrastructureEligible( void ) const
             playback_recon_requested_by_environment(),
             playback_recon_texture_present_requested_by_environment(),
             /*gpuPreviewProcessingSupported*/ true,
-            m_gpuPreviewProcessingBackendRequest == GpuPreviewProcessingBackendRequest::Cpu,
+            effectivePreviewRequest(m_gpuPreviewProcessingBackendRequest) == GpuPreviewProcessingBackendRequest::Cpu,
             requestedPhase3Mode == Phase3Mode::DecodeReconProcess,
             ui->actionCaching->isChecked() );
     // Evaluate counterfactual scale eligibility with scopes/effects removed
@@ -42792,6 +42797,83 @@ bool MainWindow::isLookAssistFrameSettledForAnalysis( int baselineFrame,
     return static_cast<int>( m_lastPresentedRequestContext.frameNumber ) == baselineFrame;
 }
 
+void MainWindow::syncAudioAtPresentation(int displayFrame, bool splitFirst)
+{
+    if( m_tryToSyncAudio && m_pAudioPlayback && m_pAudioPlayback->hasValidAudio()
+     && ui->actionAudioOutput->isChecked() && ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked()
+     && playback_conform::audioSyncAllowed( playbackConformActive() ) )
+    {
+        m_tryToSyncAudio = false;
+        ++m_playbackAudioSyncRequestCount;
+        const bool avSyncResync = m_avSyncResyncRequested;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (A5): booked here, where it lands
+        m_avSyncResyncRequested = false;
+        const double syncNow = mlv_stage_timing_now();
+        // r3 (pass 7 A2): the memo is the frame the audio is synced TO (held sink: the presented one, not the wrapped timeline)
+        const int syncFrame = mlvappPlaybackAudioSyncLegacyRequested() ? static_cast<int>( m_newPosDropMode )
+                                                                       : static_cast<int>( displayFrame );
+        const bool duplicateRecentSync = playback_audio_start::isDuplicateSync( m_lastPlaybackAudioSyncFrame,
+                                                                            m_lastPlaybackAudioSyncTime, syncFrame, syncNow );
+        if( duplicateRecentSync )
+        {
+            ++m_playbackAudioSyncSkippedCount;
+            if( avSyncResync ) noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );   // the memo refused it
+        }
+        else if( avSyncResync && avSyncResyncWithdrawn( static_cast<int>( displayFrame ), syncNow * 1000.0 ) )
+        {
+            // r4 (pass 9 A2): its drift, re-measured at this frame, no longer calls for it; r5 (G7): logged as suppressed
+            noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );
+        }
+        else
+        {
+            m_lastPlaybackAudioSyncFrame = syncFrame;
+            m_lastPlaybackAudioSyncTime = syncNow;
+            ++m_playbackAudioSyncAppliedCount;
+            m_playbackPresentTrace.noteAudioSync();
+            // r10 (b-I3, sol pass 22 A4 on 5ae42410): both routes anchor at (and the worker positions the content against) the
+            // time this frame was presented, its hand-off stamp; never the consumer's later clock
+            const double syncAnchorMs = playback_av_sync::presentAnchorMs( m_lastPlaybackPresentEndStageTime * 1000.0, syncNow * 1000.0 );
+            if( mlvappPlaybackAudioSyncLegacyRequested() )
+            {
+                const double audioStopStart = mlv_stage_timing_now();
+                m_pAudioPlayback->stop();
+                const double audioJumpStart = mlv_stage_timing_now();
+                m_pAudioPlayback->jumpToPos( syncFrame );
+                const double audioPlayStart = mlv_stage_timing_now();
+                m_pAudioPlayback->play();
+                if( splitFirst )
+                    m_playbackStartupSplit.noteFirstAudio( ( audioJumpStart - audioStopStart ) * 1000.0,
+                                                           ( audioPlayStart - audioJumpStart ) * 1000.0,
+                                                           ( mlv_stage_timing_now() - audioPlayStart ) * 1000.0 );
+                m_pAudioPlayback->noteLegacyStart( syncFrame, static_cast<int>( displayFrame ) );
+                m_avSync.anchor( syncFrame, syncAnchorMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (the feature is off in legacy)
+            }
+            else
+            {
+                // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: the audio thread hands the content to the held sink (resumed
+                // or re-opened first when needed) where the video will be when it is audible; this present is the
+                // anchor (syncAnchorMs, its hand-off stamp). The GUI thread never waits on it.
+                // r7 (pass 16 A2): a resync's ticket is watched by the audio worker with its note (the GUI takes no report lock)
+                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
+                // r5 (Grok CoS G7): the resync line is logged here, where it is applied (before the anchor moves)
+                if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
+                // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
+                // thread hands it over); a resync it asked for is counted when that ticket lands (A3 on 2e678116). r6 (G8,
+                // HUB RULING 2026-12-05T15:4xZ): its rate limits are booked HERE, where it is applied, held while it is in
+                // flight, re-stamped to its landing by the settle (pass 15 A1), and refunded once if it never happens (its ticket
+                // failed or was dropped by a later seek's sync, barrier timed out, abandoned, stopped). Fix iteration 1 (pass 16 A1):
+                // a seek's sync applied here refunds nothing: a superseded ticket read Pending can still land; the settle decides
+                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
+                if( avSyncResync )
+                {
+                    settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
+                    m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );   // pass 5 A3: watched
+                    m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );
+                }
+            }
+        }
+    }
+}
+
 void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                                        RenderFrameThread::ReadyFrame &readyFrame,
                                        const PresentationRequestContext &requestContext,
@@ -43127,79 +43209,18 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     }
 
     const double overlay_start = mlv_stage_timing_now();
-    if( m_tryToSyncAudio && m_pAudioPlayback && m_pAudioPlayback->hasValidAudio()
-     && ui->actionAudioOutput->isChecked() && ui->actionPlay->isChecked() && ui->actionDropFrameMode->isChecked()
-     && playback_conform::audioSyncAllowed( playbackConformActive() ) )
+    // A deferred GL window submits now and swaps later. Do not force a
+    // synchronous repaint after the submit timer has already stopped.
+    m_deferredGlAudioSerial = 0;
+    if (m_tryToSyncAudio && playback_backend::openGlComputeRequested()
+        && m_lastDisplayedPlaybackSerial != 0
+        && GpuDisplayWindow::paintPendingForSerialIfActive(m_lastDisplayedPlaybackSerial))
     {
-        m_tryToSyncAudio = false;
-        ++m_playbackAudioSyncRequestCount;
-        const bool avSyncResync = m_avSyncResyncRequested;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (A5): booked here, where it lands
-        m_avSyncResyncRequested = false;
-        const double syncNow = mlv_stage_timing_now();
-        // r3 (pass 7 A2): the memo is the frame the audio is synced TO (held sink: the presented one, not the wrapped timeline)
-        const int syncFrame = mlvappPlaybackAudioSyncLegacyRequested() ? static_cast<int>( m_newPosDropMode )
-                                                                       : static_cast<int>( displayFrame );
-        const bool duplicateRecentSync = playback_audio_start::isDuplicateSync( m_lastPlaybackAudioSyncFrame,
-                                                                            m_lastPlaybackAudioSyncTime, syncFrame, syncNow );
-        if( duplicateRecentSync )
-        {
-            ++m_playbackAudioSyncSkippedCount;
-            if( avSyncResync ) noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );   // the memo refused it
-        }
-        else if( avSyncResync && avSyncResyncWithdrawn( static_cast<int>( displayFrame ), syncNow * 1000.0 ) )
-        {
-            // r4 (pass 9 A2): its drift, re-measured at this frame, no longer calls for it; r5 (G7): logged as suppressed
-            noteAvSyncResyncRefused( static_cast<int>( displayFrame ), syncNow * 1000.0 );
-        }
-        else
-        {
-            m_lastPlaybackAudioSyncFrame = syncFrame;
-            m_lastPlaybackAudioSyncTime = syncNow;
-            ++m_playbackAudioSyncAppliedCount;
-            m_playbackPresentTrace.noteAudioSync();
-            // r10 (b-I3, sol pass 22 A4 on 5ae42410): both routes anchor at (and the worker positions the content against) the
-            // time this frame was presented, its hand-off stamp; never the consumer's later clock
-            const double syncAnchorMs = playback_av_sync::presentAnchorMs( m_lastPlaybackPresentEndStageTime * 1000.0, syncNow * 1000.0 );
-            if( mlvappPlaybackAudioSyncLegacyRequested() )
-            {
-                const double audioStopStart = mlv_stage_timing_now();
-                m_pAudioPlayback->stop();
-                const double audioJumpStart = mlv_stage_timing_now();
-                m_pAudioPlayback->jumpToPos( syncFrame );
-                const double audioPlayStart = mlv_stage_timing_now();
-                m_pAudioPlayback->play();
-                if( splitFirst )
-                    m_playbackStartupSplit.noteFirstAudio( ( audioJumpStart - audioStopStart ) * 1000.0,
-                                                           ( audioPlayStart - audioJumpStart ) * 1000.0,
-                                                           ( mlv_stage_timing_now() - audioPlayStart ) * 1000.0 );
-                m_pAudioPlayback->noteLegacyStart( syncFrame, static_cast<int>( displayFrame ) );
-                m_avSync.anchor( syncFrame, syncAnchorMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (the feature is off in legacy)
-            }
-            else
-            {
-                // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row A: the audio thread hands the content to the held sink (resumed
-                // or re-opened first when needed) where the video will be when it is audible; this present is the
-                // anchor (syncAnchorMs, its hand-off stamp). The GUI thread never waits on it.
-                // r7 (pass 16 A2): a resync's ticket is watched by the audio worker with its note (the GUI takes no report lock)
-                m_pAudioPlayback->syncAndPlay( static_cast<int>( displayFrame ), syncAnchorMs, avSyncResync );
-                // r5 (Grok CoS G7): the resync line is logged here, where it is applied (before the anchor moves)
-                if( avSyncResync ) noteAvSyncAction( m_avSyncResyncDecision, static_cast<int>( displayFrame ), syncAnchorMs, 0.0 );
-                // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's audio clock is this very anchor (measured once the audio
-                // thread hands it over); a resync it asked for is counted when that ticket lands (A3 on 2e678116). r6 (G8,
-                // HUB RULING 2026-12-05T15:4xZ): its rate limits are booked HERE, where it is applied, held while it is in
-                // flight, re-stamped to its landing by the settle (pass 15 A1), and refunded once if it never happens (its ticket
-                // failed or was dropped by a later seek's sync, barrier timed out, abandoned, stopped). Fix iteration 1 (pass 16 A1):
-                // a seek's sync applied here refunds nothing: a superseded ticket read Pending can still land; the settle decides
-                m_avSync.anchor( static_cast<int>( displayFrame ), syncAnchorMs );
-                if( avSyncResync )
-                {
-                    settleAvSyncResyncAwait();   // A2 (2a06342c): earlier resyncs' outcomes first; a pending one stays awaited
-                    m_avSyncResyncAwaitTickets.push_back( m_pAudioPlayback->lastPostedSyncTicket() );   // pass 5 A3: watched
-                    m_avSyncResyncAwaitBookings.push_back( { m_avSyncResyncAwaitTickets.back(), m_avSync.bookAppliedResync( m_avSyncResyncCause, syncAnchorMs ) } );
-                }
-            }
-        }
+        m_deferredGlAudioSerial = m_lastDisplayedPlaybackSerial;
+        m_deferredGlAudioFrame = static_cast<int>(displayFrame);
     }
+    else
+        syncAudioAtPresentation(static_cast<int>(displayFrame), splitFirst);
     if( splitFirst )
     {
         const double t = mlv_stage_timing_now();
