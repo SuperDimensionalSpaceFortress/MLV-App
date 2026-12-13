@@ -1019,6 +1019,17 @@ TEST(GlComputeAmazeR2c, A39TextureCheckRefusesABorderedLevel0)
     ASSERT_TRUE(body.contains(QStringLiteral("GLint border = -1;")));
 }
 
+TEST(GlComputeAmazeR2c, A39BorderPredicateAcceptsOnlyBorderZero)
+{
+    // Exhaustive over -2..2 (GL allows border 0 or 1; -1 is a failed query's sentinel).
+    for (int border = -2; border <= 2; ++border)
+    {
+        ASSERT_EQ(border == 0, GpuGlComputeAmaze::level0HasNoBorder(border));
+    }
+    ASSERT_FALSE(GpuGlComputeAmaze::level0HasNoBorder(INT_MIN));
+    ASSERT_FALSE(GpuGlComputeAmaze::level0HasNoBorder(INT_MAX));
+}
+
 TEST(GlComputeAmazeR2c, A40NoConditionalRenderIsActiveAroundTheDispatches)
 {
     // GL discards compute dispatches inside a conditional render whose query passed no samples,

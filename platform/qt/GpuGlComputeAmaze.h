@@ -133,6 +133,14 @@ public:
         return baseLevel == 0;
     }
 
+    /* r2c A39: a bordered level 0 (compatibility profile) cannot be bound to an image unit:
+     * its stores are discarded and its loads read zero, with no GL error. Only border 0 is
+     * accepted; a failed query (left at -1) fails closed. */
+    static constexpr bool level0HasNoBorder(int border)
+    {
+        return border == 0;
+    }
+
     /* Compile all AMaZE compute shaders against ctx. Fails closed (returns false
      * and sets shaderFailed()) if any shader fails to compile or link. */
     bool ensurePrograms(GpuGlComputeContext &ctx, QString *reason = nullptr);
@@ -143,7 +151,13 @@ public:
     const QString &lastError() const { return m_lastError; }
 
     /* Standalone non-Dual-ISO GPU AMaZE zero-readback presentation from post-WB
-     * float raw frame into an existing GL_RGBA16 texture. */
+     * float raw frame into an existing GL_RGBA16 texture.
+     *
+     * Precondition (r2c A40): no conditional render is active (no glBeginConditionalRender
+     * without its glEndConditionalRender) when any render entry below is called. GL discards
+     * compute dispatches inside a conditional render whose query passed no samples, without an
+     * error, and GL has no query for an active conditional render, so the entries cannot detect
+     * it. No product code begins a conditional render (pinned by the A40 test row). */
     bool renderPostWbGlTexture(GpuGlComputeContext &ctx,
                                const float *rawFrame,
                                unsigned int outRgba16GlTexture,
