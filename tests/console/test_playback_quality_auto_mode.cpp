@@ -1175,6 +1175,53 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2TimingSweepPhase3ReconAndRgb16Pre
     ASSERT_TRUE( upgraded > 0 );
 }
 
+/* r2b wiring pins (adversary r2 on 0579b89a). A6: the explicit Auto fast-path diagnostics (ForceFast / SuppressFast)
+ * keep their x4 control scale -- the CPU controller does not own the scale under them. A3: a Preview Resolution pick
+ * that leaves both proxy cores' effective state unchanged (MLVAPP_DISABLE_*_PREVIEW pin them) keeps the floor. A5: the
+ * Phase3 workers' active timers exclude the stage-timing CSV sink (its mutex and flush). */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2bWiringA3A5A6)
+{
+    const QString source = cpuAutoScaleSourceFile( "platform/qt/MainWindow.cpp" );
+    ASSERT_FALSE( source.isEmpty() );
+    const QString finish = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+        QStringLiteral( "splitStep( playback_startup_split::StepAuto );" ) );
+    ASSERT_FALSE( finish.isEmpty() );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "playback_auto_fast_path_diag_mode() != PlaybackAutoFastPathDiagnosticMode::Normal" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "!autoFastPathDiagnosticActive" ) ) );
+    const QString previewRes = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::applyPlaybackPreviewResolution(" ),
+        QStringLiteral( "void MainWindow::initPlaybackPreviewResolutionFromSettings(" ) );
+    ASSERT_FALSE( previewRes.isEmpty() );
+    ASSERT_FALSE( previewRes.contains( QStringLiteral( "resetPlaybackQualityAutoRunState();" ) ) );
+    ASSERT_TRUE( previewRes.contains( QStringLiteral( "playbackProxyCoresEffectiveMask(" ) ) );
+    const int maskBefore = previewRes.indexOf( QStringLiteral( "const int proxyCoresBefore =" ) );
+    const int setLevel = previewRes.indexOf( QStringLiteral( "mlvSetPlaybackProxyLevel(" ) );
+    ASSERT_TRUE( maskBefore >= 0 && setLevel > maskBefore );
+
+    const QString render = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.cpp" );
+    ASSERT_FALSE( render.isEmpty() );
+    const QString decode = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::decodeFrameForWorker(" ),
+        QStringLiteral( "void RenderFrameThread::signalDecodeDoneFromWorker(" ) );
+    ASSERT_FALSE( decode.isEmpty() );
+    const int decodeEnter = decode.indexOf( QStringLiteral( "\"enter\"" ) );
+    const int decodeActiveStart = decode.indexOf( QStringLiteral( "const double decodeActiveStartStageTime = mlv_stage_timing_now();" ) );
+    ASSERT_TRUE( decodeEnter >= 0 && decodeActiveStart > decodeEnter );
+    ASSERT_TRUE( decode.contains( QStringLiteral( "decodeEndStageTime - decodeActiveStartStageTime" ) ) );
+    const QString recon = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::reconFrameForWorker(" ),
+        QStringLiteral( "void RenderFrameThread::signalReconDoneFromWorker(" ) );
+    ASSERT_FALSE( recon.isEmpty() );
+    const int reconEnter = recon.indexOf( QStringLiteral( "\"enter\"" ) );
+    const int reconActiveStart = recon.indexOf( QStringLiteral( "const double reconActiveStartStageTime = mlv_stage_timing_now();" ) );
+    const int reconActiveEnd = recon.indexOf( QStringLiteral( "const double reconActiveEndStageTime = mlv_stage_timing_now();" ) );
+    const int reconLeave = recon.indexOf( QStringLiteral( "\"leave\"" ) );
+    ASSERT_TRUE( reconEnter >= 0 && reconActiveStart > reconEnter );
+    ASSERT_TRUE( reconActiveEnd >= 0 && reconLeave > reconActiveEnd );
+    ASSERT_TRUE( recon.contains( QStringLiteral( "reconActiveEndStageTime - reconActiveStartStageTime" ) ) );
+}
+
 /* r2 (r1c A5): the reset kind follows the EFFECTIVE policy. With MLVAPP_PLAYBACK_SCALE_FACTOR set (auto alias or
  * fixed) a GUI scale pick is ignored and keeps the floor; with it unset the pick is effective and resets. With an
  * env preview-mode override the effective aggressive mode is unchanged and the floor is kept. */
