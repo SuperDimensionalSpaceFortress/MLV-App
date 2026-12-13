@@ -750,7 +750,7 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         self.assertFalse((self.artifacts() / "capture" / "reference-frame-candidate.json").exists())
 
     # --- F-01 footage-path-disclosure: a SUCCESSFUL capture publishes nothing that names the owner's part path ---------------------------------
-    APP_LOG_PREFIX = "[2026-11-20T00:00:00.000Z] [info] [0x1] "
+    APP_LOG_PREFIX = oracle_tests.APP_LOG_PREFIX
 
     def run_stand_in_capture(self, name: str, edit: tuple[str, str] | None = None,
                              more_edits: tuple[tuple[str, str], ...] = (), generator_args: tuple[str, ...] = (),
