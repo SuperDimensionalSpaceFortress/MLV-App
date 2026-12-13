@@ -457,7 +457,10 @@ if ($null -ne $deadlineGiven -and ($deadlineGiven -le $dlCheckedUtc -or (Test-Dv
 # seen absent (another writer, or an inherited PathType parameter default, could make that read wrong), missed parents New-Item made and swallowed a failed delete.
 # A check cannot stop a write that starts after it (a stall between the check and the call): such a write is refused at the next check, with what it made left in place.
 # (adversary-894a1026.json A4: the -RunDir resolution is inside the same catch, so a setup that fails there after the deadline passed is typed too.)
+# r5 (keys r4b B1, adversary r4c A2): -RunDir is resolved to its provider path FIRST, against the PowerShell location, and the write and every later path are built from that
+# one value. Joined raw, a bare drive spec ('C:') made C:\batch-jobs at the drive root while Resolve-Path named the drive's current directory as the run dir.
 try {
+    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir)
     New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null
     $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 }

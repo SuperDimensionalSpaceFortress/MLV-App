@@ -10795,7 +10795,11 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
                 got_leg = self.run_ps(f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n" + leg_receipt_root_guard_ps(DV / "Invoke-VenueLeg.ps1", bad[name]))
                 self.assertTrue(got_leg.startswith("REFUSED DVE_RECEIPT_ROOT_MUST_STAY_LOCAL"), got_leg)
         batch_text = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
-        self.assertNotIn("GetUnresolvedProviderPathFromPSPath", batch_text, "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
+        # (VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r5: the one use of the resolver is -RunDir's, in the run-dir setup AFTER the -ReceiptRoot guard; it never takes -ReceiptRoot)
+        rr_guard = batch_text[batch_text.index("if ([string]::IsNullOrWhiteSpace($ReceiptRoot))"):batch_text.index("\n$DeadlineUtc = ")]
+        self.assertNotIn("GetUnresolvedProviderPathFromPSPath", rr_guard, "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
+        self.assertEqual(re.findall(r"GetUnresolvedProviderPathFromPSPath\(([^)]*)\)", batch_text), ["$RunDir"], "the resolver never takes -ReceiptRoot")
+        self.assertLess(batch_text.index("Test-DvLocalReceiptRoot -Path $ReceiptRoot"), batch_text.index("GetUnresolvedProviderPathFromPSPath"))
         # a provider-qualified or drive-relative spelling stays refused (the helper resolves a relative value through the file system only)
         base = self.clean_base()
         odd = {"registry": "HKLM:\\Software\\.claude-state\\r", "env-drive": "Env:\\x\\.claude-state\\r", "drive-relative": "C:rel\\.claude-state\\r",
@@ -12012,23 +12016,28 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(src.count("\n$t0 = [DateTime]::UtcNow\n"), 1, "one run-start read")
         self.assertIn("$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })", src[t0:t0 + 1600], "the deadline follows the run start")
 
-    def _run_setup_block(self, run_dir: Path, *, ahead_ms: int, spin_on: str, prelude: str = "") -> subprocess.CompletedProcess:
+    def _run_setup_block(self, run_dir: Path, *, ahead_ms: int, spin_on: str, prelude: str = "", pause_ms: int = 0) -> subprocess.CompletedProcess:
         """The runner's OWN -DeadlineUtc / run-dir setup lines (from the parse to $pwshExe), run alone with a stub Stop-Usage and a New-Item that really makes the directory
         and, on the call named by spin_on ('jobs' = the one batch-jobs write, 'none'), first waits until the deadline has passed (a slow or suspended setup, no sleep), then makes
-        the directory (and throws as New-Item does when that fails)."""
+        the directory (and throws as New-Item does when that fails).
+        r5 (sol r4b, pass-7 A3 / Grok G4): the deadline given is an hour ahead, so no scheduler pause before the pre-write check can pass it; a spinning setup write then sets it
+        ahead_ms after ITS OWN start (a deadline ahead at the check that passes during the write), never ahead_ms after a wall stamp taken before pwsh reached the check.
+        pause_ms busy-waits that long between the stamp and the block: the scheduler pause the fixture must survive."""
         src = RUNNER.read_text(encoding="utf-8")
         block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        dl_at_write = f"$script:deadlineGiven = [DateTime]::UtcNow.AddMilliseconds({ahead_ms}); while ([DateTime]::UtcNow -le $deadlineGiven) {{ }}"
         script = (
             prelude
             + "function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n"
             + f"$script:spinOn = '{spin_on}'\n"
             + "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path)\n"
-            + "  $which = $(if ($Path -like '*batch-jobs') { 'jobs' } else { 'run' }); if ($which -ceq $script:spinOn) { while ([DateTime]::UtcNow -le $deadlineGiven) { } }\n"
+            + "  $which = $(if ($Path -like '*batch-jobs') { 'jobs' } else { 'run' }); if ($which -ceq $script:spinOn) { " + dl_at_write + " }\n"
             + "  $null = [IO.Directory]::CreateDirectory($Path)\n"
-            + "  if ($script:spinOn -ceq 'jobs-vanish') { while ([DateTime]::UtcNow -le $deadlineGiven) { }; [IO.Directory]::Move($RunDir, \"$RunDir.moved\") }\n"
+            + "  if ($script:spinOn -ceq 'jobs-vanish') { " + dl_at_write + "; [IO.Directory]::Move($RunDir, \"$RunDir.moved\") }\n"
             + "  return [IO.DirectoryInfo]::new($Path) }\n"
             + f"$RunDir = '{psq(run_dir)}'\n"
-            + f"$DeadlineUtc = [DateTime]::UtcNow.AddMilliseconds({ahead_ms}).ToString('o')\n"
+            + f"$DeadlineUtc = [DateTime]::UtcNow.AddMilliseconds({ahead_ms if spin_on == 'none' else 3_600_000}).ToString('o')\n"
+            + f"$pauseSw = [Diagnostics.Stopwatch]::StartNew(); while ($pauseSw.Elapsed.TotalMilliseconds -lt {pause_ms}) {{ }}\n"
             + block
             + "\n[Console]::Out.WriteLine('DEADLINE=' + $deadline.ToString('o') + ' GIVEN=' + $deadlineGiven.ToString('o'))\nexit 0\n")
         return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
@@ -12249,6 +12258,68 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(m.group(1), m.group(2), "the run's deadline is the given instant")
         self.assertTrue((run_dir / "batch-jobs").is_dir())
 
+    def test_deadline_utc_setup_write_lands_under_the_resolved_run_dir_for_every_spelling(self) -> None:
+        # r5 (keys r4b B1: fable, sol, opus key3; adversary r4c A2): the one setup write joined batch-jobs onto the RAW -RunDir before it was resolved. A bare drive spec
+        # ('C:' from a cwd that is not the drive root) made C:\batch-jobs at the DRIVE ROOT while Resolve-Path named the drive's current directory, so batch-jobs under the run
+        # dir was never made (every job JOB_WRITE_FAILED) and a directory was written outside -RunDir. Run here on a PSDrive rooted in this case's temp dir (never a real drive
+        # root): the runner's own setup lines with the REAL New-Item, from a location one level below each drive's root. P-06 sweep: bare drive, drive-relative child, '.',
+        # '..', relative, relative with a trailing slash, absolute, absolute with a trailing slash, drive-rooted. Each must make exactly one batch-jobs, under the run dir the
+        # script then uses, with nothing else under that drive's root; a UNC spelling resolves to itself (computed through the same resolution line, nothing written).
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        rows = []
+        for i, (spec_t, rel) in enumerate((("{V}:", "sub"), ("{V}:sub2", "sub/sub2"), (".", "sub"), ("..", ""), ("rel\\run", "sub/rel/run"),
+                                           ("rel\\run2\\", "sub/rel/run2"), ("{D}\\abs\\run", "abs/run"), ("{D}\\abs\\run2\\", "abs/run2"), ("{V}:\\abs3", "abs3"))):
+            root = self.case / f"drv-{i}"
+            (root / "sub").mkdir(parents=True)
+            rows.append((i, root, spec_t.replace("{V}", f"VLB{i}").replace("{D}", str(root)), root / rel if rel else root))
+        script = ("function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n"
+                  "function Invoke-Setup([string]$Spec) { $RunDir = $Spec; $DeadlineUtc = ''\n" + block + "\nreturn $RunDir + '|' + $jobDir }\n")
+        for i, root, spec, _ in rows:
+            script += (f"$null = New-PSDrive -Name 'VLB{i}' -PSProvider FileSystem -Root '{psq(root)}' -Scope Global; Set-Location -LiteralPath 'VLB{i}:\\sub'\n"
+                       f"try {{ [Console]::Out.WriteLine('ROW|{i}|' + (Invoke-Setup '{psq(spec)}')) }} catch {{ [Console]::Out.WriteLine('ERR|{i}|' + $_.Exception.Message) }}\n")
+        script += ("$unc = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('\\\\srv\\share\\run')\n"
+                   "[Console]::Out.WriteLine('UNC|' + $unc + '|' + (Join-Path $unc 'batch-jobs'))\n")
+        ps1 = self.case / "setup-paths.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = {int(ln.split("|")[1]): ln.split("|")[2:] for ln in out.stdout.splitlines() if ln.startswith(("ROW|", "ERR|"))}
+        norm = lambda p: os.path.normcase(str(p).rstrip("\\/"))
+        bad = []
+        for i, root, spec, want in rows:
+            made = sorted(norm(p) for p in root.rglob("batch-jobs"))
+            if made != [norm(want / "batch-jobs")]:
+                bad.append({"spec": spec, "batch-jobs made": made, "want": norm(want / "batch-jobs")})
+            if got.get(i) is None or len(got[i]) != 2 or norm(got[i][0]) != norm(want) or norm(got[i][1]) != norm(want / "batch-jobs"):
+                bad.append({"spec": spec, "runDir|jobDir": got.get(i), "want": norm(want)})
+        self.assertEqual(bad, [], f"{len(bad)} wrong: {bad}\n{out.stdout}{out.stderr}")
+        self.assertIn("UNC|\\\\srv\\share\\run|\\\\srv\\share\\run\\batch-jobs", out.stdout)
+        setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        self.assertLess(setup.index("$RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir)"),
+                        setup.index("New-Item -ItemType Directory"), "the run dir is resolved before the write is built from it")
+
+    def test_deadline_utc_setup_fixtures_hold_under_a_scheduler_pause(self) -> None:
+        # r5 (sol r4b hardening, pass-7 A3 / Grok G4) TIMING SWEEP of the fixture itself: the setup rows stamped the deadline 400 ms ahead of a wall read taken before pwsh
+        # reached the pre-write check, so a pause over 400 ms there turned the row's EXPIRED_IN_SETUP into a (correct) DEADLINE_UTC_PAST and failed it. Each setup-expiry
+        # shape now runs with a pause of 0, 1, 399, 401, 1200 and 2500 ms between the stamp and the block (both sides of the old 400 ms bound) and still reaches its own outcome.
+        shapes = (("jobs", "", None, "run's start"), ("jobs", "$ErrorActionPreference = 'Stop'\n", "occupied", "the setup then failed"),
+                  ("jobs-vanish", "$ErrorActionPreference = 'Stop'\n", None, "the setup then failed"))
+        bad, points = [], 0
+        for pause in (0, 1, 399, 401, 1200, 2500):
+            for k, (spin_on, prelude, pre, want) in enumerate(shapes):
+                points += 1
+                run_dir = self.case / f"pause-{pause}-{k}"
+                if pre == "occupied":
+                    run_dir.mkdir()
+                    (run_dir / "batch-jobs").write_text("not a directory", encoding="utf-8")
+                out = self._run_setup_block(run_dir, ahead_ms=400, spin_on=spin_on, prelude=prelude, pause_ms=pause)
+                lines = [ln for ln in out.stderr.splitlines() if "BATCH_USAGE" in ln]
+                if out.returncode != 2 or len(lines) != 1 or "BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP " not in lines[0] or want not in lines[0]:
+                    bad.append({"pause_ms": pause, "shape": spin_on, "pre": pre, "rc": out.returncode, "stderr": out.stderr[-300:]})
+        self.assertEqual(points, 18)
+        self.assertEqual(bad, [], f"{len(bad)} of {points} points wrong: {bad[:4]}")
+
     def test_deadline_utc_setup_expiry_sweep_on_both_clocks(self) -> None:
         # r2 (adversary-610009d2.json A4) TIMING SWEEP: the setup-expiry rule read ONE wall clock, so a clock stepped back during setup let an expired deadline through. Swept
         # over the room left at the pre-write check, the true (monotonic) setup time from 0 to 2x that room in 1/20 steps plus one tick either side of it, and a wall-clock step
@@ -12278,7 +12349,8 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(setup.count("$dlClock = "), 1)
         self.assertNotIn("$dlClock.Elapsed $", setup, "every re-check counts from the anchor's end, never from the Stopwatch's start")
         past = setup.index("Stop-Usage \"DEADLINE_UTC_PAST ")
-        mk = setup.index("try {\n    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null\n    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path\n}\ncatch {\n")
+        mk = setup.index("try {\n    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir)\n"
+                         "    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null\n    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path\n}\ncatch {\n")
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
         recheck_fail = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))", mk)
         recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)")
