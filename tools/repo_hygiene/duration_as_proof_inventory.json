@@ -4494,6 +4494,16 @@
       ]
     },
     {
+      "path": "platform/qt/ClipLoadWorker.h",
+      "anchor": "if ( waitMs <= 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GUI-CLIP-LOAD-IO-OFF-THREAD-1 r5b (adversary 22a419ce A11): statFingerprintChecked's remaining wait budget, already spent or non-positive, short-circuits to TimedOut without starting a stat thread or taking a slot. A budget select on an input argument, never whether any stage ran; the stat's own completion is proven by its done flag and PublishStamp, pinned by test_clip_load_worker.cpp R5b_A11_AnExpiredWaitStartsNoStat and R5_StatWaitSweepTimesOutExactlyPastTheWait.",
+      "lines": [
+        190
+      ]
+    },
+    {
       "path": "platform/qt/PlaybackAudioStartPolicy.h",
       "anchor": "+ ( ( std :: isfinite ( hostBufferMs ) && hostBufferMs > 0.0 ) ? hostBufferMs : 0.0 ) ;",
       "class": "value_fallback_select",
