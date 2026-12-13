@@ -283,7 +283,9 @@ class DynamicCompletionTests(unittest.TestCase):
         report = compare.run(good, good, require_dynamic=True)
         self.assertEqual("identical", report["verdict"])
         self.assertEqual(1850, compare.measures(compare.parse_log(good))["dynamic_ms"])
-        for events in ((play,), (start, play), (done, play), (start, play, done),
+        restart = line("11.100", "0x1", "look_assist.setSliders.frame_ready_apply", "analysis_frame=0")
+        for events in ((start, done, play, restart), (start, done, play, start, done),
+                       (play,), (start, play), (done, play), (start, play, done),
                        (start, done, start, play), (start, done), (start, done, play, start),
                        (start, done.replace("keyframes=4", "keyframes=0"), play)):
             with self.subTest(events=events):

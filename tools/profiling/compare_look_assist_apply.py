@@ -209,9 +209,9 @@ def dynamic_landing_failure(rows, arm):
     pending = ready = played = False
     for number, _stamp, event, fields in rows:
         if event in ANALYSIS_START_EVENTS:
-            ready = pending = False
+            ready = pending = played = False
         elif event == "look_assist.dynamic.sample_start":
-            pending, ready = True, False
+            pending, ready, played = True, False, False
         elif event == "look_assist.dynamic.sample_complete":
             count = _int_or_none(fields.get("keyframes"))
             if not pending or not count or count < 1 or fields.get("dynamic") != str(int(count > 1)):
