@@ -10,6 +10,7 @@
 #ifndef GPUGLCOMPUTECONTEXT_H
 #define GPUGLCOMPUTECONTEXT_H
 
+#include <QByteArray>
 #include <QOpenGLContext>
 #include <QOpenGLExtraFunctions>
 #include <QString>
@@ -38,7 +39,7 @@ public:
     };
 
     GpuGlComputeContext() = default;
-    ~GpuGlComputeContext() = default;
+    ~GpuGlComputeContext();
 
     GpuGlComputeContext(const GpuGlComputeContext &) = delete;
     GpuGlComputeContext &operator=(const GpuGlComputeContext &) = delete;
@@ -61,7 +62,27 @@ public:
                     QString *reason = nullptr);
     void reset();
 
+    /* r2b A35: QOpenGLContext::create() on an already-created context destroys the native
+     * context first (emitting aboutToBeDestroyed) and keeps the same QObject address, so the
+     * pointer alone cannot tell the old native context from its replacement. initialize() calls
+     * this; on that signal the wrapper resets (generation() becomes 0, isReady() false), so no
+     * program or buffer made under the destroyed native context is accepted again. reset() and
+     * the destructor disconnect it. */
+    void watchNativeContext(QOpenGLContext *context);
+    /* Times the watched native context was destroyed while this wrapper watched it. */
+    quint64 nativeContextDestroyedCount() const { return m_nativeContextDestroyedCount; }
+
+    /* r1c A21/A30: a cache record is self-labelled, so a record written into the cache directory
+     * with the right label and another program's binary would link in its place. Until a loaded
+     * program can be verified against its source, the binary cache is neither read nor written. */
+    static constexpr bool kProgramBinaryCacheEnabled = false;
+
     bool isReady() const { return m_ready && m_gl != nullptr; }
+    /* r1c A27: a fresh token per successful initialize(), so resources made before a native
+     * context was re-created (same QOpenGLContext object) are never taken for the new one. */
+    quint64 generation() const { return m_generation; }
+    /* GL calls run in the current context; true only when that is this wrapper's context. */
+    bool isCurrent() const { return m_context != nullptr && QOpenGLContext::currentContext() == m_context; }
     QOpenGLContext *glContext() const { return m_context; }
     QOpenGLExtraFunctions *gl() const { return m_gl; }
     bool supportsProgramBinary() const { return m_supportsProgramBinary; }
@@ -85,20 +106,45 @@ public:
     void memoryBarrierSsbo();
     void memoryBarrierImage();
 
+    /* Drains every pending GL error. Returns true when none was pending (r1 A4: a failed
+     * allocation, upload or dispatch must refuse the frame, never be cached or presented). */
+    bool drainGlErrors();
+
+    /* ceil(count / localSize) without a signed overflow (r1 A16); 0 for a non-positive input. */
+    static GLuint dispatchGroupCount(int count, int localSize);
+
     static QString binaryCacheDirectory();
+    /* Every field is length-prefixed, so distinct tuples never encode to the same bytes (r1 A13);
+     * driverVersion is GL_VERSION, so a driver update misses the stale binary (Grok G7). */
     static QString computeCacheHash(const QString &rendererDescription,
                                     int glMajor,
                                     int glMinor,
                                     const QString &cacheKey,
-                                    const char *glslSource);
+                                    const char *glslSource,
+                                    const QString &driverVersion = QString());
+
+    /* Program-binary cache record (r1 A8). The record names the identity (the cache hash) it was
+     * saved for; decode refuses a record whose identity is not the requested one, so a file that
+     * holds another program's binary is never linked in its place. */
+    static QByteArray encodeProgramBinaryCacheRecord(const QString &identity,
+                                                     quint32 binaryFormat,
+                                                     const QByteArray &binary);
+    static bool decodeProgramBinaryCacheRecord(const QByteArray &record,
+                                               const QString &expectedIdentity,
+                                               quint32 *binaryFormat,
+                                               QByteArray *binary);
 
 private:
-    bool tryLoadProgramBinary(GLuint program, const QString &cacheFilePath);
-    void saveProgramBinary(GLuint program, const QString &cacheFilePath);
+    bool tryLoadProgramBinary(GLuint program, const QString &cacheFilePath, const QString &expectedIdentity);
+    void saveProgramBinary(GLuint program, const QString &cacheFilePath, const QString &identity);
 
     QOpenGLContext *m_context = nullptr;
     QOpenGLExtraFunctions *m_gl = nullptr;
+    QMetaObject::Connection m_nativeContextWatch;
+    quint64 m_nativeContextDestroyedCount = 0;
     QString m_rendererDescription;
+    QString m_driverVersion;
+    quint64 m_generation = 0;
     int m_glMajorVersion = 0;
     int m_glMinorVersion = 0;
     bool m_supportsProgramBinary = false;

@@ -1778,10 +1778,14 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     }
     applySamplingMode(options.samplingMode);
 
-    const bool useGl43Compute =
-        m_supportsGl43Compute
-        && !m_gl43ComputeShaderFailed
-        && (llrpGpuCudaSuppressed() != 0 || !gpuAmazeDebayerProbeBackend().available);
+    // GL-COMPUTE-AMAZE-PHASE1-1 r1 (A1/A3/G5): one named decision, off until admission is wired
+    // (see GpuGlComputeAmaze::kPresentRouteAdmitted). Suppression refuses, never falls back to GL
+    // compute, and no CUDA backend probe runs per presented frame.
+    const bool useGl43Compute = GpuGlComputeAmaze::presentRouteSelected(
+        GpuGlComputeAmaze::kPresentRouteAdmitted,
+        m_supportsGl43Compute,
+        m_gl43ComputeShaderFailed,
+        llrpGpuCudaSuppressed() != 0);
     bool ok = false;
     if ( useGl43Compute )
     {
@@ -2983,8 +2987,10 @@ void GpuDisplayWindow::initializeGL()
         m_previewProcessingShaderRefused = !playback_backend::openGlDisplayShaderEligible(
             m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0, true, m_isCoreProfile);
         QString glComputeReason;
+        // r1 A1: no compute context is set up while the route is not admitted (no half-wired path).
         m_supportsGl43Compute =
-            !m_gl43ComputeShaderFailed
+            GpuGlComputeAmaze::kPresentRouteAdmitted
+            && !m_gl43ComputeShaderFailed
             && m_glComputeContext.initialize(context(), m_rendererDescription, m_isSoftwareRenderer, &glComputeReason);
         if ( shouldFailClosedToCpuView() )
         {

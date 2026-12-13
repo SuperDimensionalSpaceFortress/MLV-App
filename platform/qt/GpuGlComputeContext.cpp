@@ -14,6 +14,7 @@
 #include <QStandardPaths>
 #include <QSurfaceFormat>
 
+#include <atomic>
 #include <cstring>
 
 #ifndef GL_COMPUTE_SHADER
@@ -47,7 +48,26 @@
 namespace
 {
 constexpr quint32 kProgramBinaryCacheMagic = 0x4D4C5643u; // 'MLVC'
-constexpr quint32 kProgramBinaryCacheVersion = 1u;
+// v2 (r1 A8): the record carries the identity it was saved for; a v1 record is refused.
+constexpr quint32 kProgramBinaryCacheVersion = 2u;
+
+// r1b A25: the raw UTF-16 code units, so lone surrogates (which UTF-8 conversion replaces)
+// still hash distinctly.
+QByteArray utf16Bytes(const QString &text)
+{
+    // r2b A33: plain int lengths (the Qt 5.10 size typedef is newer than the documented Qt 5.6
+    // macOS/Linux minimum; Qt 6 widens int implicitly).
+    return QByteArray(reinterpret_cast<const char *>(text.utf16()),
+                      static_cast<int>(text.size()) * static_cast<int>(sizeof(char16_t)));
+}
+
+void addLengthPrefixedField(QCryptographicHash &hash, const QByteArray &field)
+{
+    hash.addData(QByteArray::number(static_cast<qlonglong>(field.size())));
+    hash.addData(QByteArrayLiteral(":"));
+    hash.addData(field);
+    hash.addData(QByteArrayLiteral(";"));
+}
 }
 
 const char *GpuGlComputeContext::computeRefusalReason(int glMajorVersion,
@@ -114,22 +134,50 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
     m_rendererDescription = rendererDescription;
     m_glMajorVersion = major;
     m_glMinorVersion = minor;
+    {
+        const GLubyte *version = m_gl->glGetString(GL_VERSION);
+        m_driverVersion = version ? QString::fromLatin1(reinterpret_cast<const char *>(version)) : QString();
+    }
 
     GLint numFormats = 0;
     m_gl->glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &numFormats);
-    m_supportsProgramBinary =
-        (numFormats > 0) && context->hasExtension(QByteArrayLiteral("GL_ARB_get_program_binary"));
+    m_supportsProgramBinary = kProgramBinaryCacheEnabled
+        && (numFormats > 0) && context->hasExtension(QByteArrayLiteral("GL_ARB_get_program_binary"));
 
+    static std::atomic<quint64> s_generation{ 0 };
+    m_generation = ++s_generation;
+    watchNativeContext(context);
     m_ready = true;
     if (reason) reason->clear();
     return true;
 }
 
+GpuGlComputeContext::~GpuGlComputeContext()
+{
+    QObject::disconnect(m_nativeContextWatch);
+}
+
+void GpuGlComputeContext::watchNativeContext(QOpenGLContext *context)
+{
+    QObject::disconnect(m_nativeContextWatch);
+    m_nativeContextWatch = QMetaObject::Connection();
+    if (!context) return;
+    m_nativeContextWatch = QObject::connect(context, &QOpenGLContext::aboutToBeDestroyed, [this]()
+    {
+        ++m_nativeContextDestroyedCount;
+        reset();
+    });
+}
+
 void GpuGlComputeContext::reset()
 {
+    QObject::disconnect(m_nativeContextWatch);
+    m_nativeContextWatch = QMetaObject::Connection();
     m_context = nullptr;
     m_gl = nullptr;
     m_rendererDescription.clear();
+    m_driverVersion.clear();
+    m_generation = 0;
     m_glMajorVersion = 0;
     m_glMinorVersion = 0;
     m_supportsProgramBinary = false;
@@ -147,41 +195,74 @@ QString GpuGlComputeContext::computeCacheHash(const QString &rendererDescription
                                               int glMajor,
                                               int glMinor,
                                               const QString &cacheKey,
-                                              const char *glslSource)
+                                              const char *glslSource,
+                                              const QString &driverVersion)
 {
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(rendererDescription.toUtf8());
-    hash.addData(QByteArrayLiteral("|"));
-    hash.addData(QByteArray::number(glMajor));
-    hash.addData(QByteArrayLiteral("."));
-    hash.addData(QByteArray::number(glMinor));
-    hash.addData(QByteArrayLiteral("|"));
-    hash.addData(cacheKey.toUtf8());
-    hash.addData(QByteArrayLiteral("|"));
-    if (glslSource)
-    {
-        hash.addData(QByteArray(glslSource, static_cast<qsizetype>(std::strlen(glslSource))));
-    }
+    addLengthPrefixedField(hash, utf16Bytes(rendererDescription));
+    addLengthPrefixedField(hash, utf16Bytes(driverVersion));
+    addLengthPrefixedField(hash, QByteArray::number(glMajor));
+    addLengthPrefixedField(hash, QByteArray::number(glMinor));
+    addLengthPrefixedField(hash, utf16Bytes(cacheKey));
+    addLengthPrefixedField(
+        hash,
+        glslSource ? QByteArray(glslSource, static_cast<int>(std::strlen(glslSource))) : QByteArray());
     return QString::fromLatin1(hash.result().toHex());
 }
 
-bool GpuGlComputeContext::tryLoadProgramBinary(GLuint program, const QString &cacheFilePath)
+QByteArray GpuGlComputeContext::encodeProgramBinaryCacheRecord(const QString &identity,
+                                                               quint32 binaryFormat,
+                                                               const QByteArray &binary)
+{
+    QByteArray record;
+    QDataStream stream(&record, QIODevice::WriteOnly);
+    stream.setVersion(QDataStream::Qt_5_6); // r2 A31/A33: exists from the documented Qt 5.6 minimum
+    stream << kProgramBinaryCacheMagic << kProgramBinaryCacheVersion << identity.toUtf8() << binaryFormat << binary;
+    return record;
+}
+
+bool GpuGlComputeContext::decodeProgramBinaryCacheRecord(const QByteArray &record,
+                                                         const QString &expectedIdentity,
+                                                         quint32 *binaryFormat,
+                                                         QByteArray *binary)
+{
+    if (expectedIdentity.isEmpty()) return false;
+    QDataStream stream(record);
+    stream.setVersion(QDataStream::Qt_5_6); // r2 A31/A33: same format as the encoder
+    quint32 magic = 0;
+    quint32 version = 0;
+    QByteArray identity;
+    quint32 format = 0;
+    QByteArray data;
+    stream >> magic >> version;
+    if (stream.status() != QDataStream::Ok || magic != kProgramBinaryCacheMagic
+        || version != kProgramBinaryCacheVersion)
+    {
+        return false;
+    }
+    stream >> identity >> format >> data;
+    if (stream.status() != QDataStream::Ok || !stream.atEnd() || data.isEmpty()
+        || identity != expectedIdentity.toUtf8())
+    {
+        return false;
+    }
+    if (binaryFormat) *binaryFormat = format;
+    if (binary) *binary = data;
+    return true;
+}
+
+bool GpuGlComputeContext::tryLoadProgramBinary(GLuint program,
+                                               const QString &cacheFilePath,
+                                               const QString &expectedIdentity)
 {
     if (!m_supportsProgramBinary || !m_gl || program == 0) return false;
     QFile file(cacheFilePath);
     if (!file.open(QIODevice::ReadOnly)) return false;
+    if (file.size() > 33 * 1024 * 1024) return false;
 
-    QDataStream stream(&file);
-    stream.setVersion(QDataStream::Qt_5_15);
-    quint32 magic = 0;
-    quint32 version = 0;
     quint32 binaryFormat = 0;
     QByteArray binaryData;
-    stream >> magic >> version >> binaryFormat >> binaryData;
-    if (stream.status() != QDataStream::Ok
-        || magic != kProgramBinaryCacheMagic
-        || version != kProgramBinaryCacheVersion
-        || binaryData.isEmpty())
+    if (!decodeProgramBinaryCacheRecord(file.readAll(), expectedIdentity, &binaryFormat, &binaryData))
     {
         return false;
     }
@@ -192,10 +273,15 @@ bool GpuGlComputeContext::tryLoadProgramBinary(GLuint program, const QString &ca
                           static_cast<GLsizei>(binaryData.size()));
     GLint linkStatus = GL_FALSE;
     m_gl->glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
-    return linkStatus == GL_TRUE;
+    // r1c A29: a rejected binary (e.g. GL_INVALID_ENUM for an unsupported format) must not leave
+    // an error pending for a later, unrelated check to consume.
+    const bool clean = drainGlErrors();
+    return clean && linkStatus == GL_TRUE;
 }
 
-void GpuGlComputeContext::saveProgramBinary(GLuint program, const QString &cacheFilePath)
+void GpuGlComputeContext::saveProgramBinary(GLuint program,
+                                            const QString &cacheFilePath,
+                                            const QString &identity)
 {
     if (!m_supportsProgramBinary || !m_gl || program == 0) return;
 
@@ -217,12 +303,7 @@ void GpuGlComputeContext::saveProgramBinary(GLuint program, const QString &cache
     QDir().mkpath(QFileInfo(cacheFilePath).absolutePath());
     QSaveFile file(cacheFilePath);
     if (!file.open(QIODevice::WriteOnly)) return;
-    QDataStream stream(&file);
-    stream.setVersion(QDataStream::Qt_5_15);
-    stream << kProgramBinaryCacheMagic
-           << kProgramBinaryCacheVersion
-           << static_cast<quint32>(binaryFormat)
-           << binaryData;
+    file.write(encodeProgramBinaryCacheRecord(identity, static_cast<quint32>(binaryFormat), binaryData));
     file.commit();
 }
 
@@ -244,11 +325,11 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
     }
 
     const QString cacheHash = computeCacheHash(
-        m_rendererDescription, m_glMajorVersion, m_glMinorVersion, cacheKey, glslSource);
+        m_rendererDescription, m_glMajorVersion, m_glMinorVersion, cacheKey, glslSource, m_driverVersion);
     const QString cachePath =
         QDir(binaryCacheDirectory()).filePath(cacheHash + QStringLiteral(".bin"));
 
-    if (m_supportsProgramBinary && tryLoadProgramBinary(program, cachePath))
+    if (m_supportsProgramBinary && tryLoadProgramBinary(program, cachePath, cacheHash))
     {
         if (logOut) logOut->clear();
         return program;
@@ -318,7 +399,7 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
 
     if (m_supportsProgramBinary)
     {
-        saveProgramBinary(program, cachePath);
+        saveProgramBinary(program, cachePath, cacheHash);
     }
     if (logOut) logOut->clear();
     return program;
@@ -338,18 +419,39 @@ void GpuGlComputeContext::useProgram(GLuint program)
     if (m_gl) m_gl->glUseProgram(program);
 }
 
+GLuint GpuGlComputeContext::dispatchGroupCount(int count, int localSize)
+{
+    if (count <= 0 || localSize <= 0) return 0;
+    const unsigned int c = static_cast<unsigned int>(count);
+    const unsigned int l = static_cast<unsigned int>(localSize);
+    return static_cast<GLuint>(c / l + ((c % l) != 0u ? 1u : 0u));
+}
+
+bool GpuGlComputeContext::drainGlErrors()
+{
+    if (!m_gl) return false;
+    bool clean = true;
+    // Bounded: a lost context may report GL_CONTEXT_LOST on every call.
+    for (int i = 0; i < 32; ++i)
+    {
+        if (m_gl->glGetError() == GL_NO_ERROR) return clean;
+        clean = false;
+    }
+    return false;
+}
+
 void GpuGlComputeContext::dispatch2D(int width, int height, int localSizeX, int localSizeY)
 {
     if (!m_gl || width <= 0 || height <= 0 || localSizeX <= 0 || localSizeY <= 0) return;
-    const GLuint gx = static_cast<GLuint>((width + localSizeX - 1) / localSizeX);
-    const GLuint gy = static_cast<GLuint>((height + localSizeY - 1) / localSizeY);
+    const GLuint gx = dispatchGroupCount(width, localSizeX);
+    const GLuint gy = dispatchGroupCount(height, localSizeY);
     m_gl->glDispatchCompute(gx, gy, 1);
 }
 
 void GpuGlComputeContext::dispatch1D(int count, int localSizeX)
 {
     if (!m_gl || count <= 0 || localSizeX <= 0) return;
-    const GLuint gx = static_cast<GLuint>((count + localSizeX - 1) / localSizeX);
+    const GLuint gx = dispatchGroupCount(count, localSizeX);
     m_gl->glDispatchCompute(gx, 1, 1);
 }
 
@@ -388,12 +490,20 @@ bool GpuGlComputeContext::Ssbo::ensureAllocated(GpuGlComputeContext &ctx,
     }
     if (byteSize < bytes || initialData != nullptr)
     {
+        ctx.drainGlErrors(); // an earlier, unrelated error must not be blamed on this store
         gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
         gl->glBufferData(GL_SHADER_STORAGE_BUFFER,
                          static_cast<GLsizeiptr>(bytes),
                          initialData,
                          usage);
         gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+        // r1 A4: a failed store (GL_OUT_OF_MEMORY) leaves no usable capacity; record none, so the
+        // next call retries the allocation instead of skipping it.
+        if (!ctx.drainGlErrors())
+        {
+            byteSize = 0;
+            return false;
+        }
         byteSize = bytes;
     }
     return true;
@@ -407,13 +517,14 @@ bool GpuGlComputeContext::Ssbo::upload(GpuGlComputeContext &ctx,
     if (!ctx.isReady() || !data || bytes == 0) return false;
     if (!ensureAllocated(ctx, offset + bytes)) return false;
     QOpenGLExtraFunctions *gl = ctx.gl();
+    ctx.drainGlErrors();
     gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);
     gl->glBufferSubData(GL_SHADER_STORAGE_BUFFER,
                         static_cast<GLintptr>(offset),
                         static_cast<GLsizeiptr>(bytes),
                         data);
     gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-    return true;
+    return ctx.drainGlErrors();
 }
 
 void GpuGlComputeContext::Ssbo::bindBase(GpuGlComputeContext &ctx, GLuint bindingIndex) const

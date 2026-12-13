@@ -5,7 +5,7 @@
 #include "GpuGlComputeAmaze.h"
 #include "GpuDebayer.h"
 
-#include <QElapsedTimer>
+#include <string>
 
 #ifndef GL_READ_ONLY
 #define GL_READ_ONLY 0x88B8
@@ -19,6 +19,30 @@
 #ifndef GL_R16
 #define GL_R16 0x822A
 #endif
+#ifndef GL_TEXTURE_BINDING_2D
+#define GL_TEXTURE_BINDING_2D 0x8069
+#endif
+#ifndef GL_TEXTURE_WIDTH
+#define GL_TEXTURE_WIDTH 0x1000
+#endif
+#ifndef GL_TEXTURE_HEIGHT
+#define GL_TEXTURE_HEIGHT 0x1001
+#endif
+#ifndef GL_TEXTURE_INTERNAL_FORMAT
+#define GL_TEXTURE_INTERNAL_FORMAT 0x1003
+#endif
+#ifndef GL_TEXTURE_MIN_FILTER
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#endif
+#ifndef GL_TEXTURE_MAX_LEVEL
+#define GL_TEXTURE_MAX_LEVEL 0x813D
+#endif
+#ifndef GL_TEXTURE_BASE_LEVEL
+#define GL_TEXTURE_BASE_LEVEL 0x813C
+#endif
+#ifndef GL_TEXTURE_BORDER
+#define GL_TEXTURE_BORDER 0x1005
+#endif
 
 namespace
 {
@@ -27,7 +51,10 @@ constexpr int kFloatWs0Count = 13 * GpuGlComputeAmaze::kTileSamples;
 constexpr int kFloatWs1Count = 13 * GpuGlComputeAmaze::kTileSamples;
 constexpr int kUintWsCount = 9 * GpuGlComputeAmaze::kHalfTileSamples;
 
-#define GLSL_AMAZE_COMMON_HEADER R"GLSL(
+/* r2 A32: the shared header is a plain raw string, never a macro. GCC 8 (the Qt 5.15.2 +
+ * MinGW 8.1 release toolchain) rejects a multi-line raw string inside a #define. Each kSrc*
+ * below is a shader BODY only; shaderSpecs() builds header + body once. */
+const char kGlslAmazeCommonHeader[] = R"GLSL(
 #version 430
 #define TILE_SIZE 512
 #define TILE_HALF 256
@@ -80,9 +107,9 @@ constexpr int kUintWsCount = 9 * GpuGlComputeAmaze::kHalfTileSamples;
 #define OFF_VAR_H_CHOICE 655360
 #define OFF_VAR_V_CHOICE 917504
 
-layout(std430, binding = 0) buffer WsFloat0 { float f0[]; };
-layout(std430, binding = 1) buffer WsFloat1 { float f1[]; };
-layout(std430, binding = 2) buffer WsUint   { uint  u0[]; };
+layout(std430, binding = 0) coherent buffer WsFloat0 { float f0[]; };
+layout(std430, binding = 1) coherent buffer WsFloat1 { float f1[]; };
+layout(std430, binding = 2) coherent buffer WsUint   { uint  u0[]; };
 
 int reflect_index(int value, int limit)
 {
@@ -168,9 +195,9 @@ float gauss_seven(int index)
 {
     return (index == 0) ? 0.13719494435797422 : 0.05640252782101291;
 }
-)GLSL"
+)GLSL";
 
-const char *kSrcClearTile = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcClearTile = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main()
 {
@@ -187,7 +214,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcClearNyquistScratch = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcClearNyquistScratch = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main()
 {
@@ -208,7 +235,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcTileLoadFloat = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcTileLoadFloat = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 3) readonly buffer InputFloat { float inRaw[]; };
 uniform int uWidth;
@@ -232,7 +259,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcTileLoadBayer16SsboPostWb = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcTileLoadBayer16SsboPostWb = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 3) readonly buffer InputBayer16 { uint inBayer16[]; };
 uniform int uWidth;
@@ -242,9 +269,9 @@ uniform int uLeft;
 uniform int uRr1;
 uniform int uCc1;
 uniform int uBlackLevel;
-uniform float uWbR;
-uniform float uWbG;
-uniform float uWbB;
+uniform uvec2 uWbR; // the double's bits (low word first), unpacked with packDouble2x32
+uniform uvec2 uWbG;
+uniform uvec2 uWbB;
 void main()
 {
     int cc = int(gl_GlobalInvocationID.x);
@@ -254,7 +281,7 @@ void main()
     int row = reflect_index(uTop + rr, uHeight);
     int col = reflect_index(uLeft + cc, uWidth);
     int channel = fc_rggb(row, col);
-    double wb = (channel == 0) ? double(uWbR) : ((channel == 2) ? double(uWbB) : double(uWbG));
+    double wb = (channel == 0) ? packDouble2x32(uWbR) : ((channel == 2) ? packDouble2x32(uWbB) : packDouble2x32(uWbG));
     int srcIdx = row * uWidth + col;
     uint packedPair = inBayer16[uint(srcIdx) >> 1u];
     uint rawU16 = (packedPair >> ((uint(srcIdx) & 1u) * 16u)) & 0xffffu;
@@ -265,7 +292,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcTileLoadBayer16ImagePostWb = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcTileLoadBayer16ImagePostWb = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 1, r16) readonly uniform image2D uInR16;
 uniform int uWidth;
@@ -275,9 +302,9 @@ uniform int uLeft;
 uniform int uRr1;
 uniform int uCc1;
 uniform int uBlackLevel;
-uniform float uWbR;
-uniform float uWbG;
-uniform float uWbB;
+uniform uvec2 uWbR; // the double's bits (low word first), unpacked with packDouble2x32
+uniform uvec2 uWbG;
+uniform uvec2 uWbB;
 void main()
 {
     int cc = int(gl_GlobalInvocationID.x);
@@ -287,8 +314,8 @@ void main()
     int row = reflect_index(uTop + rr, uHeight);
     int col = reflect_index(uLeft + cc, uWidth);
     int channel = fc_rggb(row, col);
-    double wb = (channel == 0) ? double(uWbR) : ((channel == 2) ? double(uWbB) : double(uWbG));
-    double rawVal = double(imageLoad(uInR16, ivec2(col, row)).r) * 65535.0;
+    double wb = (channel == 0) ? packDouble2x32(uWbR) : ((channel == 2) ? packDouble2x32(uWbB) : packDouble2x32(uWbG));
+    double rawVal = round(double(imageLoad(uInR16, ivec2(col, row)).r) * 65535.0);
     float normalized = float((rawVal - double(uBlackLevel)) * wb) / 65535.0;
     int idx = rr * TILE_SIZE + cc;
     f0[OFF_CFA + idx] = normalized;
@@ -296,7 +323,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcGradients = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcGradients = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -321,7 +348,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcDiagonalPrecursors = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcDiagonalPrecursors = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -361,7 +388,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcGreenInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcGreenInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -432,7 +459,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceCandidateFinals = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceCandidateFinals = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -535,7 +562,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceBuildMaps = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceBuildMaps = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -597,7 +624,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceHRowPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceHRowPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -665,7 +692,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceVColumnPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceVColumnPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -733,7 +760,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcVarianceFinalizePrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcVarianceFinalizePrefix = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -754,7 +781,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcHvwtAdaptiveWeights = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcHvwtAdaptiveWeights = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -822,7 +849,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcNyquistTest = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcNyquistTest = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -879,7 +906,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcNyquistRefineRowPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcNyquistRefineRowPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -984,7 +1011,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcNyquistAreaInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcNyquistAreaInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1033,7 +1060,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcGreenPlaneHvwtRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcGreenPlaneHvwtRefinement = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1065,7 +1092,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcGreenPlaneAssemblyGrid = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcGreenPlaneAssemblyGrid = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1100,7 +1127,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcNyquistGreenRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcNyquistGreenRefinement = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1145,7 +1172,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcDiagonalRbInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcDiagonalRbInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1239,7 +1266,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcPmwtRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcPmwtRefinement = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1274,7 +1301,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcRbintAssemblyGrid = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcRbintAssemblyGrid = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1295,7 +1322,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcDiagonalGreenCorrection = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcDiagonalGreenCorrection = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1369,7 +1396,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcChrominanceCosetSplit = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcChrominanceCosetSplit = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1400,7 +1427,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcFancyChrominanceInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcFancyChrominanceInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1445,7 +1472,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcFinalOutputPlanes = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcFinalOutputPlanes = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 uniform int uRr1;
 uniform int uCc1;
@@ -1485,7 +1512,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcStoreTileRgba16PostWbUndo = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+const char *kSrcStoreTileRgba16PostWbUndo = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 0, rgba16) writeonly uniform image2D uOutRgba16;
 uniform int uWidth;
@@ -1495,9 +1522,9 @@ uniform int uLeft;
 uniform int uRr1;
 uniform int uCc1;
 uniform int uBlackLevel;
-uniform float uWbR;
-uniform float uWbG;
-uniform float uWbB;
+uniform uvec2 uWbR; // the double's bits (low word first), unpacked with packDouble2x32
+uniform uvec2 uWbG;
+uniform uvec2 uWbB;
 
 uint truncate_amaze_float_to_u16(float value)
 {
@@ -1531,9 +1558,9 @@ void main()
 
     double bl = double(uBlackLevel);
     vec4 rgba = vec4(
-        undo_wb_norm(r, double(uWbR), bl),
-        undo_wb_norm(g, double(uWbG), bl),
-        undo_wb_norm(b, double(uWbB), bl),
+        undo_wb_norm(r, packDouble2x32(uWbR), bl),
+        undo_wb_norm(g, packDouble2x32(uWbG), bl),
+        undo_wb_norm(b, packDouble2x32(uWbB), bl),
         1.0);
     imageStore(uOutRgba16, ivec2(col, row), rgba);
 }
@@ -1547,17 +1574,33 @@ void setUniform1i(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, int 
     if (loc >= 0) gl->glUniform1i(loc, val);
 }
 
-void setUniform1f(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, float val)
+/* r1 A20: a WB gain is passed as its exact double bits (glUniform1d is not in
+ * QOpenGLExtraFunctions), so the shader sees the same double the CUDA path uses. */
+void setUniformDoubleBits(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, double val)
 {
     const GLint loc = gl->glGetUniformLocation(prog, name);
-    if (loc >= 0) gl->glUniform1f(loc, val);
+    if (loc < 0) return;
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    GpuGlComputeAmaze::doubleBitsWords(val, &lo, &hi);
+    gl->glUniform2ui(loc, lo, hi);
+}
+
+/* r1 A10 (Grok G4): the GL calls return before the kernels run, so a CPU stopwatch around them
+ * measures submission, not execution. Phase 1 has no GL_TIME_ELAPSED query, so it publishes no
+ * timing at all rather than CPU submit time under the kernel field. */
+void markGpuTimingUnmeasured(GpuAmazeDebayerBackendTiming *timing)
+{
+    if (!timing) return;
+    *timing = GpuAmazeDebayerBackendTiming();
+    timing->available = false;
 }
 
 } // namespace
 
 const std::vector<GpuGlComputeAmaze::ShaderSpec> &GpuGlComputeAmaze::shaderSpecs()
 {
-    static const std::vector<ShaderSpec> specs = {
+    static const ShaderSpec bodies[] = {
         { "k_clear_tile", kSrcClearTile },
         { "k_clear_nyquist_scratch", kSrcClearNyquistScratch },
         { "k_tile_load_float", kSrcTileLoadFloat },
@@ -1587,6 +1630,26 @@ const std::vector<GpuGlComputeAmaze::ShaderSpec> &GpuGlComputeAmaze::shaderSpecs
         { "k_final_output_planes", kSrcFinalOutputPlanes },
         { "k_store_tile_rgba16_post_wb_undo", kSrcStoreTileRgba16PostWbUndo }
     };
+    // r2 A32: each full source is the common header followed by its body, built once. The
+    // static strings own the bytes for the life of the process, so the specs' pointers stay valid.
+    static const std::vector<std::string> sources = []()
+    {
+        std::vector<std::string> out;
+        for (const ShaderSpec &body : bodies)
+        {
+            out.push_back(std::string(kGlslAmazeCommonHeader) + body.source);
+        }
+        return out;
+    }();
+    static const std::vector<ShaderSpec> specs = []()
+    {
+        std::vector<ShaderSpec> out;
+        for (size_t i = 0; i < sources.size(); ++i)
+        {
+            out.push_back({ bodies[i].name, sources[i].c_str() });
+        }
+        return out;
+    }();
     return specs;
 }
 
@@ -1597,17 +1660,24 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
         if (reason) *reason = m_lastError;
         return false;
     }
-    if (m_programsReady)
-    {
-        if (reason) reason->clear();
-        return true;
-    }
     if (!ctx.isReady())
     {
         m_lastError = QStringLiteral("GL 4.3 compute context is not ready");
         if (reason) *reason = m_lastError;
         return false;
     }
+    if (!resourcesUsableIn(m_ownerGeneration, ctx.generation(), ctx.isCurrent()))
+    {
+        // r1b A19: the cached names belong to another context; never use them here.
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE programs belong to another GL context");
+        return false;
+    }
+    if (m_programsReady)
+    {
+        if (reason) reason->clear();
+        return true;
+    }
+    m_ownerGeneration = ctx.generation();
 
     const auto &specs = shaderSpecs();
     for (int i = 0; i < kKernelCount; ++i)
@@ -1619,14 +1689,15 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
             &log);
         if (m_programs[i] == 0)
         {
-            const QString preservedError = log.isEmpty()
+            m_lastError = log.isEmpty()
                 ? QStringLiteral("Failed to compile AMaZE compute shader %1")
                       .arg(QString::fromLatin1(specs[static_cast<size_t>(i)].name))
                 : log;
-            m_shaderFailed = true;
+            // cleanup() resets the sticky state; keep the failure and its diagnostic (A12, Grok G3).
+            const QString failure = m_lastError;
             cleanup(ctx);
-            m_shaderFailed = true; // preserve sticky failure across cleanup
-            m_lastError = preservedError;
+            m_shaderFailed = true;
+            m_lastError = failure;
             if (reason) *reason = m_lastError;
             return false;
         }
@@ -1639,14 +1710,28 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
 
 void GpuGlComputeAmaze::cleanup(GpuGlComputeContext &ctx)
 {
-    for (int i = 0; i < kKernelCount; ++i)
+    if (resourcesUsableIn(m_ownerGeneration, ctx.generation(), ctx.isCurrent()))
     {
-        ctx.deleteProgram(m_programs[i]);
+        for (int i = 0; i < kKernelCount; ++i)
+        {
+            ctx.deleteProgram(m_programs[i]);
+        }
+        m_wsFloat0.destroy(ctx);
+        m_wsFloat1.destroy(ctx);
+        m_wsUint.destroy(ctx);
+        m_inputSsbo.destroy(ctx);
     }
-    m_wsFloat0.destroy(ctx);
-    m_wsFloat1.destroy(ctx);
-    m_wsUint.destroy(ctx);
-    m_inputSsbo.destroy(ctx);
+    else
+    {
+        // r1b A19: the names live in another context; deleting them here would free that
+        // context's unrelated objects. Forget them (they go with their own context).
+        for (int i = 0; i < kKernelCount; ++i) m_programs[i] = 0;
+        m_wsFloat0 = GpuGlComputeContext::Ssbo();
+        m_wsFloat1 = GpuGlComputeContext::Ssbo();
+        m_wsUint = GpuGlComputeContext::Ssbo();
+        m_inputSsbo = GpuGlComputeContext::Ssbo();
+    }
+    m_ownerGeneration = 0;
     m_programsReady = false;
     m_shaderFailed = false;
     m_lastError.clear();
@@ -1657,6 +1742,56 @@ bool GpuGlComputeAmaze::ensureWorkspaceBuffers(GpuGlComputeContext &ctx)
     return m_wsFloat0.ensureAllocated(ctx, static_cast<size_t>(kFloatWs0Count) * sizeof(float))
         && m_wsFloat1.ensureAllocated(ctx, static_cast<size_t>(kFloatWs1Count) * sizeof(float))
         && m_wsUint.ensureAllocated(ctx, static_cast<size_t>(kUintWsCount) * sizeof(uint32_t));
+}
+
+bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
+                                             unsigned int outRgba16GlTexture,
+                                             unsigned int inR16GlTexture,
+                                             int width,
+                                             int height,
+                                             QString *reason)
+{
+    QOpenGLExtraFunctions *gl = ctx.gl();
+    if (!gl) return false;
+    ctx.drainGlErrors(); // r1c A29: an earlier, unrelated error is not this check's failure
+    GLint previous = 0;
+    gl->glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+    auto level0Matches = [&](GLuint texture, int internalFormat)
+    {
+        GLint tw = 0;
+        GLint th = 0;
+        GLint tf = 0;
+        GLint minFilter = 0;
+        GLint maxLevel = -1;
+        GLint baseLevel = -1;
+        GLint border = -1;
+        gl->glBindTexture(GL_TEXTURE_2D, texture);
+        gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
+        gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
+        gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &tf);
+        gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_BORDER, &border);
+        gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minFilter);
+        gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &maxLevel);
+        gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &baseLevel);
+        return textureExtentMatches(tw, th, tf, width, height, internalFormat)
+            && level0IsTheBaseLevel(baseLevel) // r2b A34
+            && level0HasNoBorder(border)       // r2c A39
+            && level0OnlyTextureComplete(minFilter, maxLevel);
+    };
+    const bool outOk = level0Matches(outRgba16GlTexture, GL_RGBA16);
+    const bool inOk = inR16GlTexture == 0 || level0Matches(inR16GlTexture, GL_R16);
+    gl->glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previous));
+    if (!ctx.drainGlErrors() || !outOk || !inOk)
+    {
+        if (reason)
+        {
+            *reason = QStringLiteral("GL 4.3 compute AMaZE texture extent or format does not match %1x%2")
+                          .arg(width)
+                          .arg(height);
+        }
+        return false;
+    }
+    return true;
 }
 
 bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
@@ -1670,6 +1805,10 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
 {
     QOpenGLExtraFunctions *gl = ctx.gl();
     if (!gl) return false;
+    ctx.drainGlErrors(); // an earlier, unrelated error must not refuse this frame
+    // r1b A18: an earlier submitted draw may still sample the output texture; order its fetches
+    // before this render's first image store.
+    ctx.memoryBarrierImage();
 
     m_wsFloat0.bindBase(ctx, 0);
     m_wsFloat1.bindBase(ctx, 1);
@@ -1685,9 +1824,10 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
         gl->glBindImageTexture(1, inR16GlTexture, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R16);
     }
 
-    const float wbR = static_cast<float>(wbMultipliers[0] > 0.0 ? wbMultipliers[0] : 1.0);
-    const float wbG = static_cast<float>(wbMultipliers[1] > 0.0 ? wbMultipliers[1] : 1.0);
-    const float wbB = static_cast<float>(wbMultipliers[2] > 0.0 ? wbMultipliers[2] : 1.0);
+    // The entries refuse a non-positive gain (wbGainsAccepted), so the gains are used as given.
+    const double wbR = wbMultipliers[0];
+    const double wbG = wbMultipliers[1];
+    const double wbB = wbMultipliers[2];
 
     for (int top = -kTileHalo; top < height; top += kTileStep)
     {
@@ -1714,9 +1854,9 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
             if (loadKernel != kTileLoadFloat)
             {
                 setUniform1i(gl, m_programs[loadKernel], "uBlackLevel", blackLevel);
-                setUniform1f(gl, m_programs[loadKernel], "uWbR", wbR);
-                setUniform1f(gl, m_programs[loadKernel], "uWbG", wbG);
-                setUniform1f(gl, m_programs[loadKernel], "uWbB", wbB);
+                setUniformDoubleBits(gl, m_programs[loadKernel], "uWbR", wbR);
+                setUniformDoubleBits(gl, m_programs[loadKernel], "uWbG", wbG);
+                setUniformDoubleBits(gl, m_programs[loadKernel], "uWbB", wbB);
             }
             ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
             ctx.memoryBarrierSsbo();
@@ -1795,16 +1935,20 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
             setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uRr1", rr1);
             setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uCc1", cc1);
             setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uBlackLevel", blackLevel);
-            setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbR", wbR);
-            setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbG", wbG);
-            setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbB", wbB);
+            setUniformDoubleBits(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbR", wbR);
+            setUniformDoubleBits(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbG", wbG);
+            setUniformDoubleBits(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbB", wbB);
             ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
             ctx.memoryBarrierImage();
+            // r1c A28: the store reads this tile's planes from the workspace SSBOs; the next
+            // tile's clear must not overwrite them first.
+            ctx.memoryBarrierSsbo();
         }
     }
 
     ctx.useProgram(0);
-    return true;
+    // r1 A4: a bind, uniform or dispatch that raised a GL error refuses the frame.
+    return ctx.drainGlErrors();
 }
 
 bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
@@ -1818,16 +1962,19 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
                                               QString *rendererDescription,
                                               GpuAmazeDebayerBackendTiming *timing)
 {
-    if (!rawFrame || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    // r1b A22: a failed attempt never leaves an earlier frame's renderer or timing as its result.
+    markGpuTimingUnmeasured(timing);
+    if (rendererDescription) rendererDescription->clear();
+    if (!rawFrame || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height)
+        || !wbGainsAccepted(wbMultipliers))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid input");
         return false;
     }
-
-    QElapsedTimer totalTimer;
-    totalTimer.start();
+    blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
+    if (!texturesMatchRequest(ctx, outRgba16GlTexture, 0, width, height, reason)) return false;
     if (!ensureWorkspaceBuffers(ctx))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
@@ -1835,20 +1982,14 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
     }
 
     const size_t inputBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(float);
-    QElapsedTimer uploadTimer;
-    uploadTimer.start();
     if (!m_inputSsbo.upload(ctx, inputBytes, rawFrame))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE input SSBO upload failed");
         return false;
     }
-    const double uploadMs = static_cast<double>(uploadTimer.nsecsElapsed()) / 1000000.0;
 
-    QElapsedTimer kernelTimer;
-    kernelTimer.start();
     const bool ok = executeTilePipeline(
         ctx, kTileLoadFloat, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, 0);
-    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
     if (!ok)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE tile dispatch failed");
@@ -1859,14 +2000,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    if (timing)
-    {
-        timing->available = true;
-        timing->uploadMs = uploadMs;
-        timing->kernelMs = kernelMs;
-        timing->downloadMs = 0.0;
-        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
-    }
+    markGpuTimingUnmeasured(timing);
     if (reason) reason->clear();
     return true;
 }
@@ -1882,27 +2016,26 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContex
                                                               QString *rendererDescription,
                                                               GpuAmazeDebayerBackendTiming *timing)
 {
-    if (inR16GlTexture == 0 || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    markGpuTimingUnmeasured(timing);
+    if (rendererDescription) rendererDescription->clear();
+    if (inR16GlTexture == 0 || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height)
+        || !wbGainsAccepted(wbMultipliers))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid R16 texture input");
         return false;
     }
-
-    QElapsedTimer totalTimer;
-    totalTimer.start();
+    blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
+    if (!texturesMatchRequest(ctx, outRgba16GlTexture, inR16GlTexture, width, height, reason)) return false;
     if (!ensureWorkspaceBuffers(ctx))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
         return false;
     }
 
-    QElapsedTimer kernelTimer;
-    kernelTimer.start();
     const bool ok = executeTilePipeline(
         ctx, kTileLoadBayer16ImagePostWb, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, inR16GlTexture);
-    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
     if (!ok)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE R16 tile dispatch failed");
@@ -1913,14 +2046,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContex
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    if (timing)
-    {
-        timing->available = true;
-        timing->uploadMs = 0.0;
-        timing->kernelMs = kernelMs;
-        timing->downloadMs = 0.0;
-        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
-    }
+    markGpuTimingUnmeasured(timing);
     if (reason) reason->clear();
     return true;
 }
@@ -1936,16 +2062,18 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
                                                          QString *rendererDescription,
                                                          GpuAmazeDebayerBackendTiming *timing)
 {
-    if (!bayer16 || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    markGpuTimingUnmeasured(timing);
+    if (rendererDescription) rendererDescription->clear();
+    if (!bayer16 || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height)
+        || !wbGainsAccepted(wbMultipliers))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid Bayer16 input");
         return false;
     }
-
-    QElapsedTimer totalTimer;
-    totalTimer.start();
+    blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
+    if (!texturesMatchRequest(ctx, outRgba16GlTexture, 0, width, height, reason)) return false;
     if (!ensureWorkspaceBuffers(ctx))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
@@ -1954,21 +2082,15 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
 
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t uintCount = (pixelCount + 1u) / 2u;
-    QElapsedTimer uploadTimer;
-    uploadTimer.start();
     if (!m_inputSsbo.ensureAllocated(ctx, uintCount * sizeof(uint32_t))
         || !m_inputSsbo.upload(ctx, pixelCount * sizeof(uint16_t), bayer16))
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE Bayer16 SSBO upload failed");
         return false;
     }
-    const double uploadMs = static_cast<double>(uploadTimer.nsecsElapsed()) / 1000000.0;
 
-    QElapsedTimer kernelTimer;
-    kernelTimer.start();
     const bool ok = executeTilePipeline(
         ctx, kTileLoadBayer16SsboPostWb, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, 0);
-    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
     if (!ok)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE Bayer16 tile dispatch failed");
@@ -1979,14 +2101,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    if (timing)
-    {
-        timing->available = true;
-        timing->uploadMs = uploadMs;
-        timing->kernelMs = kernelMs;
-        timing->downloadMs = 0.0;
-        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
-    }
+    markGpuTimingUnmeasured(timing);
     if (reason) reason->clear();
     return true;
 }
