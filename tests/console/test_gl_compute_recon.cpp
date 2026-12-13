@@ -294,7 +294,9 @@ TEST(GlComputeRecon, QtPaintCreditsComputeOnlyAfterTheNativeSwap)
     ASSERT_TRUE(draw.mid(error).startsWith(
         "if (playback_backend::openGlComputeRequested()\n        && (glGetError() != GL_NO_ERROR || (presentingReconTexture && llrpGpuCudaSuppressed())))\n    {"));
     ASSERT_TRUE(draw.indexOf("const GLenum error = glGetError();") >= 0);
-    ASSERT_TRUE(draw.indexOf("drawn != GL_NONE") >= 0 && draw.indexOf("drawn != GL_NONE") < submit);
+    const int targetCheck = draw.indexOf("ready = glGetError() == GL_NO_ERROR && drawn != GL_NONE\n"
+                                         "                && static_cast<GLuint>(bound) == defaultFramebufferObject();");
+    ASSERT_TRUE(targetCheck >= 0 && targetCheck < submit);
     const int drop = draw.indexOf("scheduleFailClosedToCpuView();", error);
     const int stop = draw.indexOf("return;", drop);
     ASSERT_TRUE(drop > error && stop > drop && stop < draw.indexOf("m_texturePresentationActive = true;"));

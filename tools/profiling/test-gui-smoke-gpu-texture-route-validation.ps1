@@ -206,6 +206,10 @@ Assert-True ($proof.present_nothing_drops -eq 1) 'Preserve quoted parentheses be
 # Exercise the standalone comparator's real parser in a child scope. It
 # ships independently and reads the same raw line as the playback gate.
 $line = 'playback_smoke.summary session=7 label="FPS (live)" presented_frames=480 source_advanced=479 (C:/build (dev)/ presented_frames=500 source_advanced=480 archive/MainWindow.cpp:38527)'
+$historical = 'playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=1 gpu_texture_no_readback_frames=3 (C:/build 29227/ gpu_texture_readback_frames=0 archive/MainWindow.cpp:%2)'
+$visual = 'playback_smoke.visual_state session=7 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=none (C:/build/MainWindow.cpp:1745)'
+Assert-True ((Convert-PlaybackLogLineToObject $historical).gpu_texture_readback_frames -eq 1) 'Historical source paths cannot erase readback.'
+Assert-True ((Convert-PlaybackLogLineToObject $visual).look_assist_flavor -ceq 'none') 'A parenthesized rejection reason is not a location.'
 $summary = Convert-PlaybackLogLineToObject $line
 Assert-True ($summary.presented_frames -eq 480 -and $summary.source_advanced -eq 479) 'A location cannot manufacture extra footage.'
 & {
@@ -216,6 +220,8 @@ Assert-True ($summary.presented_frames -eq 480 -and $summary.source_advanced -eq
     $parser = $tree.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Convert-PlaybackLogLineToObject'}, $false)
     Assert-True ($errors.Count -eq 0 -and $null -ne $parser) 'Cannot verify the A/B parser.'
     $comparison = & $parser.Body.GetScriptBlock() -Line $line
+    Assert-True ((& $parser.Body.GetScriptBlock() -Line $historical).gpu_texture_readback_frames -eq 1) 'A/B must keep historical readback.'
+    Assert-True ((& $parser.Body.GetScriptBlock() -Line $visual).look_assist_flavor -ceq 'none') 'A/B must retain the Look Assist flavor.'
     Assert-True ($comparison.presented_frames -eq 480 -and $comparison.source_advanced -eq 479) 'The comparator must see the same footage.'
 }
 $ambientGl.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
