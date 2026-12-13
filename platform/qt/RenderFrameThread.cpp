@@ -7809,6 +7809,12 @@ bad_frame_redraw:
         recon_worker_split::copyWorkerSplit( preservedGpuPlaybackReconTextureTelemetry,
                                              slot.stageTimingTelemetry );
     }
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 A7): a worker recon the render refused (it rendered its own,
+     * which render work already counts) is not this frame's work for the CPU auto-scale sample. */
+    if( !renderConsumedWorkerRecon )
+    {
+        slot.stageTimingTelemetry.remove( QStringLiteral("phase3_recon_active_ms") );
+    }
 
     slot.processedFrame8Active =
         m_pMlvObject && m_pMlvObject->current_processed_frame_8bit_active;
