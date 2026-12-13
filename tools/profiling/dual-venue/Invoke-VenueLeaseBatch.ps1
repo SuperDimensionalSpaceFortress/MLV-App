@@ -1763,6 +1763,9 @@ $ErrorActionPreference = 'Stop'
 foreach ($n in @(Get-ChildItem Env: | ForEach-Object { $_.Name } | Where-Object { $_ -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$' -or $_ -match '^GIT_TRACE' -or $_ -match '^GIT_REDIRECT_' })) { Remove-Item -LiteralPath "Env:$n" }
 foreach ($n in 'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF') { Set-Item -LiteralPath "Env:$n" -Value '0' }
 $env:GIT_TERMINAL_PROMPT = '0'; $env:GIT_NO_LAZY_FETCH = '1'; $env:LC_ALL = 'C'; $env:LANGUAGE = 'C'
+# r4 pass 3 (adversary-c364ba7c.json A2): git writes paths in UTF-8; a -NoProfile console decodes a native command's stdout with the OEM code page (IBM437), so a leg checkout
+# under a non-ASCII folder (C:\mlvtmp\cafe with an acute e) came back misspelt from --show-toplevel, compared unequal, skipped ls-tree and read as NO_CHECK
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
 $deadlineUtc = [DateTime]::Parse((Get-CscInput 'DEADLINE'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
     function Assert-Room { if ([DateTime]::UtcNow -ge $deadlineUtc) { 'PAST_DEADLINE'; exit 0 } }
 Assert-Room
@@ -2785,7 +2788,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # refused, the claim lapsed in its guard) used to drop the release's answer, so a release a reader refused (BUSY: the claim still names this batch until its expiry) read as
         # nothing at all, and the re-check's refusal still said no claim was taken. The answer is kept, and the refusal or log line says when the claim was NOT confirmed let go.
         $letGoGranted = { try { [string]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { 'ERROR ' + ($_.Exception.Message -replace '\s+', ' ') } }
-        $letGoNote = { param([string]$Answer) if ($Answer -cin @('RELEASED', 'ABSENT', 'NOT_OURS')) { '' } else { " (the claim granted for this batch was NOT confirmed let go: its release answered $Answer; it still names this batch until its expiry or its owner's exit)" } }
+        $letGoNote = { param([string]$Answer) if ($Answer -cin @('RELEASED', 'ABSENT', 'NOT_OURS')) { '' } else { " (the claim granted for this batch was NOT confirmed let go: its release answered $Answer; it may still name this batch until its expiry or its owner's exit)" } }
         # r4 pass 2 (adversary-0d08fb36.json A1): the granted claim's age is the longer of the time since the request returned and its OWN claimedUtc age (a census inside the
         # request is spent from the same expiry), as the lapse check below measures it
         $grantedAgeSec = { $a = ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds; $c = Get-VenueClaimAgeSec -Claim $req.claim; if ($null -ne $c -and [double]$c -gt $a) { [double]$c } else { $a } }
@@ -2885,7 +2888,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $letGo = try { [string](Invoke-ClaimRetryRelease $deadline $req.claim.nonce) } catch { 'ERROR ' + ($_.Exception.Message -replace '\s+', ' ') }
                 $letGoText = & $letGoNote $letGo
                 # A7: a claim NOT confirmed let go is not "no claim taken": the detail then says no lease is taken, and the note says what became of the claim
-                $rejudgeWhy = $(if ($letGoText) { [string]$rejudge.detail -replace '; no claim or lease is taken( on it)?\z', '; no lease is taken' } else { [string]$rejudge.detail })
+                # r4 pass 3 (adversary-c364ba7c.json A3): wherever the phrase sits (a detail goes on after it: "... on it (commit the spec first)")
+                $rejudgeWhy = $(if ($letGoText) { [string]$rejudge.detail -replace 'no claim or lease is taken', 'no lease is taken' } else { [string]$rejudge.detail })
                 $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $rejudgeWhy$letGoText"
                 # r3 (adversary-32aedc36.json A4): once a batch receipt exists this refusal ends the run like the claim guard's below: the stop is set and the summary (LEASE_BATCH_RESULT,
                 # prior results, pending legs NOT_RUN) prints right before the typed exit 2
