@@ -37,6 +37,9 @@
 #ifndef GL_TEXTURE_MAX_LEVEL
 #define GL_TEXTURE_MAX_LEVEL 0x813D
 #endif
+#ifndef GL_TEXTURE_BASE_LEVEL
+#define GL_TEXTURE_BASE_LEVEL 0x813C
+#endif
 
 namespace
 {
@@ -1757,13 +1760,16 @@ bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
         GLint tf = 0;
         GLint minFilter = 0;
         GLint maxLevel = -1;
+        GLint baseLevel = -1;
         gl->glBindTexture(GL_TEXTURE_2D, texture);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
         gl->glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &tf);
         gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minFilter);
         gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &maxLevel);
+        gl->glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &baseLevel);
         return textureExtentMatches(tw, th, tf, width, height, internalFormat)
+            && level0IsTheBaseLevel(baseLevel) // r2b A34
             && level0OnlyTextureComplete(minFilter, maxLevel);
     };
     const bool outOk = level0Matches(outRgba16GlTexture, GL_RGBA16);

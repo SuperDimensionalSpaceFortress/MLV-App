@@ -39,7 +39,7 @@ public:
     };
 
     GpuGlComputeContext() = default;
-    ~GpuGlComputeContext() = default;
+    ~GpuGlComputeContext();
 
     GpuGlComputeContext(const GpuGlComputeContext &) = delete;
     GpuGlComputeContext &operator=(const GpuGlComputeContext &) = delete;
@@ -61,6 +61,16 @@ public:
                     bool isSoftwareRenderer,
                     QString *reason = nullptr);
     void reset();
+
+    /* r2b A35: QOpenGLContext::create() on an already-created context destroys the native
+     * context first (emitting aboutToBeDestroyed) and keeps the same QObject address, so the
+     * pointer alone cannot tell the old native context from its replacement. initialize() calls
+     * this; on that signal the wrapper resets (generation() becomes 0, isReady() false), so no
+     * program or buffer made under the destroyed native context is accepted again. reset() and
+     * the destructor disconnect it. */
+    void watchNativeContext(QOpenGLContext *context);
+    /* Times the watched native context was destroyed while this wrapper watched it. */
+    quint64 nativeContextDestroyedCount() const { return m_nativeContextDestroyedCount; }
 
     /* r1c A21/A30: a cache record is self-labelled, so a record written into the cache directory
      * with the right label and another program's binary would link in its place. Until a loaded
@@ -130,6 +140,8 @@ private:
 
     QOpenGLContext *m_context = nullptr;
     QOpenGLExtraFunctions *m_gl = nullptr;
+    QMetaObject::Connection m_nativeContextWatch;
+    quint64 m_nativeContextDestroyedCount = 0;
     QString m_rendererDescription;
     QString m_driverVersion;
     quint64 m_generation = 0;

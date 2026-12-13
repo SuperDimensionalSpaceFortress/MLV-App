@@ -125,6 +125,14 @@ public:
         return minFilter == 0x2600 /* GL_NEAREST */ || minFilter == 0x2601 /* GL_LINEAR */ || maxLevel == 0;
     }
 
+    /* r2b A34: the image units bind level 0. With GL_TEXTURE_BASE_LEVEL above 0 the stores to
+     * level 0 are ignored and its loads read zero, with no GL error, so level 0 must be the base
+     * level. A failed query (left at -1) fails closed. */
+    static constexpr bool level0IsTheBaseLevel(int baseLevel)
+    {
+        return baseLevel == 0;
+    }
+
     /* Compile all AMaZE compute shaders against ctx. Fails closed (returns false
      * and sets shaderFailed()) if any shader fails to compile or link. */
     bool ensurePrograms(GpuGlComputeContext &ctx, QString *reason = nullptr);

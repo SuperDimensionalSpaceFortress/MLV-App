@@ -11,6 +11,7 @@
 #include <QIODevice>
 #include <QRegularExpression>
 #include <QString>
+#include <QStringList>
 
 #include <climits>
 #include <cmath>
@@ -567,7 +568,7 @@ TEST(GlComputeAmazeR1, A8CacheRecordRefusesAnotherProgramsBinary)
     QByteArray v1;
     {
         QDataStream s(&v1, QIODevice::WriteOnly);
-        s.setVersion(QDataStream::Qt_5_12);
+        s.setVersion(QDataStream::Qt_5_6);
         s << quint32(0x4D4C5643u) << quint32(1u) << quint32(0x1234u) << clearBinary;
     }
     ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(v1, clearId, &format, &binary));
@@ -733,7 +734,9 @@ TEST(GlComputeAmazeR1b, A24SourceGuardsAreNotDefeatedBySpacingOrAnEntryOnlyDrain
     const QString winCpp = readRepoText("platform/qt/GpuDisplayWindow.cpp");
     const QString present = functionBody(
         winCpp, QStringLiteral("bool GpuDisplayWindow::setPresentedAmazePostWbTexture("));
-    ASSERT_FALSE(present.contains(QRegularExpression(QStringLiteral("gpuAmazeDebayerProbeBackend\\s*\\("))));
+    // r2 (pass r2 advisory A38): any mention, so `(gpuAmazeDebayerProbeBackend)()` or a
+    // qualified call cannot slip past a call-shaped pattern.
+    ASSERT_FALSE(present.contains(QRegularExpression(QStringLiteral("\\bgpuAmazeDebayerProbeBackend\\b"))));
 
     const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
     const QString pipeline = functionBody(
@@ -813,6 +816,26 @@ const char *const kGlComputeCardFiles[] = {
     "platform/qt/GpuGlComputeContext.h",
     "tests/console/test_gl_compute_amaze.cpp",
 };
+
+/* The first #define (one logical line: backslash continuations joined) that holds a raw-string
+ * opener of any encoding prefix (R", u8R", uR", UR", LR"), or empty when there is none. */
+QString defineWithRawString(const QString &text)
+{
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    const QRegularExpression directive(QStringLiteral("^\\s*#\\s*define\\b"));
+    const QRegularExpression rawOpener(QStringLiteral("(^|[^A-Za-z0-9_])(u8|u|U|L)?R\""));
+    for (int i = 0; i < lines.size(); ++i)
+    {
+        QString logical = lines[i];
+        while (logical.endsWith(QLatin1Char('\\')) && i + 1 < lines.size())
+        {
+            logical.chop(1);
+            logical += lines[++i];
+        }
+        if (directive.match(logical).hasMatch() && rawOpener.match(logical).hasMatch()) return logical;
+    }
+    return QString();
+}
 } // namespace
 
 TEST(GlComputeAmazeR2, A31NoQDataStreamVersionNewerThanTheDocumentedQt5Minimum)
@@ -831,10 +854,10 @@ TEST(GlComputeAmazeR2, A31NoQDataStreamVersionNewerThanTheDocumentedQt5Minimum)
         }
         ASSERT_FALSE(m.hasMatch());
     }
-    // The cache record format is still the Qt 5.12 stream format (quint32 and QByteArray
-    // serialise the same way from Qt 5.12 to 5.15).
+    // r2b A33 narrowed the encoder and decoder to the Qt 5.6 stream format (quint32 and
+    // QByteArray serialise the same way from Qt 5.6 to Qt 6); see the A33 row.
     const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
-    ASSERT_EQ(2, ctxCpp.count(QStringLiteral("stream.setVersion(QDataStream::Qt_5_12);")));
+    ASSERT_EQ(2, ctxCpp.count(QStringLiteral("stream.setVersion(QDataStream::Qt_5_6);")));
 }
 
 TEST(GlComputeAmazeR2, A32NoRawStringLiteralInsideAPreprocessorDefinition)
@@ -842,23 +865,36 @@ TEST(GlComputeAmazeR2, A32NoRawStringLiteralInsideAPreprocessorDefinition)
     // GCC 8 (the Qt 5.15.2 + MinGW 8.1 release toolchain) rejects a multi-line raw string in a
     // #define replacement list as an unterminated raw string. Any raw string in a directive is
     // refused here, single-line included, so the class cannot come back.
-    const QRegularExpression rawInDefine(
-        QStringLiteral("^[ \\t]*#[ \\t]*define\\b[^\\n]*\\bR\""),
-        QRegularExpression::MultilineOption);
+    // r2 (pass r2 advisory A37): the check reads each directive as one logical line (backslash
+    // continuations joined) and looks for any raw-string opener, encoding prefixes included.
     for (const char *path : kGlComputeCardFiles)
     {
         const QString text = readRepoText(path);
         ASSERT_FALSE(text.isEmpty());
-        const QRegularExpressionMatch m = rawInDefine.match(text);
-        if (m.hasMatch())
+        const QString hit = defineWithRawString(text);
+        if (!hit.isEmpty())
         {
-            std::fprintf(stderr, "A32: %s has %s\n", path, m.captured(0).toLatin1().constData());
+            std::fprintf(stderr, "A32: %s has %s\n", path, hit.toLatin1().constData());
         }
-        ASSERT_FALSE(m.hasMatch());
+        ASSERT_TRUE(hit.isEmpty());
     }
-    // No shader definition is spliced from a macro: each kSrc body is a plain raw string.
+    // The checker catches every bypass shape the pass named.
+    const char *const bypasses[] = {
+        "#define H R\"G(\nx\n)G\"\n",
+        "#  define H u8R\"G(\nx\n)G\"\n",
+        "#define H LR\"G(x)G\"\n",
+        "#define H \\\n    uR\"G(x)G\"\n",
+        "  #\tdefine H UR\"G(x)G\"\n",
+    };
+    for (const char *bypass : bypasses)
+    {
+        ASSERT_FALSE(defineWithRawString(QString::fromLatin1(bypass)).isEmpty());
+    }
+    ASSERT_TRUE(defineWithRawString(QStringLiteral("#define TILE 512\nconst char *s = R\"G(x)G\";\n")).isEmpty());
+    // No shader definition is spliced from a macro or an identifier: each kSrc body is one raw string.
     const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
-    ASSERT_FALSE(amazeCpp.contains(QRegularExpression(QStringLiteral("kSrc\\w+\\s*=\\s*[A-Z_]+\\s+R\""))));
+    ASSERT_FALSE(amazeCpp.contains(
+        QRegularExpression(QStringLiteral("kSrc\\w+\\s*=\\s*[A-Za-z_]\\w*\\s+(u8|u|U|L)?R\""))));
 }
 
 TEST(GlComputeAmazeR2, A32EverySourceIsTheCommonHeaderFollowedByItsBody)
@@ -967,4 +1003,49 @@ TEST(GlComputeAmazeR2b, A35WrapperResetsWhenItsNativeContextIsDestroyed)
     ASSERT_TRUE(reset.contains(QStringLiteral("QObject::disconnect(m_nativeContextWatch);")));
     const QString dtor = functionBody(ctxCpp, QStringLiteral("GpuGlComputeContext::~GpuGlComputeContext("));
     ASSERT_TRUE(dtor.contains(QStringLiteral("QObject::disconnect(m_nativeContextWatch);")));
+}
+
+TEST(GlComputeAmazeR2b, A34BaseLevelPredicateAcceptsOnlyLevelZero)
+{
+    // Exhaustive over the queried range (-2 = a failed query's sentinel side, up to GL's default
+    // max level 1000): only base level 0 lets the level-0 image binding read and write.
+    for (int baseLevel = -2; baseLevel <= 1000; ++baseLevel)
+    {
+        ASSERT_EQ(baseLevel == 0, GpuGlComputeAmaze::level0IsTheBaseLevel(baseLevel));
+    }
+    ASSERT_FALSE(GpuGlComputeAmaze::level0IsTheBaseLevel(INT_MIN));
+    ASSERT_FALSE(GpuGlComputeAmaze::level0IsTheBaseLevel(INT_MAX));
+}
+
+TEST(GlComputeAmazeR2b, A35DestroyedNativeContextResetsTheWrapperOnce)
+{
+    // A never-created QOpenGLContext stands in for the native context; its aboutToBeDestroyed
+    // signal is what QOpenGLContext::destroy() (and create() on a created context) emits.
+    QOpenGLContext native;
+    {
+        GpuGlComputeContext wrapper;
+        wrapper.watchNativeContext(&native);
+        ASSERT_EQ(0u, static_cast<unsigned>(wrapper.nativeContextDestroyedCount()));
+        emit native.aboutToBeDestroyed();
+        ASSERT_EQ(1u, static_cast<unsigned>(wrapper.nativeContextDestroyedCount()));
+        ASSERT_FALSE(wrapper.isReady());
+        ASSERT_EQ(0u, static_cast<unsigned>(wrapper.generation()));
+        ASSERT_TRUE(wrapper.glContext() == nullptr);
+        ASSERT_FALSE(wrapper.isCurrent());
+        // The reset disconnected the watch: a second destruction is not counted.
+        emit native.aboutToBeDestroyed();
+        ASSERT_EQ(1u, static_cast<unsigned>(wrapper.nativeContextDestroyedCount()));
+        // Watching again and resetting by hand also disconnects.
+        wrapper.watchNativeContext(&native);
+        wrapper.reset();
+        emit native.aboutToBeDestroyed();
+        ASSERT_EQ(1u, static_cast<unsigned>(wrapper.nativeContextDestroyedCount()));
+        wrapper.watchNativeContext(&native);
+    }
+    // The destroyed wrapper disconnected itself: emitting now touches no freed object.
+    emit native.aboutToBeDestroyed();
+    // A wrapper never watching anything ignores a null context.
+    GpuGlComputeContext idle;
+    idle.watchNativeContext(nullptr);
+    ASSERT_EQ(0u, static_cast<unsigned>(idle.nativeContextDestroyedCount()));
 }

@@ -55,8 +55,10 @@ constexpr quint32 kProgramBinaryCacheVersion = 2u;
 // still hash distinctly.
 QByteArray utf16Bytes(const QString &text)
 {
+    // r2b A33: plain int lengths (the Qt 5.10 size typedef is newer than the documented Qt 5.6
+    // macOS/Linux minimum; Qt 6 widens int implicitly).
     return QByteArray(reinterpret_cast<const char *>(text.utf16()),
-                      static_cast<qsizetype>(text.size()) * static_cast<qsizetype>(sizeof(char16_t)));
+                      static_cast<int>(text.size()) * static_cast<int>(sizeof(char16_t)));
 }
 
 void addLengthPrefixedField(QCryptographicHash &hash, const QByteArray &field)
@@ -144,13 +146,33 @@ bool GpuGlComputeContext::initialize(QOpenGLContext *context,
 
     static std::atomic<quint64> s_generation{ 0 };
     m_generation = ++s_generation;
+    watchNativeContext(context);
     m_ready = true;
     if (reason) reason->clear();
     return true;
 }
 
+GpuGlComputeContext::~GpuGlComputeContext()
+{
+    QObject::disconnect(m_nativeContextWatch);
+}
+
+void GpuGlComputeContext::watchNativeContext(QOpenGLContext *context)
+{
+    QObject::disconnect(m_nativeContextWatch);
+    m_nativeContextWatch = QMetaObject::Connection();
+    if (!context) return;
+    m_nativeContextWatch = QObject::connect(context, &QOpenGLContext::aboutToBeDestroyed, [this]()
+    {
+        ++m_nativeContextDestroyedCount;
+        reset();
+    });
+}
+
 void GpuGlComputeContext::reset()
 {
+    QObject::disconnect(m_nativeContextWatch);
+    m_nativeContextWatch = QMetaObject::Connection();
     m_context = nullptr;
     m_gl = nullptr;
     m_rendererDescription.clear();
@@ -184,7 +206,7 @@ QString GpuGlComputeContext::computeCacheHash(const QString &rendererDescription
     addLengthPrefixedField(hash, utf16Bytes(cacheKey));
     addLengthPrefixedField(
         hash,
-        glslSource ? QByteArray(glslSource, static_cast<qsizetype>(std::strlen(glslSource))) : QByteArray());
+        glslSource ? QByteArray(glslSource, static_cast<int>(std::strlen(glslSource))) : QByteArray());
     return QString::fromLatin1(hash.result().toHex());
 }
 
@@ -194,7 +216,7 @@ QByteArray GpuGlComputeContext::encodeProgramBinaryCacheRecord(const QString &id
 {
     QByteArray record;
     QDataStream stream(&record, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_5_12); // r2 A31: exists in the documented Qt 5.13.2 minimum
+    stream.setVersion(QDataStream::Qt_5_6); // r2 A31/A33: exists from the documented Qt 5.6 minimum
     stream << kProgramBinaryCacheMagic << kProgramBinaryCacheVersion << identity.toUtf8() << binaryFormat << binary;
     return record;
 }
@@ -206,7 +228,7 @@ bool GpuGlComputeContext::decodeProgramBinaryCacheRecord(const QByteArray &recor
 {
     if (expectedIdentity.isEmpty()) return false;
     QDataStream stream(record);
-    stream.setVersion(QDataStream::Qt_5_12); // r2 A31: same format as the encoder
+    stream.setVersion(QDataStream::Qt_5_6); // r2 A31/A33: same format as the encoder
     quint32 magic = 0;
     quint32 version = 0;
     QByteArray identity;
