@@ -7,9 +7,12 @@
 #include <QFile>
 #include <QString>
 
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -21,6 +24,73 @@ QString readRepoText(const char *relativePath)
         return QString();
     }
     return QString::fromUtf8(file.readAll());
+}
+
+/* Text of one C++ function body, from its signature prefix to the first line that is a lone
+ * closing brace at column 0. Empty when the signature is absent. */
+QString functionBody(const QString &text, const QString &signaturePrefix)
+{
+    const int start = text.indexOf(signaturePrefix);
+    if (start < 0) return QString();
+    const int end = text.indexOf(QStringLiteral("\n}\n"), start);
+    if (end < 0) return QString();
+    return text.mid(start, end - start + 2);
+}
+
+/* Shader text with // and block comments removed, so a word in a comment is not read as an
+ * identifier. */
+std::string stripGlslComments(const char *source)
+{
+    std::string out;
+    const std::string s(source);
+    for (size_t i = 0; i < s.size();)
+    {
+        if (s.compare(i, 2, "//") == 0)
+        {
+            while (i < s.size() && s[i] != '\n') ++i;
+        }
+        else if (s.compare(i, 2, "/*") == 0)
+        {
+            const size_t close = s.find("*/", i + 2);
+            i = (close == std::string::npos) ? s.size() : close + 2;
+        }
+        else
+        {
+            out.push_back(s[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
+std::set<std::string> glslIdentifierTokens(const char *source)
+{
+    const std::string s = stripGlslComments(source);
+    std::set<std::string> tokens;
+    std::string current;
+    auto flush = [&]()
+    {
+        if (!current.empty() && !(current[0] >= '0' && current[0] <= '9')) tokens.insert(current);
+        current.clear();
+    };
+    for (char ch : s)
+    {
+        const bool word = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '_';
+        if (word) current.push_back(ch);
+        else flush();
+    }
+    flush();
+    return tokens;
+}
+
+const char *shaderSource(const char *name)
+{
+    for (const auto &spec : GpuGlComputeAmaze::shaderSpecs())
+    {
+        if (std::strcmp(spec.name, name) == 0) return spec.source;
+    }
+    return "";
 }
 } // namespace
 
@@ -183,4 +253,196 @@ TEST(GlComputeAmaze, ProjectAndDisplayWindowWiringPresent)
     ASSERT_TRUE(winCpp.contains(QStringLiteral("m_glComputeAmaze.renderPostWbGlTexture(")));
     ASSERT_TRUE(winCpp.contains(QStringLiteral("m_glComputeAmaze.cleanup(m_glComputeContext)")));
     ASSERT_TRUE(winCpp.contains(QStringLiteral("m_gl43ComputeShaderFailed = true")));
+}
+
+/* ---- GL-COMPUTE-AMAZE-PHASE1-1 r1: rows for adversary pass r1 on 84e4a627 (A1..A16) and Grok
+ * G3/G5/G7. A finding that needs a live GL 4.3 driver is pinned at the decision it names. ---- */
+
+TEST(GlComputeAmazeR1, A1A3PresentRouteIsOneNamedDecisionNotSelectedBySuppression)
+{
+    const QString winCpp = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const QString body = functionBody(
+        winCpp, QStringLiteral("bool GpuDisplayWindow::setPresentedAmazePostWbTexture("));
+    ASSERT_FALSE(body.isEmpty());
+    // A3: device-loss suppression must never select the GL compute route.
+    ASSERT_FALSE(body.contains(QStringLiteral("llrpGpuCudaSuppressed() != 0 ||")));
+    // G5: no CUDA backend probe on every presented frame.
+    ASSERT_FALSE(body.contains(QStringLiteral("gpuAmazeDebayerProbeBackend()")));
+    // A1: the route goes through the one admission decision.
+    ASSERT_TRUE(body.contains(QStringLiteral("GpuGlComputeAmaze::presentRouteSelected(")));
+}
+
+TEST(GlComputeAmazeR1, A4FailedStoreIsNotCachedAndGpuErrorsRefuseTheFrame)
+{
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    const QString alloc = functionBody(
+        ctxCpp, QStringLiteral("bool GpuGlComputeContext::Ssbo::ensureAllocated("));
+    ASSERT_FALSE(alloc.isEmpty());
+    const int check = alloc.lastIndexOf(QStringLiteral("drainGlErrors()"));
+    const int record = alloc.indexOf(QStringLiteral("byteSize = bytes;"));
+    ASSERT_TRUE(check >= 0);
+    // Capacity is recorded only after the store is known good.
+    ASSERT_TRUE(record > check);
+    ASSERT_TRUE(alloc.contains(QStringLiteral("byteSize = 0;")));
+
+    const QString upload = functionBody(
+        ctxCpp, QStringLiteral("bool GpuGlComputeContext::Ssbo::upload("));
+    ASSERT_TRUE(upload.contains(QStringLiteral("drainGlErrors()")));
+
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString pipeline = functionBody(
+        amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::executeTilePipeline("));
+    ASSERT_TRUE(pipeline.contains(QStringLiteral("drainGlErrors()")));
+}
+
+TEST(GlComputeAmazeR1, A5EveryEntryUsesTheCudaLowBlackLevelConvention)
+{
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const char *entries[] = {
+        "bool GpuGlComputeAmaze::renderPostWbGlTexture(",
+        "bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(",
+        "bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(",
+    };
+    for (const char *entry : entries)
+    {
+        const QString body = functionBody(amazeCpp, QString::fromLatin1(entry));
+        ASSERT_FALSE(body.isEmpty());
+        ASSERT_TRUE(body.contains(QStringLiteral("effectiveBlackLevel(blackLevel)")));
+    }
+}
+
+TEST(GlComputeAmazeR1, A6InputsInsideTheHaloReflectionLimitAreRefused)
+{
+    GpuGlComputeContext ctx; // never initialised: no GL call is reachable
+    GpuGlComputeAmaze amaze;
+    std::vector<float> raw(64 * 64, 1.0f);
+    std::vector<uint16_t> bayer(64 * 64, 1u);
+    const double wb[3] = { 1.0, 1.0, 1.0 };
+    const int dims[][2] = { { 16, 64 }, { 64, 16 }, { 32, 64 }, { 64, 32 }, { 32, 32 } };
+    for (const auto &d : dims)
+    {
+        QString reason;
+        ASSERT_FALSE(amaze.renderPostWbGlTexture(
+            ctx, raw.data(), 1u, d[0], d[1], 0, wb, &reason, nullptr, nullptr));
+        ASSERT_TRUE(reason.contains(QStringLiteral("invalid")));
+        reason.clear();
+        ASSERT_FALSE(amaze.renderPostWbGlTextureFromBayer16(
+            ctx, bayer.data(), 1u, d[0], d[1], 0, wb, &reason, nullptr, nullptr));
+        ASSERT_TRUE(reason.contains(QStringLiteral("invalid")));
+        reason.clear();
+        ASSERT_FALSE(amaze.renderPostWbGlTextureFromR16GlTexture(
+            ctx, 1u, 2u, d[0], d[1], 0, wb, &reason, nullptr, nullptr));
+        ASSERT_TRUE(reason.contains(QStringLiteral("invalid")));
+    }
+    // 33x33 clears the geometry gate and stops at the context gate.
+    QString reason;
+    ASSERT_FALSE(amaze.renderPostWbGlTexture(
+        ctx, raw.data(), 1u, 33, 33, 0, wb, &reason, nullptr, nullptr));
+    ASSERT_TRUE(reason.contains(QStringLiteral("not ready")));
+}
+
+TEST(GlComputeAmazeR1, A7ShippedShadersUseNoGlsl430ReservedWord)
+{
+    // GLSL 4.30 section 3.6: keywords reserved for future use; using one is a compile error.
+    const char *reserved[] = {
+        "common", "partition", "active", "asm", "class", "union", "enum", "typedef", "template",
+        "this", "packed", "resource", "goto", "inline", "noinline", "public", "static", "extern",
+        "external", "interface", "long", "short", "half", "fixed", "unsigned", "superp", "input",
+        "output", "hvec2", "hvec3", "hvec4", "fvec2", "fvec3", "fvec4", "sampler3DRect",
+        "filter", "sizeof", "cast", "namespace", "using",
+    };
+    for (const auto &spec : GpuGlComputeAmaze::shaderSpecs())
+    {
+        const std::set<std::string> tokens = glslIdentifierTokens(spec.source);
+        for (const char *word : reserved)
+        {
+            if (tokens.count(word) != 0)
+            {
+                throw minitest::Failure(std::string(spec.name) + " uses GLSL 4.30 reserved word '"
+                                        + word + "'");
+            }
+        }
+    }
+}
+
+TEST(GlComputeAmazeR1, A8CacheRecordIsBoundToTheRequestedProgramIdentity)
+{
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    const QString load = functionBody(
+        ctxCpp, QStringLiteral("bool GpuGlComputeContext::tryLoadProgramBinary("));
+    ASSERT_FALSE(load.isEmpty());
+    ASSERT_TRUE(load.contains(QStringLiteral("decodeProgramBinaryCacheRecord(")));
+    const QString save = functionBody(
+        ctxCpp, QStringLiteral("void GpuGlComputeContext::saveProgramBinary("));
+    ASSERT_TRUE(save.contains(QStringLiteral("encodeProgramBinaryCacheRecord(")));
+}
+
+TEST(GlComputeAmazeR1, A9R16LoaderRoundsTheNormalisedCodeValue)
+{
+    const QString src = QString::fromUtf8(shaderSource("k_tile_load_bayer16_post_wb"));
+    ASSERT_FALSE(src.isEmpty());
+    ASSERT_TRUE(src.contains(QStringLiteral("round(double(imageLoad(uInR16")));
+}
+
+TEST(GlComputeAmazeR1, A10CpuSubmitTimeIsNotPublishedAsKernelTime)
+{
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const char *entries[] = {
+        "bool GpuGlComputeAmaze::renderPostWbGlTexture(",
+        "bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(",
+        "bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(",
+    };
+    for (const char *entry : entries)
+    {
+        const QString body = functionBody(amazeCpp, QString::fromLatin1(entry));
+        ASSERT_FALSE(body.isEmpty());
+        ASSERT_FALSE(body.contains(QStringLiteral("QElapsedTimer kernelTimer")));
+        ASSERT_FALSE(body.contains(QStringLiteral("timing->available = true")));
+    }
+}
+
+TEST(GlComputeAmazeR1, A11WorkspaceBuffersAreCoherentAcrossInvocations)
+{
+    const QString src = QString::fromUtf8(shaderSource("k_clear_tile"));
+    ASSERT_TRUE(src.contains(QStringLiteral("coherent buffer WsFloat0")));
+    ASSERT_TRUE(src.contains(QStringLiteral("coherent buffer WsFloat1")));
+    ASSERT_TRUE(src.contains(QStringLiteral("coherent buffer WsUint")));
+}
+
+TEST(GlComputeAmazeR1, A12CompileFailureKeepsItsDiagnosticAcrossCleanup)
+{
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString body = functionBody(
+        amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::ensurePrograms("));
+    const int cleanupAt = body.indexOf(QStringLiteral("cleanup(ctx);"));
+    ASSERT_TRUE(cleanupAt >= 0);
+    const int returnAt = body.indexOf(QStringLiteral("return false;"), cleanupAt);
+    ASSERT_TRUE(returnAt > cleanupAt);
+    ASSERT_TRUE(body.mid(cleanupAt, returnAt - cleanupAt).contains(QStringLiteral("m_lastError = failure;")));
+}
+
+TEST(GlComputeAmazeR1, A13CacheHashSeparatesFieldsUnambiguously)
+{
+    const char *src = "#version 430\nlayout(local_size_x = 16) in; void main() {}\n";
+    const QString t1 = GpuGlComputeContext::computeCacheHash(
+        QStringLiteral("A"), 4, 3, QStringLiteral("B|4.3|C"), src);
+    const QString t2 = GpuGlComputeContext::computeCacheHash(
+        QStringLiteral("A|4.3|B"), 4, 3, QStringLiteral("C"), src);
+    ASSERT_NE(t1.toStdString(), t2.toStdString());
+}
+
+TEST(GlComputeAmazeR1, G7CacheHashCarriesTheDriverVersion)
+{
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    const QString body = functionBody(
+        ctxCpp, QStringLiteral("QString GpuGlComputeContext::computeCacheHash("));
+    ASSERT_TRUE(body.contains(QStringLiteral("driverVersion")));
+}
+
+TEST(GlComputeAmazeR1, A16DispatchRoundUpDoesNotUseSignedAddition)
+{
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    ASSERT_FALSE(ctxCpp.contains(QStringLiteral("(width + localSizeX - 1)")));
+    ASSERT_FALSE(ctxCpp.contains(QStringLiteral("(height + localSizeY - 1)")));
+    ASSERT_FALSE(ctxCpp.contains(QStringLiteral("(count + localSizeX - 1)")));
 }
