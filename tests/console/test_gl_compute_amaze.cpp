@@ -598,9 +598,9 @@ TEST(GlComputeAmazeR1b, A17TextureExtentMustMatchTheRequest)
         const int dispatch = body.indexOf(QStringLiteral("executeTilePipeline("));
         ASSERT_TRUE(check >= 0 && dispatch > check);
     }
-    const QString r16 = functionBody(
+    const QString r16Body = functionBody(
         amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture("));
-    ASSERT_TRUE(r16.contains(QStringLiteral("texturesMatchRequest(ctx, outRgba16GlTexture, inR16GlTexture")));
+    ASSERT_TRUE(r16Body.contains(QStringLiteral("texturesMatchRequest(ctx, outRgba16GlTexture, inR16GlTexture")));
 }
 
 TEST(GlComputeAmazeR1b, A18OutputImageStoresAreOrderedAfterEarlierFetches)
@@ -615,20 +615,31 @@ TEST(GlComputeAmazeR1b, A18OutputImageStoresAreOrderedAfterEarlierFetches)
 
 TEST(GlComputeAmazeR1b, A19ResourcesAreUsedAndDeletedOnlyInTheirOwnContext)
 {
-    int a = 0;
-    int b = 0;
-    ASSERT_TRUE(GpuGlComputeAmaze::resourcesUsableIn(nullptr, &a));
-    ASSERT_TRUE(GpuGlComputeAmaze::resourcesUsableIn(&a, &a));
-    ASSERT_FALSE(GpuGlComputeAmaze::resourcesUsableIn(&a, &b));
-    ASSERT_FALSE(GpuGlComputeAmaze::resourcesUsableIn(&a, nullptr));
+    // (owner generation, current generation, wrapper context is current), exhaustive over a small domain.
+    for (quint64 owner = 0; owner < 4; ++owner)
+    {
+        for (quint64 current = 0; current < 4; ++current)
+        {
+            for (int bound = 0; bound < 2; ++bound)
+            {
+                const bool expected = bound != 0 && current != 0 && (owner == 0 || owner == current);
+                ASSERT_EQ(expected, GpuGlComputeAmaze::resourcesUsableIn(owner, current, bound != 0));
+            }
+        }
+    }
+    // r1c A27: a re-created native context re-initialises the wrapper and gets a new generation.
+    ASSERT_FALSE(GpuGlComputeAmaze::resourcesUsableIn(1, 2, true));
+    // Another context current (cleanup(ctxA) while B is bound): never delete.
+    ASSERT_FALSE(GpuGlComputeAmaze::resourcesUsableIn(1, 1, false));
 
     const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
     const QString ensure = functionBody(amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::ensurePrograms("));
-    const int ownerCheck = ensure.indexOf(QStringLiteral("resourcesUsableIn(m_ownerContext, ctx.glContext())"));
+    const QString ownerCall = QStringLiteral("resourcesUsableIn(m_ownerGeneration, ctx.generation(), ctx.isCurrent())");
+    const int ownerCheck = ensure.indexOf(ownerCall);
     const int readyShortcut = ensure.indexOf(QStringLiteral("if (m_programsReady)"));
     ASSERT_TRUE(ownerCheck >= 0 && readyShortcut > ownerCheck);
     const QString cleanup = functionBody(amazeCpp, QStringLiteral("void GpuGlComputeAmaze::cleanup("));
-    const int guard = cleanup.indexOf(QStringLiteral("resourcesUsableIn(m_ownerContext, ctx.glContext())"));
+    const int guard = cleanup.indexOf(ownerCall);
     const int del = cleanup.indexOf(QStringLiteral("ctx.deleteProgram("));
     ASSERT_TRUE(guard >= 0 && del > guard);
 }
@@ -638,11 +649,11 @@ TEST(GlComputeAmazeR1b, A20WbGainsKeepTheirDoubleValueAndNonPositiveGainsAreRefu
     const double ok[3] = { 1.0, 1.0 + 1.0 / 33554432.0, 1.0 };
     const double zero[3] = { 1.0, 0.0, 1.0 };
     const double negative[3] = { 1.0, 1.0, -2.0 };
-    const double nan[3] = { 1.0, std::nan(""), 1.0 };
+    const double nanGain[3] = { 1.0, std::nan(""), 1.0 };
     ASSERT_TRUE(GpuGlComputeAmaze::wbGainsAccepted(ok));
     ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(zero));
     ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(negative));
-    ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(nan));
+    ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(nanGain));
     ASSERT_FALSE(GpuGlComputeAmaze::wbGainsAccepted(nullptr));
 
     // Exact bit transport, checked against the reconstructed double (oracle: memcpy back).
@@ -726,4 +737,54 @@ TEST(GlComputeAmazeR1b, A25LoneSurrogateKeysHashDistinctly)
     const QString h1 = GpuGlComputeContext::computeCacheHash(QStringLiteral("GPU"), 4, 6, k1, src, QStringLiteral("4.6"));
     const QString h2 = GpuGlComputeContext::computeCacheHash(QStringLiteral("GPU"), 4, 6, k2, src, QStringLiteral("4.6"));
     ASSERT_NE(h1.toStdString(), h2.toStdString());
+}
+
+/* ---- r1c rows: adversary pass 3 on 62f7e93e (A26..A30). ---- */
+
+TEST(GlComputeAmazeR1c, A26OnlyALevel0CompleteTextureIsAccepted)
+{
+    const int nearest = 0x2600, linear = 0x2601, nearestMipLinear = 0x2702, linearMipLinear = 0x2703;
+    ASSERT_TRUE(GpuGlComputeAmaze::level0OnlyTextureComplete(nearest, 1000));
+    ASSERT_TRUE(GpuGlComputeAmaze::level0OnlyTextureComplete(linear, 1000));
+    ASSERT_TRUE(GpuGlComputeAmaze::level0OnlyTextureComplete(nearestMipLinear, 0));
+    // The default min filter with the default max level (1000): incomplete with only level 0.
+    ASSERT_FALSE(GpuGlComputeAmaze::level0OnlyTextureComplete(nearestMipLinear, 1000));
+    ASSERT_FALSE(GpuGlComputeAmaze::level0OnlyTextureComplete(linearMipLinear, 1));
+
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString body = functionBody(amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::texturesMatchRequest("));
+    ASSERT_TRUE(body.contains(QStringLiteral("level0OnlyTextureComplete(minFilter, maxLevel)")));
+}
+
+TEST(GlComputeAmazeR1c, A28NextTileClearIsOrderedAfterTheStoreReads)
+{
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString body = functionBody(amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::executeTilePipeline("));
+    const int store = body.lastIndexOf(QStringLiteral("ctx.dispatch2D(kTileSize, kTileSize, 16, 16);"));
+    const int ssbo = body.indexOf(QStringLiteral("ctx.memoryBarrierSsbo();"), store);
+    const int loopEnd = body.indexOf(QStringLiteral("ctx.useProgram(0);"), store);
+    ASSERT_TRUE(store >= 0 && ssbo > store && loopEnd > ssbo);
+}
+
+TEST(GlComputeAmazeR1c, A29RejectedBinaryAndEarlierErrorsDoNotFailTheExtentCheck)
+{
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    const QString load = functionBody(ctxCpp, QStringLiteral("bool GpuGlComputeContext::tryLoadProgramBinary("));
+    const int bin = load.indexOf(QStringLiteral("glProgramBinary("));
+    ASSERT_TRUE(bin >= 0 && load.indexOf(QStringLiteral("drainGlErrors()"), bin) > bin);
+
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString check = functionBody(amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::texturesMatchRequest("));
+    const int drain = check.indexOf(QStringLiteral("ctx.drainGlErrors();"));
+    const int firstQuery = check.indexOf(QStringLiteral("glGetIntegerv("));
+    ASSERT_TRUE(drain >= 0 && firstQuery > drain);
+}
+
+TEST(GlComputeAmazeR1c, A21A30BinaryCacheIsNeitherReadNorWritten)
+{
+    static_assert(!GpuGlComputeContext::kProgramBinaryCacheEnabled,
+                  "a self-labelled cache record can install another program (A21/A30)");
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    const QString init = functionBody(ctxCpp, QStringLiteral("bool GpuGlComputeContext::initialize("));
+    ASSERT_TRUE(init.contains(QStringLiteral("m_supportsProgramBinary = kProgramBinaryCacheEnabled")));
 }
