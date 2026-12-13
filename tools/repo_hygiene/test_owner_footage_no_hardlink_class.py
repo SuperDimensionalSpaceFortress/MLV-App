@@ -96,6 +96,52 @@ HARD_LINK_ALLOWED = {
 # creation, and a read of any other path is not what the allowance covers (adversary r8 A9).
 LINK_TYPE_READ_RE = re.compile(r"\(Get-Item\s+-LiteralPath\s+\$stateFull\s+-Force\)\.LinkType\s+-eq\s+'HardLink'\)")
 
+# Adversary r8 A10: the read must also MEAN the state file. The function holding it is pinned verbatim, and
+# $stateFull may be bound only by its two unindented script-scope assignments, so no function, loop or
+# -*Variable parameter rebinds it to another path before the read.
+WATCHER_LINK_TYPE_FUNCTION = (
+    "function Test-StateHardLinked {",
+    "try { return [bool]((Test-Path -LiteralPath $stateFull -PathType Leaf) -and (Get-Item -LiteralPath $stateFull "
+    "-Force).LinkType -eq 'HardLink') } catch { return $true }",
+    "}",
+)
+WATCHER_STATE_ASSIGNMENTS = (
+    "$stateFull = Get-PlainFullPath $StateFile",
+    "$stateFull = Resolve-RealPath $stateFull",
+)
+STATE_FULL_BINDING_RE = re.compile(
+    r"\$(?:script:|global:|local:|private:)?stateFull\b\s*(?:[-+*/%]|\?\?)?=(?!=)"
+    r"|\bforeach\s*\(\s*\$stateFull\b"
+    r"|\b(?:Set|New)-Variable\b[^\n]*\bstateFull\b"
+    r"|-(?:Out|Pipeline|Error|Warning|Information)Variable\s*:?\s*['\"]?stateFull\b"
+    r"|\[ref\]\s*\$stateFull\b"
+    r"|\bparam\s*\([^)]*\$stateFull\b",
+    re.IGNORECASE,
+)
+
+
+def watcher_link_type_pin_violations(text: str) -> list[str]:
+    """Why the watcher's one hard-link hit is not the read of its own state file ([] when it is)."""
+    raw = text.splitlines()
+    code = _strip_hash_comments(text)
+    found = []
+    hits = [(number, line) for number, line in _join_backtick_continuations(code) if line and HARD_LINK_TEXT_RE.search(line)]
+    if len(hits) != 1:
+        found.append(f"expected exactly one hard-link hit, got {hits}")
+    for number, line in hits:
+        if not LINK_TYPE_READ_RE.search(line) or HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", line)):
+            found.append(f"line {number} is not only the state file's LinkType read: {line}")
+        if tuple(code[number - 2: number + 1]) != WATCHER_LINK_TYPE_FUNCTION:
+            found.append(f"line {number} is not the verbatim body of Test-StateHardLinked")
+    bindings = [(number, code[number - 1], raw[number - 1]) for number in range(1, len(code) + 1)
+                if code[number - 1] and STATE_FULL_BINDING_RE.search(code[number - 1])]
+    for number, line, physical in bindings:
+        if line not in WATCHER_STATE_ASSIGNMENTS or physical != physical.lstrip():
+            found.append(f"line {number} binds $stateFull outside its two script-scope assignments: {physical}")
+    if sorted(line for _, line, _ in bindings) != sorted(WATCHER_STATE_ASSIGNMENTS):
+        found.append(f"expected the two script-scope $stateFull assignments, got {[line for _, line, _ in bindings]}")
+    return found
+
 
 def _strip_hash_comments(text: str) -> list[str]:
     """Source lines with '#' comments (quotes respected) and <# #> blocks removed, numbering kept."""
@@ -299,6 +345,31 @@ class NoHardLinkCreationTests(unittest.TestCase):
         self.assertRegex(line, LINK_TYPE_READ_RE)
         # with the one comparison removed, nothing hard-link shaped is left on the line
         self.assertIsNone(HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", line)), line)
+        # and it is the verbatim Test-StateHardLinked body, with $stateFull bound only at script scope (A10)
+        self.assertEqual(watcher_link_type_pin_violations(watcher.read_text(encoding="utf-8")), [])
+
+    def test_the_watcher_pin_refuses_a_rebound_state_path(self) -> None:
+        # adversary r8 A10: one hit and the right operand spelling are not enough if $stateFull is rebound first.
+        text = (ROOT / "tools" / "coordination" / "hub" / "watch-pr-asks.ps1").read_text(encoding="utf-8")
+        head = "function Test-StateHardLinked {\n"
+        self.assertIn(head, text)
+        variants = {
+            "rebound_inside": text.replace(head, head + "    $stateFull = \"$stateFull.bak\"\n", 1),
+            "param_shadow": text.replace(head, "function Test-StateHardLinked { param($stateFull)\n", 1),
+            "caller_rebinds": text + "\nfunction Use-Other {\n    $stateFull = $diagnosticFile\n    Test-StateHardLinked\n}\n",
+            "loop_rebinds": text + "\nforeach ($stateFull in $paths) { Test-StateHardLinked }\n",
+            "set_variable": text + "\nSet-Variable -Name stateFull -Value $diagnosticFile\n",
+            "script_scope": text + "\n$script:stateFull = $diagnosticFile\n",
+            "third_assignment": text + "\n$stateFull = Get-PlainFullPath $StateFile\n",
+            "out_variable": text + "\nGet-Item $diagnosticFile -OutVariable stateFull\n",
+            "creation": text + "\nNew-Item -ItemType HardLink -Path $a -Value $b\n",
+            "read_of_other": text.replace("(Get-Item -LiteralPath $stateFull -Force).LinkType",
+                                          "(Get-Item -LiteralPath $diagnosticFile -Force).LinkType", 1),
+        }
+        for name, variant in variants.items():
+            with self.subTest(variant=name):
+                self.assertNotEqual(variant, text)
+                self.assertTrue(watcher_link_type_pin_violations(variant), f"the watcher pin accepted: {name}")
 
     def test_the_watcher_link_type_pin_refuses_a_creation(self) -> None:
         read = "try { return [bool]((Get-Item -LiteralPath $stateFull -Force).LinkType -eq 'HardLink') } catch { return $true }"
