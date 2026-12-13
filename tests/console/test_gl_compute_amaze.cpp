@@ -1005,6 +1005,44 @@ TEST(GlComputeAmazeR2b, A35WrapperResetsWhenItsNativeContextIsDestroyed)
     ASSERT_TRUE(dtor.contains(QStringLiteral("QObject::disconnect(m_nativeContextWatch);")));
 }
 
+/* ---- r2c rows: adversary pass r2 on b7861f31 (A39, A40). ---- */
+
+TEST(GlComputeAmazeR2c, A39TextureCheckRefusesABorderedLevel0)
+{
+    // A bordered level 0 (compatibility profile) discards image stores and reads zero with no
+    // GL error, so the check must read GL_TEXTURE_BORDER and refuse anything but 0.
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    const QString body = functionBody(amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::texturesMatchRequest("));
+    const int query = body.indexOf(QStringLiteral("glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_BORDER, &border)"));
+    const int decision = body.indexOf(QStringLiteral("level0HasNoBorder(border)"));
+    ASSERT_TRUE(query >= 0 && decision > query);
+    ASSERT_TRUE(body.contains(QStringLiteral("GLint border = -1;")));
+}
+
+TEST(GlComputeAmazeR2c, A40NoConditionalRenderIsActiveAroundTheDispatches)
+{
+    // GL discards compute dispatches inside a conditional render whose query passed no samples,
+    // with no error, so an entry would report a frame it never wrote. GL has no query for "is a
+    // conditional render active", so the entries state the precondition, and no code in the
+    // product ever begins a conditional render (so no caller can be inside one).
+    const QString amazeH = readRepoText("platform/qt/GpuGlComputeAmaze.h");
+    ASSERT_TRUE(amazeH.contains(QStringLiteral("Precondition (r2c A40): no conditional render is active")));
+    const char *const glCallers[] = {
+        "platform/qt/GpuGlComputeAmaze.cpp",
+        "platform/qt/GpuGlComputeContext.cpp",
+        "platform/qt/GpuDisplayWindow.cpp",
+        "platform/qt/GpuDisplayViewport.cpp",
+        "platform/qt/GpuPreviewProcessing.cpp",
+    };
+    const QRegularExpression begin(QStringLiteral("\\bglBeginConditionalRender\\w*\\b"));
+    for (const char *path : glCallers)
+    {
+        const QString text = readRepoText(path);
+        ASSERT_FALSE(text.isEmpty());
+        ASSERT_FALSE(text.contains(begin));
+    }
+}
+
 TEST(GlComputeAmazeR2b, A34BaseLevelPredicateAcceptsOnlyLevelZero)
 {
     // Exhaustive over the queried range (-2 = a failed query's sentinel side, up to GL's default
