@@ -274,11 +274,19 @@ class CompareLookAssistApply(unittest.TestCase):
 
 
 class DynamicCompletionTests(unittest.TestCase):
+    start = line("09.100", "0x1", "look_assist.dynamic.sample_start",
+                 "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0")
+    done = line("10.950", "0x1", "look_assist.dynamic.sample_complete",
+                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0")
+    refresh = line("10.951", "0x1", "frame_refresh.request",
+                   "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 position=0")
+    play = line("11.000", "0x1", "play.toggled.begin", "checked=1 position=0")
+
+    def trace(self, *events):
+        return "\n".join((arm().rsplit("\n", 2)[0],) + events)
+
     def test_clock_rollback_invalidates_timing_without_changing_log_order(self):
-        trace = arm().rsplit("\n", 2)[0] + "\n" + "\n".join((
-            line("10.100", "0x1", "look_assist.dynamic.sample_start", "anchor=0"),
-            line("08.100", "0x1", "look_assist.dynamic.sample_complete", "keyframes=1 dynamic=0"),
-            line("11.000", "0x1", "play.toggled.begin", "checked=1")))
+        trace = self.trace(self.start, self.done.replace("10.950", "07.100"), self.refresh, self.play)
         report = compare.run(trace, trace, require_dynamic=True)
         self.assertEqual("identical", report["verdict"])
         self.assertIsNone(report["control"]["dynamic_ms"])
@@ -286,28 +294,36 @@ class DynamicCompletionTests(unittest.TestCase):
         self.assertEqual(0, compare._gap_ms("2026-12-13T10:00:05.000-06:00", "2026-12-13T16:00:05.000Z"))
 
     def test_dynamic_must_finish_before_play(self):
-        start = line("09.100", "0x1", "look_assist.dynamic.sample_start", "anchor=0")
-        done = line("10.950", "0x1", "look_assist.dynamic.sample_complete", "keyframes=4 dynamic=1")
-        play = line("11.000", "0x1", "play.toggled.begin", "checked=1 position=0")
-        base = arm().rsplit("\n", 2)[0]
-        good = "\n".join((base, start, done, play))
+        start, done, refresh, play = self.start, self.done, self.refresh, self.play
+        good = self.trace(start, done, refresh, play)
         report = compare.run(good, good, require_dynamic=True)
         self.assertEqual("identical", report["verdict"])
         self.assertEqual(1850, compare.measures(compare.parse_log(good))["dynamic_ms"])
         restart = line("11.100", "0x1", "look_assist.setSliders.frame_ready_apply", "analysis_frame=0")
-        for events in ((start, done, play, restart), (start, done, play, start, done),
-                       (play,), (start, play), (done, play), (start, play, done),
-                       (start, done, start, play), (start, done), (start, done, play, start),
-                       (start, done.replace("keyframes=4", "keyframes=0"), play)):
+        for events in ((start, done, refresh, play, restart), (start, done, refresh, play, start, done, refresh),
+                       (play,), (start, play), (done, refresh, play), (start, play, done),
+                       (start, done, refresh, start, play), (start, done), (start, done, refresh, play, start),
+                       (start, done.replace("keyframes=4", "keyframes=0"), refresh, play),
+                       (start, done, play), (start, refresh, done, play), (start, done, play, refresh),
+                       (start, done, refresh.replace("dynamic-ready", "other"), play),
+                       (start, done, refresh.replace("reset_current=1", "reset_current=0"), play),
+                       (start.replace("anchor=30", ""), done, refresh, play),
+                       (start, done.replace("trim_temp=0", ""), refresh, play)):
             with self.subTest(events=events):
-                trace = "\n".join((base,) + events)
+                trace = self.trace(*events)
                 self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
 
+    def test_strict_replays_match_sampling_inputs_and_results(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for field in ("anchor=30", "cut_out=90", "temp=6000", "keyframes=4", "trim_tint=0", "position=0"):
+            with self.subTest(field=field):
+                other = good.replace(field, field + "1")
+                self.assertEqual("identical", compare.run(good, other)["verdict"])
+                self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+
     def test_stable_clip_can_finish_with_one_keyframe(self):
-        trace = arm().rsplit("\n", 2)[0] + "\n" + "\n".join((
-            line("10.100", "0x1", "look_assist.dynamic.sample_start", "anchor=0"),
-            line("10.200", "0x1", "look_assist.dynamic.sample_complete", "keyframes=1 dynamic=0"),
-            line("11.000", "0x1", "play.toggled.begin", "checked=1")))
+        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+        trace = self.trace(self.start, done, self.refresh, self.play)
         self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
 
 

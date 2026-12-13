@@ -206,26 +206,45 @@ def _gap_ms(start, end):
         return None
 
 
-def dynamic_landing_failure(rows, arm):
-    """A static preview or a previous sampling pass cannot prove completion."""
-    pending = ready = played = False
+def dynamic_replay(rows, arm):
+    """Validate the sampling -> refresh request -> Play chain and return its comparable fields.
+
+    A refresh request is not evidence of presented pixels. Check the captured output separately.
+    """
+    events = []
+    state = "idle"
     for number, _stamp, event, fields in rows:
         if event in ANALYSIS_START_EVENTS:
-            ready = pending = played = False
-        elif event == "look_assist.dynamic.sample_start":
-            pending, ready, played = True, False, False
+            state = "idle"
+            continue
+        if event == "look_assist.dynamic.sample_start":
+            keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint")
+            state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
+            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint")
             count = _int_or_none(fields.get("keyframes"))
-            if not pending or not count or count < 1 or fields.get("dynamic") != str(int(count > 1)):
-                return f"{arm}: invalid dynamic completion at line {number}"
-            pending, ready = False, True
+            if state != "sampling" or not count or count < 1 or fields.get("dynamic") != str(int(count > 1)):
+                return events, f"{arm}: invalid dynamic completion at line {number}"
+            state = "completed"
+        elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
+            keys = ("position",)
+            if state != "completed" or fields.get("reset_current") != "1" or fields.get("file_loaded") != "1":
+                return events, f"{arm}: invalid dynamic refresh request at line {number}"
+            state = "refreshed"
         elif event == "play.toggled.begin" and fields.get("checked") == "1":
-            if not ready:
-                return f"{arm}: Play at line {number} preceded dynamic completion"
-            played = True
-    if pending or not played:
-        return f"{arm}: missing completed dynamic sampling and playback"
-    return None
+            keys = ("position",)
+            if state not in ("refreshed", "played"):
+                return events, f"{arm}: Play at line {number} preceded dynamic completion or refresh request"
+            state = "played"
+        else:
+            continue
+        for key in keys:
+            if _int_or_none(fields.get(key)) is None:
+                return events, f"{arm}: invalid {event}.{key} at line {number}"
+        events.append((event, {key: fields[key] for key in keys}))
+    if state != "played":
+        return events, f"{arm}: missing completed dynamic sampling, refresh request or playback"
+    return events, None
 
 
 def measures(rows):
@@ -256,16 +275,19 @@ def run(control_text, treatment_text, require_walk=False, require_surface_search
     control = parse_log(control_text)
     treatment = parse_log(treatment_text)
     failures = []
+    replays = {}
     for rows, arm in ((control, "control"), (treatment, "treatment")):
         failures.extend(requirement_failures(rows, arm, require_walk, require_surface_search))
         if require_dynamic:
-            dynamic = dynamic_landing_failure(rows, arm)
+            replays[arm], dynamic = dynamic_replay(rows, arm)
             if dynamic:
                 failures.append(dynamic)
         play = play_after_landing_failure(rows, arm)
         if play:
             failures.append(play)
     differences = compare_rows(control, treatment)
+    if require_dynamic and replays["control"] != replays["treatment"]:
+        differences.append("dynamic sampling, refresh or playback differs: %s" % replays)
     return {
         "verdict": "identical" if not failures and not differences else "differs",
         "failures": failures,
@@ -281,7 +303,7 @@ def main(argv=None):
     parser.add_argument("treatment", help="treatment arm smoke-run.log")
     parser.add_argument("--require-walk", action="store_true", help="fail if either arm has post_walk_ran=0")
     parser.add_argument("--require-surface-search", action="store_true", help="fail unless both arms have surface_search=converged")
-    parser.add_argument("--require-dynamic", action="store_true", help="require keyframe completion before Play")
+    parser.add_argument("--require-dynamic", action="store_true", help="compare sampling inputs, keyframe summaries and positions, require a refresh request before Play")
     parser.add_argument("--json", action="store_true", help="print the whole report as JSON")
     args = parser.parse_args(argv)
     try:

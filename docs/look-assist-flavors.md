@@ -36,7 +36,9 @@ scale before and after sampling. Record both luma and RGB on neutral surfaces. I
 lighting change as a control and compare complete curves across worker counts. Run
 `tools/profiling/compare_look_assist_apply.py CONTROL TREATMENT --require-dynamic --json`
 for matching smoke runs. The report separates initial analysis from `dynamic_ms` and
-rejects Play before keyframe completion. A stable clip may legitimately have one keyframe.
+matches logged sampling inputs, keyframe summaries, refresh and Play positions. It rejects
+Play before completion and the corresponding frame refresh request. The request alone
+does not prove presentation. A stable clip may legitimately have one keyframe.
 The log check establishes ordering. Check rendered images separately for color and clipping.
 
 ### Preventing a repeat
