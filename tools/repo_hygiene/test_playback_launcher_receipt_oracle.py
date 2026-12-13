@@ -246,6 +246,22 @@ class ReceiptReadersTests(unittest.TestCase):
         log.write_text(_good_line(source_advanced=480) + "\n" + forged, encoding="utf-8")
         self.assertEqual(self._summary_from_logs()["source_advanced"], 480)
 
+    def test_release_runner_selects_only_real_summary_records(self) -> None:
+        runner = RUNNER.read_text(encoding="utf-8")
+        start = "$summaryLine = $recentLines |"
+        self.assertEqual(runner.count(start), 1)
+        selector = runner[runner.index(start):runner.index("$cpuSummaryLine =", runner.index(start))]
+        plain = "playback_smoke.summary session=1 source_advanced=480"
+        real = APP_LOG_PREFIX + plain
+        shadow = APP_LOG_PREFIX + "run_metadata note=ignored playback_smoke.summary session=1 source_advanced=12"
+        for lines, expected in [([plain], plain), ([plain, real, shadow], real), ([shadow], "")]:
+            with self.subTest(lines=lines):
+                args = ", ".join(map(_q, lines))
+                proc = _pwsh(f"$ErrorActionPreference = 'Stop'; $recentLines = @({args})\n"
+                             f"{selector}\n[Console]::Write([string]$summaryLine)")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, expected)
+
     def test_no_directory_no_log_and_no_summary_line_all_read_as_none(self) -> None:
         self.assertIsNone(self._summary_from_logs())
         (self.tmp / "mlvapp-a.log").write_text(f"{APP_LOG_PREFIX}playback_smoke.start session=1\n", encoding="utf-8")

@@ -4484,6 +4484,36 @@
       ]
     },
     {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "tx . amazeHandoffKnown = amazeHandoffMs >= 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GL playback timing sample selection. PlaybackTexturePresentSplit skips the negative unavailable handoff sentinel in totals and event counts. A measured zero contributes to the average. Neither outcome certifies a draw or swap.",
+      "lines": [
+        35643
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackStartupSplit.h",
+      "anchor": "+ QStringLiteral ( \" amaze_download_ms=\" ) + ( amazeDownloadMs < 0.0 ? QStringLiteral ( \"na\" ) : ms ( amazeDownloadMs ) )",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "First-present logging formats the negative unavailable AMaZE download timer as na and prints measured values including zero. This field does not determine whether a readback occurred.",
+      "lines": [
+        210
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackStartupSplit.h",
+      "anchor": "+ QStringLiteral ( \" paint_ms=\" ) + ( paintMs < 0.0 ? QStringLiteral ( \"na\" ) : ms ( paintMs ) )",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "First-present logging formats unavailable paint timing as na. The presenter records draw and swap outcomes separately. A zero duration is printed normally.",
+      "lines": [
+        211
+      ]
+    },
+    {
       "path": "platform/qt/PlaybackAudioGate.h",
       "anchor": "if ( ! m_validFormat || std :: isnan ( ms ) || ! ( ms > 0.0 ) ) return 0 ;",
       "class": "value_fallback_select",
