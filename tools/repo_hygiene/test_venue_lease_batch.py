@@ -9444,7 +9444,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertEqual(d["releases"], ["worker:g-n"], f"the grant was not released (bounded, on its worker): {d}")
         self.assertEqual(d["abandoned"], 0, d)
         self.assertTrue(d["refused"].startswith("WHY (the claim was then granted with "), d)
-        self.assertIn("so it was released and no guard ran) (no answer on 1 read in a row while no claim was held)", d["refused"])
+        self.assertIn("so no guard ran and it is let go) (no answer on 1 read in a row while no claim was held)", d["refused"])
 
     def test_artifact_preflight_claim_wait_r7_a_retry_granted_with_room_runs_its_guard_cut_and_releases_by_the_deadline(self) -> None:
         # granted at once with about 3.7 s left: its guard is cut to that room less 0.5 s and 1 s (it was the whole room, waited for plus 0.5 s: 0.5 s past the deadline before the
@@ -9651,14 +9651,15 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "function Request-VenueClaim { $script:requests++; if ($script:requests -gt 3) { $script:fake = $deadline; return [pscustomobject]@{ granted = $false; broken = @(); claim = $null; state = 'held' } }\n"
                   "    $script:grantAt = $script:fake; [pscustomobject]@{ granted = $true; broken = @(); claim = [pscustomobject]@{ nonce = 'i-n' }; state = 'TAKEN' } }\n"
                   "function Invoke-ClaimRetryRequest { param($DeadlineUtc, $RequestArgs) throw 'no retry in this harness' }\n"
-                  "function Invoke-ClaimRetryRelease { param($d, $n) $script:releases++; $script:release }\n"
+                  "function Invoke-ClaimRetryRelease { param($d, $n) $script:releases++; $script:boundedReleases++; $script:release }\n"
                   "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir, $MaxAttempts) $script:releases++; $script:release }\n"
-                  "function Get-VenueClaimAgeSec { param($Claim) $script:claimAge }\n"
+                  "function Get-VenueClaimAgeSec { param($Claim) if ($null -ne $script:claimAge -and $null -ne $script:grantAt) { ($script:fake - $script:grantAt).TotalSeconds + $script:claimAge } else { $null } }\n"
                   "function New-GuardBudget { param($a, $b, $c, $d, $e, $f) $script:budget = [double]$a; [pscustomobject]@{} }\n"
                   "function Invoke-InputGuard { if (-not $req.granted) { return $null }\n"
                   "    $script:guards++; $script:guardBudget2 = $script:budget\n"
                   "    if ($script:guardMode -ceq 'throw') { throw 'the guard went' }\n"
                   "    if ($script:guardMode -ceq 'hit') { return [pscustomobject]@{ kind = 'content'; item = 1; code = 'LEG_SPEC_INVALID'; why = 'GUARD-HIT' } }\n"
+                  "    if ($script:guardMode -ceq 'late') { $script:fake = $script:fake.AddSeconds(1000); return $null }\n"
                   "    if ($script:guardSec -le $script:budget) { $script:fake = $script:fake.AddSeconds($script:guardSec); return $null }\n"
                   "    $script:fake = $script:fake.AddSeconds($(if ($script:budget -lt 2) { 2.0 } else { $script:budget + 0.5 }))\n"
                   "    [pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; why = 'GRANTED-GUARD' } }\n"
@@ -9667,7 +9668,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "    if ($floor -lt 1) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'not started' } }\n"
                   "    $script:fake = $script:fake.AddSeconds([Math]::Min($script:recheckSec, $floor + $script:CommittedSpecCheckCleanupMs / 1000.0))\n"
                   "    if ($script:recheckSec -gt $floor) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'killed' } }\n"
-                  "    if ($script:recheckRefuses) { return [pscustomobject]@{ code = 'LEG_SPEC_NOT_COMMITTED'; legs = @([pscustomobject]@{ planItem = 1 }); detail = 'NOT-COMMITTED' } }\n"
+                  "    if ($script:recheckRefuses) { return [pscustomobject]@{ code = 'LEG_SPEC_NOT_COMMITTED'; legs = @([pscustomobject]@{ planItem = 1 }); detail = 'NOT-COMMITTED; no claim or lease is taken' } }\n"
                   "    $null }\n"
                   "function Stop-PlanRefused { param($Code, $Item, $Detail) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"PLAN $Code $Detail\"; throw 'REFUSED' }\n"
                   "function Stop-Usage { param($m) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"USAGE $m\"; throw 'REFUSED' }\n"
@@ -9684,10 +9685,10 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "    $ClaimTtlSec = [int]$p[0]; $ClaimRenewSec = [int]$p[1]; $script:recheckSec = [double]$p[2]; $script:guardSec = [double]$p[3]; $script:recheckRefuses = [bool]$p[4]; $script:guardMode = [string]$p[5]\n"
                   "    $script:release = [string]$p[6]; $script:claimAge = $(if ($null -ne $p[7]) { [double]$p[7] } else { $null })\n"
                   "    $script:fake = $base; $deadline = $base.AddSeconds(3600); $script:grantAt = $null\n"
-                  "    $script:requests = 0; $script:guards = 0; $script:rechecks = 0; $script:releases = 0; $script:lapses = 0; $script:lapseLine = ''; $script:refused = ''; $script:refusedLeft = $null; $script:budget = $null; $script:guardBudget2 = $null\n"
+                  "    $script:requests = 0; $script:guards = 0; $script:rechecks = 0; $script:releases = 0; $script:boundedReleases = 0; $script:lapses = 0; $script:lapseLine = ''; $script:refused = ''; $script:refusedLeft = $null; $script:budget = $null; $script:guardBudget2 = $null\n"
                   "    $claim = $null; $lastHolder = ''; $unfinished = 0; $noAnswers = 0; $script:receiptGuardHit = $null; $script:claimWait = @{ denied = 0; startUtc = $null; endUtc = $null }; $thrown = ''\n"
                   "    try { . ([scriptblock]::Create($loopFake)) } catch { if ($_.Exception.Message -cne 'REFUSED') { $thrown = $_.Exception.Message } }\n"
-                  "    [pscustomobject]@{ p = $p; requests = $script:requests; rechecks = $script:rechecks; guards = $script:guards; releases = $script:releases; lapses = $script:lapses; lapseLine = $script:lapseLine\n"
+                  "    [pscustomobject]@{ p = $p; requests = $script:requests; rechecks = $script:rechecks; guards = $script:guards; releases = $script:releases; boundedReleases = $script:boundedReleases; lapses = $script:lapses; lapseLine = $script:lapseLine\n"
                   "        refused = $script:refused; refusedLeft = $script:refusedLeft; budget = $script:guardBudget2; claim = $(if ($claim) { [string]$claim.nonce }); thrown = $thrown\n"
                   "        keeperAge = $(if ($claim -and $script:grantAt) { ($script:fake - $script:grantAt).TotalSeconds }) }\n"
                   "}\n"
@@ -9708,12 +9709,15 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         rechecks = [0.0, 0.5, 1.0, 2.0, 5.0, 5.5, 6.0, 10.0, 15.0, 20.0, 24.0, 25.0, 25.5, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 35.0, 45.0]
         guards = [0.2, 1.0, 3.0, 8.0, 20.0]
         points = [[t, n, rc, g, 0, "time", "RELEASED", None] for t, n in settings for rc in rechecks for g in guards]
+        # r4 pass 2 (adversary-0d08fb36.json A1): the claim's own claimedUtc can be older than the request's return (a census inside the request): 0, 5 and 10 s older here
+        points += [[t, n, rc, g, 0, "time", "RELEASED", off] for t, n in ((60, 30), (90, 30)) for off in (0.0, 5.0, 10.0) for rc in rechecks for g in guards]
         got = self._r4_inline_grant_loop(points)
         taken = 0
         for d in got:
             ttl, renew, rc, g = d["p"][0], d["p"][1], d["p"][2], d["p"][3]
-            margin = ttl - renew
-            with self.subTest(ttl=ttl, renew=renew, recheck=rc, guard=g):
+            off = d["p"][7] or 0.0
+            margin = ttl - renew - off
+            with self.subTest(ttl=ttl, renew=renew, recheck=rc, guard=g, older=off):
                 self.assertEqual(d["thrown"], "", d)
                 self.assertEqual((d["requests"], d["lapses"]), (1, 0), f"the claim lapsed and was asked for again: {d}")
                 self.assertEqual(d["rechecks"], 1, d)
@@ -9735,17 +9739,21 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         body = body[:body.index("\nfunction ")]
         self.assertIn("[Math]::Floor(($capUtc - [DateTime]::UtcNow).TotalSeconds - ($script:CommittedSpecCheckCleanupMs / 1000.0))", body)
         self.assertIn("if ($capBound) { $boundFloor = $capFloor }", body)
-        self.assertIn("$rejudge = Get-UncommittedLegRefusal @($pending) ([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds)", text)
+        self.assertIn("$rejudge = Get-UncommittedLegRefusal @($pending) ([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - (& $grantedAgeSec))", text)
+        # r4 pass 2 (adversary-0d08fb36.json A2): an answer landing after the cap (a parent paused between sampling the bound and the launch) is not acted on, as one past -DeadlineUtc
+        launch = body.index("$bp = Invoke-VenueBoundedProcess")
+        self.assertLess(launch, body.index("if ([DateTime]::UtcNow -ge $capUtc) { return (& $unknown", launch))
+        self.assertLess(body.index("if ([DateTime]::UtcNow -ge $capUtc) { return (& $unknown", launch), body.index("if ($bp.timedOut)", launch))
 
     def test_committed_spec_r4_a6_every_granted_claim_let_go_says_whether_it_was_released(self) -> None:
         # adversary-67b88b8a.json A6 and its siblings (:2872 the guard threw, :2900 the guard refused, :2921 the claim lapsed): each let a granted claim go and DROPPED the release's
         # answer, so a release a reader refused (BUSY: the claim still names this batch until its expiry) was reported as nothing at all, and the re-check's refusal still said "no
         # claim or lease is taken". Each now says when the claim was NOT confirmed let go, and the answer; a release that answers RELEASED adds nothing (the control).
-        rows = [("recheck", [600, 15, 0.0, 0.2, 1, "time"], "PLAN LEG_SPEC_NOT_COMMITTED re-checked after the claim was taken, before its guard and any open: NOT-COMMITTED"),
+        rows = [("recheck", [600, 15, 0.0, 0.2, 1, "time"], "PLAN LEG_SPEC_NOT_COMMITTED re-checked after the claim was taken, before its guard and any open: NOT-COMMITTED; no "),
                 ("threw", [600, 15, 0.0, 0.2, 0, "throw"], "PLAN LEG_PLAN_INVALID the plan could not be re-validated once the claim was held: the guard went"),
                 ("hit", [600, 15, 0.0, 0.2, 0, "hit"], "HIT LEG_SPEC_INVALID GUARD-HIT"),
-                ("lapsed", [600, 15, 0.0, 0.2, 0, "time"], "CLAIM_LAPSED_IN_GUARD batch=1 ")]
-        points = [p + [ans, (5000 if site == "lapsed" else None)] for site, p, _start in rows for ans in ("BUSY", "RELEASED")]
+                ("lapsed", [600, 15, 0.0, 0.2, 0, "late"], "CLAIM_LAPSED_IN_GUARD batch=1 ")]
+        points = [p + [ans, None] for site, p, _start in rows for ans in ("BUSY", "RELEASED")]
         got = self._r4_inline_grant_loop(points)
         for i, (site, _p, start) in enumerate(rows):
             for j, ans in enumerate(("BUSY", "RELEASED")):
@@ -9757,8 +9765,14 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                     if ans == "BUSY":
                         self.assertIn("NOT confirmed let go", text, f"a release answered BUSY and the line did not say so: {d}")
                         self.assertIn("BUSY", text, d)
+                        # r4 pass 2 (adversary-0d08fb36.json A7): and nothing on the same line still says the claim was let go or never taken
+                        self.assertNotIn("no claim or lease is taken", text, d)
+                        self.assertNotIn("the claim was let go", text, d)
                     else:
                         self.assertNotIn("NOT confirmed", text, d)
+                    if site == "recheck":
+                        # r4 pass 2 (adversary-0d08fb36.json A6): the re-check refusal's release is the bounded one (Invoke-ClaimRetryRelease), even on the run's first request
+                        self.assertEqual(d["boundedReleases"], 1, d)
 
     def test_committed_spec_r4_a3_gits_colon_no_repository_form_fails_closed(self) -> None:
         # adversary-67b88b8a.json A3: a linked worktree whose .git names a gitdir that does not exist makes git say "fatal: not a git repository: <path>", which r3's prefix match read as
@@ -9789,6 +9803,47 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertIn("fatal: not a git repository: C:/mlvtmp/__nonexistent_worktree_admin__", r.stderr)
         self.assertEqual(self.kinds(), [])
         self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_r4_pass2_a3_a_config_value_carrying_gits_whole_no_repository_line_fails_closed(self) -> None:
+        # adversary-0d08fb36.json A3: a GIT_CONFIG_VALUE_0 for core.bare holding line breaks around git's own discovery line made git's bad-boolean diagnostic print that line on a
+        # line of its own, and any matching line was NO_CHECK. Only git's whole answer (its first line, plus at most its filesystem-boundary line) is no repository now.
+        repo, _specs, leg = self.committed_spec_leg_checkout()
+        (repo / "tools" / "profiling" / "dual-venue" / "venue-clip-consent.json").unlink()
+        loose = self.uncommitted_spec("cs-loose")
+        args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]))
+        args[args.index("-LegScript") + 1] = str(leg)
+        e = dict(e); e.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare", "GIT_CONFIG_VALUE_0": "invalid\nfatal: not a git repository (or any of the parent directories): .git\nsuffix"})
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN ", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_r4_pass2_a5_a_leg_checkout_gone_after_a_gate_on_check_fails_closed(self) -> None:
+        # adversary-0d08fb36.json A5: the pre-claim check found the leg checkout readable (GATE_ON); during the claim wait it went away (here renamed), and the re-check on the grant
+        # read "no such folder" as NO_CHECK, the same answer as success, so the open went ahead for a leg that cannot load. A checkout an earlier check found readable that now reads as
+        # none is LEG_SPEC_COMMIT_UNKNOWN: the claim is let go and nothing is sent.
+        repo, specs, leg = self.committed_spec_leg_checkout()
+        self._fresh_run_dir()
+        self._foreign_live_claim()
+        args, e = self.plan_cmd(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]))
+        args[args.index("-LegScript") + 1] = str(leg)
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+        try:
+            self._wait_for_log("CLAIM_HELD")
+            repo.rename(repo.with_name(repo.name + "-gone"))
+            self.claim_path.unlink()
+            so, se = p.communicate(timeout=300)
+        finally:
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, text=True, timeout=60)
+                p.wait(timeout=60)
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
+        self.assertEqual(p.returncode, 2, so + se + log)
+        self.assertIn("LEG_SPEC_COMMIT_UNKNOWN", so + se + log)
+        self.assertIn("was readable at an earlier check of this run", so + se + log)
+        self.assertEqual(self.kinds(), [], "no open was handed to um-run")
+        self.assertEqual(self.leg_calls(), [])
 
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
