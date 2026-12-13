@@ -355,12 +355,12 @@
     },
     {
       "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "if ( m_lastBudgetMs > 0.0 && std :: fabs ( budgetMs - m_lastBudgetMs ) > 1 e - 6 )",
+      "anchor": "if ( m_lastBudgetMs > 0.0 && budgetMs != m_lastBudgetMs )",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "CPU-AUTO-RESOLUTION-CADENCE-1 r1b (A5): m_lastBudgetMs is 0 before the first sample of a session; a changed frame budget (a conform pick) clears the failed-upgrade floor and probation. A budget-identity check on a policy input, never a run-proof.",
+      "justification": "CPU-AUTO-RESOLUTION-CADENCE-1 r1b (A5), r3 (adversary r3 pass 2 A3): m_lastBudgetMs is 0 before the first sample of a session; any change of the frame budget (a conform pick) clears the failed-upgrade floor, probation and retired rungs in recordFrameAndDecide(). A budget-identity check on a policy input, never a run-proof.",
       "lines": [
-        988
+        1016
       ]
     },
     {

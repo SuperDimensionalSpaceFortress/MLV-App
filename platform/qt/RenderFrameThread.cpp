@@ -4348,6 +4348,9 @@ void RenderFrameThread::drawFrame( int slotIndex,
                                    const uint16_t *decodedRawFrame,
                                    bool decodedRawFrameAlreadyReconned )
 {
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 pass 2 A2): the CPU auto-scale render span opens at entry, so the
+     * slot prologue (reset, telemetry restore) before render_start is counted. */
+    const double drawFrameEntryStageTime = mlv_stage_timing_now();
     FrameSlot &slot = m_frameSlots[slotIndex];
     /* CPU-S1-DUALISO-MIX-CHROMA-LEVER-2 r3: the llrawproc run count at entry, so the AVX2 proof
      * published below describes this frame's run only (ReconWorkerSplit.h). */
@@ -7841,6 +7844,15 @@ bad_frame_redraw:
                                       renderThreadQueueWaitMs );
     slot.stageTimingTelemetry.insert( QStringLiteral("render_thread_work_ms"),
                                       renderThreadWorkMs );
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 pass 2 A1/A2): the controller's render span -- drawFrame entry to
+     * the end, minus a raw-prefetch in-flight wait taken on THIS thread (capped by this thread's raw read time; a
+     * worker's wait is already outside, phase3_decode_active_ms subtracts it). render_thread_work_ms is unchanged. */
+    slot.stageTimingTelemetry.insert(
+        QStringLiteral("cpu_auto_render_active_ms"),
+        std::max( 0.0, ( renderThreadEndStageTime - drawFrameEntryStageTime ) * 1000.0
+                           - ( rawFromWorker ? 0.0
+                                             : std::min( std::max( 0.0, rawUint16InflightWaitMs ),
+                                                         std::max( 0.0, renderThreadRawUint16Ms ) ) ) ) );
     slot.stageTimingTelemetry.insert( QStringLiteral("render_thread_total_ms"),
                                       renderThreadTotalMs );
     if( gpuTexNrOverlapTraceEnabled() )

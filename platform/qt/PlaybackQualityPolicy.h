@@ -978,6 +978,8 @@ struct PlaybackQualityCpuAutoScaleController
         m_retiredRungs = 0;
         m_capAgeFrames = 0;
         m_lastBudgetMs = 0.0;
+        m_unpresentableRun = 0;
+        m_unpresentableRung = 0;
         clearProbation();
     }
 
@@ -989,7 +991,8 @@ struct PlaybackQualityCpuAutoScaleController
         m_workWindow.clear();
         m_presentWindow.clear();
         m_warmupRemaining = kWarmupFrames;
-        m_unpresentableRun = 0;
+        /* r3 (adversary r3 pass 2 A4): the unpresentable run is NOT cleared here -- it belongs to its rung
+         * (m_unpresentableRung), so repeated keep-floor resets (Auto target picks) cannot hold a hole rung forever. */
     }
 
     /* achievedScale: the scale the last presented frame was actually developed at (clip width / developed
@@ -1008,7 +1011,9 @@ struct PlaybackQualityCpuAutoScaleController
         }
         /* The floor and any probation belong to the budget they were learned at: a new frame budget re-opens
          * every rung and voids the probation (r1 A6, r1b A5). */
-        if ( m_lastBudgetMs > 0.0 && std::fabs( budgetMs - m_lastBudgetMs ) > 1e-6 )
+        /* r3 (adversary r3 pass 2 A3): ANY change of the effective budget counts (30 fps vs 30.0000000333 fps differs
+         * by ~1e-8 ms); the budget is 1000 / clip rate, computed the same way every frame, so it never jitters. */
+        if ( m_lastBudgetMs > 0.0 && budgetMs != m_lastBudgetMs )
         {
             m_minAllowedScale = 1;
             clearProbation();
@@ -1043,8 +1048,14 @@ struct PlaybackQualityCpuAutoScaleController
             /* The route presents this rung finer than requested (the prep or recon refused the reduction):
              * retire this rung only (r1 A3, r1b A2/A3, r3 A1). The overload that asked for it goes on to the next
              * coarser rung that is not retired; with none left, it steps back to the finer rung below. */
+            if ( m_unpresentableRung != currentScale )
+            {
+                m_unpresentableRung = currentScale;
+                m_unpresentableRun = 0;
+            }
             if ( ++m_unpresentableRun >= kUnpresentableSamples )
             {
+                m_unpresentableRun = 0;
                 m_retiredRungs |= currentScale;
                 m_capAgeFrames = 0;
                 const int coarsest = maxScale();
@@ -1193,6 +1204,7 @@ private:
     int m_lastUpgradedTargetScale = 0;
     int m_framesSinceUpgrade = -1;
     int m_unpresentableRun = 0;
+    int m_unpresentableRung = 0;   /* the rung m_unpresentableRun counts for */
 };
 
 /* r1 (A7): the controller's frame budget is the clip's own playback rate; 24 fps only when the rate is unknown. */

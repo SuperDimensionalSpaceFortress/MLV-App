@@ -43396,7 +43396,12 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         PlaybackCpuAutoScaleWorkSpans workSpans;
         workSpans.phase3DecodeMs = stageTiming.value( QStringLiteral("phase3_decode_active_ms") ).toDouble();
         workSpans.phase3ReconMs = stageTiming.value( QStringLiteral("phase3_recon_active_ms") ).toDouble();
-        workSpans.renderWorkMs = stageTiming.value( QStringLiteral("render_thread_work_ms") ).toDouble();
+        // r3 (adversary r3 pass 2 A1/A2): the render span from drawFrame entry, minus a render-thread raw-prefetch
+        // wait; render_thread_work_ms only when a frame carries no such span.
+        workSpans.renderWorkMs =
+            stageTiming.contains( QStringLiteral("cpu_auto_render_active_ms") )
+                ? stageTiming.value( QStringLiteral("cpu_auto_render_active_ms") ).toDouble()
+                : stageTiming.value( QStringLiteral("render_thread_work_ms") ).toDouble();
         workSpans.preEnqueueMs = stageTiming.value( QStringLiteral("playback_prep_pre_enqueue_ms") ).toDouble();
         workSpans.prepBuildMs = stageTiming.value( QStringLiteral("playback_prep_worker_build_ms") ).toDouble();
         workSpans.prepSetupMs = stageTiming.value( QStringLiteral("playback_prep_region_setup_ms") ).toDouble();
