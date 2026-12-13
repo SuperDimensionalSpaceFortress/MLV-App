@@ -27,6 +27,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <QSemaphore>
 #include <vector>
 
 #ifdef Q_OS_WIN
@@ -1126,34 +1127,38 @@ TEST(LookAssistAnalysisPump, QueuedProgressFromWorkerRunsOnGuiThreadDuringCallAn
     std::vector<int> deliveredPercents;
     std::vector<const QThread *> deliveredThreads;
     const auto meterActive = std::make_shared<std::atomic<bool>>( true );
+    QSemaphore delivered;
+    bool staleDispatched = false;
+    auto postProgress = [&]( int pct )
+    {
+        QMetaObject::invokeMethod( &guiContext, [&, meterActive, pct]()
+        {
+            if( pct < 0 ) staleDispatched = true;
+            if( !meterActive->load( std::memory_order_acquire ) ) return;
+            if( pump.sessionOpen() && !pump.pumping() ) return;
+            deliveredThreads.push_back( QThread::currentThread() );
+            deliveredPercents.push_back( pct );
+            delivered.release();
+        }, Qt::QueuedConnection );
+    };
 
     pump.call( [&]()
     {
         for( int i = 1; i <= 3; ++i )
-        {
-            const int pct = 20 + ( i * 35 ) / 3;
-            QMetaObject::invokeMethod( &guiContext, [&pump, &deliveredPercents, &deliveredThreads, meterActive, pct]()
-            {
-                if( !meterActive->load( std::memory_order_acquire ) ) return;
-                if( pump.sessionOpen() && !pump.pumping() ) return;
-                deliveredThreads.push_back( QThread::currentThread() );
-                deliveredPercents.push_back( pct );
-            }, Qt::QueuedConnection );
-            sleepMs( 15 );
-        }
-        // Simulate a trailing update queued right before the worker returns; it should be ignored
-        // once meterActive is cleared after pump.call returns.
-        QMetaObject::invokeMethod( &guiContext, [&deliveredPercents, meterActive]()
-        {
-            if( !meterActive->load( std::memory_order_acquire ) ) return;
-            deliveredPercents.push_back( -1 );
-        }, Qt::QueuedConnection );
+            postProgress( 20 + ( i * 35 ) / 3 );
+        // Keep the worker active until the GUI has pumped the live events.
+        delivered.tryAcquire( 3, 5000 );
     } );
+    // The pump can legally deliver anything posted before the call returns.
+    // Post the trailing event from a worker while the GUI is outside the pump.
+    std::thread trailing( [&]() { postProgress( -1 ); } );
+    trailing.join();
     meterActive->store( false, std::memory_order_release );
-    QCoreApplication::processEvents();
     pump.endSession();
+    QCoreApplication::processEvents();
 
-    ASSERT_TRUE( !deliveredPercents.empty() );
+    ASSERT_TRUE( staleDispatched );
+    ASSERT_EQ( 3u, deliveredPercents.size() );
     for( const QThread *t : deliveredThreads )
     {
         ASSERT_TRUE( t == guiThread );
