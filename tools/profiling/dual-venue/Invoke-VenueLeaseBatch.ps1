@@ -495,8 +495,14 @@ try {
     $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
 }
 catch {
-    if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))) {
-        Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round((Get-DvSinceCheck).TotalSeconds, 3)) s after the pre-write check), and the setup then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
+    # r7 (the r6 A2 sibling): this re-check read the monotonic clock before the wall clock, so a pause between the two with the wall clock stepped back left both readings
+    # stale and reported an expired deadline as the write's own error. It reads the wall clock first and the monotonic clock LAST, as Assert-DvDeadlineAhead does.
+    if ($null -ne $deadlineGiven) {
+        $failWall = [DateTime]::UtcNow
+        $failSince = Get-DvSinceCheck
+        if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $failSince $failWall) {
+            Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round($failSince.TotalSeconds, 3)) s after the pre-write check), and the setup then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
+        }
     }
     throw
 }

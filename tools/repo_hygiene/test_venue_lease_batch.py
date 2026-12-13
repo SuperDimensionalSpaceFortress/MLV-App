@@ -12403,6 +12403,92 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(bad, [], f"{len(bad)} of {len(grid)} sweep points wrong, first: {bad[:5]}")
         self.assertFalse(run_dir.exists(), "the fake write makes nothing")
 
+    def test_deadline_utc_failed_write_recheck_sweep_on_fake_clocks_counts_every_pause_in_the_catch(self) -> None:
+        # r7 (the r6 sibling sweep, class "a deadline re-check reads the monotonic clock before the wall clock"): when the one setup write FAILS, its catch decides between the
+        # typed DEADLINE_UTC_EXPIRED_IN_SETUP and the write's own error. TIMING SWEEP of the runner's OWN setup block on fake clocks (as the pre-write sweep above): every clock
+        # read advances true time T by one tick; the fake New-Item records the write and throws; ONE pause of P ticks, with a wall-clock step of S, is put before the k-th
+        # clock read AFTER the write (k over 0 .. 3: every read the catch makes, and none). Swept: P in {0, 1, 9000, 10001, 29 s}, S in {-120 s, 0, +120 s}, and the deadline
+        # at every tick boundary around T, T + P, T + S and T + S + P. Exact integer-tick oracle from the reads themselves (tDec = true time when the catch decided): the
+        # deadline has passed by then iff it is at or before max over the anchor's wall reads of (wall_k + tDec - T(wall_k)) or at or before a wall read the catch made, and
+        # then the write's own error is LATE (an expired deadline reported untyped). The typed refusal is EARLY when the deadline is after max(wall_k + tDec - T(m1_k)) (each
+        # anchor read aged from its bracket's start, the allowed margin) and after every wall read of the catch.
+        # 966e1a49 is RED: its catch evaluated (Get-DvSinceCheck) before ([DateTime]::UtcNow), so a pause between the two with the wall clock stepped back left both stale.
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        self.assertEqual(src.count(call), 1, "the runner's own anchor call")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono 'a' } { Read-FakeWall 'a' } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono 'c')").replace("[DateTime]::UtcNow", "(Read-FakeWall 'c')")
+        self.assertNotIn("UtcNow", block, "every wall read of the setup goes through the fake")
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        grid = []
+        seen = set()
+        for k in range(4):
+            for p in (0, 1, 9_000, 10_001, 29 * sec):
+                for s in (-120 * sec, 0, 120 * sec):
+                    key = (k if (p or s) else -1, p, s)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    xs = sorted({x + y for x in (0, p, s, s + p) for y in range(-1, 20)})
+                    for x in xs:
+                        grid.append([k, p, s, base + x])
+        grid_file = self.case / "failwrite-sweep-grid.json"
+        grid_file.write_text(json.dumps(grid), encoding="utf-8")
+        run_dir = self.case / "failwrite-sweep-run"
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:tdec = $script:T }; throw \"BATCH_USAGE $Message\" }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) if (-not $script:stopMsg) { $script:wrote = 1; $script:twrite = $script:T }; throw 'VLB_SWEEP_WRITE_FAILED' }\n"
+            "function Step-Fake { if ($script:wrote) { if ($script:post -eq $script:pauseAt) { $script:T += $script:P; $script:off = $script:S }; $script:post++ }; $script:T += 1 }\n"
+            "function Read-FakeMono([string]$Tag) { Step-Fake; if ($Tag -ceq 'a') { $script:lastM = $script:T }; return $script:T }\n"
+            "function Read-FakeWall([string]$Tag) { Step-Fake; $v = $script:base + $script:T + $script:off\n"
+            "  if ($Tag -ceq 'a') { $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM) }\n"
+            "  elseif ($script:wrote) { $script:cwPost = [Math]::Max($script:cwPost, $v) }\n"
+            "  return [DateTime]::new($v, [DateTimeKind]::Utc) }\n"
+            f"function Invoke-Point([long]$Deadline) {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new($Deadline, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            f"$script:base = {base}L\n"
+            f"$rows = Get-Content -Raw -LiteralPath '{psq(grid_file)}' | ConvertFrom-Json -NoEnumerate\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            "foreach ($r in $rows) {\n"
+            "  $script:T = 0L; $script:post = 0; $script:pauseAt = [int]$r[0]; $script:P = [long]$r[1]; $script:S = [long]$r[2]; $script:off = 0L; $script:lastM = 0L\n"
+            "  $script:aLate = [long]::MinValue; $script:aEarly = [long]::MinValue; $script:cwPost = [long]::MinValue; $script:wrote = 0; $script:twrite = -1L\n"
+            "  $script:stopMsg = $null; $script:tdec = -1L; $err = ''\n"
+            "  try { Invoke-Point ([long]$r[3]) } catch { $err = $_.Exception.Message }\n"
+            "  if ($script:wrote -and -not $script:stopMsg -and $err -ceq 'VLB_SWEEP_WRITE_FAILED') { $script:tdec = $script:T }\n"
+            "  $kind = $(if (-not $script:wrote) { $(if ($script:stopMsg -clike 'DEADLINE_UTC_PAST *') { 'P' } else { 'O' }) } elseif ($script:stopMsg -clike 'DEADLINE_UTC_EXPIRED_IN_SETUP *') { 'X' } elseif (-not $script:stopMsg -and $err -ceq 'VLB_SWEEP_WRITE_FAILED') { 'R' } else { 'O' })\n"
+            "  $null = $sb.AppendLine(('{0} {1} {2} {3} {4} {5}' -f $kind, $script:tdec, $script:aLate, $script:aEarly, $script:cwPost, $script:post)) }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "failwrite-sweep.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), len(grid), out.stderr[-2000:])
+        self.assertGreater(len(grid), 1000)
+        bad, kinds = [], {"X": 0, "R": 0, "P": 0}
+        posts = set()
+        for (k, p, s, dl), line in zip(grid, got):
+            kind, tdec, a_late, a_early, cw, post = line.split()
+            tdec, a_late, a_early, cw = int(tdec), int(a_late), int(a_early), int(cw)
+            if kind not in kinds:
+                bad.append({"k": k, "p": p, "s": s, "dl": dl - base, "neither a typed refusal, the write's own error nor DEADLINE_UTC_PAST": line})
+                continue
+            kinds[kind] += 1
+            if kind == "P":
+                continue
+            posts.add(int(post))
+            if kind == "R" and (dl <= a_late + tdec or dl <= cw):
+                bad.append({"late": "an expired deadline reported as the write's own error", "k": k, "p": p, "s": s, "dl": dl - base, "tDec": tdec, "limit": max(a_late + tdec, cw) - base})
+            if kind == "X" and dl > a_early + tdec and dl > cw:
+                bad.append({"early": "typed EXPIRED_IN_SETUP before the deadline", "k": k, "p": p, "s": s, "dl": dl - base, "tDec": tdec, "limit": max(a_early + tdec, cw) - base})
+        self.assertGreater(kinds["X"], 100, "the sweep reaches typed refusals")
+        self.assertGreater(kinds["R"], 100, "and the write's own error")
+        self.assertEqual(bad, [], f"{len(bad)} of {len(grid)} sweep points wrong, first: {bad[:5]}")
+        self.assertEqual(posts, {2}, "the catch reads two clocks after the write (k = 0 and 1 pause before each, k = 2 and 3 after both), its message reuses them")
+        self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
     def test_deadline_utc_run_dir_matrix_setup_and_its_consumers_use_one_file_system_directory_from_every_location(self) -> None:
         # r6 (adversary-1e1d7a76.json A1, Grok G4): the setup made batch-jobs under a \\?\ run dir from an Env: location, and then every later consumer (L's Add-Content,
         # the output guards' Get-ChildItem / Test-Path / Join-Path, the job file, the receipts) read $RunDir UNQUALIFIED in the Environment provider: OUTPUT_ZONE_UNRESOLVED,
@@ -12534,7 +12620,10 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(setup[mk:nk].count("\n"), 8, "nothing but the resolution, its refusals and the deadline re-check stands between the try and the write")
         mk = nk
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
-        recheck_fail = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))", mk)
+        # (r7, the r6 A2 sibling: the failed-write re-check also reads the wall clock first and the monotonic clock last; see its fake-clock sweep)
+        recheck_fail = setup.index("        $failWall = [DateTime]::UtcNow\n        $failSince = Get-DvSinceCheck\n"
+                                   "        if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $failSince $failWall) {\n", mk)
+        self.assertNotIn("(Get-DvSinceCheck) ([DateTime]::UtcNow)", setup, "no re-check evaluates the monotonic clock before the wall clock")
         recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)")
         self.assertLess(setup.index(chk_sw), past)
         self.assertLess(past, mk, "the pre-write check comes before the one write")
