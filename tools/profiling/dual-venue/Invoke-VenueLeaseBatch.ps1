@@ -504,16 +504,24 @@ Assert-DvDeadlineAhead
 # consumer reads must resolve, unqualified from THIS location, to the FileSystem provider and to itself, or it is refused typed before the write (a UNC run dir from Env:).
 # r7 (adversary-8dc21bae.json A1): a provider-qualified spelling keeps the caller's text ('/' separators, '\.', '\x\..', a doubled separator) while the unqualified re-read
 # normalises it, so the comparison refused a valid run dir. The resolved value is canonicalised once (GetFullPath; a \\?\ path is left as it is) before the re-read.
+# r8 (adversary-c47aee4a.json A1, sibling the \\?\ drive-form test): a drive letter is case-insensitive, and the qualified resolution and GetFullPath keep the caller's case
+# ('FileSystem::c:\x' stays 'c:\x') while the unqualified re-read names the PSDrive root ('C:\x'), so the case-sensitive comparison refused a valid run dir. Two spellings
+# that differ ONLY in the case of a leading drive letter are the same path; everything after the letter is still compared exactly, and the re-read's spelling is used.
+function Test-DvSameSpelling([string]$A, [string]$B) {
+    if ($A -ceq $B) { return $true }
+    return [bool]($A -cmatch '\A[A-Za-z]:' -and $B -cmatch '\A[A-Za-z]:' -and [string]::Equals($A.Substring(0, 1), $B.Substring(0, 1), [StringComparison]::OrdinalIgnoreCase) -and $A.Substring(1) -ceq $B.Substring(1))
+}
 $dlWriteStarted = $false
 try {
     $rdShown = $RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null
     $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
     if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
     $RunDir = [IO.Path]::GetFullPath($RunDir)
-    if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z' -and [IO.Path]::GetFullPath($Matches[1]) -ceq $Matches[1]) { $RunDir = $Matches[1] }
+    if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z' -and (Test-DvSameSpelling ([IO.Path]::GetFullPath($Matches[1])) $Matches[1])) { $RunDir = $Matches[1] }
     $rdReadProvider = $null; $rdReadDrive = $null
     $rdRead = $(try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive) } catch { $null })
-    if ($null -eq $rdReadProvider -or $rdReadProvider.Name -cne 'FileSystem' -or $rdRead -cne $RunDir) { Stop-DvRunDirUsage "RUN_DIR_NOT_READ_FROM_THIS_LOCATION -RunDir '$rdShown' ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')') is read in the $(if ($rdReadProvider) { $rdReadProvider.Name } else { 'no' }) provider from the PowerShell location '$($ExecutionContext.SessionState.Path.CurrentLocation.Path -replace '[\p{C}\p{Zl}\p{Zp}]', '?')', so the run's later reads would not find what the write makes: run from a file-system location or name a drive-letter path; nothing was written" }
+    if ($null -eq $rdReadProvider -or $rdReadProvider.Name -cne 'FileSystem' -or $null -eq $rdRead -or -not (Test-DvSameSpelling $rdRead $RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_READ_FROM_THIS_LOCATION -RunDir '$rdShown' ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')') is read in the $(if ($rdReadProvider) { $rdReadProvider.Name } else { 'no' }) provider from the PowerShell location '$($ExecutionContext.SessionState.Path.CurrentLocation.Path -replace '[\p{C}\p{Zl}\p{Zp}]', '?')', so the run's later reads would not find what the write makes: run from a file-system location or name a drive-letter path; nothing was written" }
+    $RunDir = $rdRead
     Assert-DvDeadlineAhead
     $dlWriteStarted = $true
     New-Item -ItemType Directory -Force -Path "Microsoft.PowerShell.Core\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))" | Out-Null
@@ -538,9 +546,10 @@ $batchLog = [IO.Path]::Combine($RunDir, 'batch.log')
 $t0Mono = $dlClock.Elapsed.Ticks   # (r7, adversary-ef043158.json A1: the run start's wall read is kept too, aged from this read)
 $t0 = [DateTime]::UtcNow
 Add-DvWallSeen $t0 $t0Mono
-if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall (Get-DvSinceCheck) $t0)) {
+$t0Since = Get-DvSinceCheck   # (r8, adversary-c47aee4a.json A3: read once, so the refusal reports the elapsed time that decided it)
+if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $t0Since $t0)) {
     # (adversary-86d0baab.json A5: the refusal names both clocks, since a wall clock stepped back can put the run's start before the deadline it passed)
-    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round((Get-DvSinceCheck).TotalSeconds, 3)) s after the pre-write check $($dlAnchor.checkedWall.ToString('o')) on the monotonic clock, the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
+    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round($t0Since.TotalSeconds, 3)) s after the pre-write check $($dlAnchor.checkedWall.ToString('o')) on the monotonic clock, the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
 }
 $deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath

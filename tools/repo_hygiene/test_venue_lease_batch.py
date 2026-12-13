@@ -12567,6 +12567,60 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertGreater(kinds["C"], 50, "and runs that go on")
         self.assertFalse(run_dir.exists(), "the fake write makes nothing")
 
+    def test_deadline_utc_expired_in_setup_message_reports_the_elapsed_time_its_decision_read(self) -> None:
+        # r8 (adversary-c47aee4a.json A3, advisory, introduced): the run start decided EXPIRED_IN_SETUP on one elapsed sample and then read the monotonic clock AGAIN for
+        # its message, so a pause between the two (a suspended process) put a different elapsed time in the refusal than the one that decided it. Fake clocks: every clock
+        # read advances true time one tick, the deadline is 10 s after the start, the setup write takes W (5 s: ahead after it; 20 s: passed during it), and a pause P (one
+        # tick, 5 s, 90 s) is put before clock read j (j over every read and beyond; P x W x j = 252 points). Wherever the run start refuses, the seconds in its message are the decision's own sample (Test-DvDeadlinePassed's Elapsed, rounded as the message
+        # rounds it). c47aee4a is RED (the pause right after the decision reports 110 s against a 20 s decision).
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        head = "function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [TimeSpan]$Elapsed, [DateTime]$NowUtc) {"
+        self.assertEqual(block.count(head), 1)
+        block = block.replace(head, head.replace("Test-DvDeadlinePassed(", "Test-DvDeadlinePassedReal("))
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono } { Read-FakeWall } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono)").replace("[DateTime]::UtcNow", "(Read-FakeWall)")
+        self.assertNotIn("UtcNow", block)
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        run_dir = self.case / "a3-message-run"
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:decided = \"$([Math]::Round($script:lastSince.TotalSeconds, 3))\" }; throw \"BATCH_USAGE $Message\" }\n"
+            "function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [TimeSpan]$Elapsed, [DateTime]$NowUtc) { $script:lastSince = $Elapsed; return (Test-DvDeadlinePassedReal $DeadlineUtc $CheckedUtc $Elapsed $NowUtc) }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) $script:T += $script:W }\n"
+            "function Resolve-Path { param([string]$LiteralPath) [pscustomobject]@{ ProviderPath = ($LiteralPath -replace '^Microsoft\\.PowerShell\\.Core\\\\FileSystem::', '') } }\n"
+            "function Step-Fake { if ($script:n -eq $script:pauseAt) { $script:T += $script:P }; $script:T += 1; $script:n++ }\n"
+            "function Read-FakeMono { Step-Fake; return $script:T }\n"
+            f"function Read-FakeWall {{ Step-Fake; return [DateTime]::new({base}L + $script:T, [DateTimeKind]::Utc) }}\n"
+            f"function Invoke-Point {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new({base}L + 10L * {sec}, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            f"foreach ($pw in @(@(1L, {5 * sec}L), @(1L, {20 * sec}L), @({5 * sec}L, {5 * sec}L), @({5 * sec}L, {20 * sec}L), @({90 * sec}L, {5 * sec}L), @({90 * sec}L, {20 * sec}L))) {{ foreach ($j in -1..40) {{\n"
+            "  $script:P = $pw[0]; $script:W = $pw[1]\n"
+            "  $script:T = 0L; $script:n = 0; $script:pauseAt = $j; $script:stopMsg = $null; $script:decided = ''; $script:lastSince = [TimeSpan]::Zero\n"
+            "  try { Invoke-Point } catch { }\n"
+            "  $null = $sb.AppendLine(('{0}|{1}|{2}' -f $j, $script:decided, $script:stopMsg)) } }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "a3-message-sample.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=300, cwd=str(self.case))
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), 6 * 42, out.stdout[-2000:])
+        bad, run_start = [], 0
+        for line in got:
+            j, decided, msg = line.split("|", 2)
+            if not msg.startswith("DEADLINE_UTC_EXPIRED_IN_SETUP ") or "the run's start" not in msg:
+                continue
+            run_start += 1
+            m = re.search(r"were made: (\S+) s after the pre-write check", msg)
+            if m is None or m.group(1) != decided:
+                bad.append({"j": j, "decided": decided, "reported": m.group(1) if m else None})
+        self.assertGreater(run_start, 5, got)
+        self.assertEqual(bad, [], f"{len(bad)} refusals report another elapsed time than their decision read: {bad[:4]}")
+        self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
     def test_deadline_utc_run_dir_unnormalised_qualified_spellings_are_one_directory_not_refused(self) -> None:
         # r7 (adversary-8dc21bae.json A1, introduced): the provider-qualified resolution keeps the caller's spelling ('/' separators, a '\.' or '\sub\..' segment, a doubled
         # separator) while the unqualified re-read normalises it, so the raw comparison refused a valid file-system run dir with RUN_DIR_NOT_READ_FROM_THIS_LOCATION. The
@@ -12582,6 +12636,18 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             "fs-dotdot": f"FileSystem::{target}\\sub\\..",
             "fs-double-sep": f"FileSystem::{root}\\\\run",
         }
+        # r8 (adversary-c47aee4a.json A1, introduced; sibling :513): the drive letter is case-insensitive, but the qualified resolution and GetFullPath keep the caller's case
+        # ('c:') while the unqualified re-read returns the PSDrive root ('C:\'), so the case-sensitive comparison refused a valid run dir. Every spelling above, the plain
+        # drive path and the \\?\ / \\.\ extended forms are also run with the drive letter in lower and in upper case (generated, so no spelling is tested in one case only).
+        # c47aee4a is RED (exit 2, RUN_DIR_NOT_READ_FROM_THIS_LOCATION on every lower-case qualified row).
+        self.assertRegex(str(target), r"\A[A-Za-z]:\\", "the fixture is on a drive-letter path")
+        cased = {"plain": str(target), "fs-ext": f"FileSystem::\\\\?\\{target}", "core-fs-ext": f"Microsoft.PowerShell.Core\\FileSystem::\\\\?\\{target}",
+                 "fs-dev": f"FileSystem::\\\\.\\{target}", **spellings}
+        for name, spec in list(cased.items()):
+            at = re.search(r"[A-Za-z]:[\\/]", spec).start()
+            for case_name, letter in (("lower", spec[at].lower()), ("upper", spec[at].upper())):
+                spellings[f"{name}-{case_name}-drive"] = spec[:at] + letter + spec[at + 1:]
+        self.assertGreaterEqual(sum(1 for k in spellings if k.endswith("-lower-drive")), 9)
         bad = []
         for loc_name, prelude in (("filesystem", ""), ("env", "Set-Location Env:\n"), ("registry", "Set-Location HKCU:\\Software\n")):
             for name, spec in spellings.items():
@@ -12794,7 +12860,9 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                          "    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n}\ncatch {\n")
         # (r6, adversary-1e1d7a76.json A1: plus the drive-letter form of a \\?\ drive path and the refusal of a run dir this location reads in another provider)
         # (r7, adversary-8dc21bae.json A1: plus the one GetFullPath canonicalisation of the resolved value)
-        self.assertEqual(setup[mk:nk].count("\n"), 9, "nothing but the resolution, its refusals and the deadline re-check stands between the try and the write")
+        # (r8, adversary-c47aee4a.json A1: plus adopting the re-read's spelling, which differs from the resolved value at most in the drive letter's case)
+        self.assertIn("\n    $RunDir = $rdRead\n    Assert-DvDeadlineAhead\n", setup[mk:nk + 40])
+        self.assertEqual(setup[mk:nk].count("\n"), 10, "nothing but the resolution, its refusals and the deadline re-check stands between the try and the write")
         mk = nk
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
         # (r7, the r6 A2 sibling: the failed-write re-check also reads the wall clock first and the monotonic clock last; see its fake-clock sweep)
@@ -12803,7 +12871,9 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertNotIn("(Get-DvSinceCheck) ([DateTime]::UtcNow)", setup, "no re-check evaluates the monotonic clock before the wall clock")
         self.assertIn("\n$t0Mono = $dlClock.Elapsed.Ticks ", setup)
         self.assertIn("\n$t0 = [DateTime]::UtcNow\nAdd-DvWallSeen $t0 $t0Mono\n", setup, "the run start keeps its wall read too (r7 A1)")
-        recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall (Get-DvSinceCheck) $t0)")
+        # (r8, adversary-c47aee4a.json A3: the run start reads the elapsed time once, for its decision and its message; see the message-sample sweep)
+        self.assertIn("\n$t0Since = Get-DvSinceCheck ", setup)
+        recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $t0Since $t0)")
         self.assertLess(setup.index(chk_sw), past)
         self.assertLess(past, mk, "the pre-write check comes before the one write")
         self.assertLess(mk, recheck_fail, "a failed write is judged against the deadline in its catch")
