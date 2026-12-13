@@ -204,11 +204,39 @@ def _gap_ms(start, end):
         return None
 
 
+def dynamic_landing_failure(rows, arm):
+    """A static preview or a previous sampling pass cannot prove completion."""
+    pending = ready = played = False
+    for number, _stamp, event, fields in rows:
+        if event in ANALYSIS_START_EVENTS:
+            ready = pending = False
+        elif event == "look_assist.dynamic.sample_start":
+            pending, ready = True, False
+        elif event == "look_assist.dynamic.sample_complete":
+            count = _int_or_none(fields.get("keyframes"))
+            if not pending or not count or count < 1 or fields.get("dynamic") != str(int(count > 1)):
+                return f"{arm}: invalid dynamic completion at line {number}"
+            pending, ready = False, True
+        elif event == "play.toggled.begin" and fields.get("checked") == "1":
+            if not ready:
+                return f"{arm}: Play at line {number} preceded dynamic completion"
+            played = True
+    if pending or not played:
+        return f"{arm}: missing completed dynamic sampling and playback"
+    return None
+
+
 def measures(rows):
     """The numbers a table needs: wait_ms, the apply.timing fields, and the control block gap (None when unreadable)."""
     out = {}
     apply_stamp = None
+    dynamic_stamp = None
     for _number, stamp, event, fields in rows:
+        if event == "look_assist.dynamic.sample_start":
+            dynamic_stamp = stamp
+        elif event == "look_assist.dynamic.sample_complete" and dynamic_stamp is not None:
+            out["dynamic_ms"] = _gap_ms(dynamic_stamp, stamp)
+            dynamic_stamp = None
         if event == "gui_smoke.look_assist_settle" and "wait_ms" not in out:
             out["wait_ms"] = _int_or_none(fields.get("wait_ms"))
         elif event == "look_assist.apply.timing" and "timing" not in out:
@@ -222,12 +250,16 @@ def measures(rows):
     return out
 
 
-def run(control_text, treatment_text, require_walk=False, require_surface_search=False):
+def run(control_text, treatment_text, require_walk=False, require_surface_search=False, require_dynamic=False):
     control = parse_log(control_text)
     treatment = parse_log(treatment_text)
     failures = []
     for rows, arm in ((control, "control"), (treatment, "treatment")):
         failures.extend(requirement_failures(rows, arm, require_walk, require_surface_search))
+        if require_dynamic:
+            dynamic = dynamic_landing_failure(rows, arm)
+            if dynamic:
+                failures.append(dynamic)
         play = play_after_landing_failure(rows, arm)
         if play:
             failures.append(play)
@@ -247,6 +279,7 @@ def main(argv=None):
     parser.add_argument("treatment", help="treatment arm smoke-run.log")
     parser.add_argument("--require-walk", action="store_true", help="fail if either arm has post_walk_ran=0")
     parser.add_argument("--require-surface-search", action="store_true", help="fail unless both arms have surface_search=converged")
+    parser.add_argument("--require-dynamic", action="store_true", help="require keyframe completion before Play")
     parser.add_argument("--json", action="store_true", help="print the whole report as JSON")
     args = parser.parse_args(argv)
     try:
@@ -257,7 +290,7 @@ def main(argv=None):
     except OSError as error:
         print("UNREADABLE %s" % error, file=sys.stderr)
         return 2
-    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search)
+    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search, args.require_dynamic)
     if args.json:
         print(json.dumps(report, indent=1, sort_keys=True))
     else:

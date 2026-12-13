@@ -273,5 +273,30 @@ class CompareLookAssistApply(unittest.TestCase):
         self.assertEqual(compare.measures(compare.parse_log(timed))["timing"]["gui_block_max_ms"], "4.0")
 
 
+class DynamicCompletionTests(unittest.TestCase):
+    def test_dynamic_must_finish_before_play(self):
+        start = line("09.100", "0x1", "look_assist.dynamic.sample_start", "anchor=0")
+        done = line("10.950", "0x1", "look_assist.dynamic.sample_complete", "keyframes=4 dynamic=1")
+        play = line("11.000", "0x1", "play.toggled.begin", "checked=1 position=0")
+        base = arm().rsplit("\n", 2)[0]
+        good = "\n".join((base, start, done, play))
+        report = compare.run(good, good, require_dynamic=True)
+        self.assertEqual("identical", report["verdict"])
+        self.assertEqual(1850, compare.measures(compare.parse_log(good))["dynamic_ms"])
+        for events in ((play,), (start, play), (done, play), (start, play, done),
+                       (start, done, start, play), (start, done), (start, done, play, start),
+                       (start, done.replace("keyframes=4", "keyframes=0"), play)):
+            with self.subTest(events=events):
+                trace = "\n".join((base,) + events)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_stable_clip_can_finish_with_one_keyframe(self):
+        trace = arm().rsplit("\n", 2)[0] + "\n" + "\n".join((
+            line("10.100", "0x1", "look_assist.dynamic.sample_start", "anchor=0"),
+            line("10.200", "0x1", "look_assist.dynamic.sample_complete", "keyframes=1 dynamic=0"),
+            line("11.000", "0x1", "play.toggled.begin", "checked=1")))
+        self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
+
+
 if __name__ == "__main__":
     unittest.main()

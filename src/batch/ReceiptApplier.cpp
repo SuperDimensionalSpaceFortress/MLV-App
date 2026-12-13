@@ -1950,6 +1950,28 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     return true;
 }
 
+mlv_processed_thumbnail_settings_t ReceiptApplier::dynamicLookAssistMeterSettings(
+    const lookassist::LookAssistKeyframe &anchorKeyframe )
+{
+    mlv_processed_thumbnail_settings_t settings;
+    memset( &settings, 0, sizeof( settings ) );
+    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SIMPLE_CONTRAST
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SHADOWS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_HIGHLIGHTS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE
+                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+    // The dynamic meter needs ungraded color for neutral-patch selection.
+    // Zero is monochrome in processing space. Centered slider vibrance is unity.
+    settings.vibrance = receipt_grade::vibrance( 0 );
+    settings.exposure_stops = receipt_grade::exposureStops( anchorKeyframe.exposure );
+    settings.white_balance_kelvin = anchorKeyframe.temperature;
+    settings.white_balance_tint = receipt_grade::tint( anchorKeyframe.tint );
+
+    return settings;
+}
+
 bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const processingObject_t *baseProcessing,
                                                   int cutIn0,
@@ -2006,18 +2028,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     processingObject_t *clone = processingCloneForAnalysis( baseProcessing );
     if( !clone ) return false;
 
-    mlv_processed_thumbnail_settings_t settings;
-    memset( &settings, 0, sizeof( settings ) );
-    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_SIMPLE_CONTRAST
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_SHADOWS
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_HIGHLIGHTS
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE
-                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-    settings.exposure_stops = receipt_grade::exposureStops( anchorKeyframe.exposure );
-    settings.white_balance_kelvin = anchorKeyframe.temperature;
-    settings.white_balance_tint = receipt_grade::tint( anchorKeyframe.tint );
+    const auto settings = dynamicLookAssistMeterSettings( anchorKeyframe );
 
     std::vector<unsigned char> thumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
     const int cores = qMax( 1, cpuCores );
@@ -2088,8 +2099,11 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
         sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
 
-        const LookAssistAutoWhiteBalancePatch patch =
-            findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
+        // The isolated patch solve decodes and reconstructs this frame again.
+        // When broad neutrals are reliable, use the thumbnail residual directly.
+        LookAssistAutoWhiteBalancePatch patch;
+        if( !lookAssistPreferDynamicNeutralBalance( sStats, width * height ) )
+            patch = findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
         bool hasPatchSolve = false;
         int solvedTemp = anchorKeyframe.temperature;
         int solvedTint = anchorKeyframe.tint;

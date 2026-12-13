@@ -16,12 +16,26 @@
 #include <QTemporaryDir>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <limits>
 #include <vector>
 
 using namespace lookassist;
+
+TEST(LookAssistDynamicPipeline, DynamicMeterPreservesColorForNeutralPatchSelection)
+{
+    const LookAssistKeyframe anchor{89, 380, 6330, -12};
+    const auto meter = ReceiptApplier::dynamicLookAssistMeterSettings(anchor);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE);
+    ASSERT_EQ(6330, meter.white_balance_kelvin);
+    ASSERT_TRUE(std::abs(meter.white_balance_tint + 1.2) < 1e-6);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE);
+    // Zero in processing space destroys the chroma needed to reject colored patches.
+    ASSERT_EQ(1.0, meter.vibrance);
+}
 
 TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandle)
 {

@@ -21,6 +21,24 @@ The code is one table, `kCinematicFlavorDeltas` in `src/batch/LookAssistAnalysis
 defaults to Classic; Classic returns before any flavor code runs. The flavor is laid over a preset by
 `lookAssistApplyFlavorDeltas()`, which `presetForLookAssistScene()` itself ends in.
 
+## Dynamic exposure and white balance
+
+The initial look is a preview. During the last 30% of analysis, private workers sample
+the clip with the same RAW corrections, Dual ISO settings and exposure anchor. The
+sampler keeps thumbnail color at neutral vibrance so colored objects can be distinguished
+from neutral surfaces. A sufficiently bright frame with broad, near-neutral midtones uses
+the median residual to adjust temperature and tint. This avoids decoding the same frame
+again for a single patch. Dark frames, strong casts and sparse neutral evidence retain the
+isolated RAW patch solve and its stability checks.
+
+For regression checks, compare the same frame, clip, receipt, anchor, flavor and display
+scale before and after sampling. Record both luma and RGB on neutral surfaces. Include a
+lighting change as a control and compare complete curves across worker counts. Run
+`tools/profiling/compare_look_assist_apply.py CONTROL TREATMENT --require-dynamic --json`
+for matching smoke runs. The report separates initial analysis from `dynamic_ms` and
+rejects Play before keyframe completion. A stable clip may legitimately have one keyframe.
+The log check establishes ordering. Check rendered images separately for color and clipping.
+
 ## The Cinematic table
 
 Additive deltas over the Classic preset the scene and the statistics produced, then clamped to the slider range.

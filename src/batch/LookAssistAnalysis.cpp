@@ -6527,6 +6527,19 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     return curve;
 }
 
+bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount )
+{
+    // A moving foreground can change the chosen patch every sample. Prefer the
+    // existing median residual if at least a quarter of the image supports it.
+    // Keep the full RAW solve for dim scenes, sparse neutrals or strong casts.
+    return pixelCount > 0 && stats.median >= 64.0
+        && stats.balanceSamples >= 128 && stats.balanceSamples <= pixelCount
+        && int64_t( stats.balanceSamples ) * 4 >= pixelCount
+        && lookAssistHasNeutralBalanceSamples( stats )
+        && std::abs( stats.balanceB - stats.balanceR ) <= 16.0
+        && std::abs( stats.balanceG - ( stats.balanceR + stats.balanceB ) * 0.5 ) <= 16.0;
+}
+
 void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistStats &sampleStats,
     const LookAssistAutoWhiteBalancePatch &patch,

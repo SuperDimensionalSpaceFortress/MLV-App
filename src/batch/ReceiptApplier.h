@@ -178,6 +178,10 @@ public:
         int lastTint = 0;
     };
 
+    // Shared anchor settings for the exposure and white-balance sampling pass.
+    static mlv_processed_thumbnail_settings_t dynamicLookAssistMeterSettings(
+        const lookassist::LookAssistKeyframe &anchorKeyframe );
+
     /* Samples a clip across [cutIn0, cutOut0] using one cache-free processed thumbnail per sample
      * frame (read-only on llrawproc), estimating highlight-protected exposure deltas and neutral-patch /
      * balance WB updates, then builds a smooth anti-pump keyframe curve via buildLookAssistKeyframeCurve.

@@ -725,6 +725,75 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::applyDynamicLookaheadPreviewConfig(")));
 }
 
+TEST(LookAssistDynamic, BroadMidtoneNeutralsResistChangingPatchColors)
+{
+    const LookAssistKeyframe anchor{0, 380, 6330, -12};
+    const LookAssistWhiteBalanceBounds bounds{4800, 10000, -22, 10};
+    LookAssistAutoWhiteBalancePatch patch;
+    patch.valid = true;
+    patch.luma = 165;
+    patch.chroma = 9;
+    std::vector<LookAssistDynamicSample> samples;
+    for (int i = 0; i < 12; ++i)
+    {
+        // The same lighting, with changing foreground patches in the frame.
+        LookAssistStats stats;
+        stats.median = 119;
+        stats.balanceSamples = 30000;
+        stats.balanceR = 113;
+        stats.balanceG = 129;
+        stats.balanceB = 123;
+        const bool broad = lookAssistPreferDynamicNeutralBalance(stats, 64000);
+        ASSERT_TRUE(broad);
+        LookAssistDynamicSample s;
+        s.frameIndex = i * 30;
+        s.valid = true;
+        s.exposure = anchor.exposure;
+        lookAssistResolveDynamicSampleWhiteBalance(stats, patch, !broad,
+            i % 2 ? 7550 : 8400, 24, anchor, bounds, &s.temperature, &s.tint);
+        ASSERT_TRUE(s.temperature >= anchor.temperature && s.temperature < 7100);
+        ASSERT_TRUE(s.tint > anchor.tint && s.tint <= bounds.maxTint);
+        samples.push_back(s);
+    }
+    const auto curve = buildLookAssistKeyframeCurve(samples, anchor, bounds);
+    ASSERT_FALSE(curve.isEmpty());
+    for (const auto &key : curve.keyframes)
+    {
+        ASSERT_EQ(anchor.exposure, key.exposure);
+        ASSERT_TRUE(key.temperature >= anchor.temperature && key.temperature < 7100);
+    }
+}
+
+TEST(LookAssistDynamic, LowConfidenceAndStrongCastsKeepThePatchSolve)
+{
+    LookAssistStats stats;
+    stats.balanceSamples = 250;
+    stats.median = 128;
+    stats.balanceR = stats.balanceG = stats.balanceB = 128;
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 1001));
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 0));
+    stats.median = 12;
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
+    stats.median = 128;
+    stats.balanceG = 146;
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
+    stats.balanceG = 128;
+    for (const int direction : {-1, 1})
+    {
+        stats.balanceB = 128 + direction * 22;
+        ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
+        LookAssistAutoWhiteBalancePatch patch;
+        patch.valid = true;
+        patch.luma = 160;
+        patch.chroma = 3;
+        int temperature = 0, tint = 0;
+        lookAssistResolveDynamicSampleWhiteBalance(stats, patch, true, 6000 + direction * 1400,
+            4, LookAssistKeyframe{0, 200, 6000, 0}, LookAssistWhiteBalanceBounds{}, &temperature, &tint);
+        ASSERT_EQ(6000 + direction * 1400, temperature);
+    }
+}
+
 TEST(LookAssistDynamic, RejectedPatchSolveFallsBackToNeutralBalanceWhiteBalance)
 {
     LookAssistStats stats;

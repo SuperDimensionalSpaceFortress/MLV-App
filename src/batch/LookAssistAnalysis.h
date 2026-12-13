@@ -1505,6 +1505,9 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     const LookAssistWhiteBalanceBounds &wbBounds,
     const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
 
+// A broad field of low-chroma midtones can guide WB without another full RAW decode.
+bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount );
+
 /* Resolves one dynamic sample's white balance from an optional neutral-patch solve
  * (stability-checked against the anchor) with neutral-balance residual fallback,
  * clamped to wbBounds. Lives in LookAssistAnalysis so consumers share one stability gate. */
