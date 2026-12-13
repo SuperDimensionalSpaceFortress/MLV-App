@@ -9663,7 +9663,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "    $script:fake = $script:fake.AddSeconds($(if ($script:budget -lt 2) { 2.0 } else { $script:budget + 0.5 }))\n"
                   "    [pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; why = 'GRANTED-GUARD' } }\n"
                   "function Get-UncommittedLegRefusal { param($Legs, [double]$CapSec = [double]::PositiveInfinity) $script:rechecks++\n"
-                  "    $floor = [Math]::Floor([Math]::Min([Math]::Min([double]$script:CommittedSpecCheckCapSec, $CapSec), ($deadline - $script:fake).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))\n"
+                  "    $floor = [Math]::Floor([Math]::Min([Math]::Min([double]$script:CommittedSpecCheckCapSec, $CapSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)), ($deadline - $script:fake).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))\n"
                   "    if ($floor -lt 1) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'not started' } }\n"
                   "    $script:fake = $script:fake.AddSeconds([Math]::Min($script:recheckSec, $floor + $script:CommittedSpecCheckCleanupMs / 1000.0))\n"
                   "    if ($script:recheckSec -gt $floor) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'killed' } }\n"
@@ -9729,6 +9729,13 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 if rc <= cap_floor and g <= margin - 1 - rc:
                     self.assertEqual(d["claim"], "i-n", f"a re-check and guard that fit the margin did not take the claim: {d}")
         self.assertGreater(taken, 150, "the sweep must reach the rows that take the claim")
+        # the stub's bound is the runner's: Get-UncommittedLegRefusal cuts every child to the caller's cap less the cleanup budget, and the loop passes the margin left
+        text = RUNNER.read_text(encoding="utf-8")
+        body = text[text.index("function Get-UncommittedLegRefusal"):]
+        body = body[:body.index("\nfunction ")]
+        self.assertIn("[Math]::Floor(($capUtc - [DateTime]::UtcNow).TotalSeconds - ($script:CommittedSpecCheckCleanupMs / 1000.0))", body)
+        self.assertIn("if ($capBound) { $boundFloor = $capFloor }", body)
+        self.assertIn("$rejudge = Get-UncommittedLegRefusal @($pending) ([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds)", text)
 
     def test_committed_spec_r4_a6_every_granted_claim_let_go_says_whether_it_was_released(self) -> None:
         # adversary-67b88b8a.json A6 and its siblings (:2872 the guard threw, :2900 the guard refused, :2921 the claim lapsed): each let a granted claim go and DROPPED the release's

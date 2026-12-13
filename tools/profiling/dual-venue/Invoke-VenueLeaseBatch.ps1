@@ -1712,7 +1712,10 @@ function Get-ExportBudgetRefusal([string]$Path) {
     return '', ''
 }
 
-function Get-UncommittedLegRefusal([object[]]$Legs) {
+function Get-UncommittedLegRefusal([object[]]$Legs, [double]$CapSec = [double]::PositiveInfinity) {
+    # r4 (adversary-67b88b8a.json A5): -CapSec, when given, bounds the WHOLE check (every child, its cleanup included) from this call's start, on top of -DeadlineUtc: the claim loop
+    # passes what is left of a just-granted claim's renewal margin, so a check that cannot answer in it is the typed UNKNOWN and never a claim that lapses and is asked for again.
+    $capUtc = $(if ([double]::IsPositiveInfinity($CapSec)) { [DateTime]::MaxValue } else { [DateTime]::UtcNow.AddSeconds([Math]::Max(-1.0, [Math]::Min(86400.0, $CapSec))) })
     # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 (receipt f53762f1, 2026-12-12T23:47Z: a plan of uncommitted specs was accepted and its first leg was refused LEG_SPEC_NOT_COMMITTED inside the
     # open Bachelor lease, one lease and a cooldown spent): $null when the leg would find every planned leg's bytes committed, else @{ code; legs; detail }. It asks the leg's OWN question
     # with the leg's own module functions, never a second implementation: Find-DvCommittedLegSpec at the HEAD Resolve-DvAdmissionSources reads, over Get-DvLegSpecSha256 of the bytes the
@@ -1774,7 +1777,10 @@ if ($legRepo) {
         $top = @(& git --no-replace-objects -C $legRepo rev-parse --show-toplevel 2>&1); $topExit = $LASTEXITCODE
         # r3 (adversary-32aedc36.json A7): only a line that STARTS with git's own "fatal: not a git repository" (LC_ALL=C above) is no repository; an error that merely quotes the
         # phrase (a config key or value of that text: "fatal: bad boolean config value 'not a git repository' for 'core.bare'") is GATE_UNKNOWN and fails closed
-        if ($topExit -ne 0) { if (-not @($top | Where-Object { ([string]$_).StartsWith('fatal: not a git repository', [StringComparison]::Ordinal) }).Count) { $gate = 'unknown: ' + (($top -join ' ') -replace '\s+', ' ') } }
+        # r4 (adversary-67b88b8a.json A3): and only git's DISCOVERY message, "fatal: not a git repository (or any of the parent directories)" or "(or any parent up to mount point",
+        # i.e. no repository was found above the folder. The colon form "fatal: not a git repository: <path>" is a .git file naming a gitdir that is gone (a broken linked worktree),
+        # a checkout git cannot read rather than none, so it is GATE_UNKNOWN too
+        if ($topExit -ne 0) { if (-not @($top | Where-Object { ([string]$_).StartsWith('fatal: not a git repository (or any ', [StringComparison]::Ordinal) }).Count) { $gate = 'unknown: ' + (($top -join ' ') -replace '\s+', ' ') } }
         elseif ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([string]$top[-1])) -ieq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($legRepo))) {
             Assert-Room
             $ls = @(& git --no-replace-objects -C $legRepo ls-tree --name-only HEAD -- tools/profiling/dual-venue/venues.json tools/profiling/dual-venue/venue-clip-consent.json 2>&1)
@@ -1835,6 +1841,11 @@ Assert-Room
         # A6 (both passes): the bound is what is left before -DeadlineUtc, read in the statement that starts the child, less the reserve and the cleanup budget; no room starts nothing
         $boundFloor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))
         if ($boundFloor -lt 1) { return (& $unknown "the check was not started: under $($script:CommittedSpecCheckReserveSec) s and the cleanup budget were left before -DeadlineUtc") }
+        # r4 (A5): the caller's cap, less the cleanup budget, so a child killed at its bound still ends inside it
+        $capFloor = $(if ($capUtc -eq [DateTime]::MaxValue) { [double]::PositiveInfinity } else { [Math]::Floor(($capUtc - [DateTime]::UtcNow).TotalSeconds - ($script:CommittedSpecCheckCleanupMs / 1000.0)) })
+        if ($capFloor -lt 1) { return (& $unknown "the check was not started: under 1 s of the claim just granted was left for it once the claim guard's minimum and the cleanup budget are kept (-ClaimTtlSec less -ClaimRenewSec is too short for this check)") }
+        $capBound = $capFloor -lt $boundFloor
+        if ($capBound) { $boundFloor = $capFloor }
         # r2 (adversary-b8d83682.json A7): a child that cannot be started (Process.Start throwing: quota, ERROR_NOT_ENOUGH_QUOTA) is the typed UNKNOWN, never an untyped exit
         try {
             foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [string]$childEnv[$k]) }
@@ -1843,7 +1854,7 @@ Assert-Room
         finally { foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $null) } }
         # r2 (adversary-b8d83682.json A6): an answer that lands at or after -DeadlineUtc (a parent suspended past it, whatever the child's own bound) is not acted on
         if ([DateTime]::UtcNow -ge $deadline) { return (& $unknown "the check answered at or after -DeadlineUtc $($deadline.ToUniversalTime().ToString('o'))") }
-        if ($bp.timedOut) { return (& $unknown "the check did not answer in $([int]$boundFloor) s ($(if ($bp.started -eq $false) { 'not started' } elseif ($bp.killConfirmed) { 'killed, kill confirmed' } else { 'killed, kill UNCONFIRMED' }))") }
+        if ($bp.timedOut) { return (& $unknown "the check did not answer in $([int]$boundFloor) s$(if ($capBound) { ' (what the claim just granted had left of its renewal margin)' }) ($(if ($bp.started -eq $false) { 'not started' } elseif ($bp.killConfirmed) { 'killed, kill confirmed' } else { 'killed, kill UNCONFIRMED' }))") }
         $lines = @(([string]$bp.stdout) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         if (@($lines | Where-Object { $_ -ceq 'PAST_DEADLINE' }).Count) { return (& $unknown "the check reached -DeadlineUtc $($deadline.ToUniversalTime().ToString('o')) before it could answer") }
         $gateUnknown = @($lines | Where-Object { $_.StartsWith('GATE_UNKNOWN ', [StringComparison]::Ordinal) })
@@ -2758,6 +2769,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # r6 (sol r5 blocker): a retry's request (a pass before it did not finish) is bounded by the room left before -DeadlineUtc; one not answered in it, not started for want of it, or
         # granted too late is the saved refusal below, no lease and no leg. The first request of a run is master's inline call. r6 pass 3: a claim granted on a retry is let go bounded too.
         $grantedOnRetry = $unfinished -gt 0
+        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r4 (adversary-67b88b8a.json A6 and its siblings): every let-go of a granted claim below (the re-check refused, the claim guard threw or
+        # refused, the claim lapsed in its guard) used to drop the release's answer, so a release a reader refused (BUSY: the claim still names this batch until its expiry) read as
+        # nothing at all, and the re-check's refusal still said no claim was taken. The answer is kept, and the refusal or log line says when the claim was NOT confirmed let go.
+        $letGoGranted = { try { [string]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { 'ERROR ' + ($_.Exception.Message -replace '\s+', ' ') } }
+        $letGoNote = { param([string]$Answer) if ($Answer -cin @('RELEASED', 'ABSENT', 'NOT_OURS')) { '' } else { " (the claim granted for this batch was NOT confirmed let go: its release answered $Answer; it still names this batch until its expiry or its owner's exit)" } }
         try {
             # VENUE-FIFO-TICKET-BEFORE-PRECLAIM-1: every request carries the batch's ticket (taken here on the first one when the batch had no wait before it), so the claim goes to the oldest ready ticket
             $ticketArgs = $(if ($script:TicketOn) { @{ UseTicket = $true; Ticket = $script:batchTicket; TicketStaleAfterSec = $ticketStaleSec } } else { @{} })
@@ -2841,18 +2857,35 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # check's time came out of the 1 s kept for the release and the refusal, and a check of 1 s or more printed the refusal at or past -DeadlineUtc (sweep test
         # test_committed_spec_r3_retry_grant_recheck_runs_before_the_guard_cut_fake_clock_sweep). The check is bounded by -DeadlineUtc less its own reserve, so the room left after
         # it still holds the release and the refusal.
+        # r4 (adversary-67b88b8a.json A5, = 32aedc36 A2; TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the check is bounded by what the claim has left of its renewal margin too (-ClaimTtlSec
+        # less -ClaimRenewSec and 1 s, less the claim guard's minimum read time and the time since the grant), and the claim guard's budget below is cut by the check's time. r3 let
+        # a check plus guard run to or past the margin: the claim lapsed, was asked for again, re-checked again and lapsed again until -DeadlineUtc. Now a check that cannot answer in
+        # it is the typed LEG_SPEC_COMMIT_UNKNOWN (the claim released), and one that answers leaves its guard the rest (sweep test
+        # test_committed_spec_r4_a5_a_recheck_past_the_renewal_margin_never_loops_fake_clock_sweep).
         if ($req.granted -and -not $retryRoomGone) {
-            $rejudge = Get-UncommittedLegRefusal @($pending)
+            $rejudge = Get-UncommittedLegRefusal @($pending) ([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds)
             if ($null -ne $rejudge) {
-                try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { }
-                $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $($rejudge.detail)"
+                $letGo = & $letGoGranted
+                $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $($rejudge.detail)$(& $letGoNote $letGo)"
                 # r3 (adversary-32aedc36.json A4): once a batch receipt exists this refusal ends the run like the claim guard's below: the stop is set and the summary (LEASE_BATCH_RESULT,
                 # prior results, pending legs NOT_RUN) prints right before the typed exit 2
-                if ($batches.Count -gt 0) { Set-Stop $rejudge.code 2; $script:summaryBeforeExit = { Write-RunSummary } }
+                # r4 (adversary-67b88b8a.json A2): with the write suppression turned on FIRST, as the claim guard's no-room refusal does: the summary's write guard would re-read every
+                # accepted input with no bound, and this refusal comes after a check that ran for seconds (Stop-PlanRefused's rule for it: an alias can be retargeted onto batch.log
+                # while it runs). The summary is then on stdout only (BATCH_RESULT_NOT_LOGGED), and nothing more goes into -RunDir.
+                if ($batches.Count -gt 0) {
+                    Enable-WriteSuppression ([pscustomobject]@{ kind = 'content'; item = 0; code = [string]$rejudge.code; locationUnknown = $true; noAnswer = $false
+                        why = "the committed-spec re-check refused after a batch receipt, so nothing more is written into -RunDir (an input alias may have been retargeted while it ran)" })
+                    Set-Stop $rejudge.code 2; $script:summaryBeforeExit = { Write-RunSummary }
+                }
                 if ($legPlanMode) { Stop-PlanRefused $rejudge.code $(if (@($rejudge.legs).Count) { [int]@($rejudge.legs)[0].planItem } else { 0 }) $rejudgeDetail } else { Stop-Usage "$($rejudge.code) $rejudgeDetail" }
             }
         }
         $claimGuardSec = [double]($ClaimTtlSec - $ClaimRenewSec - 1); $claimGuardWhat ="the claim guard (-ClaimTtlSec $ClaimTtlSec less -ClaimRenewSec $ClaimRenewSec and 1 s)"
+        # r4 (A5): less the time the re-check took since the grant (never under the guard's minimum read time; a guard that then outlasts the margin is let go below, as before)
+        if ($req.granted -and -not $retryRoomGone) {
+            $recheckSpentSec = ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds
+            if ($recheckSpentSec -gt 0) { $claimGuardSec = [Math]::Max([double]$script:GuardReadMinSec, $claimGuardSec - $recheckSpentSec); $claimGuardWhat += ", less the $([Math]::Round($recheckSpentSec, 2)) s since the claim was granted (the commitment re-check)" }
+        }
         # r7 (adversary r6 pass 3 A1): cut to the room less Invoke-InputGuard's grace and the reserve, not the whole room, which the guard's worker waits for plus 0.5 s (or a fixed 2 s
         # under 2 s): the release and the refusal then fit before -DeadlineUtc. Too little for a content read to start: no guard, the saved refusal now, the claim released.
         $retryGrantNoRoom = ''
@@ -2869,8 +2902,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             # r4 (key3 H3): this runs before the batch try below, so a throw here once the claim is granted releases the claim and ends typed (exit 2), never an exit 1 with the claim held to its TTL
             try { $hit = Invoke-InputGuard }
             catch {
-                if ($req.granted) { try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { } }
-                Stop-PlanRefused 'LEG_PLAN_INVALID' 0 "the plan could not be re-validated once the claim was held: $($_.Exception.Message -replace '\s+', ' ')"
+                $guardThrew = $_.Exception.Message -replace '\s+', ' '
+                $letGoText = $(if ($req.granted) { & $letGoNote (& $letGoGranted) } else { '' })   # r4 (A6 sibling): the release's answer is said
+                Stop-PlanRefused 'LEG_PLAN_INVALID' 0 "the plan could not be re-validated once the claim was held: $guardThrew$letGoText"
             }
             $script:guardBudget = $null
         }
@@ -2897,7 +2931,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         }
         if ($hit) {
             # the ticket is left to be reaped as dead-pid (the process ends in this refusal): no claim-folder I/O ahead of the bounded release and the typed refusal
-            if ($req.granted) { try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { } }
+            if ($req.granted) { $letGoText = & $letGoNote (& $letGoGranted); if ($letGoText) { $hit | Add-Member -NotePropertyName why -NotePropertyValue "$($hit.why)$letGoText" -Force } }   # r4 (A6 sibling): the release's answer is said
             # r3 (opus r2b H3): once a batch receipt exists, this refusal ends the run like any other stop: the summary (receiptPersistFailures included) is printed before the typed
             # exit 2. A location hit turns the write suppression on first (Test-OpenOutputAlias's rule): the refused input may be batch.log itself, so nothing more goes into -RunDir.
             # r3 pass 3 (adversary r3 A1): the summary runs inside the refusal, AFTER its own log line, so the logWriteFailures it reports counts that line too.
@@ -2918,8 +2952,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # r8 rule 4 (adversary r7 pass 3 A5): the margin is the claim's age by its OWN claimedUtc when that is the longer (a long census inside the request is spent from the same expiry); an unreadable stamp keeps the measure above
         if ($req.granted) { $claimAgeSec = Get-VenueClaimAgeSec -Claim $req.claim; if ($null -ne $claimAgeSec -and $claimAgeSec -gt $guardSec) { $guardSec = $claimAgeSec } }
         if ($req.granted -and $guardSec -ge ($ClaimTtlSec - $ClaimRenewSec)) {
-            try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { }
-            LogBest "CLAIM_LAPSED_IN_GUARD batch=$batchNo guardSec=$([int]$guardSec) ttlSec=$ClaimTtlSec renewSec=$ClaimRenewSec (the claim was let go before the keeper started; asked for again)"
+            $letGo = & $letGoGranted   # r4 (A6 sibling): the release's answer is said
+            LogBest "CLAIM_LAPSED_IN_GUARD batch=$batchNo guardSec=$([int]$guardSec) ttlSec=$ClaimTtlSec renewSec=$ClaimRenewSec (the claim was let go before the keeper started; asked for again)$(& $letGoNote $letGo)"
             if ([DateTime]::UtcNow.AddSeconds($ClaimPollSec) -ge $deadline) { break }
             continue
         }
