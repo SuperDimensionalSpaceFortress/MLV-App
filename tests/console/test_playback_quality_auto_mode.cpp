@@ -815,7 +815,9 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1cA1RetiredRungIsReprobedAfterARou
     int scale = 2;
     int finestPresentable = 1;
     int achieved = 1;
-    for ( int i = 0; i < 20; ++i )
+    /* r3 (adversary r2 A1): each unpresentable rung is retired on its own, so a route that reduces nothing tries
+     * x2, x4 and x8 (7 frames each) before it settles at Full: 24 frames. */
+    for ( int i = 0; i < 24; ++i )
     {
         scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budgetMs, achieved );
         achieved = std::min( scale, finestPresentable );
@@ -1108,7 +1110,9 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2EveryWorkSpanCountsOnce)
         &PlaybackCpuAutoScaleWorkSpans::prepBuildMs, &PlaybackCpuAutoScaleWorkSpans::prepSetupMs,
         &PlaybackCpuAutoScaleWorkSpans::prepGpuMs, &PlaybackCpuAutoScaleWorkSpans::imageHandOffMs,
         &PlaybackCpuAutoScaleWorkSpans::presentMs, &PlaybackCpuAutoScaleWorkSpans::finishMs,
-        &PlaybackCpuAutoScaleWorkSpans::tailAdvanceMs };
+        &PlaybackCpuAutoScaleWorkSpans::tailAdvanceMs,
+        /* r3 (adversary r2 A2) */
+        &PlaybackCpuAutoScaleWorkSpans::drawReadyEarlyMs, &PlaybackCpuAutoScaleWorkSpans::dispatchTailMs };
     ASSERT_EQ( sizeof( PlaybackCpuAutoScaleWorkSpans ), sizeof( fields ) / sizeof( fields[0] ) * sizeof( double ) );
     PlaybackCpuAutoScaleWorkSpans all;
     double expected = 0.0;
@@ -1222,6 +1226,25 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2bWiringA3A5A6)
     ASSERT_TRUE( recon.contains( QStringLiteral( "reconActiveEndStageTime - reconActiveStartStageTime" ) ) );
 }
 
+/* r2b (adversary r2 A3): the proxy-core mask mirrors video_mlv.c. With both MLVAPP_DISABLE_*_PREVIEW set the pick
+ * Full -> Half -> Quarter changes nothing (floor kept); unset, Full vs Half/Auto vs Quarter are three workloads. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2bA3ProxyCoreMaskFollowsTheEffectiveCores)
+{
+    for ( const int level : { -1, 0, 1, 2 } )
+    {
+        ASSERT_EQ( 0, playbackProxyCoresEffectiveMask( level, "1", "1" ) );
+        ASSERT_EQ( 0, playbackProxyCoresEffectiveMask( level, "true", "yes" ) );
+        ASSERT_EQ( level == 2 ? 7 : 3, playbackProxyCoresEffectiveMask( level, "0", "false" ) );
+    }
+    ASSERT_EQ( 0, playbackProxyCoresEffectiveMask( 0, nullptr, "" ) );
+    ASSERT_EQ( 3, playbackProxyCoresEffectiveMask( 1, nullptr, nullptr ) );
+    ASSERT_EQ( 3, playbackProxyCoresEffectiveMask( -1, "", "" ) );
+    ASSERT_EQ( 7, playbackProxyCoresEffectiveMask( 2, nullptr, nullptr ) );
+    /* Half-res core pinned off: Quarter's second halving does not exist either. */
+    ASSERT_EQ( 2, playbackProxyCoresEffectiveMask( 2, "1", nullptr ) );
+    ASSERT_EQ( playbackProxyCoresEffectiveMask( 1, "1", nullptr ), playbackProxyCoresEffectiveMask( 2, "1", nullptr ) );
+}
+
 /* r2 (r1c A5): the reset kind follows the EFFECTIVE policy. With MLVAPP_PLAYBACK_SCALE_FACTOR set (auto alias or
  * fixed) a GUI scale pick is ignored and keeps the floor; with it unset the pick is effective and resets. With an
  * env preview-mode override the effective aggressive mode is unchanged and the floor is kept. */
@@ -1259,4 +1282,160 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2A5IgnoredOverrideKeepsTheFloor)
     }
     ASSERT_EQ( 2, finest );
     ASSERT_EQ( 2, ctrl.minAllowedScale() );
+}
+
+/* r3 (adversary r2 A1): the adversary's route -- 1920x1090 single ISO, CPU Processed8: x2 presents, x4 resolves to
+ * x1 (1090 is not divisible by 4), x8 presents at 240x136 through the generic kernel. Under 55 ms overload the
+ * controller retires x4 alone and reaches x8, and holds it across the 240-frame re-probe. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A1HoleRungDoesNotBlockACoarserRung)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    const auto presented = []( int s ) { return s == 4 ? 1 : s; };
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    int scale = 2;
+    int achieved = presented( scale );
+    int framesAt8 = 0;
+    for ( int i = 0; i < 600; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budgetMs, achieved );
+        achieved = presented( scale );
+        if ( i >= 60 && scale == 8 ) ++framesAt8;
+        if ( i == 60 )
+        {
+            ASSERT_TRUE( ctrl.rungRetired( 4 ) );
+            ASSERT_FALSE( ctrl.rungRetired( 8 ) );
+            ASSERT_EQ( 8, ctrl.maxScale() );
+        }
+    }
+    ASSERT_EQ( 8, scale );
+    ASSERT_EQ( 540, framesAt8 );
+    ASSERT_EQ( 8, ctrl.maxScale() );
+}
+
+/* r3 (adversary r2 A1) property / timing sweep over the retire and re-probe bounds: every presentability pattern of
+ * the rungs 2, 4, 8 (a hole presents at x1 or at the rung below), against overload work 40..96 ms (step 4) and
+ * headroom work 4..16 ms (step 4), over 600 frames (two 240-frame re-probes). Under overload the rung settles at the
+ * coarsest presentable rung (Full when none); under headroom at Full; and no unpresentable rung is ever held for
+ * more than kWarmupFrames + kUnpresentableSamples frames in a row. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A1RetireSweepEveryPresentabilityPattern)
+{
+    using Ctrl = PlaybackQualityCpuAutoScaleController;
+    const double budgetMs = 1000.0 / 24.0;
+    int points = 0;
+    for ( int mask = 0; mask < 8; ++mask )
+    {
+        const auto presentable = [mask]( int s ) {
+            return s == 1 || ( s == 2 && ( mask & 1 ) ) || ( s == 4 && ( mask & 2 ) ) || ( s == 8 && ( mask & 4 ) );
+        };
+        const int coarsestPresentable = ( mask & 4 ) ? 8 : ( mask & 2 ) ? 4 : ( mask & 1 ) ? 2 : 1;
+        for ( const bool holeAtRungBelow : { false, true } )
+        {
+            const auto presented = [&]( int s ) { return presentable( s ) ? s : ( holeAtRungBelow ? s / 2 : 1 ); };
+            for ( int work = 4; work <= 96; work += 4 )
+            {
+                if ( work > 16 && work < 40 ) continue;
+                const bool overload = work >= 40;
+                ++points;
+                Ctrl ctrl;
+                ctrl.reset();
+                int scale = overload ? 2 : 8;
+                int achieved = presented( scale );
+                int holeRun = 0;
+                int maxHoleRun = 0;
+                int prevScale = 0;
+                bool settled = true;
+                for ( int i = 0; i < 600; ++i )
+                {
+                    /* consecutive frames on ONE unpresentable rung */
+                    holeRun = presentable( scale ) ? 0 : ( scale == prevScale ? holeRun + 1 : 1 );
+                    prevScale = scale;
+                    if ( holeRun > maxHoleRun ) maxHoleRun = holeRun;
+                    scale = ctrl.recordFrameAndDecide( scale, static_cast<double>( work ), 42.0, budgetMs, achieved );
+                    achieved = presented( scale );
+                    if ( i >= 150 && i < 230 && scale != ( overload ? coarsestPresentable : 1 ) ) settled = false;
+                }
+                ASSERT_TRUE( settled );
+                ASSERT_TRUE( maxHoleRun <= Ctrl::kWarmupFrames + Ctrl::kUnpresentableSamples );
+            }
+        }
+    }
+    ASSERT_EQ( 8 * 2 * 19, points );
+}
+
+/* r3 (adversary r2 A2) wiring: the sample's GUI spans tile draw-ready -> pending store. The early window runs from
+ * the stamp before the early-advance decision to display_start (the early timerFrameEvent inside it); pre-enqueue
+ * runs display_start -> enqueueTime; the dispatch tail runs enqueueTime -> the pending store, so the owned RGB16 copy
+ * falls inside it. finishPresentedFrame reads both new keys. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A2GuiSpansTileDrawReadyToPendingStore)
+{
+    const QString source = cpuAutoScaleSourceFile( "platform/qt/MainWindow.cpp" );
+    ASSERT_FALSE( source.isEmpty() );
+    const QString finish = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+        QStringLiteral( "splitStep( playback_startup_split::StepAuto );" ) );
+    ASSERT_FALSE( finish.isEmpty() );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "QStringLiteral(\"playback_draw_ready_early_window_ms\")" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "QStringLiteral(\"playback_prep_dispatch_tail_ms\")" ) ) );
+
+    const QString draw = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::drawFrameReady()" ),
+        QStringLiteral( "enqueuePlaybackPrepTask( std::move( task ), handoffStartStageTime );" ) );
+    ASSERT_FALSE( draw.isEmpty() );
+    const int earlyStart = draw.indexOf( QStringLiteral( "const double drawReadyBeforeEarlyAdvanceStageTime = mlv_stage_timing_now();" ) );
+    const int earlyCall = draw.indexOf( QStringLiteral( "timerFrameEvent( predictiveGpuTexNrEarlyAdvance );" ) );
+    const int displayStart = draw.indexOf( QStringLiteral( "const double display_start = mlv_stage_timing_now();" ) );
+    const int earlyKey = draw.indexOf( QStringLiteral( "QStringLiteral(\"playback_draw_ready_early_window_ms\")" ) );
+    const int taskCopy = draw.indexOf( QStringLiteral( "task.readyFrame = readyFrame;" ) );
+    const int enqueueStamp = draw.indexOf( QStringLiteral( "task.enqueueTime = mlv_stage_timing_now();" ) );
+    const int ownedCopy = draw.indexOf( QStringLiteral( "task.ownedSourceImage16.assign(" ) );
+    ASSERT_TRUE( earlyStart >= 0 && earlyCall > earlyStart && displayStart > earlyCall );
+    ASSERT_TRUE( earlyKey > displayStart && taskCopy > earlyKey );
+    ASSERT_TRUE( enqueueStamp > taskCopy && ownedCopy > enqueueStamp );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "( display_start - drawReadyBeforeEarlyAdvanceStageTime ) * 1000.0" ) ) );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "( task.enqueueTime - display_start ) * 1000.0" ) ) );
+
+    const QString enqueue = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::enqueuePlaybackPrepTask(" ),
+        QStringLiteral( "void MainWindow::invalidatePlaybackPrepForDisplayChange(" ) );
+    ASSERT_FALSE( enqueue.isEmpty() );
+    const int store = enqueue.indexOf( QStringLiteral( "m_playbackPrepPending = std::move( ownedTask );" ) );
+    const int tailKey = enqueue.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep_dispatch_tail_ms\")" ) );
+    ASSERT_TRUE( store >= 0 && tailKey > store );
+    ASSERT_TRUE( enqueue.contains( QStringLiteral( "( dispatchTailEnd - m_playbackPrepPending.enqueueTime ) * 1000.0" ) ) );
+}
+
+/* r3 (adversary r2 A2) behaviour + timing sweep: the adversary's frames -- 38 ms in the r2 spans, 42 ms cadence --
+ * plus the early window (the early timerFrameEvent) 0..8 ms (step 0.5) and the dispatch tail (owned RGB16 copy)
+ * 0..8 ms (step 0.5). At the 14th present x2 steps down to x4 exactly when the sum crosses 0.95 x budget (39.58 ms);
+ * the adversary's 4 ms copy alone, and the 4 ms early advance alone, each make it 42 ms and step down. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A2EarlyAdvanceAndOwnedCopyAreWork)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    int points = 0;
+    int down = 0;
+    int held = 0;
+    for ( int e = 0; e <= 16; ++e )
+    {
+        for ( int t = 0; t <= 16; ++t )
+        {
+            ++points;
+            PlaybackCpuAutoScaleWorkSpans s = cpuAutoWorkSpans( 30.0, 4.0, 2.0, 1.0, 1.0 );
+            s.drawReadyEarlyMs = 0.5 * e;
+            s.dispatchTailMs = 0.5 * t;
+            const double workMs = playbackCpuAutoScaleWorkMs( s );
+            ASSERT_TRUE( std::fabs( workMs - ( 38.0 + 0.5 * e + 0.5 * t ) ) < 1e-9 );
+            PlaybackQualityCpuAutoScaleController ctrl;
+            ctrl.reset();
+            int scale = 2;
+            for ( int i = 0; i < 14; ++i )
+                scale = ctrl.recordFrameAndDecide( scale, workMs, 42.0, budgetMs );
+            const bool over = workMs > budgetMs * 0.95;
+            ASSERT_EQ( over ? 4 : 2, scale );
+            over ? ++down : ++held;
+            if ( ( e == 8 && t == 0 ) || ( e == 0 && t == 8 ) ) ASSERT_EQ( 4, scale );
+        }
+    }
+    ASSERT_EQ( 289, points );
+    ASSERT_TRUE( down > 0 && held > 0 );
 }

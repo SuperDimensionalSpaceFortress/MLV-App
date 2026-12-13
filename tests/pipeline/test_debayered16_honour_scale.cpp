@@ -386,6 +386,10 @@ ProductionResult productionStep(MlvPipelineFixture & fixture, uint64_t frame, in
     in.debayerType = doesMlvAlwaysUseAmaze(fixture.video());
     in.requestedScale = scale;
     in.prepFactor = (scale == 2 || scale == 4) ? scale : 1;
+    in.fullWidth = static_cast<int>(getMlvWidth(fixture.video()));     // r3 (adversary r2 A4): as MainWindow
+    in.fullHeight = static_cast<int>(getMlvHeight(fixture.video()));
+    in.amazeManualCa = fixture.video()->ca_red <= -0.1 || fixture.video()->ca_red >= 0.1
+                    || fixture.video()->ca_blue <= -0.1 || fixture.video()->ca_blue >= 0.1;
     result.admission = debayered16HonourScaleRefusal(in);
     const bool admitted = result.admission == Debayered16HonourScaleRefusal::None;
 
@@ -599,6 +603,10 @@ InlineStep inlineStep(MlvPipelineFixture & fixture, uint64_t frame, int scale, P
     in.debayerType = doesMlvAlwaysUseAmaze(fixture.video());
     in.requestedScale = scale;
     in.prepFactor = (scale == 2 || scale == 4) ? scale : 1;
+    in.fullWidth = static_cast<int>(getMlvWidth(fixture.video()));     // r3 (adversary r2 A4): as MainWindow
+    in.fullHeight = static_cast<int>(getMlvHeight(fixture.video()));
+    in.amazeManualCa = fixture.video()->ca_red <= -0.1 || fixture.video()->ca_red >= 0.1
+                    || fixture.video()->ca_blue <= -0.1 || fixture.video()->ca_blue >= 0.1;
     step.admission = debayered16HonourScaleRefusal(in);
     const bool admitted = admittedByRequest && step.admission == Debayered16HonourScaleRefusal::None;
     if (slot.rawImage16.size() < n * 3u) slot.rawImage16.resize(n * 3u);
