@@ -117,36 +117,112 @@ def split_top_level(expr: str, op: str):
 def const_value(expr: str):
     """PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 (#962 A8): True or False when a C condition (or an #if expression) has a
     constant truth value whatever its unknown names hold: `0`, `(0)`, `0 && x`, `!1`, `false`, `1 || x`. None when it
-    depends on something the census cannot evaluate (a name, a call, defined(...))."""
-    e = expr.strip()
-    while e.startswith("(") and e.endswith(")"):
-        depth = 0
-        for i, c in enumerate(e):
-            depth += c == "("
-            depth -= c == ")"
-            if depth == 0:
-                break
-        if i != len(e) - 1:
-            break
-        e = e[1:-1].strip()
-    for op, absorbing in (("||", True), ("&&", False)):
-        parts = split_top_level(e, op)
-        if len(parts) > 1:
-            values = [const_value(p) for p in parts]
-            if absorbing in values:
-                return absorbing
-            return (not absorbing) if all(v is (not absorbing) for v in values) else None
-    if e.startswith("!") and not e.startswith("!="):
-        inner = const_value(e[1:])
-        return None if inner is None else not inner
-    m = re.fullmatch(r"(0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*", e)
-    if m:
-        return int(m.group(1), 16 if m.group(1)[1:2] in ("x", "X") else 10) != 0
-    if e in ("false", "FALSE"):
-        return False
-    if e in ("true", "TRUE"):
-        return True
-    return None
+    depends on something the census cannot evaluate (a name, a call, defined(...)).
+    r1 adversary 376714ca:A1: a real C constant-expression parser (ternary, comparisons, arithmetic, precedence), with an
+    unknown operand carried as None (Kleene logic), so `0 && 1 ? 1 : 1` is true and `1 == 0` is false. Any token it cannot
+    parse makes the whole answer None."""
+    tokens = re.findall(r"\s*(0[xX][0-9a-fA-F]+[uUlL]*|[0-9]+[uUlL]*|[A-Za-z_]\w*|&&|\|\||==|!=|<=|>=|<<|>>|[-+*/%<>!~&|^?:()]|\S)",
+                        expr)
+    pos = [0]
+
+    def peek():
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def take():
+        pos[0] += 1
+        return tokens[pos[0] - 1]
+
+    def primary():
+        t = take() if peek() is not None else None
+        if t is None:
+            raise ValueError
+        if t == "(":
+            v = ternary()
+            if take() != ")":
+                raise ValueError
+            return v
+        if t in ("!", "-", "~", "+"):
+            v = primary()
+            return None if v is None else {"!": int(not v), "-": -v, "~": ~v, "+": v}[t]
+        if re.fullmatch(r"0[xX][0-9a-fA-F]+[uUlL]*", t):
+            return int(t.rstrip("uUlL"), 16)
+        if re.fullmatch(r"[0-9]+[uUlL]*", t):
+            digits = t.rstrip("uUlL")
+            return int(digits, 8) if len(digits) > 1 and digits[0] == "0" else int(digits)
+        if t in ("false", "FALSE"):
+            return 0
+        if t in ("true", "TRUE"):
+            return 1
+        if re.fullmatch(r"[A-Za-z_]\w*", t):
+            if peek() == "(":   # a call or defined(X): unknown, its parentheses consumed
+                depth = 0
+                while True:
+                    u = take()
+                    depth += u == "("
+                    depth -= u == ")"
+                    if depth == 0:
+                        break
+            return None
+        raise ValueError
+
+    binary_levels = (("*", "/", "%"), ("+", "-"), ("<<", ">>"), ("<", ">", "<=", ">="), ("==", "!="), ("&",), ("^",), ("|",))
+
+    def binary(level):
+        if level < 0:
+            return primary()
+        v = binary(level - 1)
+        while peek() in binary_levels[level]:
+            op = take()
+            w = binary(level - 1)
+            if v is None or w is None or (op in ("/", "%") and w == 0):
+                v = None
+                continue
+            try:
+                v = {"*": lambda: v * w, "/": lambda: int(v / w), "%": lambda: v % w, "+": lambda: v + w,
+                     "-": lambda: v - w, "<<": lambda: v << w, ">>": lambda: v >> w, "<": lambda: int(v < w),
+                     ">": lambda: int(v > w), "<=": lambda: int(v <= w), ">=": lambda: int(v >= w),
+                     "==": lambda: int(v == w), "!=": lambda: int(v != w), "&": lambda: v & w, "^": lambda: v ^ w,
+                     "|": lambda: v | w}[op]()
+            except (ValueError, OverflowError, ZeroDivisionError):
+                v = None
+        return v
+
+    def logical_and():
+        v = binary(len(binary_levels) - 1)
+        while peek() == "&&":
+            take()
+            w = binary(len(binary_levels) - 1)
+            v = 0 if (v == 0 or w == 0) else (None if v is None or w is None else 1)
+        return v
+
+    def logical_or():
+        v = logical_and()
+        while peek() == "||":
+            take()
+            w = logical_and()
+            v = 1 if ((v is not None and v != 0) or (w is not None and w != 0)) else (None if v is None or w is None else 0)
+        return v
+
+    def ternary():
+        c = logical_or()
+        if peek() != "?":
+            return c
+        take()
+        a = ternary()
+        if take() != ":":
+            raise ValueError
+        b = ternary()
+        if c is None:
+            return a if a == b else None
+        return a if c != 0 else b
+
+    try:
+        v = ternary()
+        if pos[0] != len(tokens):
+            return None
+    except (ValueError, IndexError):
+        return None
+    return None if v is None else v != 0
 
 
 def blank_if0(code: str) -> str:
@@ -154,38 +230,58 @@ def blank_if0(code: str) -> str:
     conditional whose branch can never be taken, nesting counted, newlines kept. PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1
     (#962 A8): not only the spelling `#if 0` but every constant-false expression (`#if (0)`, `#if 0 && X`, `#if !1`, `#elif 0`)
     and an #else/#elif after a constant-true branch. A branch whose condition the census cannot evaluate stays live."""
+    return conditional_scan(code)[0]
+
+
+# r1 adversary 376714ca:A1: a guard (positive evidence) counts only on a line every enclosing conditional branch of which is
+# known to be compiled: a constant-true branch, or the if-branch of one of these (the app is built for Windows only).
+KNOWN_COMPILED_CONDITIONS = ("defined(_WIN32)", "_WIN32")
+
+
+def conditional_scan(code: str):
+    """(code with every never-compiled region blanked, set of 1-based lines on which a guard does not count). A region is
+    blanked only when its branch is provably never taken; a guard counts only where every enclosing branch is known taken.
+    A continued directive (backslash-newline) is read as unknown, never as dead."""
     out = list(code)
     offset = 0
-    stack = []          # per open conditional: [parent_live, a constant-true branch already taken, this branch live]
-    live = True
-    for line in code.split("\n"):
+    stack = []          # per open conditional: [parent_live, a true branch already taken, this branch live, this branch known]
+    live, known = True, True
+    guard_dead = set()
+    for number, line in enumerate(code.split("\n"), 1):
         directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
         kind = directive.group(1) if directive else None
+        text = "" if not directive else ("?" if line.rstrip().endswith("\\") else directive.group(2).strip())
         blank = not live
         if kind in ("if", "ifdef", "ifndef"):
-            value = const_value(directive.group(2)) if kind == "if" else None
-            stack.append([live, value is True, live and value is not False])
-            live = stack[-1][2]
+            value = const_value(text) if kind == "if" else (True if kind == "ifdef" and text == "_WIN32" else None)
+            sure = value is True or (kind == "if" and " ".join(text.split()) in KNOWN_COMPILED_CONDITIONS)
+            stack.append([live, value is True, live and value is not False, known, known and sure])
+            live, known = stack[-1][2], stack[-1][4]
         elif kind == "elif" and stack:
-            value = const_value(directive.group(2))
+            value = const_value(text)
             frame = stack[-1]
             frame[2] = frame[0] and not frame[1] and value is not False
+            frame[4] = frame[3] and not frame[1] and value is True
             frame[1] = frame[1] or value is True
-            live = frame[2]
+            live, known = frame[2], frame[4]
             blank = not frame[0]
         elif kind == "else" and stack:
             frame = stack[-1]
             frame[2] = frame[0] and not frame[1]
-            live = frame[2]
+            frame[4] = False
+            live, known = frame[2], frame[4]
             blank = not frame[0]
         elif kind == "endif" and stack:
-            live = stack.pop()[0]
+            frame = stack.pop()
+            live, known = frame[0], frame[3]
             blank = blank or not live
         if blank:
             for k in range(offset, offset + len(line)):
                 out[k] = " "
+        if not known or directive:
+            guard_dead.add(number)
         offset += len(line) + 1
-    return "".join(out)
+    return "".join(out), guard_dead
 
 
 # PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 (#962 adversary pass 21 A8): the census reads the unit the way the compiler does
@@ -214,6 +310,61 @@ def unit_macros(code: str):
             params = [p.strip() for p in m.group(2)[1:-1].split(",") if p.strip()]
         macros[m.group(1)] = (params, " ".join(m.group(3).replace("\\\n", " ").split()))
     return macros
+
+
+def ambiguous_macro_names(code: str):
+    """r1 adversary 376714ca:A3: names the census cannot bind to one definition: defined more than once in the live code (a
+    redefinition, or one definition per arm of an unknown conditional) or #undef'd anywhere."""
+    counts = {}
+    for m in DEFINE_RE.finditer(code):
+        counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+    undefined = set(re.findall(r"^[ \t]*#[ \t]*undef[ \t]+([A-Za-z_]\w*)", code, re.MULTILINE))
+    return {n for n, c in counts.items() if c > 1} | undefined
+
+
+def splice_lines(source: str) -> str:
+    """r1 adversary 376714ca:A4: translation phase 2. Each backslash-newline is removed (an identifier or a // comment split
+    by one is whole again) and the newline it held is put back at the end of that logical line, so line counts stay."""
+    out, carried, i = [], 0, 0
+    while i < len(source):
+        if source.startswith("\\\n", i):
+            carried += 1
+            i += 2
+            continue
+        if source[i] == "\n" and carried:
+            out.append("\n" * carried)
+            carried = 0
+        out.append(source[i])
+        i += 1
+    out.append("\n" * carried)
+    return "".join(out)
+
+
+DIGRAPHS = (("%:%:", "##  "), ("%:", "# "), ("<%", "{ "), ("%>", " }"), ("<:", "[ "), (":>", " ]"))
+
+
+def replace_digraphs(code: str) -> str:
+    """r1 adversary 376714ca:A4: the digraphs read as the tokens they are (`%:%:` pastes like `##`), outside string and
+    character literals, lengths kept."""
+    out, i, n = [], 0, len(code)
+    while i < n:
+        c = code[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and code[j] != c and code[j] != "\n":
+                j += 2 if code[j] == "\\" else 1
+            out.append(code[i:j + 1])
+            i = j + 1
+            continue
+        for digraph, token in DIGRAPHS:
+            if code.startswith(digraph, i):
+                out.append(token)
+                i += len(digraph)
+                break
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def sensitive_macros(macros):
@@ -248,7 +399,7 @@ def call_arguments(text: str, open_at: int):
 def substitute(params, body: str, args) -> str:
     """The body with each parameter replaced by its argument, `#p` made a string and `a ## b` pasted."""
     values = dict(zip(params, args))
-    body = re.sub(r"#\s*([A-Za-z_]\w*)(?!\s*#)", lambda m: '"' + values[m.group(1)] + '"' if m.group(1) in values else m.group(0), body)
+    body = re.sub(r"(?<!#)#(?!#)\s*([A-Za-z_]\w*)(?!\s*#)", lambda m: '"' + values[m.group(1)] + '"' if m.group(1) in values else m.group(0), body)
     pieces = re.split(r"\s*##\s*", body)
     swapped = [IDENT_RE.sub(lambda m: values.get(m.group(0), m.group(0)), piece) for piece in pieces]
     return "".join(swapped)
@@ -288,10 +439,15 @@ def drop_grouping_parens(code: str) -> str:
     """`((pthread_mutex_lock))(&m)`, `pthread_mutex_lock((&m))` and `&(m)` read as the plain spelling: a parenthesis pair that
     holds only a census name (or `&name`) and is no call's own argument list goes, newlines kept."""
     def drop(m):
-        before = code[:m.start()].rstrip()
-        if before and (before[-1].isalnum() or before[-1] in "_)]"):
+        before = code[max(0, m.start() - WINDOW): m.start()].rstrip()
+        # r1 376714ca:A7: a grouped function name followed by its call, `if (1) (pthread_mutex_unlock)(&m)`, is a grouped
+        # callee whatever precedes it (none of these names is a type, so it is never a cast)
+        callee = m.group(1) is None and m.group(2) != MUTEX and code[m.end():].lstrip().startswith("(")
+        if before and (before[-1].isalnum() or before[-1] in "_)]") and not callee:
             return m.group(0)   # a call's own argument list, `f (&m)` too
-        return (m.group(1) or "").strip() + m.group(2) + "\n" * m.group(0).count("\n")
+        # r1 376714ca:A15: the newlines before the name stay before it, so the row names the callee's own line
+        lead = m.group(0)[: m.start(2) - m.start()].count("\n")
+        return "\n" * lead + (m.group(1) or "").strip() + m.group(2) + "\n" * (m.group(0).count("\n") - lead)
 
     while True:
         changed = GROUPED_NAME_RE.sub(drop, code)
@@ -300,58 +456,136 @@ def drop_grouping_parens(code: str) -> str:
         code = changed
 
 
+MACRO_PASSES = 32
+WINDOW = 4000   # characters read back from a site; anything farther reads as unknown, never as a pass
+
+
 @functools.lru_cache(maxsize=8)   # census, helper_sites, the helper and the loop scan each read the same view of one source
-def census_view(source: str) -> str:
-    """The unit as the census reads it: comments and dead conditional regions blanked, the macros that can name a census name
-    expanded, every preprocessor line blanked, grouping parentheses around a census name dropped. Line numbers are kept."""
-    code = blank_if0(blank_comments(source))
+def census_parts(source: str):
+    """(view, guard_dead_lines, unresolved): the unit as the census reads it (lines spliced, digraphs read, comments and
+    never-compiled regions blanked, the macros that can name a census name expanded until nothing changes, every preprocessor
+    line blanked, grouping parentheses around a census name dropped; line numbers kept), the lines on which a guard does not
+    count (see conditional_scan), and (line, what) for each macro use the census cannot resolve (r1 adversary 376714ca:A2/A3:
+    a sensitive macro still named after expansion, one with two definitions or an #undef, an expansion that never settles)."""
+    code, guard_dead = conditional_scan(blank_comments(replace_digraphs(splice_lines(source))))
     macros = unit_macros(code)
+    names = sensitive_macros(macros)
+    every_body = {}
+    for m in DEFINE_RE.finditer(code):
+        every_body.setdefault(m.group(1), []).append(m.group(3))
+    reach = set(SENSITIVE_NAMES) | names
+    ambiguous = {n for n in ambiguous_macro_names(code)
+                 if n in reach or any("##" in b or set(IDENT_RE.findall(b)) & reach for b in every_body.get(n, []))}
     code = DIRECTIVE_LINE_RE.sub(lambda m: blank_span(m.group(0)), code)
-    code = expand_sensitive_macros(code, macros, sensitive_macros(macros))
-    return drop_grouping_parens(code)
+    unresolved = []
+    expandable = names - ambiguous
+    for _ in range(MACRO_PASSES):
+        expanded = expand_sensitive_macros(code, macros, expandable)
+        if expanded == code:
+            break
+        code = expanded
+    left = names | ambiguous
+    if left:
+        for m in re.finditer(r"\b(" + "|".join(map(re.escape, sorted(left))) + r")\b", code):
+            unresolved.append((code.count("\n", 0, m.start()) + 1, "a macro use the census cannot resolve: " + m.group(1)))
+    for m in re.finditer(r"\bgoto\b", code):
+        unresolved.append((code.count("\n", 0, m.start()) + 1, "a goto (the census follows no jumps)"))
+    return drop_grouping_parens(code), frozenset(guard_dead), tuple(unresolved)
+
+
+def census_view(source: str) -> str:
+    return census_parts(source)[0]
 
 
 def block_heads(code: str, body_start: int, at: int):
     """The head of each block still open at offset at, from the function body (body_start, its '{') inwards: 'for(;;)',
     'if(<cond>)', 'while(<cond>)', 'else', 'do', or the raw text before the brace."""
-    opens = []
-    for i in range(body_start, at):
-        if code[i] == "{":
+    return [head for head, _ in open_blocks(code, body_start, at)[1:]]
+
+
+def open_blocks(code: str, body_start: int, at: int):
+    """(head, brace offset) of each block still open at offset at, from body_start inwards. String and character literals
+    are skipped (r1 adversary 376714ca:A5: a "}" in a string closed a block). An `else` head names the condition of its if:
+    'else:True' / 'else:False' / 'else:None', or 'else:?' when the if cannot be found."""
+    opens, i = [], body_start
+    while i < at:
+        c = code[i]
+        if c in "\"'":
+            j = i + 1
+            while j < at and code[j] != c and code[j] != "\n":
+                j += 2 if code[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "{":
             opens.append(i)
-        elif code[i] == "}" and opens:
+        elif c == "}" and opens:
             opens.pop()
-    heads = []
-    for brace in opens[1:]:
-        before = code[:brace].rstrip()
-        if before.endswith(")"):
-            depth, i = 0, len(before) - 1
+        i += 1
+    return [(block_head(code, brace), brace) for brace in opens]
+
+
+def block_head(code: str, brace: int) -> str:
+    before = code[max(0, brace - WINDOW): brace].rstrip()   # a head (or the if of an else) farther back reads as unknown
+    if before.endswith(")"):
+        depth, i = 0, len(before) - 1
+        while i >= 0:
+            depth += before[i] == ")"
+            depth -= before[i] == "("
+            if depth == 0:
+                break
+            i -= 1
+        keyword = re.search(r"(\w+)\s*$", before[:i])
+        return (keyword.group(1) if keyword else "") + "(" + " ".join(before[i + 1:-1].split()) + ")"
+    word = re.search(r"(\w+)\s*$", before)
+    if word and word.group(1) == "else":
+        prior = before[: word.start()].rstrip()
+        if prior.endswith("}"):
+            depth, i = 0, len(prior) - 1
             while i >= 0:
-                depth += before[i] == ")"
-                depth -= before[i] == "("
+                depth += prior[i] == "}"
+                depth -= prior[i] == "{"
                 if depth == 0:
                     break
                 i -= 1
-            keyword = re.search(r"(\w+)\s*$", before[:i])
-            heads.append((keyword.group(1) if keyword else "") + "(" + " ".join(before[i + 1:-1].split()) + ")")
-        else:
-            word = re.search(r"(\w+)\s*$", before)
-            heads.append(word.group(1) if word else before[-20:])
-    return heads
+            m = re.fullmatch(r"if\((.*)\)", block_head(code, i)) if i >= 0 else None
+            if m:
+                return "else:" + str(const_value(m.group(1)))
+        return "else:?"
+    return word.group(1) if word else before[-20:]
 
 
 def head_is_dead(head: str) -> bool:
-    """A block head that never runs its block: an if/while whose condition is constant false."""
+    """A block head whose block may never run: an if/while whose condition is constant false, a for whose condition is
+    constant false (r1 376714ca:A5: `for (;0;)`), the else of a constant-true if, an else whose if the census cannot find."""
     m = re.fullmatch(r"(if|while)\((.*)\)", head)
-    return bool(m) and const_value(m.group(2)) is False
+    if m:
+        return const_value(m.group(2)) is False
+    m = re.fullmatch(r"for\((.*)\)", head)
+    if m:
+        parts = split_top_level(m.group(1), ";")
+        return len(parts) != 3 or (parts[1].strip() != "" and const_value(parts[1]) is False)
+    return head in ("else:True", "else:?")
 
 
-def statement_is_live(code: str, at: int) -> bool:
-    """The statement at offset at stands on its own (not the body of a brace-less if/else/while/for) and no block around it,
-    inside its column-0 function, has a constant-false head."""
+LOOP_HEAD_RE = re.compile(r"(?:for|while)\(.*\)|do")
+
+
+def statement_is_live(code: str, at: int, guard_dead=frozenset()) -> bool:
+    """The statement at offset at stands on its own (not the body of a brace-less if/else/while/for), sits on a line every
+    enclosing preprocessor branch of which is known compiled (guard_dead, see conditional_scan), and no block around it,
+    inside its column-0 function, has a head that may never run it."""
     found = enclosing_function(code, at)
-    if found is None or not guard_is_a_statement_of_its_own(code, at):
+    if found is None or not guard_is_a_statement_of_its_own(code[found[1]: at + 1], at - found[1]):
+        return False
+    if code.count("\n", 0, at) + 1 in guard_dead:
         return False
     return not any(head_is_dead(h) for h in block_heads(code, found[1], at))
+
+
+def inside_a_loop(code: str, at: int) -> bool:
+    """r1 376714ca:A8: a block around offset at (inside its function) is a loop, so a one-shot trylock there retries."""
+    found = enclosing_function(code, at)
+    return found is None or any(LOOP_HEAD_RE.fullmatch(h) for h in block_heads(code, found[1], at))
 
 
 def compact(text: str) -> str:
@@ -363,7 +597,27 @@ ACQUIRE_CALL_RE = re.compile(r"\bpthread_mutex_(lock|trylock|timedlock)" + r"\s*
 MUTEX_DEFINITION = "staticpthread_mutex_t" + MUTEX + "=PTHREAD_MUTEX_INITIALIZER;"
 
 
-def unresolved_mutex_uses(code: str):
+CLOSE_PAREN_AT = re.compile(r"\s*\)")
+TRYLOCK_TAIL_RE = re.compile(r"\s*\)\s*(==|!=)\s*0\s*([;)])|\s*\)\s*;")
+
+
+def acquisition_callee_before(code: str, at: int):
+    """r1 adversary 376714ca:A11: 'lock' / 'trylock' / 'unlock' when the text before offset at is `pthread_mutex_<x>(&` (any
+    whitespace, grouping closers after the callee), else None. Reads back through the whole prefix, no fixed window."""
+    before = code[max(0, at - WINDOW): at].rstrip()   # whitespace past WINDOW reads as unclassified (fails closed)
+    if not before.endswith("&"):
+        return None
+    before = before[:-1].rstrip()
+    if not before.endswith("("):
+        return None
+    before = before[:-1].rstrip()
+    while before.endswith(")"):
+        before = before[:-1].rstrip()
+    m = re.search(r"\bpthread_mutex_(lock|trylock|unlock)$", before[-40:])
+    return m.group(1) if m else None
+
+
+def unresolved_mutex_uses(code: str, guard_dead=frozenset()):
     """(line, function, what) for each use the census cannot classify, in a census_view: every mention of the backend mutex
     that is not its definition or the plain `&mutex` argument of pthread_mutex_lock / trylock / unlock; every trylock of it
     that is not one of the shapes below; and every acquisition whose argument is not `&<a pthread_mutex_t of this unit>` or
@@ -374,7 +628,10 @@ def unresolved_mutex_uses(code: str):
         found = enclosing_function(code, at)
         rows.append((code.count("\n", 0, at) + 1, found[0] if found else "<no column-0 function>", what))
 
-    declared = set(DECLARED_MUTEX_RE.findall(code))
+    # r1 376714ca:A10: only a file-scope declaration names a mutex of the unit (a block-local one in another function is not
+    # the name a call sees)
+    declared = {m.group(1) for m in re.finditer(r"^static pthread_mutex_t ([A-Za-z_]\w*) = PTHREAD_MUTEX_INITIALIZER;", code,
+                                                 re.MULTILINE) if enclosing_function(code, m.start()) is None}
     for m in ACQUIRE_CALL_RE.finditer(code):
         parsed = call_arguments(code, m.end() - 1)
         arg = compact(parsed[0][0]) if parsed and parsed[0] else ""
@@ -387,40 +644,49 @@ def unresolved_mutex_uses(code: str):
         line_end = code.find("\n", m.end())
         if compact(code[line_start: line_end if line_end >= 0 else len(code)]) == MUTEX_DEFINITION:
             continue
-        call = re.search(r"\bpthread_mutex_(lock|trylock|unlock)\s*(?:\)\s*)*\(\s*&\s*$", code[max(0, m.start() - 120): m.start()])
-        if not call or not re.match(r"\s*\)", code[m.end():]):
+        call = acquisition_callee_before(code, m.start())
+        if not call or not CLOSE_PAREN_AT.match(code, m.end()):
             row(m.start(), "a use of the mutex the census cannot classify")
             continue
-        if call.group(1) != "trylock":
+        if call != "trylock":
             continue
         stmt_start = max(code.rfind(c, 0, m.start()) for c in ";{}") + 1
         before = compact(code[stmt_start: m.start()])
-        after = compact(code[m.end(): m.end() + 16])
+        tail = TRYLOCK_TAIL_RE.match(code, m.end())
+        after = compact(tail.group(0)) if tail else ""
         found = enclosing_function(code, m.start())
-        shapes = (before == "returnpthread_mutex_trylock(&" and after.startswith(");") and found is not None
+        at = stmt_start + len(code[stmt_start: m.start()]) - len(code[stmt_start: m.start()].lstrip())
+        live = statement_is_live(code, at, guard_dead)
+        shapes = (before == "returnpthread_mutex_trylock(&" and after == ");" and found is not None
                   and found[0] == "llrawproc_gpu_recon_lock_slice",
-                  before == "while(pthread_mutex_trylock(&" and after.startswith(")!=0)"),
-                  re.fullmatch(r"[A-Za-z_]\w*=pthread_mutex_trylock\(&", before) is not None and after.startswith(")==0;"),
-                  before == "if(pthread_mutex_trylock(&" and after.startswith(")==0)"))
+                  before == "while(pthread_mutex_trylock(&" and after == ")!=0)" and live and not inside_a_loop(code, at),
+                  re.fullmatch(r"[A-Za-z_]\w*=pthread_mutex_trylock\(&", before) is not None and after == ")==0;" and live
+                  and not inside_a_loop(code, at),
+                  before == "if(pthread_mutex_trylock(&" and after == ")==0)" and live and not inside_a_loop(code, at))
         if not any(shapes):
-            row(m.start(), "a trylock of the mutex in a shape the census cannot classify")
+            row(m.start(), "a trylock of the mutex in a shape the census cannot classify (or under a loop, or dormant)")
     return rows
 
 
-def releases_without_a_live_acquisition(code: str):
+def releases_without_a_live_acquisition(code: str, guard_dead=frozenset()):
     """(line, function) of the first release in each function that releases the backend mutex but takes it nowhere live: no
-    blocking lock, no trylock and no live refusing helper call (the helper itself gives back a slice it won). A function whose
-    acquisition was made dormant (`#if (0)`, `if (0)`) is reported here even when it is not on MUST_BE_GUARDED."""
+    blocking lock, no live trylock and no live refusing helper call (the helper itself gives back a slice it won). A function
+    whose acquisition was made dormant (`#if (0)`, `if (0)`) is reported here even when it is not on MUST_BE_GUARDED.
+    r1 376714ca:A7: a trylock counts only when its statement is live, and a grouped `(pthread_mutex_unlock)(&m)` is a release."""
     acquiring, first_release = set(), {}
-    for m in re.finditer(r"\bpthread_mutex_(lock|trylock)\s*\(\s*&\s*" + MUTEX + r"\s*\)", code):
+    for m in re.finditer(r"\bpthread_mutex_(lock|trylock)\s*(?:\)\s*)*\(\s*&\s*" + MUTEX + r"\s*\)", code):
         found = enclosing_function(code, m.start())
-        if found:
+        if not found:
+            continue
+        stmt_start = max(code.rfind(c, 0, m.start()) for c in ";{}") + 1
+        at = stmt_start + len(code[stmt_start: m.start()]) - len(code[stmt_start: m.start()].lstrip())
+        if m.group(1) == "lock" or statement_is_live(code, at, guard_dead):
             acquiring.add(found[0])
     for m in HELPER_REFUSING_CALL_RE.finditer(code):
         found = enclosing_function(code, m.start())
-        if found and statement_is_live(code, m.start()) and guard_leaves(code, m.end()):
+        if found and statement_is_live(code, m.start(), guard_dead) and guard_leaves(code, m.end()):
             acquiring.add(found[0])
-    for m in re.finditer(r"\bpthread_mutex_unlock\s*\(\s*&\s*" + MUTEX + r"\s*\)", code):
+    for m in re.finditer(r"\bpthread_mutex_unlock\s*(?:\)\s*)*\(\s*&\s*" + MUTEX + r"\s*\)", code):
         found = enclosing_function(code, m.start())
         name = found[0] if found else "<no column-0 function>"
         first_release.setdefault(name, code.count("\n", 0, m.start()) + 1)
@@ -488,7 +754,7 @@ def census(source: str):
     macros expanded, every constant-false #if region blanked), and fails closed: a use of the mutex it cannot classify, an
     acquisition of a mutex it cannot name, and a function that releases the mutex with no live acquisition are each an
     UNRESOLVED row."""
-    code = census_view(source)
+    code, guard_dead, macro_rows = census_parts(source)
     rows = []
     for m in LOCK_RE.finditer(code):
         line = code.count("\n", 0, m.start()) + 1
@@ -498,8 +764,9 @@ def census(source: str):
             continue
         name = found[0]
         rows.append((line, name, "allowlisted" if name in TEST_SEAM_ALLOWLIST else "UNGUARDED"))
-    rows += [(line, name, "UNRESOLVED") for line, name, _ in unresolved_mutex_uses(code)]
-    rows += [(line, name, "UNRESOLVED") for line, name in releases_without_a_live_acquisition(code)]
+    rows += [(line, name, "UNRESOLVED") for line, name, _ in unresolved_mutex_uses(code, guard_dead)]
+    rows += [(line, name, "UNRESOLVED") for line, name in releases_without_a_live_acquisition(code, guard_dead)]
+    rows += [(line, "<macro or jump>", "UNRESOLVED") for line, _ in macro_rows]
     return rows
 
 
@@ -515,27 +782,51 @@ def helper_body(source: str) -> str:
 def helper_leaves_on_the_wedge(source: str) -> bool:
     """The helper's loop reads the wedge between slices and gives up with 0: a statement of its own that returns, directly in
     the helper's for(;;) block (#962 A8: inside an `if (0) { }` or any other block of its own it may never run)."""
+    # r1 376714ca:A6: and in the SAME for(;;) block as the slice that failed, with no continue/break/goto/return at that
+    # block's own level between the slice and the exit, so every failed slice reaches it
     body = helper_body(source)
-    return any(guard_is_a_statement_of_its_own(body, m.start()) and block_heads(body, body.index("{"), m.start()) == ["for(;;)"]
-               for m in HELPER_WEDGE_EXIT_RE.finditer(body))
+    if not body:
+        return False
+    code, guard_dead, _ = census_parts(source)
+    first_line = code.count("\n", 0, code.find("static int " + HELPER + "(void)\n{")) + 1
+    slice_at = body.find("llrawproc_gpu_recon_lock_slice(slice)")
+    if slice_at < 0 or body.find("llrawproc_gpu_recon_lock_slice(", slice_at + 1) >= 0:
+        return False
+    slice_blocks = open_blocks(body, body.index("{"), slice_at)
+    for m in HELPER_WEDGE_EXIT_RE.finditer(body):
+        blocks = open_blocks(body, body.index("{"), m.start())
+        if not (guard_is_a_statement_of_its_own(body, m.start()) and [h for h, _ in blocks[1:]] == ["for(;;)"]
+                and blocks == slice_blocks and m.start() > slice_at
+                and first_line + body.count("\n", 0, m.start()) not in guard_dead):
+            continue
+        between = body[slice_at: m.start()]
+        while True:
+            flat = re.sub(r"\{[^{}]*\}", "", between)
+            if flat == between:
+                break
+            between = flat
+        if not re.search(r"\b(continue|break|goto|return)\b", between):
+            return True
+    return False
 
 
 def helper_sites(source: str):
     """(function, refuses) for every call of the helper outside its own body: refuses is True when the call is the
     condition of an `if(!helper())` whose statement returns, so no caller goes on without the mutex. #962 A8: and that `if`
     is live, a statement of its own under no constant-false block head (`if (0)` above it, braced or not, is no refusal)."""
-    code = census_view(source)
+    code, guard_dead, _ = census_parts(source)
     rows = []
     for m in HELPER_CALL_RE.finditer(code):
         found = enclosing_function(code, m.start())
         name = found[0] if found else "<no column-0 function>"
         if name == HELPER:
             continue
-        refusing = None
-        for r in HELPER_REFUSING_CALL_RE.finditer(code, max(0, m.start() - 40), m.end() + 2):
-            if r.start() <= m.start() < r.end():
-                refusing = r
-        rows.append((name, refusing is not None and statement_is_live(code, refusing.start())
+        # r1 376714ca:A11 sibling: the refusing `if` is read from the statement's start, not a fixed 40-character window
+        stmt_start = max(code.rfind(c, 0, m.start()) for c in ";{}") + 1
+        stmt_at = stmt_start + len(code[stmt_start: m.start()]) - len(code[stmt_start: m.start()].lstrip())
+        r = HELPER_REFUSING_CALL_RE.match(code, stmt_at)
+        refusing = r if r is not None and r.start() <= m.start() < r.end() else None
+        rows.append((name, refusing is not None and statement_is_live(code, refusing.start(), guard_dead)
                      and guard_leaves(code, refusing.end())))
     return rows
 
@@ -548,21 +839,36 @@ def unbounded_trylock_loops(source: str):
     statement is the live deadline exit `if(GetTickCount64() >= deadline[ || llrpGpuPlaybackReconWedged()]) return <n>;` (no
     `0 &&`, no `if (0) { }` around it, not under #if 0) and its function sets `const ULONGLONG deadline = GetTickCount64() + ...`
     before the loop. A trylock loop in any other shape is an UNRESOLVED census row (see unresolved_mutex_uses)."""
-    code = census_view(source)
+    # r1 376714ca:A9: pinned whole. The loop sits at its function's own level; its body is exactly the exit then Sleep(1);
+    # (no longer pause after a passed check); its function declares `deadline` once, at its own level before the loop, as the
+    # caller's own wait budget.
+    code, guard_dead, _ = census_parts(source)
     bad = []
     for m in TRYLOCK_LOOP_RE.finditer(code):
         line = code.count("\n", 0, m.start()) + 1
         rest = code[m.end():]
         open_at = m.end() + len(rest) - len(rest.lstrip())
         found = enclosing_function(code, m.start())
-        if open_at >= len(code) or code[open_at] != "{" or found is None:
+        if open_at >= len(code) or code[open_at] != "{" or found is None or block_heads(code, found[1], m.start()):
             bad.append(line)
             continue
-        first = code[open_at + 1: code.find(";", open_at) + 1]
-        sets_deadline = "constULONGLONGdeadline=GetTickCount64()+" in compact(code[found[1]: m.start()])
-        if not (BOUNDED_EXIT_RE.fullmatch(compact(first)) and sets_deadline):
+        close_at = code.find("}", open_at)
+        body_ok = re.fullmatch(BOUNDED_EXIT_RE.pattern + r"Sleep\(1\);", compact(code[open_at + 1: close_at])) is not None
+        function = code[found[1]: found[2]]
+        declarations = [d for d in re.finditer(r"\bdeadline\s*=", function)]
+        decl_ok = False
+        if len(declarations) == 1:
+            d_at = found[1] + declarations[0].start()
+            stmt_start = max(code.rfind(c, 0, d_at) for c in ";{}") + 1
+            stmt_end = code.find(";", d_at) + 1
+            decl_ok = (compact(code[stmt_start: stmt_end]) == DEADLINE_DECLARATION and d_at < m.start()
+                       and not block_heads(code, found[1], d_at) and line not in guard_dead)
+        if not (body_ok and decl_ok):
             bad.append(line)
     return bad
+
+
+DEADLINE_DECLARATION = "constULONGLONGdeadline=GetTickCount64()+(ULONGLONG)(wait_ms>0?wait_ms:0);"
 
 
 def unguarded(rows):
@@ -1777,7 +2083,8 @@ class WedgeCensusA8MutationTests(unittest.TestCase):
     def test_live_shapes_stay_clean(self) -> None:
         # the fail-closed rules do not report what is live: a guard under a live or unknown conditional, a bounded loop,
         # the refusing helper call, a grouped but live refusal
-        bounded = ("    const ULONGLONG deadline = GetTickCount64() + 10;\n    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n"
+        bounded = ("    const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(wait_ms > 0 ? wait_ms : 0);\n"
+                   "    while(pthread_mutex_trylock(&" + A8_MUTEX + ") != 0)\n"
                    "    {\n        " + A8_DEADLINE + "\n        Sleep(1);\n    }\n")
         refusing = "    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;\n"
         for name, mutated in (
@@ -1791,6 +2098,68 @@ class WedgeCensusA8MutationTests(unittest.TestCase):
                 ("an unrelated macro", self.source + a8_new_site(refusing, "\n#define A8_UNRELATED(x) ((x) + 1)\n"))):
             with self.subTest(shape=name):
                 self.assertEqual([], wedge_census_findings(mutated))
+
+    def test_every_r1_adversary_input_reads_red(self) -> None:
+        # r1 adversary pass 376714ca, A1-A11 and A15: each finding's input, fed in memory
+        s, call = self.source, A8_RETAINED_CALL
+        lock = "    pthread_mutex_lock(&" + A8_MUTEX + ");\n"
+        unlock = "    pthread_mutex_unlock(&" + A8_MUTEX + ");\n    llrawproc_gpu_recon_wake_waiters();\n"
+        at_call = lambda text: s.replace(call, text + call, 1)
+        rows = [
+            ("A1 ternary", at_call("#if 0 && 1 ? 1 : 1\n" + lock + "#endif\n")),
+            ("A1 spliced", at_call("#if 0 && 1 \\\n || 1\n" + lock + "#endif\n")),
+            ("A1 1 == 0 refusal", s.replace(call, "    (void)0;\n#if 1 == 0\n" + call + "\n#endif", 1)),
+            ("A1 macro-zero refusal", "#define A8_NEVER 0\n" + s.replace(call, "    (void)0;\n#if A8_NEVER\n" + call + "\n#endif", 1)),
+            ("A2 alias then call", "#define A8_FN A8_DISPATCH\n#define A8_DISPATCH() pthread_mutex_lock(&" + A8_MUTEX + ")\n" +
+             at_call("    A8_FN();\n")),
+            ("A2 dispatcher", "#define A8_INVOKE(fn) fn()\n#define A8_FN() pthread_mutex_lock(&" + A8_MUTEX + ")\n" +
+             at_call("    A8_INVOKE(A8_FN);\n")),
+            ("A2 chain of 18", "".join("#define A8_%d() A8_%d()\n" % (i, i + 1) for i in range(17)) +
+             "#define A8_17() pthread_mutex_lock(&" + A8_MUTEX + ")\n" + at_call("    A8_0();\n")),
+            ("A3 undef and redefine", "#define A8_LOCK() pthread_mutex_lock(&" + A8_MUTEX + ")\n" + at_call("    A8_LOCK();\n") +
+             "\n#undef A8_LOCK\n#define A8_LOCK() ((void)0)\n"),
+            ("A3 one definition per arm", "#ifdef _WIN32\n#define A8_LOCK() pthread_mutex_lock(&" + A8_MUTEX + ")\n#else\n"
+             "#define A8_LOCK() ((void)0)\n#endif\n" + at_call("    A8_LOCK();\n")),
+            ("A4 digraph paste", "#define A8_BOTH(op,suffix) pthread_mutex_ %:%: op(&g_llrawproc_gpu_recon_backend_ %:%: suffix)\n" +
+             at_call("    A8_BOTH(lock, mutex);\n")),
+            ("A4 spliced identifiers", at_call("    pthread_mutex_l\\\nock(&g_llrawproc_gpu_recon_backend_mu\\\ntex);\n")),
+            ("A4 continued // comment", s.replace(call, "    // a comment \\\n" + call, 1)),
+            ("A5 else of if (1)", s.replace(call, "    if (1) { (void)0; } else {\n" + call + "\n    }", 1)),
+            ("A5 for (;0;)", s.replace(call, "    for (;0;) {\n" + call + "\n    }", 1)),
+            ("A5 brace in a string", s.replace(call, "    if (0) { (void)\"}\";\n" + call + "\n    }", 1)),
+            ("A5 goto around the guard", s.replace(call, "    goto a8_past;\n" + call + "\na8_past:", 1)),
+            ("A6 continue before the exit", s.replace(A8_HELPER_EXIT, "        continue;\n" + A8_HELPER_EXIT, 1)),
+            ("A6 exit in another loop", s.replace(A8_HELPER_EXIT, A8_HELPER_EXIT.split("\n", 1)[1], 1).replace(
+                "    unsigned slice = 0;\n    for(;;)\n", "    unsigned slice = 0;\n    for (;;) { if(llrpGpuPlaybackReconWedged()) return 0; "
+                "break; }\n    for(;;)\n", 1)),
+            ("A7 dormant trylock credit", s + a8_new_site(
+                "    if (0) { if (pthread_mutex_trylock(&" + A8_MUTEX + ") == 0) { (void)0; } }\n")),
+            ("A7 grouped unlock after if (1)", s + "\nstatic int a8_new_site(void)\n{\n    if (1) (pthread_mutex_unlock)(&" + A8_MUTEX +
+             ");\n    return 0;\n}\n"),
+            ("A8 one-shot trylock in for(;;)", at_call("    for (;;) { if (pthread_mutex_trylock(&" + A8_MUTEX + ") == 0) break; Sleep(1); }\n"
+                                                       + unlock)),
+            ("A8 one-shot trylock in do-while", at_call("    int a8_locked; do { a8_locked = pthread_mutex_trylock(&" + A8_MUTEX +
+                                                        ") == 0; } while (!a8_locked);\n" + unlock)),
+            ("A9 huge deadline", s.replace("const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(wait_ms > 0 ? wait_ms : 0);",
+                                           "const ULONGLONG deadline = GetTickCount64() + 9223372036854775807ULL;", 1)),
+            ("A9 long sleep after the check", s.replace(A8_DEADLINE + "   /* r16 (pass 28 A6): never waits on a wedge */\n        Sleep(1);",
+                                                        A8_DEADLINE + "\n        Sleep(60000);", 1)),
+            ("A10 block-local alias", "static void a8_local(void)\n{\n    pthread_mutex_t A8_ALIAS = PTHREAD_MUTEX_INITIALIZER; (void)A8_ALIAS;\n}\n"
+             + at_call("    pthread_mutex_lock(&A8_ALIAS);\n")),
+        ]
+        for name, mutated in rows:
+            with self.subTest(mutant=name):
+                self.assertNotEqual(s, mutated)
+                self.assertNotEqual([], wedge_census_findings(mutated))
+        # A11: legal whitespace keeps a seam a seam (no UNRESOLVED row, the same six allowlisted rows)
+        spaced = s.replace("    pthread_mutex_lock(&" + A8_MUTEX + ");\n", "    pthread_mutex_lock(&" + " " * 121 + A8_MUTEX + ");\n", 1)
+        self.assertNotEqual(s, spaced)
+        self.assertEqual([], wedge_census_findings(spaced))
+        # A15: a grouped callee split over lines is reported on the callee's own line
+        split = s + "\nstatic int a8_new_site(void)\n{\n    (\n        pthread_mutex_lock\n    )(&" + A8_MUTEX + ");\n" + unlock + \
+            "    return 0;\n}\n"
+        callee_line = split.count("\n", 0, split.rindex("        pthread_mutex_lock\n")) + 1
+        self.assertIn(callee_line, [line for line, name, verdict in census(split) if name == "a8_new_site"])
 
     def test_const_value(self) -> None:
         for expr, want in (("0", False), ("(0)", False), ("((0))", False), ("0 && x", False), ("x && 0", False), ("!1", False),
