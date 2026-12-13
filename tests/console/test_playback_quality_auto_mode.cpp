@@ -1582,6 +1582,22 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3cWiringRenderSpan)
     ASSERT_TRUE( finish.contains( QStringLiteral( "stageTiming.value( QStringLiteral(\"cpu_auto_render_active_ms\") )" ) ) );
 }
 
+/* r3 adversary pass 1 (d75059fc) A7 wiring: a Phase3 worker recon the render REFUSED (it rendered its own) is not
+ * charged to the presented frame: phase3_recon_active_ms is removed once renderConsumedWorkerRecon is known false. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3cA7RefusedWorkerReconIsNotCharged)
+{
+    const QString render = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.cpp" );
+    ASSERT_FALSE( render.isEmpty() );
+    const QString draw = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::drawFrame( int slotIndex," ),
+        QStringLiteral( "QStringLiteral(\"render_thread_total_ms\")" ) );
+    ASSERT_FALSE( draw.isEmpty() );
+    const int published = draw.indexOf( QStringLiteral( "QStringLiteral(\"phase3_recon_active_ms\"), workerReconActiveMs" ) );
+    const int gate = draw.indexOf( QStringLiteral( "if( !renderConsumedWorkerRecon )" ) );
+    const int removed = draw.indexOf( QStringLiteral( "slot.stageTimingTelemetry.remove( QStringLiteral(\"phase3_recon_active_ms\") );" ) );
+    ASSERT_TRUE( published >= 0 && gate > published && removed > gate );
+}
+
 /* r3 (adversary r2 A2) behaviour + timing sweep: the adversary's frames -- 38 ms in the r2 spans, 42 ms cadence --
  * plus the early window (the early timerFrameEvent) 0..8 ms (step 0.5) and the dispatch tail (owned RGB16 copy)
  * 0..8 ms (step 0.5). At the 14th present x2 steps down to x4 exactly when the sum crosses 0.95 x budget (39.58 ms);
