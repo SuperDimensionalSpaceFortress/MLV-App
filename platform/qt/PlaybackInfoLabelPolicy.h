@@ -57,6 +57,8 @@ struct Facts
     bool dualIsoOn = false;
     int width = 0;                    // source resolution (<= 0 = omitted)
     int height = 0;
+    QString backend;                  // PLAYBACK-BACKEND-SETTING-UI-1: the session's playback backend (playback_backend::sessionLabel;
+                                      // "" = none decided this session, the pipeline field is then unchanged)
 };
 
 /*! \brief Which fields the user shows (View > Fullscreen Info). All shown by default. */
@@ -89,9 +91,27 @@ inline QString separator()
 
 inline QString pipelineField( const Facts &facts )
 {
-    QString text = facts.gpuDisplay ? QStringLiteral( "GPU display" ) : QStringLiteral( "CPU display" );
-    const QString badge = facts.processingBadge.trimmed();
-    if( !badge.isEmpty() ) text += QStringLiteral( " " ) + badge;
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 (owner, 2026-12-07): "CPU display CPU" read as a doubled CPU. The field names both
+    // halves, processing first: "CPU processing . CPU display"; a badge qualifier stays after the word ("CPU processing - scopes active").
+    const QString display = facts.gpuDisplay ? QStringLiteral( "GPU display" ) : QStringLiteral( "CPU display" );
+    QString text = display;
+    // r1b (adversary A2/A3 on 93e5e38c): compose turns field newlines into spaces later, so they are flattened before the
+    // qualifier is looked for; the index is a qsizetype, never narrowed. r2 (adversary advisory A4 on d651eccb/25898b43): every
+    // whitespace run (tab, NBSP, CR, LF) becomes one space, so "CPU\t-\tscopes active" still finds its qualifier.
+    QString processing = facts.processingBadge.simplified();
+    if( !processing.isEmpty() )
+    {
+        const qsizetype qualifier = processing.indexOf( QStringLiteral( " - " ) );
+        processing.insert( qualifier < 0 ? processing.size() : qualifier, QStringLiteral( " processing" ) );
+        text = processing + separator() + display;
+    }
+    // PLAYBACK-BACKEND-SETTING-UI-1: "CUDA (Auto): GPU Tex NR processing . GPU display". A CR/LF inside it reads as a space, so it never
+    // adds a line (compose normalises the joined fields too).
+    QString backend = facts.backend;
+    backend.replace( QLatin1Char( '\r' ), QLatin1Char( ' ' ) );
+    backend.replace( QLatin1Char( '\n' ), QLatin1Char( ' ' ) );
+    backend = backend.trimmed();
+    if( !backend.isEmpty() ) text = backend + QStringLiteral( ": " ) + text;
     return text;
 }
 
@@ -272,8 +292,10 @@ inline QString resolutionField( const Facts &facts )
 
 /*! \brief At most two lines joined by '\n': line A = pipeline . scale . debayer; line B = fps . DF .
  *  Dual-ISO . resolution. A line with no enabled, known field is omitted; "" when nothing is shown.
- *  `includeFps` false (the status-bar twin, which sits beside the fps meter) drops the rate but keeps DF. */
-inline QString compose( const Facts &facts, const Toggles &toggles, bool includeFps )
+ *  `includeFps` false (the status-bar twin, which sits beside the fps meter) drops the rate but keeps DF.
+ *  `includeDroppedCount` controls "(N dropped)" on DF on (true for both overlay and status-bar twin;
+ *  false produces the log-diff key without fps or dropped count so counter ticks never spam logs). */
+inline QString compose( const Facts &facts, const Toggles &toggles, bool includeFps, bool includeDroppedCount = true )
 {
     const QString sep = separator();
     QStringList lineA;
@@ -284,10 +306,10 @@ inline QString compose( const Facts &facts, const Toggles &toggles, bool include
 
     QStringList lineB;
     if( toggles.fps && includeFps ) lineB << fpsField( facts );
-    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the dropped count is overlay-only. The twin keeps "DF on": updatePlaybackInfoLabel treats
-    // a twin change as a non-fps change (setText plus a playback_info_label.update log line), which a count moving while playing
-    // would trigger up to 4 times a second.
-    if( toggles.fps ) lineB << dropFrameField( facts, includeFps );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-WINDOWED-1: both overlay and windowed twin show "DF on (N dropped)" when
+    // includeDroppedCount is true; updatePlaybackInfoLabel passes includeFps=false, includeDroppedCount=false for
+    // its log-diff key so incrementing dropped frames updates the status bar without spamming playback_info_label.update.
+    if( toggles.fps ) lineB << dropFrameField( facts, includeDroppedCount );
     if( toggles.dualIso ) lineB << dualIsoField( facts );
     if( toggles.resolution ) lineB << resolutionField( facts );
     lineB.removeAll( QString() );

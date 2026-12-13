@@ -330,14 +330,17 @@ jobs:
     # ignores exactly these four files, so each is collected in exactly one job. The aggregate
     # `Repo Hygiene Python (windows-latest)` below requires this job, so a failed, cancelled or
     # skipped run still fails the required check.
-    name: Repo Hygiene Python windows coordination heavy
+    name: Repo Hygiene Python windows coordination heavy ${{ matrix.part }}/2
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
-    # About 16-20 min expected (14.4 min of tests plus setup); 45 leaves more than 2x for runner
-    # variance, the same margin as the lane containment job.
+    # About 10-15 min expected per part after splitting the 4 files 2+2; 45 leaves >3x for variance.
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -356,12 +359,20 @@ jobs:
           python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r .github/requirements/repo-hygiene.txt
           python -m pip check
 
-      - name: Run heavy coordination tests
+      - name: Run heavy coordination tests (part 1/2)
+        if: matrix.part == 1
         shell: pwsh
         run: |
           python -m pytest `
             tests\coordination\test_doctrine_outbox.py `
             tests\coordination\test_doctrine_outbox_concerns.py `
+            -q
+
+      - name: Run heavy coordination tests (part 2/2)
+        if: matrix.part == 2
+        shell: pwsh
+        run: |
+          python -m pytest `
             tests\coordination\test_doctrine_outbox_hooks.py `
             tests\coordination\test_retire_lane_worktree.py `
             -q
@@ -418,14 +429,17 @@ jobs:
     # ignores the second, so each file is collected in exactly one job. The aggregate
     # `Repo Hygiene Python (windows-latest)` below requires this job, so a failed, cancelled or
     # skipped run still fails the required check.
-    name: Repo Hygiene Python windows guardrails heavy
+    name: Repo Hygiene Python windows guardrails heavy ${{ matrix.part }}/2
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
-    # About 24-27 min expected (21-23 min of tests plus setup); 45 leaves more than 1.6x for runner
-    # variance, the same cap as the other two split-out coordination jobs.
+    # About 10-19 min expected per part after splitting the 2 files across 2 matrix runners; 45 leaves >2x for variance.
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -444,13 +458,15 @@ jobs:
           python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r .github/requirements/repo-hygiene.txt
           python -m pip check
 
-      - name: Run heavy guardrail tests
+      - name: Run heavy guardrail tests (part 1/2)
+        if: matrix.part == 1
         shell: pwsh
-        run: |
-          python -m pytest `
-            tools\coordination\test_coordination_guardrails.py `
-            tests\coordination\test_build_guard.py `
-            -q
+        run: python -m pytest tools\coordination\test_coordination_guardrails.py -q
+
+      - name: Run heavy guardrail tests (part 2/2)
+        if: matrix.part == 2
+        shell: pwsh
+        run: python -m pytest tests\coordination\test_build_guard.py -q
 
   repo-hygiene-python-windows-unittest-heavy:
     # The 7-way windows unittest partition was expected at 1439 of its 1440 s budget (48 % of
@@ -569,7 +585,7 @@ jobs:
           test "$UNITTEST_HEAVY_RESULT" = "success"
 
   windows-product-oracles-part:
-    name: Windows Product Oracles part ${{ matrix.part }}/5
+    name: Windows Product Oracles part ${{ matrix.part }}/8
     needs: protected-check-route
     if: ${{ always() && !cancelled() }}
     runs-on: windows-latest
@@ -588,7 +604,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
 
     defaults:
       run:
@@ -760,6 +776,10 @@ jobs:
       # loads add them up as [long], and one Int64-max seed padded to every part overflowed them to Double.
       # The weights are read with get_Values(), not .Values, which a test named Values would answer, and the
       # default is checked as one item (@(,$x)), so a list default cannot flatten into the checked list.
+      #
+      # RAW-LEVELS-AUTO-DETECT-GUI-1: BatchRunnerCli.R15B3/R17bA1/R17bA2/R18K1/R19 each launch multiple MLVApp
+      # batch CLI exports (~6.5 s per invocation); together in exact-04 they exceeded 240 s (merge_group 48158312979),
+      # so each runs alone via $soloPattern.
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
@@ -803,7 +823,9 @@ jobs:
           # IsByteInertAcrossConfigs is about 70 % of exact-08 (101 of 143 s), and DngFramePayloadMatchesSave
           # DngFrameForPipelinePrep about 27 % of exact-05 (34 of 127 s). Each runs alone, like the fixture
           # renders above, so the shared remainder of its window stops inheriting that cost.
-          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
+          # The three CorruptFramePlayback R8 sweeps reopen a 62 MB fixture copy 35-117 times (42-72 s each locally);
+          # together they held exact-08 past 240 s (run 47619195713), so each runs alone too.
+          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^CorruptFramePlayback\.(R8_A1_EveryWalkValidatorReadFailureFailsTheOpenAndWritesNoMapp|R8_A2_Jpeg2kFrameShorterThanItsLayoutHeaderIsBad|R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrames)$|^BatchRunnerCli\.(R15B3|R17bA1|R17bA2|R18K1|R19)_|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
           $shards = @()
           for ($offset = 0; $offset -lt $testNames.Count; $offset += $testsPerShard) {
             $end = [Math]::Min($offset + $testsPerShard, $testNames.Count)
@@ -827,7 +849,7 @@ jobs:
           }
           Write-Output ("pipeline shard plan: tests={0} shards={1}" -f $testNames.Count, $shards.Count)
           # Split the plan across the parallel parts (part assignment and seeds: the notes above this step).
-          $partCount = 5
+          $partCount = 8
           # A dispatch of more or fewer jobs than the plan's parts, a repeated part or one outside 1..$partCount would leave shards
           # unrun. The raw part text is checked before any cast ('04' or 4.4 cast to [int] 4): it must be the canonical number of
           # this job's own index + 1, so the jobs carry parts 1..$partCount exactly once each.

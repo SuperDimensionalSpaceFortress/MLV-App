@@ -1,0 +1,130 @@
+#ifndef BATCHWORKERPOOL_H
+#define BATCHWORKERPOOL_H
+
+/* IN-APP-BATCH-QUEUE-1: one child `MLVApp --batch --job <file> --progress-json` per job.
+ *
+ * Process isolation is the point: a crash, a hang or an out-of-memory in one export takes down that child,
+ * never the window, and the window's own decode/playback state is never shared with an export. The pool
+ * only starts, reads and stops children; what a job's events mean is BatchJobStore's business. Everything
+ * runs on the UI thread through QProcess signals, so nothing here blocks. */
+
+#include <QHash>
+#include <QJsonObject>
+#include <QObject>
+#include <QProcess>
+#include <QString>
+#include <QStringList>
+
+class BatchWorkerPool : public QObject
+{
+    Q_OBJECT
+public:
+    explicit BatchWorkerPool( QObject *parent = nullptr );
+    ~BatchWorkerPool() override;
+
+    /* The program the children run; defaults to this executable. */
+    void setProgram( const QString &program ) { m_program = program; }
+    QString program() const { return m_program; }
+
+    void setMaxConcurrent( int n ) { m_maxConcurrent = n < 1 ? 1 : n; }
+    int maxConcurrent() const { return m_maxConcurrent; }
+    int runningCount() const { return m_children.size(); }
+    int runningGpuCount() const;
+    bool hasRunningGpuJob() const { return runningGpuCount() > 0; }
+    bool hasFreeSlot() const { return m_children.size() < m_maxConcurrent; }
+    bool isRunning( const QString &jobId ) const { return m_children.contains( jobId ); }
+    bool isRunningGpu( const QString &jobId ) const;
+
+    /* The child arguments for a job file (public for tests and for the log). */
+    static QStringList childArguments( const QString &jobFile );
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: the child's environment. gpuExport sets MLVAPP_GPU_EXPORT=1 and
+     * MLVAPP_GPU_EXPORT_TRUSTED=1; without it both are removed, so a CPU job (and a GPU proof's CPU reference)
+     * never inherits them from the shell that started the app. When pinnedReconDllPath is given and gpuExport is
+     * true, MLVAPP_GPU_EXPORT_DLL is pinned to that exact resolved DLL path so the child loads the exact DLL
+     * GpuExportProof hashed; when pinnedGpuUuid is given and gpuExport is true, CUDA_VISIBLE_DEVICES is pinned
+     * to that GPU UUID (which CUDA honors regardless of CUDA_DEVICE_ORDER). Other CLI switches (such as
+     * MLVAPP_CDNG_EXPORT_ASYNC_WRITER) pass through unchanged. */
+    static QProcessEnvironment childEnvironment( const QProcessEnvironment &base, bool gpuExport,
+                                                 const QString &appPath = QString(),
+                                                 const QString &pinnedReconDllPath = QString(),
+                                                 const QString &pinnedGpuUuid = QString(),
+                                                 const QString &pinnedReconDllSha256 = QString() );
+
+    /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
+     * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
+     * IN-APP-BATCH-GPU-EXPORT-GATE-1: at most one GPU child runs at a time. */
+    bool start( const QString &jobId, const QString &jobFile, QString *error )
+    {
+        return start( jobId, jobFile, false, QString(), QString(), error );
+    }
+    bool start( const QString &jobId, const QString &jobFile, bool gpuExport, QString *error )
+    {
+        return start( jobId, jobFile, gpuExport, QString(), QString(), error );
+    }
+    bool start( const QString &jobId, const QString &jobFile, bool gpuExport,
+                const QString &pinnedReconDllPath, QString *error )
+    {
+        return start( jobId, jobFile, gpuExport, pinnedReconDllPath, QString(), QString(), error );
+    }
+    bool start( const QString &jobId, const QString &jobFile, bool gpuExport,
+                const QString &pinnedReconDllPath, const QString &pinnedGpuUuid, QString *error )
+    {
+        return start( jobId, jobFile, gpuExport, pinnedReconDllPath, pinnedGpuUuid, QString(), error );
+    }
+    bool start( const QString &jobId, const QString &jobFile, bool gpuExport,
+                const QString &pinnedReconDllPath, const QString &pinnedGpuUuid,
+                const QString &pinnedReconDllSha256, QString *error );
+    /* Kill the job's child and everything it started. jobFinished follows with stopped = true once all of it is gone
+     * (r6, adversary b5b3d699 A3); until then the job still holds its slot. */
+    void stop( const QString &jobId );
+    void stopAll();
+    /* Synchronously kill and wait (up to timeoutMs per child) for all running child trees to exit.
+     * Returns true only when every child process and process tree is confirmed exited.
+     * Used during shutdown so verification scratch folders have no open child handles before cleanup. */
+    bool stopAndWaitAll( int timeoutMs = 3000 );
+
+signals:
+    void jobEvent( const QString &jobId, const QJsonObject &event );
+    void jobLog( const QString &jobId, const QString &line );
+    /* exitCode is the child's exit code (-1 when it crashed or was killed); stopped = stop() asked for it. */
+    void jobFinished( const QString &jobId, int exitCode, bool stopped );
+
+private:
+    struct Child
+    {
+        QProcess *process = nullptr;
+        QByteArray stdoutBuffer;
+        QByteArray stderrBuffer;
+        bool stopping = false;
+        bool gpuExport = false;
+        /* r6 (adversary b5b3d699 A3): the child and everything it started (a rendered export's encoder). Windows: a job
+         * object (HANDLE) of its own, kill-on-close. Elsewhere: the process group the child leads (its pid). */
+        void *job = nullptr;
+        int pid = 0;
+        /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
+        bool exited = false;
+        int exitCode = -1;
+        QProcess::ExitStatus exitStatus = QProcess::CrashExit;
+    };
+
+    static void killTree( const Child &child );
+    static bool treeAlive( const Child &child );
+    static void closeTree( Child &child );
+    void settle( const QString &jobId );
+
+    void drainStdout( const QString &jobId, bool flush );
+    void drainStderr( const QString &jobId, bool flush );
+    void finish( const QString &jobId, int exitCode, QProcess::ExitStatus status );
+
+    QString m_program;
+    int m_maxConcurrent = 1;
+    QHash<QString, Child> m_children;
+    /* The job whose process->start() is on the stack, and whether it reported FailedToStart from inside it. */
+    QString m_startingJobId;
+    bool m_startFailed = false;
+    /* r6 (adversary b5b3d699 A2): names this window's worker lock file (main.cpp takeBatchWorkerLock); new for every
+     * pool, so a worker of an earlier window never shares it. */
+    QString m_workerLockName;
+};
+
+#endif // BATCHWORKERPOOL_H

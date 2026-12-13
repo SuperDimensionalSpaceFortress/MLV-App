@@ -1,0 +1,681 @@
+/*!
+ * \file SessionThumbnailLookAssistWorker.h
+ * \brief Background worker that pre-applies Look Assist (using the clip's or default Look Assist flavor,
+ *        display meter, and white-balance/tungsten solver) to newly imported session clips and refreshes
+ *        their session thumbnails with proper aspect-ratio stretch.
+ */
+
+#ifndef SESSIONTHUMBNAILLOOKASSISTWORKER_H
+#define SESSIONTHUMBNAILLOOKASSISTWORKER_H
+
+#include <QByteArray>
+#include <QFileInfo>
+#include <QImage>
+#include <QMetaObject>
+#include <QObject>
+#include <QPointer>
+#include <QString>
+#include <QThread>
+#include <QVector>
+
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+#include <vector>
+
+#include "ReceiptSettings.h"
+#include "../src/batch/LookAssistAnalysis.h"
+#include "../src/batch/RawAspectStretchPolicy.h"
+#include "../src/batch/RawLevelsValidator.h"
+#include "../src/batch/ReceiptApplier.h"
+#include "../src/mlv/llrawproc/llrawproc.h"
+#include "../src/mlv/video_mlv.h"
+#include "../src/processing/raw_processing.h"
+
+class SessionThumbnailLookAssistWorker
+{
+public:
+    struct Job
+    {
+        quintptr clipPtrKey = 0;
+        uint64_t sessionGeneration = 0;
+        QString clipPath;
+        QString defaultFlavor;
+        ReceiptSettings initialReceipt;
+    };
+
+    struct Result
+    {
+        quintptr clipPtrKey = 0;
+        uint64_t sessionGeneration = 0;
+        bool success = false;
+        int analysisFrame = 0;
+        double hStretch = 1.0;
+        double vStretch = 1.0;
+        ReceiptSettings gradedReceipt;
+        QImage thumbnailImage;
+    };
+
+    using CompletionCallback = std::function<void(const Result &)>;
+
+    SessionThumbnailLookAssistWorker()
+        : m_generation(std::make_shared<std::atomic<uint64_t>>(0))
+        , m_stopped(std::make_shared<std::atomic<bool>>(false))
+        , m_pausedAtomic(std::make_shared<std::atomic<bool>>(false))
+    {
+    }
+
+    ~SessionThumbnailLookAssistWorker()
+    {
+        shutdown();
+    }
+
+    SessionThumbnailLookAssistWorker(const SessionThumbnailLookAssistWorker &) = delete;
+    SessionThumbnailLookAssistWorker &operator=(const SessionThumbnailLookAssistWorker &) = delete;
+
+    void setCallback(QObject *receiver, CompletionCallback onComplete)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_receiverAlive) m_receiverAlive->store(false, std::memory_order_release);
+        m_rawReceiver = receiver;
+        m_receiverGuard = receiver;
+        m_receiverAlive = std::make_shared<std::atomic<bool>>(receiver != nullptr);
+        m_onComplete = std::move(onComplete);
+    }
+
+    void enqueue(Job job)
+    {
+        if (job.clipPtrKey == 0 || job.clipPath.isEmpty()) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stopped->load(std::memory_order_acquire)) return;
+        job.sessionGeneration = m_generation->load(std::memory_order_acquire);
+        m_queue.push_back(std::move(job));
+        ensureThreadsStartedLocked();
+        m_cv.notify_one();
+    }
+
+    void setPaused(bool paused)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_paused = paused;
+        m_pausedAtomic->store(paused, std::memory_order_release);
+        if (!paused) m_cv.notify_all();
+    }
+
+    void cancelAll()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_generation->fetch_add(1, std::memory_order_acq_rel);
+        m_queue.clear();
+        m_cv.notify_all();
+    }
+
+    void shutdown()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stopped->store(true, std::memory_order_release);
+            m_generation->fetch_add(1, std::memory_order_acq_rel);
+            m_queue.clear();
+            if (m_receiverAlive) m_receiverAlive->store(false, std::memory_order_release);
+            m_cv.notify_all();
+        }
+        for (std::thread &w : m_workers)
+        {
+            if (w.joinable()) w.join();
+        }
+        m_workers.clear();
+    }
+
+    static void resolveThumbnailStretchFactors(mlvObject_t *mlv,
+                                               ReceiptSettings &receipt,
+                                               double *outHStretch,
+                                               double *outVStretch)
+    {
+        double h = 1.0;
+        double v = 1.0;
+        const float ratioVFromMlv = mlv ? getMlvAspectRatio(mlv) : 0.0f;
+        const double mlvAspectRatio = (ratioVFromMlv == 0.0f) ? 1.0 : static_cast<double>(ratioVFromMlv);
+        const bool neutralReceiptStretch =
+            std::isfinite(receipt.stretchFactorX()) && std::isfinite(receipt.stretchFactorY())
+            && std::fabs(receipt.stretchFactorX() - 1.0) <= 0.0005
+            && std::fabs(receipt.stretchFactorY() - 1.0) <= 0.0005;
+        const bool applyMlvAspect = (receipt.stretchFactorY() == -1.0)
+            || (neutralReceiptStretch && std::fabs(mlvAspectRatio - 1.0) > 0.001);
+        if (applyMlvAspect)
+        {
+            const RawAspectStretchSelection sel = rawAspectStretchSelectionForRatio(mlvAspectRatio);
+            h = sel.valid ? sel.horizontalFactor : 1.0;
+            v = sel.valid ? sel.verticalFactor : STRETCH_V_033;
+        }
+        else
+        {
+            if (std::isfinite(receipt.stretchFactorX()) && receipt.stretchFactorX() > 0.0)
+                h = receipt.stretchFactorX();
+            if (std::isfinite(receipt.stretchFactorY()) && receipt.stretchFactorY() > 0.0)
+                v = receipt.stretchFactorY();
+        }
+        if (outHStretch) *outHStretch = h;
+        if (outVStretch) *outVStretch = v;
+    }
+
+private:
+    static constexpr int kWorkerThreads = 2;
+
+    static mlvObject_t *openPrivateClip(const QString &clipPath, int cpuCores)
+    {
+        mlvObject_t *obj = initMlvObject();
+        if (!obj) return nullptr;
+        disableMlvCaching(obj);
+        setMlvCpuCores(obj, qMax(1, cpuCores));
+
+        int mlvErr = MLV_ERR_NONE;
+        char mlvErrMsg[256] = { 0 };
+#ifdef Q_OS_UNIX
+        QByteArray pathBytes = clipPath.toUtf8();
+#else
+        QByteArray pathBytes = clipPath.toLatin1();
+#endif
+        if (QFileInfo(clipPath).isDir())
+        {
+            mlvErr = openDngFolderClip(obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg);
+        }
+        else if (clipPath.endsWith(QStringLiteral(".mcraw"), Qt::CaseInsensitive))
+        {
+            mlvErr = openMcrawClip(obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg);
+        }
+        else
+        {
+            mlvErr = openMlvClip(obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg);
+        }
+        if (mlvErr || getMlvFrames(obj) <= 0)
+        {
+            freeMlvObject(obj);
+            return nullptr;
+        }
+        return obj;
+    }
+
+    static int selectRepresentativeAnalysisFrame(mlvObject_t *mlv,
+                                                 const std::function<bool()> &isCancelled)
+    {
+        const int totalFrames = static_cast<int>(getMlvFrames(mlv));
+        if (totalFrames <= 5) return 0;
+
+        const int rawW = mlv->RAWI.xRes;
+        const int rawH = mlv->RAWI.yRes;
+        if (rawW <= 0 || rawH <= 0) return 0;
+
+        int ds = 8;
+        if (rawW > 4000 || rawH > 2500) ds = 12;
+        else if (rawW > 2800 || rawH > 1900) ds = 10;
+        else if (rawW > 1800 || rawH > 1200) ds = 8;
+        else ds = 6;
+
+        const int width = rawW / ds;
+        const int height = rawH / ds;
+        if (width <= 0 || height <= 0) return 0;
+
+        std::vector<unsigned char> thumb(static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
+        get_fast_subsampled_raw_thumbnail(mlv, 0, ds, thumb.data());
+        const lookassist::LookAssistStats stats = lookassist::analyzeLookAssistThumbnail(thumb.data(), width, height);
+        if (!lookassist::lookAssistShouldScanRepresentativeFrame(stats))
+        {
+            return 0;
+        }
+
+        const double samplePcts[9] = { 0.08, 0.18, 0.30, 0.42, 0.54, 0.66, 0.78, 0.88, 0.95 };
+        QVector<lookassist::LookAssistFrameCandidate> candidates;
+        candidates.reserve(9);
+        for (int i = 0; i < 9; ++i)
+        {
+            if (isCancelled && isCancelled()) return 0;
+            int candFrame = qBound(0, static_cast<int>(qRound(samplePcts[i] * (totalFrames - 1))), totalFrames - 1);
+            const int64_t src = mlvResolveDisplayFrame(mlv, static_cast<uint64_t>(candFrame));
+            if (src >= 0) candFrame = static_cast<int>(src);
+            if (candFrame == 0) continue;
+            get_fast_subsampled_raw_thumbnail(mlv, candFrame, ds, thumb.data());
+            const lookassist::LookAssistStats candStats = lookassist::analyzeLookAssistThumbnail(thumb.data(), width, height);
+            if (candStats.median > 0.0)
+            {
+                candidates.append({ candFrame,
+                                    candStats.median,
+                                    candStats.p95,
+                                    candStats.clipHigh,
+                                    candStats.dynamicRange,
+                                    lookassist::lookAssistIsFlatFloorRawThumbnail(candStats) });
+            }
+        }
+        return lookassist::lookAssistSelectRepresentativeFrame(0, stats, candidates);
+    }
+
+    void ensureThreadsStartedLocked()
+    {
+        if (!m_workers.empty()) return;
+        m_workers.reserve(kWorkerThreads);
+        for (int i = 0; i < kWorkerThreads; ++i)
+        {
+            m_workers.emplace_back([this]() { workerLoop(); });
+        }
+    }
+
+    void workerLoop()
+    {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+        while (true)
+        {
+            Job job;
+            QObject *rawReceiver = nullptr;
+            QPointer<QObject> receiverGuard;
+            std::shared_ptr<std::atomic<bool>> receiverAlive;
+            CompletionCallback onComplete;
+
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_cv.wait(lock, [this]()
+                {
+                    if (m_stopped->load(std::memory_order_acquire)) return true;
+                    return !m_paused && !m_queue.empty();
+                });
+                if (m_stopped->load(std::memory_order_acquire)) break;
+                job = std::move(m_queue.front());
+                m_queue.pop_front();
+                rawReceiver = m_rawReceiver;
+                receiverGuard = m_receiverGuard;
+                receiverAlive = m_receiverAlive;
+                onComplete = m_onComplete;
+            }
+
+            const uint64_t expectedGen = job.sessionGeneration;
+            auto isHardCancelled = [this, expectedGen, &receiverAlive]() -> bool
+            {
+                return m_stopped->load(std::memory_order_acquire)
+                    || m_generation->load(std::memory_order_acquire) != expectedGen
+                    || (receiverAlive && !receiverAlive->load(std::memory_order_acquire));
+            };
+            auto isCancelledOrPaused = [this, &isHardCancelled]() -> bool
+            {
+                return isHardCancelled() || m_pausedAtomic->load(std::memory_order_acquire);
+            };
+            if (isHardCancelled()) continue;
+            if (m_pausedAtomic->load(std::memory_order_acquire))
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!isHardCancelled()) m_queue.push_front(std::move(job));
+                continue;
+            }
+
+            Result result = runJob(job, isCancelledOrPaused);
+            if (isHardCancelled()) continue;
+            if (m_pausedAtomic->load(std::memory_order_acquire) && !result.success)
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!isHardCancelled()) m_queue.push_front(std::move(job));
+                continue;
+            }
+            if (!result.success) continue;
+
+            if (onComplete && rawReceiver && receiverAlive)
+            {
+                auto genPtr = m_generation;
+                auto stoppedPtr = m_stopped;
+                QMetaObject::invokeMethod(
+                    rawReceiver,
+                    [receiverGuard, genPtr, stoppedPtr, receiverAlive, expectedGen, onComplete, result]()
+                    {
+                        if (receiverGuard.isNull() || !receiverAlive->load(std::memory_order_acquire)) return;
+                        if (stoppedPtr->load(std::memory_order_acquire)) return;
+                        if (genPtr->load(std::memory_order_acquire) != expectedGen) return;
+                        onComplete(result);
+                    },
+                    Qt::QueuedConnection);
+            }
+        }
+    }
+
+    static Result runJob(const Job &job, const std::function<bool()> &isCancelled)
+    {
+        Result result;
+        result.clipPtrKey = job.clipPtrKey;
+        result.sessionGeneration = job.sessionGeneration;
+        result.gradedReceipt = job.initialReceipt;
+        if (result.gradedReceipt.lookAssistFlavor().trimmed().isEmpty()
+            && !job.defaultFlavor.trimmed().isEmpty())
+        {
+            result.gradedReceipt.setLookAssistFlavor(job.defaultFlavor.trimmed());
+        }
+
+        const int cores = 2;
+        mlvObject_t *mlv = openPrivateClip(job.clipPath, cores);
+        if (!mlv) return result;
+
+        resolveThumbnailStretchFactors(mlv, result.gradedReceipt, &result.hStretch, &result.vStretch);
+
+        processingObject_t *proc = initProcessingObject();
+        if (!proc)
+        {
+            freeMlvObject(mlv);
+            return result;
+        }
+
+        setMlvProcessing(mlv, proc);
+        {
+            rawlevels::Policy rawPolicy;
+            rawPolicy.enabled = true;
+            rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, rawPolicy);
+        }
+        ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc);
+
+        // Isolate thumbnail grading from expensive CPU AMaZE Dual-ISO (1.1 s/frame) and pixel-map scans while keeping
+        // true 20-bit HQ Dual-ISO reconstruction via Mean23 (diso_averaging = 1, ~8 ms/frame) so dark night clips
+        // never fail diso_get_preview's median heuristic.
+        if (mlv->llrawproc)
+        {
+            mlv->llrawproc->focus_pixels = 0;
+            mlv->llrawproc->bad_pixels = 0;
+            mlv->llrawproc->chroma_smooth = 0;
+            mlv->llrawproc->vertical_stripes = 0;
+            mlv->llrawproc->pattern_noise = 0;
+            if (mlv->llrawproc->dual_iso == 1)
+            {
+                mlv->llrawproc->diso_averaging = 1;
+            }
+        }
+
+        const int analysisFrame = selectRepresentativeAnalysisFrame(mlv, isCancelled);
+        result.analysisFrame = analysisFrame;
+
+        if (!isCancelled())
+        {
+            const int rawW = mlv->RAWI.xRes;
+            const int rawH = mlv->RAWI.yRes;
+            int analysisDs = 8;
+            if (rawW > 4000 || rawH > 2500) analysisDs = 12;
+            else if (rawW > 2800 || rawH > 1900) analysisDs = 10;
+            else if (rawW > 1800 || rawH > 1200) analysisDs = 8;
+            else analysisDs = 6;
+
+            const int analysisW = rawW / analysisDs;
+            const int analysisH = rawH / analysisDs;
+            if (analysisW > 0 && analysisH > 0)
+            {
+                std::vector<unsigned char> rawThumb(
+                    static_cast<size_t>(analysisW) * static_cast<size_t>(analysisH) * 3u, 0);
+                get_area_average_downscale_raw_thumnail(mlv, analysisFrame, analysisDs, rawThumb.data());
+                lookassist::LookAssistStats stats =
+                    lookassist::analyzeLookAssistThumbnail(rawThumb.data(), analysisW, analysisH);
+
+                if (stats.median > 0.0 && !isCancelled())
+                {
+                    lookassist::lookAssistSetSceneEv100(
+                        &stats,
+                        mlv->EXPO.isoValue,
+                        static_cast<double>(mlv->EXPO.shutterValue),
+                        mlv->LENS.aperture,
+                        ReceiptApplier::lookAssistRecoveryIso(mlv));
+                    int asShotTemp = 6000;
+                    int asShotTint = 0;
+                    const bool hasAsShot =
+                        ReceiptApplier::asShotWhiteBalanceControls(mlv, &asShotTemp, &asShotTint);
+                    lookassist::lookAssistSetAsShotWhiteBalance(&stats, hasAsShot, asShotTemp, asShotTint);
+
+                    const int colorDs = lookassist::lookAssistIsFlatFloorRawThumbnail(stats)
+                        ? qMax(3, analysisDs / 3)
+                        : analysisDs;
+                    const int colorW = rawW / colorDs;
+                    const int colorH = rawH / colorDs;
+                    QByteArray processedThumbnail;
+                    auto renderProcessed = [&](double exposureStops, lookassist::LookAssistStats *out) -> bool
+                    {
+                        if (colorW <= 0 || colorH <= 0 || isCancelled()) return false;
+                        processedThumbnail.resize(colorW * colorH * 3);
+                        unsigned char *processedOut = reinterpret_cast<unsigned char *>(processedThumbnail.data());
+                        if (!ReceiptApplier::processedThumbnailAtExposure(mlv, analysisFrame, colorDs, 1, exposureStops, processedOut))
+                            return false;
+                        *out = lookassist::analyzeLookAssistThumbnail(
+                            reinterpret_cast<const unsigned char *>(processedThumbnail.constData()),
+                            colorW, colorH);
+                        return true;
+                    };
+
+                    const lookassist::LookAssistScene scene =
+                        lookassist::resolveLookAssistScene(&stats, lookassist::LookAssistRenderFn(renderProcessed));
+                    const lookassist::LookAssistFlavor flavor =
+                        lookassist::lookAssistSelectFlavor(QString(), result.gradedReceipt.lookAssistFlavor(), QString()).flavor;
+
+                    lookassist::LookAssistStats processedColorStats;
+                    bool useProcessedColorStats = false;
+                    double colorLiftStops = 0.0;
+                    if (!isCancelled()
+                        && lookassist::lookAssistShouldAnalyzeProcessedColor(scene, stats)
+                        && colorW > 0 && colorH > 0)
+                    {
+                        processedThumbnail.resize(colorW * colorH * 3);
+                        unsigned char *processedOut = reinterpret_cast<unsigned char *>(processedThumbnail.data());
+                        bool renderedAtPreset = false;
+                        if (scene != lookassist::LookAssistScene::Night)
+                        {
+                            const double presetStops =
+                                lookassist::presetForLookAssistScene(scene, stats, nullptr, nullptr, flavor).exposure / 100.0;
+                            renderedAtPreset = ReceiptApplier::processedThumbnailAtExposure(
+                                mlv, analysisFrame, colorDs, 1, presetStops, processedOut);
+                        }
+                        bool processedRendered = renderedAtPreset;
+                        if (!renderedAtPreset)
+                        {
+                            processedRendered = get_area_average_downscale_thumnail(
+                                mlv, analysisFrame, colorDs, 1, processedOut) != 0;
+                        }
+                        processedColorStats = lookassist::analyzeLookAssistThumbnail(
+                            reinterpret_cast<const unsigned char *>(processedThumbnail.constData()),
+                            colorW, colorH);
+                        const int minColorSamples = qMax(32, (colorW * colorH) / 100);
+                        if (!renderedAtPreset && processedRendered && !isCancelled())
+                        {
+                            const double liftStops =
+                                lookassist::lookAssistFlatFloorColorAnalysisLiftStops(stats, processedColorStats, minColorSamples);
+                            if (liftStops > 0.0)
+                            {
+                                QByteArray liftedThumb;
+                                liftedThumb.resize(colorW * colorH * 3);
+                                const double liftedStops = mlv->processing->exposure_stops + liftStops;
+                                if (ReceiptApplier::processedThumbnailAtExposure(
+                                        mlv, analysisFrame, colorDs, 1, liftedStops,
+                                        reinterpret_cast<unsigned char *>(liftedThumb.data())))
+                                {
+                                    const lookassist::LookAssistStats liftedStats = lookassist::analyzeLookAssistThumbnail(
+                                        reinterpret_cast<const unsigned char *>(liftedThumb.constData()),
+                                        colorW, colorH);
+                                    if (lookassist::lookAssistShouldAdoptLiftedColorAnalysis(processedColorStats, liftedStats, minColorSamples))
+                                    {
+                                        processedThumbnail.swap(liftedThumb);
+                                        processedColorStats = liftedStats;
+                                        colorLiftStops = liftStops;
+                                    }
+                                }
+                            }
+                        }
+                        useProcessedColorStats = processedRendered
+                            && processedColorStats.median > 0.0
+                            && processedColorStats.balanceSamples >= minColorSamples;
+                        lookassist::lookAssistSetProcessedChromaStats(&stats, processedRendered, processedColorStats, minColorSamples);
+                    }
+
+                    lookassist::LookAssistStats displayStats;
+                    const bool displayStatsValid = !isCancelled()
+                        && ReceiptApplier::lookAssistDisplayMeter(mlv, analysisFrame, analysisDs, 1, &displayStats);
+
+                    lookassist::LookAssistPreset preset = lookassist::presetForLookAssistScene(
+                        scene,
+                        stats,
+                        useProcessedColorStats ? &processedColorStats : nullptr,
+                        displayStatsValid ? &displayStats : nullptr,
+                        flavor);
+
+                    const int baseTemp = (result.gradedReceipt.temperature() == -1)
+                        ? 6000
+                        : qBound(2000, result.gradedReceipt.temperature(), 10000);
+                    const int baseTint = qBound(-100, result.gradedReceipt.tint(), 100);
+                    processingSetWhiteBalance(proc, baseTemp, baseTint / 10.0);
+
+                    int finalTemp = baseTemp + preset.temperatureDelta;
+                    int finalTint = baseTint + preset.tintDelta;
+                    if (!isCancelled() && colorW > 0 && colorH > 0)
+                    {
+                        const unsigned char *autoWbThumb = useProcessedColorStats
+                            ? reinterpret_cast<const unsigned char *>(processedThumbnail.constData())
+                            : rawThumb.data();
+                        const int autoWbW = useProcessedColorStats ? colorW : analysisW;
+                        const int autoWbH = useProcessedColorStats ? colorH : analysisH;
+                        const int autoWbDs = useProcessedColorStats ? colorDs : analysisDs;
+                        const double autoWbCeiling = useProcessedColorStats
+                            ? 255.0
+                            : ReceiptApplier::lookAssistRawThumbnailWhiteCeiling(mlv);
+                        const lookassist::LookAssistAutoWhiteBalancePatch autoWbPatch =
+                            lookassist::findLookAssistAutoWhiteBalancePatch(
+                                autoWbThumb, autoWbW, autoWbH, autoWbDs, rawW, rawH, autoWbCeiling);
+
+                        lookassist::LookAssistWhiteBalanceRequest wbRequest;
+                        wbRequest.stats = &stats;
+                        wbRequest.colorStats = useProcessedColorStats ? &processedColorStats : nullptr;
+                        if (displayStatsValid)
+                        {
+                            wbRequest.analysisExposure =
+                                lookassist::presetForLookAssistScene(scene, stats, nullptr, nullptr, flavor).exposure;
+                        }
+                        wbRequest.scene = scene;
+                        wbRequest.patch = autoWbPatch;
+                        wbRequest.solvedOnProcessedPicture = useProcessedColorStats;
+                        wbRequest.colorAnalysisExposureLiftStops = colorLiftStops;
+                        wbRequest.baseTemperature = baseTemp;
+                        wbRequest.baseTint = baseTint;
+                        wbRequest.rawWidth = rawW;
+                        wbRequest.rawHeight = rawH;
+                        wbRequest.renderBalance = ReceiptApplier::lookAssistBalanceRenderer(
+                            mlv, analysisFrame, colorDs, colorW, colorH, 1, false);
+                        wbRequest.renderTungstenBalance = ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(
+                            mlv, analysisFrame, colorDs, colorW, colorH, 1);
+                        wbRequest.rotated180 = (proc->transformation == TR_ROT180);
+
+                        const lookassist::LookAssistWhiteBalanceResolution wb =
+                            lookassist::resolveLookAssistWhiteBalance(
+                                wbRequest,
+                                [&](int rawX, int rawY, int *solvedTemp, int *solvedTint)
+                                {
+                                    const int solved = findMlvWhiteBalanceAtAnalysisLevels(
+                                        mlv, static_cast<uint64_t>(analysisFrame), rawX, rawY, solvedTemp, solvedTint, 0);
+                                    if (!solved && solvedTemp)
+                                    {
+                                        *solvedTemp = lookassist::kLookAssistWhiteBalanceRejectedTemp;
+                                    }
+                                },
+                                &preset);
+                        finalTemp = wb.temperature;
+                        finalTint = wb.tint;
+                    }
+                    else
+                    {
+                        const lookassist::LookAssistWhiteBalanceBounds bounds =
+                            lookassist::lookAssistWhiteBalanceBounds(stats, scene);
+                        lookassist::lookAssistClampWhiteBalance(bounds, &finalTemp, &finalTint);
+                    }
+
+                    result.gradedReceipt.setExposure(preset.exposure);
+                    result.gradedReceipt.setContrast(preset.contrast);
+                    result.gradedReceipt.setPivot(preset.pivot);
+                    result.gradedReceipt.setTemperature(finalTemp);
+                    result.gradedReceipt.setTint(finalTint);
+                    result.gradedReceipt.setVibrance(preset.vibrance);
+                    result.gradedReceipt.setShadows(preset.shadows);
+                    result.gradedReceipt.setHighlights(preset.highlights);
+                    if (lookassist::lookAssistGradeDecision(flavor, result.gradedReceipt.gradationCurve())
+                        == lookassist::lookAssistGradeIdForFlavor(flavor))
+                    {
+                        result.gradedReceipt.setGradationCurve(
+                            lookassist::lookAssistGradationCurveForFlavor(flavor, scene));
+                    }
+
+                    ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc);
+                    processingSetWhiteBalance(proc, finalTemp, finalTint / 10.0);
+
+                    int ds = 1;
+                    if (rawW > 2000 && rawH > 1500) ds = 9;
+                    else if (rawW < 2000 && rawH < 1500) ds = 5;
+                    else ds = 7;
+                    if (mlv->llrawproc && mlv->llrawproc->dual_iso > 0)
+                    {
+                        ds = (ds > 5) ? 8 : 4;
+                    }
+                    const int width = rawW / ds;
+                    const int height = rawH / ds;
+                    if (width > 0 && height > 0 && !isCancelled())
+                    {
+                        std::vector<unsigned char> rgb(
+                            static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
+                        proc->vignette_strength = 0;
+                        proc->gradient_enable = 0;
+                        int renderedOk = 0;
+                        processingObject_t *thumbClone = processingCloneForAnalysis(proc);
+                        if (thumbClone)
+                        {
+                            mlv_processed_thumbnail_settings_t thumbSettings;
+                            std::memset(&thumbSettings, 0, sizeof(thumbSettings));
+                            thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+                            renderedOk = get_area_average_downscale_thumnail_with_processing(
+                                mlv, analysisFrame, ds, cores, thumbClone, &thumbSettings, rgb.data());
+                            processingFreeClone(thumbClone);
+                        }
+                        else
+                        {
+                            renderedOk = get_area_average_downscale_thumnail(
+                                mlv, analysisFrame, ds, cores, rgb.data());
+                        }
+                        if (renderedOk != 0)
+                        {
+                            QImage img(rgb.data(), width, height, width * 3, QImage::Format_RGB888);
+                            result.thumbnailImage = img.copy();
+                            result.success = !result.thumbnailImage.isNull();
+                        }
+                    }
+                }
+            }
+        }
+
+        freeMlvObject(mlv);
+        processingFreeClone(proc);
+        return result;
+    }
+
+    std::shared_ptr<std::atomic<uint64_t>> m_generation;
+    std::shared_ptr<std::atomic<bool>> m_stopped;
+    std::shared_ptr<std::atomic<bool>> m_pausedAtomic;
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<Job> m_queue;
+    bool m_paused = false;
+    QObject *m_rawReceiver = nullptr;
+    QPointer<QObject> m_receiverGuard;
+    std::shared_ptr<std::atomic<bool>> m_receiverAlive;
+    CompletionCallback m_onComplete;
+    std::vector<std::thread> m_workers;
+};
+
+#endif // SESSIONTHUMBNAILLOOKASSISTWORKER_H

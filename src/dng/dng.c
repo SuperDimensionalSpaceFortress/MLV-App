@@ -2147,7 +2147,16 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         char datetime[255];
 
         /* Baseline exposure stuff */
-        int32_t basline_exposure[2] = {mlv_data->RAWI.raw_info.exposure_bias[0],mlv_data->RAWI.raw_info.exposure_bias[1]};
+        mlv_dng_frame_grade_t dng_frame_grade;
+        memset(&dng_frame_grade, 0, sizeof(dng_frame_grade));
+        const int has_dng_frame_grade =
+            isDngFolderLoaded(mlv_data)
+            && getMlvDngFrameGradeEx(mlv_data, frame_index, 0, &dng_frame_grade);
+
+        int32_t basline_exposure[2] = {
+            has_dng_frame_grade ? dng_frame_grade.exposure_bias[0] : mlv_data->RAWI.raw_info.exposure_bias[0],
+            has_dng_frame_grade ? dng_frame_grade.exposure_bias[1] : mlv_data->RAWI.raw_info.exposure_bias[1]
+        };
         if(basline_exposure[1] == 0)
         {
             basline_exposure[0] = 0;
@@ -2156,8 +2165,21 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         if(dng_data->overrides.enabled
         && dng_data->overrides.baseline_exposure_enabled)
         {
-            dng_add_srational(basline_exposure,
-                              dng_data->overrides.baseline_exposure);
+            if(dng_data->overrides.baseline_exposure_replace)
+            {
+                basline_exposure[0] = dng_data->overrides.baseline_exposure[0];
+                basline_exposure[1] = dng_data->overrides.baseline_exposure[1];
+                if(basline_exposure[1] == 0)
+                {
+                    basline_exposure[0] = 0;
+                    basline_exposure[1] = 1;
+                }
+            }
+            else
+            {
+                dng_add_srational(basline_exposure,
+                                  dng_data->overrides.baseline_exposure);
+            }
         }
 
         int32_t dng_active_area[4] = {
@@ -2208,7 +2230,22 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
         
         /* White balance stuff */
         int32_t wbal[6];
-        get_white_balance(mlv_data->WBAL, wbal, mlv_data->IDNT.cameraModel);
+        if(has_dng_frame_grade && dng_frame_grade.has_as_shot_neutral)
+        {
+            memcpy(wbal, dng_frame_grade.as_shot_neutral, sizeof(wbal));
+        }
+        else
+        {
+            mlv_wbal_hdr_t effective_wbal = mlv_data->WBAL;
+            if(has_dng_frame_grade)
+            {
+                effective_wbal.wb_mode = WB_CUSTOM;
+                effective_wbal.wbgain_r = dng_frame_grade.wb_gains[0];
+                effective_wbal.wbgain_g = dng_frame_grade.wb_gains[1];
+                effective_wbal.wbgain_b = dng_frame_grade.wb_gains[2];
+            }
+            get_white_balance(effective_wbal, wbal, mlv_data->IDNT.cameraModel);
+        }
         if(dng_data->overrides.enabled
         && dng_data->overrides.as_shot_neutral_enabled)
         {
@@ -2626,6 +2663,10 @@ static int dng_frame_request_is_valid(const mlvObject_t * mlv_data,
     if(isMcrawLoaded(mlv_data)) {
         return chunk_num == 0 && mlv_data->file[0];
     }
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 adversary A6: a placeholder entry (frame_size 0: the frame's block was
+     * lost and the resilient walk kept its slot) has no data. Refusing it sends the frame through the existing
+     * per-frame failure path (saveDngFrame != 0 -> BatchPrompts::shouldSkipFrame), never a copy of another frame. */
+    if(mlv_data->video_index[frame_index].frame_size == 0) return 0;
     return mlv_data->filenum > 0 && (int)chunk_num < mlv_data->filenum
         && mlv_data->file[chunk_num];
 }

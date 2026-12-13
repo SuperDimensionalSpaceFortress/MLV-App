@@ -17,6 +17,7 @@ else{
 }
 
 greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
+win32:greaterThan(QT_MAJOR_VERSION, 5): QT += gui-private
 
 win32: TARGET = "MLVApp"
 linux-g++*: TARGET = "mlvapp"
@@ -201,11 +202,17 @@ SOURCES += \
     PlaybackPrepCpuRoute.cpp \
     PlaybackDueWake.cpp \
     GpuDebayer.cpp \
+    GpuGlComputeContext.cpp \
+    GpuGlComputeAmaze.cpp \
+    GpuGlComputeRecon.cpp \
     GpuDisplayViewport.cpp \
     GpuDisplayWindow.cpp \
     LookLabelOverlay.cpp \
     GpuFieldTelemetry.cpp \
     GpuDeviceLossBreaker.cpp \
+    GpuCardIdentity.cpp \
+    PlaybackBackend.cpp \
+    ToggleSettingsDialog.cpp \
         main.cpp \
         MainWindow.cpp \
     ../../src/debayer/amaze_demosaic.c \
@@ -322,11 +329,19 @@ SOURCES += \
     ../../src/batch/MlvTrim.cpp \
     ../../src/batch/BatchLogger.cpp \
     ../../src/batch/BatchProgressJson.cpp \
+    BatchJobStore.cpp \
+    GpuExportProof.cpp \
+    BatchWorkerPool.cpp \
+    BatchManager.cpp \
+    BatchPanel.cpp \
     ../../src/batch/BatchJob.cpp \
     ../../src/batch/ReceiptLoader.cpp \
     ../../src/batch/ReceiptApplier.cpp \
+    ../../src/batch/RawLevelsValidator.cpp \
     ../../src/batch/ReceiptGradeApplier.cpp \
     ../../src/batch/LookAssistAnalysis.cpp \
+    ../../src/batch/DebayerAdvisor.cpp \
+    ../../src/batch/DebayerAdvisorClip.cpp \
     FullscreenControlBar.cpp
 
 jpeg2k_enabled {
@@ -381,12 +396,17 @@ macx: SOURCES += ../cocoa/avf_lib/avf_lib.m
 HEADERS += MainWindow.h \
            ClipLifecycleBarrier.h \
            LookAssistAnalysisPump.h \
+           DynamicLookAssistSampler.h \
+           SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \
            PlaybackConformPolicy.h \
            PlaybackSourceAdvanceTracker.h \
            AutomationSettings.h \
            HubHostPlaybackGuard.h \
+           ReceiptParityPaths.h \
            PlaybackFrameRange.h \
+           BadFramePlaybackPolicy.h \
+           BadFrameTickStrip.h \
            OutputDirIdentity.h \
            PlaybackFpsMeterPolicy.h \
            Debayered16ReconReusePolicy.h \
@@ -396,6 +416,7 @@ HEADERS += MainWindow.h \
            PlaybackDueWakeSamples.h \
            PlaybackStartupSplit.h \
            PlaybackAudioStartPolicy.h \
+           PlaybackAvSyncPolicy.h \
            PlaybackFirstPresentIdentity.h \
            PlaybackRoutePrewarmPolicy.h \
            PlaybackRouteStagedSlotPolicy.h \
@@ -406,6 +427,7 @@ HEADERS += MainWindow.h \
            PlaybackGpuClockKickPolicy.h \
            PlaybackAudioGate.h \
            PlaybackEnvFlags.h \
+           WindowsFullscreenBorderPolicy.h \
            LogLineField.h \
            PlaybackWorkerJoin.h \
            PlaybackPrepInFlightGate.h \
@@ -414,12 +436,16 @@ HEADERS += MainWindow.h \
            PlaybackPresentTrace.h \
            PlaybackSlotRelease.h \
            PlaybackSwapInterval.h \
+           ExportReceiptClone.h \
            LookLabelPolicy.h \
+           RawLevelsAutoButton.h \
            ViewerIdlePolicy.h \
            ViewerCursorSurfaces.h \
            ViewerMouseRetrievalHook.h \
            LookLabelOverlay.h \
+           LookAssistFlavorUiLabels.h \
            PlaybackScopesDuringPlayback.h \
+           PlaybackAutoHideEditPanelPolicy.h \
            PlayerShortcutBinding.h \
            PlayerTransportToolbar.h \
            DisplayDeviceMapping.h \
@@ -433,6 +459,9 @@ HEADERS += MainWindow.h \
            ../../src/debug/StageTimingCsvSink.h \
            DualIsoPatternMapping.h \
            GpuDebayer.h \
+           GpuGlComputeContext.h \
+           GpuGlComputeAmaze.h \
+           GpuGlComputeRecon.h \
            GpuPreviewProcessing.h \
            GpuPresentTailWindow.h \
            PlaybackPrepCpuRoute.h \
@@ -447,6 +476,12 @@ HEADERS += MainWindow.h \
     GpuFieldTelemetryCore.h \
     GpuDeviceLossBreaker.h \
     GpuDeviceLossBreakerCore.h \
+    GpuCardIdentity.h \
+    DetachedThread.h \
+    PlaybackBackend.h \
+    PlaybackBackendPolicy.h \
+    AppToggleSettings.h \
+    ToggleSettingsDialog.h \
     ../../tools/gpu/igpu_cuda_error.h \
     ../../src/debayer/debayer.h \
     ../../src/debayer/helpersse2.h \
@@ -594,10 +629,19 @@ HEADERS += MainWindow.h \
     ../../src/batch/BatchResume.h \
     ../../src/batch/ReceiptLoader.h \
     ../../src/batch/ReceiptApplier.h \
+    ../../src/batch/RawLevelsValidator.h \
+    ../../src/batch/RawLevelsReceiptXml.h \
     ../../src/batch/ReceiptGradeApplier.h \
     ../../src/batch/ReceiptGradeMapping.h \
+    BatchJobStore.h \
+    GpuExportProof.h \
+    BatchWorkerPool.h \
+    BatchManager.h \
+    BatchPanel.h \
     ../../src/batch/ReceiptXmlWalk.h \
     ../../src/batch/LookAssistAnalysis.h \
+    ../../src/batch/DebayerAdvisor.h \
+    ../../src/batch/DebayerAdvisorClip.h \
     FullscreenControlBarPolicy.h \
     FullscreenControlBar.h
 
@@ -643,7 +687,8 @@ FORMS += \
 
 RESOURCES += \
     ressources.qrc \
-    darkstyle.qrc
+    darkstyle.qrc \
+    ../../src/batch/DebayerAdvisor.qrc
 
 DISTFILES += \
     Info.plist \
