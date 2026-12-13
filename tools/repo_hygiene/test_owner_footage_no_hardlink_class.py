@@ -92,8 +92,9 @@ HARD_LINK_ALLOWED = {
         "test_the_pr_ask_watcher_only_reads_link_type pins that.",
 }
 
-# watch-pr-asks.ps1 may only COMPARE an item's LinkType to 'HardLink'; any other hit in that file is a creation.
-LINK_TYPE_READ_RE = re.compile(r"\)\.LinkType\s+-eq\s+'HardLink'\)")
+# watch-pr-asks.ps1 may only COMPARE its own state file's LinkType to 'HardLink'; any other hit in that file is a
+# creation, and a read of any other path is not what the allowance covers (adversary r8 A9).
+LINK_TYPE_READ_RE = re.compile(r"\(Get-Item\s+-LiteralPath\s+\$stateFull\s+-Force\)\.LinkType\s+-eq\s+'HardLink'\)")
 
 
 def _strip_hash_comments(text: str) -> list[str]:
@@ -300,7 +301,7 @@ class NoHardLinkCreationTests(unittest.TestCase):
         self.assertIsNone(HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", line)), line)
 
     def test_the_watcher_link_type_pin_refuses_a_creation(self) -> None:
-        read = "try { return [bool]((Get-Item -LiteralPath $p -Force).LinkType -eq 'HardLink') } catch { return $true }"
+        read = "try { return [bool]((Get-Item -LiteralPath $stateFull -Force).LinkType -eq 'HardLink') } catch { return $true }"
         self.assertRegex(read, LINK_TYPE_READ_RE)
         self.assertIsNone(HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", read)))
         for creation in (
@@ -319,6 +320,14 @@ class NoHardLinkCreationTests(unittest.TestCase):
                     not LINK_TYPE_READ_RE.search(creation)
                     or HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", creation)),
                     f"the watcher pin would let a creation ride: {creation}")
+        # adversary r8 A9: the allowance is for the read of the watcher's OWN state file, not of any other path
+        for other_target in (
+            read.replace("$stateFull", "$diagnosticFile"),
+            read.replace("$stateFull", "$stateFullOther"),
+            "try { return [bool]((Get-Item -LiteralPath \"$stateFull.bak\" -Force).LinkType -eq 'HardLink') } catch { return $true }",
+        ):
+            with self.subTest(other_target=other_target):
+                self.assertNotRegex(other_target, LINK_TYPE_READ_RE)
 
     def test_the_cuda_validator_pin_refuses_calls_and_extra_strings(self) -> None:
         base = 'SYSTEM_IMPORT_BASELINE = {"kernel32.dll": "CreateHardLinkW"}\n'
