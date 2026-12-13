@@ -62,6 +62,9 @@ constexpr int kClipLoadStallDeadlineMs = 20000;
 constexpr int kMaxAbandonedRunning = 4;
 // The status text appears only for a load that takes longer than this.
 constexpr int kClipLoadStatusDelayMs = 250;
+// r11 (adversary b4b0f82c A2): how long a waiter that saw Published only at or past the deadline waits for the worker's
+// stamp (taken right after its exchange, no I/O in between) before it treats the publication as late.
+constexpr int kStampGraceMs = 50;
 
 inline int clipLoadDeadlineMs()
 {
@@ -805,6 +808,12 @@ public:
     void setClock( MonoClock clock ) { m_clock = clock ? std::move( clock ) : MonoClock( &steadyNowMs ); }
     void setSidecarKey( SidecarKeyFn fn ) { m_sidecarKey = fn ? std::move( fn ) : SidecarKeyFn( &canonicalSidecarKey ); }
     void setIndexKey( SidecarKeyFn fn ) { m_indexKey = fn ? std::move( fn ) : SidecarKeyFn( &canonicalIndexKey ); }
+    // r11 (adversary b4b0f82c A2): the steady clock of the bounded wait for a late worker's stamp (a test seam)
+    void setStampWaitClock( steady_poll::NowFn now, steady_poll::SleepFn sleep )
+    {
+        m_stampNow = now ? now : steady_poll::steadyNow;
+        m_stampSleep = sleep ? sleep : steady_poll::relativeSleep;
+    }
     int abandonedRunning() const { return m_abandoned->count.load( std::memory_order_acquire ); }
     // r8 (adversary d6f72f9e A9): GUI thread. An object this loader handed out (or one it will not hand out) that nobody
     // adopts is freed on another thread: freeing a full open waits for its cache workers, which can be stalled in a share
@@ -944,19 +953,34 @@ public:
         // r6 (adversary 22a419ce A3): the worker's last clock read before its exchange can be early while the exchange
         // itself is late. The worker stamps the clock right AFTER the exchange; a stamp at or past the deadline proves
         // nothing about the exchange, so the publication is not adopted.
-        // r8 (adversary d6f72f9e A4/A9): the stamp alone is the judge. This thread's own clock read never stands in for it
-        // (that read can be later than a timely exchange): the worker stores the stamp right after its exchange with no I/O
-        // in between, so the wait for it is a scheduling gap only. A late object is retired (freed OFF this thread and
-        // counted until its free ends), never freed here: the free waits for cache workers that can be stalled in a read.
-        while( !shared->stamped.load( std::memory_order_acquire ) ) std::this_thread::yield();
-        const qint64 publishedBy = shared->publishedAt;
-        if( publishedBy >= deadlineAt )
+        // r8 (adversary d6f72f9e A4/A9): a late read of this thread's clock never REFUSES a publication (that read can be
+        // later than a timely exchange). A late object is retired (freed OFF this thread and counted until its free ends),
+        // never freed here: the free waits for cache workers that can be stalled in a read.
+        // r11 (adversary b4b0f82c A2): and the wait for the stamp is bounded. This thread read Published above, so a clock
+        // read taken now that is still before the deadline proves the exchange came before the deadline: adopted without the
+        // stamp. Otherwise the stamp is waited for at most kStampGraceMs (steady time; the gap is a scheduling gap only, no
+        // I/O). A stamp that is late, or that is still missing then (the worker descheduled after its exchange), proves
+        // nothing: the publication is not adopted, exactly like a late stamp, and the waiter never yields without bound.
+        const bool provenByWaiter = clock() < deadlineAt;
+        bool late = false;
+        if( !provenByWaiter )
+        {
+            steady_poll::waitSteadyPolled( [&shared]() { return shared->stamped.load( std::memory_order_acquire ); },
+                                           m_stampNow() + std::chrono::milliseconds( kStampGraceMs ), 1, m_stampNow,
+                                           m_stampSleep );
+            // publishedAt is read only after stamped's acquire load saw it true
+            late = !shared->stamped.load( std::memory_order_acquire ) || shared->publishedAt >= deadlineAt;
+        }
+        if( late )
         {
             if( !shared->busy && shared->object ) retire( shared->object, job.path );
             shared->object = nullptr;
             shared->prefetch.reset();
             result.outcome = Outcome::Stalled;
-            result.stallReason = StallReason::Deadline;
+            // r11 (adversary b4b0f82c A4): a quit that ended the wait (exec returned 0 under QCoreApplication::exit, or -1)
+            // is Quitting on this branch too, as on the abandoned branch above
+            if( !quitting ) quitting = applicationQuitting();
+            result.stallReason = quitting ? StallReason::Quitting : StallReason::Deadline;
             result.elapsedMs = elapsed.elapsed();
             return result;
         }
@@ -964,7 +988,9 @@ public:
         {
             // r3 (A7): the worker found the file's canonical sidecar held by an abandoned open and never entered the loader
             result.outcome = Outcome::Stalled;
-            result.stallReason = StallReason::Busy;
+            // r11 (adversary b4b0f82c A4 sibling): a quit that ended the wait is Quitting here too (no dialog on shutdown)
+            if( !quitting ) quitting = applicationQuitting();
+            result.stallReason = quitting ? StallReason::Quitting : StallReason::Busy;
             result.elapsedMs = elapsed.elapsed();
             return result;
         }
@@ -1275,6 +1301,8 @@ private:
     MonoClock m_clock;
     SidecarKeyFn m_sidecarKey;
     SidecarKeyFn m_indexKey;
+    steady_poll::NowFn m_stampNow = steady_poll::steadyNow;        // r11 (A2)
+    steady_poll::SleepFn m_stampSleep = steady_poll::relativeSleep;  // r11 (A2)
     std::shared_ptr<Abandoned> m_abandoned;
     int m_maxAbandoned = kMaxAbandonedRunning;
     bool m_inFlight = false;
