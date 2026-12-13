@@ -4283,7 +4283,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         git("config", "user.name", "unit")
         git("config", "core.autocrlf", "false")
         git("add", "tools")
-        git("commit", "-q", "-m", "committed leg specs")
+        # (adversary-79b2c54e.json A8: an account whose git config signs every commit has no key for this fixture repo)
+        git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "committed leg specs")
         return repo, specs
 
     def uncommitted_spec(self, name: str) -> Path:
@@ -4349,16 +4350,114 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
     def test_committed_spec_with_the_real_leg_script_the_check_reads_that_leg_checkout(self) -> None:
-        # production wiring, no seam: the real Invoke-VenueLeg.ps1 reads its own checkout (..\..\.. of the script), so an uncommitted spec is refused there.
-        # The plan's build is not staged either: the committed-spec check is a local read and comes before the share probes, so it is the refusal named
-        # (on a runner without the check this plan ends BUILD_NOT_STAGED, still before any claim: the real leg never runs here).
+        # production wiring, no seam: the real Invoke-VenueLeg.ps1 reads its own checkout (..\..\.. of the script), so an uncommitted spec is refused there, before any claim.
+        # (RED on ee110b5b: the plan was accepted. -ReceiptRoot is a temp .claude-state root, so even a runner that regressed and launched the real leg could write no real receipt.)
         loose = self.uncommitted_spec("cs-loose")
-        plan = self.write_plan([self.item(loose, "A", "3" * 40, manifest="c" * 64)])
-        args, e = self.plan_cmd(plan)
+        plan = self.write_plan([self.item(loose, "A", self.commit_a)])
+        args, e = self.plan_cmd(plan, "-ReceiptRoot", str(self.case / ".claude-state" / "dual-venue" / "receipts"))
         args[args.index("-LegScript") + 1] = str(LEG)
         r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stderr)
+        self.assertIn(f"at HEAD {subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()} of '{ROOT}'", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_a1_a_refusal_never_writes_through_a_build_manifest_aliased_to_batch_log(self) -> None:
+        # adversary-79b2c54e.json A1: the r1 check refused inside the item loop, BEFORE the staged build manifest's run-output guard, so with the manifest hard-linked to the plain
+        # run\batch.log the refusal's log line was appended to the manifest. The check now runs after every input guard: the manifest's own refusal comes first and the bytes stay.
+        repo, _specs = self.committed_spec_repo()
+        loose = self.uncommitted_spec("cs-loose")
+        self._fresh_run_dir()
+        manifest = self._staged_manifest(self.commit_a)
+        os.link(manifest, self.run_dir / "batch.log")
+        before = manifest.read_text(encoding="utf-8")
+        r = self.run_plan(self.write_plan([self.item(loose, "A", self.commit_a)]), "-CommittedSpecRepoRoot", str(repo))
+        self._assert_nothing_submitted_input_intact(r, manifest, before, "LEG_PLAN_REFUSED reason=BUILD_MANIFEST_IS_RUN_OUTPUT item=1 ")
+        os.unlink(self.run_dir / "batch.log")
+
+    def test_committed_spec_a2_admission_sources_that_cannot_be_read_are_not_a_pass(self) -> None:
+        # adversary-79b2c54e.json A2: unreadable admission sources (here a dirty venue table; a transient lock reads the same) left no HEAD, and r1 then judged nothing and admitted the
+        # uncommitted spec, which the leg refuses inside the lease. Not knowing is now the typed LEG_SPEC_COMMIT_UNKNOWN, before any claim.
+        repo, _specs = self.committed_spec_repo()
+        (repo / "tools" / "profiling" / "dual-venue" / "venues.json").write_bytes(b'{"dirty": true}\n')
+        loose = self.uncommitted_spec("cs-loose")
+        self.assert_whole_plan_refused_with(self.write_plan([self.item(loose, "A", self.commit_a)]), "LEG_SPEC_COMMIT_UNKNOWN ", "-CommittedSpecRepoRoot", str(repo))
+
+    def test_committed_spec_a2_a_callers_default_parameter_values_cannot_turn_the_check_off(self) -> None:
+        # adversary-79b2c54e.json A2: a $PSDefaultParameterValues entry for Resolve-DvAdmissionSources:OfflineTestMode in the invoking session made r1's read return no HEAD and pass.
+        repo, _specs = self.committed_spec_repo()
+        loose = self.uncommitted_spec("cs-loose")
+        args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]), "-CommittedSpecRepoRoot", str(repo))
+        runner_args = " ".join(a if a.startswith("-") and " " not in a else f"'{psq(a)}'" for a in args[args.index("-File") + 2:])
+        script = ("$PSDefaultParameterValues['Resolve-DvAdmissionSources:OfflineTestMode'] = $true\n"
+                  f"& '{psq(args[args.index('-File') + 1])}' {runner_args}\nexit $LASTEXITCODE\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stdout + r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_a3_a_crlf_checkout_of_the_real_leg_script_is_the_real_leg(self) -> None:
+        # adversary-79b2c54e.json A3: a -LegScript from another checkout that differs from this one only in CRLF line endings was judged a stub and nothing was checked. It is the
+        # real leg (compared with line endings normalised), so its own checkout (three folders above it) is read, and the uncommitted spec is refused before any claim.
+        repo, _specs = self.committed_spec_repo()
+        leg_copy = repo / "tools" / "profiling" / "dual-venue" / "Invoke-VenueLeg.ps1"
+        original = LEG.read_bytes()
+        lf = original.replace(b"\r\n", b"\n")
+        leg_copy.write_bytes(lf if b"\r\n" in original else lf.replace(b"\n", b"\r\n"))   # the OTHER line endings than this checkout's
+        self.assertNotEqual(leg_copy.read_bytes(), original, "the premise: the copy differs from the real leg script in line endings only")
+        loose = self.uncommitted_spec("cs-loose")
+        args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]))
+        args[args.index("-LegScript") + 1] = str(leg_copy)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stderr)
+        self.assertIn(f"of '{repo}'", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_a4_the_seam_is_refused_with_the_real_leg_script(self) -> None:
+        # adversary-79b2c54e.json A4: with the real leg and a um-run that only LOOKS like a stub (a copy plus a comment), r1 let the seam certify a spec in another repository.
+        # The seam is now refused whenever the leg script is the real one. (The build is not staged, so even a runner that regressed stops before any claim.)
+        repo, specs = self.committed_spec_repo()
+        args, e = self.plan_cmd(self.write_plan([self.item(specs["cs-a"], "A", "3" * 40, manifest="c" * 64)]), "-CommittedSpecRepoRoot", str(repo))
+        args[args.index("-LegScript") + 1] = str(LEG)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-CommittedSpecRepoRoot is an offline test seam", r.stderr)
+        self.assertEqual(self.kinds(), [])
+
+    def test_committed_spec_a6_the_check_is_one_child_bounded_by_the_deadline(self) -> None:
+        # adversary-79b2c54e.json A6: r1 ran every git read in the runner's own process with no bound but git's own (up to 600 s each), so a refusal could land past -DeadlineUtc.
+        # The reads now run in ONE Invoke-VenueBoundedProcess child whose bound is what is left before $deadline (less a reserve and the cleanup budget), under a cap; no room starts nothing.
+        text = RUNNER.read_text(encoding="utf-8")
+        body = text[text.index("function Get-UncommittedLegRefusal"):]
+        body = body[:body.index("\nfunction ")]
+        self.assertIn("$room = ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)", body)
+        self.assertIn("if ($boundFloor -lt 1) { return (& $unknown", body)
+        self.assertIn("Invoke-VenueBoundedProcess -FilePath $pwshExe", body)
+        self.assertIn("-TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs", body)
+        self.assertNotIn("Find-DvCommittedLegSpec -RepoRoot $script:", body, "no git read in the runner's own process")
+        # A5: HEAD is read before and after the lookups in that child, and a HEAD that moved is not judged
+        self.assertIn("HEAD moved while the specs were checked", body)
+
+    def test_committed_spec_a7_a_leg_script_that_cannot_be_read_at_startup_is_a_typed_refusal(self) -> None:
+        # adversary-79b2c54e.json A7: r1 hashed -LegScript at startup with Get-FileHash, which throws on a file held with FileShare.None: an unhandled exit 1 outside every typed path.
+        # A leg script that cannot be read is now judged as the real one (fail closed), and its checkout (not a repo here) gives the typed LEG_SPEC_COMMIT_UNKNOWN, exit 2, nothing claimed.
+        held_dir = self.case / "held" / "a" / "b"
+        held_dir.mkdir(parents=True)
+        held = held_dir / "fake-leg-args.ps1"
+        held.write_bytes((self.tmp / "fake-leg-args.ps1").read_bytes())
+        args, e = self.plan_cmd(self.write_plan([self.item(self.specs[0], "A", self.commit_a)]))
+        args[args.index("-LegScript") + 1] = str(held)
+        hold = ExclusiveHold(held)
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        finally:
+            hold.release()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN", r.stderr)
         self.assertEqual(self.kinds(), [])
         self.assertFalse(self.claim_path.exists())
 
