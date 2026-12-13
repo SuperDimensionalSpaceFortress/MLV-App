@@ -2319,12 +2319,15 @@ TEST(Debayered16ReconReuse, HonourScaleAmazeRefusesActiveChromaticAberrationAndL
             ASSERT_TRUE(untouched());
         }
 
-        // End-to-end productionStep with active CA falls back to full-res AMaZE + CA byte-exact.
+        // End-to-end productionStep with active CA falls back to full-res AMaZE + CA byte-exact. CPU-AUTO-RESOLUTION-
+        // CADENCE-1 r3 (adversary r2 A4): the request admission now refuses active manual CA up front (the reduced
+        // AMaZE consumer's own CA test, pinned on the consumer just above), so no reduced recon is built to be declined.
         fixture.video()->ca_red = 1.5f;
         fixture.video()->ca_blue = -1.5f;
         ProductionSlot slot;
         const ProductionResult pr = productionStep(fixture, 1, scale, worker, slot, nullptr);
-        ASSERT_TRUE(pr.outcome == Debayered16ReconRefusal::DebayerDeclined);
+        ASSERT_TRUE(pr.admission == Debayered16HonourScaleRefusal::AmazeReducedGeometry);
+        ASSERT_TRUE(pr.outcome != Debayered16ReconRefusal::DebayerDeclined);
         ASSERT_EQ(1, pr.dims.reducedScale);
         ASSERT_EQ(fixture.width(), pr.dims.width);
         ASSERT_EQ(fixture.height(), pr.dims.height);
