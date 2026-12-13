@@ -2035,6 +2035,32 @@ TEST(ClipLoadWorker, R8_A2_AJunctionAndAFileLinkThatWriteOneIndexAreNeverOpenedT
     ASSERT_TRUE( third.outcome == clipload::Outcome::Adopted );
 }
 
+// r8 (adversary d6f72f9e A6): a key cancelled before it starts runs no pathname query: it is the unreadable marker alone
+// (no file name, size or time in it), and the predicate is asked once.
+TEST(ClipLoadWorker, R8_A6_AKeyCancelledBeforeItStartsQueriesNoPath)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString file = dir.filePath( QStringLiteral( "seam-a6-base.bin" ) );
+    {
+        QFile f( file );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 4321, 'p' ) );
+    }
+    QByteArray pathBytes = file.toLocal8Bit();
+    Clip clip( 2174, 16200 );
+    clip.video.path = pathBytes.data();
+    clip.video.filenum = 1;
+    std::atomic<int> asks{ 0 };
+    const QString cut = rawlevels::clipKey( &clip.video, [&asks]() { ++asks; return true; } );
+    const QString whole = rawlevels::clipKey( &clip.video );
+    clip.video.path = nullptr;
+    std::printf( "    cancelled key=%s asks=%d\n", qPrintable( cut ), asks.load() );
+    ASSERT_TRUE( whole.contains( QStringLiteral( "4321" ) ) );   // control: the uncancelled key queried the file
+    ASSERT_TRUE( cut == QStringLiteral( "|h!" ) );
+    ASSERT_EQ( 1, asks.load() );
+}
+
 // r8 (adversary d6f72f9e A10): the application quits just before the deadline. QCoreApplication::exit makes the running
 // exec return the exit code (0), not -1, and the clock has reached the deadline by the next turn: the wait still reports
 // Quitting (no stall dialog on the shutdown path), never Deadline. Fake clock: the quit callback moves it to the deadline.

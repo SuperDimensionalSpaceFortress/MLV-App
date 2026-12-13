@@ -783,7 +783,9 @@ QString payloadDigest( mlvObject_t *mlvObject, const std::function<bool()> &canc
          || entry.frame_offset > static_cast<uint64_t>( std::numeric_limits<qint64>::max() ) )
             return unreadable;
         QFile in( file );
-        if( !in.open( QIODevice::ReadOnly ) || !in.seek( static_cast<qint64>( entry.frame_offset ) ) ) return unreadable;
+        if( !in.open( QIODevice::ReadOnly ) ) return unreadable;
+        if( cancelled && cancelled() ) return unreadable;   /* r8 (adversary d6f72f9e A6): an open that returned late seeks nothing */
+        if( !in.seek( static_cast<qint64>( entry.frame_offset ) ) ) return unreadable;
         qint64 left = static_cast<qint64>( extent );
         while( left > 0 )
         {
@@ -826,6 +828,9 @@ QString clipKey( mlvObject_t *mlvObject, const std::function<bool()> &cancelled 
 {
     if( !mlvObject ) return QString();
     ++g_clipKeyCount;
+    /* r8 (adversary d6f72f9e A6): cancelled before the first pathname query (the base file's size and time below): no query
+     * starts, and the key is the unreadable marker alone, which equals no clip's key */
+    if( cancelled && cancelled() ) return QStringLiteral( "|h!" );
     /* r1 pass 2 A1 (a054d98f): the identity is the recording's MLVI file GUID (not the file name, which another clip or
      * a replaced file can share), plus frames and size; formatted in ONE pass, so no field can inject a %n. */
     /* r2 pass 3 A3 (f89f0590): plus the file's size and modification time, so an edited replacement that keeps the GUID,
