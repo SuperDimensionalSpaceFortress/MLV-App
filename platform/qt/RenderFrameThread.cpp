@@ -11,7 +11,9 @@
 #include "DecodeWorker.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "GpuDebayer.h"
+#include "GpuDisplayWindow.h"
 #include "Phase3Breadcrumbs.h"
+#include "PlaybackBackend.h"
 #include "PlaybackFrameRange.h"
 #include "GpuPreviewHostRoute.h"
 #include "PlaybackQualityPolicy.h"
@@ -5629,8 +5631,29 @@ bad_frame_redraw:
                             getMlvBlackLevel( m_pMlvObject ) );
                 if ( useGpuAmazeTexturePresent )
                 {
-                    const GpuAmazeDebayerBackendAvailability availability =
-                        gpuAmazeDebayerProbeBackend();
+                    const bool openGlComputeSelected =
+                        qEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON_BACKEND")
+                            .trimmed()
+                            .compare(QLatin1String("opengl"), Qt::CaseInsensitive) == 0
+                        || playback_backend::sessionDecision().effective == playback_backend::Backend::OpenGl;
+                    const bool openGlComputeAvailable =
+                        openGlComputeSelected && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
+                    GpuAmazeDebayerBackendAvailability availability;
+                    if ( openGlComputeAvailable )
+                    {
+                        availability.available = true;
+                        availability.rendererDescription = QStringLiteral("OpenGL 4.3+ Compute");
+                    }
+                    else
+                    {
+                        availability = gpuAmazeDebayerProbeBackend();
+                        if ( !availability.available && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread() )
+                        {
+                            availability.available = true;
+                            availability.rendererDescription = QStringLiteral("OpenGL 4.3+ Compute");
+                            availability.reason.clear();
+                        }
+                    }
                     slot.stageTimingTelemetry.insert(
                         QStringLiteral("gpu_amaze_texture_present_preflight_available"),
                         availability.available );

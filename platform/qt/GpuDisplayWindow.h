@@ -88,6 +88,7 @@ public:
     static bool supportsPreviewProcessingShaderIfActive(void);
     static bool previewProcessingShaderRefusedIfActive(void);
     static bool supportsGl43ComputeIfActive(void);
+    static bool gl43ComputeAvailableIfActiveAnyThread(void);
     static void setRequireHardwareGlIfActive(bool required);
     /* Temporarily yield to the replaced QGraphicsView (GraphicsZoomView) while Zoom 100% /
      * interactive pan-zoom is active, and resume the GL window when returning to Zoom Fit.
@@ -538,13 +539,13 @@ private:
     bool m_textureDirty;
     int m_glVersionMajor = 0;
     int m_glVersionMinor = 0;
-    bool m_glInitialized = false;
+    std::atomic<bool> m_glInitialized{false};
     bool m_isSoftwareRenderer = false;
     bool m_isCoreProfile = false;
     bool m_previewProcessingShaderRefused = false;
     bool m_loggedPreviewProcessingRefusal = false;
-    bool m_supportsGl43Compute = false;
-    bool m_gl43ComputeShaderFailed = false;
+    std::atomic<bool> m_supportsGl43Compute{false};
+    std::atomic<bool> m_gl43ComputeShaderFailed{false};
     GpuGlComputeContext m_glComputeContext;
     GpuGlComputeAmaze m_glComputeAmaze;
     GpuGlComputeRecon m_glComputeRecon;

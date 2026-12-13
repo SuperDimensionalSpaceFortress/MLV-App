@@ -29,6 +29,7 @@ public:
     static constexpr int kTileStep = kTileSize - 2 * kTileHalo;
     static constexpr int kTileSamples = kTileSize * kTileSize;
     static constexpr int kHalfTileSamples = kTileSize * kTileHalf;
+    static constexpr int kMaxBatchTiles = 24;
 
     struct ShaderSpec
     {
@@ -235,7 +236,7 @@ private:
         kKernelCount
     };
 
-    bool ensureWorkspaceBuffers(GpuGlComputeContext &ctx);
+    bool ensureWorkspaceBuffers(GpuGlComputeContext &ctx, int tileCount);
     bool executeTilePipeline(GpuGlComputeContext &ctx,
                              int loadKernel,
                              int width,
@@ -263,6 +264,8 @@ private:
     GpuGlComputeContext::Ssbo m_wsFloat1;
     GpuGlComputeContext::Ssbo m_wsUint;
     GpuGlComputeContext::Ssbo m_inputSsbo;
+    GpuGlComputeContext::Ssbo m_tileGridSsbo;
+    int m_allocatedTileCapacity = 0;
 };
 
 #endif // GPUGLCOMPUTEAMAZE_H

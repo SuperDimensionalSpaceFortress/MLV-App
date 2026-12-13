@@ -12,6 +12,7 @@
 #include "LookLabelOverlay.h"
 #include "LookLabelPolicy.h"
 #include "FullscreenControlBar.h"
+#include "PlaybackBackend.h"
 #include "PlaybackBackendPolicy.h"
 #include "PlaybackEnvFlags.h"
 #include "PlaybackRouteStagedSlotPolicy.h"
@@ -833,8 +834,18 @@ bool GpuDisplayWindow::supportsGl43ComputeIfActive()
 {
     QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
-    if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized ) return false;
-    return win->m_supportsGl43Compute && !win->m_gl43ComputeShaderFailed;
+    if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized.load(std::memory_order_acquire) ) return false;
+    return win->m_supportsGl43Compute.load(std::memory_order_acquire)
+        && !win->m_gl43ComputeShaderFailed.load(std::memory_order_acquire);
+}
+
+bool GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread()
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || !win->m_glInitialized.load(std::memory_order_acquire) ) return false;
+    return win->m_supportsGl43Compute.load(std::memory_order_acquire)
+        && !win->m_gl43ComputeShaderFailed.load(std::memory_order_acquire);
 }
 
 bool GpuDisplayWindow::clearIfActive()
@@ -1822,7 +1833,8 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
 
     const bool glComputeBackendRequested =
         qEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON_BACKEND").trimmed()
-            .compare(QLatin1String("opengl"), Qt::CaseInsensitive) == 0;
+            .compare(QLatin1String("opengl"), Qt::CaseInsensitive) == 0
+        || playback_backend::sessionDecision().effective == playback_backend::Backend::OpenGl;
     const bool useGl43Compute =
         m_supportsGl43Compute
         && !m_gl43ComputeShaderFailed
@@ -2206,7 +2218,8 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
 
     const bool glComputeBackendRequested =
         qEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON_BACKEND").trimmed()
-            .compare(QLatin1String("opengl"), Qt::CaseInsensitive) == 0;
+            .compare(QLatin1String("opengl"), Qt::CaseInsensitive) == 0
+        || playback_backend::sessionDecision().effective == playback_backend::Backend::OpenGl;
     const bool useGl43ComputeRecon =
         m_supportsGl43Compute
         && !m_gl43ComputeShaderFailed

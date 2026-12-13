@@ -107,9 +107,43 @@ const char kGlslAmazeCommonHeader[] = R"GLSL(
 #define OFF_VAR_H_CHOICE 655360
 #define OFF_VAR_V_CHOICE 917504
 
-layout(std430, binding = 0) coherent buffer WsFloat0 { float f0[]; };
-layout(std430, binding = 1) coherent buffer WsFloat1 { float f1[]; };
-layout(std430, binding = 2) coherent buffer WsUint   { uint  u0[]; };
+#define FLOAT_WS0_STRIDE 3407872
+#define FLOAT_WS1_STRIDE 3407872
+#define UINT_WS_STRIDE   1179648
+
+layout(std430, binding = 0) buffer WsFloat0 { float f0[]; };
+layout(std430, binding = 1) buffer WsFloat1 { float f1[]; };
+layout(std430, binding = 2) buffer WsUint   { uint  u0[]; };
+layout(std430, binding = 4) readonly buffer AmazeTileGrid
+{
+    int uWidth;
+    int uHeight;
+    int uTilesX;
+    int uTileStartIdx;
+};
+
+#define F0(idx) f0[int(gl_GlobalInvocationID.z) * FLOAT_WS0_STRIDE + (idx)]
+#define F1(idx) f1[int(gl_GlobalInvocationID.z) * FLOAT_WS1_STRIDE + (idx)]
+#define U0(idx) u0[int(gl_GlobalInvocationID.z) * UINT_WS_STRIDE + (idx)]
+
+void getTileBounds(out int top, out int left, out int rr1, out int cc1)
+{
+    int globalTile = int(gl_GlobalInvocationID.z) + uTileStartIdx;
+    int tileY = globalTile / uTilesX;
+    int tileX = globalTile - tileY * uTilesX;
+    top = -16 + tileY * 480;
+    left = -16 + tileX * 480;
+    int bottom = min(top + TILE_SIZE, uHeight + 16);
+    int right = min(left + TILE_SIZE, uWidth + 16);
+    rr1 = bottom - top;
+    cc1 = right - left;
+}
+
+void getTileDims(out int rr1, out int cc1)
+{
+    int top, left;
+    getTileBounds(top, left, rr1, cc1);
+}
 
 int reflect_index(int value, int limit)
 {
@@ -204,12 +238,12 @@ void main()
     uint i = gl_GlobalInvocationID.x;
     if (i < uint(13 * TILE_SAMPLES))
     {
-        f0[i] = 0.0;
-        f1[i] = 0.0;
+        F0(int(i)) = 0.0;
+        F1(int(i)) = 0.0;
     }
     if (i < uint(9 * HALF_TILE_SAMPLES))
     {
-        u0[i] = 0u;
+        U0(int(i)) = 0u;
     }
 }
 )GLSL";
@@ -221,16 +255,16 @@ void main()
     uint i = gl_GlobalInvocationID.x;
     if (i < uint(HALF_TILE_SAMPLES))
     {
-        u0[OFF_NYQUIST + int(i)] = 0u;
-        f1[OFF_DGRB0 + int(i)] = 0.0;
-        f1[OFF_DGRB1 + int(i)] = 0.0;
-        f1[OFF_DGRB2H + int(i)] = 0.0;
-        f1[OFF_DGRB2V + int(i)] = 0.0;
-        f1[OFF_RBM + int(i)] = 0.0;
-        f1[OFF_RBP + int(i)] = 0.0;
-        f1[OFF_PMWT + int(i)] = 0.0;
-        f1[OFF_PMWTALT + int(i)] = 0.0;
-        f1[OFF_RBINT + int(i)] = 0.0;
+        U0(OFF_NYQUIST + int(i)) = 0u;
+        F1(OFF_DGRB0 + int(i)) = 0.0;
+        F1(OFF_DGRB1 + int(i)) = 0.0;
+        F1(OFF_DGRB2H + int(i)) = 0.0;
+        F1(OFF_DGRB2V + int(i)) = 0.0;
+        F1(OFF_RBM + int(i)) = 0.0;
+        F1(OFF_RBP + int(i)) = 0.0;
+        F1(OFF_PMWT + int(i)) = 0.0;
+        F1(OFF_PMWTALT + int(i)) = 0.0;
+        F1(OFF_RBINT + int(i)) = 0.0;
     }
 }
 )GLSL";
@@ -238,14 +272,10 @@ void main()
 const char *kSrcTileLoadFloat = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 3) readonly buffer InputFloat { float inRaw[]; };
-uniform int uWidth;
-uniform int uHeight;
-uniform int uTop;
-uniform int uLeft;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uTop, uLeft, uRr1, uCc1;
+    getTileBounds(uTop, uLeft, uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr >= uRr1 || cc >= uCc1) return;
@@ -254,26 +284,22 @@ void main()
     int col = reflect_index(uLeft + cc, uWidth);
     int idx = rr * TILE_SIZE + cc;
     float normalized = inRaw[row * uWidth + col] / 65535.0;
-    f0[OFF_CFA + idx] = normalized;
-    f0[OFF_RGBGREEN + idx] = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
+    F0(OFF_CFA + idx) = normalized;
+    F0(OFF_RGBGREEN + idx) = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
 }
 )GLSL";
 
 const char *kSrcTileLoadBayer16SsboPostWb = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 3) readonly buffer InputBayer16 { uint inBayer16[]; };
-uniform int uWidth;
-uniform int uHeight;
-uniform int uTop;
-uniform int uLeft;
-uniform int uRr1;
-uniform int uCc1;
 uniform int uBlackLevel;
 uniform uvec2 uWbR; // the double's bits (low word first), unpacked with packDouble2x32
 uniform uvec2 uWbG;
 uniform uvec2 uWbB;
 void main()
 {
+    int uTop, uLeft, uRr1, uCc1;
+    getTileBounds(uTop, uLeft, uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr >= uRr1 || cc >= uCc1) return;
@@ -287,26 +313,22 @@ void main()
     uint rawU16 = (packedPair >> ((uint(srcIdx) & 1u) * 16u)) & 0xffffu;
     float normalized = float((double(rawU16) - double(uBlackLevel)) * wb) / 65535.0;
     int idx = rr * TILE_SIZE + cc;
-    f0[OFF_CFA + idx] = normalized;
-    f0[OFF_RGBGREEN + idx] = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
+    F0(OFF_CFA + idx) = normalized;
+    F0(OFF_RGBGREEN + idx) = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
 }
 )GLSL";
 
 const char *kSrcTileLoadBayer16ImagePostWb = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 1, r16) readonly uniform image2D uInR16;
-uniform int uWidth;
-uniform int uHeight;
-uniform int uTop;
-uniform int uLeft;
-uniform int uRr1;
-uniform int uCc1;
 uniform int uBlackLevel;
 uniform uvec2 uWbR; // the double's bits (low word first), unpacked with packDouble2x32
 uniform uvec2 uWbG;
 uniform uvec2 uWbB;
 void main()
 {
+    int uTop, uLeft, uRr1, uCc1;
+    getTileBounds(uTop, uLeft, uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr >= uRr1 || cc >= uCc1) return;
@@ -318,17 +340,17 @@ void main()
     double rawVal = round(double(imageLoad(uInR16, ivec2(col, row)).r) * 65535.0);
     float normalized = float((rawVal - double(uBlackLevel)) * wb) / 65535.0;
     int idx = rr * TILE_SIZE + cc;
-    f0[OFF_CFA + idx] = normalized;
-    f0[OFF_RGBGREEN + idx] = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
+    F0(OFF_CFA + idx) = normalized;
+    F0(OFF_RGBGREEN + idx) = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
 }
 )GLSL";
 
 const char *kSrcGradients = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 2 || rr >= uRr1 - 2 || cc < 2 || cc >= uCc1 - 2) return;
@@ -336,24 +358,24 @@ void main()
     int v1 = TILE_SIZE;
     int v2 = 2 * TILE_SIZE;
     int idx = rr * TILE_SIZE + cc;
-    float delh = abs(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx - 1]);
-    float delv = abs(f0[OFF_CFA + idx + v1] - f0[OFF_CFA + idx - v1]);
-    f0[OFF_DIRWTS0 + idx] =
-        KEPS + abs(f0[OFF_CFA + idx + v2] - f0[OFF_CFA + idx]) +
-        abs(f0[OFF_CFA + idx] - f0[OFF_CFA + idx - v2]) + delv;
-    f0[OFF_DIRWTS1 + idx] =
-        KEPS + abs(f0[OFF_CFA + idx + 2] - f0[OFF_CFA + idx]) +
-        abs(f0[OFF_CFA + idx] - f0[OFF_CFA + idx - 2]) + delh;
-    f0[OFF_DELHVSQSUM + idx] = sqr_f(delh) + sqr_f(delv);
+    float delh = abs(F0(OFF_CFA + idx + 1) - F0(OFF_CFA + idx - 1));
+    float delv = abs(F0(OFF_CFA + idx + v1) - F0(OFF_CFA + idx - v1));
+    F0(OFF_DIRWTS0 + idx) =
+        KEPS + abs(F0(OFF_CFA + idx + v2) - F0(OFF_CFA + idx)) +
+        abs(F0(OFF_CFA + idx) - F0(OFF_CFA + idx - v2)) + delv;
+    F0(OFF_DIRWTS1 + idx) =
+        KEPS + abs(F0(OFF_CFA + idx + 2) - F0(OFF_CFA + idx)) +
+        abs(F0(OFF_CFA + idx) - F0(OFF_CFA + idx - 2)) + delh;
+    F0(OFF_DELHVSQSUM + idx) = sqr_f(delh) + sqr_f(delv);
 }
 )GLSL";
 
 const char *kSrcDiagonalPrecursors = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 6 || rr >= uRr1 - 6 || cc < 6 || cc >= uCc1 - 6) return;
@@ -365,35 +387,35 @@ void main()
     int halfIdx = idx >> 1;
     if ((fc_rggb(rr, 2) & 1) == 0)
     {
-        f1[OFF_DELP + halfIdx] = abs(f0[OFF_CFA + idx + p1] - f0[OFF_CFA + idx - p1]);
-        f1[OFF_DELM + halfIdx] = abs(f0[OFF_CFA + idx + m1] - f0[OFF_CFA + idx - m1]);
-        f1[OFF_DGRBSQ1P + halfIdx] =
-            sqr_f(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx + 1 - p1]) +
-            sqr_f(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx + 1 + p1]);
-        f1[OFF_DGRBSQ1M + halfIdx] =
-            sqr_f(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx + 1 - m1]) +
-            sqr_f(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx + 1 + m1]);
+        F1(OFF_DELP + halfIdx) = abs(F0(OFF_CFA + idx + p1) - F0(OFF_CFA + idx - p1));
+        F1(OFF_DELM + halfIdx) = abs(F0(OFF_CFA + idx + m1) - F0(OFF_CFA + idx - m1));
+        F1(OFF_DGRBSQ1P + halfIdx) =
+            sqr_f(F0(OFF_CFA + idx + 1) - F0(OFF_CFA + idx + 1 - p1)) +
+            sqr_f(F0(OFF_CFA + idx + 1) - F0(OFF_CFA + idx + 1 + p1));
+        F1(OFF_DGRBSQ1M + halfIdx) =
+            sqr_f(F0(OFF_CFA + idx + 1) - F0(OFF_CFA + idx + 1 - m1)) +
+            sqr_f(F0(OFF_CFA + idx + 1) - F0(OFF_CFA + idx + 1 + m1));
     }
     else
     {
-        f1[OFF_DGRBSQ1P + halfIdx] =
-            sqr_f(f0[OFF_CFA + idx] - f0[OFF_CFA + idx - p1]) +
-            sqr_f(f0[OFF_CFA + idx] - f0[OFF_CFA + idx + p1]);
-        f1[OFF_DGRBSQ1M + halfIdx] =
-            sqr_f(f0[OFF_CFA + idx] - f0[OFF_CFA + idx - m1]) +
-            sqr_f(f0[OFF_CFA + idx] - f0[OFF_CFA + idx + m1]);
-        f1[OFF_DELP + halfIdx] = abs(f0[OFF_CFA + idx + 1 + p1] - f0[OFF_CFA + idx + 1 - p1]);
-        f1[OFF_DELM + halfIdx] = abs(f0[OFF_CFA + idx + 1 + m1] - f0[OFF_CFA + idx + 1 - m1]);
+        F1(OFF_DGRBSQ1P + halfIdx) =
+            sqr_f(F0(OFF_CFA + idx) - F0(OFF_CFA + idx - p1)) +
+            sqr_f(F0(OFF_CFA + idx) - F0(OFF_CFA + idx + p1));
+        F1(OFF_DGRBSQ1M + halfIdx) =
+            sqr_f(F0(OFF_CFA + idx) - F0(OFF_CFA + idx - m1)) +
+            sqr_f(F0(OFF_CFA + idx) - F0(OFF_CFA + idx + m1));
+        F1(OFF_DELP + halfIdx) = abs(F0(OFF_CFA + idx + 1 + p1) - F0(OFF_CFA + idx + 1 - p1));
+        F1(OFF_DELM + halfIdx) = abs(F0(OFF_CFA + idx + 1 + m1) - F0(OFF_CFA + idx + 1 - m1));
     }
 }
 )GLSL";
 
 const char *kSrcGreenInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
@@ -402,28 +424,28 @@ void main()
     int v2 = 2 * TILE_SIZE;
     int idx = rr * TILE_SIZE + cc;
 
-    float cfaIdx = f0[OFF_CFA + idx];
-    float cru = f0[OFF_CFA + idx - v1] * (f0[OFF_DIRWTS0 + idx - v2] + f0[OFF_DIRWTS0 + idx]) /
-        (f0[OFF_DIRWTS0 + idx - v2] * (KEPS + cfaIdx) + f0[OFF_DIRWTS0 + idx] * (KEPS + f0[OFF_CFA + idx - v2]));
-    float crd = f0[OFF_CFA + idx + v1] * (f0[OFF_DIRWTS0 + idx + v2] + f0[OFF_DIRWTS0 + idx]) /
-        (f0[OFF_DIRWTS0 + idx + v2] * (KEPS + cfaIdx) + f0[OFF_DIRWTS0 + idx] * (KEPS + f0[OFF_CFA + idx + v2]));
-    float crl = f0[OFF_CFA + idx - 1] * (f0[OFF_DIRWTS1 + idx - 2] + f0[OFF_DIRWTS1 + idx]) /
-        (f0[OFF_DIRWTS1 + idx - 2] * (KEPS + cfaIdx) + f0[OFF_DIRWTS1 + idx] * (KEPS + f0[OFF_CFA + idx - 2]));
-    float crr = f0[OFF_CFA + idx + 1] * (f0[OFF_DIRWTS1 + idx + 2] + f0[OFF_DIRWTS1 + idx]) /
-        (f0[OFF_DIRWTS1 + idx + 2] * (KEPS + cfaIdx) + f0[OFF_DIRWTS1 + idx] * (KEPS + f0[OFF_CFA + idx + 2]));
+    float cfaIdx = F0(OFF_CFA + idx);
+    float cru = F0(OFF_CFA + idx - v1) * (F0(OFF_DIRWTS0 + idx - v2) + F0(OFF_DIRWTS0 + idx)) /
+        (F0(OFF_DIRWTS0 + idx - v2) * (KEPS + cfaIdx) + F0(OFF_DIRWTS0 + idx) * (KEPS + F0(OFF_CFA + idx - v2)));
+    float crd = F0(OFF_CFA + idx + v1) * (F0(OFF_DIRWTS0 + idx + v2) + F0(OFF_DIRWTS0 + idx)) /
+        (F0(OFF_DIRWTS0 + idx + v2) * (KEPS + cfaIdx) + F0(OFF_DIRWTS0 + idx) * (KEPS + F0(OFF_CFA + idx + v2)));
+    float crl = F0(OFF_CFA + idx - 1) * (F0(OFF_DIRWTS1 + idx - 2) + F0(OFF_DIRWTS1 + idx)) /
+        (F0(OFF_DIRWTS1 + idx - 2) * (KEPS + cfaIdx) + F0(OFF_DIRWTS1 + idx) * (KEPS + F0(OFF_CFA + idx - 2)));
+    float crr = F0(OFF_CFA + idx + 1) * (F0(OFF_DIRWTS1 + idx + 2) + F0(OFF_DIRWTS1 + idx)) /
+        (F0(OFF_DIRWTS1 + idx + 2) * (KEPS + cfaIdx) + F0(OFF_DIRWTS1 + idx) * (KEPS + F0(OFF_CFA + idx + 2)));
 
-    float guha = f0[OFF_CFA + idx - v1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx - v2]);
-    float gdha = f0[OFF_CFA + idx + v1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx + v2]);
-    float glha = f0[OFF_CFA + idx - 1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx - 2]);
-    float grha = f0[OFF_CFA + idx + 1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx + 2]);
+    float guha = F0(OFF_CFA + idx - v1) + xdiv2f_probe(cfaIdx - F0(OFF_CFA + idx - v2));
+    float gdha = F0(OFF_CFA + idx + v1) + xdiv2f_probe(cfaIdx - F0(OFF_CFA + idx + v2));
+    float glha = F0(OFF_CFA + idx - 1) + xdiv2f_probe(cfaIdx - F0(OFF_CFA + idx - 2));
+    float grha = F0(OFF_CFA + idx + 1) + xdiv2f_probe(cfaIdx - F0(OFF_CFA + idx + 2));
 
     float guar = (abs(1.0 - cru) < K_ADAPTIVE_RATIO_THRESHOLD) ? cfaIdx * cru : guha;
     float gdar = (abs(1.0 - crd) < K_ADAPTIVE_RATIO_THRESHOLD) ? cfaIdx * crd : gdha;
     float glar = (abs(1.0 - crl) < K_ADAPTIVE_RATIO_THRESHOLD) ? cfaIdx * crl : glha;
     float grar = (abs(1.0 - crr) < K_ADAPTIVE_RATIO_THRESHOLD) ? cfaIdx * crr : grha;
 
-    float hwt = f0[OFF_DIRWTS1 + idx - 1] / (f0[OFF_DIRWTS1 + idx - 1] + f0[OFF_DIRWTS1 + idx + 1]);
-    float vwt = f0[OFF_DIRWTS0 + idx - v1] / (f0[OFF_DIRWTS0 + idx + v1] + f0[OFF_DIRWTS0 + idx - v1]);
+    float hwt = F0(OFF_DIRWTS1 + idx - 1) / (F0(OFF_DIRWTS1 + idx - 1) + F0(OFF_DIRWTS1 + idx + 1));
+    float vwt = F0(OFF_DIRWTS0 + idx - v1) / (F0(OFF_DIRWTS0 + idx + v1) + F0(OFF_DIRWTS0 + idx - v1));
     float gintvha = vwt * gdha + (1.0 - vwt) * guha;
     float ginthha = hwt * grha + (1.0 - hwt) * glha;
     float vinterp = vwt * gdar + (1.0 - vwt) * guar;
@@ -431,17 +453,17 @@ void main()
 
     if ((fc_rggb(rr, cc) & 1) != 0)
     {
-        f0[OFF_VCD + idx] = cfaIdx - vinterp;
-        f0[OFF_HCD + idx] = cfaIdx - hinterp;
-        f0[OFF_VCDALT + idx] = cfaIdx - gintvha;
-        f0[OFF_HCDALT + idx] = cfaIdx - ginthha;
+        F0(OFF_VCD + idx) = cfaIdx - vinterp;
+        F0(OFF_HCD + idx) = cfaIdx - hinterp;
+        F0(OFF_VCDALT + idx) = cfaIdx - gintvha;
+        F0(OFF_HCDALT + idx) = cfaIdx - ginthha;
     }
     else
     {
-        f0[OFF_VCD + idx] = vinterp - cfaIdx;
-        f0[OFF_HCD + idx] = hinterp - cfaIdx;
-        f0[OFF_VCDALT + idx] = gintvha - cfaIdx;
-        f0[OFF_HCDALT + idx] = ginthha - cfaIdx;
+        F0(OFF_VCD + idx) = vinterp - cfaIdx;
+        F0(OFF_HCD + idx) = hinterp - cfaIdx;
+        F0(OFF_VCDALT + idx) = gintvha - cfaIdx;
+        F0(OFF_HCDALT + idx) = ginthha - cfaIdx;
     }
 
     if (cfaIdx > K_CLIP_POINT8 || gintvha > K_CLIP_POINT8 || ginthha > K_CLIP_POINT8)
@@ -450,25 +472,23 @@ void main()
         gdar = gdha;
         glar = glha;
         grar = grha;
-        f0[OFF_VCD + idx] = f0[OFF_VCDALT + idx];
-        f0[OFF_HCD + idx] = f0[OFF_HCDALT + idx];
+        F0(OFF_VCD + idx) = F0(OFF_VCDALT + idx);
+        F0(OFF_HCD + idx) = F0(OFF_HCDALT + idx);
     }
 
-    f0[OFF_DGINTV + idx] = min(sqr_f(guha - gdha), sqr_f(guar - gdar));
-    f1[OFF_DGINTH + idx] = min(sqr_f(glha - grha), sqr_f(glar - grar));
+    F0(OFF_DGINTV + idx) = min(sqr_f(guha - gdha), sqr_f(guar - gdar));
+    F1(OFF_DGINTH + idx) = min(sqr_f(glha - grha), sqr_f(glar - grar));
 }
 )GLSL";
 
 const char *kSrcVarianceCandidateFinals = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 
 float finish_h(float h, int rr, int cc, int idx)
 {
-    float cfaIdx = f0[OFF_CFA + idx];
-    float cfaL = f0[OFF_CFA + idx - 1];
-    float cfaR = f0[OFF_CFA + idx + 1];
+    float cfaIdx = F0(OFF_CFA + idx);
+    float cfaL = F0(OFF_CFA + idx - 1);
+    float cfaR = F0(OFF_CFA + idx + 1);
     if ((fc_rggb(rr, cc) & 1) != 0)
     {
         float ginth = -h + cfaIdx;
@@ -509,9 +529,9 @@ float finish_h(float h, int rr, int cc, int idx)
 float finish_v(float v, int rr, int cc, int idx)
 {
     int v1 = TILE_SIZE;
-    float cfaIdx = f0[OFF_CFA + idx];
-    float cfaU = f0[OFF_CFA + idx - v1];
-    float cfaD = f0[OFF_CFA + idx + v1];
+    float cfaIdx = F0(OFF_CFA + idx);
+    float cfaU = F0(OFF_CFA + idx - v1);
+    float cfaD = F0(OFF_CFA + idx + v1);
     if ((fc_rggb(rr, cc) & 1) != 0)
     {
         float gintv = -v + cfaIdx;
@@ -551,29 +571,29 @@ float finish_v(float v, int rr, int cc, int idx)
 
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
     int idx = rr * TILE_SIZE + cc;
-    f1[OFF_VAR_H0 + idx] = finish_h(f0[OFF_HCD + idx], rr, cc, idx);
-    f1[OFF_VAR_H1 + idx] = finish_h(f0[OFF_HCDALT + idx], rr, cc, idx);
-    f1[OFF_VAR_V0 + idx] = finish_v(f0[OFF_VCD + idx], rr, cc, idx);
-    f1[OFF_VAR_V1 + idx] = finish_v(f0[OFF_VCDALT + idx], rr, cc, idx);
+    F1(OFF_VAR_H0 + idx) = finish_h(F0(OFF_HCD + idx), rr, cc, idx);
+    F1(OFF_VAR_H1 + idx) = finish_h(F0(OFF_HCDALT + idx), rr, cc, idx);
+    F1(OFF_VAR_V0 + idx) = finish_v(F0(OFF_VCD + idx), rr, cc, idx);
+    F1(OFF_VAR_V1 + idx) = finish_v(F0(OFF_VCDALT + idx), rr, cc, idx);
 }
 )GLSL";
 
 const char *kSrcVarianceBuildMaps = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 
 uint variance_h_choice_map(float left, int idx)
 {
-    float h = f0[OFF_HCD + idx];
-    float hr = f0[OFF_HCD + idx + 2];
-    float hal = f0[OFF_HCDALT + idx - 2];
-    float ha = f0[OFF_HCDALT + idx];
-    float har = f0[OFF_HCDALT + idx + 2];
+    float h = F0(OFF_HCD + idx);
+    float hr = F0(OFF_HCD + idx + 2);
+    float hal = F0(OFF_HCDALT + idx - 2);
+    float ha = F0(OFF_HCDALT + idx);
+    float har = F0(OFF_HCDALT + idx + 2);
     float hcdvar = 3.0 * (sqr_f(left) + sqr_f(h) + sqr_f(hr)) - sqr_f(left + h + hr);
     float hcdaltvar = 3.0 * (sqr_f(hal) + sqr_f(ha) + sqr_f(har)) - sqr_f(hal + ha + har);
     return (hcdaltvar < hcdvar) ? 1u : 0u;
@@ -582,11 +602,11 @@ uint variance_h_choice_map(float left, int idx)
 uint variance_v_choice_map(float up, int idx)
 {
     int v2 = 2 * TILE_SIZE;
-    float v = f0[OFF_VCD + idx];
-    float vd = f0[OFF_VCD + idx + v2];
-    float vau = f0[OFF_VCDALT + idx - v2];
-    float va = f0[OFF_VCDALT + idx];
-    float vad = f0[OFF_VCDALT + idx + v2];
+    float v = F0(OFF_VCD + idx);
+    float vd = F0(OFF_VCD + idx + v2);
+    float vau = F0(OFF_VCDALT + idx - v2);
+    float va = F0(OFF_VCDALT + idx);
+    float vad = F0(OFF_VCDALT + idx + v2);
     float vcdvar = 3.0 * (sqr_f(up) + sqr_f(v) + sqr_f(vd)) - sqr_f(up + v + vd);
     float vcdaltvar = 3.0 * (sqr_f(vau) + sqr_f(va) + sqr_f(vad)) - sqr_f(vau + va + vad);
     return (vcdaltvar < vcdvar) ? 1u : 0u;
@@ -594,40 +614,40 @@ uint variance_v_choice_map(float up, int idx)
 
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
     int idx = rr * TILE_SIZE + cc;
 
-    float left0 = f0[OFF_HCD + idx - 2];
+    float left0 = F0(OFF_HCD + idx - 2);
     float left1 = left0;
     if (cc - 2 >= 4)
     {
-        left0 = f1[OFF_VAR_H0 + idx - 2];
-        left1 = f1[OFF_VAR_H1 + idx - 2];
+        left0 = F1(OFF_VAR_H0 + idx - 2);
+        left1 = F1(OFF_VAR_H1 + idx - 2);
     }
     uint hOut0 = variance_h_choice_map(left0, idx);
     uint hOut1 = variance_h_choice_map(left1, idx);
-    u0[OFF_VAR_H_MAP + idx] = hOut0 | (hOut1 << 1u);
+    U0(OFF_VAR_H_MAP + idx) = hOut0 | (hOut1 << 1u);
 
     int v2 = 2 * TILE_SIZE;
-    float up0 = f0[OFF_VCD + idx - v2];
+    float up0 = F0(OFF_VCD + idx - v2);
     float up1 = up0;
     if (rr - 2 >= 4)
     {
-        up0 = f1[OFF_VAR_V0 + idx - v2];
-        up1 = f1[OFF_VAR_V1 + idx - v2];
+        up0 = F1(OFF_VAR_V0 + idx - v2);
+        up1 = F1(OFF_VAR_V1 + idx - v2);
     }
     uint vOut0 = variance_v_choice_map(up0, idx);
     uint vOut1 = variance_v_choice_map(up1, idx);
-    u0[OFF_VAR_V_MAP + idx] = vOut0 | (vOut1 << 1u);
+    U0(OFF_VAR_V_MAP + idx) = vOut0 | (vOut1 << 1u);
 }
 )GLSL";
 
 const char *kSrcVarianceHRowPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 shared uint maps[TILE_HALF];
 
 uint binary_map_apply(uint m, uint inp) { return (m >> (inp & 1u)) & 1u; }
@@ -640,6 +660,8 @@ uint binary_map_compose(uint before, uint after)
 
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int rr = int(gl_WorkGroupID.x);
     int ccParity = int(gl_WorkGroupID.y);
     if (rr < 4 || rr >= uRr1 - 4 || ccParity > 1) return;
@@ -655,7 +677,7 @@ void main()
         if (tid < count)
         {
             int idx = rr * TILE_SIZE + ccStart + 2 * tid;
-            maps[tid] = u0[OFF_VAR_H_MAP + idx];
+            maps[tid] = U0(OFF_VAR_H_MAP + idx);
         }
         else
         {
@@ -687,15 +709,13 @@ void main()
     if (tid < count)
     {
         int idx = rr * TILE_SIZE + ccStart + 2 * tid;
-        u0[OFF_VAR_H_CHOICE + idx] = binary_map_apply(maps[tid], 0u);
+        U0(OFF_VAR_H_CHOICE + idx) = binary_map_apply(maps[tid], 0u);
     }
 }
 )GLSL";
 
 const char *kSrcVarianceVColumnPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 shared uint maps[TILE_HALF];
 
 uint binary_map_apply(uint m, uint inp) { return (m >> (inp & 1u)) & 1u; }
@@ -708,6 +728,8 @@ uint binary_map_compose(uint before, uint after)
 
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_WorkGroupID.x);
     int rrParity = int(gl_WorkGroupID.y);
     if (cc < 4 || cc >= uCc1 - 4 || rrParity > 1) return;
@@ -723,7 +745,7 @@ void main()
         if (tid < count)
         {
             int idx = (rrStart + 2 * tid) * TILE_SIZE + cc;
-            maps[tid] = u0[OFF_VAR_V_MAP + idx];
+            maps[tid] = U0(OFF_VAR_V_MAP + idx);
         }
         else
         {
@@ -755,38 +777,38 @@ void main()
     if (tid < count)
     {
         int idx = (rrStart + 2 * tid) * TILE_SIZE + cc;
-        u0[OFF_VAR_V_CHOICE + idx] = binary_map_apply(maps[tid], 0u);
+        U0(OFF_VAR_V_CHOICE + idx) = binary_map_apply(maps[tid], 0u);
     }
 }
 )GLSL";
 
 const char *kSrcVarianceFinalizePrefix = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
     int idx = rr * TILE_SIZE + cc;
-    float hVal = (u0[OFF_VAR_H_CHOICE + idx] != 0u) ? f1[OFF_VAR_H1 + idx] : f1[OFF_VAR_H0 + idx];
-    float vVal = (u0[OFF_VAR_V_CHOICE + idx] != 0u) ? f1[OFF_VAR_V1 + idx] : f1[OFF_VAR_V0 + idx];
-    f0[OFF_HCD + idx] = hVal;
-    f0[OFF_VCD + idx] = vVal;
+    float hVal = (U0(OFF_VAR_H_CHOICE + idx) != 0u) ? F1(OFF_VAR_H1 + idx) : F1(OFF_VAR_H0 + idx);
+    float vVal = (U0(OFF_VAR_V_CHOICE + idx) != 0u) ? F1(OFF_VAR_V1 + idx) : F1(OFF_VAR_V0 + idx);
+    F0(OFF_HCD + idx) = hVal;
+    F0(OFF_VCD + idx) = vVal;
     if ((fc_rggb(rr, cc) & 1) == 0)
     {
-        f1[OFF_CDDIFFSQ + idx] = sqr_f(vVal - hVal);
+        F1(OFF_CDDIFFSQ + idx) = sqr_f(vVal - hVal);
     }
 }
 )GLSL";
 
 const char *kSrcHvwtAdaptiveWeights = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 6 || rr >= uRr1 - 6) return;
@@ -800,21 +822,21 @@ void main()
     float epssq = KEPS * KEPS;
     int idx = rr * TILE_SIZE + cc;
 
-    float v0 = f0[OFF_VCD + idx];
-    float vu1 = f0[OFF_VCD + idx - v1];
-    float vu2 = f0[OFF_VCD + idx - v2];
-    float vu3 = f0[OFF_VCD + idx - v3];
-    float vd1 = f0[OFF_VCD + idx + v1];
-    float vd2 = f0[OFF_VCD + idx + v2];
-    float vd3 = f0[OFF_VCD + idx + v3];
+    float v0 = F0(OFF_VCD + idx);
+    float vu1 = F0(OFF_VCD + idx - v1);
+    float vu2 = F0(OFF_VCD + idx - v2);
+    float vu3 = F0(OFF_VCD + idx - v3);
+    float vd1 = F0(OFF_VCD + idx + v1);
+    float vd2 = F0(OFF_VCD + idx + v2);
+    float vd3 = F0(OFF_VCD + idx + v3);
 
-    float h0 = f0[OFF_HCD + idx];
-    float hl1 = f0[OFF_HCD + idx - 1];
-    float hl2 = f0[OFF_HCD + idx - 2];
-    float hl3 = f0[OFF_HCD + idx - 3];
-    float hr1 = f0[OFF_HCD + idx + 1];
-    float hr2 = f0[OFF_HCD + idx + 2];
-    float hr3 = f0[OFF_HCD + idx + 3];
+    float h0 = F0(OFF_HCD + idx);
+    float hl1 = F0(OFF_HCD + idx - 1);
+    float hl2 = F0(OFF_HCD + idx - 2);
+    float hl3 = F0(OFF_HCD + idx - 3);
+    float hr1 = F0(OFF_HCD + idx + 1);
+    float hr2 = F0(OFF_HCD + idx + 2);
+    float hr3 = F0(OFF_HCD + idx + 3);
 
     float uave = v0 + vu1 + vu2 + vu3;
     float dave = v0 + vd1 + vd2 + vd3;
@@ -826,16 +848,16 @@ void main()
     float dgrbhvarl = sqr_f(h0 - lave) + sqr_f(hl1 - lave) + sqr_f(hl2 - lave) + sqr_f(hl3 - lave);
     float dgrbhvarr = sqr_f(h0 - rave) + sqr_f(hr1 - rave) + sqr_f(hr2 - rave) + sqr_f(hr3 - rave);
 
-    float hwt = f0[OFF_DIRWTS1 + idx - 1] / (f0[OFF_DIRWTS1 + idx - 1] + f0[OFF_DIRWTS1 + idx + 1]);
-    float vwt = f0[OFF_DIRWTS0 + idx - v1] / (f0[OFF_DIRWTS0 + idx + v1] + f0[OFF_DIRWTS0 + idx - v1]);
+    float hwt = F0(OFF_DIRWTS1 + idx - 1) / (F0(OFF_DIRWTS1 + idx - 1) + F0(OFF_DIRWTS1 + idx + 1));
+    float vwt = F0(OFF_DIRWTS0 + idx - v1) / (F0(OFF_DIRWTS0 + idx + v1) + F0(OFF_DIRWTS0 + idx - v1));
 
     float vcdvar = epssq + vwt * dgrbvvard + (1.0 - vwt) * dgrbvvaru;
     float hcdvar = epssq + hwt * dgrbhvarr + (1.0 - hwt) * dgrbhvarl;
 
-    float dgrbvvaru1 = f0[OFF_DGINTV + idx] + f0[OFF_DGINTV + idx - v1] + f0[OFF_DGINTV + idx - v2];
-    float dgrbvvard1 = f0[OFF_DGINTV + idx] + f0[OFF_DGINTV + idx + v1] + f0[OFF_DGINTV + idx + v2];
-    float dgrbhvarl1 = f1[OFF_DGINTH + idx] + f1[OFF_DGINTH + idx - 1] + f1[OFF_DGINTH + idx - 2];
-    float dgrbhvarr1 = f1[OFF_DGINTH + idx] + f1[OFF_DGINTH + idx + 1] + f1[OFF_DGINTH + idx + 2];
+    float dgrbvvaru1 = F0(OFF_DGINTV + idx) + F0(OFF_DGINTV + idx - v1) + F0(OFF_DGINTV + idx - v2);
+    float dgrbvvard1 = F0(OFF_DGINTV + idx) + F0(OFF_DGINTV + idx + v1) + F0(OFF_DGINTV + idx + v2);
+    float dgrbhvarl1 = F1(OFF_DGINTH + idx) + F1(OFF_DGINTH + idx - 1) + F1(OFF_DGINTH + idx - 2);
+    float dgrbhvarr1 = F1(OFF_DGINTH + idx) + F1(OFF_DGINTH + idx + 1) + F1(OFF_DGINTH + idx + 2);
 
     float vcdvar1 = epssq + vwt * dgrbvvard1 + (1.0 - vwt) * dgrbvvaru1;
     float hcdvar1 = epssq + hwt * dgrbhvarr1 + (1.0 - hwt) * dgrbhvarl1;
@@ -843,18 +865,18 @@ void main()
     float varwt = hcdvar / (vcdvar + hcdvar);
     float diffwt = hcdvar1 / (vcdvar1 + hcdvar1);
     if ((0.5 - varwt) * (0.5 - diffwt) > 0.0 && abs(0.5 - diffwt) < abs(0.5 - varwt))
-        f1[OFF_HVWT + (idx >> 1)] = varwt;
+        F1(OFF_HVWT + (idx >> 1)) = varwt;
     else
-        f1[OFF_HVWT + (idx >> 1)] = diffwt;
+        F1(OFF_HVWT + (idx >> 1)) = diffwt;
 }
 )GLSL";
 
 const char *kSrcNyquistTest = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 6 || rr >= uRr1 - 6) return;
@@ -871,45 +893,43 @@ void main()
     int idx = rr * TILE_SIZE + cc;
 
     float nyqtest =
-        gauss_odd(0) * f1[OFF_CDDIFFSQ + idx] +
-        gauss_odd(1) * (f1[OFF_CDDIFFSQ + idx - m1] + f1[OFF_CDDIFFSQ + idx + p1] +
-                        f1[OFF_CDDIFFSQ + idx - p1] + f1[OFF_CDDIFFSQ + idx + m1]) +
-        gauss_odd(2) * (f1[OFF_CDDIFFSQ + idx - v2] + f1[OFF_CDDIFFSQ + idx - 2] +
-                        f1[OFF_CDDIFFSQ + idx + 2] + f1[OFF_CDDIFFSQ + idx + v2]) +
-        gauss_odd(3) * (f1[OFF_CDDIFFSQ + idx - m2] + f1[OFF_CDDIFFSQ + idx + p2] +
-                        f1[OFF_CDDIFFSQ + idx - p2] + f1[OFF_CDDIFFSQ + idx + m2]);
+        gauss_odd(0) * F1(OFF_CDDIFFSQ + idx) +
+        gauss_odd(1) * (F1(OFF_CDDIFFSQ + idx - m1) + F1(OFF_CDDIFFSQ + idx + p1) +
+                        F1(OFF_CDDIFFSQ + idx - p1) + F1(OFF_CDDIFFSQ + idx + m1)) +
+        gauss_odd(2) * (F1(OFF_CDDIFFSQ + idx - v2) + F1(OFF_CDDIFFSQ + idx - 2) +
+                        F1(OFF_CDDIFFSQ + idx + 2) + F1(OFF_CDDIFFSQ + idx + v2)) +
+        gauss_odd(3) * (F1(OFF_CDDIFFSQ + idx - m2) + F1(OFF_CDDIFFSQ + idx + p2) +
+                        F1(OFF_CDDIFFSQ + idx - p2) + F1(OFF_CDDIFFSQ + idx + m2));
 
     nyqtest -=
         K_NYQUIST_THRESHOLD *
-        (gauss_grad(0) * f0[OFF_DELHVSQSUM + idx] +
-         gauss_grad(1) * (f0[OFF_DELHVSQSUM + idx - v1] + f0[OFF_DELHVSQSUM + idx + 1] +
-                          f0[OFF_DELHVSQSUM + idx - 1] + f0[OFF_DELHVSQSUM + idx + v1]) +
-         gauss_grad(2) * (f0[OFF_DELHVSQSUM + idx - m1] + f0[OFF_DELHVSQSUM + idx + p1] +
-                          f0[OFF_DELHVSQSUM + idx - p1] + f0[OFF_DELHVSQSUM + idx + m1]) +
-         gauss_grad(3) * (f0[OFF_DELHVSQSUM + idx - v2] + f0[OFF_DELHVSQSUM + idx - 2] +
-                          f0[OFF_DELHVSQSUM + idx + 2] + f0[OFF_DELHVSQSUM + idx + v2]) +
-         gauss_grad(4) * (f0[OFF_DELHVSQSUM + idx - 2 * TILE_SIZE - 1] +
-                          f0[OFF_DELHVSQSUM + idx - 2 * TILE_SIZE + 1] +
-                          f0[OFF_DELHVSQSUM + idx - TILE_SIZE - 2] +
-                          f0[OFF_DELHVSQSUM + idx - TILE_SIZE + 2] +
-                          f0[OFF_DELHVSQSUM + idx + TILE_SIZE - 2] +
-                          f0[OFF_DELHVSQSUM + idx + TILE_SIZE + 2] +
-                          f0[OFF_DELHVSQSUM + idx + 2 * TILE_SIZE - 1] +
-                          f0[OFF_DELHVSQSUM + idx + 2 * TILE_SIZE + 1]) +
-         gauss_grad(5) * (f0[OFF_DELHVSQSUM + idx - m2] + f0[OFF_DELHVSQSUM + idx + p2] +
-                          f0[OFF_DELHVSQSUM + idx - p2] + f0[OFF_DELHVSQSUM + idx + m2]));
+        (gauss_grad(0) * F0(OFF_DELHVSQSUM + idx) +
+         gauss_grad(1) * (F0(OFF_DELHVSQSUM + idx - v1) + F0(OFF_DELHVSQSUM + idx + 1) +
+                          F0(OFF_DELHVSQSUM + idx - 1) + F0(OFF_DELHVSQSUM + idx + v1)) +
+         gauss_grad(2) * (F0(OFF_DELHVSQSUM + idx - m1) + F0(OFF_DELHVSQSUM + idx + p1) +
+                          F0(OFF_DELHVSQSUM + idx - p1) + F0(OFF_DELHVSQSUM + idx + m1)) +
+         gauss_grad(3) * (F0(OFF_DELHVSQSUM + idx - v2) + F0(OFF_DELHVSQSUM + idx - 2) +
+                          F0(OFF_DELHVSQSUM + idx + 2) + F0(OFF_DELHVSQSUM + idx + v2)) +
+         gauss_grad(4) * (F0(OFF_DELHVSQSUM + idx - 2 * TILE_SIZE - 1) +
+                          F0(OFF_DELHVSQSUM + idx - 2 * TILE_SIZE + 1) +
+                          F0(OFF_DELHVSQSUM + idx - TILE_SIZE - 2) +
+                          F0(OFF_DELHVSQSUM + idx - TILE_SIZE + 2) +
+                          F0(OFF_DELHVSQSUM + idx + TILE_SIZE - 2) +
+                          F0(OFF_DELHVSQSUM + idx + TILE_SIZE + 2) +
+                          F0(OFF_DELHVSQSUM + idx + 2 * TILE_SIZE - 1) +
+                          F0(OFF_DELHVSQSUM + idx + 2 * TILE_SIZE + 1)) +
+         gauss_grad(5) * (F0(OFF_DELHVSQSUM + idx - m2) + F0(OFF_DELHVSQSUM + idx + p2) +
+                          F0(OFF_DELHVSQSUM + idx - p2) + F0(OFF_DELHVSQSUM + idx + m2)));
 
     if (nyqtest > 0.0)
     {
-        u0[OFF_NYQUIST + (idx >> 1)] = 1u;
+        U0(OFF_NYQUIST + (idx >> 1)) = 1u;
     }
 }
 )GLSL";
 
 const char *kSrcNyquistRefineRowPrefix = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 shared uint maps[TILE_HALF];
 shared uint rowBoundaryLeft;
 
@@ -935,6 +955,8 @@ uint nyquist_refine_build_map(uint sumNoLeft, uint current)
 
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     if (gl_WorkGroupID.x != 0u || gl_WorkGroupID.y != 0u) return;
 
     int v2 = 2 * TILE_SIZE;
@@ -951,7 +973,7 @@ void main()
         if (tid == 0)
         {
             int idxStart = rr * TILE_SIZE + ccStart;
-            rowBoundaryLeft = u0[OFF_NYQUIST + ((idxStart - 2) >> 1)];
+            rowBoundaryLeft = U0(OFF_NYQUIST + ((idxStart - 2) >> 1));
         }
 
         if (tid < TILE_HALF)
@@ -960,16 +982,16 @@ void main()
             {
                 int cc = ccStart + 2 * tid;
                 int idx = rr * TILE_SIZE + cc;
-                uint cur = u0[OFF_NYQUIST + (idx >> 1)];
+                uint cur = U0(OFF_NYQUIST + (idx >> 1));
                 uint sumNoLeft =
-                    u0[OFF_NYQUIST + ((idx - v2) >> 1)] +
-                    u0[OFF_NYQUIST + ((idx - m1) >> 1)] +
-                    u0[OFF_NYQUIST + ((idx + p1) >> 1)] +
+                    U0(OFF_NYQUIST + ((idx - v2) >> 1)) +
+                    U0(OFF_NYQUIST + ((idx - m1) >> 1)) +
+                    U0(OFF_NYQUIST + ((idx + p1) >> 1)) +
                     cur +
-                    u0[OFF_NYQUIST + ((idx + 2) >> 1)] +
-                    u0[OFF_NYQUIST + ((idx - p1) >> 1)] +
-                    u0[OFF_NYQUIST + ((idx + m1) >> 1)] +
-                    u0[OFF_NYQUIST + ((idx + v2) >> 1)];
+                    U0(OFF_NYQUIST + ((idx + 2) >> 1)) +
+                    U0(OFF_NYQUIST + ((idx - p1) >> 1)) +
+                    U0(OFF_NYQUIST + ((idx + m1) >> 1)) +
+                    U0(OFF_NYQUIST + ((idx + v2) >> 1));
                 maps[tid] = nyquist_refine_build_map(sumNoLeft, cur);
             }
             else
@@ -1003,7 +1025,7 @@ void main()
         {
             int cc = ccStart + 2 * tid;
             int idx = rr * TILE_SIZE + cc;
-            u0[OFF_NYQUIST + (idx >> 1)] = nyquist_refine_apply_map(maps[tid], rowBoundaryLeft);
+            U0(OFF_NYQUIST + (idx >> 1)) = nyquist_refine_apply_map(maps[tid], rowBoundaryLeft);
         }
         memoryBarrierBuffer();
         barrier();
@@ -1013,10 +1035,10 @@ void main()
 
 const char *kSrcNyquistAreaInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 8 || rr >= uRr1 - 8) return;
@@ -1027,7 +1049,7 @@ void main()
     int v1 = TILE_SIZE;
     float epssq = KEPS * KEPS;
     int idx = rr * TILE_SIZE + cc;
-    if (u0[OFF_NYQUIST + (idx >> 1)] == 0u) return;
+    if (U0(OFF_NYQUIST + (idx >> 1)) == 0u) return;
 
     float sumh = 0.0;
     float sumv = 0.0;
@@ -1039,13 +1061,13 @@ void main()
         for (int j = -6; j < 7; j += 2)
         {
             int idx1 = (rr + i) * TILE_SIZE + cc + j;
-            if (u0[OFF_NYQUIST + (idx1 >> 1)] != 0u)
+            if (U0(OFF_NYQUIST + (idx1 >> 1)) != 0u)
             {
-                float c = f0[OFF_CFA + idx1];
-                float cl = f0[OFF_CFA + idx1 - 1];
-                float cr = f0[OFF_CFA + idx1 + 1];
-                float cu = f0[OFF_CFA + idx1 - v1];
-                float cd = f0[OFF_CFA + idx1 + v1];
+                float c = F0(OFF_CFA + idx1);
+                float cl = F0(OFF_CFA + idx1 - 1);
+                float cr = F0(OFF_CFA + idx1 + 1);
+                float cu = F0(OFF_CFA + idx1 - v1);
+                float cd = F0(OFF_CFA + idx1 + v1);
                 sumh += c - xdiv2f_probe(cl + cr);
                 sumv += c - xdiv2f_probe(cu + cd);
                 sumsqh += xdiv2f_probe(sqr_f(c - cl) + sqr_f(c - cr));
@@ -1056,16 +1078,16 @@ void main()
     }
     float hcdvar = epssq + abs(areawt * sumsqh - sumh * sumh);
     float vcdvar = epssq + abs(areawt * sumsqv - sumv * sumv);
-    f1[OFF_HVWT + (idx >> 1)] = hcdvar / (vcdvar + hcdvar);
+    F1(OFF_HVWT + (idx >> 1)) = hcdvar / (vcdvar + hcdvar);
 }
 )GLSL";
 
 const char *kSrcGreenPlaneHvwtRefinement = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int tid = int(gl_LocalInvocationID.x);
     int p1 = -TILE_SIZE + 1;
     int m1 = TILE_SIZE + 1;
@@ -1077,13 +1099,13 @@ void main()
         {
             int idx = rr * TILE_SIZE + cc;
             float hvwtalt = xdivf_probe(
-                f1[OFF_HVWT + ((idx - m1) >> 1)] +
-                f1[OFF_HVWT + ((idx + p1) >> 1)] +
-                f1[OFF_HVWT + ((idx - p1) >> 1)] +
-                f1[OFF_HVWT + ((idx + m1) >> 1)], 2);
-            if (abs(0.5 - f1[OFF_HVWT + (idx >> 1)]) < abs(0.5 - hvwtalt))
+                F1(OFF_HVWT + ((idx - m1) >> 1)) +
+                F1(OFF_HVWT + ((idx + p1) >> 1)) +
+                F1(OFF_HVWT + ((idx - p1) >> 1)) +
+                F1(OFF_HVWT + ((idx + m1) >> 1)), 2);
+            if (abs(0.5 - F1(OFF_HVWT + (idx >> 1))) < abs(0.5 - hvwtalt))
             {
-                f1[OFF_HVWT + (idx >> 1)] = hvwtalt;
+                F1(OFF_HVWT + (idx >> 1)) = hvwtalt;
             }
         }
         memoryBarrierBuffer();
@@ -1094,10 +1116,10 @@ void main()
 
 const char *kSrcGreenPlaneAssemblyGrid = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 8 || rr >= uRr1 - 8) return;
@@ -1109,30 +1131,30 @@ void main()
     int idx = rr * TILE_SIZE + cc;
     int halfIdx = idx >> 1;
 
-    float d0 = f0[OFF_HCD + idx] * (1.0 - f1[OFF_HVWT + halfIdx]) + f0[OFF_VCD + idx] * f1[OFF_HVWT + halfIdx];
-    f1[OFF_DGRB0 + halfIdx] = d0;
-    float g = f0[OFF_CFA + idx] + d0;
-    f0[OFF_RGBGREEN + idx] = g;
+    float d0 = F0(OFF_HCD + idx) * (1.0 - F1(OFF_HVWT + halfIdx)) + F0(OFF_VCD + idx) * F1(OFF_HVWT + halfIdx);
+    F1(OFF_DGRB0 + halfIdx) = d0;
+    float g = F0(OFF_CFA + idx) + d0;
+    F0(OFF_RGBGREEN + idx) = g;
 
-    if (u0[OFF_NYQUIST + halfIdx] != 0u)
+    if (U0(OFF_NYQUIST + halfIdx) != 0u)
     {
-        f1[OFF_DGRB2H + halfIdx] = sqr_f(g - xdiv2f_probe(f0[OFF_RGBGREEN + idx - 1] + f0[OFF_RGBGREEN + idx + 1]));
-        f1[OFF_DGRB2V + halfIdx] = sqr_f(g - xdiv2f_probe(f0[OFF_RGBGREEN + idx - v1] + f0[OFF_RGBGREEN + idx + v1]));
+        F1(OFF_DGRB2H + halfIdx) = sqr_f(g - xdiv2f_probe(F0(OFF_RGBGREEN + idx - 1) + F0(OFF_RGBGREEN + idx + 1)));
+        F1(OFF_DGRB2V + halfIdx) = sqr_f(g - xdiv2f_probe(F0(OFF_RGBGREEN + idx - v1) + F0(OFF_RGBGREEN + idx + v1)));
     }
     else
     {
-        f1[OFF_DGRB2H + halfIdx] = 0.0;
-        f1[OFF_DGRB2V + halfIdx] = 0.0;
+        F1(OFF_DGRB2H + halfIdx) = 0.0;
+        F1(OFF_DGRB2V + halfIdx) = 0.0;
     }
 }
 )GLSL";
 
 const char *kSrcNyquistGreenRefinement = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 8 || rr >= uRr1 - 8) return;
@@ -1147,37 +1169,37 @@ void main()
     int m2 = 2 * TILE_SIZE + 2;
     float epssq = KEPS * KEPS;
     int idx = rr * TILE_SIZE + cc;
-    if (u0[OFF_NYQUIST + (idx >> 1)] == 0u) return;
+    if (U0(OFF_NYQUIST + (idx >> 1)) == 0u) return;
 
     float gvarh = epssq + (
-        gquinc(0) * f1[OFF_DGRB2H + (idx >> 1)] +
-        gquinc(1) * (f1[OFF_DGRB2H + ((idx - m1) >> 1)] + f1[OFF_DGRB2H + ((idx + p1) >> 1)] +
-                     f1[OFF_DGRB2H + ((idx - p1) >> 1)] + f1[OFF_DGRB2H + ((idx + m1) >> 1)]) +
-        gquinc(2) * (f1[OFF_DGRB2H + ((idx - v2) >> 1)] + f1[OFF_DGRB2H + ((idx - 2) >> 1)] +
-                     f1[OFF_DGRB2H + ((idx + 2) >> 1)] + f1[OFF_DGRB2H + ((idx + v2) >> 1)]) +
-        gquinc(3) * (f1[OFF_DGRB2H + ((idx - m2) >> 1)] + f1[OFF_DGRB2H + ((idx + p2) >> 1)] +
-                     f1[OFF_DGRB2H + ((idx - p2) >> 1)] + f1[OFF_DGRB2H + ((idx + m2) >> 1)]));
+        gquinc(0) * F1(OFF_DGRB2H + (idx >> 1)) +
+        gquinc(1) * (F1(OFF_DGRB2H + ((idx - m1) >> 1)) + F1(OFF_DGRB2H + ((idx + p1) >> 1)) +
+                     F1(OFF_DGRB2H + ((idx - p1) >> 1)) + F1(OFF_DGRB2H + ((idx + m1) >> 1))) +
+        gquinc(2) * (F1(OFF_DGRB2H + ((idx - v2) >> 1)) + F1(OFF_DGRB2H + ((idx - 2) >> 1)) +
+                     F1(OFF_DGRB2H + ((idx + 2) >> 1)) + F1(OFF_DGRB2H + ((idx + v2) >> 1))) +
+        gquinc(3) * (F1(OFF_DGRB2H + ((idx - m2) >> 1)) + F1(OFF_DGRB2H + ((idx + p2) >> 1)) +
+                     F1(OFF_DGRB2H + ((idx - p2) >> 1)) + F1(OFF_DGRB2H + ((idx + m2) >> 1))));
     float gvarv = epssq + (
-        gquinc(0) * f1[OFF_DGRB2V + (idx >> 1)] +
-        gquinc(1) * (f1[OFF_DGRB2V + ((idx - m1) >> 1)] + f1[OFF_DGRB2V + ((idx + p1) >> 1)] +
-                     f1[OFF_DGRB2V + ((idx - p1) >> 1)] + f1[OFF_DGRB2V + ((idx + m1) >> 1)]) +
-        gquinc(2) * (f1[OFF_DGRB2V + ((idx - v2) >> 1)] + f1[OFF_DGRB2V + ((idx - 2) >> 1)] +
-                     f1[OFF_DGRB2V + ((idx + 2) >> 1)] + f1[OFF_DGRB2V + ((idx + v2) >> 1)]) +
-        gquinc(3) * (f1[OFF_DGRB2V + ((idx - m2) >> 1)] + f1[OFF_DGRB2V + ((idx + p2) >> 1)] +
-                     f1[OFF_DGRB2V + ((idx - p2) >> 1)] + f1[OFF_DGRB2V + ((idx + m2) >> 1)]));
+        gquinc(0) * F1(OFF_DGRB2V + (idx >> 1)) +
+        gquinc(1) * (F1(OFF_DGRB2V + ((idx - m1) >> 1)) + F1(OFF_DGRB2V + ((idx + p1) >> 1)) +
+                     F1(OFF_DGRB2V + ((idx - p1) >> 1)) + F1(OFF_DGRB2V + ((idx + m1) >> 1))) +
+        gquinc(2) * (F1(OFF_DGRB2V + ((idx - v2) >> 1)) + F1(OFF_DGRB2V + ((idx - 2) >> 1)) +
+                     F1(OFF_DGRB2V + ((idx + 2) >> 1)) + F1(OFF_DGRB2V + ((idx + v2) >> 1))) +
+        gquinc(3) * (F1(OFF_DGRB2V + ((idx - m2) >> 1)) + F1(OFF_DGRB2V + ((idx + p2) >> 1)) +
+                     F1(OFF_DGRB2V + ((idx - p2) >> 1)) + F1(OFF_DGRB2V + ((idx + m2) >> 1))));
 
-    float d0 = (f0[OFF_HCD + idx] * gvarv + f0[OFF_VCD + idx] * gvarh) / (gvarv + gvarh);
-    f1[OFF_DGRB0 + (idx >> 1)] = d0;
-    f0[OFF_RGBGREEN + idx] = f0[OFF_CFA + idx] + d0;
+    float d0 = (F0(OFF_HCD + idx) * gvarv + F0(OFF_VCD + idx) * gvarh) / (gvarv + gvarh);
+    F1(OFF_DGRB0 + (idx >> 1)) = d0;
+    F0(OFF_RGBGREEN + idx) = F0(OFF_CFA + idx) + d0;
 }
 )GLSL";
 
 const char *kSrcDiagonalRbInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 8 || rr >= uRr1 - 8) return;
@@ -1195,48 +1217,48 @@ void main()
     int idx = rr * TILE_SIZE + cc;
     int halfIdx = idx >> 1;
 
-    float cfaIdx = f0[OFF_CFA + idx];
-    float crse = xmul2f_probe(f0[OFF_CFA + idx + m1]) / (KEPS + cfaIdx + f0[OFF_CFA + idx + m2]);
-    float crnw = xmul2f_probe(f0[OFF_CFA + idx - m1]) / (KEPS + cfaIdx + f0[OFF_CFA + idx - m2]);
-    float crne = xmul2f_probe(f0[OFF_CFA + idx + p1]) / (KEPS + cfaIdx + f0[OFF_CFA + idx + p2]);
-    float crsw = xmul2f_probe(f0[OFF_CFA + idx - p1]) / (KEPS + cfaIdx + f0[OFF_CFA + idx - p2]);
+    float cfaIdx = F0(OFF_CFA + idx);
+    float crse = xmul2f_probe(F0(OFF_CFA + idx + m1)) / (KEPS + cfaIdx + F0(OFF_CFA + idx + m2));
+    float crnw = xmul2f_probe(F0(OFF_CFA + idx - m1)) / (KEPS + cfaIdx + F0(OFF_CFA + idx - m2));
+    float crne = xmul2f_probe(F0(OFF_CFA + idx + p1)) / (KEPS + cfaIdx + F0(OFF_CFA + idx + p2));
+    float crsw = xmul2f_probe(F0(OFF_CFA + idx - p1)) / (KEPS + cfaIdx + F0(OFF_CFA + idx - p2));
 
     float rbse = (abs(1.0 - crse) < K_ADAPTIVE_RATIO_THRESHOLD)
-        ? cfaIdx * crse : f0[OFF_CFA + idx + m1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx + m2]);
+        ? cfaIdx * crse : F0(OFF_CFA + idx + m1) + xdiv2f_probe(cfaIdx - F0(OFF_CFA + idx + m2));
     float rbnw = (abs(1.0 - crnw) < K_ADAPTIVE_RATIO_THRESHOLD)
-        ? cfaIdx * crnw : f0[OFF_CFA + idx - m1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx - m2]);
+        ? cfaIdx * crnw : F0(OFF_CFA + idx - m1) + xdiv2f_probe(cfaIdx - F0(OFF_CFA + idx - m2));
     float rbne = (abs(1.0 - crne) < K_ADAPTIVE_RATIO_THRESHOLD)
-        ? cfaIdx * crne : f0[OFF_CFA + idx + p1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx + p2]);
+        ? cfaIdx * crne : F0(OFF_CFA + idx + p1) + xdiv2f_probe(cfaIdx - F0(OFF_CFA + idx + p2));
     float rbsw = (abs(1.0 - crsw) < K_ADAPTIVE_RATIO_THRESHOLD)
-        ? cfaIdx * crsw : f0[OFF_CFA + idx - p1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx - p2]);
+        ? cfaIdx * crsw : F0(OFF_CFA + idx - p1) + xdiv2f_probe(cfaIdx - F0(OFF_CFA + idx - p2));
 
-    float wtse = KEPS + f1[OFF_DELM + halfIdx] + f1[OFF_DELM + ((idx + m1) >> 1)] + f1[OFF_DELM + ((idx + m2) >> 1)];
-    float wtnw = KEPS + f1[OFF_DELM + halfIdx] + f1[OFF_DELM + ((idx - m1) >> 1)] + f1[OFF_DELM + ((idx - m2) >> 1)];
-    float wtne = KEPS + f1[OFF_DELP + halfIdx] + f1[OFF_DELP + ((idx + p1) >> 1)] + f1[OFF_DELP + ((idx + p2) >> 1)];
-    float wtsw = KEPS + f1[OFF_DELP + halfIdx] + f1[OFF_DELP + ((idx - p1) >> 1)] + f1[OFF_DELP + ((idx - p2) >> 1)];
+    float wtse = KEPS + F1(OFF_DELM + halfIdx) + F1(OFF_DELM + ((idx + m1) >> 1)) + F1(OFF_DELM + ((idx + m2) >> 1));
+    float wtnw = KEPS + F1(OFF_DELM + halfIdx) + F1(OFF_DELM + ((idx - m1) >> 1)) + F1(OFF_DELM + ((idx - m2) >> 1));
+    float wtne = KEPS + F1(OFF_DELP + halfIdx) + F1(OFF_DELP + ((idx + p1) >> 1)) + F1(OFF_DELP + ((idx + p2) >> 1));
+    float wtsw = KEPS + F1(OFF_DELP + halfIdx) + F1(OFF_DELP + ((idx - p1) >> 1)) + F1(OFF_DELP + ((idx - p2) >> 1));
 
     float rbmVal = (wtse * rbnw + wtnw * rbse) / (wtse + wtnw);
     float rbpVal = (wtne * rbsw + wtsw * rbne) / (wtne + wtsw);
 
     float rbvarm = epssq + (
-        gauss_seven(0) * (f1[OFF_DGRBSQ1M + ((idx - v1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx - 1) >> 1)] +
-                          f1[OFF_DGRBSQ1M + ((idx + 1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx + v1) >> 1)]) +
-        gauss_seven(1) * (f1[OFF_DGRBSQ1M + ((idx - v2 - 1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx - v2 + 1) >> 1)] +
-                          f1[OFF_DGRBSQ1M + ((idx - 2 - v1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx + 2 - v1) >> 1)] +
-                          f1[OFF_DGRBSQ1M + ((idx - 2 + v1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx + 2 + v1) >> 1)] +
-                          f1[OFF_DGRBSQ1M + ((idx + v2 - 1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx + v2 + 1) >> 1)]));
+        gauss_seven(0) * (F1(OFF_DGRBSQ1M + ((idx - v1) >> 1)) + F1(OFF_DGRBSQ1M + ((idx - 1) >> 1)) +
+                          F1(OFF_DGRBSQ1M + ((idx + 1) >> 1)) + F1(OFF_DGRBSQ1M + ((idx + v1) >> 1))) +
+        gauss_seven(1) * (F1(OFF_DGRBSQ1M + ((idx - v2 - 1) >> 1)) + F1(OFF_DGRBSQ1M + ((idx - v2 + 1) >> 1)) +
+                          F1(OFF_DGRBSQ1M + ((idx - 2 - v1) >> 1)) + F1(OFF_DGRBSQ1M + ((idx + 2 - v1) >> 1)) +
+                          F1(OFF_DGRBSQ1M + ((idx - 2 + v1) >> 1)) + F1(OFF_DGRBSQ1M + ((idx + 2 + v1) >> 1)) +
+                          F1(OFF_DGRBSQ1M + ((idx + v2 - 1) >> 1)) + F1(OFF_DGRBSQ1M + ((idx + v2 + 1) >> 1))));
     float rbvarp = epssq + (
-        gauss_seven(0) * (f1[OFF_DGRBSQ1P + ((idx - v1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx - 1) >> 1)] +
-                          f1[OFF_DGRBSQ1P + ((idx + 1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx + v1) >> 1)]) +
-        gauss_seven(1) * (f1[OFF_DGRBSQ1P + ((idx - v2 - 1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx - v2 + 1) >> 1)] +
-                          f1[OFF_DGRBSQ1P + ((idx - 2 - v1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx + 2 - v1) >> 1)] +
-                          f1[OFF_DGRBSQ1P + ((idx - 2 + v1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx + 2 + v1) >> 1)] +
-                          f1[OFF_DGRBSQ1P + ((idx + v2 - 1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx + v2 + 1) >> 1)]));
-    f1[OFF_PMWT + halfIdx] = rbvarm / (rbvarp + rbvarm);
+        gauss_seven(0) * (F1(OFF_DGRBSQ1P + ((idx - v1) >> 1)) + F1(OFF_DGRBSQ1P + ((idx - 1) >> 1)) +
+                          F1(OFF_DGRBSQ1P + ((idx + 1) >> 1)) + F1(OFF_DGRBSQ1P + ((idx + v1) >> 1))) +
+        gauss_seven(1) * (F1(OFF_DGRBSQ1P + ((idx - v2 - 1) >> 1)) + F1(OFF_DGRBSQ1P + ((idx - v2 + 1) >> 1)) +
+                          F1(OFF_DGRBSQ1P + ((idx - 2 - v1) >> 1)) + F1(OFF_DGRBSQ1P + ((idx + 2 - v1) >> 1)) +
+                          F1(OFF_DGRBSQ1P + ((idx - 2 + v1) >> 1)) + F1(OFF_DGRBSQ1P + ((idx + 2 + v1) >> 1)) +
+                          F1(OFF_DGRBSQ1P + ((idx + v2 - 1) >> 1)) + F1(OFF_DGRBSQ1P + ((idx + v2 + 1) >> 1))));
+    F1(OFF_PMWT + halfIdx) = rbvarm / (rbvarp + rbvarm);
 
     if (rbpVal < cfaIdx)
     {
-        float bounded = ulim_f(rbpVal, f0[OFF_CFA + idx - p1], f0[OFF_CFA + idx + p1]);
+        float bounded = ulim_f(rbpVal, F0(OFF_CFA + idx - p1), F0(OFF_CFA + idx + p1));
         if (xmul2f_probe(rbpVal) < cfaIdx)
             rbpVal = bounded;
         else
@@ -1247,7 +1269,7 @@ void main()
     }
     if (rbmVal < cfaIdx)
     {
-        float bounded = ulim_f(rbmVal, f0[OFF_CFA + idx - m1], f0[OFF_CFA + idx + m1]);
+        float bounded = ulim_f(rbmVal, F0(OFF_CFA + idx - m1), F0(OFF_CFA + idx + m1));
         if (xmul2f_probe(rbmVal) < cfaIdx)
             rbmVal = bounded;
         else
@@ -1257,21 +1279,21 @@ void main()
         }
     }
     if (rbpVal > K_CLIP_POINT)
-        rbpVal = ulim_f(rbpVal, f0[OFF_CFA + idx - p1], f0[OFF_CFA + idx + p1]);
+        rbpVal = ulim_f(rbpVal, F0(OFF_CFA + idx - p1), F0(OFF_CFA + idx + p1));
     if (rbmVal > K_CLIP_POINT)
-        rbmVal = ulim_f(rbmVal, f0[OFF_CFA + idx - m1], f0[OFF_CFA + idx + m1]);
+        rbmVal = ulim_f(rbmVal, F0(OFF_CFA + idx - m1), F0(OFF_CFA + idx + m1));
 
-    f1[OFF_RBM + halfIdx] = rbmVal;
-    f1[OFF_RBP + halfIdx] = rbpVal;
+    F1(OFF_RBM + halfIdx) = rbmVal;
+    F1(OFF_RBP + halfIdx) = rbpVal;
 }
 )GLSL";
 
 const char *kSrcPmwtRefinement = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     if (gl_WorkGroupID.x != 0u) return;
     int tid = int(gl_LocalInvocationID.x);
     int p1 = -TILE_SIZE + 1;
@@ -1285,14 +1307,14 @@ void main()
             int idx = rr * TILE_SIZE + cc;
             int halfIdx = idx >> 1;
             float alt = xdivf_probe(
-                f1[OFF_PMWT + ((idx - m1) >> 1)] +
-                f1[OFF_PMWT + ((idx + p1) >> 1)] +
-                f1[OFF_PMWT + ((idx - p1) >> 1)] +
-                f1[OFF_PMWT + ((idx + m1) >> 1)], 2);
-            f1[OFF_PMWTALT + halfIdx] = alt;
-            if (abs(0.5 - f1[OFF_PMWT + halfIdx]) < abs(0.5 - alt))
+                F1(OFF_PMWT + ((idx - m1) >> 1)) +
+                F1(OFF_PMWT + ((idx + p1) >> 1)) +
+                F1(OFF_PMWT + ((idx - p1) >> 1)) +
+                F1(OFF_PMWT + ((idx + m1) >> 1)), 2);
+            F1(OFF_PMWTALT + halfIdx) = alt;
+            if (abs(0.5 - F1(OFF_PMWT + halfIdx)) < abs(0.5 - alt))
             {
-                f1[OFF_PMWT + halfIdx] = alt;
+                F1(OFF_PMWT + halfIdx) = alt;
             }
         }
         memoryBarrierBuffer();
@@ -1303,10 +1325,10 @@ void main()
 
 const char *kSrcRbintAssemblyGrid = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 10 || rr >= uRr1 - 10) return;
@@ -1316,18 +1338,18 @@ void main()
 
     int idx = rr * TILE_SIZE + cc;
     int halfIdx = idx >> 1;
-    float pm = f1[OFF_PMWT + halfIdx];
-    f1[OFF_RBINT + halfIdx] = xdiv2f_probe(
-        f0[OFF_CFA + idx] + f1[OFF_RBM + halfIdx] * (1.0 - pm) + f1[OFF_RBP + halfIdx] * pm);
+    float pm = F1(OFF_PMWT + halfIdx);
+    F1(OFF_RBINT + halfIdx) = xdiv2f_probe(
+        F0(OFF_CFA + idx) + F1(OFF_RBM + halfIdx) * (1.0 - pm) + F1(OFF_RBP + halfIdx) * pm);
 }
 )GLSL";
 
 const char *kSrcDiagonalGreenCorrection = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 12 || rr >= uRr1 - 12) return;
@@ -1338,18 +1360,18 @@ void main()
     int v1 = TILE_SIZE;
     int idx = rr * TILE_SIZE + cc;
     int halfIdx = idx >> 1;
-    if (abs(0.5 - f1[OFF_PMWT + halfIdx]) < abs(0.5 - f1[OFF_HVWT + halfIdx])) return;
+    if (abs(0.5 - F1(OFF_PMWT + halfIdx)) < abs(0.5 - F1(OFF_HVWT + halfIdx))) return;
 
-    float rbC = f1[OFF_RBINT + halfIdx];
-    float rbU = f1[OFF_RBINT + halfIdx - v1];
-    float rbD = f1[OFF_RBINT + halfIdx + v1];
-    float rbL = f1[OFF_RBINT + halfIdx - 1];
-    float rbR = f1[OFF_RBINT + halfIdx + 1];
+    float rbC = F1(OFF_RBINT + halfIdx);
+    float rbU = F1(OFF_RBINT + halfIdx - v1);
+    float rbD = F1(OFF_RBINT + halfIdx + v1);
+    float rbL = F1(OFF_RBINT + halfIdx - 1);
+    float rbR = F1(OFF_RBINT + halfIdx + 1);
 
-    float cfaU = f0[OFF_CFA + idx - v1];
-    float cfaD = f0[OFF_CFA + idx + v1];
-    float cfaL = f0[OFF_CFA + idx - 1];
-    float cfaR = f0[OFF_CFA + idx + 1];
+    float cfaU = F0(OFF_CFA + idx - v1);
+    float cfaD = F0(OFF_CFA + idx + v1);
+    float cfaL = F0(OFF_CFA + idx - 1);
+    float cfaR = F0(OFF_CFA + idx + 1);
 
     float cru = double_twice_div_probe(cfaU, KEPS + rbC + rbU);
     float crd = double_twice_div_probe(cfaD, KEPS + rbC + rbD);
@@ -1361,10 +1383,10 @@ void main()
     float gl = (abs(1.0 - crl) < K_ADAPTIVE_RATIO_THRESHOLD) ? rbC * crl : cfaL + xdiv2f_probe(rbC - rbL);
     float gr = (abs(1.0 - crr) < K_ADAPTIVE_RATIO_THRESHOLD) ? rbC * crr : cfaR + xdiv2f_probe(rbC - rbR);
 
-    float gintv = (f0[OFF_DIRWTS0 + idx - v1] * gd + f0[OFF_DIRWTS0 + idx + v1] * gu) /
-                  (f0[OFF_DIRWTS0 + idx + v1] + f0[OFF_DIRWTS0 + idx - v1]);
-    float ginth = (f0[OFF_DIRWTS1 + idx - 1] * gr + f0[OFF_DIRWTS1 + idx + 1] * gl) /
-                  (f0[OFF_DIRWTS1 + idx - 1] + f0[OFF_DIRWTS1 + idx + 1]);
+    float gintv = (F0(OFF_DIRWTS0 + idx - v1) * gd + F0(OFF_DIRWTS0 + idx + v1) * gu) /
+                  (F0(OFF_DIRWTS0 + idx + v1) + F0(OFF_DIRWTS0 + idx - v1));
+    float ginth = (F0(OFF_DIRWTS1 + idx - 1) * gr + F0(OFF_DIRWTS1 + idx + 1) * gl) /
+                  (F0(OFF_DIRWTS1 + idx - 1) + F0(OFF_DIRWTS1 + idx + 1));
 
     if (gintv < rbC)
     {
@@ -1389,19 +1411,19 @@ void main()
     if (ginth > K_CLIP_POINT) ginth = ulim_f(ginth, cfaL, cfaR);
     if (gintv > K_CLIP_POINT) gintv = ulim_f(gintv, cfaU, cfaD);
 
-    float hv = f1[OFF_HVWT + halfIdx];
+    float hv = F1(OFF_HVWT + halfIdx);
     float g = ginth * (1.0 - hv) + gintv * hv;
-    f0[OFF_RGBGREEN + idx] = g;
-    f1[OFF_DGRB0 + halfIdx] = g - f0[OFF_CFA + idx];
+    F0(OFF_RGBGREEN + idx) = g;
+    F1(OFF_DGRB0 + halfIdx) = g - F0(OFF_CFA + idx);
 }
 )GLSL";
 
 const char *kSrcChrominanceCosetSplit = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
 
@@ -1422,17 +1444,17 @@ void main()
     if (cc < 13 - ex || cc >= uCc1 - 12 || ((cc - (13 - ex)) & 1) != 0) return;
 
     int halfIdx = (rr * TILE_SIZE + cc) >> 1;
-    f1[OFF_DGRB1 + halfIdx] = f1[OFF_DGRB0 + halfIdx];
-    f1[OFF_DGRB0 + halfIdx] = 0.0;
+    F1(OFF_DGRB1 + halfIdx) = F1(OFF_DGRB0 + halfIdx);
+    F1(OFF_DGRB0 + halfIdx) = 0.0;
 }
 )GLSL";
 
 const char *kSrcFancyChrominanceInterpolation = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 14 || rr >= uRr1 - 14) return;
@@ -1449,78 +1471,72 @@ void main()
     int channel = 1 - fc_rggb(rr, cc) / 2;
     int base = (channel == 0) ? OFF_DGRB0 : OFF_DGRB1;
 
-    float d_mm1 = f1[base + ((idx - m1) >> 1)];
-    float d_pm1 = f1[base + ((idx + m1) >> 1)];
-    float d_mm3 = f1[base + ((idx - m3) >> 1)];
-    float d_pm3 = f1[base + ((idx + m3) >> 1)];
-    float d_pp1 = f1[base + ((idx + p1) >> 1)];
-    float d_mp1 = f1[base + ((idx - p1) >> 1)];
-    float d_pp3 = f1[base + ((idx + p3) >> 1)];
-    float d_mp3 = f1[base + ((idx - p3) >> 1)];
+    float d_mm1 = F1(base + ((idx - m1) >> 1));
+    float d_pm1 = F1(base + ((idx + m1) >> 1));
+    float d_mm3 = F1(base + ((idx - m3) >> 1));
+    float d_pm3 = F1(base + ((idx + m3) >> 1));
+    float d_pp1 = F1(base + ((idx + p1) >> 1));
+    float d_mp1 = F1(base + ((idx - p1) >> 1));
+    float d_pp3 = F1(base + ((idx + p3) >> 1));
+    float d_mp3 = F1(base + ((idx - p3) >> 1));
 
     float wtnw = 1.0 / (KEPS + abs(d_mm1 - d_pm1) + abs(d_mm1 - d_mm3) + abs(d_pm1 - d_mm3));
     float wtne = 1.0 / (KEPS + abs(d_pp1 - d_mp1) + abs(d_pp1 - d_pp3) + abs(d_mp1 - d_pp3));
     float wtsw = 1.0 / (KEPS + abs(d_mp1 - d_pp1) + abs(d_mp1 - d_pm3) + abs(d_pp1 - d_mp3));
     float wtse = 1.0 / (KEPS + abs(d_pm1 - d_mm1) + abs(d_pm1 - d_mp3) + abs(d_mm1 - d_pm3));
 
-    f1[base + (idx >> 1)] =
-        (wtnw * (1.325 * d_mm1 - 0.175 * d_mm3 - 0.075 * f1[base + ((idx - m1 - 2) >> 1)] - 0.075 * f1[base + ((idx - m1 - v2) >> 1)]) +
-         wtne * (1.325 * d_pp1 - 0.175 * d_pp3 - 0.075 * f1[base + ((idx + p1 + 2) >> 1)] - 0.075 * f1[base + ((idx + p1 + v2) >> 1)]) +
-         wtsw * (1.325 * d_mp1 - 0.175 * d_mp3 - 0.075 * f1[base + ((idx - p1 - 2) >> 1)] - 0.075 * f1[base + ((idx - p1 - v2) >> 1)]) +
-         wtse * (1.325 * d_pm1 - 0.175 * d_pm3 - 0.075 * f1[base + ((idx + m1 + 2) >> 1)] - 0.075 * f1[base + ((idx + m1 + v2) >> 1)])) /
+    F1(base + (idx >> 1)) =
+        (wtnw * (1.325 * d_mm1 - 0.175 * d_mm3 - 0.075 * F1(base + ((idx - m1 - 2) >> 1)) - 0.075 * F1(base + ((idx - m1 - v2) >> 1))) +
+         wtne * (1.325 * d_pp1 - 0.175 * d_pp3 - 0.075 * F1(base + ((idx + p1 + 2) >> 1)) - 0.075 * F1(base + ((idx + p1 + v2) >> 1))) +
+         wtsw * (1.325 * d_mp1 - 0.175 * d_mp3 - 0.075 * F1(base + ((idx - p1 - 2) >> 1)) - 0.075 * F1(base + ((idx - p1 - v2) >> 1))) +
+         wtse * (1.325 * d_pm1 - 0.175 * d_pm3 - 0.075 * F1(base + ((idx + m1 + 2) >> 1)) - 0.075 * F1(base + ((idx + m1 + v2) >> 1)))) /
         (wtnw + wtne + wtsw + wtse);
 }
 )GLSL";
 
 const char *kSrcFinalOutputPlanes = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
-uniform int uRr1;
-uniform int uCc1;
 void main()
 {
+    int uRr1, uCc1;
+    getTileDims(uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 16 || rr >= uRr1 - 16 || cc < 16 || cc >= uCc1 - 16) return;
 
     int idx = rr * TILE_SIZE + cc;
-    float g = f0[OFF_RGBGREEN + idx];
+    float g = F0(OFF_RGBGREEN + idx);
     if ((fc_rggb(rr, cc) & 1) != 0)
     {
-        float wU = f1[OFF_HVWT + ((idx - TILE_SIZE) >> 1)];
-        float wR = 1.0 - f1[OFF_HVWT + ((idx + 1) >> 1)];
-        float wL = 1.0 - f1[OFF_HVWT + ((idx - 1) >> 1)];
-        float wD = f1[OFF_HVWT + ((idx + TILE_SIZE) >> 1)];
+        float wU = F1(OFF_HVWT + ((idx - TILE_SIZE) >> 1));
+        float wR = 1.0 - F1(OFF_HVWT + ((idx + 1) >> 1));
+        float wL = 1.0 - F1(OFF_HVWT + ((idx - 1) >> 1));
+        float wD = F1(OFF_HVWT + ((idx + TILE_SIZE) >> 1));
         float temp = 1.0 / (wU + wR + wL + wD);
 
-        f0[OFF_RED + idx] = 65535.0 * (g - (
-            wU * f1[OFF_DGRB0 + ((idx - TILE_SIZE) >> 1)] +
-            wR * f1[OFF_DGRB0 + ((idx + 1) >> 1)] +
-            wL * f1[OFF_DGRB0 + ((idx - 1) >> 1)] +
-            wD * f1[OFF_DGRB0 + ((idx + TILE_SIZE) >> 1)]) * temp);
-        f0[OFF_BLUE + idx] = 65535.0 * (g - (
-            wU * f1[OFF_DGRB1 + ((idx - TILE_SIZE) >> 1)] +
-            wR * f1[OFF_DGRB1 + ((idx + 1) >> 1)] +
-            wL * f1[OFF_DGRB1 + ((idx - 1) >> 1)] +
-            wD * f1[OFF_DGRB1 + ((idx + TILE_SIZE) >> 1)]) * temp);
+        F0(OFF_RED + idx) = 65535.0 * (g - (
+            wU * F1(OFF_DGRB0 + ((idx - TILE_SIZE) >> 1)) +
+            wR * F1(OFF_DGRB0 + ((idx + 1) >> 1)) +
+            wL * F1(OFF_DGRB0 + ((idx - 1) >> 1)) +
+            wD * F1(OFF_DGRB0 + ((idx + TILE_SIZE) >> 1))) * temp);
+        F0(OFF_BLUE + idx) = 65535.0 * (g - (
+            wU * F1(OFF_DGRB1 + ((idx - TILE_SIZE) >> 1)) +
+            wR * F1(OFF_DGRB1 + ((idx + 1) >> 1)) +
+            wL * F1(OFF_DGRB1 + ((idx - 1) >> 1)) +
+            wD * F1(OFF_DGRB1 + ((idx + TILE_SIZE) >> 1))) * temp);
     }
     else
     {
-        f0[OFF_RED + idx] = 65535.0 * (g - f1[OFF_DGRB0 + (idx >> 1)]);
-        f0[OFF_BLUE + idx] = 65535.0 * (g - f1[OFF_DGRB1 + (idx >> 1)]);
+        F0(OFF_RED + idx) = 65535.0 * (g - F1(OFF_DGRB0 + (idx >> 1)));
+        F0(OFF_BLUE + idx) = 65535.0 * (g - F1(OFF_DGRB1 + (idx >> 1)));
     }
-    f0[OFF_GREEN + idx] = 65535.0 * g;
+    F0(OFF_GREEN + idx) = 65535.0 * g;
 }
 )GLSL";
 
 const char *kSrcStoreTileRgba16PostWbUndo = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 0, rgba16) writeonly uniform image2D uOutRgba16;
-uniform int uWidth;
-uniform int uHeight;
-uniform int uTop;
-uniform int uLeft;
-uniform int uRr1;
-uniform int uCc1;
 uniform int uBlackLevel;
 uniform uvec2 uWbR; // the double's bits (low word first), unpacked with packDouble2x32
 uniform uvec2 uWbG;
@@ -1543,6 +1559,8 @@ float undo_wb_norm(uint u16Val, double wbMul, double blackLvl)
 
 void main()
 {
+    int uTop, uLeft, uRr1, uCc1;
+    getTileBounds(uTop, uLeft, uRr1, uCc1);
     int cc = int(gl_GlobalInvocationID.x);
     int rr = int(gl_GlobalInvocationID.y);
     if (rr < 16 || rr >= uRr1 - 16 || cc < 16 || cc >= uCc1 - 16) return;
@@ -1552,9 +1570,9 @@ void main()
     if (row < 0 || row >= uHeight || col < 0 || col >= uWidth) return;
 
     int tileIndex = rr * TILE_SIZE + cc;
-    uint r = truncate_amaze_float_to_u16(f0[OFF_RED + tileIndex]);
-    uint g = truncate_amaze_float_to_u16(f0[OFF_GREEN + tileIndex]);
-    uint b = truncate_amaze_float_to_u16(f0[OFF_BLUE + tileIndex]);
+    uint r = truncate_amaze_float_to_u16(F0(OFF_RED + tileIndex));
+    uint g = truncate_amaze_float_to_u16(F0(OFF_GREEN + tileIndex));
+    uint b = truncate_amaze_float_to_u16(F0(OFF_BLUE + tileIndex));
 
     double bl = double(uBlackLevel);
     vec4 rgba = vec4(
@@ -1721,27 +1739,38 @@ void GpuGlComputeAmaze::cleanup(GpuGlComputeContext &ctx)
         m_wsUint.destroy(ctx);
         m_inputSsbo.destroy(ctx);
     }
-    else
-    {
-        // r1b A19: the names live in another context; deleting them here would free that
-        // context's unrelated objects. Forget them (they go with their own context).
-        for (int i = 0; i < kKernelCount; ++i) m_programs[i] = 0;
-        m_wsFloat0 = GpuGlComputeContext::Ssbo();
-        m_wsFloat1 = GpuGlComputeContext::Ssbo();
-        m_wsUint = GpuGlComputeContext::Ssbo();
-        m_inputSsbo = GpuGlComputeContext::Ssbo();
-    }
-    m_ownerGeneration = 0;
+    m_wsFloat0.destroy(ctx);
+    m_wsFloat1.destroy(ctx);
+    m_wsUint.destroy(ctx);
+    m_inputSsbo.destroy(ctx);
+    m_tileGridSsbo.destroy(ctx);
+    m_allocatedTileCapacity = 0;
     m_programsReady = false;
     m_shaderFailed = false;
     m_lastError.clear();
 }
 
-bool GpuGlComputeAmaze::ensureWorkspaceBuffers(GpuGlComputeContext &ctx)
+bool GpuGlComputeAmaze::ensureWorkspaceBuffers(GpuGlComputeContext &ctx, int tileCount)
 {
-    return m_wsFloat0.ensureAllocated(ctx, static_cast<size_t>(kFloatWs0Count) * sizeof(float))
-        && m_wsFloat1.ensureAllocated(ctx, static_cast<size_t>(kFloatWs1Count) * sizeof(float))
-        && m_wsUint.ensureAllocated(ctx, static_cast<size_t>(kUintWsCount) * sizeof(uint32_t));
+    if (tileCount <= 0) return false;
+    if (m_allocatedTileCapacity >= tileCount
+        && m_wsFloat0.id != 0
+        && m_wsFloat1.id != 0
+        && m_wsUint.id != 0
+        && m_tileGridSsbo.id != 0)
+    {
+        return true;
+    }
+    const size_t tiles = static_cast<size_t>(tileCount);
+    const bool ok = m_wsFloat0.ensureAllocated(ctx, tiles * static_cast<size_t>(kFloatWs0Count) * sizeof(float))
+        && m_wsFloat1.ensureAllocated(ctx, tiles * static_cast<size_t>(kFloatWs1Count) * sizeof(float))
+        && m_wsUint.ensureAllocated(ctx, tiles * static_cast<size_t>(kUintWsCount) * sizeof(uint32_t))
+        && m_tileGridSsbo.ensureAllocated(ctx, 4 * sizeof(int));
+    if (ok)
+    {
+        m_allocatedTileCapacity = tileCount;
+    }
+    return ok;
 }
 
 bool GpuGlComputeAmaze::texturesMatchRequest(GpuGlComputeContext &ctx,
@@ -1810,6 +1839,21 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
     // before this render's first image store.
     ctx.memoryBarrierImage();
 
+    const int tilesX = (width + kTileHalo + kTileStep - 1) / kTileStep;
+    const int tilesY = (height + kTileHalo + kTileStep - 1) / kTileStep;
+    const int totalTiles = tilesX * tilesY;
+    if (totalTiles <= 0) return false;
+
+    int batchCapacity = imin_i(totalTiles, kMaxBatchTiles);
+    while (batchCapacity > 1 && !ensureWorkspaceBuffers(ctx, batchCapacity))
+    {
+        batchCapacity /= 2;
+    }
+    if (!ensureWorkspaceBuffers(ctx, batchCapacity))
+    {
+        return false;
+    }
+
     m_wsFloat0.bindBase(ctx, 0);
     m_wsFloat1.bindBase(ctx, 1);
     m_wsUint.bindBase(ctx, 2);
@@ -1817,6 +1861,7 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
     {
         m_inputSsbo.bindBase(ctx, 3);
     }
+    m_tileGridSsbo.bindBase(ctx, 4);
 
     gl->glBindImageTexture(0, outRgba16GlTexture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16);
     if (inR16GlTexture != 0)
@@ -1829,121 +1874,103 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
     const double wbG = wbMultipliers[1];
     const double wbB = wbMultipliers[2];
 
-    for (int top = -kTileHalo; top < height; top += kTileStep)
+    if (loadKernel != kTileLoadFloat)
     {
-        for (int left = -kTileHalo; left < width; left += kTileStep)
+        ctx.useProgram(m_programs[loadKernel]);
+        setUniform1i(gl, m_programs[loadKernel], "uBlackLevel", blackLevel);
+        setUniform1f(gl, m_programs[loadKernel], "uWbR", wbR);
+        setUniform1f(gl, m_programs[loadKernel], "uWbG", wbG);
+        setUniform1f(gl, m_programs[loadKernel], "uWbB", wbB);
+    }
+    ctx.useProgram(m_programs[kStoreTileRgba16PostWbUndo]);
+    setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uBlackLevel", blackLevel);
+    setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbR", wbR);
+    setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbG", wbG);
+    setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbB", wbB);
+
+    const GLuint tileGroupsX = static_cast<GLuint>(kTileSize / 16);
+    const GLuint tileGroupsY = static_cast<GLuint>(kTileSize / 16);
+    const GLuint clearTileGroupsX = static_cast<GLuint>((kFloatWs0Count + 255) / 256);
+    const GLuint clearNyquistGroupsX = static_cast<GLuint>((kHalfTileSamples + 255) / 256);
+
+    for (int tileStart = 0; tileStart < totalTiles; tileStart += batchCapacity)
+    {
+        const int batchTiles = imin_i(batchCapacity, totalTiles - tileStart);
+        const GLuint zGroups = static_cast<GLuint>(batchTiles);
+        const int grid[4] = { width, height, tilesX, tileStart };
+        if (!m_tileGridSsbo.upload(ctx, sizeof(grid), grid))
         {
-            const int bottom = imin_i(top + kTileSize, height + kTileHalo);
-            const int right = imin_i(left + kTileSize, width + kTileHalo);
-            const int rr1 = bottom - top;
-            const int cc1 = right - left;
-
-            // Clear tile workspace
-            ctx.useProgram(m_programs[kClearTile]);
-            ctx.dispatch1D(kFloatWs0Count, 256);
-            ctx.memoryBarrierSsbo();
-
-            // Load tile
-            ctx.useProgram(m_programs[loadKernel]);
-            setUniform1i(gl, m_programs[loadKernel], "uWidth", width);
-            setUniform1i(gl, m_programs[loadKernel], "uHeight", height);
-            setUniform1i(gl, m_programs[loadKernel], "uTop", top);
-            setUniform1i(gl, m_programs[loadKernel], "uLeft", left);
-            setUniform1i(gl, m_programs[loadKernel], "uRr1", rr1);
-            setUniform1i(gl, m_programs[loadKernel], "uCc1", cc1);
-            if (loadKernel != kTileLoadFloat)
-            {
-                setUniform1i(gl, m_programs[loadKernel], "uBlackLevel", blackLevel);
-                setUniformDoubleBits(gl, m_programs[loadKernel], "uWbR", wbR);
-                setUniformDoubleBits(gl, m_programs[loadKernel], "uWbG", wbG);
-                setUniformDoubleBits(gl, m_programs[loadKernel], "uWbB", wbB);
-            }
-            ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
-            ctx.memoryBarrierSsbo();
-
-            auto dispatchTile2D = [&](int k)
-            {
-                ctx.useProgram(m_programs[k]);
-                setUniform1i(gl, m_programs[k], "uRr1", rr1);
-                setUniform1i(gl, m_programs[k], "uCc1", cc1);
-                ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
-                ctx.memoryBarrierSsbo();
-            };
-
-            dispatchTile2D(kGradients);
-            dispatchTile2D(kDiagonalPrecursors);
-            dispatchTile2D(kGreenInterpolation);
-            dispatchTile2D(kVarianceCandidateFinals);
-            dispatchTile2D(kVarianceBuildMaps);
-
-            ctx.useProgram(m_programs[kVarianceHRowPrefix]);
-            setUniform1i(gl, m_programs[kVarianceHRowPrefix], "uRr1", rr1);
-            setUniform1i(gl, m_programs[kVarianceHRowPrefix], "uCc1", cc1);
-            ctx.dispatchGroups(kTileSize, 2, 1);
-            ctx.memoryBarrierSsbo();
-
-            ctx.useProgram(m_programs[kVarianceVColumnPrefix]);
-            setUniform1i(gl, m_programs[kVarianceVColumnPrefix], "uRr1", rr1);
-            setUniform1i(gl, m_programs[kVarianceVColumnPrefix], "uCc1", cc1);
-            ctx.dispatchGroups(kTileSize, 2, 1);
-            ctx.memoryBarrierSsbo();
-
-            dispatchTile2D(kVarianceFinalizePrefix);
-            dispatchTile2D(kHvwtAdaptiveWeights);
-
-            ctx.useProgram(m_programs[kClearNyquistScratch]);
-            ctx.dispatch1D(kHalfTileSamples, 256);
-            ctx.memoryBarrierSsbo();
-
-            dispatchTile2D(kNyquistTest);
-
-            ctx.useProgram(m_programs[kNyquistRefineRowPrefix]);
-            setUniform1i(gl, m_programs[kNyquistRefineRowPrefix], "uRr1", rr1);
-            setUniform1i(gl, m_programs[kNyquistRefineRowPrefix], "uCc1", cc1);
-            ctx.dispatchGroups(1, 1, 1);
-            ctx.memoryBarrierSsbo();
-
-            dispatchTile2D(kNyquistAreaInterpolation);
-
-            ctx.useProgram(m_programs[kGreenPlaneHvwtRefinement]);
-            setUniform1i(gl, m_programs[kGreenPlaneHvwtRefinement], "uRr1", rr1);
-            setUniform1i(gl, m_programs[kGreenPlaneHvwtRefinement], "uCc1", cc1);
-            ctx.dispatchGroups(1, 1, 1);
-            ctx.memoryBarrierSsbo();
-
-            dispatchTile2D(kGreenPlaneAssemblyGrid);
-            dispatchTile2D(kNyquistGreenRefinement);
-            dispatchTile2D(kDiagonalRbInterpolation);
-
-            ctx.useProgram(m_programs[kPmwtRefinement]);
-            setUniform1i(gl, m_programs[kPmwtRefinement], "uRr1", rr1);
-            setUniform1i(gl, m_programs[kPmwtRefinement], "uCc1", cc1);
-            ctx.dispatchGroups(1, 1, 1);
-            ctx.memoryBarrierSsbo();
-
-            dispatchTile2D(kRbintAssemblyGrid);
-            dispatchTile2D(kDiagonalGreenCorrection);
-            dispatchTile2D(kChrominanceCosetSplit);
-            dispatchTile2D(kFancyChrominanceInterpolation);
-            dispatchTile2D(kFinalOutputPlanes);
-
-            ctx.useProgram(m_programs[kStoreTileRgba16PostWbUndo]);
-            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWidth", width);
-            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uHeight", height);
-            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uTop", top);
-            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uLeft", left);
-            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uRr1", rr1);
-            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uCc1", cc1);
-            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uBlackLevel", blackLevel);
-            setUniformDoubleBits(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbR", wbR);
-            setUniformDoubleBits(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbG", wbG);
-            setUniformDoubleBits(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbB", wbB);
-            ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
-            ctx.memoryBarrierImage();
-            // r1c A28: the store reads this tile's planes from the workspace SSBOs; the next
-            // tile's clear must not overwrite them first.
-            ctx.memoryBarrierSsbo();
+            ctx.useProgram(0);
+            return false;
         }
+
+        // Clear tile workspace for all tiles in batch
+        ctx.useProgram(m_programs[kClearTile]);
+        ctx.dispatchGroups(clearTileGroupsX, 1, zGroups);
+        ctx.memoryBarrierSsbo();
+
+        // Load all tiles in batch
+        ctx.useProgram(m_programs[loadKernel]);
+        ctx.dispatchGroups(tileGroupsX, tileGroupsY, zGroups);
+        ctx.memoryBarrierSsbo();
+
+        auto dispatchTile2D = [&](int k)
+        {
+            ctx.useProgram(m_programs[k]);
+            ctx.dispatchGroups(tileGroupsX, tileGroupsY, zGroups);
+            ctx.memoryBarrierSsbo();
+        };
+
+        dispatchTile2D(kGradients);
+        dispatchTile2D(kDiagonalPrecursors);
+        dispatchTile2D(kGreenInterpolation);
+        dispatchTile2D(kVarianceCandidateFinals);
+        dispatchTile2D(kVarianceBuildMaps);
+
+        ctx.useProgram(m_programs[kVarianceHRowPrefix]);
+        ctx.dispatchGroups(static_cast<GLuint>(kTileSize), 2, zGroups);
+        ctx.memoryBarrierSsbo();
+
+        ctx.useProgram(m_programs[kVarianceVColumnPrefix]);
+        ctx.dispatchGroups(static_cast<GLuint>(kTileSize), 2, zGroups);
+        ctx.memoryBarrierSsbo();
+
+        dispatchTile2D(kVarianceFinalizePrefix);
+        dispatchTile2D(kHvwtAdaptiveWeights);
+
+        ctx.useProgram(m_programs[kClearNyquistScratch]);
+        ctx.dispatchGroups(clearNyquistGroupsX, 1, zGroups);
+        ctx.memoryBarrierSsbo();
+
+        dispatchTile2D(kNyquistTest);
+
+        ctx.useProgram(m_programs[kNyquistRefineRowPrefix]);
+        ctx.dispatchGroups(1, 1, zGroups);
+        ctx.memoryBarrierSsbo();
+
+        dispatchTile2D(kNyquistAreaInterpolation);
+
+        ctx.useProgram(m_programs[kGreenPlaneHvwtRefinement]);
+        ctx.dispatchGroups(1, 1, zGroups);
+        ctx.memoryBarrierSsbo();
+
+        dispatchTile2D(kGreenPlaneAssemblyGrid);
+        dispatchTile2D(kNyquistGreenRefinement);
+        dispatchTile2D(kDiagonalRbInterpolation);
+
+        ctx.useProgram(m_programs[kPmwtRefinement]);
+        ctx.dispatchGroups(1, 1, zGroups);
+        ctx.memoryBarrierSsbo();
+
+        dispatchTile2D(kRbintAssemblyGrid);
+        dispatchTile2D(kDiagonalGreenCorrection);
+        dispatchTile2D(kChrominanceCosetSplit);
+        dispatchTile2D(kFancyChrominanceInterpolation);
+        dispatchTile2D(kFinalOutputPlanes);
+
+        ctx.useProgram(m_programs[kStoreTileRgba16PostWbUndo]);
+        ctx.dispatchGroups(tileGroupsX, tileGroupsY, zGroups);
+        ctx.memoryBarrierImage();
     }
 
     ctx.useProgram(0);
@@ -1974,12 +2001,6 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
     blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
-    if (!texturesMatchRequest(ctx, outRgba16GlTexture, 0, width, height, reason)) return false;
-    if (!ensureWorkspaceBuffers(ctx))
-    {
-        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
-        return false;
-    }
 
     const size_t inputBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(float);
     if (!m_inputSsbo.upload(ctx, inputBytes, rawFrame))
@@ -2027,12 +2048,6 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContex
     blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
-    if (!texturesMatchRequest(ctx, outRgba16GlTexture, inR16GlTexture, width, height, reason)) return false;
-    if (!ensureWorkspaceBuffers(ctx))
-    {
-        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
-        return false;
-    }
 
     const bool ok = executeTilePipeline(
         ctx, kTileLoadBayer16ImagePostWb, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, inR16GlTexture);
@@ -2073,12 +2088,6 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
     blackLevel = effectiveBlackLevel(blackLevel);
 
     if (!ensurePrograms(ctx, reason)) return false;
-    if (!texturesMatchRequest(ctx, outRgba16GlTexture, 0, width, height, reason)) return false;
-    if (!ensureWorkspaceBuffers(ctx))
-    {
-        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
-        return false;
-    }
 
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
     const size_t uintCount = (pixelCount + 1u) / 2u;

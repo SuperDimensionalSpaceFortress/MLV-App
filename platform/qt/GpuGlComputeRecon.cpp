@@ -953,10 +953,10 @@ void setUniform4i(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, cons
     if (loc >= 0) gl->glUniform4i(loc, v[0], v[1], v[2], v[3]);
 }
 
-bool copySsbo(GpuGlComputeContext &ctx,
-              const GpuGlComputeContext::Ssbo &src,
-              const GpuGlComputeContext::Ssbo &dst,
-              size_t bytes)
+bool copySsboNoBarrier(GpuGlComputeContext &ctx,
+                       const GpuGlComputeContext::Ssbo &src,
+                       const GpuGlComputeContext::Ssbo &dst,
+                       size_t bytes)
 {
     QOpenGLExtraFunctions *gl = ctx.gl();
     if (!gl || src.id == 0 || dst.id == 0 || bytes == 0) return false;
@@ -965,6 +965,15 @@ bool copySsbo(GpuGlComputeContext &ctx,
     gl->glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, static_cast<GLsizeiptr>(bytes));
     gl->glBindBuffer(GL_COPY_READ_BUFFER, 0);
     gl->glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    return true;
+}
+
+bool copySsbo(GpuGlComputeContext &ctx,
+              const GpuGlComputeContext::Ssbo &src,
+              const GpuGlComputeContext::Ssbo &dst,
+              size_t bytes)
+{
+    if (!copySsboNoBarrier(ctx, src, dst, bytes)) return false;
     ctx.memoryBarrierSsbo();
     return true;
 }
@@ -1254,15 +1263,22 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
     }
 
     const size_t packedWords = (n + 1) / 2;
-    m_packedInScratch.resize(packedWords);
-    std::memcpy(m_packedInScratch.data(), rawInputBayer14, n * sizeof(uint16_t));
-    if ((n & 1u) != 0u)
+    if ((n & 1u) == 0u)
     {
-        m_packedInScratch.back() &= 0xFFFFu;
+        if (!m_bufIn.upload(ctx, n * sizeof(uint16_t), rawInputBayer14))
+        {
+            return fail(QStringLiteral("GL compute recon Bayer14 upload failed"));
+        }
     }
-    if (!m_bufIn.upload(ctx, packedWords * sizeof(uint32_t), m_packedInScratch.data()))
+    else
     {
-        return fail(QStringLiteral("GL compute recon Bayer14 upload failed"));
+        m_packedInScratch.resize(packedWords);
+        std::memcpy(m_packedInScratch.data(), rawInputBayer14, n * sizeof(uint16_t));
+        m_packedInScratch.back() &= 0xFFFFu;
+        if (!m_bufIn.upload(ctx, packedWords * sizeof(uint32_t), m_packedInScratch.data()))
+        {
+            return fail(QStringLiteral("GL compute recon Bayer14 upload failed"));
+        }
     }
     const double afterUploadMs = nowMs();
 
@@ -1321,7 +1337,6 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         setUniform1i(gl, p, "uH", H);
         setUniform4i(gl, p, "uIsBright", state->is_bright);
         ctx.dispatch2D(W, 3, 16, 16);
-        ctx.memoryBarrierSsbo();
     }
     {
         const GLuint p = m_programs[kBorderBotRows];
@@ -1355,8 +1370,9 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
     if (applyChromaSmooth)
     {
         const size_t u32Bytes = n * sizeof(uint32_t);
-        copySsbo(ctx, m_bufBright, m_bufFullresSmooth, u32Bytes);
-        copySsbo(ctx, m_bufDark, m_bufHalfresSmooth, u32Bytes);
+        copySsboNoBarrier(ctx, m_bufBright, m_bufFullresSmooth, u32Bytes);
+        copySsboNoBarrier(ctx, m_bufDark, m_bufHalfresSmooth, u32Bytes);
+        ctx.memoryBarrierSsbo();
 
         const GLuint p = m_programs[kChromaSmooth2x2];
         ctx.useProgram(p);
@@ -1370,7 +1386,6 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         m_bufFullresSmooth.bindBase(ctx, 1);
         setUniform1i(gl, p, "uWhiteLevel", state->white_darkened);
         ctx.dispatch2D(W / 2, H / 2, 16, 16);
-        ctx.memoryBarrierSsbo();
 
         m_bufDark.bindBase(ctx, 0);
         m_bufHalfresSmooth.bindBase(ctx, 1);
@@ -1382,7 +1397,7 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         darkForMix = &m_bufHalfresSmooth;
     }
 
-    // 5. Primary fullres
+    // 5. Primary fullres + 6. Halfres mix (+ optional chroma fullres) write disjoint outputs
     {
         const GLuint p = applyChromaSmooth ? m_programs[kFullresPhaseBalance] : m_programs[kFullres];
         ctx.useProgram(p);
@@ -1399,10 +1414,8 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         setUniform1i(gl, p, "uWhiteDarkened", state->white_darkened);
         setUniform4i(gl, p, "uIsBright", state->is_bright);
         ctx.dispatch2D(W, H, 16, 16);
-        ctx.memoryBarrierSsbo();
     }
 
-    // 6. Halfres mix
     {
         const GLuint p = m_programs[kMixHalfres];
         ctx.useProgram(p);
@@ -1415,7 +1428,6 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         setUniform1i(gl, p, "uW", W);
         setUniform1i(gl, p, "uH", H);
         ctx.dispatch2D(W, H, 16, 16);
-        ctx.memoryBarrierSsbo();
     }
 
     const GpuGlComputeContext::Ssbo *fullresSmooth = &m_bufFullres;
@@ -1431,9 +1443,9 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         setUniform1i(gl, p, "uWhiteDarkened", state->white_darkened);
         setUniform4i(gl, p, "uIsBright", state->is_bright);
         ctx.dispatch2D(W, H, 16, 16);
-        ctx.memoryBarrierSsbo();
         fullresSmooth = &m_bufChromaTmp;
     }
+    ctx.memoryBarrierSsbo();
 
     // 7. Alias map
     if (state->use_alias_map)
