@@ -43484,8 +43484,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         PlaybackCpuAutoScaleWorkSpans workSpans;
         workSpans.phase3DecodeMs = stageTiming.value( QStringLiteral("phase3_decode_active_ms") ).toDouble();
         workSpans.phase3ReconMs = stageTiming.value( QStringLiteral("phase3_recon_active_ms") ).toDouble();
-        // r3 (adversary r3 pass 2 A1/A2): the render span from drawFrame entry, minus a render-thread raw-prefetch
-        // wait; render_thread_work_ms only when a frame carries no such span.
+        // r3 (adversary r3 pass 2 A1/A2): the render span from drawFrame entry, minus every render-thread wait
+        // inside it (r4, pass 3 A2/A4/A5); render_thread_work_ms only when a frame carries no such span.
         workSpans.renderWorkMs =
             stageTiming.contains( QStringLiteral("cpu_auto_render_active_ms") )
                 ? stageTiming.value( QStringLiteral("cpu_auto_render_active_ms") ).toDouble()
@@ -43502,6 +43502,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         workSpans.drawReadyEarlyMs =
             stageTiming.value( QStringLiteral("playback_draw_ready_early_window_ms") ).toDouble();
         workSpans.dispatchTailMs = stageTiming.value( QStringLiteral("playback_prep_dispatch_tail_ms") ).toDouble();
+        // r4 (adversary r3 pass 3 A6): the prefetch worker's decode of a raw the frame took as a prefetch hit.
+        workSpans.rawProducerMs = stageTiming.value( QStringLiteral("cpu_auto_raw_producer_ms") ).toDouble();
         m_cpuAutoScalePendingTailAdvanceMs = 0.0;
         const double workMs = playbackCpuAutoScaleWorkMs( workSpans );
         // r1 (A7): the clip's own playback rate.

@@ -980,6 +980,10 @@ struct PlaybackQualityCpuAutoScaleController
         m_lastBudgetMs = 0.0;
         m_unpresentableRun = 0;
         m_unpresentableRung = 0;
+        /* r4 (A1): a new play session starts its residency over (its first frames may still be in flight at the
+         * seeded scale); it also re-opens every retired rung, so this reset never holds a hole rung either. */
+        m_residentScale = 0;
+        m_residentFrames = 0;
         clearProbation();
     }
 
@@ -1038,36 +1042,50 @@ struct PlaybackQualityCpuAutoScaleController
             resetWindows();
             return stepOffRetiredRung( currentScale );
         }
+        /* r4 (adversary r3 pass 3 A1): the frames a step leaves in flight are measured by RESIDENCY -- presentations
+         * since the rung last changed -- not by the sample warmup, which every keep-floor resetWindows() restarts.
+         * Once kWarmupFrames presentations at this rung are behind it, an unpresentable presentation counts toward
+         * retirement whatever reset came in between, so resets at any period cannot hold a hole rung. */
+        if ( currentScale != m_residentScale )
+        {
+            m_residentScale = currentScale;
+            m_residentFrames = 0;
+        }
+        if ( m_residentFrames <= kWarmupFrames ) ++m_residentFrames;
+        const bool residentPastWarmup = m_residentFrames > kWarmupFrames;
+        if ( residentPastWarmup )
+        {
+            if ( currentScale > 1 && achievedScale > 0 && achievedScale < currentScale )
+            {
+                /* The route presents this rung finer than requested (the prep or recon refused the reduction):
+                 * retire this rung only (r1 A3, r1b A2/A3, r3 A1). The overload that asked for it goes on to the next
+                 * coarser rung that is not retired; with none left, it steps back to the finer rung below. */
+                if ( m_unpresentableRung != currentScale )
+                {
+                    m_unpresentableRung = currentScale;
+                    m_unpresentableRun = 0;
+                }
+                if ( ++m_unpresentableRun >= kUnpresentableSamples )
+                {
+                    m_unpresentableRun = 0;
+                    m_retiredRungs |= currentScale;
+                    m_capAgeFrames = 0;
+                    const int coarsest = maxScale();
+                    if ( m_minAllowedScale > coarsest ) m_minAllowedScale = coarsest;
+                    resetWindows();
+                    clearProbation();
+                    return stepOffRetiredRung( currentScale );
+                }
+            }
+            else
+            {
+                m_unpresentableRun = 0;
+            }
+        }
         if ( m_warmupRemaining > 0 )
         {
             --m_warmupRemaining;
             return currentScale;
-        }
-        if ( currentScale > 1 && achievedScale > 0 && achievedScale < currentScale )
-        {
-            /* The route presents this rung finer than requested (the prep or recon refused the reduction):
-             * retire this rung only (r1 A3, r1b A2/A3, r3 A1). The overload that asked for it goes on to the next
-             * coarser rung that is not retired; with none left, it steps back to the finer rung below. */
-            if ( m_unpresentableRung != currentScale )
-            {
-                m_unpresentableRung = currentScale;
-                m_unpresentableRun = 0;
-            }
-            if ( ++m_unpresentableRun >= kUnpresentableSamples )
-            {
-                m_unpresentableRun = 0;
-                m_retiredRungs |= currentScale;
-                m_capAgeFrames = 0;
-                const int coarsest = maxScale();
-                if ( m_minAllowedScale > coarsest ) m_minAllowedScale = coarsest;
-                resetWindows();
-                clearProbation();
-                return stepOffRetiredRung( currentScale );
-            }
-        }
-        else
-        {
-            m_unpresentableRun = 0;
         }
         if ( m_upgradeCooldown > 0 )
         {
@@ -1205,6 +1223,10 @@ private:
     int m_framesSinceUpgrade = -1;
     int m_unpresentableRun = 0;
     int m_unpresentableRung = 0;   /* the rung m_unpresentableRun counts for */
+    /* r4 (adversary r3 pass 3 A1): the rung of the last presentation and how many presentations in a row were at it
+     * (saturates at kWarmupFrames + 1). Only a rung change clears it; no reset does. */
+    int m_residentScale = 0;
+    int m_residentFrames = 0;
 };
 
 /* r1 (A7): the controller's frame budget is the clip's own playback rate; 24 fps only when the rate is unknown. */
@@ -1237,6 +1259,10 @@ struct PlaybackCpuAutoScaleWorkSpans
      * With preEnqueueMs they tile drawReadyBeforeEarlyAdvance -> pending store with no gap and no overlap. */
     double drawReadyEarlyMs = 0.0; /* playback_draw_ready_early_window_ms */
     double dispatchTailMs = 0.0;   /* playback_prep_dispatch_tail_ms */
+    /* r4 (adversary r3 pass 3 A6): the raw-prefetch worker's LJ92 decode of a raw a consumer took as a prefetch
+     * hit (cpu_auto_raw_producer_ms). It ran on the prefetch thread, outside every other span; a direct decode is
+     * inside its reader's span and is never counted here. */
+    double rawProducerMs = 0.0;
 };
 
 inline double playbackCpuAutoScaleWorkMs( const PlaybackCpuAutoScaleWorkSpans & s )
@@ -1244,11 +1270,40 @@ inline double playbackCpuAutoScaleWorkMs( const PlaybackCpuAutoScaleWorkSpans & 
     double sum = 0.0;
     for ( const double v : { s.phase3DecodeMs, s.phase3ReconMs, s.renderWorkMs, s.preEnqueueMs, s.prepBuildMs,
                              s.prepSetupMs, s.prepGpuMs, s.imageHandOffMs, s.presentMs, s.finishMs,
-                             s.tailAdvanceMs, s.drawReadyEarlyMs, s.dispatchTailMs } )
+                             s.tailAdvanceMs, s.drawReadyEarlyMs, s.dispatchTailMs, s.rawProducerMs } )
     {
         if ( v > 0.0 && std::isfinite( v ) ) sum += v;
     }
     return sum;
+}
+
+/* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A2/A4/A5): an active span is its wall time minus EVERY wait
+ * this thread took inside it. threadWaitMs is the difference of two reads of the thread's cumulative wait total
+ * (getMlvThreadWaitTotalMilliseconds), so a wait counts whichever reader, recovery read or classification produced
+ * it, and however many there were. Non-finite or negative parts count as zero; the result is never negative. */
+inline double playbackCpuAutoActiveSpanMs( double spanMs, double threadWaitMs )
+{
+    if ( !( spanMs > 0.0 ) || !std::isfinite( spanMs ) ) return 0.0;
+    const double wait = ( threadWaitMs > 0.0 && std::isfinite( threadWaitMs ) ) ? threadWaitMs : 0.0;
+    return spanMs > wait ? spanMs - wait : 0.0;
+}
+
+/* r4 (adversary r3 pass 3 A3): the Phase3 worker's decode is this frame's work only when its raw made the frame: the
+ * worker decoded it, the render still holds it after the provenance and bad-frame redraw checks, and the render
+ * obtained no raw of its own (getMlvThreadRawReadCount did not move across the render span). */
+inline bool playbackCpuAutoWorkerRawContributed( bool workerDecodedRaw,
+                                                 bool renderStillHoldsWorkerRaw,
+                                                 bool renderReadOwnRaw )
+{
+    return workerDecodedRaw && renderStillHoldsWorkerRaw && !renderReadOwnRaw;
+}
+
+/* r4 (adversary r3 pass 3 A6): the producer cost of the raw the frame consumed. A prefetch hit (or an in-flight-wait
+ * hit) was decoded by the prefetch worker in frameLj92Ms, outside every consumer span; a direct decode is already
+ * inside its reader's span, so it adds nothing here. */
+inline double playbackCpuAutoRawProducerMs( bool rawFromPrefetchHit, double frameLj92Ms )
+{
+    return ( rawFromPrefetchHit && frameLj92Ms > 0.0 && std::isfinite( frameLj92Ms ) ) ? frameLj92Ms : 0.0;
 }
 
 /* r2 (r1c A5): a GUI scale-override change keeps the controller's failed-upgrade floor while an environment scale

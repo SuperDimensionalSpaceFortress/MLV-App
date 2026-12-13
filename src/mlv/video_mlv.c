@@ -88,6 +88,12 @@ static MLV_STAGE_THREAD_LOCAL int g_mlv_last_raw_uint16_prefetch_hit = 0;
 static MLV_STAGE_THREAD_LOCAL int g_mlv_last_raw_uint16_source = 0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_frame_lj92_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_inflight_wait_ms = 0.0;
+/* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A2/A4/A5): this thread's CUMULATIVE wait time (a raw-prefetch
+ * in-flight condvar wait, a first-decode PROBING wait, the AMaZE cache poll) and its cumulative count of raw reads.
+ * Neither is ever reset (not in MLV_LAST_RAW_STAGE_TELEMETRY), so a span takes the difference of two reads and keeps
+ * every wait inside it, whichever entry, recovery read or classification produced it. */
+static MLV_STAGE_THREAD_LOCAL double g_mlv_thread_wait_total_ms = 0.0;
+static MLV_STAGE_THREAD_LOCAL uint64_t g_mlv_thread_raw_read_count = 0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_llrawproc_ms = 0.0;
 /* LOOK-ASSIST-DYNAMIC-1: thread-local processing override (non-NULL only during a
  * dynamic Look Assist frame render on the render thread). Never mutates video->processing. */
@@ -1759,6 +1765,14 @@ static void mlv_raw_uint16_prefetch_store_frame(mlvObject_t * video,
 /* A hit copies the READY frame. A miss records the reader's claim on (frameIndex, generation) in the same critical
  * section, so no worker can claim that frame between the miss and the reader's own decode; *claimIndex is -1 when
  * the reader decodes unclaimed. *claimGeneration is the generation the reader's decode belongs to. */
+/* r4 (adversary r3 pass 3 A2/A4/A5): adds a wait that ran from waitStartStageTime to waitEndStageTime to this
+ * thread's cumulative wait total. */
+static void mlv_note_thread_wait(double waitStartStageTime, double waitEndStageTime)
+{
+    if (waitEndStageTime > waitStartStageTime)
+        g_mlv_thread_wait_total_ms += (waitEndStageTime - waitStartStageTime) * 1000.0;
+}
+
 static int mlv_raw_uint16_prefetch_try_copy(mlvObject_t * video,
                                             uint64_t frameIndex,
                                             uint16_t * unpackedFrame,
@@ -1800,7 +1814,9 @@ static int mlv_raw_uint16_prefetch_try_copy(mlvObject_t * video,
                     break;
                 }
             }
-            *inflightWaitMs = (mlv_stage_timing_now() - waitStart) * 1000.0;
+            const double waitEnd = mlv_stage_timing_now();
+            *inflightWaitMs = (waitEnd - waitStart) * 1000.0;
+            mlv_note_thread_wait(waitStart, waitEnd);
             mlvRawUint16PrefetchStats_t * stats = &video->raw_uint16_prefetch_stats;
             ++stats->fg_inflight_waits;
             stats->fg_inflight_wait_ms_sum += *inflightWaitMs;
@@ -4625,6 +4641,10 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
 static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame)
 {
     if (mlvFrameIsKnownBad(video, frameIndex)) return 1;
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A3): every own raw read on this thread (the foreground
+     * miss, the uncached and processed readers, a fallback render's own decode) is counted, so a render can tell
+     * whether the Phase3 worker's raw made its frame. */
+    ++g_mlv_thread_raw_read_count;
 #if defined(__GNUC__)
     /* r1 pass-2 A6: a frame's FIRST decode is made by one reader; a reader that races it waits for the outcome, so a
      * bad frame is decoded at most once even when the cache, the prefetch ring and the foreground meet on it. A frame
@@ -4661,7 +4681,10 @@ static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, 
                 }
                 continue;
             }
-            usleep(100);   /* PROBING: another reader's first decode of this frame is in flight */
+            /* PROBING: another reader's first decode of this frame is in flight (r4 A4: a wait, on this thread). */
+            const double probingWaitStart = mlv_stage_timing_now();
+            usleep(100);
+            mlv_note_thread_wait(probingWaitStart, mlv_stage_timing_now());
         }
     }
 #else
@@ -5599,6 +5622,7 @@ int getMlvRawFrameUint16(mlvObject_t * video, uint64_t frameIndex, uint16_t * un
         g_mlv_last_raw_uint16_copy_ms = 0.0;
         g_mlv_last_raw_uint16_prefetch_hit = 1;
         mlv_raw_uint16_prefetch_note_request(video, frameIndex);
+        ++g_mlv_thread_raw_read_count;   /* r4 A3: a prefetch hit is a raw this thread obtained (a miss: Direct) */
         return 0;
     }
 
@@ -8046,6 +8070,9 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
      * wait ends the moment a worker marks this frame BAD. */
     if (doesMlvAlwaysUseAmaze(video) && isMlvObjectCaching(video) && !mlvFrameIsKnownBad(video, frameIndex))
     {
+        /* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A5): the poll for a cache worker's RGB is a queue
+         * wait on this thread, up to the moment the frame is found (its copy is work) or the poll gives up. */
+        const double cacheWaitStart = mlv_stage_timing_now();
         while (isMlvObjectCaching(video))
         {
             if (mlvFrameIsKnownBad(video, frameIndex)) break;
@@ -8054,6 +8081,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
             cache_state = video->cached_frames[frameIndex];
             if (cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
             {
+                mlv_note_thread_wait(cacheWaitStart, mlv_stage_timing_now());
                 memcpy(outputFrame,
                        video->rgb_raw_frames[mlv_cache_slot_for_frame(video, frameIndex)],
                        frame_size);
@@ -8063,6 +8091,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
             if (copied_from_cache) return 1;
             usleep(100);
         }
+        mlv_note_thread_wait(cacheWaitStart, mlv_stage_timing_now());
     }
 
     float * raw_frame = mlv_ensure_float_buffer(&video->raw_debayer_temp_frame,
@@ -10867,6 +10896,16 @@ double getMlvLastRawUint16FrameLj92Milliseconds(void)
 double getMlvLastRawUint16InflightWaitMilliseconds(void)
 {
     return g_mlv_last_raw_uint16_inflight_wait_ms;
+}
+
+double getMlvThreadWaitTotalMilliseconds(void)
+{
+    return g_mlv_thread_wait_total_ms;
+}
+
+uint64_t getMlvThreadRawReadCount(void)
+{
+    return g_mlv_thread_raw_read_count;
 }
 
 int mlvRawUint16PrefetchAllowedForTesting(const mlvObject_t * video)

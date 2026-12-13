@@ -1112,7 +1112,9 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2EveryWorkSpanCountsOnce)
         &PlaybackCpuAutoScaleWorkSpans::presentMs, &PlaybackCpuAutoScaleWorkSpans::finishMs,
         &PlaybackCpuAutoScaleWorkSpans::tailAdvanceMs,
         /* r3 (adversary r2 A2) */
-        &PlaybackCpuAutoScaleWorkSpans::drawReadyEarlyMs, &PlaybackCpuAutoScaleWorkSpans::dispatchTailMs };
+        &PlaybackCpuAutoScaleWorkSpans::drawReadyEarlyMs, &PlaybackCpuAutoScaleWorkSpans::dispatchTailMs,
+        /* r4 (adversary r3 pass 3 A6) */
+        &PlaybackCpuAutoScaleWorkSpans::rawProducerMs };
     ASSERT_EQ( sizeof( PlaybackCpuAutoScaleWorkSpans ), sizeof( fields ) / sizeof( fields[0] ) * sizeof( double ) );
     PlaybackCpuAutoScaleWorkSpans all;
     double expected = 0.0;

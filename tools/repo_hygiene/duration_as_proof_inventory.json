@@ -364,6 +364,36 @@
       ]
     },
     {
+      "path": "platform/qt/PlaybackQualityPolicy.h",
+      "anchor": "if ( ! ( spanMs > 0.0 ) || ! std :: isfinite ( spanMs ) ) return 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A2/A4/A5): playbackCpuAutoActiveSpanMs maps an empty, negative or non-finite span (two mlv_stage_timing_now stamps) to zero active work for the CPU auto-scale sample; the controller then ignores a zero-work frame. A sample-validity filter on a policy input, never a run-proof.",
+      "lines": [
+        1286
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackQualityPolicy.h",
+      "anchor": "const double wait = ( threadWaitMs > 0.0 && std :: isfinite ( threadWaitMs ) ) ? threadWaitMs : 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A2/A4/A5): the thread's in-span wait (a difference of two reads of video_mlv.c's cumulative wait total) is subtracted from the span; a non-positive or non-finite difference subtracts nothing. Selects the value subtracted from a policy input, never a run-proof.",
+      "lines": [
+        1287
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackQualityPolicy.h",
+      "anchor": "return ( rawFromPrefetchHit && frameLj92Ms > 0.0 && std :: isfinite ( frameLj92Ms ) ) ? frameLj92Ms : 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A6): playbackCpuAutoRawProducerMs adds the prefetch worker's recorded LJ92 decode ms of a raw taken as a prefetch hit to the CPU auto-scale work sample; a non-positive or non-finite record adds nothing. Whether the raw was a hit is the reader's source enum, never this duration.",
+      "lines": [
+        1306
+      ]
+    },
+    {
       "path": "platform/qt/PlaybackNativePaceGuard.h",
       "anchor": "return pacedMs > 0.0 ? frames * 1000.0 / pacedMs : 0.0 ;",
       "class": "division_guard",
