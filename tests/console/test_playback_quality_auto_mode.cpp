@@ -12,9 +12,15 @@
  *   - reset() clears the window and re-enters optimistic warmup. */
 
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include <QFile>
+#include <QString>
+#include <QTextStream>
 
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "../../platform/qt/PlaybackQualityPolicy.h"
 
@@ -533,4 +539,176 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleLocksMinAllowedScaleAfterFailedUpgr
     for ( int i = 0; i < 120; ++i )
         scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
     ASSERT_EQ( 2, scale );
+}
+
+/* CPU-AUTO-RESOLUTION-CADENCE-1 r1 (adversary A2, Dot blocker b, Grok G10/G11): a transient overload that was
+ * not a failed upgrade must not pin the floor; the controller recovers to the prior rung in the same session,
+ * and never inside the upgrade cooldown (the anti-oscillation hysteresis window). No reset() between phases. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A2TransientDowngradeRecoversInSameSession)
+{
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset( 2 );
+    const double budgetMs = 1000.0 / 24.0;
+    int scale = 2;
+    for ( int i = 0; i < 14; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, budgetMs );
+    ASSERT_EQ( 4, scale );
+    ASSERT_EQ( 1, ctrl.minAllowedScale() );
+    int recoveredAt = -1;
+    for ( int i = 0; i < 120; ++i )
+    {
+        const int prev = scale;
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 1000.0 / 24.0, budgetMs );
+        if ( prev == 4 && scale == 2 && recoveredAt < 0 ) recoveredAt = i;
+    }
+    ASSERT_TRUE( recoveredAt >= 0 );
+    ASSERT_TRUE( recoveredAt >= PlaybackQualityCpuAutoScaleController::kUpgradeCooldownFrames );
+    ASSERT_TRUE( scale <= 2 );
+    ASSERT_EQ( 1, ctrl.minAllowedScale() );
+}
+
+/* r1 (Grok G11 adversarial row): alternating heavy and light segments never oscillate faster than the cooldown,
+ * never pin the floor permanently, and every light segment recovers to Full. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1AlternatingLoadNoFastOscillationNoPermanentPin)
+{
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset( 2 );
+    const double budgetMs = 1000.0 / 24.0;
+    int scale = 2;
+    int frame = 0;
+    int lastDowngradeFrame = -1;
+    for ( int cycle = 0; cycle < 4; ++cycle )
+    {
+        for ( int i = 0; i < 30; ++i, ++frame )
+        {
+            const int prev = scale;
+            scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, budgetMs );
+            if ( scale > prev ) lastDowngradeFrame = frame;
+        }
+        for ( int i = 0; i < 200; ++i, ++frame )
+        {
+            const int prev = scale;
+            scale = ctrl.recordFrameAndDecide( scale, 10.0, 1000.0 / 24.0, budgetMs );
+            if ( scale < prev && lastDowngradeFrame >= 0 )
+                ASSERT_TRUE( frame - lastDowngradeFrame >= PlaybackQualityCpuAutoScaleController::kUpgradeCooldownFrames );
+            if ( scale > prev ) lastDowngradeFrame = frame;
+        }
+        ASSERT_EQ( 1, scale );
+        ASSERT_EQ( 1, ctrl.minAllowedScale() );
+    }
+}
+
+/* r1 (adversary A13): persistent missed cadence (intervals far above the budget, delay ahead of the timed work)
+ * is overload, never headroom. Boundary control: 500 ms behaves the same as 600 ms. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A13LongCadenceIntervalsAreOverloadNotHeadroom)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    for ( const double intervalMs : { 500.0, 600.0, 2000.0 } )
+    {
+        PlaybackQualityCpuAutoScaleController ctrl;
+        ctrl.reset( 2 );
+        int scale = 2;
+        int finest = 2;
+        for ( int i = 0; i < 28; ++i )
+        {
+            scale = ctrl.recordFrameAndDecide( scale, 10.0, intervalMs, budgetMs );
+            if ( scale < finest ) finest = scale;
+        }
+        ASSERT_EQ( 2, finest );
+        ASSERT_TRUE( scale >= 4 );
+    }
+}
+
+/* r1 TIMING_SWEEP: every timing input of the controller loop, swept across its bound on both sides with a fake
+ * clock (the inputs are the samples themselves; no sleeps). Interval 25..1000 ms in 25 ms steps, work 2.5..100 ms
+ * in 2.5 ms steps, against the 24 fps budget; 28 presentations from a Half seed. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1TimingSweepIntervalAndWork)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    for ( int step = 1; step <= 40; ++step )
+    {
+        const double intervalMs = 25.0 * step;
+        PlaybackQualityCpuAutoScaleController ctrl;
+        ctrl.reset( 2 );
+        int scale = 2;
+        for ( int i = 0; i < 14; ++i )
+            scale = ctrl.recordFrameAndDecide( scale, 10.0, intervalMs, budgetMs );
+        const int expect14 = intervalMs > budgetMs * 1.10 ? 4 : 2;
+        ASSERT_EQ( expect14, scale );
+        for ( int i = 14; i < 28; ++i )
+            scale = ctrl.recordFrameAndDecide( scale, 10.0, intervalMs, budgetMs );
+        const int expect28 = intervalMs > budgetMs * 1.10 ? 8 : 1;
+        ASSERT_EQ( expect28, scale );
+    }
+    for ( int step = 1; step <= 40; ++step )
+    {
+        const double workMs = 2.5 * step;
+        PlaybackQualityCpuAutoScaleController ctrl;
+        ctrl.reset( 2 );
+        int scale = 2;
+        for ( int i = 0; i < 14; ++i )
+            scale = ctrl.recordFrameAndDecide( scale, workMs, budgetMs, budgetMs );
+        const int expect14 = workMs > budgetMs * 0.95 ? 4 : 2;
+        ASSERT_EQ( expect14, scale );
+        for ( int i = 14; i < 28; ++i )
+            scale = ctrl.recordFrameAndDecide( scale, workMs, budgetMs, budgetMs );
+        const int expect28 = workMs > budgetMs * 0.95 ? 8 : ( workMs < budgetMs * 0.42 ? 1 : 2 );
+        ASSERT_EQ( expect28, scale );
+    }
+}
+
+namespace
+{
+QString cpuAutoScaleSourceFile( const char *relative )
+{
+    const QString path = repo_file_path( QString::fromLatin1( relative ) );
+    QFile file( path );
+    if ( path.isEmpty() || !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+    QTextStream stream( &file );
+    return stream.readAll();
+}
+
+QString cpuAutoScaleBodyBetween( const QString &source, const QString &signature, const QString &nextSignature )
+{
+    const int at = source.indexOf( signature );
+    const int next = source.indexOf( nextSignature, at );
+    if ( at < 0 || next <= at ) return QString();
+    return source.mid( at, next - at );
+}
+} // namespace
+
+/* r1 wiring pins for the MainWindow integration (A1/Dot a/G8, A3, A4, A5, A6, A7, A11): the policy helpers are
+ * unit-tested above; these pin that finishPresentedFrame and the request policy actually use them. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1MainWindowWiring)
+{
+    const QString source = cpuAutoScaleSourceFile( "platform/qt/MainWindow.cpp" );
+    ASSERT_FALSE( source.isEmpty() );
+    const QString finish = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+        QStringLiteral( "splitStep( playback_startup_split::StepAuto );" ) );
+    ASSERT_FALSE( finish.isEmpty() );
+    /* A1 / Dot a / G8: Auto quality is not excluded; one ownership predicate gates the controller and keeps the
+     * Auto sampler from overwriting the controller's scale. */
+    ASSERT_FALSE( finish.contains( QStringLiteral( "m_playbackQualityMode != static_cast<int>( PlaybackQualityMode::Auto )" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "playbackCpuAutoScaleControllerOwnsScale(" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "decision.scaleFactor = m_playbackQualityActiveScale;" ) ) );
+    /* A4: the env auto alias (-1) is automatic, not a block. */
+    ASSERT_FALSE( finish.contains( QStringLiteral( "playback_scale_factor_env_override() == 0" ) ) );
+    /* A11: the request policy and the ownership gate share the Fast Dual ISO x8 pin. */
+    ASSERT_TRUE( source.count( QStringLiteral( "playbackScalePolicyPinsFastDualIsoX8(" ) ) >= 2 );
+    /* A5: active work, not queue wait; cadence from the presenter hand-off. */
+    ASSERT_FALSE( finish.contains( QStringLiteral( "+ m_lastDrawFrameReadyTotalMs;" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "playbackCpuAutoScaleWorkMs(" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "playback_prep_worker_build_ms" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "m_lastPlaybackPresentEndStageTime" ) ) );
+    /* A7: the clip's own rate, never 24 fps for a 1 fps clip. */
+    ASSERT_FALSE( finish.contains( QStringLiteral( "getPlaybackFramerate() > 1.0" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "playbackCpuAutoScaleBudgetMs(" ) ) );
+    /* A3: the controller is capped at the finest rung the prep can present. */
+    ASSERT_TRUE( finish.contains( QStringLiteral( "m_cpuAutoScaleX8Presentable" ) ) );
+    /* A6: a conform change keeps the session floor. */
+    const QString conform = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::applyPlaybackConformSettings( bool persist )" ),
+        QStringLiteral( "refreshPlaybackFpsStatus();" ) );
+    ASSERT_TRUE( conform.contains( QStringLiteral( "resetPlaybackQualityAutoRunState( true )" ) ) );
 }
