@@ -14,6 +14,17 @@
 #include <set>
 #include <string>
 
+TEST(GlComputeRecon, TileBatchFitsTheShaderStorageBlock)
+{
+    constexpr qint64 tileBytes = 13 * 1024 * 1024;
+    ASSERT_EQ(0, GpuGlComputeAmaze::blockLimitedTiles(-1));
+    ASSERT_EQ(0, GpuGlComputeAmaze::blockLimitedTiles(tileBytes - 1));
+    ASSERT_EQ(1, GpuGlComputeAmaze::blockLimitedTiles(tileBytes));
+    ASSERT_EQ(9, GpuGlComputeAmaze::blockLimitedTiles(128 * 1024 * 1024));
+    ASSERT_EQ(23, GpuGlComputeAmaze::blockLimitedTiles(24 * tileBytes - 1));
+    ASSERT_EQ(24, GpuGlComputeAmaze::blockLimitedTiles(1LL << 36));
+}
+
 namespace
 {
 QString readRepoText(const char *relativePath)
@@ -133,6 +144,14 @@ TEST(GlComputeRecon, ProjectAndPipelineWiringPresent)
     ASSERT_TRUE(winCpp.contains(QStringLiteral("m_glComputeRecon.ensurePrograms(")));
     ASSERT_TRUE(winCpp.contains(QStringLiteral("m_glComputeRecon.cleanup(m_glComputeContext)")));
     ASSERT_TRUE(winCpp.contains(QStringLiteral("gl_compute_r16_zero_readback")));
+    // Both the prewarmed pair and the fresh reconstruction source have
+    // one level. They cannot use the default mipmap minification filter.
+    for (const char *texture : { "warmInput", "warmOutput", "m_gpuReconSourceTexture" })
+    {
+        const QString setup = QString::fromLatin1(texture)
+            + QStringLiteral("->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest)");
+        ASSERT_TRUE(winCpp.contains(setup));
+    }
 
     ASSERT_EQ(5, int(winCpp.count(QStringLiteral("playback_backend::useOpenGlCompute("))));
     ASSERT_FALSE(winCpp.contains(QStringLiteral("|| llrpGpuCudaSuppressed() != 0")));

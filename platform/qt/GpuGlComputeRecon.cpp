@@ -3,6 +3,7 @@
  * \brief OpenGL 4.3+ Compute Shader Dual-ISO reconstruction pipeline.
  */
 #include "GpuGlComputeRecon.h"
+#include <string>
 
 #include <QElapsedTimer>
 
@@ -30,7 +31,7 @@ constexpr int kEv2RawOrigin = 10 * kEvResolution;
 constexpr int kMinReconWidth = 16;
 constexpr int kMinReconHeight = 16;
 
-#define GLSL_RECON_COMMON_HEADER R"GLSL(
+const char kGlslReconCommonHeader[] = R"GLSL(
 #version 430
 #define EV_RESOLUTION 65536
 #define EV2RAW_ORIGIN 655360
@@ -59,9 +60,9 @@ int mean3_noerr(int a, int b, int c, int white_ev)
     if (a >= white_ev || b >= white_ev || c >= white_ev) return max(m, white_ev);
     return m;
 }
-)GLSL"
+)GLSL";
 
-const char *kSrcPromoteMatch = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcPromoteMatch = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) readonly  buffer InBayer14 { uint inBuf[]; };
 layout(std430, binding = 1) writeonly buffer Raw32Buf  { uint raw32[]; };
@@ -107,7 +108,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcMean23 = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcMean23 = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) readonly  buffer Raw32Buf  { uint raw32[]; };
 layout(std430, binding = 1) writeonly buffer DarkBuf   { uint darkBuf[]; };
@@ -189,7 +190,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcBorderTopRows = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcBorderTopRows = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) readonly  buffer Raw32Buf  { uint raw32[]; };
 layout(std430, binding = 1) writeonly buffer DarkBuf   { uint darkBuf[]; };
@@ -221,7 +222,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcBorderBotRows = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcBorderBotRows = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) readonly  buffer Raw32Buf  { uint raw32[]; };
 layout(std430, binding = 1) writeonly buffer DarkBuf   { uint darkBuf[]; };
@@ -254,7 +255,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcBorderCols = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcBorderCols = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) readonly  buffer Raw32Buf  { uint raw32[]; };
 layout(std430, binding = 1) writeonly buffer DarkBuf   { uint darkBuf[]; };
@@ -304,7 +305,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcChromaSmooth2x2 = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcChromaSmooth2x2 = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) readonly  buffer InpBuf    { uint inp[]; };
 layout(std430, binding = 1) writeonly buffer OutBuf    { uint outBuf[]; };
@@ -463,7 +464,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcFullres = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcFullres = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer FullresBuf { uint fullres[]; };
 layout(std430, binding = 1) readonly  buffer DarkBuf    { uint darkBuf[]; };
@@ -494,7 +495,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcFullresPhaseBalance = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcFullresPhaseBalance = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer FullresBuf { uint fullres[]; };
 layout(std430, binding = 1) readonly  buffer DarkBuf    { uint darkBuf[]; };
@@ -535,7 +536,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcMixHalfres = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcMixHalfres = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer HalfresBuf  { uint  halfres[]; };
 layout(std430, binding = 1) readonly  buffer BrightBuf   { uint  brightBuf[]; };
@@ -565,7 +566,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcAliasInit = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcAliasInit = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer AliasBuf     { uint  aliasMap[]; };
 layout(std430, binding = 1) readonly  buffer FullresSmBuf { uint  fullresSmooth[]; };
@@ -596,7 +597,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcAliasRank = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcAliasRank = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) readonly  buffer AliasBuf     { uint  aliasMap[]; };
 layout(std430, binding = 1) writeonly buffer AliasAuxBuf  { uint  aliasAux[]; };
@@ -674,7 +675,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcAliasGauss = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcAliasGauss = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer AliasBuf     { uint  aliasMap[]; };
 layout(std430, binding = 1) readonly  buffer AliasAuxBuf  { uint  aliasAux[]; };
@@ -712,7 +713,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcAliasGray = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcAliasGray = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) buffer AliasBuf { uint aliasMap[]; };
 
@@ -737,7 +738,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcOverMark = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcOverMark = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer OverAuxBuf { uint overAux[]; };
 layout(std430, binding = 1) readonly  buffer BrightBuf  { uint brightBuf[]; };
@@ -758,7 +759,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcOverBorderCopy = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcOverBorderCopy = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer OverBuf    { uint overMap[]; };
 layout(std430, binding = 1) readonly  buffer OverAuxBuf { uint overAux[]; };
@@ -779,7 +780,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcOverBlur = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcOverBlur = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer OverBuf    { uint overMap[]; };
 layout(std430, binding = 1) readonly  buffer OverAuxBuf { uint overAux[]; };
@@ -804,7 +805,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcFinalBlend = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcFinalBlend = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) writeonly buffer Raw32Buf       { uint  raw32[]; };
 layout(std430, binding = 1) readonly  buffer BrightBuf      { uint  brightBuf[]; };
@@ -856,7 +857,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcConvert16 = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcConvert16 = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 0, r16) writeonly uniform image2D uOutImg;
 layout(std430, binding = 0) readonly  buffer Raw32Buf  { uint  raw32[]; };
@@ -889,7 +890,7 @@ void main()
 }
 )GLSL";
 
-const char *kSrcReducedIsoPeriodNotch = GLSL_RECON_COMMON_HEADER R"GLSL(
+const char *kSrcReducedIsoPeriodNotch = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 0, r16) writeonly uniform image2D uOutImg;
 layout(std430, binding = 0) readonly buffer In16Buf { uint in16[]; };
@@ -984,7 +985,7 @@ bool copySsbo(GpuGlComputeContext &ctx,
 
 const std::vector<GpuGlComputeRecon::ShaderSpec> &GpuGlComputeRecon::shaderSpecs()
 {
-    static const std::vector<ShaderSpec> specs = {
+    static const ShaderSpec bodies[] = {
         { "k_promote_match", kSrcPromoteMatch },
         { "k_mean23", kSrcMean23 },
         { "k_border_toprows", kSrcBorderTopRows },
@@ -1005,6 +1006,26 @@ const std::vector<GpuGlComputeRecon::ShaderSpec> &GpuGlComputeRecon::shaderSpecs
         { "k_convert16", kSrcConvert16 },
         { "k_reduced_iso_period_notch", kSrcReducedIsoPeriodNotch }
     };
+    // r2 A32: each full source is the common header followed by its body, built once. The
+    // static strings own the bytes for the life of the process, so the specs' pointers stay valid.
+    static const std::vector<std::string> sources = []()
+    {
+        std::vector<std::string> out;
+        for (const ShaderSpec &body : bodies)
+        {
+            out.push_back(std::string(kGlslReconCommonHeader) + body.source);
+        }
+        return out;
+    }();
+    static const std::vector<ShaderSpec> specs = []()
+    {
+        std::vector<ShaderSpec> out;
+        for (size_t i = 0; i < sources.size(); ++i)
+        {
+            out.push_back({ bodies[i].name, sources[i].c_str() });
+        }
+        return out;
+    }();
     return specs;
 }
 
@@ -1015,16 +1036,17 @@ bool GpuGlComputeRecon::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
         if (reason) *reason = m_lastError;
         return false;
     }
+    if (!ctx.isCurrent() || !ctx.isReady())
+    {
+        if (reason) *reason = QStringLiteral("GL compute context not ready or not current");
+        return false;
+    }
+    if (m_ownerGeneration && m_ownerGeneration != ctx.generation()) cleanup(ctx);
+    m_ownerGeneration = ctx.generation();
     if (m_programsReady)
     {
         if (reason) reason->clear();
         return true;
-    }
-    if (!ctx.isReady())
-    {
-        m_lastError = QStringLiteral("GL 4.3 compute context is not ready");
-        if (reason) *reason = m_lastError;
-        return false;
     }
 
     const auto &specs = shaderSpecs();
@@ -1060,31 +1082,39 @@ bool GpuGlComputeRecon::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
 
 void GpuGlComputeRecon::cleanup(GpuGlComputeContext &ctx)
 {
-    for (int i = 0; i < kKernelCount; ++i)
+    const bool owned = m_ownerGeneration && m_ownerGeneration == ctx.generation() && ctx.isCurrent();
+    for (GLuint &program : m_programs)
     {
-        ctx.deleteProgram(m_programs[i]);
+        if (owned) ctx.deleteProgram(program);
+        program = 0;
     }
-    m_bufIn.destroy(ctx);
-    m_bufRaw32.destroy(ctx);
-    m_bufDark.destroy(ctx);
-    m_bufBright.destroy(ctx);
-    m_bufFullres.destroy(ctx);
-    m_bufHalfres.destroy(ctx);
-    m_bufFullresSmooth.destroy(ctx);
-    m_bufHalfresSmooth.destroy(ctx);
-    m_bufChromaTmp.destroy(ctx);
-    m_bufAlias.destroy(ctx);
-    m_bufAliasAux.destroy(ctx);
-    m_bufOver.destroy(ctx);
-    m_bufOverAux.destroy(ctx);
-    m_bufOut16.destroy(ctx);
-
-    m_lutRaw2ev.destroy(ctx);
-    m_lutEv2raw.destroy(ctx);
-    m_lutMixCurve.destroy(ctx);
-    m_lutFullresCurve.destroy(ctx);
-    m_lutRandn05.destroy(ctx);
-
+    GpuGlComputeContext::Ssbo *buffers[] = {
+        &m_bufIn,
+        &m_bufRaw32,
+        &m_bufDark,
+        &m_bufBright,
+        &m_bufFullres,
+        &m_bufHalfres,
+        &m_bufFullresSmooth,
+        &m_bufHalfresSmooth,
+        &m_bufChromaTmp,
+        &m_bufAlias,
+        &m_bufAliasAux,
+        &m_bufOver,
+        &m_bufOverAux,
+        &m_bufOut16,
+        &m_lutRaw2ev,
+        &m_lutEv2raw,
+        &m_lutMixCurve,
+        &m_lutFullresCurve,
+        &m_lutRandn05,
+    };
+    for (auto *buffer : buffers)
+    {
+        if (owned) buffer->destroy(ctx);
+        else *buffer = GpuGlComputeContext::Ssbo();
+    }
+    m_ownerGeneration = 0;
     m_allocatedWidth = 0;
     m_allocatedHeight = 0;
     m_cachedLutGeneration = 0;

@@ -49,6 +49,10 @@ As a negative control, change the first sample of a **copy** of the 1100
 out_notch.u16 reference to zero. The probe should exit 1 and report one
 border violation. Keep the original reference intact.
 
-Scope is undithered mean23, full resolution and alias map enabled, chroma
-smoothing off. The test does not establish AMaZE debayer parity, dithered
-output parity, playback performance or readiness to enable compute by default.
+The reconstruction comparison covers undithered mean23 with full resolution
+and alias map enabled and chroma smoothing off. The probe also compares
+AMaZE batches of 1, 4 and 6 tiles on the same GPU for both Bayer SSBO and
+R16 image input. Require six exact rows including the partial final batch.
+It checks rejection of a mipmapped single-level input and buffer lifetime
+across context unbind and reinitialization. CPU versus GPU AMaZE parity,
+dithered output and playback performance need separate measurements.

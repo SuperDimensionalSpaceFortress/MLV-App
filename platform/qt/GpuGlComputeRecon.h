@@ -91,6 +91,7 @@ private:
     bool ensureClipBuffers(GpuGlComputeContext &ctx, int width, int height);
     bool ensureLutsUploaded(GpuGlComputeContext &ctx, const llrpGpuPlaybackReconState_t *state);
 
+    quint64 m_ownerGeneration = 0;
     GLuint m_programs[kKernelCount] = {};
     bool m_programsReady = false;
     bool m_shaderFailed = false;

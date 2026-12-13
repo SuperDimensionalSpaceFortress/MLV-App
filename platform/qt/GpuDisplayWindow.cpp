@@ -1218,11 +1218,15 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
     warmInput->setSize(texWidth, texHeight);
     warmInput->setMipLevels(1);
     warmInput->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
+    if (useGl43Compute)
+        warmInput->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
     QOpenGLTexture *warmOutput = new QOpenGLTexture(QOpenGLTexture::Target2D);
     warmOutput->setFormat(QOpenGLTexture::RGBA16_UNorm);
     warmOutput->setSize(texWidth, texHeight);
     warmOutput->setMipLevels(1);
     warmOutput->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
+    if (useGl43Compute)
+        warmOutput->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
     const double allocMs = nowMs() - allocStartMs;
 
     const double amazeStartMs = nowMs();
@@ -2211,6 +2215,10 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_gpuReconSourceTexture->setSize(texWidth, texHeight);
         m_gpuReconSourceTexture->setMipLevels(1);
         m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
+        // This single-level image is never sampled by the display shader. Its
+        // default mipmapped minifier fails the compute input completeness check.
+        if (useGl43ComputeRecon)
+            m_gpuReconSourceTexture->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
         m_gpuReconSourceTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
         gpuPresentEventNoteTextureRealloc("window_r16_texture_realloc", texWidth, texHeight);
         // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)

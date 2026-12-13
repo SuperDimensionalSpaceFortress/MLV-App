@@ -1,3 +1,4 @@
+#include "../../platform/qt/PlaybackBackend.h"
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
@@ -287,7 +288,7 @@ TEST(GlComputeAmazeR1, A1A3PresentRouteIsOneNamedDecisionNotSelectedBySuppressio
     // G5: no CUDA backend probe on every presented frame.
     ASSERT_FALSE(body.contains(QStringLiteral("gpuAmazeDebayerProbeBackend()")));
     // A1: the route goes through the one admission decision.
-    ASSERT_TRUE(body.contains(QStringLiteral("GpuGlComputeAmaze::presentRouteSelected(")));
+    ASSERT_TRUE(body.contains(QStringLiteral("playback_backend::useOpenGlCompute(")));
 }
 
 TEST(GlComputeAmazeR1, A4FailedStoreIsNotCachedAndGpuErrorsRefuseTheFrame)
@@ -310,7 +311,10 @@ TEST(GlComputeAmazeR1, A4FailedStoreIsNotCachedAndGpuErrorsRefuseTheFrame)
     const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
     const QString pipeline = functionBody(
         amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::executeTilePipeline("));
-    ASSERT_TRUE(pipeline.contains(QStringLiteral("drainGlErrors()")));
+    ASSERT_TRUE(pipeline.contains(QStringLiteral("return ctx.workOk();")));
+    const QString checkWork = functionBody(ctxCpp, QStringLiteral("bool GpuGlComputeContext::workOk("));
+    ASSERT_TRUE(checkWork.contains(QStringLiteral("drainGlErrors()")));
+    ASSERT_TRUE(checkWork.contains(QStringLiteral("m_suppressed")));
 }
 
 TEST(GlComputeAmazeR1, A5EveryEntryUsesTheCudaLowBlackLevelConvention)
@@ -477,15 +481,10 @@ TEST(GlComputeAmazeR1, A1A3PresentRouteDecisionTruthTable)
         const bool failed = (bits & 4) != 0;
         const bool suppressed = (bits & 8) != 0;
         const bool expected = admitted && supports && !failed && !suppressed;
-        ASSERT_EQ(expected, GpuGlComputeAmaze::presentRouteSelected(admitted, supports, failed, suppressed));
+        ASSERT_EQ(expected, playback_backend::useOpenGlCompute(admitted, supports, failed, suppressed));
         // A3: suppression never selects the GL compute route.
-        if (suppressed) ASSERT_FALSE(GpuGlComputeAmaze::presentRouteSelected(admitted, supports, failed, suppressed));
-        // A1 scope: phase 1 does not admit the route, so no input selects it.
-        ASSERT_FALSE(GpuGlComputeAmaze::presentRouteSelected(
-            GpuGlComputeAmaze::kPresentRouteAdmitted, supports, failed, suppressed));
+        if (suppressed) ASSERT_FALSE(playback_backend::useOpenGlCompute(admitted, supports, failed, suppressed));
     }
-    static_assert(!GpuGlComputeAmaze::kPresentRouteAdmitted,
-                  "GL compute present route must stay off until admission is wired (A1_SCOPE)");
 }
 
 TEST(GlComputeAmazeR1, A5EffectiveBlackLevelMatchesCudaConventionOverRange)
@@ -741,7 +740,7 @@ TEST(GlComputeAmazeR1b, A24SourceGuardsAreNotDefeatedBySpacingOrAnEntryOnlyDrain
     const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
     const QString pipeline = functionBody(
         amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::executeTilePipeline("));
-    ASSERT_TRUE(pipeline.trimmed().endsWith(QStringLiteral("return ctx.drainGlErrors();\n}")));
+    ASSERT_TRUE(pipeline.trimmed().endsWith(QStringLiteral("return ctx.workOk();\n}")));
 }
 
 TEST(GlComputeAmazeR1b, A25LoneSurrogateKeysHashDistinctly)
@@ -775,7 +774,7 @@ TEST(GlComputeAmazeR1c, A28NextTileClearIsOrderedAfterTheStoreReads)
 {
     const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
     const QString body = functionBody(amazeCpp, QStringLiteral("bool GpuGlComputeAmaze::executeTilePipeline("));
-    const int store = body.lastIndexOf(QStringLiteral("ctx.dispatch2D(kTileSize, kTileSize, 16, 16);"));
+    const int store = body.lastIndexOf(QStringLiteral("ctx.dispatchGroups(tileGroupsX, tileGroupsY, zGroups);"));
     const int ssbo = body.indexOf(QStringLiteral("ctx.memoryBarrierSsbo();"), store);
     const int loopEnd = body.indexOf(QStringLiteral("ctx.useProgram(0);"), store);
     ASSERT_TRUE(store >= 0 && ssbo > store && loopEnd > ssbo);

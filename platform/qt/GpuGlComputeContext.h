@@ -110,7 +110,6 @@ public:
     void setSuppressionProbe(SuppressionProbe probe) { m_suppressed = probe; }
     bool beginWork();
     bool workOk();
-    bool drainGlErrors();
     void useProgram(GLuint program);
     void dispatch2D(int width, int height, int localSizeX = 16, int localSizeY = 16);
     void dispatch1D(int count, int localSizeX = 256);

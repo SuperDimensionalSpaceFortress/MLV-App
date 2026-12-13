@@ -26,14 +26,22 @@ public:
     static constexpr int kTileSize = 512;
     static constexpr int kTileHalf = kTileSize / 2;
     static constexpr int kTileHalo = 16;
-    static constexpr bool inputGeometryAccepted(int width, int height)
-    {
-        return width > 2 * kTileHalo && height > 2 * kTileHalo;
-    }
     static constexpr int kTileStep = kTileSize - 2 * kTileHalo;
     static constexpr int kTileSamples = kTileSize * kTileSize;
     static constexpr int kHalfTileSamples = kTileSize * kTileHalf;
     static constexpr int kMaxBatchTiles = 24;
+    static constexpr int kFloatPlaneSamples = 13 * kTileSamples;
+    static constexpr int blockLimitedTiles(qint64 bytes)
+    {
+        return bytes <= 0 ? 0
+            : bytes / (qint64(kFloatPlaneSamples) * 4) >= kMaxBatchTiles ? kMaxBatchTiles
+            : int(bytes / (qint64(kFloatPlaneSamples) * 4));
+    }
+
+#ifdef MLVAPP_GL_RECON_PARITY_PROBE
+    int batchLimitForTest = kMaxBatchTiles;
+    int capacityForTest() const { return m_allocatedTileCapacity; }
+#endif
 
     struct ShaderSpec
     {
@@ -46,27 +54,6 @@ public:
 
     GpuGlComputeAmaze(const GpuGlComputeAmaze &) = delete;
     GpuGlComputeAmaze &operator=(const GpuGlComputeAmaze &) = delete;
-
-    /* GL-COMPUTE-AMAZE-PHASE1-1 r1 (adversary A1/A3, Grok G1/G5): the GL 4.3 compute present route
-     * is NOT admitted in phase 1. Its only producer, the render-thread texture-present candidate
-     * (RenderFrameThread.cpp, gpuAmazeTexturePresentCandidate), is set only when the CUDA AMaZE
-     * backend is available, and the CUDA-suppressed gates in MainWindow.cpp and
-     * MainWindowGpuPreviewPolicy.h drop the AMaZE request, so no non-CUDA frame can reach this
-     * route; the old selector only fired in the device-loss race. Admission needs: a candidate
-     * that does not require the CUDA backend, a backend tag on the candidate chosen by the
-     * producer, the suppressed-session gates taught about GL compute, and a parity proof on a
-     * non-NVIDIA GL 4.3 device. Until then the route stays off and the CUDA path is unchanged. */
-    static constexpr bool kPresentRouteAdmitted = false;
-
-    /* The one present-route decision. Device-loss suppression always refuses GPU display-shader
-     * work (A3): it never selects this route as a fallback. */
-    static constexpr bool presentRouteSelected(bool routeAdmitted,
-                                               bool contextSupportsGl43Compute,
-                                               bool shaderFailed,
-                                               bool cudaSuppressed)
-    {
-        return routeAdmitted && contextSupportsGl43Compute && !shaderFailed && !cudaSuppressed;
-    }
 
     /* The CUDA backend's convention at every GL-texture entry (igpu_amaze_debayer_cuda.cu): a
      * black level below 1000 is treated as -1000 for both the load and the WB undo (A5). */
