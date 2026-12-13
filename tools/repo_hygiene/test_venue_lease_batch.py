@@ -10799,7 +10799,9 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         # (VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r5: the one use of the resolver is -RunDir's, in the run-dir setup AFTER the -ReceiptRoot guard; it never takes -ReceiptRoot)
         rr_guard = batch_text[batch_text.index("if ([string]::IsNullOrWhiteSpace($ReceiptRoot))"):batch_text.index("\n$DeadlineUtc = ")]
         self.assertNotIn("GetUnresolvedProviderPathFromPSPath", rr_guard, "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
-        self.assertEqual(re.findall(r"GetUnresolvedProviderPathFromPSPath\(([^)]*)\)", batch_text), ["$RunDir, [ref]$rdProvider, [ref]$rdDrive"], "the resolver never takes -ReceiptRoot")
+        # (r6, adversary-1e1d7a76.json A1: the second use re-reads the resolved -RunDir from the PowerShell location, to refuse one that location reads in another provider)
+        self.assertEqual(re.findall(r"GetUnresolvedProviderPathFromPSPath\(([^)]*)\)", batch_text),
+                         ["$RunDir, [ref]$rdProvider, [ref]$rdDrive", "$RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive"], "the resolver never takes -ReceiptRoot")
         self.assertLess(batch_text.index("Test-DvLocalReceiptRoot -Path $ReceiptRoot"), batch_text.index("GetUnresolvedProviderPathFromPSPath"))
         # a provider-qualified or drive-relative spelling stays refused (the helper resolves a relative value through the file system only)
         base = self.clean_base()
@@ -12148,8 +12150,9 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                             elif walls_kind == "back-at-anchor":
                                 walls[n - 1] = base - 1_200_000_000
                             is_tight = widths[n - 1] <= tight
-                            mono = seq[2 * n - 1] if is_tight else seq[2 * n - 2]
-                            refs = [seq[2 * k + 1] if widths[k] <= tight else seq[2 * k] for k in range(n)]
+                            # r6 (adversary-1e1d7a76.json A2): every read, tight or loose, is aged from its bracket's START, so the anchor is never late
+                            mono = seq[2 * n - 2]
+                            refs = [seq[2 * k] for k in range(n)]
                             checked = max(walls[k] - refs[k] for k in range(n)) + refs[n - 1]
                             cases.append([tries, seq, walls])
                             want.append(([mono, widths[n - 1], n, walls[n - 1], checked, int(is_tight)], seq[2 * n - 2], seq[2 * n - 1]))
@@ -12176,19 +12179,18 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             if g != exp:
                 bad.append({"tries": tries, "seq": seq[:6], "walls": walls[:3], "want": exp, "got": g})
                 continue
-            # the wall read lies inside [begin, end]: counted from begin, elapsed >= the true time since it (never late); counted from end, late by at most the width
-            if not begin <= g[0] <= end or (g[0] == end and end - begin > tight):
-                bad.append({"bound": "late by more than TightTicks", "got": g})
+            # the wall read lies inside [begin, end]: counted from begin, elapsed >= the true time since it (never late). r6 (A2): always from begin
+            if g[0] != begin:
+                bad.append({"bound": "the elapsed time is not counted from the anchor bracket's start", "got": g})
             if g[4] < max(walls[:g[2]]):
                 bad.append({"bound": "a wall read of an earlier try was discarded", "got": g})
             # r4 (A1): at the anchor's point (ref_last = g[0]), try k's wall read is at least g[0] - seq[2k] old (read no earlier than its bracket start). checkedWall must
-            # cover that for EVERY try, short by at most that try's own width when it was tight, and exceed it by at most that try's own width.
+            # cover that for EVERY try (r6, adversary-1e1d7a76.json A2: never short, a tight try included), and exceed it by at most that try's own width.
             n = g[2]
             for k in range(n):
-                w_k = seq[2 * k + 1] - seq[2 * k]
                 oldest = walls[k] + (g[0] - seq[2 * k])
-                if g[4] < oldest - (w_k if w_k <= tight else 0):
-                    bad.append({"bound": "try k's wall read aged late by more than its own tight width", "k": k, "got": g, "oldest": oldest})
+                if g[4] < oldest:
+                    bad.append({"bound": "try k's wall read aged late", "k": k, "got": g, "oldest": oldest})
             if g[4] > max(walls[k] + (g[0] - seq[2 * k]) for k in range(n)):
                 bad.append({"bound": "early by more than a try's own width", "got": g})
         self.assertEqual(bad, [], f"{len(bad)} wrong of {len(cases)}: {bad[:5]}")
@@ -12212,7 +12214,8 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stderr[-2000:])
         self.assertIn("PASSED=True TRIES=2 ", out.stdout, out.stdout + out.stderr)
-        want = int((datetime(2026, 12, 12, 18, 0, 0, tzinfo=timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).total_seconds()) * 10_000_000 + 100000002
+        # (r6, adversary-1e1d7a76.json A2: the anchor's point is now the tight try's bracket START, 100000001, not its end)
+        want = int((datetime(2026, 12, 12, 18, 0, 0, tzinfo=timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).total_seconds()) * 10_000_000 + 100000001
         self.assertIn(f"CHECKED={want}", out.stdout, "the 18:00:00 read, aged from its own bracket start to the anchor's point")
 
     def test_deadline_utc_that_passes_during_the_anchor_sampling_is_refused_before_any_write(self) -> None:
@@ -12322,6 +12325,152 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertLess(setup.index("$RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)"),
                         setup.index("New-Item -ItemType Directory"), "the run dir is resolved before the write is built from it")
 
+    def test_deadline_utc_pre_write_check_sweep_on_fake_clocks_counts_every_pause_before_the_write(self) -> None:
+        # r6 (adversary-1e1d7a76.json A2 blocker, Grok G5 / pass-10 A3) TIMING SWEEP of the runner's OWN setup block (parse, anchor, pre-write check, resolution, re-check,
+        # the one write) on fake clocks: every read of either clock advances true time T by one tick, and ONE pause of P ticks, with a wall-clock step of S, is put before
+        # read j. Swept: j over every read the block makes before its write (0 .. 11), P in {0, 1, 9000 (inside a tight bracket), 10001 (a loose one), 29 s}, S in {-120 s,
+        # 0, +120 s}, and the deadline at every tick boundary around T, T + P, T + S and T + S + P (inside the anchor's sampling, inside the check, after it). The block's
+        # New-Item records the instant of the write. Exact integer-tick oracle, from the reads themselves: a deadline at or before max over the anchor's wall reads of
+        # (wall_k + T_write - T(wall_k)) (each read aged in true time), or at or before any wall read of the check, has passed by the write: a write then is LATE. A
+        # refusal is EARLY when the deadline is after max(wall_k + T_stop - T(m1_k)) (each read aged from its bracket's start, the allowed margin) and after every check read.
+        # 1e1d7a76 is RED: its check read the monotonic clock before the wall clock (a pause between them, with the wall stepped back, was let through: the adversary's
+        # 29 s input) and aged a tight read from its bracket's end (the 9000-tick pause inside a tight bracket).
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        self.assertEqual(src.count(call), 1, "the runner's own anchor call")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono 'a' } { Read-FakeWall 'a' } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono 'c')").replace("[DateTime]::UtcNow", "(Read-FakeWall 'c')")
+        self.assertNotIn("UtcNow", block, "every wall read of the setup goes through the fake")
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        grid = []
+        seen = set()
+        for j in range(12):
+            for p in (0, 1, 9_000, 10_001, 29 * sec):
+                for s in (-120 * sec, 0, 120 * sec):
+                    key = (j if (p or s) else -1, p, s)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    xs = sorted({x + y for x in (0, p, s, s + p) for y in range(-1, 15)})
+                    for x in xs:
+                        grid.append([j, p, s, base + x])
+        grid_file = self.case / "prewrite-sweep-grid.json"
+        grid_file.write_text(json.dumps(grid), encoding="utf-8")
+        run_dir = self.case / "prewrite-sweep-run"
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:wrote -and -not $script:stopMsg) { $script:stopMsg = $Message; $script:tdec = $script:T }; throw \"BATCH_USAGE $Message\" }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) if (-not $script:stopMsg) { $script:wrote = 1; $script:tdec = $script:T }; throw 'VLB_SWEEP_WROTE' }\n"
+            "function Step-Fake { if ($script:n -eq $script:pauseAt) { $script:T += $script:P; $script:off = $script:S }; $script:T += 1; $script:n++ }\n"
+            "function Read-FakeMono([string]$Tag) { Step-Fake; if ($Tag -ceq 'a') { $script:lastM = $script:T }; return $script:T }\n"
+            "function Read-FakeWall([string]$Tag) { Step-Fake; $v = $script:base + $script:T + $script:off\n"
+            "  if (-not $script:wrote -and -not $script:stopMsg) { if ($Tag -ceq 'a') { $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM) } else { $script:cw = [Math]::Max($script:cw, $v) } }\n"
+            "  return [DateTime]::new($v, [DateTimeKind]::Utc) }\n"
+            f"function Invoke-Point([long]$Deadline) {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new($Deadline, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            f"$script:base = {base}L\n"
+            f"$rows = Get-Content -Raw -LiteralPath '{psq(grid_file)}' | ConvertFrom-Json -NoEnumerate\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            "foreach ($r in $rows) {\n"
+            "  $script:T = 0L; $script:n = 0; $script:pauseAt = [int]$r[0]; $script:P = [long]$r[1]; $script:S = [long]$r[2]; $script:off = 0L; $script:lastM = 0L\n"
+            "  $script:aLate = [long]::MinValue; $script:aEarly = [long]::MinValue; $script:cw = [long]::MinValue; $script:wrote = 0; $script:stopMsg = $null; $script:tdec = -1L\n"
+            "  try { Invoke-Point ([long]$r[3]) } catch { }\n"
+            "  $kind = $(if ($script:wrote) { 'W' } elseif ($script:stopMsg -clike 'DEADLINE_UTC_PAST *') { 'P' } else { 'O' })\n"
+            "  $null = $sb.AppendLine(('{0} {1} {2} {3} {4}' -f $kind, $script:tdec, $script:aLate, $script:aEarly, $script:cw)) }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "prewrite-sweep.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), len(grid), out.stderr[-2000:])
+        self.assertGreater(len(grid), 5000)
+        bad, kinds = [], {"W": 0, "P": 0}
+        for (j, p, s, dl), line in zip(grid, got):
+            kind, tdec, a_late, a_early, cw = line.split()
+            tdec, a_late, a_early, cw = int(tdec), int(a_late), int(a_early), int(cw)
+            if kind not in kinds:
+                bad.append({"j": j, "p": p, "s": s, "dl": dl - base, "neither a write nor DEADLINE_UTC_PAST": line})
+                continue
+            kinds[kind] += 1
+            if kind == "W" and (dl <= a_late + tdec or dl <= cw):
+                bad.append({"late": "written after the deadline had passed", "j": j, "p": p, "s": s, "dl": dl - base, "tWrite": tdec, "limit": max(a_late + tdec, cw) - base})
+            if kind == "P" and dl > a_early + tdec and dl > cw:
+                bad.append({"early": "refused before the deadline", "j": j, "p": p, "s": s, "dl": dl - base, "tStop": tdec, "limit": max(a_early + tdec, cw) - base})
+        self.assertGreater(kinds["W"], 100, "the sweep reaches writes")
+        self.assertGreater(kinds["P"], 100, "and refusals")
+        self.assertEqual(bad, [], f"{len(bad)} of {len(grid)} sweep points wrong, first: {bad[:5]}")
+        self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
+    def test_deadline_utc_run_dir_matrix_setup_and_its_consumers_use_one_file_system_directory_from_every_location(self) -> None:
+        # r6 (adversary-1e1d7a76.json A1, Grok G4): the setup made batch-jobs under a \\?\ run dir from an Env: location, and then every later consumer (L's Add-Content,
+        # the output guards' Get-ChildItem / Test-Path / Join-Path, the job file, the receipts) read $RunDir UNQUALIFIED in the Environment provider: OUTPUT_ZONE_UNRESOLVED,
+        # JOB_WRITE_FAILED, bare file names. Matrix: the caller location (FileSystem, Registry HKCU:\Software, Env:, a bare PSDrive rooted in this case's temp dir) x the
+        # -RunDir spelling (plain absolute, FileSystem::\\?\, PSDrive-qualified). Each row runs the runner's OWN setup lines with the real New-Item, then the consumer
+        # shapes the runner uses on $RunDir / $jobDir / $batchLog, from the same location; every write and read must land in the ONE resolved directory, nothing outside it.
+        # A run dir this location would read in another provider (a UNC path from Env:) is refused typed, before the write. Never a real drive root.
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        consumers = (
+            "Add-Content -LiteralPath $batchLog -Value 'line'\n"
+            "if (-not (Test-Path -LiteralPath $jobDir -PathType Container)) { throw \"Test-Path does not see the job folder $jobDir\" }\n"
+            "$null = @(Get-ChildItem -LiteralPath $jobDir -Force -Recurse -File -ErrorAction Stop)\n"
+            "$f = Join-Path $jobDir 'job-1.job.ps1'; $fs = [IO.File]::Open($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $fs.Dispose()\n"
+            "$perBatch = Join-Path $RunDir 'batch-01.json'; [IO.File]::WriteAllText($perBatch, '{}')\n"
+            "Add-Content -LiteralPath (Join-Path $RunDir 'batches.jsonl') -Value '{}' -ErrorAction Stop\n"
+            "$listed = @(Get-ChildItem -LiteralPath $RunDir -Force -ErrorAction Stop | ForEach-Object { $_.Name }) -join ','\n"
+            "$gate = Join-Path $RunDir 'gate.log'; $leaf = Split-Path -Leaf $RunDir\n"
+            "return ($RunDir + '|' + $jobDir + '|' + $f + '|' + $perBatch + '|' + $gate + '|' + $leaf + '|' + $listed)\n")
+        script = ("function Stop-Usage([string]$Message) { throw \"BATCH_USAGE $Message\" }\n"
+                  "function Invoke-Row([string]$Spec) { $RunDir = $Spec; $DeadlineUtc = ''\n" + block + "\n" + consumers + "}\n")
+        rows = []
+        root = self.case / "mx"
+        root.mkdir()
+        script += f"$null = New-PSDrive -Name 'VLBMX' -PSProvider FileSystem -Root '{psq(root)}' -Scope Global\n"
+        locs = {"fs": str(root), "reg": "HKCU:\\Software", "env": "Env:", "drive": "VLBMX:\\"}
+        for lname in locs:
+            for sname, spell in (("plain", "{abs}"), ("ext", "FileSystem::\\\\?\\{abs}"), ("psdrive", "VLBMX:\\{name}")):
+                name = f"{lname}-{sname}"
+                rows.append((name, lname, spell.replace("{abs}", str(root / name)).replace("{name}", name), root / name))
+        for name, lname, spec, _ in rows:
+            script += (f"Set-Location -LiteralPath '{psq(locs[lname])}'\n"
+                       f"try {{ [Console]::Out.WriteLine('ROW|{name}|' + (Invoke-Row '{psq(spec)}')) }} catch {{ [Console]::Out.WriteLine('ERR|{name}|' + ($_.Exception.Message -replace '\\s+', ' ')) }}\n")
+        script += ("Set-Location -LiteralPath 'Env:'\n"
+                   "try { [Console]::Out.WriteLine('UNCENV|' + (Invoke-Row 'FileSystem::\\\\vlb-no-such-host\\share\\run')) } catch { [Console]::Out.WriteLine('UNCENV|' + ($_.Exception.Message -replace '\\s+', ' ')) }\n")
+        ps1 = self.case / "rundir-matrix.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=300, cwd=str(self.case))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = {ln.split("|")[1]: ln.split("|") for ln in out.stdout.splitlines() if ln.startswith(("ROW|", "ERR|"))}
+        norm = lambda p: os.path.normcase(re.sub(r"\A\\\\\?\\", "", str(p)).rstrip("\\/"))
+        bad = []
+        for name, lname, spec, want in rows:
+            g = got.get(name)
+            if g is None or g[0] != "ROW" or len(g) != 9:
+                bad.append({"row": name, "spec": spec, "got": g})
+                continue
+            run, job, f, per, gate, leaf, listed = g[2:]
+            expect = {"runDir": (run, want), "jobDir": (job, want / "batch-jobs"), "jobFile": (f, want / "batch-jobs" / "job-1.job.ps1"),
+                      "receipt": (per, want / "batch-01.json"), "gate": (gate, want / "gate.log")}
+            for k, (v, w) in expect.items():
+                if norm(v) != norm(w):
+                    bad.append({"row": name, "field": k, "got": v, "want": str(w)})
+            if leaf != name:
+                bad.append({"row": name, "leaf": leaf})
+            if set(listed.split(",")) != {"batch-jobs", "batch.log", "batch-01.json", "batches.jsonl"}:
+                bad.append({"row": name, "listed": listed})
+            on_disk = sorted(p.relative_to(want).as_posix() for p in want.rglob("*")) if want.is_dir() else None
+            if on_disk != ["batch-01.json", "batch-jobs", "batch-jobs/job-1.job.ps1", "batch.log", "batches.jsonl"]:
+                bad.append({"row": name, "on disk": on_disk})
+        stray = sorted(p.name for p in root.iterdir() if p.name not in {n for n, *_ in rows})
+        stray += sorted(p.name for p in self.case.iterdir() if p.name in {"batch.log", "batch-01.json", "batches.jsonl", "job-1.job.ps1", "batch-jobs"})
+        self.assertEqual(bad, [], f"{len(bad)} wrong: {bad[:6]}\n{out.stdout[-3000:]}{out.stderr[-2000:]}")
+        self.assertEqual(stray, [], "every write lands under its own run dir, nothing beside it or in the process directory")
+        unc = [ln for ln in out.stdout.splitlines() if ln.startswith("UNCENV|")]
+        self.assertEqual(len(unc), 1, out.stdout)
+        self.assertIn("BATCH_USAGE RUN_DIR_NOT_READ_FROM_THIS_LOCATION ", unc[0], "a UNC run dir read from Env: is refused typed before the write")
+
     def test_deadline_utc_setup_fixtures_hold_under_a_scheduler_pause(self) -> None:
         # r5 (sol r4b hardening, pass-7 A3 / Grok G4) TIMING SWEEP of the fixture itself: the setup rows stamped the deadline 400 ms ahead of a wall read taken before pwsh
         # reached the pre-write check, so a pause over 400 ms there turned the row's EXPIRED_IN_SETUP into a (correct) DEADLINE_UTC_PAST and failed it. Each setup-expiry
@@ -12366,19 +12515,23 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         chk_sw = ("\n$dlClock = [Diagnostics.Stopwatch]::StartNew()\n$dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000\n"
                   "$dlCheckedUtc = $dlAnchor.checkedWall\n")
         self.assertEqual(setup.count(chk_sw), 1, "the pre-write wall read is the bracketed anchor")
-        self.assertIn("if ($null -ne $deadlineGiven -and ($deadlineGiven -le $dlCheckedUtc -or (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) "
-                      "([DateTime]::UtcNow)))) { Stop-Usage \"DEADLINE_UTC_PAST ", setup, "the pre-write check counts the time spent sampling (A2)")
+        # r6 (adversary-1e1d7a76.json A2): the check reads the wall clock FIRST and the monotonic clock LAST, then compares, so a pause inside it is counted; it runs before
+        # the resolution and again right before the one write
+        self.assertIn("    $nowWall = [DateTime]::UtcNow\n    $since = Get-DvSinceCheck\n    if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $since $nowWall) { Stop-Usage \"DEADLINE_UTC_PAST ",
+                      setup, "the pre-write check counts the time spent sampling (A2), monotonic clock last")
+        self.assertEqual(setup.count("Assert-DvDeadlineAhead\n"), 2, "the pre-write check runs before the resolution and right before the write")
         self.assertIn("function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }", setup)
         self.assertEqual(setup.count("$dlClock = "), 1)
         self.assertNotIn("$dlClock.Elapsed $", setup, "every re-check counts from the anchor's end, never from the Stopwatch's start")
-        past = setup.index("Stop-Usage \"DEADLINE_UTC_PAST ")
+        past = setup.index("\nAssert-DvDeadlineAhead\n")
         # (r5: -RunDir is resolved, and refused unless it is a fully qualified file-system path, inside the same try, before the one write is built from it)
         mk = setup.index("try {\n    $rdShown = $RunDir -replace '[\\p{C}\\p{Zl}\\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null\n"
                          "    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)\n"
                          "    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-Usage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ")
-        nk = setup.index("    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n"
+        nk = setup.index("    Assert-DvDeadlineAhead\n    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n"
                          "    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n}\ncatch {\n")
-        self.assertEqual(setup[mk:nk].count("\n"), 4, "nothing but the resolution and its refusal stands between the try and the write")
+        # (r6, adversary-1e1d7a76.json A1: plus the drive-letter form of a \\?\ drive path and the refusal of a run dir this location reads in another provider)
+        self.assertEqual(setup[mk:nk].count("\n"), 8, "nothing but the resolution, its refusals and the deadline re-check stands between the try and the write")
         mk = nk
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
         recheck_fail = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))", mk)

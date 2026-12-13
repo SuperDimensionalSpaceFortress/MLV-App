@@ -429,12 +429,16 @@ function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [T
 # loose), so a read already at or past the deadline is never discarded when the wall clock steps back before a later try, and an earlier loose read is never aged only
 # from the anchor's later point (that was late by up to the earlier bracket's width). checkedWall = max_k(wall_k - ref_k) + the anchor's ref: the check's wall instant at
 # monoTicks. It is never late for any try by more than that try's own tight width, and early by at most a loose try's own width (the same trade as a loose anchor, above).
+# r6 (adversary-1e1d7a76.json A2, the submillisecond case): a tight read aged from its bracket's END was still late by up to that width (1 ms), so a deadline 0.95 ms after a
+# wall read taken at the start of a tight bracket, with the wall clock stepped back, was let through. EVERY read is now aged from its bracket's START (ref_k = m1_k): a wall
+# read is never taken before its bracket starts, so checkedWall + the time since monoTicks is never late for any try; it is early by at most that try's own width (1 ms when
+# tight). Tightness still decides when to stop trying, which keeps that early margin small.
 function Get-DvClockAnchor([scriptblock]$Mono, [scriptblock]$Wall, [int]$Tries, [long]$TightTicks) {
     $aged = [long]::MinValue
     for ($i = 1; ; $i++) {
         $m1 = [long](& $Mono); $w = [DateTime](& $Wall); $m2 = [long](& $Mono)
         $tight = ($m2 - $m1 -le $TightTicks)
-        $ref = $(if ($tight) { $m2 } else { $m1 })
+        $ref = $m1
         if ($w.Ticks - $ref -gt $aged) { $aged = $w.Ticks - $ref }
         if ($tight -or $i -ge $Tries) {
             $checked = [DateTime]::new([Math]::Min($aged + $ref, [DateTime]::MaxValue.Ticks), [DateTimeKind]::Utc)
@@ -449,7 +453,17 @@ $dlCheckedUtc = $dlAnchor.checkedWall
 function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }
 # r4 (adversary-3fc7e0c4.json A2): the time spent sampling counts too, on both clocks, so a deadline that passed inside the anchor's last bracket is refused here, before
 # the mkdir, and not afterwards as EXPIRED_IN_SETUP.
-if ($null -ne $deadlineGiven -and ($deadlineGiven -le $dlCheckedUtc -or (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow)))) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check ($($dlCheckedUtc.ToString('o')) on the wall clock, then $([Math]::Round((Get-DvSinceCheck).TotalSeconds, 3)) s of sampling on the monotonic clock); nothing was written" }
+# r6 (adversary-1e1d7a76.json A2 blocker): the check read the monotonic time FIRST and the wall clock after it, so a pause between the two (with the wall clock stepped back
+# in it) left both readings stale and let an expired deadline through to the write. The check now reads the wall clock first and the monotonic clock LAST: a pause anywhere
+# in the check lands before its monotonic read, which no step moves back, so a deadline reached on either clock by the check's last read is refused. It runs here and again
+# right before the one setup write (after the -RunDir resolution), so the time the resolution takes counts too.
+function Assert-DvDeadlineAhead {
+    if ($null -eq $deadlineGiven) { return }
+    $nowWall = [DateTime]::UtcNow
+    $since = Get-DvSinceCheck
+    if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $since $nowWall) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check ($($dlCheckedUtc.ToString('o')) on the wall clock, then $([Math]::Round($since.TotalSeconds, 3)) s of sampling on the monotonic clock); nothing was written" }
+}
+Assert-DvDeadlineAhead
 # r2 (adversary-610009d2.json A1-A3, adversary-86d0baab.json A1/A4): the setup is ONE write, made right after the check above: New-Item -Force makes batch-jobs and every
 # missing directory above it (-RunDir included) in one call, so no setup write is left to run after a later check has seen the deadline pass. A deadline that passes during
 # it is refused typed (DEADLINE_UTC_EXPIRED_IN_SETUP, exit 2) at the run start below, or at once when that write fails after it passed (a plain file named batch-jobs);
@@ -463,10 +477,20 @@ if ($null -ne $deadlineGiven -and ($deadlineGiven -le $dlCheckedUtc -or (Test-Dv
 # location; one whose provider path is not a fully qualified file-system path is refused typed, before the write. adversary-8b676e8a.json A1: the write and the
 # resolution then name the FileSystem provider and join natively, so a non-file-system PowerShell location, Env: for one, cannot re-read a \\?\ or UNC run dir in its
 # own provider; ProviderPath is the native path every later .NET call opens.)
+# r6 (adversary-1e1d7a76.json A1, the class "a path resolved at one site, consumed unresolved at another"): every later consumer (L, the output guards, the quiet probe,
+# the job files, the receipts: Join-Path, the path probes, Get-ChildItem, Add-Content) reads $RunDir UNQUALIFIED, in the provider of the PowerShell location, so from Env: a
+# \\?\C:\ run dir was made by the write and then read in the Environment provider (OUTPUT_ZONE_UNRESOLVED, JOB_WRITE_FAILED, bare file names). A \\?\ or \\.\ drive path
+# that names the same file as its drive-letter form is used in that form (a drive path is read through its own FileSystem drive from any location); and the value every
+# consumer reads must resolve, unqualified from THIS location, to the FileSystem provider and to itself, or it is refused typed before the write (a UNC run dir from Env:).
 try {
     $rdShown = $RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null
     $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
     if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-Usage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
+    if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z' -and [IO.Path]::GetFullPath($Matches[1]) -ceq $Matches[1]) { $RunDir = $Matches[1] }
+    $rdReadProvider = $null; $rdReadDrive = $null
+    $rdRead = $(try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive) } catch { $null })
+    if ($null -eq $rdReadProvider -or $rdReadProvider.Name -cne 'FileSystem' -or $rdRead -cne $RunDir) { Stop-Usage "RUN_DIR_NOT_READ_FROM_THIS_LOCATION -RunDir '$rdShown' ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')') is read in the $(if ($rdReadProvider) { $rdReadProvider.Name } else { 'no' }) provider from the PowerShell location '$($ExecutionContext.SessionState.Path.CurrentLocation.Path -replace '[\p{C}\p{Zl}\p{Zp}]', '?')', so the run's later reads would not find what the write makes: run from a file-system location or name a drive-letter path; nothing was written" }
+    Assert-DvDeadlineAhead
     New-Item -ItemType Directory -Force -Path "Microsoft.PowerShell.Core\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))" | Out-Null
     $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
 }
