@@ -829,6 +829,14 @@ bool GpuDisplayWindow::previewProcessingShaderRefusedIfActive()
             true);
 }
 
+bool GpuDisplayWindow::supportsGl43ComputeIfActive()
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized ) return false;
+    return win->m_supportsGl43Compute && !win->m_gl43ComputeShaderFailed;
+}
+
 bool GpuDisplayWindow::clearIfActive()
 {
     QMutexLocker lock(&g_activeMutex);
@@ -1770,16 +1778,45 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     }
     applySamplingMode(options.samplingMode);
 
-    const bool ok = gpuAmazeDebayerRenderPostWbGlTexture(
-        rawFrame,
-        m_texture->textureId(),
-        width,
-        height,
-        blackLevel,
-        wbMultipliers,
-        reason,
-        rendererDescription,
-        timing);
+    const bool useGl43Compute =
+        m_supportsGl43Compute
+        && !m_gl43ComputeShaderFailed
+        && (llrpGpuCudaSuppressed() != 0 || !gpuAmazeDebayerProbeBackend().available);
+    bool ok = false;
+    if ( useGl43Compute )
+    {
+        ok = m_glComputeAmaze.renderPostWbGlTexture(
+            m_glComputeContext,
+            rawFrame,
+            m_texture->textureId(),
+            width,
+            height,
+            blackLevel,
+            wbMultipliers,
+            reason,
+            rendererDescription,
+            timing);
+        if ( !ok && m_glComputeAmaze.shaderFailed() )
+        {
+            m_gl43ComputeShaderFailed = true;
+            m_supportsGl43Compute = false;
+            qWarning() << "GL 4.3 compute AMaZE shader compilation failed; failing closed to CPU:"
+                       << (reason ? *reason : m_glComputeAmaze.lastError());
+        }
+    }
+    else
+    {
+        ok = gpuAmazeDebayerRenderPostWbGlTexture(
+            rawFrame,
+            m_texture->textureId(),
+            width,
+            height,
+            blackLevel,
+            wbMultipliers,
+            reason,
+            rendererDescription,
+            timing);
+    }
     if ( !ok )
     {
         destroyTexture();
@@ -2945,6 +2982,10 @@ void GpuDisplayWindow::initializeGL()
         m_glInitialized = true;
         m_previewProcessingShaderRefused = !playback_backend::openGlDisplayShaderEligible(
             m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0, true, m_isCoreProfile);
+        QString glComputeReason;
+        m_supportsGl43Compute =
+            !m_gl43ComputeShaderFailed
+            && m_glComputeContext.initialize(context(), m_rendererDescription, m_isSoftwareRenderer, &glComputeReason);
         if ( shouldFailClosedToCpuView() )
         {
             scheduleFailClosedToCpuView();
@@ -3095,6 +3136,9 @@ void GpuDisplayWindow::cleanupGLResources()
     const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
 
     // Row A: a staged prewarm pair is context-bound too (a window/fullscreen toggle or context loss frees it)
+    m_glComputeAmaze.cleanup(m_glComputeContext);
+    m_glComputeContext.reset();
+    m_supportsGl43Compute = false;
     releaseStagedReconSlot();
     destroyTexture();
     if ( QOpenGLContext *ctx = context() )

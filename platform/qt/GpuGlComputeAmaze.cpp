@@ -1,0 +1,1991 @@
+/*!
+ * \file GpuGlComputeAmaze.cpp
+ * \brief OpenGL 4.3+ Compute Shader AMaZE debayering pipeline.
+ */
+#include "GpuGlComputeAmaze.h"
+#include "GpuDebayer.h"
+
+#include <QElapsedTimer>
+
+#ifndef GL_READ_ONLY
+#define GL_READ_ONLY 0x88B8
+#endif
+#ifndef GL_WRITE_ONLY
+#define GL_WRITE_ONLY 0x88B9
+#endif
+#ifndef GL_RGBA16
+#define GL_RGBA16 0x805B
+#endif
+#ifndef GL_R16
+#define GL_R16 0x822A
+#endif
+
+namespace
+{
+
+constexpr int kFloatWs0Count = 13 * GpuGlComputeAmaze::kTileSamples;
+constexpr int kFloatWs1Count = 13 * GpuGlComputeAmaze::kTileSamples;
+constexpr int kUintWsCount = 9 * GpuGlComputeAmaze::kHalfTileSamples;
+
+#define GLSL_AMAZE_COMMON_HEADER R"GLSL(
+#version 430
+#define TILE_SIZE 512
+#define TILE_HALF 256
+#define TILE_SAMPLES 262144
+#define HALF_TILE_SAMPLES 131072
+#define KEPS 1.0e-5
+#define K_ADAPTIVE_RATIO_THRESHOLD 0.75
+#define K_CLIP_POINT 1.0
+#define K_CLIP_POINT8 0.8
+#define K_NYQUIST_THRESHOLD 0.5
+
+#define OFF_CFA        0
+#define OFF_RGBGREEN   262144
+#define OFF_RED        524288
+#define OFF_GREEN      786432
+#define OFF_BLUE       1048576
+#define OFF_DIRWTS0    1310720
+#define OFF_DIRWTS1    1572864
+#define OFF_DELHVSQSUM 1835008
+#define OFF_VCD        2097152
+#define OFF_HCD        2359296
+#define OFF_VCDALT     2621440
+#define OFF_HCDALT     2883584
+#define OFF_DGINTV     3145728
+
+#define OFF_DGINTH     0
+#define OFF_CDDIFFSQ   262144
+#define OFF_VAR_H0     524288
+#define OFF_VAR_H1     786432
+#define OFF_VAR_V0     1048576
+#define OFF_VAR_V1     1310720
+#define OFF_DELP       1572864
+#define OFF_DELM       1703936
+#define OFF_DGRBSQ1P   1835008
+#define OFF_DGRBSQ1M   1966080
+#define OFF_HVWT       2097152
+#define OFF_DGRB0      2228224
+#define OFF_DGRB1      2359296
+#define OFF_DGRB2H     2490368
+#define OFF_DGRB2V     2621440
+#define OFF_RBM        2752512
+#define OFF_RBP        2883584
+#define OFF_PMWT       3014656
+#define OFF_PMWTALT    3145728
+#define OFF_RBINT      3276800
+
+#define OFF_NYQUIST      0
+#define OFF_VAR_H_MAP    131072
+#define OFF_VAR_V_MAP    393216
+#define OFF_VAR_H_CHOICE 655360
+#define OFF_VAR_V_CHOICE 917504
+
+layout(std430, binding = 0) buffer WsFloat0 { float f0[]; };
+layout(std430, binding = 1) buffer WsFloat1 { float f1[]; };
+layout(std430, binding = 2) buffer WsUint   { uint  u0[]; };
+
+int reflect_index(int value, int limit)
+{
+    if (value < 0) return -value;
+    if (value >= limit) return 2 * limit - value - 2;
+    return value;
+}
+
+int fc_rggb(int row, int col)
+{
+    int row2 = row & 1;
+    int col2 = col & 1;
+    if (row2 == 0 && col2 == 0) return 0;
+    if (row2 == 1 && col2 == 1) return 2;
+    return 1;
+}
+
+float sqr_f(float value) { return value * value; }
+
+float coerce_f(float x, float lo, float hi)
+{
+    return max(min(x, hi), lo);
+}
+
+float ulim_f(float a, float b, float c)
+{
+    return (b < c) ? coerce_f(a, b, c) : coerce_f(a, c, b);
+}
+
+float xdiv2f_probe(float value)
+{
+    uint u = floatBitsToUint(value);
+    if ((u & 0x7fffffffu) != 0u) u -= (1u << 23);
+    return uintBitsToFloat(u);
+}
+
+float xmul2f_probe(float value)
+{
+    uint u = floatBitsToUint(value);
+    if ((u & 0x7fffffffu) != 0u) u += (1u << 23);
+    return uintBitsToFloat(u);
+}
+
+float xdivf_probe(float value, int exponentDelta)
+{
+    uint u = floatBitsToUint(value);
+    if ((u & 0x7fffffffu) != 0u) u -= (uint(exponentDelta) << 23);
+    return uintBitsToFloat(u);
+}
+
+float double_twice_div_probe(float value, float denominator)
+{
+    return float((double(value) * 2.0) / double(denominator));
+}
+
+float gauss_odd(int index)
+{
+    if (index == 0) return 0.14659727707323927;
+    if (index == 1) return 0.103592713382435;
+    if (index == 2) return 0.0732036125103057;
+    return 0.0365543548389495;
+}
+
+float gauss_grad(int index)
+{
+    if (index == 0) return 0.07384411893421103;
+    if (index == 1) return 0.06207511968171489;
+    if (index == 2) return 0.0521818194747806;
+    if (index == 3) return 0.03687419286733595;
+    if (index == 4) return 0.03099732204057846;
+    return 0.018413194161458882;
+}
+
+float gquinc(int index)
+{
+    if (index == 0) return 0.169917;
+    if (index == 1) return 0.108947;
+    if (index == 2) return 0.069855;
+    return 0.0287182;
+}
+
+float gauss_seven(int index)
+{
+    return (index == 0) ? 0.13719494435797422 : 0.05640252782101291;
+}
+)GLSL"
+
+const char *kSrcClearTile = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i < uint(13 * TILE_SAMPLES))
+    {
+        f0[i] = 0.0;
+        f1[i] = 0.0;
+    }
+    if (i < uint(9 * HALF_TILE_SAMPLES))
+    {
+        u0[i] = 0u;
+    }
+}
+)GLSL";
+
+const char *kSrcClearNyquistScratch = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i < uint(HALF_TILE_SAMPLES))
+    {
+        u0[OFF_NYQUIST + int(i)] = 0u;
+        f1[OFF_DGRB0 + int(i)] = 0.0;
+        f1[OFF_DGRB1 + int(i)] = 0.0;
+        f1[OFF_DGRB2H + int(i)] = 0.0;
+        f1[OFF_DGRB2V + int(i)] = 0.0;
+        f1[OFF_RBM + int(i)] = 0.0;
+        f1[OFF_RBP + int(i)] = 0.0;
+        f1[OFF_PMWT + int(i)] = 0.0;
+        f1[OFF_PMWTALT + int(i)] = 0.0;
+        f1[OFF_RBINT + int(i)] = 0.0;
+    }
+}
+)GLSL";
+
+const char *kSrcTileLoadFloat = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(std430, binding = 3) readonly buffer InputFloat { float inRaw[]; };
+uniform int uWidth;
+uniform int uHeight;
+uniform int uTop;
+uniform int uLeft;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr >= uRr1 || cc >= uCc1) return;
+
+    int row = reflect_index(uTop + rr, uHeight);
+    int col = reflect_index(uLeft + cc, uWidth);
+    int idx = rr * TILE_SIZE + cc;
+    float normalized = inRaw[row * uWidth + col] / 65535.0;
+    f0[OFF_CFA + idx] = normalized;
+    f0[OFF_RGBGREEN + idx] = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
+}
+)GLSL";
+
+const char *kSrcTileLoadBayer16SsboPostWb = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(std430, binding = 3) readonly buffer InputBayer16 { uint inBayer16[]; };
+uniform int uWidth;
+uniform int uHeight;
+uniform int uTop;
+uniform int uLeft;
+uniform int uRr1;
+uniform int uCc1;
+uniform int uBlackLevel;
+uniform float uWbR;
+uniform float uWbG;
+uniform float uWbB;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr >= uRr1 || cc >= uCc1) return;
+
+    int row = reflect_index(uTop + rr, uHeight);
+    int col = reflect_index(uLeft + cc, uWidth);
+    int channel = fc_rggb(row, col);
+    double wb = (channel == 0) ? double(uWbR) : ((channel == 2) ? double(uWbB) : double(uWbG));
+    int srcIdx = row * uWidth + col;
+    uint packed = inBayer16[uint(srcIdx) >> 1u];
+    uint rawU16 = (packed >> ((uint(srcIdx) & 1u) * 16u)) & 0xffffu;
+    float normalized = float((double(rawU16) - double(uBlackLevel)) * wb) / 65535.0;
+    int idx = rr * TILE_SIZE + cc;
+    f0[OFF_CFA + idx] = normalized;
+    f0[OFF_RGBGREEN + idx] = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
+}
+)GLSL";
+
+const char *kSrcTileLoadBayer16ImagePostWb = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(binding = 1, r16) readonly uniform image2D uInR16;
+uniform int uWidth;
+uniform int uHeight;
+uniform int uTop;
+uniform int uLeft;
+uniform int uRr1;
+uniform int uCc1;
+uniform int uBlackLevel;
+uniform float uWbR;
+uniform float uWbG;
+uniform float uWbB;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr >= uRr1 || cc >= uCc1) return;
+
+    int row = reflect_index(uTop + rr, uHeight);
+    int col = reflect_index(uLeft + cc, uWidth);
+    int channel = fc_rggb(row, col);
+    double wb = (channel == 0) ? double(uWbR) : ((channel == 2) ? double(uWbB) : double(uWbG));
+    double rawVal = double(imageLoad(uInR16, ivec2(col, row)).r) * 65535.0;
+    float normalized = float((rawVal - double(uBlackLevel)) * wb) / 65535.0;
+    int idx = rr * TILE_SIZE + cc;
+    f0[OFF_CFA + idx] = normalized;
+    f0[OFF_RGBGREEN + idx] = (fc_rggb(rr, cc) == 1) ? normalized : 0.0;
+}
+)GLSL";
+
+const char *kSrcGradients = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 2 || rr >= uRr1 - 2 || cc < 2 || cc >= uCc1 - 2) return;
+
+    int v1 = TILE_SIZE;
+    int v2 = 2 * TILE_SIZE;
+    int idx = rr * TILE_SIZE + cc;
+    float delh = abs(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx - 1]);
+    float delv = abs(f0[OFF_CFA + idx + v1] - f0[OFF_CFA + idx - v1]);
+    f0[OFF_DIRWTS0 + idx] =
+        KEPS + abs(f0[OFF_CFA + idx + v2] - f0[OFF_CFA + idx]) +
+        abs(f0[OFF_CFA + idx] - f0[OFF_CFA + idx - v2]) + delv;
+    f0[OFF_DIRWTS1 + idx] =
+        KEPS + abs(f0[OFF_CFA + idx + 2] - f0[OFF_CFA + idx]) +
+        abs(f0[OFF_CFA + idx] - f0[OFF_CFA + idx - 2]) + delh;
+    f0[OFF_DELHVSQSUM + idx] = sqr_f(delh) + sqr_f(delv);
+}
+)GLSL";
+
+const char *kSrcDiagonalPrecursors = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 6 || rr >= uRr1 - 6 || cc < 6 || cc >= uCc1 - 6) return;
+    if (((cc - 6) & 1) != 0) return;
+
+    int p1 = -TILE_SIZE + 1;
+    int m1 = TILE_SIZE + 1;
+    int idx = rr * TILE_SIZE + cc;
+    int halfIdx = idx >> 1;
+    if ((fc_rggb(rr, 2) & 1) == 0)
+    {
+        f1[OFF_DELP + halfIdx] = abs(f0[OFF_CFA + idx + p1] - f0[OFF_CFA + idx - p1]);
+        f1[OFF_DELM + halfIdx] = abs(f0[OFF_CFA + idx + m1] - f0[OFF_CFA + idx - m1]);
+        f1[OFF_DGRBSQ1P + halfIdx] =
+            sqr_f(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx + 1 - p1]) +
+            sqr_f(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx + 1 + p1]);
+        f1[OFF_DGRBSQ1M + halfIdx] =
+            sqr_f(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx + 1 - m1]) +
+            sqr_f(f0[OFF_CFA + idx + 1] - f0[OFF_CFA + idx + 1 + m1]);
+    }
+    else
+    {
+        f1[OFF_DGRBSQ1P + halfIdx] =
+            sqr_f(f0[OFF_CFA + idx] - f0[OFF_CFA + idx - p1]) +
+            sqr_f(f0[OFF_CFA + idx] - f0[OFF_CFA + idx + p1]);
+        f1[OFF_DGRBSQ1M + halfIdx] =
+            sqr_f(f0[OFF_CFA + idx] - f0[OFF_CFA + idx - m1]) +
+            sqr_f(f0[OFF_CFA + idx] - f0[OFF_CFA + idx + m1]);
+        f1[OFF_DELP + halfIdx] = abs(f0[OFF_CFA + idx + 1 + p1] - f0[OFF_CFA + idx + 1 - p1]);
+        f1[OFF_DELM + halfIdx] = abs(f0[OFF_CFA + idx + 1 + m1] - f0[OFF_CFA + idx + 1 - m1]);
+    }
+}
+)GLSL";
+
+const char *kSrcGreenInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
+
+    int v1 = TILE_SIZE;
+    int v2 = 2 * TILE_SIZE;
+    int idx = rr * TILE_SIZE + cc;
+
+    float cfaIdx = f0[OFF_CFA + idx];
+    float cru = f0[OFF_CFA + idx - v1] * (f0[OFF_DIRWTS0 + idx - v2] + f0[OFF_DIRWTS0 + idx]) /
+        (f0[OFF_DIRWTS0 + idx - v2] * (KEPS + cfaIdx) + f0[OFF_DIRWTS0 + idx] * (KEPS + f0[OFF_CFA + idx - v2]));
+    float crd = f0[OFF_CFA + idx + v1] * (f0[OFF_DIRWTS0 + idx + v2] + f0[OFF_DIRWTS0 + idx]) /
+        (f0[OFF_DIRWTS0 + idx + v2] * (KEPS + cfaIdx) + f0[OFF_DIRWTS0 + idx] * (KEPS + f0[OFF_CFA + idx + v2]));
+    float crl = f0[OFF_CFA + idx - 1] * (f0[OFF_DIRWTS1 + idx - 2] + f0[OFF_DIRWTS1 + idx]) /
+        (f0[OFF_DIRWTS1 + idx - 2] * (KEPS + cfaIdx) + f0[OFF_DIRWTS1 + idx] * (KEPS + f0[OFF_CFA + idx - 2]));
+    float crr = f0[OFF_CFA + idx + 1] * (f0[OFF_DIRWTS1 + idx + 2] + f0[OFF_DIRWTS1 + idx]) /
+        (f0[OFF_DIRWTS1 + idx + 2] * (KEPS + cfaIdx) + f0[OFF_DIRWTS1 + idx] * (KEPS + f0[OFF_CFA + idx + 2]));
+
+    float guha = f0[OFF_CFA + idx - v1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx - v2]);
+    float gdha = f0[OFF_CFA + idx + v1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx + v2]);
+    float glha = f0[OFF_CFA + idx - 1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx - 2]);
+    float grha = f0[OFF_CFA + idx + 1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx + 2]);
+
+    float guar = (abs(1.0 - cru) < K_ADAPTIVE_RATIO_THRESHOLD) ? cfaIdx * cru : guha;
+    float gdar = (abs(1.0 - crd) < K_ADAPTIVE_RATIO_THRESHOLD) ? cfaIdx * crd : gdha;
+    float glar = (abs(1.0 - crl) < K_ADAPTIVE_RATIO_THRESHOLD) ? cfaIdx * crl : glha;
+    float grar = (abs(1.0 - crr) < K_ADAPTIVE_RATIO_THRESHOLD) ? cfaIdx * crr : grha;
+
+    float hwt = f0[OFF_DIRWTS1 + idx - 1] / (f0[OFF_DIRWTS1 + idx - 1] + f0[OFF_DIRWTS1 + idx + 1]);
+    float vwt = f0[OFF_DIRWTS0 + idx - v1] / (f0[OFF_DIRWTS0 + idx + v1] + f0[OFF_DIRWTS0 + idx - v1]);
+    float gintvha = vwt * gdha + (1.0 - vwt) * guha;
+    float ginthha = hwt * grha + (1.0 - hwt) * glha;
+    float vinterp = vwt * gdar + (1.0 - vwt) * guar;
+    float hinterp = hwt * grar + (1.0 - hwt) * glar;
+
+    if ((fc_rggb(rr, cc) & 1) != 0)
+    {
+        f0[OFF_VCD + idx] = cfaIdx - vinterp;
+        f0[OFF_HCD + idx] = cfaIdx - hinterp;
+        f0[OFF_VCDALT + idx] = cfaIdx - gintvha;
+        f0[OFF_HCDALT + idx] = cfaIdx - ginthha;
+    }
+    else
+    {
+        f0[OFF_VCD + idx] = vinterp - cfaIdx;
+        f0[OFF_HCD + idx] = hinterp - cfaIdx;
+        f0[OFF_VCDALT + idx] = gintvha - cfaIdx;
+        f0[OFF_HCDALT + idx] = ginthha - cfaIdx;
+    }
+
+    if (cfaIdx > K_CLIP_POINT8 || gintvha > K_CLIP_POINT8 || ginthha > K_CLIP_POINT8)
+    {
+        guar = guha;
+        gdar = gdha;
+        glar = glha;
+        grar = grha;
+        f0[OFF_VCD + idx] = f0[OFF_VCDALT + idx];
+        f0[OFF_HCD + idx] = f0[OFF_HCDALT + idx];
+    }
+
+    f0[OFF_DGINTV + idx] = min(sqr_f(guha - gdha), sqr_f(guar - gdar));
+    f1[OFF_DGINTH + idx] = min(sqr_f(glha - grha), sqr_f(glar - grar));
+}
+)GLSL";
+
+const char *kSrcVarianceCandidateFinals = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+
+float finish_h(float h, int rr, int cc, int idx)
+{
+    float cfaIdx = f0[OFF_CFA + idx];
+    float cfaL = f0[OFF_CFA + idx - 1];
+    float cfaR = f0[OFF_CFA + idx + 1];
+    if ((fc_rggb(rr, cc) & 1) != 0)
+    {
+        float ginth = -h + cfaIdx;
+        if (h > 0.0)
+        {
+            float bounded = -ulim_f(ginth, cfaL, cfaR) + cfaIdx;
+            if (3.0 * h > (ginth + cfaIdx))
+                h = bounded;
+            else
+            {
+                float hwt = 1.0 - 3.0 * h / (KEPS + ginth + cfaIdx);
+                h = hwt * h + (1.0 - hwt) * bounded;
+            }
+        }
+        if (ginth > K_CLIP_POINT)
+            h = -ulim_f(ginth, cfaL, cfaR) + cfaIdx;
+    }
+    else
+    {
+        float ginth = h + cfaIdx;
+        if (h < 0.0)
+        {
+            float bounded = ulim_f(ginth, cfaL, cfaR) - cfaIdx;
+            if (3.0 * h < -(ginth + cfaIdx))
+                h = bounded;
+            else
+            {
+                float hwt = 1.0 + 3.0 * h / (KEPS + ginth + cfaIdx);
+                h = hwt * h + (1.0 - hwt) * bounded;
+            }
+        }
+        if (ginth > K_CLIP_POINT)
+            h = ulim_f(ginth, cfaL, cfaR) - cfaIdx;
+    }
+    return h;
+}
+
+float finish_v(float v, int rr, int cc, int idx)
+{
+    int v1 = TILE_SIZE;
+    float cfaIdx = f0[OFF_CFA + idx];
+    float cfaU = f0[OFF_CFA + idx - v1];
+    float cfaD = f0[OFF_CFA + idx + v1];
+    if ((fc_rggb(rr, cc) & 1) != 0)
+    {
+        float gintv = -v + cfaIdx;
+        if (v > 0.0)
+        {
+            float bounded = -ulim_f(gintv, cfaU, cfaD) + cfaIdx;
+            if (3.0 * v > (gintv + cfaIdx))
+                v = bounded;
+            else
+            {
+                float vwt = 1.0 - 3.0 * v / (KEPS + gintv + cfaIdx);
+                v = vwt * v + (1.0 - vwt) * bounded;
+            }
+        }
+        if (gintv > K_CLIP_POINT)
+            v = -ulim_f(gintv, cfaU, cfaD) + cfaIdx;
+    }
+    else
+    {
+        float gintv = v + cfaIdx;
+        if (v < 0.0)
+        {
+            float bounded = ulim_f(gintv, cfaU, cfaD) - cfaIdx;
+            if (3.0 * v < -(gintv + cfaIdx))
+                v = bounded;
+            else
+            {
+                float vwt = 1.0 + 3.0 * v / (KEPS + gintv + cfaIdx);
+                v = vwt * v + (1.0 - vwt) * bounded;
+            }
+        }
+        if (gintv > K_CLIP_POINT)
+            v = ulim_f(gintv, cfaU, cfaD) - cfaIdx;
+    }
+    return v;
+}
+
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
+    int idx = rr * TILE_SIZE + cc;
+    f1[OFF_VAR_H0 + idx] = finish_h(f0[OFF_HCD + idx], rr, cc, idx);
+    f1[OFF_VAR_H1 + idx] = finish_h(f0[OFF_HCDALT + idx], rr, cc, idx);
+    f1[OFF_VAR_V0 + idx] = finish_v(f0[OFF_VCD + idx], rr, cc, idx);
+    f1[OFF_VAR_V1 + idx] = finish_v(f0[OFF_VCDALT + idx], rr, cc, idx);
+}
+)GLSL";
+
+const char *kSrcVarianceBuildMaps = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+
+uint variance_h_choice_map(float left, int idx)
+{
+    float h = f0[OFF_HCD + idx];
+    float hr = f0[OFF_HCD + idx + 2];
+    float hal = f0[OFF_HCDALT + idx - 2];
+    float ha = f0[OFF_HCDALT + idx];
+    float har = f0[OFF_HCDALT + idx + 2];
+    float hcdvar = 3.0 * (sqr_f(left) + sqr_f(h) + sqr_f(hr)) - sqr_f(left + h + hr);
+    float hcdaltvar = 3.0 * (sqr_f(hal) + sqr_f(ha) + sqr_f(har)) - sqr_f(hal + ha + har);
+    return (hcdaltvar < hcdvar) ? 1u : 0u;
+}
+
+uint variance_v_choice_map(float up, int idx)
+{
+    int v2 = 2 * TILE_SIZE;
+    float v = f0[OFF_VCD + idx];
+    float vd = f0[OFF_VCD + idx + v2];
+    float vau = f0[OFF_VCDALT + idx - v2];
+    float va = f0[OFF_VCDALT + idx];
+    float vad = f0[OFF_VCDALT + idx + v2];
+    float vcdvar = 3.0 * (sqr_f(up) + sqr_f(v) + sqr_f(vd)) - sqr_f(up + v + vd);
+    float vcdaltvar = 3.0 * (sqr_f(vau) + sqr_f(va) + sqr_f(vad)) - sqr_f(vau + va + vad);
+    return (vcdaltvar < vcdvar) ? 1u : 0u;
+}
+
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
+    int idx = rr * TILE_SIZE + cc;
+
+    float left0 = f0[OFF_HCD + idx - 2];
+    float left1 = left0;
+    if (cc - 2 >= 4)
+    {
+        left0 = f1[OFF_VAR_H0 + idx - 2];
+        left1 = f1[OFF_VAR_H1 + idx - 2];
+    }
+    uint hOut0 = variance_h_choice_map(left0, idx);
+    uint hOut1 = variance_h_choice_map(left1, idx);
+    u0[OFF_VAR_H_MAP + idx] = hOut0 | (hOut1 << 1u);
+
+    int v2 = 2 * TILE_SIZE;
+    float up0 = f0[OFF_VCD + idx - v2];
+    float up1 = up0;
+    if (rr - 2 >= 4)
+    {
+        up0 = f1[OFF_VAR_V0 + idx - v2];
+        up1 = f1[OFF_VAR_V1 + idx - v2];
+    }
+    uint vOut0 = variance_v_choice_map(up0, idx);
+    uint vOut1 = variance_v_choice_map(up1, idx);
+    u0[OFF_VAR_V_MAP + idx] = vOut0 | (vOut1 << 1u);
+}
+)GLSL";
+
+const char *kSrcVarianceHRowPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+shared uint maps[TILE_HALF];
+
+uint binary_map_apply(uint m, uint inp) { return (m >> (inp & 1u)) & 1u; }
+uint binary_map_compose(uint before, uint after)
+{
+    uint out0 = binary_map_apply(after, binary_map_apply(before, 0u));
+    uint out1 = binary_map_apply(after, binary_map_apply(before, 1u));
+    return out0 | (out1 << 1u);
+}
+
+void main()
+{
+    int rr = int(gl_WorkGroupID.x);
+    int ccParity = int(gl_WorkGroupID.y);
+    if (rr < 4 || rr >= uRr1 - 4 || ccParity > 1) return;
+
+    int tid = int(gl_LocalInvocationID.x);
+    int ccStart = 4;
+    if ((ccStart & 1) != ccParity) ++ccStart;
+    if (ccStart >= uCc1 - 4) return;
+    int count = ((uCc1 - 5 - ccStart) / 2) + 1;
+
+    if (tid < TILE_HALF)
+    {
+        if (tid < count)
+        {
+            int idx = rr * TILE_SIZE + ccStart + 2 * tid;
+            maps[tid] = u0[OFF_VAR_H_MAP + idx];
+        }
+        else
+        {
+            maps[tid] = 2u;
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (int offset = 1; offset < TILE_HALF; offset <<= 1)
+    {
+        uint combined = 2u;
+        if (tid < TILE_HALF)
+        {
+            uint mine = maps[tid];
+            uint before = (tid >= offset) ? maps[tid - offset] : 2u;
+            combined = binary_map_compose(before, mine);
+        }
+        memoryBarrierShared();
+        barrier();
+        if (tid < TILE_HALF && tid >= offset)
+        {
+            maps[tid] = combined;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    if (tid < count)
+    {
+        int idx = rr * TILE_SIZE + ccStart + 2 * tid;
+        u0[OFF_VAR_H_CHOICE + idx] = binary_map_apply(maps[tid], 0u);
+    }
+}
+)GLSL";
+
+const char *kSrcVarianceVColumnPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+shared uint maps[TILE_HALF];
+
+uint binary_map_apply(uint m, uint inp) { return (m >> (inp & 1u)) & 1u; }
+uint binary_map_compose(uint before, uint after)
+{
+    uint out0 = binary_map_apply(after, binary_map_apply(before, 0u));
+    uint out1 = binary_map_apply(after, binary_map_apply(before, 1u));
+    return out0 | (out1 << 1u);
+}
+
+void main()
+{
+    int cc = int(gl_WorkGroupID.x);
+    int rrParity = int(gl_WorkGroupID.y);
+    if (cc < 4 || cc >= uCc1 - 4 || rrParity > 1) return;
+
+    int tid = int(gl_LocalInvocationID.x);
+    int rrStart = 4;
+    if ((rrStart & 1) != rrParity) ++rrStart;
+    if (rrStart >= uRr1 - 4) return;
+    int count = ((uRr1 - 5 - rrStart) / 2) + 1;
+
+    if (tid < TILE_HALF)
+    {
+        if (tid < count)
+        {
+            int idx = (rrStart + 2 * tid) * TILE_SIZE + cc;
+            maps[tid] = u0[OFF_VAR_V_MAP + idx];
+        }
+        else
+        {
+            maps[tid] = 2u;
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (int offset = 1; offset < TILE_HALF; offset <<= 1)
+    {
+        uint combined = 2u;
+        if (tid < TILE_HALF)
+        {
+            uint mine = maps[tid];
+            uint before = (tid >= offset) ? maps[tid - offset] : 2u;
+            combined = binary_map_compose(before, mine);
+        }
+        memoryBarrierShared();
+        barrier();
+        if (tid < TILE_HALF && tid >= offset)
+        {
+            maps[tid] = combined;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    if (tid < count)
+    {
+        int idx = (rrStart + 2 * tid) * TILE_SIZE + cc;
+        u0[OFF_VAR_V_CHOICE + idx] = binary_map_apply(maps[tid], 0u);
+    }
+}
+)GLSL";
+
+const char *kSrcVarianceFinalizePrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 4 || rr >= uRr1 - 4 || cc < 4 || cc >= uCc1 - 4) return;
+    int idx = rr * TILE_SIZE + cc;
+    float hVal = (u0[OFF_VAR_H_CHOICE + idx] != 0u) ? f1[OFF_VAR_H1 + idx] : f1[OFF_VAR_H0 + idx];
+    float vVal = (u0[OFF_VAR_V_CHOICE + idx] != 0u) ? f1[OFF_VAR_V1 + idx] : f1[OFF_VAR_V0 + idx];
+    f0[OFF_HCD + idx] = hVal;
+    f0[OFF_VCD + idx] = vVal;
+    if ((fc_rggb(rr, cc) & 1) == 0)
+    {
+        f1[OFF_CDDIFFSQ + idx] = sqr_f(vVal - hVal);
+    }
+}
+)GLSL";
+
+const char *kSrcHvwtAdaptiveWeights = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 6 || rr >= uRr1 - 6) return;
+
+    int ccStart = 6 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 6 || ((cc - ccStart) & 1) != 0) return;
+
+    int v1 = TILE_SIZE;
+    int v2 = 2 * TILE_SIZE;
+    int v3 = 3 * TILE_SIZE;
+    float epssq = KEPS * KEPS;
+    int idx = rr * TILE_SIZE + cc;
+
+    float v0 = f0[OFF_VCD + idx];
+    float vu1 = f0[OFF_VCD + idx - v1];
+    float vu2 = f0[OFF_VCD + idx - v2];
+    float vu3 = f0[OFF_VCD + idx - v3];
+    float vd1 = f0[OFF_VCD + idx + v1];
+    float vd2 = f0[OFF_VCD + idx + v2];
+    float vd3 = f0[OFF_VCD + idx + v3];
+
+    float h0 = f0[OFF_HCD + idx];
+    float hl1 = f0[OFF_HCD + idx - 1];
+    float hl2 = f0[OFF_HCD + idx - 2];
+    float hl3 = f0[OFF_HCD + idx - 3];
+    float hr1 = f0[OFF_HCD + idx + 1];
+    float hr2 = f0[OFF_HCD + idx + 2];
+    float hr3 = f0[OFF_HCD + idx + 3];
+
+    float uave = v0 + vu1 + vu2 + vu3;
+    float dave = v0 + vd1 + vd2 + vd3;
+    float lave = h0 + hl1 + hl2 + hl3;
+    float rave = h0 + hr1 + hr2 + hr3;
+
+    float dgrbvvaru = sqr_f(v0 - uave) + sqr_f(vu1 - uave) + sqr_f(vu2 - uave) + sqr_f(vu3 - uave);
+    float dgrbvvard = sqr_f(v0 - dave) + sqr_f(vd1 - dave) + sqr_f(vd2 - dave) + sqr_f(vd3 - dave);
+    float dgrbhvarl = sqr_f(h0 - lave) + sqr_f(hl1 - lave) + sqr_f(hl2 - lave) + sqr_f(hl3 - lave);
+    float dgrbhvarr = sqr_f(h0 - rave) + sqr_f(hr1 - rave) + sqr_f(hr2 - rave) + sqr_f(hr3 - rave);
+
+    float hwt = f0[OFF_DIRWTS1 + idx - 1] / (f0[OFF_DIRWTS1 + idx - 1] + f0[OFF_DIRWTS1 + idx + 1]);
+    float vwt = f0[OFF_DIRWTS0 + idx - v1] / (f0[OFF_DIRWTS0 + idx + v1] + f0[OFF_DIRWTS0 + idx - v1]);
+
+    float vcdvar = epssq + vwt * dgrbvvard + (1.0 - vwt) * dgrbvvaru;
+    float hcdvar = epssq + hwt * dgrbhvarr + (1.0 - hwt) * dgrbhvarl;
+
+    float dgrbvvaru1 = f0[OFF_DGINTV + idx] + f0[OFF_DGINTV + idx - v1] + f0[OFF_DGINTV + idx - v2];
+    float dgrbvvard1 = f0[OFF_DGINTV + idx] + f0[OFF_DGINTV + idx + v1] + f0[OFF_DGINTV + idx + v2];
+    float dgrbhvarl1 = f1[OFF_DGINTH + idx] + f1[OFF_DGINTH + idx - 1] + f1[OFF_DGINTH + idx - 2];
+    float dgrbhvarr1 = f1[OFF_DGINTH + idx] + f1[OFF_DGINTH + idx + 1] + f1[OFF_DGINTH + idx + 2];
+
+    float vcdvar1 = epssq + vwt * dgrbvvard1 + (1.0 - vwt) * dgrbvvaru1;
+    float hcdvar1 = epssq + hwt * dgrbhvarr1 + (1.0 - hwt) * dgrbhvarl1;
+
+    float varwt = hcdvar / (vcdvar + hcdvar);
+    float diffwt = hcdvar1 / (vcdvar1 + hcdvar1);
+    if ((0.5 - varwt) * (0.5 - diffwt) > 0.0 && abs(0.5 - diffwt) < abs(0.5 - varwt))
+        f1[OFF_HVWT + (idx >> 1)] = varwt;
+    else
+        f1[OFF_HVWT + (idx >> 1)] = diffwt;
+}
+)GLSL";
+
+const char *kSrcNyquistTest = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 6 || rr >= uRr1 - 6) return;
+
+    int ccStart = 6 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 6 || ((cc - ccStart) & 1) != 0) return;
+
+    int v1 = TILE_SIZE;
+    int v2 = 2 * TILE_SIZE;
+    int p1 = -TILE_SIZE + 1;
+    int m1 = TILE_SIZE + 1;
+    int p2 = -2 * TILE_SIZE + 2;
+    int m2 = 2 * TILE_SIZE + 2;
+    int idx = rr * TILE_SIZE + cc;
+
+    float nyqtest =
+        gauss_odd(0) * f1[OFF_CDDIFFSQ + idx] +
+        gauss_odd(1) * (f1[OFF_CDDIFFSQ + idx - m1] + f1[OFF_CDDIFFSQ + idx + p1] +
+                        f1[OFF_CDDIFFSQ + idx - p1] + f1[OFF_CDDIFFSQ + idx + m1]) +
+        gauss_odd(2) * (f1[OFF_CDDIFFSQ + idx - v2] + f1[OFF_CDDIFFSQ + idx - 2] +
+                        f1[OFF_CDDIFFSQ + idx + 2] + f1[OFF_CDDIFFSQ + idx + v2]) +
+        gauss_odd(3) * (f1[OFF_CDDIFFSQ + idx - m2] + f1[OFF_CDDIFFSQ + idx + p2] +
+                        f1[OFF_CDDIFFSQ + idx - p2] + f1[OFF_CDDIFFSQ + idx + m2]);
+
+    nyqtest -=
+        K_NYQUIST_THRESHOLD *
+        (gauss_grad(0) * f0[OFF_DELHVSQSUM + idx] +
+         gauss_grad(1) * (f0[OFF_DELHVSQSUM + idx - v1] + f0[OFF_DELHVSQSUM + idx + 1] +
+                          f0[OFF_DELHVSQSUM + idx - 1] + f0[OFF_DELHVSQSUM + idx + v1]) +
+         gauss_grad(2) * (f0[OFF_DELHVSQSUM + idx - m1] + f0[OFF_DELHVSQSUM + idx + p1] +
+                          f0[OFF_DELHVSQSUM + idx - p1] + f0[OFF_DELHVSQSUM + idx + m1]) +
+         gauss_grad(3) * (f0[OFF_DELHVSQSUM + idx - v2] + f0[OFF_DELHVSQSUM + idx - 2] +
+                          f0[OFF_DELHVSQSUM + idx + 2] + f0[OFF_DELHVSQSUM + idx + v2]) +
+         gauss_grad(4) * (f0[OFF_DELHVSQSUM + idx - 2 * TILE_SIZE - 1] +
+                          f0[OFF_DELHVSQSUM + idx - 2 * TILE_SIZE + 1] +
+                          f0[OFF_DELHVSQSUM + idx - TILE_SIZE - 2] +
+                          f0[OFF_DELHVSQSUM + idx - TILE_SIZE + 2] +
+                          f0[OFF_DELHVSQSUM + idx + TILE_SIZE - 2] +
+                          f0[OFF_DELHVSQSUM + idx + TILE_SIZE + 2] +
+                          f0[OFF_DELHVSQSUM + idx + 2 * TILE_SIZE - 1] +
+                          f0[OFF_DELHVSQSUM + idx + 2 * TILE_SIZE + 1]) +
+         gauss_grad(5) * (f0[OFF_DELHVSQSUM + idx - m2] + f0[OFF_DELHVSQSUM + idx + p2] +
+                          f0[OFF_DELHVSQSUM + idx - p2] + f0[OFF_DELHVSQSUM + idx + m2]));
+
+    if (nyqtest > 0.0)
+    {
+        u0[OFF_NYQUIST + (idx >> 1)] = 1u;
+    }
+}
+)GLSL";
+
+const char *kSrcNyquistRefineRowPrefix = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+shared uint maps[TILE_HALF];
+shared uint rowBoundaryLeft;
+
+uint nyquist_refine_result(uint nyquisttemp, uint current)
+{
+    if (nyquisttemp > 4u) return 1u;
+    if (nyquisttemp < 4u) return 0u;
+    return (current != 0u) ? 1u : 0u;
+}
+uint nyquist_refine_apply_map(uint m, uint inp) { return (m >> (inp & 1u)) & 1u; }
+uint nyquist_refine_compose_maps(uint before, uint after)
+{
+    uint out0 = nyquist_refine_apply_map(after, nyquist_refine_apply_map(before, 0u));
+    uint out1 = nyquist_refine_apply_map(after, nyquist_refine_apply_map(before, 1u));
+    return out0 | (out1 << 1u);
+}
+uint nyquist_refine_build_map(uint sumNoLeft, uint current)
+{
+    uint out0 = nyquist_refine_result(sumNoLeft, current);
+    uint out1 = nyquist_refine_result(sumNoLeft + 1u, current);
+    return out0 | (out1 << 1u);
+}
+
+void main()
+{
+    if (gl_WorkGroupID.x != 0u || gl_WorkGroupID.y != 0u) return;
+
+    int v2 = 2 * TILE_SIZE;
+    int p1 = -TILE_SIZE + 1;
+    int m1 = TILE_SIZE + 1;
+    int tid = int(gl_LocalInvocationID.x);
+
+    for (int rr = 8; rr < uRr1 - 8; ++rr)
+    {
+        int ccStart = 8 + (fc_rggb(rr, 2) & 1);
+        if (ccStart >= uCc1 - 8) continue;
+        int count = ((uCc1 - 9 - ccStart) / 2) + 1;
+
+        if (tid == 0)
+        {
+            int idxStart = rr * TILE_SIZE + ccStart;
+            rowBoundaryLeft = u0[OFF_NYQUIST + ((idxStart - 2) >> 1)];
+        }
+
+        if (tid < TILE_HALF)
+        {
+            if (tid < count)
+            {
+                int cc = ccStart + 2 * tid;
+                int idx = rr * TILE_SIZE + cc;
+                uint cur = u0[OFF_NYQUIST + (idx >> 1)];
+                uint sumNoLeft =
+                    u0[OFF_NYQUIST + ((idx - v2) >> 1)] +
+                    u0[OFF_NYQUIST + ((idx - m1) >> 1)] +
+                    u0[OFF_NYQUIST + ((idx + p1) >> 1)] +
+                    cur +
+                    u0[OFF_NYQUIST + ((idx + 2) >> 1)] +
+                    u0[OFF_NYQUIST + ((idx - p1) >> 1)] +
+                    u0[OFF_NYQUIST + ((idx + m1) >> 1)] +
+                    u0[OFF_NYQUIST + ((idx + v2) >> 1)];
+                maps[tid] = nyquist_refine_build_map(sumNoLeft, cur);
+            }
+            else
+            {
+                maps[tid] = 2u;
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+
+        for (int offset = 1; offset < TILE_HALF; offset <<= 1)
+        {
+            uint combined = 2u;
+            if (tid < TILE_HALF)
+            {
+                uint mine = maps[tid];
+                uint before = (tid >= offset) ? maps[tid - offset] : 2u;
+                combined = nyquist_refine_compose_maps(before, mine);
+            }
+            memoryBarrierShared();
+            barrier();
+            if (tid < TILE_HALF && tid >= offset)
+            {
+                maps[tid] = combined;
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+
+        if (tid < count)
+        {
+            int cc = ccStart + 2 * tid;
+            int idx = rr * TILE_SIZE + cc;
+            u0[OFF_NYQUIST + (idx >> 1)] = nyquist_refine_apply_map(maps[tid], rowBoundaryLeft);
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}
+)GLSL";
+
+const char *kSrcNyquistAreaInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 8 || rr >= uRr1 - 8) return;
+
+    int ccStart = 8 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 8 || ((cc - ccStart) & 1) != 0) return;
+
+    int v1 = TILE_SIZE;
+    float epssq = KEPS * KEPS;
+    int idx = rr * TILE_SIZE + cc;
+    if (u0[OFF_NYQUIST + (idx >> 1)] == 0u) return;
+
+    float sumh = 0.0;
+    float sumv = 0.0;
+    float sumsqh = 0.0;
+    float sumsqv = 0.0;
+    float areawt = 0.0;
+    for (int i = -6; i < 7; i += 2)
+    {
+        for (int j = -6; j < 7; j += 2)
+        {
+            int idx1 = (rr + i) * TILE_SIZE + cc + j;
+            if (u0[OFF_NYQUIST + (idx1 >> 1)] != 0u)
+            {
+                float c = f0[OFF_CFA + idx1];
+                float cl = f0[OFF_CFA + idx1 - 1];
+                float cr = f0[OFF_CFA + idx1 + 1];
+                float cu = f0[OFF_CFA + idx1 - v1];
+                float cd = f0[OFF_CFA + idx1 + v1];
+                sumh += c - xdiv2f_probe(cl + cr);
+                sumv += c - xdiv2f_probe(cu + cd);
+                sumsqh += xdiv2f_probe(sqr_f(c - cl) + sqr_f(c - cr));
+                sumsqv += xdiv2f_probe(sqr_f(c - cu) + sqr_f(c - cd));
+                areawt += 1.0;
+            }
+        }
+    }
+    float hcdvar = epssq + abs(areawt * sumsqh - sumh * sumh);
+    float vcdvar = epssq + abs(areawt * sumsqv - sumv * sumv);
+    f1[OFF_HVWT + (idx >> 1)] = hcdvar / (vcdvar + hcdvar);
+}
+)GLSL";
+
+const char *kSrcGreenPlaneHvwtRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int tid = int(gl_LocalInvocationID.x);
+    int p1 = -TILE_SIZE + 1;
+    int m1 = TILE_SIZE + 1;
+
+    for (int rr = 8; rr < uRr1 - 8; ++rr)
+    {
+        int ccStart = 8 + (fc_rggb(rr, 2) & 1);
+        for (int cc = ccStart + 2 * tid; cc < uCc1 - 8; cc += 2 * 256)
+        {
+            int idx = rr * TILE_SIZE + cc;
+            float hvwtalt = xdivf_probe(
+                f1[OFF_HVWT + ((idx - m1) >> 1)] +
+                f1[OFF_HVWT + ((idx + p1) >> 1)] +
+                f1[OFF_HVWT + ((idx - p1) >> 1)] +
+                f1[OFF_HVWT + ((idx + m1) >> 1)], 2);
+            if (abs(0.5 - f1[OFF_HVWT + (idx >> 1)]) < abs(0.5 - hvwtalt))
+            {
+                f1[OFF_HVWT + (idx >> 1)] = hvwtalt;
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}
+)GLSL";
+
+const char *kSrcGreenPlaneAssemblyGrid = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 8 || rr >= uRr1 - 8) return;
+
+    int ccStart = 8 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 8 || ((cc - ccStart) & 1) != 0) return;
+
+    int v1 = TILE_SIZE;
+    int idx = rr * TILE_SIZE + cc;
+    int halfIdx = idx >> 1;
+
+    float d0 = f0[OFF_HCD + idx] * (1.0 - f1[OFF_HVWT + halfIdx]) + f0[OFF_VCD + idx] * f1[OFF_HVWT + halfIdx];
+    f1[OFF_DGRB0 + halfIdx] = d0;
+    float g = f0[OFF_CFA + idx] + d0;
+    f0[OFF_RGBGREEN + idx] = g;
+
+    if (u0[OFF_NYQUIST + halfIdx] != 0u)
+    {
+        f1[OFF_DGRB2H + halfIdx] = sqr_f(g - xdiv2f_probe(f0[OFF_RGBGREEN + idx - 1] + f0[OFF_RGBGREEN + idx + 1]));
+        f1[OFF_DGRB2V + halfIdx] = sqr_f(g - xdiv2f_probe(f0[OFF_RGBGREEN + idx - v1] + f0[OFF_RGBGREEN + idx + v1]));
+    }
+    else
+    {
+        f1[OFF_DGRB2H + halfIdx] = 0.0;
+        f1[OFF_DGRB2V + halfIdx] = 0.0;
+    }
+}
+)GLSL";
+
+const char *kSrcNyquistGreenRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 8 || rr >= uRr1 - 8) return;
+
+    int ccStart = 8 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 8 || ((cc - ccStart) & 1) != 0) return;
+
+    int v2 = 2 * TILE_SIZE;
+    int p1 = -TILE_SIZE + 1;
+    int m1 = TILE_SIZE + 1;
+    int p2 = -2 * TILE_SIZE + 2;
+    int m2 = 2 * TILE_SIZE + 2;
+    float epssq = KEPS * KEPS;
+    int idx = rr * TILE_SIZE + cc;
+    if (u0[OFF_NYQUIST + (idx >> 1)] == 0u) return;
+
+    float gvarh = epssq + (
+        gquinc(0) * f1[OFF_DGRB2H + (idx >> 1)] +
+        gquinc(1) * (f1[OFF_DGRB2H + ((idx - m1) >> 1)] + f1[OFF_DGRB2H + ((idx + p1) >> 1)] +
+                     f1[OFF_DGRB2H + ((idx - p1) >> 1)] + f1[OFF_DGRB2H + ((idx + m1) >> 1)]) +
+        gquinc(2) * (f1[OFF_DGRB2H + ((idx - v2) >> 1)] + f1[OFF_DGRB2H + ((idx - 2) >> 1)] +
+                     f1[OFF_DGRB2H + ((idx + 2) >> 1)] + f1[OFF_DGRB2H + ((idx + v2) >> 1)]) +
+        gquinc(3) * (f1[OFF_DGRB2H + ((idx - m2) >> 1)] + f1[OFF_DGRB2H + ((idx + p2) >> 1)] +
+                     f1[OFF_DGRB2H + ((idx - p2) >> 1)] + f1[OFF_DGRB2H + ((idx + m2) >> 1)]));
+    float gvarv = epssq + (
+        gquinc(0) * f1[OFF_DGRB2V + (idx >> 1)] +
+        gquinc(1) * (f1[OFF_DGRB2V + ((idx - m1) >> 1)] + f1[OFF_DGRB2V + ((idx + p1) >> 1)] +
+                     f1[OFF_DGRB2V + ((idx - p1) >> 1)] + f1[OFF_DGRB2V + ((idx + m1) >> 1)]) +
+        gquinc(2) * (f1[OFF_DGRB2V + ((idx - v2) >> 1)] + f1[OFF_DGRB2V + ((idx - 2) >> 1)] +
+                     f1[OFF_DGRB2V + ((idx + 2) >> 1)] + f1[OFF_DGRB2V + ((idx + v2) >> 1)]) +
+        gquinc(3) * (f1[OFF_DGRB2V + ((idx - m2) >> 1)] + f1[OFF_DGRB2V + ((idx + p2) >> 1)] +
+                     f1[OFF_DGRB2V + ((idx - p2) >> 1)] + f1[OFF_DGRB2V + ((idx + m2) >> 1)]));
+
+    float d0 = (f0[OFF_HCD + idx] * gvarv + f0[OFF_VCD + idx] * gvarh) / (gvarv + gvarh);
+    f1[OFF_DGRB0 + (idx >> 1)] = d0;
+    f0[OFF_RGBGREEN + idx] = f0[OFF_CFA + idx] + d0;
+}
+)GLSL";
+
+const char *kSrcDiagonalRbInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 8 || rr >= uRr1 - 8) return;
+
+    int ccStart = 8 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 8 || ((cc - ccStart) & 1) != 0) return;
+
+    int v1 = TILE_SIZE;
+    int v2 = 2 * TILE_SIZE;
+    int p1 = -TILE_SIZE + 1;
+    int m1 = TILE_SIZE + 1;
+    int p2 = -2 * TILE_SIZE + 2;
+    int m2 = 2 * TILE_SIZE + 2;
+    float epssq = KEPS * KEPS;
+    int idx = rr * TILE_SIZE + cc;
+    int halfIdx = idx >> 1;
+
+    float cfaIdx = f0[OFF_CFA + idx];
+    float crse = xmul2f_probe(f0[OFF_CFA + idx + m1]) / (KEPS + cfaIdx + f0[OFF_CFA + idx + m2]);
+    float crnw = xmul2f_probe(f0[OFF_CFA + idx - m1]) / (KEPS + cfaIdx + f0[OFF_CFA + idx - m2]);
+    float crne = xmul2f_probe(f0[OFF_CFA + idx + p1]) / (KEPS + cfaIdx + f0[OFF_CFA + idx + p2]);
+    float crsw = xmul2f_probe(f0[OFF_CFA + idx - p1]) / (KEPS + cfaIdx + f0[OFF_CFA + idx - p2]);
+
+    float rbse = (abs(1.0 - crse) < K_ADAPTIVE_RATIO_THRESHOLD)
+        ? cfaIdx * crse : f0[OFF_CFA + idx + m1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx + m2]);
+    float rbnw = (abs(1.0 - crnw) < K_ADAPTIVE_RATIO_THRESHOLD)
+        ? cfaIdx * crnw : f0[OFF_CFA + idx - m1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx - m2]);
+    float rbne = (abs(1.0 - crne) < K_ADAPTIVE_RATIO_THRESHOLD)
+        ? cfaIdx * crne : f0[OFF_CFA + idx + p1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx + p2]);
+    float rbsw = (abs(1.0 - crsw) < K_ADAPTIVE_RATIO_THRESHOLD)
+        ? cfaIdx * crsw : f0[OFF_CFA + idx - p1] + xdiv2f_probe(cfaIdx - f0[OFF_CFA + idx - p2]);
+
+    float wtse = KEPS + f1[OFF_DELM + halfIdx] + f1[OFF_DELM + ((idx + m1) >> 1)] + f1[OFF_DELM + ((idx + m2) >> 1)];
+    float wtnw = KEPS + f1[OFF_DELM + halfIdx] + f1[OFF_DELM + ((idx - m1) >> 1)] + f1[OFF_DELM + ((idx - m2) >> 1)];
+    float wtne = KEPS + f1[OFF_DELP + halfIdx] + f1[OFF_DELP + ((idx + p1) >> 1)] + f1[OFF_DELP + ((idx + p2) >> 1)];
+    float wtsw = KEPS + f1[OFF_DELP + halfIdx] + f1[OFF_DELP + ((idx - p1) >> 1)] + f1[OFF_DELP + ((idx - p2) >> 1)];
+
+    float rbmVal = (wtse * rbnw + wtnw * rbse) / (wtse + wtnw);
+    float rbpVal = (wtne * rbsw + wtsw * rbne) / (wtne + wtsw);
+
+    float rbvarm = epssq + (
+        gauss_seven(0) * (f1[OFF_DGRBSQ1M + ((idx - v1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx - 1) >> 1)] +
+                          f1[OFF_DGRBSQ1M + ((idx + 1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx + v1) >> 1)]) +
+        gauss_seven(1) * (f1[OFF_DGRBSQ1M + ((idx - v2 - 1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx - v2 + 1) >> 1)] +
+                          f1[OFF_DGRBSQ1M + ((idx - 2 - v1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx + 2 - v1) >> 1)] +
+                          f1[OFF_DGRBSQ1M + ((idx - 2 + v1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx + 2 + v1) >> 1)] +
+                          f1[OFF_DGRBSQ1M + ((idx + v2 - 1) >> 1)] + f1[OFF_DGRBSQ1M + ((idx + v2 + 1) >> 1)]));
+    float rbvarp = epssq + (
+        gauss_seven(0) * (f1[OFF_DGRBSQ1P + ((idx - v1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx - 1) >> 1)] +
+                          f1[OFF_DGRBSQ1P + ((idx + 1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx + v1) >> 1)]) +
+        gauss_seven(1) * (f1[OFF_DGRBSQ1P + ((idx - v2 - 1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx - v2 + 1) >> 1)] +
+                          f1[OFF_DGRBSQ1P + ((idx - 2 - v1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx + 2 - v1) >> 1)] +
+                          f1[OFF_DGRBSQ1P + ((idx - 2 + v1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx + 2 + v1) >> 1)] +
+                          f1[OFF_DGRBSQ1P + ((idx + v2 - 1) >> 1)] + f1[OFF_DGRBSQ1P + ((idx + v2 + 1) >> 1)]));
+    f1[OFF_PMWT + halfIdx] = rbvarm / (rbvarp + rbvarm);
+
+    if (rbpVal < cfaIdx)
+    {
+        float bounded = ulim_f(rbpVal, f0[OFF_CFA + idx - p1], f0[OFF_CFA + idx + p1]);
+        if (xmul2f_probe(rbpVal) < cfaIdx)
+            rbpVal = bounded;
+        else
+        {
+            float pwt = xmul2f_probe(cfaIdx - rbpVal) / (KEPS + rbpVal + cfaIdx);
+            rbpVal = pwt * rbpVal + (1.0 - pwt) * bounded;
+        }
+    }
+    if (rbmVal < cfaIdx)
+    {
+        float bounded = ulim_f(rbmVal, f0[OFF_CFA + idx - m1], f0[OFF_CFA + idx + m1]);
+        if (xmul2f_probe(rbmVal) < cfaIdx)
+            rbmVal = bounded;
+        else
+        {
+            float mwt = xmul2f_probe(cfaIdx - rbmVal) / (KEPS + rbmVal + cfaIdx);
+            rbmVal = mwt * rbmVal + (1.0 - mwt) * bounded;
+        }
+    }
+    if (rbpVal > K_CLIP_POINT)
+        rbpVal = ulim_f(rbpVal, f0[OFF_CFA + idx - p1], f0[OFF_CFA + idx + p1]);
+    if (rbmVal > K_CLIP_POINT)
+        rbmVal = ulim_f(rbmVal, f0[OFF_CFA + idx - m1], f0[OFF_CFA + idx + m1]);
+
+    f1[OFF_RBM + halfIdx] = rbmVal;
+    f1[OFF_RBP + halfIdx] = rbpVal;
+}
+)GLSL";
+
+const char *kSrcPmwtRefinement = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    if (gl_WorkGroupID.x != 0u) return;
+    int tid = int(gl_LocalInvocationID.x);
+    int p1 = -TILE_SIZE + 1;
+    int m1 = TILE_SIZE + 1;
+
+    for (int rr = 10; rr < uRr1 - 10; ++rr)
+    {
+        int ccStart = 10 + (fc_rggb(rr, 2) & 1);
+        for (int cc = ccStart + 2 * tid; cc < uCc1 - 10; cc += 2 * 256)
+        {
+            int idx = rr * TILE_SIZE + cc;
+            int halfIdx = idx >> 1;
+            float alt = xdivf_probe(
+                f1[OFF_PMWT + ((idx - m1) >> 1)] +
+                f1[OFF_PMWT + ((idx + p1) >> 1)] +
+                f1[OFF_PMWT + ((idx - p1) >> 1)] +
+                f1[OFF_PMWT + ((idx + m1) >> 1)], 2);
+            f1[OFF_PMWTALT + halfIdx] = alt;
+            if (abs(0.5 - f1[OFF_PMWT + halfIdx]) < abs(0.5 - alt))
+            {
+                f1[OFF_PMWT + halfIdx] = alt;
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}
+)GLSL";
+
+const char *kSrcRbintAssemblyGrid = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 10 || rr >= uRr1 - 10) return;
+
+    int ccStart = 10 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 10 || ((cc - ccStart) & 1) != 0) return;
+
+    int idx = rr * TILE_SIZE + cc;
+    int halfIdx = idx >> 1;
+    float pm = f1[OFF_PMWT + halfIdx];
+    f1[OFF_RBINT + halfIdx] = xdiv2f_probe(
+        f0[OFF_CFA + idx] + f1[OFF_RBM + halfIdx] * (1.0 - pm) + f1[OFF_RBP + halfIdx] * pm);
+}
+)GLSL";
+
+const char *kSrcDiagonalGreenCorrection = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 12 || rr >= uRr1 - 12) return;
+
+    int ccStart = 12 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 12 || ((cc - ccStart) & 1) != 0) return;
+
+    int v1 = TILE_SIZE;
+    int idx = rr * TILE_SIZE + cc;
+    int halfIdx = idx >> 1;
+    if (abs(0.5 - f1[OFF_PMWT + halfIdx]) < abs(0.5 - f1[OFF_HVWT + halfIdx])) return;
+
+    float rbC = f1[OFF_RBINT + halfIdx];
+    float rbU = f1[OFF_RBINT + halfIdx - v1];
+    float rbD = f1[OFF_RBINT + halfIdx + v1];
+    float rbL = f1[OFF_RBINT + halfIdx - 1];
+    float rbR = f1[OFF_RBINT + halfIdx + 1];
+
+    float cfaU = f0[OFF_CFA + idx - v1];
+    float cfaD = f0[OFF_CFA + idx + v1];
+    float cfaL = f0[OFF_CFA + idx - 1];
+    float cfaR = f0[OFF_CFA + idx + 1];
+
+    float cru = double_twice_div_probe(cfaU, KEPS + rbC + rbU);
+    float crd = double_twice_div_probe(cfaD, KEPS + rbC + rbD);
+    float crl = double_twice_div_probe(cfaL, KEPS + rbC + rbL);
+    float crr = double_twice_div_probe(cfaR, KEPS + rbC + rbR);
+
+    float gu = (abs(1.0 - cru) < K_ADAPTIVE_RATIO_THRESHOLD) ? rbC * cru : cfaU + xdiv2f_probe(rbC - rbU);
+    float gd = (abs(1.0 - crd) < K_ADAPTIVE_RATIO_THRESHOLD) ? rbC * crd : cfaD + xdiv2f_probe(rbC - rbD);
+    float gl = (abs(1.0 - crl) < K_ADAPTIVE_RATIO_THRESHOLD) ? rbC * crl : cfaL + xdiv2f_probe(rbC - rbL);
+    float gr = (abs(1.0 - crr) < K_ADAPTIVE_RATIO_THRESHOLD) ? rbC * crr : cfaR + xdiv2f_probe(rbC - rbR);
+
+    float gintv = (f0[OFF_DIRWTS0 + idx - v1] * gd + f0[OFF_DIRWTS0 + idx + v1] * gu) /
+                  (f0[OFF_DIRWTS0 + idx + v1] + f0[OFF_DIRWTS0 + idx - v1]);
+    float ginth = (f0[OFF_DIRWTS1 + idx - 1] * gr + f0[OFF_DIRWTS1 + idx + 1] * gl) /
+                  (f0[OFF_DIRWTS1 + idx - 1] + f0[OFF_DIRWTS1 + idx + 1]);
+
+    if (gintv < rbC)
+    {
+        if (2.0 * gintv < rbC)
+            gintv = ulim_f(gintv, cfaU, cfaD);
+        else
+        {
+            float vwt = double_twice_div_probe(rbC - gintv, KEPS + gintv + rbC);
+            gintv = vwt * gintv + (1.0 - vwt) * ulim_f(gintv, cfaU, cfaD);
+        }
+    }
+    if (ginth < rbC)
+    {
+        if (2.0 * ginth < rbC)
+            ginth = ulim_f(ginth, cfaL, cfaR);
+        else
+        {
+            float hwt = double_twice_div_probe(rbC - ginth, KEPS + ginth + rbC);
+            ginth = hwt * ginth + (1.0 - hwt) * ulim_f(ginth, cfaL, cfaR);
+        }
+    }
+    if (ginth > K_CLIP_POINT) ginth = ulim_f(ginth, cfaL, cfaR);
+    if (gintv > K_CLIP_POINT) gintv = ulim_f(gintv, cfaU, cfaD);
+
+    float hv = f1[OFF_HVWT + halfIdx];
+    float g = ginth * (1.0 - hv) + gintv * hv;
+    f0[OFF_RGBGREEN + idx] = g;
+    f1[OFF_DGRB0 + halfIdx] = g - f0[OFF_CFA + idx];
+}
+)GLSL";
+
+const char *kSrcChrominanceCosetSplit = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+
+    int ex = 0;
+    int ey = 0;
+    if (fc_rggb(0, 0) == 1)
+    {
+        if (fc_rggb(0, 1) == 0) { ey = 0; ex = 1; }
+        else { ey = 1; ex = 0; }
+    }
+    else
+    {
+        if (fc_rggb(0, 0) == 0) { ey = 0; ex = 0; }
+        else { ey = 1; ex = 1; }
+    }
+
+    if (rr < 13 - ey || rr >= uRr1 - 12 || ((rr - (13 - ey)) & 1) != 0) return;
+    if (cc < 13 - ex || cc >= uCc1 - 12 || ((cc - (13 - ex)) & 1) != 0) return;
+
+    int halfIdx = (rr * TILE_SIZE + cc) >> 1;
+    f1[OFF_DGRB1 + halfIdx] = f1[OFF_DGRB0 + halfIdx];
+    f1[OFF_DGRB0 + halfIdx] = 0.0;
+}
+)GLSL";
+
+const char *kSrcFancyChrominanceInterpolation = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 14 || rr >= uRr1 - 14) return;
+
+    int ccStart = 14 + (fc_rggb(rr, 2) & 1);
+    if (cc < ccStart || cc >= uCc1 - 14 || ((cc - ccStart) & 1) != 0) return;
+
+    int v2 = 2 * TILE_SIZE;
+    int p1 = -TILE_SIZE + 1;
+    int m1 = TILE_SIZE + 1;
+    int p3 = -3 * TILE_SIZE + 3;
+    int m3 = 3 * TILE_SIZE + 3;
+    int idx = rr * TILE_SIZE + cc;
+    int channel = 1 - fc_rggb(rr, cc) / 2;
+    int base = (channel == 0) ? OFF_DGRB0 : OFF_DGRB1;
+
+    float d_mm1 = f1[base + ((idx - m1) >> 1)];
+    float d_pm1 = f1[base + ((idx + m1) >> 1)];
+    float d_mm3 = f1[base + ((idx - m3) >> 1)];
+    float d_pm3 = f1[base + ((idx + m3) >> 1)];
+    float d_pp1 = f1[base + ((idx + p1) >> 1)];
+    float d_mp1 = f1[base + ((idx - p1) >> 1)];
+    float d_pp3 = f1[base + ((idx + p3) >> 1)];
+    float d_mp3 = f1[base + ((idx - p3) >> 1)];
+
+    float wtnw = 1.0 / (KEPS + abs(d_mm1 - d_pm1) + abs(d_mm1 - d_mm3) + abs(d_pm1 - d_mm3));
+    float wtne = 1.0 / (KEPS + abs(d_pp1 - d_mp1) + abs(d_pp1 - d_pp3) + abs(d_mp1 - d_pp3));
+    float wtsw = 1.0 / (KEPS + abs(d_mp1 - d_pp1) + abs(d_mp1 - d_pm3) + abs(d_pp1 - d_mp3));
+    float wtse = 1.0 / (KEPS + abs(d_pm1 - d_mm1) + abs(d_pm1 - d_mp3) + abs(d_mm1 - d_pm3));
+
+    f1[base + (idx >> 1)] =
+        (wtnw * (1.325 * d_mm1 - 0.175 * d_mm3 - 0.075 * f1[base + ((idx - m1 - 2) >> 1)] - 0.075 * f1[base + ((idx - m1 - v2) >> 1)]) +
+         wtne * (1.325 * d_pp1 - 0.175 * d_pp3 - 0.075 * f1[base + ((idx + p1 + 2) >> 1)] - 0.075 * f1[base + ((idx + p1 + v2) >> 1)]) +
+         wtsw * (1.325 * d_mp1 - 0.175 * d_mp3 - 0.075 * f1[base + ((idx - p1 - 2) >> 1)] - 0.075 * f1[base + ((idx - p1 - v2) >> 1)]) +
+         wtse * (1.325 * d_pm1 - 0.175 * d_pm3 - 0.075 * f1[base + ((idx + m1 + 2) >> 1)] - 0.075 * f1[base + ((idx + m1 + v2) >> 1)])) /
+        (wtnw + wtne + wtsw + wtse);
+}
+)GLSL";
+
+const char *kSrcFinalOutputPlanes = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform int uRr1;
+uniform int uCc1;
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 16 || rr >= uRr1 - 16 || cc < 16 || cc >= uCc1 - 16) return;
+
+    int idx = rr * TILE_SIZE + cc;
+    float g = f0[OFF_RGBGREEN + idx];
+    if ((fc_rggb(rr, cc) & 1) != 0)
+    {
+        float wU = f1[OFF_HVWT + ((idx - TILE_SIZE) >> 1)];
+        float wR = 1.0 - f1[OFF_HVWT + ((idx + 1) >> 1)];
+        float wL = 1.0 - f1[OFF_HVWT + ((idx - 1) >> 1)];
+        float wD = f1[OFF_HVWT + ((idx + TILE_SIZE) >> 1)];
+        float temp = 1.0 / (wU + wR + wL + wD);
+
+        f0[OFF_RED + idx] = 65535.0 * (g - (
+            wU * f1[OFF_DGRB0 + ((idx - TILE_SIZE) >> 1)] +
+            wR * f1[OFF_DGRB0 + ((idx + 1) >> 1)] +
+            wL * f1[OFF_DGRB0 + ((idx - 1) >> 1)] +
+            wD * f1[OFF_DGRB0 + ((idx + TILE_SIZE) >> 1)]) * temp);
+        f0[OFF_BLUE + idx] = 65535.0 * (g - (
+            wU * f1[OFF_DGRB1 + ((idx - TILE_SIZE) >> 1)] +
+            wR * f1[OFF_DGRB1 + ((idx + 1) >> 1)] +
+            wL * f1[OFF_DGRB1 + ((idx - 1) >> 1)] +
+            wD * f1[OFF_DGRB1 + ((idx + TILE_SIZE) >> 1)]) * temp);
+    }
+    else
+    {
+        f0[OFF_RED + idx] = 65535.0 * (g - f1[OFF_DGRB0 + (idx >> 1)]);
+        f0[OFF_BLUE + idx] = 65535.0 * (g - f1[OFF_DGRB1 + (idx >> 1)]);
+    }
+    f0[OFF_GREEN + idx] = 65535.0 * g;
+}
+)GLSL";
+
+const char *kSrcStoreTileRgba16PostWbUndo = GLSL_AMAZE_COMMON_HEADER R"GLSL(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(binding = 0, rgba16) writeonly uniform image2D uOutRgba16;
+uniform int uWidth;
+uniform int uHeight;
+uniform int uTop;
+uniform int uLeft;
+uniform int uRr1;
+uniform int uCc1;
+uniform int uBlackLevel;
+uniform float uWbR;
+uniform float uWbG;
+uniform float uWbB;
+
+uint truncate_amaze_float_to_u16(float value)
+{
+    if (!(value > 0.0)) return 0u;
+    if (!(value < 65535.0)) return 65535u;
+    return uint(value);
+}
+
+float undo_wb_norm(uint u16Val, double wbMul, double blackLvl)
+{
+    double v = (double(u16Val) / wbMul) + blackLvl;
+    if (v <= 0.0) return 0.0;
+    if (v >= 65535.0) return 1.0;
+    return float(uint(v)) / 65535.0;
+}
+
+void main()
+{
+    int cc = int(gl_GlobalInvocationID.x);
+    int rr = int(gl_GlobalInvocationID.y);
+    if (rr < 16 || rr >= uRr1 - 16 || cc < 16 || cc >= uCc1 - 16) return;
+
+    int row = uTop + rr;
+    int col = uLeft + cc;
+    if (row < 0 || row >= uHeight || col < 0 || col >= uWidth) return;
+
+    int tileIndex = rr * TILE_SIZE + cc;
+    uint r = truncate_amaze_float_to_u16(f0[OFF_RED + tileIndex]);
+    uint g = truncate_amaze_float_to_u16(f0[OFF_GREEN + tileIndex]);
+    uint b = truncate_amaze_float_to_u16(f0[OFF_BLUE + tileIndex]);
+
+    double bl = double(uBlackLevel);
+    vec4 rgba = vec4(
+        undo_wb_norm(r, double(uWbR), bl),
+        undo_wb_norm(g, double(uWbG), bl),
+        undo_wb_norm(b, double(uWbB), bl),
+        1.0);
+    imageStore(uOutRgba16, ivec2(col, row), rgba);
+}
+)GLSL";
+
+inline int imin_i(int a, int b) { return a < b ? a : b; }
+
+void setUniform1i(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, int val)
+{
+    const GLint loc = gl->glGetUniformLocation(prog, name);
+    if (loc >= 0) gl->glUniform1i(loc, val);
+}
+
+void setUniform1f(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, float val)
+{
+    const GLint loc = gl->glGetUniformLocation(prog, name);
+    if (loc >= 0) gl->glUniform1f(loc, val);
+}
+
+} // namespace
+
+const std::vector<GpuGlComputeAmaze::ShaderSpec> &GpuGlComputeAmaze::shaderSpecs()
+{
+    static const std::vector<ShaderSpec> specs = {
+        { "k_clear_tile", kSrcClearTile },
+        { "k_clear_nyquist_scratch", kSrcClearNyquistScratch },
+        { "k_tile_load_float", kSrcTileLoadFloat },
+        { "k_tile_load_bayer16_ssbo_post_wb", kSrcTileLoadBayer16SsboPostWb },
+        { "k_tile_load_bayer16_post_wb", kSrcTileLoadBayer16ImagePostWb },
+        { "k_gradients", kSrcGradients },
+        { "k_diagonal_precursors", kSrcDiagonalPrecursors },
+        { "k_green_interpolation", kSrcGreenInterpolation },
+        { "k_variance_selection_candidate_finals", kSrcVarianceCandidateFinals },
+        { "k_variance_selection_build_maps", kSrcVarianceBuildMaps },
+        { "k_variance_selection_h_row_prefix", kSrcVarianceHRowPrefix },
+        { "k_variance_selection_v_column_prefix", kSrcVarianceVColumnPrefix },
+        { "k_variance_selection_finalize_prefix", kSrcVarianceFinalizePrefix },
+        { "k_hvwt_adaptive_weights", kSrcHvwtAdaptiveWeights },
+        { "k_nyquist_test", kSrcNyquistTest },
+        { "k_nyquist_refine_row_prefix", kSrcNyquistRefineRowPrefix },
+        { "k_nyquist_area_interpolation", kSrcNyquistAreaInterpolation },
+        { "k_green_plane_hvwt_refinement_row_parallel", kSrcGreenPlaneHvwtRefinement },
+        { "k_green_plane_assembly_grid", kSrcGreenPlaneAssemblyGrid },
+        { "k_nyquist_green_refinement", kSrcNyquistGreenRefinement },
+        { "k_diagonal_rb_interpolation", kSrcDiagonalRbInterpolation },
+        { "k_pmwt_refinement_row_parallel", kSrcPmwtRefinement },
+        { "k_rbint_assembly_grid", kSrcRbintAssemblyGrid },
+        { "k_diagonal_green_correction", kSrcDiagonalGreenCorrection },
+        { "k_chrominance_coset_split", kSrcChrominanceCosetSplit },
+        { "k_fancy_chrominance_interpolation", kSrcFancyChrominanceInterpolation },
+        { "k_final_output_planes", kSrcFinalOutputPlanes },
+        { "k_store_tile_rgba16_post_wb_undo", kSrcStoreTileRgba16PostWbUndo }
+    };
+    return specs;
+}
+
+bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason)
+{
+    if (m_shaderFailed)
+    {
+        if (reason) *reason = m_lastError;
+        return false;
+    }
+    if (m_programsReady)
+    {
+        if (reason) reason->clear();
+        return true;
+    }
+    if (!ctx.isReady())
+    {
+        m_lastError = QStringLiteral("GL 4.3 compute context is not ready");
+        if (reason) *reason = m_lastError;
+        return false;
+    }
+
+    const auto &specs = shaderSpecs();
+    for (int i = 0; i < kKernelCount; ++i)
+    {
+        QString log;
+        m_programs[i] = ctx.compileComputeProgram(
+            QString::fromLatin1(specs[static_cast<size_t>(i)].name),
+            specs[static_cast<size_t>(i)].source,
+            &log);
+        if (m_programs[i] == 0)
+        {
+            m_lastError = log.isEmpty()
+                ? QStringLiteral("Failed to compile AMaZE compute shader %1")
+                      .arg(QString::fromLatin1(specs[static_cast<size_t>(i)].name))
+                : log;
+            m_shaderFailed = true;
+            cleanup(ctx);
+            m_shaderFailed = true; // preserve sticky failure across cleanup
+            if (reason) *reason = m_lastError;
+            return false;
+        }
+    }
+
+    m_programsReady = true;
+    if (reason) reason->clear();
+    return true;
+}
+
+void GpuGlComputeAmaze::cleanup(GpuGlComputeContext &ctx)
+{
+    for (int i = 0; i < kKernelCount; ++i)
+    {
+        ctx.deleteProgram(m_programs[i]);
+    }
+    m_wsFloat0.destroy(ctx);
+    m_wsFloat1.destroy(ctx);
+    m_wsUint.destroy(ctx);
+    m_inputSsbo.destroy(ctx);
+    m_programsReady = false;
+    m_shaderFailed = false;
+    m_lastError.clear();
+}
+
+bool GpuGlComputeAmaze::ensureWorkspaceBuffers(GpuGlComputeContext &ctx)
+{
+    return m_wsFloat0.ensureAllocated(ctx, static_cast<size_t>(kFloatWs0Count) * sizeof(float))
+        && m_wsFloat1.ensureAllocated(ctx, static_cast<size_t>(kFloatWs1Count) * sizeof(float))
+        && m_wsUint.ensureAllocated(ctx, static_cast<size_t>(kUintWsCount) * sizeof(uint32_t));
+}
+
+bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
+                                            int loadKernel,
+                                            int width,
+                                            int height,
+                                            int blackLevel,
+                                            const double wbMultipliers[3],
+                                            unsigned int outRgba16GlTexture,
+                                            unsigned int inR16GlTexture)
+{
+    QOpenGLExtraFunctions *gl = ctx.gl();
+    if (!gl) return false;
+
+    m_wsFloat0.bindBase(ctx, 0);
+    m_wsFloat1.bindBase(ctx, 1);
+    m_wsUint.bindBase(ctx, 2);
+    if (m_inputSsbo.id != 0)
+    {
+        m_inputSsbo.bindBase(ctx, 3);
+    }
+
+    gl->glBindImageTexture(0, outRgba16GlTexture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16);
+    if (inR16GlTexture != 0)
+    {
+        gl->glBindImageTexture(1, inR16GlTexture, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R16);
+    }
+
+    const float wbR = static_cast<float>(wbMultipliers[0] > 0.0 ? wbMultipliers[0] : 1.0);
+    const float wbG = static_cast<float>(wbMultipliers[1] > 0.0 ? wbMultipliers[1] : 1.0);
+    const float wbB = static_cast<float>(wbMultipliers[2] > 0.0 ? wbMultipliers[2] : 1.0);
+
+    for (int top = -kTileHalo; top < height; top += kTileStep)
+    {
+        for (int left = -kTileHalo; left < width; left += kTileStep)
+        {
+            const int bottom = imin_i(top + kTileSize, height + kTileHalo);
+            const int right = imin_i(left + kTileSize, width + kTileHalo);
+            const int rr1 = bottom - top;
+            const int cc1 = right - left;
+
+            // Clear tile workspace
+            ctx.useProgram(m_programs[kClearTile]);
+            ctx.dispatch1D(kFloatWs0Count, 256);
+            ctx.memoryBarrierSsbo();
+
+            // Load tile
+            ctx.useProgram(m_programs[loadKernel]);
+            setUniform1i(gl, m_programs[loadKernel], "uWidth", width);
+            setUniform1i(gl, m_programs[loadKernel], "uHeight", height);
+            setUniform1i(gl, m_programs[loadKernel], "uTop", top);
+            setUniform1i(gl, m_programs[loadKernel], "uLeft", left);
+            setUniform1i(gl, m_programs[loadKernel], "uRr1", rr1);
+            setUniform1i(gl, m_programs[loadKernel], "uCc1", cc1);
+            if (loadKernel != kTileLoadFloat)
+            {
+                setUniform1i(gl, m_programs[loadKernel], "uBlackLevel", blackLevel);
+                setUniform1f(gl, m_programs[loadKernel], "uWbR", wbR);
+                setUniform1f(gl, m_programs[loadKernel], "uWbG", wbG);
+                setUniform1f(gl, m_programs[loadKernel], "uWbB", wbB);
+            }
+            ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
+            ctx.memoryBarrierSsbo();
+
+            auto dispatchTile2D = [&](int k)
+            {
+                ctx.useProgram(m_programs[k]);
+                setUniform1i(gl, m_programs[k], "uRr1", rr1);
+                setUniform1i(gl, m_programs[k], "uCc1", cc1);
+                ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
+                ctx.memoryBarrierSsbo();
+            };
+
+            dispatchTile2D(kGradients);
+            dispatchTile2D(kDiagonalPrecursors);
+            dispatchTile2D(kGreenInterpolation);
+            dispatchTile2D(kVarianceCandidateFinals);
+            dispatchTile2D(kVarianceBuildMaps);
+
+            ctx.useProgram(m_programs[kVarianceHRowPrefix]);
+            setUniform1i(gl, m_programs[kVarianceHRowPrefix], "uRr1", rr1);
+            setUniform1i(gl, m_programs[kVarianceHRowPrefix], "uCc1", cc1);
+            ctx.dispatchGroups(kTileSize, 2, 1);
+            ctx.memoryBarrierSsbo();
+
+            ctx.useProgram(m_programs[kVarianceVColumnPrefix]);
+            setUniform1i(gl, m_programs[kVarianceVColumnPrefix], "uRr1", rr1);
+            setUniform1i(gl, m_programs[kVarianceVColumnPrefix], "uCc1", cc1);
+            ctx.dispatchGroups(kTileSize, 2, 1);
+            ctx.memoryBarrierSsbo();
+
+            dispatchTile2D(kVarianceFinalizePrefix);
+            dispatchTile2D(kHvwtAdaptiveWeights);
+
+            ctx.useProgram(m_programs[kClearNyquistScratch]);
+            ctx.dispatch1D(kHalfTileSamples, 256);
+            ctx.memoryBarrierSsbo();
+
+            dispatchTile2D(kNyquistTest);
+
+            ctx.useProgram(m_programs[kNyquistRefineRowPrefix]);
+            setUniform1i(gl, m_programs[kNyquistRefineRowPrefix], "uRr1", rr1);
+            setUniform1i(gl, m_programs[kNyquistRefineRowPrefix], "uCc1", cc1);
+            ctx.dispatchGroups(1, 1, 1);
+            ctx.memoryBarrierSsbo();
+
+            dispatchTile2D(kNyquistAreaInterpolation);
+
+            ctx.useProgram(m_programs[kGreenPlaneHvwtRefinement]);
+            setUniform1i(gl, m_programs[kGreenPlaneHvwtRefinement], "uRr1", rr1);
+            setUniform1i(gl, m_programs[kGreenPlaneHvwtRefinement], "uCc1", cc1);
+            ctx.dispatchGroups(1, 1, 1);
+            ctx.memoryBarrierSsbo();
+
+            dispatchTile2D(kGreenPlaneAssemblyGrid);
+            dispatchTile2D(kNyquistGreenRefinement);
+            dispatchTile2D(kDiagonalRbInterpolation);
+
+            ctx.useProgram(m_programs[kPmwtRefinement]);
+            setUniform1i(gl, m_programs[kPmwtRefinement], "uRr1", rr1);
+            setUniform1i(gl, m_programs[kPmwtRefinement], "uCc1", cc1);
+            ctx.dispatchGroups(1, 1, 1);
+            ctx.memoryBarrierSsbo();
+
+            dispatchTile2D(kRbintAssemblyGrid);
+            dispatchTile2D(kDiagonalGreenCorrection);
+            dispatchTile2D(kChrominanceCosetSplit);
+            dispatchTile2D(kFancyChrominanceInterpolation);
+            dispatchTile2D(kFinalOutputPlanes);
+
+            ctx.useProgram(m_programs[kStoreTileRgba16PostWbUndo]);
+            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWidth", width);
+            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uHeight", height);
+            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uTop", top);
+            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uLeft", left);
+            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uRr1", rr1);
+            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uCc1", cc1);
+            setUniform1i(gl, m_programs[kStoreTileRgba16PostWbUndo], "uBlackLevel", blackLevel);
+            setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbR", wbR);
+            setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbG", wbG);
+            setUniform1f(gl, m_programs[kStoreTileRgba16PostWbUndo], "uWbB", wbB);
+            ctx.dispatch2D(kTileSize, kTileSize, 16, 16);
+            ctx.memoryBarrierImage();
+        }
+    }
+
+    ctx.useProgram(0);
+    return true;
+}
+
+bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
+                                              const float *rawFrame,
+                                              unsigned int outRgba16GlTexture,
+                                              int width,
+                                              int height,
+                                              int blackLevel,
+                                              const double wbMultipliers[3],
+                                              QString *reason,
+                                              QString *rendererDescription,
+                                              GpuAmazeDebayerBackendTiming *timing)
+{
+    if (!rawFrame || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid input");
+        return false;
+    }
+
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+
+    if (!ensurePrograms(ctx, reason)) return false;
+    if (!ensureWorkspaceBuffers(ctx))
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
+        return false;
+    }
+
+    const size_t inputBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(float);
+    QElapsedTimer uploadTimer;
+    uploadTimer.start();
+    if (!m_inputSsbo.upload(ctx, inputBytes, rawFrame))
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE input SSBO upload failed");
+        return false;
+    }
+    const double uploadMs = static_cast<double>(uploadTimer.nsecsElapsed()) / 1000000.0;
+
+    QElapsedTimer kernelTimer;
+    kernelTimer.start();
+    const bool ok = executeTilePipeline(
+        ctx, kTileLoadFloat, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, 0);
+    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
+    if (!ok)
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE tile dispatch failed");
+        return false;
+    }
+
+    if (rendererDescription)
+    {
+        *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
+    }
+    if (timing)
+    {
+        timing->available = true;
+        timing->uploadMs = uploadMs;
+        timing->kernelMs = kernelMs;
+        timing->downloadMs = 0.0;
+        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
+    }
+    if (reason) reason->clear();
+    return true;
+}
+
+bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContext &ctx,
+                                                              unsigned int inR16GlTexture,
+                                                              unsigned int outRgba16GlTexture,
+                                                              int width,
+                                                              int height,
+                                                              int blackLevel,
+                                                              const double wbMultipliers[3],
+                                                              QString *reason,
+                                                              QString *rendererDescription,
+                                                              GpuAmazeDebayerBackendTiming *timing)
+{
+    if (inR16GlTexture == 0 || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid R16 texture input");
+        return false;
+    }
+
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+
+    if (!ensurePrograms(ctx, reason)) return false;
+    if (!ensureWorkspaceBuffers(ctx))
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
+        return false;
+    }
+
+    QElapsedTimer kernelTimer;
+    kernelTimer.start();
+    const bool ok = executeTilePipeline(
+        ctx, kTileLoadBayer16ImagePostWb, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, inR16GlTexture);
+    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
+    if (!ok)
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE R16 tile dispatch failed");
+        return false;
+    }
+
+    if (rendererDescription)
+    {
+        *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
+    }
+    if (timing)
+    {
+        timing->available = true;
+        timing->uploadMs = 0.0;
+        timing->kernelMs = kernelMs;
+        timing->downloadMs = 0.0;
+        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
+    }
+    if (reason) reason->clear();
+    return true;
+}
+
+bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ctx,
+                                                         const uint16_t *bayer16,
+                                                         unsigned int outRgba16GlTexture,
+                                                         int width,
+                                                         int height,
+                                                         int blackLevel,
+                                                         const double wbMultipliers[3],
+                                                         QString *reason,
+                                                         QString *rendererDescription,
+                                                         GpuAmazeDebayerBackendTiming *timing)
+{
+    if (!bayer16 || outRgba16GlTexture == 0 || width <= 0 || height <= 0 || !wbMultipliers)
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid Bayer16 input");
+        return false;
+    }
+
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+
+    if (!ensurePrograms(ctx, reason)) return false;
+    if (!ensureWorkspaceBuffers(ctx))
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE workspace SSBO allocation failed");
+        return false;
+    }
+
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t uintCount = (pixelCount + 1u) / 2u;
+    QElapsedTimer uploadTimer;
+    uploadTimer.start();
+    if (!m_inputSsbo.ensureAllocated(ctx, uintCount * sizeof(uint32_t))
+        || !m_inputSsbo.upload(ctx, pixelCount * sizeof(uint16_t), bayer16))
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE Bayer16 SSBO upload failed");
+        return false;
+    }
+    const double uploadMs = static_cast<double>(uploadTimer.nsecsElapsed()) / 1000000.0;
+
+    QElapsedTimer kernelTimer;
+    kernelTimer.start();
+    const bool ok = executeTilePipeline(
+        ctx, kTileLoadBayer16SsboPostWb, width, height, blackLevel, wbMultipliers, outRgba16GlTexture, 0);
+    const double kernelMs = static_cast<double>(kernelTimer.nsecsElapsed()) / 1000000.0;
+    if (!ok)
+    {
+        if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE Bayer16 tile dispatch failed");
+        return false;
+    }
+
+    if (rendererDescription)
+    {
+        *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
+    }
+    if (timing)
+    {
+        timing->available = true;
+        timing->uploadMs = uploadMs;
+        timing->kernelMs = kernelMs;
+        timing->downloadMs = 0.0;
+        timing->totalMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1000000.0;
+    }
+    if (reason) reason->clear();
+    return true;
+}

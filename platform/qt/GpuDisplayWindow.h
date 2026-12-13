@@ -33,6 +33,8 @@
 #include <QOpenGLTexture>
 #include <QOpenGLWindow>
 #include "GpuDisplayViewport.h"
+#include "GpuGlComputeAmaze.h"
+#include "GpuGlComputeContext.h"
 #include "GpuPreviewProcessing.h"
 #include "GpuWindowSwapTelemetry.h"
 #include "PlaybackWarmOutputReusePolicy.h"
@@ -84,6 +86,7 @@ public:
                                      const QSize &displaySize = QSize());
     static bool supportsPreviewProcessingShaderIfActive(void);
     static bool previewProcessingShaderRefusedIfActive(void);
+    static bool supportsGl43ComputeIfActive(void);
     static void setRequireHardwareGlIfActive(bool required);
     /* Temporarily yield to the replaced QGraphicsView (GraphicsZoomView) while Zoom 100% /
      * interactive pan-zoom is active, and resume the GL window when returning to Zoom Fit.
@@ -539,6 +542,10 @@ private:
     bool m_isCoreProfile = false;
     bool m_previewProcessingShaderRefused = false;
     bool m_loggedPreviewProcessingRefusal = false;
+    bool m_supportsGl43Compute = false;
+    bool m_gl43ComputeShaderFailed = false;
+    GpuGlComputeContext m_glComputeContext;
+    GpuGlComputeAmaze m_glComputeAmaze;
     bool m_requireHardwareGl = false;
     bool m_programLinkFailed = false;
     bool m_restoreScheduled = false;
