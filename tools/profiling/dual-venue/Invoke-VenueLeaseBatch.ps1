@@ -2829,7 +2829,25 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # guard's budget keeps 1 s of that for its own end (the worker's return, the checks after it), as the post-open guard keeps 1 s ahead of the leg budget.
         # r3 (fable r2): a claim that follows an unfinished pass may be going onto a share that is still stuck, so its guard ends at the run's deadline at the latest, the claim released and
         # refused on its first failure as ever. A claim with no such pass before it keeps its whole budget, as a healthy slow hash needs it.
-        $claimGuardSec = [double]($ClaimTtlSec - $ClaimRenewSec - 1); $claimGuardWhat = "the claim guard (-ClaimTtlSec $ClaimTtlSec less -ClaimRenewSec $ClaimRenewSec and 1 s)"
+        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r2 (adversary-03615f38.json A4, adversary-b8d83682.json A3, adversary-b2f435be.json A2/A3, adversary-8278018d.json A1/A2/A5): the
+        # pre-claim verdict was judged at the HEAD of its time, and the claim wait (a foreign holder, minutes) can move HEAD. Each claim granted asks again HERE, for every leg still
+        # pending, whatever the pre-claim gate said: BEFORE the claim guard re-reads every input's bytes (so an input edited during this check is still caught there), before the
+        # claim-age margin below is measured (so a check that outlasts the claim's renewal margin lets the claim go and asks again), and before the keeper, the sidecar and the open's
+        # submit time (so neither the sidecar's read-back nor the claim's renewal can go stale behind it, and the ledger's open time excludes it). A refusal releases the claim and is the
+        # typed pre-claim refusal (exit 2, no batch.log line). The leg's own read inside the lease comes after the agent admits the open: no batch-side read can bind that later read.
+        # r3 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1, introduced by r2): and BEFORE the room a retry-granted claim's guard is cut from is measured just below. r2 asked after it, so the
+        # check's time came out of the 1 s kept for the release and the refusal, and a check of 1 s or more printed the refusal at or past -DeadlineUtc (sweep test
+        # test_committed_spec_r3_retry_grant_recheck_runs_before_the_guard_cut_fake_clock_sweep). The check is bounded by -DeadlineUtc less its own reserve, so the room left after
+        # it still holds the release and the refusal.
+        if ($req.granted -and -not $retryRoomGone) {
+            $rejudge = Get-UncommittedLegRefusal @($pending)
+            if ($null -ne $rejudge) {
+                try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { }
+                $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $($rejudge.detail)"
+                if ($legPlanMode) { Stop-PlanRefused $rejudge.code $(if (@($rejudge.legs).Count) { [int]@($rejudge.legs)[0].planItem } else { 0 }) $rejudgeDetail } else { Stop-Usage "$($rejudge.code) $rejudgeDetail" }
+            }
+        }
+        $claimGuardSec = [double]($ClaimTtlSec - $ClaimRenewSec - 1); $claimGuardWhat ="the claim guard (-ClaimTtlSec $ClaimTtlSec less -ClaimRenewSec $ClaimRenewSec and 1 s)"
         # r7 (adversary r6 pass 3 A1): cut to the room less Invoke-InputGuard's grace and the reserve, not the whole room, which the guard's worker waits for plus 0.5 s (or a fixed 2 s
         # under 2 s): the release and the refusal then fit before -DeadlineUtc. Too little for a content read to start: no guard, the saved refusal now, the claim released.
         $retryGrantNoRoom = ''
@@ -2843,20 +2861,6 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         elseif ($retryGrantNoRoom) { $hit = $unfinishedHit; $hit.why = "$($hit.why) ($retryGrantNoRoom) $(Get-ClaimWaitUnfinishedText $unfinished $noAnswers)" } else {
             $script:guardBudget = $(if ($req.granted) { New-GuardBudget $claimGuardSec $claimGuardWhat 'SHARE_UNREACHABLE' $false 'claim' }
                 else { New-GuardBudget $script:ClaimWaitGuardSec "the claim wait (no claim held: locations, specs and manifests only, $($script:ClaimWaitGuardSec) s)" 'SHARE_UNREACHABLE' $false 'claim' $true })
-            # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r2 (adversary-03615f38.json A4, adversary-b8d83682.json A3, adversary-b2f435be.json A2/A3, adversary-8278018d.json A1/A2/A5): the
-            # pre-claim verdict was judged at the HEAD of its time, and the claim wait (a foreign holder, minutes) can move HEAD. Each claim granted asks again HERE, for every leg still
-            # pending, whatever the pre-claim gate said: BEFORE the claim guard re-reads every input's bytes (so an input edited during this check is still caught there), before the
-            # claim-age margin below is measured (so a check that outlasts the claim's renewal margin lets the claim go and asks again), and before the keeper, the sidecar and the open's
-            # submit time (so neither the sidecar's read-back nor the claim's renewal can go stale behind it, and the ledger's open time excludes it). A refusal releases the claim and is the
-            # typed pre-claim refusal (exit 2, no batch.log line). The leg's own read inside the lease comes after the agent admits the open: no batch-side read can bind that later read.
-            if ($req.granted) {
-                $rejudge = Get-UncommittedLegRefusal @($pending)
-                if ($null -ne $rejudge) {
-                    try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { }
-                    $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $($rejudge.detail)"
-                    if ($legPlanMode) { Stop-PlanRefused $rejudge.code $(if (@($rejudge.legs).Count) { [int]@($rejudge.legs)[0].planItem } else { 0 }) $rejudgeDetail } else { Stop-Usage "$($rejudge.code) $rejudgeDetail" }
-                }
-            }
             # r4 (key3 H3): this runs before the batch try below, so a throw here once the claim is granted releases the claim and ends typed (exit 2), never an exit 1 with the claim held to its TTL
             try { $hit = Invoke-InputGuard }
             catch {
