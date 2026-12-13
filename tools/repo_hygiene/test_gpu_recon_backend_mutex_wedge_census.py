@@ -18,6 +18,7 @@ llrawproc_gpu_recon_lock_unless_wedged (timed slices that read the wedge between
 """
 
 import functools
+import hashlib
 import re
 import unittest
 from pathlib import Path
@@ -143,7 +144,9 @@ def const_value(expr: str):
             return v
         if t in ("!", "-", "~", "+"):
             v = primary()
-            return None if v is None else {"!": int(not v), "-": -v, "~": ~v, "+": v}[t]
+            # r2 (pass 3 A1): C negation and complement depend on the operand's type and width, which the census does not
+            # know, so their value is unknown; `!` and unary `+` keep it exactly
+            return None if v is None or t in ("-", "~") else {"!": int(not v), "+": v}[t]
         if re.fullmatch(r"0[xX][0-9a-fA-F]+[uUlL]*", t):
             return int(t.rstrip("uUlL"), 16)
         if re.fullmatch(r"[0-9]+[uUlL]*", t):
@@ -174,7 +177,10 @@ def const_value(expr: str):
         while peek() in binary_levels[level]:
             op = take()
             w = binary(level - 1)
-            if v is None or w is None or (op in ("/", "%") and w == 0):
+            # r2 (pass 3 A1): C arithmetic wraps, truncates and promotes by type (`3 % -2`, `0U - 1U`, `ULL + 1`, a
+            # 64-bit division), so an arithmetic result is unknown; comparisons and bit operations of the non-negative
+            # operands left (no negation reaches here) agree with C whatever the types
+            if v is None or w is None or op in ("*", "/", "%", "+", "-", "<<", ">>"):
                 v = None
                 continue
             try:
@@ -220,7 +226,7 @@ def const_value(expr: str):
         v = ternary()
         if pos[0] != len(tokens):
             return None
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, RecursionError):   # r2 (pass 3 A18): too deep to read is unknown, never a crash
         return None
     return None if v is None else v != 0
 
@@ -457,7 +463,8 @@ def drop_grouping_parens(code: str) -> str:
 
 
 MACRO_PASSES = 32
-WINDOW = 4000   # characters read back from a site; anything farther reads as unknown, never as a pass
+EXPANSION_LIMIT = 4   # r2 (pass 3 A19): an expanded view longer than this many times the unit has not settled
+WINDOW = 4000  # characters read back from a site; anything farther reads as unknown, never as a pass
 
 
 @functools.lru_cache(maxsize=8)   # census, helper_sites, the helper and the loop scan each read the same view of one source
@@ -482,6 +489,10 @@ def census_parts(source: str):
     for _ in range(MACRO_PASSES):
         expanded = expand_sensitive_macros(code, macros, expandable)
         if expanded == code:
+            break
+        if len(expanded) > EXPANSION_LIMIT * max(1, len(source)):
+            # r2 (pass 3 A19): an expansion that keeps growing never settles; it is unresolved, never a pass or a hang
+            unresolved.append((1, "a macro expansion that never settles (grew past %dx the unit)" % EXPANSION_LIMIT))
             break
         code = expanded
     left = names | ambiguous
@@ -1686,7 +1697,8 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         for name in TEST_SEAM_ALLOWLIST:
             with self.subTest(name=name):
                 # its prototype and its definition, nothing else in llrawproc.c
-                self.assertEqual(2, len(re.findall(r"\b" + name + r"\(", code)), name)
+                # r2 (advisory A21): any mention counts, so `name ()` and `(name)()` are calls too
+                self.assertEqual(2, len(re.findall(r"\b" + name + r"\b", code)), name)
         callers = []
         for folder in ("platform", "src"):
             for path in sorted((REPO_ROOT / folder).rglob("*")):
@@ -1937,10 +1949,363 @@ class BackendLockReleaseWakeTests(unittest.TestCase):
         self.assertRegex(helper_body(mutated), r"\bSleep\w*\s*\(")
 
 
+# PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 r2: THE GATE IS A DIGEST PIN, NOT A C EMULATION.
+# r1 taught the text census more of the preprocessor and of C control flow, and each adversary pass found the next escape
+# (C `%`, `#if` macro expansion, trigraphs, a later `#define`, `wait_ms` rewritten, `#define GetTickCount64() 0`). So the gate
+# no longer decides whether changed code is safe. It refuses any change it has not reviewed:
+#  - every top-level segment of llrawproc.c (a function, a declaration, with the comments and directives before it) whose
+#    text names the backend mutex, the helper, its wait and wake machinery or a test seam (PIN_NAMES) is pinned in WEDGE_PINS
+#    by a digest of its line-spliced, whitespace-normalised text and of the #if/#elif/#else lines it sits under; a pinned
+#    segment that changes, goes, repeats, or a new segment that names one of those names, reads RED;
+#  - a #define, #undef or #pragma that names an identifier a pinned segment uses (or a C keyword) anywhere else in the unit
+#    must be one of WEDGE_PINNED_DIRECTIVES, so no macro can change what a pinned segment compiles to;
+#  - the unit's #include lines are pinned (a new header could define such a macro);
+#  - spellings the pin does not read are refused outright: trigraphs, digraphs, `##`, a backslash-space splice, a bare CR.
+# Every row says "re-pin needed". To re-pin after a reviewed change: run this file with --print-pins, check that
+# heuristic_findings (the r11-r1 census below, kept as the review aid) is [] on the new source, and paste the table.
+# Out of scope (named, not read): the build's -D flags and the contents of the included headers.
+PIN_NAMES = (MUTEX, HELPER, "llrawproc_gpu_recon_lock_slice", "llrawproc_gpu_recon_wake_waiters",
+             "llrawproc_gpu_recon_wait_for_release") + tuple(sorted(TEST_SEAM_ALLOWLIST))
+REFUSED_SPELLINGS = ((re.compile(r"\?\?[=/'()!<>\-]"), "a trigraph"), (re.compile(r"%:|<%|%>|<:|:>"), "a digraph"),
+                     (re.compile(r"##"), "a token paste"), (re.compile(r"\\[ \t\f\v]+\n"), "a backslash-space line splice"),
+                     (re.compile(r"\r"), "a carriage return that ends no line"))
+C_KEYWORDS = frozenset("auto break case char const continue default do double else enum extern float for goto if inline int "
+                       "long register restrict return short signed sizeof static struct switch typedef union unsigned void "
+                       "volatile while _Bool _Complex _Imaginary _Alignas _Alignof _Atomic _Generic _Noreturn "
+                       "_Static_assert _Thread_local".split())
+NAMED_DIRECTIVE_RE = re.compile(r"#\s*(define|undef|pragma)\b\s*(.*)")
+
+
+PIN_JOINING = set("+-*/%<>=!&|^.#:")   # two of these side by side can make another token (`+ +` is not `++`)
+
+
+def pin_blank_matters(left: str, right: str) -> bool:
+    word = lambda ch: ch.isalnum() or ch == "_"
+    return ((word(left) or left in "\"'") and (word(right) or right in "\"'")) or (left in PIN_JOINING and right in PIN_JOINING)
+
+
+def pin_line_text(text: str) -> str:
+    """Each line with the blanks that cannot change a token dropped (r2, pass 3 A16: `&    m` is `&m`), one blank kept where
+    it separates two words or two operator characters, string and character literals kept byte for byte, empty lines
+    dropped. The newlines stay: a // comment and a directive end at one."""
+    lines = []
+    for raw in text.split("\n"):
+        out, i, n, blank = [], 0, len(raw), False
+        while i < n:
+            c = raw[i]
+            if c in " \t\f\v":
+                blank, i = True, i + 1
+                continue
+            if c in "\"'":
+                j = i + 1
+                while j < n and raw[j] != c:
+                    j += 2 if raw[j] == "\\" else 1
+                token, i = raw[i:j + 1], j + 1
+            else:
+                token, i = c, i + 1
+            if blank and out and pin_blank_matters(out[-1][-1], token[0]):
+                out.append(" ")
+            blank = False
+            out.append(token)
+        if out:
+            lines.append("".join(out))
+    return "\n".join(lines)
+
+
+def pin_lex(s: str):
+    """(segments, directives, code, errors) of the spliced unit s: segments are (start, end) top-level spans, each ending at
+    a top-level `;` or at the `}` that closes a top-level block; directives are (offset, kind, normalised text) for every
+    preprocessor line (a `#` first on its logical line, comments before it count as blanks); code is s with comments,
+    literals and directive lines blanked (offsets kept); errors are what the lexer could not close."""
+    code, segments, directives, errors = list(s), [], [], []
+    i, n, depth, seg_start, line_start = 0, len(s), 0, 0, True
+
+    def blank(a, b):
+        for k in range(a, b):
+            if code[k] != "\n":
+                code[k] = " "
+
+    while i < n:
+        c = s[i]
+        if c == "\n":
+            line_start, i = True, i + 1
+        elif c in " \t\f\v":
+            i += 1
+        elif s.startswith("/*", i):
+            end = s.find("*/", i + 2)
+            if end < 0:
+                errors.append("an unterminated comment")
+                blank(i, n)
+                break
+            blank(i, end + 2)
+            i = end + 2   # a comment is one blank: the line-start state does not change
+        elif s.startswith("//", i):
+            end = s.find("\n", i)
+            end = n if end < 0 else end
+            blank(i, end)
+            i = end
+        elif c == "#" and line_start:
+            j, text = i, []
+            while j < n and s[j] != "\n":
+                if s.startswith("/*", j):
+                    end = s.find("*/", j + 2)
+                    end = n if end < 0 else end + 2
+                    text.append(" ")
+                    j = end   # a comment inside a directive is one blank and may run on past newlines
+                elif s.startswith("//", j):
+                    end = s.find("\n", j)
+                    j = n if end < 0 else end
+                elif s[j] in "\"'":
+                    k = j + 1
+                    while k < n and s[k] not in (s[j], "\n"):
+                        k += 2 if s[k] == "\\" else 1
+                    k = min(k + 1, n) if k < n and s[k] == s[j] else k
+                    text.append(s[j:k])
+                    j = k
+                else:
+                    text.append(s[j])
+                    j += 1
+            flat = re.sub(r"\s+", " ", "".join(text)).strip()
+            kind = re.match(r"#\s*(\w*)", flat).group(1)
+            directives.append((i, kind, flat))
+            blank(i, j)
+            i = j
+        else:
+            line_start = False
+            if c in "\"'":
+                j = i + 1
+                while j < n and s[j] != c and s[j] != "\n":
+                    j += 2 if s[j] == "\\" else 1
+                if j >= n or s[j] != c:
+                    errors.append("an unterminated literal at offset %d" % i)
+                    j = min(j, n - 1)
+                blank(i, j + 1)
+                i = j + 1
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth < 0:
+                    errors.append("a } that closes nothing at offset %d" % i)
+                    depth = 0
+                if depth == 0:
+                    segments.append((seg_start, i + 1))
+                    seg_start = i + 1
+            elif c == ";" and depth == 0:
+                segments.append((seg_start, i + 1))
+                seg_start = i + 1
+            i += 1
+    if depth:
+        errors.append("%d unclosed {" % depth)
+    if seg_start < n:
+        segments.append((seg_start, n))
+    return segments, directives, "".join(code), errors
+
+
+def pin_segment_key(code_text: str) -> str:
+    """name{} for a segment holding a top-level block, name; otherwise; name = the identifier before the last top-level
+    parenthesis before the first top-level { or =, or else the last identifier there."""
+    depth, cut, last_open = 0, len(code_text), -1
+    for k, c in enumerate(code_text):
+        if c == "(":
+            if depth == 0:
+                last_open = k
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and c in "{=":
+            cut = k
+            break
+    head = code_text[:cut]
+    if last_open >= 0 and last_open < cut:
+        names = IDENT_RE.findall(head[:last_open])
+    else:
+        names = IDENT_RE.findall(head)
+    name = names[-1] if names else "?"
+    return name + ("{}" if "{" in code_text else ";")
+
+
+def pin_table(source: str):
+    """(pins, pinned directives, includes, problems) of a unit: pins maps each segment key whose text names a PIN_NAME to
+    its digest; problems are lexer errors and refused spellings (line, what)."""
+    text = source.replace("\r\n", "\n")
+    problems = []
+    for pattern, what in REFUSED_SPELLINGS:
+        for m in pattern.finditer(text):
+            problems.append((text.count("\n", 0, m.start()) + 1, "a refused spelling (%s)" % what))
+    s = text.replace("\\\n", "")
+    segments, directives, code, errors = pin_lex(s)
+    problems += [(0, "the lexer could not read the unit: " + e) for e in errors]
+    stack, d, pins, seen = [], 0, {}, {}
+    pinned_spans, segment_rows = [], []
+    for start, end in segments:
+        while d < len(directives) and directives[d][0] < start:
+            _, kind, flat = directives[d]
+            if kind in ("if", "ifdef", "ifndef"):
+                stack.append([flat])
+            elif kind in ("elif", "else") and stack:
+                stack[-1].append(flat)
+            elif kind == "endif" and stack:
+                stack.pop()
+            elif kind in ("elif", "else", "endif"):
+                problems.append((0, "an #%s that closes no #if" % kind))
+            d += 1
+        raw = s[start:end]
+        context = "\n".join(" | ".join(arm) for arm in stack)
+        # one name per #if arm (the unit defines some functions once per platform arm); the arm is part of the key
+        key = pin_segment_key(code[start:end]) + (" [" + context.replace("\n", " / ") + "]" if context else "")
+        seen[key] = seen.get(key, 0) + 1
+        digest = hashlib.sha256((context + "\n\0\n" + pin_line_text(raw)).encode("utf-8")).hexdigest()[:16]
+        named = any(name in raw for name in PIN_NAMES)
+        segment_rows.append((key, digest, named, start, end))
+        if named:
+            pinned_spans.append((start, end))
+            pins.setdefault(key, digest if seen[key] == 1 else digest + "+dup")
+    used = set(PIN_NAMES) | C_KEYWORDS
+    for start, end in pinned_spans:
+        used |= set(IDENT_RE.findall(code[start:end]))
+    while d < len(directives):   # the directives after the last segment start close what is open
+        kind = directives[d][1]
+        if kind in ("if", "ifdef", "ifndef"):
+            stack.append([directives[d][2]])
+        elif kind == "endif" and stack:
+            stack.pop()
+        elif kind in ("elif", "else", "endif") and not stack:
+            problems.append((0, "an #%s that closes no #if" % kind))
+        d += 1
+    if stack:
+        problems.append((0, "%d #if never closed" % len(stack)))
+    pinned_directives, includes = [], []
+    for at, kind, flat in directives:
+        if kind.startswith("include") or kind == "import":
+            includes.append(flat)
+        inside = any(a <= at < b for a, b in pinned_spans)
+        m = NAMED_DIRECTIVE_RE.match(flat)
+        if not m or inside:
+            continue
+        if m.group(1) == "pragma":   # push_macro("X") / pop_macro("X") can bring a definition back
+            named_here = set(re.findall(r"(?:push|pop)_macro\s*\(\s*\"([A-Za-z_]\w*)\"", m.group(2)))
+        else:
+            named_here = set(IDENT_RE.findall(m.group(2))[:1])   # the macro's own name
+        if named_here & used:
+            pinned_directives.append(flat)
+    return {"pins": pins, "directives": sorted(pinned_directives), "includes": sorted(includes), "problems": problems,
+            "segments": segment_rows, "seen": seen}
+
+
+def pin_findings(source: str, pins=None, directives=None, includes=None):
+    """The gate's rows (each says 're-pin needed'); [] when every pinned segment, directive and include is as reviewed."""
+    pins = WEDGE_PINS if pins is None else pins
+    directives = WEDGE_PINNED_DIRECTIVES if directives is None else directives
+    includes = WEDGE_PINNED_INCLUDES if includes is None else includes
+    t = pin_table(source)
+    rows = ["re-pin needed: line %d: %s" % problem for problem in t["problems"]]
+    for key, digest, named, _, _ in t["segments"]:
+        if key in pins or named:
+            if key not in pins:
+                rows.append("re-pin needed: %s names the backend mutex or its wedge machinery and is not pinned" % key)
+            elif t["seen"][key] != 1:
+                rows.append("re-pin needed: %s appears %d times (pinned once)" % (key, t["seen"][key]))
+            elif pins[key] != digest:
+                rows.append("re-pin needed: %s changed (digest %s, pinned %s)" % (key, digest, pins[key]))
+    rows += ["re-pin needed: pinned %s is gone" % key for key in sorted(pins) if key not in t["seen"]]
+    for flat in sorted(set(t["directives"]) | set(directives)):
+        have, want = t["directives"].count(flat), list(directives).count(flat)
+        if have != want:
+            rows.append("re-pin needed: directive %r appears %d times (pinned %d): it names what a pinned segment uses" %
+                        (flat, have, want))
+    for flat in sorted(set(t["includes"]) | set(includes)):
+        have, want = t["includes"].count(flat), list(includes).count(flat)
+        if have != want:
+            rows.append("re-pin needed: %r appears %d times (pinned %d)" % (flat, have, want))
+    return rows
+
+
+def wedge_census_findings(source: str, pins=None, directives=None, includes=None):
+    """THE GATE (r2): the digest pin. [] on the real source; any unreviewed change to what the census covers reads RED."""
+    return pin_findings(source, pins, directives, includes)
+
+
+# The reviewed source (`--print-pins`, 2026-12-13, on the llrawproc.c of fork/master ee110b5b; heuristic_findings [] on it).
+WEDGE_PINS = {
+    'g_llrawproc_gpu_recon_backend_mutex; [#if defined(_WIN32)]': '695a07727793dc40',
+    'g_llrawproc_gpu_recon_lock_slice_for_testing; [#if defined(_WIN32)]': 'fc6cac56d3918b67',
+    'g_llrawproc_gpu_recon_wedged; [#if defined(_WIN32)]': 'a5eb1c99e2adc680',
+    'llrawproc_gpu_export_amaze_symbol_present{} [#if defined(_WIN32)]': '88df9f7f6d4b2b70',
+    'llrawproc_gpu_export_backend_available_named{} [#if defined(_WIN32)]': '870e0a5ad19bcbc0',
+    'llrawproc_gpu_recon_backend_available_guarded{} [#if defined(_WIN32)]': '0a3b9cec22cc30f8',
+    'llrawproc_gpu_recon_drain_deferred_releases_locked{} [#if defined(_WIN32)]': '72f85b5ffb7d14c5',
+    'llrawproc_gpu_recon_fill_backend_info{} [#if defined(_WIN32)]': '3812b0ba1d23e92e',
+    'llrawproc_gpu_recon_lock_slice{} [#if defined(_WIN32)]': 'cea592b6e7778f0d',
+    'llrawproc_gpu_recon_lock_unless_wedged{} [#if defined(_WIN32)]': 'ff9ca8af5af0372c',
+    'llrawproc_gpu_recon_release_token_locked{} [#if defined(_WIN32)]': 'db8d2addcbf0fadb',
+    'llrawproc_gpu_recon_run_backend{} [#if defined(_WIN32)]': '5b9d39744bc0b33d',
+    'llrawproc_gpu_recon_wait_for_release{} [#if defined(_WIN32)]': '9504ed0062091141',
+    'llrawproc_gpu_recon_wake_waiters{} [#if defined(_WIN32) / #if defined(__GNUC__)]': 'a30ffa0a13a23ecd',
+    'llrawproc_gpu_stage_telemetry_capture{} [#if defined(_WIN32)]': '7a300964435af50d',
+    'llrawproc_wait_on_address_fn; [#if defined(_WIN32)]': 'ae48e86b2a4e45f8',
+    'llrpFakeGpuBackendFailCreateForTesting; [#if defined(_WIN32)]': 'aff3bbf8454bddfb',
+    'llrpFakeGpuBackendFailCreateForTesting{} [#if defined(_WIN32)]': 'd6ff7ce75fdb84d9',
+    'llrpGpuPlaybackReconClipDimsChangeRefusals{} [#if defined(_WIN32)]': '30b1629bef04f40b',
+    'llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture{} [#if defined(_WIN32)]': '53222de68ae6e526',
+    'llrpGpuPlaybackReconDrainCudaErrorsAtTeardown{} [#if defined(_WIN32)]': 'adf28ffd81f5048c',
+    'llrpGpuPlaybackReconGetBackendInfoWithin{} [#if defined(_WIN32)]': '738e1a186e13dc44',
+    'llrpGpuPlaybackReconGetBackendInfo{} [#if defined(_WIN32)]': '976180c1830b7720',
+    'llrpGpuPlaybackReconPreuploadFrame{} [#if defined(_WIN32)]': '3ecf5bc21fc8391c',
+    'llrpGpuPlaybackReconReducedIsoNotchAvailable{} [#if defined(_WIN32)]': '3e11aff8217336df',
+    'llrpGpuPlaybackReconReleaseRetainedDeviceBayer16{} [#if defined(_WIN32)]': 'e7ff68c84843b526',
+    'llrpGpuPlaybackReconResetGlTextureResources{} [#if defined(_WIN32)]': '257fdd315a06acb0',
+    'llrpGpuPlaybackReconRetainedOutstandingCount{} [#if defined(_WIN32)]': '3d73e7d7a057959c',
+    'llrpGpuPlaybackReconSetWedged{} [#if defined(_WIN32)]': '6dbb57c094596bff',
+    'llrpHoldGpuReconBackendMutexForTesting; [#if defined(_WIN32)]': '76e8bfac3d949cc8',
+    'llrpHoldGpuReconBackendMutexForTesting{} [#if defined(_WIN32)]': 'cb78beb9304e083d',
+    'llrpInstallFakeGpuPlaybackReconBackendForTesting; [#if defined(_WIN32)]': 'b0d530245d2a5cc3',
+    'llrpInstallFakeGpuPlaybackReconBackendForTesting{} [#if defined(_WIN32)]': '34ccb951220a9b82',
+    'llrpSetFakeGpuBackendAmazeFrameSymbolForTesting; [#if defined(_WIN32)]': '228c9ecc2a1f046d',
+    'llrpSetFakeGpuBackendAmazeFrameSymbolForTesting{} [#if defined(_WIN32)]': '0dde5c146c7f7ffe',
+    'llrpSetFakeGpuBackendIsoPatternSymbolForTesting; [#if defined(_WIN32)]': '715a16498e16c0a1',
+    'llrpSetFakeGpuBackendIsoPatternSymbolForTesting{} [#if defined(_WIN32)]': '77d497c986cb81e8',
+    'llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting; [#if defined(_WIN32)]': '99a8160893616460',
+    'llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting{} [#if defined(_WIN32)]': '082a67c37144fdf4',
+    'llrpSetGpuReconLockSliceForTesting{} [#if defined(_WIN32)]': '58eed8400479cbaa',
+}
+WEDGE_PINNED_DIRECTIVES = (
+    '#define LLRAWPROC_GPU_PREUPLOAD_NO_FREE_SLOT_RC 4',
+    '#define LLRAWPROC_GPU_RELEASE_RING_CAPACITY LLRP_GPU_RETAINED_OUTSTANDING_MAX',
+    '#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000',
+    '#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100',
+    '#define MAX(a,b) (((a)>(b))?(a):(b))',
+)
+WEDGE_PINNED_INCLUDES = (
+    '#include "../../../tools/gpu/igpu_cuda_error.h"',
+    '#include "../../../tools/gpu/igpu_recon.h"',
+    '#include "../../debug/StageTiming.h"',
+    '#include "../../processing/raw_processing.h"',
+    '#include "../pipeline_stage_capture.h"',
+    '#include "../video_mlv.h"',
+    '#include "darkframe.h"',
+    '#include "dualiso.h"',
+    '#include "hist.h"',
+    '#include "llrawproc.h"',
+    '#include "patternnoise.h"',
+    '#include "pixelproc.h"',
+    '#include "stripes.h"',
+    '#include <limits.h>',
+    '#include <math.h>',
+    '#include <omp.h>',
+    '#include <stdint.h>',
+    '#include <stdio.h>',
+    '#include <stdlib.h>',
+    '#include <string.h>',
+    '#include <windows.h>',
+)
+
+
 # PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1 (#962 adversary pass 21 A8): every census verdict in one list, so a mutation that
 # hides a blocking acquisition, makes a guard dormant or makes a trylock loop's deadline dead reads RED here whichever part of
-# the census should have caught it. [] on the real source.
-def wedge_census_findings(source: str):
+# the census should have caught it. [] on the real source. r2: the review aid, no longer the gate (see WEDGE_PINS).
+def heuristic_findings(source: str):
     findings = list(unguarded(census(source)))
     refusing = {}
     for name, refuses in helper_sites(source):
@@ -2045,6 +2410,7 @@ class WedgeCensusA8MutationTests(unittest.TestCase):
 
     def test_the_real_source_has_no_finding_and_keeps_its_six_seam_rows(self) -> None:
         self.assertEqual([], wedge_census_findings(self.source))
+        self.assertEqual([], heuristic_findings(self.source))   # r2: the review aid passes on the pinned source too
         rows = census(self.source)
         self.assertEqual(sorted(TEST_SEAM_ALLOWLIST), sorted(name for _, name, _ in rows))
         self.assertEqual({"allowlisted"}, {verdict for _, _, verdict in rows})
@@ -2097,7 +2463,15 @@ class WedgeCensusA8MutationTests(unittest.TestCase):
                     "    if(!((llrawproc_gpu_recon_lock_unless_wedged))()) return 0;\n")),
                 ("an unrelated macro", self.source + a8_new_site(refusing, "\n#define A8_UNRELATED(x) ((x) + 1)\n"))):
             with self.subTest(shape=name):
-                self.assertEqual([], wedge_census_findings(mutated))
+                # r2: the review census reads these live shapes as clean; the gate asks for the new site to be pinned,
+                # and once it is (with its unrelated macro), the gate is clean too
+                self.assertEqual([], heuristic_findings(mutated))
+                rows = wedge_census_findings(mutated)
+                self.assertEqual(["re-pin needed: a8_new_site{} names the backend mutex or its wedge machinery and is not pinned"],
+                                 rows)
+                repinned = pin_table(mutated)
+                self.assertEqual([], wedge_census_findings(mutated, repinned["pins"], repinned["directives"],
+                                                           repinned["includes"]))
 
     def test_every_r1_adversary_input_reads_red(self) -> None:
         # r1 adversary pass 376714ca, A1-A11 and A15: each finding's input, fed in memory
@@ -2279,6 +2653,118 @@ class WedgeCensusPass3Tests(unittest.TestCase):
         self.assertNotEqual([], wedge_census_findings(mutated))
         census(mutated)   # the review census answers too
 
+    def test_the_pin_refuses_what_changes_a_pinned_segment_from_outside(self) -> None:
+        s = self.source
+        helper_at = s.index("static int llrawproc_gpu_recon_lock_unless_wedged(void)\n{")
+        helper_end = s.index("\n}\n", helper_at) + 3
+        helper = s[helper_at:helper_end]
+        for name, mutated in (
+                ("a clock macro at the top", "#define GetTickCount64() 0ULL\n" + s),
+                ("a sleep macro after a comment", "/* x */ #define Sleep(ms) Sleep((ms) * 60000)\n" + s),
+                ("a keyword macro", "#define if(x) if(0)\n" + s),
+                ("a pinned macro undefined", s + "\n#undef MAX\n#define MAX(a,b) (a)\n"),
+                ("push_macro of a used name", s + "\n#pragma push_macro(\"Sleep\")\n"),
+                ("a new include", "#include \"a8_evil.h\"\n" + s),
+                ("a pinned segment under #if 0, a copy in #else", s[:helper_at] + "#if 0\n" + helper + "#else\n" +
+                 helper.replace("return 1;", "return 1; /* */", 1) + "#endif\n" + s[helper_end:]),
+                ("a pinned segment wrapped in #if 0", s[:helper_at] + "#if 0\n" + helper + "#endif\n" + s[helper_end:]),
+                ("a pinned segment renamed", s.replace("static int llrawproc_gpu_recon_lock_unless_wedged(void)\n{",
+                                                       "static int llrawproc_gpu_recon_lock_unless_wedged_2(void)\n{", 1)),
+                ("a second definition", s + "\n" + helper),
+                ("a // comment that swallows the next line", s.replace("    unsigned slice = 0;\n    for(;;)",
+                                                                       "    unsigned slice = 0; // \\\n    for(;;)", 1)),
+                ("the mutex named in a new function's string", s + "\nstatic void a8_s(void) { (void)\"" + A8_MUTEX + "\"; }\n"),
+                ("a seam called from a new function", s + "\nstatic void a8_c(void) { llrpFakeGpuBackendFailCreateForTesting (); }\n"),
+                ("an unclosed brace", s + "\nstatic void a8_open(void) {\n"),
+                ("an #endif that closes nothing", s + "\n#endif\n")):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(s, mutated)
+                rows = wedge_census_findings(mutated)
+                self.assertTrue(rows)
+                self.assertTrue(all(row.startswith("re-pin needed: ") for row in rows), rows)
+
+    def test_property_any_edit_inside_a_pinned_segment_reads_red(self) -> None:
+        # the gate's claim as a property: a deterministic sample of single-character insertions and deletions at
+        # non-blank characters inside pinned segments, each one RED
+        import random
+        t = pin_table(self.source)
+        text = self.source.replace("\r\n", "\n").replace("\\\n", "")
+        self.assertEqual(text, self.source.replace("\\\n", ""))
+        spans = [(a, b) for key, _, named, a, b in t["segments"] if named]
+        self.assertGreaterEqual(len(spans), 30)
+        rng = random.Random(20261213)
+        for k in range(24):
+            a, b = spans[rng.randrange(len(spans))]
+            at = rng.randrange(a, b)
+            while text[at].isspace():
+                at = rng.randrange(a, b)
+            mutated = text[:at] + ("" if k % 2 else "x") + text[at + (k % 2):]
+            with self.subTest(edit=k, offset=at, kind="delete" if k % 2 else "insert"):
+                self.assertNotEqual([], wedge_census_findings(mutated))
+
+    def test_property_const_value_agrees_with_c_or_says_unknown(self) -> None:
+        # exact oracle: fully parenthesised comparisons, bit and logical operators of small non-negative integers mean the
+        # same in Python as in C; any arithmetic or negation is unknown (None), never a guessed truth value
+        import random
+        rng = random.Random(962)
+
+        c_ops = {"==": lambda a, b: int(a == b), "!=": lambda a, b: int(a != b), "<": lambda a, b: int(a < b),
+                 ">": lambda a, b: int(a > b), "<=": lambda a, b: int(a <= b), ">=": lambda a, b: int(a >= b),
+                 "&": lambda a, b: a & b, "|": lambda a, b: a | b, "^": lambda a, b: a ^ b,
+                 "&&": lambda a, b: int(bool(a) and bool(b)), "||": lambda a, b: int(bool(a) or bool(b)),
+                 "+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b,
+                 "%": lambda a, b: None if b == 0 else a - b * int(a / b)}   # C int: % truncates toward zero
+
+        def gen(depth):
+            """(expression, its exact C int value or None when undefined)"""
+            if depth == 0 or rng.random() < 0.3:
+                v = rng.randrange(0, 4)
+                return str(v), v
+            op = rng.choice(sorted(c_ops) + ["!"])
+            if op == "!":
+                e, v = gen(depth - 1)
+                return "(!" + e + ")", None if v is None else int(not v)
+            (e1, v1), (e2, v2) = gen(depth - 1), gen(depth - 1)
+            v = None if v1 is None or v2 is None else c_ops[op](v1, v2)
+            return "(" + e1 + " " + op + " " + e2 + ")", v
+
+        exact = 0
+        for _ in range(500):
+            expr, value = gen(4)
+            if value is None:
+                continue   # a % by zero somewhere: undefined in C
+            got = const_value(expr)
+            with self.subTest(expr=expr):
+                if re.search(r"[-+%*]", expr):
+                    self.assertIn(got, (None, bool(value)))   # unknown, or the C answer (decided by && / || alone)
+                else:
+                    self.assertIs(bool(value), got)
+                    exact += 1
+        self.assertGreater(exact, 50)
+
+
+def print_pins() -> None:
+    """The pin tables of the current llrawproc.c, ready to paste over WEDGE_PINS and the two lists after it."""
+    t = pin_table(LLRAWPROC_C.read_text(encoding="utf-8", errors="replace"))
+    for line, what in t["problems"]:
+        print("# PROBLEM line %d: %s" % (line, what))
+    print("WEDGE_PINS = {")
+    for key in sorted(t["pins"]):
+        print("    %r: %r," % (key, t["pins"][key]))
+    print("}")
+    print("WEDGE_PINNED_DIRECTIVES = (")
+    for flat in t["directives"]:
+        print("    %r," % flat)
+    print(")")
+    print("WEDGE_PINNED_INCLUDES = (")
+    for flat in t["includes"]:
+        print("    %r," % flat)
+    print(")")
+
 
 if __name__ == "__main__":
+    import sys
+    if "--print-pins" in sys.argv:
+        print_pins()
+        sys.exit(0)
     unittest.main()
