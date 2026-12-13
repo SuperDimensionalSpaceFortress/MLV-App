@@ -1000,7 +1000,7 @@ struct PlaybackQualityCpuAutoScaleController
               || ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )
             {
                 const int nextScale = currentScale * 2;
-                if ( currentScale == m_lastUpgradedTargetScale )
+                if ( nextScale > m_minAllowedScale )
                 {
                     m_minAllowedScale = nextScale;
                 }

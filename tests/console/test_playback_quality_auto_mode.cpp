@@ -493,13 +493,15 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleStepsDownOnWeakCpuAndUpOnFastCpu)
     for ( int i = 0; i < 4 + 10; ++i )
         scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, budgetMs );
     ASSERT_EQ( 8, scale );
+    ASSERT_EQ( 8, ctrl.minAllowedScale() );
 
-    /* Wait out cooldown (48 frames) + 4 warmup, then feed fast workMs (10 ms < 41.67*0.42). */
-    for ( int i = 0; i < 4 + 48 + 24; ++i )
+    /* On a fresh fast/future CPU play starting at 8 (no failed rungs), it upgrades 8 -> 4 -> 2 -> 1. */
+    ctrl.reset( 8 );
+    scale = 8;
+    for ( int i = 0; i < 4 + 24; ++i )
         scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
     ASSERT_EQ( 4, scale );
 
-    /* Upgrades again 4 -> 2 -> 1 when CPU stays fast (even though paced presentIntervalMs = 41.7 ms). */
     for ( int i = 0; i < 4 + 24; ++i )
         scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
     ASSERT_EQ( 2, scale );
