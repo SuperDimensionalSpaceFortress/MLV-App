@@ -5250,6 +5250,17 @@ void MainWindow::enqueuePlaybackPrepTask( PlaybackPrepTask &&task, double handof
         m_playbackPrepPending = std::move( ownedTask );
         m_playbackPrepPending.rebindOwnedImagePointers();
         m_playbackPrepPendingValid = true;
+        // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A2): the GUI work from the enqueue stamp (end of
+        // playback_prep_pre_enqueue_ms) to this pending store -- the owned RGB16 / texture copies and this move.
+        if( m_playbackPrepPending.enqueueTime > 0.0 )
+        {
+            const double dispatchTailEnd = mlv_stage_timing_now();
+            m_playbackPrepPending.readyFrame.stageTimingTelemetry.insert(
+                QStringLiteral("playback_prep_dispatch_tail_ms"),
+                dispatchTailEnd >= m_playbackPrepPending.enqueueTime
+                    ? ( dispatchTailEnd - m_playbackPrepPending.enqueueTime ) * 1000.0
+                    : 0.0 );
+        }
         if( handoffStartStageTime > 0.0 )
         {
             m_playbackPrepPending.readyFrame.stageTimingTelemetry.insert(
@@ -9202,6 +9213,13 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
          * reduced debayer's output, which the prep must reduce by 2 more). */
         honourScale.prepFactor = playbackPrepHonourScaleOverallFactor(
             prepInputs, debayered16HonourScaleReducedReconScale( requestContext.playbackScaleFactor ) );
+        /* CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A4): the reduced AMaZE consumer's geometry and CA inputs. */
+        honourScale.fullWidth = m_pMlvObject ? static_cast<int>( getMlvWidth( m_pMlvObject ) ) : 0;
+        honourScale.fullHeight = m_pMlvObject ? static_cast<int>( getMlvHeight( m_pMlvObject ) ) : 0;
+        honourScale.amazeManualCa =
+            m_pMlvObject
+            && ( m_pMlvObject->ca_red <= -0.1 || m_pMlvObject->ca_red >= 0.1
+                 || m_pMlvObject->ca_blue <= -0.1 || m_pMlvObject->ca_blue >= 0.1 );
         const Debayered16HonourScaleRefusal honourScaleRefusal =
             debayered16HonourScaleRefusal( honourScale );
         requestContext.cpuDebayered16HonourScaleRefusal = honourScaleRefusal;
@@ -29502,7 +29520,14 @@ void MainWindow::applyPlaybackPreviewResolution( int res, bool persist, bool for
 
     const PlaybackPreviewResolution previewRes =
         static_cast<PlaybackPreviewResolution>( res );
+    // r2b (adversary r2 A3): the proxy cores' effective state before and after the pick decides the reset kind.
+    const QByteArray disableHalfresX1Env = qgetenv( "MLVAPP_DISABLE_HALFRES_X1_PREVIEW" );
+    const QByteArray disableQuarterresX2Env = qgetenv( "MLVAPP_DISABLE_QUARTERRES_X2_PREVIEW" );
+    const int proxyCoresBefore = playbackProxyCoresEffectiveMask(
+        mlvPlaybackProxyLevel(), disableHalfresX1Env.constData(), disableQuarterresX2Env.constData() );
     mlvSetPlaybackProxyLevel( playbackPreviewResolutionToProxyLevel( previewRes ) );
+    const int proxyCoresAfter = playbackProxyCoresEffectiveMask(
+        mlvPlaybackProxyLevel(), disableHalfresX1Env.constData(), disableQuarterresX2Env.constData() );
 
     if( ui->actionPlaybackPreviewResAuto )
         ui->actionPlaybackPreviewResAuto->setChecked(
@@ -29542,7 +29567,8 @@ void MainWindow::applyPlaybackPreviewResolution( int res, bool persist, bool for
 
     if( changed )
     {
-        resetPlaybackQualityAutoRunState();
+        // r2b (adversary r2 A3): a pick that leaves both proxy cores' effective state unchanged keeps the floor.
+        resetPlaybackQualityAutoRunState( proxyCoresBefore == proxyCoresAfter );
         logInteractionEvent(
             QStringLiteral("playback_preview_resolution.change"),
             QStringLiteral("res=%1->%2 proxy_level=%3 file_loaded=%4 still_drawing=%5 latest_serial=%6 next_serial=%7 generation_before=%8")
@@ -43154,8 +43180,14 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     }
     // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A1 / Dot a / G8, A4, A11): one ownership predicate for the CPU auto-scale
     // controller, Auto quality included; when it owns the scale the Auto sampler below keeps only its HQ choice.
+    // r2b (adversary r2 A6): the explicit Auto fast-path diagnostics (ForceFast / SuppressFast) keep their own x4
+    // control scale, so the controller does not own the scale under them.
+    const bool autoFastPathDiagnosticActive =
+        m_playbackQualityMode == 2
+        && playback_auto_fast_path_diag_mode() != PlaybackAutoFastPathDiagnosticMode::Normal;
     const bool cpuAutoScaleOwnsScale =
-        playbackCpuAutoScaleControllerOwnsScale(
+        !autoFastPathDiagnosticActive
+        && playbackCpuAutoScaleControllerOwnsScale(
             ui->actionPlay->isChecked(),
             cudaPlaybackReconBackendUsable(),
             playback_scale_factor_env_override(),
@@ -43364,6 +43396,10 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         workSpans.presentMs = m_lastDrawFrameReadyPresentMs;
         workSpans.finishMs = ( mlv_stage_timing_now() - splitFinishEntry ) * 1000.0;
         workSpans.tailAdvanceMs = m_cpuAutoScalePendingTailAdvanceMs;
+        // r3 (adversary r2 A2): the early advance before display_start and the owned copies after the enqueue stamp.
+        workSpans.drawReadyEarlyMs =
+            stageTiming.value( QStringLiteral("playback_draw_ready_early_window_ms") ).toDouble();
+        workSpans.dispatchTailMs = stageTiming.value( QStringLiteral("playback_prep_dispatch_tail_ms") ).toDouble();
         m_cpuAutoScalePendingTailAdvanceMs = 0.0;
         const double workMs = playbackCpuAutoScaleWorkMs( workSpans );
         // r1 (A7): the clip's own playback rate.
@@ -44239,6 +44275,13 @@ void MainWindow::drawFrameReady()
     }
 
     const double display_start = mlv_stage_timing_now();
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A2): the draw-ready work before display_start (the early-advance
+    // decision and its timerFrameEvent), at every telemetry level; task.readyFrame copies it below.
+    readyFrame.stageTimingTelemetry.insert(
+        QStringLiteral("playback_draw_ready_early_window_ms"),
+        display_start >= drawReadyBeforeEarlyAdvanceStageTime
+            ? ( display_start - drawReadyBeforeEarlyAdvanceStageTime ) * 1000.0
+            : 0.0 );
     if( m_playbackSmokeTimelineTelemetry )
     {
         readyFrame.stageTimingTelemetry.insert(

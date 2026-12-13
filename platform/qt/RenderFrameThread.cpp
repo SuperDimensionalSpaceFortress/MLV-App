@@ -2330,6 +2330,8 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
             telemetryMode,
             0 );
     }
+    /* r2b (adversary r2 A5): the active decode timer starts after the stage-timing CSV sink (its mutex / flush). */
+    const double decodeActiveStartStageTime = mlv_stage_timing_now();
 
     transitionSlotState( entry.slotIndex,
                          SlotState::Requested,
@@ -2396,7 +2398,8 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
     const double decodeEndStageTime = mlv_stage_timing_now();
     /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): active decode time, at every telemetry level. */
     slot.phase3DecodeActiveMs =
-        decodeEndStageTime >= decodeStartStageTime ? ( decodeEndStageTime - decodeStartStageTime ) * 1000.0 : 0.0;
+        decodeEndStageTime >= decodeActiveStartStageTime
+            ? ( decodeEndStageTime - decodeActiveStartStageTime ) * 1000.0 : 0.0;
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
         slot.stageTimingTelemetry.insert(
@@ -2621,6 +2624,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
             telemetryMode,
             0 );
     }
+    /* r2b (adversary r2 A5): the active recon timer starts after the stage-timing CSV sink (its mutex / flush). */
+    const double reconActiveStartStageTime = mlv_stage_timing_now();
 
     FrameSlot &slot = m_frameSlots[entry.slotIndex];
     const bool detailedTimelineTelemetry = playbackSmokeTimelineTelemetryEnabled();
@@ -3277,6 +3282,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         stampReconStage( "phase3_recon_after_metadata_insert_stage_time" );
     }
 
+    /* r2b (adversary r2 A5): the active recon timer ends before the CSV leave write. */
+    const double reconActiveEndStageTime = mlv_stage_timing_now();
     if( stageCsvEnabled )
     {
         stage_timing_csv_sink_write_event(
@@ -3293,11 +3300,9 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
     stampReconStage( "phase3_recon_before_process_ready_transition_stage_time" );
     /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): active recon time, at every telemetry level, published before
      * the ProcessReady transition hands the slot to the render thread. */
-    {
-        const double reconEndStageTime = mlv_stage_timing_now();
-        slot.phase3ReconActiveMs =
-            reconEndStageTime >= reconStartStageTime ? ( reconEndStageTime - reconStartStageTime ) * 1000.0 : 0.0;
-    }
+    slot.phase3ReconActiveMs =
+        reconActiveEndStageTime >= reconActiveStartStageTime
+            ? ( reconActiveEndStageTime - reconActiveStartStageTime ) * 1000.0 : 0.0;
     transitionSlotState( entry.slotIndex,
                          SlotState::Recon,
                          SlotState::ProcessReady,

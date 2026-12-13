@@ -943,9 +943,11 @@ private:
  *  - only a FAILED upgrade (a downgrade from the rung just upgraded to, within
  *    kUpgradeProbationFrames) locks minAllowedScale, for this play session and
  *    this frame budget (CPU-AUTO-RESOLUTION-CADENCE-1 r1: A2, A13, Dot b, G10).
- * The coarsest rung is capped at what the route actually presents: a rung whose
- * presented frames stay finer than requested (achievedScale) is retired for the
- * session (r1 A3; r1b A2/A3 -- measured, not predicted). */
+ * A rung whose presented frames stay finer than requested (achievedScale) is
+ * retired for the session (r1 A3; r1b A2/A3 -- measured, not predicted). Only
+ * that rung is retired: the route may present a coarser one through another
+ * kernel (1920x1090 presents x4 at x1 but x8 at 240x136), so sustained overload
+ * still reaches every coarser rung that is not retired (r3, adversary r2 A1). */
 struct PlaybackQualityCpuAutoScaleController
 {
     static constexpr size_t kDowngradeWindow = 10;
@@ -959,9 +961,9 @@ struct PlaybackQualityCpuAutoScaleController
     /* Post-warmup presentations in a row whose achieved scale is finer than the rung before that rung is
      * retired (the warmup already covers the frames in flight at the old scale). */
     static constexpr int kUnpresentableSamples = 3;
-    /* A retired coarse rung is re-probed after this many presentations, so a live route change (zebras, scopes
-     * or Zoom Fit turned off) can restore it in the same play (r1c A1). A still-unpresentable rung is retired
-     * again after kWarmupFrames + kUnpresentableSamples frames. */
+    /* Retired rungs are re-probed this many presentations after the last retirement, so a live route change
+     * (zebras, scopes or Zoom Fit turned off) can restore them in the same play (r1c A1). A still-unpresentable
+     * rung is retired again after kWarmupFrames + kUnpresentableSamples frames. */
     static constexpr int kCapReprobeFrames = 240;
 
     /* Full reset: a new play session (play start/stop, clip open, a workload change). */
@@ -970,7 +972,7 @@ struct PlaybackQualityCpuAutoScaleController
         resetWindows();
         m_upgradeCooldown = 0;
         m_minAllowedScale = 1;
-        m_maxScale = 8;
+        m_retiredRungs = 0;
         m_capAgeFrames = 0;
         m_lastBudgetMs = 0.0;
         clearProbation();
@@ -1014,15 +1016,15 @@ struct PlaybackQualityCpuAutoScaleController
         {
             clearProbation();
         }
-        if ( m_maxScale < 8 && ++m_capAgeFrames >= kCapReprobeFrames )
+        if ( m_retiredRungs != 0 && ++m_capAgeFrames >= kCapReprobeFrames )
         {
-            m_maxScale = 8;
+            m_retiredRungs = 0;
             m_capAgeFrames = 0;
         }
-        if ( currentScale > m_maxScale )
+        if ( rungRetired( currentScale ) )
         {
             resetWindows();
-            return m_maxScale;
+            return stepOffRetiredRung( currentScale );
         }
         if ( m_warmupRemaining > 0 )
         {
@@ -1032,15 +1034,17 @@ struct PlaybackQualityCpuAutoScaleController
         if ( currentScale > 1 && achievedScale > 0 && achievedScale < currentScale )
         {
             /* The route presents this rung finer than requested (the prep or recon refused the reduction):
-             * retire it for the session and step back to the rung below (r1 A3, r1b A2/A3). */
+             * retire this rung only (r1 A3, r1b A2/A3, r3 A1). The overload that asked for it goes on to the next
+             * coarser rung that is not retired; with none left, it steps back to the finer rung below. */
             if ( ++m_unpresentableRun >= kUnpresentableSamples )
             {
-                m_maxScale = currentScale / 2;
+                m_retiredRungs |= currentScale;
                 m_capAgeFrames = 0;
-                if ( m_minAllowedScale > m_maxScale ) m_minAllowedScale = m_maxScale;
+                const int coarsest = maxScale();
+                if ( m_minAllowedScale > coarsest ) m_minAllowedScale = coarsest;
                 resetWindows();
                 clearProbation();
-                return m_maxScale;
+                return stepOffRetiredRung( currentScale );
             }
         }
         else
@@ -1070,7 +1074,8 @@ struct PlaybackQualityCpuAutoScaleController
         const size_t workCount = m_workWindow.size();
         const double cadenceMs = tailMeanPresentMs();
         const bool cadenceMissed = cadenceMs > budgetMs * kCadenceMissFraction;
-        if ( workCount >= kDowngradeWindow && currentScale * 2 <= m_maxScale )
+        const int coarserRung = coarserOpenRung( currentScale );
+        if ( workCount >= kDowngradeWindow && coarserRung != 0 )
         {
             double workSum = 0.0;
             for ( size_t i = workCount - kDowngradeWindow; i < workCount; ++i )
@@ -1080,7 +1085,7 @@ struct PlaybackQualityCpuAutoScaleController
             const double avgWorkMs = workSum / static_cast<double>( kDowngradeWindow );
             if ( avgWorkMs > budgetMs * kDowngradeWorkFraction || cadenceMissed )
             {
-                const int nextScale = currentScale * 2;
+                const int nextScale = coarserRung;
                 const bool failedUpgrade =
                     m_lastUpgradedTargetScale == currentScale && m_framesSinceUpgrade >= 0;
                 if ( failedUpgrade && nextScale > m_minAllowedScale )
@@ -1094,10 +1099,11 @@ struct PlaybackQualityCpuAutoScaleController
             }
         }
 
+        const int finerRung = finerOpenRung( currentScale );
         if ( workCount >= kUpgradeWindow
           && m_upgradeCooldown == 0
           && currentScale > 1
-          && currentScale > m_minAllowedScale
+          && finerRung >= m_minAllowedScale
           && m_presentWindow.size() >= kDowngradeWindow
           && !cadenceMissed )
         {
@@ -1109,7 +1115,7 @@ struct PlaybackQualityCpuAutoScaleController
             const double avgWorkMs = workSum / static_cast<double>( workCount );
             if ( avgWorkMs < budgetMs * kUpgradeWorkFraction )
             {
-                const int nextScale = currentScale / 2;
+                const int nextScale = finerRung;
                 resetWindows();
                 m_lastUpgradedTargetScale = nextScale;
                 m_framesSinceUpgrade = 0;
@@ -1121,9 +1127,37 @@ struct PlaybackQualityCpuAutoScaleController
     }
 
     int minAllowedScale() const { return m_minAllowedScale; }
-    int maxScale() const { return m_maxScale; }
+    /* The coarsest rung that is not retired (1 is never retired). */
+    int maxScale() const
+    {
+        for ( int s = 8; s > 1; s /= 2 )
+            if ( !rungRetired( s ) ) return s;
+        return 1;
+    }
+    bool rungRetired( int scale ) const { return scale > 1 && ( m_retiredRungs & scale ) != 0; }
 
 private:
+    /* Next coarser rung above scale that is not retired; 0 when none. */
+    int coarserOpenRung( int scale ) const
+    {
+        for ( int s = scale * 2; s <= 8; s *= 2 )
+            if ( !rungRetired( s ) ) return s;
+        return 0;
+    }
+    /* Next finer rung below scale that is not retired (1 at the latest). */
+    int finerOpenRung( int scale ) const
+    {
+        for ( int s = scale / 2; s > 1; s /= 2 )
+            if ( !rungRetired( s ) ) return s;
+        return 1;
+    }
+    /* Leaving a retired rung: on to the next coarser open rung, else back to the finer open one. */
+    int stepOffRetiredRung( int scale ) const
+    {
+        const int coarser = coarserOpenRung( scale );
+        return coarser != 0 ? coarser : finerOpenRung( scale );
+    }
+
     void clearProbation()
     {
         m_lastUpgradedTargetScale = 0;
@@ -1146,7 +1180,7 @@ private:
     int m_warmupRemaining = kWarmupFrames;
     int m_upgradeCooldown = 0;
     int m_minAllowedScale = 1;
-    int m_maxScale = 8;
+    int m_retiredRungs = 0;   /* bit mask of retired rungs (2, 4, 8) */
     int m_capAgeFrames = 0;
     double m_lastBudgetMs = 0.0;
     int m_lastUpgradedTargetScale = 0;
@@ -1179,6 +1213,11 @@ struct PlaybackCpuAutoScaleWorkSpans
     double presentMs = 0.0;        /* the GUI present span */
     double finishMs = 0.0;         /* finishPresentedFrame up to the decision */
     double tailAdvanceMs = 0.0;    /* the previous frame's tail advance */
+    /* r3 (adversary r2 A2): the GUI draw-ready work before display_start (the early-advance decision and its
+     * timerFrameEvent) and after the enqueue stamp (the owned RGB16 / texture copies up to the pending store).
+     * With preEnqueueMs they tile drawReadyBeforeEarlyAdvance -> pending store with no gap and no overlap. */
+    double drawReadyEarlyMs = 0.0; /* playback_draw_ready_early_window_ms */
+    double dispatchTailMs = 0.0;   /* playback_prep_dispatch_tail_ms */
 };
 
 inline double playbackCpuAutoScaleWorkMs( const PlaybackCpuAutoScaleWorkSpans & s )
@@ -1186,7 +1225,7 @@ inline double playbackCpuAutoScaleWorkMs( const PlaybackCpuAutoScaleWorkSpans & 
     double sum = 0.0;
     for ( const double v : { s.phase3DecodeMs, s.phase3ReconMs, s.renderWorkMs, s.preEnqueueMs, s.prepBuildMs,
                              s.prepSetupMs, s.prepGpuMs, s.imageHandOffMs, s.presentMs, s.finishMs,
-                             s.tailAdvanceMs } )
+                             s.tailAdvanceMs, s.drawReadyEarlyMs, s.dispatchTailMs } )
     {
         if ( v > 0.0 && std::isfinite( v ) ) sum += v;
     }
@@ -1200,6 +1239,26 @@ inline bool playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( int envScaleOverr
 {
     return envScaleOverride == -1 || envScaleOverride == 1 || envScaleOverride == 2
         || envScaleOverride == 4 || envScaleOverride == 8;
+}
+
+/* r2b (adversary r2 A3): the playback proxy cores' effective state for a proxy level, as a mask (bit 0 = the half-res
+ * x1 preview core, bit 1 = the quarter-res x2 preview core, bit 2 = the x1 core's second halving, which video_mlv.c
+ * requests only at the Quarter level). Mirrors mlv_halfres_x1_preview_enabled / mlv_quarterres_x2_preview_enabled and
+ * the proxyHalvings choice in video_mlv.c: a set, non-empty MLVAPP_DISABLE_*_PREVIEW value pins its core (off unless
+ * it is "0" or "false"); unset, the core is on unless the level is Full (0). A Preview Resolution pick that leaves
+ * the mask unchanged leaves the proxy workload unchanged and keeps the CPU auto-scale floor. */
+inline int playbackProxyCoresEffectiveMask( int proxyLevel, const char * disableHalfresX1Env,
+                                            const char * disableQuarterresX2Env )
+{
+    const auto coreOn = [proxyLevel]( const char * v ) -> bool
+    {
+        if ( v && *v )
+            return std::strcmp( v, "0" ) == 0 || std::strcmp( v, "false" ) == 0;
+        return proxyLevel != 0;
+    };
+    const bool halfresX1 = coreOn( disableHalfresX1Env );
+    return ( halfresX1 ? 1 : 0 ) | ( coreOn( disableQuarterresX2Env ) ? 2 : 0 )
+         | ( ( halfresX1 && proxyLevel == 2 ) ? 4 : 0 );
 }
 
 /* r2 (r1c A5 sibling): a GUI preview-mode change keeps the floor when the EFFECTIVE aggressive mode
