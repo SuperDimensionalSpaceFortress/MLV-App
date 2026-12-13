@@ -773,6 +773,7 @@ private slots:
     void gpuViewportRearmsRetainedPixelsAfterContextLoss();
     void gpuWindowTeardownWithNoOwnerPreservesForeignBuffers();
     void gpuTeardownReleasesSharedBuffers();
+    void gpuTeardownDisarmsLostGpuSerial();
     void gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown_data();
     void gpuViewportTeardownWithNoOwnerPreservesForeignBuffers();
     void gpuPreviewProcessingCpuReferenceCorrectsPostWbUndoGreenCast();
@@ -5757,6 +5758,17 @@ void GuiSmokeTest::gpuViewportRearmsRetainedPixelsAfterContextLoss()
     }
 }
 
+void GuiSmokeTest::gpuTeardownDisarmsLostGpuSerial()
+{
+    GpuDisplayViewport viewport;
+    viewport.m_pendingTextureFromGpuRecon = true;
+    viewport.m_presentationOptions.presentationSerial = 4242;
+    viewport.m_composedPaint.notePaint(4242);
+    viewport.cleanupGLResources();
+    QCOMPARE(viewport.m_presentationOptions.presentationSerial, quint64(0));
+    QVERIFY(!viewport.m_pendingTextureFromGpuRecon);
+}
+
 void GuiSmokeTest::gpuTeardownReleasesSharedBuffers()
 {
     MLV_SKIP_OR_FAIL_IF_OFFSCREEN("Shared PBO teardown needs desktop GL");
@@ -5783,7 +5795,15 @@ void GuiSmokeTest::gpuTeardownReleasesSharedBuffers()
     owner.doneCurrent();
     QVERIFY(survivor.makeCurrent(&surface));
     QVERIFY(survivor.functions()->glIsBuffer(buffer));
+    QOpenGLContext foreign;
+    foreign.setFormat(owner.format());
+    QVERIFY(foreign.create());
+    QVERIFY(foreign.makeCurrent(&surface));
+    QVERIFY(foreign.shareGroup() != owner.shareGroup());
     gpuPreviewProcessingDestroyLutTextureSet(set);
+    QCOMPARE(QOpenGLContext::currentContext(), &foreign);
+    QCOMPARE(foreign.surface(), static_cast<QSurface *>(&surface));
+    QVERIFY(survivor.makeCurrent(&surface));
     QVERIFY(!survivor.functions()->glIsBuffer(buffer));
     survivor.doneCurrent();
 }

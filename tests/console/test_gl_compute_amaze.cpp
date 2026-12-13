@@ -1093,6 +1093,29 @@ TEST(GlComputeAmazeR2b, A34BaseLevelPredicateAcceptsOnlyLevelZero)
     ASSERT_FALSE(GpuGlComputeAmaze::level0IsTheBaseLevel(INT_MAX));
 }
 
+TEST(GlComputeAmazeR4, ReinitializeBeforeHybridSubmitAndRetryLostUploads)
+{
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const auto submit = win.section("bool GpuDisplayWindow::setPresentedRgb16(", 1, 1)
+                           .section("bool GpuDisplayWindow::setPresentedAmazePostWbTexture(", 0, 0);
+    ASSERT_TRUE(submit.contains("if ( !m_glInitialized ) initializeGL();"));
+    ASSERT_FALSE(submit.contains("m_glInitialized = true"));
+    const auto upload = win.section("void GpuDisplayWindow::updateTextureIfNeeded()", 1, 1).section("if ( m_pendingImage.isNull()", 0, 0);
+    ASSERT_TRUE(upload.contains("m_replayRetryPending"));
+    ASSERT_TRUE(upload.contains("scheduleFailClosedToCpuView();"));
+    ASSERT_TRUE(upload.contains("update();"));
+}
+
+TEST(GlComputeAmazeR4, AcquisitionAndPendingPaintFailClosed)
+{
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const auto vp = readRepoText("platform/qt/GpuDisplayViewport.cpp");
+    ASSERT_FALSE(win.contains("makeCurrent(), true"));
+    ASSERT_FALSE(vp.contains("makeCurrent(), true"));
+    ASSERT_TRUE(win.section("bool GpuDisplayWindow::paintPendingNowIfActive(", 1, 1)
+                   .section("void GpuDisplayWindow::exposeEvent(", 0, 0).contains("m_composedPaint.pendingFor("));
+}
+
 TEST(GlComputeAmazeR2b, A35DestroyedNativeContextResetsTheWrapperOnce)
 {
     // A never-created QOpenGLContext stands in for the native context; its aboutToBeDestroyed
