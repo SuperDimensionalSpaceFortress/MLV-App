@@ -244,6 +244,18 @@ class AutoDefaultVenueProofShapeTests(unittest.TestCase):
         for name, text in (("Invoke-VenueLeg.ps1", leg_text), ("Invoke-VenueChain.ps1", chain_text), ("Invoke-VenueLeaseBatch.ps1", batch_text)):
             self.assertIn("[ValidateSet('cuda', 'cpu', 'auto')][string]$Backend", text, name)
 
+    def test_adversary_ddbc1624_a10_the_receipt_branch_reads_each_file_once_and_never_throws_on_a_read(self) -> None:
+        """A10: a hashed file that cannot be read is a typed INCOMPLETE, and um-run.json is parsed from the very bytes it was hashed from (no second read)."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        start = text.index("function Test-DvAutoSessionReceiptValid {")
+        body = text[start:text.index("\nfunction ", start + 10)]
+        reads = [ln for ln in body.splitlines() if "ReadAllBytes(" in ln or "OpenRead(" in ln]
+        self.assertGreaterEqual(len(reads), 2, reads)
+        for ln in reads:
+            self.assertIn("try {", ln, f"an unguarded read in the auto-session receipt branch: {ln.strip()}")
+        self.assertNotIn("Get-DvSha256OfFile", body, "um-run.json must be hashed from the bytes that are parsed, not re-read")
+        self.assertIn("EVIDENCE_UNREADABLE", body)
+
     def test_adversary_ddbc1624_a4_the_planner_refuses_an_auto_session_spec_off_its_shape(self) -> None:
         good = leg("m16-1243-backend-auto-session-fullscreen-s1")
         name = good["legId"]

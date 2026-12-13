@@ -7421,10 +7421,14 @@ function Test-DvAutoSessionReceiptValid {
     else {
         $umClaim = [string](Get-DvProp $evidence 'umRunJsonSha256')
         $umFile = Join-Path $dir 'um-run.json'
+        # r2 (adversary-ddbc1624 A10): um-run.json is read ONCE; the bytes hashed are the bytes parsed, and a read that fails (locked, removed) is a typed INCOMPLETE, never a throw
+        $umBytes = $null
+        if ($umClaim -cmatch '^[0-9a-f]{64}$' -and (Test-Path -LiteralPath $umFile -PathType Leaf)) { try { $umBytes = [IO.File]::ReadAllBytes($umFile) } catch { $umBytes = $null; $Incomplete.Add('EVIDENCE_UNREADABLE: um-run.json could not be read') } }
         if ($umClaim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $umFile -PathType Leaf)) { $Incomplete.Add('EVIDENCE_ABSENT: um-run.json (evidence.umRunJsonSha256) is not in the evidence') }
-        elseif ((Get-DvSha256OfFile $umFile) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
+        elseif ($null -eq $umBytes) { }
+        elseif ((Get-DvSha256OfBytes $umBytes) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
         else {
-            try { $umRun = (ConvertTo-DvText ([IO.File]::ReadAllBytes($umFile))) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON'); $umRun = $null }
+            try { $umRun = (ConvertTo-DvText $umBytes) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON'); $umRun = $null }
             if ($null -ne $umRun -and ($umRun -isnot [System.Management.Automation.PSCustomObject] -or [string](Get-DvProp $umRun 'schema') -cne $script:UmRunSchema)) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not a dual-venue um-run record'); $umRun = $null }
         }
         $files = Get-DvProp $block 'files'
@@ -7436,7 +7440,9 @@ function Test-DvAutoSessionReceiptValid {
                 $claim = [string](Get-DvProp $files $name)
                 $file = Join-Path (Join-Path $dir 'auto-session') ($name -replace '/', '\')
                 if ($claim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { $Incomplete.Add("EVIDENCE_ABSENT: auto-session/$name is not in the evidence"); continue }
-                $b = [IO.File]::ReadAllBytes($file)
+                # r2 (adversary-ddbc1624 A10): a file that exists but cannot be read (locked, removed after the Test-Path) is a typed INCOMPLETE, never a throw
+                $b = $null
+                try { $b = [IO.File]::ReadAllBytes($file) } catch { $Incomplete.Add("EVIDENCE_UNREADABLE: auto-session/$name could not be read"); continue }
                 if ((Get-DvSha256OfBytes $b) -cne $claim) { $Invalid.Add("EVIDENCE_HASH_MISMATCH: auto-session/$name does not hash to the sha256 the receipt claims"); continue }
                 if ($isThumb) { if ($null -eq (Get-DvPngImageProblem -Bytes $b)) { $thumbOk++ } else { $Invalid.Add("EVIDENCE_UNPARSABLE: auto-session/$name is not a decodable PNG") } }
                 else { $texts[$name] = ConvertTo-DvText $b }
