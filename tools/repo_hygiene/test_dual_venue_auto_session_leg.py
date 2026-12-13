@@ -1,7 +1,7 @@
 """PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the auto-session leg (legType "auto-session") and this card's legset.
 
-Every other dual-venue leg runs the app with --gui-smoke-playback, so main.cpp's normal_gui is false and playback_backend::applyAtStartup never runs:
-no such leg can show the Playback Backend setting's Auto default resolving. The auto-session leg runs the app's own auto-session smoke instead, on a
+A speed or look leg runs the app with --gui-smoke-playback and an export leg runs its headless batch, so on neither is main.cpp's normal_gui true and
+playback_backend::applyAtStartup never runs: no such leg can show the Playback Backend setting's Auto default resolving. The auto-session leg runs the app's own auto-session smoke instead, on a
 run-scoped settings store (fresh for the "auto" token, seeded Playback/Backend=cpu for the "cpu" control), and reads the app's run log FAIL CLOSED.
 
 What is pinned here:
@@ -56,7 +56,8 @@ PIPELINE = {"auto": "CUDA (Auto): GPU processing . Full", "cpu": "CPU: CPU proce
 
 
 def clip_report(token: str, **over: str) -> str:
-    f = {"row": "0", "clip": CLIP, "look": '"Cinematic"', "fallback": "0", "fullscreen": "1", "landed_session_clips": "1/1", "graded_thumbnails": "1/1",
+    # look= is the status label the app shows (LookLabelPolicy.h text(): "Look: " + flavorDisplayName(flavor)), so a cinematic session reads "Look: Cinematic"
+    f = {"row": "0", "clip": CLIP, "look": '"Look: Cinematic"', "fallback": "0", "fullscreen": "1", "landed_session_clips": "1/1", "graded_thumbnails": "1/1",
          "pipeline": f'"{PIPELINE[token]}"', "source_frames": "600", "fps": "23.976", "dropped": "0"}
     f.update(over)
     return "auto_session_smoke.clip_report " + " ".join(f"{k}={v}" for k, v in f.items() if v is not None)
@@ -357,6 +358,19 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             "A9 summary grades absent": case("auto", run_log("auto", summ=summary(landed_session_clips=None, graded_thumbnails=None))),
             # A11: only an explicit PASS verdict reaches the criteria
             "A11 unknown verdict": dict(case("auto", run_log("auto")), forceVerdict="UNKNOWN"),
+            # ---- r3: the rest of adversary-ddbc1624 A6 (the look label is the leg's flavor; source_frames meets the 20-frame floor)
+            "A6r look label classic": case("auto", run_log("auto", report=clip_report("auto", look='"Look: Classic"'))),
+            "A6r look label without the Look prefix": case("auto", run_log("auto", report=clip_report("auto", look='"Cinematic"'))),
+            "A6r look label off": case("auto", run_log("auto", report=clip_report("auto", look='"Look: Off"'))),
+            "A6r look label baseline while not fallen back": case("auto", run_log("auto", report=clip_report("auto", look='"Look: Baseline"'))),
+            "A6r fallback control": case("auto", run_log("auto", report=clip_report("auto", fallback="1", look='"Look: Baseline (fallback)"'))),
+            "A6r source frames 1": case("auto", run_log("auto", report=clip_report("auto", source_frames="1"))),
+            "A6r source frames 19": case("auto", run_log("auto", report=clip_report("auto", source_frames="19"))),
+            "A6r source frames 20": case("auto", run_log("auto", report=clip_report("auto", source_frames="20"))),
+            "A6r cpu look label classic": case("cpu", run_log("cpu", report=clip_report("cpu", look='"Look: Classic"'))),
+            # the adversary's input verbatim: begin play_sec=1 flavor=classic, look "Look: Classic", source_frames=1, exit 0, one thumbnail
+            "A6r adversary input": case("auto", run_log("auto", start=begin(dir="C:\\clipview", play_sec="1", flavor="classic"),
+                                                        report=clip_report("auto", look='"Look: Classic"', source_frames="1"))),
         }
         for c in rows.values():
             c["criteria"] = cls.criteria[c["backend"]]
@@ -433,6 +447,44 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             self.assertEqual(r["metrics"]["clipReportSourceFrames"], 600, r)
         with self.subTest(case="A11 unknown verdict"):
             self.assertEqual(self.got["A11 unknown verdict"]["outcome"], "INVALID", self.got["A11 unknown verdict"])
+
+    def test_r3_the_look_label_is_the_legs_flavor_and_source_frames_meet_the_floor(self) -> None:
+        # adversary-ddbc1624 A6 (rest): a non-empty look label is not enough; it must be the label the app shows for the leg's flavor
+        for label in ("A6r look label classic", "A6r look label without the Look prefix", "A6r look label off", "A6r look label baseline while not fallen back",
+                      "A6r cpu look label classic"):
+            with self.subTest(case=label):
+                self.verdict(label, "INVALID", "LOOK_LABEL_NOT_FLAVOR")
+        with self.subTest(case="A6r fallback control"):
+            # a session that fell back shows the baseline label: that is the product FAIL (fallback), not an unreadable label
+            self.verdict("A6r fallback control", "FAIL", "fallback=1")
+        for label in ("A6r source frames 1", "A6r source frames 19"):
+            with self.subTest(case=label):
+                self.verdict(label, "FAIL", "under the 20-frame floor")
+        with self.subTest(case="A6r source frames 20"):
+            r = self.got["A6r source frames 20"]
+            self.assertEqual((r["verdict"], r["outcome"]), ("PASS", "PASS"), r)
+        with self.subTest(case="A6r adversary input"):
+            r = self.got["A6r adversary input"]
+            self.assertEqual(r["verdict"], "INVALID", r)
+            self.assertNotEqual(r["outcome"], "PASS", r)
+            for reason in ("SESSION_UNBOUND", "LOOK_LABEL_NOT_FLAVOR"):
+                self.assertTrue(any(reason in x for x in r["invalid"]), f"no {reason} in {r}")
+
+    def test_r3_the_committed_source_frames_criterion_is_the_reader_floor(self) -> None:
+        # adversary-ddbc1624 A6 siblings (both specs' acceptance and supplementary rows): the committed criterion repeats the reader's floor, never "> 0"
+        for name, token in SESSION_LEGS.items():
+            for role in ("acceptance", "supplementary"):
+                with self.subTest(leg=name, role=role):
+                    rows = [c for c in leg(name)["criteria"][role][token] if c["metric"] == "clipReportSourceFrames"]
+                    self.assertEqual(rows, [{"metric": "clipReportSourceFrames", "op": "ge", "value": 20}])
+
+    def test_r3_the_auto_session_block_compares_spec_and_receipt_tokens_ordinally(self) -> None:
+        # r3 (PREV fast-suites FAIL ResidueR2SiblingReaderTests, DualVenueRunner.psm1 `$Outcome -cin @('PASS', 'FAIL')`) and its siblings in this card's block (the
+        # autoSession field names and the autoSession.files names a receipt carries): no -cin / -cnotin, every membership test goes through Test-DvOrdinalIn
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        start = text.index("# PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the AUTO-SESSION leg")
+        end = text.index("\nfunction ", text.index("function Test-DvAutoSessionReceiptValid") + 1)
+        self.assertEqual(re.findall(r"-c(?:not)?in\b[^\n]{0,60}", text[start:end]), [])
 
     def test_the_owner_shape_and_the_pipeline_backend_fail_closed(self) -> None:
         for label in ("fallback", "not full screen", "zero source frames", "auto pipeline on cpu", "cpu pipeline on cuda", "clips tested 2", "summary fallbacks",

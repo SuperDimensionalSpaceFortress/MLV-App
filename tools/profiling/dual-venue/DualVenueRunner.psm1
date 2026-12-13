@@ -7067,9 +7067,9 @@ function Test-DvExportReceiptValid {
 }
 
 # =====================================================================================================================================================================
-# PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the AUTO-SESSION leg (legType "auto-session"). Every other leg runs the app with an automation flag
-# (--gui-smoke-playback), so main.cpp's normal_gui is false and playback_backend::applyAtStartup never runs: no such leg can show the Playback Backend
-# setting resolving. An auto-session leg runs the app's own auto-session smoke instead (MainWindow::maybeStartAutoSessionSmokeFromEnv): no argument, no
+# PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the AUTO-SESSION leg (legType "auto-session"). A speed or look leg runs the app with an automation flag
+# (--gui-smoke-playback) and an export leg runs the app's headless batch (leg-spec.schema.json export), so on neither is main.cpp's normal_gui true and
+# playback_backend::applyAtStartup never runs: no such leg can show the Playback Backend setting resolving. An auto-session leg runs the app's own auto-session smoke instead (MainWindow::maybeStartAutoSessionSmokeFromEnv): no argument, no
 # automation flag, MLVAPP_AUTO_SESSION_SMOKE_DIR set, on a run-scoped settings store (main.cpp automation_settings::isolate) that is FRESH for the "auto"
 # token and SEEDED with Playback/Backend=cpu for the "cpu" token (the CPU control). Its backend tokens are the persisted setting values, never a route.
 # The evidence is the app's own run log: the start-time `playback_backend setting=...` record (PlaybackBackend.cpp applyAtStartup), ONE
@@ -7078,6 +7078,12 @@ function Test-DvExportReceiptValid {
 $script:AutoSessionBackends = @('auto', 'cpu')     # PlaybackBackendPolicy.h kRows tokens this leg seeds (Playback/Backend)
 $script:PlaybackLegBackends = @('cuda', 'cpu')     # every other leg type's backends (leg-spec.schema.json)
 $script:AutoSessionFlavors = @('classic', 'cinematic', 'film', 'vision50d', 'alexa')
+# r3 (adversary-ddbc1624 A6): the look label the app shows for each flavor (LookLabelPolicy.h text(): "Look: " + flavorDisplayName(flavor)); a clip_report whose
+# look= is anything else did not grade with the leg's flavor
+$script:AutoSessionFlavorLabels = @{ classic = 'Look: Classic'; cinematic = 'Look: Cinematic'; film = 'Look: Film grade'; vision50d = 'Look: Kodak Vision3 50D'; alexa = 'Look: ARRI Alexa' }
+# r3 (adversary-ddbc1624 A6): the clip_report source_frames floor, the shared 20-frame floor of the receipt oracle (Get-AttrCudaSourceFramesVerdict). The run log
+# carries no native fps, so ceil(20 s x native fps) cannot be derived here; a session that advanced fewer than 20 source frames is no playback evidence
+$script:AutoSessionMinSourceFrames = 20
 $script:AutoSessionFields = @('lookFlavor')
 $script:AutoSessionExcludedKeys = @('look', 'export', 'displayMode', 'generatorArgs', 'visualCapture', 'visualCaptureOptOutReason', 'acceptedEffectiveScale', 'presentTearingExpectedReason')
 # The files an auto-session job publishes (besides thumbs\thumb_<nn>_<name>.png): its summary, the app's run log, and the settings store before and after the run
@@ -7119,7 +7125,7 @@ function Get-DvAutoSessionShapeRefusal {
         if ($null -ne $Spec.PSObject.Properties[$key]) { return "an auto-session leg takes no $key (the app's auto-session smoke takes no argument and the job sets only its own variables)" }
     }
     foreach ($p in $autoProp.Value.PSObject.Properties) {
-        if ($p.Name -cnotin $script:AutoSessionFields) { return "autoSession.$($p.Name) is not an auto-session field ($($script:AutoSessionFields -join ', '))" }
+        if (-not (Test-DvOrdinalIn $p.Name $script:AutoSessionFields)) { return "autoSession.$($p.Name) is not an auto-session field ($($script:AutoSessionFields -join ', '))" }
     }
     $flavor = Get-DvProp $autoProp.Value 'lookFlavor'
     if (-not ($flavor -is [string] -and (Test-DvOrdinalIn $flavor $script:AutoSessionFlavors))) { return "autoSession.lookFlavor must be one of $($script:AutoSessionFlavors -join ', ') (it is $(ConvertTo-Json -InputObject $flavor -Compress -Depth 3))" }
@@ -7313,6 +7319,15 @@ function Get-DvAutoSessionEvidence {
         # D4b: Look Assist must be PROVEN on from the run log: the grade landed on the one session clip, the look label is not empty, and its thumbnail is graded
         $m.lookAssistOn = ($null -ne $landed -and $landed[0] -eq 1 -and $landed[1] -eq 1 -and $null -ne $graded -and $graded[0] -eq 1 -and $graded[1] -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$m.lookText))
         if (-not $m.lookAssistOn) { $invalid.Add("LOOK_ASSIST_NOT_PROVEN_ON: landed_session_clips=$(if ($f.Contains('landed_session_clips')) { $f['landed_session_clips'] } else { 'absent' }) graded_thumbnails=$(if ($f.Contains('graded_thumbnails')) { $f['graded_thumbnails'] } else { 'absent' }) look=""$($m.lookText)"": Look Assist ON is not proven (1/1, 1/1 and a non-empty look are required)") }
+        elseif ($m.clipReportFallback -eq 0) {
+            # r3 (adversary-ddbc1624 A6): the label must be the one the app shows for the leg's flavor. A session that fell back (fallback=1) shows the baseline
+            # label; that is the product FAIL below, so the label is only checked when the clip_report says it did not fall back.
+            $wantLabel = $(if (-not [string]::IsNullOrEmpty($LookFlavor) -and (Test-DvOrdinalIn $LookFlavor $script:AutoSessionFlavors)) { $script:AutoSessionFlavorLabels[$LookFlavor] } else { $null })
+            if ($null -eq $wantLabel -or -not [string]::Equals([string]$m.lookText, $wantLabel, [StringComparison]::Ordinal)) {
+                $wantText = $(if ($null -ne $wantLabel) { ' ("' + $wantLabel + '")' } else { ' (no known label)' })
+                $invalid.Add("LOOK_LABEL_NOT_FLAVOR: the clip_report look=""$($m.lookText)"" is not the label the app shows for the leg's flavor '$LookFlavor'$wantText")
+            }
+        }
     }
     # ---- the summary
     $summaries = @(Get-DvAutoSessionMessages -LogText $LogText -Marker 'auto_session_smoke.summary')
@@ -7346,7 +7361,7 @@ function Get-DvAutoSessionEvidence {
     if ($invalid.Count -eq 0) {
         if ($m.clipReportFallback -ne 0) { $fail.Add("clip_report fallback=$($m.clipReportFallback) (Look Assist fell back to the baseline)") }
         if ($m.clipReportFullscreen -ne 1) { $fail.Add("clip_report fullscreen=$($m.clipReportFullscreen) (the owner shape plays full screen)") }
-        if (-not ($m.clipReportSourceFrames -gt 0)) { $fail.Add("clip_report source_frames=$($m.clipReportSourceFrames) (no source frame advanced)") }
+        if (-not ($m.clipReportSourceFrames -ge $script:AutoSessionMinSourceFrames)) { $fail.Add("clip_report source_frames=$($m.clipReportSourceFrames) is under the $($script:AutoSessionMinSourceFrames)-frame floor (the session advanced too few source frames to be playback evidence)") }
         if ($null -ne $contract -and [string]$m.pipelineBackend -cne $contract.pipelineBackend) { $fail.Add("the pipeline field names another backend than '$($contract.pipelineBackend)' (expected a ""$($contract.pipelinePrefix)"" prefix): ""$($m.pipeline)""") }
         if ($m.summaryClipsTested -ne 1) { $fail.Add("summary clips_tested=$($m.summaryClipsTested), not 1") }
         if ($m.summaryFallbacks -ne 0) { $fail.Add("summary fallbacks=$($m.summaryFallbacks), not 0") }
@@ -7436,7 +7451,7 @@ function Test-DvAutoSessionReceiptValid {
         else {
             foreach ($name in @(Get-DvKeys $files)) {
                 $isThumb = $name -cmatch '^thumbs/thumb_[0-9]{2}_[A-Za-z0-9._-]{1,120}\.png(?![\s\S])'
-                if (-not ($isThumb -or $name -cin $script:AutoSessionEvidenceFiles)) { $Invalid.Add("EVIDENCE_UNPARSABLE: autoSession.files names '$name', which an auto-session job does not publish"); continue }
+                if (-not ($isThumb -or (Test-DvOrdinalIn $name $script:AutoSessionEvidenceFiles))) { $Invalid.Add("EVIDENCE_UNPARSABLE: autoSession.files names '$name', which an auto-session job does not publish"); continue }
                 $claim = [string](Get-DvProp $files $name)
                 $file = Join-Path (Join-Path $dir 'auto-session') ($name -replace '/', '\')
                 if ($claim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { $Incomplete.Add("EVIDENCE_ABSENT: auto-session/$name is not in the evidence"); continue }
@@ -7455,7 +7470,7 @@ function Test-DvAutoSessionReceiptValid {
         if ($null -ne $summary -and $summary -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: auto-session/summary.json is not one JSON object'); $summary = $null }
     }
     elseif ($null -ne $files) { $Incomplete.Add('EVIDENCE_ABSENT: auto-session/summary.json is not listed in autoSession.files') }
-    if (-not $texts.ContainsKey('run.log') -and $null -ne $files -and $Outcome -cin @('PASS', 'FAIL')) { $Incomplete.Add('EVIDENCE_ABSENT: auto-session/run.log is not listed in autoSession.files') }
+    if (-not $texts.ContainsKey('run.log') -and $null -ne $files -and (Test-DvOrdinalIn $Outcome @('PASS', 'FAIL'))) { $Incomplete.Add('EVIDENCE_ABSENT: auto-session/run.log is not listed in autoSession.files') }
     if ($null -ne $summary) {
         $venueName = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'name')
         foreach ($pair in @(@('schema', $script:AutoSessionJobSchema), @('legType', 'auto-session'), @('clipId', [string](Get-DvProp $subject 'clipId')), @('backend', $backend),

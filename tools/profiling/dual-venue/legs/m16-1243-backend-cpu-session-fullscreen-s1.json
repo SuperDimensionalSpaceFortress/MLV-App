@@ -21,7 +21,7 @@
         { "metric": "clipBound", "op": "eq", "value": true },
         { "metric": "clipReportFullscreen", "op": "eq", "value": 1 },
         { "metric": "clipReportFallback", "op": "eq", "value": 0 },
-        { "metric": "clipReportSourceFrames", "op": "gt", "value": 0 }
+        { "metric": "clipReportSourceFrames", "op": "ge", "value": 20 }
       ]
     },
     "supplementary": {
@@ -35,7 +35,7 @@
         { "metric": "clipBound", "op": "eq", "value": true },
         { "metric": "clipReportFullscreen", "op": "eq", "value": 1 },
         { "metric": "clipReportFallback", "op": "eq", "value": 0 },
-        { "metric": "clipReportSourceFrames", "op": "gt", "value": 0 }
+        { "metric": "clipReportSourceFrames", "op": "ge", "value": 20 }
       ]
     }
   }
