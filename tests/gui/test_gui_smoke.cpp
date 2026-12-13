@@ -5851,6 +5851,7 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     frameA.fill(qRgb(10, 200, 30));   // green
     const quint64 serialA = 4242;
     const QSize displaySize(128, 96);
+    QVERIFY(GpuDisplayWindow::setLookLabelIfActive(QStringLiteral("Look"), false));
     QFETCH(bool, rgb16);
     if (rgb16) {
         GpuDisplayViewport::PresentationOptions options;
@@ -5930,6 +5931,7 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     QVERIFY(GpuDisplayWindow::paintPendingNowIfActive(&forced));
     QCOMPARE(forced, serialA);
     QCOMPARE(win->context()->surface(), static_cast<QSurface *>(&foreignSurface));
+    QCOMPARE(GpuDisplayWindow::lookLabelDrawnTextIfActive(), QStringLiteral("Look"));
     win->doneCurrent();
     win->makeCurrent();
     GLint rowLength = 0;
@@ -5969,7 +5971,8 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
         // destroyed and never re-uploaded, paintGL()'s "!m_texture" early-return clears to
         // black (glClearColor(0,0,0,1) above) instead of drawing frame A, so a stale/
         // missing upload shows as a near-black center pixel and this assertion catches it.
-        const QColor center(grabbedAfter.pixel(grabbedAfter.width() / 2, grabbedAfter.height() / 2));
+        // Sample below the label so its dark backing does not alter the frame check.
+        const QColor center(grabbedAfter.pixel(grabbedAfter.width() / 2, grabbedAfter.height() * 2 / 3));
         QCOMPARE(grabbedBefore, grabbedAfter);
         QVERIFY2(rgb16 || (center.green() > 150 && center.red() < 80 && center.blue() < 80),
                  qPrintable(QStringLiteral("Expected frame A (green, rgb(10,200,30)) to reappear after "

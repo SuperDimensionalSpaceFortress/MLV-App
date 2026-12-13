@@ -1474,6 +1474,7 @@ void GpuDisplayWindow::setPresentedImageInternal(const QImage &image,
     m_textureDirty = true;
     m_pendingPresentationSerial = presentationSerial;
     m_pendingPresentationSerialValid = presentationSerial != 0;
+    m_replayRetryPending = false;
     if ( !m_loggedSetImage )
     {
         qInfo().nospace() << "gpu_window setPresentedImage: first frame received ("
@@ -2863,9 +2864,10 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
         if ( reason ) *reason = QStringLiteral("GPU window framebuffer readback requires an initialized OpenGL context");
         return false;
     }
-    const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
+    const GpuCurrentContextRestorer restore;
+    const bool needsCurrent = QOpenGLContext::currentContext() != glContext || glContext->surface() != win;
     if ( needsCurrent ) win->makeCurrent();
-    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext || glContext->surface() != win )
     {
         if ( reason ) *reason = QStringLiteral("GPU window readback failed to acquire its OpenGL context");
         return false;
@@ -2971,9 +2973,10 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
         if ( pending && glContext && QThread::currentThread() == win->thread()
           && win->isExposed() && win->isValid() )
         {
-            const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
+            const GpuCurrentContextRestorer restore;
+            const bool needsCurrent = QOpenGLContext::currentContext() != glContext || glContext->surface() != win;
             if ( needsCurrent ) win->makeCurrent();
-            if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+            if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext || glContext->surface() != win )
             {
                 if ( presentedSerial ) *presentedSerial = 0;
                 return false;
@@ -3410,11 +3413,24 @@ void GpuDisplayWindow::updateTextureIfNeeded()
     if ( !m_program ) return;
 
     GpuPixelUnpackScope unpack;
+    const auto retryUpload = [&]() {
+        unpack.restore();
+        destroyTexture();
+        if (!m_replayRetryPending)
+        {
+            m_replayRetryPending = true;
+            m_textureDirty = true;
+            update();
+        }
+        else
+        {
+            m_pendingPresentationSerialValid = false;
+            scheduleFailClosedToCpuView();
+        }
+    };
     if (!unpack.ready())
     {
-        destroyTexture();
-        m_pendingPresentationSerialValid = false;
-        scheduleFailClosedToCpuView();
+        retryUpload();
         return;
     }
     const QSize pendingDisplaySize(m_pendingDisplayWidth,
@@ -3493,11 +3509,10 @@ void GpuDisplayWindow::updateTextureIfNeeded()
     }
     if (!unpack.succeeded() || !m_texture->isStorageAllocated())
     {
-        destroyTexture();
-        m_pendingPresentationSerialValid = false;
-        scheduleFailClosedToCpuView();
+        retryUpload();
         return;
     }
+    m_replayRetryPending = false;
     m_pendingTextureFromGpuRecon = false;
     m_gpuReconSourceTextureCurrent = false;
     m_textureFromGpuRecon = false;
@@ -3550,12 +3565,17 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
          && m_lookLabelTexture->width() == m_lookLabelImage.width()
          && m_lookLabelTexture->height() == m_lookLabelImage.height() )
     {
+        GpuPixelUnpackScope unpack;
+        if (!unpack.ready()) return;
         m_lookLabelTexture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8,
                                     m_lookLabelImage.constBits());
+        if (!unpack.succeeded()) return;
         m_lookLabelTextureDirty = false;
     }
     if ( m_lookLabelTextureDirty || !m_lookLabelTexture )
     {
+        GpuPixelUnpackScope unpack;
+        if (!unpack.ready()) return;
         delete m_lookLabelTexture;
         m_lookLabelTexture = new QOpenGLTexture(QOpenGLTexture::Target2D);
         m_lookLabelTexture->setFormat(QOpenGLTexture::RGBA8_UNorm);
@@ -3567,6 +3587,12 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
         m_lookLabelTexture->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
         m_lookLabelTexture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8,
                                     m_lookLabelImage.constBits());
+        if (!unpack.succeeded() || !m_lookLabelTexture->isStorageAllocated())
+        {
+            delete m_lookLabelTexture;
+            m_lookLabelTexture = nullptr;
+            return;
+        }
         m_lookLabelTextureDirty = false;
     }
 
@@ -3835,6 +3861,8 @@ void GpuDisplayWindow::drawControlBar(int fbw, int fbh)
     }
     if ( need == fullscreen_bar::Raster::Full )
     {
+        GpuPixelUnpackScope unpack;
+        if (!unpack.ready()) return;
         m_controlBarImage = renderFullscreenControlBar(layout, feed);
         m_controlBar.noteRaster(need, layout.bar.size());
         if ( m_controlBarImage.isNull() ) return;
@@ -3852,10 +3880,17 @@ void GpuDisplayWindow::drawControlBar(int fbw, int fbh)
             m_controlBarTexture->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
         }
         m_controlBarTexture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8, m_controlBarImage.constBits());
+        if (!unpack.succeeded() || !m_controlBarTexture->isStorageAllocated())
+        {
+            m_controlBar.dropRaster();
+            return;
+        }
         m_controlBar.noteUpload();
     }
     else if ( need == fullscreen_bar::Raster::Timecode )
     {
+        GpuPixelUnpackScope unpack;
+        if (!unpack.ready()) return;
         const QImage cell = renderFullscreenControlBarTimecode(layout, feed.timecode);
         m_controlBar.noteRaster(need, layout.bar.size());
         if ( !cell.isNull() )
@@ -3872,6 +3907,11 @@ void GpuDisplayWindow::drawControlBar(int fbw, int fbh)
             glTexSubImage2D(GL_TEXTURE_2D, 0, at.x(), at.y(), cell.width(), cell.height(),
                             GL_RGBA, GL_UNSIGNED_BYTE, cell.constBits());
             m_controlBarTexture->release();
+            if (!unpack.succeeded())
+            {
+                m_controlBar.dropRaster();
+                return;
+            }
             m_controlBar.noteUpload();
         }
     }

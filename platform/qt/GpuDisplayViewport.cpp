@@ -1259,6 +1259,7 @@ GpuPresentSetupTiming GpuDisplayViewport::lastPresentSetupTimingFor(const QGraph
 void GpuDisplayViewport::cleanupGLResources()
 {
     const GpuCurrentContextRestorer restore;
+    m_uploadRetryPending = false;
     m_texturePresentationActive = false;
     m_paintedSerialValid = false;
     m_paintedSerial = 0;
@@ -1335,6 +1336,7 @@ void GpuDisplayViewport::setPresentedImage(const QImage &image, const Presentati
     m_pendingTextureHeight = m_pendingImage.height();
     m_pendingTextureIs16Bit = false;
     m_textureDirty = true;
+    m_uploadRetryPending = false;
     setPresentationOptions(options);
     // CUDA-PLAYBACK-LOOK-PARITY-2 (fable r2): no fresh S/H blur on this route.
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
@@ -1371,6 +1373,7 @@ void GpuDisplayViewport::setPresentedRgb16(const uint16_t *imageData,
     m_pendingTextureHeight = height;
     m_pendingTextureIs16Bit = true;
     m_textureDirty = true;
+    m_uploadRetryPending = false;
     setPresentationOptions(options);
     // CUDA-PLAYBACK-LOOK-PARITY-2 (fable r2): no fresh S/H blur on this route.
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
@@ -2197,13 +2200,33 @@ void GpuDisplayViewport::updateTextureIfNeeded()
     }
 
     GpuPixelUnpackScope unpack(m_pendingTextureIsBayer16 ? 2 : 4);
+    const auto retryUpload = [&]() {
+        unpack.restore();
+        destroyTexture();
+        if (!m_uploadRetryPending && !m_pendingTextureFromGpuRecon && !m_pendingTextureFromGpuAmaze)
+        {
+            m_uploadRetryPending = true;
+            m_textureDirty = true;
+            m_processingTexturesDirty = true;
+            update();
+        }
+        else
+        {
+            clearPresentedImage();
+        }
+    };
     if (!unpack.ready())
     {
-        unpack.restore();
-        clearPresentedImage();
+        retryUpload();
         return;
     }
     updateProcessingTexturesIfNeeded();
+    if (m_presentationOptions.previewProcessing.enabled
+        && !gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_presentationOptions.previewProcessing))
+    {
+        retryUpload();
+        return;
+    }
     const bool directRgb8 =
         !m_pendingTextureIsBayer16
         && !m_pendingTextureIs16Bit
@@ -2269,10 +2292,10 @@ void GpuDisplayViewport::updateTextureIfNeeded()
     }
     if (!unpack.succeeded() || !m_texture->isStorageAllocated())
     {
-        unpack.restore();
-        clearPresentedImage();
+        retryUpload();
         return;
     }
+    m_uploadRetryPending = false;
     m_textureDirty = false;
 
     if ( viewportPresentDiagEnabled() )

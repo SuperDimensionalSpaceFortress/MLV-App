@@ -53,7 +53,7 @@ public:
         pboSupported = major * 10 + minor >= pboCore
             || owner->hasExtension("GL_ARB_pixel_buffer_object")
             || owner->hasExtension("GL_EXT_pixel_buffer_object");
-        if (pboSupported) gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+        if (pboSupported) gl->glGetIntegerv(unpackBufferBinding, &pbo);
         for (int i = 0; i < count; ++i)
         {
             active[i] = i == 0 || (i == count - 1 ? !es : rowState);
@@ -61,7 +61,7 @@ public:
         }
         if (gl->glGetError() != GL_NO_ERROR) return;
         saved = true;
-        if (pboSupported) gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        if (pboSupported) gl->glBindBuffer(unpackBufferTarget, 0);
         for (int i = 0; i < count; ++i)
             if (active[i]) gl->glPixelStorei(names[i], i == 0 ? alignment : 0);
         valid = gl->glGetError() == GL_NO_ERROR;
@@ -73,7 +73,7 @@ public:
         if (!saved || QOpenGLContext::currentContext() != owner) return;
         for (int i = 0; i < count; ++i)
             if (active[i]) gl->glPixelStorei(names[i], values[i]);
-        if (pboSupported) gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(pbo));
+        if (pboSupported) gl->glBindBuffer(unpackBufferTarget, static_cast<GLuint>(pbo));
         saved = false;
     }
     ~GpuPixelUnpackScope() { restore(); }
@@ -81,8 +81,11 @@ private:
     QOpenGLContext *owner = QOpenGLContext::currentContext();
     QOpenGLFunctions *gl = owner ? owner->functions() : nullptr;
     static constexpr int count = 5;
-    const GLenum names[count] = {GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS,
-                                 GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SWAP_BYTES};
+    // GLES-only headers do not declare all the desktop pixel-store names.
+    static constexpr GLenum unpackBufferBinding = 0x88EF; // GL_PIXEL_UNPACK_BUFFER_BINDING
+    static constexpr GLenum unpackBufferTarget = 0x88EC; // GL_PIXEL_UNPACK_BUFFER
+    const GLenum names[count] = {GL_UNPACK_ALIGNMENT, 0x0CF2, 0x0CF3, 0x0CF4, 0x0CF0};
+    // In order: alignment, row length, skip rows, skip pixels, swap bytes.
     GLint values[count] = {};
     bool active[count] = {};
     GLint pbo = 0;

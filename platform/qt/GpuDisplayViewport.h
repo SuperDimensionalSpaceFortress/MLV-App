@@ -208,6 +208,7 @@ private:
     bool m_loggedContext;
     bool m_loggedTexturePath;
     bool m_textureDirty;
+    bool m_uploadRetryPending = false;
     bool m_texturePresentationActive;
     bool m_samplingModeDirty;
     bool m_processingTexturesDirty;

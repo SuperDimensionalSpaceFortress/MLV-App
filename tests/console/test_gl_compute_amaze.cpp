@@ -1118,6 +1118,12 @@ TEST(GlComputeAmazeR5, RetainedUploadsRefuseLostContextsOrFailedTransfers)
         ASSERT_TRUE(src.contains("GpuCurrentContextRestorer restore"));
     }
     ASSERT_TRUE(vp.contains("!viewport->hasPendingFrame()"));
+    ASSERT_TRUE(vp.contains("m_uploadRetryPending = true;"));
+    ASSERT_TRUE(vp.contains("!gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_presentationOptions.previewProcessing)"));
+    ASSERT_TRUE(win.contains("QOpenGLContext::currentContext() != glContext || glContext->surface() != win"));
+    const auto overlay = win.section("void GpuDisplayWindow::drawLookLabel(", 1, 1).section("void GpuDisplayWindow::paintGL(", 0, 0);
+    ASSERT_TRUE(overlay.contains("GpuPixelUnpackScope unpack"));
+    ASSERT_TRUE(overlay.contains("if (!unpack.succeeded()) return;"));
 }
 
 TEST(GlComputeAmazeR4, AcquisitionAndPendingPaintFailClosed)
