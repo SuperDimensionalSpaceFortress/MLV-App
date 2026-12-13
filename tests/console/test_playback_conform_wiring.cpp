@@ -147,8 +147,9 @@ TEST(PlaybackConformWiring, DropFrameGrantUsesPlaybackRateForBothInputs)
     const QString body = playbackHandlingBody(mainWindowSource());
     ASSERT_FALSE(body.isEmpty());
     // PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 r6 (sol r5 S1): the same playback rate and tick, through the finite-request helper
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin): the A/V drift catch-up joins the request inside the grant, 0 under conform
     ASSERT_TRUE(body.contains(QStringLiteral(
-        "m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), paceNowMs, playbackPaceGuardFps() ),")));
+        "m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),")));
 }
 
 // HFR-NATIVE-60FPS-FULLRES-1 r24 (key3 B1 M-HFR-CONFORM-SKIP): the drop-frame tick applies the grant through
@@ -161,12 +162,13 @@ TEST(PlaybackConformWiring, DropFrameTickQuantisesTheConformedCatchupToWholeFram
     // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1 iteration 2 (adversary pass 2 A2 on 7de55386): the conform shaping and its target
     // gate read the CORRECTED start (dropFrameCorrectedStart), the position the delta moves from; the tick still reads the stale
     // position, so it reports (and MainWindow records) the correction
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin): the grant's request carries the A/V catch-up, 0 under conform
     const QString call = QStringLiteral(
         "playback_frame_range::advanceDropFrameTick(\n"
         "                        m_newPosDropMode,\n"
         "                        playback_frame_range::conformDropFrameDelta(\n"
         "                            dropFrameStart,\n"
-        "                            m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), paceNowMs, playbackPaceGuardFps() ),\n"
+        "                            m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),\n"
         "                            playbackConformActive(), m_conformDropDebtFrames,\n"
         "                            playback_frame_range::conformTargetShown(\n"
         "                                m_lastPresentedPlaybackFrame, conformDisplayedPlaybackFrame(), dropFrameStart,\n"
@@ -227,8 +229,10 @@ TEST(PlaybackConformWiring, DropFrameTickQuantisesTheConformedCatchupToWholeFram
         ASSERT_TRUE(paintBody.contains(QStringLiteral("GpuDisplayViewport::paintPendingForSerial( ui->graphicsView, m_lastDisplayedPlaybackSerial )")));
         // fix iteration 2 (adversary A1 on 4201a437): the CPU pixmap route too -- the present notes the serial, the view's paint promotes it
         ASSERT_TRUE(paintBody.contains(QStringLiteral("ui->graphicsView->pixmapPaintPendingForSerial( m_lastDisplayedPlaybackSerial )")));
+        // (PLAYBACK-AV-SYNC-CONTINUOUS-1 r11, sol pass 26 A2 sibling: the A/V hand-off stamp is the swap's very next statement)
         ASSERT_EQ(1, countOccurrences(src, QStringLiteral(
             "        m_pGraphicsItem->setPixmap( pic );\n"
+            "        notePresentHandOff( true );   // r11 (pass 24 A4, pass 26 A2 sibling): the swap itself, before any other work and the slot release\n"
             "        m_graphicsItemPresentedSerial = task.requestSerial;\n"
             "        ui->graphicsView->notePixmapPresentSerial( static_cast<quint64>( task.requestSerial ) );")));
         const QString zoomView = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
@@ -521,8 +525,24 @@ TEST(PlaybackConformWiring, PlayStartLoopWrapSeekAndCutInPathsAllRouteThroughThe
     const QString source = mainWindowSource();
     // play start, loop wrap (x2: last-frame loop and drop-frame wrap), seek (slider), go-to-first,
     // (MERGE-MASTER r5, AUDIO-A1) the re-arm when a conform control un-conforms the clip during playback,
-    // and (PLAYER-STANDARD-SHORTCUT-MAP-1) go-to-last, the End-key mirror of go-to-first
-    ASSERT_EQ(7, countOccurrences(source, QStringLiteral("requestPlaybackAudioSync();")));
+    // and (PLAYER-STANDARD-SHORTCUT-MAP-1) go-to-last, the End-key mirror of go-to-first;
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin, 7 -> 9): the A/V drift check's audio resync (finishPresentedFrame)
+    // and the Drop Frame Mode toggled back on while playing
+    ASSERT_EQ(9, countOccurrences(source, QStringLiteral("requestPlaybackAudioSync();")));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (deliberate re-pin, adversary A5 on 2a06342c): the drift check moved into
+    // runAvSyncPresentCheck, which finishPresentedFrame calls before the consumer (or the deferred paint calls)
+    const QString finishToConsumer = functionBody(source,
+        QStringLiteral("void MainWindow::finishPresentedFrame("),
+        QStringLiteral("const double overlay_start = mlv_stage_timing_now();"));
+    ASSERT_EQ(1, countOccurrences(finishToConsumer, QStringLiteral("runAvSyncPresentCheck(")));
+    const QString avSyncCheck = functionBody(source,
+        QStringLiteral("void MainWindow::runAvSyncPresentCheck("),
+        QStringLiteral("void MainWindow::noteAvSyncPainted( uint64_t serial )"));
+    ASSERT_EQ(1, countOccurrences(avSyncCheck, QStringLiteral("requestPlaybackAudioSync();")));
+    const QString dropFrameToggle = functionBody(source,
+        QStringLiteral("connect( ui->actionDropFrameMode,"),
+        QStringLiteral("const QString phase3Tooltip"));
+    ASSERT_EQ(1, countOccurrences(dropFrameToggle, QStringLiteral("requestPlaybackAudioSync();")));
     const QString gotoLast = functionBody(source,
         QStringLiteral("void MainWindow::on_actionGoto_Last_Frame_triggered()"),
         QStringLiteral("void MainWindow::on_actionExport_triggered()"));
@@ -638,7 +658,13 @@ TEST(PlaybackConformWiring, AConformStopForgetsTheAppliedSyncSoARearmIsApplied)
     ASSERT_EQ(2, countOccurrences(source, QStringLiteral("m_lastPlaybackAudioSyncTime = ")));
     // the play stop (resize, end of clip and Play off all uncheck actionPlay) forgets through the same helper, and so do
     // the two clip-open engine sites (r7, PlaybackConformWiring.AnEngineResetOrReinitForgetsTheAppliedSync)
-    ASSERT_EQ(4, countOccurrences(source, QStringLiteral("forgetAppliedPlaybackAudioSync();")));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin, 4 -> 5): Drop Frame toggled off while playing stops the audio
+    // and forgets through the same helper
+    ASSERT_EQ(5, countOccurrences(source, QStringLiteral("forgetAppliedPlaybackAudioSync();")));
+    const QString dropFrameToggleForget = functionBody(source,
+        QStringLiteral("connect( ui->actionDropFrameMode,"),
+        QStringLiteral("const QString phase3Tooltip"));
+    ASSERT_EQ(1, countOccurrences(dropFrameToggleForget, QStringLiteral("forgetAppliedPlaybackAudioSync();")));
 
     // the consumer: the duplicate test is the pure helper, fed the memo, the presented sync frame and the clock
     const int consumer = source.indexOf(QStringLiteral("if( m_tryToSyncAudio && m_pAudioPlayback"));
@@ -651,7 +677,9 @@ TEST(PlaybackConformWiring, AConformStopForgetsTheAppliedSyncSoARearmIsApplied)
 
     // the census of audio stops: destructor, resize, end of clip, conform, Play off, and the legacy consumer. A new one
     // must decide whether it forgets the applied sync (it does when Play can stay on after it).
-    ASSERT_EQ(6, countOccurrences(source, QStringLiteral("m_pAudioPlayback->stop()")));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin, 6 -> 7): Drop Frame toggled off while playing; Play stays on,
+    // so it forgets the applied sync (pinned with the forget census above)
+    ASSERT_EQ(7, countOccurrences(source, QStringLiteral("m_pAudioPlayback->stop()")));
 }
 
 // MERGE-MASTER r7 (sol r6 B2): the stop census above missed the engine RESETS. resetAudioEngine at clip open closes the

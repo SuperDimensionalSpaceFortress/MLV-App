@@ -57,6 +57,7 @@ REVIEWED_PROGRAMMATIC_STOP_SITES = {
     "profile-look-assist-settle": 1,       # after the hold loop: programmaticPlayState != Continue (source frames consumed)
     "gui-smoke-stress-switch": 1,          # only once programmaticPlayConsumed() (the engine counted the source frames)
     "gui-smoke-measured-early-end": 1,     # a Play that did not consume them is a typed failure, never a pass
+    "auto-session-smoke": 2,               # MLVAPP_AUTO_SESSION_SMOKE_DIR end-of-clip/session stop
 }
 
 # ENFORCE-3: EVERY place that stops a Play, by enclosing MainWindow function: (raw ``actionPlay->setChecked( false )``,
@@ -89,6 +90,7 @@ REVIEWED_PLAY_STOPS = {
     # measured state is Reached and its session is closed); stress switch; early-end
     "MainWindow::runGuiPlaybackSmoke": (2, 0, 2),
     "MainWindow::runHeadlessPlaybackProfile": (1, 0, 1),              # play-action post-hold stop; settle stop
+    "MainWindow::maybeStartAutoSessionSmokeFromEnv": (0, 0, 2),       # auto-session-smoke stops
     "MainWindow::programmaticPlay": (0, 0, 1),                        # a refused already-running Play is stopped
 }
 
@@ -239,6 +241,14 @@ PINNED_HELPER_BODIES = {
     "void MainWindow::forceLoopOffForAutomation(":
         '{ if( !ui->actionLoop->isChecked() ) return; logInteractionEvent( QStringLiteral("automation.loop_forced_off"), '
         'QStringLiteral("site=%1").arg( QString::fromLatin1( site ) ) ); ui->actionLoop->trigger(); }',
+    # Multi-clip sequential playback (AutoPlayNext across user session clips, AutoSessionSmoke across 5-66 clips)
+    # cannot call programmaticPlay() for clips 2..N because ProgrammaticPlayLedger enforces one play per process.
+    "void MainWindow::uncheckLoopForAutoPlayNext(":
+        '{ if( ui->actionLoop->isChecked() ) ui->actionLoop->setChecked( false ); }',
+    "void MainWindow::startPlayForAutoPlayNext(":
+        '{ if( !ui->actionPlay->isChecked() ) ui->actionPlay->trigger(); }',
+    "void MainWindow::startPlayForAutoSessionSmoke(":
+        '{ if( !ui->actionPlay->isChecked() ) ui->actionPlay->trigger(); }',
     # PLAYER-FULLSCREEN-CONTROL-BAR-1 r3 (reviewed; key3 owes a look): the fullscreen control bar's Play button. It is
     # USER input like the toolbar button and the context menu (_PLAY_SAFE_BEFORE): the trigger runs only for a mouse
     # event the bar took (the CPU bar widget's own events, or a GL-window event routed from eventFilter), mapped through
@@ -1352,8 +1362,10 @@ def _scan_verdict_latch(blank: str) -> list[str]:
 # main.cpp: the process-level pins. Each statement (comment-stripped, whitespace-normalised, literals kept) must occur
 # exactly once in main.cpp.
 PINNED_MAIN_STATEMENTS = (
-    # an automation run opens a RUN-SCOPED settings store before anything reads a setting (and fails closed without one)
+    # an automation run opens a RUN-SCOPED settings store before anything reads a setting (and fails closed without one);
+    # IN-APP-BATCH-PROCESSING-1: --receipt-parity builds a MainWindow, so it is an automation run too
     "const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv) "
+    "|| hasReceiptParityFlag(argc, argv) "
     "|| qEnvironmentVariableIntValue(\"MLVAPP_AUTOPLAY_SECONDS\") > 0;",
     "automationSettingsDir = automation_settings::isolate( QString::fromLocal8Bit(qgetenv(\"MLVAPP_AUTOMATION_SETTINGS_DIR\")), "
     "&automationSettingsDirCreated);",

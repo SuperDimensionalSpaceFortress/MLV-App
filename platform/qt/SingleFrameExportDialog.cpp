@@ -14,8 +14,14 @@
 #include <QSettings>
 #include "AutomationSettings.h"
 #include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QLockFile>
 #include <QStandardPaths>
+#include <memory>
 #include "avir/avirthreadpool.h"
+#include "batch/BatchRunner.h"
 
 //Constructor
 SingleFrameExportDialog::SingleFrameExportDialog(QWidget *parent,
@@ -229,17 +235,49 @@ void SingleFrameExportDialog::exportDng()
     }
 
     //Save cDNG frame
+    // RAW-LEVELS-AUTO-DETECT-GUI-1 (adversary 25011b28 A4): coordinate via the clip-folder lock and withdraw any
+    // folder .rawlevels vouch before overwriting/adding a single DNG; abort fail-closed if busy or unremovable.
+    const QFileInfo outInfo( fileName );
+    const QString outDirRaw = outInfo.absolutePath();
+    QDir().mkpath( outDirRaw );
+    const QString outDirCanonical = QFileInfo( outDirRaw ).canonicalFilePath();
+    const QString clipFolder = outDirCanonical.isEmpty() ? outDirRaw : outDirCanonical;
+    std::unique_ptr<QLockFile> folderLock(
+        new QLockFile( BatchRunner::clipFolderLockPathForFolder( clipFolder ) ) );
+    folderLock->setStaleLockTime( 0 );
+    if( !folderLock->tryLock( 0 ) )
+    {
+        folderLock.reset();
+        freeDngObject( cinemaDng );
+        QMessageBox::warning( this, tr( "MLV App - Export folder busy" ),
+                              tr( "Another export holds %1." ).arg( clipFolder ) );
+        return;
+    }
+    const QString canonicalRecord = QDir( clipFolder ).filePath( QDir( clipFolder ).dirName() + QStringLiteral(".rawlevels") );
+    const QString aliasRecord = QDir( clipFolder ).filePath( outInfo.dir().dirName() + QStringLiteral(".rawlevels") );
+    auto withdrawRecord = []( const QString &p ) { return !QFileInfo::exists( p ) || QFile::remove( p ); };
+    if( !withdrawRecord( canonicalRecord ) || ( aliasRecord != canonicalRecord && !withdrawRecord( aliasRecord ) ) )
+    {
+        folderLock.reset();
+        freeDngObject( cinemaDng );
+        QMessageBox::warning( this, tr( "MLV App - Stale RAW levels record" ),
+                              tr( "Could not clear stale RAW levels record before export." ) );
+        return;
+    }
+    const QString exportFileName = QDir( clipFolder ).filePath( outInfo.fileName() );
 #ifdef Q_OS_UNIX
     QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     properties_fn.append("/mlv-dng-params.txt");
-    if( saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, fileName.toUtf8().data(), properties_fn.toUtf8().data() ) )
+    const bool saveFailed = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, exportFileName.toUtf8().data(), properties_fn.toUtf8().data() );
 #else
     QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     properties_fn.append("/mlv-dng-params.txt");
-    if( saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, fileName.toLatin1().data(), properties_fn.toLatin1().data() ) )
+    const bool saveFailed = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, exportFileName.toLatin1().data(), properties_fn.toLatin1().data() );
 #endif
+    folderLock.reset();
+    if( saveFailed )
     {
-        QMessageBox::critical( this, tr( "MLV App - Export file error" ), tr( "Could not save: %1\n" ).arg( fileName ), QMessageBox::Cancel, QMessageBox::Cancel );
+        QMessageBox::critical( this, tr( "MLV App - Export file error" ), tr( "Could not save: %1\n" ).arg( exportFileName ), QMessageBox::Cancel, QMessageBox::Cancel );
     }
 
     //Free DNG data struct

@@ -17,6 +17,7 @@
 #include "MainWindowGpuPreviewPolicy.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "Phase3Mode.h"
+#include "PlaybackAmazeOffloadPolicy.h"
 #include "PlaybackDecodeRenderOverlap.h"
 #include "PlaybackReconWarmRun.h"
 #include "PlaybackScaling.h"
@@ -149,6 +150,7 @@ public:
         int chromaSmoothMethod = 0;
         std::array<int, 4> isBright{{0, 0, 0, 0}};
         bool applyDither = false;
+        bool reducedIsoNotch = false;
         uint64_t processingGeneration = 0;
         /* Identity of the frame this recon state was prepared for, threaded
          * through explicitly (see llrpGpuPlaybackReconState_t::frame_id) so
@@ -158,6 +160,19 @@ public:
         /* adversary r7 A1: the source tables' lut_generation, handed to the backend's LUT key (MainWindow.cpp). */
         uint64_t lutGeneration = 0;
         std::shared_ptr<const LutSnapshot> luts;
+    };
+
+    /* LOOK-ASSIST-DYNAMIC-1: per-frame exposure / white-balance override evaluated
+     * from a dynamic Look Assist keyframe curve. processingClone is a GUI-snapshotted
+     * immutable clone bound via thread-local override on the render thread before
+     * getMlvProcessedFrame8* / getMlvProcessedFrame16* (never mutating m_pMlvObject->processing). */
+    struct DynamicLookOverride
+    {
+        bool active = false;
+        int exposure = 0;
+        int temperature = 6000;
+        int tint = 0;
+        std::shared_ptr<processingObject_t> processingClone;
     };
 
     struct ReadyFrame
@@ -212,6 +227,7 @@ public:
             bool renderThreadUsingGpuAmazeDebayer = false;
             bool gpuAmazeTexturePresentRequested = false;
             bool gpuPlaybackReconTexturePresentRequested = false;
+            bool gpuPlaybackReconAmazeTextureProbeRan = false;
             bool gpuPlaybackReconAmazeTexturePresentAdmitted = false;
             QString gpuPlaybackReconAmazeTexturePresentFallbackReason;
             QString gpuPlaybackReconAmazeTexturePresentRenderer;
@@ -237,6 +253,7 @@ public:
             double playbackTimelineAdvanceIssueStageTime = 0.0;
             double playbackTimelineSourceFrameReadyEmitStageTime = 0.0;
             double playbackTimelineSourceDrawBeginStageTime = 0.0;
+            DynamicLookOverride dynamicLookOverride;
         };
 
         const uint8_t *rawImage8 = nullptr;
@@ -345,6 +362,7 @@ public:
         Phase3Mode phase3Mode = Phase3Mode::Disabled;
         ReadyFrame::PresentationContext presentationContext;
         PresentationPreparationOptions presentationPreparationOptions;
+        DynamicLookOverride dynamicLookOverride;
         int queuedPlaybackDropCount = 0;
         bool renderThreadBusyAtRequest = false;
         bool renderThreadRenderingAtRequest = false;
@@ -476,6 +494,7 @@ public:
                                                     int lookaheadDepth,
                                                     bool loopEnabled );
     int cancelPlaybackPresentationRequests( uint64_t presentationGeneration );
+    void drainPendingRetainedBayerReleases( void );
     void releasePresentedFrame( void );
     void releasePresentedFrameForRequestSerial( uint64_t requestSerial );
     bool lastFrameUsedGpuBilinearDebayer( void ) const;
@@ -506,6 +525,9 @@ private:
     {
         std::vector<uint8_t> rawImage8;
         std::vector<uint16_t> rawImage16;
+        /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 A4: the frame rawImage16 was decoded from (the request's source
+         * at decode time); drawFrame consumes the slot only while that is still the source and the decode succeeded. */
+        uint32_t rawImage16SourceFrame = 0;
         std::vector<uint8_t> playbackScaledImage8;
         uint32_t frameNumber = 0;
         uint64_t requestSerial = 0;
@@ -544,6 +566,9 @@ private:
         int gpuPlaybackReconTextureRetainedDeviceWidth = 0;
         int gpuPlaybackReconTextureRetainedDeviceHeight = 0;
         uint64_t gpuPlaybackReconTextureRetainedDeviceToken = 0;
+        int gpuPlaybackReconAmazeOffloadSlot = -1;
+        uint64_t gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+        bool gpuPlaybackReconAmazeInputUnverified = false;
         /* Recon-output Dual ISO bayer, snapshotted right after the recon stage.
          * The slot's rawImage16 buffer is later overwritten by the process stage
          * (getMlvProcessedFrame16Scaled), so the recon bayer that the no-readback
@@ -646,6 +671,9 @@ private:
             gpuPlaybackReconTextureRetainedDeviceWidth = 0;
             gpuPlaybackReconTextureRetainedDeviceHeight = 0;
             gpuPlaybackReconTextureRetainedDeviceToken = 0;
+            gpuPlaybackReconAmazeOffloadSlot = -1;
+            gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+            gpuPlaybackReconAmazeInputUnverified = false;
             gpuPlaybackReconTextureBayerFrame.clear();
             /* reducedRecon* deliberately survive: the process stage resets
              * metadata before it consumes them. The decode and recon stages
@@ -765,6 +793,18 @@ private:
         m_gpuPlaybackReconTextureLutCache;
     uint64_t m_gpuPlaybackReconTextureLutCacheUseCounter = 0;
     std::atomic<uint64_t> m_gpuPlaybackReconTextureLutSnapshotGeneration{1};
+    struct PendingRetainedBayerRelease
+    {
+        const uint16_t *deviceBayer16 = nullptr;
+        int width = 0;
+        int height = 0;
+        uint64_t token = 0;
+        int offloadSlot = -1;
+        uint64_t offloadLaunchSeq = 0;
+        bool inputUnverified = false;
+    };
+    playback_amaze_offload::RetainedBayerReleaseQueue<PendingRetainedBayerRelease> m_pendingRetainedBayerReleases;
+    bool m_retainedBayerDrainActive = false;
     DecodeWorker *m_decodeWorker;
     ReconWorker *m_reconWorker;
     bool m_decodeWorkerStop;
@@ -795,6 +835,10 @@ private:
     void ensureReconWorkerStartedLocked( void );
     void stopReconWorkerLocked( void );
     bool phase3WorkInFlightLocked( void ) const;
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: THE choke point. The frame every decode, recon, GPU upload and processed
+     * render of `requested` reads: the core's resolution (hold the previous good frame; a leading bad run falls
+     * forward; BadFramePlaybackPolicy.h). Slots, presentation, the clock, audio and telemetry keep `requested`. */
+    uint32_t sourceFrameFor( uint32_t requested ) const;
     bool isIdleLocked( void ) const;
     bool isIdleExceptPlaybackLookaheadLocked( int activePlaybackTarget, uint64_t activeGeneration ) const;
     static bool slotStateIsBusy( SlotState state );
@@ -835,6 +879,8 @@ private:
     int findLatestReadySlotLocked( void ) const;
     int findOldestReadySlotLocked( void ) const;
     int findFreeSlotLocked( void ) const;
+    void enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot );
+    void drainPendingRetainedBayerReleasesLocked( QMutexLocker<QMutex> &locker );
     void releaseSlotLocked( int slotIndex );
     // PLAYER-FULLSCREEN-KEEPS-PLAYING-1 r1 fix 2: frees every Ready lookahead slot of a retired generation (PlaybackSlotRelease.h)
     int releaseRetiredPlaybackLookaheadSlotsLocked( uint64_t activeGeneration );

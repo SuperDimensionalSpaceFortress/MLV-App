@@ -966,6 +966,48 @@ inline QImage playbackWrapRgb8Image(uint8_t *data, int width, int height, int by
     return QImage( data, width, height, bpl, QImage::Format_RGB888 );
 }
 
+inline bool playbackCopyRgb8ImageToAlignedBuffer(const QImage &source,
+                                                 std::vector<uint8_t> &dest,
+                                                 int *outBytesPerLine = nullptr)
+{
+    if( source.isNull() || source.width() <= 0 || source.height() <= 0 )
+    {
+        dest.clear();
+        if( outBytesPerLine ) *outBytesPerLine = 0;
+        return false;
+    }
+    const int width = source.width();
+    const int height = source.height();
+    const int rowContentBytes = width * 3;
+    const int alignedBytesPerLine = (rowContentBytes + 3) & ~3;
+    const size_t preparedSize = static_cast<size_t>( alignedBytesPerLine )
+        * static_cast<size_t>( height );
+    dest.resize( preparedSize );
+    if( source.bytesPerLine() == alignedBytesPerLine
+     && alignedBytesPerLine == rowContentBytes )
+    {
+        std::memcpy( dest.data(), source.constBits(), preparedSize );
+    }
+    else
+    {
+        for( int y = 0; y < height; ++y )
+        {
+            uint8_t *dstRow = dest.data() + static_cast<size_t>( y ) * alignedBytesPerLine;
+            std::memcpy( dstRow,
+                         source.constScanLine( y ),
+                         static_cast<size_t>( rowContentBytes ) );
+            if( alignedBytesPerLine > rowContentBytes )
+            {
+                std::memset( dstRow + rowContentBytes,
+                             0,
+                             static_cast<size_t>( alignedBytesPerLine - rowContentBytes ) );
+            }
+        }
+    }
+    if( outBytesPerLine ) *outBytesPerLine = alignedBytesPerLine;
+    return true;
+}
+
 inline QImage playbackBuildFastScaledImage(const uint8_t *source,
                                            int sourceWidth,
                                            int sourceHeight,

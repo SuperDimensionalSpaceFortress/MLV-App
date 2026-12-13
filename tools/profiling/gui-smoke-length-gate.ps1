@@ -1248,7 +1248,7 @@ function Read-GuiSmokePlaybackSummaryFromLogDir {
         Where-Object { $_.LastWriteTimeUtc -ge $threshold } | Sort-Object LastWriteTimeUtc -Descending)
     foreach ($log in $logs) {
         $line = @(Get-Content -LiteralPath $log.FullName -ErrorAction SilentlyContinue |
-            Where-Object { $_ -like '*playback_smoke.summary*' } | Select-Object -Last 1)
+            Where-Object { $_ -cmatch '(?:^|\s)playback_smoke\.summary(?:\s|$)' } | Select-Object -Last 1)
         if ($line.Count -gt 0 -and $line[0]) { return (Convert-PlaybackLogLineToObject -Line ([string]$line[0])) }
     }
     return $null

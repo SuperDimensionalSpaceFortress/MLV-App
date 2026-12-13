@@ -25,6 +25,7 @@
 #include <QImage>
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QPointer>
 #include <QSize>
 #include <QString>
 #include <QOpenGLFunctions>
@@ -32,6 +33,9 @@
 #include <QOpenGLTexture>
 #include <QOpenGLWindow>
 #include "GpuDisplayViewport.h"
+#include "GpuGlComputeAmaze.h"
+#include "GpuGlComputeContext.h"
+#include "GpuGlComputeRecon.h"
 #include "GpuPreviewProcessing.h"
 #include "GpuWindowSwapTelemetry.h"
 #include "PlaybackWarmOutputReusePolicy.h"
@@ -40,6 +44,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 class QGraphicsView;
 struct GpuAmazeDebayerBackendTiming;
@@ -71,8 +76,38 @@ public:
     static bool presentImageIfActive(const QImage &image,
                                      const QSize &displaySize = QSize(),
                                      quint64 presentationSerial = 0);
+    /* Hybrid CPU-decode + OpenGL display shader (non-NVIDIA / OpenGL 3.3+ GPUs): upload a
+     * CPU-debayered 16-bit RGB frame and grade/scale it through the shared preview-processing
+     * GLSL display shader. Fails closed (returns false) on software OpenGL renderers, OpenGL
+     * < 3.3, shader compile failure, GPU suppression, or unsupported active stages. GUI-thread only. */
+    static bool presentRgb16IfActive(const uint16_t *imageData,
+                                     int width,
+                                     int height,
+                                     const GpuDisplayViewport::PresentationOptions &options,
+                                     const QSize &displaySize = QSize());
+    static bool supportsPreviewProcessingShaderIfActive(void);
+    static bool previewProcessingShaderRefusedIfActive(void);
+    static bool supportsGl43ComputeIfActive(void);
+    static bool refuseComputeAfterFailedPresent();
+    static bool gl43ComputeAvailableIfActiveAnyThread(void);
+    static void setRequireHardwareGlIfActive(bool required);
+    /* Temporarily yield to the replaced QGraphicsView (GraphicsZoomView) while Zoom 100% /
+     * interactive pan-zoom is active, and resume the GL window when returning to Zoom Fit.
+     * GUI-thread only; no-op if no window is installed or it permanently failed closed. */
+    static void setSuspendedForZoom(bool suspended);
     static bool clearIfActive(void);
     static QString rendererDescription(void);
+    static bool presentAmazePostWbTextureIfActive(
+        const float *rawFrame,
+        int width,
+        int height,
+        int blackLevel,
+        const double wbMultipliers[3],
+        const GpuDisplayViewport::PresentationOptions &options,
+        const QSize &displaySize = QSize(),
+        QString *reason = nullptr,
+        QString *rendererDescription = nullptr,
+        GpuAmazeDebayerBackendTiming *timing = nullptr);
     static bool presentGpuPlaybackReconAmazePostWbTextureIfActive(
         const uint16_t *rawInputBayer14,
         size_t rawInputBayer14Words,
@@ -173,6 +208,8 @@ public:
      * promoted (m_presentedSerial) -- a cheap read, no paint and no readback. Returns its validity; false when
      * no window is active. */
     static bool presentedSerialIfActive(quint64 *presentedSerial);
+    /* Records the most recent updateTextureIfNeeded() upload path (direct RGB888 vs RGBA8888, PBO vs fallback, texture format). */
+    static bool lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat, bool *pboSupported = nullptr, bool *pboEvaluated = nullptr);
     /* HFR-NATIVE-60FPS-FULLRES-1 r28 (adversary A1 on e052947c): whether the active window was handed a frame with
      * presentationSerial >= serial that its paintGL() has not drawn yet (a deferred paint still to come). False when no
      * window is active, serial is 0, or this window was never handed that frame. */
@@ -275,7 +312,25 @@ public:
     void setPresentedImage(const QImage &image,
                            const QSize &displaySize = QSize(),
                            quint64 presentationSerial = 0);
+    /* Direct GL_RGB8 / PBO upload path for QImage::Format_RGB888 without RGBA8888 conversion. */
+    static bool supportsDirectRgb8Upload(const QImage &image);
+    bool setPresentedRgb16(const uint16_t *imageData,
+                           int width,
+                           int height,
+                           const GpuDisplayViewport::PresentationOptions &options,
+                           const QSize &displaySize = QSize());
     void clearPresented(void);
+    bool setPresentedAmazePostWbTexture(
+        const float *rawFrame,
+        int width,
+        int height,
+        int blackLevel,
+        const double wbMultipliers[3],
+        const GpuDisplayViewport::PresentationOptions &options,
+        const QSize &displaySize,
+        QString *reason,
+        QString *rendererDescription,
+        GpuAmazeDebayerBackendTiming *timing);
     bool setPresentedGpuPlaybackReconAmazePostWbTexture(
         const uint16_t *rawInputBayer14,
         size_t rawInputBayer14Words,
@@ -303,11 +358,17 @@ public:
                                           QString *reason);
 
 protected:
+    void exposeEvent(QExposeEvent *event) override;
     void initializeGL() override;
     void paintGL() override;
     /* PLAYBACK-PRESENT-TAIL-TIMING-1: runs only in Qt's own paint cycle (swap path 1), never for a direct paintGL()
      * call; stamps the path-1 paint start for noteQtPaintSwap(). */
     void paintUnderGL() override;
+
+signals:
+    /* Emitted on the GUI thread when this window fails closed and restores the replaced QGraphicsView
+     * so MainWindow can update its backend status label and re-present any paused frame immediately. */
+    void cpuViewRestored(const QString &reason);
 
 private:
     friend class GuiSmokeTest; // Exercise real context-loss teardown/rebuild without requiring the OS to recreate the platform window.
@@ -358,6 +419,13 @@ private:
     /* PLAYBACK-PRESENT-TAIL-TIMING-1: frameSwapped() after a paintUnderGL() stamp: one path-1 paint+swap pair. */
     void noteQtPaintSwap(void);
 
+    void setPresentedImageInternal(const QImage &image,
+                                   const QSize &displaySize,
+                                   quint64 presentationSerial,
+                                   bool alreadyOwned);
+    bool uploadTextureViaPbo(const QImage &uploadImage,
+                             bool directRgb,
+                             int rgbAlignment);
     void ensureProgram(void);
     void ensurePreviewProcessingProgram(void);
     void updateTextureIfNeeded(void);
@@ -413,6 +481,12 @@ private:
      * "already built" check and get bound as if still valid (GPU-TEXNR-S1-DARK-GREEN-1
      * round 2). */
     void cleanupGLResources(void);
+    bool shouldFailClosedToCpuView(void) const;
+    QString failClosedReason(void) const;
+    void scheduleFailClosedToCpuView(void);
+    void swapToReplacedView(void);
+    void swapToGlContainer(void);
+    void restoreReplacedView(void);
     /* LOOK-FULLSCREEN-PARITY-1: composites the cached look label over the frame just drawn. */
     void drawLookLabel(int fbw, int fbh);
     /* PLAYER-FULLSCREEN-CONTROL-BAR-1: draws the cached bar quad and the playhead; returns at once when hidden. */
@@ -437,6 +511,10 @@ private:
     // call that produced them).
     GpuDisplayViewport::PresentationOptions m_reconPresentationOptions;
     QOpenGLTexture *m_texture;
+    static const int kUploadPboRingSize = 3;
+    GLuint m_uploadPbos[kUploadPboRingSize] = { 0, 0, 0 };
+    GLsizeiptr m_uploadPboBytes[kUploadPboRingSize] = { 0, 0, 0 };
+    int m_uploadPboNext = 0;
     QOpenGLTexture *m_gpuReconSourceTexture;
     /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row A: the prewarm's warmed RGBA16 output and R16 source, kept
      * registered with the AMaZE CUDA-GL cache while paused. Never drawn or read; the first recon present adopts them
@@ -457,8 +535,37 @@ private:
     bool m_gpuReconSourceTextureCurrent;
     bool m_pendingTextureFromGpuRecon;
     bool m_textureFromGpuRecon;
+    bool m_textureUsesPreviewProcessingShader = false;
     bool m_texturePresentationActive;
     bool m_textureDirty;
+    int m_glVersionMajor = 0;
+    int m_glVersionMinor = 0;
+    std::atomic<bool> m_glInitialized{false};
+    bool m_isSoftwareRenderer = false;
+    bool m_isCoreProfile = false;
+    bool m_previewProcessingShaderRefused = false;
+    bool m_loggedPreviewProcessingRefusal = false;
+    bool m_glComputeRedrawRequested = false;
+    std::atomic<bool> m_supportsGl43Compute{false};
+    std::atomic<bool> m_gl43ComputeShaderFailed{false};
+    GpuGlComputeContext m_glComputeContext;
+    GpuGlComputeAmaze m_glComputeAmaze;
+    GpuGlComputeRecon m_glComputeRecon;
+    bool m_requireHardwareGl = false;
+    bool m_programLinkFailed = false;
+    bool m_restoreScheduled = false;
+    bool m_restoredToCpuView = false;
+    bool m_suspendedForZoom = false;
+    QPointer<QGraphicsView> m_replacedView;
+    QPointer<QWidget> m_containerWidget;
+    QPointer<QWidget> m_hostWidget;
+    bool m_placedInGrid = false;
+    int m_gridRow = 0;
+    int m_gridCol = 0;
+    int m_gridRowSpan = 1;
+    int m_gridColSpan = 1;
+    bool m_placedInLayout = false;
+    std::vector<uint16_t> m_rgb16UploadScratch;
     quint64 m_pendingPresentationSerial;
     bool m_pendingPresentationSerialValid;
     quint64 m_presentedSerial;
@@ -478,15 +585,22 @@ private:
     bool m_loggedPresented;
     bool m_loggedSetImage;
     bool m_loggedSetGpuTexture;
+    bool m_lastUploadDirectRgb = false;
+    bool m_lastUploadUsedPbo = false;
+    bool m_lastUploadPboSupported = false;
+    bool m_lastUploadPboEvaluated = false;
+    int m_lastUploadTextureFormat = 0;
     QString m_rendererDescription;
     // PLAYBACK-VSYNC-DEFAULT-1: wglGetSwapIntervalEXT, looked up in initializeGL().
     QFunctionPointer m_wglGetSwapIntervalExt = nullptr;
 
     // LOOK-FULLSCREEN-PARITY-1: the corner label (see setLookLabelIfActive). The image and
-    // texture are rebuilt only when the text or the font size (from the framebuffer height) changes.
+    // texture are rebuilt only when the text, the font size (from the framebuffer height) or, since
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b, the fit width (from the framebuffer width) changes.
     QString m_lookLabelText;
     QString m_lookLabelImageText;
     int m_lookLabelImageFontPx = 0;
+    int m_lookLabelImageFitWidth = -1;   // r1b: the framebuffer width the image was fitted to (look_label::fitWidthPixels)
     QImage m_lookLabelImage;
     QOpenGLTexture *m_lookLabelTexture = nullptr;
     bool m_lookLabelTextureDirty = false;

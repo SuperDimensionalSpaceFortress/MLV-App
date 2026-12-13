@@ -72,6 +72,21 @@ inline bool startIsGuarded( bool batch, bool trimMlv, bool automationRun )
     return automationRun || ( !batch && !trimMlv );
 }
 
+// INAPP-BATCH-SPLIT-C-GUI-1 r10 (adversary 3f4120a7 A2): is --receipt-parity the mode of this start? main() dispatches
+// --batch and --trim-mlv first, so in those starts the word never runs the parity check: it is data (the file name
+// after --log, say), and it is no automation request.
+inline bool receiptParityRequested( int argc, const char *const argv[] )
+{
+    bool parity = false;
+    for( int i = 1; i < argc; ++i )
+    {
+        const QByteArray arg( argv[i] );
+        if( arg == "--batch" || arg == "--trim-mlv" ) return false;
+        if( arg == "--receipt-parity" ) parity = true;
+    }
+    return parity;
+}
+
 inline QString refusalMessage( const QString &computerName )
 {
     return QStringLiteral( "[GUI-SMOKE] ERROR: " ) + QString::fromLatin1( kRefusalToken )

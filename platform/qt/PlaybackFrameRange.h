@@ -2053,6 +2053,52 @@ inline std::string sanitizeRunNonce( const char *raw )
     return value;
 }
 
+struct InitialCutRangePlan
+{
+    int sourceCutIn = 0;
+    int sourceCutOut = 0;
+    CutRange normalized;
+    bool applyRange = false;
+    bool logRepairDisabled = false;
+};
+
+// initialCutRangeForLoadedClip -- pure policy for MainWindow::initCutInOut(frames).
+// A newly loaded clip's initial cut range comes ONLY from the clip's own receipt (when
+// hasReceipt && !receiptNeverLoaded) or the clip's full-length default (1, totalFrames) --
+// NEVER from whatever stale spinBoxCutIn/spinBoxCutOut values the previous clip left in the UI.
+// With repairDisabled (MLVAPP_F3_DISABLE_CUT_RANGE_REPAIR=1):
+//   - a fresh clip (no prior loaded receipt) still initializes to (1, totalFrames);
+//   - an existing loaded receipt whose stored cut range needs repair logs repair-disabled
+//     and leaves the range unrepaired (applyRange = false, logRepairDisabled = true).
+inline InitialCutRangePlan initialCutRangeForLoadedClip(
+    int totalFrames,
+    bool hasReceipt,
+    bool receiptNeverLoaded,
+    int receiptCutIn,
+    int receiptCutOut,
+    bool repairDisabled = false )
+{
+    InitialCutRangePlan plan;
+    if( totalFrames <= 0 ) return plan;
+
+    const bool useReceipt = hasReceipt && !receiptNeverLoaded;
+    plan.sourceCutIn = useReceipt ? receiptCutIn : 1;
+    plan.sourceCutOut = useReceipt ? receiptCutOut : totalFrames;
+    plan.normalized = normalizeCutRange( plan.sourceCutIn, plan.sourceCutOut, totalFrames );
+    if( !plan.normalized.valid ) return plan;
+
+    if( repairDisabled && plan.normalized.changed )
+    {
+        plan.logRepairDisabled = true;
+        plan.applyRange = false;
+    }
+    else
+    {
+        plan.applyRange = true;
+    }
+    return plan;
+}
+
 } // namespace playback_frame_range
 
 #endif // PLAYBACKFRAMERANGE_H
