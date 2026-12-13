@@ -455,14 +455,21 @@ function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks 
 # the mkdir, and not afterwards as EXPIRED_IN_SETUP.
 # r6 (adversary-1e1d7a76.json A2 blocker): the check read the monotonic time FIRST and the wall clock after it, so a pause between the two (with the wall clock stepped back
 # in it) left both readings stale and let an expired deadline through to the write. The check now reads the wall clock first and the monotonic clock LAST: a pause anywhere
-# in the check lands before its monotonic read, which no step moves back, so a deadline reached on either clock by the check's last read is refused. It runs here and again
-# right before the one setup write (after the -RunDir resolution), so the time the resolution takes counts too.
+# in the check lands before its monotonic read, which no step moves back. It runs here and again right before the one setup write (after the -RunDir resolution), so the
+# time the resolution takes counts too.
+# r7 (adversary-8dc21bae.json A2, DISTINGUISH): what the check guarantees is per clock, at that clock's own last read: a deadline reached in elapsed (monotonic) time by the
+# check's monotonic read, or on the wall clock by its wall read, is refused. No order of reads can promise both clocks at one instant: whichever clock is read last, the
+# other can change after its own last read (a wall step after the wall read, or a pause after the monotonic read). Elapsed time is the clock that cannot step, so it is
+# read last; a wall step after the wall read is seen by the next check (the run start below reads the wall clock first).
 function Assert-DvDeadlineAhead {
     if ($null -eq $deadlineGiven) { return }
     $nowWall = [DateTime]::UtcNow
     $since = Get-DvSinceCheck
     if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $since $nowWall) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check ($($dlCheckedUtc.ToString('o')) on the wall clock, then $([Math]::Round($since.TotalSeconds, 3)) s of sampling on the monotonic clock); nothing was written" }
 }
+# r7 (adversary-8dc21bae.json A3): a -RunDir refusal inside the setup re-checks the deadline first, so a deadline that passed during the resolution (a slow drive lookup, a
+# suspended process) is reported as DEADLINE_UTC_PAST (nothing was written either way), never as a path refusal.
+function Stop-DvRunDirUsage([string]$Message) { Assert-DvDeadlineAhead; Stop-Usage $Message }
 Assert-DvDeadlineAhead
 # r2 (adversary-610009d2.json A1-A3, adversary-86d0baab.json A1/A4): the setup is ONE write, made right after the check above: New-Item -Force makes batch-jobs and every
 # missing directory above it (-RunDir included) in one call, so no setup write is left to run after a later check has seen the deadline pass. A deadline that passes during
@@ -482,14 +489,17 @@ Assert-DvDeadlineAhead
 # \\?\C:\ run dir was made by the write and then read in the Environment provider (OUTPUT_ZONE_UNRESOLVED, JOB_WRITE_FAILED, bare file names). A \\?\ or \\.\ drive path
 # that names the same file as its drive-letter form is used in that form (a drive path is read through its own FileSystem drive from any location); and the value every
 # consumer reads must resolve, unqualified from THIS location, to the FileSystem provider and to itself, or it is refused typed before the write (a UNC run dir from Env:).
+# r7 (adversary-8dc21bae.json A1): a provider-qualified spelling keeps the caller's text ('/' separators, '\.', '\x\..', a doubled separator) while the unqualified re-read
+# normalises it, so the comparison refused a valid run dir. The resolved value is canonicalised once (GetFullPath; a \\?\ path is left as it is) before the re-read.
 try {
     $rdShown = $RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null
     $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
-    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-Usage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
+    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
+    $RunDir = [IO.Path]::GetFullPath($RunDir)
     if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z' -and [IO.Path]::GetFullPath($Matches[1]) -ceq $Matches[1]) { $RunDir = $Matches[1] }
     $rdReadProvider = $null; $rdReadDrive = $null
     $rdRead = $(try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive) } catch { $null })
-    if ($null -eq $rdReadProvider -or $rdReadProvider.Name -cne 'FileSystem' -or $rdRead -cne $RunDir) { Stop-Usage "RUN_DIR_NOT_READ_FROM_THIS_LOCATION -RunDir '$rdShown' ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')') is read in the $(if ($rdReadProvider) { $rdReadProvider.Name } else { 'no' }) provider from the PowerShell location '$($ExecutionContext.SessionState.Path.CurrentLocation.Path -replace '[\p{C}\p{Zl}\p{Zp}]', '?')', so the run's later reads would not find what the write makes: run from a file-system location or name a drive-letter path; nothing was written" }
+    if ($null -eq $rdReadProvider -or $rdReadProvider.Name -cne 'FileSystem' -or $rdRead -cne $RunDir) { Stop-DvRunDirUsage "RUN_DIR_NOT_READ_FROM_THIS_LOCATION -RunDir '$rdShown' ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')') is read in the $(if ($rdReadProvider) { $rdReadProvider.Name } else { 'no' }) provider from the PowerShell location '$($ExecutionContext.SessionState.Path.CurrentLocation.Path -replace '[\p{C}\p{Zl}\p{Zp}]', '?')', so the run's later reads would not find what the write makes: run from a file-system location or name a drive-letter path; nothing was written" }
     Assert-DvDeadlineAhead
     New-Item -ItemType Directory -Force -Path "Microsoft.PowerShell.Core\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))" | Out-Null
     $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
