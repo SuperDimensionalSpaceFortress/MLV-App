@@ -1436,6 +1436,7 @@ void GpuDisplayWindow::setPresentedImageInternal(const QImage &image,
                                                  bool alreadyOwned)
 {
     if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(presentationSerial);
+    m_retainedRgb16Size = QSize();
     const QSize previousDisplaySize(m_pendingDisplayWidth,
                                     m_pendingDisplayHeight);
     const QSize previousImageSize = m_pendingImage.size();
@@ -1489,6 +1490,7 @@ void GpuDisplayWindow::clearPresented()
 {
     // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: a frame still open is dropped unpainted
     if ( swapTelemetryEnabled() ) noteClearFate();
+    m_retainedRgb16Size = QSize();
     m_pendingImage = QImage();
     m_pendingTextureWidth = 0;
     m_pendingTextureHeight = 0;
@@ -1501,19 +1503,32 @@ void GpuDisplayWindow::clearPresented()
     m_textureDirty = true;
     m_pendingPresentationSerial = 0;
     m_pendingPresentationSerialValid = false;
+    invalidatePresentedSerial();
+    update();
+}
+
+void GpuDisplayWindow::invalidatePresentedSerial()
+{
     m_presentedSerial = 0;
     m_presentedSerialValid = false;
     m_composedPaint.reset();   // r30
-    update();
 }
 
 bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
                                          int width,
                                          int height,
                                          const GpuDisplayViewport::PresentationOptions &options,
-                                         const QSize &displaySize)
+                                         const QSize &displaySize,
+                                         bool replayPackedFrame)
 {
-    if ( !imageData || width <= 0 || height <= 0 ) return false;
+    if ( width <= 0 || height <= 0 ) return false;
+    if ( replayPackedFrame )
+    {
+        if ( m_retainedRgb16Size != QSize(width, height)
+          || m_rgb16UploadScratch.size() != size_t(width) * size_t(height) * 4u )
+            return false;
+    }
+    else if ( !imageData ) return false;
     QOpenGLContext *glContext = context();
     if ( !glContext || !isValid() || !isExposed() ) return false;
 
@@ -1601,17 +1616,22 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
     }
 
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
-    m_rgb16UploadScratch.resize(pixelCount * 4u);
-    uint16_t *rgba = m_rgb16UploadScratch.data();
-    const ptrdiff_t nPixels = static_cast<ptrdiff_t>(pixelCount);
-    #pragma omp parallel for if(nPixels >= 65536)
-    for ( ptrdiff_t i = 0; i < nPixels; ++i )
+    if ( !replayPackedFrame )
     {
-        rgba[i * 4 + 0] = imageData[i * 3 + 0];
-        rgba[i * 4 + 1] = imageData[i * 3 + 1];
-        rgba[i * 4 + 2] = imageData[i * 3 + 2];
-        rgba[i * 4 + 3] = 65535u;
+        m_retainedRgb16Size = QSize();
+        m_rgb16UploadScratch.resize(pixelCount * 4u);
+        uint16_t *rgba = m_rgb16UploadScratch.data();
+        const ptrdiff_t nPixels = static_cast<ptrdiff_t>(pixelCount);
+        #pragma omp parallel for if(nPixels >= 65536)
+        for ( ptrdiff_t i = 0; i < nPixels; ++i )
+        {
+            rgba[i * 4 + 0] = imageData[i * 3 + 0];
+            rgba[i * 4 + 1] = imageData[i * 3 + 1];
+            rgba[i * 4 + 2] = imageData[i * 3 + 2];
+            rgba[i * 4 + 3] = 65535u;
+        }
     }
+    const uint16_t *rgba = m_rgb16UploadScratch.data();
 
     while ( glGetError() != GL_NO_ERROR ) {}
 
@@ -1660,7 +1680,8 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
         return false;
     }
 
-    if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
+    if ( !replayPackedFrame && swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
+    m_retainedRgb16Size = QSize(width, height);
     m_pendingImage = QImage();
     m_pendingTextureWidth = width;
     m_pendingTextureHeight = height;
@@ -1679,7 +1700,7 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
     m_pendingPresentationSerialValid = options.presentationSerial != 0;
 
     if ( madeCurrent ) doneCurrent();
-    update();
+    if ( !replayPackedFrame ) update();
     return true;
 }
 
@@ -1835,6 +1856,7 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
     }
 
     if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
+    m_retainedRgb16Size = QSize();
     m_pendingImage = QImage();
     m_pendingTextureWidth = width;
     m_pendingTextureHeight = height;
@@ -2421,6 +2443,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     if ( reducedHnyquist ) gpuAmazeDebayerNoteReducedHnyquistFrame();
     const double postStartMs = elapsedMs();
     if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(presentationSerial);
+    m_retainedRgb16Size = QSize();
     m_pendingImage = QImage();
     m_pendingTextureWidth = texWidth;
     m_pendingTextureHeight = texHeight;
@@ -2833,7 +2856,13 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
         return false;
     }
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (win->makeCurrent(), true) : false;
+    if ( needsCurrent ) win->makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+    {
+        if ( reason ) *reason = QStringLiteral("GPU window readback failed to acquire its OpenGL context");
+        return false;
+    }
+    const bool madeCurrent = needsCurrent;
 
     // Call this window's real paintGL() SYNCHRONOUSLY, on the GUI thread, exactly as Qt's
     // own paint-event cycle would -- it is not suppressed or isolated in any way, so it
@@ -2934,7 +2963,13 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
           && win->isExposed() && win->isValid() )
         {
             const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-            const bool madeCurrent = needsCurrent ? (win->makeCurrent(), true) : false;
+            if ( needsCurrent ) win->makeCurrent();
+            if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+            {
+                if ( presentedSerial ) *presentedSerial = 0;
+                return false;
+            }
+            const bool madeCurrent = needsCurrent;
             win->paintGL();
             // One swap for the one frame just painted, through the grab's own site (path 2).
             swapOutsidePaintEventAndRecord(win, glContext);
@@ -3150,12 +3185,14 @@ void GpuDisplayWindow::cleanupGLResources()
     m_supportsGl43Compute = false;
     releaseStagedReconSlot();
     const QSize retainedDisplaySize(m_pendingDisplayWidth, m_pendingDisplayHeight);
+    invalidatePresentedSerial();
     destroyTexture();
     // QOpenGLWindow::makeCurrent() returns void. A failed acquisition may
     // leave a different context current, with its own objects at these names.
-    const bool ownsCurrent = glContext && glContext->isValid()
-        && QOpenGLContext::currentContext() == glContext;
-    auto *gl = ownsCurrent ? glContext->extraFunctions() : nullptr;
+    auto *current = QOpenGLContext::currentContext();
+    const bool sharesBuffers = current && current->isValid() && glContext
+        && current->shareGroup() && current->shareGroup() == glContext->shareGroup();
+    auto *gl = sharesBuffers ? current->extraFunctions() : nullptr;
     for ( int i = 0; i < kUploadPboRingSize; ++i )
     {
         if ( gl && m_uploadPbos[i] != 0 )
@@ -3196,7 +3233,7 @@ void GpuDisplayWindow::cleanupGLResources()
     // for that route -- see setPresentedGpuPlaybackReconAmazePostWbTexture/destroyTexture,
     // which already dropped m_pendingTextureFromGpuRecon/m_textureFromGpuRecon above);
     // that content can only be regenerated by the caller re-submitting it.
-    if ( !m_pendingImage.isNull() )
+    if ( !m_pendingImage.isNull() || !m_retainedRgb16Size.isEmpty() )
     {
         // Preserve the submitted RAWC display aspect independently of the
         // storage dimensions when this frame is uploaded in the new context.
@@ -3250,6 +3287,7 @@ bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
 #endif
     if ( !m_texture || uploadImage.isNull() ) return false;
     QOpenGLContext *ctx = QOpenGLContext::currentContext();
+    if ( !ctx || ctx != context() || !ctx->isValid() ) return false;
     if ( !contextSupportsPboMapRange(ctx) ) return false;
     QOpenGLExtraFunctions *gl = ctx->extraFunctions();
     if ( !gl ) return false;
@@ -3315,6 +3353,18 @@ void GpuDisplayWindow::updateTextureIfNeeded()
     if ( !m_textureDirty ) return;
     m_textureDirty = false;
 
+    if ( !m_retainedRgb16Size.isEmpty() )
+    {
+        const QSize display(m_pendingDisplayWidth, m_pendingDisplayHeight);
+        if ( !setPresentedRgb16(nullptr, m_retainedRgb16Size.width(), m_retainedRgb16Size.height(),
+                                m_reconPresentationOptions, display, true) )
+        {
+            m_pendingDisplayWidth = display.width();
+            m_pendingDisplayHeight = display.height();
+            m_textureDirty = true;
+        }
+        return;
+    }
     if ( m_pendingImage.isNull() )
     {
         destroyTexture();

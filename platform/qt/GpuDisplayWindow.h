@@ -315,8 +315,10 @@ public:
                            int width,
                            int height,
                            const GpuDisplayViewport::PresentationOptions &options,
-                           const QSize &displaySize = QSize());
+                           const QSize &displaySize = QSize(),
+                           bool replayPackedFrame = false);
     void clearPresented(void);
+    void invalidatePresentedSerial();
     bool setPresentedAmazePostWbTexture(
         const float *rawFrame,
         int width,
@@ -561,6 +563,9 @@ private:
     int m_gridColSpan = 1;
     bool m_placedInLayout = false;
     std::vector<uint16_t> m_rgb16UploadScratch;
+    // Only a completed CPU upload owns the packed pixels. A GPU-only frame
+    // must never replay scratch from a previous submission.
+    QSize m_retainedRgb16Size;
     quint64 m_pendingPresentationSerial;
     bool m_pendingPresentationSerialValid;
     quint64 m_presentedSerial;

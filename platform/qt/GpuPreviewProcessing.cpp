@@ -2753,8 +2753,9 @@ void gpuPreviewProcessingDestroyLutTextureSet(GpuPreviewProcessingLutTextureSet 
         QOpenGLContext * currentContext = QOpenGLContext::currentContext();
         // The old context may already be lost or makeCurrent may have failed.
         // Buffer names can alias live objects in an unrelated current context.
-        if ( currentContext && currentContext == set.shadowsHighlightsBlurPboOwner.data()
-             && currentContext->isValid() )
+        const auto *owner = set.shadowsHighlightsBlurPboOwner.data();
+        if ( currentContext && currentContext->isValid() && owner
+          && currentContext->shareGroup() && currentContext->shareGroup() == owner->shareGroup() )
         {
             for ( int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i )
             {

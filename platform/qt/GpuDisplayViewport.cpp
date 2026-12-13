@@ -1246,6 +1246,9 @@ GpuPresentSetupTiming GpuDisplayViewport::lastPresentSetupTimingFor(const QGraph
 void GpuDisplayViewport::cleanupGLResources()
 {
     m_texturePresentationActive = false;
+    m_paintedSerialValid = false;
+    m_paintedSerial = 0;
+    m_composedPaint.reset();
     // A completed upload has cleared these flags. Rebuild from host pixels
     // after context replacement, even when playback is paused. A GPU-only
     // texture has no retained pixels and must be submitted again.
