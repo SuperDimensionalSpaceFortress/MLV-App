@@ -3086,7 +3086,9 @@ function Get-DvLegSetPlan {
             if ($b -notin @($s.spec.backends)) { continue }
             $mode = $(if ($null -ne (Get-DvProp $s.spec 'displayMode')) { [string]$s.spec.displayMode } else { 'fullscreen' })
             # EXPORT-VENUE-LEG-1: an export leg plays nothing and has no display mode; its cell is its format, so both formats of one clip are two cells
-            $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
+            # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: an auto-session leg's cell is its setting token on the app's own auto-session shape (full screen, scale 1)
+            $isAutoSessionSpec = ([string](Get-DvProp $s.spec 'legType') -ceq 'auto-session')
+            $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } elseif ($isAutoSessionSpec) { "$b-auto-session-s1" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
             if ($seen.ContainsKey($cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $cellId" }
             $seen[$cellId] = $true
             $cells.Add([pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor; plannedLegType = $s.plannedLegType })
@@ -3854,7 +3856,7 @@ function Read-DvContactFrames {
 # JSON object when present (r5, sol r4 B1: an array reads through member enumeration but has no PSObject property, so its controls were dropped), and
 # look.pairedSeekFrames must be distinct non-negative integers, one per contact-sheet frame, on a look.pairedSeek leg (r14: and, as the generator's
 # -ContactSheetSeekFrames they are now forwarded as, strictly ascending and at most 999999999). Returns the refusal text, or $null.
-$script:LegTypes = @('speed', 'look', 'export')   # leg-spec.schema.json properties.legType.enum
+$script:LegTypes = @('speed', 'look', 'export', 'auto-session')   # leg-spec.schema.json properties.legType.enum
 # EXPORT-VENUE-LEG-1: the export block's fields and formats (leg-spec.schema.json properties.export), and the only generatorArgs key an export leg takes
 $script:ExportFormats = @('cdng-lossless', 'prores')
 $script:ExportFields = @('format', 'maxFrames', 'receipt', 'receiptSha256', 'dualIsoExpected')
@@ -3916,7 +3918,7 @@ function Get-DvExportShapeRefusal {
 function Get-DvLegSpecShapeRefusal {
     param($Spec)
     if ($Spec -isnot [System.Management.Automation.PSCustomObject]) { return 'the leg spec must be a single JSON object' }
-    foreach ($container in 'look', 'generatorArgs', 'acceptedEffectiveScale', 'timeouts', 'criteria', 'export') {
+    foreach ($container in 'look', 'generatorArgs', 'acceptedEffectiveScale', 'timeouts', 'criteria', 'export', 'autoSession') {
         $present = $Spec.PSObject.Properties[$container]
         if ($null -ne $present -and $present.Value -isnot [System.Management.Automation.PSCustomObject]) {
             $shape = $(if ($null -eq $present.Value) { 'null' } elseif ($present.Value -is [array]) { 'an array' } else { "a $(Get-DvTypeName $present.Value)" })
@@ -3975,6 +3977,9 @@ function Get-DvLegSpecShapeRefusal {
     }
     $exportRefusal = Get-DvExportShapeRefusal -Spec $Spec -IsExportLeg ($null -ne $legTypeProp -and $legTypeProp.Value -ceq 'export')
     if ($null -ne $exportRefusal) { return $exportRefusal }
+    # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the auto-session leg's shape, and its setting tokens ("auto") refused on every other leg type
+    $autoSessionRefusal = Get-DvAutoSessionShapeRefusal -Spec $Spec -IsAutoSessionLeg ($null -ne $legTypeProp -and $legTypeProp.Value -ceq 'auto-session')
+    if ($null -ne $autoSessionRefusal) { return $autoSessionRefusal }
     $isLookLeg = ($null -ne $legTypeProp -and $legTypeProp.Value -ceq 'look')
     # r7 (adversary r6 A2): a look leg reads look.* before its receipt exists, so a look leg with NO look is refused here too (it threw
     # "Cannot index into a null array" after the batch had opened its lease).
@@ -4349,7 +4354,9 @@ function Get-DvVisualCaptureRequest {
     #>
     param([Parameter(Mandatory)]$Spec)
     # EXPORT-VENUE-LEG-1: an export leg plays nothing, so it never captures (and the shape refusal refuses visualCapture on it)
-    $applies = ([string](Get-DvProp $Spec 'legType') -cnotin @('look', 'export'))
+    # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: an auto-session leg runs no gui smoke, so the smoke's window capture never applies; its image evidence is the
+    # app's own graded thumbnail (MLVAPP_AUTO_SESSION_SMOKE_SAVE_THUMBS_DIR), hashed into the receipt's autoSession block
+    $applies = ([string](Get-DvProp $Spec 'legType') -cnotin @('look', 'export', 'auto-session'))
     $flag = $Spec.PSObject.Properties['visualCapture']
     $reason = $Spec.PSObject.Properties['visualCaptureOptOutReason']
     if ($null -ne $flag -and $flag.Value -isnot [bool]) { throw 'DVE_LEG_SPEC_INVALID visualCapture must be a boolean' }
@@ -7053,6 +7060,375 @@ function Test-DvExportReceiptValid {
     [pscustomobject]@{ valid = ($status -in @('VERIFIED', 'VERIFIED_OFFLINE_TEST')); status = $status; reasons = $reasons; unbound = $Unbound; evidenceDir = $dir; legType = 'export' }
 }
 
+# =====================================================================================================================================================================
+# PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the AUTO-SESSION leg (legType "auto-session"). Every other leg runs the app with an automation flag
+# (--gui-smoke-playback), so main.cpp's normal_gui is false and playback_backend::applyAtStartup never runs: no such leg can show the Playback Backend
+# setting resolving. An auto-session leg runs the app's own auto-session smoke instead (MainWindow::maybeStartAutoSessionSmokeFromEnv): no argument, no
+# automation flag, MLVAPP_AUTO_SESSION_SMOKE_DIR set, on a run-scoped settings store (main.cpp automation_settings::isolate) that is FRESH for the "auto"
+# token and SEEDED with Playback/Backend=cpu for the "cpu" token (the CPU control). Its backend tokens are the persisted setting values, never a route.
+# The evidence is the app's own run log: the start-time `playback_backend setting=...` record (PlaybackBackend.cpp applyAtStartup), ONE
+# `auto_session_smoke.clip_report` and ONE `auto_session_smoke.summary` (MainWindow.cpp), read FAIL CLOSED: every PASS needs the line, and an absent,
+# repeated or unreadable line is a typed INVALID, never a PASS.
+$script:AutoSessionBackends = @('auto', 'cpu')     # PlaybackBackendPolicy.h kRows tokens this leg seeds (Playback/Backend)
+$script:PlaybackLegBackends = @('cuda', 'cpu')     # every other leg type's backends (leg-spec.schema.json)
+$script:AutoSessionFlavors = @('classic', 'cinematic', 'film', 'vision50d', 'alexa')
+$script:AutoSessionFields = @('lookFlavor')
+$script:AutoSessionExcludedKeys = @('look', 'export', 'displayMode', 'generatorArgs', 'visualCapture', 'visualCaptureOptOutReason', 'acceptedEffectiveScale', 'presentTearingExpectedReason')
+# The files an auto-session job publishes (besides thumbs\thumb_<nn>_<name>.png): its summary, the app's run log, and the settings store before and after the run
+$script:AutoSessionEvidenceFiles = @('summary.json', 'run.log', 'settings-seed.ini', 'settings-after.ini')
+$script:AutoSessionJobSchema = 'auto-session-job.v1'
+# The job's terminals (tools/profiling/dual-venue/auto-session-job.ps1). Only CAPTURED reaches the run-log verdict as a possible PASS.
+$script:AutoSessionInvalidResults = @('AUTO_SESSION_TIMEOUT', 'AUTO_SESSION_KILL_UNCONFIRMED', 'AUTO_SESSION_RUN_LOG_ABSENT', 'AUTO_SESSION_CLIP_VIEW_UNAVAILABLE', 'AUTO_SESSION_ENV_NOT_CLEAN', 'AUTO_SESSION_SETTINGS_SEED_FAILED')
+# What each setting token must resolve to (PlaybackBackendPolicy.h resolve(): "cuda usable" / "setting cpu"; PlaybackBackend.cpp probeToken(Probe::Cuda::Usable) = "usable",
+# applied "backend" when the CUDA bundle is applied, "none" when nothing is; PlaybackInfoLabelPolicy.h pipelineField: the session label then ": ", the label "CUDA (Auto)" / "CPU").
+$script:AutoSessionContract = @{
+    auto = [pscustomobject]@{ setting = 'auto'; probe = 'usable'; effective = 'cuda'; applied = 'backend'; reason = 'cuda usable'; pipelinePrefix = 'CUDA (Auto): '; pipelineBackend = 'cuda' }
+    cpu = [pscustomobject]@{ setting = 'cpu'; probe = $null; effective = 'cpu'; applied = 'none'; reason = 'setting cpu'; pipelinePrefix = 'CPU: '; pipelineBackend = 'cpu' }
+}
+
+function Get-DvAutoSessionShapeRefusal {
+    # The auto-session leg's typed shape (the schema's allOf rule for it), and its backend tokens refused on every other leg. Called by Get-DvLegSpecShapeRefusal,
+    # so the leg and every batch preflight refuse the same specs before a lease opens. Returns the refusal text, or $null.
+    param($Spec, [bool]$IsAutoSessionLeg)
+    $backends = Get-DvProp $Spec 'backends'
+    $autoProp = $Spec.PSObject.Properties['autoSession']
+    if (-not $IsAutoSessionLeg) {
+        if ($null -ne $autoProp) { return 'autoSession is only for an auto-session leg (legType "auto-session"); this leg is not one' }
+        # a playback / look / export leg's backends are routes (cuda | cpu); a persisted setting token ("auto") on one is refused, never sent to the playback generator
+        if ($backends -is [array]) {
+            foreach ($b in $backends) { if (-not ($b -is [string] -and (Test-DvOrdinalIn $b $script:PlaybackLegBackends))) { return "backends holds $(ConvertTo-Json -InputObject $b -Compress -Depth 3), which is not a route of this leg type (cuda, cpu); a setting token runs only on an auto-session leg" } }
+        }
+        return $null
+    }
+    if ($null -eq $autoProp -or $autoProp.Value -isnot [System.Management.Automation.PSCustomObject]) { return 'an auto-session leg needs autoSession (one JSON object); it is absent or not an object' }
+    if (-not ($backends -is [array] -and $backends.Count -ge 1)) { return "an auto-session leg names its setting tokens in backends (a non-empty array; it is $(ConvertTo-Json -InputObject $backends -Compress -Depth 3))" }
+    foreach ($b in $backends) {
+        if (-not ($b -is [string] -and (Test-DvOrdinalIn $b $script:AutoSessionBackends))) { return "an auto-session leg's backends are persisted setting tokens ($($script:AutoSessionBackends -join ', ')); $(ConvertTo-Json -InputObject $b -Compress -Depth 3) is not one" }
+    }
+    if (@($backends | Sort-Object -Unique).Count -ne $backends.Count) { return 'an auto-session leg names each setting token once' }
+    $scale = Get-DvProp $Spec 'scaleFactor'
+    if (-not (($scale -is [int] -or $scale -is [long]) -and $scale -eq 1)) { return "an auto-session leg runs scaleFactor 1 (the app's auto-session smoke forces Full, scale 1; it is $(ConvertTo-Json -InputObject $scale -Compress -Depth 3))" }
+    foreach ($key in $script:AutoSessionExcludedKeys) {
+        if ($null -ne $Spec.PSObject.Properties[$key]) { return "an auto-session leg takes no $key (the app's auto-session smoke takes no argument and the job sets only its own variables)" }
+    }
+    foreach ($p in $autoProp.Value.PSObject.Properties) {
+        if ($p.Name -cnotin $script:AutoSessionFields) { return "autoSession.$($p.Name) is not an auto-session field ($($script:AutoSessionFields -join ', '))" }
+    }
+    $flavor = Get-DvProp $autoProp.Value 'lookFlavor'
+    if (-not ($flavor -is [string] -and (Test-DvOrdinalIn $flavor $script:AutoSessionFlavors))) { return "autoSession.lookFlavor must be one of $($script:AutoSessionFlavors -join ', ') (it is $(ConvertTo-Json -InputObject $flavor -Compress -Depth 3))" }
+    $null
+}
+
+function ConvertFrom-DvAutoSessionFields {
+    # The key=value fields of one app message (`key=value` or `key="quoted value"`, separated by spaces). A key written twice is AMBIGUOUS: it is left out and
+    # named in `repeated`, so a reader fails closed on it, never last-key-wins. Text after the fields (the Qt location suffix ` (<file>:<line>)`) is ignored.
+    param([AllowEmptyString()][string]$Message)
+    $fields = [ordered]@{}; $repeated = [System.Collections.Generic.List[string]]::new()
+    foreach ($m in [regex]::Matches($Message, '(?:^|(?<=\s))(?<k>[a-z_]+)=(?:"(?<q>[^"]*)"|(?<v>[^\s"]*))')) {
+        $k = $m.Groups['k'].Value
+        $v = $(if ($m.Groups['q'].Success) { $m.Groups['q'].Value } else { $m.Groups['v'].Value })
+        if ($fields.Contains($k) -or $repeated.Contains($k)) { if (-not $repeated.Contains($k)) { $repeated.Add($k) }; $fields.Remove($k); continue }
+        $fields[$k] = $v
+    }
+    [pscustomobject]@{ fields = $fields; repeated = @($repeated) }
+}
+
+function Get-DvAutoSessionMessages {
+    # Every app message in a run log whose text starts with -Marker (a whole word: the marker then a space or the end). A CrashForensics line is
+    # `[<utc>] [<level>] [<thread>] <message>[ (<file>:<line>)]`; a bare message line (no prefix) is read as the message itself.
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][string]$Marker)
+    $out = [System.Collections.Generic.List[string]]::new()
+    if ([string]::IsNullOrEmpty($LogText)) { return ,@() }
+    foreach ($line in ($LogText -split "`r?`n")) {
+        $msg = $line
+        $pm = [regex]::Match($line, '^\[[^\]]*\] \[[^\]]*\] \[[^\]]*\] (?<m>.*)$')
+        if ($pm.Success) { $msg = $pm.Groups['m'].Value }
+        if ($msg.StartsWith($Marker + ' ', [StringComparison]::Ordinal) -or [string]::Equals($msg, $Marker, [StringComparison]::Ordinal)) { $out.Add($msg) }
+    }
+    ,@($out.ToArray())
+}
+
+function Get-DvAutoSessionInt([AllowNull()][string]$Text) {
+    $n = [long]0
+    if ($null -ne $Text -and $Text -cmatch '^-?[0-9]{1,18}(?![\s\S])' -and [long]::TryParse($Text, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }
+    $null
+}
+
+function Get-DvAutoSessionRatio([AllowNull()][string]$Text) {
+    # "a/b" -> @(a, b); anything else -> $null
+    if ($null -eq $Text -or $Text -cnotmatch '^(?<a>[0-9]{1,9})/(?<b>[0-9]{1,9})(?![\s\S])') { return $null }
+    ,@([long]$Matches['a'], [long]$Matches['b'])
+}
+
+function Get-DvAutoSessionEvidence {
+    <#
+    .SYNOPSIS
+    PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the ONE reader of an auto-session leg's run log, shared by Invoke-VenueLeg (writer) and Test-DvReceiptValid (re-derivation).
+    .DESCRIPTION
+    -Backend is the persisted setting token the job seeded ('auto' = a fresh store, 'cpu' = Playback/Backend=cpu). Returns verdict PASS | FAIL | INVALID, the
+    typed reasons, the metrics (a pscustomobject, so Test-DvCriteria reads it) and the three app records verbatim. FAIL CLOSED:
+      INVALID  the evidence cannot decide: no or more than one playback_backend start record, a field of it absent or repeated, a mid-session backend change
+               (preset_changed / opengl_fallback), an unmanaged start (the harness, not the setting, decided it: "automation run", a GPU flag or variable), no or
+               several clip_reports or summaries, a clip_report for another clip, an empty pipeline field, an auto_session_smoke error / timeout / no_clips line,
+               Look Assist not proven on (landed_session_clips, look="..", graded_thumbnails), no thumbnail image, an unknown app exit code, or an exit code that
+               contradicts the summary.
+      FAIL     the setting resolved to something else (setting, stale, probe, effective, applied or reason not the token's contract), the pipeline names another
+               backend, fallback / fullscreen / source_frames / clips_tested / fallbacks / zero_source_frames not the owner shape, or a non-zero exit with a summary
+               that says so.
+      PASS     everything above holds.
+    #>
+    param([Parameter(Mandatory)][string]$Backend, [AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$ClipFileName, [AllowNull()]$AppExitCode, [int]$ThumbCount = 0)
+    $invalid = [System.Collections.Generic.List[string]]::new()
+    $fail = [System.Collections.Generic.List[string]]::new()
+    $m = [ordered]@{
+        backendToken = $Backend; backendLineCount = 0; backendSetting = $null; backendStale = $null; backendProbe = $null; backendEffective = $null; backendApplied = $null; backendReason = $null
+        backendChangedMidSession = $null; clipReportCount = 0; clipReportClip = $null; clipBound = $false; clipReportFallback = $null; clipReportFullscreen = $null; clipReportSourceFrames = $null
+        pipeline = $null; pipelineBackend = $null; lookText = $null; lookAssistLandedClips = $null; sessionClips = $null; gradedThumbnails = $null; lookAssistOn = $false
+        summaryCount = 0; summaryClipsTested = $null; summaryFallbacks = $null; summaryZeroSourceFrames = $null; appExitCode = $null; thumbCount = $ThumbCount
+        errorLines = 0; timeoutLines = 0; fps = $null; dropped = $null; totalDropped = $null
+    }
+    $contract = $null
+    if (Test-DvOrdinalIn $Backend $script:AutoSessionBackends) { $contract = $script:AutoSessionContract[$Backend] } else { $invalid.Add("BACKEND_TOKEN_UNKNOWN: '$Backend' is not an auto-session setting token") }
+    $exit = $null
+    if ($AppExitCode -is [int] -or $AppExitCode -is [long]) { $exit = [long]$AppExitCode } elseif ($null -ne $AppExitCode) { $exit = Get-DvAutoSessionInt ([string]$AppExitCode) }
+    $m.appExitCode = $exit
+    # ---- the start-time backend decision
+    $backendLines = @(Get-DvAutoSessionMessages -LogText $LogText -Marker 'playback_backend' | Where-Object { $_.StartsWith('playback_backend setting=', [StringComparison]::Ordinal) })
+    $changeLines = @(Get-DvAutoSessionMessages -LogText $LogText -Marker 'playback_backend' | Where-Object { -not $_.StartsWith('playback_backend setting=', [StringComparison]::Ordinal) })
+    $m.backendLineCount = $backendLines.Count
+    $m.backendChangedMidSession = ($changeLines.Count -gt 0)
+    $backendLine = $null
+    if ($backendLines.Count -eq 0) { $invalid.Add('BACKEND_LINE_ABSENT: the run log carries no playback_backend start record, so the setting''s resolution cannot be checked') }
+    elseif ($backendLines.Count -gt 1) { $invalid.Add("BACKEND_LINE_AMBIGUOUS: the run log carries $($backendLines.Count) playback_backend start records; exactly one start decides the session") }
+    else {
+        $backendLine = $backendLines[0]
+        $bf = ConvertFrom-DvAutoSessionFields $backendLine
+        if (@($bf.repeated).Count -gt 0) { $invalid.Add("BACKEND_LINE_AMBIGUOUS: the playback_backend record repeats $(@($bf.repeated) -join ', ')") }
+        foreach ($k in 'setting', 'stale', 'probe', 'probe_ms', 'effective', 'applied', 'reason') { if (-not $bf.fields.Contains($k)) { $invalid.Add("BACKEND_LINE_UNREADABLE: the playback_backend record has no $k") } }
+        $m.backendSetting = $(if ($bf.fields.Contains('setting')) { [string]$bf.fields['setting'] } else { $null })
+        $m.backendStale = $(if ($bf.fields.Contains('stale')) { Get-DvAutoSessionInt ([string]$bf.fields['stale']) } else { $null })
+        $m.backendProbe = $(if ($bf.fields.Contains('probe')) { [string]$bf.fields['probe'] } else { $null })
+        $m.backendEffective = $(if ($bf.fields.Contains('effective')) { [string]$bf.fields['effective'] } else { $null })
+        $m.backendApplied = $(if ($bf.fields.Contains('applied')) { [string]$bf.fields['applied'] } else { $null })
+        $m.backendReason = $(if ($bf.fields.Contains('reason')) { [string]$bf.fields['reason'] } else { $null })
+    }
+    if ($changeLines.Count -gt 0) { $invalid.Add("BACKEND_CHANGED_MID_SESSION: the run log carries $($changeLines.Count) later playback_backend record(s) (preset_changed / opengl_fallback), so the start decision is not the session's") }
+    if ($null -ne $backendLine -and $null -ne $contract -and $invalid.Count -eq 0) {
+        if ([string]$m.backendEffective -ceq 'unmanaged') { $invalid.Add("BACKEND_START_UNMANAGED: the start was not managed (reason ""$($m.backendReason)""): the harness, not the setting, decided the backend, so this is no product result") }
+        else {
+            if ([string]$m.backendSetting -cne $contract.setting) { $fail.Add("backend setting=$($m.backendSetting), the leg seeded '$($contract.setting)'") }
+            if ($m.backendStale -ne 0) { $fail.Add("backend stale=$($m.backendStale) (the seeded setting was not read as written)") }
+            if ($null -ne $contract.probe -and [string]$m.backendProbe -cne $contract.probe) { $fail.Add("backend probe=$($m.backendProbe), not '$($contract.probe)' (Probe::Cuda::Usable)") }
+            if ([string]$m.backendEffective -cne $contract.effective) { $fail.Add("backend effective=$($m.backendEffective), not '$($contract.effective)'") }
+            if ([string]$m.backendApplied -cne $contract.applied) { $fail.Add("backend applied=$($m.backendApplied), not '$($contract.applied)'") }
+            if ([string]$m.backendReason -cne $contract.reason) { $fail.Add("backend reason=""$($m.backendReason)"", not ""$($contract.reason)""") }
+        }
+    }
+    # ---- the smoke's own terminal lines: an error, timeout or no_clips line is no product result
+    $errorLines = @(Get-DvAutoSessionMessages -LogText $LogText -Marker 'auto_session_smoke.error')
+    $timeoutLines = @(Get-DvAutoSessionMessages -LogText $LogText -Marker 'auto_session_smoke.timeout')
+    $m.errorLines = $errorLines.Count; $m.timeoutLines = $timeoutLines.Count
+    foreach ($e in $errorLines) { $reason = [string](ConvertFrom-DvAutoSessionFields $e).fields['reason']; $invalid.Add("AUTO_SESSION_ERROR: the smoke logged auto_session_smoke.error reason=$(if ($reason) { $reason } else { '?' })") }
+    if ($timeoutLines.Count -gt 0) { $invalid.Add('AUTO_SESSION_TIMEOUT: the smoke logged auto_session_smoke.timeout') }
+    # ---- the clip report
+    $reports = @(Get-DvAutoSessionMessages -LogText $LogText -Marker 'auto_session_smoke.clip_report')
+    $m.clipReportCount = $reports.Count
+    $clipReport = $null
+    if ($reports.Count -eq 0) { $invalid.Add('CLIP_REPORT_ABSENT: the run log carries no auto_session_smoke.clip_report') }
+    elseif ($reports.Count -gt 1) { $invalid.Add("CLIP_REPORT_AMBIGUOUS: the run log carries $($reports.Count) clip_reports; the leg imports exactly one clip") }
+    else {
+        $clipReport = $reports[0]
+        $cf = ConvertFrom-DvAutoSessionFields $clipReport
+        if (@($cf.repeated).Count -gt 0) { $invalid.Add("CLIP_REPORT_AMBIGUOUS: the clip_report repeats $(@($cf.repeated) -join ', ')") }
+        foreach ($k in 'clip', 'look', 'fallback', 'fullscreen', 'landed_session_clips', 'graded_thumbnails', 'pipeline', 'source_frames') { if (-not $cf.fields.Contains($k)) { $invalid.Add("CLIP_REPORT_UNREADABLE: the clip_report has no $k") } }
+        $f = $cf.fields
+        $m.clipReportClip = $(if ($f.Contains('clip')) { [string]$f['clip'] } else { $null })
+        $m.clipBound = (-not [string]::IsNullOrEmpty($ClipFileName) -and [string]::Equals([string]$m.clipReportClip, $ClipFileName, [StringComparison]::Ordinal))
+        if (-not $m.clipBound) { $invalid.Add("CLIP_NOT_BOUND: the clip_report names clip=$($m.clipReportClip), not the run's own clip view ($ClipFileName)") }
+        $m.clipReportFallback = $(if ($f.Contains('fallback')) { Get-DvAutoSessionInt ([string]$f['fallback']) } else { $null })
+        $m.clipReportFullscreen = $(if ($f.Contains('fullscreen')) { Get-DvAutoSessionInt ([string]$f['fullscreen']) } else { $null })
+        $m.clipReportSourceFrames = $(if ($f.Contains('source_frames')) { Get-DvAutoSessionInt ([string]$f['source_frames']) } else { $null })
+        $m.fps = $(if ($f.Contains('fps')) { [string]$f['fps'] } else { $null })
+        $m.dropped = $(if ($f.Contains('dropped')) { Get-DvAutoSessionInt ([string]$f['dropped']) } else { $null })
+        $m.pipeline = $(if ($f.Contains('pipeline')) { [string]$f['pipeline'] } else { $null })
+        $m.lookText = $(if ($f.Contains('look')) { [string]$f['look'] } else { $null })
+        $landed = $(if ($f.Contains('landed_session_clips')) { Get-DvAutoSessionRatio ([string]$f['landed_session_clips']) } else { $null })
+        $graded = $(if ($f.Contains('graded_thumbnails')) { Get-DvAutoSessionRatio ([string]$f['graded_thumbnails']) } else { $null })
+        if ($null -ne $landed) { $m.lookAssistLandedClips = $landed[0]; $m.sessionClips = $landed[1] }
+        if ($null -ne $graded) { $m.gradedThumbnails = $graded[0] }
+        foreach ($pair in @(@('fallback', $m.clipReportFallback), @('fullscreen', $m.clipReportFullscreen), @('source_frames', $m.clipReportSourceFrames))) {
+            if ($f.Contains($pair[0]) -and $null -eq $pair[1]) { $invalid.Add("CLIP_REPORT_UNREADABLE: clip_report $($pair[0]) is not a whole number") }
+        }
+        # the pipeline field (PlaybackInfoLabelPolicy.h pipelineField: "<session label>: <processing> . <display>"; an empty field is unreadable, never a backend)
+        if ([string]::IsNullOrWhiteSpace([string]$m.pipeline)) { $invalid.Add('PIPELINE_UNREADABLE: the clip_report pipeline field is empty, so the backend the session ran cannot be checked') }
+        else {
+            $m.pipelineBackend = $(if ($m.pipeline.StartsWith('CUDA (Auto): ', [StringComparison]::Ordinal)) { 'cuda' } elseif ($m.pipeline.StartsWith('CPU: ', [StringComparison]::Ordinal)) { 'cpu' } else { 'other' })
+        }
+        # D4b: Look Assist must be PROVEN on from the run log: the grade landed on the one session clip, the look label is not empty, and its thumbnail is graded
+        $m.lookAssistOn = ($null -ne $landed -and $landed[0] -eq 1 -and $landed[1] -eq 1 -and $null -ne $graded -and $graded[0] -eq 1 -and $graded[1] -eq 1 -and -not [string]::IsNullOrWhiteSpace([string]$m.lookText))
+        if (-not $m.lookAssistOn) { $invalid.Add("LOOK_ASSIST_NOT_PROVEN_ON: landed_session_clips=$(if ($f.Contains('landed_session_clips')) { $f['landed_session_clips'] } else { 'absent' }) graded_thumbnails=$(if ($f.Contains('graded_thumbnails')) { $f['graded_thumbnails'] } else { 'absent' }) look=""$($m.lookText)"": Look Assist ON is not proven (1/1, 1/1 and a non-empty look are required)") }
+    }
+    # ---- the summary
+    $summaries = @(Get-DvAutoSessionMessages -LogText $LogText -Marker 'auto_session_smoke.summary')
+    $m.summaryCount = $summaries.Count
+    $summaryLine = $null
+    if ($summaries.Count -eq 0) { $invalid.Add('SUMMARY_ABSENT: the run log carries no auto_session_smoke.summary') }
+    elseif ($summaries.Count -gt 1) { $invalid.Add("SUMMARY_AMBIGUOUS: the run log carries $($summaries.Count) auto_session_smoke.summary lines") }
+    else {
+        $summaryLine = $summaries[0]
+        $sf = ConvertFrom-DvAutoSessionFields $summaryLine
+        if (@($sf.repeated).Count -gt 0) { $invalid.Add("SUMMARY_AMBIGUOUS: the summary repeats $(@($sf.repeated) -join ', ')") }
+        foreach ($k in 'clips_tested', 'fallbacks', 'zero_source_frames') { if (-not $sf.fields.Contains($k)) { $invalid.Add("SUMMARY_UNREADABLE: the summary has no $k") } }
+        $m.summaryClipsTested = $(if ($sf.fields.Contains('clips_tested')) { Get-DvAutoSessionInt ([string]$sf.fields['clips_tested']) } else { $null })
+        $m.summaryFallbacks = $(if ($sf.fields.Contains('fallbacks')) { Get-DvAutoSessionInt ([string]$sf.fields['fallbacks']) } else { $null })
+        $m.summaryZeroSourceFrames = $(if ($sf.fields.Contains('zero_source_frames')) { Get-DvAutoSessionInt ([string]$sf.fields['zero_source_frames']) } else { $null })
+        $m.totalDropped = $(if ($sf.fields.Contains('total_dropped')) { Get-DvAutoSessionInt ([string]$sf.fields['total_dropped']) } else { $null })
+        foreach ($pair in @(@('clips_tested', $m.summaryClipsTested), @('fallbacks', $m.summaryFallbacks), @('zero_source_frames', $m.summaryZeroSourceFrames))) {
+            if ($sf.fields.Contains($pair[0]) -and $null -eq $pair[1]) { $invalid.Add("SUMMARY_UNREADABLE: summary $($pair[0]) is not a whole number") }
+        }
+    }
+    # ---- visual evidence and the exit code
+    if ($ThumbCount -lt 1) { $invalid.Add('VISUAL_EVIDENCE_ABSENT: the job published no decodable thumbnail image, so the leg carries no image evidence') }
+    if ($null -eq $exit) { $invalid.Add('APP_EXIT_UNKNOWN: the app''s exit code is not known (killed, timed out, or not recorded)') }
+    # ---- the owner shape (product results)
+    if ($invalid.Count -eq 0) {
+        if ($m.clipReportFallback -ne 0) { $fail.Add("clip_report fallback=$($m.clipReportFallback) (Look Assist fell back to the baseline)") }
+        if ($m.clipReportFullscreen -ne 1) { $fail.Add("clip_report fullscreen=$($m.clipReportFullscreen) (the owner shape plays full screen)") }
+        if (-not ($m.clipReportSourceFrames -gt 0)) { $fail.Add("clip_report source_frames=$($m.clipReportSourceFrames) (no source frame advanced)") }
+        if ($null -ne $contract -and [string]$m.pipelineBackend -cne $contract.pipelineBackend) { $fail.Add("the pipeline field names another backend than '$($contract.pipelineBackend)' (expected a ""$($contract.pipelinePrefix)"" prefix): ""$($m.pipeline)""") }
+        if ($m.summaryClipsTested -ne 1) { $fail.Add("summary clips_tested=$($m.summaryClipsTested), not 1") }
+        if ($m.summaryFallbacks -ne 0) { $fail.Add("summary fallbacks=$($m.summaryFallbacks), not 0") }
+        if ($m.summaryZeroSourceFrames -ne 0) { $fail.Add("summary zero_source_frames=$($m.summaryZeroSourceFrames), not 0") }
+        if ($exit -ne 0) {
+            # autoSessionSmokeSummaryExitCode: non-zero only for zero-source-frame clips; a non-zero exit the summary does not explain is no product result
+            if ($fail.Count -gt 0) { $fail.Add("app exit $exit") } else { $invalid.Add("APP_EXIT_CONTRADICTS_SUMMARY: the app exited $exit while its summary reports a clean run") }
+        }
+    }
+    $verdict = $(if ($invalid.Count -gt 0) { 'INVALID' } elseif ($fail.Count -gt 0) { 'FAIL' } else { 'PASS' })
+    [pscustomobject]@{ verdict = $verdict; invalid = @($invalid); failures = @($fail); metrics = [pscustomobject]$m
+                       backendLine = $backendLine; clipReport = $clipReport; summaryLine = $summaryLine }
+}
+
+function Get-DvAutoSessionOutcome {
+    <#
+    .SYNOPSIS
+    PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the ONE auto-session outcome rule, shared by Invoke-VenueLeg (writer) and Test-DvReceiptValid (re-derivation).
+    AUTO_SESSION_CAPTURED with job exit 0 takes the run-log verdict (Get-DvAutoSessionEvidence); a PASS there must also meet the leg's criteria (Test-DvCriteria).
+    AUTO_SESSION_EXIT_NONZERO keeps a FAIL or INVALID verdict and is INVALID otherwise. The job's own non-product terminals are INVALID; a venue condition stays
+    the venue outcome Resolve-DvJobOutcome gives it; anything else that would read FAIL there is INVALID (not an auto-session product result).
+    #>
+    param([string]$ResultToken, [int]$ExitCode, [Parameter(Mandatory)]$Evidence, $Criteria)
+    if ($ResultToken -ceq 'AUTO_SESSION_CAPTURED') {
+        if ($ExitCode -ne 0) { return [pscustomobject]@{ outcome = 'INVALID'; detail = "AUTO_SESSION_CAPTURED with job exit ${ExitCode}: a capture that disagrees with its own exit code is not evidence"; criteria = $null } }
+        if ($Evidence.verdict -ceq 'INVALID') { return [pscustomobject]@{ outcome = 'INVALID'; detail = (@($Evidence.invalid) -join '; '); criteria = $null } }
+        if ($Evidence.verdict -ceq 'FAIL') { return [pscustomobject]@{ outcome = 'FAIL'; detail = 'AUTO_SESSION_CAPTURED: ' + (@($Evidence.failures) -join '; '); criteria = $null } }
+        $verdict = Test-DvCriteria -Criteria $Criteria -Metrics $Evidence.metrics
+        $detail = $(if ($verdict.pass) { "AUTO_SESSION_CAPTURED: setting $($Evidence.metrics.backendSetting) resolved effective=$($Evidence.metrics.backendEffective) ($($Evidence.metrics.backendReason)); $(if ($verdict.informational) { 'no gating criteria' } else { 'all criteria met' })" } else { 'AUTO_SESSION_CAPTURED: ' + ($verdict.failures -join '; ') })
+        return [pscustomobject]@{ outcome = $(if ($verdict.pass) { 'PASS' } else { 'FAIL' }); detail = $detail; criteria = $verdict }
+    }
+    if ($ResultToken -ceq 'AUTO_SESSION_EXIT_NONZERO') {
+        if ($Evidence.verdict -ceq 'FAIL') { return [pscustomobject]@{ outcome = 'FAIL'; detail = 'AUTO_SESSION_EXIT_NONZERO: ' + (@($Evidence.failures) -join '; '); criteria = $null } }
+        if ($Evidence.verdict -ceq 'INVALID') { return [pscustomobject]@{ outcome = 'INVALID'; detail = 'AUTO_SESSION_EXIT_NONZERO: ' + (@($Evidence.invalid) -join '; '); criteria = $null } }
+        return [pscustomobject]@{ outcome = 'INVALID'; detail = 'AUTO_SESSION_EXIT_NONZERO: the app exited non-zero while its run log reads clean, so it is no product result'; criteria = $null }
+    }
+    if (Test-DvOrdinalIn $ResultToken $script:AutoSessionInvalidResults) { return [pscustomobject]@{ outcome = 'INVALID'; detail = "$ResultToken (job exit ${ExitCode}): no auto-session product result"; criteria = $null } }
+    $base = Resolve-DvJobOutcome -ResultToken $ResultToken -ExitCode $ExitCode
+    if ($base.outcome -in @('FAIL', 'CAPTURED')) { return [pscustomobject]@{ outcome = 'INVALID'; detail = "$(if ([string]::IsNullOrEmpty($ResultToken)) { 'no RESULT line' } else { $ResultToken }) (job exit ${ExitCode}): not an auto-session result, so it is no product result"; criteria = $null } }
+    [pscustomobject]@{ outcome = $base.outcome; detail = $base.detail; criteria = $null }
+}
+
+function Test-DvAutoSessionReceiptValid {
+    # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the auto-session branch of Test-DvReceiptValid. $null when the receipt is not an auto-session receipt (no autoSession
+    # block and its contract spec is not an auto-session leg). Otherwise the verdict, re-derived from the hashed published files under <evidence>\auto-session (summary.json,
+    # run.log, the settings store and every thumbnail the block lists) by Get-DvAutoSessionEvidence and Get-DvAutoSessionOutcome against the contract spec's criteria.
+    param($Receipt, [bool]$Production, $CommittedSpec, [bool]$AllowOffline, [byte[]]$OfflineLegSpecBytes, [string]$EvidenceDir, $Invalid, $Incomplete, $Unbound, [string]$Outcome, [string]$Mode)
+    $block = Get-DvProp $Receipt 'autoSession'
+    $subject = Get-DvProp $Receipt 'subject'
+    $contract = $null; $contractWhy = $null
+    if ($Production) { $contract = $CommittedSpec; if ($null -eq $contract) { $contractWhy = 'the committed leg spec is not readable' } }
+    elseif ($AllowOffline -and $null -ne $OfflineLegSpecBytes) {
+        if ((Get-DvLegSpecSha256 $OfflineLegSpecBytes) -cne [string](Get-DvProp $subject 'legSpecSha256')) { $contractWhy = 'the leg spec the runner ran does not hash to subject.legSpecSha256' }
+        else { try { $contract = [Text.Encoding]::UTF8.GetString($OfflineLegSpecBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop } catch { $contractWhy = 'the leg spec the runner ran does not parse' } }
+    }
+    else { $contractWhy = 'no leg spec was given to re-derive the auto-session leg from' }
+    $specIsAuto = ([string](Get-DvProp $contract 'legType') -ceq 'auto-session')
+    if ($null -eq $block -and -not $specIsAuto) { return $null }
+    if ($null -eq $contract) { $Invalid.Add("AUTO_SESSION_CONTRACT_ABSENT: $contractWhy, so the auto-session receipt is not re-derivable") }
+    elseif (-not $specIsAuto) { $Invalid.Add('AUTO_SESSION_LEG_MISMATCH: the receipt carries an autoSession block but its leg spec is not an auto-session leg') }
+    else { $shape = Get-DvLegSpecShapeRefusal -Spec $contract; if ($null -ne $shape) { $Invalid.Add("AUTO_SESSION_LEG_MISMATCH: the leg spec is not a valid auto-session leg ($shape)") } }
+    if ($null -eq $block) { $Incomplete.Add('RECEIPT_FIELD_ABSENT: an auto-session leg''s receipt carries no autoSession block') }
+    $backend = [string](Get-DvProp $subject 'backend')
+    if (-not (Test-DvOrdinalIn $backend $script:AutoSessionBackends)) { $Invalid.Add("BACKEND_MISMATCH: an auto-session receipt's backend is a setting token ($($script:AutoSessionBackends -join ', ')), not '$backend'") }
+    $evidence = Get-DvProp $Receipt 'evidence'
+    $dir = $(if (-not [string]::IsNullOrWhiteSpace($EvidenceDir)) { $EvidenceDir } else { [string](Get-DvProp $evidence 'localEvidenceDir') })
+    $texts = @{}; $umRun = $null; $files = $null; $thumbOk = 0
+    if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) { $Incomplete.Add('EVIDENCE_ABSENT: the local evidence directory the receipt names is not present') }
+    else {
+        $umClaim = [string](Get-DvProp $evidence 'umRunJsonSha256')
+        $umFile = Join-Path $dir 'um-run.json'
+        if ($umClaim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $umFile -PathType Leaf)) { $Incomplete.Add('EVIDENCE_ABSENT: um-run.json (evidence.umRunJsonSha256) is not in the evidence') }
+        elseif ((Get-DvSha256OfFile $umFile) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
+        else {
+            try { $umRun = (ConvertTo-DvText ([IO.File]::ReadAllBytes($umFile))) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON'); $umRun = $null }
+            if ($null -ne $umRun -and ($umRun -isnot [System.Management.Automation.PSCustomObject] -or [string](Get-DvProp $umRun 'schema') -cne $script:UmRunSchema)) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not a dual-venue um-run record'); $umRun = $null }
+        }
+        $files = Get-DvProp $block 'files'
+        if ($null -eq $files) { $Incomplete.Add('EVIDENCE_ABSENT: autoSession.files lists no published file') }
+        else {
+            foreach ($name in @(Get-DvKeys $files)) {
+                $isThumb = $name -cmatch '^thumbs/thumb_[0-9]{2}_[A-Za-z0-9._-]{1,120}\.png(?![\s\S])'
+                if (-not ($isThumb -or $name -cin $script:AutoSessionEvidenceFiles)) { $Invalid.Add("EVIDENCE_UNPARSABLE: autoSession.files names '$name', which an auto-session job does not publish"); continue }
+                $claim = [string](Get-DvProp $files $name)
+                $file = Join-Path (Join-Path $dir 'auto-session') ($name -replace '/', '\')
+                if ($claim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { $Incomplete.Add("EVIDENCE_ABSENT: auto-session/$name is not in the evidence"); continue }
+                $b = [IO.File]::ReadAllBytes($file)
+                if ((Get-DvSha256OfBytes $b) -cne $claim) { $Invalid.Add("EVIDENCE_HASH_MISMATCH: auto-session/$name does not hash to the sha256 the receipt claims"); continue }
+                if ($isThumb) { if ($null -eq (Get-DvPngImageProblem -Bytes $b)) { $thumbOk++ } else { $Invalid.Add("EVIDENCE_UNPARSABLE: auto-session/$name is not a decodable PNG") } }
+                else { $texts[$name] = ConvertTo-DvText $b }
+            }
+        }
+    }
+    $summary = $null
+    if ($texts.ContainsKey('summary.json')) {
+        try { $summary = $texts['summary.json'] | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: auto-session/summary.json is not valid JSON') }
+        if ($null -ne $summary -and $summary -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: auto-session/summary.json is not one JSON object'); $summary = $null }
+    }
+    elseif ($null -ne $files) { $Incomplete.Add('EVIDENCE_ABSENT: auto-session/summary.json is not listed in autoSession.files') }
+    if (-not $texts.ContainsKey('run.log') -and $null -ne $files -and $Outcome -cin @('PASS', 'FAIL')) { $Incomplete.Add('EVIDENCE_ABSENT: auto-session/run.log is not listed in autoSession.files') }
+    if ($null -ne $summary) {
+        $venueName = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'name')
+        foreach ($pair in @(@('schema', $script:AutoSessionJobSchema), @('legType', 'auto-session'), @('clipId', [string](Get-DvProp $subject 'clipId')), @('backend', $backend),
+                            @('declaredVenue', $venueName), @('venue', $venueName), @('buildManifestSha256', [string](Get-DvProp $subject 'buildManifestSha256')))) {
+            if ([string](Get-DvProp $summary $pair[0]) -cne $pair[1]) { $Invalid.Add("AUTO_SESSION_SUMMARY_MISMATCH: auto-session/summary.json $($pair[0]) is not the receipt's") }
+        }
+        if ($null -ne $umRun -and [string](Get-DvProp $summary 'result') -cne [string](Get-DvProp $umRun 'resultToken')) { $Invalid.Add('AUTO_SESSION_SUMMARY_MISMATCH: auto-session/summary.json result is not the RESULT the job printed') }
+        if ($null -ne $contract -and [string](Get-DvProp $summary 'lookFlavor') -cne [string](Get-DvProp (Get-DvProp $contract 'autoSession') 'lookFlavor')) { $Invalid.Add('AUTO_SESSION_SUMMARY_MISMATCH: auto-session/summary.json lookFlavor is not the leg spec''s') }
+        if (@(Get-DvProp $summary 'appArguments').Count -ne 0) { $Invalid.Add('AUTO_SESSION_SUMMARY_MISMATCH: the app was launched with arguments; an auto-session leg passes none') }
+        # the store the job seeded: nothing for 'auto' (a fresh store), Playback/Backend=cpu for 'cpu'
+        $seed = [string](Get-DvProp $summary 'settingsSeed')
+        if ($seed -cne $(if ($backend -ceq 'cpu') { 'cpu' } else { '' })) { $Invalid.Add("AUTO_SESSION_SEED_MISMATCH: the job seeded '$seed' for the '$backend' token") }
+    }
+    if ($Invalid.Count -eq 0 -and $Incomplete.Count -eq 0 -and $null -ne $summary -and $null -ne $umRun -and $null -ne $contract) {
+        $exit = Get-DvAutoSessionInt ([string](Get-DvProp $umRun 'exitCode'))
+        if ($null -eq $exit -or $exit -lt [int]::MinValue -or $exit -gt [int]::MaxValue) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json carries no 32-bit integer exitCode') }
+        else {
+            $ev = Get-DvAutoSessionEvidence -Backend $backend -LogText ([string]$texts['run.log']) -ClipFileName ([string](Get-DvProp $summary 'clipViewName')) -AppExitCode (Get-DvProp $summary 'appExitCode') -ThumbCount $thumbOk
+            if (-not (Test-DvJsonEquivalent (Get-DvProp $Receipt 'metrics') (ConvertFrom-Json (ConvertTo-Json $ev.metrics -Depth 8 -Compress)))) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: the receipt metrics are not the auto-session metrics of the hashed run log') }
+            if ([string](Get-DvProp $block 'backendLine') -cne [string]$ev.backendLine) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: autoSession.backendLine is not the hashed run log''s') }
+            $role = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'role')
+            $criteria = Get-DvProp (Get-DvProp (Get-DvProp $contract 'criteria') $role) $backend
+            $derived = Get-DvAutoSessionOutcome -ResultToken ([string](Get-DvProp $umRun 'resultToken')) -ExitCode ([int]$exit) -Evidence $ev -Criteria $criteria
+            if (-not (Test-DvOrdinalIn $derived.outcome @('PASS', 'FAIL'))) { $Invalid.Add("OUTCOME_NOT_DERIVABLE: the auto-session evidence derives $($derived.outcome) ($($derived.detail)), which is not a PASS/FAIL signal") }
+            elseif ($derived.outcome -cne $Outcome) { $Invalid.Add("OUTCOME_NOT_DERIVED: the auto-session evidence and the leg's criteria derive $($derived.outcome) but the receipt says $Outcome") }
+        }
+    }
+    elseif ($Invalid.Count -eq 0 -and $Incomplete.Count -eq 0) { $Invalid.Add('OUTCOME_NOT_DERIVABLE: the auto-session summary, um-run record or leg spec is not readable, so the outcome cannot be re-derived') }
+    $reasons = @($Invalid.ToArray()) + @($Incomplete.ToArray())
+    if ($Production) { $reasons += 'VENUE_ANCHOR_ABSENT: no venue-held anchor (a venue-signed summary.json, or a re-read of the venue outbox by jobId) exists, so a production receipt is advisory: it is never VERIFIED and never a usable PASS (DUAL-VENUE-PASS-PROVENANCE-1)' }
+    $status = $(if ($Invalid.Count -gt 0) { 'INVALID' } elseif ($Incomplete.Count -gt 0) { 'INCOMPLETE' } elseif ($Mode -ceq 'offline-test') { 'VERIFIED_OFFLINE_TEST' } elseif ($Production) { 'ADVISORY' } else { 'VERIFIED' })
+    [pscustomobject]@{ valid = ($status -in @('VERIFIED', 'VERIFIED_OFFLINE_TEST')); status = $status; reasons = $reasons; unbound = $Unbound; evidenceDir = $dir; legType = 'auto-session' }
+}
+
 function Test-DvReceiptValid {
     <#
     .SYNOPSIS
@@ -7222,6 +7598,10 @@ function Test-DvReceiptValid {
     $exportCheck = Test-DvExportReceiptValid -Receipt $Receipt -Production $production -CommittedSpec $spec -AllowOffline ([bool]$AllowOfflineTestMode) -OfflineLegSpecBytes $OfflineLegSpecBytes `
         -EvidenceDir $EvidenceDir -Invalid $invalid -Incomplete $incomplete -Unbound $unbound -Outcome $outcome -Mode $mode
     if ($null -ne $exportCheck) { return $exportCheck }
+    # ---- PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: an auto-session receipt carries no playback blocks either; its autoSession block is re-derived from its own hashed files
+    $autoSessionCheck = Test-DvAutoSessionReceiptValid -Receipt $Receipt -Production $production -CommittedSpec $spec -AllowOffline ([bool]$AllowOfflineTestMode) -OfflineLegSpecBytes $OfflineLegSpecBytes `
+        -EvidenceDir $EvidenceDir -Invalid $invalid -Incomplete $incomplete -Unbound $unbound -Outcome $outcome -Mode $mode
+    if ($null -ne $autoSessionCheck) { return $autoSessionCheck }
 
     # ---- the run: re-derived from HASHED files ---------------------------------------------------------------------------------
     $ev = Read-DvEvidenceSet -Receipt $Receipt -EvidenceDir $EvidenceDir
@@ -9714,4 +10094,5 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
-    Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText
+    Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText,
+    Get-DvAutoSessionShapeRefusal, Get-DvAutoSessionEvidence, Get-DvAutoSessionOutcome, Get-DvAutoSessionMessages, ConvertFrom-DvAutoSessionFields
