@@ -2035,9 +2035,14 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                     && std::isfinite( verifyBalG )
                     && std::isfinite( verifyBalBA )
                     && ( fabs( verifyBalG ) > 5.0 || fabs( verifyBalBA ) > 6.0 || verifyBalBA >= 4.0 );
-                const bool mildWarmCoolCastOvercooled =
-                    mildWarmIndoorBaseCandidate
-                    && primaryFailReason == QStringLiteral("verify-room-cool-cast-rejected")
+                // A neutral patch in a dark room can put the visible mean just
+                // over the blue limit. Let the existing bounded walk try a
+                // warmer picture. Verification still uses the original limits.
+                const bool retryOvercooled =
+                    primaryFailReason == QStringLiteral("verify-room-cool-cast-rejected")
+                    && ( mildWarmIndoorBaseCandidate
+                      || ( verify.stats.visibleMeanB - verify.stats.visibleMeanR <= 10.0
+                        && lookAssistCoolFraction( verify ) <= 0.25 ) )
                     && static_cast<int64_t>( verify.stats.balanceSamples ) >= requiredNeutralGain
                     && std::isfinite( out->tungstenVerifyWarmFraction )
                     && out->tungstenVerifyWarmFraction <= warmLocusFraction
@@ -2047,12 +2052,12 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                     && std::isfinite( verifyBalBA );
                 if( primaryFailReason == QStringLiteral("verify-surface-not-neutral")
                  || residualRoomBalanceBias
-                 || mildWarmCoolCastOvercooled )
+                 || retryOvercooled )
                 {
                     // Seed rendered fallback directly from (solvedTemperature, solvedTint) instead of resetting
                     // back to probeTint = 0, and steer on room neutral balance when the room has residual bias.
                     seedFallbackFromVerify = true;
-                    steerFromRoomBalance = residualRoomBalanceBias || mildWarmCoolCastOvercooled;
+                    steerFromRoomBalance = residualRoomBalanceBias || retryOvercooled;
                     verifySeedTemp = solvedTemperature;
                     verifySeedTint = solvedTint;
                     verifySeedSurface = solutionSurface;
@@ -2153,9 +2158,9 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                 const double bestCoolFrac = lookAssistCoolFraction( bestPicture );
                 const double maxAllowedCoolFrac = mildWarmIndoorBaseCandidate ? 0.38 : 0.25;
                 const double maxAllowedVisBA = mildWarmIndoorBaseCandidate ? 10.0 : 6.0;
-                const bool overCooledCoolCast = mildWarmIndoorBaseCandidate
-                    && ( ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
-                      || verifyVisBA > maxAllowedVisBA );
+                const bool overCooledCoolCast =
+                    ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
+                    || verifyVisBA > maxAllowedVisBA;
                 if( overCooledCoolCast )
                 {
                     const double visExcess = qMax( 0.0, verifyVisBA - ( maxAllowedVisBA - 2.0 ) );

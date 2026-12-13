@@ -2164,7 +2164,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         for( size_t w = 0; w < workerMlvs.size(); ++w )
         {
             mlvObject_t *wMlv = workerMlvs[w];
-            processingObject_t *wProc = extraClones[w] ? extraClones[w] : clone;
+            // Never let an allocation failure share mutable processing state.
+            // The remaining workers drain the same atomic queue.
+            processingObject_t *wProc = extraClones[w];
+            if( !wProc ) continue;
             threads.emplace_back( [&, wMlv, wProc]()
             {
                 const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );

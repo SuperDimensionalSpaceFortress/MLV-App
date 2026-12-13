@@ -23,6 +23,55 @@
 
 using namespace lookassist;
 
+TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandle)
+{
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(job.clipPath)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    job.receipt.setLookAssistEnabled(true);
+    job.receipt.setLookAssistDynamic(true);
+    job.receipt.setRawFixesEnabled(true);
+    job.receipt.setDualIso(1);
+    job.receipt.setDualIsoAutoCorrected(1);
+    job.receipt.setChromaSmooth(1);
+    job.receiptIdentity = &job.receipt;
+    job.anchorKeyframe = LookAssistKeyframe{0, 140, 5600, 0};
+    job.workerCount = 2; // Exercise parallel sampling even on small CI runners.
+    job.config.maxKeyframes = 5;
+    job.config.sampleIntervalSeconds = 0.06;
+    job.downscaleFactor = 8;
+
+    mlvObject_t *clip = DynamicLookAssistSampler::openPrivateClipForSampling(job.clipPath);
+    ASSERT_TRUE(clip != nullptr);
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    setMlvCpuCores(clip, 2);
+    job.cutOut0 = static_cast<int>(getMlvFrames(clip)) - 1;
+    ASSERT_TRUE(lookAssistDynamicSampleFrames(0, job.cutOut0, getMlvFramerate(clip), job.config).size() >= 4);
+    ReceiptSettings receipt = job.receipt;
+    ReceiptApplier::applyToMlv(&receipt, clip, proc);
+    ReceiptApplier::applyLookAssistGradeToProcessing(&receipt, proc);
+    processingSetExposureStops(proc, receipt_grade::exposureStops(job.anchorKeyframe.exposure));
+    processingSetWhiteBalance(proc, job.anchorKeyframe.temperature, 0.0);
+    LookAssistKeyframeCurve serial;
+    const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+        clip, proc, 0, job.cutOut0, job.anchorKeyframe, job.wbBounds,
+        job.downscaleFactor, 2, job.config, &serial);
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+    ASSERT_TRUE(ok);
+
+    DynamicLookAssistSampler sampler;
+    DynamicLookAssistSampler::Result parallel;
+    QObject receiver;
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { parallel = r; });
+    ASSERT_TRUE(sampler.waitForIdle(90000));
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(parallel.success);
+    ASSERT_EQ(serial.serialize().toStdString(), parallel.curve.serialize().toStdString());
+}
+
 TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin)
 {
     const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
