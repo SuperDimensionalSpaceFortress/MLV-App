@@ -1035,12 +1035,13 @@ bool GpuGlComputeRecon::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
             &log);
         if (m_programs[i] == 0)
         {
-            m_lastError = log.isEmpty()
+            const QString preservedError = log.isEmpty()
                 ? QStringLiteral("Failed to compile Dual-ISO recon compute shader %1")
                       .arg(QString::fromLatin1(specs[static_cast<size_t>(i)].name))
                 : log;
             cleanup(ctx);
             m_shaderFailed = true;
+            m_lastError = preservedError;
             if (reason) *reason = m_lastError;
             return false;
         }
