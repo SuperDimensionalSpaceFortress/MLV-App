@@ -256,8 +256,8 @@ void main()
     int channel = fc_rggb(row, col);
     double wb = (channel == 0) ? double(uWbR) : ((channel == 2) ? double(uWbB) : double(uWbG));
     int srcIdx = row * uWidth + col;
-    uint packed = inBayer16[uint(srcIdx) >> 1u];
-    uint rawU16 = (packed >> ((uint(srcIdx) & 1u) * 16u)) & 0xffffu;
+    uint packedPair = inBayer16[uint(srcIdx) >> 1u];
+    uint rawU16 = (packedPair >> ((uint(srcIdx) & 1u) * 16u)) & 0xffffu;
     float normalized = float((double(rawU16) - double(uBlackLevel)) * wb) / 65535.0;
     int idx = rr * TILE_SIZE + cc;
     f0[OFF_CFA + idx] = normalized;
@@ -1619,13 +1619,14 @@ bool GpuGlComputeAmaze::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
             &log);
         if (m_programs[i] == 0)
         {
-            m_lastError = log.isEmpty()
+            const QString preservedError = log.isEmpty()
                 ? QStringLiteral("Failed to compile AMaZE compute shader %1")
                       .arg(QString::fromLatin1(specs[static_cast<size_t>(i)].name))
                 : log;
             m_shaderFailed = true;
             cleanup(ctx);
             m_shaderFailed = true; // preserve sticky failure across cleanup
+            m_lastError = preservedError;
             if (reason) *reason = m_lastError;
             return false;
         }
