@@ -12983,7 +12983,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     if( !options.windowScreenshotOutputPath.isEmpty() )
     {
         ui->statusBar->show();
-        if( m_pFpsStatus )
+        if( m_pFpsStatus && statusBar()->currentMessage().isEmpty() )
         {
             m_pFpsStatus->show();
             m_pFpsStatus->update();
@@ -15916,7 +15916,7 @@ void MainWindow::initGui( void )
 
     //Phase 4E: Set up playback-quality status indicator. Tooltip-described
     //and toggleable via the Playback menu.
-    m_pPlaybackQualityIndicator = new QLabel( statusBar() );
+    m_pPlaybackQualityIndicator = new PlaybackQualityStatusLabel( statusBar() );
     m_pPlaybackQualityIndicator->setMaximumWidth( 360 );
     m_pPlaybackQualityIndicator->setMinimumWidth( 160 );
     m_pPlaybackQualityIndicator->setText( tr( "Playback: Smooth" ) );
@@ -29913,11 +29913,6 @@ void MainWindow::setPlaybackQualityIndicatorVisible( bool visible, bool persist 
     m_playbackQualityIndicatorVisible = visible;
     if ( ui->actionPlaybackShowQualityIndicator )
         ui->actionPlaybackShowQualityIndicator->setChecked( visible );
-    if ( m_pPlaybackQualityIndicator )
-    {
-        if ( visible ) m_pPlaybackQualityIndicator->show();
-        else m_pPlaybackQualityIndicator->hide();
-    }
     if ( persist )
     {
         playbackQualityShowIndicatorWriteToSettings( visible );
@@ -29956,14 +29951,7 @@ void MainWindow::updatePlaybackQualityIndicator( void )
      * visibility/text writes when the indicator is hidden. */
     if ( m_pPlaybackQualityIndicator )
     {
-        if ( m_playbackQualityIndicatorVisible && m_pPlaybackQualityIndicator->isHidden() )
-        {
-            m_pPlaybackQualityIndicator->show();
-        }
-        else if ( !m_playbackQualityIndicatorVisible && !m_pPlaybackQualityIndicator->isHidden() )
-        {
-            m_pPlaybackQualityIndicator->hide();
-        }
+        m_pPlaybackQualityIndicator->setIndicatorVisible( m_playbackQualityIndicatorVisible );
     }
 
     const int envScale = playback_scale_factor_env_override();

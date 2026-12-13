@@ -11,6 +11,7 @@ extern "C" {
 }
 #include "../../platform/qt/Histogram.h"
 #include "../../platform/qt/LookLabelOverlay.h"
+#include "../../platform/qt/PlaybackQualityStatusLabel.h"
 #include "../../platform/qt/LookLabelPolicy.h"
 #include "../../platform/qt/MainWindowGpuPreviewPolicy.h"
 #include "../../platform/qt/PlaybackScopesDuringPlayback.h"
@@ -658,6 +659,7 @@ class GuiSmokeTest : public QObject
     Q_OBJECT
 
 private slots:
+    void playbackQualityYieldsToStatusMessages();
     void rgb16DisplayReferencePreservesEndpoints();
     void checkedStateUpdatesPalette();
     void playerShortcutMap_tableIsTheStandardMap();
@@ -839,6 +841,42 @@ QImage legacyLookLabelOverlayImage( const QString &text, int fontPx )
     return image;
 }
 } // namespace
+
+void GuiSmokeTest::playbackQualityYieldsToStatusMessages()
+{
+    QStatusBar bar;
+    PlaybackQualityStatusLabel quality(&bar);
+    quality.setText(QStringLiteral("Playback: Smooth [env] [CPU]"));
+    bar.addWidget(&quality);
+    QLabel progress(QStringLiteral("70%"), &bar);
+    bar.addPermanentWidget(&progress);
+    bar.resize(1200, 40);
+    bar.show();
+    QCoreApplication::processEvents();
+    QVERIFY(quality.isVisible());
+
+    for (int width : {1200, 650})
+    {
+        bar.resize(width, 40);
+        bar.showMessage(QStringLiteral("Keyframing Look..."));
+        quality.setIndicatorVisible(true); // Mode refresh while the temporary message owns the left side.
+        QVERIFY(!quality.isVisible());
+        QVERIFY(progress.isVisible());
+        bar.showMessage(QStringLiteral("Keyframing Look (7/33)..."));
+        quality.setText(QStringLiteral("Playback: Quality Full res [ui] [CPU]"));
+        quality.setIndicatorVisible(false);
+        quality.setIndicatorVisible(true);
+        QVERIFY(!quality.isVisible());
+        bar.clearMessage();
+        QVERIFY(quality.isVisible());
+        bar.showMessage(QStringLiteral("Solving white balance..."));
+        quality.setIndicatorVisible(false);
+        bar.clearMessage();
+        QVERIFY(!quality.isVisible());
+        quality.setIndicatorVisible(true);
+        QVERIFY(quality.isVisible());
+    }
+}
 
 void GuiSmokeTest::lookLabelOverlaySingleLineIsUnchanged()
 {
