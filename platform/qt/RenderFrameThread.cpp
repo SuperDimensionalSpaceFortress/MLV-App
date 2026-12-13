@@ -5645,6 +5645,9 @@ bad_frame_redraw:
                                       slot.rawImage16.data(),
                                       workerThreads,
                                       playbackScaleFactor );
+        /* CPU-AUTO-RESOLUTION-CADENCE-1 r4: this entry takes rawImage16 only as its destination -- it never consumes
+         * the worker's Bayer, and a processed16 cache hit reads no raw -- so the worker's decode is not this frame's. */
+        if( decodedRawFrame ) cpuAutoRenderRefusedWorkerRaw = true;   /* r4 (adversary r4 pass 2 A3) */
         slot.dualIsoPreviewHistogramMs = llrpGetLastDualIsoPreviewHistogramMilliseconds();
         slot.dualIsoPreviewRegressionMs = llrpGetLastDualIsoPreviewRegressionMilliseconds();
         slot.dualIsoPreviewRowscaleMs = llrpGetLastDualIsoPreviewRowscaleMilliseconds();
