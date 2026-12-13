@@ -26207,6 +26207,84 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual(out, {"a": {"recon": 16, "prep": 16}, "b": {"recon": 16, "prep": 16}})
 
+    def test_r4_sol_b1_a_malformed_thread_count_key_is_unreadable_never_unset(self) -> None:
+        # sol r3 B1 on a88c17bd, its inputs verbatim: `worker_threads=16 env_playback_max_threads:8` and a bare `env_playback_max_threads` beside a
+        # 20-CPU 12/6 off record. The field reader dropped the malformed key, so the gate read the cap as unset (16) and admitted the record. A
+        # thread-count key the start record names other than as one `<key>=<value>` field is UNREADABLE (fail closed), never absent.
+        unset = "env_force_threads=unset env_force_singlethread=unset env_disable_playback_thread_cap=unset env_omp_num_threads=unset"
+        for tail in ("env_playback_max_threads:8", "env_playback_max_threads", "env_playback_max_threads=", "x.env_playback_max_threads=8",
+                     "y=env_playback_max_threads", "env_playback_max_threads=unset env_playback_max_threads:8"):
+            start = f"playback_smoke.start session=3 worker_threads=16 {unset} {tail}"
+            with self.subTest(tail=tail, gate="team"):
+                v = self.team(self.wrap(start, self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            if tail != "env_playback_max_threads=":
+                with self.subTest(tail=tail, gate="worker control (Get-DvInheritedWorkerOverrides sibling)"):
+                    w = self.workers({}, self.wrap(start))
+                    self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        # siblings: every no-override key of the team gate and every key Get-DvInheritedWorkerOverrides reads
+        for tail in ("env_omp_num_threads:4", "env_force_threads", "env_disable_playback_thread_cap:1", "env_force_singlethread:1", "z=env_omp_num_threads"):
+            with self.subTest(tail=tail, gate="team sibling"):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(tail=tail, gate="worker control sibling"):
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        for tail in ("worker_threads:8", "worker_threads", "q=worker_threads"):
+            with self.subTest(tail=tail, gate="the cap itself"):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+                w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
+        # the product's own shape (every key once, as `<key>=<value>`) stays readable, a name that only CONTAINS a key is another key
+        for tail in (f"{unset} env_playback_max_threads=unset", f"{unset} env_playback_max_threads=0", "env_playback_max_threads_x:8 xenv_omp_num_threads"):
+            with self.subTest(tail=tail, clean=True):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}", self.OMP_OFF))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("NOT_REQUESTED", False), w)
+
+    def test_r4_sol_b2_a_quoted_value_that_spans_spaces_is_one_token(self) -> None:
+        # sol r3 B2 on a88c17bd, its input verbatim: `playback_smoke.start session=4 worker_threads=8 x='a session=3 b'` beside the clean session 3
+        # start. The declaration scanner split on the spaces inside the quoted value and counted `session=3` as a second session 3 record. A closed
+        # quoted span is one token, as the field reader's quote mask reads it, so that record is session 4's alone.
+        for competing in ("playback_smoke.start session=4 worker_threads=8 x='a session=3 b'",
+                          'playback_smoke.start session=4 worker_threads=8 x="a session=3 b"',
+                          "playback_smoke.start session=4 worker_threads=8 x='a session=3 b' env_omp_num_threads=4"):
+            for order in ("before", "after"):
+                clean = "playback_smoke.start session=3 worker_threads=16"
+                log = self.wrap(competing, clean, self.OMP_OFF) if order == "before" else self.wrap(clean, competing, self.OMP_OFF)
+                with self.subTest(competing=competing, order=order, gate="team"):
+                    v = self.team(log)
+                    self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+                with self.subTest(competing=competing, order=order, gate="worker control"):
+                    w = self.workers({}, log)
+                    self.assertEqual((w["verdict"], w["blocks"]), ("NOT_REQUESTED", False), w)
+                with self.subTest(competing=competing, order=order, gate="reader"):
+                    self.assertEqual(self.start_read(log), {"found": True, "unreadable": False, "count": 1, "wt": "16"})
+        # sol's siblings: pace_unpaced, pace_summary and cpu_summary read through the same scanner
+        proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.pace_unpaced session=4 active=0 x='a session=3 b'",
+                                                    "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["verdict"], out["blocks"]), ("HONOURED", False), out)
+        log = self.wrap("playback_smoke.pace_summary session=4 timeline_fps_after_first_present=10 x='a session=3 b'",
+                        "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                        "playback_smoke.cpu_summary session=4 avg_llrawproc_dual_iso_ms=1 x=\"a session=3 b\"",
+                        "playback_smoke.cpu_summary session=3 avg_llrawproc_dual_iso_ms=9")
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (59.9, 9), out)
+        # fail closed is kept: an UNCLOSED quote protects nothing (its spaces still split), a quoted declaration still declares, and a quoted
+        # declaration value with a space is no integer, so it may name any session
+        for competing in ("playback_smoke.start session=4 worker_threads=8 x='a session=3 b",
+                          "playback_smoke.start session=4 worker_threads=8 'a session=3 b'",
+                          "playback_smoke.start session=4 session='3' worker_threads=8",
+                          "playback_smoke.start session=4 session='3 4' worker_threads=8"):
+            with self.subTest(competing=competing, fail_closed=True):
+                v = self.team(self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
     @staticmethod
     def oracle_start_read(bodies: list) -> dict:
         """An independent Python reading of the r3 rule for one log's `playback_smoke.start` record bodies (from the marker on, unmasked)."""
@@ -26231,9 +26309,25 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                     i += 1
             return "".join(out)
 
+        def tokens(text: str) -> list:
+            # r4 (sol r3 B2): a CLOSED quoted span (any quote to the next quote of the same kind, the field reader's mask) is one token, so its
+            # spaces never split; a quote with no closer is a plain character (its spaces still split: fail closed)
+            out, start, i = [], 0, 0
+            while i < len(text):
+                if text[i] == " ":
+                    out.append(text[start:i])
+                    start = i + 1
+                elif text[i] in "\"'":
+                    j = text.find(text[i], i + 1)
+                    if j >= 0:
+                        i = j
+                i += 1
+            out.append(text[start:])
+            return out
+
         def decls(text: str) -> list:
             found = []
-            for tok in text.split(" "):
+            for tok in tokens(text):
                 t = tok.replace('"', "").replace("'", "")
                 if "=" not in t:
                     continue
@@ -26259,6 +26353,9 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z0-9_]+)\x1a", masked):
             keys.setdefault(m.group(1).lower(), []).extend(["?", "?"])
         wts = keys.get("worker_threads", [])
+        # r4 (sol r3 B1): a thread-count key named anywhere but as a `<key>=` field token (`worker_threads:8`, a bare word, a value) is unreadable
+        if len(re.findall(r"(?<![A-Za-z0-9_])worker_threads(?![A-Za-z0-9_])", masked, re.IGNORECASE)) > len(wts):
+            wts = []
         return {"found": True, "unreadable": False, "wt": wts[0] if len(wts) == 1 else None}
 
     def test_property_the_start_reader_matches_an_exact_oracle_on_generated_logs(self) -> None:
@@ -26271,10 +26368,14 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         rng = random.Random(20261212)
         prefixes = ("[2026-12-12T00:00:00.000Z] ", "[INFO] ", "[0x1a2b] ", "[fixture worker_threads=7 end] ", "[k worker_threads=9] ")
         glues = (" session={s}", "/session={s}", ",session={s}", " q='session={s}'", " session=\"{s}\"", " SESSION='0{s}'", " x=session={s}",
-                 "\tsession={s}", " env_a=\"a b session={s}\"")
+                 "\tsession={s}", " env_a=\"a b session={s}\"",
+                 # r4 (sol r3 B2): quoted values that span spaces, closed (one token) and unclosed (a plain quote)
+                 " x='a session={s} b'", " x=\"a session={s} b\"", " x='a session={s}", " 'a session={s} b'")
+        # r4 (sol r3 B1): a thread-count key named other than as one `<key>=<value>` field
+        malformed = (" worker_threads:8", " worker_threads", " y=worker_threads", " x.worker_threads=8")
         chars = ("\t", " ", " ", "​", "﻿", " ", "\u0085", "­", "️", "\U000e0001", "\U0001f600")
         logs, expected = [], []
-        for _ in range(96):
+        for _ in range(160):
             starts, bodies = [], []
             for _ in range(rng.choice((0, 1, 1, 1, 2, 3))):
                 session = rng.choice((3, 3, 3, 2))
@@ -26289,6 +26390,8 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                     body += f" worker_threads={wt}"
                 if rng.random() < 0.15 and wt is not None:
                     body += f" worker_threads={wt}"
+                if rng.random() < 0.15:
+                    body += rng.choice(malformed)
                 if rng.random() < 0.2:
                     c = rng.choice(chars)
                     body += rng.choice((f" probe=x{c}env_omp_num_threads=4", f"{c}worker_threads=8", f" env_force_singlethread=0{c}"))
