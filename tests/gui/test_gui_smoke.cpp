@@ -5922,9 +5922,15 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     QCOMPARE(QSize(win->m_pendingDisplayWidth, win->m_pendingDisplayHeight), displaySize);
     QVERIFY(!win->m_glInitialized);
     QVERIFY(GpuDisplayWindow::paintPendingForSerialIfActive(serialA));
+    foreignSurface.destroy();
+    foreignSurface.setFormat(win->context()->format());
+    foreignSurface.create();
+    QVERIFY(win->context()->makeCurrent(&foreignSurface));
     quint64 forced = 0;
     QVERIFY(GpuDisplayWindow::paintPendingNowIfActive(&forced));
     QCOMPARE(forced, serialA);
+    QCOMPARE(win->context()->surface(), static_cast<QSurface *>(&foreignSurface));
+    win->doneCurrent();
     win->makeCurrent();
     GLint rowLength = 0;
     win->context()->functions()->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
