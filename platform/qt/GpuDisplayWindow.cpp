@@ -91,7 +91,12 @@ class WindowFramebufferScope final
 {
 public:
     explicit WindowFramebufferScope(QOpenGLContext *context)
-        : owner(context), gl(context->functions()), separateTargets(context->format().majorVersion() >= 3)
+        : owner(context), gl(context->functions()),
+          separateTargets(context->format().majorVersion() >= 3
+              || context->hasExtension("GL_ARB_framebuffer_object")
+              || context->hasExtension("GL_EXT_framebuffer_blit")
+              || context->hasExtension("GL_ANGLE_framebuffer_blit")
+              || context->hasExtension("GL_NV_framebuffer_blit"))
     {
         if (QOpenGLContext::currentContext() != owner) return;
         gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw);
