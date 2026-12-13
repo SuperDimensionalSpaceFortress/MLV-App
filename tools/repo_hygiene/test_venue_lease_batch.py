@@ -10798,7 +10798,7 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         # (VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r5: the one use of the resolver is -RunDir's, in the run-dir setup AFTER the -ReceiptRoot guard; it never takes -ReceiptRoot)
         rr_guard = batch_text[batch_text.index("if ([string]::IsNullOrWhiteSpace($ReceiptRoot))"):batch_text.index("\n$DeadlineUtc = ")]
         self.assertNotIn("GetUnresolvedProviderPathFromPSPath", rr_guard, "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
-        self.assertEqual(re.findall(r"GetUnresolvedProviderPathFromPSPath\(([^)]*)\)", batch_text), ["$RunDir"], "the resolver never takes -ReceiptRoot")
+        self.assertEqual(re.findall(r"GetUnresolvedProviderPathFromPSPath\(([^)]*)\)", batch_text), ["$RunDir, [ref]$rdProvider, [ref]$rdDrive"], "the resolver never takes -ReceiptRoot")
         self.assertLess(batch_text.index("Test-DvLocalReceiptRoot -Path $ReceiptRoot"), batch_text.index("GetUnresolvedProviderPathFromPSPath"))
         # a provider-qualified or drive-relative spelling stays refused (the helper resolves a relative value through the file system only)
         base = self.clean_base()
@@ -12273,7 +12273,15 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             root = self.case / f"drv-{i}"
             (root / "sub").mkdir(parents=True)
             rows.append((i, root, spec_t.replace("{V}", f"VLB{i}").replace("{D}", str(root)), root / rel if rel else root))
-        script = ("function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n"
+        # r5 adversary-e8faec83.json A1 (introduced by e8faec83): a -RunDir on another provider (HKCU:\Software, Variable:, Env:) resolved to a bare provider path that the
+        # write then read RELATIVE to the file-system location (C:\case\HKEY_CURRENT_USER\Software\batch-jobs). A -RunDir whose provider path is not a fully qualified
+        # file-system path is now refused typed before the write (here Variable: and Env:, process-local, and a provider-qualified relative path; nothing may be made).
+        for spec_t in ("Variable:\\vlb-rd", "Env:\\VLB_RD_PROBE", "FileSystem::rel3"):
+            i = len(rows)
+            root = self.case / f"drv-{i}"
+            (root / "sub").mkdir(parents=True)
+            rows.append((i, root, spec_t, None))
+        script = ("function Stop-Usage([string]$Message) { throw \"BATCH_USAGE $Message\" }\n"
                   "function Invoke-Setup([string]$Spec) { $RunDir = $Spec; $DeadlineUtc = ''\n" + block + "\nreturn $RunDir + '|' + $jobDir }\n")
         for i, root, spec, _ in rows:
             script += (f"$null = New-PSDrive -Name 'VLB{i}' -PSProvider FileSystem -Root '{psq(root)}' -Scope Global; Set-Location -LiteralPath 'VLB{i}:\\sub'\n"
@@ -12289,6 +12297,10 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         bad = []
         for i, root, spec, want in rows:
             made = sorted(norm(p) for p in root.rglob("batch-jobs"))
+            if want is None:
+                if made or got.get(i) is None or not got[i][0].startswith("BATCH_USAGE RUN_DIR_NOT_A_FILE_SYSTEM_PATH ") or out.stdout.count(f"ROW|{i}|"):
+                    bad.append({"spec": spec, "refused": got.get(i), "batch-jobs made": made})
+                continue
             if made != [norm(want / "batch-jobs")]:
                 bad.append({"spec": spec, "batch-jobs made": made, "want": norm(want / "batch-jobs")})
             if got.get(i) is None or len(got[i]) != 2 or norm(got[i][0]) != norm(want) or norm(got[i][1]) != norm(want / "batch-jobs"):
@@ -12296,7 +12308,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(bad, [], f"{len(bad)} wrong: {bad}\n{out.stdout}{out.stderr}")
         self.assertIn("UNC|\\\\srv\\share\\run|\\\\srv\\share\\run\\batch-jobs", out.stdout)
         setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
-        self.assertLess(setup.index("$RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir)"),
+        self.assertLess(setup.index("$RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)"),
                         setup.index("New-Item -ItemType Directory"), "the run dir is resolved before the write is built from it")
 
     def test_deadline_utc_setup_fixtures_hold_under_a_scheduler_pause(self) -> None:
@@ -12349,8 +12361,13 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertEqual(setup.count("$dlClock = "), 1)
         self.assertNotIn("$dlClock.Elapsed $", setup, "every re-check counts from the anchor's end, never from the Stopwatch's start")
         past = setup.index("Stop-Usage \"DEADLINE_UTC_PAST ")
-        mk = setup.index("try {\n    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir)\n"
-                         "    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null\n    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path\n}\ncatch {\n")
+        # (r5: -RunDir is resolved, and refused unless it is a fully qualified file-system path, inside the same try, before the one write is built from it)
+        mk = setup.index("try {\n    $rdShown = $RunDir -replace '[\\p{C}\\p{Zl}\\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null\n"
+                         "    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)\n"
+                         "    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-Usage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ")
+        nk = setup.index("    New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null\n    $RunDir = (Resolve-Path -LiteralPath $RunDir).Path\n}\ncatch {\n")
+        self.assertEqual(setup[mk:nk].count("\n"), 4, "nothing but the resolution and its refusal stands between the try and the write")
+        mk = nk
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
         recheck_fail = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) ([DateTime]::UtcNow))", mk)
         recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)")

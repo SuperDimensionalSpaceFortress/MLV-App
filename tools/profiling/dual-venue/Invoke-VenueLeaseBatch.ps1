@@ -459,8 +459,12 @@ if ($null -ne $deadlineGiven -and ($deadlineGiven -le $dlCheckedUtc -or (Test-Dv
 # (adversary-894a1026.json A4: the -RunDir resolution is inside the same catch, so a setup that fails there after the deadline passed is typed too.)
 # r5 (keys r4b B1, adversary r4c A2): -RunDir is resolved to its provider path FIRST, against the PowerShell location, and the write and every later path are built from that
 # one value. Joined raw, a bare drive spec ('C:') made C:\batch-jobs at the drive root while Resolve-Path named the drive's current directory as the run dir.
+# (adversary-e8faec83.json A1: a -RunDir on another provider, HKCU:\Software or Env:\x, resolves to a bare provider path the write would read relative to the file-system
+# location; one whose provider path is not a fully qualified file-system path is refused typed, before the write.)
 try {
-    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir)
+    $rdShown = $RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null
+    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
+    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-Usage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
     New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'batch-jobs') | Out-Null
     $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 }
