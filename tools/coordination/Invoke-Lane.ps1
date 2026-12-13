@@ -3220,7 +3220,7 @@ $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $s
 # EVENT of this run -- the codex session rollout named by the stderr header's session id and started after $startedUtc --
 # never by stderr text, which tool output can forge. A timed-out run is never read (the runner, not the provider, ended it).
 # r2 pass 1 (adversary A2): an answered run, or a stderr naming no NO-ANSWER kind, never touches the sessions dir.
-$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer } else { $null }
+$providerEventKind = if ($cfg.engine -eq 'codex' -and -not $timedOut) { Get-CodexRolloutProviderEventKind -Text $stderrText -NotBefore $startedUtc -Answer $refusalAnswer -Prompt $Prompt } else { $null }
 $providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt -TimedOut:$timedOut -ProviderEventKind $providerEventKind
 # K4-ANSWER-END
 
