@@ -366,6 +366,13 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# CPU-SCALE8-X8-LEG-SPEC-1 (for CPU-SCALE8-X8-VENUE-LEG-1; Invoke-VenueLeg.ps1 refuses an uncommitted spec, LEG_SPEC_NOT_COMMITTED): the scale-8 copies of
+# the two s4 cpu-reduced look legs, keyed to the s4 cell each one copies. The -cpu-reduced- pair keeps playbackProcessing receipt (the Processed8 consumer);
+# the -cpu-subset- pair sets playbackProcessing subset (the Debayered16 consumer). Each differs from its source only in legId, card, scaleFactor 8 and,
+# for the subset pair, playbackProcessing; Look Assist stays forced Cinematic (legType look). test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8 pins that.
+CPU_SCALE8_LEGS = {f"legs/m16-1243-cpu-{consumer}-{mode}-s8.json": f"legs/m16-1243-cpu-reduced-{mode}-s4.json"
+                   for consumer in ("reduced", "subset") for mode in ("fullscreen", "windowed")}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *CPU_SCALE8_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9052,6 +9059,33 @@ class LegSpecSchemaTests(unittest.TestCase):
             for key in ("clipId", "playSeconds", "backends", "scaleFactor", "displayMode", "timeouts", "criteria"):
                 self.assertEqual(pace[key], cell[key], f"{rel}: {key}")
 
+    def test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1: each scale-8 cpu leg is the s4 cpu-reduced look leg of its display mode except legId, card, scaleFactor 8 and, for the
+        -cpu-subset- pair only, playbackProcessing subset (the Debayered16 consumer; receipt is the Processed8 consumer). Look Assist stays forced Cinematic,
+        so a later edit cannot quietly switch it off, move a leg to another consumer, or change any other field of the measured shape."""
+        self.assertEqual(len(CPU_SCALE8_LEGS), 4)
+        for rel, source_rel in CPU_SCALE8_LEGS.items():
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            source = json.loads((DV / source_rel).read_text(encoding="utf-8"))
+            self.jsonschema.validate(spec, self.schema)
+            self.assertEqual(spec["legId"], Path(rel).stem, rel)
+            self.assertEqual(spec["card"], "CPU-SCALE8-X8-VENUE-LEG-1", rel)
+            self.assertEqual(spec["scaleFactor"], 8, rel)
+            self.assertEqual(spec["displayMode"], source["displayMode"], rel)
+            self.assertEqual(spec["legType"], "look", rel)
+            self.assertEqual(spec["look"]["lookFlavor"], "cinematic", rel)
+            self.assertNotIn("disableLookAssist", spec["generatorArgs"], rel)
+            consumer = "subset" if "-cpu-subset-" in rel else "receipt"
+            self.assertEqual(spec["generatorArgs"]["playbackProcessing"], consumer, rel)
+            self.assertEqual(spec["generatorArgs"], dict(source["generatorArgs"], playbackProcessing=consumer), rel)
+            for key in set(spec) | set(source):
+                if key not in ("legId", "card", "scaleFactor", "generatorArgs"):
+                    self.assertEqual(spec.get(key), source.get(key), f"{rel}: {key}")
+        # A card venues.json does not name takes defaultRole supplementary on BOTH venues (adversary A1 on 17a37331), so no s8 leg could supply
+        # acceptance evidence: the card declares the roles of the s4 card it copies.
+        roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
+        self.assertEqual(roles["CPU-SCALE8-X8-VENUE-LEG-1"], roles["CPU-DUALISO-REDUCED-ISO-NOTCH-1"])
+
     def test_the_cpu_receipt_heavy_leg_is_the_cpu_reduced_pace_twin_with_the_frame_log_kept(self) -> None:
         """PROCESSED8-MEASURED-BRANCH-HEAVY-LEG-SPEC-1: the leg that routes a cpu leg's frames to Processed8 (playbackProcessing receipt; the default subset
         routes them to Debayered16) AND logs per-frame rows (telemetryArm HEAVY; LIGHT disables the playback_smoke.frame line). It is the cpu-reduced fullscreen
@@ -9549,6 +9583,12 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertRegex(spec["legId"], r"^m16-1243-cpu-reduced-(fullscreen|windowed)-s[24]$", path.name)
                 self.assertEqual(spec["backends"], ["cpu"], path.name)
                 self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "receipt", path.name)
+            elif spec["card"] == "CPU-SCALE8-X8-VENUE-LEG-1":   # the scale-8 copies of the s4 cpu-reduced look legs (CPU-SCALE8-X8-LEG-SPEC-1), named by consumer and cell
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertRegex(spec["legId"], r"^m16-1243-cpu-(reduced|subset)-(fullscreen|windowed)-s8$", path.name)
+                self.assertEqual(spec["backends"], ["cpu"], path.name)
+                # -cpu-reduced-: receipt (the Processed8 consumer); -cpu-subset-: subset (the Debayered16 consumer)
+                self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "subset" if "-cpu-subset-" in spec["legId"] else "receipt", path.name)
             elif spec["card"] == "CUDA-HEADROOM-1" and "legs/" + path.name in (*NATIVE_PACED_LEGS, *NATIVE_TRACE_LEGS, *RELEASE_SYNC_LEGS, *WAKE_POST_LEGS):   # the PACED M16-1457 native s2/s4 legs (r2 of the LUT-keep card)
                 # and their per-present trace twins (HFR-NATIVE-M16-1457-PRESENT-TRACE-LEGS-1, NATIVE_TRACE_LEGS; presentTrace only on a -trace- leg), the
                 # deferred-release isolation twin (HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 r7, RELEASE_SYNC_LEGS; the kill switch only on a -release-sync leg)
