@@ -3764,6 +3764,21 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
     }
 }
 $workCompleted = ($null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
+# NARROWED-1 r1 (adversary pass 2 A1): the unconfirmed refusal-lookup children are read ONCE, here, by List.ToArray()
+# under a try. @($list) inside the receipt literal throws "Argument types do not match" on some pwsh builds, which lost
+# the whole receipt; a read failure now records itself instead of the list.
+# NARROWED-1-UNCONFIRMED-BEGIN
+$refusalLookupUnconfirmed = @()
+try {
+    if ($null -ne $script:LANE_BOUNDED_CHILD_UNCONFIRMED) {
+        $refusalLookupUnconfirmed = @(foreach ($u in $script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray()) {
+            if ($null -ne $u) { [ordered]@{ pid = [int]$u.Pid; reason = [string]$u.Reason; detail = [string]$u.Detail; atUtc = ([datetime]$u.AtUtc).ToString('o') } }
+        })
+    }
+} catch {
+    $refusalLookupUnconfirmed = @([ordered]@{ pid = 0; reason = 'unconfirmed-list-unreadable'; detail = [string]$_.Exception.Message; atUtc = '' })
+}
+# NARROWED-1-UNCONFIRMED-END
 $receipt = [ordered]@{
     schema       = 'mlv-app/fleet-lane-receipt/v1'
     # SAME KEY AT EVERY STAGE. A reader checks `state` once - reserved, complete or
@@ -3842,7 +3857,7 @@ $receipt = [ordered]@{
     providerRefusal = $providerRefusal
     # NARROWED-1 r1 (adversary A6): a refusal-lookup child whose termination was not confirmed is named here (pid, reason,
     # detail), so it stays inspectable after this runner exits and drops the last Process handle; empty when none.
-    refusalLookupUnconfirmed = @(foreach ($u in @($script:LANE_BOUNDED_CHILD_UNCONFIRMED)) { if ($null -ne $u) { [ordered]@{ pid = $u.Pid; reason = $u.Reason; detail = $u.Detail; atUtc = $u.AtUtc.ToString('o') } } })
+    refusalLookupUnconfirmed = $refusalLookupUnconfirmed
     containment  = $containment
     scratch      = $scratchDisposition
     bulkScratch  = $bulkScratch

@@ -993,12 +993,15 @@ function Get-LaneBoundedChildElapsedMs {
     return $real
 }
 
-# What is left of the deadline, in whole milliseconds rounded DOWN (a wait never runs past the deadline); 0 when spent.
+# What is left of the deadline, in whole milliseconds rounded UP; 0 when spent.
+# adversary pass 2 A3: rounding DOWN turned 0.65 ms left into WaitForExit(0), which polled before a child that exited
+# inside the budget. A late result is still refused by the 'exited' and 'accept' clock checks, so the at-most-1-ms
+# over-grant never admits one.
 function Get-LaneBoundedChildLeftMs {
     param([Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Stopwatch, [Parameter(Mandatory)][int]$TimeoutMs, [Parameter(Mandatory)][string]$Point)
     $left = [double]$TimeoutMs - (Get-LaneBoundedChildElapsedMs -Stopwatch $Stopwatch -Point $Point)
     if (-not ($left -gt 0)) { return 0 }
-    return [int][Math]::Floor($left)
+    return [int][Math]::Ceiling($left)
 }
 
 function Register-LaneUnconfirmedChild {
