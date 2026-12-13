@@ -2130,7 +2130,10 @@ function Test-DvRecordMentionsSession {
     param([AllowNull()][AllowEmptyString()][string]$Body, [Parameter(Mandatory)][string]$Marker, [Parameter(Mandatory)][string]$Session,
           [Parameter(Mandatory)][string]$Fields)
     if ([string]::IsNullOrEmpty($Body)) { return $false }
-    if ($Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!\w))')) { return $false }
+    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (r4 adversary A2 on aa8bab95, its input `playback_smoke.omp_teams<U+0301> session=3 ... override=1`): the
+    # marker ends at any non-NAME character ($script:DvNameChar, ASCII), never the Unicode word class, which holds combining marks and U+212A and so hid
+    # a competing record
+    if ($Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + '))')) { return $false }
     $other = [regex]::Match($Body, (Get-DvCanonicalRecordPattern -Marker $Marker -Session '(?<dvsign>[+\-]?)(?<dvdigits>[0-9]+)' -Fields $Fields))
     if (-not $other.Success) { return $true }
     $want = $(if ($Session -cmatch '^\d+$') { ConvertTo-DvSessionKey -Sign '' -Digits $Session } else { $Session })
@@ -3256,6 +3259,8 @@ function Get-DvSmokeSessionLineRead {
             # value never supplies a field); the two are index-aligned
             $maskedBodies = Get-DvLogRecordBodies -LogText $LogText
             $plainBodies = Get-DvLogRecordBodies -LogText $LogText -Unmasked
+            # r4 (A1): the raw lines, split by the same rule, so index for index with the bodies (each body is a prefix of its raw line)
+            $rawLines = [string[]]($LogText -split $script:DvLogLineBreak)
             for ($li = 0; $li -lt $maskedBodies.Count; $li++) {
                 $line = $maskedBodies[$li]
                 $hit = $markerRx.Match($line)
@@ -3269,15 +3274,37 @@ function Get-DvSmokeSessionLineRead {
                 $badCharacter = Test-DvRecordHasForbiddenCharacter -Text $plain
                 # r3 (hub ruling (b); r2 pass 4 A1, A2 on 8bfb581e): declarations are TOKENS (Get-DvSessionDeclarations): `session="3"` names 3 (A1),
                 # an env value `x=session=3` is no declaration (A2). A declaration whose value is no integer may name any session, so it competes.
-                $decls = @(Get-DvSessionDeclarations -Body $plain)
+                # r4 (r4 adversary A3 on aa8bab95, its input `playback_smoke.start=session=3 worker_threads=8`): the declarations are read AFTER the
+                # marker and the punctuation glued to it, so the marker's own `=` (or `:` / `.`) is never the key of the token that follows it
+                $afterMarker = $plain.Substring($hit.Groups['rec'].Length)
+                # r4 (r4 adversary A1 on aa8bab95, its inputs `... note='a (b)' env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:34892)` and
+                # `playback_smoke.start session=4 worker_threads=8 x='a (b) session=3 c'`): when the location cut (Get-DvLocationOpenIndex) falls INSIDE a
+                # closed quoted span of the raw line, the body lost text the record wrote. The declarations and the character check then read the RAW
+                # line from the marker on (quote-aware, so a closed span stays one token and the session 4 record stays session 4's), and a record that
+                # names the session is UNREADABLE whole (a field it lost may be any thread-count key), never read from the cut body.
+                $raw = $rawLines[$li]
+                $cutInQuote = $false
+                if ($raw.IndexOf(' (', [StringComparison]::Ordinal) -ge 0) {
+                    $open = Get-DvLocationOpenIndex -Line $raw
+                    if ($open -ge 0 -and (Test-DvIndexInClosedQuote -Text $raw -Index $open)) { $cutInQuote = $true }
+                }
+                if ($cutInQuote) {
+                    $afterMarker = $raw.Substring($hit.Groups['rec'].Index + $hit.Groups['rec'].Length)
+                    if (Test-DvRecordHasForbiddenCharacter -Text $afterMarker) { $badCharacter = $true }
+                }
+                $glue = 0
+                while ($glue -lt $afterMarker.Length -and $afterMarker[$glue] -cne [char]' ' -and -not ($afterMarker[$glue] -cmatch $script:DvNameChar)) { $glue++ }
+                $decls = @(Get-DvSessionDeclarations -Body $afterMarker.Substring($glue))
                 $names = $badCharacter
                 foreach ($d in $decls) { $dk = & $sessionKeyOf $d; if ($null -eq $dk -or $dk -ceq $want) { $names = $true } }
                 # r3 pass 5 (adversary A4 on 4421f5d8, its input `playback_smoke.start session=4 worker_threads=8 (session=3 env_omp_num_threads=4`): a
-                # record cut to the LOCATION_UNREADABLE sentinel may have named any session in the text it lost, so it competes (fail closed)
-                if ($plain.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $names = $true }
+                # record cut to the LOCATION_UNREADABLE sentinel may have named any session in the text it lost, so it competes (fail closed); r4 (A1): a cut
+                # inside a quoted span lost nothing the raw-line declarations above did not read
+                if (-not $cutInQuote -and $plain.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $names = $true }
                 if (-not $names) { continue }
                 $count++
                 $found = $body
+                if ($cutInQuote) { $ambiguous = $true }
                 if ($badCharacter) { $characterUnreadable = $true }
                 if ($decls.Count -ne 1 -or -not $selectRx.IsMatch($body)) { $ambiguous = $true }
             }
@@ -3357,6 +3384,24 @@ function Test-DvRecordHasForbiddenCharacter {
         if (-not ([char]::IsHighSurrogate($Text[$i]) -and $i + 1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$i + 1]))) { return $true }
         if ($bad -contains [Globalization.CharUnicodeInfo]::GetUnicodeCategory([char]::ConvertToUtf32($Text[$i], $Text[$i + 1]))) { return $true }
         $i++
+    }
+    $false
+}
+
+function Test-DvIndexInClosedQuote {
+    <#
+    .SYNOPSIS
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (r4 adversary A1 on aa8bab95): true when $Index of $Text lies strictly inside a CLOSED quoted span, the span
+    ConvertTo-DvQuoteMaskedBody masks (any `"` or `'` to the next quote of the same kind; a quote with no closer opens no closed span). Linear.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [int]$Index)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    $i = $Text.IndexOfAny($script:DvQuoteChars)
+    while ($i -ge 0 -and $i -lt $Index) {
+        $close = $Text.IndexOf($Text[$i], $i + 1)
+        if ($close -lt 0) { return $false }
+        if ($Index -lt $close) { return $true }
+        $i = $Text.IndexOfAny($script:DvQuoteChars, $close + 1)
     }
     $false
 }
