@@ -426,6 +426,26 @@ def lf(text: str) -> str:
     return text.replace("\r\n", "\n")
 
 
+def _refuse_repeated_member(pairs: list) -> dict:
+    seen: set = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate JSON member {key!r}")
+        seen.add(key)
+    return dict(pairs)
+
+
+def loads_leg_spec(text: str):
+    """Parse a committed leg spec text, refusing a repeated member at any depth: json.loads keeps the LAST one, so a spec holding
+    "contactSheetFrames": 5, "contactSheetFrames": 6 reads as a clean 6 here while the venue planner returns unknown and batch preflight refuses the
+    leg (LEG_SPEC_INVALID, Invoke-VenueLeaseBatch.ps1)."""
+    return json.loads(text, object_pairs_hook=_refuse_repeated_member)
+
+
+def load_leg_spec(path: Path):
+    return loads_leg_spec(Path(path).read_text(encoding="utf-8"))
+
+
 def good_block(**over) -> dict:
     """A VALID receipt `playback` block (the shape Get-DvPlaybackEvidence writes), for tests of the receipt rules themselves."""
     block = {"sourceAdvanced": 960, "requiredSourceFrames": 600, "nativeFps": 23.976, "paceFps": 23.976, "fpsOverride": 0, "wrapped": False,
@@ -9078,8 +9098,8 @@ class LegSpecSchemaTests(unittest.TestCase):
         (live preflight refuses it) and a lookAssistForced criterion value 1 (a numeric metric of 1 then satisfies it). The pin must reject each, in both
         specs and both criteria roles, and must keep accepting the untouched spec."""
         for rel, source_rel in CPU_SCALE8_LEGS.items():
-            source = json.loads((DV / source_rel).read_text(encoding="utf-8"))
-            clean = json.loads((DV / rel).read_text(encoding="utf-8"))
+            source = load_leg_spec(DV / source_rel)
+            clean = load_leg_spec(DV / rel)
             self._assert_cpu_scale8_copy_fields(clean, source, rel)
 
             def contact_sheet_float(spec: dict) -> None:
@@ -9096,6 +9116,71 @@ class LegSpecSchemaTests(unittest.TestCase):
                 with self.assertRaises(AssertionError, msg=f"{rel}: {label}"):
                     self._assert_cpu_scale8_copy_fields(bad, source, rel)
 
+    def _assert_cpu_scale8_leg(self, spec_text: str, source_text: str, rel: str) -> None:
+        """The per-leg checks of test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8, taking the two spec TEXTS so a test can feed a mutated copy."""
+        spec = loads_leg_spec(spec_text)
+        source = loads_leg_spec(source_text)
+        self.jsonschema.validate(spec, self.schema)
+        self.assertEqual(spec["legId"], Path(rel).stem, rel)
+        self.assertEqual(spec["card"], "CPU-SCALE8-X8-VENUE-LEG-1", rel)
+        self.assertEqual(spec["scaleFactor"], 8, rel)
+        self.assertEqual(spec["displayMode"], source["displayMode"], rel)
+        self.assertEqual(spec["legType"], "look", rel)
+        self.assertEqual(spec["look"]["lookFlavor"], "cinematic", rel)
+        self.assertNotIn("disableLookAssist", spec["generatorArgs"], rel)
+        self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "receipt", rel)
+        self._assert_cpu_scale8_copy_fields(spec, source, rel)
+        # the copy pin cannot see both sides drift together, so the two scalars a type change breaks are pinned by literal type AND value here too
+        frames = spec["look"]["contactSheetFrames"]
+        self.assertTrue(type(frames) is int and frames == 6, f"{rel}: contactSheetFrames is the integer 6, independently of the s4 source (got {frames!r})")
+        for role in ("acceptance", "supplementary"):
+            self.assertIs(spec["criteria"][role]["cpu"][0]["value"], True, f"{rel} {role}: lookAssistForced is the boolean true, never 1")
+
+    def test_cpu_scale8_leg_check_rejects_a_duplicate_member_and_a_joint_s4_s8_drift(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r6 (sol r5 blockers): Python json.loads keeps the LAST of a repeated member, so a spec holding
+        "contactSheetFrames": 5, "contactSheetFrames": 6 read as a clean 6 here while the venue planner returned unknown and batch preflight refused the leg
+        (LEG_SPEC_INVALID); and an integer type pin accepts 5, so a joint s4+s8 change to 5 changed the capture schedule behind a green copy pin. Each
+        mutation is applied to TEXT in memory (the committed specs are never edited), on the s8 spec, on its s4 source, and at nested depth."""
+        for rel, source_rel in CPU_SCALE8_LEGS.items():
+            spec_text = (DV / rel).read_text(encoding="utf-8")
+            source_text = (DV / source_rel).read_text(encoding="utf-8")
+            self._assert_cpu_scale8_leg(spec_text, source_text, rel)   # the untouched pair passes (the baseline of every row below)
+            repeats = [("contactSheetFrames 5 then 6", '"contactSheetFrames": 6', '"contactSheetFrames": 5, "contactSheetFrames": 6'),
+                       ("top-level scaleFactor repeated", '"scaleFactor": ', '"scaleFactor": 99, "scaleFactor": '),
+                       ("nested criteria value repeated", '"value": true', '"value": false, "value": true')]
+            for label, needle, replacement in repeats:
+                for side, text, other in (("s8 spec", spec_text, source_text), ("s4 source", source_text, spec_text)):
+                    self.assertIn(needle, text, f"{rel} {side} {label}: the needle must exist")
+                    bad = text.replace(needle, replacement, 1)
+                    self.assertEqual(json.loads(bad), json.loads(text), f"{rel} {side} {label}: the repeat is invisible to json.loads (the premise)")
+                    pair = (bad, other) if side == "s8 spec" else (other, bad)
+                    with self.assertRaisesRegex(ValueError, "duplicate JSON member", msg=f"{rel} {side} {label}"):
+                        self._assert_cpu_scale8_leg(*pair, rel)
+
+    def test_cpu_scale8_leg_check_rejects_a_joint_s4_s8_drift_of_the_pinned_scalars(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r6 (sol r5 blocker 2): the copy pin sees equal sides, so only a literal pin on the s8 spec fails a joint s4+s8 change
+        (contactSheetFrames 5 changes the capture schedule the runner forwards to the generator, Invoke-VenueLeg.ps1 contact-sheet argument)."""
+        for rel, source_rel in CPU_SCALE8_LEGS.items():
+            spec_text = (DV / rel).read_text(encoding="utf-8")
+            source_text = (DV / source_rel).read_text(encoding="utf-8")
+            self._assert_cpu_scale8_leg(spec_text, source_text, rel)   # the untouched pair passes (the baseline of every row below)
+            for label, needle, replacement in (("frames 5 on both", '"contactSheetFrames": 6', '"contactSheetFrames": 5'),
+                                               ("frames 6.0 on both", '"contactSheetFrames": 6', '"contactSheetFrames": 6.0'),
+                                               ("frames true on both", '"contactSheetFrames": 6', '"contactSheetFrames": true'),
+                                               ("criterion 1 on both", '"op": "eq", "value": true', '"op": "eq", "value": 1')):
+                with self.assertRaises((AssertionError, self.jsonschema.ValidationError), msg=f"{rel}: {label}"):   # the schema refuses a boolean frame count first
+                    self._assert_cpu_scale8_leg(spec_text.replace(needle, replacement), source_text.replace(needle, replacement), rel)
+
+    def test_no_committed_leg_spec_or_venue_table_repeats_a_json_member(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r6 sibling sweep: every committed leg spec and venues.json parses with a repeated member refused, at any depth."""
+        paths = [*sorted((DV / "legs").glob("*.json")), DV / "venues.json"]
+        self.assertGreater(len(paths), 2)
+        for path in paths:
+            try:
+                load_leg_spec(path)
+            except ValueError as error:
+                self.fail(f"{path.name}: {error}")
+
     def test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8(self) -> None:
         """CPU-SCALE8-X8-LEG-SPEC-1: each scale-8 cpu leg is the s4 cpu-reduced look leg of its display mode except legId, card and scaleFactor 8. Its
         generatorArgs (playbackProcessing receipt, the Processed8 consumer) and criteria are the source's unchanged, and Look Assist stays forced Cinematic,
@@ -9103,22 +9188,7 @@ class LegSpecSchemaTests(unittest.TestCase):
         (subset) arm is card CPU-SCALE8-X8-SUBSET-ARM-1."""
         self.assertEqual(len(CPU_SCALE8_LEGS), 2)
         for rel, source_rel in CPU_SCALE8_LEGS.items():
-            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
-            source = json.loads((DV / source_rel).read_text(encoding="utf-8"))
-            self.jsonschema.validate(spec, self.schema)
-            self.assertEqual(spec["legId"], Path(rel).stem, rel)
-            self.assertEqual(spec["card"], "CPU-SCALE8-X8-VENUE-LEG-1", rel)
-            self.assertEqual(spec["scaleFactor"], 8, rel)
-            self.assertEqual(spec["displayMode"], source["displayMode"], rel)
-            self.assertEqual(spec["legType"], "look", rel)
-            self.assertEqual(spec["look"]["lookFlavor"], "cinematic", rel)
-            self.assertNotIn("disableLookAssist", spec["generatorArgs"], rel)
-            self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "receipt", rel)
-            self._assert_cpu_scale8_copy_fields(spec, source, rel)
-            # the copy pin cannot see both sides drift together, so the two scalars a type change breaks are pinned by type and value here too
-            self.assertIs(type(spec["look"]["contactSheetFrames"]), int, rel)
-            for role in ("acceptance", "supplementary"):
-                self.assertIs(spec["criteria"][role]["cpu"][0]["value"], True, f"{rel} {role}: lookAssistForced is the boolean true, never 1")
+            self._assert_cpu_scale8_leg((DV / rel).read_text(encoding="utf-8"), (DV / source_rel).read_text(encoding="utf-8"), rel)
         # A card venues.json does not name takes defaultRole supplementary on BOTH venues (adversary A1 on 17a37331), so no s8 leg could supply
         # acceptance evidence: the card declares the roles of the s4 card it copies, pinned by value too (r2 adversary A2 on c63d5c29: equality alone passes
         # when both cards drift to supplementary on Bachelor together).
