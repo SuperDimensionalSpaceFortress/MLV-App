@@ -12651,6 +12651,27 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                 made = (target / "batch-jobs").is_dir()
                 if out.returncode != 0 or not made or "BATCH_USAGE" in out.stderr:
                     bad.append({"location": loc_name, "row": name, "spec": spec, "rc": out.returncode, "made": made, "stderr": out.stderr.strip()[-300:]})
+        # r8 iteration 2 (adversary-e4af385c.json A2): the alias with every ancestor in another case (the file system is case-insensitive; GetFullPath returns the on-disk
+        # case) is the same directory too, from every location.
+        upper = short[:3] + short[3:].upper()
+        self.assertNotEqual(upper, short)
+        for loc_name, prelude in (("filesystem", ""), ("env", "Set-Location Env:\n"), ("registry", "Set-Location HKCU:\\Software\n")):
+            shutil.rmtree(target, ignore_errors=True)
+            spec = f"FileSystem::\\\\?\\{upper}\\RUN"
+            out = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude=prelude)
+            made = (target / "batch-jobs").is_dir()
+            if out.returncode != 0 or not made or "BATCH_USAGE" in out.stderr:
+                bad.append({"location": loc_name, "row": "fs-ext-short-upper-ancestors", "spec": spec, "rc": out.returncode, "made": made, "stderr": out.stderr.strip()[-300:]})
+        # r8 iteration 2 (adversary-e4af385c.json A1, blocker): a '..' (or '/', '.', a doubled separator, a trailing dot) that \\?\ keeps literal is never run by the drive form:
+        # 'foo~bar/../elsewhere' used to pass the segment heuristic and make <parent>\elsewhere\batch-jobs. Whatever the setup then does with the \\?\ form, it never makes
+        # the directory the drive form would name.
+        for name, inner in (("tilde-slash-dotdot", "foo~bar/../elsewhere-1"), ("tilde-dotdot", "foo~bar\\..\\elsewhere-2"), ("tilde-dot", "foo~bar\\.\\..\\elsewhere-3"),
+                            ("double-sep", "foo~bar\\\\..\\elsewhere-4")):
+            spec = f"FileSystem::\\\\?\\{parent}\\{inner}"
+            out = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude="")
+            leaf = inner.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+            if (parent / leaf).exists():
+                bad.append({"row": name, "spec": spec, "rc": out.returncode, "why": f"the drive form's {leaf} was made", "stderr": out.stderr.strip()[-300:]})
         self.assertEqual(bad, [], f"{len(bad)} rows refused or misplaced, first: {bad[:3]}")
         # the helper keeps \\?\ for a segment the drive form would rewrite (a trailing dot), and returns the long form for an alias
         src = RUNNER.read_text(encoding="utf-8")
@@ -12660,7 +12681,9 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                  "[Console]::Out.WriteLine('R1=' + [string]($null -eq $r1)); [Console]::Out.WriteLine('R2=' + $r2)\n")
         p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", probe], capture_output=True, text=True, timeout=120)
         self.assertIn("R1=True", p.stdout, p.stdout + p.stderr)
-        self.assertIn(f"R2={target}", p.stdout, p.stdout + p.stderr)
+        r2 = next((ln[3:] for ln in p.stdout.splitlines() if ln.startswith("R2=")), "")
+        self.assertEqual(os.path.normcase(r2), os.path.normcase(str(target)), p.stdout + p.stderr)   # (the leaf's on-disk case is whatever the last row made)
+        self.assertNotIn("~", r2, "the alias is expanded")
 
     def test_deadline_utc_run_dir_spelling_helper_matches_an_exact_ordinal_oracle_on_generated_pairs(self) -> None:
         # r8 (adversary-a1cc9796.json A5, advisory): PowerShell's -ceq is culture-aware, so the spelling helper called 'C:\review\run' and 'c:\review\ru<U+00AD>n' (a soft

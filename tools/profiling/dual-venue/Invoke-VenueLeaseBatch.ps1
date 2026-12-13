@@ -523,15 +523,21 @@ function Test-DvSameSpelling([string]$A, [string]$B) {
 # r8 (adversary-a1cc9796.json A1): the drive-letter form of a \\?\ / \\.\ drive path, or $null when it may name another file. GetFullPath also expands an existing 8.3 alias
 # ('LA1CD2~1'), which names the same file, so a segment that differs ONLY that way (same segment count, the given segment holds '~' and does not end in '.' or ' ', which
 # a \\?\ path keeps and the drive form strips) is accepted and the long form is returned; any other difference ('.', '..', a trailing dot) keeps the \\?\ form.
+# r8 iteration 2 (adversary-e4af385c.json A1 blocker, A2): comparing segments was a heuristic: 'foo~bar/../x' passed it (GetFullPath ran the '..' that \\?\ keeps
+# literal) and an ancestor whose on-disk case differs ('MLVTMP' for 'mlvtmp') failed it. The test is now on the GIVEN text alone: the drive form names the same file as the
+# \\?\ form unless the text holds something only the drive form rewrites: a '/', a '.' or '..' segment, an empty segment (a doubled separator), a segment ending in '.' or
+# ' ', or a DOS device name (CON, NUL, COM1, ...). Otherwise GetFullPath only expands 8.3 aliases (and their ancestors' case), which name the same file; its result is used.
 function Get-DvDriveFormOf([string]$Inner) {
-    $full = [IO.Path]::GetFullPath($Inner)
-    if (Test-DvSameSpelling $full $Inner) { return $Inner }
-    $a = $Inner.Split('\'); $b = $full.Split('\')
-    if ($a.Count -ne $b.Count -or -not (Test-DvSameSpelling $b[0] $a[0])) { return $null }
-    for ($i = 1; $i -lt $a.Count; $i++) {
-        if ([string]::Equals($a[$i], $b[$i], [StringComparison]::Ordinal)) { continue }
-        if (-not $a[$i].Contains('~') -or $a[$i].EndsWith('.') -or $a[$i].EndsWith(' ')) { return $null }
+    if ($Inner.Contains('/')) { return $null }
+    $segs = $Inner.Substring(3).Split('\')
+    for ($i = 0; $i -lt $segs.Count; $i++) {
+        $s = $segs[$i]
+        if ($s.Length -eq 0) { if ($i -eq $segs.Count - 1) { continue }; return $null }
+        if ($s -ceq '.' -or $s -ceq '..' -or $s.EndsWith('.') -or $s.EndsWith(' ')) { return $null }
+        if ($s -imatch '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9\u00B9\u00B2\u00B3]|LPT[0-9\u00B9\u00B2\u00B3])(?:\..*)?\z') { return $null }
     }
+    $full = [IO.Path]::GetFullPath($Inner)
+    if ($full.Length -lt 3 -or -not (Test-DvSameSpelling $full.Substring(0, 3) $Inner.Substring(0, 3))) { return $null }
     return $full
 }
 $dlWriteStarted = $false
