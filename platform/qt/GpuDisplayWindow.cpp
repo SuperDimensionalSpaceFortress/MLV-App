@@ -1621,7 +1621,13 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
     }
     const uint16_t *rgba = m_rgb16UploadScratch.data();
 
-    while ( glGetError() != GL_NO_ERROR ) {}
+    GpuPixelUnpackScope unpack;
+    if (!unpack.ready())
+    {
+        unpack.restore();
+        if (madeCurrent) doneCurrent();
+        return false;
+    }
 
     if ( m_textureFromGpuRecon
       || !m_texture
@@ -1646,12 +1652,14 @@ bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
             qWarning() << "gpu_window OpenGL RGB16 texture allocation failed - falling back to CPU presentation.";
             m_loggedPreviewProcessingRefusal = true;
         }
+        unpack.restore();
         if ( madeCurrent ) doneCurrent();
         return false;
     }
     m_texture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, rgba);
     applySamplingMode(options.samplingMode);
     const GLenum uploadError = glGetError();
+    unpack.restore();
     if ( uploadError != GL_NO_ERROR )
     {
         destroyTexture();
@@ -3139,6 +3147,7 @@ void GpuDisplayWindow::releaseStagedReconSlot()
     // with or without a pair
     clearStagedReconWarmKey();
     if ( !m_stagedReconOutput && !m_stagedReconSource ) return;
+    const GpuCurrentContextRestorer restore;
     QOpenGLContext *glContext = context();
     const bool needsCurrent = glContext && QOpenGLContext::currentContext() != glContext;
     if ( needsCurrent && glContext->isValid() ) makeCurrent();
@@ -3167,6 +3176,7 @@ void GpuDisplayWindow::releaseStagedReconSlot()
 
 void GpuDisplayWindow::cleanupGLResources()
 {
+    const GpuCurrentContextRestorer restore;
     // FAIL CLOSED (GPU-TEXNR-S1-DARK-GREEN-1 round 3, fable minor 1): mirrors
     // GpuDisplayViewport::cleanupGLResources -- makeCurrent() before deleting GL
     // wrappers (QOpenGLTexture/QOpenGLShaderProgram destructors require a current
@@ -3392,6 +3402,14 @@ void GpuDisplayWindow::updateTextureIfNeeded()
     ensureProgram();
     if ( !m_program ) return;
 
+    GpuPixelUnpackScope unpack;
+    if (!unpack.ready())
+    {
+        destroyTexture();
+        m_pendingPresentationSerialValid = false;
+        scheduleFailClosedToCpuView();
+        return;
+    }
     const QSize pendingDisplaySize(m_pendingDisplayWidth,
                                    m_pendingDisplayHeight);
     if ( m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader )
@@ -3465,6 +3483,13 @@ void GpuDisplayWindow::updateTextureIfNeeded()
                                QOpenGLTexture::UInt8,
                                uploadImage.constBits());
         }
+    }
+    if (!unpack.succeeded() || !m_texture->isStorageAllocated())
+    {
+        destroyTexture();
+        m_pendingPresentationSerialValid = false;
+        scheduleFailClosedToCpuView();
+        return;
     }
     m_pendingTextureFromGpuRecon = false;
     m_gpuReconSourceTextureCurrent = false;

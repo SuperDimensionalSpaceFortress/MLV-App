@@ -3,8 +3,63 @@
 #include <QGuiApplication>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <QThread>
 #include <memory>
+
+// Capture before a presenter switches to its own context. In particular,
+// doneCurrent() does not restore the caller's previous surface.
+class GpuCurrentContextRestorer final
+{
+public:
+    ~GpuCurrentContextRestorer()
+    {
+        if (previous && surface && previous->isValid()
+            && (QOpenGLContext::currentContext() != previous || previous->surface() != surface))
+            previous->makeCurrent(surface);
+    }
+private:
+    QOpenGLContext *previous = QOpenGLContext::currentContext();
+    QSurface *surface = previous ? previous->surface() : nullptr;
+};
+
+// Qt and raw PBO uploads share context-global pixel store state. Host pointers
+// must not be interpreted as offsets, nor rows as a caller's padded stride.
+class GpuPixelUnpackScope final
+{
+public:
+    GpuPixelUnpackScope()
+    {
+        if (!gl || gl->glGetError() != GL_NO_ERROR) return;
+        gl->glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+        for (int i = 0; i < count; ++i) gl->glGetIntegerv(names[i], &values[i]);
+        if (gl->glGetError() != GL_NO_ERROR) return;
+        saved = true;
+        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        for (int i = 0; i < count; ++i) gl->glPixelStorei(names[i], i == 0 ? 4 : 0);
+        valid = gl->glGetError() == GL_NO_ERROR;
+    }
+    bool ready() const { return valid; }
+    bool succeeded() const { return valid && gl->glGetError() == GL_NO_ERROR; }
+    void restore()
+    {
+        if (!saved || QOpenGLContext::currentContext() != owner) return;
+        for (int i = 0; i < count; ++i) gl->glPixelStorei(names[i], values[i]);
+        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(pbo));
+        saved = false;
+    }
+    ~GpuPixelUnpackScope() { restore(); }
+private:
+    QOpenGLContext *owner = QOpenGLContext::currentContext();
+    QOpenGLFunctions *gl = owner ? owner->functions() : nullptr;
+    static constexpr int count = 5;
+    const GLenum names[count] = {GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_ROWS,
+                                 GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SWAP_BYTES};
+    GLint values[count] = {};
+    GLint pbo = 0;
+    bool valid = false;
+    bool saved = false;
+};
 
 // A native window surface may already be unusable in aboutToBeDestroyed.
 // Try the owner on an independent surface before giving up shared GL names.

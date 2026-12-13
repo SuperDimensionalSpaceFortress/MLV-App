@@ -421,7 +421,7 @@ void GpuGlComputeContext::deleteProgram(GLuint &program)
 
 void GpuGlComputeContext::useProgram(GLuint program)
 {
-    if (m_gl) m_gl->glUseProgram(program);
+    if (m_gl && isCurrent()) m_gl->glUseProgram(program);
 }
 
 GLuint GpuGlComputeContext::dispatchGroupCount(int count, int localSize)
@@ -434,7 +434,7 @@ GLuint GpuGlComputeContext::dispatchGroupCount(int count, int localSize)
 
 bool GpuGlComputeContext::drainGlErrors()
 {
-    if (!m_gl) return false;
+    if (!m_gl || !isCurrent()) return false;
     bool clean = true;
     // Bounded: a lost context may report GL_CONTEXT_LOST on every call.
     for (int i = 0; i < 32; ++i)
@@ -447,7 +447,7 @@ bool GpuGlComputeContext::drainGlErrors()
 
 void GpuGlComputeContext::dispatch2D(int width, int height, int localSizeX, int localSizeY)
 {
-    if (!m_gl || width <= 0 || height <= 0 || localSizeX <= 0 || localSizeY <= 0) return;
+    if (!m_gl || !isCurrent() || width <= 0 || height <= 0 || localSizeX <= 0 || localSizeY <= 0) return;
     const GLuint gx = dispatchGroupCount(width, localSizeX);
     const GLuint gy = dispatchGroupCount(height, localSizeY);
     m_gl->glDispatchCompute(gx, gy, 1);
@@ -455,20 +455,20 @@ void GpuGlComputeContext::dispatch2D(int width, int height, int localSizeX, int 
 
 void GpuGlComputeContext::dispatch1D(int count, int localSizeX)
 {
-    if (!m_gl || count <= 0 || localSizeX <= 0) return;
+    if (!m_gl || !isCurrent() || count <= 0 || localSizeX <= 0) return;
     const GLuint gx = dispatchGroupCount(count, localSizeX);
     m_gl->glDispatchCompute(gx, 1, 1);
 }
 
 void GpuGlComputeContext::dispatchGroups(GLuint groupsX, GLuint groupsY, GLuint groupsZ)
 {
-    if (!m_gl || groupsX == 0 || groupsY == 0 || groupsZ == 0) return;
+    if (!m_gl || !isCurrent() || groupsX == 0 || groupsY == 0 || groupsZ == 0) return;
     m_gl->glDispatchCompute(groupsX, groupsY, groupsZ);
 }
 
 void GpuGlComputeContext::memoryBarrier(GLbitfield barriers)
 {
-    if (m_gl) m_gl->glMemoryBarrier(barriers);
+    if (m_gl && isCurrent()) m_gl->glMemoryBarrier(barriers);
 }
 
 void GpuGlComputeContext::memoryBarrierSsbo()

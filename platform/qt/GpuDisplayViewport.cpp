@@ -530,7 +530,7 @@ bool GpuDisplayViewport::paintedSerialFor(const QGraphicsView *view, quint64 *se
 bool GpuDisplayViewport::paintPendingForSerial(const QGraphicsView *view, quint64 serial)
 {
     const GpuDisplayViewport *viewport = from(view);
-    if ( !viewport ) return false;
+    if ( !viewport || !viewport->hasPendingFrame() ) return false;
     // HFR-NATIVE-60FPS-FULLRES-1 r30 (adversary A1 on 71104385): a composed paint, never the raw painted serial (an offscreen grab promotes it)
     return viewport->m_composedPaint.pendingFor( viewport->m_presentationOptions.presentationSerial, serial );
 }
@@ -792,6 +792,11 @@ bool GpuDisplayViewport::presentRgb16(QGraphicsView *view,
     // OpenGL backend (never on CUDA sessions), route the 16-bit RGB frame directly to the
     // QOpenGLWindow's GLSL display shader using the current frame's computed scene display size
     // (never a stale fallback pixmap from a prior clip). Fails closed back to CPU on refusal.
+    if (width > 0 && height > 0 && uint64_t(width) * uint64_t(height) > uint64_t(std::numeric_limits<int>::max()) / 8u)
+    {
+        if (fallbackItem) fallbackItem->setVisible(true);
+        return false;
+    }
     if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )
     {
         const QSize effectiveDisplaySize =
@@ -825,7 +830,8 @@ bool GpuDisplayViewport::presentBayer16(QGraphicsView *view,
                                         const PresentationOptions &options)
 {
     GpuDisplayViewport *viewport = from(view);
-    if ( !viewport || !imageData || width <= 0 || height <= 0 )
+    if ( !viewport || !imageData || width <= 0 || height <= 0
+         || uint64_t(width) * uint64_t(height) > uint64_t(std::numeric_limits<int>::max()) / 2u )
     {
         if ( fallbackItem ) fallbackItem->setVisible(true);
         return false;
@@ -1252,6 +1258,7 @@ GpuPresentSetupTiming GpuDisplayViewport::lastPresentSetupTimingFor(const QGraph
 
 void GpuDisplayViewport::cleanupGLResources()
 {
+    const GpuCurrentContextRestorer restore;
     m_texturePresentationActive = false;
     m_paintedSerialValid = false;
     m_paintedSerial = 0;
@@ -2189,6 +2196,14 @@ void GpuDisplayViewport::updateTextureIfNeeded()
         return;
     }
 
+    GpuPixelUnpackScope unpack;
+    if (!unpack.ready())
+    {
+        destroyTexture();
+        m_presentationOptions.presentationSerial = 0;
+        if (m_fallbackItem) m_fallbackItem->setVisible(true);
+        return;
+    }
     updateProcessingTexturesIfNeeded();
     const bool directRgb8 =
         !m_pendingTextureIsBayer16
@@ -2252,6 +2267,13 @@ void GpuDisplayViewport::updateTextureIfNeeded()
     else
     {
         m_texture->setData(m_pendingImage);
+    }
+    if (!unpack.succeeded() || !m_texture->isStorageAllocated())
+    {
+        destroyTexture();
+        m_presentationOptions.presentationSerial = 0;
+        if (m_fallbackItem) m_fallbackItem->setVisible(true);
+        return;
     }
     m_textureDirty = false;
 
