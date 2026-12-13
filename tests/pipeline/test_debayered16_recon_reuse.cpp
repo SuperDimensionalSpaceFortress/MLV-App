@@ -1199,8 +1199,10 @@ TEST(Debayered16ReconReuse, HonourScaleOverallFactorIsWhatThePrepDoesForEveryCli
     std::printf("[debayered16-honour-scale] x8 overall-factor sweep: admitted=%d refused=%d\n", admittedX8, refusedX8);
     ASSERT_TRUE(admittedX8 > 0);
     ASSERT_TRUE(refusedX8 > 0);
-    // The adversary's input: large_dual_iso is refused at x8, a 1920x1088 clip is admitted.
-    ASSERT_EQ(1, playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, 1808, 2268, 1808, 2268), 4));
+    // 1808x2268 (x4 = 452x567, odd height) is now admitted at x8 (226x283), while
+    // 1920x1090 (not divisible by 4) is still refused.
+    ASSERT_EQ(8, playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, 1808, 2268, 1808, 2268), 4));
+    ASSERT_EQ(1, playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, 1920, 1090, 1920, 1090), 4));
     ASSERT_EQ(8, playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, 1920, 1088, 1920, 1088), 4));
     // Anything that stops the prep stops the x8 admission too.
     PlaybackPrepReducedInputs scopes = honourPrepInputs(8, 1920, 1088, 1920, 1088);

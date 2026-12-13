@@ -1196,6 +1196,8 @@ private:
     uint64_t m_playbackQualityFrameCounter = 0;
     double m_playbackQualityLastPresentedTime = 0.0;
     PlaybackQualityAutoSampler m_playbackQualitySampler;
+    PlaybackQualityCpuAutoScaleController m_cpuAutoScaleController;
+    double m_cpuAutoScaleLastPresentTime = 0.0;
     // LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: writes look_assist.apply.timing when the outermost apply returns.
     class LookAssistApplyTimingScope
     {
