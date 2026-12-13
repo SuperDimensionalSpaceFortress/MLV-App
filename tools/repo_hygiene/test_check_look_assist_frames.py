@@ -1,0 +1,69 @@
+"""Synthetic image controls for the local Look Assist rendered-frame check."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "profiling"))
+from check_look_assist_frames import failures, measure
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+
+def frame(mean=50, dark=0.1, bright=0.02, aspect=2.4, rgb=(180, 185, 177)):
+    result = dict(mean=mean, dark=dark, bright=bright, aspect=aspect)
+    if rgb is not None:
+        result["rgb"] = rgb
+    return result
+
+
+class LookAssistFrames(unittest.TestCase):
+    @unittest.skipIf(Image is None, "install Pillow for the PNG integration check")
+    def test_crops_letterboxing_and_reads_absolute_neutral_box(self):
+        from io import BytesIO
+        data = BytesIO()
+        frame_image = Image.new("RGBA", (10, 12), (0, 0, 0, 255))
+        frame_image.paste((100, 100, 100, 255), (0, 1, 10, 11))
+        frame_image.paste((180, 185, 177, 255), (0, 1, 2, 3))
+        frame_image.paste((255, 255, 255, 255), (9, 10, 10, 11))
+        frame_image.save(data, format="PNG")
+        with Image.open(data) as png:
+            result = measure(png, (0, 1, 10, 11), (0, 1, 2, 3))
+            self.assertEqual([180, 185, 177], result["rgb"])
+            self.assertEqual(0, result["dark"])
+            self.assertEqual(0.01, result["bright"])
+            self.assertEqual(1, result["aspect"])
+            self.assertGreater(measure(png)["dark"], 0.15)
+            for patch in ((0, 0, 2, 2), (1, 1, 1, 1), (8, 8, 11, 11)):
+                with self.assertRaises(ValueError):
+                    measure(png, (0, 1, 10, 11), patch)
+            png.putpixel((2, 3), (0, 0, 0, 0))
+            with self.assertRaises(ValueError):
+                measure(png)
+
+    def test_retains_small_lift_and_common_channel_offset(self):
+        self.assertFalse(failures(frame(), frame(mean=57, rgb=(185, 190, 182))))
+        self.assertFalse(failures(frame(rgb=None), frame(rgb=None)))
+
+    def test_dark_completion_and_lost_detail(self):
+        self.assertIn("mean luma drift", failures(frame(), frame(mean=23)))
+        self.assertIn("mean luma drift", failures(frame(), frame(mean=68)))
+        self.assertIn("shadow loss", failures(frame(), frame(dark=0.49)))
+        self.assertIn("highlight loss", failures(frame(), frame(bright=0.04)))
+
+    def test_warm_cool_and_green_casts_at_same_mean(self):
+        for patch in ((184, 183, 172), (176, 185, 181), (180, 193, 177)):
+            with self.subTest(patch=patch):
+                self.assertIn("neutral channel drift", failures(frame(), frame(rgb=patch)))
+
+    def test_rejects_unusable_controls(self):
+        for ref in (frame(mean=0), frame(mean=255), frame(rgb=None), frame(rgb=(180, 0, 10))):
+            self.assertTrue(failures(ref, frame()))
+        for bad in (frame(aspect=1.5), frame(rgb=None), frame(rgb=(0, 0, 0))):
+            self.assertTrue(failures(frame(), bad))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -199,8 +199,10 @@ def _int_or_none(text):
 
 def _gap_ms(start, end):
     try:
-        return round(_stamp_ms(end) - _stamp_ms(start), 1)
-    except ValueError:
+        # Event order is still valid if the machine clock steps backwards.
+        delta = _stamp_ms(end) - _stamp_ms(start)
+        return round(delta, 1) if delta >= 0 else None
+    except (ValueError, OverflowError, OSError):
         return None
 
 

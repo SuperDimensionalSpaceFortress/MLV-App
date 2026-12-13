@@ -274,6 +274,17 @@ class CompareLookAssistApply(unittest.TestCase):
 
 
 class DynamicCompletionTests(unittest.TestCase):
+    def test_clock_rollback_invalidates_timing_without_changing_log_order(self):
+        trace = arm().rsplit("\n", 2)[0] + "\n" + "\n".join((
+            line("10.100", "0x1", "look_assist.dynamic.sample_start", "anchor=0"),
+            line("08.100", "0x1", "look_assist.dynamic.sample_complete", "keyframes=1 dynamic=0"),
+            line("11.000", "0x1", "play.toggled.begin", "checked=1")))
+        report = compare.run(trace, trace, require_dynamic=True)
+        self.assertEqual("identical", report["verdict"])
+        self.assertIsNone(report["control"]["dynamic_ms"])
+        self.assertIsNone(compare._gap_ms("2026-12-13T10:00:05.000-06:00", "2026-12-13T10:00:03.000-06:00"))
+        self.assertEqual(0, compare._gap_ms("2026-12-13T10:00:05.000-06:00", "2026-12-13T16:00:05.000Z"))
+
     def test_dynamic_must_finish_before_play(self):
         start = line("09.100", "0x1", "look_assist.dynamic.sample_start", "anchor=0")
         done = line("10.950", "0x1", "look_assist.dynamic.sample_complete", "keyframes=4 dynamic=1")

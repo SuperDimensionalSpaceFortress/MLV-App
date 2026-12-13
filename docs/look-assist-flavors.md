@@ -39,6 +39,49 @@ for matching smoke runs. The report separates initial analysis from `dynamic_ms`
 rejects Play before keyframe completion. A stable clip may legitimately have one keyframe.
 The log check establishes ordering. Check rendered images separately for color and clipping.
 
+### Preventing a repeat
+
+Run the following checks when changing metering, receipts, keyframing or presentation.
+Keep camera footage, captures and identifying paths on the authorized machines.
+
+1. **Before review**, run the console LookAssist suites, the pipeline
+   LookAssistDynamicPipeline suite with the Dual ISO fixture present and the Qt
+   playbackQualityYieldsToStatusMessages test. Record a missing fixture as a coverage
+   gap. Exercise both sides of each WB threshold, including unverifiable, saturated,
+   sparse, neon and low-light controls. A colored test patch must survive thumbnail
+   processing. Compare the whole serialized curve from one configured handle with
+   the parallel sampler. Repeat after changing worker setup or cancellation.
+2. **On a rendered replay**, hold clip, frame index, sampling anchor, receipt, manual
+   trims and presentation geometry fixed. Capture before completion and after the
+   frame refresh. Compare each of the five flavors with its own reference. Include
+   two adjacent shots under constant light and a genuine lighting transition. Inspect
+   shadow texture, skin, neutral patches and highlights. Similar Kelvin values alone
+   cannot establish accuracy. Use a calibrated gray target when one is available.
+3. **On hardware**, record build hash, active unlocked display, keepalive result,
+   requested and observed processing route, first Play and completion events. Exercise
+   CPU and OpenGL on all four test hosts and CUDA where supported. Inspect progress at
+   narrow and wide widths and after clearing the message. An unavailable backend,
+   fallback or failed wake leaves that route unverified. Keep visual checks separate
+   from timing runs. Repeat matched trials and report startup, sampling and first
+   presentation separately. Discard invalid timings including clock reversals.
+
+Run the synthetic negative controls with
+`python -m unittest discover -s tools/repo_hygiene -p "test_*look_assist*.py"`.
+For local PNG checks install Pillow and run
+`python tools/profiling/check_look_assist_frames.py preview.png final.png`.
+Use `--reference-content` and `--candidate-content` to exclude letterboxing.
+Supply both `--reference-neutral` and `--candidate-neutral` to check a known
+neutral area. Each box uses original PNG pixel coordinates, left and top inclusive,
+right and bottom exclusive. Omit the neutral boxes only for exposure-only checks.
+
+The initial backlit replay flags mean luma shifts over 20%, increases over five
+percentage points below code 10 or one point above 245, and changes over six codes
+in any neutral channel difference. These are investigation thresholds for this
+stable scene. Confirm matching content and inspect the image even on a pass.
+A shifted crop, different moment, intentional grade change or legitimate lighting
+transition needs its own matched reference. Preserve failing references and the
+reason for any new baseline. Never refresh a golden automatically.
+
 ## The Cinematic table
 
 Additive deltas over the Classic preset the scene and the statistics produced, then clamped to the slider range.
