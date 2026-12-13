@@ -633,11 +633,16 @@ inline bool mainWindowCudaPlaybackReconBackendUsable(
     bool backendDecisionManaged,
     bool backendDecisionEffectiveCuda,
     bool backendProbeCudaUsable,
-    bool observedCudaPlaybackReconInSession)
+    bool observedCudaPlaybackReconInSession,
+    bool openGlComputePlaybackActive = false)
 {
     if (cudaSuppressed || sessionDeviceLost)
     {
         return false;
+    }
+    if (openGlComputePlaybackActive)
+    {
+        return true;
     }
     if (backendDecisionManaged)
     {
@@ -678,6 +683,7 @@ struct MainWindowR16AdmissionSeedInputs
     bool gpuPreviewSurfaceActive = false;
     bool reconRequestedByEnvironment = false;
     bool texturePresentRequestedByEnvironment = false;
+    bool openGlComputePlaybackActive = false;
 };
 
 inline bool mainWindowCanSeedR16AmazeTextureAdmission(
@@ -700,6 +706,10 @@ inline bool mainWindowCanSeedR16AmazeTextureAdmission(
         || !in.texturePresentRequestedByEnvironment)
     {
         return false;
+    }
+    if (in.openGlComputePlaybackActive)
+    {
+        return true;
     }
     if (in.backendDecisionManaged)
     {

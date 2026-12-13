@@ -16,6 +16,8 @@
 
 #include "GpuFieldTelemetryCore.h"
 
+#include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -160,25 +162,77 @@ struct Loss
 
 struct RecordResult
 {
-    int sameProfileInWindow = 0; /* including the loss just recorded */
+    int sameProfileInWindow = 0; /* including the loss just recorded; clamped to INT_MAX */
     bool setSafeStart = false;
 };
 
-/* Drops entries older than kWindowMs before `loss`, appends it, keeps the
- * newest kMaxRecent. */
-inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss)
+/* later - earlier <= kWindowMs for later >= earlier, with no signed overflow whatever the stored values (adversary
+ * 4ba63ef8:A3): the difference of two long longs, the later first, always fits an unsigned long long. */
+constexpr bool withinWindowAfter(long long later, long long earlier)
 {
+    return static_cast<unsigned long long>(later) - static_cast<unsigned long long>(earlier)
+        <= static_cast<unsigned long long>(kWindowMs);
+}
+
+/* The time a loss counts at: its fault time when that is within kWindowMs before the clock reading, else the reading. A fault
+ * time from before the window (a wrong clock) would keep every stored entry in it, and one at or ahead of the reading is not a
+ * time yet. The handler passes the reading it took BEFORE it read the store (PLAYBACK-BACKEND-R5-A1-CARRY-1 r2, adversary
+ * 99c885e3:A1): a slow store read must not push a fault out of its window. No signed overflow at any value (99c885e3:A7):
+ * faultUtcMs < clockMs comes first, so withinWindowAfter gets its later value first. */
+constexpr long long lossTimeFor(long long faultUtcMs, long long clockMs)
+{
+    return faultUtcMs < clockMs && withinWindowAfter(clockMs, faultUtcMs) ? faultUtcMs : clockMs;
+}
+
+/* Drops entries older than kWindowMs before `loss` and every entry later than the present, the later of nowMs and
+ * loss.utcMs (PLAYBACK-BACKEND-R5-A1-CARRY-1). An entry stamped after the present (a clock step back, a restored or
+ * hand-edited store) is dropped, never clamped or kept-but-uncounted: kept, it would count once real time passed it.
+ * Then appends `loss`. Counts the entries on the loss's profile within kWindowMs of it on either side: an entry up to the
+ * present but more than kWindowMs after a loss handled late (adversary 37b4ee7a:A5) is no repeat of it, yet it is a real loss
+ * and stays for the next one (adversary 4ba63ef8:A2). The count comes before the kMaxRecent cap (r2, adversary 30ef1b44:A1 =
+ * 99c885e3:A3: counted after it, an in-window repeat the cap evicted was missed). The cap is the base's, by stored position: the
+ * first stored entries go and the new loss, appended last, always stays (r3, adversary 27c55f81:A2: a cap by time could evict a
+ * real loss a later repeat would count, where the base kept it). `recent` changes only in the final swap, after every read of
+ * `loss`, so `loss` may be a row of `recent` (r4, sol r3c B1 class sweep). */
+inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
+{
+    const long long present = nowMs > loss.utcMs ? nowMs : loss.utcMs;
     std::vector<Loss> kept;
     for (const Loss & e : recent)
-        if (loss.utcMs - e.utcMs <= kWindowMs) kept.push_back(e);
+        if (e.utcMs <= present && (e.utcMs >= loss.utcMs || withinWindowAfter(loss.utcMs, e.utcMs))) kept.push_back(e);
     kept.push_back(loss);
+    RecordResult r;
+    // r4 (sol r3c H3): counted in a size_t and clamped, so a direct caller's oversized history cannot overflow the count.
+    std::size_t same = 0;
+    for (const Loss & e : kept)
+        if (e.key == loss.key && (e.utcMs <= loss.utcMs || withinWindowAfter(e.utcMs, loss.utcMs))) ++same;
+    r.sameProfileInWindow = static_cast<int>(std::min<std::size_t>(same, static_cast<std::size_t>(INT_MAX)));
+    r.setSafeStart = same >= static_cast<std::size_t>(kThreshold);
     if (kept.size() > kMaxRecent) kept.erase(kept.begin(), kept.end() - static_cast<std::ptrdiff_t>(kMaxRecent));
     recent.swap(kept);
-    RecordResult r;
-    for (const Loss & e : recent)
-        if (e.key == loss.key) ++r.sameProfileInWindow;
-    r.setSafeStart = r.sameProfileInWindow >= kThreshold;
     return r;
+}
+
+/* The session-loss handler's form (PLAYBACK-BACKEND-R5-A1-CARRY-1 r2, adversary d6aac082:A1): every stored entry later than
+ * nowMs, the clock reading taken after the store, is dropped whatever the loss's own time, then recordLoss. The loss's time was
+ * checked against an earlier reading, so after a clock step back it can be later than nowMs; it must not lift the bound to
+ * itself and keep a stored entry ahead of the clock. The loss keeps its time (as the base stamped it). The drop is in place
+ * (adversary 30ef1b44:A2): no stored entry is copied before recordLoss prunes it. The loss is COPIED before the drop (r4, sol r3c
+ * B1), so a loss that is a row of `recent` is recorded as that row was, never as the row remove_if moved into its slot or as an
+ * erased one. It is taken by const reference and copied in the body, not by value (adversary d0b15269:A4): a by-value parameter
+ * is move-constructed from `std::move(recent[i])`, which empties the row that stays in the history. */
+inline RecordResult recordHandledLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
+{
+    const Loss supplied = loss;
+    recent.erase(std::remove_if(recent.begin(), recent.end(), [nowMs](const Loss & e) { return e.utcMs > nowMs; }),
+                 recent.end());
+    return recordLoss(recent, supplied, nowMs);
+}
+
+/* The present is the loss's own time: drops entries older than kWindowMs before `loss` or later than it. */
+inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss)
+{
+    return recordLoss(recent, loss, loss.utcMs);
 }
 
 /* "utcMs|key" (the key may itself hold '|': only the first one separates). */

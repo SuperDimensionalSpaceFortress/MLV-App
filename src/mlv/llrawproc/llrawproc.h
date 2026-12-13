@@ -72,6 +72,11 @@ int llrpLastOutputLevelsForCurrentThread(const mlvObject_t * video, int * bit_de
 void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePresentPreferredForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePrepareOnlyForCurrentThread(int enabled);
+/* Thread-scoped OpenGL routing for Qt's prepare-only path. Negative means
+ * explicitly selected but unavailable, zero leaves native CUDA policy alone.
+ * The setter returns the previous value for nested planning scopes. */
+int llrpSetOpenGlReconRouteForCurrentThread(int route);
+int llrpOpenGlReconRouteForCurrentThread(void);
 int llrpResetGpuPlaybackReconRunForTesting(void);
 int llrpGpuPlaybackReconLastRunAttemptedForTesting(void);
 int llrpGpuPlaybackReconLastRunRcForTesting(void);

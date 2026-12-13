@@ -31,7 +31,7 @@
     #include <stdint.h>
     #include <string.h>
     #include <math.h>
-    #include <time.h>
+    #include <pthread.h>
     #include "debayer.h"
     #include "sleefsseavx.c"
 
@@ -118,10 +118,22 @@
 
 
     static int g_amaze_force_allocation_failure_for_testing = 0;
+    static int g_amaze_allocation_failure_call_index = 0;
+
+    static pthread_once_t g_amaze_tile_buf_key_once = PTHREAD_ONCE_INIT;
+    static pthread_key_t g_amaze_tile_buf_key;
+    static int g_amaze_tile_buf_key_ready = 0;
+
+    static void amaze_tile_buf_key_init(void)
+    {
+        if (pthread_key_create(&g_amaze_tile_buf_key, free) == 0)
+            g_amaze_tile_buf_key_ready = 1;
+    }
 
     void amazeDemosaicSetAllocationFailureForTesting(int enabled)
     {
-        g_amaze_force_allocation_failure_for_testing = enabled ? 1 : 0;
+        g_amaze_force_allocation_failure_for_testing = enabled > 0 ? enabled : 0;
+        __atomic_store_n(&g_amaze_allocation_failure_call_index, 0, __ATOMIC_SEQ_CST);
     }
 
     int demosaic(amazeinfo_t * inputdata) /* All arguments in 1 struct for posix */
@@ -135,9 +147,6 @@
         float ** restrict blue = inputdata->blue;       /* the interpolated blue plane */
         int winx = inputdata->winx; int winy = inputdata->winy; /* crop window for demosaicing */
         int winw = inputdata->winw; int winh = inputdata->winh;
-
-        clock_t	t1,t2;
-        t1 = clock();
 
     #define HCLIP(x) x //is this still necessary???
         //min(clip_pt,x)
@@ -258,12 +267,44 @@
         char   (*nyquist);
 
     #define CLF 1
-        // assign working space
-        buffer = g_amaze_force_allocation_failure_for_testing
-               ? NULL
-               : (char *) calloc(22*sizeof(float)*TS*TS + sizeof(char)*TS*TSH+23*CLF*64 + 63, 1);
-        if (!buffer)
+        // assign working space (reused per-thread via pthread TLS to avoid
+        // repeated multi-MB VirtualAlloc/free page faults on every frame)
+        const size_t amaze_buf_size =
+            22*sizeof(float)*TS*TS + sizeof(char)*TS*TSH + 23*CLF*64 + 63;
+        int buffer_owned_locally = 0;
+        if (g_amaze_force_allocation_failure_for_testing == 1)
             return 0;
+        if (g_amaze_force_allocation_failure_for_testing > 1)
+        {
+            const int call_idx =
+                __atomic_fetch_add(&g_amaze_allocation_failure_call_index, 1, __ATOMIC_SEQ_CST) + 1;
+            if (call_idx == g_amaze_force_allocation_failure_for_testing - 1)
+                return 0;
+        }
+        pthread_once(&g_amaze_tile_buf_key_once, amaze_tile_buf_key_init);
+        if (g_amaze_tile_buf_key_ready)
+        {
+            buffer = (char *)pthread_getspecific(g_amaze_tile_buf_key);
+            if (!buffer)
+            {
+                buffer = (char *)calloc(amaze_buf_size, 1);
+                if (!buffer)
+                    return 0;
+                if (pthread_setspecific(g_amaze_tile_buf_key, buffer) != 0)
+                    buffer_owned_locally = 1;
+            }
+            else
+            {
+                memset(buffer, 0, amaze_buf_size);
+            }
+        }
+        else
+        {
+            buffer = (char *)calloc(amaze_buf_size, 1);
+            if (!buffer)
+                return 0;
+            buffer_owned_locally = 1;
+        }
         char 	*data;
         data = (char*)( ( (uintptr_t)buffer + (uintptr_t)63) / 64 * 64);
 
@@ -1515,15 +1556,13 @@
 
 
         // clean up
-        free(buffer);
+        if (buffer_owned_locally)
+            free(buffer);
     }
 
     // done
 
     #undef TS
-
-    t2 = clock() - t1;
-    //printf("Amaze took %.2f s\n", (double)t2 / CLOCKS_PER_SEC);
 
     // A tile share that names no tile of the grid wrote nothing: report failure, never
     // success over untouched output (debayer.h). tile_stride <= 1 always runs a tile.

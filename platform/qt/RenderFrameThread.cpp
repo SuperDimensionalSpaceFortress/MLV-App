@@ -11,7 +11,9 @@
 #include "DecodeWorker.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "GpuDebayer.h"
+#include "GpuDisplayWindow.h"
 #include "Phase3Breadcrumbs.h"
+#include "PlaybackBackend.h"
 #include "PlaybackFrameRange.h"
 #include "GpuPreviewHostRoute.h"
 #include "PlaybackQualityPolicy.h"
@@ -2689,6 +2691,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 QStringLiteral("GPU playback recon no-readback request was not armed");
         }
         stampReconStage( "phase3_recon_before_scope_setup_stage_time" );
+        const playback_backend::OpenGlReconScope glReconScope(
+            allowGpuPlaybackReconTexturePrepareOnly && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread() );
         const GpuPlaybackReconScope gpuPlaybackReconScope(
             entry.request.presentationContext.playbackActive );
         const GpuPlaybackReconTexturePresentScope gpuPlaybackReconTexturePresentScope(
@@ -2825,8 +2829,15 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         else
         {
             mlvDualIsoPreviewScaleRecon_t reducedPlan;
+            /* CPU-SCALE8-CONSUMER-SCOPE-1 (G1): planned at the scale this frame's
+             * consumer accepts. processed8 keeps the playback scale; only an
+             * admitted debayered16 request maps x8 to the x4 recon. */
+            const int cpuReducedPlanScale = cpuReducedReconPlanScale(
+                entry.request.outputMode == OutputDebayered16
+                    && reconContext.cpuDebayered16HonourScaleAdmitted,
+                reconContext.playbackScaleFactor );
             if( mlvDualIsoPreviewScaleReconPlan( m_pMlvObject,
-                                                 reconContext.playbackScaleFactor,
+                                                 cpuReducedPlanScale,
                                                  &reducedPlan ) )
             {
                 const size_t reducedWords =
@@ -3132,6 +3143,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
             stampReconStage( "phase3_recon_after_prepared_state_snapshot_stage_time" );
             stampReconStage( "phase3_recon_before_candidate_validation_stage_time" );
             if( gpuPlaybackReconTextureInputAvailable
+             && ( !playback_backend::openGlComputeRequested() || prepareOnlyUsed )
              && gpuPlaybackReconTextureStateSnapshotOk
              && gpuPlaybackReconTextureBayerSnapshotCopied )
             {
@@ -5622,8 +5634,22 @@ bad_frame_redraw:
                             getMlvBlackLevel( m_pMlvObject ) );
                 if ( useGpuAmazeTexturePresent )
                 {
-                    const GpuAmazeDebayerBackendAvailability availability =
-                        gpuAmazeDebayerProbeBackend();
+                    const bool openGlComputeAvailable = GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
+                    GpuAmazeDebayerBackendAvailability availability;
+                    if ( openGlComputeAvailable )
+                    {
+                        availability.available = true;
+                        availability.rendererDescription = QStringLiteral("OpenGL 4.3+ Compute");
+                    }
+                    else if ( playback_backend::openGlComputeRequested() )
+                    {
+                        availability.available = false;
+                        availability.reason = QStringLiteral("OpenGL compute AMaZE unavailable");
+                    }
+                    else
+                    {
+                        availability = gpuAmazeDebayerProbeBackend();
+                    }
                     slot.stageTimingTelemetry.insert(
                         QStringLiteral("gpu_amaze_texture_present_preflight_available"),
                         availability.available );
@@ -5642,7 +5668,8 @@ bad_frame_redraw:
                         slot.gpuAmazeTextureBlackLevel = getMlvBlackLevel( m_pMlvObject );
                         slot.gpuAmazeTextureWbMultipliers = normalizedWbMultipliers6500();
                         rendererDescription =
-                            QStringLiteral("pending CUDA AMaZE post-WB GL texture present");
+                            openGlComputeAvailable ? QStringLiteral("pending OpenGL compute AMaZE texture present")
+                                                   : QStringLiteral("pending CUDA AMaZE post-WB GL texture present");
                         usedGpuAmazeDebayer = true;
                         slot.stageTimingTelemetry.insert(
                             QStringLiteral("gpu_amaze_texture_present_candidate"),
@@ -5663,8 +5690,8 @@ bad_frame_redraw:
                 }
                 else
                 {
-                    usedGpuAmazeDebayer =
-                        gpuAmazeDebayerApplyGpuOffscreen( m_gpuAmazeDebayerRawFrame.data(),
+                    usedGpuAmazeDebayer = !playback_backend::openGlComputeRequested()
+                        && gpuAmazeDebayerApplyGpuOffscreen( m_gpuAmazeDebayerRawFrame.data(),
                                                           slot.rawImage16.data(),
                                                           width,
                                                           height,
@@ -5807,7 +5834,10 @@ bad_frame_redraw:
             inlineReduced.honourScaleAdmitted =
                 m_activePresentationContext.cpuDebayered16HonourScaleAdmitted;
             inlineReduced.playbackActive = m_activePresentationContext.playbackActive;
-            inlineReduced.scale = playbackScaleFactor;
+            inlineReduced.scale =
+                inlineReduced.honourScaleAdmitted
+                    ? debayered16HonourScaleReducedReconScale( playbackScaleFactor )
+                    : playbackScaleFactor;
             inlineReduced.frameCacheMayServe =
                 !m_pMlvObject || mlvRawDebayerCacheMayServeFrame( m_pMlvObject, frameNumber ) != 0;
             if ( debayered16InlineReducedReconWanted( inlineReduced ) )
@@ -5819,7 +5849,7 @@ bad_frame_redraw:
                 inlineReducedRecon = debayered16RunInlineReducedRecon(
                     m_pMlvObject,
                     frameNumber,
-                    playbackScaleFactor,
+                    inlineReduced.scale,
                     qMax( 1, m_pMlvObject->cpu_cores ),
                     slot.rawImage16.data(),
                     slot.rawImage16.size(),
@@ -5869,7 +5899,7 @@ bad_frame_redraw:
              * its request was admitted at the scale it was reconstructed at. */
             reuse.honourScaleAdmitted =
                 m_activePresentationContext.cpuDebayered16HonourScaleAdmitted
-                && slot.reducedReconScale == playbackScaleFactor
+                && slot.reducedReconScale == debayered16HonourScaleReducedReconScale( playbackScaleFactor )
                 && !slot.reducedReconOnGpu;
             const size_t reducedReconWords =
                 static_cast<size_t>( qMax( 0, slot.reducedReconWidth ) )
@@ -6348,13 +6378,16 @@ bad_frame_redraw:
             postReconBadPixelMapReady );
         if( slot.gpuPlaybackReconTexturePresentCandidate )
         {
+            const bool glComputeReconBackend = GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
             slot.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_source"),
                 noReadbackCandidate
                     && slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
                     ? QStringLiteral("cuda_retained_device_bayer16_pending")
                 : noReadbackCandidate
-                    ? QStringLiteral("cuda_gl_r16_pending")
+                    ? ( glComputeReconBackend
+                            ? QStringLiteral("gl_compute_r16_pending")
+                            : QStringLiteral("cuda_gl_r16_pending") )
                     : QStringLiteral("cpu16_reconstructed_bayer") );
         }
     }
@@ -6385,10 +6418,13 @@ bad_frame_redraw:
     }
     if( debayered16ReducedReconConsumed )
     {
-        /* CPU-DEBAYERED16-HONOUR-SCALE-1: the scale the frame was reconstructed
-         * at. A refused frame keeps the requested scale: the prep box-reduces it
-         * to that scale, as before this card. */
-        playbackScaleFactorActive = slot.reducedReconScale;
+        /* CPU-DEBAYERED16-HONOUR-SCALE-1: the scale the frame is presented at.
+         * A refused frame keeps the requested scale: the prep box-reduces it to
+         * that scale, as before this card. CPU-SCALE8-CONSUMER-SCOPE-1 (G2): an
+         * honoured x8 frame is an x4 recon the prep box-reduces x2 more, so it
+         * reports 8, not 4 (never "clamped"); cpu_dualiso_recon_scale keeps 4. */
+        playbackScaleFactorActive =
+            debayered16HonourScalePresentedScale( slot.reducedReconScale, playbackScaleFactor );
     }
     slot.playbackScaleFactorActive = playbackScaleFactorActive;
     slot.stageTimingTelemetry.insert(

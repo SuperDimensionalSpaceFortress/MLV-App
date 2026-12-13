@@ -2147,17 +2147,24 @@ int processingRgbU16BoxDownsample(const uint16_t * src,
                                   int threads)
 {
     if( !src || !dst || src_w <= 0 || src_h <= 0
-     || (factor != 2 && factor != 4)
-     || (src_w % factor) != 0 || (src_h % factor) != 0 )
+     || (factor != 2 && factor != 4) )
     {
         return 0;
     }
     if( factor == 2 )
     {
+        if( src_w < 2 || src_h < 2 )
+        {
+            return 0;
+        }
         rgb_u16_downsample_2x_box(src, dst, src_w, src_h, threads);
     }
     else
     {
+        if( (src_w % 4) != 0 || (src_h % 4) != 0 )
+        {
+            return 0;
+        }
         rgb_u16_downsample_4x_two_stage_box(src, dst, src_w, src_h, threads);
     }
     return 1;

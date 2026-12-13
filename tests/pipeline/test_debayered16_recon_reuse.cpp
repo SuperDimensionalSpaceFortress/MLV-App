@@ -36,6 +36,8 @@
 #include "../common/repo_paths.h"
 #include "mlv_pipeline_fixture.h"
 #include "../../platform/qt/Debayered16ReconReusePolicy.h"
+#include "../../platform/qt/PlaybackInfoLabelPolicy.h"
+#include "../../platform/qt/PlaybackPrepCpuRoute.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
 #include <algorithm>
@@ -1039,7 +1041,12 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
         in = admittedHonourScaleInputs(2); in.debayerType = unsupported;
         expect(in, Debayered16HonourScaleRefusal::UnsupportedDebayer);
     }
-    for (const int scale : { 1, 8, 3, 0 })
+    // x8: prepFactor is the overall factor the prep path presents the full frame at (an x4 recon,
+    // then the prep's x2), so 8 admits (CPU-SCALE8-CONSUMER-SCOPE-1 adversary A1).
+    in = admittedHonourScaleInputs(8);
+    expect(in, Debayered16HonourScaleRefusal::None);
+    ASSERT_EQ(4, debayered16HonourScaleReducedReconScale(8));
+    for (const int scale : { 1, 16, 3, 0 })
     {
         in = admittedHonourScaleInputs(scale);
         expect(in, Debayered16HonourScaleRefusal::ScaleUnsupported);
@@ -1081,4 +1088,166 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
     }
     ASSERT_EQ(static_cast<size_t>(Debayered16HonourScaleRefusal::Count), names.size());
     ASSERT_EQ(static_cast<size_t>(Debayered16HonourScaleRefusal::Count), reasons.size());
+}
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 G2: an honoured x8 debayered16 frame is reconstructed at x4 and the
+// playback prep box-reduces the remaining x2, so it is presented at x8. The render reports that
+// presented scale as its active scale (debayered16HonourScalePresentedScale), so the frame never reads
+// as clamped (render_thread_playback_scale_factor_clamped = active != requested); the recon scale stays
+// reported on its own in cpu_dualiso_recon_scale.
+TEST(Debayered16ReconReuse, HonouredScale8FrameReportsPresentedScale8AndIsNotClamped)
+{
+    const int fullWidth = 5760;
+    const int fullHeight = 3240;
+    for (const int scale : { 2, 4, 8 })
+    {
+        const int reconScale = debayered16HonourScaleReducedReconScale(scale);
+        const int active = debayered16HonourScalePresentedScale(reconScale, scale);
+        std::printf("[debayered16-honour-scale] x%d recon=%d active=%d clamped=%d\n",
+                    scale, reconScale, active, active != scale ? 1 : 0);
+        ASSERT_EQ(scale, active);
+        ASSERT_FALSE(active != scale);
+
+        // The presented scale is what the prep and the HUD label compute from the frame's own sizes:
+        // the render's output (full / reconScale) box-reduced by the prep's residual factor.
+        PlaybackPrepReducedInputs prep;
+        prep.playbackActive = true;
+        prep.zoomFit = true;
+        prep.requestedScale = scale;
+        prep.sourceWidth = fullWidth / reconScale;
+        prep.sourceHeight = fullHeight / reconScale;
+        prep.mlvWidth = fullWidth;
+        prep.mlvHeight = fullHeight;
+        const PlaybackPrepReducedDecision decision = playbackPrepDecideReduced(prep);
+        const int prepFactor = decision.factor;
+        ASSERT_EQ(scale, reconScale * prepFactor);
+        ASSERT_EQ(scale, playback_info_label::presentedScaleOfCpuPrepRoute(active, fullWidth,
+                                                                           prep.sourceWidth, prepFactor));
+    }
+    ASSERT_EQ(4, debayered16HonourScaleReducedReconScale(8));
+    // A recon at any other scale than the request's honour-scale recon scale reports itself.
+    ASSERT_EQ(2, debayered16HonourScalePresentedScale(2, 8));
+    ASSERT_EQ(1, debayered16HonourScalePresentedScale(1, 8));
+    ASSERT_EQ(2, debayered16HonourScalePresentedScale(2, 4));
+    ASSERT_EQ(4, debayered16HonourScalePresentedScale(4, 2));
+}
+
+namespace {
+
+PlaybackPrepReducedInputs honourPrepInputs(int scale, int sourceWidth, int sourceHeight, int mlvWidth, int mlvHeight)
+{
+    PlaybackPrepReducedInputs in;
+    in.playbackActive = true;
+    in.zoomFit = true;
+    in.requestedScale = scale;
+    in.sourceWidth = sourceWidth;
+    in.sourceHeight = sourceHeight;
+    in.mlvWidth = mlvWidth;
+    in.mlvHeight = mlvHeight;
+    return in;
+}
+
+} // namespace
+
+// A1 class sweep: for every clip size, the factor the GUI thread predicts
+// (playbackPrepHonourScaleOverallFactor, what MainWindow::drawFrame admits with) is what the prep path
+// really does with the source the render hands it, and an admitted x8 frame always gets a config at
+// the output geometry. x2/x4 keep the full-frame decision they had.
+TEST(Debayered16ReconReuse, HonourScaleOverallFactorIsWhatThePrepDoesForEveryClipSize)
+{
+    const int widths[] = { 1808, 1920, 1928, 3840, 4004, 5760 };
+    const int heights[] = { 1080, 1088, 1090, 1092, 1096, 2160, 2268, 3240 };
+    int admittedX8 = 0;
+    int refusedX8 = 0;
+    for (const int w : widths)
+    {
+        for (const int h : heights)
+        {
+            const int overall = playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, w, h, w, h), 4);
+            // What the prep does with the reduced debayer's output (getMlvRawFrameDebayeredFromReducedReconnedRaw16
+            // sizes it full / 4).
+            const PlaybackPrepReducedDecision actual = playbackPrepDecideReduced(honourPrepInputs(8, w / 4, h / 4, w, h));
+            GpuPreviewProcessingConfig config;
+            config.enabled = true;
+            GpuPreviewProcessingConfig reduced;
+            PlaybackPrepCpuWorkspace workspace;
+            const bool built = playbackPrepReducedSourceConfig(workspace, config, 1, actual, w / 4, h / 4, w, h, &reduced);
+            Debayered16HonourScaleInputs in = admittedHonourScaleInputs(8);
+            in.prepFactor = overall;
+            const bool admitted = debayered16HonourScaleRefusal(in) == Debayered16HonourScaleRefusal::None;
+            if (admitted)
+            {
+                ++admittedX8;
+                ASSERT_EQ(8, overall);
+                ASSERT_EQ(2, actual.factor);
+                ASSERT_EQ(4, actual.achievedScale);
+                ASSERT_TRUE(built);
+                ASSERT_EQ(8, debayered16HonourScalePresentedScale(debayered16HonourScaleReducedReconScale(8), 8));
+            }
+            else
+            {
+                ++refusedX8;
+                ASSERT_EQ(1, overall);
+            }
+            for (const int scale : { 2, 4 })
+            {
+                ASSERT_EQ(playbackPrepDecideReduced(honourPrepInputs(scale, w, h, w, h)).factor,
+                          playbackPrepHonourScaleOverallFactor(honourPrepInputs(scale, w, h, w, h), scale));
+            }
+        }
+    }
+    std::printf("[debayered16-honour-scale] x8 overall-factor sweep: admitted=%d refused=%d\n", admittedX8, refusedX8);
+    ASSERT_TRUE(admittedX8 > 0);
+    ASSERT_TRUE(refusedX8 > 0);
+    // 1808x2268 (x4 = 452x567, odd height) is now admitted at x8 (226x283), while
+    // 1920x1090 (not divisible by 4) is still refused.
+    ASSERT_EQ(8, playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, 1808, 2268, 1808, 2268), 4));
+    ASSERT_EQ(1, playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, 1920, 1090, 1920, 1090), 4));
+    ASSERT_EQ(8, playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, 1920, 1088, 1920, 1088), 4));
+    // Anything that stops the prep stops the x8 admission too.
+    PlaybackPrepReducedInputs scopes = honourPrepInputs(8, 1920, 1088, 1920, 1088);
+    scopes.scopesVisible = true;
+    ASSERT_EQ(1, playbackPrepHonourScaleOverallFactor(scopes, 4));
+    ASSERT_EQ(1, playbackPrepHonourScaleOverallFactor(honourPrepInputs(8, 1920, 1088, 1920, 1088), 1));
+}
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 r1 adversary A2 (route): handed a config already at the output geometry
+// (playbackPrepReducedSourceConfig for an x4 source the prep reduces by 2), the route box-reduces the
+// pixels by 2 and develops with that config as it is; it never reduces those masks a second time with the
+// source's stride (that would be a second mask build, keyed at the x4 dims).
+TEST(Debayered16ReconReuse, HonourScaleX8PrepRouteUsesTheOutputGeometryConfigAsItIs)
+{
+    const int w = 1920;
+    const int h = 1088;
+    std::vector<uint16_t> gradient(static_cast<size_t>(w) * static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y)
+        std::fill_n(gradient.begin() + static_cast<ptrdiff_t>(y) * w, w, static_cast<uint16_t>(y >= 520 ? 65535 : 0));
+    GpuPreviewProcessingConfig config;   // develop disabled: the test reads geometry, not grading
+    config.applyGradient = true;
+    config.gradientMaskData = gradient.data();
+    const PlaybackPrepReducedDecision d = playbackPrepDecideReduced(honourPrepInputs(8, w / 4, h / 4, w, h));
+    ASSERT_EQ(2, d.factor);
+    PlaybackPrepCpuWorkspace workspace;
+    GpuPreviewProcessingConfig reduced;
+    ASSERT_TRUE(playbackPrepReducedSourceConfig(workspace, config, 1, d, w / 4, h / 4, w, h, &reduced));
+    ASSERT_EQ(static_cast<uint64_t>(1), workspace.maskCacheBuilds());
+    std::vector<uint16_t> source(static_cast<size_t>(w / 4) * static_cast<size_t>(h / 4) * 3u, 20000u);
+    std::vector<uint8_t> out8;
+    const PlaybackPrepCpuRouteResult route =
+        playbackPrepCpuRouteRun(workspace, reduced, 1, source.data(), w / 4, h / 4, d, &out8,
+                                /*configAtOutputGeometry=*/true);
+    ASSERT_EQ(w / 8, route.processedWidth);
+    ASSERT_EQ(h / 8, route.processedHeight);
+    ASSERT_EQ(2, route.reducedFactor);
+    ASSERT_EQ(static_cast<size_t>(w / 8) * static_cast<size_t>(h / 8) * 3u, out8.size());
+    ASSERT_EQ(static_cast<uint64_t>(1), workspace.maskCacheBuilds());
+    // The default (a full-geometry config) still reduces the masks itself.
+    std::vector<uint8_t> full8;
+    PlaybackPrepCpuWorkspace fresh;
+    const PlaybackPrepReducedDecision fullDecision = playbackPrepDecideReduced(honourPrepInputs(4, w, h, w, h));
+    std::vector<uint16_t> fullSource(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 20000u);
+    const PlaybackPrepCpuRouteResult fullRoute =
+        playbackPrepCpuRouteRun(fresh, config, 1, fullSource.data(), w, h, fullDecision, &full8);
+    ASSERT_EQ(4, fullRoute.reducedFactor);
+    ASSERT_EQ(static_cast<uint64_t>(1), fresh.maskCacheBuilds());
 }

@@ -11,9 +11,13 @@ TARGET = gui_tests
 win32: LIBS += -llibgomp-1 -lole32
 
 SOURCES += \
+    $$REPO_ROOT/src/processing/cube_lut.c \
     $$REPO_ROOT/platform/qt/ColorToolButton.cpp \
     $$REPO_ROOT/platform/qt/GpuDebayer.cpp \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeContext.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeRecon.cpp \
     $$REPO_ROOT/platform/qt/GpuDisplayWindow.cpp \
     $$REPO_ROOT/platform/qt/LookLabelOverlay.cpp \
     $$REPO_ROOT/platform/qt/GpuDisplayViewport.cpp \
@@ -32,12 +36,16 @@ SOURCES += \
     $$REPO_ROOT/platform/qt/ToggleSettingsDialog.cpp
 
 HEADERS += \
+    $$REPO_ROOT/src/processing/cube_lut.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/ColorToolButton.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
     $$REPO_ROOT/platform/qt/GpuDebayer.h \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.h \
     $$REPO_ROOT/platform/qt/DualIsoPatternMapping.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeContext.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeRecon.h \
     $$REPO_ROOT/platform/qt/GpuDisplayWindow.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInput.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInputForwarder.h \

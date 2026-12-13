@@ -10208,6 +10208,8 @@ static int mlv_gpu_playback_recon_requested_via_env(void)
      * refuse its reduced plan on the env alone (it reconstructed full res: 53-81
      * ms a frame against 6 ms, under half the CPU route's fps on Bachelor). */
     if (llrpGpuCudaSuppressed()) return 0;
+    const int gl = llrpOpenGlReconRouteForCurrentThread();
+    if (gl) return gl > 0;
     const char * gpu = getenv("MLVAPP_GPU_PLAYBACK_RECON");
     return (gpu && *gpu && strcmp(gpu, "0") != 0 && strcmp(gpu, "false") != 0) ? 1 : 0;
 }
@@ -10265,7 +10267,7 @@ static int mlv_dualiso_preview_scale_recon_plan_internal(mlvObject_t * video,
         plan->reason = "GPU playback recon not requested";
         return 0;
     }
-    if (gpu && llrpGpuPlaybackReconReducedIsoNotchAvailable() == 0)
+    if (gpu && !llrpOpenGlReconRouteForCurrentThread() && llrpGpuPlaybackReconReducedIsoNotchAvailable() == 0)
     {
         /* PLAYBACK-CUDA-HONOUR-SCALE-1 r2: without the notch a reduced recon
          * shows the 4-row ISO mesh; stay on the full-res texture route. Not
@@ -10303,13 +10305,17 @@ static int mlv_dualiso_preview_scale_recon_plan_internal(mlvObject_t * video,
     }
     else if (scale == 8)
     {
-        /* Same rule as the v4 x8 core: no cropped edge block at x8. */
-        if (!mlv_phase4bv4_x8_preview_compatible(video))
+        /* Deliberately unlike the in-render v4 x8 core (mlv_phase4bv4_x8_preview_compatible
+         * still requires height % 32): the reduced recon crops to whole 32-row blocks and its
+         * consumer repeats the last reconstructed row (bottom rows repeated), so the two x8
+         * routes can differ in the bottom rows of a non-32 height. Only the processed8 x8 plan
+         * reaches this branch from CPU playback (debayered16 plans x8 at x4). */
+        source_h = (full_h / 32) * 32;
+        if ((full_w % 16) != 0 || source_h < 32)
         {
-            plan->reason = "x8 needs width % 16 and height % 32";
+            plan->reason = "x8 needs width % 16 and height >= 32";
             return 0;
         }
-        source_h = full_h;
     }
     else
     {

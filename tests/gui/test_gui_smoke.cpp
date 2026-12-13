@@ -6,6 +6,9 @@
 #include "../../platform/qt/GpuDisplayWindow.h"
 #include "../../platform/qt/GpuWindowViewerInputForwarder.h"
 #include "../../platform/qt/GpuPreviewProcessing.h"
+extern "C" {
+#include "../../src/processing/cube_lut.h"
+}
 #include "../../platform/qt/Histogram.h"
 #include "../../platform/qt/LookLabelOverlay.h"
 #include "../../platform/qt/LookLabelPolicy.h"
@@ -768,6 +771,8 @@ private slots:
     void gpuViewportRefusesReconTextureDrawWhenLutReadinessIsFalse();
     void gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown();
     void gpuPreviewProcessingCpuReferenceCorrectsPostWbUndoGreenCast();
+    void gpuPreviewProcessingLutDomainMinScalingMatchesSpec();
+    void gpuViewportLutDomainMinScalingMatchesEngine();
     void histogramRegressionMatchesGolden();
     void vectorScopeRegressionMatchesGolden();
     void waveformRegressionMatchesGolden();
@@ -4513,19 +4518,26 @@ void GuiSmokeTest::gpuPreviewProcessing3dLutTetrahedralParity()
 
     auto referenceApply = [&](float intensity, bool assertNarrowedClamps, std::vector<uint16_t> &out) {
         out = input;
-        const float fA = (dim - 1) / 65536.0f / (config.lutDomainMax[0] - config.lutDomainMin[0]);
-        const float fB = (dim - 1) / 65536.0f / (config.lutDomainMax[1] - config.lutDomainMin[1]);
-        const float fC = (dim - 1) / 65536.0f / (config.lutDomainMax[2] - config.lutDomainMin[2]);
         const float f1 = intensity;
         const float f2 = 1.0f - f1;
+        auto computeLutCoord = [&config, dim](uint16_t pix, int ch) -> float {
+            const double minD = static_cast<double>(config.lutDomainMin[ch]);
+            const double maxD = static_cast<double>(config.lutDomainMax[ch]);
+            if (!(maxD > minD) || dim <= 1) return 0.0f;
+            const double maxCoordD = static_cast<double>(dim - 1);
+            const double v = (static_cast<double>(pix) / 65535.0 - minD) * maxCoordD / (maxD - minD);
+            if (!(v >= 0.0)) return 0.0f;
+            if (v > maxCoordD) return static_cast<float>(maxCoordD);
+            return static_cast<float>(v);
+        };
         for (int p = 0; p < pixelCount; ++p) {
             uint16_t *pix = out.data() + p * 3;
-            const float red   = pix[0] * fA - config.lutDomainMin[0];
-            const float green = pix[1] * fB - config.lutDomainMin[1];
-            const float blue  = pix[2] * fC - config.lutDomainMin[2];
-            int r0 = red   < 0.0f ? 0 : static_cast<int>(red);
-            int g0 = green < 0.0f ? 0 : static_cast<int>(green);
-            int b0 = blue  < 0.0f ? 0 : static_cast<int>(blue);
+            const float red   = computeLutCoord(pix[0], 0);
+            const float green = computeLutCoord(pix[1], 1);
+            const float blue  = computeLutCoord(pix[2], 2);
+            int r0 = static_cast<int>(red);
+            int g0 = static_cast<int>(green);
+            int b0 = static_cast<int>(blue);
             int r1 = r0 + 1, g1 = g0 + 1, b1 = b0 + 1;
             if (r0 >= dim) r0 = dim - 1;
             if (g0 >= dim) g0 = dim - 1;
@@ -4534,16 +4546,12 @@ void GuiSmokeTest::gpuPreviewProcessing3dLutTetrahedralParity()
             if (g1 >= dim) g1 = dim - 1;
             if (b1 >= dim) b1 = dim - 1;
             if (assertNarrowedClamps) {
-                // GPU-PREVIEW-LUT-DOMAIN-MIN-SCALING-1: locks in pre-fix `pix * fA - lutDomainMin` extrapolation
-                // (GpuPreviewProcessing.cpp:1132-1134); meant to change when GPU-PREVIEW-LUT-DOMAIN-MIN-SCALING-1 lands.
-                if (p == 10) { QVERIFY(red < 0.0f && green < 0.0f && blue < 0.0f); QCOMPARE(r0, 0); QCOMPARE(r1, 1); QCOMPARE(g0, 0); QCOMPARE(g1, 1); QCOMPARE(b0, 0); QCOMPARE(b1, 1); }
+                if (p == 10) { QCOMPARE(red, 0.0f); QCOMPARE(green, 0.0f); QCOMPARE(blue, 0.0f); QCOMPARE(r0, 0); QCOMPARE(r1, 1); QCOMPARE(g0, 0); QCOMPARE(g1, 1); QCOMPARE(b0, 0); QCOMPARE(b1, 1); }
                 if (p == 11) { QCOMPARE(r0, dim - 1); QCOMPARE(r0, r1); QCOMPARE(g0, dim - 1); QCOMPARE(g0, g1); QCOMPARE(b0, dim - 1); QCOMPARE(b0, b1); }
                 if (p == 12) { QCOMPARE(r0, dim - 1); QCOMPARE(r0, r1); }
                 if (p == 13) { QCOMPARE(g0, dim - 1); QCOMPARE(g0, g1); }
                 if (p == 14) { QCOMPARE(b0, dim - 1); QCOMPARE(b0, b1); }
-                // GPU-PREVIEW-LUT-DOMAIN-MIN-SCALING-1: locks in pre-fix `pix * fA - lutDomainMin` extrapolation
-                // (GpuPreviewProcessing.cpp:1132-1134); meant to change when GPU-PREVIEW-LUT-DOMAIN-MIN-SCALING-1 lands.
-                if (p == 15) { QVERIFY(red < 0.0f); QCOMPARE(r0, 0); QCOMPARE(r1, 1); }
+                if (p == 15) { QCOMPARE(red, 0.0f); QCOMPARE(r0, 0); QCOMPARE(r1, 1); }
             }
             const float rf = red - static_cast<float>(r0);
             const float gf = green - static_cast<float>(g0);
@@ -5827,6 +5835,366 @@ void GuiSmokeTest::gpuPreviewProcessingCpuReferenceCorrectsPostWbUndoGreenCast()
                  qPrintable(QStringLiteral("Expected the WB-correcting CPU reference to turn a pre-WB green "
                                             "cast into red > green (the corrected picture, not the dark-green "
                                             "regression); got r=%1 g=%2").arg(r).arg(g)));
+    }
+}
+
+void GuiSmokeTest::gpuPreviewProcessingLutDomainMinScalingMatchesSpec()
+{
+    constexpr int dim = 5;
+    constexpr float domainMin = 0.25f;
+    constexpr float domainMax = 0.75f;
+    constexpr float outMin = 0.50f;
+    constexpr float outMax = 0.90f;
+
+    auto makeBaseConfig = [&]() {
+        GpuPreviewProcessingConfig config;
+        config.enabled = true;
+        config.applyGamutCompression = false;
+        config.levelsLut = make_identity_lut_bytes();
+        config.matrixLutR = make_identity_lut_bytes();
+        config.matrixLutG = make_identity_lut_bytes();
+        config.matrixLutB = make_identity_lut_bytes();
+        config.gammaLut = make_identity_lut_bytes();
+        config.applyLut = true;
+        config.lutDimension = dim;
+        config.lutIntensity = 1.0f;
+        for (int c = 0; c < 3; ++c) {
+            config.lutDomainMin[c] = domainMin;
+            config.lutDomainMax[c] = domainMax;
+        }
+        config.signature = 1;
+        return config;
+    };
+
+    auto makeEngineLut = [&](int is3d, QByteArray & cubeBytes) {
+        lut_t lut{};
+        lut.dimension = static_cast<uint16_t>(dim);
+        lut.is3d = is3d;
+        lut.intensity = 100;
+        for (int c = 0; c < 3; ++c) {
+            lut.domain_min[c] = domainMin;
+            lut.domain_max[c] = domainMax;
+        }
+        lut.cube = reinterpret_cast<float *>(cubeBytes.data());
+        return lut;
+    };
+
+    // 1D LUT with non-zero floor ramp [0.50 .. 0.90] across dim=5 entries.
+    {
+        GpuPreviewProcessingConfig config = makeBaseConfig();
+        config.lut3d = false;
+        QByteArray cubeBytes(dim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+        float * cube = reinterpret_cast<float *>(cubeBytes.data());
+        for (int i = 0; i < dim; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(dim - 1);
+            const float val = outMin + t * (outMax - outMin);
+            cube[i * 3 + 0] = val;
+            cube[i * 3 + 1] = val;
+            cube[i * 3 + 2] = val;
+        }
+        config.lutCube = cubeBytes;
+        lut_t engineLut = makeEngineLut(0, cubeBytes);
+
+        // Below-min (0, 8192), at-min (16384), in-domain (20480, 32768, 40960), at-max (49152), above-max (57344, 65535).
+        const uint16_t inputs[] = { 0u, 8192u, 16384u, 20480u, 32768u, 40960u, 49152u, 57344u, 65535u };
+        constexpr int count = static_cast<int>(sizeof(inputs) / sizeof(inputs[0]));
+        std::vector<uint16_t> inRgb(static_cast<std::size_t>(count) * 3, 0);
+        for (int i = 0; i < count; ++i) {
+            inRgb[static_cast<std::size_t>(i) * 3 + 0] = inputs[i];
+            inRgb[static_cast<std::size_t>(i) * 3 + 1] = inputs[i];
+            inRgb[static_cast<std::size_t>(i) * 3 + 2] = inputs[i];
+        }
+        std::vector<uint16_t> gpuRefOut(inRgb.size(), 0);
+        std::vector<uint16_t> engineOut = inRgb;
+
+        gpuPreviewProcessingApplyCpuReference(config, inRgb.data(), gpuRefOut.data(), count, 1);
+        apply_lut(&engineLut, count, 1, engineOut.data());
+
+        for (int i = 0; i < count; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const int actual = gpuRefOut[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                const int engine = engineOut[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                QVERIFY2(std::abs(actual - engine) <= 1,
+                         qPrintable(QStringLiteral("1D LUT CPU ref vs apply_lut mismatch at pixel %1 (in=%2) ch %3: got %4 engine %5")
+                                    .arg(i).arg(inputs[i]).arg(c).arg(actual).arg(engine)));
+            }
+        }
+    }
+
+    // 3D LUT with non-zero floor ramp [0.50 .. 0.90] per axis across dim=5^3 entries.
+    {
+        GpuPreviewProcessingConfig config = makeBaseConfig();
+        config.lut3d = true;
+        QByteArray cubeBytes(dim * dim * dim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+        float * cube = reinterpret_cast<float *>(cubeBytes.data());
+        for (int b = 0; b < dim; ++b) {
+            for (int g = 0; g < dim; ++g) {
+                for (int r = 0; r < dim; ++r) {
+                    const int idx = (r + g * dim + b * dim * dim) * 3;
+                    cube[idx + 0] = outMin + (static_cast<float>(r) / static_cast<float>(dim - 1)) * (outMax - outMin);
+                    cube[idx + 1] = outMin + (static_cast<float>(g) / static_cast<float>(dim - 1)) * (outMax - outMin);
+                    cube[idx + 2] = outMin + (static_cast<float>(b) / static_cast<float>(dim - 1)) * (outMax - outMin);
+                }
+            }
+        }
+        config.lutCube = cubeBytes;
+        lut_t engineLut = makeEngineLut(1, cubeBytes);
+
+        // Covers below-min, at-min, fractional in-domain tetrahedral weights, at-max, and above-max.
+        const uint16_t inPixels[5][3] = {
+            {     0u,  8192u, 16384u }, // below-min, below-min, at-min
+            { 16384u, 24576u, 32768u }, // indices (0.0, 1.0, 2.0)
+            { 20480u, 28672u, 36864u }, // indices (0.5, 1.5, 2.5)
+            { 22528u, 34816u, 49152u }, // indices (~0.75, ~2.25, ~4.0)
+            { 49152u, 57344u, 65535u }, // at-max, above-max, above-max
+        };
+        constexpr int count = 5;
+        std::vector<uint16_t> inRgb(count * 3, 0);
+        for (int i = 0; i < count; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                inRgb[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)] = inPixels[i][c];
+            }
+        }
+        std::vector<uint16_t> gpuRefOut(inRgb.size(), 0);
+        std::vector<uint16_t> engineOut = inRgb;
+
+        gpuPreviewProcessingApplyCpuReference(config, inRgb.data(), gpuRefOut.data(), count, 1);
+        apply_lut(&engineLut, count, 1, engineOut.data());
+
+        for (int i = 0; i < count; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const int actual = gpuRefOut[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                const int engine = engineOut[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                QVERIFY2(std::abs(actual - engine) <= 1,
+                         qPrintable(QStringLiteral("3D LUT CPU ref vs apply_lut mismatch at pixel %1 ch %2: got %3 engine %4")
+                                    .arg(i).arg(c).arg(actual).arg(engine)));
+            }
+        }
+    }
+
+    // Narrow LUT domain precision regression (double vs single-precision float cancellation)
+    {
+        constexpr int narrowDim = 2;
+        constexpr float narrowMin = 0.5019454956054688f;
+        constexpr float narrowMax = 0.5019455552101135f;
+
+        QByteArray narrowCubeBytes(narrowDim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+        float * narrowCube = reinterpret_cast<float *>(narrowCubeBytes.data());
+        for (int i = 0; i < narrowDim; ++i) {
+            const float val = static_cast<float>(i);
+            narrowCube[i * 3 + 0] = val;
+            narrowCube[i * 3 + 1] = val;
+            narrowCube[i * 3 + 2] = val;
+        }
+
+        GpuPreviewProcessingConfig narrowConfig;
+        narrowConfig.enabled = true;
+        narrowConfig.applyGamutCompression = false;
+        narrowConfig.levelsLut = make_identity_lut_bytes();
+        narrowConfig.matrixLutR = make_identity_lut_bytes();
+        narrowConfig.matrixLutG = make_identity_lut_bytes();
+        narrowConfig.matrixLutB = make_identity_lut_bytes();
+        narrowConfig.gammaLut = make_identity_lut_bytes();
+        narrowConfig.applyLut = true;
+        narrowConfig.lut3d = false;
+        narrowConfig.lutDimension = narrowDim;
+        narrowConfig.lutIntensity = 1.0f;
+        for (int c = 0; c < 3; ++c) {
+            narrowConfig.lutDomainMin[c] = narrowMin;
+            narrowConfig.lutDomainMax[c] = narrowMax;
+        }
+        narrowConfig.lutCube = narrowCubeBytes;
+
+        lut_t narrowEngineLut{};
+        narrowEngineLut.dimension = static_cast<uint16_t>(narrowDim);
+        narrowEngineLut.is3d = 0;
+        narrowEngineLut.intensity = 100;
+        for (int c = 0; c < 3; ++c) {
+            narrowEngineLut.domain_min[c] = narrowMin;
+            narrowEngineLut.domain_max[c] = narrowMax;
+        }
+        narrowEngineLut.cube = reinterpret_cast<float *>(narrowCubeBytes.data());
+
+        const std::vector<uint16_t> narrowIn = { 32894u, 32894u, 32894u, 32895u, 32895u, 32895u, 32896u, 32896u, 32896u };
+        std::vector<uint16_t> narrowRefOut(narrowIn.size(), 0);
+        std::vector<uint16_t> narrowEngineOut = narrowIn;
+        gpuPreviewProcessingApplyCpuReference(narrowConfig, narrowIn.data(), narrowRefOut.data(), 3, 1);
+        apply_lut(&narrowEngineLut, 3, 1, narrowEngineOut.data());
+
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const int actual = narrowRefOut[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                const int engine = narrowEngineOut[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                QVERIFY2(std::abs(actual - engine) <= 1,
+                         qPrintable(QStringLiteral("Narrow-domain CPU ref vs apply_lut mismatch at pixel %1 ch %2: got %3 engine %4")
+                                    .arg(i).arg(c).arg(actual).arg(engine)));
+            }
+        }
+    }
+}
+
+void GuiSmokeTest::gpuViewportLutDomainMinScalingMatchesEngine()
+{
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen")) {
+        QSKIP("GL offscreen LUT DOMAIN_MIN parity needs a platform plugin that can create an OpenGL context");
+    }
+
+    constexpr int dim = 5;
+    constexpr float domainMin = 0.25f;
+    constexpr float domainMax = 0.75f;
+    constexpr float outMin = 0.50f;
+    constexpr float outMax = 0.90f;
+
+    QByteArray cubeBytes(dim * dim * dim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+    float * cube = reinterpret_cast<float *>(cubeBytes.data());
+    for (int b = 0; b < dim; ++b) {
+        for (int g = 0; g < dim; ++g) {
+            for (int r = 0; r < dim; ++r) {
+                const int idx = (r + g * dim + b * dim * dim) * 3;
+                cube[idx + 0] = outMin + (static_cast<float>(r) / static_cast<float>(dim - 1)) * (outMax - outMin);
+                cube[idx + 1] = outMin + (static_cast<float>(g) / static_cast<float>(dim - 1)) * (outMax - outMin);
+                cube[idx + 2] = outMin + (static_cast<float>(b) / static_cast<float>(dim - 1)) * (outMax - outMin);
+            }
+        }
+    }
+
+    GpuPreviewProcessingConfig processing;
+    processing.enabled = true;
+    processing.applyGamutCompression = false;
+    processing.levelsLut = make_identity_lut_bytes();
+    processing.matrixLutR = make_identity_lut_bytes();
+    processing.matrixLutG = make_identity_lut_bytes();
+    processing.matrixLutB = make_identity_lut_bytes();
+    processing.gammaLut = make_identity_lut_bytes();
+    processing.applyLut = true;
+    processing.lut3d = true;
+    processing.lutDimension = dim;
+    processing.lutIntensity = 1.0f;
+    for (int c = 0; c < 3; ++c) {
+        processing.lutDomainMin[c] = domainMin;
+        processing.lutDomainMax[c] = domainMax;
+    }
+    processing.lutCube = cubeBytes;
+    processing.signature = 1;
+
+    constexpr int width = 5;
+    constexpr int height = 1;
+    const uint16_t samplePixels[5][3] = {
+        {     0u,  8192u, 16384u },
+        { 16384u, 24576u, 32768u },
+        { 20480u, 28672u, 36864u },
+        { 22528u, 34816u, 49152u },
+        { 49152u, 57344u, 65535u },
+    };
+    std::vector<uint16_t> rgb16(width * height * 3, 0);
+    for (int i = 0; i < width; ++i) {
+        rgb16[static_cast<std::size_t>(i) * 3 + 0] = samplePixels[i][0];
+        rgb16[static_cast<std::size_t>(i) * 3 + 1] = samplePixels[i][1];
+        rgb16[static_cast<std::size_t>(i) * 3 + 2] = samplePixels[i][2];
+    }
+
+    std::vector<uint16_t> engine16 = rgb16;
+    lut_t engineLut{};
+    engineLut.dimension = static_cast<uint16_t>(dim);
+    engineLut.is3d = 1;
+    engineLut.intensity = 100;
+    for (int c = 0; c < 3; ++c) {
+        engineLut.domain_min[c] = domainMin;
+        engineLut.domain_max[c] = domainMax;
+    }
+    engineLut.cube = reinterpret_cast<float *>(cubeBytes.data());
+    apply_lut(&engineLut, width, height, engine16.data());
+
+    std::vector<uint16_t> gpu16(rgb16.size(), 0);
+    QString reason;
+    QString renderer;
+    if (!gpuPreviewProcessingApplyGpuOffscreen(processing, rgb16.data(), gpu16.data(), width, height, &reason, &renderer)) {
+        QSKIP(qPrintable(QStringLiteral("GL offscreen shader unavailable: %1").arg(reason)));
+    }
+    if (renderer.contains(QStringLiteral("llvmpipe"), Qt::CaseInsensitive)) {
+        QSKIP("GPU LUT DOMAIN_MIN parity is skipped on llvmpipe.");
+    }
+
+    for (int i = 0; i < width; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            const int actual = gpu16[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+            const int engine = engine16[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+            QVERIFY2(std::abs(actual - engine) <= 2,
+                     qPrintable(QStringLiteral("GLSL 3D LUT vs apply_lut mismatch at pixel %1 ch %2: got %3 engine %4")
+                                .arg(i).arg(c).arg(actual).arg(engine)));
+        }
+    }
+
+    // Narrow LUT domain precision regression in GLSL (Hi/Lo split vs single-precision float cancellation)
+    {
+        constexpr int narrowDim = 2;
+        constexpr float narrowMin = 0.5019454956054688f;
+        constexpr float narrowMax = 0.5019455552101135f;
+
+        QByteArray narrowCubeBytes(narrowDim * narrowDim * narrowDim * 3 * static_cast<int>(sizeof(float)), Qt::Uninitialized);
+        float * narrowCube = reinterpret_cast<float *>(narrowCubeBytes.data());
+        for (int b = 0; b < narrowDim; ++b) {
+            for (int g = 0; g < narrowDim; ++g) {
+                for (int r = 0; r < narrowDim; ++r) {
+                    const int idx = (r + g * narrowDim + b * narrowDim * narrowDim) * 3;
+                    narrowCube[idx + 0] = static_cast<float>(r);
+                    narrowCube[idx + 1] = static_cast<float>(g);
+                    narrowCube[idx + 2] = static_cast<float>(b);
+                }
+            }
+        }
+
+        GpuPreviewProcessingConfig narrowProcessing;
+        narrowProcessing.enabled = true;
+        narrowProcessing.applyGamutCompression = false;
+        narrowProcessing.levelsLut = make_identity_lut_bytes();
+        narrowProcessing.matrixLutR = make_identity_lut_bytes();
+        narrowProcessing.matrixLutG = make_identity_lut_bytes();
+        narrowProcessing.matrixLutB = make_identity_lut_bytes();
+        narrowProcessing.gammaLut = make_identity_lut_bytes();
+        narrowProcessing.applyLut = true;
+        narrowProcessing.lut3d = true;
+        narrowProcessing.lutDimension = narrowDim;
+        narrowProcessing.lutIntensity = 1.0f;
+        for (int c = 0; c < 3; ++c) {
+            narrowProcessing.lutDomainMin[c] = narrowMin;
+            narrowProcessing.lutDomainMax[c] = narrowMax;
+        }
+        narrowProcessing.lutCube = narrowCubeBytes;
+        narrowProcessing.signature = 2;
+
+        const std::vector<uint16_t> narrowRgb16 = {
+            32894u, 32894u, 32894u,
+            32895u, 32895u, 32895u,
+            32896u, 32896u, 32896u
+        };
+        std::vector<uint16_t> narrowEngine16 = narrowRgb16;
+        lut_t narrowEngineLut{};
+        narrowEngineLut.dimension = static_cast<uint16_t>(narrowDim);
+        narrowEngineLut.is3d = 1;
+        narrowEngineLut.intensity = 100;
+        for (int c = 0; c < 3; ++c) {
+            narrowEngineLut.domain_min[c] = narrowMin;
+            narrowEngineLut.domain_max[c] = narrowMax;
+        }
+        narrowEngineLut.cube = reinterpret_cast<float *>(narrowCubeBytes.data());
+        apply_lut(&narrowEngineLut, 3, 1, narrowEngine16.data());
+
+        std::vector<uint16_t> narrowGpu16(narrowRgb16.size(), 0);
+        QString narrowReason;
+        QString narrowRenderer;
+        QVERIFY2(gpuPreviewProcessingApplyGpuOffscreen(narrowProcessing, narrowRgb16.data(), narrowGpu16.data(), 3, 1, &narrowReason, &narrowRenderer),
+                 qPrintable(QStringLiteral("GL offscreen shader failed for narrow-domain case: %1").arg(narrowReason)));
+
+        for (int i = 0; i < 3; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const int actual = narrowGpu16[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                const int engine = narrowEngine16[static_cast<std::size_t>(i) * 3 + static_cast<std::size_t>(c)];
+                QVERIFY2(std::abs(actual - engine) <= 2,
+                         qPrintable(QStringLiteral("GLSL narrow-domain 3D LUT vs apply_lut mismatch at pixel %1 ch %2: got %3 engine %4")
+                                    .arg(i).arg(c).arg(actual).arg(engine)));
+            }
+        }
     }
 }
 

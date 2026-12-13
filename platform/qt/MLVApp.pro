@@ -202,6 +202,9 @@ SOURCES += \
     PlaybackPrepCpuRoute.cpp \
     PlaybackDueWake.cpp \
     GpuDebayer.cpp \
+    GpuGlComputeContext.cpp \
+    GpuGlComputeAmaze.cpp \
+    GpuGlComputeRecon.cpp \
     GpuDisplayViewport.cpp \
     GpuDisplayWindow.cpp \
     LookLabelOverlay.cpp \
@@ -456,6 +459,9 @@ HEADERS += MainWindow.h \
            ../../src/debug/StageTimingCsvSink.h \
            DualIsoPatternMapping.h \
            GpuDebayer.h \
+           GpuGlComputeContext.h \
+           GpuGlComputeAmaze.h \
+           GpuGlComputeRecon.h \
            GpuPreviewProcessing.h \
            GpuPresentTailWindow.h \
            PlaybackPrepCpuRoute.h \
