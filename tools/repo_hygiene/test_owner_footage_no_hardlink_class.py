@@ -85,7 +85,15 @@ HARD_LINK_ALLOWED = {
         "CreateHardLinkW for std::filesystem::create_hard_link), read as data to judge a DLL's imports. "
         "It calls nothing, creates no link and is never handed a footage path; "
         "test_the_cuda_package_validator_names_the_api_only_inside_its_symbol_table pins that.",
+    "tools/coordination/hub/watch-pr-asks.ps1":
+        "reads LinkType to refuse a hard-linked state file; creates no link and never touches owner footage. "
+        "The only hit is Test-StateHardLinked's `(Get-Item ...).LinkType -eq 'HardLink'` comparison on the "
+        "watcher's own JSON state file; "
+        "test_the_pr_ask_watcher_only_reads_link_type pins that.",
 }
+
+# watch-pr-asks.ps1 may only COMPARE an item's LinkType to 'HardLink'; any other hit in that file is a creation.
+LINK_TYPE_READ_RE = re.compile(r"\)\.LinkType\s+-eq\s+'HardLink'\)")
 
 
 def _strip_hash_comments(text: str) -> list[str]:
@@ -280,6 +288,37 @@ class NoHardLinkCreationTests(unittest.TestCase):
         # HARD_LINK_ALLOWED is keyed by file; a real call or extra string in that file must not ride the allowance.
         validator = ROOT / "tools" / "release" / "windows_cuda_dll_package.py"
         _check_cuda_validator_hardlink_pin(validator.read_text(encoding="utf-8"))
+
+    def test_the_pr_ask_watcher_only_reads_link_type(self) -> None:
+        # HARD_LINK_ALLOWED is keyed by file; a hard-link CREATION in the watcher must not ride its read-only allowance.
+        watcher = ROOT / "tools" / "coordination" / "hub" / "watch-pr-asks.ps1"
+        hits = hard_link_hits(watcher)
+        self.assertEqual(len(hits), 1, hits)
+        _, line = hits[0]
+        self.assertRegex(line, LINK_TYPE_READ_RE)
+        # with the one comparison removed, nothing hard-link shaped is left on the line
+        self.assertIsNone(HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", line)), line)
+
+    def test_the_watcher_link_type_pin_refuses_a_creation(self) -> None:
+        read = "try { return [bool]((Get-Item -LiteralPath $p -Force).LinkType -eq 'HardLink') } catch { return $true }"
+        self.assertRegex(read, LINK_TYPE_READ_RE)
+        self.assertIsNone(HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", read)))
+        for creation in (
+            "New-Item -ItemType 'HardLink' -Path $a -Value $b",
+            "New-Item -ItemType HardLink -Path $a -Value $b",
+            "$kind = 'HardLink'; New-Item -ItemType $kind -Path $a -Value $b",
+            "cmd /c mklink /H $a $b",
+            "fsutil hardlink create $a $b",
+            "[void][Kernel]::CreateHardLinkW($a, $b, [IntPtr]::Zero)",
+            read + "; New-Item -ItemType HardLink -Path $a -Value $b",
+            read + "; cmd /c mklink /H $a $b",
+        ):
+            with self.subTest(creation=creation):
+                self.assertTrue(HARD_LINK_TEXT_RE.search(creation), creation)
+                self.assertTrue(
+                    not LINK_TYPE_READ_RE.search(creation)
+                    or HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", creation)),
+                    f"the watcher pin would let a creation ride: {creation}")
 
     def test_the_cuda_validator_pin_refuses_calls_and_extra_strings(self) -> None:
         base = 'SYSTEM_IMPORT_BASELINE = {"kernel32.dll": "CreateHardLinkW"}\n'
