@@ -105,6 +105,7 @@ void applyOpenGlPlaybackBackendEnvironment(bool enabled);
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r2: the MLVAPP_GPU_PLAYBACK_RECON_BACKEND value both functions above pin, and the
  * name the startup probe creates (adversary A1 / key3 H6 on d1312e56: they must name the same backend). */
 constexpr const char *kCudaPlaybackReconBackendName = "cuda";
+constexpr const char *kOpenGlPlaybackReconBackendName = "opengl";
 
 bool dngAsyncCompressionProfilingSettingsEnabled();
 int dngAsyncCompressionQueueDepthSettingsValue();

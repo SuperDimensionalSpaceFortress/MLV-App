@@ -302,16 +302,35 @@ void llrpSetGpuPlaybackReconTexturePrepareOnlyForCurrentThread(int enabled)
     g_llrawproc_gpu_playback_texture_prepare_only_allowed = enabled != 0;
 }
 
+static MLV_THREAD_LOCAL int g_open_gl_recon_route = 0;
+
+int llrpSetOpenGlReconRouteForCurrentThread(int route)
+{
+    const int previous = g_open_gl_recon_route;
+    g_open_gl_recon_route = route;
+    return previous;
+}
+
+int llrpOpenGlReconRouteForCurrentThread(void)
+{
+    return g_open_gl_recon_route;
+}
+
 static int llrawproc_gpu_playback_recon_enabled(void)
 {
     if(llrpGpuCudaSuppressed()) return 0;
+    if (g_open_gl_recon_route)
+        return g_open_gl_recon_route > 0
+            && g_llrawproc_gpu_playback_recon_allowed
+            && g_llrawproc_gpu_playback_texture_prepare_only_allowed
+            && g_llrawproc_gpu_playback_texture_present_preferred;
     return g_llrawproc_gpu_playback_recon_allowed
         && llrawproc_env_truthy_value(getenv("MLVAPP_GPU_PLAYBACK_RECON"));
 }
 
 static int llrawproc_gpu_playback_retain_device_output_enabled(void)
 {
-    return llrawproc_env_truthy_value(
+    return !g_open_gl_recon_route && llrawproc_env_truthy_value(
         getenv("MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT"));
 }
 
@@ -785,6 +804,7 @@ static int llrawproc_gpu_playback_recon_state_matches_validated_config(
     if(state->use_alias_map != 0 && state->use_alias_map != 1) return 0;
     if(state->use_fullres != 1) return 0;
     if(state->chroma_smooth_method < 0 || state->chroma_smooth_method > 1) return 0;
+    if(g_open_gl_recon_route && state->chroma_smooth_method != 0) return 0;
 
     /* Within the HQ-config class, admit by DEFAULT for arbitrary
      * is_bright / ev_correction / black_delta. These vary per clip
@@ -7249,10 +7269,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                          * the backend deliberately rejects different bytes even
                          * when the frame token matches. The call copies into its
                          * pinned slot before this worker can reuse the buffer. */
-                        (void)llrpGpuPlaybackReconPreuploadFrame(
-                            gpu_playback_current_frame_index,
-                            gpu_playback_input,
-                            raw_image_size);
+                        if (!g_open_gl_recon_route)
+                            (void)llrpGpuPlaybackReconPreuploadFrame(
+                                gpu_playback_current_frame_index,
+                                gpu_playback_input,
+                                raw_image_size);
                         if (llrawproc_gpu_playback_retain_device_output_enabled())
                         {
                             llrpGpuPlaybackReconState_t public_gpu_playback_state;
@@ -7459,6 +7480,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
              && !gpu_playback_prepare_only_used
              && dual_iso_recon_ok
              && gpu_playback_input
+             && !g_open_gl_recon_route
              && g_llrawproc_gpu_playback_texture_present_preferred
              && capture_gpu_recon_state)
             {
@@ -8079,7 +8101,15 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     }
     gpu_playback_state.reduced_iso_notch = 1;
 
-    if (llrawproc_gpu_playback_retain_device_output_enabled())
+    if (g_open_gl_recon_route)
+    {
+        // The GL shader consumes the host Bayer directly and applies its own
+        // reduced notch. No CUDA DLL, preupload or retained device pointer.
+        if (g_open_gl_recon_route < 0 || llrpGpuCudaSuppressed()) return 0;
+        memset(&g_llrawproc_gpu_playback_last_retained_device_bayer16, 0,
+               sizeof(g_llrawproc_gpu_playback_last_retained_device_bayer16));
+    }
+    else if (llrawproc_gpu_playback_retain_device_output_enabled())
     {
         const double preupload_start = mlv_stage_timing_now();
         (void)llrpGpuPlaybackReconPreuploadFrame(frame_index, raw_image_buff, raw_image_size);

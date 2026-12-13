@@ -274,8 +274,12 @@ TEST(GpuDeviceLossSelfHeal, TwoLossesOnTheSameProfileSetThePersistedFlag)
 {
     QTemporaryDir shared;
     ASSERT_TRUE(shared.isValid());
+    // PLAYBACK-BACKEND-R5-A1-CARRY-1 r2 (adversary 99c885e3:A8): both launches on one pinned handler clock. On the wall clock, a
+    // step back between them makes launch 1's row later than launch 2's present, and it is (correctly) dropped.
+    const auto pinClock = []() { GpuDeviceLossBreaker::setClockForTesting([]() { return 1760000000000LL; }); };
     {
         CaseScope first(shared.path()); // launch 1
+        pinClock();
         first.lossThenNextFrame(702, "cudaErrorLaunchTimeout");
         first.runQueuedGuiHalf();
         ASSERT_EQ(1, (int)first.recentLosses().size());
@@ -283,6 +287,7 @@ TEST(GpuDeviceLossSelfHeal, TwoLossesOnTheSameProfileSetThePersistedFlag)
     }
     {
         CaseScope second(shared.path()); // launch 2, within 10 minutes, same (unknown) profile
+        pinClock();
         second.lossThenNextFrame(700, "cudaErrorIllegalAddress");
         second.runQueuedGuiHalf();
         ASSERT_EQ(2, (int)second.recentLosses().size());

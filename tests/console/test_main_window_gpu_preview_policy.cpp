@@ -389,6 +389,25 @@ TEST(MainWindowGpuPreviewPolicy, CudaReconBackendUsabilityUsesLockFreeSessionSta
         true, R16AmazeTextureAdmissionState::Admitted, false, false, 1, true, false, true));
 }
 
+TEST(MainWindowGpuPreviewPolicy, OpenGlComputeCannotOverrideSuppressionOrLoss)
+{
+    MainWindowR16AdmissionSeedState state;
+    MainWindowR16AdmissionSeedInputs in;
+    in.libraryReady = in.fileLoaded = in.gpuPreviewSurfaceActive = true;
+    in.reconRequestedByEnvironment = in.texturePresentRequestedByEnvironment = true;
+    in.openGlComputePlaybackActive = true;
+    in.backendDecisionManaged = true;
+    ASSERT_TRUE(mainWindowCanSeedR16AmazeTextureAdmission(state, in));
+    ASSERT_TRUE(mainWindowCudaPlaybackReconBackendUsable(false, false, true, false, false, false, true));
+    in.cudaSuppressed = true;
+    ASSERT_FALSE(mainWindowCanSeedR16AmazeTextureAdmission(state, in));
+    ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(true, false, true, false, false, false, true));
+    in.cudaSuppressed = false;
+    in.sessionDeviceLost = true;
+    ASSERT_FALSE(mainWindowCanSeedR16AmazeTextureAdmission(state, in));
+    ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(false, true, true, false, false, false, true));
+}
+
 TEST(MainWindowGpuPreviewPolicy, R16AdmissionSeedStateMachineRetriesAfterPlayAndHandlesUnmanagedLaunch)
 {
     MainWindowR16AdmissionSeedInputs in;

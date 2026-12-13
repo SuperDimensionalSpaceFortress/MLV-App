@@ -93,7 +93,7 @@ inline const char *pathName( Path p )
     return p == Path::Window ? "window" : p == Path::Viewport ? "viewport" : "none";
 }
 
-enum class AmazeRoute { Inline = 0, Slot, SlotFallback, WarmReuse, Bridge };
+enum class AmazeRoute { Inline = 0, Slot, SlotFallback, WarmReuse, Bridge, GlCompute };
 
 inline const char *amazeRouteName( AmazeRoute r )
 {
@@ -103,6 +103,7 @@ inline const char *amazeRouteName( AmazeRoute r )
     case AmazeRoute::SlotFallback: return "slot_fallback";
     case AmazeRoute::WarmReuse: return "warm_reuse";
     case AmazeRoute::Bridge: return "bridge";
+    case AmazeRoute::GlCompute: return "gl_compute";
     default: return "inline";
     }
 }
@@ -113,6 +114,7 @@ inline AmazeRoute amazeRouteFromName( const char *name )
     if( name && std::string( name ) == "slot_fallback" ) return AmazeRoute::SlotFallback;
     if( name && std::string( name ) == "warm_reuse" ) return AmazeRoute::WarmReuse;
     if( name && std::string( name ) == "bridge" ) return AmazeRoute::Bridge;
+    if( name && std::string( name ) == "gl_compute" ) return AmazeRoute::GlCompute;
     return AmazeRoute::Inline;
 }
 
@@ -206,6 +208,7 @@ public:
         else if( s.amazeRoute == AmazeRoute::SlotFallback ) ++m_amazeSlotFallback;
         else if( s.amazeRoute == AmazeRoute::WarmReuse ) ++m_amazeWarmReuse;
         else if( s.amazeRoute == AmazeRoute::Bridge ) ++m_amazeBridge;
+        else if( s.amazeRoute == AmazeRoute::GlCompute ) ++m_amazeGlCompute;
         else ++m_amazeInline;
         for( int i = 0; i < kPartCount; ++i )
         {
@@ -226,8 +229,10 @@ public:
     int amazeSlotFallback() const { return m_amazeSlotFallback; }
     int amazeWarmReuse() const { return m_amazeWarmReuse; }
     int amazeBridge() const { return m_amazeBridge; }
+    int amazeGlCompute() const { return m_amazeGlCompute; }
     const char *amazeRouteSummary() const
     {
+        if( m_amazeGlCompute > 0 ) return m_amazeGlCompute == frames() ? "gl_compute" : "mixed";
         if( m_amazeSlot > 0 && m_amazeInline == 0 && m_amazeSlotFallback == 0 && m_amazeWarmReuse == 0 && m_amazeBridge == 0 ) return "slot";
         if( m_amazeSlotFallback > 0 && m_amazeSlot == 0 && m_amazeInline == 0 && m_amazeWarmReuse == 0 && m_amazeBridge == 0 ) return "slot_fallback";
         if( m_amazeWarmReuse > 0 && m_amazeSlot == 0 && m_amazeInline == 0 && m_amazeSlotFallback == 0 && m_amazeBridge == 0 ) return "warm_reuse";
@@ -263,6 +268,7 @@ private:
     int m_amazeSlotFallback = 0;
     int m_amazeWarmReuse = 0;
     int m_amazeBridge = 0;
+    int m_amazeGlCompute = 0;
     std::array<playback_sampling::SessionSampler, kPartCount> m_values = makeSamplers();
 };
 
@@ -334,6 +340,7 @@ inline std::string formatLine( unsigned long long session, Path path, const Path
     appendInt( out, "amaze_route_slot_fallback", agg.amazeSlotFallback() );
     appendInt( out, "amaze_route_warm_reuse", agg.amazeWarmReuse() );
     appendInt( out, "amaze_route_bridge", agg.amazeBridge() );
+    appendInt( out, "amaze_route_gl_compute", agg.amazeGlCompute() );
     return out;
 }
 
