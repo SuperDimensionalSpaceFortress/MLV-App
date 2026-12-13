@@ -771,6 +771,8 @@ private slots:
     void gpuViewportRefusesReconTextureDrawWhenLutReadinessIsFalse();
     void gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown();
     void gpuViewportRearmsRetainedPixelsAfterContextLoss();
+    void gpuWindowTeardownWithNoOwnerPreservesForeignBuffers();
+    void gpuViewportTeardownWithNoOwnerPreservesForeignBuffers();
     void gpuPreviewProcessingCpuReferenceCorrectsPostWbUndoGreenCast();
     void gpuPreviewProcessingLutDomainMinScalingMatchesSpec();
     void gpuViewportLutDomainMinScalingMatchesEngine();
@@ -5673,6 +5675,60 @@ void GuiSmokeTest::gpuViewportRefusesReconTextureDrawWhenLutReadinessIsFalse()
     qunsetenv(GpuDisplayViewport::environmentVariableName());
 }
 
+namespace {
+template<class TearDown>
+void checkForeignBufferSurvives(TearDown tearDown)
+{
+    MLV_SKIP_OR_FAIL_IF_OFFSCREEN("PBO teardown requires desktop OpenGL");
+    QOffscreenSurface surface;
+    surface.setFormat(QSurfaceFormat::defaultFormat());
+    surface.create();
+    QOpenGLContext foreign;
+    foreign.setFormat(surface.requestedFormat());
+    if (!surface.isValid() || !foreign.create() || !foreign.makeCurrent(&surface)) {
+        MLV_SKIP_OR_FAIL_IF_READBACK_FAILED("Foreign context unavailable");
+    }
+    auto *gl = foreign.functions();
+    GLuint sentinel = 0;
+    gl->glGenBuffers(1, &sentinel);
+    gl->glBindBuffer(GL_ARRAY_BUFFER, sentinel);
+    gl->glBufferData(GL_ARRAY_BUFFER, 32, nullptr, GL_STATIC_DRAW);
+    gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+    QVERIFY(gl->glIsBuffer(sentinel));
+    // A lost context can leave the same numeric name as a live buffer in B.
+    // A presenter without a native owner cannot acquire A during cleanup.
+    tearDown(sentinel);
+    QCOMPARE(QOpenGLContext::currentContext(), &foreign);
+    QVERIFY(gl->glIsBuffer(sentinel));
+    gl->glDeleteBuffers(1, &sentinel);
+    foreign.doneCurrent();
+}
+}
+
+void GuiSmokeTest::gpuWindowTeardownWithNoOwnerPreservesForeignBuffers()
+{
+    GpuDisplayWindow win;
+    checkForeignBufferSurvives([&](GLuint name) {
+        win.m_uploadPbos[0] = name;
+        win.m_uploadPboBytes[0] = 32;
+        win.m_lutSet.shadowsHighlightsBlurPbos[0] = name;
+        win.cleanupGLResources();
+    });
+    QCOMPARE(win.m_uploadPbos[0], GLuint(0));
+    QCOMPARE(win.m_uploadPboBytes[0], GLsizeiptr(0));
+    QCOMPARE(win.m_lutSet.shadowsHighlightsBlurPbos[0], GLuint(0));
+}
+
+void GuiSmokeTest::gpuViewportTeardownWithNoOwnerPreservesForeignBuffers()
+{
+    GpuDisplayViewport viewport;
+    checkForeignBufferSurvives([&](GLuint name) {
+        viewport.m_lutSet.shadowsHighlightsBlurPbos[0] = name;
+        viewport.cleanupGLResources();
+    });
+    QCOMPARE(viewport.m_lutSet.shadowsHighlightsBlurPbos[0], GLuint(0));
+}
+
 void GuiSmokeTest::gpuViewportRearmsRetainedPixelsAfterContextLoss()
 {
     for (bool raw : {false, true})
@@ -5682,7 +5738,7 @@ void GuiSmokeTest::gpuViewportRearmsRetainedPixelsAfterContextLoss()
         viewport.m_pendingTextureWidth = 64;
         viewport.m_pendingTextureHeight = 32;
         if (raw)
-            viewport.m_pendingTextureBytes = QByteArray(64 * 32 * 6, 'x');
+            viewport.m_pendingTextureBytes = QByteArray(64 * 32 * 8, 'x');
         else
             viewport.m_pendingImage = QImage(64, 32, QImage::Format_RGB888);
         viewport.m_textureDirty = false;
@@ -5704,9 +5760,8 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     // catch either fix this round closes: (1) cleanupGLResources() must makeCurrent()
     // before deleting GL wrappers, and (2) it must re-arm m_textureDirty for a retained
     // QImage so the next paint re-uploads instead of presenting blank. This test presents
-    // a real frame, then calls the REAL GpuDisplayWindow::cleanupGLResources() directly
-    // (GuiSmokeTest is now a friend) -- exactly what the QOpenGLContext::aboutToBeDestroyed
-    // handler does on a genuine context recreation -- and asserts the SAME frame
+    // a real frame, then emits the native teardown signal while the window
+    // still owns a valid context. This exercises the connection and asserts the SAME frame
     // reappears on the next real paint with NO resubmission.
     MLV_SKIP_OR_FAIL_IF_OFFSCREEN("GL window context-loss recovery needs a platform plugin that can create an OpenGL context");
 
@@ -5764,13 +5819,14 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     // recreation -- destroys the GL texture/programs/LUT set, and (this round's fix)
     // re-arms m_textureDirty because m_pendingImage (frame A) is still retained.
     win->makeCurrent();
-    win->cleanupGLResources();
+    emit win->context()->aboutToBeDestroyed();
     win->doneCurrent();
     QVERIFY2(!win->m_pendingImage.isNull(),
              "Test setup expected frame A to still be retained in m_pendingImage after teardown");
     QVERIFY2(win->m_textureDirty,
              "Expected cleanupGLResources() to re-arm m_textureDirty for the retained QImage");
     QCOMPARE(QSize(win->m_pendingDisplayWidth, win->m_pendingDisplayHeight), displaySize);
+    QVERIFY(!win->m_glInitialized);
 
     // No resubmission here -- the next real paint alone must recover frame A.
     QImage grabbedAfter;
@@ -5783,6 +5839,7 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
         MLV_SKIP_OR_FAIL_IF_READBACK_FAILED("OpenGL framebuffer capture is unavailable after teardown in this environment");
     }
     QCOMPARE(QSize(win->m_pendingDisplayWidth, win->m_pendingDisplayHeight), displaySize);
+    QVERIFY(win->m_glInitialized);
     QVERIFY2(serialValidAfter && serialAfter == serialA,
              qPrintable(QStringLiteral("Expected frame A's presentation serial to survive teardown without "
                                         "resubmission; serialValid=%1 serial=%2")
