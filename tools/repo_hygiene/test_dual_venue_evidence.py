@@ -9059,6 +9059,43 @@ class LegSpecSchemaTests(unittest.TestCase):
             for key in ("clipId", "playSeconds", "backends", "scaleFactor", "displayMode", "timeouts", "criteria"):
                 self.assertEqual(pace[key], cell[key], f"{rel}: {key}")
 
+    def _assert_cpu_scale8_copy_fields(self, spec: dict, source: dict, rel: str) -> None:
+        """Every field of an s8 spec except legId, card and scaleFactor equals its s4 source's, scalar types included (a type-tagged copy of each side:
+        plain == would pass 6 against 6.0 and true against 1)."""
+        def tagged(value):
+            if isinstance(value, dict):
+                return {key: tagged(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [tagged(item) for item in value]
+            return (type(value).__name__, value)
+
+        for key in set(spec) | set(source):
+            if key not in ("legId", "card", "scaleFactor"):
+                self.assertEqual(tagged(spec.get(key)), tagged(source.get(key)), f"{rel}: {key}")
+
+    def test_cpu_scale8_copy_pin_rejects_a_scalar_type_change(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r5 (sol r4 blocker): Python == treats 6 as 6.0 and true as 1, so a copy pin built on it passes contactSheetFrames 6.0
+        (live preflight refuses it) and a lookAssistForced criterion value 1 (a numeric metric of 1 then satisfies it). The pin must reject each, in both
+        specs and both criteria roles, and must keep accepting the untouched spec."""
+        for rel, source_rel in CPU_SCALE8_LEGS.items():
+            source = json.loads((DV / source_rel).read_text(encoding="utf-8"))
+            clean = json.loads((DV / rel).read_text(encoding="utf-8"))
+            self._assert_cpu_scale8_copy_fields(clean, source, rel)
+
+            def contact_sheet_float(spec: dict) -> None:
+                spec["look"]["contactSheetFrames"] = float(spec["look"]["contactSheetFrames"])
+
+            mutations = [("contactSheetFrames 6.0", contact_sheet_float)]
+            for role in ("acceptance", "supplementary"):
+                mutations.append((f"{role} lookAssistForced value 1", lambda spec, role=role: spec["criteria"][role]["cpu"][0].update(value=1)))
+                mutations.append((f"{role} lookAssistForced value 1.0", lambda spec, role=role: spec["criteria"][role]["cpu"][0].update(value=1.0)))
+            for label, mutate in mutations:
+                bad = json.loads(json.dumps(clean))
+                mutate(bad)
+                self.assertEqual(bad, clean, f"{label}: the mutation is invisible to == (the premise of this test)")
+                with self.assertRaises(AssertionError, msg=f"{rel}: {label}"):
+                    self._assert_cpu_scale8_copy_fields(bad, source, rel)
+
     def test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8(self) -> None:
         """CPU-SCALE8-X8-LEG-SPEC-1: each scale-8 cpu leg is the s4 cpu-reduced look leg of its display mode except legId, card and scaleFactor 8. Its
         generatorArgs (playbackProcessing receipt, the Processed8 consumer) and criteria are the source's unchanged, and Look Assist stays forced Cinematic,
@@ -9077,9 +9114,11 @@ class LegSpecSchemaTests(unittest.TestCase):
             self.assertEqual(spec["look"]["lookFlavor"], "cinematic", rel)
             self.assertNotIn("disableLookAssist", spec["generatorArgs"], rel)
             self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "receipt", rel)
-            for key in set(spec) | set(source):
-                if key not in ("legId", "card", "scaleFactor"):
-                    self.assertEqual(spec.get(key), source.get(key), f"{rel}: {key}")
+            self._assert_cpu_scale8_copy_fields(spec, source, rel)
+            # the copy pin cannot see both sides drift together, so the two scalars a type change breaks are pinned by type and value here too
+            self.assertIs(type(spec["look"]["contactSheetFrames"]), int, rel)
+            for role in ("acceptance", "supplementary"):
+                self.assertIs(spec["criteria"][role]["cpu"][0]["value"], True, f"{rel} {role}: lookAssistForced is the boolean true, never 1")
         # A card venues.json does not name takes defaultRole supplementary on BOTH venues (adversary A1 on 17a37331), so no s8 leg could supply
         # acceptance evidence: the card declares the roles of the s4 card it copies, pinned by value too (r2 adversary A2 on c63d5c29: equality alone passes
         # when both cards drift to supplementary on Bachelor together).
