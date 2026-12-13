@@ -772,6 +772,8 @@ private slots:
     void gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown();
     void gpuViewportRearmsRetainedPixelsAfterContextLoss();
     void gpuWindowTeardownWithNoOwnerPreservesForeignBuffers();
+    void gpuTeardownReleasesSharedBuffers();
+    void gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown_data();
     void gpuViewportTeardownWithNoOwnerPreservesForeignBuffers();
     void gpuPreviewProcessingCpuReferenceCorrectsPostWbUndoGreenCast();
     void gpuPreviewProcessingLutDomainMinScalingMatchesSpec();
@@ -5743,11 +5745,54 @@ void GuiSmokeTest::gpuViewportRearmsRetainedPixelsAfterContextLoss()
             viewport.m_pendingImage = QImage(64, 32, QImage::Format_RGB888);
         viewport.m_textureDirty = false;
         viewport.m_processingTexturesDirty = false;
+        viewport.m_paintedSerial = 4242;
+        viewport.m_paintedSerialValid = true;
+        viewport.m_composedPaint.notePaint(4242);
         viewport.cleanupGLResources();
+        QVERIFY(!viewport.m_paintedSerialValid);
+        QVERIFY(viewport.m_composedPaint.pendingFor(4242, 4242));
         QVERIFY(viewport.hasPendingFrame());
         QVERIFY(viewport.m_textureDirty);
         QVERIFY(viewport.m_processingTexturesDirty);
     }
+}
+
+void GuiSmokeTest::gpuTeardownReleasesSharedBuffers()
+{
+    MLV_SKIP_OR_FAIL_IF_OFFSCREEN("Shared PBO teardown needs desktop GL");
+    QOffscreenSurface surface;
+    surface.create();
+    QOpenGLContext owner;
+    owner.setFormat(surface.requestedFormat());
+    if (!surface.isValid() || !owner.create() || !owner.makeCurrent(&surface)) {
+        MLV_SKIP_OR_FAIL_IF_READBACK_FAILED("GL owner unavailable");
+    }
+    QOpenGLContext survivor;
+    survivor.setShareContext(&owner);
+    survivor.setFormat(owner.format());
+    QVERIFY(survivor.create());
+    GpuPreviewProcessingLutTextureSet set;
+    GLuint buffer = 0;
+    auto *gl = owner.functions();
+    gl->glGenBuffers(1, &buffer);
+    gl->glBindBuffer(GL_ARRAY_BUFFER, buffer);
+    gl->glBufferData(GL_ARRAY_BUFFER, 32, nullptr, GL_STATIC_DRAW);
+    gl->glBindBuffer(GL_ARRAY_BUFFER, 0);
+    set.shadowsHighlightsBlurPboOwner = &owner;
+    set.shadowsHighlightsBlurPbos[0] = buffer;
+    owner.doneCurrent();
+    QVERIFY(survivor.makeCurrent(&surface));
+    QVERIFY(survivor.functions()->glIsBuffer(buffer));
+    gpuPreviewProcessingDestroyLutTextureSet(set);
+    QVERIFY(!survivor.functions()->glIsBuffer(buffer));
+    survivor.doneCurrent();
+}
+
+void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown_data()
+{
+    QTest::addColumn<bool>("rgb16");
+    QTest::newRow("RGB888") << false;
+    QTest::newRow("RGB16") << true;
 }
 
 void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardown()
@@ -5786,7 +5831,22 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     frameA.fill(qRgb(10, 200, 30));   // green
     const quint64 serialA = 4242;
     const QSize displaySize(128, 96);
-    QVERIFY(GpuDisplayWindow::presentImageIfActive(frameA, displaySize, serialA));
+    QFETCH(bool, rgb16);
+    if (rgb16) {
+        GpuDisplayViewport::PresentationOptions options;
+        options.presentationSerial = serialA;
+        options.previewProcessing = make_synthetic_preview_processing_config();
+        std::vector<uint16_t> image(128 * 64 * 3);
+        for (size_t i = 0; i < image.size(); i += 3) {
+            image[i] = 4096;
+            image[i+1] = 32768;
+            image[i+2] = 8192;
+        }
+        auto *active = qobject_cast<GpuDisplayWindow *>(GpuDisplayWindow::activeWindow());
+        QVERIFY(active && active->setPresentedRgb16(image.data(), 128, 64, options, displaySize));
+    } else {
+        QVERIFY(GpuDisplayWindow::presentImageIfActive(frameA, displaySize, serialA));
+    }
     for (int i = 0; i < 20; ++i) {
         QApplication::processEvents();
         QTest::qWait(10);
@@ -5821,12 +5881,18 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     win->makeCurrent();
     emit win->context()->aboutToBeDestroyed();
     win->doneCurrent();
-    QVERIFY2(!win->m_pendingImage.isNull(),
+    QVERIFY2(rgb16 || !win->m_pendingImage.isNull(),
              "Test setup expected frame A to still be retained in m_pendingImage after teardown");
     QVERIFY2(win->m_textureDirty,
              "Expected cleanupGLResources() to re-arm m_textureDirty for the retained QImage");
     QCOMPARE(QSize(win->m_pendingDisplayWidth, win->m_pendingDisplayHeight), displaySize);
     QVERIFY(!win->m_glInitialized);
+    QVERIFY(GpuDisplayWindow::paintPendingForSerialIfActive(serialA));
+    quint64 forced = 0;
+    QVERIFY(GpuDisplayWindow::paintPendingNowIfActive(&forced));
+    QCOMPARE(forced, serialA);
+    QVERIFY(win->m_texturePresentationActive);
+    QVERIFY(!GpuDisplayWindow::paintPendingForSerialIfActive(serialA));
 
     // No resubmission here -- the next real paint alone must recover frame A.
     QImage grabbedAfter;
@@ -5853,7 +5919,8 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
         // black (glClearColor(0,0,0,1) above) instead of drawing frame A, so a stale/
         // missing upload shows as a near-black center pixel and this assertion catches it.
         const QColor center(grabbedAfter.pixel(grabbedAfter.width() / 2, grabbedAfter.height() / 2));
-        QVERIFY2(center.green() > 150 && center.red() < 80 && center.blue() < 80,
+        QCOMPARE(grabbedBefore, grabbedAfter);
+        QVERIFY2(rgb16 || (center.green() > 150 && center.red() < 80 && center.blue() < 80),
                  qPrintable(QStringLiteral("Expected frame A (green, rgb(10,200,30)) to reappear after "
                                             "context-loss teardown with no resubmission; center pixel was "
                                             "rgb(%1,%2,%3)")
