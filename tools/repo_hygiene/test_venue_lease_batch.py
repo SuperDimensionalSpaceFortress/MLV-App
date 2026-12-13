@@ -4644,8 +4644,10 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         text = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(text.count("Get-UncommittedLegRefusal @($pending)"), 1, "one post-claim check")
         recheck = text.index("$rejudge = Get-UncommittedLegRefusal @($pending)")
-        self.assertLess(text.rindex("if ($req.granted) {", 0, recheck), recheck)
+        self.assertEqual(text[:recheck].rstrip().splitlines()[-1].strip(), "if ($req.granted -and -not $retryRoomGone) {", "on every claim granted that is used")
         self.assertLess(recheck, text.index("try { $hit = Invoke-InputGuard }", recheck), "before the claim guard re-reads the inputs")
+        # r3: and before the room a retry-granted claim's guard is cut from is measured (the fake-clock sweep proves the timing)
+        self.assertLess(recheck, text.index("$retryRoom = ($deadline - [DateTime]::UtcNow).TotalSeconds", recheck), "before the retry guard's room is measured")
         for later in ("$guardSec = ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds", "Start-VenueClaimKeeper -Venue", "CLAIM_TAKEN batch=", "$openLive = Start-VenueJobLiveness", "$openSubmitUtc = [DateTime]::UtcNow"):
             self.assertLess(recheck, text.index(later, recheck), later)
         sub = text[text.index("function Submit-AgentJob"):]
@@ -9272,6 +9274,9 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "function LogBest { param($m) }\n"
                   "function Start-Sleep { param([int]$Seconds) [Threading.Thread]::Sleep($Seconds * 1000) }\n"
                   "function Stop-InputIsOutput { param($h) $script:refusedAt = $clock.Elapsed.TotalSeconds; $script:refused = $h.why; $script:aliasedAtRefusal = [bool]$script:RunOutputAliased; throw 'REFUSED' }\n"
+                  # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r3: the loop re-checks every pending leg's committed spec on each claim granted; these rows are not about that check (no
+                  # committed-spec checkout is configured, so the runner's own function answers $null at once), and the lifted loop needs it defined
+                  "function Get-UncommittedLegRefusal { param($Legs) $null }\n"
                   f"{extra}\n"
                   f"$clock = [Diagnostics.Stopwatch]::StartNew(); $deadline = [DateTime]::UtcNow.AddSeconds({deadline_sec})\n"
                   "try { . ([scriptblock]::Create($loop.Extent.Text)) } catch { if ($_.Exception.Message -cne 'REFUSED') { $script:thrown = $_.Exception.Message } }\n"
@@ -9507,6 +9512,78 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertEqual((far["requests"], far["guards"], far["claim"], far["refused"], far["thrown"], far["abandoned"], far["releases"]), (2, 2, "far-n", "", "", 0, []), far)
         self.assertEqual(denied["workerRequests"], 2, f"the two retries did not go through the bounded worker: {denied}")
         self.assertEqual(granted["workerRequests"], 1, f"the retry did not go through the bounded worker: {granted}")
+
+    def test_committed_spec_r3_retry_grant_recheck_runs_before_the_guard_cut_fake_clock_sweep(self) -> None:
+        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r3 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1, introduced by r2's re-check on each claim granted): a claim granted on a retry has its guard
+        # cut to the room less 0.5 s and 1 s, so the guard has given up 1 s before -DeadlineUtc and the release and the refusal fit in that second. r2 measured that room BEFORE the
+        # committed-spec re-check ran, so the re-check's time came out of that second: a 1 s re-check put the refusal at -DeadlineUtc, a longer one past it. The runner's own claim
+        # loop, in memory, on a FAKE clock (every [DateTime]::UtcNow in the loop text replaced by it; no real sleep): the first request is denied and its pass does not finish, the
+        # sleep wakes with `left` s before -DeadlineUtc, the retry is granted at once, the re-check takes `recheck` s, bounded as the runner's is (under its 2 s reserve and 1.5 s
+        # cleanup budget no child starts and the answer is UNKNOWN; a longer check is killed at its floor bound plus the cleanup, UNKNOWN), and a granted guard waits exactly what
+        # Invoke-InputGuard's worker waits for its budget (the budget plus 0.5 s, or a fixed 2 s under 2 s), then refuses. Every point keeps the 1 s reserve before -DeadlineUtc at its
+        # refusal, a guard that runs was cut from the room left when it started, and the re-check runs once on every grant.
+        lefts = [round(1.0 + 0.25 * i, 2) for i in range(29)]        # 1.0 .. 8.0 s left when the retry is granted
+        rechecks = [0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 9.0]  # the re-check's duration
+        points = [[l, r] for l in lefts for r in rechecks]
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$loop = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.WhileStatementAst] -and $x.Body.Extent.Text.Contains('Request-VenueClaim') }, $true) | Select-Object -Last 1\n"
+                  "$loopText = $loop.Extent.Text; if (-not $loopText.Contains('Get-UncommittedLegRefusal @($pending)')) { throw 'the post-claim re-check moved out of the claim loop' }\n"
+                  "$loopFake = $loopText.Replace('[DateTime]::UtcNow', '(Get-FakeNow)'); if ($loopFake -match '(?i)UtcNow') { throw 'a clock read in the loop the fake does not cover' }\n"
+                  "foreach ($n in 'Test-ClaimWaitRetryRoom', 'Get-ClaimWaitUnfinishedText') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and ($a.Left.Extent.Text -clike '$script:ClaimRetry*' -or $a.Left.Extent.Text -clike '$script:CommittedSpecCheck*' -or $a.Left.Extent.Text -ceq '$script:GuardReadMinSec')) { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  "$base = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)\n"
+                  "function Get-FakeNow { $script:fake }\n"
+                  "function Request-VenueClaim { [pscustomobject]@{ granted = $false; broken = @(); claim = $null; state = 'held' } }\n"
+                  "function Invoke-ClaimRetryRequest { param($DeadlineUtc, $RequestArgs) [pscustomobject]@{ granted = $true; broken = @(); claim = [pscustomobject]@{ nonce = 'g-n' }; state = 'TAKEN' } }\n"
+                  "function Invoke-ClaimRetryRelease { param($d, $n) $script:releases++; 'RELEASED' }\n"
+                  "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) $script:releases++; 'RELEASED' }\n"
+                  "function Get-VenueClaimAgeSec { param($Claim) $null }\n"
+                  "function New-GuardBudget { param($a, $b, $c, $d, $e, $f) $script:budget = [double]$a; [pscustomobject]@{} }\n"
+                  "function Invoke-InputGuard { if (-not $req.granted) { return [pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = 'WHY' } }\n"
+                  "    $script:guards++; $script:guardBudget2 = $script:budget; $script:guardRoom = ($deadline - $script:fake).TotalSeconds\n"
+                  "    $script:fake = $script:fake.AddSeconds($(if ($script:budget -lt 2) { 2.0 } else { $script:budget + 0.5 }))\n"
+                  "    [pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = 'GRANTED-GUARD' } }\n"
+                  "function Get-UncommittedLegRefusal { param($Legs) $script:rechecks++\n"
+                  "    $floor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, ($deadline - $script:fake).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))\n"
+                  "    if ($floor -lt 1) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'not started' } }\n"
+                  "    $script:fake = $script:fake.AddSeconds([Math]::Min($script:recheckSec, $floor + $script:CommittedSpecCheckCleanupMs / 1000.0))\n"
+                  "    if ($script:recheckSec -gt $floor) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'killed' } }\n"
+                  "    $null }\n"
+                  "function Stop-PlanRefused { param($Code, $Item, $Detail) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"PLAN $Code\"; throw 'REFUSED' }\n"
+                  "function Stop-Usage { param($m) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"USAGE $m\"; throw 'REFUSED' }\n"
+                  "function Stop-InputIsOutput { param($h) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = [string]$h.why; throw 'REFUSED' }\n"
+                  "function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) $script:fake = $deadline.AddSeconds(-$script:left) }\n"
+                  "function Test-AliasHit { param($h) $false }\n"
+                  "function LogBest { param($m) }\n"
+                  "$script:ClaimWaitUnfinishedMax = 3; $script:ClaimWaitGuardSec = 0; $legPlanMode = $true; $pending = @([pscustomobject]@{ spec = 's'; name = 'n'; planItem = 1 })\n"
+                  "$batchNo = 1; $Venue = 'bachelor'; $RunDir = 'r'; $Purpose = 'p'; $ClaimDir = 'c'; $ClaimTtlSec = 600; $ClaimRenewSec = 15; $ClaimPollSec = 1; $batches = @()\n"
+                  f"$points = ConvertFrom-Json '{json.dumps(points)}'\n"
+                  "$out = foreach ($p in $points) {\n"
+                  "    $script:left = [double]$p[0]; $script:recheckSec = [double]$p[1]; $script:fake = $base; $deadline = $base.AddSeconds(100)\n"
+                  "    $script:guards = 0; $script:rechecks = 0; $script:releases = 0; $script:refused = ''; $script:refusedLeft = $null; $script:budget = $null; $script:guardBudget2 = $null; $script:guardRoom = $null\n"
+                  "    $claim = $null; $lastHolder = ''; $unfinished = 0; $noAnswers = 0; $script:receiptGuardHit = $null; $script:claimWait = @{ denied = 0; startUtc = $null; endUtc = $null }; $thrown = ''\n"
+                  "    try { . ([scriptblock]::Create($loopFake)) } catch { if ($_.Exception.Message -cne 'REFUSED') { $thrown = $_.Exception.Message } }\n"
+                  "    [pscustomobject]@{ left = $script:left; recheck = $script:recheckSec; refused = $script:refused; refusedLeft = $script:refusedLeft; guards = $script:guards; budget = $script:guardBudget2; guardRoom = $script:guardRoom\n"
+                  "        rechecks = $script:rechecks; releases = $script:releases; claim = $(if ($claim) { [string]$claim.nonce }); thrown = $thrown }\n"
+                  "}\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @($out))); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(got), len(points), got[:3])
+        guarded = 0
+        for d in got:
+            with self.subTest(left=d["left"], recheck=d["recheck"]):
+                self.assertEqual((d["thrown"], d["claim"]), ("", None), d)
+                self.assertEqual(d["rechecks"], 1, f"the committed-spec re-check did not run once on the grant: {d}")
+                self.assertEqual(d["releases"], 1, f"the refused grant was not released once: {d}")
+                self.assertIsNotNone(d["refusedLeft"], d)
+                self.assertGreaterEqual(d["refusedLeft"], 1.0 - 1e-6, f"the refusal did not keep the 1 s reserve before -DeadlineUtc (the re-check's time was spent from it): {d}")
+                if d["guards"]:
+                    guarded += 1
+                    self.assertLessEqual(d["budget"], d["guardRoom"] - 1.5 + 1e-6, f"the guard was cut from the room before the re-check, not from the room it started with: {d}")
+                    self.assertEqual(d["refused"], "GRANTED-GUARD", d)
+        self.assertGreater(guarded, 50, "the sweep must reach the rows where a guard runs after the re-check")
 
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
