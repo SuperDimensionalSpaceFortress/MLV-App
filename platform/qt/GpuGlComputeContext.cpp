@@ -50,6 +50,14 @@ constexpr quint32 kProgramBinaryCacheMagic = 0x4D4C5643u; // 'MLVC'
 // v2 (r1 A8): the record carries the identity it was saved for; a v1 record is refused.
 constexpr quint32 kProgramBinaryCacheVersion = 2u;
 
+// r1b A25: the raw UTF-16 code units, so lone surrogates (which UTF-8 conversion replaces)
+// still hash distinctly.
+QByteArray utf16Bytes(const QString &text)
+{
+    return QByteArray(reinterpret_cast<const char *>(text.utf16()),
+                      static_cast<qsizetype>(text.size()) * static_cast<qsizetype>(sizeof(char16_t)));
+}
+
 void addLengthPrefixedField(QCryptographicHash &hash, const QByteArray &field)
 {
     hash.addData(QByteArray::number(static_cast<qlonglong>(field.size())));
@@ -165,11 +173,11 @@ QString GpuGlComputeContext::computeCacheHash(const QString &rendererDescription
                                               const QString &driverVersion)
 {
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    addLengthPrefixedField(hash, rendererDescription.toUtf8());
-    addLengthPrefixedField(hash, driverVersion.toUtf8());
+    addLengthPrefixedField(hash, utf16Bytes(rendererDescription));
+    addLengthPrefixedField(hash, utf16Bytes(driverVersion));
     addLengthPrefixedField(hash, QByteArray::number(glMajor));
     addLengthPrefixedField(hash, QByteArray::number(glMinor));
-    addLengthPrefixedField(hash, cacheKey.toUtf8());
+    addLengthPrefixedField(hash, utf16Bytes(cacheKey));
     addLengthPrefixedField(
         hash,
         glslSource ? QByteArray(glslSource, static_cast<qsizetype>(std::strlen(glslSource))) : QByteArray());

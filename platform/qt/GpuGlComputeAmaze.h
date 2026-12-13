@@ -15,6 +15,7 @@
 #include <QString>
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 struct GpuAmazeDebayerBackendTiming;
@@ -74,6 +75,41 @@ public:
     static constexpr bool inputGeometryAccepted(int width, int height)
     {
         return width > 2 * kTileHalo && height > 2 * kTileHalo;
+    }
+
+    /* r1b A20: a non-positive (or NaN) WB gain is refused, as the CUDA entries refuse it, never
+     * silently replaced by 1. */
+    static bool wbGainsAccepted(const double wbMultipliers[3])
+    {
+        return wbMultipliers && wbMultipliers[0] > 0.0 && wbMultipliers[1] > 0.0 && wbMultipliers[2] > 0.0;
+    }
+
+    /* r1b A20: the exact bits of a double as two words, low word first (packDouble2x32 order). */
+    static void doubleBitsWords(double value, uint32_t *lo, uint32_t *hi)
+    {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        if (lo) *lo = static_cast<uint32_t>(bits & 0xffffffffu);
+        if (hi) *hi = static_cast<uint32_t>(bits >> 32);
+    }
+
+    /* r1b A17: a render writes (and an R16 render reads) exactly the requested extent, so the
+     * texture's level 0 must have that size and the format the image unit binds. */
+    static constexpr bool textureExtentMatches(int textureWidth,
+                                               int textureHeight,
+                                               int textureInternalFormat,
+                                               int width,
+                                               int height,
+                                               int internalFormat)
+    {
+        return textureWidth == width && textureHeight == height && textureInternalFormat == internalFormat;
+    }
+
+    /* r1b A19: programs and SSBOs belong to the context they were created in; a different
+     * context neither uses nor deletes them. */
+    static constexpr bool resourcesUsableIn(const void *ownerContext, const void *currentContext)
+    {
+        return ownerContext == nullptr || ownerContext == currentContext;
     }
 
     /* Compile all AMaZE compute shaders against ctx. Fails closed (returns false
@@ -171,10 +207,19 @@ private:
                              unsigned int outRgba16GlTexture,
                              unsigned int inR16GlTexture);
 
+    /* Validates the output (and R16 input) texture extent and format; sets reason on refusal. */
+    bool texturesMatchRequest(GpuGlComputeContext &ctx,
+                              unsigned int outRgba16GlTexture,
+                              unsigned int inR16GlTexture,
+                              int width,
+                              int height,
+                              QString *reason);
+
     GLuint m_programs[kKernelCount] = {};
     bool m_programsReady = false;
     bool m_shaderFailed = false;
     QString m_lastError;
+    const void *m_ownerContext = nullptr; // r1b A19: the context the programs and SSBOs live in
 
     GpuGlComputeContext::Ssbo m_wsFloat0;
     GpuGlComputeContext::Ssbo m_wsFloat1;
