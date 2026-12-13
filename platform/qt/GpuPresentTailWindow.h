@@ -19,6 +19,7 @@ struct GpuPresentTailTiming
     bool painted = false;               // paint-per-submit (swap path 3) ran this call
     double post_paint_ms = 0.0;         // the paintGL() call before the path-3 swap
     double post_swap_ms = 0.0;          // the path-3 swapBuffers call (== swapCallMs)
+    double swap_return_stage_time = 0.0; // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11: mlv_stage_timing_now() at that swap's return (0: none)
     bool prev_known = false;            // a path-3 swap opened the window and no setup has closed it since
     double prev_post_paint_ms = 0.0;
     double prev_post_swap_ms = 0.0;

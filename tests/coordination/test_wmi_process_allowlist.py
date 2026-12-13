@@ -21,7 +21,7 @@ GRAMMAR (what this test reads)
      reason outside the two words, and a STALE row (the file no longer names a refused name) each fail the test.
   6. Defence in depth: every `query-only` file is also run through tests/coordination/Test-LaunchSites.ps1, the repository's PowerShell-AST launch-site scanner.
      Every `detached` site it reports (rule D2, a WMI Create: Invoke-CimMethod / Invoke-WmiMethod with Create, a .Create(...) call on a WMI class, a [wmiclass] cast;
-     rule D1, a hidden Start-Process) fails the test unless its exact text is pinned in HIDDEN_START_PROCESS_SITES (seven sites in four files today). No site text is classified,
+     rule D1, a hidden Start-Process) fails the test unless its exact text is pinned in HIDDEN_START_PROCESS_SITES (eight sites in four files today). No site text is classified,
      because every text test leaked (adversary passes 1-3). That layer needs pwsh and is skipped without it; the deny-by-default layer needs only Python and git.
 
 NOT covered (declared, not promised)
@@ -73,6 +73,8 @@ HIDDEN_START_PROCESS_SITES = {
         'Start-Process -FilePath (Join-Path $Cache $PresentMonName) -ArgumentList $pmArgs -RedirectStandardOutput $presentMonStdoutPath '
         '-RedirectStandardError $presentMonStderrPath -PassThru -WindowStyle Hidden',
         "Start-Process -FilePath (Join-Path $Cache $PresentMonName) -ArgumentList @('--session_name', $SessionName, '--terminate_existing_session', '--no_csv') "
+        "-PassThru -WindowStyle Hidden",
+        "Start-Process -FilePath (Join-Path $Cache $PresentMonName) -ArgumentList @('--session_name', $SessionName, '--terminate_existing_session', '--no_console_stats') "
         "-PassThru -WindowStyle Hidden",
         'Start-Process -FilePath $candidate.exe -ArgumentList $depsArgs -PassThru -WindowStyle Hidden',
         'Start-Process -FilePath $contactSheetPyExe -ArgumentList $composeArgs -PassThru -WindowStyle Hidden',

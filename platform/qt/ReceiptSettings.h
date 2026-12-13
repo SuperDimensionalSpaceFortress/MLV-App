@@ -70,10 +70,24 @@ public:
     void setAgx( bool on )                    {m_agx = on;}
     void setRawWhite( int value )             {m_rawWhite = value;}
     void setRawBlack( int value )             {m_rawBlack = value;}
+    // RAW-LEVELS-AUTO-DETECT-1 provenance of rawBlack/rawWhite (rawlevels::Source: 0 legacy/unknown, 1 auto, 2 user,
+    // 3 header pinned, 4 pasted, 5 validation off). Written only when the source or the validator version is non-zero.
+    void setRawLevelsSource( int value )            {m_rawLevelsSource = value;}
+    void setRawLevelsHeaderBlack( int value )       {m_rawLevelsHeaderBlack = value;}
+    void setRawLevelsHeaderWhite( int value )       {m_rawLevelsHeaderWhite = value;}
+    void setRawLevelsMeasuredBlack( int value )     {m_rawLevelsMeasuredBlack = value;}
+    void setRawLevelsMeasuredWhite( int value )     {m_rawLevelsMeasuredWhite = value;}
+    void setRawLevelsVerdict( const QString &value ){m_rawLevelsVerdict = value;}
+    void setRawLevelsValidatorVersion( int value )  {m_rawLevelsValidatorVersion = value;}
+    void setRawLevelsClipKey( const QString &value ){m_rawLevelsClipKey = value;}
     void setLookAssistEnabled( bool on )      {m_lookAssistEnabled = on;}
     // "classic" / "cinematic"; empty = not recorded (Classic). Written to the receipt only when non-empty AND not
     // "classic" (a Classic receipt stays byte-identical to master's; the compare is on the normalised lower-case name).
     void setLookAssistFlavor( const QString &value ) {m_lookAssistFlavor = value;}
+    // LOOK-ASSIST-DYNAMIC-1: opt-in dynamic keyframed Look Assist (off = static clip-wide look).
+    // Omitted from XML when false so static receipts remain byte-identical.
+    void setLookAssistDynamic( bool on )      {m_lookAssistDynamic = on;}
+    void setLookAssistKeyframes( const QString &value ) {m_lookAssistKeyframes = value;}
     void setLookAssistBaselineValid( bool on ){m_lookAssistBaselineValid = on;}
     void setLookAssistBaselineExposure( int value )   {m_lookAssistBaselineExposure = value;}
     void setLookAssistBaselineContrast( int value )    {m_lookAssistBaselineContrast = value;}
@@ -145,6 +159,8 @@ public:
     void setLastPlaybackPosition( uint32_t pos ){m_lastPlaybackPosition = pos;}
     void setDebayer( uint8_t algorithm )      {m_debayer = algorithm;}
     void setMark( uint8_t mark )              {m_mark = mark;}
+    void setExportSnapshot( bool on )         {m_isExportSnapshot = on;}
+    void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed;}
 
     bool wasNeverLoaded( void ){return m_neverLoaded;}
 
@@ -248,8 +264,18 @@ public:
     bool agx( void ){return m_agx;}
     int rawWhite( void ) {return m_rawWhite;}
     int rawBlack( void ) {return m_rawBlack;}
+    int rawLevelsSource( void ) {return m_rawLevelsSource;}
+    int rawLevelsHeaderBlack( void ) {return m_rawLevelsHeaderBlack;}
+    int rawLevelsHeaderWhite( void ) {return m_rawLevelsHeaderWhite;}
+    int rawLevelsMeasuredBlack( void ) {return m_rawLevelsMeasuredBlack;}
+    int rawLevelsMeasuredWhite( void ) {return m_rawLevelsMeasuredWhite;}
+    QString rawLevelsVerdict( void ) {return m_rawLevelsVerdict;}
+    int rawLevelsValidatorVersion( void ) {return m_rawLevelsValidatorVersion;}
+    QString rawLevelsClipKey( void ) {return m_rawLevelsClipKey;}
     bool lookAssistEnabled( void ) {return m_lookAssistEnabled;}
     QString lookAssistFlavor( void ) {return m_lookAssistFlavor;}
+    bool lookAssistDynamic( void ) const {return m_lookAssistDynamic;}
+    QString lookAssistKeyframes( void ) const {return m_lookAssistKeyframes;}
     bool lookAssistBaselineValid( void ) {return m_lookAssistBaselineValid;}
     int lookAssistBaselineExposure( void ) {return m_lookAssistBaselineExposure;}
     int lookAssistBaselineContrast( void ) {return m_lookAssistBaselineContrast;}
@@ -272,6 +298,8 @@ public:
     uint32_t lastPlaybackPosition( void ){return m_lastPlaybackPosition;}
     uint8_t debayer( void ){return m_debayer;}
     uint8_t mark( void ){return m_mark;}
+    bool isExportSnapshot( void ) const {return m_isExportSnapshot;}
+    bool lookAssistGradeLanded( void ) const {return m_lookAssistGradeLanded;}
 
 private:
     bool m_neverLoaded;
@@ -377,8 +405,18 @@ private:
     bool m_agx;
     int m_rawWhite;
     int m_rawBlack;
+    int m_rawLevelsSource;
+    int m_rawLevelsHeaderBlack;
+    int m_rawLevelsHeaderWhite;
+    int m_rawLevelsMeasuredBlack;
+    int m_rawLevelsMeasuredWhite;
+    QString m_rawLevelsVerdict;
+    int m_rawLevelsValidatorVersion;
+    QString m_rawLevelsClipKey;
     bool m_lookAssistEnabled;
     QString m_lookAssistFlavor;
+    bool m_lookAssistDynamic;
+    QString m_lookAssistKeyframes;
     bool m_lookAssistBaselineValid;
     int m_lookAssistBaselineExposure;
     int m_lookAssistBaselineContrast;
@@ -401,6 +439,8 @@ private:
     uint32_t m_lastPlaybackPosition;
     uint8_t m_debayer;
     uint8_t m_mark;
+    bool m_isExportSnapshot;
+    bool m_lookAssistGradeLanded;
 };
 
 #endif // RECEIPTSETTINGS_H

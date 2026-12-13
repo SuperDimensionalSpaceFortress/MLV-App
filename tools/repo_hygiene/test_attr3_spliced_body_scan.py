@@ -219,6 +219,9 @@ _allow("Publish-AttrCudaFileMove",
 _allow("Publish-AttrCudaFileMoveNonOverwriting",
        "File.Move(overwrite=false) into the slot Assert-AttrCudaNonOverwritingFileSlot just proved; an occupied destination throws and nothing moves",
        ("R4", "IO.File::Move", 1))
+_allow("Publish-AttrCudaFileReplace",
+       "atomic File.Replace(src, dst, NullString) overwriting a proved single-link non-reparse leaf under -TrustedRoot without vacating the slot; NullString passes CLI (string)null instead of ''",
+       ("R4", "IO.File::Replace", 1), ("R4", "NullString::Value", 1))
 _allow("Publish-AttrCudaDirectoryMoveNonOverwriting",
        "Directory.Move into the slot Assert-AttrCudaNonOverwritingFileSlot just proved; an occupied destination throws and nothing moves",
        ("R4", "IO.Directory::Move", 1))

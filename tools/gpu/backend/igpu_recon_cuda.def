@@ -28,3 +28,4 @@ EXPORTS
     igpu_recon_allocated_bytes
     igpu_recon_set_reduced_iso_notch
     igpu_recon_set_iso_pattern
+    igpu_recon_set_amaze_frame

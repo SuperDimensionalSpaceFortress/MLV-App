@@ -1248,6 +1248,10 @@ $script:VenueTestPostReadDelayMs = 0
 # between the read's own end check and the classification is. Production leaves it 0.
 $script:VenueTestPostBytesDelayMs = 0
 $script:VenueTestPostReceiptBytesDelayMs = 0   # the same stall after the RECEIPT read (the export-exemption return acts on that answer)
+# Test-only (BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r3): simulated elapsed seconds added before read 1 and between read 1 and read 2 in
+# Test-VenueLegSummaryBoundByReceipt so the per-read 1 s floor ($readFloor) can be swept deterministically without real sleeps. Production leaves both 0.0.
+$script:VenueTestBindPreRead1ElapsedSec = 0.0
+$script:VenueTestBindAfterRead1ElapsedSec = 0.0
 # Test-only (R2-NARROW-1 r7, adversary-aab90f89.json A1): Get-VenueLegHostLoad sleeps this many ms after it starts its read stopwatch and before it samples the caller's deadline, as a caller descheduled there is. Production leaves it 0.
 $script:VenueTestPreDeadlineSampleDelayMs = 0
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A3): the worker of Read-VenueFileBytesBounded. It is handed the ABSOLUTE UTC end of the caller's budget (endUtcTicks, 0 = none) and
@@ -1787,28 +1791,183 @@ function Get-VenueInterleavedLegPlan {
     }
 }
 
+function Get-VenueLegPreLoadSample {
+    <#
+    .SYNOPSIS
+    The leg's own pre-load sample, read ONCE from the run's summary.json, never from the receipt file. Invoke-VenueLeg writes the receipt as
+    <root>\<card>\<legId>\<venue>\<receiptId>.json and the run evidence to <parent of root>\evidence\<receiptId>. Returns { mean; countableWithoutVerdict }:
+    mean is cpuQuiescence.timeMeanPercent ($null when absent; the same value Get-VenueLegPreLoadMean has always returned), and countableWithoutVerdict says whether
+    a leg classed by that mean may be counted with an outcome that is no verdict (Test-VenueLegTerminalSampleCountable). BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2
+    (adversary A1/A2/A4 on 682bf7e7): both come from the same bytes, so nothing re-reads the file after the class is formed -- a summary replaced, moved, truncated
+    or stalled after this read changes neither. countableWithoutVerdict is $true only for a single JSON object whose result is absent or a string that is not
+    PRESENTMON_UNAVAILABLE; a root that is no object (an array at any depth), a result that is not a plain string, an empty, missing or unreadable summary is $false
+    (fail closed).
+    r2 fix 1 (adversary A1/A2 on 0e2657ae): the summary is judged only as the bytes the leg's receipt bound. -ExpectReceiptSha256 is the sha256 the leg child
+    published for its receipt (DVE_RECEIPT_SHA256, the same value Get-VenueLegHostLoad binds); when it is given, the receipt read here must be those bytes ('' or
+    another hash: $false). A receipt that repeats a member or is no JSON object is $false. A receipt that carries evidence.summaryJsonSha256 (every real receipt
+    does: DualVenueRunner.psm1 builds the member, the dual-venue leg runner fills it) binds the summary: its value must be 64 hex digits equal to the sha256 of the summary
+    bytes read here, or $false (a summary changed after publication, or a binding that is null). A summary that repeats a member anywhere is $false
+    (ConvertFrom-Json keeps the last of two). The mean is unchanged by all of this (its callers' values stay what they were).
+    r2 fix 2 (adversary A1/A2/A3 on 5bd81413): the job's own RESULT token (evidence\um-run.json, bound by evidence.umRunJsonSha256) must not be
+    PRESENTMON_UNAVAILABLE either; a summary provably not the bytes its receipt bound has NO mean (A3: a FAIL leg's mean edited after publication); the receipt and
+    um-run.json reads share one budget, min(-ReadTimeoutSec, seconds to -CallDeadlineUtc), and under 1 s are not started (the sample may then not count without a
+    verdict). The details are Test-VenueLegSummaryBoundByReceipt's.
+    #>
+    param([string]$ReceiptPath, [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc)
+    $mean = $null; $countable = $false; $unverifiedQuiet = $false
+    try {
+        if ($ReceiptPath) {
+            $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
+            $evidence = Join-Path (Join-Path (Split-Path -Parent $root) 'evidence') ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath))
+            # A playback leg publishes <evidence>\<receiptId>\summary.json; an export leg publishes <evidence>\<receiptId>\export\summary.json (EXPORT-VENUE-LEG-1 r3: the
+            # first venue proof read UNKNOWN because only the first was looked at). The first that exists is read.
+            $summary = $null
+            foreach ($candidate in @((Join-Path $evidence 'summary.json'), (Join-Path (Join-Path $evidence 'export') 'summary.json'))) {
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
+            }
+            if ($null -ne $summary) {
+                $bytes = [IO.File]::ReadAllBytes($summary)
+                # decoded as File.ReadAllText decodes (BOM detection, UTF-8 otherwise), so the mean is read from the same text as before
+                $text = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes), [Text.Encoding]::UTF8, $true).ReadToEnd()
+                try {
+                    # the mean exactly as it was always read (the enumerating parse and member access), so no other caller's value changes
+                    $q = ($text | ConvertFrom-Json).cpuQuiescence
+                    if ($null -ne $q -and $null -ne $q.timeMeanPercent) { $mean = [double]$q.timeMeanPercent }
+                } catch { $mean = $null }
+                $rawMean = $mean
+                try {
+                    $bindArgs = @{ ReceiptPath = $ReceiptPath; SummaryBytes = $bytes; ExpectReceiptSha256 = $ExpectReceiptSha256; CheckReceiptSha = $PSBoundParameters.ContainsKey('ExpectReceiptSha256'); ReadTimeoutSec = $ReadTimeoutSec }
+                    if ($PSBoundParameters.ContainsKey('CallDeadlineUtc')) { $bindArgs['CallDeadlineUtc'] = $CallDeadlineUtc }
+                    $binding = Test-VenueLegSummaryBoundByReceipt @bindArgs
+                    # r2 fix 2 (adversary A3 on 5bd81413): a summary that is provably not the bytes its receipt bound has no mean at all (UNKNOWN), whatever the outcome.
+                    # r2 fix 3 (adversary A1 on 8c2d9440): with a published receipt sha to verify against, the mean is kept ONLY when the receipt was read and verified
+                    # (a read that failed, timed out or had no budget is no verification); with no published sha the mean stays as it always was (the host-load read
+                    # refuses such a leg anyway).
+                    $verifyRequired = $PSBoundParameters.ContainsKey('ExpectReceiptSha256') -and -not [string]::IsNullOrEmpty($ExpectReceiptSha256)
+                    if ($binding.summaryTampered -or ($verifyRequired -and -not $binding.summaryVerified)) {
+                        $unverifiedQuiet = ($null -ne $rawMean -and $rawMean -le 30.0)
+                        $mean = $null
+                    }
+                    if ($binding.countableOk -and -not (Find-VenueJsonDuplicateMember -Text $text -All)) {
+                        # the shape from the SAME text, its root not unwrapped (-NoEnumerate): exactly one object, and its result absent or one plain string
+                        $doc = ConvertFrom-Json -InputObject $text -NoEnumerate
+                        if ($doc -is [System.Management.Automation.PSCustomObject]) {
+                            $r = $doc.PSObject.Properties['result']
+                            if ($null -eq $r) { $countable = $true }
+                            elseif ($r.Value -is [string]) { $countable = -not [string]::Equals($r.Value.Trim(), 'PRESENTMON_UNAVAILABLE', [StringComparison]::OrdinalIgnoreCase) }
+                        }
+                    }
+                } catch { $countable = $false }
+            }
+        }
+    } catch { $mean = $null; $countable = $false; $unverifiedQuiet = $false }
+    [pscustomobject]@{ mean = $mean; countableWithoutVerdict = [bool]$countable; unverifiedQuiet = [bool]$unverifiedQuiet }
+}
+
+function Test-VenueLegSummaryBoundByReceipt {
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2 (adversary A1/A2 on 0e2657ae; A1/A2/A3 on 5bd81413): are these summary bytes the ones the leg's receipt bound, and may a
+    # sample from them count without a verdict? Returns { countableOk; summaryTampered }.
+    # countableOk: the receipt is the published bytes (when -CheckReceiptSha: '' or another hash is no), one duplicate-free JSON object; when it carries
+    # evidence.summaryJsonSha256 that is 64 hex digits equal to these bytes' sha256; when it carries evidence.umRunJsonSha256 (the job's own exit code and RESULT
+    # token, Invoke-VenueLeg.ps1) evidence\um-run.json is exactly those bytes, one duplicate-free object, and its resultToken is a string that is not
+    # PRESENTMON_UNAVAILABLE (the job's own token decides beside summary.result, so a summary edited before collection cannot pass for another terminal).
+    # summaryTampered: the receipt is provably not the published bytes, or it binds the summary to other bytes (or to no hex): the summary's mean is then unusable.
+    # The reads (the receipt, um-run.json) share ONE budget, as Get-VenueLegHostLoad's do: min(-ReadTimeoutSec, seconds to -CallDeadlineUtc); under 1 s nothing is read,
+    # and an answer arriving past the end is not acted on (countableOk $false). Any error is countableOk $false.
+    # r2 fix 3 (adversary A1/A2 on 8c2d9440): summaryVerified says the receipt was READ and verified (its bytes the published ones when -CheckReceiptSha, one
+    # duplicate-free object, binding these summary bytes or no summary at all); a failed, timed-out or unbudgeted read is never verified. The 1 s floor is applied
+    # before EACH read ($readFloor: the budget left on the shared stopwatch and the seconds left to -CallDeadlineUtc), not only on entry.
+    param([string]$ReceiptPath, [byte[]]$SummaryBytes, [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [bool]$CheckReceiptSha = $false,
+        [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc)
+    $no = [pscustomobject]@{ countableOk = $false; summaryTampered = $false; summaryVerified = $false }
+    try {
+        if (-not ($ReadTimeoutSec -ge 1.0)) { return $no }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $budgetSec = $ReadTimeoutSec
+        $endArgs = @{}
+        $absEnd = $null
+        if ($PSBoundParameters.ContainsKey('CallDeadlineUtc')) {
+            $absEnd = $CallDeadlineUtc.ToUniversalTime()
+            $sampleSec = $clock.Elapsed.TotalSeconds
+            $toDeadline = Get-VenueUtcLeftSec -DeadlineUtc $absEnd
+            if (-not ($toDeadline -ge 1.0)) { return $no }
+            if (($sampleSec + $toDeadline) -lt $budgetSec) { $budgetSec = $sampleSec + $toDeadline }
+            $endArgs['EndUtc'] = $absEnd
+        }
+        $simElapsedSec = 0.0
+        $pastEnd = { ($null -ne $absEnd -and ((Get-VenueUtcLeftSec -DeadlineUtc $absEnd) - $simElapsedSec) -le 0) -or ($clock.Elapsed.TotalSeconds + $simElapsedSec) -gt $budgetSec }
+        # $true when under 1 s is left of the shared budget or before the absolute end: the next read is then not started
+        $readFloor = { (($budgetSec - ($clock.Elapsed.TotalSeconds + $simElapsedSec)) -lt 1.0) -or ($null -ne $absEnd -and -not (((Get-VenueUtcLeftSec -DeadlineUtc $absEnd) - $simElapsedSec) -ge 1.0)) }
+        if ($script:VenueTestBindPreRead1ElapsedSec -gt 0) { $simElapsedSec += $script:VenueTestBindPreRead1ElapsedSec }
+        if (& $readFloor) { return $no }
+        $rcBytes = Read-VenueFileBytesBounded -Path $ReceiptPath -TimeoutSec $budgetSec -Clock $clock -EndSec $budgetSec @endArgs
+        if ($CheckReceiptSha) {
+            if ([string]::IsNullOrEmpty($ExpectReceiptSha256)) { return $no }
+            $rcGot = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rcBytes))
+            if (-not [string]::Equals($rcGot, $ExpectReceiptSha256, [StringComparison]::OrdinalIgnoreCase)) { return [pscustomobject]@{ countableOk = $false; summaryTampered = $true; summaryVerified = $false } }
+        }
+        $rcText = ConvertFrom-VenueBomBytes $rcBytes
+        if ($rcText.Length -gt 0 -and $rcText[0] -eq [char]0xFEFF) { $rcText = $rcText.Substring(1) }
+        if (Find-VenueJsonDuplicateMember -Text $rcText -All) { return $no }
+        $rc = ConvertFrom-Json -InputObject $rcText -NoEnumerate
+        if (-not (Test-VenueHlObject $rc)) { return $no }
+        $ev = Get-VenueHlMember $rc 'evidence'
+        if ($null -ne $ev -and -not (Test-VenueHlObject $ev)) { return $no }
+        if ($null -ne $ev -and (Test-VenueHlHasMember $ev 'summaryJsonSha256')) {
+            $want = Get-VenueHlMember $ev 'summaryJsonSha256'
+            $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($SummaryBytes))
+            if (-not ($want -is [string] -and [regex]::IsMatch($want, '\A[0-9a-fA-F]{64}\z') -and [string]::Equals($got, $want, [StringComparison]::OrdinalIgnoreCase))) {
+                return [pscustomobject]@{ countableOk = $false; summaryTampered = $true; summaryVerified = $false }
+            }
+        }
+        # the receipt is read and verified, and it binds these summary bytes (or binds no summary): the mean is usable from here on, whatever else refuses the count
+        $no = [pscustomobject]@{ countableOk = $false; summaryTampered = $false; summaryVerified = $true }
+        if ($null -ne $ev -and (Test-VenueHlHasMember $ev 'umRunJsonSha256')) {
+            $umWant = Get-VenueHlMember $ev 'umRunJsonSha256'
+            if (-not ($umWant -is [string] -and [regex]::IsMatch($umWant, '\A[0-9a-fA-F]{64}\z'))) { return $no }
+            $umPath = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath))))) (Join-Path 'evidence' (Join-Path ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath)) 'um-run.json'))
+            if ($script:VenueTestBindAfterRead1ElapsedSec -gt 0) { $simElapsedSec += $script:VenueTestBindAfterRead1ElapsedSec }
+            if (& $readFloor) { return $no }
+            $umBytes = Read-VenueFileBytesBounded -Path $umPath -TimeoutSec $budgetSec -MissingIsNull -Clock $clock -EndSec $budgetSec @endArgs
+            if ($null -eq $umBytes) { return $no }
+            if (-not [string]::Equals([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($umBytes)), $umWant, [StringComparison]::OrdinalIgnoreCase)) { return $no }
+            $umText = ConvertFrom-VenueBomBytes $umBytes
+            if ($umText.Length -gt 0 -and $umText[0] -eq [char]0xFEFF) { $umText = $umText.Substring(1) }
+            if (Find-VenueJsonDuplicateMember -Text $umText -All) { return $no }
+            $um = ConvertFrom-Json -InputObject $umText -NoEnumerate
+            if (-not (Test-VenueHlObject $um)) { return $no }
+            $token = Get-VenueHlMember $um 'resultToken'
+            if (-not ($token -is [string]) -or [string]::Equals($token.Trim(), 'PRESENTMON_UNAVAILABLE', [StringComparison]::OrdinalIgnoreCase)) { return $no }
+        }
+        if (& $pastEnd) { return $no }
+        [pscustomobject]@{ countableOk = $true; summaryTampered = $false; summaryVerified = $true }
+    } catch { $no }
+}
+
 function Get-VenueLegPreLoadMean {
     <#
     .SYNOPSIS
-    The leg's own pre-load mean, read from the run's summary.json (cpuQuiescence.timeMeanPercent), never from the receipt file. Invoke-VenueLeg writes the receipt as
-    <root>\<card>\<legId>\<venue>\<receiptId>.json and the run evidence to <parent of root>\evidence\<receiptId>. $null when absent. (Same rule as Invoke-VenueChain's own.)
+    The leg's own pre-load mean (cpuQuiescence.timeMeanPercent of the run's summary.json, never the receipt file): the mean of Get-VenueLegPreLoadSample's one read,
+    so the two never drift. $null when absent. (Same rule as Invoke-VenueChain's own.)
     #>
     param([string]$ReceiptPath)
-    try {
-        if (-not $ReceiptPath) { return $null }
-        $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
-        $evidence = Join-Path (Join-Path (Split-Path -Parent $root) 'evidence') ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath))
-        # A playback leg publishes <evidence>\<receiptId>\summary.json; an export leg publishes <evidence>\<receiptId>\export\summary.json (EXPORT-VENUE-LEG-1 r3: the
-        # first venue proof read UNKNOWN because only the first was looked at). The first that exists is read.
-        $summary = $null
-        foreach ($candidate in @((Join-Path $evidence 'summary.json'), (Join-Path (Join-Path $evidence 'export') 'summary.json'))) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
-        }
-        if ($null -eq $summary) { return $null }
-        $q = ([IO.File]::ReadAllText($summary) | ConvertFrom-Json).cpuQuiescence
-        if ($null -eq $q -or $null -eq $q.timeMeanPercent) { return $null }
-        [double]$q.timeMeanPercent
-    } catch { $null }
+    (Get-VenueLegPreLoadSample -ReceiptPath $ReceiptPath).mean
+}
+
+function Test-VenueLegTerminalSampleCountable {
+    <#
+    .SYNOPSIS
+    BACHELOR-QUIET-PRELOAD-UNKNOWN-1 (adversary A1 on c42da8ac and on 047211cd; r2: A1/A2/A4/A8 on 682bf7e7): may a leg whose pre-load reads quiet be COUNTED,
+    given its receipt outcome? The playback job publishes its pre-load sample on a PRESENTMON_UNAVAILABLE terminal too, so such a leg is classed by that sample; it
+    is counted only when its receipt is a verdict (PASS or FAIL, compared ordinally: no culture-aware match). The receipt can still be downgraded after the job
+    (INVALID: no derivable backend, a missing toggle metric, ...; UNRESOLVED: a run log that will not read), and a terminal that is no verdict is no counted leg.
+    It judges the SAME sample the class was formed from (Get-VenueLegPreLoadSample) and does no I/O of its own: no path, no read, nothing that can run late after the
+    caller's deadline check. $true for PASS or FAIL; otherwise the sample's countableWithoutVerdict ($false for a missing sample).
+    #>
+    param([object]$Sample, [string]$Outcome)
+    if ([string]::Equals($Outcome, 'PASS', [StringComparison]::Ordinal) -or [string]::Equals($Outcome, 'FAIL', [StringComparison]::Ordinal)) { return $true }
+    if ($null -eq $Sample -or $null -eq $Sample.PSObject.Properties['countableWithoutVerdict']) { return $false }
+    return ($Sample.countableWithoutVerdict -is [bool] -and $Sample.countableWithoutVerdict)
 }
 
 function Test-VenueHlObject([object]$O) {
@@ -2609,6 +2768,87 @@ function New-VenueBoundedClock { [Diagnostics.Stopwatch]::StartNew() }
 # earlier read and this call hands the wait nothing stale: the grant is the whole milliseconds left NOW, rounded up (nothing left grants no wait).
 function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs) $leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs)) }
 
+# VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the kill of a timed-out child is confirmed from a Windows JOB OBJECT the root is in before it runs. Every process a member starts is
+# in the job (no breakaway limit is set, so none can leave it), so "the job has no active process" proves the whole tree gone, orphans included, with no ancestry guess. The process-listing
+# proof (Wait-AttrCudaProcessTreeGone) could not tell an orphaned descendant from an unrelated process started on the host after its listing (a grandchild of a new process is unproven), so
+# on a busy host every healthy kill read UNCONFIRMED after spending the whole cleanup budget (measured: survivors were other lanes' cmd->pwsh->pwsh and node->codex chains). The type is
+# compiled once per process on a background runspace (r1 fix 1, below), and only a call granted 5 s or more (the census's own gate) uses it; a compile, a CreateJobObject or a suspended start that fails
+# leaves the job unused and the call falls back to the listing proof, exactly as before. Nothing changes for a child that exits inside its bound.
+# r2 (adversary A1 on 5feffadf): r1 put the root in the job right AFTER Process.Start, and checked only the root's direct children: a grandchild started in that window whose parent then
+# exited (root -> cmd `start /b ping`, cmd exits) was outside the job and named no live parent, so the job read empty while it ran and the kill was "confirmed". The root is now created
+# SUSPENDED, assigned, and only then resumed (DualVenueRunner.psm1 Start-DvGitInJob, the one implementation of that start), so no process of its tree can predate the assignment. The r1
+# direct-children check and its held console host are gone with the window: the root's conhost.exe is started by the root itself as it initializes, so after the resume it is in the job
+# too (measured: 8 of 8 starts, the first one cold, read root + conhost + cmd + ping active in the job and 0 after the terminate; r2 run dir measure\probe-suspended-conhost.txt).
+# r1 fix 1 (adversary A2 on 5feffadf): the compile is NEVER on a call's path. Add-Type is synchronous and has no bound (cold, it can outlast a whole -TimeoutSec), so it runs on a background
+# runspace of this process, started by Initialize-VenueBoundedJobType (the runner starts it once when it loads, long before its first leg); a call only asks whether the type is loaded
+# NOW and, until it is, uses the listing proof as before (r2: the same holds for the DualVenueRunner module, Test-VenueBoundedJobReady). $script:VenueBoundedJobType = $false turns the
+# job off for this process (a start that threw; tests pin the listing path with it).
+$script:VenueBoundedJobType = $null
+$script:VenueBoundedJobCompile = $null
+$script:VenueBoundedJobSource = @'
+using System; using System.Runtime.InteropServices;
+public static class MlvVenueBoundedJob {
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out Accounting info, int length, IntPtr returned);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
+    [StructLayout(LayoutKind.Sequential)] struct Accounting { public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime; public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses; }
+    public static IntPtr Create() { return CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); }
+    public static bool Terminate(IntPtr job) { return TerminateJobObject(job, 1); }
+    // the processes of the job still running; -1 when the job cannot be read (the caller then confirms nothing)
+    public static long Active(IntPtr job) { Accounting a; if (!QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) { return -1; } return a.ActiveProcesses; }
+    public static void Close(IntPtr job) { if (job != IntPtr.Zero) { CloseHandle(job); } }
+}
+'@
+# the background body: compile, then warm the methods once (JIT)
+$script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBoundedJob'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $Source }; $w = [MlvVenueBoundedJob]::Create(); [void][MlvVenueBoundedJob]::Active($w); [MlvVenueBoundedJob]::Close($w)'
+# r2: the DualVenueRunner module whose Start-DvGitInJob creates the root suspended in its job. Taken by Initialize-VenueBoundedJobType only (never on a call's path); $null until then,
+# and a call with none uses the listing proof.
+$script:VenueDvRunner = $null
+function Start-VenueBoundedJobCompile {
+    # Non-blocking and idempotent: starts the background compile once per process (a start that throws turns the job off), and returns whether the type is loaded NOW.
+    if ($script:VenueBoundedJobType -eq $false) { return $false }
+    if ('MlvVenueBoundedJob' -as [type]) { return $true }
+    if ($null -eq $script:VenueBoundedJobCompile) {
+        try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource); $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
+        catch { $script:VenueBoundedJobType = $false; return $false }
+    }
+    return [bool]('MlvVenueBoundedJob' -as [type])
+}
+function Initialize-VenueBoundedJobType {
+    # The warm-up a caller runs once when it loads, never on a call's path (the runner after its DualVenueRunner import, Invoke-VenueChain.ps1 after its VenueChain import): takes hold of
+    # the sibling DualVenueRunner.psm1 (the one already imported from that path, or imports it: about 0.4 s cold) and starts the compile. Idempotent; returns whether the job proof is
+    # usable NOW. A runner module that cannot be had turns the job off for this process (the listing proof decides, as before).
+    if ($script:VenueBoundedJobType -eq $false) { return $false }
+    if ($null -eq $script:VenueDvRunner) {
+        $path = Join-Path $PSScriptRoot 'DualVenueRunner.psm1'
+        try {
+            $held = @(Get-Module -Name DualVenueRunner | Where-Object { $_.Path -ieq $path }) | Select-Object -First 1
+            if ($null -eq $held) { $held = Import-Module -Name $path -PassThru -DisableNameChecking -ErrorAction Stop }
+            $script:VenueDvRunner = $held
+        } catch { $script:VenueBoundedJobType = $false; return $false }
+    }
+    Start-VenueBoundedJobCompile
+}
+# On a call's path: never imports and never waits; starts the compile if nothing has (a later call can use it), and is true only when the type is loaded and the runner module is held.
+function Test-VenueBoundedJobReady { (Start-VenueBoundedJobCompile) -and ($null -ne $script:VenueDvRunner) }
+# Test seam (module-private, never exported): the job's confirmation. A test replaces it in the module's scope to make a job read as never empty (an injected unconfirmed kill).
+# Production: poll the job's active count every 25 ms until the job is empty, never past -BoundMs on -Clock (the call's one cleanup budget); $true only for such a read inside the bound.
+function Wait-VenueBoundedJobEmpty {
+    param([Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs)
+    # r3 (adversary A1 on 2670eaa9): the clock is read before EVERY query, so no query is made past -BoundMs, and the wait ends once less than 1 ms is left (Start-Sleep's smallest wait):
+    # 2670eaa9 slept Max(1, Floor(left)) = 1 ms with 0.5 ms left and then queried the job past the bound.
+    while ($true) {
+        if ([double](& $Clock) -gt $BoundMs) { return $false }
+        $active = [MlvVenueBoundedJob]::Active($Job)
+        if ($active -eq 0) { return ([double](& $Clock) -le $BoundMs) }
+        if ($active -lt 0) { return $false }
+        $leftMs = $BoundMs - [double](& $Clock)
+        if ($leftMs -lt 1.0) { return $false }
+        Start-Sleep -Milliseconds ([int][Math]::Min(25.0, [Math]::Floor($leftMs)))
+    }
+}
+
 function Invoke-VenueBoundedProcess {
     <#
     .SYNOPSIS
@@ -2616,7 +2856,8 @@ function Invoke-VenueBoundedProcess {
     .OUTPUTS
     [pscustomobject]@{ exit; timedOut; started; killConfirmed; stdout; stderr }. started is $false only when the process listing before the launch used the whole allowance: nothing was launched, timedOut is
     $true (the typed refusal) and killConfirmed is $false (no kill happened; a caller words it as not started). killConfirmed (EXPORT-VENUE-LEG-1 r11) is $true when the child exited on its own, or was killed and HasExited read true after the 15 s wait and every descendant recorded before the kill was seen gone (EXPORT-KILL-DESCENDANT-CONFIRM-1); a caller that
-    must not leave a child behind reads it.
+    must not leave a child behind reads it. VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: when the root was started suspended in its job object (r2; after Initialize-VenueBoundedJobType), "every descendant gone" is
+    the job reading no active process inside the same cleanup budget (the job is also terminated after Kill($true), which reaches orphans the tree kill cannot).
     #>
     param([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string[]]$ArgumentList, [Parameter(Mandatory)][ValidateRange(1, 86400)][int]$TimeoutSec,
           [ValidateRange(100, 60000)][int]$CleanupWaitMs = 15000)
@@ -2647,10 +2888,43 @@ function Invoke-VenueBoundedProcess {
     }
     # sol r2-b A2: a listing that returned after the caller's whole allowance starts no child (nothing was started, so nothing is left behind)
     # R2-RESIDUE-2 r1 (sol B3 = key3 H5): the typed refusal stays (timedOut), but nothing was launched, so no kill is claimed: started=$false and killConfirmed=$false (callers read started first)
+    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: whether the job proof is usable NOW (r1 fix 1, adversary A2: never waits for the compile, which runs on a background runspace; r2: never
+    # imports the runner module either, Test-VenueBoundedJobReady)
+    $jobReady = ($TimeoutSec -ge 5) -and (Test-VenueBoundedJobReady)
     if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { return [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' } }
-    $p = [Diagnostics.Process]::Start($psi)
-    $p.StandardInput.Close()
-    $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+    # r2 (adversary A1 on 5feffadf): the root is created SUSPENDED, put in its job, and only then resumed (Start-DvGitInJob), so every process of its tree is in the job from its first
+    # instruction and the job proves the tree. No child created (Start-DvGitInJob's $null), no native type, or no job: Process.Start and the listing proof, as before. A child that was
+    # created but not started cleanly is already terminated with its job: one that failed before its resume (DV_GIT_START_FAILED, DV_GIT_JOB_ASSIGN_FAILED, DV_GIT_RESUME_FAILED) never
+    # ran a single instruction, so the Process.Start fallback starts it once; one that failed after it (DV_GIT_STREAM_FAILED) did run, and the call throws rather than run it twice.
+    # r2 fix 2 (adversary A1 on ca536acd): the start may be held up (scheduling, a slow CreateProcessW) past the call's allowance; the root is then never resumed (-BeforeResume reads
+    # the call's ONE clock against its absolute bound, DV_GIT_RESUME_REFUSED) and the fallback Process.Start re-reads it too, so nothing is started after the allowance: both end as the
+    # typed not-started refusal above (started=$false, timedOut=$true, killConfirmed=$false).
+    $notStarted = [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' }
+    $resumeInTime = { [double](& $callMs) -lt $TimeoutSec * 1000.0 }.GetNewClosure()
+    $job = [IntPtr]::Zero; $jobProof = $false; $started = $null
+    if ($jobReady) {
+        try { $job = [MlvVenueBoundedJob]::Create() } catch { $job = [IntPtr]::Zero }
+        if ($job -ne [IntPtr]::Zero) {
+            try { $started = & $script:VenueDvRunner { param($j, $s, $b) $n = Get-DvJobNative; if ($null -ne $n) { Start-DvGitInJob -Native $n -Job $j -Psi $s -BeforeResume $b } } $job $psi $resumeInTime } catch { $started = $null }
+            if ($null -ne $started -and $null -ne $started.Failure) {
+                if ($started.Failure -ceq 'DV_GIT_RESUME_REFUSED') { [MlvVenueBoundedJob]::Close($job); return $notStarted }
+                if ($started.Failure -ceq 'DV_GIT_STREAM_FAILED') { [MlvVenueBoundedJob]::Close($job); throw "VENUE_BOUNDED_START_FAILED the root ran but its output could not be read; it was terminated with its job ($($started.Detail))" }
+                $started = $null
+            }
+            if ($null -eq $started) { [MlvVenueBoundedJob]::Close($job); $job = [IntPtr]::Zero } else { $jobProof = $true }
+        }
+    }
+    if (-not $jobProof -and -not (& $resumeInTime)) { return $notStarted }
+    if ($jobProof) {
+        # Start-DvGitInJob closed the child's stdin (it reads EOF at once, as the Close() below gives it). Both streams are decoded as Process.Start decodes them: the console's output code page.
+        $p = $started.Process
+        $outReader = [IO.StreamReader]::new($started.Out, [Console]::OutputEncoding, $true); $errReader = [IO.StreamReader]::new($started.Err.BaseStream, [Console]::OutputEncoding, $true)
+        $outTask = $outReader.ReadToEndAsync(); $errTask = $errReader.ReadToEndAsync()
+    } else {
+        $p = [Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Close()
+        $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+    }
     # r2 (sol r2 A3 on b428e461): the descendants must be recorded while their parents live, but the kill belongs at the bound, not after a scan that can take seconds. The tree is recorded
     # ONE LEAD (2 s) BEFORE the bound (a 1 s CIM timeout), the child keeps running for the rest of its allowance, and the kill follows at the bound itself. A child that exits first costs
     # nothing; a descendant it starts after the record is found by the wait (a child of a recorded member, or an unproven row). A call granted under 5 s records the tree at its timeout instead (below).
@@ -2691,14 +2965,27 @@ function Invoke-VenueBoundedProcess {
         if ($cleanup.Elapsed.TotalMilliseconds -ge $CleanupWaitMs) { $tree = $null }
         # r2 (sol r1 A2): every grant below is the whole milliseconds of the exact remaining time (a double); a truncated ElapsedMilliseconds read granted up to a millisecond too much.
         try { $p.Kill($true) } catch { $killErrored = $true }; [void]$p.WaitForExit([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
-        $treeGone = $(if ($null -eq $tree) { $false } else { [bool](Wait-AttrCudaProcessTreeGone -Snapshot $tree -WaitMs $CleanupWaitMs -Clock $cleanupMs).confirmed })
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: with the job proof, the job is terminated too (an orphan the tree kill cannot reach dies with it) and the tree is gone only when the job
+        # reads no active process inside the same budget; without it, the listing proof decides, as before
+        if ($jobProof) { try { [void][MlvVenueBoundedJob]::Terminate($job) } catch { }; $treeGone = [bool](Wait-VenueBoundedJobEmpty -Job $job -Clock $cleanupMs -BoundMs $CleanupWaitMs) }
+        else { $treeGone = $(if ($null -eq $tree) { $false } else { [bool](Wait-AttrCudaProcessTreeGone -Snapshot $tree -WaitMs $CleanupWaitMs -Clock $cleanupMs).confirmed }) }
         # r7b (adversary A3 on 1413e30f): the wait's own clock starts after its -WaitMs was read from this one, so its bound can end past this allowance; a confirmation
         # that returns past the one cleanup allowance is late evidence and confirms nothing.
         if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }
     }
     [void]$outTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds))); [void]$errTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
-    [pscustomobject]@{ exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; started = $true; killConfirmed = $(if ($timedOut) { (-not $killErrored) -and [bool]$p.HasExited -and $treeGone } else { $true })
+    # r2: a root Start-DvGitInJob started was opened by id, whose Process.ExitCode does not read: its exit code is GetExitCodeProcess on the handle the start kept (Get-DvExitCode; $null
+    # when that read fails, never a guessed 0)
+    $exitCode = $(if ($timedOut) { $null } elseif ($jobProof) { & $script:VenueDvRunner { param($pp, $s) Get-DvExitCode -Proc $pp -Started $s -Native (Get-DvJobNative) } $p $started } else { $p.ExitCode })
+    $result = [pscustomobject]@{ exit = $exitCode; timedOut = $timedOut; started = $true; killConfirmed = $(if ($timedOut) { (-not $killErrored) -and [bool]$p.HasExited -and $treeGone } else { $true })
         stdout = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); stderr = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' }) }
+    if ($job -ne [IntPtr]::Zero) { try { [MlvVenueBoundedJob]::Close($job) } catch { } }   # no kill-on-close limit: closing the handle leaves a child that exited in time, and its tree, as they are
+    if ($jobProof) {
+        # the process handle the start kept, read last (HasExited and the exit code above); the pipe readers only once both reads are done (closing a pipe under a blocked read can block)
+        try { $native = & $script:VenueDvRunner { Get-DvJobNative }; [void]$native::CloseHandle($started.Handle) } catch { }
+        if ($outTask.IsCompleted -and $errTask.IsCompleted) { try { $outReader.Dispose(); $errReader.Dispose() } catch { } }
+    }
+    $result
 }
 
 function Get-VenueDriverScriptMissing {
@@ -2720,5 +3007,5 @@ Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
-    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadMean, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
+    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
     Get-VenueClaimAgeSec, Update-VenueClaim, Start-VenueKeeper, Stop-VenueKeeper, Start-VenueClaimKeeper, Get-VenueClaimKeeperLoss, New-VenueJobLivenessWrite, Write-VenueJobLiveness, Test-VenueJobLivenessReadback, Start-VenueJobLiveness, Stop-VenueJobLiveness

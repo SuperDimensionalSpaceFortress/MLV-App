@@ -753,6 +753,80 @@ class BachelorAgentHeavySlotGateUnit(unittest.TestCase):
         self.assertEqual(unit["heartbeat"]["umRunState"], "queued")
         self.assertLessEqual(unit["heartbeat"]["capped"], 64)
 
+    def test_a_suite_killed_at_its_bound_names_the_last_case_it_reached(self) -> None:
+        # CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: hosted #936 run 46206763609 failed "stage-exempt cases ... exceeded its 120 s
+        # bound (ran 120 s) ... output so far:" with nothing after it, so no reader could tell which case was slow. Each sub-suite now
+        # announces every selected case on stderr (stdout stays JSON-only), and Invoke-BoundedSuite carries that stderr tail into the typed
+        # failure. RED on f0fe091a: the failure text has no SUITE-PROGRESS line. The bound here is deliberately far below the suite's run
+        # time, so the kill always lands mid-suite; the fifo's own exception message is read raw (no console error formatting).
+        script = ("try { & '" + str(FIFO_TEST).replace("'", "''") + "' -UnitOnly -QuietLeaseBoundSec 45 | Out-Null; [Console]::Out.Write('NO-THROW') }\n"
+                  "catch { [Console]::Out.Write('CAUGHT:' + $_.Exception.Message) }\n")
+        with _pwsh_script_argv(script) as argv:
+            rc, stdout, stderr = run_bounded(argv, 400, "BachelorAgentHeavySlotGateUnit.test_a_suite_killed_at_its_bound_names_the_last_case_it_reached")
+        # The bounded taskkill inherits stdout, so its "SUCCESS: The process with PID ..." lines come first; the verdict follows CAUGHT:.
+        self.assertIn("CAUGHT:", stdout, stdout[-2000:] + stderr[-2000:])
+        stdout = stdout[stdout.index("CAUGHT:"):]
+        self.assertIn("quiet-lease cases (", stdout)
+        self.assertIn("exceeded its 45 s bound", stdout)
+        self.assertRegex(stdout, r"output so far: .*SUITE-PROGRESS quiet-lease case=[a-z0-9-]+ elapsedMs=\d+")
+        self.assertNotIn("stage-exempt cases (", stdout, "the run stops at the first suite that overran")
+
+    def test_the_progress_tail_names_each_case_once_when_it_is_reached(self) -> None:
+        # adversary-f3464a28 A2: a group gate (`$qjCases | Where-Object { Test-Case $_ }`) announced every selected member of the group before
+        # the group's setup ran, so a timeout during that setup named a FUTURE case. Two members of that group, run alone: the progress lines
+        # must be exactly the setup steps, the group setup, then each case once, in the order its body runs. RED on f3464a28: each case twice.
+        quiet = FIFO_TEST.parent / "test-ultra-magnus-agent-quiet-lease.ps1"
+        script = ("try { & '" + str(quiet).replace("'", "''") + "' -Only 'notafter-queuedjob-pregate','lease-start-post-start-cleanup-throws' | Out-Null }\n"
+                  "catch { [Console]::Error.WriteLine('THREW: ' + $_.Exception.Message); exit 1 }\n"
+                  "exit 0\n")
+        proc = _run_pwsh_script(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        steps = re.findall(r"(?m)^SUITE-PROGRESS quiet-lease case=(\S+) elapsedMs=\d+\s*$", proc.stderr)
+        self.assertEqual(steps, ["suite-start", "suite-setup-done", "group-queuedjob-setup", "notafter-queuedjob-pregate",
+                                 "lease-start-post-start-cleanup-throws"], proc.stderr[-3000:])
+        # adversary-af420429 A1: a shared block (`(Test-Case 'a') -or (Test-Case 'b')`) re-announced a case that had already run and then ran
+        # a different scenario under its name, and a variant loop announced its case once per variant. Each step is now named once, by what
+        # runs: the known-limit case, then the base-neighbour scenario its shared block runs, then each variant of a variant case.
+        script = ("try { & '" + str(quiet).replace("'", "''") + "' -Only 'renew-gap-reverted-step-known-limit','renew-gap-exhausted-start-pair-stale-demotes' | Out-Null }\n"
+                  "catch { [Console]::Error.WriteLine('THREW: ' + $_.Exception.Message); exit 1 }\n"
+                  "exit 0\n")
+        proc = _run_pwsh_script(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        steps = re.findall(r"(?m)^SUITE-PROGRESS quiet-lease case=(\S+) elapsedMs=\d+\s*$", proc.stderr)
+        self.assertEqual(steps, ["suite-start", "suite-setup-done", "renew-gap-reverted-step-known-limit", "renew-gap-reverted-step-base-neighbour",
+                                 "renew-gap-exhausted-start-pair-stale-demotes-late-collect",
+                                 "renew-gap-exhausted-start-pair-stale-demotes-wall-step"], proc.stderr[-3000:])
+
+    def test_each_sub_suite_announces_its_cases_on_stderr_only(self) -> None:
+        # r3: the progress line is on stderr (the fifo parses each suite's stdout as its JSON result), written by one helper that Test-Case
+        # calls; a selection check that only gates a group or counts uses the silent Test-CaseSelected (adversary-f3464a28 A2).
+        for leaf, suite in (("test-ultra-magnus-agent-quiet-lease.ps1", "quiet-lease"), ("test-ultra-magnus-agent-stage-exempt.ps1", "stage-exempt")):
+            text = (FIFO_TEST.parent / leaf).read_text(encoding="utf-8")
+            self.assertIn('function Write-SuiteProgress([string]$Step) { [Console]::Error.WriteLine("SUITE-PROGRESS ' + suite
+                          + ' case=$Step elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }', text, leaf)
+            self.assertEqual(text.count('WriteLine("SUITE-PROGRESS '), 1, f"{leaf}: one writer, on stderr")
+            selector = text[text.index("function Test-Case([string]$Name) {"):]
+            selector = selector[:selector.index("return $selected")]
+            self.assertIn("$selected = Test-CaseSelected $Name", selector, leaf)
+            self.assertIn("if ($selected) { Write-SuiteProgress $Name }", selector, leaf)
+            self.assertNotRegex(text, r"Where-Object \{ Test-Case ", f"{leaf}: a group gate announces cases it has not reached")
+            # adversary-af420429 A1: a compound condition or a loop-body gate through the announcing Test-Case names a step twice or wrongly.
+            self.assertNotRegex(text, r"\(Test-Case [^()]*\)\s*-(?:or|and)\b|-(?:or|and)\s*\(Test-Case ", f"{leaf}: a compound gate uses Test-CaseSelected")
+            self.assertNotRegex(text, r"(?m)^[ \t]*foreach \([^\n]*\)[ \t]*\{[ \t]*\n[ \t]*if \((?:-not \()?Test-Case ",
+                                f"{leaf}: a variant loop announces each variant by name, not its case once per variant")
+        # adversary-f3464a28 A1: the original cases (the full-run-only region before the not-after cases) announce every section they run.
+        quiet = (FIFO_TEST.parent / "test-ultra-magnus-agent-quiet-lease.ps1").read_text(encoding="utf-8")
+        region = quiet[quiet.index("  if ($Only.Count -eq 0) {   # the original cases run only in a full run"):quiet.index("# ================================================================ not-after r1")]
+        headers = re.findall(r"(?m)^    # -{40,} .*\n(.*)$", region)
+        self.assertGreaterEqual(len(headers), 19)
+        for following in headers:
+            self.assertRegex(following, r"^    Write-SuiteProgress 'original-[a-z0-9-]+'$", "every original section announces itself on its first line")
+        fifo = FIFO_TEST.read_text(encoding="ascii")
+        body = fifo[fifo.index("function Invoke-BoundedSuite"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("(Get-DiagnosticTail $errR.Text)", body, "the stderr tail (where the progress lines are) feeds the failure text")
+        self.assertIn("output so far: $text", body)
+
 
 @unittest.skipUnless(os.name == "nt", "the bound is a Windows process-tree kill")
 class BoundedRunTests(unittest.TestCase):

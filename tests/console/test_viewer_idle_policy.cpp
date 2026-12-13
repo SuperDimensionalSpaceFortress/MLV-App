@@ -683,6 +683,12 @@ void setScript(std::initializer_list<viewer_idle::HistoryPoint> points)
     g_scriptCount = 0;
     for (const viewer_idle::HistoryPoint &p : points) g_script[g_scriptCount++] = p;
 }
+QPoint g_cursor(500, 500);
+bool scriptedCursor(QPoint *at)
+{
+    *at = g_cursor;
+    return true;
+}
 } // namespace
 
 // P12 (r6, key B1, the sol catalogue row at the hook): hidden, marked at (500,500); the excursion is coalesced into
@@ -692,7 +698,10 @@ void setScript(std::initializer_list<viewer_idle::HistoryPoint> points)
 TEST(ViewerIdlePolicy, RetrievalHookSeesACoalescedAwayAndBackOnlyThroughTheMarkedHistory)
 {
     viewer_idle::win_hook::HistoryReader saved = viewer_idle::win_hook::historyReader();
+    viewer_idle::win_hook::CursorReader savedCursor = viewer_idle::win_hook::cursorReader();
     viewer_idle::win_hook::historyReader() = scriptedHistory;
+    viewer_idle::win_hook::cursorReader() = scriptedCursor;
+    g_cursor = QPoint(500, 500);
     MOUSEHOOKSTRUCT back = {};
     back.pt.x = 500;
     back.pt.y = 500;
@@ -738,6 +747,7 @@ TEST(ViewerIdlePolicy, RetrievalHookSeesACoalescedAwayAndBackOnlyThroughTheMarke
     ASSERT_FALSE(viewer_idle::win_hook::historyMark().marked());
 
     viewer_idle::win_hook::historyReader() = saved;
+    viewer_idle::win_hook::cursorReader() = savedCursor;
     // The real reader runs: a point that is not in the history is -1, never a crash.
     viewer_idle::win_hook::remove();
     viewer_idle::HistoryPoint out[viewer_idle::MoveHistoryMark::kMaxPoints];
@@ -754,7 +764,10 @@ TEST(ViewerIdlePolicy, RetrievalHookSeesACoalescedAwayAndBackOnlyThroughTheMarke
 TEST(ViewerIdlePolicy, CoalescedExcursionWhileShownRestartsTheIdlePeriod)
 {
     viewer_idle::win_hook::HistoryReader saved = viewer_idle::win_hook::historyReader();
+    viewer_idle::win_hook::CursorReader savedCursor = viewer_idle::win_hook::cursorReader();
     viewer_idle::win_hook::historyReader() = scriptedHistory;
+    viewer_idle::win_hook::cursorReader() = scriptedCursor;
+    g_cursor = QPoint(500, 500);
     MOUSEHOOKSTRUCT back = {};
     back.pt.x = 500;
     back.pt.y = 500;
@@ -800,6 +813,7 @@ TEST(ViewerIdlePolicy, CoalescedExcursionWhileShownRestartsTheIdlePeriod)
         }
     }
     viewer_idle::win_hook::historyReader() = saved;
+    viewer_idle::win_hook::cursorReader() = savedCursor;
     viewer_idle::win_hook::remove();
 }
 
@@ -813,7 +827,10 @@ TEST(ViewerIdlePolicy, CoalescedExcursionWhileShownRestartsTheIdlePeriod)
 TEST(ViewerIdlePolicy, DeliveredMoveMarksAgainSoALaterCoalescedExcursionRestartsTheIdlePeriod)
 {
     viewer_idle::win_hook::HistoryReader saved = viewer_idle::win_hook::historyReader();
+    viewer_idle::win_hook::CursorReader savedCursor = viewer_idle::win_hook::cursorReader();
     viewer_idle::win_hook::historyReader() = scriptedHistory;
+    viewer_idle::win_hook::cursorReader() = scriptedCursor;
+    g_cursor = QPoint(500, 500);
     MOUSEHOOKSTRUCT away = {};
     away.pt.x = 510;
     away.pt.y = 500;
@@ -874,18 +891,13 @@ TEST(ViewerIdlePolicy, DeliveredMoveMarksAgainSoALaterCoalescedExcursionRestarts
         }
     }
     viewer_idle::win_hook::historyReader() = saved;
+    viewer_idle::win_hook::cursorReader() = savedCursor;
     viewer_idle::win_hook::remove();
 }
 
 namespace
 {
-QPoint g_cursor(500, 500);
 DWORD g_queueStatus = 0;
-bool scriptedCursor(QPoint *at)
-{
-    *at = g_cursor;
-    return true;
-}
 DWORD scriptedQueueStatus(UINT flags)
 {
     return g_queueStatus & ((DWORD(flags) << 16) | flags);

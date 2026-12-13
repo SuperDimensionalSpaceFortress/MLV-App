@@ -257,15 +257,14 @@ struct OmpThreads
     int previous;
 };
 
-/* MLVAPP_PLAYBACK_PREP_TIER1 for one scope (tier 1 is off by default after D1). */
+/* MLVAPP_PLAYBACK_PREP_TIER1 for one scope (tier 1 is ON by default as of Wave F4a). */
 struct Tier1Switch
 {
     explicit Tier1Switch(bool on)
         : had(qEnvironmentVariableIsSet(gpuPreviewProcessingTier1SwitchName())),
           previous(qgetenv(gpuPreviewProcessingTier1SwitchName()))
     {
-        if (on) qputenv(gpuPreviewProcessingTier1SwitchName(), QByteArray("1"));
-        else qunsetenv(gpuPreviewProcessingTier1SwitchName());
+        qputenv(gpuPreviewProcessingTier1SwitchName(), on ? QByteArray("1") : QByteArray("0"));
     }
     ~Tier1Switch()
     {
@@ -650,22 +649,27 @@ TEST(PlaybackPrepWorkerBuild, Tier1ByteIdentityWithTheSwitchOff)
 
 TEST(PlaybackPrepWorkerBuild, Tier1SwitchIsStrictOptIn)
 {
-    /* Only the literal "1" enables tier 1; every other value, and unset, is off. */
+    /* Wave F4a: tier 1 is ON by default (unset / empty / "1" / "true"), and
+     * explicitly disabled by "0", "off", "false", or "no" (case-insensitive, trimmed). */
     const char * name = gpuPreviewProcessingTier1SwitchName();
     const bool had = qEnvironmentVariableIsSet(name);
     const QByteArray previous = qgetenv(name);
     qunsetenv(name);
-    ASSERT_FALSE(gpuPreviewProcessingTier1Enabled());
-    const char * offValues[] = { "0", "off", "OFF", "", " ", "\t", " 1", "1 ", "1garbage", "true", "2" };
+    ASSERT_TRUE(gpuPreviewProcessingTier1Enabled());
+    const char * onValues[] = { "", " ", "\t", "1", " 1 ", "true", "on" };
+    for (const char * value : onValues)
+    {
+        qputenv(name, QByteArray(value));
+        ASSERT_TRUE(gpuPreviewProcessingTier1Enabled());
+    }
+    const char * offValues[] = { "0", " 0 ", "off", "OFF", "false", "FALSE", "no", "NO" };
     for (const char * value : offValues)
     {
         qputenv(name, QByteArray(value));
         if (gpuPreviewProcessingTier1Enabled())
-            std::fprintf(stderr, "[PREP-SWITCH] \"%s\" enabled tier 1\n", value);
+            std::fprintf(stderr, "[PREP-SWITCH] \"%s\" left tier 1 enabled\n", value);
         ASSERT_FALSE(gpuPreviewProcessingTier1Enabled());
     }
-    qputenv(name, QByteArray("1"));
-    ASSERT_TRUE(gpuPreviewProcessingTier1Enabled());
     if (had) qputenv(name, previous);
     else qunsetenv(name);
 }

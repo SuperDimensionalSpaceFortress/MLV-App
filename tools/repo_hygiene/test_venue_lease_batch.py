@@ -496,7 +496,12 @@ New-Item -ItemType Directory -Force -Path $rdir | Out-Null
 $rp = Join-Path $rdir "$id.json"; Set-Content -LiteralPath $rp -Value '{}'
 $edir = Join-Path (Join-Path (Split-Path -Parent $rroot) 'evidence') $id; New-Item -ItemType Directory -Force -Path $edir | Out-Null
 $pre = Pick $env:FAKE_LEG_PRELOADS $k '5'
-if ($pre -ne 'none') { Set-Content -LiteralPath (Join-Path $edir 'summary.json') -Value ('{"cpuQuiescence":{"timeMeanPercent":' + $pre + '}}') }
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1: FAKE_LEG_SUMMARY_FILES per call ('|'-separated paths) = a whole summary.json to publish verbatim instead (a real job's summary, e.g. a
+# PRESENTMON_UNAVAILABLE one); 'none' or absent keeps FAKE_LEG_PRELOADS
+$summaryFile = @(([string]$env:FAKE_LEG_SUMMARY_FILES) -split '\|' | Where-Object { $_ })
+$summaryFile = $(if ($summaryFile.Count -gt 0) { $summaryFile[[Math]::Min($k, $summaryFile.Count - 1)] } else { 'none' })
+if ($summaryFile -ne 'none') { [IO.File]::WriteAllBytes((Join-Path $edir 'summary.json'), [IO.File]::ReadAllBytes($summaryFile)) }
+elseif ($pre -ne 'none') { Set-Content -LiteralPath (Join-Path $edir 'summary.json') -Value ('{"cpuQuiescence":{"timeMeanPercent":' + $pre + '}}') }
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1: FAKE_LEG_HOSTLOADS per call = the smoke result.json's hostLoad: quiet (default) | cim (the 2026-11-21 a134532e shape:
 # before/after collected=false CimException, state unknown, provisional true) | missing (a result.json with no hostLoad block) | none (no result.json)
 $hlMode = Pick $env:FAKE_LEG_HOSTLOADS $k 'quiet'
@@ -586,6 +591,88 @@ def _wait_pid_gone(pid: int, timeout_s: float) -> bool:
     return not _pid_alive(pid)
 
 
+class OwnedProcess:
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2 (adversary A3 on 5feffadf): a fixture process held by HANDLE. It is opened only when its creation time equals the one the fixture
+    printed (StartTime.ToFileTimeUtc()), so neither the liveness read nor the cleanup kill can reach a later holder of its pid: a pid already reused, or a process already gone, holds
+    no handle and reads gone. The kill is TerminateProcess on that handle, never `taskkill /PID`."""
+
+    def __init__(self, pid: int, creation_filetime: int) -> None:
+        from ctypes import wintypes
+        self.pid, self.handle = pid, None
+        k = self._k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype, k.OpenProcess.argtypes = wintypes.HANDLE, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+        k.WaitForSingleObject.restype, k.WaitForSingleObject.argtypes = wintypes.DWORD, [wintypes.HANDLE, wintypes.DWORD]
+        k.TerminateProcess.argtypes, k.CloseHandle.argtypes = [wintypes.HANDLE, wintypes.UINT], [wintypes.HANDLE]
+        # r2 fix 2 (adversary A2 on ca536acd): only PROOF of absence reads gone -- no process holds the pid (ERROR_INVALID_PARAMETER) or the one holding it was created at
+        # another time (the pid was reused). An open or a read that fails for any other reason (access denied) is UNKNOWN, and every read of an unknown process fails the test.
+        self.unknown = None
+        h = k.OpenProcess(0x00100000 | 0x0001 | 0x1000, False, pid)   # SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            err = ctypes.get_last_error()
+            if err != 87:
+                self.unknown = f"OpenProcess({pid}) failed with error {err}"
+            return
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        if not k.GetProcessTimes(h, *[ctypes.byref(t) for t in times]):
+            self.unknown = f"GetProcessTimes({pid}) failed with error {ctypes.get_last_error()}"
+            k.CloseHandle(h)
+        elif times[0].value == int(creation_filetime):
+            self.handle = h
+        else:
+            k.CloseHandle(h)
+
+    def _known(self) -> None:
+        if self.unknown is not None:
+            raise AssertionError(f"fixture process {self.pid}: its identity could not be read, so whether it is gone is UNKNOWN: {self.unknown}")
+
+    def alive(self) -> bool:
+        self._known()
+        return self.handle is not None and self._k.WaitForSingleObject(self.handle, 0) == 0x102   # WAIT_TIMEOUT: still running
+
+    def wait_gone(self, timeout_s: float) -> bool:
+        self._known()
+        return self.handle is None or self._k.WaitForSingleObject(self.handle, int(timeout_s * 1000)) == 0   # WAIT_OBJECT_0: exited
+
+    def close(self) -> None:
+        if self.handle is not None:
+            if self.alive():
+                self._k.TerminateProcess(self.handle, 1)
+            self._k.CloseHandle(self.handle)
+            self.handle = None
+
+
+class HostProcessChurn:
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: a busy host at test scale. Every `period_s` this (long-lived) test process starts `cmd /c ping` (a child that lives
+    `life_s` and itself starts ping.exe), so for as long as the context is open there are UNRELATED processes started after any listing a bounded call takes, each the grandchild
+    of a process that is not in that listing. The listing proof (Wait-AttrCudaProcessTreeGone) cannot prove such a grandchild an outsider, so on fork/master every healthy kill
+    read killConfirmed=False under it (measured on the dev host, where other lanes' cmd->pwsh->pwsh chains did the same); the job proof is not moved by it."""
+
+    def __init__(self, period_s: float = 1.5, life_s: int = 10) -> None:
+        self.period_s, self.life_s = period_s, life_s
+        self._stop = threading.Event()
+        self._procs: list[subprocess.Popen] = []
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._procs.append(subprocess.Popen(["cmd.exe", "/d", "/c", f"ping -n {self.life_s + 1} 127.0.0.1 >nul"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+            self._stop.wait(self.period_s)
+
+    def __enter__(self) -> "HostProcessChurn":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join(10)
+        for p in self._procs:
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+            p.wait(10)
+
+
 LEASE_END_LEG_SLACK_SEC = 5 # what legSec may read past the leg's bound plus its cleanup budget; see lease_end_leg_sec_ceiling
 
 
@@ -594,8 +681,9 @@ def lease_end_leg_sec_ceiling(bound_sec: int, cleanup_sec: int) -> int:
 
     sol r1 B-03 (5715604a): this is a ceiling on wall time, NOT a refusal of every over-budget kill. A kill that runs `slack` seconds past its cleanup budget (legSec 79 for a
     62 s bound and a 15 s budget, Kill($true) taking 17 s, both processes gone) reads inside the ceiling and passes. It cannot be refused from legSec alone: the module's
-    killConfirmed is the signal that would, but on the real hang fixture it reads False even on a run that is not over budget (legSec 75, the cleanup budget fully spent, measured
-    on this head), so asserting it would turn a healthy run red; and the runner does not read it when it types LEASE_EXPIRED (Invoke-VenueLeaseBatch.ps1, the timedOut branch). The
+    killConfirmed is the signal that does. VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: it used to read False on a healthy run (the listing proof could not tell an unrelated host
+    process from an orphan), and the runner ignored it; the root is now in a job object (killConfirmed True on a healthy kill, asserted by the hang-fixture case), and the timedOut
+    branch types an unconfirmed kill LEASE_EXPIRED_KILL_UNCONFIRMED (a kill past its budget confirms nothing, so it lands there). The
     slack is the headroom the module's own comments name (each CIM scan has a 1 s floor; the tree wait's clock starts after its -WaitMs was read) plus legSec's int truncation."""
     return int(bound_sec) + int(cleanup_sec) + LEASE_END_LEG_SLACK_SEC
 
@@ -1007,6 +1095,398 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         [l] = b["legs"]
         self.assertEqual((l["class"], l["counted"], l["hostLoadState"], l["hostLoadProvisional"]), ("QUIET_PRELOAD_OK", True, "quiet", False), l)
         self.assertNotIn("another-receipt", str(l["receipt"]))
+
+    # ---------------------------------------------------------------- BACHELOR-QUIET-PRELOAD-UNKNOWN-1
+    def _r1_spawn_failure_summary(self) -> dict:
+        """The summary.json the job's REAL spawn-failure terminal writes (test_playback_attr_3_cuda_behaviour R1's probe: a quiet pre-load sample, then PresentMon rc=6)."""
+        from tools.repo_hygiene.test_playback_attr_3_cuda_behaviour import PresentMonSpawnFailureTests
+        probe = PresentMonSpawnFailureTests("test_r1_a_spawn_failure_summary_never_carries_a_preload_record")
+        probe.tmp = Path(tempfile.mkdtemp(prefix="r1-probe-", dir=self.tmp))
+        proc, summary = probe.run_r1_spawn_failure()
+        self.assertEqual(proc.returncode, 23, proc.stdout + proc.stderr)
+        self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
+        return summary
+
+    def _wait_failure_summary(self, counters: bool) -> dict:
+        """The summary.json the job's REAL wait-failure terminal writes after a quiet pre-load sample (test_dve_leg_terminals R2's probe): with the measured session's
+        gpu_summary counters (the runner's advisory FAIL receipt), or without them (A1's shape: a typed INVALID)."""
+        from tools.repo_hygiene.test_dve_leg_terminals import PresentMonWaitFailureCarriesThePreloadSampleTests, preload_prelude, um_run_log
+        probe = PresentMonWaitFailureCarriesThePreloadSampleTests("test_r2_the_wait_failure_summary_carries_the_measured_preload_sample")
+        probe.stmp = Path(tempfile.mkdtemp(prefix="r2-probe-", dir=self.tmp))
+        code, summary, _pub, out = probe.run_wait_failure("probe", um_run_log() if counters else um_run_log(None), prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertEqual(summary["result"], "PRESENTMON_UNAVAILABLE")
+        return summary
+
+    def _write_summary(self, name: str, summary: dict) -> Path:
+        p = self.case / f"{name}.summary.json"
+        p.write_text(json.dumps(summary), encoding="utf-8")
+        return p
+
+    def _read_preload_mean(self, summary_path: Path) -> str:
+        """The real Get-VenueLegPreLoadMean over a receipt laid out as Invoke-VenueLeg writes it (<root>\\<card>\\<leg>\\<venue>\\<id>.json, evidence beside the root)."""
+        rid = uuid.uuid4().hex
+        receipt = self.case / "rd" / "receipts" / "CARD-1" / "leg" / "bachelor" / f"{rid}.json"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text("{}", encoding="utf-8")
+        ev = self.case / "rd" / "evidence" / rid
+        ev.mkdir(parents=True)
+        shutil.copyfile(summary_path, ev / "summary.json")
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                               f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking; $m = Get-VenueLegPreLoadMean -ReceiptPath '{psq(receipt)}'; "
+                               "Write-Output ('PRELOAD=' + $(if ($null -eq $m) { '<null>' } else { $m.ToString([Globalization.CultureInfo]::InvariantCulture) }))"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return next(l for l in proc.stdout.splitlines() if l.startswith("PRELOAD="))[len("PRELOAD="):]
+
+    def test_r6_a_presentmon_unavailable_leg_with_a_quiet_sample_is_classed_by_it_and_counted_as_a_fail(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R6: the summary the job's real wait-failure terminal wrote (counters present: the runner's advisory FAIL receipt), end to end.
+        # RED at the base: the summary had no cpuQuiescence, the reader returned $null, and the leg was QUIET_PRELOAD_UNKNOWN (uncounted) although its pre-load sample
+        # was quiet (12.5 %).
+        summary = self._wait_failure_summary(counters=True)
+        path = self._write_summary("r2", summary)
+        self.assertEqual(self._read_preload_mean(path), "12.5")
+        r = self.run_batch(self.specs[:1], FAKE_LEG_SUMMARY_FILES=str(path), FAKE_LEG_OUTCOMES="FAIL")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        [l] = b["legs"]
+        self.assertEqual((l["status"], l["class"], l["counted"], l["outcome"], l["preLoadMean"]), ("RAN", "QUIET_PRELOAD_OK", True, "FAIL", 12.5), l)
+
+    def test_r6_a1_a2_a_terminal_that_cannot_be_a_product_receipt_is_never_counted(self) -> None:
+        # adversary A1 on c42da8ac, its input: the wait failure with no gpu_summary line (null counters: the receipt is a typed INVALID) under a quiet bound host load.
+        # A2, its input: the real spawn failure (no counters, no smoke run) with no smoke result.json at all (FAKE_LEG_HOSTLOADS=none). On c42da8ac the first read
+        # QUIET_PRELOAD_OK and was COUNTED. Neither summary carries the record, so both keep today's QUIET_PRELOAD_UNKNOWN, uncounted.
+        nocounters, spawn = self._wait_failure_summary(counters=False), self._r1_spawn_failure_summary()
+        self.assertNotIn("cpuQuiescence", nocounters)
+        self.assertNotIn("cpuQuiescence", spawn)
+        p1, p2 = self._write_summary("a1", nocounters), self._write_summary("a2", spawn)
+        r = self.run_batch(self.specs[:2], FAKE_LEG_SUMMARY_FILES=f"{p1}|{p2}", FAKE_LEG_OUTCOMES="INVALID", FAKE_LEG_HOSTLOADS="quiet,none")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["status"], l["class"], l["counted"], l["outcome"]) for l in b["legs"]]
+        self.assertEqual(got, [("RAN", "QUIET_PRELOAD_UNKNOWN", False, "INVALID"), ("RAN", "QUIET_PRELOAD_UNKNOWN", False, "INVALID")], b["legs"])
+        self.assertEqual(b["legsCounted"], 0)
+
+    def test_r6_pass2_a1_a_sample_carrying_terminal_whose_receipt_is_no_verdict_is_never_counted(self) -> None:
+        # adversary A1 on 047211cd, its input: the real wait-failure summary WITH counters (it carries the quiet sample), but the receipt is downgraded after the job
+        # (INVALID: a mid-play toggle spec whose exit-23 summary has no toggle metrics; VENUE_UNHEALTHY stands in for any other non-verdict). On 047211cd both read
+        # QUIET_PRELOAD_OK and were COUNTED. A MEASUREMENT_CAPTURED summary with the same INVALID outcome is the control: its counting is unchanged.
+        summary = self._wait_failure_summary(counters=True)
+        self.assertIn("cpuQuiescence", summary)
+        captured = {"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": summary["cpuQuiescence"]}
+        p1, p2, p3 = self._write_summary("pmu-a", summary), self._write_summary("pmu-b", summary), self._write_summary("captured", captured)
+        r = self.run_batch(self.specs[:3], FAKE_LEG_SUMMARY_FILES=f"{p1}|{p2}|{p3}", FAKE_LEG_OUTCOMES="INVALID,VENUE_UNHEALTHY,INVALID")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["status"], l["class"], l["counted"], l["outcome"], l["preLoadMean"]) for l in b["legs"]]
+        self.assertEqual(got, [("RAN", "QUIET_PRELOAD_NO_VERDICT", False, "INVALID", 12.5), ("RAN", "QUIET_PRELOAD_NO_VERDICT", False, "VENUE_UNHEALTHY", 12.5),
+                               ("RAN", "QUIET_PRELOAD_OK", True, "INVALID", 12.5)], b["legs"])
+        self.assertEqual(b["legsCounted"], 1)
+
+    def _sample_receipt(self, rid: str, body: str | bytes | None) -> Path:
+        """A receipt laid out as Invoke-VenueLeg writes it, with its evidence summary.json holding body (None: no summary at all)."""
+        receipt = self.case / "hd" / "receipts" / "CARD-1" / "leg" / "bachelor" / f"{rid}.json"
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text("{}", encoding="utf-8")
+        if body is not None:
+            ev = self.case / "hd" / "evidence" / rid
+            ev.mkdir(parents=True, exist_ok=True)
+            (ev / "summary.json").write_bytes(body.encode("utf-8") if isinstance(body, str) else body)
+        return receipt
+
+    def _run_module(self, lines: list[str]) -> dict[str, str]:
+        # (a script file, not -Command: the sweep's 126 lines are past the Windows command-line limit)
+        script = self.case / f"module-{uuid.uuid4().hex}.ps1"
+        script.write_text("\n".join([f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking"] + lines) + "\n", encoding="utf-8-sig")
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return dict(l.split("=", 1) for l in proc.stdout.splitlines() if "=" in l)
+
+    # one sample, one read: the mean and whether a non-verdict outcome may count both come from it (r2, adversary A1/A2/A4 on 682bf7e7)
+    SAMPLE_OUT = ("Write-Output ('{name}=' + $(if ($null -eq $s.mean) {{ '<null>' }} else {{ ([double]$s.mean).ToString([Globalization.CultureInfo]::InvariantCulture) }}) + '|' + "
+                  "(Test-VenueLegTerminalSampleCountable -Sample $s -Outcome '{outcome}'))")
+
+    def test_r6_the_countable_gate_judges_the_one_sample_the_preload_came_from(self) -> None:
+        # Get-VenueLegPreLoadSample + Test-VenueLegTerminalSampleCountable: PASS/FAIL always count; a PRESENTMON_UNAVAILABLE summary (plain, a root array, a wrapped
+        # result at any depth) with any other outcome does not; another or no result counts as before; a summary that is gone, empty or unreadable fails closed.
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        cases = {"pass": (pmu, "PASS", "12.5|True"), "fail": (pmu, "FAIL", "12.5|True"), "invalid": (pmu, "INVALID", "12.5|False"),
+                 "unresolved": (pmu, "UNRESOLVED", "12.5|False"), "lowercase-pass": (pmu, "pass", "12.5|False"),
+                 # adversary A8 on 682bf7e7: a soft hyphen inside PASS is no PASS (the comparison is ordinal, never culture-aware)
+                 "soft-hyphen-pass": (pmu, "P­ASS", "12.5|False"),
+                 "array-root": ("[" + pmu + "]", "INVALID", "12.5|False"),
+                 # adversary A2 on 682bf7e7, its inputs: a doubly wrapped root and a doubly wrapped result (the reader still reads 12.5 from both)
+                 "double-array-root": ("[[" + pmu + "]]", "INVALID", "12.5|False"),
+                 "double-wrapped-result": (json.dumps({"result": [["PRESENTMON_UNAVAILABLE"]], "cpuQuiescence": {"timeMeanPercent": 12.5}}), "INVALID", "12.5|False"),
+                 "wrapped-result": (json.dumps({"result": ["PRESENTMON_UNAVAILABLE"], "cpuQuiescence": {"timeMeanPercent": 12.5}}), "INVALID", "12.5|False"),
+                 "object-result": (json.dumps({"result": {"x": "PRESENTMON_UNAVAILABLE"}, "cpuQuiescence": {"timeMeanPercent": 12.5}}), "INVALID", "12.5|False"),
+                 "captured": (json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}}), "INVALID", "12.5|True"),
+                 "no-result": ('{"cpuQuiescence":{"timeMeanPercent":5}}', "INVALID", "5|True"),
+                 "empty": ("", "INVALID", "<null>|False"), "unparsable": ("{not json", "INVALID", "<null>|False"), "missing": (None, "INVALID", "<null>|False")}
+        lines = []
+        for name, (body, outcome, _want) in cases.items():
+            receipt = self._sample_receipt(f"helper-{name}", body)
+            lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}'", self.SAMPLE_OUT.format(name=name, outcome=psq(outcome))]
+        got = self._run_module(lines)
+        self.assertEqual(got, {name: want for name, (_b, _o, want) in cases.items()})
+
+    def test_r6_pass3_a1_a2_a4_the_gate_never_reads_the_summary_again(self) -> None:
+        # adversary A1 on 682bf7e7, its input: a genuine PRESENTMON_UNAVAILABLE summary (12.5) whose receipt is INVALID, replaced AFTER the pre-load read by
+        # {"result":"MEASUREMENT_CAPTURED"} (and the variant with the root summary gone and the replacement at export\summary.json). A2: truncated to zero bytes after
+        # the read. A4: the evidence gone altogether (a stalled read stands in as a read that never happens). On 682bf7e7 the gate re-read the file, so A1/A2 counted
+        # the INVALID leg and A4's read ran past the caller's deadline check. The gate now answers from the sample alone: no file is touched after the one read.
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        lines = []
+        for name in ("replaced", "moved-to-export", "truncated", "gone"):
+            receipt = self._sample_receipt(f"reread-{name}", pmu)
+            ev = self.case / "hd" / "evidence" / f"reread-{name}"
+            lines.append(f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}'")
+            if name == "replaced":
+                lines.append(f"[IO.File]::WriteAllText('{psq(ev / 'summary.json')}', '{{\"result\":\"MEASUREMENT_CAPTURED\"}}')")
+            elif name == "moved-to-export":
+                lines += [f"Remove-Item -LiteralPath '{psq(ev / 'summary.json')}'", f"[void](New-Item -ItemType Directory -Path '{psq(ev / 'export')}')",
+                          f"[IO.File]::WriteAllText('{psq(ev / 'export' / 'summary.json')}', '{{\"result\":\"MEASUREMENT_CAPTURED\"}}')"]
+            elif name == "truncated":
+                lines.append(f"[IO.File]::WriteAllText('{psq(ev / 'summary.json')}', '')")
+            else:
+                lines.append(f"Remove-Item -LiteralPath '{psq(ev)}' -Recurse -Force")
+            lines.append(self.SAMPLE_OUT.format(name=name, outcome="INVALID"))
+        got = self._run_module(lines)
+        self.assertEqual(got, {"replaced": "12.5|False", "moved-to-export": "12.5|False", "truncated": "12.5|False", "gone": "12.5|False"})
+        # the gate takes no path at all, so it has nothing to read (and so nothing to read late)
+        module = MODULE.read_text(encoding="utf-8")
+        start = module.index("function Test-VenueLegTerminalSampleCountable")
+        body = module[start:module.index("\nfunction ", start + 10)]
+        self.assertNotIn("ReceiptPath", body)
+        for io in ("ReadAllText", "Test-Path", "Get-Content", "Join-Path", "[IO.File]"):
+            self.assertNotIn(io, body, f"the gate must do no I/O ({io})")
+
+    def test_r6_r2_pass1_a1_a2_the_sample_is_bound_to_the_receipt_and_refuses_duplicates(self) -> None:
+        # adversary A1 on 0e2657ae, its input: a genuine PRESENTMON_UNAVAILABLE summary (12.5) whose INVALID receipt binds it (evidence.summaryJsonSha256), with
+        # ONLY its result changed to MEASUREMENT_CAPTURED after the receipt was published and BEFORE the one read. A2: the same leg with the root members
+        # "result":"PRESENTMON_UNAVAILABLE","result":"MEASUREMENT_CAPTURED" (ConvertFrom-Json keeps the last). On 0e2657ae both read countable and the INVALID leg
+        # was counted. A real receipt always carries evidence.summaryJsonSha256 (DualVenueRunner.psm1 builds it, Invoke-VenueLeg.ps1 fills it), so a summary
+        # that is not those bytes, a receipt that binds null or no hex, a receipt that is not the bytes the child published, and any repeated member fail closed.
+        import hashlib
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        swapped = pmu.replace("PRESENTMON_UNAVAILABLE", "MEASUREMENT_CAPTURED")
+        captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        dup = '{"result":"PRESENTMON_UNAVAILABLE","result":"MEASUREMENT_CAPTURED","cpuQuiescence":{"timeMeanPercent":12.5}}'
+        dup_nested = '{"result":"MEASUREMENT_CAPTURED","cpuQuiescence":{"timeMeanPercent":12.5,"timeMeanPercent":12.5}}'
+        sha = lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest()
+        bind = lambda h: json.dumps({"evidence": {"summaryJsonSha256": h, "resultJsonSha256": "0" * 64}})
+        # name: (summary bytes, receipt body, expect-receipt-sha mode, want). r2 fix 2 (adversary A3 on 5bd81413): a summary provably not the bytes its receipt
+        # bound (another hash, a null or non-hex binding, a receipt that is not the published bytes) also has no mean.
+        cases = {"bound-captured": (captured, bind(sha(captured)), "true", "12.5|True"),
+                 "a1-swapped-before-read": (swapped, bind(sha(pmu)), "true", "<null>|False"),
+                 "a2-duplicate-result": (dup, bind(sha(dup)), "true", "12.5|False"),
+                 "a2-duplicate-nested": (dup_nested, bind(sha(dup_nested)), "true", "12.5|False"),
+                 "binds-null": (captured, bind(None), "true", "<null>|False"),
+                 "binds-no-hex": (captured, bind("not-a-sha"), "true", "<null>|False"),
+                 "binds-upper-hex": (captured, bind(sha(captured).upper()), "true", "12.5|True"),
+                 "receipt-not-published-bytes": (captured, bind(sha(captured)), "wrong", "<null>|False"),
+                 "receipt-sha-empty": (captured, bind(sha(captured)), "empty", "12.5|False"),
+                 # (pass 3 A1 on 8c2d9440: a receipt that cannot be verified, even one whose bytes are the published ones, leaves no mean)
+                 "receipt-duplicate-member": (captured, '{"evidence":{"summaryJsonSha256":"' + sha(captured) + '","summaryJsonSha256":"' + sha(captured) + '"}}', "true", "<null>|False"),
+                 "receipt-not-object": (captured, "[" + bind(sha(captured)) + "]", "true", "<null>|False")}
+        lines = []
+        for name, (body, receipt_body, mode, _want) in cases.items():
+            receipt = self._sample_receipt(f"bind-{name}", body)
+            receipt.write_bytes(receipt_body.encode("utf-8"))
+            expect = {"true": hashlib.sha256(receipt_body.encode("utf-8")).hexdigest().upper(), "wrong": "0" * 64, "empty": ""}[mode]
+            lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{expect}'", self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
+        got = self._run_module(lines)
+        self.assertEqual(got, {name: want for name, (_b, _r, _m, want) in cases.items()})
+
+    def _bound_leg(self, rid: str, summary: str, token: str | None, bind_summary: str | None = None, um_run_override: str | None = None) -> tuple[Path, str]:
+        """A leg whose receipt binds its summary (evidence.summaryJsonSha256) and, unless token is None, its um-run.json (evidence.umRunJsonSha256: the job's own
+        exit code and RESULT token, as Invoke-VenueLeg.ps1 writes them). Returns the receipt and the sha256 the child would publish for it."""
+        import hashlib
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+        receipt = self._sample_receipt(rid, summary)
+        ev = self.case / "hd" / "evidence" / rid
+        evidence = {"summaryJsonSha256": sha((bind_summary if bind_summary is not None else summary).encode("utf-8")), "resultJsonSha256": "0" * 64}
+        if token is not None:
+            um = json.dumps({"schema": "mlv-app/dual-venue-um-run/v1", "exitCode": 23 if token == "PRESENTMON_UNAVAILABLE" else 0, "resultToken": token}, separators=(",", ":")) + "\n"
+            (ev / "um-run.json").write_bytes((um_run_override if um_run_override is not None else um).encode("utf-8"))
+            evidence["umRunJsonSha256"] = sha(um.encode("utf-8"))
+        body = json.dumps({"evidence": evidence}).encode("utf-8")
+        receipt.write_bytes(body)
+        return receipt, sha(body)
+
+    def test_r6_r2_pass2_a1_a3_the_jobs_own_token_and_the_bound_mean_decide(self) -> None:
+        # adversary A1 on 5bd81413, its input: a genuine CUDA wait failure (job token PRESENTMON_UNAVAILABLE, exit 23, mean 12.5) whose summary.result was changed
+        # to MEASUREMENT_CAPTURED BEFORE the child collected it, so the receipt binds the changed bytes and the child writes INVALID. On 5bd81413 the gate took the
+        # exemption from summary.result alone and the INVALID leg was counted. The job's own RESULT token (um-run.json, bound by evidence.umRunJsonSha256) now
+        # decides too: a PRESENTMON_UNAVAILABLE token, a token that is not a string, an um-run.json that is not the bound bytes or repeats a member fail closed.
+        # A3 on 5bd81413, its input: a genuine FAIL leg (mean 42.0) whose local summary's timeMeanPercent was changed to 5.0 after publication. FAIL bypassed the
+        # hash check, so the leg read QUIET_PRELOAD_OK. A summary that is not the bytes its receipt binds now has NO mean (UNKNOWN), whatever the outcome.
+        pmu = json.dumps({"result": "PRESENTMON_UNAVAILABLE", "presentMonStatus": "unavailable", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        swapped = pmu.replace('"result": "PRESENTMON_UNAVAILABLE"', '"result": "MEASUREMENT_CAPTURED"')
+        captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        high = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 42.0}})
+        lowered = high.replace("42.0", "5.0")
+        # name: (summary, token, outcome, bind_summary, um_run_override, want)
+        cases = {"captured-token-captured": (captured, "MEASUREMENT_CAPTURED", "INVALID", None, None, "12.5|True"),
+                 "a1-summary-swapped-token-pmu": (swapped, "PRESENTMON_UNAVAILABLE", "INVALID", None, None, "12.5|False"),
+                 "a1-token-pmu-lowercase": (swapped, "presentmon_unavailable", "INVALID", None, None, "12.5|False"),
+                 "a1-token-pmu-fail-counts": (swapped, "PRESENTMON_UNAVAILABLE", "FAIL", None, None, "12.5|True"),
+                 "um-run-not-bound-bytes": (captured, "MEASUREMENT_CAPTURED", "INVALID", None, '{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"OTHER"}\n', "12.5|False"),
+                 "um-run-token-not-string": (captured, "MEASUREMENT_CAPTURED", "INVALID", None, None, "12.5|False"),
+                 "a3-mean-lowered-after-publication": (lowered, "MEASUREMENT_CAPTURED", "FAIL", high, None, "<null>|True"),
+                 "a3-mean-lowered-invalid": (lowered, "MEASUREMENT_CAPTURED", "INVALID", high, None, "<null>|False"),
+                 "bound-high": (high, "MEASUREMENT_CAPTURED", "FAIL", None, None, "42|True")}
+        lines = []
+        for name, (summary, token, outcome, bind_summary, override, _want) in cases.items():
+            receipt, rsha = self._bound_leg(f"tok-{name}", summary, token, bind_summary, override)
+            if name == "um-run-token-not-string":
+                # rewrite the bound um-run.json with a non-string token and re-bind it (the bytes match; the shape does not)
+                import hashlib
+                ev = self.case / "hd" / "evidence" / f"tok-{name}"
+                um = b'{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":["MEASUREMENT_CAPTURED"]}\n'
+                (ev / "um-run.json").write_bytes(um)
+                rc = json.loads(receipt.read_text(encoding="utf-8"))
+                rc["evidence"]["umRunJsonSha256"] = hashlib.sha256(um).hexdigest()
+                body = json.dumps(rc).encode("utf-8")
+                receipt.write_bytes(body)
+                rsha = hashlib.sha256(body).hexdigest()
+            lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                      self.SAMPLE_OUT.format(name=name, outcome=outcome)]
+        got = self._run_module(lines)
+        self.assertEqual(got, {name: c[5] for name, c in cases.items()})
+
+    def test_r6_r2_pass2_a2_the_bound_reads_sweep_the_read_budget_and_the_deadline(self) -> None:
+        # adversary A2 on 5bd81413: the receipt (and now um-run.json) reads must fit the caller's deadline, like Get-VenueLegHostLoad's (one budget: min(-ReadTimeoutSec,
+        # seconds to -CallDeadlineUtc); under 1 s nothing is read and the sample may not count without a verdict). A sweep over BOTH timing inputs, on both sides of the
+        # 1 s bound (kept 0.5 s clear of it so wall-clock jitter cannot flip a point): every point under the bound fails closed, every point over it is the bound answer.
+        # On 5bd81413 there was no budget (the parameters did not exist), so every point read and none was refused.
+        captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        receipt, rsha = self._bound_leg("sweep", captured, "MEASUREMENT_CAPTURED")
+        timeouts = [0.0, 0.25, 0.5, 1.5, 2.0, 5.0, 20.0]
+        deadlines = [-60.0, -1.0, 0.0, 0.25, 0.5, 2.0, 5.0, 30.0, 300.0]
+        lines, want = [], {}
+        for i, t in enumerate(timeouts):
+            for j, d in enumerate(deadlines):
+                name = f"t{i}d{j}"
+                lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {t} -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
+                          self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
+                # (pass 3 A1 on 8c2d9440: with a published sha to verify against, no read time means no verified receipt, so no mean either)
+                want[name] = "12.5|True" if min(t, d) >= 1.0 else "<null>|False"
+        got = self._run_module(lines)
+        self.assertEqual(got, want)
+        self.assertEqual(len(want), 63)
+
+    def test_r6_r2_pass3_a1_a2_an_unverifiable_receipt_leaves_no_mean(self) -> None:
+        # adversary A1 on 8c2d9440, its input: a FAIL leg (genuine receipt, published sha correct) whose summary timeMeanPercent was lowered 42.0 -> 5.0 after
+        # publication, with the receipt held open FileShare.None during the bounded read. The read failed, the helper said "not countable, not tampered", and the
+        # unbound 5.0 was kept: FAIL bypassed the count gate and the leg read QUIET_PRELOAD_OK. With a published receipt sha to check against, a mean is now kept
+        # ONLY when the receipt was read and verified (its bytes are the published ones and it binds these summary bytes, or binds no summary at all).
+        # A2 on 8c2d9440: the 1 s floor is applied before EACH read, not only on entry; a budget that leaves no read time keeps no mean either.
+        high = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 42.0}})
+        lowered = high.replace("42.0", "5.0")
+        locked, lrsha = self._bound_leg("lock-lowered", lowered, "MEASUREMENT_CAPTURED", bind_summary=high)
+        locked_ok, lorsha = self._bound_leg("lock-genuine", high, "MEASUREMENT_CAPTURED")
+        free, frsha = self._bound_leg("free-genuine", high, "MEASUREMENT_CAPTURED")
+        lines = []
+        for name, receipt, rsha in (("a1-locked-lowered", locked, lrsha), ("a1-locked-genuine", locked_ok, lorsha)):
+            lines += [f"$h = [IO.File]::Open('{psq(receipt)}', 'Open', 'Read', 'None')",
+                      f"try {{ $s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 2.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5)) }} finally {{ $h.Dispose() }}",
+                      self.SAMPLE_OUT.format(name=name, outcome="FAIL")]
+        lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(free)}' -ExpectReceiptSha256 '{frsha}' -ReadTimeoutSec 0.5 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                  self.SAMPLE_OUT.format(name="a2-no-read-time", outcome="FAIL"),
+                  f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(free)}' -ExpectReceiptSha256 '' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                  self.SAMPLE_OUT.format(name="no-published-sha", outcome="INVALID"),
+                  f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(free)}' -ExpectReceiptSha256 '{frsha}' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                  self.SAMPLE_OUT.format(name="verified", outcome="INVALID")]
+        got = self._run_module(lines)
+        # (no published sha: nothing to verify against, the mean stays as it always was, and the host-load read refuses such a leg anyway)
+        self.assertEqual(got, {"a1-locked-lowered": "<null>|True", "a1-locked-genuine": "<null>|True", "a2-no-read-time": "<null>|True",
+                               "no-published-sha": "42|False", "verified": "42|True"})
+        # A2: every bounded read in the binding helper is preceded by the per-read floor
+        module = MODULE.read_text(encoding="utf-8")
+        start = module.index("function Test-VenueLegSummaryBoundByReceipt")
+        body = module[start:module.index("\nfunction ", start + 10)]
+        reads = [m.start() for m in re.finditer(r"Read-VenueFileBytesBounded", body)]
+        self.assertEqual(len(reads), 2)
+        for pos in reads:
+            self.assertIn("& $readFloor", body[max(0, pos - 400):pos], "the 1 s floor is checked right before each read")
+
+    def test_r6_r3_per_read_floor_seam_sweep_covers_both_reads_across_the_bound(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r3 (r2 summary.md TIMING_SWEEP gap for pass 3 A2): sweep the simulated duration BEFORE read 1 and BETWEEN read 1 and
+        # read 2 across the 1 s floor ($readFloor) against ReadTimeoutSec and CallDeadlineUtc, plus a real-worker VenueTestFileReadDelayMs check.
+        captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
+        receipt, rsha = self._bound_leg("floor-sweep", captured, "MEASUREMENT_CAPTURED")
+        lines, want = [], {}
+        # 1) After-read-1 sweep: effective budget is min(timeout, deadline); read 2 starts iff (budget - after1) >= 1.0 (kept >= 0.15 s clear of the bound)
+        for ti, t in enumerate((1.5, 2.0, 5.0)):
+            for di, d in enumerate((1.5, 2.0, 60.0)):
+                eff = min(t, d)
+                for ai, a in enumerate((0.0, 0.2, 0.35, 0.65, 0.85, 1.15, 3.85, 4.15)):
+                    name = f"a{ti}_{di}_{ai}"
+                    lines += [f"& (Get-Module VenueChain) {{ $script:VenueTestBindPreRead1ElapsedSec = 0.0; $script:VenueTestBindAfterRead1ElapsedSec = {a} }}",
+                              f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {t} -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
+                              self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
+                    want[name] = "12.5|True" if (eff - a) >= 1.0 else "12.5|False"
+        # 2) Pre-read-1 sweep (pass 3 A2 first-read variant): read 1 starts iff (min(timeout, deadline) - pre1) >= 1.0
+        for di, d in enumerate((1.05, 1.5, 2.0)):
+            for pi, p in enumerate((0.0, 0.15, 0.35, 0.65, 1.15)):
+                name = f"p{di}_{pi}"
+                lines += [f"& (Get-Module VenueChain) {{ $script:VenueTestBindPreRead1ElapsedSec = {p}; $script:VenueTestBindAfterRead1ElapsedSec = 0.0 }}",
+                          f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
+                          self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
+                want[name] = "12.5|True" if (d - p) >= 1.0 else "<null>|False"
+        # 3) Real-worker read delay across the 1 s floor (2.0 s budget, 1100 ms worker delay on read 1 -> read 2 sees < 1 s left and does not start)
+        lines += ["& (Get-Module VenueChain) { $script:VenueTestBindPreRead1ElapsedSec = 0.0; $script:VenueTestBindAfterRead1ElapsedSec = 0.0; $script:VenueTestFileReadDelayMs = 1100 }",
+                  f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 2.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
+                  self.SAMPLE_OUT.format(name="real-delay-1100", outcome="INVALID"),
+                  "& (Get-Module VenueChain) { $script:VenueTestFileReadDelayMs = 0 }"]
+        want["real-delay-1100"] = "12.5|False"
+        got = self._run_module(lines)
+        self.assertEqual(got, want)
+        self.assertEqual(len(want), 88)
+
+    def test_r6_r3_swapped_receipt_provisional_leg_keeps_null_preload_mean(self) -> None:
+        # When hostLoad is refused on a <= 30% summary whose receipt verification also failed (e.g. swapped receipt), preLoadMean stays null while class stays HOSTLOAD_PROVISIONAL.
+        r = self.run_batch(self.specs[:1], FAKE_LEG_HOSTLOADS="cim", FAKE_LEG_SWAP_RECEIPT="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        [l] = b["legs"]
+        self.assertEqual((l["class"], l["counted"], l["preLoadMean"], l["hostLoadState"], l["hostLoadProvisional"]),
+                         ("HOSTLOAD_PROVISIONAL", False, None, "unknown", True), l)
+
+    def test_r6_the_mean_reader_is_the_sample_readers_mean(self) -> None:
+        # Get-VenueLegPreLoadMean keeps its contract for every other caller: it is the one sample read's mean, never a second reader that can drift from it
+        module = MODULE.read_text(encoding="utf-8")
+        start = module.index("function Get-VenueLegPreLoadMean")
+        body = module[start:module.index("\nfunction ", start + 10)]
+        self.assertIn("(Get-VenueLegPreLoadSample -ReceiptPath $ReceiptPath).mean", body)
+        self.assertNotIn("ReadAllText", body)
+
+    def test_r6_both_counting_runners_apply_the_one_helper_before_they_count(self) -> None:
+        read = "$preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline; $preLoad = $preLoadSample.mean"
+        line = "if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -Sample $preLoadSample -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }"
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        self.assertEqual((batch.count(read), chain.count(read), batch.count(line), chain.count(line)), (1, 1, 1, 1))
+        for text, counted in ((batch, "$counted = ($class -ceq 'QUIET_PRELOAD_OK')"), (chain, "$ranExtra = @{ verdict = $re.verdict")):
+            self.assertLess(text.index(read), text.index(line))
+            self.assertLess(text.index(line), text.index(counted))
+            self.assertNotIn("Get-VenueLegPreLoadMean -ReceiptPath $receipt", text, "one read per leg: the class and the count gate share the one sample")
+            self.assertNotIn("Get-LegPreLoadMean $receipt", text)
+
+    def test_r7_a_presentmon_unavailable_summary_without_a_usable_sample_stays_unknown_and_uncounted(self) -> None:
+        # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R7 (fail closed; green at the base and after): the real wait-failure summary with no cpuQuiescence (a terminal written
+        # before the sample existed), and with cpuQuiescence whose timeMeanPercent is null (an unreadable counter), is never classed by a sample it does not have.
+        summary = self._wait_failure_summary(counters=True)
+        no_record = {k: v for k, v in summary.items() if k != "cpuQuiescence"}
+        null_mean = dict(summary, cpuQuiescence=dict(summary.get("cpuQuiescence") or {}, timeMeanPercent=None, timeUnknown=True, **{"pass": False}))
+        p1, p2 = self._write_summary("nokey", no_record), self._write_summary("nullmean", null_mean)
+        self.assertEqual((self._read_preload_mean(p1), self._read_preload_mean(p2)), ("<null>", "<null>"))
+        r = self.run_batch(self.specs[:2], FAKE_LEG_SUMMARY_FILES=f"{p1}|{p2}", FAKE_LEG_OUTCOMES="FAIL")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["status"], l["class"], l["counted"]) for l in b["legs"]]
+        self.assertEqual(got, [("RAN", "QUIET_PRELOAD_UNKNOWN", False), ("RAN", "QUIET_PRELOAD_UNKNOWN", False)], b["legs"])
 
     def test_a_quiet_host_load_leaves_todays_counting_unchanged(self) -> None:
         r = self.run_batch(self.specs[:1])
@@ -2702,11 +3182,17 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # past the lease's end. It is killed by the lease's end with its whole process tree, typed LEASE_EXPIRED (uncounted), its agent job is asked to
         # cancel, and it is never re-run.
         self.addCleanup(self._kill_fake_leg_pids)
-        r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 (a): on a busy host (HostProcessChurn) the healthy kill is CONFIRMED, and the confirmed row keeps today's typing exactly (c)
+        with HostProcessChurn():
+            r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         [b] = self.batches()
         [leg] = b["legs"]
         self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED", "INVALID", False, "LEASE_EXPIRED"))
+        self.assertIs(leg.get("killConfirmed"), True, f"a healthy hang fixture killed at the lease's end reports its kill confirmed: {leg}")
+        self.assertIn("killed with its process tree;", b["endDetail"])
+        self.assertNotIn("UNCONFIRMED", b["endDetail"])
+        self.assertEqual(batch_result(r.stdout).get("leaseExpiredKillUnconfirmed"), 0)
         # CI-FLAKE-VENUE-LEASE-BATCH-LEASE-END-LEGSEC-1: legSec is REAL wall time, launch to the return of Invoke-VenueBoundedProcess (VenueChain.psm1), and the old flat
         # `<= 66` assumed the kill and the reap were free. They are not: on a loaded hosted runner two runs read legSec 75 and 76 (the runs of #955 head 0433ce51, 46509616568 attempt 1
         # and job 142214376715). Its terms, each read from the runner and the module:
@@ -2731,6 +3217,36 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         res = batch_result(r.stdout)
         self.assertEqual((res["ran"], res["counted"], res["notRun"], res["leaseExpired"]), (0, 0, 0, 1))
         self.assertEqual(len([k for k in self.kinds() if k.startswith("LEG:")]), 1, "a leg killed at the lease's end is never re-run")
+
+    def test_timedout_killconfirmed_an_unconfirmed_lease_end_kill_is_its_own_class_never_read_as_a_confirmed_one(self) -> None:
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 (b; adversary A2 on b299694a): Invoke-VenueBoundedProcess says the kill was NOT confirmed (injected in a copy of the tree: the
+        # result's killConfirmed is forced $false on a timeout). The timedOut branch used to ignore it and log "killed with its process tree". It is now LEASE_EXPIRED_KILL_UNCONFIRMED
+        # (status LEASE_EXPIRED: uncounted, never re-run, exit 7), and the row, the batch's endDetail, the LEG line and the result line all name it.
+        self.addCleanup(self._kill_fake_leg_pids)
+        tree = self.case / "tree" / "tools" / "profiling"
+        shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
+        (tree / "bachelor").mkdir()
+        shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
+        copy_cross_tree_modules(MODULE, tree / "dual-venue")
+        mod = tree / "dual-venue" / "VenueChain.psm1"
+        text = mod.read_text(encoding="utf-8")
+        anchor = "killConfirmed = $(if ($timedOut) { (-not $killErrored)"
+        self.assertEqual(text.count(anchor), 1, "Invoke-VenueBoundedProcess's killConfirmed expression moved: update this fixture")
+        mod.write_text(text.replace(anchor, "killConfirmed = $(if ($timedOut) { $false -and (-not $killErrored)"), encoding="utf-8")
+        self.runner = tree / "dual-venue" / RUNNER.name
+        r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [leg] = b["legs"]
+        self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED_KILL_UNCONFIRMED", "INVALID", False, "LEASE_EXPIRED"))
+        self.assertIs(leg.get("killConfirmed"), False, leg)
+        self.assertIn("kill UNCONFIRMED", b["endDetail"])
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        self.assertRegex(log, r"LEG \S*fx-a\S* LEASE_EXPIRED_KILL_UNCONFIRMED batch=1 .*killConfirmed=False .*kill UNCONFIRMED")
+        self.assertNotRegex(log, r"LEG \S+ LEASE_EXPIRED batch=")
+        res = batch_result(r.stdout)
+        self.assertEqual((res["ran"], res["counted"], res["leaseExpired"], res["leaseExpiredKillUnconfirmed"]), (0, 0, 1, 1))
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("LEG:")]), 1, "a leg killed at the lease's end is never re-run, confirmed or not")
 
     def test_r3_a_leg_the_agent_stopped_at_its_lease_bound_is_typed_and_uncounted(self) -> None:
         # The agent's own bound (lease-batch r3): a batch job still running at its lease's end, or on a demoted lease, is stopped and says why.
@@ -11027,10 +11543,238 @@ class LeaseEndLegSecCeilingTests(unittest.TestCase):
         self.assertLessEqual(62 + 17, lease_end_leg_sec_ceiling(62, 15))
         # The row that would refuse it is the module's killConfirmed. While the runner's timedOut branch does not read it, the gap stays open and this pin says so; the day the runner
         # reads it, this fails and the ceiling's docstring is re-derived (and the oracle can then use the signal, once it is true on a healthy run).
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: that day came. The branch reads killConfirmed and an unconfirmed kill is its own class (BoundedProcessKillConfirmedTests and the
+        # runner cases test_r3_a_leg_still_running_* / test_timedout_killconfirmed_* prove both sides), so the over-budget kill this ceiling passes is no longer silent.
         text = RUNNER.read_text(encoding="utf-8")
         start = text.index("if ($lp.timedOut) {")
         branch = text[start:text.index("# Did it run on THIS batch's lease?", start)]
-        self.assertNotIn("killConfirmed", branch, "the runner's timedOut branch reads killConfirmed now: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
+        self.assertIn("$killOk = ($lp.killConfirmed -is [bool]) -and $lp.killConfirmed", branch, "the runner's timedOut branch no longer reads killConfirmed: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
+        self.assertIn("'LEASE_EXPIRED_KILL_UNCONFIRMED'", branch)
+
+
+@requires_windows_pwsh
+class BoundedProcessKillConfirmedTests(unittest.TestCase):
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: Invoke-VenueBoundedProcess's killConfirmed on the real hang fixture (a pwsh root that starts a pwsh grandchild and sleeps).
+
+    Cause (measured on fork/master 97f01e8b0): the confirmation was Wait-AttrCudaProcessTreeGone over a process listing, and any process started on the host after the listing whose
+    parent was not in it (a grandchild of a new process) cannot be proved an outsider, so it was a 'survivor' and the wait spent the whole 15 s cleanup budget: killConfirmed=False on a
+    healthy kill (legSec = bound + 15). The root is now in a job object, and the job reading no active process is the proof."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bounded-kill-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fixture = self.tmp / "hang.ps1"
+        # r2 (adversary A3): each pid is printed with its creation time, so the test holds the processes by handle (OwnedProcess) and never reads or kills a bare pid
+        self.fixture.write_text(
+            "$gc = Start-Process -FilePath ([Environment]::ProcessPath) -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 300' -PassThru -NoNewWindow\n"
+            "[Console]::Out.WriteLine(\"PIDS $PID $((Get-Process -Id $PID).StartTime.ToFileTimeUtc()) $($gc.Id) $($gc.StartTime.ToFileTimeUtc())\"); [Console]::Out.Flush()\n"
+            "Start-Sleep -Seconds 150\n", encoding="utf-8")
+
+    def own(self, pid: int, creation: int) -> OwnedProcess:
+        owned = OwnedProcess(pid, creation)
+        self.addCleanup(owned.close)
+        return owned
+
+    # the runner starts the job type's background compile when it loads (Invoke-VenueLeaseBatch.ps1, after the VenueChain import) and its first leg comes seconds later: the same here
+    WARM = ("[void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType }); $wsw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "while (-not (& (Get-Module VenueChain) { Initialize-VenueBoundedJobType }) -and $wsw.ElapsedMilliseconds -lt 60000) { Start-Sleep -Milliseconds 50 }\n")
+
+    def bounded(self, seam: str = "", module: Path = MODULE) -> dict:
+        script = (
+            f"Import-Module '{psq(module)}' -Force -DisableNameChecking\n"
+            f"{seam}\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-File', '{psq(self.fixture)}') -TimeoutSec 8\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; stdout = [string]$r.stdout; ms = [int]$sw.Elapsed.TotalMilliseconds } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        m = re.search(r"PIDS (\d+) (\d+) (\d+) (\d+)", got["stdout"])
+        self.assertIsNotNone(m, got)
+        got["owned"] = (self.own(int(m.group(1)), int(m.group(2))), self.own(int(m.group(3)), int(m.group(4))))
+        return got
+
+    def test_a_healthy_hang_fixture_on_a_busy_host_is_killed_and_confirmed_inside_its_budget(self) -> None:
+        with HostProcessChurn():
+            got = self.bounded(self.WARM)
+        self.assertEqual((got["timedOut"], got["started"]), (True, True), got)
+        self.assertIs(got["killConfirmed"], True, f"a healthy kill reads confirmed (fork/master: False after the whole cleanup budget): {got}")
+        self.assertLess(got["ms"], 8000 + 15000, got)
+        for owned in got["owned"]:
+            self.assertTrue(owned.wait_gone(5), f"pid {owned.pid} of the killed tree is still alive")
+
+    # r2 (adversary A1 on 5feffadf), the json's input: the root starts `cmd /c start /b ping`, cmd exits, and the root sleeps. ping is then an orphan that names a dead parent.
+    ORPHAN_ROOT = (
+        "$c = Start-Process \"$env:WINDIR\\System32\\cmd.exe\" -ArgumentList '/d /c start \"\" /b ping.exe -n 301 127.0.0.1 >nul 2>&1' -NoNewWindow -PassThru\n"
+        "$c.WaitForExit()\n"
+        "$q = $null; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "while ($null -eq $q -and $sw.ElapsedMilliseconds -lt 30000) { $q = Get-CimInstance Win32_Process -Filter \"Name='ping.exe' AND ParentProcessId=$($c.Id)\" | Select-Object -First 1; if ($null -eq $q) { Start-Sleep -Milliseconds 50 } }\n"
+        "Set-Content -LiteralPath '{pid_file}' -Value ('' + $q.ProcessId + ' ' + (Get-Process -Id $q.ProcessId).StartTime.ToFileTimeUtc())\n"
+        "Set-Content -LiteralPath '{ready_file}' -Value 'ready'\n"
+        "Start-Sleep -Seconds 300\n")
+
+    def test_r2_adversary_a1_an_orphan_started_before_the_job_assignment_dies_with_the_job_never_a_false_confirmation(self) -> None:
+        # r1 put the root in its job right AFTER Process.Start and checked only its direct children. The window is opened with a SEAM, not a sleep: the job type is replaced by the
+        # module's own source with a gate in Create() (r1 calls it after Process.Start, inside the window; r2 calls it before the root exists), and the same gate is DualVenueRunner's
+        # DvStartGate (r2 runs it between the root's creation and its assignment). The gate waits for the orphan only while the root is RUNNING: a suspended root (r2) cannot start one, so
+        # the gate records that and returns at once. On 0f47e9d1b the orphan is outside the job, the job reads empty, and killConfirmed=True while ping lives; here the root was created
+        # suspended, ping is in the job, the job's terminate kills it, and the kill is confirmed.
+        pid_file, ready_file = self.tmp / "orphan.pid", self.tmp / "orphan.ready"
+        root = self.tmp / "orphan-root.ps1"
+        root.write_text(self.ORPHAN_ROOT.replace("{pid_file}", psq(pid_file)).replace("{ready_file}", psq(ready_file)), encoding="utf-8")
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{psq(MODULE)}' -Force -DisableNameChecking -PassThru\n"
+            "$src = & $m { $script:VenueBoundedJobSource }\n"
+            "$anchor = 'public static IntPtr Create() { return CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); }'\n"
+            "if (-not $src.Contains($anchor)) { throw 'SEAM_ANCHOR_MISSING: the job type no longer has the Create() this seam gates' }\n"
+            "Add-Type -TypeDefinition $src.Replace($anchor, 'public static Func<bool> Gate; ' + $anchor.Replace('{ return', '{ if (Gate != null) { Gate(); } return'))\n"
+            "$global:gateSaw = [Collections.Generic.List[string]]::new()\n"
+            "$gate = {\n"
+            "  $r = @(Get-Process -Name pwsh -ErrorAction SilentlyContinue | Where-Object { $null -ne $_.Parent -and $_.Parent.Id -eq $PID }) | Select-Object -First 1\n"
+            "  if ($null -eq $r) { $global:gateSaw.Add('no-root'); return $true }\n"
+            "  if (@($r.Threads | Where-Object { $_.ThreadState -ne 'Wait' -or $_.WaitReason -ne 'Suspended' }).Count -eq 0) { $global:gateSaw.Add('root-suspended'); return $true }\n"
+            "  $w = [Diagnostics.Stopwatch]::StartNew()\n"
+            f"  while (-not (Test-Path -LiteralPath '{psq(ready_file)}') -and $w.ElapsedMilliseconds -lt 60000) {{ Start-Sleep -Milliseconds 20 }}\n"
+            f"  $global:gateSaw.Add($(if (Test-Path -LiteralPath '{psq(ready_file)}') {{ 'orphan-ready-before-assignment' }} else {{ 'orphan-not-ready' }})); $true\n"
+            "}\n"
+            "[MlvVenueBoundedJob]::Gate = [Func[bool]]$gate\n"
+            "[void](& $m { Initialize-VenueBoundedJobType })\n"
+            "$dvr = & $m { if ($null -ne (Get-Variable -Name VenueDvRunner -Scope Script -ErrorAction SilentlyContinue)) { $script:VenueDvRunner } }\n"
+            "if ($null -ne $dvr) { & $dvr { param($g) $script:DvStartGate = $g } $gate }\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-File', '{psq(root)}') -TimeoutSec 8 -CleanupWaitMs 3000\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; gate = ($global:gateSaw -join ',') } | ConvertTo-Json -Compress\n")
+        # The harness writes to FILES, not pipes: an orphan that escaped the job inherits the harness's standard handles (Process.Start passes every inheritable handle on), and a
+        # pipe would then hold this test until ping's own 300 s end instead of failing on the assertion below.
+        out_path, err_path = self.tmp / "harness.out.txt", self.tmp / "harness.err.txt"
+        with out_path.open("wb") as out, err_path.open("wb") as err:
+            rc = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], stdin=subprocess.DEVNULL, stdout=out, stderr=err, timeout=180).returncode
+        stdout, stderr = out_path.read_text(encoding="utf-8", errors="replace"), err_path.read_text(encoding="utf-8", errors="replace")
+        self.assertEqual(rc, 0, stdout + stderr)
+        got = json.loads(stdout.strip().splitlines()[-1])
+        self.assertTrue(pid_file.exists(), f"the root never started its orphan: {got}")
+        ping_pid, ping_created = (int(x) for x in pid_file.read_text(encoding="utf-8").split())
+        ping = self.own(ping_pid, ping_created)
+        self.assertEqual((got["timedOut"], got["started"]), (True, True), got)
+        orphan_alive = not ping.wait_gone(3)
+        self.assertFalse(got["killConfirmed"] is True and orphan_alive, f"the kill was CONFIRMED while the orphan ping {ping_pid} still runs (adversary A1): {got}")
+        self.assertFalse(orphan_alive, f"the orphan ping {ping_pid} outlived the kill: it was outside the job: {got}")
+        self.assertIs(got["killConfirmed"], True, got)
+        self.assertIn("root-suspended", got["gate"].split(","), f"the gate never saw the root suspended between its creation and its job assignment: {got}")
+
+    # r3 (adversary A1 on 2670eaa9): Wait-VenueBoundedJobEmpty on its own. The job type is the module's own source with a hook in Active() (the seam the orphan test uses in Create()), so
+    # every query records the call's clock when it is made; the hook returns the active count it is scripted to.
+    def job_wait(self, after_first_query_ms: str, counts: str, bound_ms: int) -> dict:
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{psq(MODULE)}' -Force -DisableNameChecking -PassThru\n"
+            "$src = & $m { $script:VenueBoundedJobSource }\n"
+            "$anchor = 'public static long Active(IntPtr job) {'\n"
+            "if (-not $src.Contains($anchor)) { throw 'SEAM_ANCHOR_MISSING: the job type no longer has the Active() this seam hooks' }\n"
+            "Add-Type -TypeDefinition $src.Replace($anchor, 'public static Func<long> Hook; ' + $anchor + ' if (Hook != null) { return Hook(); }')\n"
+            "$global:sw = [Diagnostics.Stopwatch]::StartNew(); $global:offset = 0.0; $global:pin = $false\n"
+            f"$global:counts = @({counts}); $global:queries = [Collections.Generic.List[double]]::new()\n"
+            # the first clock read after the first query reads exactly after_first_query_ms (pinned at the read, so no harness overhead moves it); later reads run on from there
+            f"$clock = {{ $now = $global:sw.Elapsed.TotalMilliseconds; if ($global:pin) {{ $global:offset = {after_first_query_ms} - $now; $global:pin = $false }}; $now + $global:offset }}\n"
+            "[MlvVenueBoundedJob]::Hook = [Func[long]]{\n"
+            "  $global:queries.Add($global:sw.Elapsed.TotalMilliseconds + $global:offset)\n"
+            "  if ($global:queries.Count -eq 1) { $global:pin = $true }\n"
+            "  [long]$global:counts[[Math]::Min($global:queries.Count, $global:counts.Count) - 1]\n"
+            "}\n"
+            f"$r = & $m {{ param($c) Wait-VenueBoundedJobEmpty -Job ([IntPtr]::Zero) -Clock $c -BoundMs {bound_ms} }} $clock\n"
+            "[ordered]@{ confirmed = [bool]$r; queries = @($global:queries) } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return json.loads(p.stdout.strip().splitlines()[-1])
+
+    def test_r3_adversary_a1_no_job_query_is_made_past_the_cleanup_bound(self) -> None:
+        # the json's input: -CleanupWaitMs 100 and a job that still reads Active=1 when the cleanup clock reads 99.5 ms (here 99.9: the 1 ms sleep then lands past the bound on any
+        # timer). 2670eaa9 slept Max(1, Floor(0.1)) = 1 ms and queried the job again past the bound; here the clock is read before every query and the wait ends with less than 1 ms left.
+        got = self.job_wait("99.9", "1", 100)
+        self.assertIs(got["confirmed"], False, got)
+        self.assertGreaterEqual(len(got["queries"]), 1, f"the hooked job was never queried: {got}")
+        late = [q for q in got["queries"] if q > 100.0]
+        self.assertEqual(late, [], f"a job query was made past the 100 ms cleanup bound (adversary A1 on 2670eaa9): {got}")
+
+    def test_r3_a_job_that_empties_inside_the_bound_is_still_confirmed(self) -> None:
+        # the control: the clock untouched (0 ms after the first query), the job reads 1, 1, then 0: the wait keeps polling inside its bound and confirms
+        got = self.job_wait("0.0", "1, 1, 0", 5000)
+        self.assertIs(got["confirmed"], True, got)
+        self.assertEqual(len(got["queries"]), 3, got)
+        self.assertTrue(all(q <= 5000.0 for q in got["queries"]), got)
+
+    def test_r3_adversary_a2_a_start_hook_that_outputs_a_value_leaves_the_start_object_whole(self) -> None:
+        # the json's input (advisory A2 on 2670eaa9): warm job path, DvStartGate = { $true }, a child that exits 0 at once, -TimeoutSec 8 -CleanupWaitMs 3000. 2670eaa9 returned the
+        # hook's $true and the start object as one array, and the normal-exit reader (Get-DvExitCode, strict mode) threw on its .Handle; here the hook's output is discarded.
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM +
+            "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
+            "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
+            "& $dvr { $script:DvStartGate = { $true } }\n"
+            "$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') -TimeoutSec 8 -CleanupWaitMs 3000\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; exit = $r.exit } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual((got["started"], got["timedOut"], got["exit"], got["killConfirmed"]), (True, False, 0, True), got)
+
+    # r2 fix 2 (adversary A1 on ca536acd): the call's clock is the module's own seam (New-VenueBoundedClock) and DualVenueRunner's DvStartGate moves it past the allowance while the root
+    # is suspended, so "the start was held up past the bound" is placed exactly, with no sleep
+    FAKE_CLOCK = ("$global:fakeMs = 0.0\n"
+                  "& (Get-Module VenueChain) { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed "
+                  "-Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c } }\n")
+
+    def held_start(self, dv_seams: str) -> dict:
+        marker = self.tmp / "root-ran.txt"
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM + self.FAKE_CLOCK +
+            "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
+            "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
+            f"& $dvr {{ {dv_seams}; $script:DvStartGate = {{ $global:fakeMs = 6000.0 }} }}\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', \"Set-Content -LiteralPath '{psq(marker)}' -Value ran\") -TimeoutSec 5 -CleanupWaitMs 100\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; exit = $r.exit } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        got["ran"] = marker.exists()
+        return got
+
+    def test_r2_fix2_a_start_held_past_the_allowance_never_resumes_the_root(self) -> None:
+        # the json's input: warm job path, -TimeoutSec 5 -CleanupWaitMs 100, the start held between the suspended creation and the resume until past the bound. ca536acd resumed the
+        # root anyway (started=True); here the resume is refused and the call is the typed not-started refusal.
+        got = self.held_start("$null = 0")
+        self.assertEqual((got["started"], got["timedOut"], got["killConfirmed"], got["exit"]), (False, True, False, None), f"a root resumed after its allowance: {got}")
+        self.assertFalse(got["ran"], got)
+
+    def test_r2_fix2_an_assignment_failure_past_the_allowance_starts_no_fallback(self) -> None:
+        # the json's variant: the assignment fails (the child is created outside the job and terminated), and the clock is past the bound by then. ca536acd started the fallback
+        # Process.Start after the allowance (started=True); here the fallback re-reads the clock and starts nothing.
+        got = self.held_start("$script:DvNativeFault = @{ AssignProcessToJobObject = $false }; $script:DvNativeSkipCall = @{ AssignProcessToJobObject = $true }")
+        self.assertEqual((got["started"], got["timedOut"], got["killConfirmed"], got["exit"]), (False, True, False, None), f"the fallback started a root after its allowance: {got}")
+        self.assertFalse(got["ran"], got)
+
+    def test_a_job_that_never_reads_empty_leaves_the_kill_unconfirmed(self) -> None:
+        # the job's confirmation decides: a job that still shows an active process inside the budget (injected through the module-private seam) is an UNCONFIRMED kill
+        got = self.bounded(self.WARM + "& (Get-Module VenueChain) { Set-Item function:script:Wait-VenueBoundedJobEmpty -Value { $false } }")
+        self.assertEqual(got["timedOut"], True, got)
+        self.assertIs(got["killConfirmed"], False, got)
+
+    def test_r1_fix1_adversary_a2_a_slow_job_type_compile_never_holds_a_call_past_its_bound(self) -> None:
+        # adversary A2 on 5feffadf: the compile (Add-Type, synchronous, no bound) ran on the call's path, so a cold compile of 7 s held a 5 s call (-CleanupWaitMs 100) past its
+        # 5.1 s allowance. The compile is made 7 s slow both ways it can be reached (a module-scope Add-Type, and the background body); the call must still end inside its bound.
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n"
+            "& (Get-Module VenueChain) { function script:Add-Type { Start-Sleep -Seconds 7; Microsoft.PowerShell.Utility\\Add-Type @args }\n"
+            "  if ($null -ne (Get-Variable -Name VenueBoundedJobCompileScript -Scope Script -ErrorAction SilentlyContinue)) { $script:VenueBoundedJobCompileScript = 'Start-Sleep -Seconds 7; ' + $script:VenueBoundedJobCompileScript } }\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5 -CleanupWaitMs 100\n"
+            "[ordered]@{ timedOut = $r.timedOut; exit = $r.exit; ms = [int]$sw.Elapsed.TotalMilliseconds } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertLessEqual(got["ms"], 5100, f"the call outlived its -TimeoutSec 5 plus -CleanupWaitMs 100: {got}")
+        self.assertEqual((got["timedOut"], got["exit"]), (False, 0), got)
 
 
 @requires_windows_pwsh

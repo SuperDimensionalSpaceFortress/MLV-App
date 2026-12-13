@@ -1,0 +1,13 @@
+{
+  "clips_dir": "",
+  "perf_clip": "sample_dualiso_24p.dat",
+  "perf_60p_clip": "sample_cuda_60p.dat",
+  "flavor_clips": [
+    { "file": "scene_daylight.dat", "scene_type": "daytime" },
+    { "file": "scene_shaded_water.dat", "scene_type": "shaded" },
+    { "file": "scene_shaded_backlit.dat", "scene_type": "shaded" },
+    { "file": "scene_night_neon.dat", "scene_type": "night" },
+    { "file": "scene_dark_indoor.dat", "scene_type": "dark" },
+    { "file": "scene_indoor_museum.dat", "scene_type": "indoor" }
+  ]
+}

@@ -25,11 +25,14 @@
  *   (see backend/build-backend-dll.ps1; it also emits the import .lib/.exp)
  */
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <climits>
 #include <cmath>
+#include <new>
 #include <string>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -81,15 +84,27 @@
 #define RETAINED_DEVICE_OUTPUT_SLOTS 12
 #define PREUPLOAD_SLOTS 4
 
-/* Device constants are set per set_clip()/set_luts(); kept in __constant__ so
- * the verbatim kernels reference them exactly as the parity probe did. */
-__device__ __constant__ int   d_black;
-__device__ __constant__ int   d_white;
-__device__ __constant__ int   d_white_darkened;
-__device__ __constant__ int   d_dark_noise;
-__device__ __constant__ double d_factor;
-__device__ __constant__ int   d_black_delta20;
-__device__ __constant__ int   d_is_bright[4];
+/* Per-launch constants packed into one POD struct and passed by value as a
+ * kernel parameter (CUDA places by-value kernel parameters in hardware
+ * constant memory per launch). Eliminates module-global __constant__ multi-
+ * instance races and host-pinned constant overwrite races while keeping the
+ * verbatim kernel math 0-LSB bit-exact via macro aliases scoped to kernels. */
+struct ReconConstants {
+    int    black;
+    int    white;
+    int    white_darkened;
+    int    dark_noise;
+    int    black_delta20;
+    int    is_bright[4];
+    double factor;
+};
+#define d_black          (d_const.black)
+#define d_white          (d_const.white)
+#define d_white_darkened (d_const.white_darkened)
+#define d_dark_noise     (d_const.dark_noise)
+#define d_factor         (d_const.factor)
+#define d_black_delta20  (d_const.black_delta20)
+#define d_is_bright      (d_const.is_bright)
 
 #define CK(call) do { cudaError_t _e=(call); if(_e!=cudaSuccess){ \
     IGPU_CUDA_ERROR_NOTE(_e, #call); \
@@ -119,7 +134,7 @@ __device__ __host__ static inline int   iabs_(int a){ return a>0?a:-a; }
 
 /* STAGE 1+2: convert_to_20bit + match_exposures apply */
 __global__ void k_promote_match(const uint16_t* __restrict in, uint32_t* __restrict raw32,
-                                int W, int H)
+                                int W, int H, ReconConstants d_const)
 {
     int x = blockIdx.x*blockDim.x + threadIdx.x;
     int y = blockIdx.y*blockDim.y + threadIdx.y;
@@ -149,7 +164,7 @@ __device__ static inline int mean3_noerr(int a,int b,int c,int white){
 __global__ void k_mean23(const uint32_t* __restrict raw32,
                          uint32_t* __restrict dark, uint32_t* __restrict bright,
                          const int* __restrict raw2ev, const int* __restrict ev2raw,
-                         int W, int H)
+                         int W, int H, ReconConstants d_const)
 {
     int y  = blockIdx.y*blockDim.y + threadIdx.y;        /* row */
     int xi = blockIdx.x*blockDim.x + threadIdx.x;        /* index over even x's */
@@ -190,7 +205,7 @@ __global__ void k_mean23(const uint32_t* __restrict raw32,
 /* STAGE 4: border_interpolate (top rows, bottom rows, then cols - scalar order) */
 __global__ void k_border_toprows(const uint32_t* __restrict raw32,
                                  uint32_t* __restrict dark, uint32_t* __restrict bright,
-                                 int W, int H)
+                                 int W, int H, ReconConstants d_const)
 {
     int x = blockIdx.x*blockDim.x + threadIdx.x;
     int y = blockIdx.y*blockDim.y + threadIdx.y;   /* 0..2 */
@@ -203,7 +218,7 @@ __global__ void k_border_toprows(const uint32_t* __restrict raw32,
 }
 __global__ void k_border_botrows(const uint32_t* __restrict raw32,
                                  uint32_t* __restrict dark, uint32_t* __restrict bright,
-                                 int W, int H)
+                                 int W, int H, ReconConstants d_const)
 {
     int x = blockIdx.x*blockDim.x + threadIdx.x;
     int yy = blockIdx.y*blockDim.y + threadIdx.y;  /* 0..3 -> y = H-4+yy */
@@ -217,7 +232,7 @@ __global__ void k_border_botrows(const uint32_t* __restrict raw32,
 }
 __global__ void k_border_cols(const uint32_t* __restrict raw32,
                               uint32_t* __restrict dark, uint32_t* __restrict bright,
-                              int W, int H)
+                              int W, int H, ReconConstants d_const)
 {
     int y = blockIdx.x*blockDim.x + threadIdx.x;   /* 2..H-1 */
     if (y<2 || y>=H) return;
@@ -234,10 +249,163 @@ __global__ void k_border_cols(const uint32_t* __restrict raw32,
     }
 }
 
+/* ===================================================================== *
+ *  STAGE 3 (interp_method 0): AMaZE edge stages, round 1 hybrid         *
+ *  (DUALISO-GPU-AMAZE-RECON-CUDA-1). The CPU runs the AMaZE demosaic    *
+ *  (dualiso.c amaze_plane_stage) and hands the clamped planes over via  *
+ *  igpu_recon_set_amaze_frame; these kernels are amaze_interpolate's    *
+ *  gray / edge-direction / edge-interp, ported verbatim from            *
+ *  tools/gpu/cuda_recon_amaze_parity.cu (0 LSB vs the oracle). The only *
+ *  edits: W/H/stride are kernel args, the dark-row fullres test reads a *
+ *  host-built u8 mask (fullres_curve DOUBLE > 0.8), and k_amaze_interp  *
+ *  covers exactly the CPU's pairwise x loop (x0 even, 2 <= x0 < w-2,    *
+ *  x0 and x0+1), which reaches x = w-2 when w is odd.                   *
+ * ===================================================================== */
+struct AmazeXY { int x, y; };
+struct AmazeDir { AmazeXY ack, a, b, bck; };
+/* edge_directions[] (dualiso.c), y multiplied by s at use. */
+__device__ __constant__ AmazeDir d_amaze_edge[11] = {
+    { {-4,2}, {-2,1}, { 4,-2}, { 6,-3} },
+    { {-3,2}, {-1,1}, { 3,-2}, { 4,-3} },
+    { {-2,2}, {-1,1}, { 2,-2}, { 3,-3} },
+    { {-1,2}, {-1,1}, { 1,-2}, { 2,-3} },
+    { {-1,2}, { 0,1}, { 1,-2}, { 1,-3} },
+    { { 0,2}, { 0,1}, { 0,-2}, { 0,-3} },
+    { { 1,2}, { 0,1}, {-1,-2}, {-1,-3} },
+    { { 1,2}, { 1,1}, {-1,-2}, {-2,-3} },
+    { { 2,2}, { 1,1}, {-2,-2}, {-3,-3} },
+    { { 3,2}, { 1,1}, {-3,-2}, {-4,-3} },
+    { { 4,2}, { 2,1}, {-4,-2}, {-6,-3} },
+};
+#define AMAZE_NDIR 11
+#define AMAZE_D0   (AMAZE_NDIR/2)   /* 5, vertical */
+
+/* gray[x+y*w] = green[sq[y]][x]/2 + red[sq[y]][x]/4 + blue[sq[y]][x]/4, float, left to right,
+ * truncated to uint32 (the planes are clamped to [0, 0xFFFFF], so the sum is >= 0). */
+__global__ void k_amaze_gray(uint32_t* __restrict gray,
+                             const float* __restrict red,
+                             const float* __restrict green,
+                             const float* __restrict blue,
+                             const int* __restrict squeezed,
+                             int W, int H, int stride)
+{
+    int x = blockIdx.x*blockDim.x + threadIdx.x;
+    int y = blockIdx.y*blockDim.y + threadIdx.y;
+    if (x>=W || y>=H) return;
+    size_t p = (size_t)squeezed[y]*(size_t)stride + (size_t)x;
+    float g = __fmul_rn(green[p], 0.5f);
+    float r = __fmul_rn(red[p],   0.25f);
+    float b = __fmul_rn(blue[p],  0.25f);
+    float sum = __fadd_rn(__fadd_rn(g, r), b);
+    gray[(size_t)x + (size_t)y*W] = (uint32_t)sum;
+}
+
+/* edge direction over y in [5,H-5), x in [5,W-5); the rest keeps d0 (the caller fills d0 first).
+ * Gray reads use the CPU's flat index x+dx + (y+dy)*w, which wraps across row ends. */
+__global__ void k_amaze_edgedir(uint8_t* __restrict edge_dir,
+                                const uint32_t* __restrict gray,
+                                const uint32_t* __restrict raw32,
+                                const int* __restrict raw2ev,
+                                const uint8_t* __restrict fullres_mask,
+                                int W, int H, ReconConstants d_const)
+{
+    int x = 5 + blockIdx.x*blockDim.x + threadIdx.x;
+    int y = 5 + blockIdx.y*blockDim.y + threadIdx.y;
+    if (x>=W-5 || y>=H-5) return;
+
+    const int s = (d_is_bright[y&3] == d_is_bright[(y+1)&3]) ? -1 : 1;
+    const int bright_row = d_is_bright[y&3];
+    const uint32_t raw = raw32[(size_t)x + (size_t)y*W];
+
+    int e_best = INT_MAX;
+    int d_best = AMAZE_D0;
+    int dmin = 0, dmax = AMAZE_NDIR - 1;
+    const int search_area = 5;
+
+    if (!bright_row) {
+        if (fullres_mask[raw]) { dmin = AMAZE_D0; dmax = AMAZE_D0; }
+    } else if (raw < (unsigned)d_white_darkened) {
+        dmin = AMAZE_D0; dmax = AMAZE_D0;
+    }
+
+    if (dmin == dmax) {
+        d_best = dmin;
+    } else {
+        for (int d=dmin; d<=dmax; d++) {
+            int e = 0;
+            for (int j=-search_area; j<=search_area; j++) {
+                const long long i1 = (long long)(x + d_amaze_edge[d].ack.x + j) + (long long)(y + d_amaze_edge[d].ack.y*s)*W;
+                const long long i2 = (long long)(x + d_amaze_edge[d].a.x   + j) + (long long)(y + d_amaze_edge[d].a.y*s)*W;
+                const long long i3 = (long long)(x + d_amaze_edge[d].b.x   + j) + (long long)(y + d_amaze_edge[d].b.y*s)*W;
+                const long long i4 = (long long)(x + d_amaze_edge[d].bck.x + j) + (long long)(y + d_amaze_edge[d].bck.y*s)*W;
+                const int p1 = raw2ev[gray[i1]];
+                const int p2 = raw2ev[gray[i2]];
+                const int p3 = raw2ev[gray[i3]];
+                const int p4 = raw2ev[gray[i4]];
+                e += iabs_(p1-p2) + iabs_(p2-p3) + iabs_(p3-p4);
+            }
+            e += iabs_(d - AMAZE_D0) * (EV_RESOLUTION/8);
+            if (e < e_best) { e_best = e; d_best = d; }
+        }
+    }
+    edge_dir[(size_t)x + (size_t)y*W] = (uint8_t)d_best;
+}
+
+__device__ static inline int amaze_edge_interp(const float* __restrict plane, int stride,
+                                               const int* __restrict squeezed,
+                                               const int* __restrict raw2ev,
+                                               int dir, int x, int y, int s)
+{
+    const int dxa = d_amaze_edge[dir].a.x;
+    const int dya = d_amaze_edge[dir].a.y * s;
+    const int pa = icoerce((int)plane[(size_t)squeezed[y+dya]*(size_t)stride + (size_t)(x+dxa)], 0, 0xFFFFF);
+    const int dxb = d_amaze_edge[dir].b.x;
+    const int dyb = d_amaze_edge[dir].b.y * s;
+    const int pb = icoerce((int)plane[(size_t)squeezed[y+dyb]*(size_t)stride + (size_t)(x+dxb)], 0, 0xFFFFF);
+    return (raw2ev[pa]*2 + raw2ev[pb]) / 3;
+}
+
+__global__ void k_amaze_interp(uint32_t* __restrict dark, uint32_t* __restrict bright,
+                               const uint32_t* __restrict raw32,
+                               const float* __restrict red,
+                               const float* __restrict green,
+                               const float* __restrict blue,
+                               const int* __restrict squeezed,
+                               const uint8_t* __restrict edge_dir,
+                               const int* __restrict raw2ev,
+                               const int* __restrict ev2raw,
+                               int W, int H, int stride, ReconConstants d_const)
+{
+    const int x = blockIdx.x*blockDim.x + threadIdx.x;
+    const int y = blockIdx.y*blockDim.y + threadIdx.y;
+    if (y<2 || y>=H-2) return;
+    const int x0 = x & ~1;                 /* the CPU loop's pair start */
+    if (x0<2 || x0>=W-2 || x>=W) return;
+
+    const int bright_row = d_is_bright[y&3];
+    uint32_t* native = bright_row ? bright : dark;
+    uint32_t* interp = bright_row ? dark   : bright;
+    const int is_rg = (y % 2 == 0);
+    const int s = (d_is_bright[y&3] == d_is_bright[(y+1)&3]) ? -1 : 1;
+
+    const float* plane = is_rg ? ((x%2==0) ? red   : green)
+                               : ((x%2==0) ? green : blue);
+    const int dir = edge_dir[(size_t)x + (size_t)y*W];
+    const int dirp = imin(dir+1, AMAZE_NDIR-1);
+    const int dirm = imax(dir-1, 0);
+
+    const int pi0 = amaze_edge_interp(plane, stride, squeezed, raw2ev, dir,  x, y, s);
+    const int pip = amaze_edge_interp(plane, stride, squeezed, raw2ev, dirp, x, y, s);
+    const int pim = amaze_edge_interp(plane, stride, squeezed, raw2ev, dirm, x, y, s);
+
+    interp[(size_t)x + (size_t)y*W] = ev2raw[(2*pi0+pip+pim)/4];
+    native[(size_t)x + (size_t)y*W] = raw32[(size_t)x + (size_t)y*W];
+}
+
 /* STAGE 5: fullres_reconstruction */
 __global__ void k_fullres(uint32_t* __restrict fullres,
                           const uint32_t* __restrict dark, const uint32_t* __restrict bright,
-                          int W, int H)
+                          int W, int H, ReconConstants d_const)
 {
     int x = blockIdx.x*blockDim.x + threadIdx.x;
     int y = blockIdx.y*blockDim.y + threadIdx.y;
@@ -261,7 +429,7 @@ __global__ void k_fullres_phase_balance(uint32_t* __restrict fullres,
                                          const uint32_t* __restrict bright,
                                          const int* __restrict raw2ev,
                                          const int* __restrict ev2raw,
-                                         int W, int H)
+                                         int W, int H, ReconConstants d_const)
 {
     const int x = blockIdx.x*blockDim.x + threadIdx.x;
     const int y = blockIdx.y*blockDim.y + threadIdx.y;
@@ -417,7 +585,7 @@ __global__ void k_chroma_smooth_2x2(const uint32_t* __restrict inp,
                                     const int* __restrict raw2ev,
                                     const int* __restrict ev2raw,
                                     int white_level,
-                                    int W, int H)
+                                    int W, int H, ReconConstants d_const)
 {
     const int x = 4 + 2 * (blockIdx.x * blockDim.x + threadIdx.x);
     const int y = 4 + 2 * (blockIdx.y * blockDim.y + threadIdx.y);
@@ -516,7 +684,7 @@ __global__ void k_alias_init(uint16_t* __restrict alias_map,
                              const uint32_t* __restrict bright,
                              const int* __restrict raw2ev,
                              const double* __restrict fullres_curve_d,
-                             int W, int H)
+                             int W, int H, ReconConstants d_const)
 {
     int x = blockIdx.x*blockDim.x + threadIdx.x;
     int y = blockIdx.y*blockDim.y + threadIdx.y;
@@ -622,7 +790,7 @@ __global__ void k_alias_gray(uint16_t* __restrict alias_map, int W, int H)
 /* STAGE 8: overexposed map */
 __global__ void k_over_mark(uint16_t* __restrict over_aux,
                             const uint32_t* __restrict bright, const uint32_t* __restrict dark,
-                            int W, int H)
+                            int W, int H, ReconConstants d_const)
 {
     int x = blockIdx.x*blockDim.x + threadIdx.x;
     int y = blockIdx.y*blockDim.y + threadIdx.y;
@@ -671,7 +839,7 @@ __global__ void k_final_blend(uint32_t* __restrict raw32,
                               const uint16_t* __restrict alias_map,
                               const int* __restrict raw2ev, const int* __restrict ev2raw,
                               const double* __restrict fullres_curve_f,
-                              int W, int H)
+                              int W, int H, ReconConstants d_const)
 {
     int x = blockIdx.x*blockDim.x + threadIdx.x;
     int y = blockIdx.y*blockDim.y + threadIdx.y;
@@ -740,7 +908,7 @@ __global__ void k_final_blend_mesh_guard(uint32_t* __restrict raw32,
                                          const int* __restrict raw2ev,
                                          const int* __restrict ev2raw,
                                          const double* __restrict fullres_curve_f,
-                                         int W, int H)
+                                         int W, int H, ReconConstants d_const)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -1054,7 +1222,7 @@ __global__ void k_final_blend16_avx2(uint16_t* __restrict out,
                                      const int* __restrict ev2raw,
                                      const double* __restrict fullres_curve_f,
                                      const float* __restrict randn05,
-                                     int W, int H)
+                                     int W, int H, ReconConstants d_const)
 {
     int x = blockIdx.x*blockDim.x + threadIdx.x;
     int y = blockIdx.y*blockDim.y + threadIdx.y;
@@ -1101,6 +1269,14 @@ __global__ void k_final_blend16_avx2(uint16_t* __restrict out,
     out[i] = (uint16_t)icoerce(v, 0, 0xFFFF);
 }
 
+#undef d_black
+#undef d_white
+#undef d_white_darkened
+#undef d_dark_noise
+#undef d_factor
+#undef d_black_delta20
+#undef d_is_bright
+
 /* ===================================================================== *
  *  BACKEND HANDLE + ABI                                                  *
  * ===================================================================== */
@@ -1146,6 +1322,22 @@ struct igpu_recon_backend {
     uint64_t clip_allocated_bytes;
     uint64_t chroma_tmp_allocated_bytes;
 
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: AMaZE round-1 buffers, allocated lazily by
+     * igpu_recon_set_amaze_frame, freed with the clip buffers. amaze_frame_ready is the
+     * one-shot flag: set by a successful set_amaze_frame, cleared by every run. */
+    float    *d_amaze_red, *d_amaze_green, *d_amaze_blue;
+    int      *d_amaze_squeezed;
+    uint8_t  *d_amaze_mask;
+    uint32_t *d_amaze_gray;
+    uint8_t  *d_amaze_edge;
+    size_t   amaze_plane_cells;      /* capacity of each plane buffer, in floats */
+    int      amaze_stride;
+    int      amaze_rows;
+    int      amaze_mask_valid;
+    uint64_t amaze_mask_generation;
+    int      amaze_frame_ready;
+    uint64_t amaze_allocated_bytes;
+
     /* device LUTs (uploaded once on set_luts) */
     int      *dd_raw2ev, *dd_ev2raw;     /* ev2raw is BASE; origin = +EV2RAW_ORIGIN */
     double   *dd_mix, *dd_frc_f, *dd_frc_d;
@@ -1179,6 +1371,67 @@ struct igpu_recon_backend {
     igpu_recon_preupload_status_t last_preupload_status;
 
     cudaEvent_t ev_start, ev_after_up, ev_after_kernel, ev_after_dl;
+
+    /* Dedicated high-priority non-blocking stream, per-instance constants, and
+     * pinned staging buffer (CUDA-RECON-AMAZE-KERNEL-OVERLAP-1) so recon work
+     * never serializes on legacy stream 0 against AMaZE tile streams or GL
+     * handoffs and never races across backend instances. */
+    cudaStream_t recon_stream = nullptr;
+    ReconConstants h_const;
+    uint16_t *h_in_pinned = nullptr;
+    size_t h_in_pinned_bytes = 0;
+    /* Latched if any b->recon_stream or b->preupload_stream drain fails so clip/preupload/pinned
+     * buffers are never overwritten or freed while in-flight CUDA work may still touch them. */
+    std::atomic<bool> recon_drain_broken{false};
+};
+
+/* Ensures any async work enqueued on b->recon_stream has completed before
+ * returning (including on early CK() error exits) so caller-owned host buffers
+ * or backend staging buffers are never read after return or freed while in flight. */
+struct ReconStreamDrainGuard {
+    cudaStream_t stream;
+    const char* stage;
+    int armed;
+    std::atomic<bool>* drain_broken;
+    bool* drain_succeeded;
+    ReconStreamDrainGuard(cudaStream_t s, const char* st, std::atomic<bool>* broken, bool* ok = nullptr)
+        : stream(s), stage(st), armed(0), drain_broken(broken), drain_succeeded(ok) {}
+    void arm() { armed = 1; }
+    void disarm() { armed = 0; }
+    ~ReconStreamDrainGuard() {
+        if (armed && stream) {
+            const cudaError_t sync_rc = IGPU_LT_SYNC_CALL(stage, cudaStreamSynchronize(stream));
+            const bool ok = (sync_rc == cudaSuccess);
+            if (!ok && drain_broken) drain_broken->store(true, std::memory_order_release);
+            if (drain_succeeded) *drain_succeeded = ok;
+        } else if (drain_succeeded && !armed) {
+            *drain_succeeded = true;
+        }
+    }
+};
+
+/* Releases a claimed preupload slot (state = 2 -> 0) on error exits ONLY when
+ * b->recon_stream drained cleanly. Declared BEFORE ReconStreamDrainGuard so
+ * C++ reverse-destruction order drains b->recon_stream FIRST and then either
+ * releases the slot back to the ring or leaves it quarantined if drain failed. */
+struct PreuploadSlotReleaseGuard {
+    igpu_recon_backend* b;
+    int* slot_index;
+    int allow_preupload;
+    const bool* drain_succeeded;
+    int armed;
+    PreuploadSlotReleaseGuard(igpu_recon_backend* backend, int* idx, int allow, const bool* ok)
+        : b(backend), slot_index(idx), allow_preupload(allow), drain_succeeded(ok), armed(1) {}
+    void disarm() { armed = 0; }
+    ~PreuploadSlotReleaseGuard() {
+        if (armed && b && allow_preupload && slot_index && *slot_index >= 0
+            && drain_succeeded && *drain_succeeded) {
+            EnterCriticalSection(&b->preupload_lock);
+            b->preupload[*slot_index].state = 0;
+            LeaveCriticalSection(&b->preupload_lock);
+            *slot_index = -1;
+        }
+    }
 };
 
 static double qpc_now_ms()
@@ -1220,7 +1473,8 @@ static int debug_dump_blob(const char* dir,
 static int debug_dump_device_blob(const char* dir,
                                   const char* name,
                                   const void* device,
-                                  size_t bytes)
+                                  size_t bytes,
+                                  cudaStream_t stream)
 {
     if (!dir || !*dir || !name || !*name || !device || bytes == 0) return 0;
     void* host = malloc(bytes);
@@ -1229,10 +1483,13 @@ static int debug_dump_device_blob(const char* dir,
                 name, bytes);
         return -1;
     }
-    const cudaError_t e = cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost);
+    cudaError_t e = cudaMemcpyAsync(host, device, bytes, cudaMemcpyDeviceToHost, stream);
+    if (e == cudaSuccess) {
+        e = IGPU_LT_SYNC_CALL("debug_dump:sync", cudaStreamSynchronize(stream));
+    }
     if (e != cudaSuccess) {
         IGPU_CUDA_ERROR_NOTE(e, "debug_dump:memcpy_d2h");
-        fprintf(stderr, "[igpu_recon_cuda] debug dump cudaMemcpy(%s) failed: %s\n",
+        fprintf(stderr, "[igpu_recon_cuda] debug dump cudaMemcpyAsync(%s) failed: %s\n",
                 name, cudaGetErrorString(e));
         free(host);
         return -1;
@@ -1250,22 +1507,23 @@ static void debug_dump_recon_stages(igpu_recon_backend* b,
     const char* dir = getenv("IGPU_RECON_DEBUG_DUMP_DIR");
     if (!dir || !*dir || !b || !frame) return;
     const size_t n = (size_t)b->width * (size_t)b->height;
-    debug_dump_device_blob(dir, "cuda_stage_dark.u32", b->d_dark, n * sizeof(uint32_t));
-    debug_dump_device_blob(dir, "cuda_stage_bright.u32", b->d_bright, n * sizeof(uint32_t));
+    const cudaStream_t stream = b->recon_stream;
+    debug_dump_device_blob(dir, "cuda_stage_dark.u32", b->d_dark, n * sizeof(uint32_t), stream);
+    debug_dump_device_blob(dir, "cuda_stage_bright.u32", b->d_bright, n * sizeof(uint32_t), stream);
     debug_dump_device_blob(dir, "cuda_stage_dark_source_smooth.u32",
-                           b->d_halfres_smooth, n * sizeof(uint32_t));
+                           b->d_halfres_smooth, n * sizeof(uint32_t), stream);
     debug_dump_device_blob(dir, "cuda_stage_bright_source_smooth.u32",
-                           b->d_fullres_smooth, n * sizeof(uint32_t));
-    debug_dump_device_blob(dir, "cuda_stage_fullres.u32", b->d_fullres, n * sizeof(uint32_t));
-    debug_dump_device_blob(dir, "cuda_stage_halfres.u32", b->d_halfres, n * sizeof(uint32_t));
+                           b->d_fullres_smooth, n * sizeof(uint32_t), stream);
+    debug_dump_device_blob(dir, "cuda_stage_fullres.u32", b->d_fullres, n * sizeof(uint32_t), stream);
+    debug_dump_device_blob(dir, "cuda_stage_halfres.u32", b->d_halfres, n * sizeof(uint32_t), stream);
     debug_dump_device_blob(dir, "cuda_stage_fullres_smooth.u32",
-                           fullres_smooth, n * sizeof(uint32_t));
+                           fullres_smooth, n * sizeof(uint32_t), stream);
     debug_dump_device_blob(dir, "cuda_stage_halfres_smooth.u32",
-                           halfres_smooth, n * sizeof(uint32_t));
-    debug_dump_device_blob(dir, "cuda_stage_alias_map.u16", b->d_alias, n * sizeof(uint16_t));
-    debug_dump_device_blob(dir, "cuda_stage_overexposed.u16", b->d_over, n * sizeof(uint16_t));
-    debug_dump_device_blob(dir, "cuda_stage_final20.u32", b->d_raw32, n * sizeof(uint32_t));
-    debug_dump_device_blob(dir, "cuda_out.u16", b->d_out, n * sizeof(uint16_t));
+                           halfres_smooth, n * sizeof(uint32_t), stream);
+    debug_dump_device_blob(dir, "cuda_stage_alias_map.u16", b->d_alias, n * sizeof(uint16_t), stream);
+    debug_dump_device_blob(dir, "cuda_stage_overexposed.u16", b->d_over, n * sizeof(uint16_t), stream);
+    debug_dump_device_blob(dir, "cuda_stage_final20.u32", b->d_raw32, n * sizeof(uint32_t), stream);
+    debug_dump_device_blob(dir, "cuda_out.u16", b->d_out, n * sizeof(uint16_t), stream);
     debug_dump_blob(dir, "cuda_debug_frame.bin", frame, sizeof(*frame));
 }
 
@@ -1349,14 +1607,18 @@ static int copy_bayer16_to_gl_r16_texture(igpu_recon_backend* b, unsigned int gl
     if (cache_rc != 0) return cache_rc;
 
     cudaGraphicsResource* resource = b->gl_r16_resource.resource;
-    cudaError_t e = IGPU_LT_SYNC_CALL("gl_r16:map", cudaGraphicsMapResources(1, &resource, 0));
+    cudaError_t e = IGPU_LT_SYNC_CALL("gl_r16:map",
+                                      cudaGraphicsMapResources(1, &resource, b->recon_stream));
 
     if (e != cudaSuccess) {
         IGPU_CUDA_ERROR_NOTE(e, "gl_r16:map");
         fprintf(stderr,
                 "[igpu_recon_cuda] cudaGraphicsMapResources(GL_R16 texture) failed: %s\n",
                 cudaGetErrorString(e));
-        reset_cached_gl_resource(&b->gl_r16_resource, 0);
+        if (reset_cached_gl_resource(&b->gl_r16_resource, 0) != 0) {
+            b->recon_drain_broken.store(true, std::memory_order_release);
+            return -3;
+        }
         return 2;
     }
 
@@ -1366,18 +1628,20 @@ static int copy_bayer16_to_gl_r16_texture(igpu_recon_backend* b, unsigned int gl
     if (array_error == cudaSuccess) {
         const size_t row_bytes = (size_t)b->width * sizeof(uint16_t);
         e = IGPU_LT_SYNC_CALL("gl_r16:copy_to_array",
-                              cudaMemcpy2DToArray(mapped_array,
-                                                  0,
-                                                  0,
-                                                  b->d_out,
-                                                  row_bytes,
-                                                  row_bytes,
-                                                  (size_t)b->height,
-                                                  cudaMemcpyDeviceToDevice));
+                              cudaMemcpy2DToArrayAsync(mapped_array,
+                                                       0,
+                                                       0,
+                                                       b->d_out,
+                                                       row_bytes,
+                                                       row_bytes,
+                                                       (size_t)b->height,
+                                                       cudaMemcpyDeviceToDevice,
+                                                       b->recon_stream));
     }
 
     const cudaError_t unmap_error =
-        IGPU_LT_SYNC_CALL("gl_r16:unmap", cudaGraphicsUnmapResources(1, &resource, 0));
+        IGPU_LT_SYNC_CALL("gl_r16:unmap",
+                          cudaGraphicsUnmapResources(1, &resource, b->recon_stream));
     if (array_error != cudaSuccess || e != cudaSuccess || unmap_error != cudaSuccess) {
         /* r7: all evaluated codes are noted, each at its own site, before the return. */
         const igpu_cuda_error_slot::Evaluated evaluated[] = {
@@ -1398,7 +1662,16 @@ static int copy_bayer16_to_gl_r16_texture(igpu_recon_backend* b, unsigned int gl
             fprintf(stderr,
                     "[igpu_recon_cuda] cudaGraphicsUnmapResources(GL_R16 texture) failed: %s\n",
                     cudaGetErrorString(unmap_error));
-        reset_cached_gl_resource(&b->gl_r16_resource, 0);
+        const cudaError_t sync_rc =
+            IGPU_LT_SYNC_CALL("gl_r16_out:error_drain_sync", cudaStreamSynchronize(b->recon_stream));
+        if (sync_rc != cudaSuccess) {
+            b->recon_drain_broken.store(true, std::memory_order_release);
+            return -3;
+        }
+        if (reset_cached_gl_resource(&b->gl_r16_resource, 0) != 0) {
+            b->recon_drain_broken.store(true, std::memory_order_release);
+            return -3;
+        }
         return 2;
     }
 
@@ -1427,13 +1700,42 @@ static void free_clip_buffers(igpu_recon_backend* b) {
     b->d_chroma_tmp=NULL;
     b->clip_allocated_bytes = 0;
     b->chroma_tmp_allocated_bytes = 0;
+    if (b->h_in_pinned) cudaFreeHost(b->h_in_pinned);
+    b->h_in_pinned = NULL;
+    b->h_in_pinned_bytes = 0;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1 */
+    if (b->d_amaze_red)      cudaFree(b->d_amaze_red);
+    if (b->d_amaze_green)    cudaFree(b->d_amaze_green);
+    if (b->d_amaze_blue)     cudaFree(b->d_amaze_blue);
+    if (b->d_amaze_squeezed) cudaFree(b->d_amaze_squeezed);
+    if (b->d_amaze_mask)     cudaFree(b->d_amaze_mask);
+    if (b->d_amaze_gray)     cudaFree(b->d_amaze_gray);
+    if (b->d_amaze_edge)     cudaFree(b->d_amaze_edge);
+    b->d_amaze_red=b->d_amaze_green=b->d_amaze_blue=NULL;
+    b->d_amaze_squeezed=NULL;
+    b->d_amaze_mask=NULL;
+    b->d_amaze_gray=NULL;
+    b->d_amaze_edge=NULL;
+    b->amaze_plane_cells = 0;
+    b->amaze_stride = 0;
+    b->amaze_rows = 0;
+    b->amaze_mask_valid = 0;
+    b->amaze_mask_generation = 0;
+    b->amaze_frame_ready = 0;
+    b->amaze_allocated_bytes = 0;
 }
 
 static void reset_preupload_slots(igpu_recon_backend* b, int release_storage)
 {
-    if (!b) return;
-    if (b->preupload_stream)
-        (void)IGPU_LT_SYNC_CALL("preupload:stream_sync", cudaStreamSynchronize(b->preupload_stream));
+    if (!b || b->recon_drain_broken.load(std::memory_order_acquire)) return;
+    if (b->preupload_stream) {
+        const cudaError_t sync_rc =
+            IGPU_LT_SYNC_CALL("preupload:stream_sync", cudaStreamSynchronize(b->preupload_stream));
+        if (sync_rc != cudaSuccess) {
+            b->recon_drain_broken.store(true, std::memory_order_release);
+            return;
+        }
+    }
     if (b->preupload_lock_initialized) EnterCriticalSection(&b->preupload_lock);
     for (int i = 0; i < PREUPLOAD_SLOTS; ++i) {
         PreuploadSlot* slot = &b->preupload[i];
@@ -1515,6 +1817,18 @@ static void free_retained_device_outputs(igpu_recon_backend* b) {
     b->retained_device_output_allocated_bytes = 0;
 }
 
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3: the bytes of the LUT buffers that exist now. */
+static uint64_t lut_live_bytes(const igpu_recon_backend* b) {
+    uint64_t s = 0;
+    if (b->dd_raw2ev)  s += (uint64_t)RAW2EV_COUNT * sizeof(int);
+    if (b->dd_ev2raw)  s += (uint64_t)EV2RAW_COUNT * sizeof(int);
+    if (b->dd_mix)     s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->dd_frc_f)   s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->dd_frc_d)   s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->df_randn05) s += 1024ull * sizeof(float);
+    return s;
+}
+
 static void free_lut_buffers(igpu_recon_backend* b) {
     if (!b) return;
     if (b->dd_raw2ev) cudaFree(b->dd_raw2ev);
@@ -1554,6 +1868,7 @@ igpu_recon_backend* igpu_recon_create(const char* backend_name)
 
     igpu_recon_backend* b = (igpu_recon_backend*)calloc(1, sizeof(igpu_recon_backend));
     if (!b) return NULL;
+    new (&b->recon_drain_broken) std::atomic<bool>(false);
     b->device = dev;
     b->next_retained_device_output_token = 1;
     b->next_preupload_sequence = 1;
@@ -1573,6 +1888,25 @@ igpu_recon_backend* igpu_recon_create(const char* backend_name)
         free(b);
         return NULL;
     }
+
+    int least_prio = 0, greatest_prio = 0;
+    const cudaError_t prio_rc = cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio);
+    cudaError_t stream_rc = (prio_rc == cudaSuccess)
+        ? cudaStreamCreateWithPriority(&b->recon_stream, cudaStreamNonBlocking, greatest_prio)
+        : cudaStreamCreateWithFlags(&b->recon_stream, cudaStreamNonBlocking);
+    if (stream_rc != cudaSuccess && prio_rc == cudaSuccess) {
+        stream_rc = cudaStreamCreateWithFlags(&b->recon_stream, cudaStreamNonBlocking);
+    }
+    if (stream_rc != cudaSuccess) {
+        if (b->ev_start)        cudaEventDestroy(b->ev_start);
+        if (b->ev_after_up)     cudaEventDestroy(b->ev_after_up);
+        if (b->ev_after_kernel) cudaEventDestroy(b->ev_after_kernel);
+        if (b->ev_after_dl)     cudaEventDestroy(b->ev_after_dl);
+        DeleteCriticalSection(&b->preupload_lock);
+        free(b);
+        CKN(stream_rc);
+    }
+
     igpu_lt::attach();
     return b;
 }
@@ -1582,26 +1916,31 @@ void igpu_recon_destroy(igpu_recon_backend* b)
 {
     if (!b) return;
     cudaSetDevice(b->device);
-    reset_preupload_slots(b, 1);
-    for (int i = 0; i < PREUPLOAD_SLOTS; ++i) {
-        if (b->preupload[i].upload_start)
-            cudaEventDestroy(b->preupload[i].upload_start);
-        if (b->preupload[i].upload_ready)
-            cudaEventDestroy(b->preupload[i].upload_ready);
+    if (!b->recon_drain_broken.load(std::memory_order_acquire)) {
+        reset_preupload_slots(b, 1);
     }
-    if (b->preupload_stream) cudaStreamDestroy(b->preupload_stream);
+    if (!b->recon_drain_broken.load(std::memory_order_acquire)) {
+        for (int i = 0; i < PREUPLOAD_SLOTS; ++i) {
+            if (b->preupload[i].upload_start)
+                cudaEventDestroy(b->preupload[i].upload_start);
+            if (b->preupload[i].upload_ready)
+                cudaEventDestroy(b->preupload[i].upload_ready);
+        }
+        if (b->preupload_stream) cudaStreamDestroy(b->preupload_stream);
+        reset_cached_gl_resource(&b->gl_r16_resource, 1);
+        free_retained_device_outputs(b);
+        free_clip_buffers(b);
+        free_lut_buffers(b);
+        if (b->ev_start)        cudaEventDestroy(b->ev_start);
+        if (b->ev_after_up)     cudaEventDestroy(b->ev_after_up);
+        if (b->ev_after_kernel) cudaEventDestroy(b->ev_after_kernel);
+        if (b->ev_after_dl)     cudaEventDestroy(b->ev_after_dl);
+        if (b->recon_stream)    cudaStreamDestroy(b->recon_stream);
+    }
     if (b->preupload_lock_initialized) {
         DeleteCriticalSection(&b->preupload_lock);
         b->preupload_lock_initialized = 0;
     }
-    reset_cached_gl_resource(&b->gl_r16_resource, 1);
-    free_retained_device_outputs(b);
-    free_clip_buffers(b);
-    free_lut_buffers(b);
-    if (b->ev_start)        cudaEventDestroy(b->ev_start);
-    if (b->ev_after_up)     cudaEventDestroy(b->ev_after_up);
-    if (b->ev_after_kernel) cudaEventDestroy(b->ev_after_kernel);
-    if (b->ev_after_dl)     cudaEventDestroy(b->ev_after_dl);
     free(b);
     igpu_lt::teardown("destroy");
 }
@@ -1610,6 +1949,7 @@ IGPU_API
 int igpu_recon_reset_gl_texture_resources(igpu_recon_backend* b)
 {
     if (!b) return -1;
+    if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
     const cudaError_t e = cudaSetDevice(b->device);
     if (e != cudaSuccess) {
         IGPU_CUDA_ERROR_NOTE(e, "reset_gl:set_device");
@@ -1639,7 +1979,11 @@ IGPU_API
 int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
 {
     if (!b || !clip) return -1;
-    if (clip->width <= 0 || clip->height <= 0) return -1;
+    /* r5 (sol r4 B2, DC-09): refuse a clip the STAGE 4 border kernels cannot index (igpu_recon.h:
+     * k_border_toprows reads row 4, k_border_botrows row H-6, k_border_cols column W-5), before
+     * any state changes. 33 x 1 used to pass here and k_border_toprows read raw32[66] of 33 cells. */
+    if (clip->width < IGPU_RECON_MIN_WIDTH || clip->height < IGPU_RECON_MIN_HEIGHT) return -1;
+    if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
 
     CK(cudaSetDevice(b->device));
     igpu_lt::FrameScope lt_frame(clip->width, clip->height);
@@ -1655,7 +1999,16 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
     if (!same_dims) {
         igpu_lt::SyncScope lt_free("set_clip:free_buffers");
         b->have_clip = 0;
+        if (b->recon_stream) {
+            const cudaError_t sync_rc =
+                IGPU_LT_SYNC_CALL("set_clip:stream_sync", cudaStreamSynchronize(b->recon_stream));
+            if (sync_rc != cudaSuccess) {
+                b->recon_drain_broken.store(true, std::memory_order_release);
+                CK(sync_rc);
+            }
+        }
         reset_preupload_slots(b, 1);
+        if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
         free_retained_device_outputs(b);
         free_clip_buffers(b);
     }
@@ -1668,22 +2021,26 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
     const size_t n = (size_t)b->width * (size_t)b->height;
     if (!same_dims) {
         igpu_lt::SyncScope lt_alloc("set_clip:alloc_buffers");
-        CK(cudaMalloc(&b->d_in,      n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_out,     n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_alias,   n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_aliasaux,n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_over,    n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_overaux, n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_raw32,   n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_dark,    n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_bright,  n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_fullres, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_halfres, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_fullres_smooth, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_halfres_smooth, n*sizeof(uint32_t)));
-        b->clip_allocated_bytes =
-            (uint64_t)n * (6ull * (uint64_t)sizeof(uint16_t)
-                         + 7ull * (uint64_t)sizeof(uint32_t));
+        /* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3 (sibling): each buffer is counted as it
+         * is allocated, so a failed cudaMalloc leaves clip_allocated_bytes equal to what is live.
+         * On success the total is n * (6 * 2 + 7 * 4) bytes, as before. */
+        b->clip_allocated_bytes = 0;
+#define IGPU_CLIP_ALLOC(ptr, bytes) do { CK(cudaMalloc(&(ptr), (bytes))); \
+        b->clip_allocated_bytes += (uint64_t)(bytes); } while (0)
+        IGPU_CLIP_ALLOC(b->d_in,      n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_out,     n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_alias,   n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_aliasaux,n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_over,    n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_overaux, n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_raw32,   n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_dark,    n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_bright,  n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_fullres, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_halfres, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_fullres_smooth, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_halfres_smooth, n*sizeof(uint32_t));
+#undef IGPU_CLIP_ALLOC
     }
 
     /* push the static per-clip constants to __constant__.
@@ -1708,17 +2065,13 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
     int dark_noise20 = 512;
     double factor = HOST_FACTOR;
 
-    {
-        /* cudaMemcpyToSymbol from pageable host memory waits for the copy. */
-        igpu_lt::SyncScope lt_constants("set_clip:constants");
-        CK(cudaMemcpyToSymbol(d_black,          &black20,        sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_white,          &white20,        sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_white_darkened, &white_darkened, sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_dark_noise,     &dark_noise20,   sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_factor,         &factor,         sizeof(double)));
-        CK(cudaMemcpyToSymbol(d_black_delta20,  &black_delta20,  sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_is_bright,      b->is_bright,    sizeof(int)*4));
-    }
+    b->h_const.black = black20;
+    b->h_const.white = white20;
+    b->h_const.white_darkened = white_darkened;
+    b->h_const.dark_noise = dark_noise20;
+    b->h_const.black_delta20 = black_delta20;
+    for (int i = 0; i < 4; ++i) b->h_const.is_bright[i] = b->is_bright[i];
+    b->h_const.factor = factor;
 
     b->have_clip = 1;
     return 0;
@@ -1728,42 +2081,63 @@ IGPU_API
 int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts)
 {
     if (!b || !luts) return -1;
+    if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
     CK(cudaSetDevice(b->device));
-    /* The blocking H2D LUT uploads below (tens of MB) wait for the copies. */
+    /* Drain b->recon_stream on both success and partial-failure returns so
+     * caller-owned host LUT buffers are never read after set_luts returns. */
     igpu_lt::SyncScope lt_luts("set_luts:upload");
+    ReconStreamDrainGuard drain_guard(b->recon_stream, "set_luts:drain_sync", &b->recon_drain_broken);
 
-    /* allocate LUT buffers if not already present */
-    if (!b->dd_raw2ev) CK(cudaMalloc(&b->dd_raw2ev, (size_t)RAW2EV_COUNT*sizeof(int)));
-    if (!b->dd_ev2raw) CK(cudaMalloc(&b->dd_ev2raw, (size_t)EV2RAW_COUNT*sizeof(int)));
-    if (!b->dd_mix)    CK(cudaMalloc(&b->dd_mix,    (size_t)RAW2EV_COUNT*sizeof(double)));
-    if (!b->dd_frc_f)  CK(cudaMalloc(&b->dd_frc_f,  (size_t)RAW2EV_COUNT*sizeof(double)));
-    if (!b->dd_frc_d)  CK(cudaMalloc(&b->dd_frc_d,  (size_t)RAW2EV_COUNT*sizeof(double)));
-    b->lut_allocated_bytes =
-        (uint64_t)RAW2EV_COUNT * ((uint64_t)sizeof(int) + 3ull * (uint64_t)sizeof(double))
-      + (uint64_t)EV2RAW_COUNT * (uint64_t)sizeof(int);
+    /* allocate LUT buffers if not already present. DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3
+     * (sibling): lut_allocated_bytes is re-derived from the live buffers after EVERY allocation,
+     * a failed one included, so it never omits a buffer that exists. r4: the note sits on its own line
+     * inside the rc != cudaSuccess block, as in CK, so the brace-scoped failure census reads it. */
+#define IGPU_LUT_ALLOC(call) do { const cudaError_t _le = (call); \
+        b->lut_allocated_bytes = lut_live_bytes(b); \
+        if (_le != cudaSuccess) { \
+            IGPU_CUDA_ERROR_NOTE(_le, #call); \
+            fprintf(stderr,"[igpu_recon_cuda] CUDA error %s @ %s:%d: %s\n",#call,__FILE__,__LINE__, \
+                    cudaGetErrorString(_le)); return -1; } } while (0)
+    if (!b->dd_raw2ev) IGPU_LUT_ALLOC(cudaMalloc(&b->dd_raw2ev, (size_t)RAW2EV_COUNT*sizeof(int)));
+    if (!b->dd_ev2raw) IGPU_LUT_ALLOC(cudaMalloc(&b->dd_ev2raw, (size_t)EV2RAW_COUNT*sizeof(int)));
+    if (!b->dd_mix)    IGPU_LUT_ALLOC(cudaMalloc(&b->dd_mix,    (size_t)RAW2EV_COUNT*sizeof(double)));
+    if (!b->dd_frc_f)  IGPU_LUT_ALLOC(cudaMalloc(&b->dd_frc_f,  (size_t)RAW2EV_COUNT*sizeof(double)));
+    if (!b->dd_frc_d)  IGPU_LUT_ALLOC(cudaMalloc(&b->dd_frc_d,  (size_t)RAW2EV_COUNT*sizeof(double)));
+    b->lut_allocated_bytes = lut_live_bytes(b);
 
     /* NULL pointer means "unchanged since last set" per the ABI contract. */
-    if (luts->raw2ev)
-        CK(cudaMemcpy(b->dd_raw2ev, luts->raw2ev, (size_t)RAW2EV_COUNT*sizeof(int),  cudaMemcpyHostToDevice));
-    if (luts->ev2raw)
-        CK(cudaMemcpy(b->dd_ev2raw, luts->ev2raw, (size_t)EV2RAW_COUNT*sizeof(int),  cudaMemcpyHostToDevice));
-    if (luts->mix_curve)
-        CK(cudaMemcpy(b->dd_mix,    luts->mix_curve, (size_t)RAW2EV_COUNT*sizeof(double), cudaMemcpyHostToDevice));
+    if (luts->raw2ev) {
+        drain_guard.arm();
+        CK(cudaMemcpyAsync(b->dd_raw2ev, luts->raw2ev, (size_t)RAW2EV_COUNT*sizeof(int),  cudaMemcpyHostToDevice, b->recon_stream));
+    }
+    if (luts->ev2raw) {
+        drain_guard.arm();
+        CK(cudaMemcpyAsync(b->dd_ev2raw, luts->ev2raw, (size_t)EV2RAW_COUNT*sizeof(int),  cudaMemcpyHostToDevice, b->recon_stream));
+    }
+    if (luts->mix_curve) {
+        drain_guard.arm();
+        CK(cudaMemcpyAsync(b->dd_mix,    luts->mix_curve, (size_t)RAW2EV_COUNT*sizeof(double), cudaMemcpyHostToDevice, b->recon_stream));
+    }
     if (luts->fullres_curve) {
         /* the ABI exposes ONE fullres curve. final_blend uses the float-cast
          * curve; alias_map uses the double curve. fullres_curve.f64 was built
          * as (double)(float)f, so the float-cast and double values coincide to
          * within the float<->double roundtrip the kernels already perform.
          * Upload the same host curve to both device slots. */
-        CK(cudaMemcpy(b->dd_frc_f, luts->fullres_curve, (size_t)RAW2EV_COUNT*sizeof(double), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(b->dd_frc_d, luts->fullres_curve, (size_t)RAW2EV_COUNT*sizeof(double), cudaMemcpyHostToDevice));
+        drain_guard.arm();
+        CK(cudaMemcpyAsync(b->dd_frc_f, luts->fullres_curve, (size_t)RAW2EV_COUNT*sizeof(double), cudaMemcpyHostToDevice, b->recon_stream));
+        CK(cudaMemcpyAsync(b->dd_frc_d, luts->fullres_curve, (size_t)RAW2EV_COUNT*sizeof(double), cudaMemcpyHostToDevice, b->recon_stream));
     }
     if (luts->randn05) {
-        if (!b->df_randn05) CK(cudaMalloc(&b->df_randn05, (size_t)1024*sizeof(float)));
-        CK(cudaMemcpy(b->df_randn05, luts->randn05, (size_t)1024*sizeof(float), cudaMemcpyHostToDevice));
+        if (!b->df_randn05) IGPU_LUT_ALLOC(cudaMalloc(&b->df_randn05, (size_t)1024*sizeof(float)));
+        drain_guard.arm();
+        CK(cudaMemcpyAsync(b->df_randn05, luts->randn05, (size_t)1024*sizeof(float), cudaMemcpyHostToDevice, b->recon_stream));
     }
-    if (b->df_randn05) {
-        b->lut_allocated_bytes += 1024ull * (uint64_t)sizeof(float);
+#undef IGPU_LUT_ALLOC
+    b->lut_allocated_bytes = lut_live_bytes(b);
+    if (drain_guard.armed) {
+        CK(IGPU_LT_SYNC_CALL("set_luts:sync", cudaStreamSynchronize(b->recon_stream)));
+        drain_guard.disarm();
     }
 
     b->have_luts = 1;
@@ -1825,6 +2199,7 @@ int igpu_recon_preupload_frame(igpu_recon_backend* b,
                                int submitted_while_prior_run_active)
 {
     if (!b || !in_bayer14 || !b->have_clip) return -1;
+    if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
     const size_t expected_bytes =
         (size_t)b->width * (size_t)b->height * sizeof(uint16_t);
     if (input_bytes != expected_bytes) return -1;
@@ -1879,15 +2254,25 @@ int igpu_recon_preupload_frame(igpu_recon_backend* b,
     memcpy(slot->host_input, in_bayer14, input_bytes);
     const double host_staging_ms = qpc_now_ms() - staging_start_ms;
     cudaError_t e = cudaEventRecord(slot->upload_start, b->preupload_stream);
+    bool copy_enqueued = false;
     if (e == cudaSuccess) {
         e = cudaMemcpyAsync(slot->device_input,
                             slot->host_input,
                             input_bytes,
                             cudaMemcpyHostToDevice,
                             b->preupload_stream);
+        copy_enqueued = (e == cudaSuccess);
     }
     if (e == cudaSuccess) {
         e = cudaEventRecord(slot->upload_ready, b->preupload_stream);
+    }
+    bool slot_reusable_on_error = true;
+    if (e != cudaSuccess && copy_enqueued) {
+        const cudaError_t drain_rc =
+            IGPU_LT_SYNC_CALL("preupload:error_drain_sync", cudaStreamSynchronize(b->preupload_stream));
+        if (drain_rc != cudaSuccess) {
+            slot_reusable_on_error = false;
+        }
     }
     EnterCriticalSection(&b->preupload_lock);
     if (e == cudaSuccess) {
@@ -1900,10 +2285,14 @@ int igpu_recon_preupload_frame(igpu_recon_backend* b,
         slot->state = 1;
     } else {
         IGPU_CUDA_ERROR_NOTE(e, "preupload:submit");
-        slot->state = 0;
+        if (slot_reusable_on_error) {
+            slot->state = 0;
+        } else {
+            b->recon_drain_broken.store(true, std::memory_order_release);
+        }
     }
     LeaveCriticalSection(&b->preupload_lock);
-    return e == cudaSuccess ? 0 : -1;
+    return e == cudaSuccess ? 0 : (slot_reusable_on_error ? -1 : -3);
 }
 
 static int take_exact_preupload(igpu_recon_backend* b,
@@ -1969,9 +2358,13 @@ static int take_exact_preupload(igpu_recon_backend* b,
         return 1;
     }
 
-    EnterCriticalSection(&b->preupload_lock);
-    slot->state = 0;
-    LeaveCriticalSection(&b->preupload_lock);
+    if (sync == cudaSuccess) {
+        EnterCriticalSection(&b->preupload_lock);
+        slot->state = 0;
+        LeaveCriticalSection(&b->preupload_lock);
+    } else {
+        b->recon_drain_broken.store(true, std::memory_order_release);
+    }
     *slot_index = -1;
     return 0;
 }
@@ -1986,12 +2379,35 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
                                    unsigned int gl_texture)
 {
     (void)gl_texture;
-    if (!b || !frame || !in_bayer14) return -1;
+    if (!b) return -1;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an AMaZE frame serves exactly one run; EVERY run consumes it,
+     * one refused for a NULL frame or input included (r2 adversary A4). */
+    const int amaze_frame_ready = b->amaze_frame_ready;
+    b->amaze_frame_ready = 0;
+    if (!frame || !in_bayer14) return -1;
+    if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
     if (!b->have_clip || !b->have_luts) {
         fprintf(stderr, "[igpu_recon_cuda] run() before set_clip/set_luts\n");
         return -1;
     }
-    if (frame->interp_method != 1 ||
+    /* r5 (sol r4 B2): the run re-checks the floors itself (igpu_recon.h) before any upload or
+     * launch, so no kernel ever sees a clip set_clip / set_amaze_frame would refuse. */
+    if (b->width < IGPU_RECON_MIN_WIDTH || b->height < IGPU_RECON_MIN_HEIGHT) {
+        fprintf(stderr, "[igpu_recon_cuda] run() on a %dx%d clip (floor %dx%d)\n",
+                b->width, b->height, IGPU_RECON_MIN_WIDTH, IGPU_RECON_MIN_HEIGHT);
+        return -1;
+    }
+    if (frame->interp_method == 0 && !amaze_frame_ready) {
+        fprintf(stderr, "[igpu_recon_cuda] AMaZE run without a fresh igpu_recon_set_amaze_frame\n");
+        return 3;
+    }
+    if (frame->interp_method == 0 &&
+        (b->width < IGPU_RECON_AMAZE_MIN_DIM || b->height < IGPU_RECON_AMAZE_MIN_DIM)) {
+        fprintf(stderr, "[igpu_recon_cuda] AMaZE run on a %dx%d clip (floor %dx%d)\n",
+                b->width, b->height, IGPU_RECON_AMAZE_MIN_DIM, IGPU_RECON_AMAZE_MIN_DIM);
+        return 3;
+    }
+    if ((frame->interp_method != 1 && frame->interp_method != 0) ||
         (frame->use_alias_map != 0 && frame->use_alias_map != 1) ||
         !frame->use_fullres ||
         frame->chroma_smooth_method < 0 ||
@@ -2038,7 +2454,11 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
     int white20 = b->white;
     int white_darkened = frame->white_darkened;
     int black_delta20 = frame->black_delta;
-    int dark_noise20 = (int)(frame->dark_noise + 0.5);
+    /* Truncate as the CPU does: every CPU consumer takes the promoted dark noise as an int
+     * parameter (dualiso.c build_alias_map / fullres mix / final blend). Rounding used 3 where
+     * the CPU used 2 for 2.61 (r3, adversary 73fd7925 A1). The host now publishes it truncated;
+     * this keeps a direct-ABI caller with a fractional value (dll_test scalars) on the CPU's value. */
+    int dark_noise20 = (int)frame->dark_noise;
     double corr_ev = fabs(frame->ev_correction);
     double factor = pow(2.0, -corr_ev);
 
@@ -2049,29 +2469,36 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
         return 3;
     }
 
-    {
-        /* cudaMemcpyToSymbol from pageable host memory waits for the copy. */
-        igpu_lt::SyncScope lt_constants("run:constants");
-        CK(cudaMemcpyToSymbol(d_black,          &black20,        sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_white,          &white20,        sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_white_darkened, &white_darkened, sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_dark_noise,     &dark_noise20,   sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_factor,         &factor,         sizeof(double)));
-        CK(cudaMemcpyToSymbol(d_black_delta20,  &black_delta20,  sizeof(int)));
-        CK(cudaMemcpyToSymbol(d_is_bright,      b->is_bright,    sizeof(int)*4));
-    }
+    b->h_const.black = black20;
+    b->h_const.white = white20;
+    b->h_const.white_darkened = white_darkened;
+    b->h_const.dark_noise = dark_noise20;
+    b->h_const.black_delta20 = black_delta20;
+    for (int i = 0; i < 4; ++i) b->h_const.is_bright[i] = b->is_bright[i];
+    b->h_const.factor = factor;
+    const ReconConstants rc = b->h_const;
 
     dim3 bt(16,16);
     dim3 gt((W+15)/16,(H+15)/16);
 
+    /* PreuploadSlotReleaseGuard is declared BEFORE ReconStreamDrainGuard so
+     * C++ reverse-destruction order drains b->recon_stream FIRST and only then
+     * returns any claimed preupload slot to the ring if error_drain_succeeded. */
+    bool error_drain_succeeded = false;
+    PreuploadSlotReleaseGuard preupload_release_guard(
+        b, &preupload_slot_index, allow_preupload, &error_drain_succeeded);
+    ReconStreamDrainGuard drain_guard(
+        b->recon_stream, "run:error_drain_sync", &b->recon_drain_broken, &error_drain_succeeded);
+    drain_guard.arm();
+
     /* scratch buffers that the recon pre-zeroes */
-    CK(cudaMemset(b->d_alias,   0, n*sizeof(uint16_t)));
-    CK(cudaMemset(b->d_dark,    0, n*sizeof(uint32_t)));
-    CK(cudaMemset(b->d_bright,  0, n*sizeof(uint32_t)));
-    CK(cudaMemset(b->d_fullres, 0, n*sizeof(uint32_t)));
-    CK(cudaMemset(b->d_halfres, 0, n*sizeof(uint32_t)));
-    CK(cudaMemset(b->d_over,    0, n*sizeof(uint16_t)));
-    CK(cudaMemset(b->d_overaux, 0, n*sizeof(uint16_t)));
+    CK(cudaMemsetAsync(b->d_alias,   0, n*sizeof(uint16_t), b->recon_stream));
+    CK(cudaMemsetAsync(b->d_dark,    0, n*sizeof(uint32_t), b->recon_stream));
+    CK(cudaMemsetAsync(b->d_bright,  0, n*sizeof(uint32_t), b->recon_stream));
+    CK(cudaMemsetAsync(b->d_fullres, 0, n*sizeof(uint32_t), b->recon_stream));
+    CK(cudaMemsetAsync(b->d_halfres, 0, n*sizeof(uint32_t), b->recon_stream));
+    CK(cudaMemsetAsync(b->d_over,    0, n*sizeof(uint16_t), b->recon_stream));
+    CK(cudaMemsetAsync(b->d_overaux, 0, n*sizeof(uint16_t), b->recon_stream));
 
     /* ---- timed: H2D upload (14-bit Bayer) ---- */
     if (allow_preupload) {
@@ -2082,36 +2509,74 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
                                    &kernel_input,
                                    &preupload_slot_index,
                                    &preupload_status);
+        if (b->recon_drain_broken.load(std::memory_order_acquire)) {
+            return -3;
+        }
+    }
+    if (!kernel_input) {
+        if (!b->h_in_pinned || b->h_in_pinned_bytes != input_bytes) {
+            if (b->h_in_pinned) {
+                cudaFreeHost(b->h_in_pinned);
+                b->h_in_pinned = NULL;
+                b->h_in_pinned_bytes = 0;
+            }
+            CK(cudaMallocHost((void**)&b->h_in_pinned, input_bytes));
+            b->h_in_pinned_bytes = input_bytes;
+        }
+        memcpy(b->h_in_pinned, in_bayer14, input_bytes);
     }
     const double lt_issue_utc = igpu_lt::issue_utc_ms(); /* the run span's host issue time (env-gated) */
-    CK(cudaEventRecord(b->ev_start, 0));
+    CK(cudaEventRecord(b->ev_start, b->recon_stream));
     if (!kernel_input) {
         CK(IGPU_LT_SYNC_CALL("run:upload_h2d",
-                             cudaMemcpy(b->d_in,
-                                        in_bayer14,
-                                        input_bytes,
-                                        cudaMemcpyHostToDevice)));
+                             cudaMemcpyAsync(b->d_in,
+                                             b->h_in_pinned,
+                                             input_bytes,
+                                             cudaMemcpyHostToDevice,
+                                             b->recon_stream)));
         kernel_input = b->d_in;
     }
-    CK(cudaEventRecord(b->ev_after_up, 0));
+    CK(cudaEventRecord(b->ev_after_up, b->recon_stream));
 
     /* ---- timed: kernel chain ---- */
     /* STAGE 1+2 */
-    IGPU_LT_LAUNCH("k_promote_match", gt, bt, 0,
-                   k_promote_match<<<gt,bt>>>(kernel_input, b->d_raw32, W, H));
+    IGPU_LT_LAUNCH("k_promote_match", gt, bt, b->recon_stream,
+                   k_promote_match<<<gt,bt,0,b->recon_stream>>>(kernel_input, b->d_raw32, W, H, rc));
 
+    if (frame->interp_method == 0) {
+        /* STAGE 3 (AMaZE, DUALISO-GPU-AMAZE-RECON-CUDA-1): gray -> edge direction -> edge interp
+         * over the CPU's planes; d_raw32 is the post-match buffer the CPU edge pass reads.
+         * edge_dir starts at d0 everywhere, as amaze_interpolate's init loop sets it. */
+        const int S = b->amaze_stride;
+        IGPU_LT_LAUNCH("k_amaze_gray", gt, bt, b->recon_stream,
+                       k_amaze_gray<<<gt,bt,0,b->recon_stream>>>(b->d_amaze_gray, b->d_amaze_red, b->d_amaze_green,
+                                                                 b->d_amaze_blue, b->d_amaze_squeezed, W, H, S));
+        CK(cudaMemsetAsync(b->d_amaze_edge, AMAZE_D0, n*sizeof(uint8_t), b->recon_stream));
+        if (W > 10 && H > 10) {
+            dim3 ge((W-10+15)/16,(H-10+15)/16);
+            IGPU_LT_LAUNCH("k_amaze_edgedir", ge, bt, b->recon_stream,
+                           k_amaze_edgedir<<<ge,bt,0,b->recon_stream>>>(b->d_amaze_edge, b->d_amaze_gray, b->d_raw32,
+                                                                        b->dd_raw2ev, b->d_amaze_mask, W, H, rc));
+        }
+        IGPU_LT_LAUNCH("k_amaze_interp", gt, bt, b->recon_stream,
+                       k_amaze_interp<<<gt,bt,0,b->recon_stream>>>(b->d_dark, b->d_bright, b->d_raw32,
+                                                                   b->d_amaze_red, b->d_amaze_green, b->d_amaze_blue,
+                                                                   b->d_amaze_squeezed, b->d_amaze_edge,
+                                                                   b->dd_raw2ev, dd_ev2raw_origin, W, H, S, rc));
+    } else {
     /* STAGE 3: mean23 over even-x indices */
     {
         int nx = (W-3-2+1)/2 + 1;
         dim3 g((nx+15)/16,(H+15)/16);
-        IGPU_LT_LAUNCH("k_mean23", g, bt, 0,
-                       k_mean23<<<g,bt>>>(b->d_raw32, b->d_dark, b->d_bright,
-                                          b->dd_raw2ev, dd_ev2raw_origin, W, H));
+        IGPU_LT_LAUNCH("k_mean23", g, bt, b->recon_stream,
+                       k_mean23<<<g,bt,0,b->recon_stream>>>(b->d_raw32, b->d_dark, b->d_bright,
+                                                            b->dd_raw2ev, dd_ev2raw_origin, W, H, rc));
+    }
     }
     /* STAGE 4: border (top, bottom, then cols - scalar order) */
-    { dim3 g((W+15)/16,(3+15)/16); IGPU_LT_LAUNCH("k_border_toprows", g, bt, 0, k_border_toprows<<<g,bt>>>(b->d_raw32,b->d_dark,b->d_bright,W,H)); }
-    { dim3 g((W+15)/16,(4+15)/16); IGPU_LT_LAUNCH("k_border_botrows", g, bt, 0, k_border_botrows<<<g,bt>>>(b->d_raw32,b->d_dark,b->d_bright,W,H)); }
-    { int t=256; dim3 g((H+t-1)/t); IGPU_LT_LAUNCH("k_border_cols", g, t, 0, k_border_cols<<<g,t>>>(b->d_raw32,b->d_dark,b->d_bright,W,H)); }
+    { dim3 g((W+15)/16,(3+15)/16); IGPU_LT_LAUNCH("k_border_toprows", g, bt, b->recon_stream, k_border_toprows<<<g,bt,0,b->recon_stream>>>(b->d_raw32,b->d_dark,b->d_bright,W,H,rc)); }
+    { dim3 g((W+15)/16,(4+15)/16); IGPU_LT_LAUNCH("k_border_botrows", g, bt, b->recon_stream, k_border_botrows<<<g,bt,0,b->recon_stream>>>(b->d_raw32,b->d_dark,b->d_bright,W,H,rc)); }
+    { int t=256; dim3 g((H+t-1)/t); IGPU_LT_LAUNCH("k_border_cols", g, t, b->recon_stream, k_border_cols<<<g,t,0,b->recon_stream>>>(b->d_raw32,b->d_dark,b->d_bright,W,H,rc)); }
 
     const int apply_chroma_smooth = (frame->chroma_smooth_method == 1);
     if (apply_chroma_smooth && !b->d_chroma_tmp) {
@@ -2124,14 +2589,14 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
     const uint32_t* bright_for_mix = b->d_bright;
     if (apply_chroma_smooth) {
         dim3 gcs(((W / 2) + 15) / 16, ((H / 2) + 15) / 16);
-        CK(cudaMemcpy(b->d_fullres_smooth,b->d_bright,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice));
-        CK(cudaMemcpy(b->d_halfres_smooth,b->d_dark,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice));
-        IGPU_LT_LAUNCH("k_chroma_smooth_2x2:bright", gcs, bt, 0,
-                       k_chroma_smooth_2x2<<<gcs,bt>>>(b->d_bright,b->d_fullres_smooth,
-                                                       b->dd_raw2ev,dd_ev2raw_origin,white_darkened,W,H));
-        IGPU_LT_LAUNCH("k_chroma_smooth_2x2:dark", gcs, bt, 0,
-                       k_chroma_smooth_2x2<<<gcs,bt>>>(b->d_dark,b->d_halfres_smooth,
-                                                       b->dd_raw2ev,dd_ev2raw_origin,white20,W,H));
+        CK(cudaMemcpyAsync(b->d_fullres_smooth,b->d_bright,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice,b->recon_stream));
+        CK(cudaMemcpyAsync(b->d_halfres_smooth,b->d_dark,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice,b->recon_stream));
+        IGPU_LT_LAUNCH("k_chroma_smooth_2x2:bright", gcs, bt, b->recon_stream,
+                       k_chroma_smooth_2x2<<<gcs,bt,0,b->recon_stream>>>(b->d_bright,b->d_fullres_smooth,
+                                                                         b->dd_raw2ev,dd_ev2raw_origin,white_darkened,W,H,rc));
+        IGPU_LT_LAUNCH("k_chroma_smooth_2x2:dark", gcs, bt, b->recon_stream,
+                       k_chroma_smooth_2x2<<<gcs,bt,0,b->recon_stream>>>(b->d_dark,b->d_halfres_smooth,
+                                                                         b->dd_raw2ev,dd_ev2raw_origin,white20,W,H,rc));
         bright_for_mix = b->d_fullres_smooth;
         dark_for_mix = b->d_halfres_smooth;
     }
@@ -2140,23 +2605,23 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
      * reconstruction on the original matched planes; smoothed source planes
      * feed the halfres mix and secondary fullres_smooth reconstruction. */
     if (apply_chroma_smooth) {
-        IGPU_LT_LAUNCH("k_fullres_phase_balance", gt, bt, 0,
-                       k_fullres_phase_balance<<<gt,bt>>>(b->d_fullres,b->d_dark,b->d_bright,
-                                                          b->dd_raw2ev,dd_ev2raw_origin,W,H));
+        IGPU_LT_LAUNCH("k_fullres_phase_balance", gt, bt, b->recon_stream,
+                       k_fullres_phase_balance<<<gt,bt,0,b->recon_stream>>>(b->d_fullres,b->d_dark,b->d_bright,
+                                                                            b->dd_raw2ev,dd_ev2raw_origin,W,H,rc));
     } else {
-        IGPU_LT_LAUNCH("k_fullres", gt, bt, 0,
-                       k_fullres<<<gt,bt>>>(b->d_fullres,b->d_dark,b->d_bright,W,H));
+        IGPU_LT_LAUNCH("k_fullres", gt, bt, b->recon_stream,
+                       k_fullres<<<gt,bt,0,b->recon_stream>>>(b->d_fullres,b->d_dark,b->d_bright,W,H,rc));
     }
 
     /* STAGE 6: mix halfres */
     if (frame->apply_dither) {
-        IGPU_LT_LAUNCH("k_mix_halfres_avx2", gt, bt, 0,
-                       k_mix_halfres_avx2<<<gt,bt>>>(b->d_halfres,bright_for_mix,dark_for_mix,
-                                                     b->dd_raw2ev,dd_ev2raw_origin,b->dd_mix,W,H));
+        IGPU_LT_LAUNCH("k_mix_halfres_avx2", gt, bt, b->recon_stream,
+                       k_mix_halfres_avx2<<<gt,bt,0,b->recon_stream>>>(b->d_halfres,bright_for_mix,dark_for_mix,
+                                                                       b->dd_raw2ev,dd_ev2raw_origin,b->dd_mix,W,H));
     } else {
-        IGPU_LT_LAUNCH("k_mix_halfres", gt, bt, 0,
-                       k_mix_halfres<<<gt,bt>>>(b->d_halfres,bright_for_mix,dark_for_mix,
-                                                b->dd_raw2ev,dd_ev2raw_origin,b->dd_mix,W,H));
+        IGPU_LT_LAUNCH("k_mix_halfres", gt, bt, b->recon_stream,
+                       k_mix_halfres<<<gt,bt,0,b->recon_stream>>>(b->d_halfres,bright_for_mix,dark_for_mix,
+                                                                  b->dd_raw2ev,dd_ev2raw_origin,b->dd_mix,W,H));
     }
 
     uint32_t* fullres_for_final = b->d_fullres;
@@ -2166,8 +2631,8 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
         /* CPU diso_get_full20bit calls mix_images(..., chroma_smooth_method=0)
          * after source-plane smoothing. The only post-mix chroma input is the
          * secondary fullres reconstruction from the smoothed source planes. */
-        IGPU_LT_LAUNCH("k_fullres:smooth", gt, bt, 0,
-                       k_fullres<<<gt,bt>>>(b->d_chroma_tmp,dark_for_mix,bright_for_mix,W,H));
+        IGPU_LT_LAUNCH("k_fullres:smooth", gt, bt, b->recon_stream,
+                       k_fullres<<<gt,bt,0,b->recon_stream>>>(b->d_chroma_tmp,dark_for_mix,bright_for_mix,W,H,rc));
         fullres_smooth = b->d_chroma_tmp;
     }
 
@@ -2178,23 +2643,23 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
          * smoothing enabled, the alias-map fullres-threshold gates are therefore
          * keyed from the smoothed bright plane, while final_blend still uses the
          * original bright/dark planes below. */
-        IGPU_LT_LAUNCH("k_alias_init", gt, bt, 0,
-                       k_alias_init<<<gt,bt>>>(b->d_alias,fullres_for_final,halfres_smooth,bright_for_mix,
-                                               b->dd_raw2ev,b->dd_frc_d,W,H));
-        CK(cudaMemcpy(b->d_aliasaux,b->d_alias,n*sizeof(uint16_t),cudaMemcpyDeviceToDevice));
-        { dim3 g((W-12+15)/16,(H-12+15)/16); IGPU_LT_LAUNCH("k_alias_rank", g, bt, 0, k_alias_rank<<<g,bt>>>(b->d_alias,b->d_aliasaux,bright_for_mix,b->dd_frc_d,W,H)); }
-        { dim3 g((W-12+15)/16,(H-12+15)/16); IGPU_LT_LAUNCH("k_alias_gauss", g, bt, 0, k_alias_gauss<<<g,bt>>>(b->d_alias,b->d_aliasaux,bright_for_mix,b->dd_frc_d,W,H)); }
-        { int nx=(W-2-2)/2+1, ny=(H-2-2)/2+1; dim3 g((nx+15)/16,(ny+15)/16); IGPU_LT_LAUNCH("k_alias_gray", g, bt, 0, k_alias_gray<<<g,bt>>>(b->d_alias,W,H)); }
+        IGPU_LT_LAUNCH("k_alias_init", gt, bt, b->recon_stream,
+                       k_alias_init<<<gt,bt,0,b->recon_stream>>>(b->d_alias,fullres_for_final,halfres_smooth,bright_for_mix,
+                                                                 b->dd_raw2ev,b->dd_frc_d,W,H,rc));
+        CK(cudaMemcpyAsync(b->d_aliasaux,b->d_alias,n*sizeof(uint16_t),cudaMemcpyDeviceToDevice,b->recon_stream));
+        { dim3 g((W-12+15)/16,(H-12+15)/16); IGPU_LT_LAUNCH("k_alias_rank", g, bt, b->recon_stream, k_alias_rank<<<g,bt,0,b->recon_stream>>>(b->d_alias,b->d_aliasaux,bright_for_mix,b->dd_frc_d,W,H)); }
+        { dim3 g((W-12+15)/16,(H-12+15)/16); IGPU_LT_LAUNCH("k_alias_gauss", g, bt, b->recon_stream, k_alias_gauss<<<g,bt,0,b->recon_stream>>>(b->d_alias,b->d_aliasaux,bright_for_mix,b->dd_frc_d,W,H)); }
+        { int nx=(W-2-2)/2+1, ny=(H-2-2)/2+1; dim3 g((nx+15)/16,(ny+15)/16); IGPU_LT_LAUNCH("k_alias_gray", g, bt, b->recon_stream, k_alias_gray<<<g,bt,0,b->recon_stream>>>(b->d_alias,W,H)); }
     }
 
     /* STAGE 8: overexposed. CPU mix_images marks from the same dark/bright
      * planes passed into the halfres mix; with source chroma smoothing those
      * are the smoothed source planes, not the original split planes. */
-    IGPU_LT_LAUNCH("k_over_mark", gt, bt, 0,
-                   k_over_mark<<<gt,bt>>>(b->d_overaux,bright_for_mix,dark_for_mix,W,H));
-    IGPU_LT_LAUNCH("k_over_bordercopy", gt, bt, 0,
-                   k_over_bordercopy<<<gt,bt>>>(b->d_over,b->d_overaux,W,H));
-    { dim3 g((W-6+15)/16,(H-6+15)/16); IGPU_LT_LAUNCH("k_over_blur", g, bt, 0, k_over_blur<<<g,bt>>>(b->d_over,b->d_overaux,W,H)); }
+    IGPU_LT_LAUNCH("k_over_mark", gt, bt, b->recon_stream,
+                   k_over_mark<<<gt,bt,0,b->recon_stream>>>(b->d_overaux,bright_for_mix,dark_for_mix,W,H,rc));
+    IGPU_LT_LAUNCH("k_over_bordercopy", gt, bt, b->recon_stream,
+                   k_over_bordercopy<<<gt,bt,0,b->recon_stream>>>(b->d_over,b->d_overaux,W,H));
+    { dim3 g((W-6+15)/16,(H-6+15)/16); IGPU_LT_LAUNCH("k_over_blur", g, bt, b->recon_stream, k_over_blur<<<g,bt,0,b->recon_stream>>>(b->d_over,b->d_overaux,W,H)); }
 
     const int apply_fullres_mesh_guard =
         frame->playback_preview_scale_factor == 1 &&
@@ -2203,67 +2668,68 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
         apply_chroma_smooth;
 
     if (apply_fullres_mesh_guard) {
-        IGPU_LT_LAUNCH("k_final_blend_mesh_guard", gt, bt, 0,
-                       k_final_blend_mesh_guard<<<gt,bt>>>(b->d_raw32,b->d_bright,halfres_smooth,
-                                                           fullres_for_final,fullres_smooth,
-                                                           b->d_dark,b->d_over,b->d_alias,
-                                                           b->dd_raw2ev,dd_ev2raw_origin,b->dd_frc_f,W,H));
-        CK(cudaMemcpy(b->d_fullres,b->d_raw32,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice));
-        IGPU_LT_LAUNCH("k_output_vertical_mesh_stabilize", gt, bt, 0,
-                       k_output_vertical_mesh_stabilize<<<gt,bt>>>(b->d_raw32,b->d_fullres,
-                                                                   b->dd_raw2ev,dd_ev2raw_origin,W,H));
-        CK(cudaMemcpy(b->d_fullres,b->d_raw32,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice));
-        IGPU_LT_LAUNCH("k_source_mesh_stabilize", gt, bt, 0,
-                       k_source_mesh_stabilize<<<gt,bt>>>(b->d_raw32,b->d_fullres,
-                                                          b->dd_raw2ev,dd_ev2raw_origin,W,H));
-        IGPU_LT_LAUNCH("k_flat_green_cell_balance", gt, bt, 0,
-                       k_flat_green_cell_balance<<<gt,bt>>>(b->d_raw32,b->dd_raw2ev,dd_ev2raw_origin,W,H));
-        IGPU_LT_LAUNCH("k_flat_chroma_guard", gt, bt, 0,
-                       k_flat_chroma_guard<<<gt,bt>>>(b->d_raw32,b->dd_raw2ev,dd_ev2raw_origin,W,H));
-        IGPU_LT_LAUNCH("k_convert16", gt, bt, 0,
-                       k_convert16<<<gt,bt>>>(b->d_out,b->d_raw32,W,H));
+        IGPU_LT_LAUNCH("k_final_blend_mesh_guard", gt, bt, b->recon_stream,
+                       k_final_blend_mesh_guard<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->d_bright,halfres_smooth,
+                                                                             fullres_for_final,fullres_smooth,
+                                                                             b->d_dark,b->d_over,b->d_alias,
+                                                                             b->dd_raw2ev,dd_ev2raw_origin,b->dd_frc_f,W,H,rc));
+        CK(cudaMemcpyAsync(b->d_fullres,b->d_raw32,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice,b->recon_stream));
+        IGPU_LT_LAUNCH("k_output_vertical_mesh_stabilize", gt, bt, b->recon_stream,
+                       k_output_vertical_mesh_stabilize<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->d_fullres,
+                                                                                     b->dd_raw2ev,dd_ev2raw_origin,W,H));
+        CK(cudaMemcpyAsync(b->d_fullres,b->d_raw32,n*sizeof(uint32_t),cudaMemcpyDeviceToDevice,b->recon_stream));
+        IGPU_LT_LAUNCH("k_source_mesh_stabilize", gt, bt, b->recon_stream,
+                       k_source_mesh_stabilize<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->d_fullres,
+                                                                            b->dd_raw2ev,dd_ev2raw_origin,W,H));
+        IGPU_LT_LAUNCH("k_flat_green_cell_balance", gt, bt, b->recon_stream,
+                       k_flat_green_cell_balance<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->dd_raw2ev,dd_ev2raw_origin,W,H));
+        IGPU_LT_LAUNCH("k_flat_chroma_guard", gt, bt, b->recon_stream,
+                       k_flat_chroma_guard<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->dd_raw2ev,dd_ev2raw_origin,W,H));
+        IGPU_LT_LAUNCH("k_convert16", gt, bt, b->recon_stream,
+                       k_convert16<<<gt,bt,0,b->recon_stream>>>(b->d_out,b->d_raw32,W,H));
     } else if (frame->apply_dither) {
         /* STAGE 9+10: default AVX2 export shape, fused to 16-bit with row dither. */
-        IGPU_LT_LAUNCH("k_final_blend16_avx2", gt, bt, 0,
-                       k_final_blend16_avx2<<<gt,bt>>>(b->d_out,b->d_bright,halfres_smooth,fullres_for_final,fullres_smooth,
-                                                       b->d_dark,b->d_over,b->d_alias,
-                                                       b->dd_raw2ev,dd_ev2raw_origin,b->dd_frc_f,b->df_randn05,W,H));
+        IGPU_LT_LAUNCH("k_final_blend16_avx2", gt, bt, b->recon_stream,
+                       k_final_blend16_avx2<<<gt,bt,0,b->recon_stream>>>(b->d_out,b->d_bright,halfres_smooth,fullres_for_final,fullres_smooth,
+                                                                         b->d_dark,b->d_over,b->d_alias,
+                                                                         b->dd_raw2ev,dd_ev2raw_origin,b->dd_frc_f,b->df_randn05,W,H,rc));
     } else {
         /* STAGE 9: scalar export shape, final blend to raw32. */
-        IGPU_LT_LAUNCH("k_final_blend", gt, bt, 0,
-                       k_final_blend<<<gt,bt>>>(b->d_raw32,b->d_bright,halfres_smooth,fullres_for_final,fullres_smooth,
-                                                b->d_dark,b->d_over,b->d_alias,
-                                                b->dd_raw2ev,dd_ev2raw_origin,b->dd_frc_f,W,H));
+        IGPU_LT_LAUNCH("k_final_blend", gt, bt, b->recon_stream,
+                       k_final_blend<<<gt,bt,0,b->recon_stream>>>(b->d_raw32,b->d_bright,halfres_smooth,fullres_for_final,fullres_smooth,
+                                                                  b->d_dark,b->d_over,b->d_alias,
+                                                                  b->dd_raw2ev,dd_ev2raw_origin,b->dd_frc_f,W,H,rc));
 
         /* STAGE 10: convert 20->16 without AVX2 row dither. */
-        IGPU_LT_LAUNCH("k_convert16", gt, bt, 0,
-                       k_convert16<<<gt,bt>>>(b->d_out,b->d_raw32,W,H));
+        IGPU_LT_LAUNCH("k_convert16", gt, bt, b->recon_stream,
+                       k_convert16<<<gt,bt,0,b->recon_stream>>>(b->d_out,b->d_raw32,W,H));
     }
 
     if (b->reduced_iso_notch == 1) {
         /* d_aliasaux is dead here: only k_alias_rank/k_alias_gauss read it
          * (STAGE 7), and the next run rewrites it from d_alias before reading. */
-        CK(cudaMemcpy(b->d_aliasaux,b->d_out,n*sizeof(uint16_t),cudaMemcpyDeviceToDevice));
-        IGPU_LT_LAUNCH("k_reduced_iso_period_notch", gt, bt, 0,
-                       k_reduced_iso_period_notch<<<gt,bt>>>(b->d_out,b->d_aliasaux,W,H));
+        CK(cudaMemcpyAsync(b->d_aliasaux,b->d_out,n*sizeof(uint16_t),cudaMemcpyDeviceToDevice,b->recon_stream));
+        IGPU_LT_LAUNCH("k_reduced_iso_period_notch", gt, bt, b->recon_stream,
+                       k_reduced_iso_period_notch<<<gt,bt,0,b->recon_stream>>>(b->d_out,b->d_aliasaux,W,H));
     }
 
     debug_dump_recon_stages(b, frame, fullres_smooth, halfres_smooth);
 
     CK(cudaGetLastError());
-    CK(cudaEventRecord(b->ev_after_kernel, 0));
+    CK(cudaEventRecord(b->ev_after_kernel, b->recon_stream));
 
     /* ---- timed: D2H download or CUDA->GL interop handoff ---- */
     if (output_to_gl_texture) {
-        const int rc = copy_bayer16_to_gl_r16_texture(b, gl_texture);
-        if (rc != 0) return rc;
+        const int gl_rc = copy_bayer16_to_gl_r16_texture(b, gl_texture);
+        if (gl_rc != 0) return gl_rc;
     } else if (out_kind == IGPU_OUT_CPU16) {
         CK(IGPU_LT_SYNC_CALL("run:download_d2h",
-                             cudaMemcpy(out_bayer16, b->d_out, n*sizeof(uint16_t), cudaMemcpyDeviceToHost)));
+                             cudaMemcpyAsync(out_bayer16, b->d_out, n*sizeof(uint16_t), cudaMemcpyDeviceToHost, b->recon_stream)));
     }
-    CK(cudaEventRecord(b->ev_after_dl, 0));
+    CK(cudaEventRecord(b->ev_after_dl, b->recon_stream));
     CK(IGPU_LT_SYNC_CALL("run:ev_after_dl", cudaEventSynchronize(b->ev_after_dl)));
     igpu_lt::poll();
+    drain_guard.disarm();
 
     /* collect timings */
     float up=0, kern=0, dl=0, tot=0;
@@ -2291,6 +2757,7 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
         b->preupload[preupload_slot_index].state = 0;
     }
     LeaveCriticalSection(&b->preupload_lock);
+    preupload_release_guard.disarm();
     return 0;
 }
 
@@ -2401,6 +2868,7 @@ int igpu_recon_retain_last_device_output(igpu_recon_backend* b,
         !b->d_out || !b->have_clip) {
         return -1;
     }
+    if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
     CK(cudaSetDevice(b->device));
 
     int slot = -1;
@@ -2433,15 +2901,19 @@ int igpu_recon_retain_last_device_output(igpu_recon_backend* b,
         b->retained_device_output_allocated_bytes += (uint64_t)bytes;
     }
 
-    CK(cudaMemcpy(b->retained_device_output[slot],
-                  b->d_out,
-                  bytes,
-                  cudaMemcpyDeviceToDevice));
-    /* PLAYBACK-STARTUP-WAIT-S1-WARM-RECON-DETERMINISM-1 F-c: a device-to-device cudaMemcpy returns before the copy has
-     * run, on the default stream, and every reader of the retained pointer (the AMaZE streams, the warm reuse capture
-     * and compare) is cudaStreamNonBlocking, so none of them is ordered after it. The copy is host-complete before the
-     * pointer is handed out. */
-    CK(IGPU_LT_SYNC_CALL("retain:d2d_sync", cudaStreamSynchronize(0)));
+    ReconStreamDrainGuard drain_guard(b->recon_stream, "retain:error_drain_sync", &b->recon_drain_broken);
+    drain_guard.arm();
+    CK(cudaMemcpyAsync(b->retained_device_output[slot],
+                       b->d_out,
+                       bytes,
+                       cudaMemcpyDeviceToDevice,
+                       b->recon_stream));
+    /* PLAYBACK-STARTUP-WAIT-S1-WARM-RECON-DETERMINISM-1 F-c: a device-to-device cudaMemcpyAsync returns before the
+     * copy has run on b->recon_stream, and every reader of the retained pointer (the AMaZE streams, the warm reuse
+     * capture and compare) is cudaStreamNonBlocking, so none of them is ordered after it. The copy is host-complete
+     * before the pointer is handed out. */
+    CK(IGPU_LT_SYNC_CALL("retain:d2d_sync", cudaStreamSynchronize(b->recon_stream)));
+    drain_guard.disarm();
     uint64_t next = b->next_retained_device_output_token++;
     if (next == 0) {
         next = b->next_retained_device_output_token++;
@@ -2478,6 +2950,7 @@ int igpu_recon_copy_last_device_output_to_gl_texture(igpu_recon_backend* b,
     if (!b || !b->d_out || !b->have_clip || gl_texture == 0) {
         return -1;
     }
+    if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
     CK(cudaSetDevice(b->device));
     return copy_bayer16_to_gl_r16_texture(b, gl_texture);
 }
@@ -2488,6 +2961,7 @@ int igpu_recon_allocated_bytes(igpu_recon_backend* b, uint64_t* bytes)
     if (!b || !bytes) return -1;
     const uint64_t tracked =
         b->clip_allocated_bytes +
+        b->amaze_allocated_bytes +
         b->lut_allocated_bytes +
         b->retained_device_output_allocated_bytes +
         b->preupload_device_allocated_bytes;
@@ -2517,6 +2991,100 @@ int igpu_recon_set_iso_pattern(igpu_recon_backend* b, const int* is_bright)
         if (is_bright[i] != 0 && is_bright[i] != 1) return -1;
     }
     for (int i = 0; i < 4; i++) b->is_bright[i] = is_bright[i];
+    return 0;
+}
+
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: the CPU AMaZE planes for the NEXT run only (igpu_recon.h). Copies
+ * synchronously (pageable H2D), so the host buffers are free as soon as this returns. The mask is
+ * re-uploaded only when its generation changes (0 = always). Any failure leaves no frame armed. */
+IGPU_API
+int igpu_recon_set_amaze_frame(igpu_recon_backend* b, const igpu_recon_amaze_frame_t* frame)
+{
+    if (!b) return -1;
+    b->amaze_frame_ready = 0;
+    if (!frame || !b->have_clip || !frame->red || !frame->green || !frame->blue ||
+        !frame->squeezed || !frame->fullres_mask) return -1;
+    if (b->recon_drain_broken.load(std::memory_order_acquire)) return -3;
+    const int W = b->width, H = b->height;
+    /* r5 (sol r4 B2): the AMaZE floor (igpu_recon.h), the app prepare's 33 x 33, before any upload. */
+    if (W < IGPU_RECON_AMAZE_MIN_DIM || H < IGPU_RECON_AMAZE_MIN_DIM) return -1;
+    if (frame->plane_rows != H || frame->plane_stride < W + 2) return -1;
+    for (int y = 0; y < H; ++y) {
+        if (frame->squeezed[y] < 0 || frame->squeezed[y] >= frame->plane_rows) return -1;
+    }
+    CK(cudaSetDevice(b->device));
+
+    const size_t n = (size_t)W * (size_t)H;
+    const size_t cells = (size_t)frame->plane_rows * (size_t)frame->plane_stride;
+    /* Each buffer on its own, so a failed allocation leaves the others counted and the next
+     * call allocates only what is still missing. The clip dims cannot change under them:
+     * a set_clip at new dims frees all of these (free_clip_buffers). */
+    if (!b->d_amaze_gray) {
+        CK(cudaMalloc(&b->d_amaze_gray, n*sizeof(uint32_t)));
+        b->amaze_allocated_bytes += (uint64_t)n * sizeof(uint32_t);
+    }
+    if (!b->d_amaze_edge) {
+        CK(cudaMalloc(&b->d_amaze_edge, n*sizeof(uint8_t)));
+        b->amaze_allocated_bytes += (uint64_t)n;
+    }
+    if (!b->d_amaze_squeezed) {
+        CK(cudaMalloc(&b->d_amaze_squeezed, (size_t)H*sizeof(int)));
+        b->amaze_allocated_bytes += (uint64_t)H * sizeof(int);
+    }
+    if (!b->d_amaze_mask) {
+        b->amaze_mask_valid = 0;
+        CK(cudaMalloc(&b->d_amaze_mask, (size_t)RAW2EV_COUNT*sizeof(uint8_t)));
+        b->amaze_allocated_bytes += (uint64_t)RAW2EV_COUNT;
+    }
+    /* r2 adversary A3: each plane buffer is counted the moment it exists and uncounted the moment
+     * it is freed, so a failed cudaMalloc leaves allocated_bytes equal to what is live. A plane is
+     * (re)allocated when missing or smaller than this frame needs; amaze_plane_cells is the size
+     * every live plane has (all three are allocated at the same size). */
+    if (b->amaze_plane_cells < cells) {
+        float** planes[3] = { &b->d_amaze_red, &b->d_amaze_green, &b->d_amaze_blue };
+        for (int i = 0; i < 3; ++i) {
+            if (*planes[i]) {
+                cudaFree(*planes[i]);
+                *planes[i] = NULL;
+                const uint64_t old_bytes = (uint64_t)b->amaze_plane_cells * sizeof(float);
+                b->amaze_allocated_bytes = b->amaze_allocated_bytes >= old_bytes
+                    ? b->amaze_allocated_bytes - old_bytes : 0;
+            }
+        }
+        b->amaze_plane_cells = cells;
+    }
+    {
+        float** planes[3] = { &b->d_amaze_red, &b->d_amaze_green, &b->d_amaze_blue };
+        for (int i = 0; i < 3; ++i) {
+            if (!*planes[i]) {
+                CK(cudaMalloc(planes[i], b->amaze_plane_cells*sizeof(float)));
+                b->amaze_allocated_bytes += (uint64_t)b->amaze_plane_cells * sizeof(float);
+            }
+        }
+    }
+    /* Drain b->recon_stream on both success and partial-failure exits so
+     * caller-owned host plane/mask buffers are free as soon as this returns. */
+    ReconStreamDrainGuard drain_guard(b->recon_stream, "set_amaze_frame:drain_sync", &b->recon_drain_broken);
+    drain_guard.arm();
+    CK(cudaMemcpyAsync(b->d_amaze_red,   frame->red,   cells*sizeof(float), cudaMemcpyHostToDevice, b->recon_stream));
+    CK(cudaMemcpyAsync(b->d_amaze_green, frame->green, cells*sizeof(float), cudaMemcpyHostToDevice, b->recon_stream));
+    CK(cudaMemcpyAsync(b->d_amaze_blue,  frame->blue,  cells*sizeof(float), cudaMemcpyHostToDevice, b->recon_stream));
+    CK(cudaMemcpyAsync(b->d_amaze_squeezed, frame->squeezed, (size_t)H*sizeof(int), cudaMemcpyHostToDevice, b->recon_stream));
+    const int upload_mask = !b->amaze_mask_valid || frame->fullres_mask_generation == 0 ||
+                            frame->fullres_mask_generation != b->amaze_mask_generation;
+    if (upload_mask) {
+        b->amaze_mask_valid = 0;
+        CK(cudaMemcpyAsync(b->d_amaze_mask, frame->fullres_mask, (size_t)RAW2EV_COUNT, cudaMemcpyHostToDevice, b->recon_stream));
+    }
+    CK(IGPU_LT_SYNC_CALL("set_amaze_frame:sync", cudaStreamSynchronize(b->recon_stream)));
+    drain_guard.disarm();
+    if (upload_mask) {
+        b->amaze_mask_generation = frame->fullres_mask_generation;
+        b->amaze_mask_valid = 1;
+    }
+    b->amaze_stride = frame->plane_stride;
+    b->amaze_rows = frame->plane_rows;
+    b->amaze_frame_ready = 1;
     return 0;
 }
 

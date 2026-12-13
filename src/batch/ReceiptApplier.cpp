@@ -2,6 +2,7 @@
 #include "BatchContext.h"
 #include "BatchLogger.h"
 #include "LookAssistAnalysis.h"
+#include "RawLevelsValidator.h"
 #include "ReceiptGradeMapping.h"
 #include "ReceiptSafety.h"
 
@@ -13,10 +14,14 @@
 #include <QtGlobal>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 namespace
@@ -26,25 +31,12 @@ using namespace lookassist;
 
 static uint16_t headlessAutoCorrectRawBlackLevel( mlvObject_t *mlvObject )
 {
-    int factor = 1;
-    switch( getMlvBitdepth( mlvObject ) )
-    {
-        case 10: factor = 16;
-            break;
-        case 12: factor = 4;
-            break;
-        default:
-            break;
-    }
+    const int factor = rawlevels::levelScale( getMlvBitdepth( mlvObject ) );
     if( getMlvOriginalBlackLevel( mlvObject ) >= (1700 / factor)
      && getMlvOriginalBlackLevel( mlvObject ) <= (2200 / factor) )
         return getMlvOriginalBlackLevel( mlvObject );
 
-    if( getMlvCameraModel( mlvObject ) == 0x80000218
-     || getMlvCameraModel( mlvObject ) == 0x80000261 )
-        return 1792 / factor;
-
-    return 2048 / factor;
+    return static_cast<uint16_t>( rawlevels::canonicalBlack( getMlvCameraModel( mlvObject ), getMlvBitdepth( mlvObject ) ) );
 }
 
 static bool headlessDualIsoEnabled( ReceiptSettings *receipt, mlvObject_t *mlvObject )
@@ -69,7 +61,7 @@ static uint16_t headlessAutoCorrectRawWhiteLevel( ReceiptSettings *receipt, mlvO
     const bool restrictedLossless =
         ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
         && originalWhite > 0
-        && originalWhite < 15000;
+        && originalWhite * rawlevels::levelScale( getMlvBitdepth( mlvObject ) ) < 15000;   // 14-bit equivalent, as llrawproc (A5)
 
     if( restrictedLossless && headlessDualIsoEnabled( receipt, mlvObject ) )
     {
@@ -84,11 +76,13 @@ static uint16_t headlessRestrictedLosslessDualIsoOutputWhiteLevel( ReceiptSettin
 {
     if( !mlvObject ) return 0;
 
-    const int originalWhite = getMlvOriginalWhiteLevel( mlvObject );
+    /* RAW-LEVELS-AUTO-DETECT-1: the white in effect (RAWI current), not the header's, so a validated / hand-set white
+     * on a clip whose header white is wrong decides restricted lossless the way llrawproc does (raw_info.white_level). */
+    const int originalWhite = getMlvWhiteLevel( mlvObject );
     const bool restrictedLossless =
         ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 )
         && originalWhite > 0
-        && originalWhite < 15000;
+        && originalWhite * rawlevels::levelScale( getMlvBitdepth( mlvObject ) ) < 15000;   // 14-bit equivalent, as llrawproc (A5)
 
     if( !restrictedLossless || !headlessDualIsoEnabled( receipt, mlvObject ) )
         return static_cast<uint16_t>( qBound( 0, originalWhite, 65535 ) );
@@ -190,8 +184,11 @@ static void restoreHeadlessLookAssistBaseline( ReceiptSettings *receipt )
     receipt->setVibrance( receipt->lookAssistBaselineVibrance() );
     receipt->setShadows( receipt->lookAssistBaselineShadows() );
     receipt->setHighlights( receipt->lookAssistBaselineHighlights() );
-    receipt->setRawBlack( receipt->lookAssistBaselineRawBlack() );
-    receipt->setRawWhite( receipt->lookAssistBaselineRawWhite() );
+    /* RAW-LEVELS-AUTO-DETECT-1: a level that was decided (user / header pinned / pasted, or a level the validator decided)
+     * is not Look Assist's; r13 (B1): an abstained level is, as on fork/master */
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
+    if( !owned.black ) receipt->setRawBlack( receipt->lookAssistBaselineRawBlack() );
+    if( !owned.white ) receipt->setRawWhite( receipt->lookAssistBaselineRawWhite() );
     receipt->setChromaSmooth( qBound( 0, receipt->lookAssistBaselineChromaSmooth(), 3 ) );
     restoreHeadlessLookAssistGradationCurve( receipt );
 }
@@ -201,17 +198,29 @@ static void applyHeadlessRawLevelsAutoFix( ReceiptSettings *receipt,
                                            processingObject_t *processingObject )
 {
     if( !receipt || !mlvObject || !processingObject ) return;
+    /* RAW-LEVELS-AUTO-DETECT-1: a level the user or the validator decided is left alone. r13 (fable / opus key3 r12 B1):
+     * per level, and an abstained level was decided by nobody, so it gets fork/master's correction (a header black outside
+     * 1700..2200 at 14 bits becomes the canonical black), as the GUI's Look Assist applies it. */
+    const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
+    if( owned.black && owned.white ) return;
+    /* r2 pass 3 A9 (f89f0590): with Raw Fix OFF the GUI renders the header pair whatever Look Assist puts on the sliders
+     * (on_horizontalSliderRaw*_valueChanged), so batch leaves the runtime levels at the header too. */
+    if( !receipt->rawFixesEnabled() ) return;
 
-    const uint16_t black = headlessAutoCorrectRawBlackLevel( mlvObject );
-    const uint16_t white = headlessAutoCorrectRawWhiteLevel( receipt, mlvObject );
-
-    receipt->setRawBlack( black * 10 );
-    receipt->setRawWhite( white );
-
-    setMlvBlackLevel( mlvObject, black );
-    processingSetBlackLevel( processingObject, black, getMlvBitdepth( mlvObject ) );
-    setMlvWhiteLevel( mlvObject, white );
-    processingSetWhiteLevel( processingObject, white, getMlvBitdepth( mlvObject ) );
+    if( !owned.black )
+    {
+        const uint16_t black = headlessAutoCorrectRawBlackLevel( mlvObject );
+        receipt->setRawBlack( black * 10 );
+        setMlvBlackLevel( mlvObject, black );
+        processingSetBlackLevel( processingObject, black, getMlvBitdepth( mlvObject ) );
+    }
+    if( !owned.white )
+    {
+        const uint16_t white = headlessAutoCorrectRawWhiteLevel( receipt, mlvObject );
+        receipt->setRawWhite( white );
+        setMlvWhiteLevel( mlvObject, white );
+        processingSetWhiteLevel( processingObject, white, getMlvBitdepth( mlvObject ) );
+    }
     llrpResetFpmStatus( mlvObject );
     llrpResetBpmStatus( mlvObject );
     llrpResetDngBWLevels( mlvObject );
@@ -277,6 +286,94 @@ static void restoreHeadlessRawLevels( const HeadlessRawLevels &levels,
 
 }
 
+void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
+                                             mlvObject_t *mlvObject,
+                                             processingObject_t *processingObject,
+                                             bool resetUnsetToOriginal)
+{
+    if( !receipt || !mlvObject || !processingObject ) return;
+
+    /* ---- Raw black / white levels ----
+     * -1 = use file defaults (do not override in applyToMlv; restore file defaults when resetUnsetToOriginal is true).
+     * RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A11): with Raw Fix OFF the GUI's level handlers apply the header
+     * (getMlvOriginal*Level) whatever the receipt holds; batch applies the same pair, so an auto-corrected receipt
+     * saved with Raw Fix off renders the same levels in both. */
+    const bool rawFixOff = !receipt->rawFixesEnabled();
+    const bool explicitBlack = !rawFixOff && receipt->rawBlack() != -1;
+    const bool explicitWhite = !rawFixOff && receipt->rawWhite() != -1;
+    const int origBlack = getMlvOriginalBlackLevel( mlvObject );
+    const int origWhite = getMlvOriginalWhiteLevel( mlvObject );
+    const int bppNative = getMlvBitdepth( mlvObject );
+    int receiptRawBlackX10 = receipt->rawBlack();
+    int receiptRawWhite = receipt->rawWhite();
+    if( rawFixOff )
+    {
+        if( receiptRawBlackX10 != -1 || resetUnsetToOriginal ) receiptRawBlackX10 = origBlack * 10;
+        if( receiptRawWhite != -1 || resetUnsetToOriginal ) receiptRawWhite = origWhite;
+    }
+    else if( resetUnsetToOriginal )
+    {
+        // Sentinel -1 restores original file header defaults unclamped (e.g. a 12-bit clip with header white 5000).
+        if( receiptRawBlackX10 == -1 ) receiptRawBlackX10 = origBlack * 10;
+        if( receiptRawWhite == -1 ) receiptRawWhite = origWhite;
+    }
+    /* RAW-LEVELS-AUTO-DETECT-1 r6 (pass 6 A6, 877fb79e): the GUI's RAW sliders span the clip's NATIVE range
+     * (initRawBlackAndWhite: white 0 .. 2^bpp - 1, black x10 0 .. (2^bpp - 1) * 10), so a pasted 14-bit pair on a 12-bit
+     * clip grades as the slider's end there; batch applies the same range to explicit overrides only (never to header
+     * defaults restored from Raw Fix OFF or sentinel -1). */
+    int whiteMax = -1;
+    if( !rawFixOff )
+    {
+        if( bppNative >= 1 && bppNative <= 16 )
+        {
+            whiteMax = ( 2 << ( bppNative - 1 ) ) - 1;
+            if( explicitWhite ) receiptRawWhite = std::max( 0, std::min( receiptRawWhite, whiteMax ) );
+            if( explicitBlack ) receiptRawBlackX10 = std::max( 0, std::min( receiptRawBlackX10, whiteMax * 10 ) );
+        }
+    }
+    const bool applyWhite = ( receiptRawWhite != -1 );
+    const bool applyBlack = ( receiptRawBlackX10 != -1 );
+    if( !applyWhite && !applyBlack ) return;
+
+    int finalWhite = applyWhite ? receiptRawWhite : getMlvWhiteLevel( mlvObject );
+    if( applyWhite && explicitWhite )
+    {
+        /* Clamp: white must be above black.
+         * r6 (pass 6 A5, 877fb79e): the SAME clamp as the GUI's white handler (white >= black + 1, none with Raw Fix
+         * off), so the literal header pair 2048/2049 reaches the runtime unchanged in both. */
+        const double bl = applyBlack ? ( receiptRawBlackX10 / 10.0 )
+                                     : static_cast<double>( getMlvBlackLevel( mlvObject ) );
+        if( finalWhite <= bl + 1 ) finalWhite = static_cast<int>( bl + 1 );
+        /* r6 pass 7 (b6d19a48 A2): the GUI's white slider then caps the raised white at its maximum (setValue clamps),
+         * and the black handler lowers black below it: 1023.0 / 1023 on a 10-bit clip ends as 1022 / 1023 in both. */
+        if( whiteMax > 0 && finalWhite > whiteMax ) finalWhite = whiteMax;
+    }
+
+    double finalBlack = applyBlack ? ( receiptRawBlackX10 / 10.0 )
+                                   : static_cast<double>( getMlvBlackLevel( mlvObject ) );
+    if( applyBlack && explicitBlack )
+    {
+        /* Clamp: black must be below white.
+         * r6 (pass 6 A5): the GUI black handler's clamp (black <= white - 1, none with Raw Fix off). */
+        if( finalBlack >= finalWhite - 1 )
+            finalBlack = std::max( 0.0, static_cast<double>( finalWhite - 1 ) );
+    }
+
+    // Apply both levels to mlvObject, then rebuild the processing LUT ONCE atomically (processingSetBlackAndWhiteLevel
+    // guards span <= 0 and clamps in double so degenerate/tight native pairs stay safe without mutating native levels).
+    if( applyWhite ) setMlvWhiteLevel( mlvObject, finalWhite );
+    if( applyBlack ) setMlvBlackLevel( mlvObject, finalBlack );
+    processingSetBlackAndWhiteLevel( processingObject,
+                                     applyBlack ? static_cast<float>( finalBlack ) : -1.0f,
+                                     applyWhite ? finalWhite : -1,
+                                     bppNative );
+    llrpResetFpmStatus( mlvObject );
+    llrpResetBpmStatus( mlvObject );
+    /* RAW-LEVELS-AUTO-DETECT-1: the DNG black / white llrawproc publishes are re-derived from the levels just set
+     * (the dual-ISO step above reset them from the header's). */
+    llrpResetDngBWLevels( mlvObject );
+}
+
 void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
 {
     using namespace receipt_grade;
@@ -334,7 +431,8 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
 
 void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  mlvObject_t *mlvObject,
-                                 processingObject_t *processingObject)
+                                 processingObject_t *processingObject,
+                                 const rawlevels::Policy *rawLevels)
 {
     /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
     clampToGuiRanges( receipt );
@@ -381,13 +479,10 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     processingSetTransformation( processingObject, receipt->upsideDown() );
 
     /* ---- Vertical stripes ----
-     * -1 = auto-detect: enable for Canon 5D3 (cameraModel 0x80000285) */
+     * -1 = legacy uninitialized: default off (avoid clipped-sky column banding) */
     if( receipt->verticalStripes() == -1 )
     {
-        if( getMlvCameraModel( mlvObject ) == 0x80000285 )
-            llrpSetVerticalStripeMode( mlvObject, 1 );
-        else
-            llrpSetVerticalStripeMode( mlvObject, 0 );
+        llrpSetVerticalStripeMode( mlvObject, 0 );
     }
     else
     {
@@ -400,6 +495,14 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     /* ==== Dual ISO — complex logic faithfully extracted from setSliders() ==== */
 
     receiptSanitizeClipLocalDualIsoState( receipt, mlvObject );
+
+    /* RAW-LEVELS-AUTO-DETECT-1: validate-and-fix the RAW levels into the receipt (the same resolver setSliders calls,
+     * right after the same sanitizer). nullptr = no validation (tests, perf and other callers are unchanged). */
+    if( rawLevels )
+    {
+        const rawlevels::Resolution resolution = rawlevels::resolveReceiptRawLevels( receipt, mlvObject, *rawLevels );
+        BatchLogger::out( QStringLiteral( "[BATCH] RAW_LEVELS %1\n" ).arg( rawlevels::formatRawLevelsFields( resolution ) ) );
+    }
 
     /* Step 1: Resolve dualIsoForced (-1 = uninitialized) */
     if( receipt->dualIsoForced() == -1 )
@@ -599,34 +702,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         llrpComputeStripesOn( mlvObject );
     }
 
-    /* ---- Raw black / white levels ----
-     * -1 = use file defaults (do not override). */
-    if( receipt->rawWhite() != -1 )
-    {
-        int wl = receipt->rawWhite();
-        /* Clamp: white must be above black */
-        int bl = (receipt->rawBlack() != -1) ? (int)(receipt->rawBlack() / 10.0)
-                                             : getMlvBlackLevel( mlvObject );
-        if( wl <= bl + 1 ) wl = bl + 2;
-
-        setMlvWhiteLevel( mlvObject, wl );
-        processingSetWhiteLevel( processingObject, wl, getMlvBitdepth( mlvObject ) );
-        llrpResetFpmStatus( mlvObject );
-        llrpResetBpmStatus( mlvObject );
-    }
-
-    if( receipt->rawBlack() != -1 )
-    {
-        double rawBlack = receipt->rawBlack() / 10.0;
-        /* Clamp: black must be below white */
-        if( rawBlack >= getMlvWhiteLevel( mlvObject ) - 1 )
-            rawBlack = getMlvWhiteLevel( mlvObject ) - 2;
-
-        setMlvBlackLevel( mlvObject, rawBlack );
-        processingSetBlackLevel( processingObject, rawBlack, getMlvBitdepth( mlvObject ) );
-        llrpResetFpmStatus( mlvObject );
-        llrpResetBpmStatus( mlvObject );
-    }
+    /* ---- Raw black / white levels ---- (shared canonical helper with Look Assist RevertBaseline) */
+    applyRawLevelsToRuntime( receipt, mlvObject, processingObject, false );
 
     /* ---- AgX tonemap ----
      * Phase E7: previously the AgX gate in processing_can_use_basic_matrix_fast_path
@@ -650,6 +727,27 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     resetMlvCachedFrame( mlvObject );
 }
 
+double ReceiptApplier::lookAssistRawThumbnailWhiteCeiling(mlvObject_t *mlvObject)
+{
+    if( !mlvObject ) return 255.0;
+    if( mlvObject->llrawproc && llrpHQDualIso( mlvObject ) )
+    {
+        pthread_mutex_lock( &mlvObject->llrawproc_mutex );
+        const int dngBlack = mlvObject->llrawproc->dng_black_level;
+        const int dngWhite = mlvObject->llrawproc->dng_white_level;
+        const int dngBitDepth = mlvObject->llrawproc->dng_bit_depth;
+        pthread_mutex_unlock( &mlvObject->llrawproc_mutex );
+        return lookAssistRawThumbnailWhiteCeiling8Bit( dngBlack, dngWhite, dngBitDepth );
+    }
+    const int rawBlack = static_cast<int>( getMlvBlackLevel( mlvObject ) );
+    const int currentWhite = static_cast<int>( getMlvWhiteLevel( mlvObject ) );
+    const int originalWhite = static_cast<int>( getMlvOriginalWhiteLevel( mlvObject ) );
+    const int effectiveWhite = ( currentWhite > rawBlack && originalWhite > rawBlack )
+                             ? qMin( currentWhite, originalWhite )
+                             : ( currentWhite > rawBlack ? currentWhite : originalWhite );
+    return lookAssistRawThumbnailWhiteCeiling8Bit( rawBlack, effectiveWhite, getMlvBitdepth( mlvObject ) );
+}
+
 int ReceiptApplier::lookAssistRecoveryIso(mlvObject_t *mlvObject)
 {
     if( !mlvObject || !mlvObject->llrawproc || llrpGetDualIsoValidity( mlvObject ) != DISO_VALID ) return 0;
@@ -671,13 +769,24 @@ bool ReceiptApplier::asShotWhiteBalanceControls(mlvObject_t *mlvObject, int *tem
     {
         *temperature = 6000;
         if( ( mlvObject->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_DNGSEQ ) == 0 ) break;
+        int fittedTemperature = 6000;
+        int fittedTint = 0;
+        // Prefer the exact immutable open-time AsShotNeutral fit from the opened DNG sequence
+        // so reopen WB matches per-frame delta anchoring without 1/1024 WBAL truncation drift.
+        if( mlvObject->dng_sequence != nullptr )
+        {
+            if( getMlvDngOpenTimeWbAnchor( mlvObject, &fittedTemperature, &fittedTint ) )
+            {
+                *temperature = fittedTemperature;
+                *tint = fittedTint;
+            }
+            break;
+        }
         const double neutral[3] = {
             static_cast<double>( getMlvWbRgain( mlvObject ) ) / 1024.0,
             static_cast<double>( getMlvWbGgain( mlvObject ) ) / 1024.0,
             static_cast<double>( getMlvWbBgain( mlvObject ) ) / 1024.0
         };
-        int fittedTemperature = 6000;
-        int fittedTint = 0;
         if( processingWhiteBalanceControlsForAsShotNeutral( neutral, &fittedTemperature, &fittedTint ) )
         {
             *temperature = fittedTemperature;
@@ -721,7 +830,8 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
                                             int downscaleFactor,
                                             int cpuCores,
                                             LookAssistStats *out,
-                                            int *validSamples)
+                                            int *validSamples,
+                                            const std::function<void(int completed, int total)> &progressCallback)
 {
     if( validSamples ) *validSamples = 0;
     if( !mlvObject || !mlvObject->processing || !out || downscaleFactor <= 0 ) return false;
@@ -781,12 +891,16 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             ++renderedCount;
         }
 
+        if( progressCallback )
+        {
+            progressCallback( s + 1, totalFrames <= 1 ? 1 : 3 );
+        }
         if( totalFrames <= 1 ) break;
     }
     processingFreeClone( displayClone );
 
-    if( validSamples ) *validSamples = valid;
-    if( valid <= 0 ) return false;
+    if( validSamples ) *validSamples = valid > 0 ? valid : renderedCount;
+    if( renderedCount <= 0 ) return false;
 
     *out = lookAssistDisplayMeterAggregate( rendered, renderedCount );
     return true;
@@ -870,10 +984,131 @@ LookAssistRenderBalanceFn ReceiptApplier::lookAssistBalanceRenderer(mlvObject_t 
                                                               bool isolated,
                                                               bool displayLevels)
 {
+    struct PreparedIsolatedSourceCache
+    {
+        std::mutex mutex;
+        bool valid = false;
+        int rawW = 0;
+        int rawH = 0;
+        int blackLevel = -1;
+        int whiteLevel = -1;
+        int disoMode = -1;
+        int disoInterp = -1;
+        int chromaSmooth = -1;
+        processingObject_t *levelsClone = nullptr;
+        std::vector<uint16_t> downscaledRgb16;
+
+        ~PreparedIsolatedSourceCache()
+        {
+            if( levelsClone ) processingFreeClone( levelsClone );
+        }
+    };
+
+    const auto preparedCache = isolated ? std::make_shared<PreparedIsolatedSourceCache>()
+                                        : std::shared_ptr<PreparedIsolatedSourceCache>();
+
     return [=]( double exposureStops, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
     {
         if( !out || thumbWidth <= 0 || thumbHeight <= 0 ) return false;
         out->rgb.assign( static_cast<size_t>( thumbWidth ) * static_cast<size_t>( thumbHeight ) * 3u, 0 );
+        if( isolated && preparedCache && mlvObject && mlvObject->processing && downscaleFactor > 0 )
+        {
+            const int rawW = getMlvWidth( mlvObject );
+            const int rawH = getMlvHeight( mlvObject );
+            if( rawW / downscaleFactor == thumbWidth && rawH / downscaleFactor == thumbHeight )
+            {
+                std::lock_guard<std::mutex> lock( preparedCache->mutex );
+                const int curBlack = getMlvBlackLevel( mlvObject );
+                const int curWhite = getMlvWhiteLevel( mlvObject );
+                const int curDiso = llrpGetDualIsoMode( mlvObject );
+                const int curInterp = llrpGetDualIsoInterpolationMethod( mlvObject );
+                const int curCs = llrpGetChromaSmoothMode( mlvObject );
+
+                mlv_processed_thumbnail_settings_t settings;
+                memset( &settings, 0, sizeof( settings ) );
+                settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                               | MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE;
+                if( displayLevels ) settings.flags |= MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+                settings.white_balance_kelvin = temperature;
+                settings.white_balance_tint = tint / 10.0;
+                settings.exposure_stops = exposureStops;
+
+                const bool cacheMatches = preparedCache->valid
+                                       && preparedCache->levelsClone != nullptr
+                                       && preparedCache->rawW == rawW
+                                       && preparedCache->rawH == rawH
+                                       && preparedCache->blackLevel == curBlack
+                                       && preparedCache->whiteLevel == curWhite
+                                       && preparedCache->disoMode == curDiso
+                                       && preparedCache->disoInterp == curInterp
+                                       && preparedCache->chromaSmooth == curCs;
+                if( !cacheMatches )
+                {
+                    preparedCache->valid = false;
+                    if( preparedCache->levelsClone )
+                    {
+                        processingFreeClone( preparedCache->levelsClone );
+                        preparedCache->levelsClone = nullptr;
+                    }
+                    preparedCache->levelsClone = processingCloneForAnalysis( mlvObject->processing );
+                    preparedCache->downscaledRgb16.assign(
+                        static_cast<size_t>( thumbWidth ) * static_cast<size_t>( thumbHeight ) * 3u, 0 );
+                    int preparedOk = 0;
+                    if( preparedCache->levelsClone )
+                    {
+                        const int previousReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+                        preparedOk = prepare_area_average_downscale_thumnail_source_cachefree(
+                            mlvObject,
+                            frameIndex,
+                            downscaleFactor,
+                            qMax( 1, cpuCores ),
+                            preparedCache->levelsClone,
+                            &settings,
+                            preparedCache->downscaledRgb16.data() );
+                        llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previousReadOnly );
+                    }
+                    if( !preparedOk )
+                    {
+                        if( preparedCache->levelsClone )
+                        {
+                            processingFreeClone( preparedCache->levelsClone );
+                            preparedCache->levelsClone = nullptr;
+                        }
+                        preparedCache->downscaledRgb16.clear();
+                        return false;
+                    }
+                    preparedCache->rawW = rawW;
+                    preparedCache->rawH = rawH;
+                    preparedCache->blackLevel = curBlack;
+                    preparedCache->whiteLevel = curWhite;
+                    preparedCache->disoMode = curDiso;
+                    preparedCache->disoInterp = curInterp;
+                    preparedCache->chromaSmooth = curCs;
+                    preparedCache->valid = true;
+                }
+
+                processingObject_t *clone = processingCloneForAnalysis( preparedCache->levelsClone );
+                if( !clone ) return false;
+                const int rendered = render_area_average_downscale_thumnail_from_prepared_rgb16(
+                    frameIndex,
+                    rawW,
+                    rawH,
+                    downscaleFactor,
+                    qMax( 1, cpuCores ),
+                    clone,
+                    preparedCache->levelsClone,
+                    &settings,
+                    preparedCache->downscaledRgb16.data(),
+                    out->rgb.data() );
+                processingFreeClone( clone );
+                if( !rendered ) return false;
+                out->width = thumbWidth;
+                out->height = thumbHeight;
+                out->downscaleFactor = downscaleFactor;
+                out->stats = analyzeLookAssistThumbnail( out->rgb.data(), thumbWidth, thumbHeight );
+                return out->stats.median > 0.0;
+            }
+        }
         if( !processedThumbnailAtBalance( mlvObject, frameIndex, downscaleFactor, cpuCores, exposureStops,
                                           temperature, tint, isolated, out->rgb.data(), displayLevels ) )
             return false;
@@ -941,7 +1176,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // It shapes the sliders only: the scene verdict and the white-balance decision below are the same for both.
     const LookAssistFlavorSelection flavorSelection = lookAssistSelectFlavor(
         lookAssistFlavorEnvironmentValue(), receipt->lookAssistFlavor(), QString() );
-    const LookAssistFlavor flavor = flavorSelection.flavor;
+    LookAssistFlavor flavor = flavorSelection.flavor;
     if( flavorSelection.unknownValue && !masterScenePass )
         BatchLogger::err( QStringLiteral(
             "[BATCH] WARNING LOOK_ASSIST unknown flavor '%1' from %2; using classic\n" )
@@ -1051,7 +1286,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     if( canAnalyzeProcessedColor
      && receipt->chromaSmooth() == 0
      && headlessRestrictedLosslessDualIsoOutputWhiteLevel( receipt, mlvObject )
-        > getMlvOriginalWhiteLevel( mlvObject ) )
+        > getMlvWhiteLevel( mlvObject ) )
     {
         receipt->setChromaSmooth( 1 );
         llrpSetChromaSmoothMode( mlvObject, 1 );
@@ -1062,6 +1297,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
 
     LookAssistStats processedColorStats;
     bool useProcessedColorStats = false;
+    double colorAnalysisExposureLiftStops = 0.0;
     if( canAnalyzeProcessedColor )
     {
         processedThumbnail.resize( colorWidth * colorHeight * 3 );
@@ -1091,11 +1327,40 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             colorWidth,
             colorHeight );
         const int minColorBalanceSamples = qMax( 32, ( colorWidth * colorHeight ) / 100 );
+        // Dark flat-floor Dual-ISO Night clips can render near-black at unlifted exposure (median ~13, p95 ~33),
+        // leaving too few neutral samples (>= luma 20) and no patch pixels (>= luma 70). Lift the analysis-only
+        // processed thumbnail into readable midtones so colour balance and AWB patch search read real Dual-ISO pixels.
+        if( !renderedAtPresetExposure && processedRendered )
+        {
+            const double liftStops =
+                lookAssistFlatFloorColorAnalysisLiftStops( stats, processedColorStats, minColorBalanceSamples );
+            if( liftStops > 0.0 )
+            {
+                QByteArray liftedThumbnail;
+                liftedThumbnail.resize( colorWidth * colorHeight * 3 );
+                const double liftedStops = mlvObject->processing->exposure_stops + liftStops;
+                if( processedThumbnailAtExposure( mlvObject, frameIndex, colorDownscaleFactor, 1, liftedStops,
+                                                  reinterpret_cast<unsigned char *>( liftedThumbnail.data() ) ) )
+                {
+                    const LookAssistStats liftedStats = analyzeLookAssistThumbnail(
+                        reinterpret_cast<const unsigned char *>( liftedThumbnail.constData() ),
+                        colorWidth,
+                        colorHeight );
+                    if( lookAssistShouldAdoptLiftedColorAnalysis( processedColorStats, liftedStats, minColorBalanceSamples ) )
+                    {
+                        processedThumbnail.swap( liftedThumbnail );
+                        processedColorStats = liftedStats;
+                        colorAnalysisExposureLiftStops = liftStops;
+                    }
+                }
+            }
+        }
         // r3 adversary pass 5 A1 sibling (same rule as the GUI): an unrendered buffer is never the measurement.
         useProcessedColorStats =
             processedRendered &&
             processedColorStats.median > 0.0 &&
             processedColorStats.balanceSamples >= minColorBalanceSamples;
+        lookAssistSetProcessedChromaStats( &stats, processedRendered, processedColorStats, minColorBalanceSamples );
     }
 
     // The same display-space exposure meter the GUI runs, at every playback scale: batch export lands on the
@@ -1136,6 +1401,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const int autoWbDownscaleFactor = useProcessedColorStats
                                     ? colorDownscaleFactor
                                     : downscaleFactor;
+    const double autoWbMaxChannelCeiling = useProcessedColorStats
+        ? 255.0
+        : lookAssistRawThumbnailWhiteCeiling( mlvObject );
     const LookAssistAutoWhiteBalancePatch autoWbPatch =
         findLookAssistAutoWhiteBalancePatch(
             autoWbThumbnail,
@@ -1143,12 +1411,14 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             autoWbHeight,
             autoWbDownscaleFactor,
             raw_w,
-            raw_h );
+            raw_h,
+            autoWbMaxChannelCeiling );
 
     // The one white-balance decision, shared with the GUI (sync and async): solve -> stability ->
     // damping -> as-shot prior -> clamp. Nothing here re-implements any step.
     LookAssistWhiteBalanceRequest wbRequest;
     wbRequest.stats = &stats;
+    wbRequest.colorStats = useProcessedColorStats ? &processedColorStats : nullptr;
     // The colour pictures were rendered at the scene's own lift; the daylight patch gates judge them there, and the
     // metered exposure is only what gets applied.
     if( displayStatsValid )
@@ -1156,6 +1426,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     wbRequest.scene = scene;
     wbRequest.patch = autoWbPatch;
     wbRequest.solvedOnProcessedPicture = useProcessedColorStats;
+    wbRequest.colorAnalysisExposureLiftStops = colorAnalysisExposureLiftStops;
     wbRequest.baseTemperature = baseTemperature;
     wbRequest.baseTint = baseTint;
     // Corroborated daylight without a trusted patch is balanced from the rendered picture (same shared
@@ -1164,16 +1435,74 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     wbRequest.rawHeight = raw_h;
     wbRequest.renderBalance = lookAssistBalanceRenderer( mlvObject, frameIndex, colorDownscaleFactor,
                                                    colorWidth, colorHeight, 1, false );
+    wbRequest.rotated180 = ( processingObject && processingObject->transformation == TR_ROT180 );
+    wbRequest.masterScenePass = masterScenePass;
+    if( !masterScenePass )
+    {
+        wbRequest.renderTungstenBalance = lookAssistMeasureOnlyDisplayRenderer( mlvObject, frameIndex, colorDownscaleFactor,
+                                                                                colorWidth, colorHeight, 1 );
+    }
     // [Jun-9 WB RESTORE] live solver (was findMlvWhiteBalanceIsolated); same signature.
     // Batch CLI is single-threaded so the live solver is safe here.
     const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(
         wbRequest,
         [&]( int rawX, int rawY, int *solvedTemperature, int *solvedTint )
         {
-            findMlvWhiteBalanceAtAnalysisLevels( mlvObject, static_cast<uint64_t>( frameIndex ), rawX, rawY,
-                                                 solvedTemperature, solvedTint, 0 );
+            const int solved = findMlvWhiteBalanceAtAnalysisLevels( mlvObject, static_cast<uint64_t>( frameIndex ), rawX, rawY,
+                                                                    solvedTemperature, solvedTint, 0 );
+            if( !solved && solvedTemperature )
+            {
+                *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp;
+            }
         },
         &preset );
+    if( wb.tungstenRefineAttempted )
+    {
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST tungsten_refine frame=%1 refined=%2 reason=%3 renders=%4 warmFraction=%5 "
+            "baseSamples=%6 finalSamples=%7 candidateBalance=%8/%9 finalBalance=%10/%11\n" )
+            .arg( frameIndex )
+            .arg( wb.tungstenRefined ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( wb.tungstenRefineReason )
+            .arg( wb.tungstenRefineRenders )
+            .arg( wb.tungstenRefineWarmFraction, 0, 'f', 3 )
+            .arg( wb.tungstenRefineBaseSamples )
+            .arg( wb.tungstenRefineFinalSamples )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint ) );
+    }
+    if( wb.coolDaylightRescueAttempted )
+    {
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST cool_daylight_rescue frame=%1 rescued=%2 reason=%3 renders=%4 baseCool=%5 verifyCool=%6 "
+            "candidateBalance=%7/%8 finalBalance=%9/%10\n" )
+            .arg( frameIndex )
+            .arg( wb.coolDaylightRescued ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( wb.coolDaylightRescueReason )
+            .arg( wb.coolDaylightRescueRenders )
+            .arg( wb.coolDaylightBaseCoolFraction, 0, 'f', 3 )
+            .arg( wb.coolDaylightVerifyCoolFraction, 0, 'f', 3 )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint ) );
+    }
+    if( wb.fluorescentRefineAttempted )
+    {
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST fluorescent_refine frame=%1 refined=%2 reason=%3 renders=%4 "
+            "candidateBalance=%5/%6 finalBalance=%7/%8\n" )
+            .arg( frameIndex )
+            .arg( wb.fluorescentRefined ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( wb.fluorescentRefineReason )
+            .arg( wb.fluorescentRefineRenders )
+            .arg( wb.candidateTemperature )
+            .arg( wb.candidateTint )
+            .arg( wb.temperature )
+            .arg( wb.tint ) );
+    }
     if( wb.legacyBalance && !masterScenePass )
     {
         BatchLogger::out( QStringLiteral(
@@ -1238,6 +1567,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         stats = windowLitStats;
         scene = windowLitScene;
         preset = windowLitPreset;
+        lookAssistApplyFlavorDeltas( &preset, scene, flavor );
     }
     lookAssistTraceSurfaceSearch( &decisionTrace, windowLit );
     if( windowLit.candidate )
@@ -1294,12 +1624,36 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // The applied window-lit evidence's verified balance, or the one white-balance decision's.
     const int temperature = windowLitApplied ? windowLit.appliedTemperature : wb.temperature;
     const int tint = windowLitApplied ? windowLit.appliedTint : wb.tint;
+    int finalTemperature = temperature;
+    int finalTint = tint;
+    if( !windowLitApplied && !masterScenePass )
+    {
+        LookAssistStats manualDaylightStats = stats;
+        LookAssistScene manualDaylightScene = scene;
+        LookAssistPreset manualDaylightPreset = preset;
+        LookAssistWhiteBalanceRequest manualDaylightRequest = wbRequest;
+        manualDaylightRequest.stats = &manualDaylightStats;
+        const LookAssistStats *const manualDaylightDisplay = displayStatsValid ? (&displayStats) : nullptr;
+        const LookAssistManualLensDaylightCheck manualDaylight = resolveLookAssistManualLensDaylight(
+            manualDaylightRequest, wb, &manualDaylightStats, &manualDaylightScene, &manualDaylightPreset,
+            useProcessedColorStats ? (&processedColorStats) : nullptr,
+            manualDaylightDisplay );
+        if( manualDaylight.applies )
+        {
+            stats = manualDaylightStats;
+            scene = manualDaylightScene;
+            preset = manualDaylightPreset;
+            lookAssistApplyFlavorDeltas( &preset, scene, flavor );
+            finalTemperature = manualDaylight.appliedTemperature;
+            finalTint = manualDaylight.appliedTint;
+        }
+    }
 
     receipt->setExposure( preset.exposure );
     receipt->setContrast( preset.contrast );
     receipt->setPivot( preset.pivot );
-    receipt->setTemperature( temperature );
-    receipt->setTint( tint );
+    receipt->setTemperature( finalTemperature );
+    receipt->setTint( finalTint );
     receipt->setVibrance( preset.vibrance );
     receipt->setShadows( preset.shadows );
     receipt->setHighlights( preset.highlights );
@@ -1307,15 +1661,248 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     receipt->setLookAssistBaselineValid( true );
     // Film's colour grade, after the preset (its tone is already in the sliders above). The baseline restore at the top of
     // this pass put the user's curve back, so the decision is made against the user's own curve.
-    const QString filmGrade = applyHeadlessLookAssistFilmGrade( receipt, scene, flavor );
+    QString filmGrade = applyHeadlessLookAssistFilmGrade( receipt, scene, flavor );
+
+    // Unified post-apply safety & exposure retreat (matches GUI sync & async via lookAssistResolvePostSafety).
+    // Even during masterScenePass, a required WB-shift verification (|tempDelta| >= 800 K or raw-neutral-patch < 4500 K)
+    // still runs so large shifts can never bypass fail-closed verification.
+    bool headlessSafetyFallback = false;
+    const bool needsPostBalanceVerification =
+        lookAssistNeedsPostBalanceVerification( baseTemperature, finalTemperature,
+                                                autoWhiteBalanceSource, autoWhiteBalanceValid );
+    const bool canRunHeadlessPostSafety =
+        ( canAnalyzeProcessedColor && !masterScenePass ) || needsPostBalanceVerification;
+    if( canRunHeadlessPostSafety )
+    {
+        const int minColorBalanceSamples = qMax( 32, ( colorWidth * colorHeight ) / 100 );
+        const bool floorLiftedNight = !masterScenePass && lookAssistIsFloorLiftedNightThumbnail( scene, stats );
+        const int baselineExposure = receipt->lookAssistBaselineValid()
+                                   ? receipt->lookAssistBaselineExposure()
+                                   : preset.exposure;
+        const int headlessRawWhite = receipt->rawWhite() != -1
+                                   ? receipt->rawWhite()
+                                   : static_cast<int>( getMlvWhiteLevel( mlvObject ) );
+        const int headlessOriginalRawWhite = static_cast<int>( getMlvOriginalWhiteLevel( mlvObject ) );
+        auto renderHeadlessPost = [&]( int testExposure, LookAssistStats *outStats ) -> bool
+        {
+            if( colorWidth <= 0 || colorHeight <= 0 )
+            {
+                *outStats = LookAssistStats();
+                return false;
+            }
+            processingObject_t *clone = processingCloneForAnalysis( processingObject );
+            if( !clone ) return false;
+            ReceiptSettings probeReceipt = *receipt;
+            probeReceipt.setExposure( qBound( -400, testExposure, 400 ) );
+            applyLookAssistGradeToProcessing( &probeReceipt, clone );
+            processingSetWhiteBalance( clone, finalTemperature, finalTint / 10.0 );
+            QByteArray postThumb;
+            postThumb.resize( colorWidth * colorHeight * 3 );
+            mlv_processed_thumbnail_settings_t postSettings;
+            memset( &postSettings, 0, sizeof( postSettings ) );
+            postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+            const int rendered = get_area_average_downscale_thumnail_with_processing_cachefree(
+                mlvObject, frameIndex, colorDownscaleFactor, 1, clone, &postSettings,
+                reinterpret_cast<unsigned char *>( postThumb.data() ) );
+            processingFreeClone( clone );
+            if( !rendered )
+            {
+                *outStats = LookAssistStats();
+                return false;
+            }
+            *outStats = analyzeLookAssistThumbnail(
+                reinterpret_cast<const unsigned char *>( postThumb.constData() ),
+                colorWidth, colorHeight );
+            return true;
+        };
+
+        LookAssistStats postStats;
+        const bool postRendered = renderHeadlessPost( preset.exposure, &postStats );
+        const bool postStatsValid =
+            postRendered && postStats.median > 0.0 && postStats.balanceSamples >= minColorBalanceSamples;
+        LookAssistPostSafetyInput safetyInput;
+        safetyInput.scene = scene;
+        safetyInput.floorLiftedNight = floorLiftedNight;
+        safetyInput.canAnalyzeProcessedColor = canRunHeadlessPostSafety && colorWidth > 0 && colorHeight > 0;
+        safetyInput.useProcessedColorStats = useProcessedColorStats;
+        safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
+        safetyInput.autoWhiteBalanceSource = autoWhiteBalanceSource;
+        safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;
+        safetyInput.chromaSmoothAutoApplied = chromaSmoothAutoApplied;
+        safetyInput.baseTemperature = baseTemperature;
+        safetyInput.baseTint = baseTint;
+        safetyInput.finalTemperature = finalTemperature;
+        safetyInput.finalTint = finalTint;
+        safetyInput.rawWhite = headlessRawWhite;
+        safetyInput.originalRawWhite = headlessOriginalRawWhite;
+        safetyInput.postStatsValid = postStatsValid;
+        safetyInput.postStatsRendered = postRendered && postStats.visibleSamples >= 32;
+        safetyInput.postBalanceVerificationRequired = needsPostBalanceVerification;
+        safetyInput.postStats = postStats;
+        safetyInput.allowGreenCastEscalation = masterScenePass
+            ? false
+            : lookAssistAllowGreenCastEscalation(
+                  canAnalyzeProcessedColor,
+                  ( colorAnalysisExposureLiftStops > 0.0
+                    || autoWhiteBalanceDecision == QStringLiteral("rejected-unstable") ),
+                  baseTint,
+                  finalTint );
+        safetyInput.flavor = flavor;
+
+        int currentProbeExposure = preset.exposure;
+        const LookAssistPostSafetyOutcome safetyOutcome = lookAssistResolvePostSafety(
+            safetyInput,
+            preset.exposure,
+            baselineExposure,
+            [&]( int exp ) -> int
+            {
+                currentProbeExposure = qBound( -400, exp, 400 );
+                return currentProbeExposure;
+            },
+            [&]() -> LookAssistRetreatMeasurement
+            {
+                LookAssistRetreatMeasurement m;
+                LookAssistStats rungStats;
+                const bool rungRendered = renderHeadlessPost( currentProbeExposure, &rungStats );
+                const bool hasBalance =
+                    rungRendered && rungStats.median > 0.0 && rungStats.balanceSamples >= minColorBalanceSamples;
+                const bool hasVisible =
+                    lookAssistRetreatMeasurementHasVisibleCoverage( rungRendered, rungStats, minColorBalanceSamples );
+                m.valid = hasBalance || hasVisible;
+                m.stats = rungStats;
+                LookAssistPostSafetyInput rungInput = safetyInput;
+                rungInput.postStatsValid = m.valid;
+                rungInput.postStatsRendered = rungRendered && rungStats.visibleSamples >= 32;
+                rungInput.postStats = rungStats;
+                if( !hasBalance && hasVisible )
+                {
+                    // Dark visible rung without neutral balance samples: check ordinary cast AND floor-lifted AWB risk.
+                    m.visibleGreenAxis =
+                        rungStats.visibleMeanG - ( ( rungStats.visibleMeanR + rungStats.visibleMeanB ) * 0.5 );
+                    m.warning = lookAssistColorCastWarning(
+                        true, rungStats, m.visibleGreenAxis, finalTemperature, 0.0,
+                        safetyInput.allowGreenCastEscalation, flavor );
+                    m.warning = lookAssistPromoteGlobalBlueCastWarning(
+                        m.warning, true, rungStats, m.visibleGreenAxis,
+                        finalTemperature - baseTemperature, finalTemperature, false );
+                    if( !lookAssistColorCastShouldFailClosed(
+                            m.warning, rungStats.greenArtifactRatio, rungStats.greenArtifactMeanAxis,
+                            m.visibleGreenAxis, true )
+                     && lookAssistProcessedFloorLiftedAwbRisk( floorLiftedNight, useProcessedColorStats,
+                                                               autoWhiteBalanceValid, baseTemperature, baseTint,
+                                                               finalTemperature, finalTint, false, rungStats,
+                                                               m.visibleGreenAxis, autoWhiteBalanceSource ) )
+                    {
+                        m.warning = QStringLiteral("processed-floor-lifted-awb-risk");
+                    }
+                }
+                else
+                {
+                    const LookAssistPostSafetyDecision rungDecision =
+                        evaluateLookAssistPostSafety( rungInput, currentProbeExposure, baselineExposure );
+                    m.visibleGreenAxis = rungDecision.visibleGreenAxis;
+                    m.warning = rungDecision.warning;
+                }
+                return m;
+            } );
+
+        if( safetyOutcome.finalAction == LookAssistSafetyAction::Keep && safetyOutcome.retreated )
+        {
+            preset.exposure = safetyOutcome.finalExposure;
+            receipt->setExposure( preset.exposure );
+        }
+        else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )
+        {
+            headlessSafetyFallback = true;
+            restoreHeadlessLookAssistBaseline( receipt );
+            applyRawLevelsToRuntime( receipt, mlvObject, processingObject, true );
+            const int targetChromaSmooth = qBound(
+                0,
+                chromaSmoothAutoApplied ? 1 : receipt->lookAssistBaselineChromaSmooth(),
+                3 );
+            receipt->setChromaSmooth( targetChromaSmooth );
+            llrpSetChromaSmoothMode( mlvObject, targetChromaSmooth );
+            llrpResetFpmStatus( mlvObject );
+            llrpResetBpmStatus( mlvObject );
+            flavor = LookAssistFlavor::Classic;
+            receipt->setLookAssistFlavor( QStringLiteral("classic") );
+            preset.exposure = receipt->exposure();
+            finalTemperature = receipt->temperature() == -1 ? baseTemperature : receipt->temperature();
+            finalTint = receipt->tint();
+            filmGrade = QStringLiteral("none");
+            BatchLogger::out( QStringLiteral(
+                "[BATCH] LOOK_ASSIST safety_fallback frame=%1 warning=%2 decision=%3\n" )
+                .arg( frameIndex )
+                .arg( safetyOutcome.finalWarning )
+                .arg( autoWhiteBalanceDecision ) );
+        }
+    }
     // Appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical. No '%'
     // in it.
-    const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
+    QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
+    if( headlessSafetyFallback )
+    {
+        filmGradeLogTail.clear();
+        receipt->setLookAssistKeyframes( QString() );
+    }
 
-    processingSetWhiteBalance( processingObject, temperature, tint / 10.0 );
+    processingSetWhiteBalance( processingObject, finalTemperature, finalTint / 10.0 );
     resetMlvCache( mlvObject );
     resetMlvCachedFrame( mlvObject );
 
+    if( !headlessSafetyFallback && receipt->lookAssistDynamic() )
+    {
+        LookAssistKeyframeCurve existingCurve;
+        if( LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
+            && !existingCurve.isEmpty() )
+        {
+            // Preserve user-saved / manually-trimmed dynamic curve verbatim (canonical form).
+            receipt->setLookAssistKeyframes( existingCurve.serialize() );
+            BatchLogger::out( QStringLiteral(
+                "[BATCH] LOOK_ASSIST dynamic_curve source=saved keyframes=%1 dynamic=%2\n" )
+                .arg( static_cast<int>( existingCurve.keyframes.size() ) )
+                .arg( existingCurve.isDynamic() ? QStringLiteral("true") : QStringLiteral("false") ) );
+        }
+        else
+        {
+            const int cutIn0 = qBound( 0,
+                                       receipt->cutIn() > 0 ? static_cast<int>( receipt->cutIn() - 1 ) : 0,
+                                       totalFrames - 1 );
+            const int cutOut0 = qBound( cutIn0,
+                                        ( receipt->cutOut() == 0 || receipt->cutOut() > static_cast<uint32_t>( totalFrames ) )
+                                            ? ( totalFrames - 1 )
+                                            : static_cast<int>( receipt->cutOut() - 1 ),
+                                        totalFrames - 1 );
+            LookAssistKeyframe anchorKeyframe;
+            anchorKeyframe.frameIndex = frameIndex;
+            anchorKeyframe.exposure = receipt->exposure();
+            anchorKeyframe.temperature = finalTemperature;
+            anchorKeyframe.tint = finalTint;
+            const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
+            LookAssistKeyframeCurve dynamicCurve;
+            if( sampleDynamicLookAssistCurve( mlvObject,
+                                              processingObject,
+                                              cutIn0,
+                                              cutOut0,
+                                              anchorKeyframe,
+                                              wbBounds,
+                                              colorDownscaleFactor,
+                                              1,
+                                              LookAssistDynamicConfig(),
+                                              &dynamicCurve )
+                && !dynamicCurve.isEmpty() )
+            {
+                receipt->setLookAssistKeyframes( dynamicCurve.serialize() );
+                BatchLogger::out( QStringLiteral(
+                    "[BATCH] LOOK_ASSIST dynamic_curve source=sampled keyframes=%1 dynamic=%2\n" )
+                    .arg( static_cast<int>( dynamicCurve.keyframes.size() ) )
+                    .arg( dynamicCurve.isDynamic() ? QStringLiteral("true") : QStringLiteral("false") ) );
+            }
+        }
+    }
+
+    const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =
+        ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;
     BatchLogger::out( QStringLiteral(
         "[BATCH] LOOK_ASSIST applied frame=%1 scene=%2 median=%3 p95=%4 p99=%5 exposure=%6 temperature=%7 tint=%8 autoWbValid=%9 autoWbSource=%10 autoWbDecision=%11 autoWbDamping=%12 autoWbCandidateTemp=%13 autoWbCandidateTint=%14 chromaSmoothAuto=%15 rawBlack=%16 rawWhite=%17 p05=%18 clipHigh=%19 balanceRGB=%20/%21/%22 balanceSamples=%23 patchValid=%24 patchLuma=%25 patchChroma=%26 patchBlueAmber=%27 patchGreenAxis=%28 refineRenders=%29 refineStartScore=%30 refineScore=%31 refineBlueAmber=%32 refineGreen=%33 masterScenePass=%34 initialPatchChecked=%35 initialPatchRefused=%36 initialPatchBaseChroma=%37 initialPatchFinalChroma=%38 %39 flavor=%40\n" )
         .replace( QLatin1Char('\n'), filmGradeLogTail + QLatin1Char('\n') )
@@ -1325,8 +1912,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( stats.p95, 0, 'f', 2 )
         .arg( stats.p99, 0, 'f', 2 )
         .arg( preset.exposure )
-        .arg( temperature )
-        .arg( tint )
+        .arg( finalTemperature )
+        .arg( finalTint )
         .arg( autoWhiteBalanceValid ? QStringLiteral("true") : QStringLiteral("false") )
         .arg( autoWhiteBalanceSource )
         .arg( autoWhiteBalanceDecision )
@@ -1342,11 +1929,11 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( stats.balanceG, 0, 'f', 1 )
         .arg( stats.balanceB, 0, 'f', 1 )
         .arg( stats.balanceSamples )
-        .arg( autoWbPatch.valid ? QStringLiteral("true") : QStringLiteral("false") )
-        .arg( autoWbPatch.luma, 0, 'f', 1 )
-        .arg( autoWbPatch.chroma, 0, 'f', 1 )
-        .arg( autoWbPatch.blueAmberAxis, 0, 'f', 1 )
-        .arg( autoWbPatch.greenAxis, 0, 'f', 1 )
+        .arg( loggedAutoWbPatch.valid ? QStringLiteral("true") : QStringLiteral("false") )
+        .arg( loggedAutoWbPatch.luma, 0, 'f', 1 )
+        .arg( loggedAutoWbPatch.chroma, 0, 'f', 1 )
+        .arg( loggedAutoWbPatch.blueAmberAxis, 0, 'f', 1 )
+        .arg( loggedAutoWbPatch.greenAxis, 0, 'f', 1 )
         .arg( wb.refineRenders )
         .arg( wb.refineStartScore, 0, 'f', 2 )
         .arg( wb.refineScore, 0, 'f', 2 )
@@ -1360,6 +1947,300 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( lookAssistDecisionLogFields( stats, decisionTrace ) )
         .arg( lookAssistFlavorName( flavor ) ) );
 
+    return true;
+}
+
+bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
+                                                  const processingObject_t *baseProcessing,
+                                                  int cutIn0,
+                                                  int cutOut0,
+                                                  const lookassist::LookAssistKeyframe &anchorKeyframe,
+                                                  const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
+                                                  int downscaleFactor,
+                                                  int cpuCores,
+                                                  const lookassist::LookAssistDynamicConfig &cfg,
+                                                  lookassist::LookAssistKeyframeCurve *outCurve,
+                                                  const std::function<bool()> &isCancelled,
+                                                  const std::function<void(int completed, int total)> &progressCallback,
+                                                  const std::vector<mlvObject_t *> &parallelMlvObjects)
+{
+    if( !mlvObject || !baseProcessing || !outCurve ) return false;
+    outCurve->keyframes.clear();
+
+    const int totalFrames = static_cast<int>( getMlvFrames( mlvObject ) );
+    if( totalFrames <= 0 ) return false;
+    const int clampedCutIn = qBound( 0, cutIn0, totalFrames - 1 );
+    const int clampedCutOut = qBound( clampedCutIn, cutOut0, totalFrames - 1 );
+
+    const int rawW = mlvObject->RAWI.xRes;
+    const int rawH = mlvObject->RAWI.yRes;
+    if( rawW <= 0 || rawH <= 0 ) return false;
+
+    int ds = downscaleFactor;
+    if( ds <= 0 )
+    {
+        if( rawW > 4000 || rawH > 2500 ) ds = 12;
+        else if( rawW > 2800 || rawH > 1900 ) ds = 10;
+        else if( rawW > 1800 || rawH > 1200 ) ds = 8;
+        else ds = 6;
+    }
+    const int width = rawW / ds;
+    const int height = rawH / ds;
+    if( width <= 0 || height <= 0 ) return false;
+
+    const std::vector<int> sampleFrames =
+        lookAssistDynamicSampleFrames( clampedCutIn, clampedCutOut, getMlvFramerate( mlvObject ), cfg );
+    if( sampleFrames.empty() ) return false;
+    if( sampleFrames.size() == 1 )
+    {
+        std::vector<LookAssistDynamicSample> single( 1 );
+        single[0].frameIndex = anchorKeyframe.frameIndex;
+        single[0].valid = true;
+        single[0].exposure = anchorKeyframe.exposure;
+        single[0].temperature = anchorKeyframe.temperature;
+        single[0].tint = anchorKeyframe.tint;
+        *outCurve = buildLookAssistKeyframeCurve( single, anchorKeyframe, wbBounds, cfg );
+        return !outCurve->isEmpty();
+    }
+
+    processingObject_t *clone = processingCloneForAnalysis( baseProcessing );
+    if( !clone ) return false;
+
+    mlv_processed_thumbnail_settings_t settings;
+    memset( &settings, 0, sizeof( settings ) );
+    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SIMPLE_CONTRAST
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SHADOWS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_HIGHLIGHTS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE
+                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+    settings.exposure_stops = receipt_grade::exposureStops( anchorKeyframe.exposure );
+    settings.white_balance_kelvin = anchorKeyframe.temperature;
+    settings.white_balance_tint = receipt_grade::tint( anchorKeyframe.tint );
+
+    std::vector<unsigned char> thumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
+    const int cores = qMax( 1, cpuCores );
+    const bool rotated180 = ( baseProcessing->transformation == TR_ROT180 );
+    const int prevReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+
+    // Render anchor frame once to establish the target midtone luminance.
+    const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
+    double anchorTargetMedian = 96.0;
+    if( get_area_average_downscale_thumnail_with_processing_cachefree(
+            mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
+    {
+        const LookAssistStats anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        if( anchorStats.median >= 8.0 )
+            anchorTargetMedian = anchorStats.median;
+    }
+
+    const int totalSamples = static_cast<int>( sampleFrames.size() );
+    std::vector<LookAssistDynamicSample> orderedSamples( sampleFrames.size() );
+
+    auto sampleSingleFrame = [&]( mlvObject_t *workerMlv,
+                                  processingObject_t *workerProc,
+                                  std::vector<unsigned char> &workerThumb,
+                                  int workerCores,
+                                  int frame ) -> LookAssistDynamicSample
+    {
+        LookAssistDynamicSample sample;
+        sample.frameIndex = frame;
+        sample.exposure = anchorKeyframe.exposure;
+        sample.temperature = anchorKeyframe.temperature;
+        sample.tint = anchorKeyframe.tint;
+
+        if( frame == anchorFrame )
+        {
+            sample.valid = true;
+            return sample;
+        }
+
+        if( !get_area_average_downscale_thumnail_with_processing_cachefree(
+                workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() ) )
+        {
+            return sample;
+        }
+
+        const LookAssistStats sStats = analyzeLookAssistThumbnail( workerThumb.data(), width, height );
+        if( sStats.median <= 0.0 )
+        {
+            return sample;
+        }
+
+        int dExp = lookAssistExposureForTarget( sStats.median, anchorTargetMedian, 0 );
+        if( dExp > 0 )
+        {
+            if( sStats.p99 >= 242.0 || sStats.aboveVideoWhite > 0.02 )
+            {
+                dExp = 0;
+            }
+            else
+            {
+                const int maxLiftP95 = ( sStats.p95 >= 1.0 )
+                    ? lookAssistExposureForTarget( sStats.p95, 235.0, dExp )
+                    : dExp;
+                const int maxLiftP99 = ( sStats.p99 >= 1.0 )
+                    ? lookAssistExposureForTarget( sStats.p99, 246.0, dExp )
+                    : dExp;
+                dExp = qMin( dExp, qMax( 0, qMin( maxLiftP95, maxLiftP99 ) ) );
+            }
+        }
+        sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
+
+        const LookAssistAutoWhiteBalancePatch patch =
+            findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
+        bool hasPatchSolve = false;
+        int solvedTemp = anchorKeyframe.temperature;
+        int solvedTint = anchorKeyframe.tint;
+        if( patch.valid )
+        {
+            int solveX = patch.rawX;
+            int solveY = patch.rawY;
+            lookAssistMapPatchToRawSolveCoords( patch.rawX, patch.rawY, rawW, rawH, rotated180, &solveX, &solveY, ds );
+            hasPatchSolve = ( findMlvWhiteBalanceIsolated( workerMlv,
+                                                           static_cast<uint64_t>( frame ),
+                                                           solveX,
+                                                           solveY,
+                                                           &solvedTemp,
+                                                           &solvedTint,
+                                                           0 ) != 0 );
+        }
+        lookAssistResolveDynamicSampleWhiteBalance(
+            sStats,
+            patch,
+            hasPatchSolve,
+            solvedTemp,
+            solvedTint,
+            anchorKeyframe,
+            wbBounds,
+            &sample.temperature,
+            &sample.tint );
+
+        sample.valid = true;
+        return sample;
+    };
+
+    std::atomic<bool> cancelled{ false };
+    std::vector<mlvObject_t *> workerMlvs;
+    workerMlvs.push_back( mlvObject );
+    if( sampleFrames.size() >= 4 )
+    {
+        for( mlvObject_t *extra : parallelMlvObjects )
+        {
+            if( extra ) workerMlvs.push_back( extra );
+        }
+    }
+
+    if( workerMlvs.size() <= 1 )
+    {
+        for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
+        {
+            if( isCancelled && isCancelled() )
+            {
+                cancelled.store( true, std::memory_order_release );
+                break;
+            }
+            if( progressCallback )
+            {
+                progressCallback( static_cast<int>( idx + 1 ), totalSamples );
+            }
+            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, thumb, cores, sampleFrames[idx] );
+        }
+    }
+    else
+    {
+        const int perWorkerCores = qMax( 1, cores / static_cast<int>( workerMlvs.size() ) );
+        std::atomic<size_t> nextIdx{ 0 };
+        std::atomic<int> completedCount{ 0 };
+        std::vector<processingObject_t *> extraClones( workerMlvs.size(), nullptr );
+        extraClones[0] = clone;
+        for( size_t w = 1; w < workerMlvs.size(); ++w )
+        {
+            extraClones[w] = processingCloneForAnalysis( baseProcessing );
+        }
+        std::vector<std::thread> threads;
+        threads.reserve( workerMlvs.size() );
+        for( size_t w = 0; w < workerMlvs.size(); ++w )
+        {
+            mlvObject_t *wMlv = workerMlvs[w];
+            processingObject_t *wProc = extraClones[w] ? extraClones[w] : clone;
+            threads.emplace_back( [&, wMlv, wProc]()
+            {
+                const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+                std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
+                while( !cancelled.load( std::memory_order_acquire ) )
+                {
+                    if( isCancelled && isCancelled() )
+                    {
+                        cancelled.store( true, std::memory_order_release );
+                        break;
+                    }
+                    const size_t idx = nextIdx.fetch_add( 1, std::memory_order_relaxed );
+                    if( idx >= sampleFrames.size() ) break;
+                    orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
+                    const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
+                    if( progressCallback )
+                    {
+                        progressCallback( done, totalSamples );
+                    }
+                }
+                llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( wPrevRo );
+            } );
+        }
+        for( auto &t : threads )
+        {
+            if( t.joinable() ) t.join();
+        }
+        for( size_t w = 1; w < workerMlvs.size(); ++w )
+        {
+            if( extraClones[w] ) processingFreeClone( extraClones[w] );
+        }
+    }
+
+    llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
+    processingFreeClone( clone );
+
+    if( cancelled.load( std::memory_order_acquire ) ) return false;
+
+    std::vector<LookAssistDynamicSample> samples;
+    samples.reserve( orderedSamples.size() );
+    for( const LookAssistDynamicSample &s : orderedSamples )
+    {
+        if( s.valid ) samples.push_back( s );
+    }
+
+    *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
+    return !outCurve->isEmpty();
+}
+
+bool ReceiptApplier::applyDynamicLookAssistForFrame(const lookassist::LookAssistKeyframeCurve &curve,
+                                                    processingObject_t *processingObject,
+                                                    int frameIndex,
+                                                    DynamicLookAssistFrameState *state)
+{
+    if( curve.isEmpty() || !processingObject ) return false;
+
+    const LookAssistKeyframe kf = curve.evaluate( frameIndex );
+    if( state
+     && state->initialized
+     && state->lastExposure == kf.exposure
+     && state->lastTemperature == kf.temperature
+     && state->lastTint == kf.tint )
+    {
+        return false;
+    }
+
+    processingSetExposureStops( processingObject, receipt_grade::exposureStops( kf.exposure ) );
+    processingSetWhiteBalance( processingObject, kf.temperature, receipt_grade::tint( kf.tint ) );
+
+    if( state )
+    {
+        state->initialized = true;
+        state->lastExposure = kf.exposure;
+        state->lastTemperature = kf.temperature;
+        state->lastTint = kf.tint;
+    }
     return true;
 }
 
@@ -1533,4 +2414,23 @@ void ReceiptApplier::printFingerprint(mlvObject_t *mlvObject,
         .arg( getMlvBlackLevel( mlvObject ) )
         .arg( getMlvWhiteLevel( mlvObject ) )
     );
+}
+
+bool ReceiptApplier::resolveBatchDynamicLookAssistCurve(bool lookAssistApplied,
+                                                        ReceiptSettings *receipt,
+                                                        lookassist::LookAssistKeyframeCurve *outCurve)
+{
+    if( outCurve ) outCurve->keyframes.clear();
+    if( !lookAssistApplied || !receipt || !receipt->lookAssistEnabled() || !receipt->lookAssistDynamic() )
+        return false;
+
+    lookassist::LookAssistKeyframeCurve parsed;
+    if( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &parsed )
+     || !parsed.isDynamic() )
+    {
+        return false;
+    }
+
+    if( outCurve ) *outCurve = std::move( parsed );
+    return true;
 }

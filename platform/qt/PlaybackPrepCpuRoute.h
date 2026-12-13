@@ -94,6 +94,16 @@ struct PlaybackPrepReducedDecision
  * reduced again for the part of the scale it already honoured. */
 PlaybackPrepReducedDecision playbackPrepDecideReduced(const PlaybackPrepReducedInputs & inputs);
 
+/* CPU-SCALE8-CONSUMER-SCOPE-1 (adversary A1). Pure. The factor the prep path presents
+ * the full frame at when the render hands it a source reduced by reconScale.
+ * fullFrame holds the prep's inputs for the full frame (source = the clip's dims).
+ * reconScale == requestedScale (x2/x4): the decision on the full frame, what the
+ * prep's own box-reduce would do. reconScale < requestedScale (x8 on an x4 recon):
+ * reconScale times the decision on the source the reduced debayer produces
+ * (clip / reconScale), and 1 unless the clip divides exactly by requestedScale (the
+ * reduced config is then built at the output geometry). 1 = not presented reduced. */
+int playbackPrepHonourScaleOverallFactor(const PlaybackPrepReducedInputs & fullFrame, int reconScale);
+
 /* Per-frame attribution of the CPU route. */
 struct PlaybackPrepCpuRouteResult
 {
@@ -226,7 +236,10 @@ private:
 /* Develops one 16-bit frame to 8 bits on the CPU route. decision.factor 1 is
  * the full-size path (byte-identical to gpuPreviewProcessingApplyCpuReference
  * + >> 8); 2 or 4 processes at (width/f) x (height/f). out8 is resized to the
- * processed dims. configGeneration keys the reduced-mask cache. */
+ * processed dims. configGeneration keys the reduced-mask cache.
+ * configAtOutputGeometry (CPU-SCALE8-CONSUMER-SCOPE-1 adversary A2): config already
+ * describes the (width/f) x (height/f) output (playbackPrepReducedSourceConfig for a
+ * reduced source the prep reduces again), so it is used as it is, never reduced. */
 PlaybackPrepCpuRouteResult playbackPrepCpuRouteRun(PlaybackPrepCpuWorkspace & workspace,
                                                    const GpuPreviewProcessingConfig & config,
                                                    uint64_t configGeneration,
@@ -234,7 +247,8 @@ PlaybackPrepCpuRouteResult playbackPrepCpuRouteRun(PlaybackPrepCpuWorkspace & wo
                                                    int width,
                                                    int height,
                                                    const PlaybackPrepReducedDecision & decision,
-                                                   std::vector<uint8_t> * out8);
+                                                   std::vector<uint8_t> * out8,
+                                                   bool configAtOutputGeometry = false);
 
 /* The reduced config playbackPrepCpuRouteRun processes with (exposed for the
  * tests): masks from the workspace cache, the S/H blur at the reduced dims. */
@@ -247,12 +261,15 @@ bool playbackPrepBuildReducedConfig(PlaybackPrepCpuWorkspace & workspace,
                                     GpuPreviewProcessingConfig * reduced);
 
 /* CPU-DEBAYERED16-HONOUR-SCALE-1: the render thread debayered a reduced dual-ISO
- * recon, so the source arrives at mlvWidth/s x mlvHeight/s (the decision refused
- * with SourceAlreadyReduced at achievedScale s = 2 or 4) while the config's masks
- * and shadows/highlights frame state describe the full frame. Builds the config
- * the prep's own box-reduce to that size would process with
- * (playbackPrepBuildReducedConfig at the full dims and factor s). Returns false,
- * reduced untouched, for any other source. */
+ * recon, so the source arrives at mlvWidth/s x mlvHeight/s (achievedScale s = 2 or
+ * 4, exactly) while the config's masks and shadows/highlights frame state describe
+ * the full frame. A decision that does not reduce the source (SourceAlreadyReduced,
+ * or any other refusal: CPU-SCALE8-CONSUMER-SCOPE-1 adversary A2) gets the config the
+ * prep's own box-reduce to that size would process with (playbackPrepBuildReducedConfig
+ * at the full dims and factor s). A decision that reduces it by f more (x8: an x4
+ * source, f = 2) gets the config at the output geometry (full dims, factor s*f), for
+ * playbackPrepCpuRouteRun(..., configAtOutputGeometry = true). Returns false, reduced
+ * untouched, for any other source. */
 bool playbackPrepReducedSourceConfig(PlaybackPrepCpuWorkspace & workspace,
                                      const GpuPreviewProcessingConfig & config,
                                      uint64_t configGeneration,

@@ -107,6 +107,7 @@ protected:
     QString m_lookLabelPixmapText;
     int m_lookLabelPixmapFontPx = 0;
     qreal m_lookLabelPixmapDpr = 0.0;
+    int m_lookLabelPixmapFitWidth = -1;   // r1b: the device width the pixmap was fitted to (look_label::fitWidthPixels)
     QPixmap m_lookLabelPixmap;
     QString m_lookLabelDrawnText;
     // INFO-2 r8: a label change stored with no paint: owed, and the viewport rects (old and new label) it must repaint.
