@@ -1917,6 +1917,25 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4bWiringRefusedRawUnchargedProduce
     ASSERT_TRUE( core.contains( QStringLiteral( "g_mlv_last_raw_uint16_inflight_wait_ms = 0.0;\n    g_mlv_last_raw_uint16_producer_ms = 0.0;" ) ) );
 }
 
+/* r4 fix iteration 2 (adversary r4 pass on be302fae) A3: the OutputProcessed16 branch hands the processed16 entry only
+ * its destination buffer -- it never consumes the worker's Bayer, and a processed16 cache hit reads no raw -- so a held
+ * worker raw is marked refused there and its decode is not charged. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4cProcessed16NeverConsumesTheWorkerRaw)
+{
+    const QString render = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.cpp" );
+    ASSERT_FALSE( render.isEmpty() );
+    const QString draw = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::drawFrame( int slotIndex," ),
+        QStringLiteral( "QStringLiteral(\"render_thread_total_ms\")" ) );
+    ASSERT_FALSE( draw.isEmpty() );
+    const int branch = draw.indexOf( QStringLiteral( "else if ( outputMode == OutputProcessed16 && !slot.rawImage16.empty() )" ) );
+    const int entry = draw.indexOf( QStringLiteral( "getMlvProcessedFrame16Scaled( m_pMlvObject," ), branch );
+    const int refused = draw.indexOf( QStringLiteral( "if( decodedRawFrame ) cpuAutoRenderRefusedWorkerRaw = true;   /* r4 (adversary r4 pass 2 A3) */" ), branch );
+    const int next = draw.indexOf( QStringLiteral( "else if ( outputMode == OutputDebayered16 && !slot.rawImage16.empty() )" ), branch );
+    ASSERT_TRUE( branch >= 0 && entry > branch && refused > entry && next > refused );
+    ASSERT_TRUE( playbackCpuAutoWorkerRawContributed( true, true && !true, false ) == false );
+}
+
 /* r4 fix iteration 1 A3 behaviour: the producer cost of one worker-decoded slot counts once over any number of copies,
  * and a foreground-stored slot (whose decode its reader already paid) adds nothing however often it is copied. The
  * model is the slot rule above: uncharged = worker ? decode : 0; a copy takes uncharged and zeroes it. */
