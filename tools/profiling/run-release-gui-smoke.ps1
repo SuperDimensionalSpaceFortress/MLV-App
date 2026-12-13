@@ -2728,12 +2728,8 @@ if ($RequireFreshScreenshotRender -and
     $validationFailures += "Screenshot fresh-render provenance failed: $provenanceFailures."
 }
 if ($glOutputValidationRequested) {
-    if ((Test-GuiSmokeExplicitOpenGlReconBackend -LaunchEnv $effectiveGpuRouteEnvironment) -and
-        @($glProbeActiveObjects | Where-Object {
-            (Get-ObjectPropertyValue $_ "source") -ne "gpu_window_gl_compute_r16_for_amaze_texture_probe"
-        }).Count -gt 0) {
-        $validationFailures += "The active parity samples did not all come from the OpenGL compute route."
-    }
+    $sourceFailure = Get-GuiSmokeGlProbeSourceFailure -LaunchEnv $effectiveGpuRouteEnvironment -ActiveProbes $glProbeActiveObjects
+    if ($sourceFailure) { $validationFailures += $sourceFailure }
     if ($glOutputProof.activeProbeCount -le 0) {
         $validationFailures += "GL no-readback output validation was requested but no active playback_smoke.gl_probe rows were logged."
     }

@@ -78,6 +78,18 @@ function Test-GuiSmokeExplicitOpenGlReconBackend {
     return -not $managed.Contains($managedKey) -or ([string]$managed[$managedKey]).Trim() -in @('', '0', 'false', 'off', 'no')
 }
 
+function Get-GuiSmokeGlProbeSourceFailure {
+    param($LaunchEnv, $ActiveProbes)
+    if (-not (Test-GuiSmokeExplicitOpenGlReconBackend -LaunchEnv $LaunchEnv)) { return }
+    foreach ($probe in $ActiveProbes) {
+        $source = if ($null -ne $probe) { $probe.PSObject.Properties['source'] }
+        if ($null -eq $source -or $source.Value -isnot [string] -or
+            $source.Value -cne 'gpu_window_gl_compute_r16_for_amaze_texture_probe') {
+            return 'The active parity samples did not all come from the OpenGL compute route.'
+        }
+    }
+}
+
 function Test-GuiSmokeGpuReconTexturePresentRouteRequested {
     param($LaunchEnv, $ClearedEnvironment = @(), $AmbientEnvironment = $null)
     $reconKey = "MLVAPP_GPU_PLAYBACK_RECON"

@@ -183,6 +183,15 @@ $lines = @('[2026-12-13T19:58:04.268Z] [INFO] [0x4dcc] playback_smoke.gpu_summar
 $selected = @(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gpu_summary' -Session '7')
 Assert-True ($selected.Count -eq 1 -and $selected[0] -match 'right') 'Require the exact playback session.'
 Assert-True (@(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gl_probe' -Session '7').Count -eq 0) 'Ignore unrelated probes.'
+$goodProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1 source=gpu_window_gl_compute_r16_for_amaze_texture_probe'
+$cudaProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1 source=gpu_window_cuda_texture_probe'
+$missingProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1'
+Assert-True ($null -eq (Get-GuiSmokeGlProbeSourceFailure $glEnv @($goodProbe))) 'Accept real GL compute probes.'
+foreach ($badProbe in $cudaProbe, $missingProbe, ([pscustomobject]@{source=@($goodProbe.source)})) {
+    Assert-True ((Get-GuiSmokeGlProbeSourceFailure $glEnv @($goodProbe,$badProbe)) -match 'OpenGL compute route') 'One foreign or malformed source invalidates GL parity.'
+}
+$cudaEnv = New-LaunchEnv @{MLVAPP_GPU_PLAYBACK_RECON_BACKEND='cuda'}
+Assert-True ($null -eq (Get-GuiSmokeGlProbeSourceFailure $cudaEnv @($cudaProbe))) 'The GL source rule must not block CUDA.'
 $primary = [pscustomobject]@{session=7; present_nothing_drops=0}
 $computeSummary | Add-Member -Force -NotePropertyName session -NotePropertyValue 8
 Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'session') 'Reject mixed sessions.'
