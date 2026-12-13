@@ -15,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <set>
 #include <string>
@@ -798,4 +799,94 @@ TEST(GlComputeAmazeR1c, A21A30BinaryCacheIsNeitherReadNorWritten)
     const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
     const QString init = functionBody(ctxCpp, QStringLiteral("bool GpuGlComputeContext::initialize("));
     ASSERT_TRUE(init.contains(QStringLiteral("m_supportsProgramBinary = kProgramBinaryCacheEnabled")));
+}
+
+/* ---- r2 rows: adversary pass 4 on b064c142 (A31, A32): toolchain portability. ---- */
+
+namespace
+{
+/* The card's translation units, as compiled by MLVApp.pro, console_tests.pro and gui_tests.pro. */
+const char *const kGlComputeCardFiles[] = {
+    "platform/qt/GpuGlComputeAmaze.cpp",
+    "platform/qt/GpuGlComputeAmaze.h",
+    "platform/qt/GpuGlComputeContext.cpp",
+    "platform/qt/GpuGlComputeContext.h",
+    "tests/console/test_gl_compute_amaze.cpp",
+};
+} // namespace
+
+TEST(GlComputeAmazeR2, A31NoQDataStreamVersionNewerThanTheDocumentedQt5Minimum)
+{
+    // docs/02-developer-guide.md: the documented Qt 5 minimum is 5.13.2, so a QDataStream
+    // version enumerator for Qt 5.14 or later (or any Qt 6 one) does not compile there.
+    const QRegularExpression tooNew(QStringLiteral("QDataStream::Qt_(5_1[4-9]|6_\\d+)\\b"));
+    for (const char *path : kGlComputeCardFiles)
+    {
+        const QString text = readRepoText(path);
+        ASSERT_FALSE(text.isEmpty());
+        const QRegularExpressionMatch m = tooNew.match(text);
+        if (m.hasMatch())
+        {
+            std::fprintf(stderr, "A31: %s uses %s\n", path, m.captured(0).toLatin1().constData());
+        }
+        ASSERT_FALSE(m.hasMatch());
+    }
+    // The cache record format is still the Qt 5.12 stream format (quint32 and QByteArray
+    // serialise the same way from Qt 5.12 to 5.15).
+    const QString ctxCpp = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    ASSERT_EQ(2, ctxCpp.count(QStringLiteral("stream.setVersion(QDataStream::Qt_5_12);")));
+}
+
+TEST(GlComputeAmazeR2, A32NoRawStringLiteralInsideAPreprocessorDefinition)
+{
+    // GCC 8 (the Qt 5.15.2 + MinGW 8.1 release toolchain) rejects a multi-line raw string in a
+    // #define replacement list as an unterminated raw string. Any raw string in a directive is
+    // refused here, single-line included, so the class cannot come back.
+    const QRegularExpression rawInDefine(
+        QStringLiteral("^[ \\t]*#[ \\t]*define\\b[^\\n]*\\bR\""),
+        QRegularExpression::MultilineOption);
+    for (const char *path : kGlComputeCardFiles)
+    {
+        const QString text = readRepoText(path);
+        ASSERT_FALSE(text.isEmpty());
+        const QRegularExpressionMatch m = rawInDefine.match(text);
+        if (m.hasMatch())
+        {
+            std::fprintf(stderr, "A32: %s has %s\n", path, m.captured(0).toLatin1().constData());
+        }
+        ASSERT_FALSE(m.hasMatch());
+    }
+    // No shader definition is spliced from a macro: each kSrc body is a plain raw string.
+    const QString amazeCpp = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    ASSERT_FALSE(amazeCpp.contains(QRegularExpression(QStringLiteral("kSrc\\w+\\s*=\\s*[A-Z_]+\\s+R\""))));
+}
+
+TEST(GlComputeAmazeR2, A32EverySourceIsTheCommonHeaderFollowedByItsBody)
+{
+    // Control row (green before and after the A32 fix): the 28 shader sources keep their
+    // bytes. Each starts with the shared header and carries exactly one #version line and
+    // exactly one main(); the specs are built once and keep stable storage.
+    const auto &specs = GpuGlComputeAmaze::shaderSpecs();
+    ASSERT_EQ(static_cast<size_t>(28), specs.size()); // kKernelCount (private) is 28
+    const std::string headerStart("\n#version 430\n#define TILE_SIZE 512\n");
+    const std::string headerEnd("    return (index == 0) ? 0.13719494435797422 : 0.05640252782101291;\n}\n");
+    std::set<std::string> names;
+    for (const auto &spec : specs)
+    {
+        const std::string src(spec.source);
+        ASSERT_EQ(0u, static_cast<unsigned>(src.compare(0, headerStart.size(), headerStart)));
+        const size_t endAt = src.find(headerEnd);
+        ASSERT_TRUE(endAt != std::string::npos);
+        ASSERT_EQ(src.find("#version"), src.rfind("#version"));
+        const size_t mainAt = src.find("void main()");
+        ASSERT_TRUE(mainAt != std::string::npos && mainAt > endAt);
+        ASSERT_EQ(mainAt, src.rfind("void main()"));
+        ASSERT_TRUE(names.insert(spec.name).second);
+    }
+    const auto &again = GpuGlComputeAmaze::shaderSpecs();
+    ASSERT_TRUE(&again == &specs);
+    for (size_t i = 0; i < specs.size(); ++i)
+    {
+        ASSERT_TRUE(again[i].source == specs[i].source);
+    }
 }
