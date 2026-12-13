@@ -327,13 +327,14 @@ if ($umRunIsReal -and $ExportBudgetSpecReadDelaySec -gt 0) { Stop-Usage '-Export
 if (-not $ExportBudgetScript) { $ExportBudgetScript = Join-Path $here '..\bachelor\export-stage-job.ps1' }
 # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 (receipt f53762f1): the real Invoke-VenueLeg refuses a leg spec that is not committed (LEG_SPEC_NOT_COMMITTED, Invoke-VenueLeg.ps1:559) inside the
 # open lease; the preflight asks it the same question first (Get-UncommittedLegRefusal), of the checkout that leg reads: its own default -RepoRoot, three folders above the script.
-# r1 fix 1 (adversary-79b2c54e.json A3, A4, A7): the check runs whenever the run could be live (the real um-run.ps1) or the leg script is the real one, compared with line endings
-# normalised (a CRLF checkout of it is it) and judged as real when it cannot be read (fail closed, no unhandled throw). Only a run with neither may name -CommittedSpecRepoRoot; a run
-# with neither and no seam checks nothing (a stub leg makes no such refusal). '' = no check.
-$legScriptReal = Join-Path $here 'Invoke-VenueLeg.ps1'
-$legScriptIsReal = try { ([IO.Path]::GetFullPath($LegScript) -ieq [IO.Path]::GetFullPath($legScriptReal)) -or ((Get-DvLegSpecSha256 ([IO.File]::ReadAllBytes($LegScript))) -ceq (Get-DvLegSpecSha256 ([IO.File]::ReadAllBytes($legScriptReal)))) } catch { $true }
-if ($CommittedSpecRepoRoot -and ($umRunIsReal -or $legScriptIsReal)) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1 or the real Invoke-VenueLeg.ps1 the committed leg specs are read from the leg script''s own checkout' }
-$script:CommittedSpecRepo = $(if ($CommittedSpecRepoRoot) { $CommittedSpecRepoRoot } elseif ($umRunIsReal -or $legScriptIsReal) { try { [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($LegScript))) '..\..\..')) } catch { $LegScript } } else { '' })
+# r1 fix 2 (adversary-03615f38.json A1, A6; fix 1 for adversary-79b2c54e.json A3, A4, A7): no script is classified by its bytes (a copy with one comment or other line endings defeated
+# that). The leg reaches LEG_SPEC_NOT_COMMITTED only after its admission read, which refuses first unless its checkout has BOTH admission files on disk (Get-DvCommittedFile: a missing
+# working file is ADMISSION_SOURCE_DIRTY). So the check runs exactly when -LegScript's checkout (three folders above it) has both files, whatever the script is, and then fails closed.
+# A run whose um-run.ps1 is the real one, or whose leg checkout has them, may not name -CommittedSpecRepoRoot. Nothing here reads a file's bytes. '' = no check.
+$legCheckout = try { [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($LegScript))) '..\..\..')) } catch { '' }
+$legCheckoutAdmits = [bool]$legCheckout -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venues.json')) -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venue-clip-consent.json'))
+if ($CommittedSpecRepoRoot -and ($umRunIsReal -or $legCheckoutAdmits)) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
+$script:CommittedSpecRepo = $(if ($CommittedSpecRepoRoot) { $CommittedSpecRepoRoot } elseif ($legCheckoutAdmits) { $legCheckout } else { '' })
 $script:SpecBudgetLegSpecSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # spec digest key -> Get-DvLegSpecSha256 of the bytes the export budget preflight judged
 $script:CommittedSpecCheckCapSec = 300   # the bounded child's hard cap (the first lookup reads every committed leg blob once: about 21 s for 195 legs on this host)
 $script:CommittedSpecCheckReserveSec = 2
@@ -453,7 +454,9 @@ function Stop-PlanRefused([string]$Reason, [int]$Item, [string]$Detail) {
     $logPlain = $false
     # r7: nor for an input that no longer resolves (it is exactly when a write is unsafe), and only through the write guard (Test-RunDirWrite)
     # r7 pass 3 (adversary r7 pass 2 A4): nor for OUTPUT_ZONE_UNRESOLVED: the guard could not tell whether the refused input is batch.log (before any input is accepted nothing is compared)
-    if (-not $script:RunOutputAliased -and $Reason -cnotin @('LEG_SPEC_IS_RUN_OUTPUT', 'LEG_PLAN_IS_RUN_OUTPUT', 'BUILD_MANIFEST_IS_RUN_OUTPUT', 'INPUT_VANISHED', 'INPUT_UNREADABLE', 'OUTPUT_ZONE_UNRESOLVED')) {
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r1 fix 2 (adversary-03615f38.json A2): nor for the committed-spec refusals, which come after a check that runs for seconds (an input alias can be
+    # retargeted onto batch.log while it runs): stderr alone carries them
+    if (-not $script:RunOutputAliased -and $Reason -cnotin @('LEG_SPEC_IS_RUN_OUTPUT', 'LEG_PLAN_IS_RUN_OUTPUT', 'BUILD_MANIFEST_IS_RUN_OUTPUT', 'INPUT_VANISHED', 'INPUT_UNREADABLE', 'OUTPUT_ZONE_UNRESOLVED', 'LEG_SPEC_NOT_COMMITTED', 'LEG_SPEC_COMMIT_UNKNOWN')) {
         try {
             Wait-RunDirReadSeam
             if (-not (Test-Path -LiteralPath $batchLog)) { $logPlain = $true }
@@ -1722,38 +1725,50 @@ function Get-UncommittedLegRefusal([object[]]$Legs) {
         $want[$lf].Add($leg)
     }
     $unknown = { param([string]$Why) [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = "whether the planned leg specs are committed at the checkout '$($script:CommittedSpecRepo)' the leg reads is unknown: $Why; no claim or lease is taken" } }
-    $room = ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)
-    $boundFloor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, $room))
-    if ($boundFloor -lt 1) { return (& $unknown "the check was not started, $([Math]::Round([Math]::Max(0.0, $room), 1)) s were left before -DeadlineUtc") }
-    $q = { param([string]$s) "'" + $s.Replace("'", "''") + "'" }
-    $child = @(
-        '$ErrorActionPreference = ''Stop''',
-        "Import-Module $(& $q (Join-Path $here 'DualVenueRunner.psm1')) -Force -DisableNameChecking",
-        "`$repo = $(& $q $script:CommittedSpecRepo)",
-        '$s1 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '''' -VenueTablePath '''' -OfflineTestMode:$false',
-        'if (-not $s1.ok) { ''SOURCES_NOT_OK '' + [string]$s1.reason; exit 0 }',
-        '''HEAD '' + [string]$s1.headCommit',
-        "foreach (`$sha in @($((@($want.Keys) | ForEach-Object { "'$_'" }) -join ', '))) { if (-not (Find-DvCommittedLegSpec -RepoRoot `$repo -Commit ([string]`$s1.headCommit) -LegSpecSha256 `$sha).ok) { 'MISSING ' + `$sha } }",
-        '$s2 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '''' -VenueTablePath '''' -OfflineTestMode:$false',
-        '''HEAD_END '' + $(if ($s2.ok) { [string]$s2.headCommit } else { ''unreadable '' + [string]$s2.reason })',
-        '''DONE''') -join "`n"
+    # r1 fix 2 (adversary-03615f38.json A5): a PowerShell single-quoted literal also ends at U+2018-U+201B, so every one of them is doubled, as the ASCII quote is
+    $q = { param([string]$s) "'" + [regex]::Replace($s, "['‘’‚‛]", { param($m) $m.Value + $m.Value }) + "'" }
     $pwshExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
-    $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', $enc) -TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs
-    if ($bp.timedOut) { return (& $unknown "the check did not answer in $([int]$boundFloor) s ($(if ($bp.started -eq $false) { 'not started' } elseif ($bp.killConfirmed) { 'killed, kill confirmed' } else { 'killed, kill UNCONFIRMED' }))") }
-    $lines = @(([string]$bp.stdout) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $notOk = @($lines | Where-Object { $_.StartsWith('SOURCES_NOT_OK', [StringComparison]::Ordinal) })
-    if ($notOk.Count) { return (& $unknown "the leg's admission sources (its consent file and venue table, committed and clean at HEAD) cannot be read: $($notOk[0])") }
-    $head = @($lines | Where-Object { $_ -cmatch '^HEAD [0-9a-f]{40}\z' })
-    $headEnd = @($lines | Where-Object { $_.StartsWith('HEAD_END ', [StringComparison]::Ordinal) })
-    if ($bp.exit -ne 0 -or $lines.Count -eq 0 -or $lines[-1] -cne 'DONE' -or $head.Count -ne 1 -or $headEnd.Count -ne 1) {
-        $why = (@(([string]$bp.stderr) -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1) -replace '\s+', ' '
-        return (& $unknown "the check ended without a full answer (exit $($bp.exit)$(if ($why) { ": $why" }))")
+    $shas = @($want.Keys)
+    $missingShas = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $headSha = $null
+    # r1 fix 2 (adversary-03615f38.json A3): at most 150 digests per child (about 10 KB of -Command text, far under the 32767-character command line), so a plan of any size launches;
+    # every child must report the SAME HEAD at its start and its end
+    for ($at = 0; $at -lt $shas.Count; $at += 150) {
+        $chunkEnd = $at + 150; if ($chunkEnd -gt $shas.Count) { $chunkEnd = $shas.Count }
+        $chunk = @($shas[$at..($chunkEnd - 1)])
+        # A7: a digest the lookup does not find is looked up once more before it is reported missing (a transient read of one blob reads as no match in Find-DvCommittedLegSpec, as in the leg)
+        $child = @(
+            '$ErrorActionPreference = ''Stop''',
+            "Import-Module $(& $q (Join-Path $here 'DualVenueRunner.psm1')) -Force -DisableNameChecking",
+            "`$repo = $(& $q $script:CommittedSpecRepo)",
+            '$s1 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '''' -VenueTablePath '''' -OfflineTestMode:$false',
+            'if (-not $s1.ok) { ''SOURCES_NOT_OK '' + [string]$s1.reason; exit 0 }',
+            '''HEAD '' + [string]$s1.headCommit',
+            "foreach (`$sha in @($((@($chunk) | ForEach-Object { "'$_'" }) -join ', '))) { if (-not (Find-DvCommittedLegSpec -RepoRoot `$repo -Commit ([string]`$s1.headCommit) -LegSpecSha256 `$sha).ok -and -not (Find-DvCommittedLegSpec -RepoRoot `$repo -Commit ([string]`$s1.headCommit) -LegSpecSha256 `$sha).ok) { 'MISSING ' + `$sha } }",
+            '$s2 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '''' -VenueTablePath '''' -OfflineTestMode:$false',
+            '''HEAD_END '' + $(if ($s2.ok) { [string]$s2.headCommit } else { ''unreadable '' + [string]$s2.reason })',
+            '''DONE''') -join "`n"
+        # A6 (both passes): the bound is what is left before -DeadlineUtc, read in the statement that starts the child, less the reserve and the cleanup budget; no room starts nothing
+        $boundFloor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))
+        if ($boundFloor -lt 1) { return (& $unknown "the check was not started: under $($script:CommittedSpecCheckReserveSec) s and the cleanup budget were left before -DeadlineUtc") }
+        $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $child) -TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs
+        if ($bp.timedOut) { return (& $unknown "the check did not answer in $([int]$boundFloor) s ($(if ($bp.started -eq $false) { 'not started' } elseif ($bp.killConfirmed) { 'killed, kill confirmed' } else { 'killed, kill UNCONFIRMED' }))") }
+        $lines = @(([string]$bp.stdout) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $notOk = @($lines | Where-Object { $_.StartsWith('SOURCES_NOT_OK', [StringComparison]::Ordinal) })
+        if ($notOk.Count) { return (& $unknown "the leg's admission sources (its consent file and venue table, committed and clean at HEAD) cannot be read: $($notOk[0])") }
+        $head = @($lines | Where-Object { $_ -cmatch '^HEAD [0-9a-f]{40}\z' })
+        $headEnd = @($lines | Where-Object { $_.StartsWith('HEAD_END ', [StringComparison]::Ordinal) })
+        if ($bp.exit -ne 0 -or $lines.Count -eq 0 -or $lines[-1] -cne 'DONE' -or $head.Count -ne 1 -or $headEnd.Count -ne 1) {
+            $why = (@(([string]$bp.stderr) -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1) -replace '\s+', ' '
+            return (& $unknown "the check ended without a full answer (exit $($bp.exit)$(if ($why) { ": $why" }))")
+        }
+        $chunkHead = $head[0].Substring(5)
+        if ($headEnd[0] -cne "HEAD_END $chunkHead" -or ($null -ne $headSha -and $chunkHead -cne $headSha)) { return (& $unknown "HEAD moved while the specs were checked ($(if ($headSha) { "$headSha, " })$chunkHead, then $($headEnd[0].Substring(9)))") }
+        $headSha = $chunkHead
+        foreach ($m in @($lines | Where-Object { $_ -cmatch '^MISSING [0-9a-f]{64}\z' })) { [void]$missingShas.Add($m.Substring(8)) }
     }
-    $headSha = $head[0].Substring(5)
-    if ($headEnd[0] -cne "HEAD_END $headSha") { return (& $unknown "HEAD moved while the specs were checked ($headSha, then $($headEnd[0].Substring(9)))") }
     $missing = [Collections.Generic.List[object]]::new()
-    foreach ($m in @($lines | Where-Object { $_ -cmatch '^MISSING [0-9a-f]{64}\z' })) { $sha = $m.Substring(8); if ($want.Contains($sha)) { foreach ($leg in $want[$sha]) { $missing.Add([pscustomobject]@{ leg = $leg; sha = $sha }) } } }
+    foreach ($sha in $shas) { if ($missingShas.Contains($sha)) { foreach ($leg in $want[$sha]) { $missing.Add([pscustomobject]@{ leg = $leg; sha = $sha }) } } }
     if ($missing.Count -eq 0) { return $null }
     $sorted = @($missing | Sort-Object -Stable -Property { if ($null -ne $_.leg.PSObject.Properties['planItem']) { [int]$_.leg.planItem } else { 0 } })
     $names = (@($sorted | ForEach-Object { "'$($_.leg.spec)' (leg $($_.leg.name), sha256 $($_.sha) line endings normalised)" }) -join '; ')
@@ -1944,12 +1959,6 @@ foreach ($leg in $plan) {
         if ($legPlanMode) { Stop-PlanRefused 'SPEC_CHANGED_AFTER_PREFLIGHT' $leg.planItem $msg } else { Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT $msg" }
     }
 }
-# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: every leg of every form is judged committed (the leg's own LEG_SPEC_NOT_COMMITTED question) here, after every input guard and before any claim
-$uncommitted = Get-UncommittedLegRefusal @($plan)
-if ($null -ne $uncommitted) {
-    if ($legPlanMode) { Stop-PlanRefused $uncommitted.code $(if (@($uncommitted.legs).Count) { [int]@($uncommitted.legs)[0].planItem } else { 0 }) $uncommitted.detail }
-    else { Stop-Usage "$($uncommitted.code) $($uncommitted.detail)" }
-}
 # r11 (sol r10 blocker 2): every generated output name is checked HERE, before any claim, for every form: a leg name built from an accepted spec's own basename (the legId fallback) and a
 # 32-character arm can pass every earlier check and then name a file the volume cannot hold, which would fail after the lease opened.
 foreach ($leg in $plan) {
@@ -1989,6 +1998,13 @@ $script:runDirKnown = $(try { [pscustomobject]@{ physical = (Get-PhysicalPath $R
 $script:tempSeamPlan = Get-TempReadSeamPlan   # r6: offline seam only ($null in production, no read)
 # The scalar form's one build rides on every leg, so each leg is launched with its own build in either form.
 if (-not $legPlanMode) { foreach ($p in $plan) { $p | Add-Member -NotePropertyName sourceCommit -NotePropertyValue $SourceCommit; $p | Add-Member -NotePropertyName buildManifestSha256 -NotePropertyValue $BuildManifestSha256 } }
+# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: every leg of every form is judged committed (the leg's own LEG_SPEC_NOT_COMMITTED question) here, after EVERY pre-claim input guard (the generated
+# names, the accepted identities, the -LegSet alias guard: adversary-03615f38.json A2) and before any claim. Its refusal writes no batch.log line (Stop-PlanRefused's list below).
+$uncommitted = Get-UncommittedLegRefusal @($plan)
+if ($null -ne $uncommitted) {
+    if ($legPlanMode) { Stop-PlanRefused $uncommitted.code $(if (@($uncommitted.legs).Count) { [int]@($uncommitted.legs)[0].planItem } else { 0 }) $uncommitted.detail }
+    else { Stop-Usage "$($uncommitted.code) $($uncommitted.detail)" }
+}
 
 function Add-PlanIdentity([object]$Row, [object]$Leg) {
     # LEASE-BATCH-MULTI-BUILD-1 (item 9c): a -LegPlan leg's batch row names its own leg, arm, backend and build. A scalar run's rows are left as they were.

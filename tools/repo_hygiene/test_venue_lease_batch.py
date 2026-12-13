@@ -4262,9 +4262,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     # LEG_SPEC_NOT_COMMITTED (Invoke-VenueLeg.ps1:559) only INSIDE the open lease: one lease and a 300 s cooldown spent on a refusal known in advance. The plan
     # check now asks the leg's own question (Find-DvCommittedLegSpec over Get-DvLegSpecSha256, at the HEAD Resolve-DvAdmissionSources reads) for every leg
     # before any claim. -CommittedSpecRepoRoot is the offline seam naming the repository it reads; with the real leg script it reads that leg's own checkout.
-    def committed_spec_repo(self) -> tuple[Path, dict[str, Path]]:
+    def committed_spec_repo(self, name: str = "spec-repo") -> tuple[Path, dict[str, Path]]:
         """A temp repo with a committed consent file, venue table and two committed leg specs (LF blobs, core.autocrlf=false); returns it and the specs."""
-        repo = self.case / "spec-repo"
+        repo = self.case / name
         dv = repo / "tools" / "profiling" / "dual-venue"
         (dv / "legs").mkdir(parents=True)
         (dv / "venues.json").write_bytes(b"{}\n")
@@ -4307,6 +4307,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertFalse((self.run_dir / "batches.jsonl").exists(), "no lease was opened")
         self.assertFalse(self.claim_path.exists(), "no claim was written")
         self.assertEqual([p.name for p in self.claims.glob("*")] if self.claims.exists() else [], [], "no claim or ticket file at all")
+        # adversary-03615f38.json A2: the refusal writes no batch.log line (an input alias can be retargeted onto batch.log while the check runs); stderr carries it
+        log = self.run_dir / "batch.log"
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", log.read_text(encoding="utf-8") if log.exists() else "")
 
     def test_committed_spec_a_working_copy_that_differs_only_by_crlf_passes(self) -> None:
         # (b) the leg hashes line-ending-normalised bytes (Invoke-VenueLeg.ps1:316, fable r1 B2): a CRLF working copy of an LF blob is the committed spec
@@ -4405,7 +4408,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         leg_copy = repo / "tools" / "profiling" / "dual-venue" / "Invoke-VenueLeg.ps1"
         original = LEG.read_bytes()
         lf = original.replace(b"\r\n", b"\n")
-        leg_copy.write_bytes(lf if b"\r\n" in original else lf.replace(b"\n", b"\r\n"))   # the OTHER line endings than this checkout's
+        # the OTHER line endings than this checkout's, and (adversary-03615f38.json A1) one trailing comment: no script is classified by its bytes any more
+        leg_copy.write_bytes((lf if b"\r\n" in original else lf.replace(b"\n", b"\r\n")) + b"# an alternate checkout's trailing comment\n")
         self.assertNotEqual(leg_copy.read_bytes(), original, "the premise: the copy differs from the real leg script in line endings only")
         loose = self.uncommitted_spec("cs-loose")
         args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]))
@@ -4434,19 +4438,36 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         text = RUNNER.read_text(encoding="utf-8")
         body = text[text.index("function Get-UncommittedLegRefusal"):]
         body = body[:body.index("\nfunction ")]
-        self.assertIn("$room = ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)", body)
+        # adversary-03615f38.json A6: the room is read in the statement that bounds the child, not samples earlier
+        self.assertIn("$boundFloor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))", body)
         self.assertIn("if ($boundFloor -lt 1) { return (& $unknown", body)
         self.assertIn("Invoke-VenueBoundedProcess -FilePath $pwshExe", body)
         self.assertIn("-TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs", body)
         self.assertNotIn("Find-DvCommittedLegSpec -RepoRoot $script:", body, "no git read in the runner's own process")
-        # A5: HEAD is read before and after the lookups in that child, and a HEAD that moved is not judged
+        # adversary-79b2c54e.json A5: HEAD is read before and after the lookups in that child, and a HEAD that moved is not judged
         self.assertIn("HEAD moved while the specs were checked", body)
+        # adversary-03615f38.json A3: the digests go to children in chunks of at most 150, so no command line nears the 32767-character limit
+        self.assertIn("for ($at = 0; $at -lt $shas.Count; $at += 150) {", body)
+        self.assertNotIn("-EncodedCommand", body)
+        # adversary-03615f38.json A2: the two committed-spec refusals write no batch.log line
+        self.assertIn("'OUTPUT_ZONE_UNRESOLVED', 'LEG_SPEC_NOT_COMMITTED', 'LEG_SPEC_COMMIT_UNKNOWN')) {", text)
+
+    def test_committed_spec_a5_fix2_a_checkout_path_with_a_typographic_apostrophe_is_read(self) -> None:
+        # adversary-03615f38.json A5: the child's path literal doubled only the ASCII quote, and PowerShell also ends a single-quoted literal at U+2019, so a clean checkout at C:\O’Brien\..
+        # read as LEG_SPEC_COMMIT_UNKNOWN. Every quote character PowerShell accepts is doubled now, and the committed specs run.
+        repo, specs = self.committed_spec_repo("O\u2019Brien-spec-repo")
+        r = self.run_plan(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]), "-CommittedSpecRepoRoot", str(repo))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("LEG_SPEC_COMMIT_UNKNOWN", r.stdout + r.stderr)
 
     def test_committed_spec_a7_a_leg_script_that_cannot_be_read_at_startup_is_a_typed_refusal(self) -> None:
         # adversary-79b2c54e.json A7: r1 hashed -LegScript at startup with Get-FileHash, which throws on a file held with FileShare.None: an unhandled exit 1 outside every typed path.
-        # A leg script that cannot be read is now judged as the real one (fail closed), and its checkout (not a repo here) gives the typed LEG_SPEC_COMMIT_UNKNOWN, exit 2, nothing claimed.
-        held_dir = self.case / "held" / "a" / "b"
+        # No leg script's bytes are read at startup now (fix 2: the check keys on the leg checkout's admission files). Here they exist but the checkout is no clean repo, so the
+        # check fails closed: the typed LEG_SPEC_COMMIT_UNKNOWN, exit 2, nothing claimed.
+        held_dir = self.case / "held" / "tools" / "profiling" / "dual-venue"
         held_dir.mkdir(parents=True)
+        (held_dir / "venues.json").write_bytes(b"{}\n")
+        (held_dir / "venue-clip-consent.json").write_bytes(b"{}\n")
         held = held_dir / "fake-leg-args.ps1"
         held.write_bytes((self.tmp / "fake-leg-args.ps1").read_bytes())
         args, e = self.plan_cmd(self.write_plan([self.item(self.specs[0], "A", self.commit_a)]))
