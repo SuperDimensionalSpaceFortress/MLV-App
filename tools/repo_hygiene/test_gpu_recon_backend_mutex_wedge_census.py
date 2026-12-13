@@ -440,8 +440,13 @@ def expand_sensitive_macros(code: str, macros, names, depth: int = 0, budget=Non
             if parsed is None:
                 continue
             args, end = parsed
+            if budget is not None:   # r4 (adversary 3b77d50b A3): charge what substitute() will build BEFORE it builds it
+                uses = {p: len(re.findall(r"\b" + re.escape(p) + r"\b", body)) for p in params}
+                budget[0] -= len(body) + 2 * len(re.findall(r"#", body)) + sum(uses[p] * len(a) for p, a in zip(params, args)) + 1
+                if budget[0] < 0:
+                    raise ExpansionTooLarge()
             expansion = substitute(params, body, args)
-        if budget is not None:
+        if budget is not None and params is None:
             budget[0] -= len(expansion) + 1
             if budget[0] < 0:
                 raise ExpansionTooLarge()
@@ -491,6 +496,7 @@ def census_parts(source: str):
     line blanked, grouping parentheses around a census name dropped; line numbers kept), the lines on which a guard does not
     count (see conditional_scan), and (line, what) for each macro use the census cannot resolve (r1 adversary 376714ca:A2/A3:
     a sensitive macro still named after expansion, one with two definitions or an #undef, an expansion that never settles)."""
+    source = source[1:] if source.startswith("﻿") else source   # r4 (adversary 3b77d50b A2): the compiler drops a leading BOM
     code, guard_dead = conditional_scan(blank_comments(replace_digraphs(splice_lines(source))))
     macros = unit_macros(code)
     names = sensitive_macros(macros)
@@ -1993,14 +1999,24 @@ class BackendLockReleaseWakeTests(unittest.TestCase):
 # Every row says "re-pin needed". To re-pin after a reviewed change: run this file with --print-pins, check that
 # heuristic_findings (the r11-r1 census below, kept as the review aid) is [] on the new source, and paste the table.
 # Out of scope (named, not read): the build's -D flags and the contents of the included headers.
+# r4 (adversary 3b77d50b A1): the in-unit variables the wedge core reads (the wedge read, the probe wait, the address wait, the
+# helper and its slice, the wake and the wait). A segment that names one is pinned: its initializer, its setters and its test
+# hooks. test_r4_the_state_the_wedge_core_reads_is_pinned derives the list from the source, so a new one reads RED there.
+WEDGE_STATE_NAMES = ("g_llrawproc_gpu_recon_address_wait_state", "g_llrawproc_gpu_recon_lock_busy_slices",
+                     "g_llrawproc_gpu_recon_lock_last_timeout_ms", "g_llrawproc_gpu_recon_lock_test_cap_ms",
+                     "g_llrawproc_gpu_recon_lock_wait_for_testing", "g_llrawproc_gpu_recon_probe_deadline_qpc",
+                     "g_llrawproc_gpu_recon_release_epoch", "g_llrawproc_gpu_recon_wait_on_address",
+                     "g_llrawproc_gpu_recon_wake_by_address", "g_llrawproc_gpu_recon_wedged", "llrawproc_wait_on_address_fn",
+                     "llrawproc_wake_by_address_fn")
 PIN_NAMES = (MUTEX, HELPER, "llrawproc_gpu_recon_lock_slice", "llrawproc_gpu_recon_wake_waiters",
-             "llrawproc_gpu_recon_wait_for_release") + tuple(sorted(TEST_SEAM_ALLOWLIST))
+             "llrawproc_gpu_recon_wait_for_release") + WEDGE_STATE_NAMES + tuple(sorted(TEST_SEAM_ALLOWLIST))
 # r2: the definitions the helper and the waits depend on are pinned by name too, whatever their text names: the wedge read
 # (made to answer 0, no wait ever leaves on a wedge), the probe wait's timeout and the address-wait resolver.
 PIN_DEFINITIONS = ("llrpGpuPlaybackReconWedged", "llrawproc_gpu_recon_wait_timeout_ms", "llrawproc_gpu_recon_address_wait")
 REFUSED_SPELLINGS = ((re.compile(r"\?\?[=/'()!<>\-]"), "a trigraph"), (re.compile(r"%:|<%|%>|<:|:>"), "a digraph"),
                      (re.compile(r"##"), "a token paste"), (re.compile(r"\\[ \t\f\v]+\n"), "a backslash-space line splice"),
-                     (re.compile(r"\r"), "a carriage return that ends no line"))
+                     (re.compile(r"\r"), "a carriage return that ends no line"),
+                     (re.compile("﻿"), "a byte order mark that is not the first character"))
 NAMED_DIRECTIVE_RE = re.compile(r"#\s*(define|undef|pragma)\b\s*(.*)")
 # r4: the directive kinds the pin reads; anything else (#elifdef, #elifndef, #ident, #assert ...) reads RED wherever it is
 KNOWN_DIRECTIVE_KINDS = frozenset(("", "if", "ifdef", "ifndef", "elif", "else", "endif", "define", "undef", "pragma", "include",
@@ -2193,7 +2209,10 @@ def pin_segment_key(code_text: str) -> str:
 def pin_table(source: str):
     """(pins, pinned directives, includes, problems) of a unit: pins maps each segment key whose text names a PIN_NAME to
     its digest; problems are lexer errors and refused spellings (line, what)."""
+    # r4 (adversary 3b77d50b A2): the compiler drops one leading UTF-8 BOM; read as a character it cleared the line-start
+    # state, and the #define after it was not a directive. Any other U+FEFF is refused (REFUSED_SPELLINGS).
     text = source.replace("\r\n", "\n")
+    text = text[1:] if text.startswith("﻿") else text
     problems = []
     for pattern, what in REFUSED_SPELLINGS:
         for m in pattern.finditer(text):
@@ -2292,8 +2311,17 @@ def wedge_census_findings(source: str, pins=None, directives=None, includes=None
 
 # The reviewed source (`--print-pins`, 2026-12-13, on the llrawproc.c of fork/master ee110b5b; heuristic_findings [] on it).
 WEDGE_PINS = {
+    'g_llrawproc_gpu_recon_address_wait_state; [#if defined(_WIN32)]': '0ef9a5c422846984',
     'g_llrawproc_gpu_recon_backend_mutex; [#if defined(_WIN32)]': '695a07727793dc40',
+    'g_llrawproc_gpu_recon_lock_busy_slices; [#if defined(_WIN32)]': '807c47136f3f4f2f',
+    'g_llrawproc_gpu_recon_lock_last_timeout_ms; [#if defined(_WIN32)]': 'd8c7e0427a9bb367',
     'g_llrawproc_gpu_recon_lock_slice_for_testing; [#if defined(_WIN32)]': 'fc6cac56d3918b67',
+    'g_llrawproc_gpu_recon_lock_test_cap_ms; [#if defined(_WIN32)]': '38fdec65d16f6177',
+    'g_llrawproc_gpu_recon_lock_wait_for_testing; [#if defined(_WIN32)]': 'b66130fa30d3ee17',
+    'g_llrawproc_gpu_recon_probe_deadline_qpc; [#if defined(_WIN32)]': 'a57d097ab1e630e4',
+    'g_llrawproc_gpu_recon_release_epoch; [#if defined(_WIN32)]': 'f617d8eb97805bd0',
+    'g_llrawproc_gpu_recon_wait_on_address; [#if defined(_WIN32)]': 'fec103d38abd6a49',
+    'g_llrawproc_gpu_recon_wake_by_address; [#if defined(_WIN32)]': 'f241d8f9596a45a1',
     'g_llrawproc_gpu_recon_wedged; [#if defined(_WIN32)]': 'a5eb1c99e2adc680',
     'llrawproc_gpu_export_amaze_symbol_present{} [#if defined(_WIN32)]': '88df9f7f6d4b2b70',
     'llrawproc_gpu_export_backend_available_named{} [#if defined(_WIN32)]': '870e0a5ad19bcbc0',
@@ -2311,6 +2339,7 @@ WEDGE_PINS = {
     'llrawproc_gpu_recon_wake_waiters{} [#if defined(_WIN32) / #if defined(__GNUC__)]': 'a30ffa0a13a23ecd',
     'llrawproc_gpu_stage_telemetry_capture{} [#if defined(_WIN32)]': '7a300964435af50d',
     'llrawproc_wait_on_address_fn; [#if defined(_WIN32)]': 'ae48e86b2a4e45f8',
+    'llrawproc_wake_by_address_fn; [#if defined(_WIN32)]': '4a320dbb2fee870a',
     'llrpFakeGpuBackendFailCreateForTesting; [#if defined(_WIN32)]': 'aff3bbf8454bddfb',
     'llrpFakeGpuBackendFailCreateForTesting{} [#if defined(_WIN32)]': 'd6ff7ce75fdb84d9',
     'llrpGpuPlaybackReconClipDimsChangeRefusals{} [#if defined(_WIN32)]': '30b1629bef04f40b',
@@ -2323,9 +2352,12 @@ WEDGE_PINS = {
     'llrpGpuPlaybackReconReleaseRetainedDeviceBayer16{} [#if defined(_WIN32)]': 'e7ff68c84843b526',
     'llrpGpuPlaybackReconResetGlTextureResources{} [#if defined(_WIN32)]': '257fdd315a06acb0',
     'llrpGpuPlaybackReconRetainedOutstandingCount{} [#if defined(_WIN32)]': '3d73e7d7a057959c',
+    'llrpGpuPlaybackReconSetProbeDeadlineForThisThread{} [#if defined(_WIN32)]': '967df30f9f456613',
     'llrpGpuPlaybackReconSetWedged{} [#if defined(_WIN32)]': '6dbb57c094596bff',
     'llrpGpuPlaybackReconWedged{} [#if defined(_WIN32) | #else]': '6bb6ae9fb08794ae',
     'llrpGpuPlaybackReconWedged{} [#if defined(_WIN32)]': 'c27907f664bf0963',
+    'llrpGpuReconLockBusySlicesForTesting{} [#if defined(_WIN32)]': 'ebf5d0482d7a03bf',
+    'llrpGpuReconLockLastTimeoutMsForTesting{} [#if defined(_WIN32)]': '1264edd9439ba0e6',
     'llrpHoldGpuReconBackendMutexForTesting; [#if defined(_WIN32)]': '76e8bfac3d949cc8',
     'llrpHoldGpuReconBackendMutexForTesting{} [#if defined(_WIN32)]': 'cb78beb9304e083d',
     'llrpInstallFakeGpuPlaybackReconBackendForTesting; [#if defined(_WIN32)]': 'b0d530245d2a5cc3',
@@ -2336,7 +2368,9 @@ WEDGE_PINS = {
     'llrpSetFakeGpuBackendIsoPatternSymbolForTesting{} [#if defined(_WIN32)]': '77d497c986cb81e8',
     'llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting; [#if defined(_WIN32)]': '99a8160893616460',
     'llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting{} [#if defined(_WIN32)]': '082a67c37144fdf4',
+    'llrpSetGpuReconLockBackstopMsForTesting{} [#if defined(_WIN32)]': '5cd484fb7f58dd50',
     'llrpSetGpuReconLockSliceForTesting{} [#if defined(_WIN32)]': '58eed8400479cbaa',
+    'llrpSetGpuReconLockWaitForTesting{} [#if defined(_WIN32)]': '63e943cbbd169bcc',
 }
 WEDGE_PINNED_DIRECTIVES = (   # r4: every #define, #undef and #pragma outside a pinned segment (`--print-pins`)
     '#define ABS(a) ((a) > 0 ? (a) : -(a))',
@@ -2853,6 +2887,75 @@ class WedgeCensusPass3Tests(unittest.TestCase):
             line = ("#define A8_P%d 1\n", "#undef A8_P%d\n", "#pragma A8_P%d\n", "#elifdef A8_P%d\n", "#ident \"A8_P%d\"\n")[k % 5] % k
             with self.subTest(directive=line.strip(), at=at):
                 self.assertTrue(wedge_census_findings(s[:at] + "\n" + line + s[at:]))
+
+    def test_r4_the_state_the_wedge_core_reads_is_pinned(self) -> None:
+        # r4 adversary 3b77d50b A1: the address-wait state's initializer and the probe deadline's setter named no PIN_NAME
+        s = self.source.replace("\r\n", "\n").replace("\\\n", "")
+        init = "static volatile LONG g_llrawproc_gpu_recon_address_wait_state = 0;"
+        self.assertEqual(1, s.count(init))
+        start, end = self.r4_segment(s, "void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc")
+        rows = [("address-wait state starts resolved", s.replace(init, init.replace("= 0;", "= 1;"), 1)),
+                ("probe deadline setter never sets one", s[:start] + "void llrpGpuPlaybackReconSetProbeDeadlineForThisThread"
+                 "(long long sampled_qpc, long long remaining_us) { g_llrawproc_gpu_recon_probe_deadline_qpc = 0; }\n" + s[end:])]
+        rows += [("a new writer of " + name, s + "\nstatic void a8_w(void) { " + name + " = 0; }\n") for name in WEDGE_STATE_NAMES]
+        for name, mutated in rows:
+            with self.subTest(mutant=name):
+                self.assertNotEqual(s, mutated)
+                found = wedge_census_findings(mutated)
+                self.assertTrue(found)
+                self.assertTrue(all(row.startswith("re-pin needed: ") for row in found), found)
+        # the list is derived, not remembered: every in-unit variable the wedge core reads is covered by a pinned name
+        tab = pin_table(s)
+        code = pin_lex(s)[2]
+        core = {"llrpGpuPlaybackReconWedged", "llrawproc_gpu_recon_wait_timeout_ms", "llrawproc_gpu_recon_address_wait", HELPER,
+                "llrawproc_gpu_recon_lock_slice", "llrawproc_gpu_recon_wake_waiters", "llrawproc_gpu_recon_wait_for_release",
+                "llrpGpuPlaybackReconSetWedged"}
+        variables = {m.group(1) for key, _, _, _, _ in tab["segments"] for m in [re.match(r"(\w+); ?", key)] if m}
+        read = set()
+        for key, _, _, a, b in tab["segments"]:
+            if re.match(r"[^{;\s]*", key).group(0) in core:
+                read |= set(IDENT_RE.findall(code[a:b]))
+        for name in sorted(read & variables):
+            with self.subTest(core_reads=name):
+                self.assertTrue(any(p in name for p in PIN_NAMES + PIN_DEFINITIONS),
+                                name + " is read by the wedge core and is not a pinned name")
+
+    def test_r4_a_byte_order_mark_hides_no_directive(self) -> None:
+        # r4 adversary 3b77d50b A2: a leading U+FEFF cleared the line-start state, so the #define after it was not a directive
+        s = self.source.replace("\r\n", "\n").lstrip("﻿")
+        hidden = "﻿#define QueryPerformanceCounter QueryPerformanceFrequency\n" + s
+        found = wedge_census_findings(hidden)
+        self.assertTrue(found)
+        self.assertTrue(all(row.startswith("re-pin needed: ") for row in found), found)
+        self.assertEqual([], wedge_census_findings("﻿" + s))   # the compiler drops a leading BOM, so does the gate
+        self.assertTrue(wedge_census_findings(s.replace("#include <windows.h>\n", "#include <windows.h>\n﻿#define A8_P 1\n", 1)))
+        # the review aid reads the unit the compiler reads
+        self.assertEqual(census(s), census("﻿" + s))
+        self.assertEqual(heuristic_findings(s), heuristic_findings("﻿" + s))
+        spaced = "﻿#define A8_EAT(x) pthread_mutex_lock(&" + A8_MUTEX + ")\nstatic void a8_bom(void) { A8_EAT(0); }\n"
+        self.assertNotEqual([], unguarded(census(spaced)))
+
+    def test_r4_a_macro_substitution_is_charged_before_it_is_built(self) -> None:
+        # r4 adversary 3b77d50b A3: A8_DUP(x) repeats its argument n times; the budget was charged after substitute() had
+        # built the text, so n = 1024 built 50x the budget first
+        import sys
+        import unittest.mock as mock
+        real = substitute
+        for n in (256, 512, 1024):
+            source = ("#define A8_DUP(x) (" + " + ".join(["x"] * n) + " + (int)sizeof(\"pthread_mutex_lock\"))\n"
+                      "static int a8_cost(void) { return A8_DUP(" + "1+" * (n // 2) + "1); }\n")
+            built = []
+
+            def recording(*args, **kwargs):
+                text = real(*args, **kwargs)
+                built.append(len(text))
+                return text
+
+            with self.subTest(n=n):
+                with mock.patch.object(sys.modules[__name__], "substitute", recording):
+                    rows = census(source)
+                self.assertTrue([r for r in rows if r[2] == "UNRESOLVED"], rows)
+                self.assertLessEqual(max(built, default=0), EXPANSION_LIMIT * len(source), (n, built))
 
     def test_r4_a_macro_blank_before_the_parenthesis_is_pinned(self) -> None:
         # r2b H2: `#define NAME(args)` and `#define NAME (args)` are different macros; the digest of a pinned span keeps the blank
