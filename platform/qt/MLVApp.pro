@@ -204,6 +204,7 @@ SOURCES += \
     GpuDebayer.cpp \
     GpuGlComputeContext.cpp \
     GpuGlComputeAmaze.cpp \
+    GpuGlComputeRecon.cpp \
     GpuDisplayViewport.cpp \
     GpuDisplayWindow.cpp \
     LookLabelOverlay.cpp \
@@ -460,6 +461,7 @@ HEADERS += MainWindow.h \
            GpuDebayer.h \
            GpuGlComputeContext.h \
            GpuGlComputeAmaze.h \
+           GpuGlComputeRecon.h \
            GpuPreviewProcessing.h \
            GpuPresentTailWindow.h \
            PlaybackPrepCpuRoute.h \

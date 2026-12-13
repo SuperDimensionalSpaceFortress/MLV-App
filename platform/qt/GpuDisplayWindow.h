@@ -35,6 +35,7 @@
 #include "GpuDisplayViewport.h"
 #include "GpuGlComputeAmaze.h"
 #include "GpuGlComputeContext.h"
+#include "GpuGlComputeRecon.h"
 #include "GpuPreviewProcessing.h"
 #include "GpuWindowSwapTelemetry.h"
 #include "PlaybackWarmOutputReusePolicy.h"
@@ -546,6 +547,7 @@ private:
     bool m_gl43ComputeShaderFailed = false;
     GpuGlComputeContext m_glComputeContext;
     GpuGlComputeAmaze m_glComputeAmaze;
+    GpuGlComputeRecon m_glComputeRecon;
     bool m_requireHardwareGl = false;
     bool m_programLinkFailed = false;
     bool m_restoreScheduled = false;

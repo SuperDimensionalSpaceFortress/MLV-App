@@ -6358,13 +6358,18 @@ bad_frame_redraw:
             postReconBadPixelMapReady );
         if( slot.gpuPlaybackReconTexturePresentCandidate )
         {
+            const bool glComputeReconBackend =
+                qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_BACKEND" ).trimmed().compare(
+                    QLatin1String( "opengl" ), Qt::CaseInsensitive ) == 0;
             slot.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_source"),
                 noReadbackCandidate
                     && slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
                     ? QStringLiteral("cuda_retained_device_bayer16_pending")
                 : noReadbackCandidate
-                    ? QStringLiteral("cuda_gl_r16_pending")
+                    ? ( glComputeReconBackend
+                            ? QStringLiteral("gl_compute_r16_pending")
+                            : QStringLiteral("cuda_gl_r16_pending") )
                     : QStringLiteral("cpu16_reconstructed_bayer") );
         }
     }

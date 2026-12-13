@@ -1194,20 +1194,60 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
     const double amazeStartMs = nowMs();
     const double unityWb[3] = { 1.0, 1.0, 1.0 };
     QString amazeReason;
-    // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row 0: this AMaZE run is probed (SM MHz, device time)
-    gpuAmazeDebayerArmProbe(1);
     GpuAmazeDebayerBackendTiming amazeTiming;
-    const bool amazeOk =
-        gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(warmInput->textureId(),
-                                                             warmOutput->textureId(),
-                                                             texWidth,
-                                                             texHeight,
-                                                             0,
-                                                             unityWb,
-                                                             &amazeReason,
-                                                             nullptr,
-                                                             &amazeTiming);
-    gpuAmazeDebayerArmProbe(0);
+    const bool useGl43Compute =
+        m_supportsGl43Compute
+        && !m_gl43ComputeShaderFailed
+        && (llrpGpuCudaSuppressed() != 0
+            || llrpGpuPlaybackReconBackendInstalled() == 0
+            || !gpuAmazeDebayerProbeR16TextureBackend().available);
+    bool amazeOk = false;
+    if ( useGl43Compute )
+    {
+        QString reconWarmReason;
+        const bool reconProgramsOk = m_glComputeRecon.ensurePrograms(m_glComputeContext, &reconWarmReason);
+        if ( !reconProgramsOk && m_glComputeRecon.shaderFailed() )
+        {
+            m_gl43ComputeShaderFailed = true;
+            m_supportsGl43Compute = false;
+            amazeReason = reconWarmReason;
+        }
+        else if ( reconProgramsOk )
+        {
+            amazeOk = m_glComputeAmaze.renderPostWbGlTextureFromR16GlTexture(
+                m_glComputeContext,
+                warmInput->textureId(),
+                warmOutput->textureId(),
+                texWidth,
+                texHeight,
+                0,
+                unityWb,
+                &amazeReason,
+                nullptr,
+                &amazeTiming);
+            if ( !amazeOk && m_glComputeAmaze.shaderFailed() )
+            {
+                m_gl43ComputeShaderFailed = true;
+                m_supportsGl43Compute = false;
+            }
+        }
+    }
+    else
+    {
+        // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row 0: this AMaZE run is probed (SM MHz, device time)
+        gpuAmazeDebayerArmProbe(1);
+        amazeOk =
+            gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(warmInput->textureId(),
+                                                                 warmOutput->textureId(),
+                                                                 texWidth,
+                                                                 texHeight,
+                                                                 0,
+                                                                 unityWb,
+                                                                 &amazeReason,
+                                                                 nullptr,
+                                                                 &amazeTiming);
+        gpuAmazeDebayerArmProbe(0);
+    }
     const double amazeMs = nowMs() - amazeStartMs;
 
     const bool staged = amazeOk && playbackRoutePrewarmStageEnabled();
@@ -2163,6 +2203,69 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     // R4: the device input of a reused frame, for the identity check after the swap (identity legs only)
     const uint16_t *reusedDeviceBayer16 = nullptr;
 
+    const bool useGl43ComputeRecon =
+        m_supportsGl43Compute
+        && !m_gl43ComputeShaderFailed
+        && !retainedDeviceValid
+        && (llrpGpuCudaSuppressed() != 0
+            || llrpGpuPlaybackReconBackendInstalled() == 0
+            || !gpuAmazeDebayerProbeR16TextureBackend().available);
+    if ( useGl43ComputeRecon )
+    {
+        setupTiming.amaze_route = "gl_compute";
+        QString glReconReason;
+        const double reconStartMs = elapsedMs();
+        reconOk = m_glComputeRecon.runToR16GlTexture(
+            m_glComputeContext,
+            rawInputBayer14,
+            expectedWords,
+            state,
+            m_gpuReconSourceTexture->textureId(),
+            &reconTiming,
+            &glReconReason);
+        reconWallMs = elapsedMs() - reconStartMs;
+        if ( !reconOk && m_glComputeRecon.shaderFailed() )
+        {
+            m_gl43ComputeShaderFailed = true;
+            m_supportsGl43Compute = false;
+            qWarning() << "GL 4.3 compute Dual-ISO recon shader compilation failed; failing closed to CPU:"
+                       << glReconReason;
+        }
+        if ( reconOk )
+        {
+            rc = 0;
+            const double amazeStartMs = elapsedMs();
+            amazeOk = m_glComputeAmaze.renderPostWbGlTextureFromR16GlTexture(
+                m_glComputeContext,
+                m_gpuReconSourceTexture->textureId(),
+                m_texture->textureId(),
+                texWidth,
+                texHeight,
+                blackLevel,
+                wbMultipliers,
+                &amazeReason,
+                &amazeRenderer,
+                &amazeTiming);
+            amazeWallMs = elapsedMs() - amazeStartMs;
+            if ( !amazeOk && m_glComputeAmaze.shaderFailed() )
+            {
+                m_gl43ComputeShaderFailed = true;
+                m_supportsGl43Compute = false;
+                qWarning() << "GL 4.3 compute AMaZE shader compilation failed; failing closed to CPU:"
+                           << amazeReason;
+            }
+            if ( amazeOk )
+            {
+                handoffModeValue = QStringLiteral("gl_compute_r16_zero_readback");
+                sourceTextureCurrent = true;
+            }
+        }
+        else
+        {
+            directFailureReason = glReconReason;
+        }
+    }
+    else
     {
         llrpGpuPlaybackReconTiming_t directReconTiming;
         memset(&directReconTiming, 0, sizeof(directReconTiming));
@@ -2334,6 +2437,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     if ( warmKey.valid ) gpuAmazeDebayerReleaseInputCapture();
 
     const bool drainBroken = directAmazeDrainBroken || gpuAmazeDebayerInlineDrainBroken();
+    if ( !useGl43ComputeRecon )
     if ( !drainBroken && ( !reconOk || !amazeOk ) )
     {
         setupTiming.amaze_route = "none";
@@ -3143,6 +3247,7 @@ void GpuDisplayWindow::cleanupGLResources()
     const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
 
     // Row A: a staged prewarm pair is context-bound too (a window/fullscreen toggle or context loss frees it)
+    m_glComputeRecon.cleanup(m_glComputeContext);
     m_glComputeAmaze.cleanup(m_glComputeContext);
     m_glComputeContext.reset();
     m_supportsGl43Compute = false;

@@ -7119,6 +7119,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         else
         {
             r16AmazeAvailability = gpuAmazeDebayerProbeR16TextureBackend();
+            if( !r16AmazeAvailability.available && GpuDisplayWindow::supportsGl43ComputeIfActive() )
+            {
+                r16AmazeAvailability.available = true;
+                r16AmazeAvailability.rendererDescription = GpuDisplayWindow::rendererDescription();
+                r16AmazeAvailability.reason.clear();
+            }
             m_r16AdmissionSeedState.admission = r16AmazeAvailability.available
                 ? R16AmazeTextureAdmissionState::Admitted
                 : R16AmazeTextureAdmissionState::Refused;
@@ -8995,6 +9001,12 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
             r16AmazeTextureProbeRan = true;
             requestContext.gpuPlaybackReconAmazeTextureProbeRan = true;
             r16AmazeTextureAvailability = gpuAmazeDebayerProbeR16TextureBackend();
+            if( !r16AmazeTextureAvailability.available && GpuDisplayWindow::supportsGl43ComputeIfActive() )
+            {
+                r16AmazeTextureAvailability.available = true;
+                r16AmazeTextureAvailability.rendererDescription = GpuDisplayWindow::rendererDescription();
+                r16AmazeTextureAvailability.reason.clear();
+            }
             m_r16AdmissionSeedState.admission = r16AmazeTextureAvailability.available
                 ? R16AmazeTextureAdmissionState::Admitted
                 : R16AmazeTextureAdmissionState::Refused;
@@ -37671,8 +37683,16 @@ void MainWindow::runPlaybackRoutePrewarm( quint64 clipGeneration )
     // set_clip, set_luts or run.
     int backendPreloadOk = 0;
     double backendPreloadMs = 0.0;
+    const bool cudaReconBackendRequested =
+        qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_BACKEND" ).trimmed().compare(
+            QLatin1String( CrashForensics::kOpenGlPlaybackReconBackendName ),
+            Qt::CaseInsensitive ) != 0;
     const bool backendPreload = !mlvappPlaybackReconBackendPreloadDisabled() && playback_recon_requested_by_environment();
-    if( backendPreload ) backendPreloadOk = llrpGpuPlaybackReconPreloadBackend( &backendPreloadMs );
+    if( cudaReconBackendRequested
+     && ( llrpGpuPlaybackReconBackendInstalled() != 0 || !GpuDisplayWindow::supportsGl43ComputeIfActive() ) )
+    {
+        if( backendPreload ) backendPreloadOk = llrpGpuPlaybackReconPreloadBackend( &backendPreloadMs );
+    }
     m_playbackReconBackendPreloaded = backendPreloadOk != 0;
     // the summary is appended, never .arg()-substituted, so a '%' in its reason text cannot eat the fields after it
     qInfo().noquote() << QStringLiteral( "playback_route_prewarm decision=run scale=%1 " ).arg( scale ) + summary
