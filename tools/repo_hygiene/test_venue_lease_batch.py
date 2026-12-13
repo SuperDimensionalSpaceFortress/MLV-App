@@ -46,6 +46,8 @@ from tools.repo_hygiene.venue_fixture_modules import copy_cross_tree_modules
 ROOT = Path(__file__).resolve().parents[2]
 DV = ROOT / "tools" / "profiling" / "dual-venue"
 RUNNER = DV / "Invoke-VenueLeaseBatch.ps1"
+# r8 (adversary-a1cc9796.json A2): the runner's proof that the one setup write made batch-jobs (fake-write tests take it out by this exact text)
+VLB_JOBS_PROOF = "if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs')))"
 MODULE = DV / "VenueChain.psm1"
 LEG = DV / "Invoke-VenueLeg.ps1"
 AGENT = ROOT / "tools" / "profiling" / "bachelor" / "ultra-magnus-agent.ps1"
@@ -12506,6 +12508,9 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono 'a' } { Read-FakeWall 'a' } 20 10000")
         block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono 'c')").replace("[DateTime]::UtcNow", "(Read-FakeWall 'c')")
         self.assertNotIn("UtcNow", block)
+        # (r8: the fake write makes nothing, so the proof that it made batch-jobs, which reads no clock, is taken out; mode 'fail' is the failed write)
+        self.assertEqual(block.count(VLB_JOBS_PROOF), 1)
+        block = block.replace(VLB_JOBS_PROOF, "if ($false)")
         sec = 10_000_000
         base = 638_700_000_000_000_000
         grid = []
@@ -12582,6 +12587,8 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono } { Read-FakeWall } 20 10000")
         block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono)").replace("[DateTime]::UtcNow", "(Read-FakeWall)")
         self.assertNotIn("UtcNow", block)
+        self.assertEqual(block.count(VLB_JOBS_PROOF), 1)
+        block = block.replace(VLB_JOBS_PROOF, "if ($false)")   # (the fake write makes nothing and succeeds)
         sec = 10_000_000
         base = 638_700_000_000_000_000
         run_dir = self.case / "a3-message-run"
@@ -12614,12 +12621,143 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             if not msg.startswith("DEADLINE_UTC_EXPIRED_IN_SETUP ") or "the run's start" not in msg:
                 continue
             run_start += 1
-            m = re.search(r"were made: (\S+) s after the pre-write check", msg)
+            m = re.search(r"were made: (\S+) s after the clock anchor on the monotonic clock \(every wall read so far", msg)
             if m is None or m.group(1) != decided:
                 bad.append({"j": j, "decided": decided, "reported": m.group(1) if m else None})
         self.assertGreater(run_start, 5, got)
         self.assertEqual(bad, [], f"{len(bad)} refusals report another elapsed time than their decision read: {bad[:4]}")
         self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
+    def test_deadline_utc_run_dir_extended_path_through_a_short_name_alias_is_the_same_directory(self) -> None:
+        # r8 (adversary-a1cc9796.json A1, introduced): GetFullPath expands an existing 8.3 alias in the drive form of a \\?\ path ('C:\x\LONGDI~1' -> 'C:\x\long directory'),
+        # so the lexical drive-form test failed, the \\?\ form was kept, and from Env: / HKCU: the re-read refused it with RUN_DIR_NOT_READ_FROM_THIS_LOCATION. A segment that
+        # differs only by that expansion names the same file; the long form is used. A trailing-dot segment (kept by \\?\, stripped by the drive form) still keeps \\?\.
+        # a1cc9796 is RED (exit 2 from Env: and HKCU:).
+        import ctypes
+        parent = self.case / "a1 short-name alias parent directory"
+        parent.mkdir()
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(parent), buf, 1024)
+        short = buf.value if n else ""
+        if "~" not in Path(short).name:
+            self.skipTest(f"this volume made no 8.3 alias for {parent} (got {short!r})")
+        target = parent / "run"
+        bad = []
+        for loc_name, prelude in (("filesystem", ""), ("env", "Set-Location Env:\n"), ("registry", "Set-Location HKCU:\\Software\n")):
+            for name, spec in (("fs-ext-short", f"FileSystem::\\\\?\\{short}\\run"), ("core-fs-ext-short", f"Microsoft.PowerShell.Core\\FileSystem::\\\\?\\{short}\\run"),
+                               ("fs-dev-short", f"FileSystem::\\\\.\\{short}\\run"), ("fs-short", f"FileSystem::{short}\\run")):
+                shutil.rmtree(target, ignore_errors=True)
+                out = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude=prelude)
+                made = (target / "batch-jobs").is_dir()
+                if out.returncode != 0 or not made or "BATCH_USAGE" in out.stderr:
+                    bad.append({"location": loc_name, "row": name, "spec": spec, "rc": out.returncode, "made": made, "stderr": out.stderr.strip()[-300:]})
+        self.assertEqual(bad, [], f"{len(bad)} rows refused or misplaced, first: {bad[:3]}")
+        # the helper keeps \\?\ for a segment the drive form would rewrite (a trailing dot), and returns the long form for an alias
+        src = RUNNER.read_text(encoding="utf-8")
+        fn_at = src.index("function Test-DvSameSpelling(")
+        fns = src[fn_at:src.index("\n$dlWriteStarted = $false\n")]
+        probe = (fns + f"\n$r1 = Get-DvDriveFormOf '{psq(short)}\\run.'\n$r2 = Get-DvDriveFormOf '{psq(short)}\\run'\n"
+                 "[Console]::Out.WriteLine('R1=' + [string]($null -eq $r1)); [Console]::Out.WriteLine('R2=' + $r2)\n")
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", probe], capture_output=True, text=True, timeout=120)
+        self.assertIn("R1=True", p.stdout, p.stdout + p.stderr)
+        self.assertIn(f"R2={target}", p.stdout, p.stdout + p.stderr)
+
+    def test_deadline_utc_run_dir_spelling_helper_matches_an_exact_ordinal_oracle_on_generated_pairs(self) -> None:
+        # r8 (adversary-a1cc9796.json A5, advisory): PowerShell's -ceq is culture-aware, so the spelling helper called 'C:\review\run' and 'c:\review\ru<U+00AD>n' (a soft
+        # hyphen inside) the same path. DIFFERENTIAL test over generated pairs against an exact oracle: the same iff ordinally equal, or both start with an ASCII drive
+        # letter and colon and differ only in that letter's case. Pairs: drive-letter case flips, case flips elsewhere, and insertions of characters a culture compare
+        # ignores or folds (soft hyphen, zero-width joiner and non-joiner, a combining mark, a precomposed vs decomposed letter, 'ss' vs sharp s). a1cc9796 is RED.
+        import random
+        rnd = random.Random(20261213)
+        bases = ["C:\\review\\run", "d:\\x\\venue-r8\\run", "\\\\?\\C:\\review\\run", "Z:\\a b\\straße", "C:\\caf\u00e9\\run", "\\\\host\\share\\run"]
+        tweaks = ["\u00ad", "\u200d", "\u200c", "\u0301", "\ufeff"]
+        pairs = []
+        for _ in range(400):
+            a = rnd.choice(bases)
+            b = a
+            for _ in range(rnd.randint(1, 3)):
+                k = rnd.randrange(6)
+                if k == 0 and b[:1].isalpha():
+                    b = b[0].swapcase() + b[1:]
+                elif k == 1:
+                    i = rnd.randrange(len(b))
+                    b = b[:i] + b[i].swapcase() + b[i + 1:]
+                elif k == 2:
+                    i = rnd.randrange(1, len(b) + 1)
+                    b = b[:i] + rnd.choice(tweaks) + b[i:]
+                elif k == 3:
+                    b = b.replace("\u00e9", "e\u0301")
+                elif k == 4:
+                    b = b.replace("\u00df", "ss")
+            pairs.append([a, b])
+            pairs.append([a, a[0].swapcase() + a[1:]])
+        oracle = lambda a, b: a == b or (re.match(r"[A-Za-z]:", a) is not None and re.match(r"[A-Za-z]:", b) is not None and a[0].lower() == b[0].lower() and a[1:] == b[1:])
+        src = RUNNER.read_text(encoding="utf-8")
+        fn_at = src.index("function Test-DvSameSpelling(")
+        fn = src[fn_at:src.index("\n}\n", fn_at) + 3]
+        pairs_file = self.case / "spelling-pairs.json"
+        pairs_file.write_text(json.dumps(pairs, ensure_ascii=True), encoding="utf-8")
+        script = (fn + f"$p = Get-Content -Raw -Encoding utf8 -LiteralPath '{psq(pairs_file)}' | ConvertFrom-Json -NoEnumerate\n"
+                  "[Console]::Out.Write((@(foreach ($x in $p) { [int](Test-DvSameSpelling ([string]$x[0]) ([string]$x[1])) }) -join ''))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip()
+        self.assertEqual(len(got), len(pairs), out.stdout[-500:])
+        want = "".join(str(int(oracle(a, b))) for a, b in pairs)
+        wrong = [{"a": a, "b": b, "helper": g, "oracle": w} for (a, b), g, w in zip(pairs, got, want) if g != w]
+        self.assertGreater(want.count("1"), 100, "the sweep has equal pairs")
+        self.assertGreater(want.count("0"), 100, "and unequal ones")
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(pairs)} pairs judged unlike the ordinal oracle, first: {wrong[:4]}")
+
+    def test_deadline_utc_setup_write_over_a_batch_jobs_file_is_a_failed_write(self) -> None:
+        # r8 (adversary-a1cc9796.json A2, introduced): New-Item -ItemType Directory -Force returns with NO error over an existing plain file named batch-jobs (PowerShell 7.6),
+        # so the setup went on as if the write had succeeded and its failure handling never ran. The write is now proved (BATCH_JOBS_NOT_A_DIRECTORY): with the deadline
+        # ahead that is the failure's own error (no BATCH_USAGE, nothing run after it); when the deadline passed during the write it is DEADLINE_UTC_EXPIRED_IN_SETUP and
+        # names the failure. The REAL New-Item runs (wrapped only to let the deadline pass during it). a1cc9796 is RED (SETUP_OK on both rows).
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        bad = []
+        for row, during in (("ahead", ""), ("passes-during-write", "$script:deadlineGiven = [DateTime]::UtcNow.AddMilliseconds(300); while ([DateTime]::UtcNow -le $deadlineGiven) { }\n")):
+            run_dir = self.case / f"a2-file-{row}"
+            run_dir.mkdir()
+            (run_dir / "batch-jobs").write_text("occupied", encoding="utf-8")
+            script = ("$ErrorActionPreference = 'Stop'\n"
+                      "function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n"
+                      "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) $r = Microsoft.PowerShell.Management\\New-Item -ItemType $ItemType -Force:$Force -Path $Path\n"
+                      + during + " $r }\n"
+                      f"$RunDir = '{psq(run_dir)}'\n$DeadlineUtc = [DateTime]::UtcNow.AddHours(1).ToString('o')\n"
+                      + block + "\n[Console]::Out.WriteLine('SETUP_OK')\nexit 0\n")
+            out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+            usage = [ln for ln in out.stderr.splitlines() if "BATCH_USAGE" in ln]
+            if "SETUP_OK" in out.stdout or out.returncode == 0:
+                bad.append({"row": row, "rc": out.returncode, "why": "the setup went on over a batch-jobs file"})
+            elif row == "ahead" and (usage or "BATCH_JOBS_NOT_A_DIRECTORY" not in out.stderr):
+                bad.append({"row": row, "rc": out.returncode, "want": "the write's own error, no BATCH_USAGE", "stderr": out.stderr[-400:]})
+            elif row != "ahead" and (out.returncode != 2 or len(usage) != 1 or "DEADLINE_UTC_EXPIRED_IN_SETUP " not in usage[0] or "BATCH_JOBS_NOT_A_DIRECTORY" not in usage[0]):
+                bad.append({"row": row, "rc": out.returncode, "want": "EXPIRED_IN_SETUP naming the failed write", "stderr": out.stderr[-400:]})
+            if (run_dir / "batch-jobs").read_text(encoding="utf-8") != "occupied":
+                bad.append({"row": row, "why": "the file in the way was changed"})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_shared_or_locked_caller_default_map_is_refused_typed_and_left_alone(self) -> None:
+        # r8 (adversary-a1cc9796.json A3, introduced by the r2 reset): a caller's $PSDefaultParameterValues made AllScope is ONE variable in every scope, so the runner's
+        # reset replaced the CALLER's map; made ReadOnly too, the reset threw untyped before -DeadlineUtc was read. Both are refused typed (BATCH_USAGE
+        # PS_DEFAULT_PARAMETER_VALUES_SHARED, exit 2), the caller's map unchanged, nothing written. a1cc9796 is RED (ReadOnly: untyped; AllScope: the caller's map emptied).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "0001-01-01T00:00:00Z")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        bad = []
+        for opts in ("AllScope,ReadOnly", "AllScope", "ReadOnly"):
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            script = (f"Set-Variable -Name PSDefaultParameterValues -Value @{{'Get-Content:Encoding'='utf8'}} -Option {opts} -Force\n"
+                      f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                      "[Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' CALLER_MAP=' + (@($PSDefaultParameterValues.Keys) -join ','))\n")
+            r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+            usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+            if (len(usage) != 1 or not usage[0].startswith("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED ") or "UNTYPED" in r.stderr
+                    or "RC=2 CALLER_MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+                bad.append({"options": opts, "stdout": r.stdout[-300:], "stderr": r.stderr[-400:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
 
     def test_deadline_utc_run_dir_unnormalised_qualified_spellings_are_one_directory_not_refused(self) -> None:
         # r7 (adversary-8dc21bae.json A1, introduced): the provider-qualified resolution keeps the caller's spelling ('/' separators, a '\.' or '\sub\..' segment, a doubled
@@ -12856,8 +12994,10 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         mk = setup.index("try {\n    $rdShown = $RunDir -replace '[\\p{C}\\p{Zl}\\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null\n"
                          "    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)\n"
                          "    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ")
-        nk = setup.index("    Assert-DvDeadlineAhead\n    $dlWriteStarted = $true\n    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n"
-                         "    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n}\ncatch {\n")
+        nk = setup.index("    Assert-DvDeadlineAhead\n    $dlWriteStarted = $true\n    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n")
+        # (r8, adversary-a1cc9796.json A2: the write is proved before the run dir is resolved, inside the same try, so a batch-jobs file in the way is a failed write)
+        self.assertIn("    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw \"BATCH_JOBS_NOT_A_DIRECTORY ", setup[nk:])
+        self.assertIn("    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n}\ncatch {\n", setup[nk:])
         # (r6, adversary-1e1d7a76.json A1: plus the drive-letter form of a \\?\ drive path and the refusal of a run dir this location reads in another provider)
         # (r7, adversary-8dc21bae.json A1: plus the one GetFullPath canonicalisation of the resolved value)
         # (r8, adversary-c47aee4a.json A1: plus adopting the re-read's spelling, which differs from the resolved value at most in the drive letter's case)

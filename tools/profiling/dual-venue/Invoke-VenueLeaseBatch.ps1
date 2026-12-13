@@ -291,6 +291,14 @@ $PSNativeCommandUseErrorActionPreference = $false
 # 'Resolve-Path:OutVariable'='deadlineGiven' overwrote this script's own variables from any cmdlet call. The cmdlets this script calls use no caller default, so its scope
 # starts with none. (r3, adversary-65e4787d.json A1/A2: a default naming one of THIS script's own parameters is a caller argument, bound by PowerShell before any line here
 # runs, as on base aec316cb for every parameter. It is not detected in the body: wildcard names, invocation aliases and a scriptblock default each defeated such a check.)
+# r8 (adversary-a1cc9796.json A3): a caller map that is AllScope (one variable shared by every scope, so the reset below would replace the CALLER's map) or ReadOnly /
+# Constant (the reset throws untyped, before -DeadlineUtc is read) cannot be reset in this scope alone; it is refused typed (exit 2), nothing changed or written. Read with
+# the engine API, never a cmdlet, so no caller default reaches the read.
+$pdpVar = $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues')
+if ($null -ne $pdpVar -and ($pdpVar.Options -band [Management.Automation.ScopedItemOptions]'AllScope, ReadOnly, Constant')) {
+    [Console]::Error.WriteLine("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED the caller's `$PSDefaultParameterValues is $($pdpVar.Options): this script cannot start its own scope with no caller default without changing or failing on the caller's map; nothing was written")
+    exit 2
+}
 $PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
@@ -507,9 +515,24 @@ Assert-DvDeadlineAhead
 # r8 (adversary-c47aee4a.json A1, sibling the \\?\ drive-form test): a drive letter is case-insensitive, and the qualified resolution and GetFullPath keep the caller's case
 # ('FileSystem::c:\x' stays 'c:\x') while the unqualified re-read names the PSDrive root ('C:\x'), so the case-sensitive comparison refused a valid run dir. Two spellings
 # that differ ONLY in the case of a leading drive letter are the same path; everything after the letter is still compared exactly, and the re-read's spelling is used.
+# (adversary-a1cc9796.json A5: every comparison here is ORDINAL; PowerShell's -ceq is culture-aware and calls 'run' and 'ru<U+00AD>n', a soft hyphen inside, equal)
 function Test-DvSameSpelling([string]$A, [string]$B) {
-    if ($A -ceq $B) { return $true }
-    return [bool]($A -cmatch '\A[A-Za-z]:' -and $B -cmatch '\A[A-Za-z]:' -and [string]::Equals($A.Substring(0, 1), $B.Substring(0, 1), [StringComparison]::OrdinalIgnoreCase) -and $A.Substring(1) -ceq $B.Substring(1))
+    if ([string]::Equals($A, $B, [StringComparison]::Ordinal)) { return $true }
+    return [bool]($A -cmatch '\A[A-Za-z]:' -and $B -cmatch '\A[A-Za-z]:' -and [string]::Equals($A.Substring(0, 1), $B.Substring(0, 1), [StringComparison]::OrdinalIgnoreCase) -and [string]::Equals($A.Substring(1), $B.Substring(1), [StringComparison]::Ordinal))
+}
+# r8 (adversary-a1cc9796.json A1): the drive-letter form of a \\?\ / \\.\ drive path, or $null when it may name another file. GetFullPath also expands an existing 8.3 alias
+# ('LA1CD2~1'), which names the same file, so a segment that differs ONLY that way (same segment count, the given segment holds '~' and does not end in '.' or ' ', which
+# a \\?\ path keeps and the drive form strips) is accepted and the long form is returned; any other difference ('.', '..', a trailing dot) keeps the \\?\ form.
+function Get-DvDriveFormOf([string]$Inner) {
+    $full = [IO.Path]::GetFullPath($Inner)
+    if (Test-DvSameSpelling $full $Inner) { return $Inner }
+    $a = $Inner.Split('\'); $b = $full.Split('\')
+    if ($a.Count -ne $b.Count -or -not (Test-DvSameSpelling $b[0] $a[0])) { return $null }
+    for ($i = 1; $i -lt $a.Count; $i++) {
+        if ([string]::Equals($a[$i], $b[$i], [StringComparison]::Ordinal)) { continue }
+        if (-not $a[$i].Contains('~') -or $a[$i].EndsWith('.') -or $a[$i].EndsWith(' ')) { return $null }
+    }
+    return $full
 }
 $dlWriteStarted = $false
 try {
@@ -517,7 +540,7 @@ try {
     $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
     if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_A_FILE_SYSTEM_PATH -RunDir '$rdShown' names a $($rdProvider.Name) path ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')'), not a fully qualified file-system directory; nothing was written" }
     $RunDir = [IO.Path]::GetFullPath($RunDir)
-    if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z' -and (Test-DvSameSpelling ([IO.Path]::GetFullPath($Matches[1])) $Matches[1])) { $RunDir = $Matches[1] }
+    if ($RunDir -match '\A\\\\[?.]\\([A-Za-z]:\\.*)\z') { $rdDriveForm = Get-DvDriveFormOf $Matches[1]; if ($null -ne $rdDriveForm) { $RunDir = $rdDriveForm } }
     $rdReadProvider = $null; $rdReadDrive = $null
     $rdRead = $(try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive) } catch { $null })
     if ($null -eq $rdReadProvider -or $rdReadProvider.Name -cne 'FileSystem' -or $null -eq $rdRead -or -not (Test-DvSameSpelling $rdRead $RunDir)) { Stop-DvRunDirUsage "RUN_DIR_NOT_READ_FROM_THIS_LOCATION -RunDir '$rdShown' ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')') is read in the $(if ($rdReadProvider) { $rdReadProvider.Name } else { 'no' }) provider from the PowerShell location '$($ExecutionContext.SessionState.Path.CurrentLocation.Path -replace '[\p{C}\p{Zl}\p{Zp}]', '?')', so the run's later reads would not find what the write makes: run from a file-system location or name a drive-letter path; nothing was written" }
@@ -525,6 +548,9 @@ try {
     Assert-DvDeadlineAhead
     $dlWriteStarted = $true
     New-Item -ItemType Directory -Force -Path "Microsoft.PowerShell.Core\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))" | Out-Null
+    # r8 (adversary-a1cc9796.json A2): New-Item -Force returns WITHOUT an error over an existing plain file named batch-jobs, so the write is proved, not assumed: the
+    # failure is then classified by the catch below like any failed write (EXPIRED_IN_SETUP once the deadline has passed, otherwise this error).
+    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw "BATCH_JOBS_NOT_A_DIRECTORY the setup write did not make the directory $([IO.Path]::Combine($RunDir, 'batch-jobs') -replace '[\p{C}\p{Zl}\p{Zp}]', '?') (a file of that name is in the way)" }
     $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
 }
 catch {
@@ -536,7 +562,7 @@ catch {
         if (-not $dlWriteStarted) { Assert-DvDeadlineAhead; throw }
         $dlFail = Read-DvDeadlineClocks
         if ($dlFail.passed) {
-            Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round($dlFail.since.TotalSeconds, 3)) s after the pre-write check), and the setup then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
+            Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round($dlFail.since.TotalSeconds, 3)) s after the clock anchor on the monotonic clock), and the setup then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
         }
     }
     throw
@@ -549,7 +575,7 @@ Add-DvWallSeen $t0 $t0Mono
 $t0Since = Get-DvSinceCheck   # (r8, adversary-c47aee4a.json A3: read once, so the refusal reports the elapsed time that decided it)
 if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $t0Since $t0)) {
     # (adversary-86d0baab.json A5: the refusal names both clocks, since a wall clock stepped back can put the run's start before the deadline it passed)
-    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round($t0Since.TotalSeconds, 3)) s after the pre-write check $($dlAnchor.checkedWall.ToString('o')) on the monotonic clock, the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
+    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round($t0Since.TotalSeconds, 3)) s after the clock anchor on the monotonic clock (every wall read so far, aged to that anchor: $($dlAnchor.checkedWall.ToString('o'))), the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
 }
 $deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath
