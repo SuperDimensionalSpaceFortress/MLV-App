@@ -2225,8 +2225,10 @@ void GpuDisplayViewport::updateTextureIfNeeded()
         return;
     }
     updateProcessingTexturesIfNeeded();
+    // A display-ready QImage can be uploaded and drawn without the preview LUTs.
+    // Linear Bayer and RGB16 inputs still need the requested processing.
     if (!unpack.succeeded()
-        || (m_presentationOptions.previewProcessing.enabled
+        || (m_pendingImage.isNull() && m_presentationOptions.previewProcessing.enabled
             && !gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_presentationOptions.previewProcessing)))
     {
         retryUpload();

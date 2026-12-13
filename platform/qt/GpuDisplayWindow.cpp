@@ -85,6 +85,51 @@ bool windowEnvFlagEnabled(const QByteArray &value)
     return normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
 }
 
+// Protect the framebuffer of a caller that already owns this context. Its
+// surface is restored first, then its draw and read targets.
+class WindowFramebufferScope final
+{
+public:
+    explicit WindowFramebufferScope(QOpenGLContext *context)
+        : owner(context), gl(context->functions()), separateTargets(context->format().majorVersion() >= 3)
+    {
+        if (QOpenGLContext::currentContext() != owner) return;
+        gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw);
+        if (separateTargets) gl->glGetIntegerv(readBinding, &read);
+        saved = true;
+    }
+
+    void bindWindow(const QOpenGLWindow &window)
+    {
+        gl->glBindFramebuffer(GL_FRAMEBUFFER, window.defaultFramebufferObject());
+    }
+
+    ~WindowFramebufferScope()
+    {
+        if (!saved || QOpenGLContext::currentContext() != owner) return;
+        if (separateTargets)
+        {
+            gl->glBindFramebuffer(drawTarget, static_cast<GLuint>(draw));
+            gl->glBindFramebuffer(readTarget, static_cast<GLuint>(read));
+        }
+        else
+        {
+            gl->glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(draw));
+        }
+    }
+
+private:
+    QOpenGLContext *owner;
+    QOpenGLFunctions *gl;
+    bool separateTargets;
+    bool saved = false;
+    GLint draw = 0;
+    GLint read = 0;
+    static constexpr GLenum drawTarget = 0x8CA9; // GL_DRAW_FRAMEBUFFER
+    static constexpr GLenum readTarget = 0x8CA8; // GL_READ_FRAMEBUFFER
+    static constexpr GLenum readBinding = 0x8CAA; // GL_READ_FRAMEBUFFER_BINDING
+};
+
 // Same env var and the same "set and not literally 0" semantics as MainWindow's
 // playbackSmokeFrameTelemetryEnabled() -- deliberately reused rather than a new flag, so
 // one env var opts into both the frame-submission and the real-swap telemetry together.
@@ -2864,6 +2909,7 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
         if ( reason ) *reason = QStringLiteral("GPU window framebuffer readback requires an initialized OpenGL context");
         return false;
     }
+    WindowFramebufferScope framebuffer(glContext);
     const GpuCurrentContextRestorer restore;
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext || glContext->surface() != win;
     if ( needsCurrent ) win->makeCurrent();
@@ -2873,6 +2919,7 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
         return false;
     }
     const bool madeCurrent = needsCurrent;
+    framebuffer.bindWindow(*win);
 
     // Call this window's real paintGL() SYNCHRONOUSLY, on the GUI thread, exactly as Qt's
     // own paint-event cycle would -- it is not suppressed or isolated in any way, so it
@@ -2973,6 +3020,7 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
         if ( pending && glContext && QThread::currentThread() == win->thread()
           && win->isExposed() && win->isValid() )
         {
+            WindowFramebufferScope framebuffer(glContext);
             const GpuCurrentContextRestorer restore;
             const bool needsCurrent = QOpenGLContext::currentContext() != glContext || glContext->surface() != win;
             if ( needsCurrent ) win->makeCurrent();
@@ -2982,6 +3030,7 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
                 return false;
             }
             const bool madeCurrent = needsCurrent;
+            framebuffer.bindWindow(*win);
             win->paintGL();
             // One swap for the one frame just painted, through the grab's own site (path 2).
             swapOutsidePaintEventAndRecord(win, glContext);

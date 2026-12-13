@@ -60,6 +60,7 @@ extern "C" {
 #include <QMenuBar>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
+#include <QOpenGLFramebufferObject>
 #include <QOpenGLFunctions>
 #include <QPalette>
 #include <QPaintEvent>
@@ -3937,10 +3938,16 @@ void GuiSmokeTest::gpuViewportPresentsThroughNormalPaintEvents()
     const int captureHoldMs = qBound(0, qEnvironmentVariableIntValue("MLVAPP_TEST_VISIBLE_HOLD_MS"), 5000);
     if (captureHoldMs > 0) QTest::qWait(captureHoldMs);
     image.fill(Qt::green);
-    QVERIFY(GpuDisplayViewport::presentImage(&view, item, image));
+    GpuDisplayViewport::PresentationOptions missingLuts;
+    missingLuts.previewProcessing.enabled = true;
+    QVERIFY(GpuDisplayViewport::presentImage(&view, item, image, missingLuts));
     QVERIFY(!GpuDisplayViewport::isTexturePresentationActive(&view));
     QTRY_VERIFY_WITH_TIMEOUT(GpuDisplayViewport::isTexturePresentationActive(&view), 2000);
     QVERIFY(!item->isVisible());
+    const QImage rendered = viewport->grabFramebuffer();
+    const QPointF center = viewport->targetRectInViewport().center() * viewport->devicePixelRatioF();
+    QVERIFY(rendered.rect().contains(center.toPoint()));
+    QCOMPARE(rendered.pixelColor(center.toPoint()), QColor(Qt::green));
     GpuDisplayViewport::clearPresentedImage(&view, item);
     QVERIFY(item->isVisible());
 }
@@ -5974,11 +5981,34 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     foreignSurface.setFormat(win->context()->format());
     foreignSurface.create();
     QVERIFY(win->context()->makeCurrent(&foreignSurface));
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    QOpenGLFramebufferObject scratch(16, 16);
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
+    QVERIFY(scratch.bind());
+    gl->glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    gl->glClear(GL_COLOR_BUFFER_BIT);
     quint64 forced = 0;
     QVERIFY(GpuDisplayWindow::paintPendingNowIfActive(&forced));
     QCOMPARE(forced, serialA);
     QCOMPARE(win->context()->surface(), static_cast<QSurface *>(&foreignSurface));
+    GLint boundFramebuffer = 0;
+    gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFramebuffer);
+    QCOMPARE(static_cast<GLuint>(boundFramebuffer), scratch.handle());
+    unsigned char pixel[4] = {};
+    gl->glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    QCOMPARE(pixel[0], static_cast<unsigned char>(255));
+    QCOMPARE(pixel[1], static_cast<unsigned char>(0));
     QCOMPARE(GpuDisplayWindow::lookLabelDrawnTextIfActive(), QStringLiteral("Look"));
+    QImage grabbedAfter;
+    QString reasonAfter;
+    quint64 serialAfter = 0;
+    bool serialValidAfter = false;
+    QVERIFY2(GpuDisplayWindow::grabPresentedFramebufferIfActive(
+        &grabbedAfter, &reasonAfter, &serialAfter, &serialValidAfter), qPrintable(reasonAfter));
+    QCOMPARE(win->context()->surface(), static_cast<QSurface *>(&foreignSurface));
+    gl->glGetIntegerv(GL_FRAMEBUFFER_BINDING, &boundFramebuffer);
+    QCOMPARE(static_cast<GLuint>(boundFramebuffer), scratch.handle());
+    scratch.release();
     win->doneCurrent();
     win->makeCurrent();
     GLint rowLength = 0;
@@ -5994,16 +6024,8 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
     QVERIFY(win->m_texturePresentationActive);
     QVERIFY(!GpuDisplayWindow::paintPendingForSerialIfActive(serialA));
 
-    // No resubmission here -- the next real paint alone must recover frame A.
-    QImage grabbedAfter;
-    QString reasonAfter;
-    quint64 serialAfter = 0;
-    bool serialValidAfter = false;
-    const bool okAfter = GpuDisplayWindow::grabPresentedFramebufferIfActive(
-        &grabbedAfter, &reasonAfter, &serialAfter, &serialValidAfter);
-    if (!okAfter || grabbedAfter.isNull()) {
-        MLV_SKIP_OR_FAIL_IF_READBACK_FAILED("OpenGL framebuffer capture is unavailable after teardown in this environment");
-    }
+    // No resubmission here. The real native paint must recover the retained frame.
+    QVERIFY(!grabbedAfter.isNull());
     QCOMPARE(QSize(win->m_pendingDisplayWidth, win->m_pendingDisplayHeight), displaySize);
     QVERIFY(win->m_glInitialized);
     QVERIFY2(serialValidAfter && serialAfter == serialA,
