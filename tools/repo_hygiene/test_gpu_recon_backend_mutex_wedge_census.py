@@ -2675,6 +2675,12 @@ class WedgeCensusPass3Tests(unittest.TestCase):
                                                                        "    unsigned slice = 0; // \\\n    for(;;)", 1)),
                 ("the mutex named in a new function's string", s + "\nstatic void a8_s(void) { (void)\"" + A8_MUTEX + "\"; }\n"),
                 ("a seam called from a new function", s + "\nstatic void a8_c(void) { llrpFakeGpuBackendFailCreateForTesting (); }\n"),
+                ("the wedge read made dormant", s.replace(
+                    "    LARGE_INTEGER now; return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 ||",
+                    "    LARGE_INTEGER now; return 0 && InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 ||", 1)),
+                ("the probe wait made unbounded", s.replace("    if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0) return INFINITE;\n",
+                                                            "    return INFINITE;\n", 1)),
+                ("the address-wait resolver changed", s.replace("    if(state != 0) return state;\n", "    if(state != 0) return 2;\n", 1)),
                 ("an unclosed brace", s + "\nstatic void a8_open(void) {\n"),
                 ("an #endif that closes nothing", s + "\n#endif\n")):
             with self.subTest(mutant=name):
