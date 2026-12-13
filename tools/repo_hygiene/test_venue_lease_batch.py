@@ -9687,7 +9687,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "    if ($floor -lt 1) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'not started' } }\n"
                   "    $script:fake = $script:fake.AddSeconds([Math]::Min($script:recheckSec, $floor + $script:CommittedSpecCheckCleanupMs / 1000.0))\n"
                   "    if ($script:recheckSec -gt $floor) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'killed' } }\n"
-                  "    if ($script:recheckRefuses) { return [pscustomobject]@{ code = 'LEG_SPEC_NOT_COMMITTED'; legs = @([pscustomobject]@{ planItem = 1 }); detail = 'NOT-COMMITTED; no claim or lease is taken on it (commit the spec first)' } }\n"
+                  "    if ($script:recheckRefuses) { return [pscustomobject]@{ code = 'LEG_SPEC_NOT_COMMITTED'; legs = @([pscustomobject]@{ planItem = 1 }); detail = $script:recheckDetail } }\n"
                   "    $null }\n"
                   "function Stop-PlanRefused { param($Code, $Item, $Detail) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"PLAN $Code $Detail\"; throw 'REFUSED' }\n"
                   "function Stop-Usage { param($m) $script:refusedLeft = ($deadline - $script:fake).TotalSeconds; $script:refused = \"USAGE $m\"; throw 'REFUSED' }\n"
@@ -9703,6 +9703,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "$out = foreach ($p in $points) {\n"
                   "    $ClaimTtlSec = [int]$p[0]; $ClaimRenewSec = [int]$p[1]; $script:recheckSec = [double]$p[2]; $script:guardSec = [double]$p[3]; $script:recheckRefuses = [bool]$p[4]; $script:guardMode = [string]$p[5]\n"
                   "    $script:release = [string]$p[6]; $script:claimAge = $(if ($null -ne $p[7]) { [double]$p[7] } else { $null })\n"
+                  "    $script:recheckDetail = $(if ($p.Count -gt 8 -and $null -ne $p[8]) { [string]$p[8] } else { 'NOT-COMMITTED; no claim or lease is taken on it (commit the spec first)' })   # r5 (A7): an optional 9th field names the re-check's detail\n"
                   "    $script:fake = $base; $deadline = $base.AddSeconds(3600); $script:grantAt = $null\n"
                   "    $script:requests = 0; $script:guards = 0; $script:rechecks = 0; $script:releases = 0; $script:boundedReleases = 0; $script:lapses = 0; $script:lapseLine = ''; $script:refused = ''; $script:refusedLeft = $null; $script:budget = $null; $script:guardBudget2 = $null\n"
                   "    $claim = $null; $lastHolder = ''; $unfinished = 0; $noAnswers = 0; $script:receiptGuardHit = $null; $script:claimWait = @{ denied = 0; startUtc = $null; endUtc = $null }; $thrown = ''\n"
@@ -10001,6 +10002,20 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                     d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[0]]])[0]
                     self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
                     self.assertIn("now reads as no checkout the leg could load from", d["detail"], d)
+
+    def test_committed_spec_r5_a7_the_release_wording_rewrites_the_fixed_prose_never_a_path(self) -> None:
+        # adversary-a4296bcc.json A7: when the re-check refused and the release was NOT confirmed, the runner rewrote EVERY "no claim or lease is taken" in the detail, so a planned spec
+        # path holding that text (C:\specs\no claim or lease is taken\cs-b.json) was renamed in the refusal to a different file. Only the detail's own fixed prose, which every builder
+        # puts after the paths it names, is rewritten: the last occurrence. Control: a RELEASED answer leaves the detail as it is.
+        path = "'C:\\specs\\no claim or lease is taken\\cs-b.json'"
+        detail = f"1 planned leg(s) cannot be run: {path} (leg 01) is not a leg spec committed; no claim or lease is taken (commit the spec first)"
+        got = self._r4_inline_grant_loop([[600, 15, 0.0, 0.2, 1, "time", ans, None, detail] for ans in ("BUSY", "RELEASED")])
+        busy, released = got
+        self.assertIn(path, busy["refused"], f"the planned spec's path was rewritten: {busy}")
+        self.assertIn("; no lease is taken (commit the spec first)", busy["refused"], busy)
+        self.assertIn("NOT confirmed let go", busy["refused"], busy)
+        self.assertIn(path, released["refused"], released)
+        self.assertIn("; no claim or lease is taken (commit the spec first)", released["refused"], released)
 
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
