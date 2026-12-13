@@ -1502,6 +1502,86 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A5SeedEnvParserMatchesTheRequestP
     ASSERT_TRUE( points > 500 && accepted > 0 );
 }
 
+/* r3 adversary pass 2 (1bd79a55) A3: a budget change smaller than any epsilon (30.0000000333 fps -> 30 fps conform)
+ * still re-opens retired rungs. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3cA3AnyBudgetChangeReopensRungs)
+{
+    const double before = 1000.0 / ( 3000000001.0 / 100000000.0 );
+    const double after = 1000.0 / 30.0;
+    ASSERT_TRUE( before != after && std::fabs( before - after ) < 1e-6 );
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    int scale = 2;
+    for ( int i = 0; i < 40; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 40.0, 40.0, before, 1 );
+    ASSERT_EQ( 1, scale );
+    ASSERT_EQ( 1, ctrl.maxScale() );
+    ctrl.resetWindows();
+    int firstX2 = -1;
+    for ( int i = 0; i < 60 && firstX2 < 0; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 40.0, 40.0, after, std::min( scale, 2 ) );
+        if ( scale == 2 ) firstX2 = i;
+    }
+    ASSERT_TRUE( firstX2 >= 0 && firstX2 <= 14 );
+}
+
+/* r3 adversary pass 2 A4: keep-floor window resets every five presentations (alternating Auto target picks) on a
+ * hole rung (x4 presented at x1, x8 presentable) still retire x4 and reach x8. Sweep over the reset period 1..8
+ * presentations: x8 is reached within 8 x (period + 1) frames whenever a post-warmup sample fits in the period. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3cA4RepeatedWindowResetsStillRetireAHoleRung)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    const auto presented = []( int s ) { return s == 4 ? 1 : s; };
+    for ( int period = 1; period <= 8; ++period )
+    {
+        PlaybackQualityCpuAutoScaleController ctrl;
+        ctrl.reset();
+        int scale = 4;
+        int achieved = presented( scale );
+        int reachedAt = -1;
+        for ( int i = 0; i < 400 && reachedAt < 0; ++i )
+        {
+            if ( i > 0 && i % period == 0 ) ctrl.resetWindows();
+            scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budgetMs, achieved );
+            achieved = presented( scale );
+            if ( scale == 8 ) reachedAt = i;
+        }
+        const bool sampleFits = period > PlaybackQualityCpuAutoScaleController::kWarmupFrames;
+        if ( sampleFits )
+        {
+            ASSERT_TRUE( reachedAt >= 0 );
+            ASSERT_TRUE( reachedAt <= 8 * ( period + 1 ) );
+        }
+    }
+}
+
+/* r3 adversary pass 2 A1/A2 wiring: the controller's render span opens at drawFrame entry (the slot prologue counted)
+ * and subtracts a raw-prefetch in-flight wait taken on the render thread; finishPresentedFrame reads it. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3cWiringRenderSpan)
+{
+    const QString render = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.cpp" );
+    ASSERT_FALSE( render.isEmpty() );
+    const QString draw = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::drawFrame( int slotIndex," ),
+        QStringLiteral( "QStringLiteral(\"render_thread_total_ms\")" ) );
+    ASSERT_FALSE( draw.isEmpty() );
+    const int entry = draw.indexOf( QStringLiteral( "const double drawFrameEntryStageTime = mlv_stage_timing_now();" ) );
+    const int slotRef = draw.indexOf( QStringLiteral( "FrameSlot &slot = m_frameSlots[slotIndex];" ) );
+    const int renderStart = draw.indexOf( QStringLiteral( "const double render_start = mlv_stage_timing_now();" ) );
+    const int key = draw.indexOf( QStringLiteral( "QStringLiteral(\"cpu_auto_render_active_ms\")" ) );
+    ASSERT_TRUE( entry >= 0 && slotRef > entry && renderStart > slotRef && key > renderStart );
+    const QString span = draw.mid( key, 600 );
+    ASSERT_TRUE( span.contains( QStringLiteral( "renderThreadEndStageTime - drawFrameEntryStageTime" ) ) );
+    ASSERT_TRUE( span.contains( QStringLiteral( "rawFromWorker ? 0.0" ) ) );
+    ASSERT_TRUE( span.contains( QStringLiteral( "rawUint16InflightWaitMs" ) ) );
+    const QString source = cpuAutoScaleSourceFile( "platform/qt/MainWindow.cpp" );
+    const QString finish = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+        QStringLiteral( "splitStep( playback_startup_split::StepAuto );" ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "stageTiming.value( QStringLiteral(\"cpu_auto_render_active_ms\") )" ) ) );
+}
+
 /* r3 (adversary r2 A2) behaviour + timing sweep: the adversary's frames -- 38 ms in the r2 spans, 42 ms cadence --
  * plus the early window (the early timerFrameEvent) 0..8 ms (step 0.5) and the dispatch tail (owned RGB16 copy)
  * 0..8 ms (step 0.5). At the 14th present x2 steps down to x4 exactly when the sum crosses 0.95 x budget (39.58 ms);

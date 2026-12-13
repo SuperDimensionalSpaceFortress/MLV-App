@@ -268,12 +268,16 @@ TEST(PlaybackQualitySettings, ScaleFactorForMode)
 TEST(PlaybackQualitySettings, ScaleFactorEnvSuffixIgnoredLikeTheGuiParser)
 {
     unsetEnv();
-    for ( const char * junk : { "4junk", "2x", "8 8", "+2", "-4", "04x" } )
+    /* r3 (adversary r3 A5): "+2" is NOT junk -- the GUI parser (QString::trimmed().toInt()) accepts it as 2, so the
+     * seed does too (CpuAutoScaleR3A5SeedEnvParserMatchesTheRequestParser is the differential test). */
+    for ( const char * junk : { "4junk", "2x", "8 8", "++2", "-4", "04x" } )
     {
         setScaleEnv( junk );
         ASSERT_EQ( 1, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 ) );
         ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::Auto, false, false, 3840, 2160 ) );
     }
+    setScaleEnv( "+2" );
+    ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 ) );
     setScaleEnv( " 4 " );
     ASSERT_EQ( 4, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 ) );
     setScaleEnv( "8" );
