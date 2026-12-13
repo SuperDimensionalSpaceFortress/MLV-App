@@ -9081,8 +9081,10 @@ class LegSpecSchemaTests(unittest.TestCase):
                 if key not in ("legId", "card", "scaleFactor"):
                     self.assertEqual(spec.get(key), source.get(key), f"{rel}: {key}")
         # A card venues.json does not name takes defaultRole supplementary on BOTH venues (adversary A1 on 17a37331), so no s8 leg could supply
-        # acceptance evidence: the card declares the roles of the s4 card it copies.
+        # acceptance evidence: the card declares the roles of the s4 card it copies, pinned by value too (r2 adversary A2 on c63d5c29: equality alone passes
+        # when both cards drift to supplementary on Bachelor together).
         roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
+        self.assertEqual(roles["CPU-SCALE8-X8-VENUE-LEG-1"], {"bachelor": "acceptance", "ultra-magnus": "supplementary"})
         self.assertEqual(roles["CPU-SCALE8-X8-VENUE-LEG-1"], roles["CPU-DUALISO-REDUCED-ISO-NOTCH-1"])
 
     def test_the_cpu_receipt_heavy_leg_is_the_cpu_reduced_pace_twin_with_the_frame_log_kept(self) -> None:
@@ -9976,6 +9978,10 @@ NO_PACE_TWIN_BY_DESIGN = {
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
+    # CPU-SCALE8-X8-LEG-SPEC-1 r2 (adversary A1 on c63d5c29): the two scale-8 copies of the s4 cpu-reduced look cells (CPU_SCALE8_LEGS). The s4 cells' pace twins
+    # run at scale 4, so they do not twin a scale-8 cell.
+    **{f"m16-1243-cpu-reduced-{mode}-s8": "scale-8 copy of the s4 cpu-reduced look cell (CPU-SCALE8-X8-VENUE-LEG-1): its first round checks the x8 Processed8 route and the forced Cinematic look at scale 8, so a capture-free s8 pace twin waits for the first PR that cites an absolute figure from it"
+       for mode in ("fullscreen", "windowed")},
 }
 
 
