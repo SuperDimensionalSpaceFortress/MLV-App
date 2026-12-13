@@ -1987,7 +1987,7 @@ function Get-DvInheritedWorkerOverrides {
     if ($StartRead.character -eq $true) { $parts.Add("START_RECORD_UNREADABLE_CHARACTER: a playback_smoke.start record that may name the measured session holds whitespace other than a space, or a control or format character, so its fields cannot be split and whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
     # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): an ambiguous start record (a second one, or a repeated session key) is named as such
     elseif ($StartRead.ambiguous -eq $true) { $parts.Add("START_RECORD_AMBIGUOUS: the run log has $($StartRead.count) playback_smoke.start record(s) that name the measured session (the app writes one) or one that names a session more than once, so whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
-    elseif ($unreadable.Count -gt 0) { $parts.Add("the measured session's playback_smoke.start line carries the field for $($unreadable -join ', ') more than once, so whether the leg ran under an inherited thread-count variable is unreadable") }
+    elseif ($unreadable.Count -gt 0) { $parts.Add("the measured session's playback_smoke.start line carries the field for $($unreadable -join ', ') more than once (or names it other than as one <key>=<value> field), so whether the leg ran under an inherited thread-count variable is unreadable") }
     @{ overrides = $overrides; unreadable = $unreadable; reason = $(if ($parts.Count -gt 0) { 'INHERITED_WORKER_OVERRIDE: ' + ($parts -join '; ') } else { $null }) }
 }
 
@@ -2031,7 +2031,7 @@ function Get-DvWorkerThreadsEvidence {
         elseif ($read.ambiguous -and $read.count -ne 1) { $problems.Add("START_RECORD_AMBIGUOUS: the run log has $($read.count) playback_smoke.start records that name the measured session (the app writes one), so the worker count is unreadable") }
         elseif ($read.ambiguous) { $problems.Add("START_RECORD_AMBIGUOUS: the measured session's playback_smoke.start record names a session more than once (or not as its first field), so the worker count is unreadable") }
         elseif ($read.unreadable) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start record is cut (its location is unreadable)") }
-        elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once, so the worker count is unreadable (a second one can only come from a launcher env value)") }
+        elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once (or names worker_threads other than as one worker_threads=<value> field), so the worker count is unreadable (a second one can only come from a launcher env value)") }
         elseif ($null -eq $observed) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start line has no integer worker_threads= ('$($f['worker_threads'])')") }
         elseif ($observed -ne $requested) { $problems.Add("the measured session's playback_smoke.start says worker_threads=$observed, not the $requested the leg names") }
         if ($null -eq $Summary) { $problems.Add('the worker count is unreadable: the job published no summary.json to carry its proof') }
@@ -3298,6 +3298,18 @@ function Get-DvSmokeSessionLineRead {
         # the duplicates, which every consumer already refuses (Get-DvInheritedWorkerOverrides names it unreadable; Get-DvSmokeSessionLineFields leaves
         # it out, fail closed). The key is bounded by any non-name character, so a quote-glued key counts too.
         foreach ($m in [regex]::Matches($found, '(?<![A-Za-z0-9_])(?<k>[A-Za-z0-9_]+)\x1A')) { [void]$duplicates.Add($m.Groups['k'].Value) }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (sol r3 B1 on a88c17bd, its inputs `worker_threads=16 env_playback_max_threads:8` and a bare
+        # `env_playback_max_threads`): a thread-count key ($script:DvStartThreadCountKeys) the record names anywhere but as the key of a `<key>=` field
+        # token (`key:8`, a bare word, `x.key=8`, a value `y=key`) is UNREADABLE, never absent: it joins the duplicates, which every consumer refuses
+        # (the team gate's cap and no-override checks, Get-DvInheritedWorkerOverrides, Get-DvWorkerThreadsEvidence). The mention is name-bounded, so a
+        # longer name that only contains the key (`env_playback_max_threads_x`) is another key.
+        foreach ($tk in $script:DvStartThreadCountKeys) {
+            $named = [regex]::Matches($found, '(?<!' + $script:DvNameChar + ')' + $tk + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count
+            if ($named -eq 0) { continue }
+            $asField = 0
+            foreach ($m in [regex]::Matches($found, '(?<![^ ])(?<k>[A-Za-z0-9_]+)=')) { if ([string]::Equals($m.Groups['k'].Value, $tk, [StringComparison]::OrdinalIgnoreCase)) { $asField++ } }
+            if ($named -gt $asField) { [void]$duplicates.Add($tk) }
+        }
         # r24 (r24 adversary pass 2 A1 sibling): a record that lost its tail to the LOCATION_UNREADABLE sentinel may have named any key there, so it is
         # UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as clean
         # (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too
@@ -3320,6 +3332,12 @@ function Get-DvSmokeSessionLineRead {
 # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a)): a character a record body may not hold -- any whitespace but U+0020 (tab, VT, FF, CR, LF, NEL,
 # NBSP, every Unicode space and line/paragraph separator), any control (Cc) or any format (Cf: zero-width space and joiners, BOM, soft hyphen, word joiner)
 # character. The app maps every space and C0 control in a value (log_line_field::fieldValue), so one of them in a record means the tokens cannot be trusted.
+# VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (sol r3 B1): the start-record keys a thread-count gate reads (the team gate's cap and no-override checks,
+# Get-DvInheritedWorkerOverrides, Get-DvWorkerThreadsEvidence). Get-DvSmokeSessionLineRead names one of them UNREADABLE when the record mentions it other
+# than as one `<key>=<value>` field token. ASCII names only (each is used inside a regex as written).
+$script:DvStartThreadCountKeys = [string[]]@('worker_threads', 'env_playback_max_threads', 'env_force_threads', 'env_force_singlethread',
+    'env_disable_playback_thread_cap', 'env_omp_num_threads', 'env_playback_recon_omp_threads', 'env_playback_prep_omp_threads',
+    'env_disable_raw_uint16_prefetch', 'env_raw_uint16_prefetch_decoders')
 $script:DvForbiddenRecordChar = [regex]::new('[\s\p{Cc}\p{Cf}-[\x20]]', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
 function Test-DvRecordHasForbiddenCharacter {
@@ -3347,7 +3365,8 @@ function Get-DvSessionDeclarations {
     <#
     .SYNOPSIS
     VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (b); r2 pass 4 A1, A2 on 8bfb581e): the values of every session DECLARATION in one record body
-    (from the marker on, unmasked), in order. The body is split on U+0020 only (a body with any other whitespace is refused before this, ruling (a)); a token is
+    (from the marker on, unmasked), in order. The body is split on U+0020 only (a body with any other whitespace is refused before this, ruling (a)), and
+    never inside a closed quoted span (r4, sol r3 B2: the span the field reader's quote mask reads as one value); a token is
     a declaration when, with every `"` and `'` removed, it is `<key>=<value>` and the key is exactly `session` in ASCII, any case. So `session="3"` and
     `SESSION='03'` declare, and an env value `x=session=3` (or `x='session=3'`) does not: a value from outside the app never holds a space
     (log_line_field::fieldValue), so it never starts a token. The value is returned as written, quotes removed; a caller reads it as an integer or, when it
@@ -3360,7 +3379,21 @@ function Get-DvSessionDeclarations {
     # token's FIRST `=`, so a key bounded on the left by punctuation (`start:session=3`, `(session=3`, `/session=3`) still declares; `x=session=3` does not
     # (its key is `x`) and neither does `xsession=3`
     $keyRx = [regex]::new('(?-i:[A-Za-z0-9_]+)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    foreach ($token in $Body.Split([char]' ')) {
+    # r4 (sol r3 B2 on a88c17bd, its input `playback_smoke.start session=4 worker_threads=8 x='a session=3 b'`): a CLOSED quoted span is one token, the
+    # span ConvertTo-DvQuoteMaskedBody masks (any `"` or `'` to the next quote of the same kind), so its spaces never split and `x='a session=3 b'`
+    # is the value of x, as every field reader sees it. A quote with no closer protects nothing: its spaces still split (fail closed). Linear: a quote
+    # with no closer has no later quote of its kind, so each IndexOf that runs to the end runs at most once per kind.
+    $tokens = [System.Collections.Generic.List[string]]::new()
+    $start = 0
+    $i = 0
+    while ($i -lt $Body.Length) {
+        $c = $Body[$i]
+        if ($c -ceq [char]' ') { $tokens.Add($Body.Substring($start, $i - $start)); $start = $i + 1 }
+        elseif ($c -ceq [char]'"' -or $c -ceq [char]"'") { $close = $Body.IndexOf($c, $i + 1); if ($close -ge 0) { $i = $close } }
+        $i++
+    }
+    $tokens.Add($Body.Substring($start))
+    foreach ($token in $tokens) {
         $t = $token.Replace('"', '').Replace("'", '')
         $eq = $t.IndexOf([char]'=')
         if ($eq -lt 1) { continue }
