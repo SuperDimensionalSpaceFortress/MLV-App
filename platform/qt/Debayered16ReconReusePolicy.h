@@ -165,15 +165,17 @@ struct Debayered16HonourScaleInputs
     bool amazeManualCa = false;
 };
 
-/*! r3 (adversary r2 A4): the reduced AMaZE consumer's own acceptance test (video_mlv.c,
- *  getMlvRawFrameDebayeredFromReducedReconnedRaw16): the reduced recon is full / reconScale in each direction and
- *  AMaZE requires both dims even and >= 36, with manual CA off. */
+/*! r3 (adversary r2 A4, r3 A1): the reduced AMaZE consumer's own acceptance test (video_mlv.c,
+ *  getMlvRawFrameDebayeredFromReducedReconnedRaw16) applied to the dims the reduced-recon PLANNER supplies
+ *  (video_mlv.c reduced plan: x2 crops the source to whole 8-row blocks, x4 to whole 16-row blocks, so the reduced
+ *  height is (full / (4 * reconScale)) * 4 and the width full / reconScale). AMaZE requires both dims even and >= 36,
+ *  with manual CA off. 1808x2268 at x4 is 452x564 (admitted); 1804x2268 at x4 is 451x564 (odd width, refused). */
 inline bool debayered16HonourScaleAmazeReducedGeometryOk( int fullWidth, int fullHeight, int reconScale,
                                                           bool manualCa )
 {
-    if( manualCa || reconScale <= 1 || fullWidth <= 0 || fullHeight <= 0 ) return false;
+    if( manualCa || ( reconScale != 2 && reconScale != 4 ) || fullWidth <= 0 || fullHeight <= 0 ) return false;
     const int w = fullWidth / reconScale;
-    const int h = fullHeight / reconScale;
+    const int h = ( fullHeight / ( 4 * reconScale ) ) * 4;
     return w >= 36 && h >= 36 && ( w & 1 ) == 0 && ( h & 1 ) == 0;
 }
 

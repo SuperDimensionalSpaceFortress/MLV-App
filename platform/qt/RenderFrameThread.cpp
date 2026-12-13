@@ -2397,9 +2397,13 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
     }
     const double decodeEndStageTime = mlv_stage_timing_now();
     /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): active decode time, at every telemetry level. */
+    /* r3 (adversary r3 A3): minus the raw-prefetch in-flight wait (a condvar wait inside getMlvRawFrameUint16,
+     * tracked as raw_uint16_inflight_wait_ms), so a queue wait is never booked as decode work. */
     slot.phase3DecodeActiveMs =
         decodeEndStageTime >= decodeActiveStartStageTime
-            ? ( decodeEndStageTime - decodeActiveStartStageTime ) * 1000.0 : 0.0;
+            ? std::max( 0.0, ( decodeEndStageTime - decodeActiveStartStageTime ) * 1000.0
+                                 - std::max( 0.0, slot.rawDecodeTelemetry.inflightWaitMs ) )
+            : 0.0;
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
         slot.stageTimingTelemetry.insert(

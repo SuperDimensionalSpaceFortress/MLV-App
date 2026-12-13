@@ -5216,6 +5216,16 @@ void MainWindow::enqueuePlaybackPrepTask( PlaybackPrepTask &&task, double handof
 {
     PlaybackPrepTask ownedTask = std::move( task );
     ownedTask.rebindOwnedImagePointers();
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A2, r3 A3): the GUI work from the enqueue stamp (end of
+    // playback_prep_pre_enqueue_ms) to here -- the owned RGB16 / texture copies -- stamped BEFORE the pending mutex,
+    // so lock contention (a wait) is not counted as work.
+    if( ownedTask.enqueueTime > 0.0 )
+    {
+        const double dispatchTailEnd = mlv_stage_timing_now();
+        ownedTask.readyFrame.stageTimingTelemetry.insert(
+            QStringLiteral("playback_prep_dispatch_tail_ms"),
+            dispatchTailEnd >= ownedTask.enqueueTime ? ( dispatchTailEnd - ownedTask.enqueueTime ) * 1000.0 : 0.0 );
+    }
 
     const uint64_t activeGeneration =
         m_playbackPresentationGeneration.load( std::memory_order_acquire );
@@ -5250,17 +5260,6 @@ void MainWindow::enqueuePlaybackPrepTask( PlaybackPrepTask &&task, double handof
         m_playbackPrepPending = std::move( ownedTask );
         m_playbackPrepPending.rebindOwnedImagePointers();
         m_playbackPrepPendingValid = true;
-        // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A2): the GUI work from the enqueue stamp (end of
-        // playback_prep_pre_enqueue_ms) to this pending store -- the owned RGB16 / texture copies and this move.
-        if( m_playbackPrepPending.enqueueTime > 0.0 )
-        {
-            const double dispatchTailEnd = mlv_stage_timing_now();
-            m_playbackPrepPending.readyFrame.stageTimingTelemetry.insert(
-                QStringLiteral("playback_prep_dispatch_tail_ms"),
-                dispatchTailEnd >= m_playbackPrepPending.enqueueTime
-                    ? ( dispatchTailEnd - m_playbackPrepPending.enqueueTime ) * 1000.0
-                    : 0.0 );
-        }
         if( handoffStartStageTime > 0.0 )
         {
             m_playbackPrepPending.readyFrame.stageTimingTelemetry.insert(
@@ -5565,10 +5564,12 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
                                                                     PlaybackPrepThreadState *threadState )
 {
     PlaybackPrepResult result;
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 A2): the build span opens before the task copy (it deep-copies
+    // the owned RGB16 frame), so that copy is counted in imageBuildMs.
+    const double image_start = mlv_stage_timing_now();
     result.task = task;
     result.task.rebindOwnedImagePointers();
 
-    const double image_start = mlv_stage_timing_now();
     // Per-span attribution of imageBuildMs (QElapsedTimer ns, like the present
     // region below); the session averages land on playback_smoke.prep_summary.
     QElapsedTimer prepSpanClock;
@@ -29640,6 +29641,14 @@ void MainWindow::seedPlaybackQualityActiveStateForCurrentContext( void )
     {
         m_playbackQualityActiveScale = 4;
         m_playbackQualityActiveHq = false;
+    }
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 A4): SuppressFast keeps the x4 diagnostic control scale too
+    // (the resolution-aware non-CUDA seed would start it at x1 until the first Auto decision).
+    if( pqMode == PlaybackQualityMode::Auto
+     && playback_auto_fast_path_diag_mode()
+        == PlaybackAutoFastPathDiagnosticMode::SuppressFast )
+    {
+        m_playbackQualityActiveScale = 4;
     }
     g_playbackQualityActiveHqMirror.store(
         m_playbackQualityActiveHq ? 1 : 0,

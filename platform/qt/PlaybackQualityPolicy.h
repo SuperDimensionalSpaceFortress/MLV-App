@@ -665,8 +665,11 @@ inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
     const char * env = std::getenv("MLVAPP_PLAYBACK_SCALE_FACTOR");
     if ( env && *env )
     {
+        /* r3 (adversary r3 A5): QString::trimmed().toInt() also accepts one leading '+' ("+4") and trims \v / \f. */
+        const auto space = []( char c ) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
         const char * p = env;
-        while ( *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ) ++p;
+        while ( space( *p ) ) ++p;
+        if ( *p == '+' ) ++p;
         int v = 0;
         bool digits = false;
         while ( *p >= '0' && *p <= '9' && v < 1000 )
@@ -675,7 +678,7 @@ inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
             digits = true;
             ++p;
         }
-        while ( *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ) ++p;
+        while ( space( *p ) ) ++p;
         if ( digits && *p == '\0' && ( v == 1 || v == 2 || v == 4 || v == 8 ) ) return v;
     }
     int defaultScale = 4;
@@ -1009,6 +1012,10 @@ struct PlaybackQualityCpuAutoScaleController
         {
             m_minAllowedScale = 1;
             clearProbation();
+            /* r3 (adversary r3 A6): a new budget re-opens the retired rungs too (a conform pick often comes with a
+             * route change such as Zoom Fit); a still-unpresentable rung is retired again in 7 frames. */
+            m_retiredRungs = 0;
+            m_capAgeFrames = 0;
         }
         m_lastBudgetMs = budgetMs;
         if ( m_framesSinceUpgrade >= 0 ) ++m_framesSinceUpgrade;
