@@ -1438,7 +1438,8 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3bWiringA2A3A4)
     const int capture = decode.indexOf( QStringLiteral( "captureRawUint16DecodeTelemetry( slot.rawDecodeTelemetry," ) );
     const int active = decode.indexOf( QStringLiteral( "slot.phase3DecodeActiveMs =" ) );
     ASSERT_TRUE( capture >= 0 && active > capture );
-    ASSERT_TRUE( decode.mid( active, 400 ).contains( QStringLiteral( "slot.rawDecodeTelemetry.inflightWaitMs" ) ) );
+    /* r4 (adversary r3 pass 3 A4): every wait in the span, from the thread's cumulative total, not the last read's. */
+    ASSERT_TRUE( decode.mid( active, 400 ).contains( QStringLiteral( "getMlvThreadWaitTotalMilliseconds() - decodeActiveStartThreadWaitMs" ) ) );
 }
 
 /* r3 (adversary r3 A6): a budget change re-opens retired rungs. 3840x2160 at 60 fps retires x2, x4 and x8 (all
@@ -1566,15 +1567,18 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3cWiringRenderSpan)
         render, QStringLiteral( "void RenderFrameThread::drawFrame( int slotIndex," ),
         QStringLiteral( "QStringLiteral(\"render_thread_total_ms\")" ) );
     ASSERT_FALSE( draw.isEmpty() );
-    const int entry = draw.indexOf( QStringLiteral( "const double drawFrameEntryStageTime = mlv_stage_timing_now();" ) );
+    /* r4: the entry stamp is cpuAutoRenderEntryStageTime (r3's second drawFrameEntryStageTime redeclared the
+     * detailed-timeline stamp and MLVApp did not compile, build-final-2); the wait is the thread's cumulative
+     * difference (adversary r3 pass 3 A2/A4/A5, CpuAutoScaleR4WiringThreadWaitTotalAndProducer). */
+    ASSERT_EQ( 1, draw.count( QStringLiteral( "const double drawFrameEntryStageTime" ) ) );
+    const int entry = draw.indexOf( QStringLiteral( "const double cpuAutoRenderEntryStageTime = mlv_stage_timing_now();" ) );
     const int slotRef = draw.indexOf( QStringLiteral( "FrameSlot &slot = m_frameSlots[slotIndex];" ) );
     const int renderStart = draw.indexOf( QStringLiteral( "const double render_start = mlv_stage_timing_now();" ) );
     const int key = draw.indexOf( QStringLiteral( "QStringLiteral(\"cpu_auto_render_active_ms\")" ) );
     ASSERT_TRUE( entry >= 0 && slotRef > entry && renderStart > slotRef && key > renderStart );
     const QString span = draw.mid( key, 600 );
-    ASSERT_TRUE( span.contains( QStringLiteral( "renderThreadEndStageTime - drawFrameEntryStageTime" ) ) );
-    ASSERT_TRUE( span.contains( QStringLiteral( "rawFromWorker ? 0.0" ) ) );
-    ASSERT_TRUE( span.contains( QStringLiteral( "rawUint16InflightWaitMs" ) ) );
+    ASSERT_TRUE( span.contains( QStringLiteral( "renderThreadEndStageTime - cpuAutoRenderEntryStageTime" ) ) );
+    ASSERT_TRUE( span.contains( QStringLiteral( "cpuAutoRenderThreadWaitMs" ) ) );
     const QString source = cpuAutoScaleSourceFile( "platform/qt/MainWindow.cpp" );
     const QString finish = cpuAutoScaleBodyBetween(
         source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
@@ -1631,4 +1635,235 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR3A2EarlyAdvanceAndOwnedCopyAreWork
     }
     ASSERT_EQ( 289, points );
     ASSERT_TRUE( down > 0 && held > 0 );
+}
+
+/* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A1): keep-floor window resets at ANY period -- including
+ * every 1..4 presentations, which r3's sweep exempted -- cannot hold a hole rung. The adversary's input: CPU Auto,
+ * current x4 presented at x1, x8 presentable, 24 fps, 55 ms work and cadence, Auto Target alternating 24/30 after
+ * every four presentations (resetWindows each time). Sweep: reset period 1..8 x work 40..96 ms (step 4); x4 retires
+ * within kWarmupFrames + kUnpresentableSamples presentations and the overload reaches x8 within that plus 2 frames. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4A1ResetsAtAnyPeriodRetireAHoleRung)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    const auto presented = []( int s ) { return s == 4 ? 1 : s; };
+    const int bound = PlaybackQualityCpuAutoScaleController::kWarmupFrames
+                    + PlaybackQualityCpuAutoScaleController::kUnpresentableSamples + 2;
+    int points = 0;
+    for ( int period = 1; period <= 8; ++period )
+    {
+        for ( int w = 40; w <= 96; w += 4 )
+        {
+            ++points;
+            PlaybackQualityCpuAutoScaleController ctrl;
+            ctrl.reset();
+            int scale = 4;
+            int achieved = presented( scale );
+            int reachedAt = -1;
+            for ( int i = 0; i < 400 && reachedAt < 0; ++i )
+            {
+                if ( i > 0 && i % period == 0 ) ctrl.resetWindows();
+                scale = ctrl.recordFrameAndDecide( scale, static_cast<double>( w ), static_cast<double>( w ),
+                                                   budgetMs, achieved );
+                achieved = presented( scale );
+                if ( scale == 8 ) reachedAt = i;
+            }
+            ASSERT_TRUE( reachedAt >= 0 );
+            ASSERT_TRUE( reachedAt <= bound );
+            ASSERT_TRUE( ctrl.rungRetired( 4 ) );
+        }
+    }
+    ASSERT_EQ( 8 * 15, points );
+}
+
+/* r4 (A1): the in-flight guard is kept -- the first kWarmupFrames presentations after a REAL rung change never count,
+ * so frames still in flight at the old rung cannot retire the new one; a presentable rung is never retired. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4A1InFlightFramesAfterAStepNeverRetire)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    /* x2 is presentable; after the step to x2 the next kWarmupFrames presentations still arrive at x1 (in flight). */
+    int scale = 2;
+    for ( int i = 0; i < PlaybackQualityCpuAutoScaleController::kWarmupFrames; ++i )
+    {
+        ctrl.resetWindows();
+        scale = ctrl.recordFrameAndDecide( scale, 20.0, 41.0, budgetMs, 1 );
+        ASSERT_EQ( 2, scale );
+    }
+    for ( int i = 0; i < 300; ++i )
+    {
+        if ( i % 3 == 0 ) ctrl.resetWindows();
+        scale = ctrl.recordFrameAndDecide( scale, 30.0, 41.0, budgetMs, scale );
+    }
+    ASSERT_TRUE( !ctrl.rungRetired( 2 ) );
+    ASSERT_EQ( 2, scale );
+}
+
+/* r4 (adversary r3 pass 3 A2/A4/A5): an active span subtracts EVERY wait the thread took inside it. A4's input: frame
+ * 20 waits 12 ms for in-flight raw and proves corrupt; recovery reads frame 19 after a second 3 ms wait; 54 ms of wall
+ * time is 39 ms of work (the last-read snapshot kept only 3 ms -> 51 ms). A2's input: an inline recon's 8 ms raw wait
+ * inside a 46 ms render span is 38 ms. A5's: an 8 ms AMaZE cache poll inside the span is subtracted the same way.
+ * Property sweep against the exact oracle max(0, span - max(0, wait)), and non-finite inputs. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4ActiveSpanSubtractsEveryThreadWait)
+{
+    ASSERT_TRUE( std::fabs( playbackCpuAutoActiveSpanMs( 54.0, 12.0 + 3.0 ) - 39.0 ) < 1e-9 );
+    ASSERT_TRUE( std::fabs( playbackCpuAutoActiveSpanMs( 46.0, 8.0 ) - 38.0 ) < 1e-9 );
+    ASSERT_TRUE( playbackCpuAutoActiveSpanMs( 5.0, 8.0 ) == 0.0 );
+    ASSERT_TRUE( playbackCpuAutoActiveSpanMs( std::nan( "" ), 1.0 ) == 0.0 );
+    ASSERT_TRUE( playbackCpuAutoActiveSpanMs( 10.0, std::nan( "" ) ) == 10.0 );
+    ASSERT_TRUE( playbackCpuAutoActiveSpanMs( 10.0, -4.0 ) == 10.0 );
+    ASSERT_TRUE( playbackCpuAutoActiveSpanMs( -1.0, 0.0 ) == 0.0 );
+    int points = 0;
+    for ( int s = 0; s <= 200; ++s )
+    {
+        for ( int w = -8; w <= 240; w += 2 )
+        {
+            ++points;
+            const double span = 0.5 * s;
+            const double wait = 0.5 * w;
+            const double oracle = std::max( 0.0, span - std::max( 0.0, wait ) );
+            ASSERT_TRUE( std::fabs( playbackCpuAutoActiveSpanMs( span, wait ) - oracle ) < 1e-12 );
+        }
+    }
+    ASSERT_EQ( 201 * 125, points );
+}
+
+/* r4 timing sweep (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the waits are timing inputs of the controller's sample. Over
+ * active work 30..50 ms (step 0.5) and total in-span wait 0..20 ms (step 0.5, split across two waits as in A4), the
+ * x2 -> x4 step at the 14th presentation depends on the active work alone: it steps exactly when work > 0.95 x budget
+ * (39.58 ms at 24 fps), whatever the wait. Before r4 the render span kept all but the last wait. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4WaitSweepDecisionFollowsActiveWorkOnly)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    int points = 0;
+    int down = 0;
+    int held = 0;
+    for ( int a = 60; a <= 100; ++a )
+    {
+        for ( int w = 0; w <= 40; ++w )
+        {
+            ++points;
+            const double active = 0.5 * a;
+            const double firstWait = 0.25 * w;
+            const double secondWait = 0.25 * w;
+            const double span = active + firstWait + secondWait;
+            PlaybackCpuAutoScaleWorkSpans s;
+            s.renderWorkMs = playbackCpuAutoActiveSpanMs( span, firstWait + secondWait );
+            const double workMs = playbackCpuAutoScaleWorkMs( s );
+            ASSERT_TRUE( std::fabs( workMs - active ) < 1e-9 );
+            PlaybackQualityCpuAutoScaleController ctrl;
+            ctrl.reset();
+            int scale = 2;
+            for ( int i = 0; i < 14; ++i )
+                scale = ctrl.recordFrameAndDecide( scale, workMs, 41.0, budgetMs );
+            const bool over = active > budgetMs * 0.95;
+            ASSERT_EQ( over ? 4 : 2, scale );
+            over ? ++down : ++held;
+        }
+    }
+    ASSERT_EQ( 41 * 41, points );
+    ASSERT_TRUE( down > 0 && held > 0 );
+}
+
+/* r4 (adversary r3 pass 3 A3): the Phase3 worker's decode counts only when its raw made the frame. A3's input: recon
+ * reuse disabled, prefetch disabled, an 8 ms worker decode and 35 ms of fallback + present work: the fallback obtained
+ * its own raw, so the sample is 35 ms, not 43 ms. Full truth table. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4A3WorkerDecodeCountsOnlyWhenItsRawMadeTheFrame)
+{
+    for ( int m = 0; m < 8; ++m )
+    {
+        const bool decoded = ( m & 1 ) != 0;
+        const bool held = ( m & 2 ) != 0;
+        const bool ownRead = ( m & 4 ) != 0;
+        ASSERT_EQ( decoded && held && !ownRead, playbackCpuAutoWorkerRawContributed( decoded, held, ownRead ) );
+    }
+    PlaybackCpuAutoScaleWorkSpans s;
+    s.renderWorkMs = 35.0;
+    s.phase3DecodeMs = playbackCpuAutoWorkerRawContributed( true, true, true ) ? 8.0 : 0.0;
+    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( s ) - 35.0 ) < 1e-9 );
+    s.phase3DecodeMs = playbackCpuAutoWorkerRawContributed( true, true, false ) ? 8.0 : 0.0;
+    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( s ) - 43.0 ) < 1e-9 );
+}
+
+/* r4 (adversary r3 pass 3 A6): a prefetch hit's producer cost is in the sample. A6's input: an LJ92 ready hit the
+ * prefetch worker decoded in 24 ms, 2 ms for Phase3 to obtain it, 20 ms for the rest, 42 ms cadence at 24 fps: 46 ms
+ * steps x2 -> x4 (22 ms held x2). A direct decode adds nothing (it is inside its reader's span). */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4A6PrefetchProducerCostIsWork)
+{
+    ASSERT_TRUE( playbackCpuAutoRawProducerMs( true, 24.0 ) == 24.0 );
+    ASSERT_TRUE( playbackCpuAutoRawProducerMs( false, 24.0 ) == 0.0 );
+    ASSERT_TRUE( playbackCpuAutoRawProducerMs( true, -1.0 ) == 0.0 );
+    ASSERT_TRUE( playbackCpuAutoRawProducerMs( true, std::nan( "" ) ) == 0.0 );
+    const double budgetMs = 1000.0 / 24.0;
+    PlaybackCpuAutoScaleWorkSpans s;
+    s.phase3DecodeMs = 2.0;
+    s.renderWorkMs = 20.0;
+    s.rawProducerMs = playbackCpuAutoRawProducerMs( true, 24.0 );
+    const double workMs = playbackCpuAutoScaleWorkMs( s );
+    ASSERT_TRUE( std::fabs( workMs - 46.0 ) < 1e-9 );
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    int scale = 2;
+    for ( int i = 0; i < 14; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, workMs, 42.0, budgetMs );
+    ASSERT_EQ( 4, scale );
+}
+
+/* r4 wiring (A2-A6): video_mlv.c books every wait into the thread's cumulative total (the in-flight condvar wait, the
+ * PROBING wait, the AMaZE cache poll) and counts own raw reads (Direct and a prefetch hit); the decode and recon
+ * workers and drawFrame take differences of it; drawFrame drops a worker decode the render did not consume and
+ * publishes the producer cost; finishPresentedFrame reads it. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4WiringThreadWaitTotalAndProducer)
+{
+    const QString core = cpuAutoScaleSourceFile( "src/mlv/video_mlv.c" );
+    ASSERT_FALSE( core.isEmpty() );
+    const QString tryCopy = cpuAutoScaleBodyBetween(
+        core, QStringLiteral( "static int mlv_raw_uint16_prefetch_try_copy(mlvObject_t * video," ),
+        QStringLiteral( "*claimGeneration = video->raw_uint16_prefetch_generation;" ) );
+    ASSERT_TRUE( tryCopy.contains( QStringLiteral( "mlv_note_thread_wait(waitStart, waitEnd);" ) ) );
+    const QString direct = cpuAutoScaleBodyBetween(
+        core, QStringLiteral( "static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame)\n{" ),
+        QStringLiteral( "static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame)\n{" ) );
+    ASSERT_TRUE( direct.contains( QStringLiteral( "++g_mlv_thread_raw_read_count;" ) ) );
+    ASSERT_TRUE( direct.contains( QStringLiteral( "mlv_note_thread_wait(probingWaitStart, mlv_stage_timing_now());" ) ) );
+    const QString uint16Reader = cpuAutoScaleBodyBetween(
+        core, QStringLiteral( "int getMlvRawFrameUint16(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame)\n{" ),
+        QStringLiteral( "/* A miss: this reader holds the claim" ) );
+    ASSERT_TRUE( uint16Reader.contains( QStringLiteral( "++g_mlv_thread_raw_read_count;" ) ) );
+    const int poll = core.indexOf( QStringLiteral( "const double cacheWaitStart = mlv_stage_timing_now();" ) );
+    ASSERT_TRUE( poll >= 0 );
+    const QString pollBody = core.mid( poll, 1600 );
+    ASSERT_TRUE( pollBody.contains( QStringLiteral( "mlv_note_thread_wait(cacheWaitStart, mlv_stage_timing_now());\n                memcpy(outputFrame," ) ) );
+    ASSERT_TRUE( pollBody.contains( QStringLiteral( "usleep(100);\n        }\n        mlv_note_thread_wait(cacheWaitStart, mlv_stage_timing_now());" ) ) );
+
+    const QString render = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.cpp" );
+    ASSERT_FALSE( render.isEmpty() );
+    const QString decode = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::decodeFrameForWorker(" ),
+        QStringLiteral( "void RenderFrameThread::signalDecodeDoneFromWorker(" ) );
+    ASSERT_TRUE( decode.contains( QStringLiteral( "const double decodeActiveStartThreadWaitMs = getMlvThreadWaitTotalMilliseconds();" ) ) );
+    ASSERT_TRUE( decode.contains( QStringLiteral( "getMlvThreadWaitTotalMilliseconds() - decodeActiveStartThreadWaitMs" ) ) );
+    ASSERT_TRUE( render.contains( QStringLiteral( "getMlvThreadWaitTotalMilliseconds() - reconActiveStartThreadWaitMs" ) ) );
+    const QString draw = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::drawFrame( int slotIndex," ),
+        QStringLiteral( "QStringLiteral(\"render_thread_total_ms\")" ) );
+    ASSERT_FALSE( draw.isEmpty() );
+    const int entryWait = draw.indexOf( QStringLiteral( "const double cpuAutoRenderEntryThreadWaitMs = getMlvThreadWaitTotalMilliseconds();" ) );
+    const int entryReads = draw.indexOf( QStringLiteral( "const uint64_t cpuAutoRenderEntryRawReads = getMlvThreadRawReadCount();" ) );
+    const int slotRef = draw.indexOf( QStringLiteral( "FrameSlot &slot = m_frameSlots[slotIndex];" ) );
+    ASSERT_TRUE( entryWait >= 0 && entryReads > entryWait && slotRef > entryReads );
+    const int key = draw.indexOf( QStringLiteral( "QStringLiteral(\"cpu_auto_render_active_ms\")" ) );
+    ASSERT_TRUE( key > slotRef );
+    ASSERT_TRUE( draw.mid( key, 300 ).contains( QStringLiteral( "playbackCpuAutoActiveSpanMs( ( renderThreadEndStageTime - cpuAutoRenderEntryStageTime ) * 1000.0" ) ) );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "getMlvThreadWaitTotalMilliseconds() - cpuAutoRenderEntryThreadWaitMs" ) ) );
+    const int gate = draw.indexOf( QStringLiteral( "playbackCpuAutoWorkerRawContributed( workerDecodedRaw, decodedRawFrame != nullptr, cpuAutoRenderReadOwnRaw )" ) );
+    const int removed = draw.indexOf( QStringLiteral( "slot.stageTimingTelemetry.remove( QStringLiteral(\"phase3_decode_active_ms\") );" ) );
+    ASSERT_TRUE( gate > key && removed > gate );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "QStringLiteral(\"cpu_auto_raw_producer_ms\")" ) ) );
+
+    const QString source = cpuAutoScaleSourceFile( "platform/qt/MainWindow.cpp" );
+    const QString finish = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+        QStringLiteral( "splitStep( playback_startup_split::StepAuto );" ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral( "workSpans.rawProducerMs = stageTiming.value( QStringLiteral(\"cpu_auto_raw_producer_ms\") ).toDouble();" ) ) );
 }
