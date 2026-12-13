@@ -26285,6 +26285,64 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                 v = self.team(self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
                 self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
 
+    def test_r4_pass1_a1_a_location_cut_inside_a_quoted_span_never_hides_a_field_or_fabricates_a_competitor(self) -> None:
+        # r4 adversary A1 on aa8bab95, each input verbatim: the location cut fell inside `'a (b)'`, so the real location end validated a body that lost
+        # the malformed env_omp_num_threads:4 (both control gates NOT_REQUESTED); and a session 4 record whose quoted value holds ` (` and `session=3`
+        # was cut to LOCATION_UNREADABLE and competed
+        hidden = "playback_smoke.start session=3 worker_threads=16 note='a (b)' env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:34892)"
+        v = self.team(self.wrap(hidden, self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        w = self.workers({}, self.wrap(hidden))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        for competing in ("playback_smoke.start session=4 worker_threads=8 x='a (b) session=3 c'",
+                          "playback_smoke.start session=4 worker_threads=8 x='a (b) session=3 c' (C:/b/MainWindow.cpp:1)"):
+            with self.subTest(competing=competing):
+                log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+                v = self.team(log)
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+                self.assertEqual(self.start_read(log), {"found": True, "unreadable": False, "count": 1, "wt": "16"})
+        # the lost text is still read: an unquoted session=3 after the span, or a tab in it, makes that record compete
+        for competing in ("playback_smoke.start session=4 worker_threads=8 x='a (b)' session=3 (C:/b/MainWindow.cpp:1)",
+                          "playback_smoke.start session=4 worker_threads=8 x='a (b)'\tsession=3 (C:/b/MainWindow.cpp:1)"):
+            with self.subTest(competing=competing, fail_closed=True):
+                v = self.team(self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # a real location suffix outside every quote is unchanged
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16 note='a' (C:/b/MainWindow.cpp:1)", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r4_pass1_a2_a_combining_mark_or_kelvin_sign_after_the_team_marker_is_a_competing_record(self) -> None:
+        # r4 adversary A2 on aa8bab95, its input verbatim (U+0301 after the marker, override=1) before the clean off record; U+212A the same
+        for mark in ("\u0301", "\u212a"):
+            with self.subTest(mark=repr(mark)):
+                competing = (f"playback_smoke.omp_teams{mark} session=3 partition=off recon_omp=0 recon_cpu_cores=12 prep_omp=0 prep_pointwise=6"
+                             " prefetch_decoders=2 logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=1")
+                v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", competing, self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r4_pass1_a3_a_marker_glued_to_its_session_declaration_by_an_equals_competes(self) -> None:
+        # r4 adversary A3 on aa8bab95, its input verbatim: `playback_smoke.start=session=3 worker_threads=8` before the clean start; the marker's own
+        # `=` was read as the token's key, so the declaration was dropped. The sibling markers read through the same scanner.
+        log = self.wrap("playback_smoke.start=session=3 worker_threads=8", "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        v = self.team(log)
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        w = self.workers({}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.pace_unpaced=session=3 active=0 drop_frame=0",
+                                                    "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        log = self.wrap("playback_smoke.pace_summary=session=3 timeline_fps_after_first_present=10",
+                        "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                        "playback_smoke.cpu_summary=session=3 avg_llrawproc_dual_iso_ms=1", "playback_smoke.cpu_summary session=3 avg_llrawproc_dual_iso_ms=9")
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
+        # an env value glued to the marker is still a value: `start=x=session=3` declares nothing, so another session's record stays its own
+        v = self.team(self.wrap("playback_smoke.start=x=session=3", "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
     @staticmethod
     def oracle_start_read(bodies: list) -> dict:
         """An independent Python reading of the r3 rule for one log's `playback_smoke.start` record bodies (from the marker on, unmasked)."""
@@ -26327,6 +26385,9 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
 
         def decls(text: str) -> list:
             found = []
+            # r4 pass 1 (A3): read after the marker and the punctuation glued to it (`start=session=3` declares 3)
+            if text.lower().startswith("playback_smoke.start"):
+                text = re.sub(r"^[^A-Za-z0-9_ ]*", "", text[len("playback_smoke.start"):])
             for tok in tokens(text):
                 t = tok.replace('"', "").replace("'", "")
                 if "=" not in t:
@@ -26382,7 +26443,7 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                 # r2c (pass 3 A3): a colon-bounded marker is a record of the marker, read as ambiguous
                 colon = rng.random() < 0.1
                 # r3 pass 5 (A4): `start:session=` glued to the marker as well as `start: session=`
-                body = f"playback_smoke.start{rng.choice((': ', ':')) if colon else ' '}session={session}"
+                body = f"playback_smoke.start{rng.choice((': ', ':', '=')) if colon else ' '}session={session}"
                 if rng.random() < 0.3:
                     body += rng.choice(glues).format(s=rng.choice((3, 4)))
                 wt = rng.choice((None, "16", "8"))
