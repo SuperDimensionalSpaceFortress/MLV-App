@@ -3840,6 +3840,9 @@ $receipt = [ordered]@{
     # `complete` is false in that case even though `failure` is null -- the lane script did not
     # fail, the provider declined, and a reader must never mistake that for a verdict.
     providerRefusal = $providerRefusal
+    # NARROWED-1 r1 (adversary A6): a refusal-lookup child whose termination was not confirmed is named here (pid, reason,
+    # detail), so it stays inspectable after this runner exits and drops the last Process handle; empty when none.
+    refusalLookupUnconfirmed = @(foreach ($u in @($script:LANE_BOUNDED_CHILD_UNCONFIRMED)) { if ($null -ne $u) { [ordered]@{ pid = $u.Pid; reason = $u.Reason; detail = $u.Detail; atUtc = $u.AtUtc.ToString('o') } } })
     containment  = $containment
     scratch      = $scratchDisposition
     bulkScratch  = $bulkScratch

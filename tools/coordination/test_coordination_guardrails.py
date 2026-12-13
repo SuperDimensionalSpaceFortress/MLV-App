@@ -3537,7 +3537,8 @@ def test_nr1_adv_a7_the_candidate_scan_is_linear_in_the_repeated_lines(tmp_path)
     head = CODEX_0177_WARNING_BLOCK + _codex_0177_header(workdir, sid) + "Review PR\n"
     rep = "ERROR: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.\n"
     times = {}
-    for n in (1500, 3000, 6000):
+    # n starts past the .NET large-object-heap step (measured: 3000 -> 6000 lines jumps ~4x once, then doubles per doubling)
+    for n in (6000, 12000, 24000):
         (tmp_path / f"a7-{n}.txt").write_text(head + rep * n + "codex\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n12\n",
                                              encoding="utf-8", newline="")
         line = _nr1_pwsh(tmp_path, f"a7-{n}.ps1", (
@@ -3549,7 +3550,7 @@ def test_nr1_adv_a7_the_candidate_scan_is_linear_in_the_repeated_lines(tmp_path)
         k, ms = line.split("|")
         assert k == "K=provider-content-filter", line
         times[n] = float(ms[len("MS="):])
-    assert times[6000] / max(times[1500], 1.0) < 9, times
+    assert times[24000] / max(times[6000], 1.0) < 9, times
 
 
 def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_session(tmp_path):

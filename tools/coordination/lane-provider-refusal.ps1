@@ -800,19 +800,30 @@ function Test-LaneAnswerIsRequestedOutput {
 # (ended-incomplete, never success), which fails closed.
 function Test-LaneNoAnswerRefusalIsTerminal {
     param([string[]]$Lines, [int]$Index, [string]$Kind)
-    $footer = $false
-    for ($i = $Index + 1; $i -lt $Lines.Count; $i++) {
-        $t = Get-LaneBlankTrimmed -Text $Lines[$i]
-        if ($t.Length -eq 0) { continue }
-        if ($footer) { return $false }
-        if ((Test-LaneErrorFramedLine -Line $Lines[$i]) -and (@(Get-RefusalKinds -Line $Lines[$i]) -ccontains $Kind)) { continue }
-        if (-not [string]::Equals($t, 'tokens used', [System.StringComparison]::Ordinal)) { return $false }
-        $j = $i + 1
-        while ($j -lt $Lines.Count -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j++ }
-        if ($j -ge $Lines.Count -or (Get-LaneBlankTrimmed -Text $Lines[$j]) -cnotmatch '^[0-9][0-9,]*$') { return $false }
-        $footer = $true; $i = $j
+    $tb = Get-LaneNoAnswerTerminalBlock -Lines $Lines -Kind $Kind
+    return ($null -ne $tb -and $Index -ge $tb.start -and $Index -lt $tb.footer)
+}
+
+# NARROWED-1 r1 (adversary A7): the run's terminal block, found ONCE by a single backward walk (the per-line forward scan
+# was quadratic: 32768 repeated lines cost ~5e8 visits before the child clock even started). Returns {start; footer}: the
+# lines start..footer-1 are blank or ERROR-framed lines naming $Kind, line footer is "tokens used", and after it come only
+# blanks, the count ("113,715") and blanks to the end. $null when there is no such footer. A line at index i is terminal
+# exactly when start <= i < footer (the same answer the forward scan gave).
+function Get-LaneNoAnswerTerminalBlock {
+    param([string[]]$Lines, [string]$Kind)
+    if ($null -eq $Lines) { return $null }
+    $j = $Lines.Count - 1
+    while ($j -ge 0 -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j-- }
+    if ($j -lt 0 -or (Get-LaneBlankTrimmed -Text $Lines[$j]) -cnotmatch '^[0-9][0-9,]*$') { return $null }
+    $j--
+    while ($j -ge 0 -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j-- }
+    if ($j -lt 0 -or -not [string]::Equals((Get-LaneBlankTrimmed -Text $Lines[$j]), 'tokens used', [System.StringComparison]::Ordinal)) { return $null }
+    $s = $j
+    while ($s -gt 0) {
+        $l = $Lines[$s - 1]
+        if ((Get-LaneBlankTrimmed -Text $l).Length -eq 0 -or ((Test-LaneErrorFramedLine -Line $l) -and (@(Get-RefusalKinds -Line $l) -ccontains $Kind))) { $s-- } else { break }
     }
-    return $footer
+    return [pscustomobject]@{ start = $s; footer = $j }
 }
 
 # PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r2 (adversary A1, HUB RULING): stderr text can never prove a NO-ANSWER kind -- a
@@ -915,7 +926,10 @@ function Get-CodexStderrSessionId {
     # lines right after it, both at column 0) no longer count toward the bound; every other line before the first rule still
     # does (at most 3 of them), the 40-line cap and the role-marker refusal are unchanged, and a blank or any other line ends
     # the block.
-    $lines = @(Split-LaneLines -Text $Text)
+    # NARROWED-1 r1 (adversary A3): the header is split on the line ends codex writes (CRLF, LF, CR) only. Split-LaneLines
+    # also breaks on U+2028 and friends, which a Windows directory name may contain, so "workdir: C:\a<U+2028>b" became a
+    # "b" line, failed the key check and lost a genuine session.
+    $lines = @([regex]::Split($Text, "\r\n|\n|\r"))
     $rules = 0; $ids = New-Object System.Collections.Generic.List[string]
     $inWarn = $false; $other = 0
     for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -966,7 +980,8 @@ $script:LANE_BOUNDED_CHILD_KILL_HOOK = $null
 # simulates a parent descheduled between the two). Never read from the environment.
 $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = $null
 # NARROWED-1 r1 (sol r5b A1, A2) test seam, in-process only: a scriptblock taking ($realMs, $point) that returns the elapsed
-# milliseconds Invoke-LaneBoundedChild uses at $point ('stdin', 'exit', 'exited', 'accept'). Never read from the environment.
+# milliseconds Invoke-LaneBoundedChild uses at $point ('start', 'write', 'stdin', 'exit', 'exited', 'accept'). Never read
+# from the environment.
 $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = $null
 
 # The bounded child's elapsed time, as a double (sub-millisecond), through the clock seam when a test set one.
@@ -1008,9 +1023,10 @@ function Stop-LaneBoundedChild {
     )
     # r4 adversary A1: the two reaps SHARE one grace, so the caller's wall clock stays within TimeoutMs + one grace
     # however many kills fail (two full reaps doubled it).
+    # NARROWED-1 r1 (adversary A2): the grace is ONE clock for the whole termination path, kill calls included: each reap
+    # waits only for what is left (the first for what is left of half the grace), so two slow kills cannot add to it.
     $grace = $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
-    $firstReap = [int][Math]::Max(1, [Math]::Floor($grace / 2))
-    $secondReap = [int][Math]::Max(1, $grace - $firstReap)
+    $gsw = [System.Diagnostics.Stopwatch]::StartNew()
     $hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK
     $treeError = $null
     $singleError = $null
@@ -1018,11 +1034,13 @@ function Stop-LaneBoundedChild {
         if ($null -ne $hook) { & $hook $Process $true } else { $Process.Kill($true) }
     } catch [System.InvalidOperationException] { } catch { $treeError = [string]$_.Exception.Message }
     $gone = $false
+    $firstReap = [int][Math]::Max(0, [Math]::Floor($grace / 2) - $gsw.Elapsed.TotalMilliseconds)
     try { $gone = [bool]$Process.WaitForExit($firstReap) } catch { $gone = $false }
     if (-not $gone) {
         try {
             if ($null -ne $hook) { & $hook $Process $false } else { $Process.Kill() }
         } catch [System.InvalidOperationException] { } catch { $singleError = [string]$_.Exception.Message }
+        $secondReap = [int][Math]::Max(0, [Math]::Floor($grace - $gsw.Elapsed.TotalMilliseconds))
         try { $gone = [bool]$Process.WaitForExit($secondReap) } catch { $gone = $false }
     }
     if ($gone -and $null -eq $treeError) { return $true }
@@ -1063,6 +1081,8 @@ function Invoke-LaneBoundedChild {
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        # NARROWED-1 r1 (adversary A2): no step starts after the deadline: not the process, and (below) not the write.
+        if ((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'start') -le 0) { return $null }
         $p = [System.Diagnostics.Process]::Start($psi)
         # stdout is read as RAW BYTES: a StreamReader would silently drop a leading byte-order mark, so a child printing
         # BOM + kind would read as the bare kind. The bytes are decoded strictly below (an invalid sequence reads $null).
@@ -1072,10 +1092,14 @@ function Invoke-LaneBoundedChild {
         # the request goes in asynchronously under the same deadline: a child that never reads stdin cannot block a write
         # strict: a request that cannot be encoded (a lone surrogate) throws here, in the cleanup branch, never a mangled send
         $inBytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($StdinText)
-        $in = $p.StandardInput.BaseStream.WriteAsync($inBytes, 0, $inBytes.Length)
         # NARROWED-1 r1 (sol r5b A1): the stdin write gets only what is LEFT of the deadline after start-up, not a fresh
         # $TimeoutMs, so start-up + stdin + exit share one deadline and cleanup starts by $TimeoutMs (+ one reap grace).
-        $wrote = $in.Wait((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'stdin'))
+        # (adversary A2) and it never STARTS once the deadline is spent: the child goes straight to cleanup.
+        $wrote = $false
+        if ((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'write') -gt 0) {
+            $in = $p.StandardInput.BaseStream.WriteAsync($inBytes, 0, $inBytes.Length)
+            $wrote = $in.Wait((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'stdin'))
+        }
         if ($wrote) { $p.StandardInput.Close() }
         $hook = $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK
         if ($null -ne $hook) { & $hook }
@@ -1129,7 +1153,8 @@ function Find-CodexRolloutProviderEventKind {
     $nb = $NotBefore.ToUniversalTime()
     try {
         # A2: a local fixed drive only; a UNC path or a network / removable drive is never touched.
-        if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
+        # NARROWED-1 r1 (adversary A5): any two leading separators, mixed ("/\", "\/") included, are a UNC / device path.
+        if ($root -match '^[\\/]{2}' -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
         if ([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($root)).DriveType -ne [System.IO.DriveType]::Fixed) { return $null }
         # r2 pass 2 A1: no reparse point on the root, its ancestors, a day folder, or the rollout file itself. A cheap first
         # filter only (r3): a swap after it is bounded by the child's deadline, not by this check.
@@ -1151,21 +1176,28 @@ function Find-CodexRolloutProviderEventKind {
         $ends = Read-LaneFileEndLines -Path $files[0].FullName -Cap $script:LANE_ROLLOUT_READ_CAP
         if ($null -eq $ends) { return $null }
         # r3 (r2 pass 3 A2): ConvertFrom-Json unwraps a one-element array unless -NoEnumerate; each line must be an OBJECT.
-        # NARROWED-1 r1 (sol r5b A5): -DateKind String keeps the timestamp as the writer's own text, so it is never turned
-        # into a DateTime and back through the thread culture (which dropped the milliseconds and the offset).
-        $meta = $ends.first | ConvertFrom-Json -NoEnumerate -DateKind String -ErrorAction Stop
+        # NARROWED-1 r1 (adversary A4): no -DateKind (PowerShell 7.4 cannot bind it); the timestamp is read below as the
+        # DateTime instant ConvertFrom-Json made, or as the writer's string, never through a culture string.
+        $meta = $ends.first | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
         # r3b (adversary r3b A2): every NESTED object read below must be an object too -- member access on an array
         # enumerates, so {"payload":[{"id":..}]} would hand back the element's id as if payload were the object.
         if ($meta -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         if ($meta.payload -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         if (-not (Test-LaneOrdinalEq $meta.type 'session_meta') -or -not (Test-LaneOrdinalEq $meta.payload.id $sid)) { return $null }
-        # The exact instant: an ISO 8601 round-trip string (fraction optional, Z / an offset / none = UTC), compared in UTC.
-        if ($meta.payload.timestamp -isnot [string]) { return $null }
-        $dto = [DateTimeOffset]::MinValue
-        if (-not [DateTimeOffset]::TryParseExact([string]$meta.payload.timestamp,
-                [string[]]@("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", "yyyy-MM-dd'T'HH:mm:ssK"), $inv,
-                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) { return $null }
-        if ($dto.UtcDateTime -lt $nb.AddDays(-1)) { return $null }
+        # NARROWED-1 r1 (sol r5b A5): the exact instant, compared in UTC. ConvertFrom-Json turns an ISO 8601 string into a
+        # DateTime (Utc for "Z", Local for an offset; both the same instant, milliseconds kept), which is used as it is; the
+        # old [string] cast went through the thread culture and lost the milliseconds and the offset. A string that was
+        # not converted must be an ISO 8601 round-trip string (fraction optional; Z, an offset, or none = UTC).
+        $ts = $meta.payload.timestamp
+        if ($ts -is [datetime]) {
+            $startedUtc = if ($ts.Kind -eq [System.DateTimeKind]::Unspecified) { [datetime]::SpecifyKind($ts, [System.DateTimeKind]::Utc) } else { $ts.ToUniversalTime() }
+        } elseif ($ts -is [string]) {
+            $dto = [DateTimeOffset]::MinValue
+            if (-not [DateTimeOffset]::TryParseExact($ts, [string[]]@("yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", "yyyy-MM-dd'T'HH:mm:ssK"), $inv,
+                    [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) { return $null }
+            $startedUtc = $dto.UtcDateTime
+        } else { return $null }
+        if ($startedUtc -lt $nb.AddDays(-1)) { return $null }
         # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
         $last = $ends.last | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
         if ($last -isnot [System.Management.Automation.PSCustomObject]) { return $null }
@@ -1201,14 +1233,22 @@ function Get-LaneNoAnswerCandidateKinds {
     $found = New-Object System.Collections.Generic.List[string]
     if ([string]::IsNullOrWhiteSpace($Text)) { return }
     $lines = @(Split-LaneLines -Text (Remove-LanePromptBlock -Text $Text -Prompt $Prompt))
-    for ($li = 0; $li -lt $lines.Count; $li++) {
-        if (-not (Test-LaneErrorFramedLine -Line $lines[$li])) { continue }
-        foreach ($k in @(Get-RefusalKinds -Line $lines[$li])) {
-            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -cnotcontains $k -or $found.Contains($k)) { continue }
-            if (Test-LaneNoAnswerRefusalIsTerminal -Lines $lines -Index $li -Kind $k) { $found.Add($k) }
-        }
+    # adversary A7: one backward walk per kind (linear), never a forward scan per candidate line
+    foreach ($k in $script:LANE_NO_ANSWER_REFUSAL_KINDS) {
+        if ($null -ne (Get-LaneNoAnswerTerminalLine -Lines $lines -Kind $k)) { $found.Add($k) }
     }
     return $found.ToArray()
+}
+
+# The first ERROR-framed line naming $Kind inside the run's terminal block, or $null (linear).
+function Get-LaneNoAnswerTerminalLine {
+    param([string[]]$Lines, [string]$Kind)
+    $tb = Get-LaneNoAnswerTerminalBlock -Lines $Lines -Kind $Kind
+    if ($null -eq $tb) { return $null }
+    for ($li = $tb.start; $li -lt $tb.footer; $li++) {
+        if ((Test-LaneErrorFramedLine -Line $Lines[$li]) -and (@(Get-RefusalKinds -Line $Lines[$li]) -ccontains $Kind)) { return $Lines[$li] }
+    }
+    return $null
 }
 
 # r3 (adversary r2 pass 3 A1, HUB RULING): the session-rollout lookup. The in-memory filters (an answer, no ERROR line
@@ -1242,7 +1282,8 @@ function Get-CodexRolloutProviderEventKind {
                 elseif ($env:CODEX_HOME) { [System.IO.Path]::Combine($env:CODEX_HOME, 'sessions') }
                 else { [System.IO.Path]::Combine([Environment]::GetFolderPath('UserProfile'), '.codex\sessions') }
         # A2: a UNC or relative root never even starts the child (the child re-checks it, and the drive type).
-        if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
+        # NARROWED-1 r1 (adversary A5): any two leading separators, mixed ("/\", "\/") included, never start the child.
+        if ($root -match '^[\\/]{2}' -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
         $helper = $script:LANE_PROVIDER_REFUSAL_SCRIPT
         if ([string]::IsNullOrEmpty($helper)) { return $null }
         # r5 (sol r4 hardening): an explicit -TimeoutMs may only LOWER the environment-selected ceiling, never raise it.
@@ -1364,6 +1405,13 @@ function Get-ProviderRefusal {
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     $scan = Remove-LanePromptBlock -Text $Text -Prompt $Prompt
     $scanLines = @(Split-LaneLines -Text $scan)
+    # NARROWED-1 r1 (adversary A1): a NO-ANSWER kind a provider EVENT proved (and whose ERROR line is the run's terminal
+    # output) outranks every earlier legacy line: a recovered "ERROR: upstream probe returned 429" earlier in the run, or
+    # " HTTP 429" on the refusal line itself, must not turn a proven content-filter refusal into a wait-and-retry.
+    if (-not $TimedOut -and $null -eq $answerKinds -and $script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $ProviderEventKind) {
+        $proved = Get-LaneNoAnswerTerminalLine -Lines $scanLines -Kind $ProviderEventKind
+        if ($null -ne $proved) { return New-RefusalRecord -Kind $ProviderEventKind -Engine $Engine -Match $proved }
+    }
     for ($li = 0; $li -lt $scanLines.Count; $li++) {
         $line = $scanLines[$li]
         if (-not (Test-LaneErrorFramedLine -Line $line)) { continue }
@@ -1378,7 +1426,8 @@ function Get-ProviderRefusal {
             # r2 (adversary A1, HUB RULING): and only when a provider EVENT of this run names the same kind
             # (-ProviderEventKind, from the codex session rollout): a lane that printed the WHOLE historical tail, footer
             # included, and then crashed has terminal-looking text but no such event, so it reads ended-incomplete.
-            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k -and ($TimedOut -or -not (Test-LaneOrdinalEq $ProviderEventKind $k) -or -not (Test-LaneNoAnswerRefusalIsTerminal -Lines $scanLines -Index $li -Kind $k))) { continue }
+            # NARROWED-1 r1 (adversary A1, A7): every case that may read a NO-ANSWER kind returned above, in linear time.
+            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k) { continue }
             $kind = $k; break
         }
         if ($null -eq $kind) { continue }
