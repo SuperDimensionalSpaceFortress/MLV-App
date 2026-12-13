@@ -449,8 +449,22 @@ function Get-DvClockAnchor([scriptblock]$Mono, [scriptblock]$Wall, [int]$Tries, 
 # (adversary-0d1dfc34.json A2: the check reads its own clock; the run start $t0, the 6 h default's anchor, is read after the run-dir setup exactly as before this card)
 $dlClock = [Diagnostics.Stopwatch]::StartNew()
 $dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000
-$dlCheckedUtc = $dlAnchor.checkedWall
 function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }
+# r7 (adversary-ef043158.json A1): a check compared its own wall read and then dropped it, so a wall clock stepped forward before a check (read just short of the deadline)
+# and back after the write let the later re-checks accept a deadline that read, aged, had reached. EVERY wall read of every check is now kept as the anchor's are: aged
+# from a monotonic read taken just before it (never late; early by at most that read's own bracket) into $dlAnchor.checkedWall, the one instant every check compares.
+function Add-DvWallSeen([DateTime]$Wall, [long]$MonoBefore) {
+    $aged = $Wall.Ticks - $MonoBefore + $dlAnchor.monoTicks
+    if ($aged -gt $dlAnchor.checkedWall.Ticks) { $dlAnchor.checkedWall = [DateTime]::new([Math]::Min($aged, [DateTime]::MaxValue.Ticks), [DateTimeKind]::Utc) }
+}
+# One check's reads: monotonic, wall (kept, aged from that monotonic read), then monotonic LAST; passed on either clock.
+function Read-DvDeadlineClocks {
+    $m0 = $dlClock.Elapsed.Ticks
+    $wall = [DateTime]::UtcNow
+    Add-DvWallSeen $wall $m0
+    $since = Get-DvSinceCheck
+    return [pscustomobject]@{ wall = $wall; since = $since; passed = (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $since $wall) }
+}
 # r4 (adversary-3fc7e0c4.json A2): the time spent sampling counts too, on both clocks, so a deadline that passed inside the anchor's last bracket is refused here, before
 # the mkdir, and not afterwards as EXPIRED_IN_SETUP.
 # r6 (adversary-1e1d7a76.json A2 blocker): the check read the monotonic time FIRST and the wall clock after it, so a pause between the two (with the wall clock stepped back
@@ -463,9 +477,8 @@ function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks 
 # read last; a wall step after the wall read is seen by the next check (the run start below reads the wall clock first).
 function Assert-DvDeadlineAhead {
     if ($null -eq $deadlineGiven) { return }
-    $nowWall = [DateTime]::UtcNow
-    $since = Get-DvSinceCheck
-    if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $since $nowWall) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check ($($dlCheckedUtc.ToString('o')) on the wall clock, then $([Math]::Round($since.TotalSeconds, 3)) s of sampling on the monotonic clock); nothing was written" }
+    $dlNow = Read-DvDeadlineClocks
+    if ($dlNow.passed) { Stop-Usage "DEADLINE_UTC_PAST -DeadlineUtc $($deadlineGiven.ToString('o')) is at or before the pre-write check ($($dlAnchor.checkedWall.ToString('o')) on the wall clock, then $([Math]::Round($dlNow.since.TotalSeconds, 3)) s of sampling on the monotonic clock); nothing was written" }
 }
 # r7 (adversary-8dc21bae.json A3): a -RunDir refusal inside the setup re-checks the deadline first, so a deadline that passed during the resolution (a slow drive lookup, a
 # suspended process) is reported as DEADLINE_UTC_PAST (nothing was written either way), never as a path refusal.
@@ -491,6 +504,7 @@ Assert-DvDeadlineAhead
 # consumer reads must resolve, unqualified from THIS location, to the FileSystem provider and to itself, or it is refused typed before the write (a UNC run dir from Env:).
 # r7 (adversary-8dc21bae.json A1): a provider-qualified spelling keeps the caller's text ('/' separators, '\.', '\x\..', a doubled separator) while the unqualified re-read
 # normalises it, so the comparison refused a valid run dir. The resolved value is canonicalised once (GetFullPath; a \\?\ path is left as it is) before the re-read.
+$dlWriteStarted = $false
 try {
     $rdShown = $RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null
     $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)
@@ -501,27 +515,32 @@ try {
     $rdRead = $(try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive) } catch { $null })
     if ($null -eq $rdReadProvider -or $rdReadProvider.Name -cne 'FileSystem' -or $rdRead -cne $RunDir) { Stop-DvRunDirUsage "RUN_DIR_NOT_READ_FROM_THIS_LOCATION -RunDir '$rdShown' ('$($RunDir -replace '[\p{C}\p{Zl}\p{Zp}]', '?')') is read in the $(if ($rdReadProvider) { $rdReadProvider.Name } else { 'no' }) provider from the PowerShell location '$($ExecutionContext.SessionState.Path.CurrentLocation.Path -replace '[\p{C}\p{Zl}\p{Zp}]', '?')', so the run's later reads would not find what the write makes: run from a file-system location or name a drive-letter path; nothing was written" }
     Assert-DvDeadlineAhead
+    $dlWriteStarted = $true
     New-Item -ItemType Directory -Force -Path "Microsoft.PowerShell.Core\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))" | Out-Null
     $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
 }
 catch {
     # r7 (the r6 A2 sibling): this re-check read the monotonic clock before the wall clock, so a pause between the two with the wall clock stepped back left both readings
-    # stale and reported an expired deadline as the write's own error. It reads the wall clock first and the monotonic clock LAST, as Assert-DvDeadlineAhead does.
+    # stale and reported an expired deadline as the write's own error. It reads the clocks as every check does (Read-DvDeadlineClocks: monotonic LAST).
+    # r7 (adversary-ef043158.json A2): a failure before the write started (the first resolver on a missing drive) wrote nothing, so a deadline that passed first is
+    # DEADLINE_UTC_PAST, never EXPIRED_IN_SETUP's "while -RunDir and batch-jobs were made"; with the deadline ahead the failure's own error is rethrown.
     if ($null -ne $deadlineGiven) {
-        $failWall = [DateTime]::UtcNow
-        $failSince = Get-DvSinceCheck
-        if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $failSince $failWall) {
-            Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round($failSince.TotalSeconds, 3)) s after the pre-write check), and the setup then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
+        if (-not $dlWriteStarted) { Assert-DvDeadlineAhead; throw }
+        $dlFail = Read-DvDeadlineClocks
+        if ($dlFail.passed) {
+            Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made ($([Math]::Round($dlFail.since.TotalSeconds, 3)) s after the pre-write check), and the setup then failed ($($_.Exception.Message -replace '[\p{C}\p{Zl}\p{Zp}]', '?')); what it made is left as it is"
         }
     }
     throw
 }
 $jobDir = [IO.Path]::Combine($RunDir, 'batch-jobs')   # (r5, adversary-8b676e8a.json A1 sibling: joined natively, as the write above, whatever the PowerShell location)
 $batchLog = [IO.Path]::Combine($RunDir, 'batch.log')
+$t0Mono = $dlClock.Elapsed.Ticks   # (r7, adversary-ef043158.json A1: the run start's wall read is kept too, aged from this read)
 $t0 = [DateTime]::UtcNow
-if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)) {
+Add-DvWallSeen $t0 $t0Mono
+if ($null -ne $deadlineGiven -and (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall (Get-DvSinceCheck) $t0)) {
     # (adversary-86d0baab.json A5: the refusal names both clocks, since a wall clock stepped back can put the run's start before the deadline it passed)
-    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round((Get-DvSinceCheck).TotalSeconds, 3)) s after the pre-write check $($dlCheckedUtc.ToString('o')) on the monotonic clock, the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
+    Stop-Usage "DEADLINE_UTC_EXPIRED_IN_SETUP -DeadlineUtc $($deadlineGiven.ToString('o')) passed while -RunDir and batch-jobs were made: $([Math]::Round((Get-DvSinceCheck).TotalSeconds, 3)) s after the pre-write check $($dlAnchor.checkedWall.ToString('o')) on the monotonic clock, the run's start $($t0.ToString('o')) on the wall clock; -RunDir and batch-jobs are left as they are"
 }
 $deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })
 $pwshExe = [Environment]::ProcessPath

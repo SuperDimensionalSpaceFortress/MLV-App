@@ -12363,9 +12363,11 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             "function Stop-Usage([string]$Message) { if (-not $script:wrote -and -not $script:stopMsg) { $script:stopMsg = $Message; $script:tdec = $script:T }; throw \"BATCH_USAGE $Message\" }\n"
             "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) if (-not $script:stopMsg) { $script:wrote = 1; $script:tdec = $script:T }; throw 'VLB_SWEEP_WROTE' }\n"
             "function Step-Fake { if ($script:n -eq $script:pauseAt) { $script:T += $script:P; $script:off = $script:S }; $script:T += 1; $script:n++ }\n"
-            "function Read-FakeMono([string]$Tag) { Step-Fake; if ($Tag -ceq 'a') { $script:lastM = $script:T }; return $script:T }\n"
+            # (r7, adversary-ef043158.json A1: EVERY wall read before the decision counts, the checks' own reads too, each aged in true time for the late limit and from the
+            # monotonic read just before it for the early margin; a check's wall read that a later step back hid used to be discarded)
+            "function Read-FakeMono([string]$Tag) { Step-Fake; $script:lastM = $script:T; return $script:T }\n"
             "function Read-FakeWall([string]$Tag) { Step-Fake; $v = $script:base + $script:T + $script:off\n"
-            "  if (-not $script:wrote -and -not $script:stopMsg) { if ($Tag -ceq 'a') { $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM) } else { $script:cw = [Math]::Max($script:cw, $v) } }\n"
+            "  if (-not $script:wrote -and -not $script:stopMsg) { $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM); if ($Tag -cne 'a') { $script:cw = [Math]::Max($script:cw, $v) } }\n"
             "  return [DateTime]::new($v, [DateTimeKind]::Utc) }\n"
             f"function Invoke-Point([long]$Deadline) {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new($Deadline, [DateTimeKind]::Utc).ToString('o')\n"
             + block + "\n}\n"
@@ -12424,7 +12426,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         base = 638_700_000_000_000_000
         grid = []
         seen = set()
-        for k in range(4):
+        for k in range(5):
             for p in (0, 1, 9_000, 10_001, 29 * sec):
                 for s in (-120 * sec, 0, 120 * sec):
                     key = (k if (p or s) else -1, p, s)
@@ -12441,10 +12443,11 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:tdec = $script:T }; throw \"BATCH_USAGE $Message\" }\n"
             "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) if (-not $script:stopMsg) { $script:wrote = 1; $script:twrite = $script:T }; throw 'VLB_SWEEP_WRITE_FAILED' }\n"
             "function Step-Fake { if ($script:wrote) { if ($script:post -eq $script:pauseAt) { $script:T += $script:P; $script:off = $script:S }; $script:post++ }; $script:T += 1 }\n"
-            "function Read-FakeMono([string]$Tag) { Step-Fake; if ($Tag -ceq 'a') { $script:lastM = $script:T }; return $script:T }\n"
+            # (r7, adversary-ef043158.json A1: every wall read counts, the pre-write checks' and the catch's own too; see the pre-write sweep)
+            "function Read-FakeMono([string]$Tag) { Step-Fake; $script:lastM = $script:T; return $script:T }\n"
             "function Read-FakeWall([string]$Tag) { Step-Fake; $v = $script:base + $script:T + $script:off\n"
-            "  if ($Tag -ceq 'a') { $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM) }\n"
-            "  elseif ($script:wrote) { $script:cwPost = [Math]::Max($script:cwPost, $v) }\n"
+            "  $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM)\n"
+            "  if ($Tag -cne 'a' -and $script:wrote) { $script:cwPost = [Math]::Max($script:cwPost, $v) }\n"
             "  return [DateTime]::new($v, [DateTimeKind]::Utc) }\n"
             f"function Invoke-Point([long]$Deadline) {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new($Deadline, [DateTimeKind]::Utc).ToString('o')\n"
             + block + "\n}\n"
@@ -12486,7 +12489,82 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         self.assertGreater(kinds["X"], 100, "the sweep reaches typed refusals")
         self.assertGreater(kinds["R"], 100, "and the write's own error")
         self.assertEqual(bad, [], f"{len(bad)} of {len(grid)} sweep points wrong, first: {bad[:5]}")
-        self.assertEqual(posts, {2}, "the catch reads two clocks after the write (k = 0 and 1 pause before each, k = 2 and 3 after both), its message reuses them")
+        # (r7, adversary-ef043158.json A1: the catch reads monotonic, wall, monotonic, as every check does; k = 0..2 pause before each, k = 3 and 4 after all)
+        self.assertEqual(posts, {3}, "the catch reads three clocks after the write, and its message reuses them")
+        self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
+    def test_deadline_utc_check_wall_reads_are_kept_when_the_wall_clock_steps_back_after_them(self) -> None:
+        # r7 (adversary-ef043158.json A1, introduced): the pre-write checks compared their own wall read and then discarded it, so a wall clock stepped FORWARD before a
+        # check (read just short of the deadline) and stepped BACK after the write let the later re-checks (the failed-write catch, the run start) accept a deadline that
+        # the kept read, aged, had reached. TIMING SWEEP on fake clocks: every clock read advances true time one tick; a forward step F is put before clock read j (j over
+        # every read before the write), and a step back B before the first read after the write. Swept: j 0..12, F in {+1 tick, +9000, +27 s}, B in {-20 s, -(F + 20 s)},
+        # the write failing (the catch decides) or succeeding (the run start decides), the deadline at every tick around T + F. Oracle as the sweeps above: every wall read
+        # before the decision counts, aged in true time (late limit) and from the monotonic read before it (early margin). 8dc21bae/ef043158 are RED (accepted late).
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono 'a' } { Read-FakeWall 'a' } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono 'c')").replace("[DateTime]::UtcNow", "(Read-FakeWall 'c')")
+        self.assertNotIn("UtcNow", block)
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        grid = []
+        for mode in ("fail", "ok"):
+            for j in range(13):
+                for f in (1, 9_000, 27 * sec):
+                    for b in (-20 * sec, -(f + 20 * sec)):
+                        for y in range(-2, 24):
+                            grid.append([mode, j, f, b, base + f + y])
+        grid_file = self.case / "stepback-sweep-grid.json"
+        grid_file.write_text(json.dumps(grid), encoding="utf-8")
+        run_dir = self.case / "stepback-sweep-run"
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:tdec = $script:T }; throw \"BATCH_USAGE $Message\" }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) if (-not $script:stopMsg) { $script:wrote = 1 }; if ($script:mode -ceq 'fail') { throw 'VLB_STEP_WRITE_FAILED' } }\n"
+            "function Resolve-Path { param([string]$LiteralPath) [pscustomobject]@{ ProviderPath = ($LiteralPath -replace '^Microsoft\\.PowerShell\\.Core\\\\FileSystem::', '') } }\n"
+            "function Step-Fake { if (-not $script:wrote -and $script:n -eq $script:pauseAt) { $script:off += $script:F }; if ($script:wrote -and -not $script:backDone) { $script:off += $script:B; $script:backDone = $true }; $script:T += 1; $script:n++ }\n"
+            "function Read-FakeMono([string]$Tag) { Step-Fake; $script:lastM = $script:T; return $script:T }\n"
+            "function Read-FakeWall([string]$Tag) { Step-Fake; $v = $script:base + $script:T + $script:off\n"
+            "  if (-not $script:stopMsg) { $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM); if ($Tag -cne 'a') { $script:cw = [Math]::Max($script:cw, $v) } }\n"
+            "  return [DateTime]::new($v, [DateTimeKind]::Utc) }\n"
+            # (the point's deadline is $vlbDlTicks: PowerShell names are case-insensitive, so a [long]$Deadline parameter would be the runner's own $deadline)
+            f"function Invoke-Point([long]$vlbDlTicks) {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new($vlbDlTicks, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            f"$script:base = {base}L\n"
+            f"$rows = Get-Content -Raw -LiteralPath '{psq(grid_file)}' | ConvertFrom-Json -NoEnumerate\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            "foreach ($r in $rows) {\n"
+            "  $script:mode = [string]$r[0]; $script:T = 0L; $script:n = 0; $script:pauseAt = [int]$r[1]; $script:F = [long]$r[2]; $script:B = [long]$r[3]; $script:off = 0L; $script:lastM = 0L\n"
+            "  $script:backDone = $false; $script:aLate = [long]::MinValue; $script:aEarly = [long]::MinValue; $script:cw = [long]::MinValue; $script:wrote = 0; $script:stopMsg = $null; $script:tdec = -1L; $err = ''\n"
+            "  try { Invoke-Point ([long]$r[4]) } catch { $err = $_.Exception.Message }\n"
+            "  if (-not $script:stopMsg) { $script:tdec = $script:T }\n"
+            "  $kind = $(if ($script:stopMsg -clike 'DEADLINE_UTC_PAST *') { 'P' } elseif ($script:stopMsg -clike 'DEADLINE_UTC_EXPIRED_IN_SETUP *') { 'X' } elseif ($script:stopMsg) { 'O' } elseif ($err -ceq 'VLB_STEP_WRITE_FAILED') { 'R' } elseif ($err) { 'O' } else { 'C' })\n"
+            "  $null = $sb.AppendLine(('{0} {1} {2} {3} {4} {5} {6}' -f $kind, $script:tdec, $script:aLate, $script:aEarly, $script:cw, $script:wrote, ($err -replace '\\s+', '_'))) }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "stepback-sweep.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), len(grid), out.stderr[-2000:])
+        bad, kinds = [], {"P": 0, "X": 0, "R": 0, "C": 0}
+        for (mode, j, f, b, dl), line in zip(grid, got):
+            kind, tdec, a_late, a_early, cw, wrote = line.split()[:6]
+            tdec, a_late, a_early, cw = int(tdec), int(a_late), int(a_early), int(cw)
+            if kind not in kinds or (kind in "RC" and wrote != "1") or (kind == "R" and mode != "fail") or (kind == "C" and mode != "ok"):
+                bad.append({"mode": mode, "j": j, "f": f, "b": b, "dl": dl - base, "unexpected": line})
+                continue
+            kinds[kind] += 1
+            if kind in "RC" and (dl <= a_late + tdec or dl <= cw):
+                bad.append({"late": "an expired deadline accepted", "mode": mode, "j": j, "f": f, "b": b, "dl": dl - base, "tDec": tdec, "limit": max(a_late + tdec, cw) - base})
+            if kind in "PX" and dl > a_early + tdec and dl > cw:
+                bad.append({"early": "refused before the deadline", "mode": mode, "j": j, "f": f, "b": b, "dl": dl - base, "tDec": tdec, "limit": max(a_early + tdec, cw) - base})
+        unexpected = [x for x in bad if "unexpected" in x]
+        self.assertEqual(unexpected, [], f"{len(unexpected)} points neither refused, rethrown nor run on ({kinds}), first: {unexpected[:3]}")
+        self.assertEqual(bad, [], f"{len(bad)} of {len(grid)} sweep points wrong ({kinds}), first: {bad[:5]}")
+        self.assertGreater(kinds["X"] + kinds["P"], 100, "the sweep reaches refusals")
+        self.assertGreater(kinds["R"], 50, "the failed write's own error")
+        self.assertGreater(kinds["C"], 50, "and runs that go on")
         self.assertFalse(run_dir.exists(), "the fake write makes nothing")
 
     def test_deadline_utc_run_dir_unnormalised_qualified_spellings_are_one_directory_not_refused(self) -> None:
@@ -12540,7 +12618,10 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         sec = 10_000_000
         base = 638_700_000_000_000_000
         rows = {"missing-drive": (f"FileSystem::{missing}\\venue-r7", "RUN_DIR_NOT_READ_FROM_THIS_LOCATION "),
-                "registry-path": ("HKCU:\\Software\\venue-r7", "RUN_DIR_NOT_A_FILE_SYSTEM_PATH ")}
+                "registry-path": ("HKCU:\\Software\\venue-r7", "RUN_DIR_NOT_A_FILE_SYSTEM_PATH "),
+                # (r7, adversary-ef043158.json A2: the FIRST resolver throws on an unqualified missing drive; nothing was written, so a deadline that passed first is
+                # DEADLINE_UTC_PAST, never EXPIRED_IN_SETUP's "while -RunDir and batch-jobs were made"; with the deadline ahead the resolver's own error is rethrown)
+                "missing-drive-unqualified": (f"{missing}\\venue-r7", "")}
         script = (
             "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:paused = $script:didPause }; throw \"BATCH_USAGE $Message\" }\n"
             "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) $script:wrote = 1; throw 'VLB_A3_WROTE' }\n"
@@ -12574,8 +12655,8 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                         bad.append({"row": name, "j": j, "want": "DEADLINE_UTC_PAST (the pause came first)", "got": msg[:160]})
                 else:
                     seen["path"] += 1
-                    if not msg.startswith(path_code):
-                        bad.append({"row": name, "j": j, "want": path_code, "got": msg[:160]})
+                    if (not msg.startswith(path_code)) if path_code else (msg != ""):
+                        bad.append({"row": name, "j": j, "want": path_code or "the resolver's own error, no BATCH_USAGE", "got": msg[:160]})
         self.assertGreater(seen["past"], 4, got)
         self.assertGreater(seen["path"], 4, got)
         self.assertEqual(bad, [], f"{len(bad)} rows wrong, first: {bad[:4]}")
@@ -12690,12 +12771,16 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         # and every re-check read the greatest wall instant of all the anchor's tries, so a read already past the deadline is never discarded. r4, adversary-3fc7e0c4.json
         # A1: that instant is checkedWall, each try's read aged from its own bracket. A2: the pre-write check also counts the time since the anchor, on both clocks.)
         chk_sw = ("\n$dlClock = [Diagnostics.Stopwatch]::StartNew()\n$dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000\n"
-                  "$dlCheckedUtc = $dlAnchor.checkedWall\n")
+                  "function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }\n")
         self.assertEqual(setup.count(chk_sw), 1, "the pre-write wall read is the bracketed anchor")
         # r6 (adversary-1e1d7a76.json A2): the check reads the wall clock FIRST and the monotonic clock LAST, then compares, so a pause inside it is counted; it runs before
-        # the resolution and again right before the one write
-        self.assertIn("    $nowWall = [DateTime]::UtcNow\n    $since = Get-DvSinceCheck\n    if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $since $nowWall) { Stop-Usage \"DEADLINE_UTC_PAST ",
-                      setup, "the pre-write check counts the time spent sampling (A2), monotonic clock last")
+        # the resolution and again right before the one write. r7 (adversary-ef043158.json A1): every check's wall read is kept (aged from a monotonic read just before
+        # it) in $dlAnchor.checkedWall, the one instant every check compares; see the step-back sweep.
+        self.assertIn("    $m0 = $dlClock.Elapsed.Ticks\n    $wall = [DateTime]::UtcNow\n    Add-DvWallSeen $wall $m0\n    $since = Get-DvSinceCheck\n"
+                      "    return [pscustomobject]@{ wall = $wall; since = $since; passed = (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $since $wall) }\n",
+                      setup, "a check counts the time spent sampling (A2), monotonic clock last, and keeps its wall read (r7 A1)")
+        self.assertIn("    $dlNow = Read-DvDeadlineClocks\n    if ($dlNow.passed) { Stop-Usage \"DEADLINE_UTC_PAST ", setup)
+        self.assertNotIn("$dlCheckedUtc", setup, "no copy of the kept instant that a later read would leave stale")
         self.assertEqual(setup.count("Assert-DvDeadlineAhead\n"), 2, "the pre-write check runs before the resolution and right before the write")
         self.assertIn("function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }", setup)
         self.assertEqual(setup.count("$dlClock = "), 1)
@@ -12705,7 +12790,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         mk = setup.index("try {\n    $rdShown = $RunDir -replace '[\\p{C}\\p{Zl}\\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null\n"
                          "    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)\n"
                          "    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ")
-        nk = setup.index("    Assert-DvDeadlineAhead\n    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n"
+        nk = setup.index("    Assert-DvDeadlineAhead\n    $dlWriteStarted = $true\n    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n"
                          "    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n}\ncatch {\n")
         # (r6, adversary-1e1d7a76.json A1: plus the drive-letter form of a \\?\ drive path and the refusal of a run dir this location reads in another provider)
         # (r7, adversary-8dc21bae.json A1: plus the one GetFullPath canonicalisation of the resolved value)
@@ -12713,10 +12798,12 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         mk = nk
         t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
         # (r7, the r6 A2 sibling: the failed-write re-check also reads the wall clock first and the monotonic clock last; see its fake-clock sweep)
-        recheck_fail = setup.index("        $failWall = [DateTime]::UtcNow\n        $failSince = Get-DvSinceCheck\n"
-                                   "        if (Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc $failSince $failWall) {\n", mk)
+        # (r7, adversary-ef043158.json A2: a failure before the write started is the pre-write refusal, never EXPIRED_IN_SETUP)
+        recheck_fail = setup.index("        if (-not $dlWriteStarted) { Assert-DvDeadlineAhead; throw }\n        $dlFail = Read-DvDeadlineClocks\n        if ($dlFail.passed) {\n", mk)
         self.assertNotIn("(Get-DvSinceCheck) ([DateTime]::UtcNow)", setup, "no re-check evaluates the monotonic clock before the wall clock")
-        recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlCheckedUtc (Get-DvSinceCheck) $t0)")
+        self.assertIn("\n$t0Mono = $dlClock.Elapsed.Ticks ", setup)
+        self.assertIn("\n$t0 = [DateTime]::UtcNow\nAdd-DvWallSeen $t0 $t0Mono\n", setup, "the run start keeps its wall read too (r7 A1)")
+        recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall (Get-DvSinceCheck) $t0)")
         self.assertLess(setup.index(chk_sw), past)
         self.assertLess(past, mk, "the pre-write check comes before the one write")
         self.assertLess(mk, recheck_fail, "a failed write is judged against the deadline in its catch")
