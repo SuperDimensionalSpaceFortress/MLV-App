@@ -2394,6 +2394,9 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
                                          ( mlv_stage_timing_now() - rawStart ) * 1000.0 );
     }
     const double decodeEndStageTime = mlv_stage_timing_now();
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): active decode time, at every telemetry level. */
+    slot.phase3DecodeActiveMs =
+        decodeEndStageTime >= decodeStartStageTime ? ( decodeEndStageTime - decodeStartStageTime ) * 1000.0 : 0.0;
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
         slot.stageTimingTelemetry.insert(
@@ -3288,6 +3291,13 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
     }
 
     stampReconStage( "phase3_recon_before_process_ready_transition_stage_time" );
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): active recon time, at every telemetry level, published before
+     * the ProcessReady transition hands the slot to the render thread. */
+    {
+        const double reconEndStageTime = mlv_stage_timing_now();
+        slot.phase3ReconActiveMs =
+            reconEndStageTime >= reconStartStageTime ? ( reconEndStageTime - reconStartStageTime ) * 1000.0 : 0.0;
+    }
     transitionSlotState( entry.slotIndex,
                          SlotState::Recon,
                          SlotState::ProcessReady,
@@ -4448,6 +4458,12 @@ void RenderFrameThread::drawFrame( int slotIndex,
      * CPU-DUALISO-PREVIEW-SCALE-VERIFY-1: an inline reduced recon snapshots its own decode here too. */
     FrameSlot::RawUint16DecodeTelemetry workerRawTelemetry =
         decodedRawFrame ? slot.rawDecodeTelemetry : FrameSlot::RawUint16DecodeTelemetry();
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): the Phase3 workers' active time for the raw this frame consumes;
+     * published below, after the reset, so the CPU auto-scale work sample counts it. */
+    const bool workerDecodedRaw = decodedRawFrame != nullptr;
+    const bool workerReconnedRaw = workerDecodedRaw && decodedRawFrameAlreadyReconned;
+    const double workerDecodeActiveMs = slot.phase3DecodeActiveMs;
+    const double workerReconActiveMs = slot.phase3ReconActiveMs;
     slot.resetMetadata();
     const double prologueAfterResetMetadataStageTime =
         detailedTimelineTelemetry ? mlv_stage_timing_now() : 0.0;
@@ -4516,6 +4532,14 @@ void RenderFrameThread::drawFrame( int slotIndex,
          ++it )
     {
         slot.stageTimingTelemetry.insert( it.key(), it.value() );
+    }
+    if( workerDecodedRaw )
+    {
+        slot.stageTimingTelemetry.insert( QStringLiteral("phase3_decode_active_ms"), workerDecodeActiveMs );
+    }
+    if( workerReconnedRaw )
+    {
+        slot.stageTimingTelemetry.insert( QStringLiteral("phase3_recon_active_ms"), workerReconActiveMs );
     }
     const double prologueAfterPreservedTelemetryStageTime =
         detailedTimelineTelemetry ? mlv_stage_timing_now() : 0.0;

@@ -934,20 +934,35 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A7BudgetIsTheClipRate)
 
 /* r1 (A5): active work only; the adversary's frame (10 ms render, 4 ms prep, 2 ms present/finish, 27 ms queued)
  * is 16 ms of work and does not downgrade at 24 fps. */
+namespace
+{
+PlaybackCpuAutoScaleWorkSpans cpuAutoWorkSpans( double renderMs, double prepBuildMs, double imageMs, double presentMs,
+                                                double finishMs )
+{
+    PlaybackCpuAutoScaleWorkSpans s;
+    s.renderWorkMs = renderMs;
+    s.prepBuildMs = prepBuildMs;
+    s.imageHandOffMs = imageMs;
+    s.presentMs = presentMs;
+    s.finishMs = finishMs;
+    return s;
+}
+} // namespace
+
 TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A5WorkIsActiveWorkOnly)
 {
-    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( 10.0, 4.0, 0.0, 1.0, 1.0 ) - 16.0 ) < 1e-9 );
-    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( 10.0, -3.0, 0.0, std::nan( "" ), 2.0 ) - 12.0 ) < 1e-9 );
-    ASSERT_TRUE( playbackCpuAutoScaleWorkMs( 0.0, 0.0, 0.0, 0.0, 0.0 ) == 0.0 );
+    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( cpuAutoWorkSpans( 10.0, 4.0, 0.0, 1.0, 1.0 ) ) - 16.0 ) < 1e-9 );
+    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( cpuAutoWorkSpans( 10.0, -3.0, 0.0, std::nan( "" ), 2.0 ) ) - 12.0 ) < 1e-9 );
+    ASSERT_TRUE( playbackCpuAutoScaleWorkMs( cpuAutoWorkSpans( 0.0, 0.0, 0.0, 0.0, 0.0 ) ) == 0.0 );
     const double budgetMs = 1000.0 / 24.0;
     PlaybackQualityCpuAutoScaleController ctrl;
     ctrl.reset();
     int scale = 2;
     for ( int i = 0; i < 14; ++i )
-        scale = ctrl.recordFrameAndDecide( scale, playbackCpuAutoScaleWorkMs( 10.0, 4.0, 0.0, 1.0, 1.0 ), budgetMs, budgetMs );
+        scale = ctrl.recordFrameAndDecide( scale, playbackCpuAutoScaleWorkMs( cpuAutoWorkSpans( 10.0, 4.0, 0.0, 1.0, 1.0 ) ), budgetMs, budgetMs );
     ASSERT_EQ( 2, scale );
     /* r1b (A4): the 25 ms image hand-off counts -- 10 + 4 + 25 + 1 + 2 = 42 ms is over the 39.6 ms threshold. */
-    const double withHandOff = playbackCpuAutoScaleWorkMs( 10.0, 4.0, 25.0, 1.0, 2.0 );
+    const double withHandOff = playbackCpuAutoScaleWorkMs( cpuAutoWorkSpans( 10.0, 4.0, 25.0, 1.0, 2.0 ) );
     ASSERT_TRUE( std::fabs( withHandOff - 42.0 ) < 1e-9 );
     ctrl.reset();
     scale = 2;
@@ -1032,4 +1047,169 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2WiringA2A5)
     const int set = previewMode.indexOf( QStringLiteral( "mlvSetPlaybackAggressivePreviewMode(" ) );
     ASSERT_TRUE( before >= 0 && set > before );
     ASSERT_TRUE( previewMode.contains( QStringLiteral( "playbackPreviewModeChangeKeepsCpuAutoScaleFloor( effectiveAggressiveBefore," ) ) );
+}
+
+namespace
+{
+/* The adversary's r1c A2 frame: 8 ms decode, 24 ms recon on the Phase3 workers, 6 ms render, 2 ms prep build,
+ * 1 ms image, 1 ms present, 1 ms finish = 43 ms of active work. */
+PlaybackCpuAutoScaleWorkSpans cpuAutoPhase3Frame( double reconMs, double rgb16PresentMs )
+{
+    PlaybackCpuAutoScaleWorkSpans s = cpuAutoWorkSpans( 6.0, 2.0, 1.0, 1.0, 1.0 );
+    s.phase3DecodeMs = 8.0;
+    s.phase3ReconMs = reconMs;
+    s.prepGpuMs = rgb16PresentMs;
+    return s;
+}
+} // namespace
+
+/* r2 (r1c A2): with the Phase3 worker stages counted the adversary's frame is 43 ms, over the 39.58 ms downgrade
+ * threshold, so x2 steps DOWN at the 14th present instead of upgrading to Full at the 28th on 11 ms. The second
+ * accepted shape -- 11 ms in the five r1 spans plus a 32 ms non-CUDA RGB16 present call -- is 43 ms too. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2A2Phase3StagesAndRgb16PresentAreWork)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    const double phase3Work = playbackCpuAutoScaleWorkMs( cpuAutoPhase3Frame( 24.0, 0.0 ) );
+    ASSERT_TRUE( std::fabs( phase3Work - 43.0 ) < 1e-9 );
+    PlaybackCpuAutoScaleWorkSpans rgb16 = cpuAutoWorkSpans( 6.0, 2.0, 1.0, 1.0, 1.0 );
+    rgb16.prepGpuMs = 32.0;
+    const double rgb16Work = playbackCpuAutoScaleWorkMs( rgb16 );
+    ASSERT_TRUE( std::fabs( rgb16Work - 43.0 ) < 1e-9 );
+    for ( const double workMs : { phase3Work, rgb16Work } )
+    {
+        PlaybackQualityCpuAutoScaleController ctrl;
+        ctrl.reset();
+        int scale = 2;
+        int finest = 2;
+        for ( int i = 0; i < 14; ++i )
+        {
+            scale = ctrl.recordFrameAndDecide( scale, workMs, 42.0, budgetMs );
+            if ( scale < finest ) finest = scale;
+        }
+        ASSERT_EQ( 4, scale );
+        ASSERT_EQ( 2, finest );
+    }
+    /* The r1 sum (11 ms, workers and RGB16 present left out) is what upgraded the overloaded frame. */
+    PlaybackQualityCpuAutoScaleController old;
+    old.reset();
+    int scale = 2;
+    for ( int i = 0; i < 28; ++i )
+        scale = old.recordFrameAndDecide( scale, playbackCpuAutoScaleWorkMs( cpuAutoWorkSpans( 6.0, 2.0, 1.0, 1.0, 1.0 ) ), 42.0, budgetMs );
+    ASSERT_EQ( 1, scale );
+}
+
+/* r2 (r1c A2 class: an active stage left out of the sample): every span field counts exactly once, alone and
+ * together; negative and non-finite parts count as zero in every field. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2EveryWorkSpanCountsOnce)
+{
+    double PlaybackCpuAutoScaleWorkSpans::*fields[] = {
+        &PlaybackCpuAutoScaleWorkSpans::phase3DecodeMs, &PlaybackCpuAutoScaleWorkSpans::phase3ReconMs,
+        &PlaybackCpuAutoScaleWorkSpans::renderWorkMs, &PlaybackCpuAutoScaleWorkSpans::preEnqueueMs,
+        &PlaybackCpuAutoScaleWorkSpans::prepBuildMs, &PlaybackCpuAutoScaleWorkSpans::prepSetupMs,
+        &PlaybackCpuAutoScaleWorkSpans::prepGpuMs, &PlaybackCpuAutoScaleWorkSpans::imageHandOffMs,
+        &PlaybackCpuAutoScaleWorkSpans::presentMs, &PlaybackCpuAutoScaleWorkSpans::finishMs,
+        &PlaybackCpuAutoScaleWorkSpans::tailAdvanceMs };
+    ASSERT_EQ( sizeof( PlaybackCpuAutoScaleWorkSpans ), sizeof( fields ) / sizeof( fields[0] ) * sizeof( double ) );
+    PlaybackCpuAutoScaleWorkSpans all;
+    double expected = 0.0;
+    int k = 0;
+    for ( auto field : fields )
+    {
+        for ( const double v : { 0.5, 7.0, 33.25 } )
+        {
+            PlaybackCpuAutoScaleWorkSpans one;
+            one.*field = v;
+            ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( one ) - v ) < 1e-12 );
+        }
+        for ( const double bad : { -4.0, std::nan( "" ), HUGE_VAL } )
+        {
+            PlaybackCpuAutoScaleWorkSpans one;
+            one.*field = bad;
+            ASSERT_TRUE( playbackCpuAutoScaleWorkMs( one ) == 0.0 );
+        }
+        const double v = 1.0 + 0.125 * static_cast<double>( ++k );
+        all.*field = v;
+        expected += v;
+    }
+    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( all ) - expected ) < 1e-12 );
+}
+
+/* r2 (r1c A2) timing sweep over the two stages r1 left out: the recon worker 0..40 ms (step 2) against the RGB16
+ * present call 0..40 ms (step 4), the other spans fixed at 11 ms (decode 0), 42 ms cadence, 24 fps budget.
+ * At 14 and 28 presents the rung follows the summed work (11..91 ms) against the 0.95 (39.58 ms) and 0.42
+ * (17.5 ms) thresholds -- both sides of each bound are crossed inside the sweep. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2TimingSweepPhase3ReconAndRgb16Present)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    int downgraded = 0;
+    int held = 0;
+    int upgraded = 0;
+    int points = 0;
+    for ( int recon = 0; recon <= 40; recon += 2 )
+    {
+        for ( int rgb16 = 0; rgb16 <= 40; rgb16 += 4 )
+        {
+            ++points;
+            PlaybackCpuAutoScaleWorkSpans s = cpuAutoPhase3Frame( static_cast<double>( recon ), static_cast<double>( rgb16 ) );
+            s.phase3DecodeMs = 0.0;
+            const double workMs = playbackCpuAutoScaleWorkMs( s );
+            ASSERT_TRUE( std::fabs( workMs - ( 11.0 + recon + rgb16 ) ) < 1e-9 );
+            PlaybackQualityCpuAutoScaleController ctrl;
+            ctrl.reset();
+            int scale = 2;
+            for ( int i = 0; i < 14; ++i )
+                scale = ctrl.recordFrameAndDecide( scale, workMs, 42.0, budgetMs );
+            const bool over = workMs > budgetMs * 0.95;
+            ASSERT_EQ( over ? 4 : 2, scale );
+            if ( over ) ++downgraded; else ++held;
+            for ( int i = 14; i < 28; ++i )
+                scale = ctrl.recordFrameAndDecide( scale, workMs, 42.0, budgetMs );
+            const int expect28 = over ? 8 : ( workMs < budgetMs * 0.42 ? 1 : 2 );
+            ASSERT_EQ( expect28, scale );
+            if ( expect28 == 1 ) ++upgraded;
+        }
+    }
+    ASSERT_EQ( 231, points );
+    ASSERT_TRUE( downgraded > 0 );
+    ASSERT_TRUE( held > upgraded );
+    ASSERT_TRUE( upgraded > 0 );
+}
+
+/* r2 (r1c A5): the reset kind follows the EFFECTIVE policy. With MLVAPP_PLAYBACK_SCALE_FACTOR set (auto alias or
+ * fixed) a GUI scale pick is ignored and keeps the floor; with it unset the pick is effective and resets. With an
+ * env preview-mode override the effective aggressive mode is unchanged and the floor is kept. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR2A5IgnoredOverrideKeepsTheFloor)
+{
+    for ( const int env : { -1, 1, 2, 4, 8 } )
+        ASSERT_TRUE( playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( env ) );
+    for ( const int env : { 0, 3, 16, -2 } )
+        ASSERT_FALSE( playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( env ) );
+    ASSERT_TRUE( playbackPreviewModeChangeKeepsCpuAutoScaleFloor( 0, 0 ) );
+    ASSERT_TRUE( playbackPreviewModeChangeKeepsCpuAutoScaleFloor( 1, 1 ) );
+    ASSERT_TRUE( playbackPreviewModeChangeKeepsCpuAutoScaleFloor( 2, 1 ) );
+    ASSERT_FALSE( playbackPreviewModeChangeKeepsCpuAutoScaleFloor( 0, 1 ) );
+    ASSERT_FALSE( playbackPreviewModeChangeKeepsCpuAutoScaleFloor( 1, 0 ) );
+
+    /* The adversary's sequence under env auto: teach floor = 2, pick Full in the scale menu while playing, then
+     * 200 headroom samples. The kept floor never retries the failed Full rung. */
+    const double budgetMs = 1000.0 / 24.0;
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    int scale = 2;
+    for ( int i = 0; i < 28; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 42.0, budgetMs );
+    ASSERT_EQ( 1, scale );
+    for ( int i = 0; i < 14; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budgetMs );
+    ASSERT_EQ( 2, scale );
+    ASSERT_EQ( 2, ctrl.minAllowedScale() );
+    if ( playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( -1 ) ) ctrl.resetWindows(); else ctrl.reset();
+    int finest = scale;
+    for ( int i = 0; i < 200; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 42.0, budgetMs );
+        if ( scale < finest ) finest = scale;
+    }
+    ASSERT_EQ( 2, finest );
+    ASSERT_EQ( 2, ctrl.minAllowedScale() );
 }

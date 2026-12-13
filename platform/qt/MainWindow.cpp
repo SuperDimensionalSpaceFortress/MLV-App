@@ -29424,6 +29424,7 @@ void MainWindow::applyPlaybackPreviewMode( int mode, bool persist, bool forceRef
     m_playbackPreviewMode = mode;
 
     const PlaybackPreviewMode previewMode = playbackPreviewModeFromInt( mode );
+    const int effectiveAggressiveBefore = mlvPlaybackAggressivePreviewMode();
     mlvSetPlaybackAggressivePreviewMode(
         previewMode == PlaybackPreviewMode::AggressivePerformance ? 1 : 0 );
 
@@ -29449,7 +29450,11 @@ void MainWindow::applyPlaybackPreviewMode( int mode, bool persist, bool forceRef
 
     if( changed )
     {
-        resetPlaybackQualityAutoRunState();
+        // CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A5 sibling): an env preview-mode override keeps the effective
+        // aggressive mode, so the ignored GUI change keeps the learned floor.
+        resetPlaybackQualityAutoRunState(
+            playbackPreviewModeChangeKeepsCpuAutoScaleFloor( effectiveAggressiveBefore,
+                                                             mlvPlaybackAggressivePreviewMode() ) );
         logInteractionEvent(
             QStringLiteral("playback_preview_mode.change"),
             QStringLiteral("mode=%1->%2 effective_aggressive=%3 file_loaded=%4 still_drawing=%5 latest_serial=%6 next_serial=%7 generation_before=%8")
@@ -29634,6 +29639,7 @@ void MainWindow::resetPlaybackQualityAutoRunState( bool keepCpuAutoScaleFloor )
         m_cpuAutoScaleController.reset();
     }
     m_cpuAutoScaleLastPresentTime = 0.0;
+    m_cpuAutoScalePendingTailAdvanceMs = 0.0;
     m_playbackQualityAutoCapabilityTracker.reset();
     m_playbackQualityAutoDecisionBudgetMs =
         1000.0 / static_cast<double>( m_playbackAutoTargetFps > 0
@@ -29708,7 +29714,10 @@ void MainWindow::applyPlaybackScaleFactorOverride( int scaleFactor, bool persist
     if ( changed )
     {
         m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );   // PLAYBACK-AV-SYNC-CONTINUOUS-1
-        resetPlaybackQualityAutoRunState();
+        // CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A5): an env scale override keeps the effective policy, so the
+        // ignored GUI change keeps the learned floor.
+        resetPlaybackQualityAutoRunState(
+            playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( playback_scale_factor_env_override() ) );
         const int newEffectiveScale = effectivePlaybackScaleFactorForRequest();
         logInteractionEvent(
             QStringLiteral("playback_scale.change"),
@@ -43338,15 +43347,25 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 ? ( presentStamp - m_cpuAutoScaleLastPresentTime ) * 1000.0
                 : 0.0;
         m_cpuAutoScaleLastPresentTime = presentStamp;
-        // r1b (A4): the GUI image conversion / pixmap hand-off region (timed before the present region) and the
-        // finish tail up to this decision both count.
-        const double workMs =
-            playbackCpuAutoScaleWorkMs(
-                readyFrame.stageTimingTelemetry.value( QStringLiteral("render_thread_work_ms") ).toDouble(),
-                readyFrame.stageTimingTelemetry.value( QStringLiteral("playback_prep_worker_build_ms") ).toDouble(),
-                readyFrame.stageTimingTelemetry.value( QStringLiteral("playback_prep_region_image_ms") ).toDouble(),
-                m_lastDrawFrameReadyPresentMs,
-                ( mlv_stage_timing_now() - splitFinishEntry ) * 1000.0 );
+        // r1b (A4), r2 (r1c A2): every active stage counts -- the Phase3 workers' decode and recon, the render,
+        // the GUI pre-enqueue work, the prep build, the prep setup / GPU (non-CUDA RGB16 present call) / image
+        // regions timed before the present span, the present, the finish up to this decision, and the previous
+        // frame's tail advance.
+        const QJsonObject & stageTiming = readyFrame.stageTimingTelemetry;
+        PlaybackCpuAutoScaleWorkSpans workSpans;
+        workSpans.phase3DecodeMs = stageTiming.value( QStringLiteral("phase3_decode_active_ms") ).toDouble();
+        workSpans.phase3ReconMs = stageTiming.value( QStringLiteral("phase3_recon_active_ms") ).toDouble();
+        workSpans.renderWorkMs = stageTiming.value( QStringLiteral("render_thread_work_ms") ).toDouble();
+        workSpans.preEnqueueMs = stageTiming.value( QStringLiteral("playback_prep_pre_enqueue_ms") ).toDouble();
+        workSpans.prepBuildMs = stageTiming.value( QStringLiteral("playback_prep_worker_build_ms") ).toDouble();
+        workSpans.prepSetupMs = stageTiming.value( QStringLiteral("playback_prep_region_setup_ms") ).toDouble();
+        workSpans.prepGpuMs = stageTiming.value( QStringLiteral("playback_prep_region_gpu_ms") ).toDouble();
+        workSpans.imageHandOffMs = stageTiming.value( QStringLiteral("playback_prep_region_image_ms") ).toDouble();
+        workSpans.presentMs = m_lastDrawFrameReadyPresentMs;
+        workSpans.finishMs = ( mlv_stage_timing_now() - splitFinishEntry ) * 1000.0;
+        workSpans.tailAdvanceMs = m_cpuAutoScalePendingTailAdvanceMs;
+        m_cpuAutoScalePendingTailAdvanceMs = 0.0;
+        const double workMs = playbackCpuAutoScaleWorkMs( workSpans );
         // r1 (A7): the clip's own playback rate.
         const double budgetMs =
             playbackCpuAutoScaleBudgetMs( static_cast<double>( getPlaybackFramerate() ) );
@@ -43378,6 +43397,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     else
     {
         m_cpuAutoScaleLastPresentTime = 0.0;
+        m_cpuAutoScalePendingTailAdvanceMs = 0.0;
     }
     splitStep( playback_startup_split::StepAuto );
     notePlayToFirstFramePresentation( displayFrame );
@@ -43422,6 +43442,10 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
             const double advance_return = mlv_stage_timing_now();
             m_lastDrawFrameReadyAdvanceMs =
                 (advance_return - advance_start) * 1000.0;
+            // CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): the tail advance runs after the CPU auto-scale decision;
+            // the next decision counts it.
+            if( cpuAutoScaleOwnsScale )
+                m_cpuAutoScalePendingTailAdvanceMs = m_lastDrawFrameReadyAdvanceMs;
             const bool timelineRequestIssued =
                 timelineTelemetry
                 && m_playbackTimelineIssuedRequestSerial == expectedRequestSerial;

@@ -1199,6 +1199,7 @@ private:
     PlaybackQualityCpuAutoScaleController m_cpuAutoScaleController;
     double m_cpuAutoScaleLastPresentTime = 0.0;
     int m_cpuAutoScaleAchievedScale = 0;   // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A3): measured per presented frame
+    double m_cpuAutoScalePendingTailAdvanceMs = 0.0;   // r2 (r1c A2): the tail advance the next decision counts
     // LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: writes look_assist.apply.timing when the outermost apply returns.
     class LookAssistApplyTimingScope
     {

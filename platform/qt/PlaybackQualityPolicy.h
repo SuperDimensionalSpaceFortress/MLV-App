@@ -1160,21 +1160,54 @@ inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
     return ( playbackFps > 0.0 && std::isfinite( playbackFps ) ) ? 1000.0 / playbackFps : 1000.0 / 24.0;
 }
 
-/* r1 (A5, r1b A4): the work sample is active work only -- render-thread work, the prep worker's build, the GUI
- * image conversion / pixmap hand-off, the GUI present and the finish tail -- never the queue wait between the
- * draw-ready stamp and the prep. Non-finite or negative parts count as zero. */
-inline double playbackCpuAutoScaleWorkMs( double renderWorkMs,
-                                          double prepBuildMs,
-                                          double imageHandOffMs,
-                                          double presentMs,
-                                          double finishMs )
+/* r1 (A5, r1b A4, r1c A2): the work sample is every ACTIVE stage that produced and presented the frame, never a
+ * queue wait (the draw-ready -> prep wait, a slot sitting Decoded / ProcessReady). The spans do not overlap: the
+ * Phase3 workers run before the render takes the slot; pre-enqueue is the GUI draw-ready work up to the prep
+ * enqueue (the early advance included); the prep setup and GPU regions (the non-CUDA RGB16 present call) and the
+ * image region run on the GUI before the present span starts; the tail advance (timerFrameEvent after the
+ * decision) is the previous frame's, carried to this decision. Non-finite or negative parts count as zero. */
+struct PlaybackCpuAutoScaleWorkSpans
+{
+    double phase3DecodeMs = 0.0;   /* DecodeWorker: phase3_decode_active_ms */
+    double phase3ReconMs = 0.0;    /* ReconWorker: phase3_recon_active_ms */
+    double renderWorkMs = 0.0;     /* render_thread_work_ms */
+    double preEnqueueMs = 0.0;     /* playback_prep_pre_enqueue_ms */
+    double prepBuildMs = 0.0;      /* playback_prep_worker_build_ms */
+    double prepSetupMs = 0.0;      /* playback_prep_region_setup_ms */
+    double prepGpuMs = 0.0;        /* playback_prep_region_gpu_ms (presentRgb16 / texture present) */
+    double imageHandOffMs = 0.0;   /* playback_prep_region_image_ms */
+    double presentMs = 0.0;        /* the GUI present span */
+    double finishMs = 0.0;         /* finishPresentedFrame up to the decision */
+    double tailAdvanceMs = 0.0;    /* the previous frame's tail advance */
+};
+
+inline double playbackCpuAutoScaleWorkMs( const PlaybackCpuAutoScaleWorkSpans & s )
 {
     double sum = 0.0;
-    for ( const double v : { renderWorkMs, prepBuildMs, imageHandOffMs, presentMs, finishMs } )
+    for ( const double v : { s.phase3DecodeMs, s.phase3ReconMs, s.renderWorkMs, s.preEnqueueMs, s.prepBuildMs,
+                             s.prepSetupMs, s.prepGpuMs, s.imageHandOffMs, s.presentMs, s.finishMs,
+                             s.tailAdvanceMs } )
     {
         if ( v > 0.0 && std::isfinite( v ) ) sum += v;
     }
     return sum;
+}
+
+/* r2 (r1c A5): a GUI scale-override change keeps the controller's failed-upgrade floor while an environment scale
+ * override (the auto alias -1 or a fixed 1/2/4/8) takes precedence, because the effective scale policy did not
+ * change. envScaleOverride is playback_scale_factor_env_override(): 0 = unset or invalid (the GUI decides). */
+inline bool playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( int envScaleOverride )
+{
+    return envScaleOverride == -1 || envScaleOverride == 1 || envScaleOverride == 2
+        || envScaleOverride == 4 || envScaleOverride == 8;
+}
+
+/* r2 (r1c A5 sibling): a GUI preview-mode change keeps the floor when the EFFECTIVE aggressive mode
+ * (mlvPlaybackAggressivePreviewMode(), env precedence included) is the same before and after it. */
+inline bool playbackPreviewModeChangeKeepsCpuAutoScaleFloor( int effectiveAggressiveBefore,
+                                                            int effectiveAggressiveAfter )
+{
+    return ( effectiveAggressiveBefore != 0 ) == ( effectiveAggressiveAfter != 0 );
 }
 
 /* r1 (A11): the request policy pins x8 for Fast (or Auto + aggressive preview) Dual ISO under automatic scale.

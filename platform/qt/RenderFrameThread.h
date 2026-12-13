@@ -615,6 +615,12 @@ private:
             double copyMs = 0.0;
         };
         RawUint16DecodeTelemetry rawDecodeTelemetry;
+        /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): the active Phase3 worker time for this slot's frame (the
+         * DecodeWorker's decode, the ReconWorker's recon), stamped on the workers at every telemetry level so the
+         * CPU auto-scale work sample counts it. drawFrame publishes it to the ready frame's stage timing as
+         * phase3_decode_active_ms / phase3_recon_active_ms. resetMetadata clears it. */
+        double phase3DecodeActiveMs = 0.0;
+        double phase3ReconActiveMs = 0.0;
         GpuPlaybackReconTextureState gpuPlaybackReconTextureState;
         int gpuPlaybackReconTextureWidth = 0;
         int gpuPlaybackReconTextureHeight = 0;
@@ -680,6 +686,8 @@ private:
              * own them (both set reducedReconScale every frame). */
             reconProvenance = Debayered16ReconProvenance();
             rawDecodeTelemetry = RawUint16DecodeTelemetry();
+            phase3DecodeActiveMs = 0.0;
+            phase3ReconActiveMs = 0.0;
             gpuPlaybackReconTextureState = GpuPlaybackReconTextureState();
             gpuPlaybackReconTextureWidth = 0;
             gpuPlaybackReconTextureHeight = 0;
