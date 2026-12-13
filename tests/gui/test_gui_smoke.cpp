@@ -4,6 +4,8 @@
 #include "../../platform/qt/DualIsoPatternMapping.h"
 #include "../../platform/qt/GpuDisplayViewport.h"
 #include "../../platform/qt/GpuDisplayWindow.h"
+#include "../../platform/qt/PlaybackBackend.h"
+#include <QOpenGLExtraFunctions>
 #include "../../platform/qt/GpuWindowViewerInputForwarder.h"
 #include "../../platform/qt/GpuPreviewProcessing.h"
 extern "C" {
@@ -6090,6 +6092,33 @@ void GuiSmokeTest::gpuDisplayWindowRecoversRetainedQImageAfterContextLossTeardow
                                             "context-loss teardown with no resubmission; center pixel was "
                                             "rgb(%1,%2,%3)")
                             .arg(center.red()).arg(center.green()).arg(center.blue())));
+    }
+
+    if (playback_backend::openGlComputeRequested() && !win->context()->isOpenGLES())
+    {
+        win->makeCurrent();
+        auto *extra = win->context()->extraFunctions();
+        QVERIFY(!win->m_textureDirty);
+        extra->glEnable(0xffffffffu); // a caller's stale GL_INVALID_ENUM
+        QImage repaint;
+        quint64 repaintSerial = 0;
+        bool repaintValid = false;
+        QString why;
+        QVERIFY2(GpuDisplayWindow::grabPresentedFramebufferIfActive(
+                     &repaint, &why, &repaintSerial, &repaintValid), qPrintable(why));
+        QVERIFY(repaintValid && repaintSerial == serialA);
+        QCOMPARE(repaint, grabbedAfter);
+
+        // GL_NONE is a valid draw selection but cannot display an image.
+        win->makeCurrent();
+        const GLenum none = GL_NONE;
+        extra->glDrawBuffers(1, &none);
+        QCOMPARE(extra->glGetError(), GLenum(GL_NO_ERROR));
+        repaintValid = true;
+        QVERIFY(!GpuDisplayWindow::grabPresentedFramebufferIfActive(
+                    &repaint, &why, &repaintSerial, &repaintValid));
+        QVERIFY(!repaintValid && !win->m_presentedSerialValid && !win->m_texturePresentationActive);
+        win->doneCurrent();
     }
 
     host.reset();

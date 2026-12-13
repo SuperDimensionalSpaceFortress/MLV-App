@@ -146,20 +146,6 @@ function Set-GuiSmokeEffectivePreviewProcessing {
     }
 }
 
-function Convert-GuiSmokeProofRecord {
-    param([string]$Line)
-    # CrashForensics appends " (<source path>:<line>)". Even when the
-    # path contains spaces and key=value text, only the message is evidence.
-    # Skip quoted fields so parentheses inside a status label are preserved.
-    foreach ($token in [regex]::Matches($Line, '"[^"]*"| \(')) {
-        if ($token.Value -ceq ' (') {
-            $Line = $Line.Substring(0, $token.Index)
-            break
-        }
-    }
-    Convert-PlaybackLogLineToObject $Line
-}
-
 function Select-GuiSmokeSessionRecords {
     param($Lines, [string]$Record, [string]$Session)
     if ($Session -cnotmatch '^[0-9]+$') { return }

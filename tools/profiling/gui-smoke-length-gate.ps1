@@ -576,8 +576,11 @@ function Convert-PlaybackLogLineToObject {
     param([string]$Line)
 
     $result = [ordered]@{}
-    $matches = [regex]::Matches($Line, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
+    # Stop at the Qt source location. Quoted values are consumed as a
+    # whole, so spaces and parentheses inside status text remain data.
+    $matches = [regex]::Matches($Line, '(?<location> \(.*:-?\d+\)$)|(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
     foreach ($match in $matches) {
+        if ($match.Groups['location'].Success) { break }
         $key = $match.Groups["key"].Value
         $rawValue = $match.Groups["value"].Value.Trim('"')
 
@@ -1248,7 +1251,7 @@ function Read-GuiSmokePlaybackSummaryFromLogDir {
         Where-Object { $_.LastWriteTimeUtc -ge $threshold } | Sort-Object LastWriteTimeUtc -Descending)
     foreach ($log in $logs) {
         $line = @(Get-Content -LiteralPath $log.FullName -ErrorAction SilentlyContinue |
-            Where-Object { $_ -cmatch '(?:^|\s)playback_smoke\.summary(?:\s|$)' } | Select-Object -Last 1)
+            Where-Object { $_ -cmatch '^\s*(?:\[[0-9T:Z.+-]+\]\s+\[INFO\]\s+\[0x[0-9a-fA-F]+\]\s+)?playback_smoke\.summary(?:\s|$)' } | Select-Object -Last 1)
         if ($line.Count -gt 0 -and $line[0]) { return (Convert-PlaybackLogLineToObject -Line ([string]$line[0])) }
     }
     return $null

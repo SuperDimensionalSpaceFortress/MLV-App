@@ -289,7 +289,12 @@ TEST(GlComputeRecon, QtPaintCreditsComputeOnlyAfterTheNativeSwap)
     ASSERT_TRUE(win.contains("g_openGlPresentFailed = false;"));
     const auto draw = win.section("void GpuDisplayWindow::paintGL()", 1, 1);
     const int error = draw.indexOf("if (playback_backend::openGlComputeRequested()\n        && (glGetError() != GL_NO_ERROR");
-    ASSERT_TRUE(error > draw.indexOf("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);"));
+    const int submit = draw.indexOf("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);");
+    ASSERT_TRUE(submit >= 0 && error > submit);
+    ASSERT_TRUE(draw.mid(error).startsWith(
+        "if (playback_backend::openGlComputeRequested()\n        && (glGetError() != GL_NO_ERROR || (presentingReconTexture && llrpGpuCudaSuppressed())))\n    {"));
+    ASSERT_TRUE(draw.indexOf("const GLenum error = glGetError();") >= 0);
+    ASSERT_TRUE(draw.indexOf("drawn != GL_NONE") >= 0 && draw.indexOf("drawn != GL_NONE") < submit);
     const int drop = draw.indexOf("scheduleFailClosedToCpuView();", error);
     const int stop = draw.indexOf("return;", drop);
     ASSERT_TRUE(drop > error && stop > drop && stop < draw.indexOf("m_texturePresentationActive = true;"));

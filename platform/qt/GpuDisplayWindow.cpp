@@ -4068,6 +4068,40 @@ void GpuDisplayWindow::paintGL()
             return;
         initializeGL();
     }
+    if (playback_backend::openGlComputeRequested())
+    {
+        // Scope the draw check to this paint. A clean retained image can
+        // skip upload entirely, leaving a caller's old error pending.
+        bool ready = false;
+        for (int n = 0; n < 16; ++n)
+        {
+            const GLenum error = glGetError();
+            if (error == GL_NO_ERROR) { ready = true; break; }
+            if (error == GL_OUT_OF_MEMORY || error == 0x0507 /* GL_CONTEXT_LOST */) break;
+        }
+        // Draining must not conceal a failed manual framebuffer bind.
+        // GL_NONE silently discards color writes even on a valid context.
+        if (ready)
+        {
+            GLint bound = -1, drawn = GL_NONE;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
+            const bool es = context()->isOpenGLES();
+            if (!es || context()->format().majorVersion() >= 3)
+                glGetIntegerv(es ? 0x8825 : 0x0C01, &drawn); // DRAW_BUFFER0 / DRAW_BUFFER
+            else
+                drawn = GL_BACK; // ES 2 has no draw buffer selection
+            ready = glGetError() == GL_NO_ERROR && drawn != GL_NONE
+                && static_cast<GLuint>(bound) == defaultFramebufferObject();
+        }
+        if (!ready)
+        {
+            m_captureReadbackSucceeded = false;
+            m_captureReadbackError = QStringLiteral("OpenGL presentation target is unavailable");
+            clearPresented();
+            scheduleFailClosedToCpuView();
+            return;
+        }
+    }
     // The GL window paints the preview outside the QGraphicsView: same preview paint sink.
     const preview_paint_timing::Scope paintTiming;
     glDisable(GL_DEPTH_TEST);

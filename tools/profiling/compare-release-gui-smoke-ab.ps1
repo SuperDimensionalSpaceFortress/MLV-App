@@ -194,8 +194,11 @@ function Convert-PlaybackLogLineToObject {
     param([string]$Line)
 
     $result = [ordered]@{}
-    $matches = [regex]::Matches($Line, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
+    # Stop at the Qt source location. Quoted values are consumed as a
+    # whole, so spaces and parentheses inside status text remain data.
+    $matches = [regex]::Matches($Line, '(?<location> \(.*:-?\d+\)$)|(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')
     foreach ($match in $matches) {
+        if ($match.Groups['location'].Success) { break }
         $key = $match.Groups["key"].Value
         $rawValue = $match.Groups["value"].Value.Trim('"')
         $integer = 0L

@@ -199,10 +199,25 @@ foreach ($failed in 1, 'missing', $null, -1) {
 $computeSummary.opengl_present_failed = @(0)
 Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary -PlaybackSummary $primary) -match 'opengl_present_failed') 'A singleton array is not a scalar counter.'
 $computeSummary.opengl_present_failed = 0
-$proof = Convert-GuiSmokeProofRecord 'playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=0 gpu_texture_no_readback_frames=3 opengl_recon_no_readback_frames=3 opengl_recon_new_frame_swaps=2 opengl_present_failed=1 (C:/build (dev)/ opengl_present_failed=0 archive/MainWindow.cpp:38818)'
+$proof = Convert-PlaybackLogLineToObject 'playback_smoke.gpu_summary session=7 cpu_frames=0 gpu_preview_frames=0 gpu_recon_readback_frames=0 gpu_texture_readback_frames=0 gpu_texture_no_readback_frames=3 opengl_recon_no_readback_frames=3 opengl_recon_new_frame_swaps=2 opengl_present_failed=1 (C:/build (dev)/ opengl_present_failed=0 archive/MainWindow.cpp:38818)'
 Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $proof -PlaybackSummary $primary) -match 'opengl_present_failed') 'A Qt source location cannot overwrite a failure.'
-$proof = Convert-GuiSmokeProofRecord 'playback_smoke.summary session=7 label="FPS (live)" present_nothing_drops=1 (C:/build/ present_nothing_drops=0 src/file.cpp:1)'
+$proof = Convert-PlaybackLogLineToObject 'playback_smoke.summary session=7 label="FPS (live)" present_nothing_drops=1 (C:/build/ present_nothing_drops=0 src/file.cpp:1)'
 Assert-True ($proof.present_nothing_drops -eq 1) 'Preserve quoted parentheses before a real count.'
+# Exercise the standalone comparator's real parser in a child scope. It
+# ships independently and reads the same raw line as the playback gate.
+$line = 'playback_smoke.summary session=7 label="FPS (live)" presented_frames=480 source_advanced=479 (C:/build (dev)/ presented_frames=500 source_advanced=480 archive/MainWindow.cpp:38527)'
+$summary = Convert-PlaybackLogLineToObject $line
+Assert-True ($summary.presented_frames -eq 480 -and $summary.source_advanced -eq 479) 'A location cannot manufacture extra footage.'
+& {
+    $scriptPath = Join-Path $PSScriptRoot 'compare-release-gui-smoke-ab.ps1'
+    $tokens = $null
+    $errors = $null
+    $tree = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
+    $parser = $tree.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Convert-PlaybackLogLineToObject'}, $false)
+    Assert-True ($errors.Count -eq 0 -and $null -ne $parser) 'Cannot verify the A/B parser.'
+    $comparison = & $parser.Body.GetScriptBlock() -Line $line
+    Assert-True ($comparison.presented_frames -eq 480 -and $comparison.source_advanced -eq 479) 'The comparator must see the same footage.'
+}
 $ambientGl.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
 Set-GuiSmokeEffectivePreviewProcessing -Environment $ambientGl -PreviewProcessing 'cpu' -CliArguments @("--gpu-preview-processing=`ngpu")
 Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $ambientGl) 'Match the trimmed multiline option as Qt does.'

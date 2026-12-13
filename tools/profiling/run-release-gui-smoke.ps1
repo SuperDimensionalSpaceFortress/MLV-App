@@ -2271,7 +2271,7 @@ $summaryLine = $recentLines |
 $cpuSummaryLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.cpu_summary *" } |
     Select-Object -Last 1
-$playbackSummary = if ($summaryLine) { Convert-GuiSmokeProofRecord $summaryLine } else { $null }
+$playbackSummary = if ($summaryLine) { Convert-PlaybackLogLineToObject $summaryLine } else { $null }
 $proofSession = [string](Get-ObjectPropertyValue $playbackSummary "session")
 $gpuLines = @(Select-GuiSmokeSessionRecords -Lines $recentLines -Record 'gpu_summary' -Session $proofSession)
 $gpuSummaryLine = if ($gpuLines.Count -eq 1) { $gpuLines[0] } else { $null }
@@ -2366,7 +2366,7 @@ else {
 
 $playbackStart = if ($playbackStartLine) { Convert-PlaybackLogLineToObject $playbackStartLine } else { $null }
 $cpuSummary = if ($cpuSummaryLine) { Convert-PlaybackLogLineToObject $cpuSummaryLine } else { $null }
-$gpuSummary = if ($gpuSummaryLine) { Convert-GuiSmokeProofRecord $gpuSummaryLine } else { $null }
+$gpuSummary = if ($gpuSummaryLine) { Convert-PlaybackLogLineToObject $gpuSummaryLine } else { $null }
 if ($cpuSummary -and $cpuSummaryExtLine) {
     $cpuSummaryExt = Convert-PlaybackLogLineToObject $cpuSummaryExtLine
     if ($cpuSummaryExt) {
@@ -2440,7 +2440,7 @@ $requestedPlaybackDurationMs = [int]([Math]::Max(100, $Seconds * 1000))
 $sustainedGuiFpsSample =
     "end-of-requested-duration window screenshot after ${Seconds}s playback"
 
-$glProbeObjects = @($glProbeLines | ForEach-Object { Convert-GuiSmokeProofRecord $_ })
+$glProbeObjects = @($glProbeLines | ForEach-Object { Convert-PlaybackLogLineToObject $_ })
 $glProbeActiveObjects = @($glProbeObjects | Where-Object {
     [int](Get-ObjectPropertyValue $_ "active") -eq 1
 })
