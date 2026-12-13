@@ -9410,7 +9410,9 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                                      extra="$script:RunOutputAliased = $false; $script:suppressionHit = $null\nfunction Invoke-InputGuard { $script:guards++; if ($req.granted) { return [pscustomobject]@{ kind = 'content'; item = 1; code = 'LEG_SPEC_INVALID'; why = 'WHY' } }; "
                                            "[pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = 'WHY' } }",
                                      release="[Threading.Thread]::Sleep(600000); ")
-        self.assertEqual((d["requests"], d["guards"], d["claim"], d["thrown"], d["refused"]), (2, 2, None, "", "WHY"), d)
+        self.assertEqual((d["requests"], d["guards"], d["claim"], d["thrown"]), (2, 2, None, ""), d)
+        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r4 (adversary-67b88b8a.json A6 sibling): the release given up on is said on the refusal, not dropped
+        self.assertTrue(d["refused"].startswith("WHY (the claim granted for this batch was NOT confirmed let go: its release answered NO_ANSWER"), d)
         self.assertLess(d["refusedAt"], d["deadlineSec"], f"the refusal waited on the release past the deadline: {d}")
         self.assertEqual(d["abandoned"], 1, f"the release given up on is an abandoned read: {d}")
         # adversary r7 A1: the granted guard ANSWERED a failure (LEG_SPEC_INVALID: no location unknown, no suppression of its own), so the refusal would probe batch.log in -RunDir,
@@ -9641,6 +9643,9 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         # -CapSec the caller passes, the room before -DeadlineUtc less 2 s, plus the 1.5 s cleanup); a 'time' guard answers clean in guardSec when that fits its budget, else waits
         # the worker's wait (the budget plus 0.5 s, or 2 s under 2 s) and refuses; 'throw' and 'hit' guards throw or refuse at once. Every release answers releaseAnswer. A request
         # after the third ends the run (the fake clock jumps to -DeadlineUtc), so a loop that keeps re-asking shows as requests > 1, never as a hang.
+        # The points travel in a file (a long sweep inline passes the 32767-character command line).
+        points_file = Path(tempfile.mkdtemp(prefix="r4-points-", dir=self.case)) / "points.json"
+        points_file.write_text(json.dumps(points), encoding="utf-8")
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "$loop = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.WhileStatementAst] -and $x.Body.Extent.Text.Contains('Request-VenueClaim') }, $true) | Select-Object -Last 1\n"
                   "$loopFake = $loop.Extent.Text.Replace('[DateTime]::UtcNow', '(Get-FakeNow)'); if ($loopFake -match '(?i)UtcNow') { throw 'a clock read in the loop the fake does not cover' }\n"
@@ -9680,7 +9685,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "function LogBest { param($m) if ($m -clike 'CLAIM_LAPSED_IN_GUARD*') { $script:lapses++; if (-not $script:lapseLine) { $script:lapseLine = $m } } }\n"
                   "$script:ClaimWaitUnfinishedMax = 3; $script:ClaimWaitGuardSec = 0; $legPlanMode = $true; $pending = @([pscustomobject]@{ spec = 's'; name = 'n'; planItem = 1 })\n"
                   "$batchNo = 1; $Venue = 'bachelor'; $RunDir = 'r'; $Purpose = 'p'; $ClaimDir = 'c'; $ClaimPollSec = 1; $batches = @()\n"
-                  f"$points = ConvertFrom-Json '{json.dumps(points)}'\n"
+                  f"$points = ConvertFrom-Json ([IO.File]::ReadAllText('{psq(points_file)}'))\n"
                   "$out = foreach ($p in $points) {\n"
                   "    $ClaimTtlSec = [int]$p[0]; $ClaimRenewSec = [int]$p[1]; $script:recheckSec = [double]$p[2]; $script:guardSec = [double]$p[3]; $script:recheckRefuses = [bool]$p[4]; $script:guardMode = [string]$p[5]\n"
                   "    $script:release = [string]$p[6]; $script:claimAge = $(if ($null -ne $p[7]) { [double]$p[7] } else { $null })\n"
