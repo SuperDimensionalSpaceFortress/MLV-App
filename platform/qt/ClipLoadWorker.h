@@ -145,6 +145,9 @@ inline QString statFingerprint( mlvObject_t *mlvObject, const std::function<bool
 // right after publishing, so a waiter that oversleeps still takes a timely answer). A wait of 0 ms or less starts nothing.
 // StatSeams are test seams; the app uses the defaults.
 using StatFn = std::function<QString( const QString &base, int filenum )>;
+// r10 (adversary d6f72f9e A5): a stat that is handed the wait's cancel predicate (true from the deadline on, or once the
+// waiter gave up), asked before every file's query, as statFingerprintOf does.
+using StatCancellableFn = std::function<QString( const QString &base, int filenum, const std::function<bool()> &cancelled )>;
 // Starts work on its own thread; throws (std::system_error, std::bad_alloc) only when the work never started.
 using StartFn = std::function<void( const std::function<void()> &work )>;
 constexpr int kStatFingerprintWaitMs = 250;
@@ -181,8 +184,9 @@ inline void startDetachedStat( const std::function<void()> &work )
 }
 struct StatSeams
 {
-    StatFn stat;                                       // statFingerprintOf when empty
-    StartFn start;                                     // startDetachedStat when empty
+    StatFn stat;                                       // statFingerprintOf when empty (and statCancellable is empty)
+    StatCancellableFn statCancellable;                 // r10 (A5): preferred over stat; handed the cancel predicate
+    StartFn start;                                    // startDetachedStat when empty
     steady_poll::NowFn now = steady_poll::steadyNow;
     steady_poll::SleepFn sleep = steady_poll::relativeSleep;
 };
@@ -201,12 +205,32 @@ inline QString statFingerprintChecked( const QString &base, int filenum, int wai
         std::atomic<bool> done{ false };
         QString print;   // written before done's release store; read only after done (or stamp) was seen by an acquire load
         steady_poll::PublishStamp stamp;   // r5b (adversary 22a419ce A4): stamped right after done's release store
+        std::atomic<bool> abandoned{ false };   // r10 (A5): the waiter stopped waiting (timed out)
+        std::atomic<bool> cancelSeen{ false };  // r10 (A5): the stat saw its cancel predicate true (its print is partial)
     };
     const auto state = std::make_shared<State>();
-    const StatFn fn = seams.stat ? seams.stat : StatFn( []( const QString &b, int n ) { return statFingerprintOf( b, n ); } );
+    const StatCancellableFn fn = seams.statCancellable ? seams.statCancellable
+                               : seams.stat ? StatCancellableFn( [stat = seams.stat]( const QString &b, int n, const std::function<bool()> & )
+                                                                 { return stat( b, n ); } )
+                                            : StatCancellableFn( []( const QString &b, int n, const std::function<bool()> &c )
+                                                                 { return statFingerprintOf( b, n, c ); } );
     const steady_poll::NowFn now = seams.now ? seams.now : steady_poll::steadyNow;
     const steady_poll::SleepFn sleep = seams.sleep ? seams.sleep : steady_poll::relativeSleep;
     const std::chrono::steady_clock::time_point deadline = now() + std::chrono::milliseconds( std::max( 0, waitMs ) );
+    // r10 (adversary d6f72f9e A5): true once the deadline has passed (also for a stat thread first scheduled after it) or
+    // the waiter gave up, so a stat past its deadline starts no further chunk query and frees its slot sooner. Strictly
+    // after: an answer published AT the deadline is timely (waitSteadyPolled and PublishStamp::publishedBy take t <=
+    // deadline), so a query that starts at the deadline may still answer in time. A stat that saw it true never publishes:
+    // its partial (or empty) print is never taken as the files' fingerprint.
+    const std::function<bool()> cancelled = [state, now, deadline]() -> bool
+    {
+        if( state->abandoned.load( std::memory_order_acquire ) || now() > deadline )
+        {
+            state->cancelSeen.store( true, std::memory_order_release );
+            return true;
+        }
+        return false;
+    };
     QString print;
     if( statThreadsRunning().fetch_add( 1, std::memory_order_acq_rel ) >= kMaxStatThreads )
     {
@@ -218,9 +242,15 @@ inline QString statFingerprintChecked( const QString &base, int filenum, int wai
         bool started = true;
         try
         {
-            const std::function<void()> work = [state, fn, base, filenum, now]()
+            const std::function<void()> work = [state, fn, base, filenum, now, cancelled]()
             {
-                state->print = fn( base, filenum );
+                QString print = fn( base, filenum, cancelled );
+                if( state->cancelSeen.load( std::memory_order_acquire ) )
+                {
+                    statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );   // r10 (A5): never published
+                    return;
+                }
+                state->print = std::move( print );
                 state->done.store( true, std::memory_order_release );
                 state->stamp.stampAfterPublishing( now );
                 statThreadsRunning().fetch_sub( 1, std::memory_order_acq_rel );
@@ -243,7 +273,11 @@ inline QString statFingerprintChecked( const QString &base, int filenum, int wai
             // still takes an answer whose stamp (taken after its publication) is at or before the deadline.
             else if( state->stamp.publishedBy( deadline ) )
                 print = state->print;
-            else result = StatOutcome::TimedOut;
+            else
+            {
+                state->abandoned.store( true, std::memory_order_release );   // r10 (A5): the stat starts no further query
+                result = StatOutcome::TimedOut;
+            }
         }
     }
     if( outcome ) *outcome = result;
@@ -464,10 +498,14 @@ struct RecordedResolve
 // same share on this thread: the resolver then runs with Policy::deferClipIo, which reads nothing and keeps the receipt's
 // saved levels, stamp and queued Auto-fix for the next open. A real change (the stat answered with another fingerprint),
 // a Replay miss, and a load with no recording resolve live, as fork/master does. liveKey is clipKey on the loaded clip.
+// r10 (adversary d6f72f9e A11): beforeResolve (empty = none) runs once, after the staleness stat settled and before the
+// resolver reads any key or frame, on every route: the GUI restarts its frame-admission budget there, so the stat's wait
+// is never charged against the live resolve's 2000 ms budget (fork/master has no stat before its resolve).
 inline RecordedResolve resolveWithRecording( ReceiptSettings *receipt, mlvObject_t *clip, rawlevels::Policy policy,
                                              std::shared_ptr<const Prefetch> prefetch, const rawlevels::FrameReader &liveReader,
                                              const std::function<QString()> &liveKey, int statWaitMs = kStatFingerprintWaitMs,
-                                             const StatSeams &seams = StatSeams() )
+                                             const StatSeams &seams = StatSeams(),
+                                             const std::function<void()> &beforeResolve = std::function<void()>() )
 {
     RecordedResolve out;
     if( !clip ) prefetch.reset();
@@ -490,7 +528,8 @@ inline RecordedResolve resolveWithRecording( ReceiptSettings *receipt, mlvObject
                             ? static_cast<size_t>( clip->RAWI.xRes ) * static_cast<size_t>( clip->RAWI.yRes ) : 0;
     const std::function<QString()> key = liveKey ? liveKey : std::function<QString()>( [clip]() { return rawlevels::clipKey( clip ); } );
     Replay replay( prefetch, liveReader, key, frameElems );
-    out.resolution = rawlevels::resolveReceiptRawLevels( receipt, clip, policy, replay.reader(),
+    if( beforeResolve ) beforeResolve();   // r10 (A11): after the stat, before the first key or frame read
+    out.resolution =rawlevels::resolveReceiptRawLevels( receipt, clip, policy, replay.reader(),
                                                          prefetch ? replay.clock() : rawlevels::Clock(), replay.keyProvider() );
     if( out.offthread.isEmpty() )
         out.offthread = !prefetch ? QStringLiteral( "none" ) : replay.missed() ? QStringLiteral( "miss" ) : QStringLiteral( "hit" );

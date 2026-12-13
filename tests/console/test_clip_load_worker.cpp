@@ -1304,10 +1304,11 @@ TEST(ClipLoadWorker, R5_B1_StatThreadFailureDefersWithNoGuiKeyOrFrameRead)
 }
 
 // r10 (adversary d6f72f9e A5, TIMING-BOUND SWEEP): the GUI's staleness stat hands its stat a cancel predicate that is true
-// from the deadline on, so a stat past the deadline starts no further chunk query and frees its slot sooner. Swept on the
-// fake steady clock against the 250 ms wait: (1) the base query's duration b 0..500 ms in 25 ms steps on a two-file clip:
-// the .M00 query starts iff b < 250, and a stat that saw the predicate true never counts as an answer (an empty print is
-// never a fingerprint); (2) the stat thread's first schedule s 0..500 ms in 25 ms steps: the base query starts iff s < 250.
+// once the deadline has passed, so a stat past the deadline starts no further chunk query and frees its slot sooner. Swept
+// on the fake steady clock against the 250 ms wait (an answer AT the deadline is timely, as waitSteadyPolled takes it):
+// (1) the base query's duration b 0..500 ms in 25 ms steps on a two-file clip: the .M00 query starts iff b <= 250, and a
+// stat that saw the predicate true never counts as an answer (an empty print is never a fingerprint); (2) the stat thread's
+// first schedule s 0..500 ms in 25 ms steps: the base query starts iff s <= 250.
 TEST(ClipLoadWorker, R10_A5_StatPastItsDeadlineStartsNoFurtherQuery)
 {
     const int wait = clipload::kStatFingerprintWaitMs;
@@ -1333,7 +1334,7 @@ TEST(ClipLoadWorker, R10_A5_StatPastItsDeadlineStartsNoFurtherQuery)
         };
         clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
         const QString print = clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 2, wait, &outcome, seams );
-        const bool inTime = b < wait;
+        const bool inTime = b <= wait;
         const bool ok = baseQueries.load() == 1 && chunkQueries.load() == ( inTime ? 1 : 0 )
                      && ( inTime ? outcome == clipload::StatOutcome::Answered && print == QStringLiteral( "1:2|3:4" )
                                  : outcome == clipload::StatOutcome::TimedOut && print.isEmpty() );
@@ -1362,7 +1363,7 @@ TEST(ClipLoadWorker, R10_A5_StatPastItsDeadlineStartsNoFurtherQuery)
         };
         clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
         clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, wait, &outcome, seams );
-        const bool inTime = s < wait;
+        const bool inTime = s <= wait;
         if( baseQueries.load() != ( inTime ? 1 : 0 )
          || ( inTime ? outcome != clipload::StatOutcome::Answered : outcome != clipload::StatOutcome::TimedOut ) )
         {

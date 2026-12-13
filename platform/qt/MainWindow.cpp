@@ -45904,10 +45904,13 @@ void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forc
     // chunk count; this thread waits at most kStatFingerprintWaitMs.
     // r5 (opus key3 r4 B1): a stat that did not answer (timeout, the stat-thread cap, no thread) defers the measure for this
     // load instead of reading the key and frames here on the share that just failed to answer; offthread= names the reason.
+    // r10 (adversary d6f72f9e A11): the frame-admission budget restarts once the stat has settled, before the resolver's
+    // first key or frame read, so the stat's wait is never charged against the live resolve's 2000 ms budget.
     mlvObject_t *const loadedClip = m_pMlvObject;
     const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
         receipt, loadedClip, rawLevelsImportPolicy( forceRemeasure ), prefetch, reader,
-        [loadedClip]() { return rawlevels::clipKey( loadedClip ); } );
+        [loadedClip]() { return rawlevels::clipKey( loadedClip ); }, clipload::kStatFingerprintWaitMs, clipload::StatSeams(),
+        [&budget]() { budget.restart(); } );
     logInteractionEvent( QStringLiteral( "raw_levels.validate" ),
                          rawlevels::formatRawLevelsFields( resolved.resolution ) + QStringLiteral( " offthread=%1" ).arg( resolved.offthread ) );
 }
