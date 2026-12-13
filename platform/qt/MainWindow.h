@@ -2202,6 +2202,7 @@ private:
     int m_playbackSmokeGpuStatusReconReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureNoReadbackFrames = 0;
+    int m_playbackSmokeOpenGlReconNoReadbackFrames = 0;
     int m_playbackSmokeFallbackCount = 0;
     QJsonObject m_playbackSmokeFallbackReasonCounts;
     QJsonObject m_playbackSmokeAsyncH2dBooleanTrueCounts;

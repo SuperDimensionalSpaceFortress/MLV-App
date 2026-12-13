@@ -1956,6 +1956,17 @@ if (-not $PreserveExperimentalEnvironment) {
     }
 }
 
+$effectiveGpuRouteEnvironment = [ordered]@{}
+foreach ($name in @('MLVAPP_GPU_PLAYBACK_RECON_BACKEND','MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED',
+                   'MLVAPP_GPU_PLAYBACK_RECON','MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT',
+                   'MLVAPP_EXPERIMENTAL_GPU_PROCESSING','MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT',
+                   'MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT')) {
+    if ($envBlock.ContainsKey($name)) {
+        $effectiveGpuRouteEnvironment[$name] = $envBlock[$name]
+    }
+}
+Set-GuiSmokeEffectivePreviewProcessing -Environment $effectiveGpuRouteEnvironment -PreviewProcessing $GpuPreviewProcessing
+
 $preLaunchSystemCpuSettle = Wait-SystemCpuSettle `
     -ThresholdPercent $SystemSettleCpuPercent `
     -StableMs $SystemSettleCpuStableMs `
@@ -2465,9 +2476,9 @@ foreach ($probe in $glProbeActiveObjects) {
         $glMismatchMaxAbs = $mismatchMaxAbs
     }
 }
-$glOutputValidationRequested =
-    $launchEnv.Contains("MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT") -and
-    ([string]$launchEnv["MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT"]) -ne "0"
+$validationKey = "MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT"
+$glOutputValidationRequested = $effectiveGpuRouteEnvironment.Contains($validationKey) -and
+    ([string]$effectiveGpuRouteEnvironment[$validationKey]).Trim([char[]]" `t`r`n`v`f") -notin @("", "0", "false", "off")
 $glOutputProof = [pscustomobject]@{
     requested = [bool]$glOutputValidationRequested
     probeCount = @($glProbeObjects).Count
@@ -2718,6 +2729,12 @@ if ($RequireFreshScreenshotRender -and
     $validationFailures += "Screenshot fresh-render provenance failed: $provenanceFailures."
 }
 if ($glOutputValidationRequested) {
+    if ((Test-GuiSmokeExplicitOpenGlReconBackend -LaunchEnv $effectiveGpuRouteEnvironment) -and
+        @($glProbeActiveObjects | Where-Object {
+            (Get-ObjectPropertyValue $_ "source") -ne "gpu_window_gl_compute_r16_for_amaze_texture_probe"
+        }).Count -gt 0) {
+        $validationFailures += "The active parity samples did not all come from the OpenGL compute route."
+    }
     if ($glOutputProof.activeProbeCount -le 0) {
         $validationFailures += "GL no-readback output validation was requested but no active playback_smoke.gl_probe rows were logged."
     }
@@ -2745,9 +2762,8 @@ if ($glOutputValidationRequested) {
     }
 }
 $gpuTextureRouteReadbackRegressionFailure =
-    Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $launchEnv `
-        -ClearedEnvironment $clearedEnvironment -GpuSummary $gpuSummary `
-        -AmbientEnvironment ([System.Environment]::GetEnvironmentVariables())
+    Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $effectiveGpuRouteEnvironment `
+        -GpuSummary $gpuSummary
 if ($null -ne $gpuTextureRouteReadbackRegressionFailure) {
     $validationFailures += $gpuTextureRouteReadbackRegressionFailure
 }

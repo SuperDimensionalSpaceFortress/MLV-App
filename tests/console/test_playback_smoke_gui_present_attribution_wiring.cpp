@@ -1246,7 +1246,8 @@ TEST(PlaybackPrepOwnership, PresentingSlotsStayPinnedAndTheOneInitSiteIsDrained)
     const QString acquire = functionBody(rft, QStringLiteral("bool RenderFrameThread::acquireReadySlotLocked( ReadyFrame *frame,"),
                                          QStringLiteral("void RenderFrameThread::releasePresentedFrame()"));
     ASSERT_TRUE(acquire.contains(QStringLiteral("slot.presenting = true;")));
-    ASSERT_TRUE(acquire.contains(QStringLiteral("frame->rawImage16 = slot.rawImage16.empty() ? nullptr : slot.rawImage16.data();")));
+    ASSERT_TRUE(acquire.contains(QStringLiteral("frame->rawImage16 = glOnly || slot.rawImage16.empty() ? nullptr : slot.rawImage16.data();")));
+    ASSERT_TRUE(acquire.contains(QStringLiteral("frame->rawImage16Words = glOnly ? 0 : slot.rawImage16.size();")));
     // A playback cancel keeps a Presenting slot pinned.
     ASSERT_TRUE(rft.contains(QStringLiteral("// A Presenting slot stays pinned: its borrower releases it by serial.")));
     // init is the one writer that ignores the pin: it has exactly one caller, after the prep drain

@@ -938,7 +938,7 @@ TEST(PlaybackConformWiring, R29ConformTrackerIsCreditedAtPaintNeverAtHandOff)
     const int promote = windowSrc.indexOf(QStringLiteral("    m_presentedSerialValid = m_pendingPresentationSerialValid;\n"));
     ASSERT_TRUE(promote > 0);
     ASSERT_TRUE(windowSrc.indexOf(QStringLiteral("    if ( m_presentedSerialValid ) playback_paint_credit::notePainted( m_presentedSerial );"), promote) > promote);
-    // paintGL's report, and (fix iteration 2) the capture's report after its swap
+    // Qt's paintGL report and the shared post-swap report for all manual paints.
     ASSERT_EQ(2, countOccurrences(windowSrc, QStringLiteral("playback_paint_credit::notePainted(")));
     const QString viewportSrc = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
     ASSERT_TRUE(viewportSrc.contains(QStringLiteral(
@@ -986,7 +986,12 @@ TEST(PlaybackConformWiring, R29IterationTwoOffscreenGrabPaintsNeverCredit)
         "    }")));
     const int swapAt = grabBody.indexOf(QStringLiteral("    swapOutsidePaintEventAndRecord(win, glContext);"));
     ASSERT_TRUE(swapAt > 0);
-    ASSERT_TRUE(grabBody.indexOf(QStringLiteral("    if ( win->m_presentedSerialValid ) playback_paint_credit::notePainted( win->m_presentedSerial );"), swapAt) > swapAt);
+    ASSERT_TRUE(grabBody.indexOf(QStringLiteral("    if (!win->creditManualSwap())"), swapAt) > swapAt);
+    const int credit = windowSrc.indexOf(QStringLiteral("bool GpuDisplayWindow::creditManualSwap()"));
+    ASSERT_TRUE(credit > 0);
+    const auto helper = windowSrc.mid(credit).section(QStringLiteral("\n}\n"), 0, 0);
+    const int check = helper.indexOf(QStringLiteral("if (!manualPaintReadyForSwap()) return false;"));
+    ASSERT_TRUE(check > 0 && helper.indexOf(QStringLiteral("playback_paint_credit::notePainted(m_presentedSerial)")) > check);
     ASSERT_EQ(1, countOccurrences(grabBody, QStringLiteral("win->paintGL();")));
 }
 
@@ -1019,8 +1024,9 @@ TEST(PlaybackConformWiring, R30TheConformGateReadsAComposedPaintNeverARawPainted
     ASSERT_TRUE(wqBody.contains(QStringLiteral("return win->m_composedPaint.pendingFor( win->m_pendingPresentationSerial, serial );")));
     ASSERT_FALSE(wqBody.contains(QStringLiteral("m_presentedSerial")));
     ASSERT_TRUE(windowSrc.contains(QStringLiteral(
-        "    if ( m_presentedSerialValid ) playback_paint_credit::notePainted( m_presentedSerial );\n"
-        "    m_composedPaint.notePaint( m_presentedSerialValid ? m_presentedSerial : 0 );")));
+        "        if ( m_presentedSerialValid ) playback_paint_credit::notePainted( m_presentedSerial );\n"
+        "        m_composedPaint.notePaint( m_presentedSerialValid ? m_presentedSerial : 0 );")));
+    ASSERT_TRUE(windowSrc.contains(QStringLiteral("if (!m_qtComputePaintPending)")));
     ASSERT_TRUE(windowSrc.contains(QStringLiteral("        m_presentedSerialValid = false;\n        m_composedPaint.noteCleared();")));
     ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.h")).contains(QStringLiteral("playback_paint_credit::ComposedPaintSerial m_composedPaint;")));
     // the capture: its paintGL runs inside the scope (composes nothing); a failed readback returns before the swap (still nothing);
@@ -1030,10 +1036,14 @@ TEST(PlaybackConformWiring, R30TheConformGateReadsAComposedPaintNeverARawPainted
     const QString grabBody = windowSrc.mid(grab, windowSrc.indexOf(QStringLiteral("\n}\n"), grab) - grab);
     const int failAt = grabBody.indexOf(QStringLiteral("    if ( !win->m_captureReadbackSucceeded )"));
     const int swapAt = grabBody.indexOf(QStringLiteral("    swapOutsidePaintEventAndRecord(win, glContext);"));
-    const int composeAt = grabBody.indexOf(QStringLiteral(
-        "    win->m_composedPaint.notePaint( win->m_presentedSerialValid ? win->m_presentedSerial : 0 );"));
+    const int composeAt = grabBody.indexOf(QStringLiteral("    if (!win->creditManualSwap())"));
     ASSERT_TRUE(failAt > 0 && swapAt > failAt && composeAt > swapAt);
-    ASSERT_EQ(1, countOccurrences(grabBody, QStringLiteral("m_composedPaint.")));
+    ASSERT_EQ(1, countOccurrences(grabBody, QStringLiteral("creditManualSwap()")));
+    ASSERT_EQ(0, countOccurrences(grabBody, QStringLiteral("m_composedPaint.")));
+    const int manual = windowSrc.indexOf(QStringLiteral("bool GpuDisplayWindow::creditManualSwap()"));
+    ASSERT_TRUE(manual > 0);
+    ASSERT_TRUE(windowSrc.mid(manual).section(QStringLiteral("\n}\n"), 0, 0)
+        .contains(QStringLiteral("m_composedPaint.notePaint(m_presentedSerialValid ? m_presentedSerial : 0);")));
 
     const QString zoomHeader = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.h"));
     ASSERT_TRUE(zoomHeader.contains(QStringLiteral("return m_pixmapComposedPaint.pendingFor( m_pixmapPendingSerial, serial );")));

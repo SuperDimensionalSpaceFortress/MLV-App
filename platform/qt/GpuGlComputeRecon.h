@@ -40,6 +40,11 @@ public:
     void cleanup(GpuGlComputeContext &ctx);
 
     bool isReady() const { return m_programsReady && !m_shaderFailed; }
+    // The final blend shader statically uses SSBO bindings 0 through 10.
+    static constexpr bool storageSupported(int computeBlocks, int bindings)
+    {
+        return computeBlocks >= 11 && bindings >= 11;
+    }
     bool shaderFailed() const { return m_shaderFailed; }
     const QString &lastError() const { return m_lastError; }
 

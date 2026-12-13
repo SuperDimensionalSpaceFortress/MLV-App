@@ -16,6 +16,9 @@
 
 TEST(GlComputeRecon, TileBatchFitsTheShaderStorageBlock)
 {
+    ASSERT_FALSE(GpuGlComputeRecon::storageSupported(10, 16));
+    ASSERT_FALSE(GpuGlComputeRecon::storageSupported(16, 10));
+    ASSERT_TRUE(GpuGlComputeRecon::storageSupported(11, 11));
     constexpr qint64 tileBytes = 13 * 1024 * 1024;
     ASSERT_EQ(0, GpuGlComputeAmaze::blockLimitedTiles(-1));
     ASSERT_EQ(0, GpuGlComputeAmaze::blockLimitedTiles(tileBytes - 1));
@@ -159,6 +162,16 @@ TEST(GlComputeRecon, ProjectAndPipelineWiringPresent)
 
     const QString mwCpp = readRepoText("platform/qt/MainWindow.cpp");
     ASSERT_FALSE(mwCpp.isEmpty());
+    const int retry = mwCpp.indexOf(QStringLiteral("GpuDisplayWindow::refuseComputeAfterFailedPresent()"));
+    ASSERT_TRUE(retry >= 0);
+    const auto retryBody = mwCpp.mid(retry).section(QLatin1Char('}'), 0, 0);
+    ASSERT_TRUE(retryBody.contains(QStringLiteral("m_playbackRedrawAfterResize = true;")));
+    ASSERT_TRUE(retryBody.contains(QStringLiteral("m_frameChanged = true;")));
+    ASSERT_TRUE(winCpp.contains(QStringLiteral("!ok || (useGl43Compute && llrpGpuCudaSuppressed())")));
+    ASSERT_TRUE(winCpp.contains(QStringLiteral("|| computeSuppressed;")));
+    const int submit = winCpp.indexOf(QStringLiteral("if (useGl43ComputeRecon) timing->total_ms"));
+    ASSERT_TRUE(submit >= 0);
+    ASSERT_TRUE(winCpp.mid(submit, 210).contains(QStringLiteral("timing->host_gap_ms = timing->wall_ms - timing->total_ms;")));
     ASSERT_TRUE(mwCpp.contains(QStringLiteral("GpuDisplayWindow::supportsGl43ComputeIfActive()")));
 
     const QString rftCpp = readRepoText("platform/qt/RenderFrameThread.cpp");
@@ -192,6 +205,154 @@ TEST(PlaybackBackendPolicy, OpenGlComputeReconGatingRejectsBelow43SoftwareCoreSu
     ASSERT_FALSE(playback_backend::openGlComputeReconEligible(4, 6, false, false, true, true));
     ASSERT_EQ(std::string(playback_backend::openGlComputeReconRefusalReason(4, 6, false, false, true, true)),
               std::string("core_profile_unsupported"));
+}
+
+TEST(GlComputeRecon, ReadbackAndSwapObserveCompletedWork)
+{
+    const auto ctx = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    ASSERT_TRUE(ctx.section("void GpuGlComputeContext::memoryBarrierImage()", 1, 1)
+                      .section("}", 0, 0).contains("GL_TEXTURE_UPDATE_BARRIER_BIT"));
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const int swap = win.indexOf("glContext->swapBuffers(win);");
+    const int check = win.indexOf("win->manualPaintReadyForSwap()", swap);
+    ASSERT_TRUE(swap > 0 && check > swap && check < win.indexOf("win->noteRealSwap(win->m_lastPresentTailTiming.swap_return_stage_time)", swap));
+    const int draw = win.indexOf("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);", win.indexOf("void GpuDisplayWindow::paintGL()"));
+    const int error = win.indexOf("glGetError()", draw);
+    ASSERT_TRUE(draw > 0 && error > draw && error < win.indexOf("m_texturePresentationActive = true;", draw));
+}
+
+TEST(GlComputeRecon, ExplicitEmptyAndFalseAreOffInAllStages)
+{
+    ASSERT_FALSE(llrpPlaybackValidationRequested(nullptr));
+    for (const char *flag : {"", " ", "0", "False", "false", "FALSE", " FaLsE ", "OFF", " off "})
+        ASSERT_FALSE(llrpPlaybackValidationRequested(flag));
+    ASSERT_TRUE(llrpPlaybackValidationRequested("1"));
+    const auto main = readRepoText("platform/qt/MainWindow.cpp");
+    const auto worker = readRepoText("platform/qt/RenderFrameThread.cpp");
+    ASSERT_TRUE(main.contains("!qEnvironmentVariableIsSet(\"MLVAPP_GPU_PLAYBACK_RECON\")"));
+    ASSERT_TRUE(main.contains("!qEnvironmentVariableIsSet(\"MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT\")"));
+    for (const auto &source : {main, worker, readRepoText("src/mlv/llrawproc/llrawproc.c")})
+        ASSERT_TRUE(source.contains("llrpPlaybackValidationRequested("));
+}
+
+TEST(GlComputeRecon, NoTimerIsNotAZeroDuration)
+{
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    ASSERT_TRUE(win.contains("setupTiming.amaze_kernel_ms = -1.0;"));
+    ASSERT_TRUE(win.contains("setupTiming.amaze_download_ms = -1.0;"));
+}
+
+TEST(GlComputeRecon, RefuseInvalidLinePhasesAndSoftwareProbe)
+{
+    ASSERT_TRUE(readRepoText("platform/qt/GpuGlComputeRecon.cpp").contains("state->is_bright[i + 2]"));
+    ASSERT_FALSE(readRepoText("tools/gpu/gl-recon-parity/main.cpp").contains("ctx.initialize(&context, renderer, false"));
+}
+
+TEST(GlComputeRecon, ManualSwapsDeferCreditUntilAfterSuppressionChecks)
+{
+    const auto src = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    ASSERT_EQ(4, int(src.count("OffscreenPaintScope offscreen;")));
+    ASSERT_EQ(2, int(src.count("if ( !manualPaintReadyForSwap() )")));
+    ASSERT_EQ(2, int(src.count("if ( !win->manualPaintReadyForSwap() )")));
+    ASSERT_EQ(2, int(src.count("const bool credited = creditManualSwap();")));
+    ASSERT_TRUE(src.contains("if ( playback_paint_credit::paintIsComposed() )"));
+}
+
+TEST(GlComputeRecon, ValidationKeepsIndependentFullSizeInputs)
+{
+    const auto worker = readRepoText("platform/qt/RenderFrameThread.cpp");
+    ASSERT_TRUE(worker.contains("validateGlRecon && !slot.reducedReconOnGpu"));
+    ASSERT_TRUE(worker.contains("allowGpuPlaybackReconTexturePrepareOnly || validateGlRecon"));
+    ASSERT_TRUE(readRepoText("src/mlv/llrawproc/llrawproc.c").contains(
+        "|| llrawproc_gpu_playback_recon_output_validation_enabled())"));
+}
+
+TEST(GlComputeRecon, QtPaintCreditsComputeOnlyAfterTheNativeSwap)
+{
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    ASSERT_TRUE(win.contains("&GpuDisplayWindow::recordQtFrameSwap"));
+    const auto callback = win.section("void GpuDisplayWindow::recordQtFrameSwap()", 1, 1)
+        .section("GpuDisplayWindow::~GpuDisplayWindow()", 0, 0);
+    const int timestamp = callback.indexOf("mlv_stage_timing_now()");
+    const int creditAt = callback.indexOf("finishQtComputeSwap()");
+    ASSERT_TRUE(timestamp >= 0);
+    ASSERT_TRUE(creditAt > timestamp);
+    ASSERT_TRUE(callback.indexOf("noteRealSwap(swapReturnStageTime)") > creditAt);
+    ASSERT_TRUE(win.contains("if (!m_qtComputePaintPending)"));
+    const auto credit = win.section("bool GpuDisplayWindow::creditManualSwap()", 1, 1)
+        .section("void GpuDisplayWindow::finishQtComputeSwap()", 0, 0);
+    ASSERT_TRUE(credit.contains("m_textureFromGpuRecon && m_textureFromOpenGlRecon"));
+    ASSERT_TRUE(credit.contains("GpuWindowSwapTelemetryPolicy::isNewFrameSwap("));
+    const int ready = credit.indexOf("if (!manualPaintReadyForSwap()) return false;");
+    ASSERT_TRUE(ready >= 0);
+    ASSERT_TRUE(credit.indexOf("++g_openGlReconSwaps") > ready);
+    ASSERT_TRUE(win.contains("if (computeSuppressed)\n    {\n        clearPresented();\n        scheduleFailClosedToCpuView();"));
+}
+
+TEST(GlComputeRecon, AudioFenceRequiresTheSwappedSerial)
+{
+    const auto main = readRepoText("platform/qt/MainWindow.cpp");
+    const auto fence = main.section("const auto completeOpenGlPaintForAudio =", 1, 1).section("};", 0, 0);
+    ASSERT_TRUE(fence.contains("m_tryToSyncAudio"));
+    ASSERT_TRUE(fence.contains("paintPendingForSerialIfActive(task.requestSerial)"));
+    ASSERT_TRUE(fence.contains("paintPendingNowIfActive(&shownSerial)"));
+    ASSERT_TRUE(fence.contains("shownSerial == task.requestSerial"));
+    ASSERT_EQ(2, int(main.count("completeOpenGlPaintForAudio(")));
+}
+
+TEST(GlComputeRecon, PromotionKeepsTheMatchingFactorAtCpuPrecision)
+{
+    const auto recon = readRepoText("platform/qt/GpuGlComputeRecon.cpp");
+    ASSERT_TRUE(recon.contains("packDouble2x32(uFactorBits)"));
+    ASSERT_TRUE(recon.contains("precise double matched"));
+    ASSERT_FALSE(recon.contains("uniform float uFactor;"));
+}
+
+TEST(GlComputeRecon, DiagnosticBackendIsOnlyUsedForTheGlProbe)
+{
+    const auto main = readRepoText("platform/qt/MainWindow.cpp");
+    ASSERT_EQ(2, int(main.count("playbackReconDiagnosticBackend()")));
+    const auto eligibility = main.section("if( playback_recon_eligibility_diag_requested_by_environment() )", 1, 1);
+    ASSERT_TRUE(eligibility.contains("if (!playback_backend::openGlComputeRequested())\n            llrpGpuPlaybackReconGetBackendInfo(&backendInfo);"));
+    ASSERT_TRUE(eligibility.contains("cuda_backend_available=%22"));
+}
+
+TEST(GlComputeRecon, ReusableSlotsDoNotExposeStaleHostPixelsOnComputeOnlyFrames)
+{
+    const auto worker = readRepoText("platform/qt/RenderFrameThread.cpp");
+    ASSERT_TRUE(worker.contains("frame->rawImage16Words = glOnly ? 0"));
+    ASSERT_TRUE(worker.contains("frame->rawImage8Bytes = glOnly ? 0"));
+    ASSERT_TRUE(worker.contains("const playback_backend::OpenGlReconScope glReconScope(false);"));
+    const auto window = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    ASSERT_TRUE(window.contains("m_supportsGl43Compute = GpuGlComputeRecon::storageSupported(blocks, bindings)"));
+    const auto main = readRepoText("platform/qt/MainWindow.cpp");
+    const int restore = main.indexOf("&GpuDisplayWindow::cpuViewRestored");
+    ASSERT_TRUE(restore > 0 && main.mid(restore, 1100).contains("m_playbackRedrawAfterResize = true;"));
+}
+
+TEST(GlComputeRecon, ExplicitOffIsNeverReplacedByOpenGlDefaults)
+{
+    const auto src = readRepoText("platform/qt/MainWindow.cpp");
+    ASSERT_FALSE(src.contains("RequestedByEnvironment() || openGlComputePlaybackActive()"));
+    ASSERT_FALSE(src.contains("? openGlComputePlaybackActive() : gpuAmaze"));
+    for (const auto name : {"gpuPreviewProcessing", "gpuAmazeDebayer", "gpuAmazeTexturePresent"})
+        ASSERT_TRUE(src.contains(QString("playbackFeatureRequested(%1EnvironmentVariableName()").arg(name)));
+}
+
+TEST(GlComputeRecon, BoundsCheckedBeforeNoiseConversion)
+{
+    const auto src = readRepoText("platform/qt/GpuGlComputeRecon.cpp");
+    const int guard = src.indexOf("state->white_level >= lutSize");
+    ASSERT_TRUE(guard >= 0);
+    ASSERT_TRUE(src.indexOf("static_cast<int>(state->dark_noise)") > guard);
+}
+
+TEST(GlComputeRecon, LateSuppressionCountsSubmittedKernels)
+{
+    const auto src = readRepoText("platform/qt/GpuGlComputeContext.cpp");
+    const int dispatch = src.indexOf("m_gl->glDispatchCompute(");
+    ASSERT_TRUE(dispatch >= 0);
+    ASSERT_TRUE(src.indexOf("++m_dispatchCount;", dispatch) > dispatch);
 }
 
 TEST(GlComputeRecon, TileReflectionRequiresMoreThanTwoHalos)

@@ -6,6 +6,7 @@
  */
 
 #include "GpuDisplayViewport.h"
+#include "GpuCleanupContext.h"
 #include "GpuDisplayWindow.h"
 #include "GpuFieldTelemetry.h"
 #include "LogLineField.h"
@@ -529,7 +530,7 @@ bool GpuDisplayViewport::paintedSerialFor(const QGraphicsView *view, quint64 *se
 bool GpuDisplayViewport::paintPendingForSerial(const QGraphicsView *view, quint64 serial)
 {
     const GpuDisplayViewport *viewport = from(view);
-    if ( !viewport ) return false;
+    if ( !viewport || !viewport->hasPendingFrame() ) return false;
     // HFR-NATIVE-60FPS-FULLRES-1 r30 (adversary A1 on 71104385): a composed paint, never the raw painted serial (an offscreen grab promotes it)
     return viewport->m_composedPaint.pendingFor( viewport->m_presentationOptions.presentationSerial, serial );
 }
@@ -587,7 +588,10 @@ bool GpuDisplayViewport::readPresentedBayer16Texture(QGraphicsView *view,
     return fail(QStringLiteral("GL texture readback via glGetTexImage is unavailable on OpenGL ES"));
 #else
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (viewport->makeCurrent(), true) : false;
+    if ( needsCurrent ) viewport->makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
 
     const int texWidth = viewport->m_pendingTextureWidth;
     const int texHeight = viewport->m_pendingTextureHeight;
@@ -682,7 +686,10 @@ bool GpuDisplayViewport::readGpuReconSourceBayer16Texture(QGraphicsView *view,
     return fail(QStringLiteral("GL texture readback via glGetTexImage is unavailable on OpenGL ES"));
 #else
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (viewport->makeCurrent(), true) : false;
+    if ( needsCurrent ) viewport->makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
 
     const int texWidth = viewport->m_pendingTextureWidth;
     const int texHeight = viewport->m_pendingTextureHeight;
@@ -785,6 +792,11 @@ bool GpuDisplayViewport::presentRgb16(QGraphicsView *view,
     // OpenGL backend (never on CUDA sessions), route the 16-bit RGB frame directly to the
     // QOpenGLWindow's GLSL display shader using the current frame's computed scene display size
     // (never a stale fallback pixmap from a prior clip). Fails closed back to CPU on refusal.
+    if (width > 0 && height > 0 && uint64_t(width) * uint64_t(height) > uint64_t(std::numeric_limits<int>::max()) / 8u)
+    {
+        if (fallbackItem) fallbackItem->setVisible(true);
+        return false;
+    }
     if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )
     {
         const QSize effectiveDisplaySize =
@@ -818,7 +830,8 @@ bool GpuDisplayViewport::presentBayer16(QGraphicsView *view,
                                         const PresentationOptions &options)
 {
     GpuDisplayViewport *viewport = from(view);
-    if ( !viewport || !imageData || width <= 0 || height <= 0 )
+    if ( !viewport || !imageData || width <= 0 || height <= 0
+         || uint64_t(width) * uint64_t(height) > uint64_t(std::numeric_limits<int>::max()) / 2u )
     {
         if ( fallbackItem ) fallbackItem->setVisible(true);
         return false;
@@ -1245,7 +1258,29 @@ GpuPresentSetupTiming GpuDisplayViewport::lastPresentSetupTimingFor(const QGraph
 
 void GpuDisplayViewport::cleanupGLResources()
 {
+    const GpuCurrentContextRestorer restore;
+    m_uploadRetryPending = false;
     m_texturePresentationActive = false;
+    m_paintedSerialValid = false;
+    m_paintedSerial = 0;
+    m_composedPaint.reset();
+    // A completed upload has cleared these flags. Rebuild from host pixels
+    // after context replacement, even when playback is paused. A GPU-only
+    // texture has no retained pixels and must be submitted again.
+    if ( !m_pendingTextureFromGpuAmaze && !m_pendingTextureFromGpuRecon && hasPendingFrame() )
+    {
+        m_textureDirty = true;
+        m_processingTexturesDirty = true;
+    }
+    else
+    {
+        m_presentationOptions.presentationSerial = 0;
+        m_pendingTextureFromGpuAmaze = false;
+        m_pendingTextureFromGpuRecon = false;
+        m_pendingTextureWidth = m_pendingTextureHeight = 0;
+        m_pendingTextureBytes.clear();
+        m_pendingImage = QImage();
+    }
 
     QOpenGLContext *glContext = context();
     if ( !glContext )
@@ -1261,7 +1296,9 @@ void GpuDisplayViewport::cleanupGLResources()
     }
 
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent && glContext->isValid() ) makeCurrent();
+    const bool madeCurrent = needsCurrent && QOpenGLContext::currentContext() == glContext;
+    const GpuCleanupContext cleanupContext(glContext);
 
     destroyTexture();
     destroyProcessingTextures();
@@ -1299,6 +1336,7 @@ void GpuDisplayViewport::setPresentedImage(const QImage &image, const Presentati
     m_pendingTextureHeight = m_pendingImage.height();
     m_pendingTextureIs16Bit = false;
     m_textureDirty = true;
+    m_uploadRetryPending = false;
     setPresentationOptions(options);
     // CUDA-PLAYBACK-LOOK-PARITY-2 (fable r2): no fresh S/H blur on this route.
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
@@ -1335,6 +1373,7 @@ void GpuDisplayViewport::setPresentedRgb16(const uint16_t *imageData,
     m_pendingTextureHeight = height;
     m_pendingTextureIs16Bit = true;
     m_textureDirty = true;
+    m_uploadRetryPending = false;
     setPresentationOptions(options);
     // CUDA-PLAYBACK-LOOK-PARITY-2 (fable r2): no fresh S/H blur on this route.
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
@@ -1361,6 +1400,7 @@ void GpuDisplayViewport::setPresentedBayer16(const uint16_t *imageData,
     m_pendingTextureHeight = height;
     m_pendingTextureIs16Bit = true;
     m_textureDirty = true;
+    m_uploadRetryPending = false;
     setPresentationOptions(options);
     // CUDA-PLAYBACK-LOOK-PARITY-2 (fable r2): no fresh S/H blur on this route.
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
@@ -1418,7 +1458,10 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconTexture(
 
     const double contextStartMs = elapsedMs();
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
     contextMs = elapsedMs() - contextStartMs;
 
     // PLAYBACK-GL-PRESENT-SETUP-STALL-1: the setupMs block split into parts (wall time
@@ -1662,7 +1705,10 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
 
     const double contextStartMs = elapsedMs();
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
     contextMs = elapsedMs() - contextStartMs;
 
     // PLAYBACK-GL-PRESENT-SETUP-STALL-1: the setupMs block split into parts (wall time
@@ -2025,7 +2071,10 @@ bool GpuDisplayViewport::setPresentedAmazePostWbTexture(const float *rawFrame,
     }
 
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent ) makeCurrent();
+    if ( !glContext->isValid() || QOpenGLContext::currentContext() != glContext )
+        return fail(QStringLiteral("Could not acquire the presentation OpenGL context"));
+    const bool madeCurrent = needsCurrent;
 
     ensureProgram();
     if ( !m_program )
@@ -2151,7 +2200,40 @@ void GpuDisplayViewport::updateTextureIfNeeded()
         return;
     }
 
+    GpuPixelUnpackScope unpack(m_pendingTextureIsBayer16 ? 2 : 4);
+    const auto retryUpload = [&]() {
+        unpack.restore();
+        destroyTexture();
+        // Failed incremental transfers may have updated the cache stamp.
+        // The retry must rebuild the LUT contents before crediting the frame.
+        destroyProcessingTextures();
+        if (!m_uploadRetryPending && !m_pendingTextureFromGpuRecon && !m_pendingTextureFromGpuAmaze)
+        {
+            m_uploadRetryPending = true;
+            m_textureDirty = true;
+            m_processingTexturesDirty = true;
+            update();
+        }
+        else
+        {
+            clearPresentedImage();
+        }
+    };
+    if (!unpack.ready())
+    {
+        retryUpload();
+        return;
+    }
     updateProcessingTexturesIfNeeded();
+    // A display-ready QImage can be uploaded and drawn without the preview LUTs.
+    // Linear Bayer and RGB16 inputs still need the requested processing.
+    if (!unpack.succeeded()
+        || (m_pendingImage.isNull() && m_presentationOptions.previewProcessing.enabled
+            && !gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_presentationOptions.previewProcessing)))
+    {
+        retryUpload();
+        return;
+    }
     const bool directRgb8 =
         !m_pendingTextureIsBayer16
         && !m_pendingTextureIs16Bit
@@ -2215,6 +2297,12 @@ void GpuDisplayViewport::updateTextureIfNeeded()
     {
         m_texture->setData(m_pendingImage);
     }
+    if (!unpack.succeeded() || !m_texture->isStorageAllocated())
+    {
+        retryUpload();
+        return;
+    }
+    m_uploadRetryPending = false;
     m_textureDirty = false;
 
     if ( viewportPresentDiagEnabled() )

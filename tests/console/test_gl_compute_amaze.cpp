@@ -571,6 +571,9 @@ TEST(GlComputeAmazeR1, A8CacheRecordRefusesAnotherProgramsBinary)
         s << quint32(0x4D4C5643u) << quint32(1u) << quint32(0x1234u) << clearBinary;
     }
     ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(v1, clearId, &format, &binary));
+    const QString malformedIdentity(1, QChar(0xD800));
+    ASSERT_TRUE(GpuGlComputeContext::encodeProgramBinaryCacheRecord(malformedIdentity, 1u, clearBinary).isEmpty());
+    ASSERT_FALSE(GpuGlComputeContext::decodeProgramBinaryCacheRecord(record, malformedIdentity, &format, &binary));
 }
 
 TEST(GlComputeAmazeR1, G7DriverVersionChangesTheCacheHash)
@@ -1090,6 +1093,62 @@ TEST(GlComputeAmazeR2b, A34BaseLevelPredicateAcceptsOnlyLevelZero)
     }
     ASSERT_FALSE(GpuGlComputeAmaze::level0IsTheBaseLevel(INT_MIN));
     ASSERT_FALSE(GpuGlComputeAmaze::level0IsTheBaseLevel(INT_MAX));
+}
+
+TEST(GlComputeAmazeR4, ReinitializeBeforeHybridSubmitAndRetryLostUploads)
+{
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const auto submit = win.section("bool GpuDisplayWindow::setPresentedRgb16(", 1, 1)
+                           .section("bool GpuDisplayWindow::setPresentedAmazePostWbTexture(", 0, 0);
+    ASSERT_TRUE(submit.contains("if ( !m_glInitialized ) initializeGL();"));
+    ASSERT_FALSE(submit.contains("m_glInitialized = true"));
+    const auto upload = win.section("void GpuDisplayWindow::updateTextureIfNeeded()", 1, 1).section("if ( m_pendingImage.isNull()", 0, 0);
+    ASSERT_TRUE(upload.contains("m_replayRetryPending"));
+    ASSERT_TRUE(upload.contains("scheduleFailClosedToCpuView();"));
+    ASSERT_TRUE(upload.contains("update();"));
+}
+
+TEST(GlComputeAmazeR5, RetainedUploadsRefuseLostContextsOrFailedTransfers)
+{
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const auto vp = readRepoText("platform/qt/GpuDisplayViewport.cpp");
+    ASSERT_FALSE(win.contains("while ( glGetError() != GL_NO_ERROR )"));
+    for (const auto &src : {win, vp})
+    {
+        ASSERT_TRUE(src.contains("GpuPixelUnpackScope unpack"));
+        ASSERT_TRUE(src.contains("!unpack.succeeded()"));
+        ASSERT_TRUE(src.contains("GpuCurrentContextRestorer restore"));
+    }
+    ASSERT_TRUE(vp.contains("!viewport->hasPendingFrame()"));
+    ASSERT_TRUE(vp.contains("m_uploadRetryPending = true;"));
+    ASSERT_TRUE(vp.contains("!gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_presentationOptions.previewProcessing)"));
+    const auto viewportRetry = vp.section("const auto retryUpload = ", 1, 1).section("};", 0, 0);
+    ASSERT_TRUE(viewportRetry.contains("destroyProcessingTextures();"));
+    const auto windowRetry = win.section("const auto retryUpload = ", 1, 1).section("};", 0, 0);
+    ASSERT_TRUE(windowRetry.contains("m_pendingDisplayHeight = pendingDisplaySize.height();"));
+    ASSERT_TRUE(win.contains("QOpenGLContext::currentContext() != glContext || glContext->surface() != win"));
+    const auto overlay = win.section("void GpuDisplayWindow::drawLookLabel(", 1, 1).section("void GpuDisplayWindow::paintGL(", 0, 0);
+    ASSERT_TRUE(overlay.contains("GpuPixelUnpackScope unpack"));
+    ASSERT_TRUE(overlay.contains("if (!unpack.succeeded()) return;"));
+}
+
+TEST(GlComputeAmazeR4, AcquisitionAndPendingPaintFailClosed)
+{
+    const auto amaze = readRepoText("platform/qt/GpuGlComputeAmaze.cpp");
+    ASSERT_TRUE(amaze.contains("GL_TEXTURE_SPARSE_ARB, &sparse"));
+    ASSERT_TRUE(amaze.contains("&& sparse == GL_FALSE"));
+    const auto win = readRepoText("platform/qt/GpuDisplayWindow.cpp");
+    const auto vp = readRepoText("platform/qt/GpuDisplayViewport.cpp");
+    ASSERT_FALSE(win.contains("makeCurrent(), true"));
+    ASSERT_FALSE(vp.contains("makeCurrent(), true"));
+    const auto framebuffer = win.section("explicit WindowFramebufferScope(", 1, 1)
+        .section("void bindWindow(", 0, 0);
+    const int ownerCheck = framebuffer.indexOf("QOpenGLContext::currentContext() != owner");
+    ASSERT_TRUE(ownerCheck >= 0);
+    ASSERT_TRUE(framebuffer.indexOf("owner->functions()") > ownerCheck);
+    ASSERT_TRUE(framebuffer.indexOf("owner->hasExtension(") > ownerCheck);
+    ASSERT_TRUE(win.section("bool GpuDisplayWindow::paintPendingNowIfActive(", 1, 1)
+                   .section("void GpuDisplayWindow::exposeEvent(", 0, 0).contains("m_composedPaint.pendingFor("));
 }
 
 TEST(GlComputeAmazeR2b, A35DestroyedNativeContextResetsTheWrapperOnce)

@@ -133,6 +133,8 @@ struct Sample
 {
     std::array<double, kPartCount> ms {};
     bool amazeKernelKnown = true;       // AmazeKernel holds a measured sample (false when cudaErrorNotReady before handoff)
+    bool amazeHandoffKnown = true;
+    bool paintSwapKnown = true;         // false when OpenGL leaves the swap to Qt
     bool tailWindowKnown = false;       // TailWindow holds a measured window (else it is not counted)
     bool painted = false;               // paint-per-submit ran (Paint/Swap are real)
     bool reconInFlight = false;         // a worker recon ran at some point during this present
@@ -141,6 +143,14 @@ struct Sample
 
     double &at( Part p ) { return ms[static_cast<size_t>( p )]; }
     double at( Part p ) const { return ms[static_cast<size_t>( p )]; }
+    bool hasSample( Part p ) const
+    {
+        if( p == Part::TailWindow ) return tailWindowKnown;
+        if( p == Part::AmazeKernel ) return amazeKernelKnown;
+        if( p == Part::AmazeHandoff ) return amazeHandoffKnown;
+        if( p == Part::Paint || p == Part::Swap ) return paintSwapKnown;
+        return true;
+    }
 };
 
 /*! The parts summed over a set of presents (the slip frames); avg = sum / events. */
@@ -149,6 +159,8 @@ struct PartSums
     std::array<double, kPartCount> ms {};
     int events = 0;
     int amazeKernelEvents = 0;          // events whose AmazeKernel was measured (AmazeKernel's divisor)
+    int amazeHandoffEvents = 0;
+    int paintSwapEvents = 0;
     int tailWindowEvents = 0;           // events whose TailWindow is known (TailWindow's divisor)
     int reconInFlight = 0;
 
@@ -156,12 +168,13 @@ struct PartSums
     {
         for( int i = 0; i < kPartCount; ++i )
         {
-            if( static_cast<Part>( i ) == Part::TailWindow && !s.tailWindowKnown ) continue;
-            if( static_cast<Part>( i ) == Part::AmazeKernel && !s.amazeKernelKnown ) continue;
+            if( !s.hasSample( static_cast<Part>( i ) ) ) continue;
             ms[static_cast<size_t>( i )] += s.ms[static_cast<size_t>( i )];
         }
         ++events;
         if( s.amazeKernelKnown ) ++amazeKernelEvents;
+        if( s.amazeHandoffKnown ) ++amazeHandoffEvents;
+        if( s.paintSwapKnown ) ++paintSwapEvents;
         if( s.tailWindowKnown ) ++tailWindowEvents;
         if( s.reconInFlight ) ++reconInFlight;
     }
@@ -170,7 +183,10 @@ struct PartSums
     {
         const int n = p == Part::TailWindow ? tailWindowEvents
                     : p == Part::AmazeKernel ? amazeKernelEvents
+                    : p == Part::AmazeHandoff ? amazeHandoffEvents
+                    : (p == Part::Paint || p == Part::Swap) ? paintSwapEvents
                     : events;
+        if( events > 0 && n == 0 && p != Part::TailWindow ) return -1.0;
         return n > 0 ? ms[static_cast<size_t>( p )] / n : 0.0;
     }
 };
@@ -212,8 +228,7 @@ public:
         else ++m_amazeInline;
         for( int i = 0; i < kPartCount; ++i )
         {
-            if( static_cast<Part>( i ) == Part::TailWindow && !s.tailWindowKnown ) continue;
-            if( static_cast<Part>( i ) == Part::AmazeKernel && !s.amazeKernelKnown ) continue;
+            if( !s.hasSample( static_cast<Part>( i ) ) ) continue;
             m_values[static_cast<size_t>( i )].add( s.ms[static_cast<size_t>( i )] );
         }
         return true;
@@ -242,8 +257,16 @@ public:
     }
     double firstWallMs() const { return m_firstWallMs; }
     double avg( Part p ) const { return m_sums.avg( p ); }
-    double p95( Part p ) const { return percentile( m_values[static_cast<size_t>( p )].values(), 0.95 ); }
-    double median( Part p ) const { return percentile( m_values[static_cast<size_t>( p )].values(), 0.50 ); }
+    double p95( Part p ) const
+    {
+        return hasUnmeasuredSamplesOnly(p)
+            ? -1.0 : percentile( m_values[static_cast<size_t>( p )].values(), 0.95 );
+    }
+    double median( Part p ) const
+    {
+        return hasUnmeasuredSamplesOnly(p)
+            ? -1.0 : percentile( m_values[static_cast<size_t>( p )].values(), 0.50 );
+    }
     /*! r2 (A1 on b5f2308e): true when the percentiles come from a uniform sample of the session (it outgrew the cap);
      *  false when every counted present is in them. */
     bool percentilesSampled() const
@@ -252,6 +275,12 @@ public:
     }
 
 private:
+    bool hasUnmeasuredSamplesOnly( Part p ) const
+    {
+        return (p == Part::AmazeKernel || p == Part::AmazeHandoff || p == Part::Paint || p == Part::Swap)
+            && avg(p) < 0.0;
+    }
+
     static std::array<playback_sampling::SessionSampler, kPartCount> makeSamplers()
     {
         std::array<playback_sampling::SessionSampler, kPartCount> a;
@@ -291,7 +320,10 @@ private:
 inline void appendMs( std::string &out, const char *prefix, Part p, double v )
 {
     char buf[96];
-    std::snprintf( buf, sizeof( buf ), " %s%s_ms=%.3f", prefix, partName( p ), v );
+    if( v < 0.0 && (p == Part::AmazeKernel || p == Part::AmazeHandoff || p == Part::Paint || p == Part::Swap) )
+        std::snprintf( buf, sizeof( buf ), " %s%s_ms=na", prefix, partName( p ) );
+    else
+        std::snprintf( buf, sizeof( buf ), " %s%s_ms=%.3f", prefix, partName( p ), v );
     out += buf;
 }
 
@@ -357,17 +389,34 @@ inline std::string formatSlipFields( bool known, const Sample &s )
     {
         std::snprintf( kernelBuf, sizeof( kernelBuf ), "%.3f", known ? s.at( Part::AmazeKernel ) : 0.0 );
     }
+    char handoffBuf[32];
+    if( known && !s.amazeHandoffKnown )
+        std::snprintf( handoffBuf, sizeof( handoffBuf ), "na" );
+    else
+        std::snprintf( handoffBuf, sizeof( handoffBuf ), "%.3f", known ? s.at( Part::AmazeHandoff ) : 0.0 );
+    char paintBuf[32];
+    char swapBuf[32];
+    if( known && !s.paintSwapKnown )
+    {
+        std::snprintf( paintBuf, sizeof( paintBuf ), "na" );
+        std::snprintf( swapBuf, sizeof( swapBuf ), "na" );
+    }
+    else
+    {
+        std::snprintf( paintBuf, sizeof( paintBuf ), "%.3f", known ? s.at( Part::Paint ) : 0.0 );
+        std::snprintf( swapBuf, sizeof( swapBuf ), "%.3f", known ? s.at( Part::Swap ) : 0.0 );
+    }
     char buf[512];
     std::snprintf( buf, sizeof( buf ),
-                   " amaze_kernel_ms=%s amaze_handoff_ms=%.3f amaze_wall_ms=%.3f present_setup_ms=%.3f"
-                   " present_paint_ms=%.3f present_swap_ms=%.3f present_wall_ms=%.3f present_release_ms=%.3f"
+                   " amaze_kernel_ms=%s amaze_handoff_ms=%s amaze_wall_ms=%.3f present_setup_ms=%.3f"
+                   " present_paint_ms=%s present_swap_ms=%s present_wall_ms=%.3f present_release_ms=%.3f"
                    " recon_in_flight=%d present_path=%s amaze_route=%s",
                    kernelBuf,
-                   known ? s.at( Part::AmazeHandoff ) : 0.0,
+                   handoffBuf,
                    known ? s.at( Part::AmazeWall ) : 0.0,
                    known ? s.at( Part::Setup ) : 0.0,
-                   known ? s.at( Part::Paint ) : 0.0,
-                   known ? s.at( Part::Swap ) : 0.0,
+                   paintBuf,
+                   swapBuf,
                    known ? s.at( Part::Wall ) : 0.0,
                    known ? s.at( Part::Release ) : 0.0,
                    known ? ( s.reconInFlight ? 1 : 0 ) : -1,

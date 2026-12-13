@@ -187,6 +187,34 @@ TEST(PlaybackTexturePresentSplit, FormatLineCarriesEveryPartAndTheGateInputs)
     ASSERT_EQ( line.find( "  " ), std::string::npos );
 }
 
+TEST(PlaybackTexturePresentSplit, MissingOpenGlTimingsStayMissingInSummaries)
+{
+    Sample sample;
+    sample.amazeRoute = playback_texture_split::AmazeRoute::GlCompute;
+    sample.amazeKernelKnown = false;
+    sample.amazeHandoffKnown = false;
+    sample.paintSwapKnown = false;
+    PathAggregator aggregate;
+    aggregate.note(sample);
+    aggregate.note(sample);
+    PartSums slips;
+    slips.add(sample);
+    const auto line = playback_texture_split::formatLine(1, Path::Window, aggregate, slips, slips);
+    ASSERT_EQ(std::string("na"), field(line, "avg_amaze_kernel_ms"));
+    ASSERT_EQ(std::string("na"), field(line, "p95_amaze_handoff_ms"));
+    ASSERT_EQ(std::string("na"), field(line, "slip_avg_amaze_handoff_ms"));
+    ASSERT_EQ(std::string("na"), field(formatSlipFields(true, sample), "amaze_handoff_ms"));
+    ASSERT_EQ(std::string("na"), field(line, "avg_paint_ms"));
+    ASSERT_EQ(std::string("na"), field(line, "p95_swap_ms"));
+    ASSERT_EQ(std::string("na"), field(formatSlipFields(true, sample), "present_swap_ms"));
+
+    sample.paintSwapKnown = true;
+    sample.at(Part::Swap) = 1.25;
+    aggregate.note(sample);
+    ASSERT_EQ(1.25, aggregate.avg(Part::Swap));
+    ASSERT_EQ(1.25, aggregate.p95(Part::Swap));
+}
+
 TEST(PlaybackTexturePresentSplit, SlipFieldsKnownAndUnknown)
 {
     Sample s = makeSample( 8.25, 3.5, 17.0, Path::Viewport );

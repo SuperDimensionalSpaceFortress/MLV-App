@@ -32,6 +32,24 @@
 extern "C" {
 #endif
 
+/* Use the same decision on the GUI, render and native preparation paths. */
+static inline int llrpPlaybackValidationRequested(const char *value)
+{
+    if (!value) return 0;
+    value += strspn(value, " \t\r\n\v\f");
+    size_t n = strlen(value);
+    while (n && strchr(" \t\r\n\v\f", value[n - 1])) --n;
+    if (!n || (n == 1 && value[0] == '0')) return 0;
+    if (n == 3 && (value[0] == 'o' || value[0] == 'O')
+               && (value[1] == 'f' || value[1] == 'F')
+               && (value[2] == 'f' || value[2] == 'F')) return 0;
+    return !(n == 5 && (value[0] == 'f' || value[0] == 'F')
+                    && (value[1] == 'a' || value[1] == 'A')
+                    && (value[2] == 'l' || value[2] == 'L')
+                    && (value[3] == 's' || value[3] == 'S')
+                    && (value[4] == 'e' || value[4] == 'E'));
+}
+
 llrawprocObject_t * initLLRawProcObject();
 void freeLLRawProcObject(mlvObject_t * video);
 

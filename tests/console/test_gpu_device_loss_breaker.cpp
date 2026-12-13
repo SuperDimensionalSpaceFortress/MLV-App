@@ -1941,7 +1941,7 @@ TEST(GpuDeviceLossBreaker, SuppressedSessionTurnsOffGpuPreviewProcessingAtEveryP
     const QString gated = QStringLiteral(
         "gpuPreviewProcessingEnvironmentRequested =\n"
         "        mainWindowGpuPreviewProcessingRequestedForSession(\n"
-        "            gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),\n"
+        "            playbackPreviewRequested(),\n"
         "            llrpGpuCudaSuppressed() != 0 );");
     int builders = 0;
     int forced = 0;
@@ -1953,6 +1953,7 @@ TEST(GpuDeviceLossBreaker, SuppressedSessionTurnsOffGpuPreviewProcessingAtEveryP
             const int cond = source.lastIndexOf(QStringLiteral("const bool "), at);
             ASSERT_TRUE(cond >= 0);
             ASSERT_TRUE(source.mid(cond, at - cond).contains(QStringLiteral("gpuPlaybackReconEnvironmentRequested\n")));
+            ASSERT_TRUE(source.mid(cond, at - cond).contains(QStringLiteral("!playback_backend::openGlComputeRequested()")));
             ++forced;
             continue;
         }

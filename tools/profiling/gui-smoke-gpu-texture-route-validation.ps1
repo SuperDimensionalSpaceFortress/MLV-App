@@ -59,6 +59,20 @@ function Get-GuiSmokeEffectiveEnvironmentPair {
     $effective
 }
 
+function Test-GuiSmokeExplicitOpenGlReconBackend {
+    param($LaunchEnv, $ClearedEnvironment = @(), $AmbientEnvironment = $null)
+    $backendKey = "MLVAPP_GPU_PLAYBACK_RECON_BACKEND"
+    $backend = Get-GuiSmokeEffectiveEnvironmentPair -LaunchEnv $LaunchEnv `
+        -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment -Key $backendKey
+    if (-not $backend.Contains($backendKey) -or ([string]$backend[$backendKey]).Trim() -ne 'opengl') {
+        return $false
+    }
+    $managedKey = "MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED"
+    $managed = Get-GuiSmokeEffectiveEnvironmentPair -LaunchEnv $LaunchEnv `
+        -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment -Key $managedKey
+    return -not $managed.Contains($managedKey) -or ([string]$managed[$managedKey]).Trim() -in @('', '0', 'false', 'off', 'no')
+}
+
 function Test-GuiSmokeGpuReconTexturePresentRouteRequested {
     param($LaunchEnv, $ClearedEnvironment = @(), $AmbientEnvironment = $null)
     $reconKey = "MLVAPP_GPU_PLAYBACK_RECON"
@@ -67,6 +81,23 @@ function Test-GuiSmokeGpuReconTexturePresentRouteRequested {
         -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment -Key $reconKey
     $effectiveTexturePresent = Get-GuiSmokeEffectiveEnvironmentPair -LaunchEnv $LaunchEnv `
         -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment -Key $texturePresentKey
+    if (Test-GuiSmokeExplicitOpenGlReconBackend -LaunchEnv $LaunchEnv -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment) {
+        foreach ($key in @($reconKey, $texturePresentKey)) {
+            $flag = Get-GuiSmokeEffectiveEnvironmentPair -LaunchEnv $LaunchEnv `
+                -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment -Key $key
+            if ($flag.Contains($key) -and ([string]$flag[$key]).Trim() -in @('', '0', 'false', 'off')) {
+                return $false
+            }
+        }
+        foreach ($key in @("MLVAPP_EXPERIMENTAL_GPU_PROCESSING", "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT")) {
+            $flag = Get-GuiSmokeEffectiveEnvironmentPair -LaunchEnv $LaunchEnv `
+                -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment -Key $key
+            if ($flag.Contains($key) -and ([string]$flag[$key]).Trim() -notin @('1', 'true', 'yes', 'on')) {
+                return $false
+            }
+        }
+        return $true
+    }
     return (Test-GuiSmokeEnvironmentPairTruthy -Env $effectiveRecon -Key $reconKey) -and
         (Test-GuiSmokeEnvironmentPairTruthy -Env $effectiveTexturePresent -Key $texturePresentKey)
 }
@@ -79,6 +110,16 @@ function Test-GuiSmokeGpuReconTexturePresentRouteRequested {
 # the route's contract (or the summary telemetry is missing outright);
 # returns $null when the route was not requested, or was requested and every
 # frame reached gpu_texture_no_readback.
+function Set-GuiSmokeEffectivePreviewProcessing {
+    param($Environment, [string]$PreviewProcessing)
+
+    # The application's explicit processing opt-out still blocks OpenGL
+    # reconstruction when the CLI selects GPU preview or standalone AMaZE.
+    if ($PreviewProcessing -eq 'cpu') {
+        $Environment['MLVAPP_EXPERIMENTAL_GPU_PROCESSING'] = '0'
+    }
+}
+
 function Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure {
     param($LaunchEnv, $ClearedEnvironment = @(), $GpuSummary, $AmbientEnvironment = $null)
 
@@ -93,16 +134,18 @@ function Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure {
                "playback_smoke.gpu_summary telemetry was logged."
     }
 
-    $fallbackCounters = [ordered]@{
-        cpu_frames                  = [long](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary "cpu_frames")
-        gpu_preview_frames          = [long](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary "gpu_preview_frames")
-        gpu_recon_readback_frames   = [long](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary "gpu_recon_readback_frames")
-        gpu_texture_readback_frames = [long](Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary "gpu_texture_readback_frames")
-    }
-    $totalFallback = 0L
+    $fallbackCounters = @('cpu_frames', 'gpu_preview_frames', 'gpu_recon_readback_frames', 'gpu_texture_readback_frames')
+    $glRequested = Test-GuiSmokeExplicitOpenGlReconBackend -LaunchEnv $LaunchEnv `
+        -ClearedEnvironment $ClearedEnvironment -AmbientEnvironment $AmbientEnvironment
+    $totalFallback = [decimal]0
     $breakdown = @()
-    foreach ($name in $fallbackCounters.Keys) {
-        $count = $fallbackCounters[$name]
+    foreach ($name in $fallbackCounters) {
+        $value = Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary $name
+        $read = Get-GuiSmokeExactCounter -Value $value -Min 0
+        if (-not $read.ok) {
+            return "gpu_texture_route_readback_regression: invalid $name ($($read.reason))."
+        }
+        $count = $read.value
         if ($count -gt 0) {
             $totalFallback += $count
             $breakdown += "$name=$count"
@@ -113,6 +156,31 @@ function Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure {
                "gpu_texture_no_readback ($($breakdown -join ', ')) while the GPU recon " +
                "texture-present no-readback route was requested in GL-window mode; every " +
                "frame must reach gpu_texture_no_readback."
+    }
+    $noReadback = Get-GuiSmokeExactCounter -Min 0 -Value (
+        Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary 'gpu_texture_no_readback_frames')
+    if (-not $noReadback.ok) {
+        return "gpu_texture_route_readback_regression: invalid gpu_texture_no_readback_frames ($($noReadback.reason))."
+    }
+    if (-not $noReadback.present -or $noReadback.value -eq 0) {
+        return "gpu_texture_route_readback_regression: requested route has no gpu_texture_no_readback frames."
+    }
+    if ($glRequested) {
+        foreach ($name in $fallbackCounters) {
+            if ($null -eq (Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary $name)) {
+                return "gpu_texture_route_readback_regression: OpenGL proof is missing $name."
+            }
+        }
+        $opengl = Get-GuiSmokeExactCounter -Min 0 -Value (
+            Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary 'opengl_recon_no_readback_frames')
+        if (-not $opengl.ok -or -not $opengl.present -or $opengl.value -ne $noReadback.value) {
+            return "gpu_texture_route_readback_regression: submitted frames lack the OpenGL reconstruction handoff."
+        }
+        $swaps = Get-GuiSmokeExactCounter -Min 0 -Value (
+            Get-GuiSmokeGpuTextureRouteObjectPropertyValue $GpuSummary 'opengl_recon_new_frame_swaps')
+        if (-not $swaps.ok -or -not $swaps.present -or $swaps.value -lt 2 -or $swaps.value -gt $opengl.value) {
+            return "gpu_texture_route_readback_regression: OpenGL proof needs at least two confirmed new frame swaps within its submission count."
+        }
     }
     return $null
 }

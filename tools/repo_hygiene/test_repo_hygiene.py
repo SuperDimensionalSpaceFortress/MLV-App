@@ -3859,7 +3859,7 @@ class RepoHygieneTests(unittest.TestCase):
         # read exactly once (gpu_playback_current_frame_index) and threaded explicitly
         # into every consuming path below it, rather than re-read at each call site.
         self.assertRegex(source, r"(?s)if \(gpu_playback_prepare_only_allowed\)\s*\{\s*"
-                         r"/\*.*?\*/\s*(?:if \(!g_open_gl_recon_route\)\s*)?"
+                         r"/\*.*?\*/\s*if \(!g_open_gl_recon_route\)\s*"
                          r"\(void\)llrpGpuPlaybackReconPreuploadFrame\(\s*"
                          r"gpu_playback_current_frame_index,\s*gpu_playback_input,\s*raw_image_size\);")
         for call in ("preupload_frame", "run_preuploaded"):

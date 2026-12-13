@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'gui-smoke-gpu-texture-route-validation.ps1')
+. (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1')
 
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -91,6 +92,86 @@ Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-L
     MLVAPP_GPU_PLAYBACK_RECON = '1'
     MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT = '1'
 })) 'Both flags set: route requested.'
+
+Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+})) 'Explicit OpenGL enables compute even with both older flags unset.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_GPU_PLAYBACK_RECON = 'OFF'
+}))) 'An explicit off overrides the OpenGL default.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '0'
+}))) 'An explicit processing opt-out prevents the OpenGL texture route.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED = '1'
+}))) 'A managed environment hint does not enable compute.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT = '0'
+}))) 'Refuse the route when the GL window is explicitly disabled.'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv (New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_EXPERIMENTAL_GPU_PROCESSING = 'trueish'
+}))) 'Use the same strict true values as the application.'
+$emptyComputeSummary = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure `
+    -LaunchEnv (New-LaunchEnv @{ MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl' }) `
+    -GpuSummary ([pscustomobject]@{session = 7})
+Assert-True ($emptyComputeSummary -match 'no gpu_texture_no_readback frames') `
+    'A summary without a positive no-readback frame count cannot establish compute playback.'
+$glEnv = New-LaunchEnv @{ MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl' }
+$forcedGlEnv = New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND = 'opengl'
+    MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '0'
+}
+Set-GuiSmokeEffectivePreviewProcessing -Environment $forcedGlEnv -PreviewProcessing 'gpu'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $forcedGlEnv)) `
+    'GPU preview CLI selection preserves an explicit OpenGL reconstruction processing opt-out.'
+$forcedGlEnv.MLVAPP_EXPERIMENTAL_GPU_PROCESSING = '1'
+Set-GuiSmokeEffectivePreviewProcessing -Environment $forcedGlEnv -PreviewProcessing 'cpu'
+Assert-True (-not (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $forcedGlEnv)) `
+    'CPU preview CLI selection disables the OpenGL route.'
+
+foreach ($bad in '0.4', '-1', '9223372036854775808', $true) {
+    $invalidFallback = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv `
+        -GpuSummary (New-GpuSummary @{ gpu_texture_no_readback_frames=1L; cpu_frames=$bad })
+    Assert-True ($invalidFallback -match 'invalid cpu_frames') 'Malformed counts must not count as zero fallback.'
+}
+$fractionalNoReadback = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv `
+    -GpuSummary (New-GpuSummary @{ gpu_texture_no_readback_frames='0.8' })
+Assert-True ($fractionalNoReadback -match 'invalid gpu_texture_no_readback_frames') `
+    'A fractional no-readback count cannot establish presentation.'
+
+$cudaOnly = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv `
+    -GpuSummary (New-GpuSummary @{ gpu_texture_no_readback_frames = 240 })
+Assert-True ($cudaOnly -match 'lack the OpenGL reconstruction handoff') `
+    'A CUDA frame count cannot count as OpenGL evidence.'
+$missingCounters = Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv `
+    -GpuSummary ([pscustomobject]@{session=7; gpu_texture_no_readback_frames=1; opengl_recon_no_readback_frames=1})
+Assert-True ($missingCounters -match 'missing cpu_frames') 'Partial OpenGL evidence must fail closed.'
+$computeSummary = New-GpuSummary @{ gpu_texture_no_readback_frames=5L }
+$computeSummary | Add-Member -NotePropertyName opengl_recon_no_readback_frames -NotePropertyValue (5L)
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'confirmed new frame swaps') `
+    'Successful submissions without confirmed swaps do not prove playback.'
+$computeSummary | Add-Member -NotePropertyName opengl_recon_new_frame_swaps -NotePropertyValue (1L)
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'confirmed new frame swaps') `
+    'One displayed frame cannot prove playback.'
+$computeSummary.opengl_recon_new_frame_swaps = 6L
+Assert-True ((Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary) -match 'confirmed new frame swaps') `
+    'More confirmed frames than submissions cannot establish valid playback.'
+$computeSummary.opengl_recon_new_frame_swaps = 3L
+Assert-True ($null -eq (Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $glEnv -GpuSummary $computeSummary)) `
+    'Qt can coalesce accepted frames while presenting several unique OpenGL frames.'
+$managedWithCudaFlags = New-LaunchEnv @{
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND='opengl'
+    MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED='1'
+    MLVAPP_GPU_PLAYBACK_RECON='1'
+    MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT='1'
+}
+Assert-True (Test-GuiSmokeGpuReconTexturePresentRouteRequested -LaunchEnv $managedWithCudaFlags) `
+    'A managed backend still allows the two legacy CUDA switches to request the gate.'
 
 # Ambient-only route request: neither flag was passed via -ExtraEnvironment,
 # but both are set in the ambient parent shell and neither is on the clear

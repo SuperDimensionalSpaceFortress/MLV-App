@@ -290,6 +290,7 @@ public:
      * so the summary and every already-emitted per-swap gpu_window.swap line always agree. */
     static void resetSwapTelemetry(quint64 sessionId);
     static GpuWindowSwapTelemetrySnapshot swapTelemetrySnapshot(void);
+    static quint64 confirmedOpenGlReconSwaps(quint64 sessionId);
 
     /* PLAYER-FULLSCREEN-CONTROL-BAR-1: the fullscreen control bar paintGL() draws over the bottom of the frame
      * (drawControlBar). shown/feed as MainWindow's idle clock and feed decide; a feed is ignored while hidden. A show
@@ -318,8 +319,10 @@ public:
                            int width,
                            int height,
                            const GpuDisplayViewport::PresentationOptions &options,
-                           const QSize &displaySize = QSize());
+                           const QSize &displaySize = QSize(),
+                           bool replayPackedFrame = false);
     void clearPresented(void);
+    void invalidatePresentedSerial();
     bool setPresentedAmazePostWbTexture(
         const float *rawFrame,
         int width,
@@ -389,9 +392,13 @@ private:
     // overwritten (ring index = swapSerial % capacity); the running aggregates below (not
     // a ring scan) answer the session-summary questions (count/fps/max gap).
     static const int kSwapTelemetryRingCapacity = 2048;
-    void noteRealSwap(void);
+    void noteRealSwap(double swapReturnStageTime);
+    void recordQtFrameSwap();
     /* The ONE manual swap site (real swap path 2 of 3): swaps a frame painted outside Qt's paint-event cycle
      * (grabPresentedFramebufferIfActive, paintPendingNowIfActive) and records it. Context already current. */
+    bool manualPaintReadyForSwap();
+    bool creditManualSwap();
+    void finishQtComputeSwap();
     static void swapOutsidePaintEventAndRecord(GpuDisplayWindow *win, QOpenGLContext *glContext);
     /* Fate telemetry (CUDA-PLAYBACK-PRESENT-CADENCE-1; GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1):
      * the ACCEPT hook, called by setPresentedImage() at its top and by
@@ -535,6 +542,7 @@ private:
     bool m_gpuReconSourceTextureCurrent;
     bool m_pendingTextureFromGpuRecon;
     bool m_textureFromGpuRecon;
+    bool m_textureFromOpenGlRecon = false;
     bool m_textureUsesPreviewProcessingShader = false;
     bool m_texturePresentationActive;
     bool m_textureDirty;
@@ -546,6 +554,7 @@ private:
     bool m_previewProcessingShaderRefused = false;
     bool m_loggedPreviewProcessingRefusal = false;
     bool m_glComputeRedrawRequested = false;
+    bool m_qtComputePaintPending = false;
     std::atomic<bool> m_supportsGl43Compute{false};
     std::atomic<bool> m_gl43ComputeShaderFailed{false};
     GpuGlComputeContext m_glComputeContext;
@@ -566,6 +575,10 @@ private:
     int m_gridColSpan = 1;
     bool m_placedInLayout = false;
     std::vector<uint16_t> m_rgb16UploadScratch;
+    // Only a completed CPU upload owns the packed pixels. A GPU-only frame
+    // must never replay scratch from a previous submission.
+    QSize m_retainedRgb16Size;
+    bool m_replayRetryPending = false;
     quint64 m_pendingPresentationSerial;
     bool m_pendingPresentationSerialValid;
     quint64 m_presentedSerial;

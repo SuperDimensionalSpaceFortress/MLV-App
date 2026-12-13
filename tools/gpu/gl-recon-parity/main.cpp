@@ -22,10 +22,17 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #endif
 
 namespace {
-int checksBeforeLoss = 0;
+const GpuGlComputeContext *lossContext = nullptr;
+quint64 refuseAt = 0;
+int shaderAdmissionChecks = 0;
 bool simulateLoss()
 {
-    return --checksBeforeLoss <= 0;
+    return lossContext->submittedDispatches() >= refuseAt;
+}
+
+bool suppressAfterColdCompile()
+{
+    return ++shaderAdmissionChecks >= 4;
 }
 
 template<typename T>
@@ -57,7 +64,12 @@ bool checkCase(GpuGlComputeContext &ctx, GpuGlComputeRecon &recon,
     while (!file.atEnd())
     {
         const auto pair = file.readLine().split('#').first().trimmed().split('=');
-        if (pair.size() == 2) values[pair.first()] = pair.last().trimmed();
+        if (pair.size() == 2)
+        {
+            const auto key = pair.first().trimmed();
+            if (values.contains(key)) qFatal("Duplicate scalar %s", key.constData());
+            values[key] = pair.last().trimmed();
+        }
     }
     llrpGpuPlaybackReconState_t state{};
     state.width = scalar(values, "width");
@@ -76,7 +88,7 @@ bool checkCase(GpuGlComputeContext &ctx, GpuGlComputeRecon &recon,
     if (phase.size() != 4 || state.width < 16 || state.height < 16
         || state.width > 8192 || state.height > 4320 || state.interp_method != 1
         || state.use_alias_map != 1 || state.use_fullres != 1
-        || scalar(values, "chroma_smooth_method") != 0 || values.value("apply_dither").toInt())
+        || scalar(values, "chroma_smooth_method") != 0 || values.value("apply_dither", "0") != "0")
         qFatal("Expected an undithered mean23 reference case with alias map and full resolution");
     for (int i = 0; i < 4; ++i)
     {
@@ -105,25 +117,50 @@ bool checkCase(GpuGlComputeContext &ctx, GpuGlComputeRecon &recon,
         glGenTextures(1, &texture);
         glBindTexture(GL_TEXTURE_2D, texture);
         ctx.gl()->glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16, state.width, state.height);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         QString why;
+        if (generation == 1)
+        {
+            GLuint small = 0;
+            glGenTextures(1, &small);
+            glBindTexture(GL_TEXTURE_2D, small);
+            ctx.gl()->glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16, state.width / 2, state.height / 2);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            if (recon.runToR16GlTexture(ctx, input.data(), n, &state, small, nullptr, &why)
+                || !why.contains("texture extent or format"))
+                qFatal("Failed to reject undersized reconstruction target");
+            glDeleteTextures(1, &small);
+        }
         if (generation == 1 && !notch)
         {
+            auto invalid = state;
+            invalid.white_level = LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT;
+            if (recon.runToR16GlTexture(ctx, input.data(), n, &invalid, texture, nullptr, &why)
+                || !why.contains("frame constants"))
+                qFatal("Out-of-range white level admitted");
+            invalid = state;
+            for (auto &bright : invalid.is_bright) bright = 0;
+            if (recon.runToR16GlTexture(ctx, input.data(), n, &invalid, texture, nullptr, &why)
+                || !why.contains("line phase"))
+                qFatal("All-dark Dual ISO phase admitted");
             // Refuse work after admission but before the first dispatch, and
             // after several passes. A failed frame must never be published.
-            for (int limit : {2, 5})
+            for (int limit : {0, 5})
             {
-                checksBeforeLoss = limit;
+                lossContext = &ctx;
+                refuseAt = ctx.submittedDispatches() + limit;
                 ctx.setSuppressionProbe(simulateLoss);
                 if (recon.runToR16GlTexture(ctx, input.data(), n, &state, texture, nullptr, &why)
-                    || checksBeforeLoss > 0 || why.isEmpty())
+                    || ctx.submittedDispatches() != refuseAt || why.isEmpty())
                     qFatal("A suppressed dispatch must invalidate the frame");
                 ctx.setSuppressionProbe(nullptr);
+                lossContext = nullptr;
             }
             state.chroma_smooth_method = 1;
             if (recon.runToR16GlTexture(ctx, input.data(), n, &state, texture, nullptr, &why))
                 qFatal("Unsupported chroma smoothing admitted");
             state.chroma_smooth_method = 0;
-            std::puts("late_suppression=refused unsupported_chroma=refused");
+            std::puts("late_suppression=refused unsupported_chroma=refused dispatches_before_loss=0,5 invalid_white=refused");
         }
         if (!recon.runToR16GlTexture(ctx, input.data(), n, &state, texture, nullptr, &why))
             qFatal("GL reconstruction failed: %s", qPrintable(why));
@@ -157,9 +194,10 @@ bool checkCase(GpuGlComputeContext &ctx, GpuGlComputeRecon &recon,
 
 // Exercise more than one tile on both axes, with a partial final batch and
 // non-integral gains. A missing barrier or incorrect stride must be observable.
-static void checkAmaze(GpuGlComputeContext &ctx)
+extern "C" int scalarAmaze(const uint16_t *, int, int, int, const double *, uint16_t *);
+
+static void checkAmaze(GpuGlComputeContext &ctx, int w, int h)
 {
-    constexpr int w = 1008, h = 538;
     const double gains[] = { 1.7140323114, 1.0, 2.3789184423 };
     std::vector<uint16_t> bayer(w * h), expected(w * h * 4), actual(w * h * 4);
     for (int y = 0; y < h; ++y)
@@ -174,7 +212,9 @@ static void checkAmaze(GpuGlComputeContext &ctx)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         ctx.gl()->glTexStorage2D(GL_TEXTURE_2D, 1, i ? GL_R16 : GL_RGBA16, w, h);
     }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_SHORT, bayer.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     GpuGlComputeAmaze amaze;
     QString reason;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
@@ -185,6 +225,7 @@ static void checkAmaze(GpuGlComputeContext &ctx)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     for (int batch : { 1, 4, 6 })
     {
+        if (batch > 1 && w != 1008) continue;
         amaze.batchLimitForTest = batch;
         for (int image = 0; image < 2; ++image)
         {
@@ -215,7 +256,35 @@ static void checkAmaze(GpuGlComputeContext &ctx)
         }
     }
     amaze.cleanup(ctx);
+    if (w == 1008)
+    {
+        amaze.failLargeSecondStoreForTest = true;
+        if (!amaze.renderPostWbGlTextureFromBayer16(ctx, bayer.data(), tex[0], w, h, 2048, gains, &reason)
+            || amaze.capacityForTest() != 1 || amaze.firstStoreBytesForTest() != 13 * 1024 * 1024)
+            qFatal("Failed to reclaim oversized workspace during retry");
+        amaze.cleanup(ctx);
+    }
     glDeleteTextures(2, tex);
+    std::vector<uint16_t> reference(w * h * 3);
+    if (!scalarAmaze(bayer.data(), w, h, 2048, gains, reference.data()))
+        qFatal("CPU AMaZE unavailable");
+    // Same limits as GpuRenderDebayerAmazeMatchesCpuWithinToleranceOrSkips.
+    int maxDiff = 0, mismatches = 0, borderMax = 0;
+    for (int i = 0; i < w * h; ++i)
+    {
+        const int x = i % w, y = i / w;
+        for (int c = 0; c < 3; ++c)
+        {
+            const int d = std::abs(int(expected[4 * i + c]) - int(reference[3 * i + c]));
+            maxDiff = std::max(maxDiff, d);
+            if (d > 2) ++mismatches;
+            if (x < 16 || x >= w - 16 || y < 16 || y >= h - 16) borderMax = std::max(borderMax, d);
+        }
+    }
+    std::printf("amaze_scalar=%dx%d max=%d border=%d over2=%d samples=%d\n",
+                w, h, maxDiff, borderMax, mismatches, int(reference.size()));
+    if (maxDiff > 120 || mismatches > 0.004 * reference.size())
+        qFatal("AMaZE scalar comparison failed for %dx%d max=%d over2=%d", w, h, maxDiff, mismatches);
 }
 
 int main(int argc, char **argv)
@@ -238,7 +307,12 @@ int main(int argc, char **argv)
     const auto renderer = QString::fromLatin1(reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
     std::printf("renderer=%s\n", qPrintable(renderer));
     QString why;
-    if (!ctx.initialize(&context, renderer, false, &why))
+    const QString normalized = renderer.trimmed().toLower();
+    bool software = normalized.isEmpty();
+    for (const char *marker : {"llvmpipe", "softpipe", "software rasterizer", "software renderer",
+                               "swiftshader", "warp", "microsoft basic render", "gdi generic"})
+        software |= normalized.contains(QLatin1String(marker));
+    if (!ctx.initialize(&context, renderer, software, &why))
     {
         std::fprintf(stderr, "%s\n", qPrintable(why));
         return 2;
@@ -252,11 +326,29 @@ int main(int argc, char **argv)
     context.doneCurrent();
     store.destroy(ctx);
     if (!originalBuffer || store.id != originalBuffer || !context.makeCurrent(&surface)
-        || !ctx.initialize(&context, renderer, false, &why) || ctx.generation() != generation)
+        || !ctx.initialize(&context, renderer, software, &why) || ctx.generation() != generation)
         qFatal("Lost the resource owner across unbind or repeated initialization");
     store.destroy(ctx);
     if (store.id || ctx.gl()->glIsBuffer(originalBuffer)) qFatal("Buffer cleanup failed");
-    checkAmaze(ctx);
+    if (!ctx.beginWork()) qFatal("Compute context is unavailable before shader suppression probe");
+    ctx.setSuppressionProbe(suppressAfterColdCompile);
+    GLuint refused = ctx.compileComputeProgram(QStringLiteral("cold_compile_suppression_probe"),
+        "#version 430\n#error intentional_cold_compile_probe\n", &why);
+    ctx.setSuppressionProbe(nullptr);
+    if (refused || shaderAdmissionChecks != 4 || !why.contains("suppression") || !ctx.beginWork())
+        qFatal("Failed to end cold shader work on suppression: %s", qPrintable(why));
+    std::puts("cold_shader_suppression=refused");
+    checkAmaze(ctx, 1008, 538);
+    checkAmaze(ctx, 641, 485);
+    checkAmaze(ctx, 480, 480);
+    GpuGlComputeAmaze brokenAmaze;
+    brokenAmaze.failSecondProgramForTest = true;
+    if (brokenAmaze.ensurePrograms(ctx, &why) || !brokenAmaze.shaderFailed()
+        || !why.contains("intentional_amaze_compile_failure") || why != brokenAmaze.lastError())
+        qFatal("AMaZE lost its compiler diagnostic: %s", qPrintable(why));
+    const QString originalAmaze = why;
+    if (brokenAmaze.ensurePrograms(ctx, &why) || why != originalAmaze)
+        qFatal("AMaZE retried failed shader or lost its diagnostic");
     GpuGlComputeRecon broken;
     broken.injectInvalidKernelForTest();
     if (broken.ensurePrograms(ctx, &why) || !broken.shaderFailed() || broken.isReady()

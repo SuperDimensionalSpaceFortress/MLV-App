@@ -40,6 +40,9 @@ public:
 
 #ifdef MLVAPP_GL_RECON_PARITY_PROBE
     int batchLimitForTest = kMaxBatchTiles;
+    bool failSecondProgramForTest = false;
+    bool failLargeSecondStoreForTest = false;
+    size_t firstStoreBytesForTest() const { return m_wsFloat0.byteSize; }
     int capacityForTest() const { return m_allocatedTileCapacity; }
 #endif
 
@@ -238,7 +241,8 @@ private:
                              unsigned int inR16GlTexture);
 
     /* Validates the output (and R16 input) texture extent and format; sets reason on refusal. */
-    bool texturesMatchRequest(GpuGlComputeContext &ctx,
+    friend class GpuGlComputeRecon;
+    static bool texturesMatchRequest(GpuGlComputeContext &ctx,
                               unsigned int outRgba16GlTexture,
                               unsigned int inR16GlTexture,
                               int width,

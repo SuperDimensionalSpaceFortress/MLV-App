@@ -108,6 +108,7 @@ public:
 
     using SuppressionProbe = bool (*)();
     void setSuppressionProbe(SuppressionProbe probe) { m_suppressed = probe; }
+    quint64 submittedDispatches() const { return m_dispatchCount; }
     bool beginWork();
     bool workOk();
     void useProgram(GLuint program);
@@ -151,6 +152,7 @@ private:
     void saveProgramBinary(GLuint program, const QString &cacheFilePath, const QString &identity);
 
     SuppressionProbe m_suppressed = nullptr;
+    quint64 m_dispatchCount = 0;
     bool m_failedWork = false;
     QOpenGLContext *m_context = nullptr;
     QOpenGLExtraFunctions *m_gl = nullptr;
