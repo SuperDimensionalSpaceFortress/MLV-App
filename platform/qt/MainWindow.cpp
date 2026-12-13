@@ -8635,6 +8635,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     // presented-colour analysis read it at its own dims, never the source's.
     const int scopeSourceWidth = result.processedWidth > 0 ? result.processedWidth : sourceWidth;
     const int scopeSourceHeight = result.processedHeight > 0 ? result.processedHeight : sourceHeight;
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A3; r1b A2/A3): the scale this frame was actually developed at, measured
+    // (clip width / developed width) on every route, so the CPU auto-scale controller retires a rung it cannot get.
+    m_cpuAutoScaleAchievedScale =
+        ( task.mlvWidth > 0 && scopeSourceWidth > 0 && task.mlvWidth >= scopeSourceWidth )
+            ? task.mlvWidth / scopeSourceWidth
+            : 0;
     const bool useScopeSourceImage =
         scopeSourceImage != nullptr
         && scopeSourceImageSize >= static_cast<size_t>( scopeSourceWidth ) * static_cast<size_t>( scopeSourceHeight ) * 3u;
@@ -9203,18 +9209,6 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
             honourScaleRefusal == Debayered16HonourScaleRefusal::None;
         requestContext.cpuDebayered16HonourScaleReason =
             QString::fromLatin1( debayered16HonourScaleRefusalReason( honourScaleRefusal ) );
-        /* CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A3): may the CPU auto-scale controller step to x8? Only when this
-         * request's context would present x8 (a reduced x4 source the prep halves); otherwise an x8 request
-         * develops at full size, so the controller stops at x4. */
-        PlaybackPrepReducedInputs prepInputsX8 = prepInputs;
-        prepInputsX8.requestedScale = 8;
-        Debayered16HonourScaleInputs honourScaleX8 = honourScale;
-        honourScaleX8.requestedScale = 8;
-        honourScaleX8.prepFactor = playbackPrepHonourScaleOverallFactor(
-            prepInputsX8, debayered16HonourScaleReducedReconScale( 8 ) );
-        m_cpuAutoScaleX8Presentable =
-            honourScaleX8.prepFactor == 8
-            && debayered16HonourScaleRefusal( honourScaleX8 ) == Debayered16HonourScaleRefusal::None;
     }
 
     RenderFrameThread::PresentationPreparationOptions presentationPreparation;
@@ -29765,7 +29759,9 @@ void MainWindow::applyPlaybackQualityMode( int mode, bool persist, bool forceRef
         playbackQualityTierWriteToSettings(
             pqMode, PlaybackQualityTier::Dev, QDateTime::currentMSecsSinceEpoch() );
     }
-    resetPlaybackQualityAutoRunState();
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r1b (A6): re-selecting the active mode keeps the controller's session floor; a
+    // real mode change is a new workload and starts the controller over.
+    resetPlaybackQualityAutoRunState( mode == previousMode );
 
     if ( persist )
     {
@@ -29845,7 +29841,9 @@ void MainWindow::applyPlaybackAutoTargetFps( int targetFps, bool persist )
         targetFps = 30;
     }
     m_playbackAutoTargetFps = targetFps;
-    resetPlaybackQualityAutoRunState();
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r1b (A6): the Auto sampler's target is not the CPU controller's budget (the clip
+    // rate) nor its workload, so the controller keeps its session floor here.
+    resetPlaybackQualityAutoRunState( true );
     if ( ui->actionPlaybackAutoTarget24 )
         ui->actionPlaybackAutoTarget24->setChecked( targetFps == 24 );
     if ( ui->actionPlaybackAutoTarget30 )
@@ -43340,21 +43338,24 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 ? ( presentStamp - m_cpuAutoScaleLastPresentTime ) * 1000.0
                 : 0.0;
         m_cpuAutoScaleLastPresentTime = presentStamp;
+        // r1b (A4): the GUI image conversion / pixmap hand-off region (timed before the present region) and the
+        // finish tail up to this decision both count.
         const double workMs =
             playbackCpuAutoScaleWorkMs(
                 readyFrame.stageTimingTelemetry.value( QStringLiteral("render_thread_work_ms") ).toDouble(),
                 readyFrame.stageTimingTelemetry.value( QStringLiteral("playback_prep_worker_build_ms") ).toDouble(),
+                readyFrame.stageTimingTelemetry.value( QStringLiteral("playback_prep_region_image_ms") ).toDouble(),
                 m_lastDrawFrameReadyPresentMs,
-                ( drawTotalEndStageTime - splitFinishEntry ) * 1000.0 );
+                ( mlv_stage_timing_now() - splitFinishEntry ) * 1000.0 );
         // r1 (A7): the clip's own playback rate.
         const double budgetMs =
             playbackCpuAutoScaleBudgetMs( static_cast<double>( getPlaybackFramerate() ) );
         const int previousScale = m_playbackQualityActiveScale;
-        // r1 (A3): never a rung the prep cannot present (x8 needs a reduced source the prep can halve).
+        // r1 (A3; r1b A2/A3): a rung the route presents finer than requested is retired, measured per frame.
         const int nextScale =
             m_cpuAutoScaleController.recordFrameAndDecide(
                 previousScale, workMs, presentIntervalMs, budgetMs,
-                m_cpuAutoScaleX8Presentable ? 8 : 4 );
+                m_cpuAutoScaleAchievedScale );
         if( nextScale != previousScale )
         {
             qInfo().noquote()

@@ -1198,7 +1198,7 @@ private:
     PlaybackQualityAutoSampler m_playbackQualitySampler;
     PlaybackQualityCpuAutoScaleController m_cpuAutoScaleController;
     double m_cpuAutoScaleLastPresentTime = 0.0;
-    bool m_cpuAutoScaleX8Presentable = false;   // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A3): set per request in drawFrame()
+    int m_cpuAutoScaleAchievedScale = 0;   // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A3): measured per presented frame
     // LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: writes look_assist.apply.timing when the outermost apply returns.
     class LookAssistApplyTimingScope
     {

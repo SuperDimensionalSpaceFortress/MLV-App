@@ -18,6 +18,7 @@
 #include <QString>
 #include <QTextStream>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -711,7 +712,9 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1MainWindowWiring)
     /* A4: the env auto alias (-1) is automatic, not a block. */
     ASSERT_FALSE( finish.contains( QStringLiteral( "playback_scale_factor_env_override() == 0" ) ) );
     /* A11: the request policy and the ownership gate share the Fast Dual ISO x8 pin. */
-    ASSERT_TRUE( source.count( QStringLiteral( "playbackScalePolicyPinsFastDualIsoX8(" ) ) >= 2 );
+    /* r1b A1: the two live callers use the member wrapper; the wrapper calls the shared policy helper. */
+    ASSERT_TRUE( source.count( QStringLiteral( "playbackScalePolicyPinsFastDualIsoX8Now()" ) ) >= 2 );
+    ASSERT_TRUE( source.contains( QStringLiteral( "return playbackScalePolicyPinsFastDualIsoX8(" ) ) );
     /* A5: active work, not queue wait; cadence from the presenter hand-off. */
     ASSERT_FALSE( finish.contains( QStringLiteral( "+ m_lastDrawFrameReadyTotalMs;" ) ) );
     ASSERT_TRUE( finish.contains( QStringLiteral( "playbackCpuAutoScaleWorkMs(" ) ) );
@@ -720,8 +723,20 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1MainWindowWiring)
     /* A7: the clip's own rate, never 24 fps for a 1 fps clip. */
     ASSERT_FALSE( finish.contains( QStringLiteral( "getPlaybackFramerate() > 1.0" ) ) );
     ASSERT_TRUE( finish.contains( QStringLiteral( "playbackCpuAutoScaleBudgetMs(" ) ) );
-    /* A3: the controller is capped at the finest rung the prep can present. */
-    ASSERT_TRUE( finish.contains( QStringLiteral( "m_cpuAutoScaleX8Presentable" ) ) );
+    /* A3 (r1b A2/A3): the controller is fed the measured achieved scale of each presented frame. */
+    ASSERT_TRUE( finish.contains( QStringLiteral( "m_cpuAutoScaleAchievedScale" ) ) );
+    ASSERT_TRUE( source.contains( QStringLiteral( "m_cpuAutoScaleAchievedScale =" ) ) );
+    /* r1b A4: the image hand-off region counts as work. */
+    ASSERT_TRUE( finish.contains( QStringLiteral( "playback_prep_region_image_ms" ) ) );
+    /* r1b A6: re-selecting the Auto target or the active quality mode keeps the floor. */
+    const QString autoTarget = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::applyPlaybackAutoTargetFps( int targetFps, bool persist )" ),
+        QStringLiteral( "if ( ui->actionPlaybackAutoTarget24 )" ) );
+    ASSERT_TRUE( autoTarget.contains( QStringLiteral( "resetPlaybackQualityAutoRunState( true );" ) ) );
+    const QString qualityMode = cpuAutoScaleBodyBetween(
+        source, QStringLiteral( "void MainWindow::applyPlaybackQualityMode( int mode, bool persist, bool forceRefresh )" ),
+        QStringLiteral( "if ( persist )" ) );
+    ASSERT_TRUE( qualityMode.contains( QStringLiteral( "resetPlaybackQualityAutoRunState( mode == previousMode );" ) ) );
     /* A6: a conform change keeps the session floor. */
     const QString conform = cpuAutoScaleBodyBetween(
         source, QStringLiteral( "void MainWindow::applyPlaybackConformSettings( bool persist )" ),
@@ -764,25 +779,89 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1OwnershipModeTable)
         true, false, 0, 0, playbackScalePolicyPinsFastDualIsoX8( true, PlaybackQualityMode::Fast, false, true ) ) );
 }
 
-/* r1 (A3): with x8 not presentable (maxScale 4) sustained overload stops at x4, and a controller found at x8
- * steps straight to x4. */
-TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A3NeverRequestsAnUnpresentableRung)
+/* r1 (A3), r1b (A2/A3): the cap is measured. A route that develops x8 requests at x4 (single ISO, kill switch)
+ * retires x8 and holds x4 under sustained overload; a route that reduces nothing (scopes visible) retires x2
+ * and holds Full; a route that presents x8 (Processed8 dual ISO recon) keeps it. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A3NeverHoldsAnUnpresentableRung)
+{
+    const double budgetMs = 1000.0 / 24.0;
+    struct Route { int finestPresentable; int expectFinal; };
+    for ( const Route route : { Route{ 4, 4 }, Route{ 1, 1 }, Route{ 8, 8 }, Route{ 2, 2 } } )
+    {
+        PlaybackQualityCpuAutoScaleController ctrl;
+        ctrl.reset();
+        int scale = 2;
+        int achieved = std::min( 2, route.finestPresentable );
+        int maxSeenAfterCap = 0;
+        for ( int i = 0; i < 300; ++i )
+        {
+            scale = ctrl.recordFrameAndDecide( scale, 80.0, 80.0, budgetMs, achieved );
+            achieved = std::min( scale, route.finestPresentable );   /* next presented frame */
+            if ( i >= 200 && scale > maxSeenAfterCap ) maxSeenAfterCap = scale;
+        }
+        ASSERT_EQ( route.expectFinal, scale );
+        ASSERT_EQ( route.expectFinal, maxSeenAfterCap );
+        ASSERT_EQ( route.expectFinal, ctrl.maxScale() );
+    }
+}
+
+/* r1b (A5): a conform pick right after an upgrade voids that upgrade's probation; a downgrade under the new
+ * budget is transient and the controller recovers. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1bA5ConformVoidsUpgradeProbation)
+{
+    const double budget24 = 1000.0 / 24.0;
+    const double budget25 = 1000.0 / 25.0;
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset();
+    int scale = 2;
+    for ( int i = 0; i < 28; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 42.0, budget24 );
+    ASSERT_EQ( 1, scale );
+    ctrl.resetWindows();   /* the conform handler's keep-floor path */
+    for ( int i = 0; i < 14; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budget25 );
+    ASSERT_EQ( 2, scale );
+    ASSERT_EQ( 1, ctrl.minAllowedScale() );
+    for ( int i = 0; i < 200; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 40.0, budget25 );
+    ASSERT_EQ( 1, scale );
+}
+
+/* r1b (A7): eight on-time intervals and two 300 ms gaps per ten frames is ~10.7 fps delivered: overload, never
+ * headroom. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1bA7IntermittentGapsAreACadenceMiss)
 {
     const double budgetMs = 1000.0 / 24.0;
     PlaybackQualityCpuAutoScaleController ctrl;
     ctrl.reset();
     int scale = 2;
-    for ( int i = 0; i < 200; ++i )
-        scale = ctrl.recordFrameAndDecide( scale, 80.0, 80.0, budgetMs, 4 );
-    ASSERT_EQ( 4, scale );
+    int finest = 2;
+    for ( int i = 0; i < 40; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, ( i % 10 ) >= 8 ? 300.0 : 42.0, budgetMs );
+        if ( scale < finest ) finest = scale;
+    }
+    ASSERT_EQ( 2, finest );
+    ASSERT_TRUE( scale >= 4 );
+}
+
+/* r1b (A8): a 1/16 fps native clip (16000 ms budget) whose intervals are 20000 ms is missing cadence; no clamp
+ * turns it into headroom. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1bA8LowNativeRateLongIntervalsAreOverload)
+{
+    const double budgetMs = playbackCpuAutoScaleBudgetMs( 1.0 / 16.0 );
+    ASSERT_TRUE( std::fabs( budgetMs - 16000.0 ) < 1e-6 );
+    PlaybackQualityCpuAutoScaleController ctrl;
     ctrl.reset();
-    ASSERT_EQ( 4, ctrl.recordFrameAndDecide( 8, 10.0, budgetMs, budgetMs, 4 ) );
-    /* x8 presentable: the same overload reaches x8. */
-    ctrl.reset();
-    scale = 2;
-    for ( int i = 0; i < 200; ++i )
-        scale = ctrl.recordFrameAndDecide( scale, 80.0, 80.0, budgetMs, 8 );
-    ASSERT_EQ( 8, scale );
+    int scale = 2;
+    int finest = 2;
+    for ( int i = 0; i < 28; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 20000.0, budgetMs );
+        if ( scale < finest ) finest = scale;
+    }
+    ASSERT_EQ( 2, finest );
+    ASSERT_TRUE( scale >= 4 );
 }
 
 /* r1 (A7): the budget is the clip's own rate (1 fps -> 1000 ms), and valid work far inside it never downgrades. */
@@ -806,16 +885,24 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A7BudgetIsTheClipRate)
  * is 16 ms of work and does not downgrade at 24 fps. */
 TEST(PlaybackQualityAutoSampler, CpuAutoScaleR1A5WorkIsActiveWorkOnly)
 {
-    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( 10.0, 4.0, 1.0, 1.0 ) - 16.0 ) < 1e-9 );
-    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( 10.0, -3.0, std::nan( "" ), 2.0 ) - 12.0 ) < 1e-9 );
-    ASSERT_TRUE( playbackCpuAutoScaleWorkMs( 0.0, 0.0, 0.0, 0.0 ) == 0.0 );
+    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( 10.0, 4.0, 0.0, 1.0, 1.0 ) - 16.0 ) < 1e-9 );
+    ASSERT_TRUE( std::fabs( playbackCpuAutoScaleWorkMs( 10.0, -3.0, 0.0, std::nan( "" ), 2.0 ) - 12.0 ) < 1e-9 );
+    ASSERT_TRUE( playbackCpuAutoScaleWorkMs( 0.0, 0.0, 0.0, 0.0, 0.0 ) == 0.0 );
     const double budgetMs = 1000.0 / 24.0;
     PlaybackQualityCpuAutoScaleController ctrl;
     ctrl.reset();
     int scale = 2;
     for ( int i = 0; i < 14; ++i )
-        scale = ctrl.recordFrameAndDecide( scale, playbackCpuAutoScaleWorkMs( 10.0, 4.0, 1.0, 1.0 ), budgetMs, budgetMs );
+        scale = ctrl.recordFrameAndDecide( scale, playbackCpuAutoScaleWorkMs( 10.0, 4.0, 0.0, 1.0, 1.0 ), budgetMs, budgetMs );
     ASSERT_EQ( 2, scale );
+    /* r1b (A4): the 25 ms image hand-off counts -- 10 + 4 + 25 + 1 + 2 = 42 ms is over the 39.6 ms threshold. */
+    const double withHandOff = playbackCpuAutoScaleWorkMs( 10.0, 4.0, 25.0, 1.0, 2.0 );
+    ASSERT_TRUE( std::fabs( withHandOff - 42.0 ) < 1e-9 );
+    ctrl.reset();
+    scale = 2;
+    for ( int i = 0; i < 14; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, withHandOff, 42.0, budgetMs );
+    ASSERT_EQ( 4, scale );
 }
 
 /* r1 (A6): resetWindows() keeps a failed-upgrade floor; a different frame budget re-opens every rung; reset()
