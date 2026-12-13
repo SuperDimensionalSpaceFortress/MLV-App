@@ -2691,6 +2691,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 QStringLiteral("GPU playback recon no-readback request was not armed");
         }
         stampReconStage( "phase3_recon_before_scope_setup_stage_time" );
+        const playback_backend::OpenGlReconScope glReconScope(
+            allowGpuPlaybackReconTexturePrepareOnly && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread() );
         const GpuPlaybackReconScope gpuPlaybackReconScope(
             entry.request.presentationContext.playbackActive );
         const GpuPlaybackReconTexturePresentScope gpuPlaybackReconTexturePresentScope(
@@ -3141,6 +3143,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
             stampReconStage( "phase3_recon_after_prepared_state_snapshot_stage_time" );
             stampReconStage( "phase3_recon_before_candidate_validation_stage_time" );
             if( gpuPlaybackReconTextureInputAvailable
+             && ( !playback_backend::openGlComputeRequested() || prepareOnlyUsed )
              && gpuPlaybackReconTextureStateSnapshotOk
              && gpuPlaybackReconTextureBayerSnapshotCopied )
             {
@@ -5665,7 +5668,8 @@ bad_frame_redraw:
                         slot.gpuAmazeTextureBlackLevel = getMlvBlackLevel( m_pMlvObject );
                         slot.gpuAmazeTextureWbMultipliers = normalizedWbMultipliers6500();
                         rendererDescription =
-                            QStringLiteral("pending CUDA AMaZE post-WB GL texture present");
+                            openGlComputeAvailable ? QStringLiteral("pending OpenGL compute AMaZE texture present")
+                                                   : QStringLiteral("pending CUDA AMaZE post-WB GL texture present");
                         usedGpuAmazeDebayer = true;
                         slot.stageTimingTelemetry.insert(
                             QStringLiteral("gpu_amaze_texture_present_candidate"),
@@ -5686,8 +5690,8 @@ bad_frame_redraw:
                 }
                 else
                 {
-                    usedGpuAmazeDebayer =
-                        gpuAmazeDebayerApplyGpuOffscreen( m_gpuAmazeDebayerRawFrame.data(),
+                    usedGpuAmazeDebayer = !playback_backend::openGlComputeRequested()
+                        && gpuAmazeDebayerApplyGpuOffscreen( m_gpuAmazeDebayerRawFrame.data(),
                                                           slot.rawImage16.data(),
                                                           width,
                                                           height,

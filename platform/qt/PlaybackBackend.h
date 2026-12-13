@@ -10,6 +10,7 @@
 
 #include "PlaybackBackendPolicy.h"
 #include "CrashForensics.h"
+#include "../../src/mlv/llrawproc/llrawproc.h"
 
 namespace playback_backend
 {
@@ -30,6 +31,19 @@ inline bool openGlComputeRequested()
         guiManagedMarkerSet( qgetenv( "MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED" ) ) );
     return requested;
 }
+
+class OpenGlReconScope
+{
+public:
+    explicit OpenGlReconScope(bool admitted)
+        : previous(llrpSetOpenGlReconRouteForCurrentThread(
+              openGlComputeRequested() ? (admitted ? 1 : -1) : 0)) {}
+    ~OpenGlReconScope() { llrpSetOpenGlReconRouteForCurrentThread(previous); }
+    OpenGlReconScope(const OpenGlReconScope &) = delete;
+    OpenGlReconScope &operator=(const OpenGlReconScope &) = delete;
+private:
+    int previous;
+};
 
 inline bool useOpenGlCompute( bool requested, bool supported, bool failed, bool suppressed )
 {

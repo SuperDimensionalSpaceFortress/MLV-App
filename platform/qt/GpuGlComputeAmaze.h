@@ -26,6 +26,10 @@ public:
     static constexpr int kTileSize = 512;
     static constexpr int kTileHalf = kTileSize / 2;
     static constexpr int kTileHalo = 16;
+    static constexpr bool inputGeometryAccepted(int width, int height)
+    {
+        return width > 2 * kTileHalo && height > 2 * kTileHalo;
+    }
     static constexpr int kTileStep = kTileSize - 2 * kTileHalo;
     static constexpr int kTileSamples = kTileSize * kTileSize;
     static constexpr int kHalfTileSamples = kTileSize * kTileHalf;

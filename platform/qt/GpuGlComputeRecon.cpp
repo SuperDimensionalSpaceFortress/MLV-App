@@ -953,19 +953,21 @@ void setUniform4i(QOpenGLExtraFunctions *gl, GLuint prog, const char *name, cons
     if (loc >= 0) gl->glUniform4i(loc, v[0], v[1], v[2], v[3]);
 }
 
-bool copySsboNoBarrier(GpuGlComputeContext &ctx,
+bool copyBeforeShaderBarrier(GpuGlComputeContext &ctx,
                        const GpuGlComputeContext::Ssbo &src,
                        const GpuGlComputeContext::Ssbo &dst,
                        size_t bytes)
 {
     QOpenGLExtraFunctions *gl = ctx.gl();
-    if (!gl || src.id == 0 || dst.id == 0 || bytes == 0) return false;
+    if (!gl || !src.id || !dst.id || !bytes || bytes > src.byteSize || bytes > dst.byteSize
+        || !ctx.workOk()) return false;
+    ctx.memoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     gl->glBindBuffer(GL_COPY_READ_BUFFER, src.id);
     gl->glBindBuffer(GL_COPY_WRITE_BUFFER, dst.id);
     gl->glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, static_cast<GLsizeiptr>(bytes));
     gl->glBindBuffer(GL_COPY_READ_BUFFER, 0);
     gl->glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-    return true;
+    return ctx.workOk();
 }
 
 bool copySsbo(GpuGlComputeContext &ctx,
@@ -973,7 +975,7 @@ bool copySsbo(GpuGlComputeContext &ctx,
               const GpuGlComputeContext::Ssbo &dst,
               size_t bytes)
 {
-    if (!copySsboNoBarrier(ctx, src, dst, bytes)) return false;
+    if (!copyBeforeShaderBarrier(ctx, src, dst, bytes)) return false;
     ctx.memoryBarrierSsbo();
     return true;
 }
@@ -1029,10 +1031,14 @@ bool GpuGlComputeRecon::ensurePrograms(GpuGlComputeContext &ctx, QString *reason
     for (int i = 0; i < kKernelCount; ++i)
     {
         QString log;
-        m_programs[i] = ctx.compileComputeProgram(
-            QString::fromLatin1(specs[static_cast<size_t>(i)].name),
-            specs[static_cast<size_t>(i)].source,
-            &log);
+        const ShaderSpec &spec = specs[static_cast<size_t>(i)];
+        const char *source = spec.source;
+#ifdef MLVAPP_GL_RECON_PARITY_PROBE
+        // Fail after the first shader so the probe also exercises partial cleanup.
+        if (m_invalidKernelForTest && i == kMean23)
+            source = "#version 430\n#error intentional_recon_compile_failure\n";
+#endif
+        m_programs[i] = ctx.compileComputeProgram(QString::fromLatin1(spec.name), source, &log);
         if (m_programs[i] == 0)
         {
             const QString preservedError = log.isEmpty()
@@ -1163,6 +1169,7 @@ bool GpuGlComputeRecon::ensureLutsUploaded(GpuGlComputeContext &ctx,
 
     const bool genChanged = (state->lut_generation != m_cachedLutGeneration) || !m_lutsUploaded;
 
+    m_lutsUploaded = false; // A partial upload invalidates the preceding stamp.
     if (genChanged || state->raw2ev != m_cachedRaw2evPtr)
     {
         if (!m_lutRaw2ev.upload(ctx, raw2evBytes, state->raw2ev)) return false;
@@ -1222,6 +1229,9 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
     {
         return fail(QStringLiteral("GL compute recon input or state is invalid"));
     }
+    // The CUDA chroma mesh and post-blend correction passes have no GL equivalent.
+    if (state->chroma_smooth_method != 0 || state->interp_method != 1 || state->use_fullres != 1)
+        return fail(QStringLiteral("Unsupported OpenGL Dual ISO reconstruction mode"));
     const int W = state->width;
     const int H = state->height;
     if (W < kMinReconWidth || H < kMinReconHeight)
@@ -1242,6 +1252,7 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
         return fail(QStringLiteral("GL compute recon frame constants are invalid"));
     }
 
+    if (!ctx.beginWork()) return fail(QStringLiteral("GL compute unavailable or suppressed"));
     if (!ensurePrograms(ctx, reason))
     {
         return false;
@@ -1371,8 +1382,9 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
     if (applyChromaSmooth)
     {
         const size_t u32Bytes = n * sizeof(uint32_t);
-        copySsboNoBarrier(ctx, m_bufBright, m_bufFullresSmooth, u32Bytes);
-        copySsboNoBarrier(ctx, m_bufDark, m_bufHalfresSmooth, u32Bytes);
+        if (!copyBeforeShaderBarrier(ctx, m_bufBright, m_bufFullresSmooth, u32Bytes)
+            || !copyBeforeShaderBarrier(ctx, m_bufDark, m_bufHalfresSmooth, u32Bytes))
+            return fail(QStringLiteral("GL compute chroma copy failed"));
         ctx.memoryBarrierSsbo();
 
         const GLuint p = m_programs[kChromaSmooth2x2];
@@ -1466,7 +1478,8 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
             ctx.dispatch2D(W, H, 16, 16);
             ctx.memoryBarrierSsbo();
         }
-        copySsbo(ctx, m_bufAlias, m_bufAliasAux, n * sizeof(uint32_t));
+        if (!copySsbo(ctx, m_bufAlias, m_bufAliasAux, n * sizeof(uint32_t)))
+            return fail(QStringLiteral("GL compute alias copy failed"));
         if (W > 12 && H > 12)
         {
             {
@@ -1606,12 +1619,13 @@ bool GpuGlComputeRecon::runToR16GlTexture(GpuGlComputeContext &ctx,
     gl->glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R16);
     ctx.useProgram(0);
 
+    if (!ctx.workOk()) return fail(QStringLiteral("GL compute reconstruction failed or suppressed"));
     const double totalMs = nowMs();
     if (timing)
     {
         std::memset(timing, 0, sizeof(*timing));
         timing->upload_ms = afterUploadMs;
-        timing->kernel_ms = totalMs - afterUploadMs;
+        // No device timestamp query. The measured span is host submission only.
         timing->total_ms = totalMs;
     }
     if (reason) reason->clear();

@@ -53,6 +53,13 @@ public:
                            llrpGpuPlaybackReconTiming_t *timing = nullptr,
                            QString *reason = nullptr);
 
+#ifdef MLVAPP_GL_RECON_PARITY_PROBE
+    // The hardware probe exercises the driver's actual compile-error path.
+    void injectInvalidKernelForTest() { m_invalidKernelForTest = true; }
+private:
+    bool m_invalidKernelForTest = false;
+public:
+#endif
     /* Introspection for unit tests. */
     static const std::vector<ShaderSpec> &shaderSpecs();
 

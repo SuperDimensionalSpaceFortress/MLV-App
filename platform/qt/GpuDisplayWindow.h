@@ -88,6 +88,7 @@ public:
     static bool supportsPreviewProcessingShaderIfActive(void);
     static bool previewProcessingShaderRefusedIfActive(void);
     static bool supportsGl43ComputeIfActive(void);
+    static bool refuseComputeAfterFailedPresent();
     static bool gl43ComputeAvailableIfActiveAnyThread(void);
     static void setRequireHardwareGlIfActive(bool required);
     /* Temporarily yield to the replaced QGraphicsView (GraphicsZoomView) while Zoom 100% /
@@ -544,6 +545,7 @@ private:
     bool m_isCoreProfile = false;
     bool m_previewProcessingShaderRefused = false;
     bool m_loggedPreviewProcessingRefusal = false;
+    bool m_glComputeRedrawRequested = false;
     std::atomic<bool> m_supportsGl43Compute{false};
     std::atomic<bool> m_gl43ComputeShaderFailed{false};
     GpuGlComputeContext m_glComputeContext;

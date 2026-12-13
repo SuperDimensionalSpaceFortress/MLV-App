@@ -9,6 +9,7 @@ the engine's own CPU filter. This executable is separate from playback.
 From the repository root, use a fresh output directory for every run.
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 $root = (Get-Location).Path
 $dir = Join-Path $root ('.claude-state/profiling/recon-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dir | Out-Null
@@ -41,7 +42,8 @@ if ($LASTEXITCODE) { throw 'probe build' }
 if ($LASTEXITCODE) { throw 'parity' }
 ```
 
-Require 12 rows, the intended hardware renderer and zero samples beyond
+Require the intentionally invalid kernel to be refused with its diagnostic preserved,
+12 rows, the intended hardware renderer and zero samples beyond
 one 16-bit output level. The tolerance allows final quantization roundoff.
 As a negative control, change the first sample of a **copy** of the 1100
 out_notch.u16 reference to zero. The probe should exit 1 and report one

@@ -3,9 +3,11 @@
 
 #include "../../platform/qt/GpuGlComputeContext.h"
 #include "../../platform/qt/GpuGlComputeRecon.h"
+#include "../../platform/qt/GpuGlComputeAmaze.h"
 #include "../../platform/qt/PlaybackBackend.h"
 
 #include <QFile>
+#include <QRegularExpression>
 #include <QString>
 
 #include <cstring>
@@ -44,6 +46,14 @@ TEST(GlComputeRecon, AllShadersHaveValidGlsl430ComputeStructure)
         ASSERT_TRUE(src.startsWith(QStringLiteral("#version 430")));
         ASSERT_TRUE(src.contains(QStringLiteral("layout(local_size_x = 16, local_size_y = 16")));
         ASSERT_TRUE(src.contains(QStringLiteral("void main()")));
+
+        // GLSL 4.30 section 3.6. A reserved identifier such as "packed" can
+        // otherwise pass the C++ suite and fail only on the first GPU frame.
+        static const QRegularExpression comments(QStringLiteral(R"(//[^\n]*|/\*[\s\S]*?\*/)"));
+        static const QRegularExpression reserved(QStringLiteral(
+            R"(\b(common|partition|active|asm|class|union|enum|typedef|template|this|packed|resource|goto|inline|noinline|public|static|extern|external|interface|long|short|half|fixed|unsigned|superp|input|output|hvec[234]|fvec[234]|sampler3DRect|filter|sizeof|cast|namespace|using)\b)"));
+        ASSERT_TRUE(reserved.isValid() && comments.isValid());
+        ASSERT_FALSE(reserved.match(QString(src).replace(comments, " ")).hasMatch());
 
         // Ensure no untranslated CUDA keywords remain.
         ASSERT_FALSE(src.contains(QStringLiteral("__global__")));
@@ -163,6 +173,13 @@ TEST(PlaybackBackendPolicy, OpenGlComputeReconGatingRejectsBelow43SoftwareCoreSu
     ASSERT_FALSE(playback_backend::openGlComputeReconEligible(4, 6, false, false, true, true));
     ASSERT_EQ(std::string(playback_backend::openGlComputeReconRefusalReason(4, 6, false, false, true, true)),
               std::string("core_profile_unsupported"));
+}
+
+TEST(GlComputeRecon, TileReflectionRequiresMoreThanTwoHalos)
+{
+    for (int w = -2; w <= 70; ++w)
+        for (int h = -2; h <= 70; ++h)
+            ASSERT_EQ(w > 32 && h > 32, GpuGlComputeAmaze::inputGeometryAccepted(w, h));
 }
 
 TEST(GlComputeRecon, ExplicitOverrideRequiredAndSuppressionAlwaysWins)

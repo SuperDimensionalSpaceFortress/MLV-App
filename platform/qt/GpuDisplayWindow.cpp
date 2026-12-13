@@ -193,7 +193,8 @@ const char *GpuDisplayWindow::environmentVariableName()
 
 bool GpuDisplayWindow::isRequestedByEnvironment()
 {
-    return windowEnvFlagEnabled(qgetenv(environmentVariableName()));
+    const QByteArray flag = qgetenv(environmentVariableName());
+    return flag.isNull() ? playback_backend::openGlComputeRequested() : windowEnvFlagEnabled(flag);
 }
 
 bool GpuDisplayWindow::isActive()
@@ -830,8 +831,19 @@ bool GpuDisplayWindow::previewProcessingShaderRefusedIfActive()
             true);
 }
 
+bool GpuDisplayWindow::refuseComputeAfterFailedPresent()
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if (!win || QThread::currentThread() != win->thread() || win->m_glComputeRedrawRequested) return false;
+    win->m_glComputeRedrawRequested = true;
+    win->m_supportsGl43Compute = false;
+    return true;
+}
+
 bool GpuDisplayWindow::supportsGl43ComputeIfActive()
 {
+    if (!playback_backend::openGlComputeRequested()) return false;
     QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
     if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized.load(std::memory_order_acquire) ) return false;
@@ -842,6 +854,7 @@ bool GpuDisplayWindow::supportsGl43ComputeIfActive()
 
 bool GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread()
 {
+    if (!playback_backend::openGlComputeRequested()) return false;
     QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
     if ( !win || !win->m_glInitialized.load(std::memory_order_acquire) ) return false;
@@ -1220,7 +1233,8 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
     if ( useGl43Compute )
     {
         QString reconWarmReason;
-        const bool reconProgramsOk = m_glComputeRecon.ensurePrograms(m_glComputeContext, &reconWarmReason);
+        const bool reconProgramsOk = !llrpGpuCudaSuppressed()
+            && m_glComputeRecon.ensurePrograms(m_glComputeContext, &reconWarmReason);
         if ( !reconProgramsOk && m_glComputeRecon.shaderFailed() )
         {
             m_gl43ComputeShaderFailed = true;
@@ -1387,7 +1401,10 @@ GpuDisplayWindow::GpuDisplayWindow(QWindow *parent)
 {
     QSurfaceFormat fmt = format();
 #ifndef Q_OS_MACOS
-    fmt.setVersion(3, 3);
+    if (playback_backend::openGlComputeRequested())
+        fmt.setVersion(4, 3);
+    else
+        fmt.setVersion(3, 3);
     fmt.setProfile(QSurfaceFormat::CompatibilityProfile);
 #endif
     fmt.setSwapInterval(playbackSwapInterval());
@@ -2509,7 +2526,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         }
     }
 
-    const bool ok = reconOk && amazeOk;
+    const bool ok = reconOk && amazeOk && ( !useGl43ComputeRecon || !llrpGpuCudaSuppressed() );
     const bool anyDrainBroken = drainBroken || gpuAmazeDebayerInlineDrainBroken();
     if ( amazeTiming.available )
     {
@@ -2639,6 +2656,8 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         timing->host_gap_ms = timing->wall_ms - timing->total_ms;
         timing->context_ms = contextMs;
         timing->setup_ms = setupMs;
+        // GL measures command submission only. Leave device timing unavailable.
+        if (useGl43ComputeRecon) timing->total_ms = reconWallMs + amazeWallMs;
         timing->recon_wall_ms = reconWallMs;
         timing->amaze_wall_ms = amazeWallMs;
         timing->post_ms = postMs;
@@ -3115,6 +3134,8 @@ void GpuDisplayWindow::initializeGL()
         m_glInitialized = true;
         m_previewProcessingShaderRefused = !playback_backend::openGlDisplayShaderEligible(
             m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0, true, m_isCoreProfile);
+        m_glComputeRedrawRequested = false;
+        m_glComputeContext.setSuppressionProbe([] { return llrpGpuCudaSuppressed() != 0; });
         QString glComputeReason;
         // r1 A1: no compute context is set up while the route is not admitted (no half-wired path).
         m_supportsGl43Compute =

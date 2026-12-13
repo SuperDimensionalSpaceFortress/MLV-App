@@ -5,7 +5,6 @@
 #include "GpuGlComputeAmaze.h"
 #include "GpuDebayer.h"
 
-#include <string>
 
 #ifndef GL_READ_ONLY
 #define GL_READ_ONLY 0x88B8
@@ -1761,6 +1760,7 @@ bool GpuGlComputeAmaze::ensureWorkspaceBuffers(GpuGlComputeContext &ctx, int til
     {
         return true;
     }
+    m_allocatedTileCapacity = 0;
     const size_t tiles = static_cast<size_t>(tileCount);
     const bool ok = m_wsFloat0.ensureAllocated(ctx, tiles * static_cast<size_t>(kFloatWs0Count) * sizeof(float))
         && m_wsFloat1.ensureAllocated(ctx, tiles * static_cast<size_t>(kFloatWs1Count) * sizeof(float))
@@ -1844,6 +1844,7 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
     const int totalTiles = tilesX * tilesY;
     if (totalTiles <= 0) return false;
 
+    if (!ctx.workOk()) return false;
     int batchCapacity = imin_i(totalTiles, kMaxBatchTiles);
     while (batchCapacity > 1 && !ensureWorkspaceBuffers(ctx, batchCapacity))
     {
@@ -1869,10 +1870,10 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
         gl->glBindImageTexture(1, inR16GlTexture, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R16);
     }
 
-    // The entries refuse a non-positive gain (wbGainsAccepted), so the gains are used as given.
-    const double wbR = wbMultipliers[0];
-    const double wbG = wbMultipliers[1];
-    const double wbB = wbMultipliers[2];
+    if (!ctx.workOk()) return false;
+    const float wbR = static_cast<float>(wbMultipliers[0] > 0.0 ? wbMultipliers[0] : 1.0);
+    const float wbG = static_cast<float>(wbMultipliers[1] > 0.0 ? wbMultipliers[1] : 1.0);
+    const float wbB = static_cast<float>(wbMultipliers[2] > 0.0 ? wbMultipliers[2] : 1.0);
 
     if (loadKernel != kTileLoadFloat)
     {
@@ -1971,11 +1972,15 @@ bool GpuGlComputeAmaze::executeTilePipeline(GpuGlComputeContext &ctx,
         ctx.useProgram(m_programs[kStoreTileRgba16PostWbUndo]);
         ctx.dispatchGroups(tileGroupsX, tileGroupsY, zGroups);
         ctx.memoryBarrierImage();
+        if (!ctx.workOk())
+        {
+            ctx.useProgram(0);
+            return false;
+        }
     }
 
     ctx.useProgram(0);
-    // r1 A4: a bind, uniform or dispatch that raised a GL error refuses the frame.
-    return ctx.drainGlErrors();
+    return ctx.workOk();
 }
 
 bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
@@ -1989,16 +1994,18 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
                                               QString *rendererDescription,
                                               GpuAmazeDebayerBackendTiming *timing)
 {
-    // r1b A22: a failed attempt never leaves an earlier frame's renderer or timing as its result.
-    markGpuTimingUnmeasured(timing);
-    if (rendererDescription) rendererDescription->clear();
-    if (!rawFrame || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height)
-        || !wbGainsAccepted(wbMultipliers))
+    if (!rawFrame || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height) || !wbMultipliers)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid input");
         return false;
     }
-    blackLevel = effectiveBlackLevel(blackLevel);
+
+    if (timing) *timing = {};
+    if (!ctx.beginWork())
+    {
+        if (reason) *reason = QStringLiteral("GL compute AMaZE unavailable or suppressed");
+        return false;
+    }
 
     if (!ensurePrograms(ctx, reason)) return false;
 
@@ -2021,7 +2028,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTexture(GpuGlComputeContext &ctx,
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    markGpuTimingUnmeasured(timing);
+    // The GL commands are asynchronous. No device timer was collected.
     if (reason) reason->clear();
     return true;
 }
@@ -2037,15 +2044,18 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContex
                                                               QString *rendererDescription,
                                                               GpuAmazeDebayerBackendTiming *timing)
 {
-    markGpuTimingUnmeasured(timing);
-    if (rendererDescription) rendererDescription->clear();
-    if (inR16GlTexture == 0 || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height)
-        || !wbGainsAccepted(wbMultipliers))
+    if (inR16GlTexture == 0 || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height) || !wbMultipliers)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid R16 texture input");
         return false;
     }
-    blackLevel = effectiveBlackLevel(blackLevel);
+
+    if (timing) *timing = {};
+    if (!ctx.beginWork())
+    {
+        if (reason) *reason = QStringLiteral("GL compute AMaZE unavailable or suppressed");
+        return false;
+    }
 
     if (!ensurePrograms(ctx, reason)) return false;
 
@@ -2061,7 +2071,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromR16GlTexture(GpuGlComputeContex
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    markGpuTimingUnmeasured(timing);
+    // The GL commands are asynchronous. No device timer was collected.
     if (reason) reason->clear();
     return true;
 }
@@ -2077,15 +2087,18 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
                                                          QString *rendererDescription,
                                                          GpuAmazeDebayerBackendTiming *timing)
 {
-    markGpuTimingUnmeasured(timing);
-    if (rendererDescription) rendererDescription->clear();
-    if (!bayer16 || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height)
-        || !wbGainsAccepted(wbMultipliers))
+    if (!bayer16 || outRgba16GlTexture == 0 || !inputGeometryAccepted(width, height) || !wbMultipliers)
     {
         if (reason) *reason = QStringLiteral("GL 4.3 compute AMaZE invalid Bayer16 input");
         return false;
     }
-    blackLevel = effectiveBlackLevel(blackLevel);
+
+    if (timing) *timing = {};
+    if (!ctx.beginWork())
+    {
+        if (reason) *reason = QStringLiteral("GL compute AMaZE unavailable or suppressed");
+        return false;
+    }
 
     if (!ensurePrograms(ctx, reason)) return false;
 
@@ -2110,7 +2123,7 @@ bool GpuGlComputeAmaze::renderPostWbGlTextureFromBayer16(GpuGlComputeContext &ct
     {
         *rendererDescription = QStringLiteral("OpenGL 4.3 Compute AMaZE (%1)").arg(ctx.rendererDescription());
     }
-    markGpuTimingUnmeasured(timing);
+    // The GL commands are asynchronous. No device timer was collected.
     if (reason) reason->clear();
     return true;
 }

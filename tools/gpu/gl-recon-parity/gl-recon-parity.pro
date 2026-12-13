@@ -1,4 +1,5 @@
 QT += gui opengl
+DEFINES += MLVAPP_GL_RECON_PARITY_PROBE
 CONFIG += console c++17 release
 CONFIG -= app_bundle
 ROOT = $$PWD/../../../platform/qt

@@ -11,7 +11,21 @@
 #include <cstdio>
 #include <vector>
 
+// Request the same adapter as platform/qt/main.cpp on hybrid laptops.
+#ifdef Q_OS_WIN
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 namespace {
+int checksBeforeLoss = 0;
+bool simulateLoss()
+{
+    return --checksBeforeLoss <= 0;
+}
+
 template<typename T>
 std::vector<T> readVector(const QString &name, size_t count)
 {
@@ -90,6 +104,25 @@ bool checkCase(GpuGlComputeContext &ctx, GpuGlComputeRecon &recon,
         glBindTexture(GL_TEXTURE_2D, texture);
         ctx.gl()->glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16, state.width, state.height);
         QString why;
+        if (generation == 1 && !notch)
+        {
+            // Refuse work after admission but before the first dispatch, and
+            // after several passes. A failed frame must never be published.
+            for (int limit : {2, 5})
+            {
+                checksBeforeLoss = limit;
+                ctx.setSuppressionProbe(simulateLoss);
+                if (recon.runToR16GlTexture(ctx, input.data(), n, &state, texture, nullptr, &why)
+                    || checksBeforeLoss > 0 || why.isEmpty())
+                    qFatal("A suppressed dispatch must invalidate the frame");
+                ctx.setSuppressionProbe(nullptr);
+            }
+            state.chroma_smooth_method = 1;
+            if (recon.runToR16GlTexture(ctx, input.data(), n, &state, texture, nullptr, &why))
+                qFatal("Unsupported chroma smoothing admitted");
+            state.chroma_smooth_method = 0;
+            std::puts("late_suppression=refused unsupported_chroma=refused");
+        }
         if (!recon.runToR16GlTexture(ctx, input.data(), n, &state, texture, nullptr, &why))
             qFatal("GL reconstruction failed: %s", qPrintable(why));
         std::vector<uint16_t> actual(n);
@@ -140,7 +173,20 @@ int main(int argc, char **argv)
     const auto renderer = QString::fromLatin1(reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
     std::printf("renderer=%s\n", qPrintable(renderer));
     QString why;
-    if (!ctx.initialize(&context, renderer, false, &why)) qFatal("%s", qPrintable(why));
+    if (!ctx.initialize(&context, renderer, false, &why))
+    {
+        std::fprintf(stderr, "%s\n", qPrintable(why));
+        return 2;
+    }
+    GpuGlComputeRecon broken;
+    broken.injectInvalidKernelForTest();
+    if (broken.ensurePrograms(ctx, &why) || !broken.shaderFailed() || broken.isReady()
+        || !why.contains("intentional_recon_compile_failure") || why != broken.lastError())
+        qFatal("Expected retained driver diagnostic, got %s", qPrintable(why));
+    const QString original = why;
+    if (broken.ensurePrograms(ctx, &why) || why != original)
+        qFatal("Failed shader was retried or lost its diagnostic");
+    std::puts("invalid_kernel=refused diagnostic=preserved");
     GpuGlComputeRecon recon;
     bool passed = true;
     for (int i = 1; i < args.size(); ++i)

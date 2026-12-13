@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <limits>
 
 #ifndef GL_COMPUTE_SHADER
 #define GL_COMPUTE_SHADER 0x91B9
@@ -276,8 +277,7 @@ bool GpuGlComputeContext::tryLoadProgramBinary(GLuint program,
                           static_cast<GLsizei>(binaryData.size()));
     GLint linkStatus = GL_FALSE;
     m_gl->glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
-    // r1c A29: a rejected binary (e.g. GL_INVALID_ENUM for an unsupported format) must not leave
-    // an error pending for a later, unrelated check to consume.
+    // A rejected binary may leave GL_INVALID_ENUM. A source retry is valid.
     const bool clean = drainGlErrors();
     return clean && linkStatus == GL_TRUE;
 }
@@ -402,7 +402,8 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
 
     if (m_supportsProgramBinary)
     {
-        saveProgramBinary(program, cachePath, cacheHash);
+        saveProgramBinary(program, cachePath);
+        drainGlErrors(); // A driver may decline binary caching after a successful link.
     }
     if (logOut) logOut->clear();
     return program;
@@ -415,6 +416,29 @@ void GpuGlComputeContext::deleteProgram(GLuint &program)
         m_gl->glDeleteProgram(program);
     }
     program = 0;
+}
+
+bool GpuGlComputeContext::drainGlErrors()
+{
+    if (!m_gl) return false;
+    for (int i = 0; i < 32; ++i)
+        if (m_gl->glGetError() == GL_NO_ERROR) return i == 0;
+    return false;
+}
+
+bool GpuGlComputeContext::beginWork()
+{
+    m_failedWork = false;
+    return workOk();
+}
+
+bool GpuGlComputeContext::workOk()
+{
+    // A skipped kernel invalidates the whole output, even if the session state
+    // changes again before the final texture handoff.
+    if (!isReady() || !drainGlErrors() || (m_suppressed && m_suppressed()))
+        m_failedWork = true;
+    return !m_failedWork;
 }
 
 void GpuGlComputeContext::useProgram(GLuint program)
@@ -446,21 +470,25 @@ bool GpuGlComputeContext::drainGlErrors()
 void GpuGlComputeContext::dispatch2D(int width, int height, int localSizeX, int localSizeY)
 {
     if (!m_gl || width <= 0 || height <= 0 || localSizeX <= 0 || localSizeY <= 0) return;
-    const GLuint gx = dispatchGroupCount(width, localSizeX);
-    const GLuint gy = dispatchGroupCount(height, localSizeY);
-    m_gl->glDispatchCompute(gx, gy, 1);
+    const GLuint gx = static_cast<GLuint>((width + localSizeX - 1) / localSizeX);
+    const GLuint gy = static_cast<GLuint>((height + localSizeY - 1) / localSizeY);
+    dispatchGroups(gx, gy, 1);
 }
 
 void GpuGlComputeContext::dispatch1D(int count, int localSizeX)
 {
     if (!m_gl || count <= 0 || localSizeX <= 0) return;
-    const GLuint gx = dispatchGroupCount(count, localSizeX);
-    m_gl->glDispatchCompute(gx, 1, 1);
+    const GLuint gx = static_cast<GLuint>((count + localSizeX - 1) / localSizeX);
+    dispatchGroups(gx, 1, 1);
 }
 
 void GpuGlComputeContext::dispatchGroups(GLuint groupsX, GLuint groupsY, GLuint groupsZ)
 {
-    if (!m_gl || groupsX == 0 || groupsY == 0 || groupsZ == 0) return;
+    if (!groupsX || !groupsY || !groupsZ || !workOk())
+    {
+        m_failedWork = true;
+        return;
+    }
     m_gl->glDispatchCompute(groupsX, groupsY, groupsZ);
 }
 
@@ -484,14 +512,12 @@ bool GpuGlComputeContext::Ssbo::ensureAllocated(GpuGlComputeContext &ctx,
                                               const void *initialData,
                                               GLenum usage)
 {
-    if (!ctx.isReady() || !ctx.isCurrent() || bytes == 0 || bytes > size_t(PTRDIFF_MAX)) return false;
-    if (id && ownerGeneration != ctx.generation()) return false;
+    if (!ctx.isReady() || !bytes || bytes > size_t((std::numeric_limits<GLsizeiptr>::max)())) return false;
     QOpenGLExtraFunctions *gl = ctx.gl();
     if (id == 0)
     {
         gl->glGenBuffers(1, &id);
-        if (id == 0) return false;
-        ownerGeneration = ctx.generation();
+        if (!ctx.drainGlErrors() || !id) return false;
     }
     if (byteSize < bytes || initialData != nullptr)
     {
@@ -502,8 +528,6 @@ bool GpuGlComputeContext::Ssbo::ensureAllocated(GpuGlComputeContext &ctx,
                          initialData,
                          usage);
         gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-        // r1 A4: a failed store (GL_OUT_OF_MEMORY) leaves no usable capacity; record none, so the
-        // next call retries the allocation instead of skipping it.
         if (!ctx.drainGlErrors())
         {
             byteSize = 0;
@@ -519,8 +543,9 @@ bool GpuGlComputeContext::Ssbo::upload(GpuGlComputeContext &ctx,
                                      const void *data,
                                      size_t offset)
 {
-    if (!ctx.isReady() || !data || !uploadFits(byteSize, offset, bytes)) return false;
-    if (!ensureAllocated(ctx, offset + bytes)) return false;
+    if (!ctx.isReady() || !data || bytes == 0) return false;
+    if (offset > (std::numeric_limits<size_t>::max)() - bytes
+        || !ensureAllocated(ctx, offset + bytes)) return false;
     QOpenGLExtraFunctions *gl = ctx.gl();
     ctx.drainGlErrors();
     gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER, id);

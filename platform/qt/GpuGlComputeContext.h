@@ -106,6 +106,11 @@ public:
                                  QString *logOut = nullptr);
     void deleteProgram(GLuint &program);
 
+    using SuppressionProbe = bool (*)();
+    void setSuppressionProbe(SuppressionProbe probe) { m_suppressed = probe; }
+    bool beginWork();
+    bool workOk();
+    bool drainGlErrors();
     void useProgram(GLuint program);
     void dispatch2D(int width, int height, int localSizeX = 16, int localSizeY = 16);
     void dispatch1D(int count, int localSizeX = 256);
@@ -146,6 +151,8 @@ private:
     bool tryLoadProgramBinary(GLuint program, const QString &cacheFilePath, const QString &expectedIdentity);
     void saveProgramBinary(GLuint program, const QString &cacheFilePath, const QString &identity);
 
+    SuppressionProbe m_suppressed = nullptr;
+    bool m_failedWork = false;
     QOpenGLContext *m_context = nullptr;
     QOpenGLExtraFunctions *m_gl = nullptr;
     QMetaObject::Connection m_nativeContextWatch;

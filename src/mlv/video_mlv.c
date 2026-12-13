@@ -10208,6 +10208,8 @@ static int mlv_gpu_playback_recon_requested_via_env(void)
      * refuse its reduced plan on the env alone (it reconstructed full res: 53-81
      * ms a frame against 6 ms, under half the CPU route's fps on Bachelor). */
     if (llrpGpuCudaSuppressed()) return 0;
+    const int gl = llrpOpenGlReconRouteForCurrentThread();
+    if (gl) return gl > 0;
     const char * gpu = getenv("MLVAPP_GPU_PLAYBACK_RECON");
     return (gpu && *gpu && strcmp(gpu, "0") != 0 && strcmp(gpu, "false") != 0) ? 1 : 0;
 }
@@ -10265,7 +10267,7 @@ static int mlv_dualiso_preview_scale_recon_plan_internal(mlvObject_t * video,
         plan->reason = "GPU playback recon not requested";
         return 0;
     }
-    if (gpu && llrpGpuPlaybackReconReducedIsoNotchAvailable() == 0)
+    if (gpu && !llrpOpenGlReconRouteForCurrentThread() && llrpGpuPlaybackReconReducedIsoNotchAvailable() == 0)
     {
         /* PLAYBACK-CUDA-HONOUR-SCALE-1 r2: without the notch a reduced recon
          * shows the 4-row ISO mesh; stay on the full-res texture route. Not
