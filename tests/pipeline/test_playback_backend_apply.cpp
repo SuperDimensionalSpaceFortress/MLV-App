@@ -3135,7 +3135,8 @@ TEST(PlaybackBackendApply, ALossAnotherInstanceStoresWhileTheHandlerRunsStillCou
 // reads `end` at the end of the store read. `before` is T+40, T+49, T+50 or T+60 and `end` is swept T+40 .. T+60 in 1 ms steps,
 // so each side of the stored row's time is crossed in both directions (a clock that moves on, and one that steps back). The row
 // counts, and the safe start is set, exactly when `end` is not before T+50: `before` never decides it. A reading taken right
-// after the before-read hook (sol's mutation) reads `before` and fails 40 of the 84 points.
+// after the before-read hook (sol's mutation) reads `before` and fails 42 of the 84 points (11 each at T+40 and T+49, 10 each at
+// T+50 and T+60; adversary d0b15269:A7).
 TEST(PlaybackBackendApply, TheSecondClockReadingIsTakenAtTheEndOfTheStoreRead)
 {
     namespace core = GpuDeviceLossBreakerCore;
@@ -3555,6 +3556,47 @@ TEST(PlaybackBackendApply, TheHandlersFormRecordsALossThatIsTheHistoryRowItErase
     ASSERT_EQ(T, recent[1].utcMs);
     ASSERT_EQ(1, r.sameProfileInWindow);
     ASSERT_FALSE(r.setSafeStart);
+}
+
+// r4 (adversary d0b15269:A4): a row passed as an rvalue (std::move(recent[0])) is copied as well, never moved out of the history.
+// With the loss taken by value, the parameter was move-constructed from the row, which stayed in the history empty: [empty,K]
+// was stored and the count was 1, where an lvalue or a copy stores [K,K] and counts 2. RED on d0b15269.
+TEST(PlaybackBackendApply, TheHandlersFormNeverMovesALossOutOfTheHistory)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    const long long T = kPinnedClockMs;
+    std::vector<core::Loss> recent = {{T, "K"}};
+    const core::RecordResult r = core::recordHandledLoss(recent, std::move(recent[0]), T);
+    ASSERT_EQ(2, (int)recent.size());
+    ASSERT_EQ(std::string("K,K"), recent[0].key + "," + recent[1].key);
+    ASSERT_EQ(2, r.sameProfileInWindow);
+    ASSERT_TRUE(r.setSafeStart);
+}
+
+// r4 (adversary d0b15269:A1, DISTINGUISH): a loss handled more than kWindowMs after its fault counts at the handler's clock (the
+// base's rule, base GpuDeviceLossBreaker.cpp:164, kept by core::lossTimeFor: a fault time that old is read as a wrong clock), and
+// a stored loss within kWindowMs of that clock is its repeat. The A1 input: fault T handled at T+609000, a stored loss at
+// T+601000 on the same profile. The base set the safe start for it with that row alone; with seven other profiles stored after
+// it (eight rows) the base's cap evicted the row before its count and missed the repeat, which r2 ruled a defect (adversary
+// 30ef1b44:A1: the count comes before the cap). The decision is now the same for one row and for eight.
+TEST(PlaybackBackendApply, ALateHandledLossCountsAtItsClockWhateverTheHistoryLength)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    const long long T = kPinnedClockMs;
+    const std::string k = "unknown;unknown;unknown";
+    const long long lossMs = core::lossTimeFor(T, T + 609000);
+    ASSERT_EQ(T + 609000, lossMs);
+    for (const int others : {0, 7})
+    {
+        std::vector<core::Loss> recent = {{T + 601000, k}};
+        for (int i = 0; i < others; ++i) recent.push_back({T + 602000 + 1000 * i, "p" + std::to_string(i)});
+        const core::RecordResult r = core::recordHandledLoss(recent, {lossMs, k}, T + 609000);
+        const std::string tag = "rows=" + std::to_string(1 + others);
+        ASSERT_EQ(tag + " count=2", tag + " count=" + std::to_string(r.sameProfileInWindow));
+        ASSERT_TRUE(r.setSafeStart);
+        ASSERT_EQ((int)std::min<std::size_t>(2 + others, core::kMaxRecent), (int)recent.size());
+        ASSERT_EQ(lossMs, recent.back().utcMs);
+    }
 }
 
 // r20 (adversary 6a14e44d:A9): a start flagged at 610.74 reads the card at 610.74; GL at clip open shows 611.02, so that flag

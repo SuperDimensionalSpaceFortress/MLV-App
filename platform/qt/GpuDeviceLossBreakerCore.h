@@ -217,14 +217,16 @@ inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, lo
  * nowMs, the clock reading taken after the store, is dropped whatever the loss's own time, then recordLoss. The loss's time was
  * checked against an earlier reading, so after a clock step back it can be later than nowMs; it must not lift the bound to
  * itself and keep a stored entry ahead of the clock. The loss keeps its time (as the base stamped it). The drop is in place
- * (adversary 30ef1b44:A2): no stored entry is copied before recordLoss prunes it. The loss is taken BY VALUE (r4, sol r3c B1):
- * it is copied before the drop, so a loss that is a row of `recent` is recorded as that row was, never as the row remove_if moved
- * into its slot or as an erased one. */
-inline RecordResult recordHandledLoss(std::vector<Loss> & recent, const Loss loss, long long nowMs)
+ * (adversary 30ef1b44:A2): no stored entry is copied before recordLoss prunes it. The loss is COPIED before the drop (r4, sol r3c
+ * B1), so a loss that is a row of `recent` is recorded as that row was, never as the row remove_if moved into its slot or as an
+ * erased one. It is taken by const reference and copied in the body, not by value (adversary d0b15269:A4): a by-value parameter
+ * is move-constructed from `std::move(recent[i])`, which empties the row that stays in the history. */
+inline RecordResult recordHandledLoss(std::vector<Loss> & recent, const Loss & loss, long long nowMs)
 {
+    const Loss supplied = loss;
     recent.erase(std::remove_if(recent.begin(), recent.end(), [nowMs](const Loss & e) { return e.utcMs > nowMs; }),
                  recent.end());
-    return recordLoss(recent, loss, nowMs);
+    return recordLoss(recent, supplied, nowMs);
 }
 
 /* The present is the loss's own time: drops entries older than kWindowMs before `loss` or later than it. */
