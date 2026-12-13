@@ -3526,9 +3526,39 @@ def test_nr1_adv_a5_a_mixed_separator_unc_root_never_starts_the_child(tmp_path):
         assert got == "KIND=|FIND=" and not marker.exists(), (home, got)
 
 
-def test_nr1_adv_a6_an_unconfirmed_lookup_child_is_named_in_the_receipt():
+def test_nr1_adv_a6_an_unconfirmed_lookup_child_is_named_in_the_receipt(tmp_path):
+    # pass 2 A1 (blocker): @($list) on a populated List[object] throws "Argument types do not match" on some pwsh builds,
+    # inside the receipt literal, so the receipt was never written. The list is read once, before the receipt, by
+    # .ToArray() under a try, and the receipt field takes that value.
     src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
-    assert "refusalLookupUnconfirmed = @(foreach ($u in @($script:LANE_BOUNDED_CHILD_UNCONFIRMED))" in src
+    assert "refusalLookupUnconfirmed = $refusalLookupUnconfirmed" in src
+    assert "@($script:LANE_BOUNDED_CHILD_UNCONFIRMED)" not in src
+    m = re.search(r"(?ms)^# NARROWED-1-UNCONFIRMED-BEGIN\r?\n(.*?)^# NARROWED-1-UNCONFIRMED-END", src)
+    assert m, "the receipt pre-read block is missing"
+    line = _nr1_pwsh(tmp_path, "a6.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$p = [Diagnostics.Process]::GetCurrentProcess()\n"
+        "Register-LaneUnconfirmedChild -ProcessId 4242 -Process $p -Reason 'process-survived-kill' -Detail 'test' 3>$null\n"
+        + m.group(1) +
+        "\nConvertTo-Json -Compress -Depth 4 -InputObject @($refusalLookupUnconfirmed)\n"))
+    got = json.loads(line)
+    assert len(got) == 1 and got[0]["pid"] == 4242 and got[0]["reason"] == "process-survived-kill", got
+
+
+def test_nr1_adv2_a3_a_fractional_remainder_rounds_up_sweep(tmp_path):
+    # pass 2 A3: 0.65 ms left floored to WaitForExit(0), which polled before a child that exits 0.2 ms later; the result
+    # was inside the budget and read null. The grant rounds UP (a late result is still refused by the 'exited' and
+    # 'accept' clock checks). Sweep the clock reading across the deadline against an exact oracle.
+    import math
+    T = 3000
+    elapsed = [T - 2, T - 1.5, T - 1, T - 0.65, T - 0.35, T - 0.001, T, T + 0.25, T + 1, T + 5, 0, 1234.5]
+    prog = (f". '{REFUSAL_HELPER}'\n$sw = [Diagnostics.Stopwatch]::StartNew()\n$o = foreach ($e in @({', '.join(repr(float(e)) for e in elapsed)})) {{\n"
+            "  $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = [scriptblock]::Create('param($r, $p) ' + $e)\n"
+            f"  Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs {T} -Point 'exit'\n}}\n"
+            "ConvertTo-Json -Compress -InputObject @($o)\n")
+    got = json.loads(_nr1_pwsh(tmp_path, "a3-left.ps1", prog))
+    want = [max(0, math.ceil(T - e)) if T - e > 0 else 0 for e in elapsed]
+    assert got == want, list(zip(elapsed, got, want))
 
 
 def test_nr1_adv_a7_the_candidate_scan_is_linear_in_the_repeated_lines(tmp_path):
