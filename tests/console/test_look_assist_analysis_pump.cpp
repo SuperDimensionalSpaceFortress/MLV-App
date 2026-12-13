@@ -1129,11 +1129,14 @@ TEST(LookAssistAnalysisPump, QueuedProgressFromWorkerRunsOnGuiThreadDuringCallAn
     const auto meterActive = std::make_shared<std::atomic<bool>>( true );
     QSemaphore delivered;
     bool deliveredDuringCall = false;
-    auto queueProgress = [&](int pct) {
-        QMetaObject::invokeMethod( &guiContext, [&, pct]()
+    bool deliveredByDeadline = true;
+    using SteadyClock = std::chrono::steady_clock;
+    auto queueProgress = [&](int pct, SteadyClock::time_point deadline) {
+        QMetaObject::invokeMethod( &guiContext, [&, pct, deadline]()
         {
             if( !meterActive->load( std::memory_order_acquire ) ) return;
             if( pump.sessionOpen() && !pump.pumping() ) return;
+            deliveredByDeadline = deliveredByDeadline && SteadyClock::now() <= deadline;
             deliveredThreads.push_back( QThread::currentThread() );
             deliveredPercents.push_back( pct );
             delivered.release();
@@ -1142,9 +1145,10 @@ TEST(LookAssistAnalysisPump, QueuedProgressFromWorkerRunsOnGuiThreadDuringCallAn
 
     pump.call( [&]()
     {
+        const auto deadline = SteadyClock::now() + std::chrono::seconds(5);
         for( int i = 1; i <= 3; ++i )
         {
-            queueProgress(20 + (i * 35) / 3);
+            queueProgress(20 + (i * 35) / 3, deadline);
         }
         // Keep the pump open until the posted progress has been delivered.
         deliveredDuringCall = delivered.tryAcquire(3, 5000);
@@ -1165,6 +1169,7 @@ TEST(LookAssistAnalysisPump, QueuedProgressFromWorkerRunsOnGuiThreadDuringCallAn
     pump.endSession();
 
     ASSERT_TRUE( deliveredDuringCall );
+    ASSERT_TRUE( deliveredByDeadline );
     ASSERT_TRUE( staleCallbackRan );
     ASSERT_EQ( 3, int(deliveredPercents.size()) );
     ASSERT_EQ( 3, int(deliveredThreads.size()) );
@@ -1172,8 +1177,7 @@ TEST(LookAssistAnalysisPump, QueuedProgressFromWorkerRunsOnGuiThreadDuringCallAn
     {
         ASSERT_TRUE( t == guiThread );
     }
-    for( int pct : deliveredPercents )
-    {
-        ASSERT_TRUE( pct > 0 );
-    }
+    ASSERT_EQ( 31, deliveredPercents[0] );
+    ASSERT_EQ( 43, deliveredPercents[1] );
+    ASSERT_EQ( 55, deliveredPercents[2] );
 }
