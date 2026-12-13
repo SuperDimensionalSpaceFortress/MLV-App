@@ -1966,6 +1966,9 @@ class BackendLockReleaseWakeTests(unittest.TestCase):
 # Out of scope (named, not read): the build's -D flags and the contents of the included headers.
 PIN_NAMES = (MUTEX, HELPER, "llrawproc_gpu_recon_lock_slice", "llrawproc_gpu_recon_wake_waiters",
              "llrawproc_gpu_recon_wait_for_release") + tuple(sorted(TEST_SEAM_ALLOWLIST))
+# r2: the definitions the helper and the waits depend on are pinned by name too, whatever their text names: the wedge read
+# (made to answer 0, no wait ever leaves on a wedge), the probe wait's timeout and the address-wait resolver.
+PIN_DEFINITIONS = ("llrpGpuPlaybackReconWedged", "llrawproc_gpu_recon_wait_timeout_ms", "llrawproc_gpu_recon_address_wait")
 REFUSED_SPELLINGS = ((re.compile(r"\?\?[=/'()!<>\-]"), "a trigraph"), (re.compile(r"%:|<%|%>|<:|:>"), "a digraph"),
                      (re.compile(r"##"), "a token paste"), (re.compile(r"\\[ \t\f\v]+\n"), "a backslash-space line splice"),
                      (re.compile(r"\r"), "a carriage return that ends no line"))
@@ -2157,7 +2160,7 @@ def pin_table(source: str):
         key = pin_segment_key(code[start:end]) + (" [" + context.replace("\n", " / ") + "]" if context else "")
         seen[key] = seen.get(key, 0) + 1
         digest = hashlib.sha256((context + "\n\0\n" + pin_line_text(raw)).encode("utf-8")).hexdigest()[:16]
-        named = any(name in raw for name in PIN_NAMES)
+        named = any(name in raw for name in PIN_NAMES) or re.match(r"[^{;\s]*", key).group(0) in PIN_DEFINITIONS
         segment_rows.append((key, digest, named, start, end))
         if named:
             pinned_spans.append((start, end))
@@ -2234,6 +2237,7 @@ WEDGE_PINS = {
     'g_llrawproc_gpu_recon_wedged; [#if defined(_WIN32)]': 'a5eb1c99e2adc680',
     'llrawproc_gpu_export_amaze_symbol_present{} [#if defined(_WIN32)]': '88df9f7f6d4b2b70',
     'llrawproc_gpu_export_backend_available_named{} [#if defined(_WIN32)]': '870e0a5ad19bcbc0',
+    'llrawproc_gpu_recon_address_wait{} [#if defined(_WIN32)]': 'c9a096f8408e1b82',
     'llrawproc_gpu_recon_backend_available_guarded{} [#if defined(_WIN32)]': '0a3b9cec22cc30f8',
     'llrawproc_gpu_recon_drain_deferred_releases_locked{} [#if defined(_WIN32)]': '72f85b5ffb7d14c5',
     'llrawproc_gpu_recon_fill_backend_info{} [#if defined(_WIN32)]': '3812b0ba1d23e92e',
@@ -2242,6 +2246,8 @@ WEDGE_PINS = {
     'llrawproc_gpu_recon_release_token_locked{} [#if defined(_WIN32)]': 'db8d2addcbf0fadb',
     'llrawproc_gpu_recon_run_backend{} [#if defined(_WIN32)]': '5b9d39744bc0b33d',
     'llrawproc_gpu_recon_wait_for_release{} [#if defined(_WIN32)]': '9504ed0062091141',
+    'llrawproc_gpu_recon_wait_timeout_ms; [#if defined(_WIN32)]': 'd65e1743462731da',
+    'llrawproc_gpu_recon_wait_timeout_ms{} [#if defined(_WIN32)]': 'ff14fa0c5af69973',
     'llrawproc_gpu_recon_wake_waiters{} [#if defined(_WIN32) / #if defined(__GNUC__)]': 'a30ffa0a13a23ecd',
     'llrawproc_gpu_stage_telemetry_capture{} [#if defined(_WIN32)]': '7a300964435af50d',
     'llrawproc_wait_on_address_fn; [#if defined(_WIN32)]': 'ae48e86b2a4e45f8',
@@ -2258,6 +2264,8 @@ WEDGE_PINS = {
     'llrpGpuPlaybackReconResetGlTextureResources{} [#if defined(_WIN32)]': '257fdd315a06acb0',
     'llrpGpuPlaybackReconRetainedOutstandingCount{} [#if defined(_WIN32)]': '3d73e7d7a057959c',
     'llrpGpuPlaybackReconSetWedged{} [#if defined(_WIN32)]': '6dbb57c094596bff',
+    'llrpGpuPlaybackReconWedged{} [#if defined(_WIN32) | #else]': '6bb6ae9fb08794ae',
+    'llrpGpuPlaybackReconWedged{} [#if defined(_WIN32)]': 'c27907f664bf0963',
     'llrpHoldGpuReconBackendMutexForTesting; [#if defined(_WIN32)]': '76e8bfac3d949cc8',
     'llrpHoldGpuReconBackendMutexForTesting{} [#if defined(_WIN32)]': 'cb78beb9304e083d',
     'llrpInstallFakeGpuPlaybackReconBackendForTesting; [#if defined(_WIN32)]': 'b0d530245d2a5cc3',
