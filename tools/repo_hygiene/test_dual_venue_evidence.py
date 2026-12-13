@@ -442,6 +442,34 @@ def loads_leg_spec(text: str):
     return json.loads(text, object_pairs_hook=_refuse_repeated_member)
 
 
+def assert_role_keys_unambiguous(roles: dict) -> None:
+    """ConvertFrom-DvVenueTableText refuses a roles table with two card keys that differ only in case (DVE_VENUE_TABLE_INVALID)."""
+    folded: dict = {}
+    for card in roles:
+        if card.casefold() in folded:
+            raise AssertionError(f"roles holds {folded[card.casefold()]!r} and {card!r}, which differ only in case")
+        folded[card.casefold()] = card
+
+
+def type_tagged(value):
+    """A copy of a parsed JSON value with every scalar as (type name, value), so == cannot pass 6 against 6.0 or true against 1."""
+    if isinstance(value, dict):
+        return {key: type_tagged(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [type_tagged(item) for item in value]
+    return (type(value).__name__, value)
+
+
+def cpu_scale8_expected_spec(mode: str) -> dict:
+    """The literal scale-8 cpu-reduced look spec of a display mode, written out independently of the s4 source so a joint s4+s8 edit of any field fails."""
+    criteria = [{"metric": "lookAssistForced", "op": "eq", "value": True}, {"metric": "lookFlavorReported", "op": "eq", "value": "cinematic"}]
+    return {"schema": "mlv-app/dual-venue-leg/v1", "legId": f"m16-1243-cpu-reduced-{mode}-s8", "card": "CPU-SCALE8-X8-VENUE-LEG-1", "legType": "look",
+            "clipId": "M16-1243", "playSeconds": 25, "backends": ["cpu"], "scaleFactor": 8, "displayMode": mode,
+            "generatorArgs": {"telemetryArm": "LIGHT", "cpuQuiescenceThresholdPercent": 95, "playbackProcessing": "receipt"},
+            "timeouts": {"queueWaitSec": 900, "extraClaimedWaitSec": 600}, "look": {"contactSheetFrames": 6, "lookFlavor": "cinematic"},
+            "criteria": {"acceptance": {"cpu": criteria}, "supplementary": {"cpu": criteria}}}
+
+
 def load_leg_spec(path: Path):
     return loads_leg_spec(Path(path).read_text(encoding="utf-8"))
 
@@ -9130,6 +9158,8 @@ class LegSpecSchemaTests(unittest.TestCase):
         self.assertNotIn("disableLookAssist", spec["generatorArgs"], rel)
         self.assertEqual(spec["generatorArgs"]["playbackProcessing"], "receipt", rel)
         self._assert_cpu_scale8_copy_fields(spec, source, rel)
+        # the copy pin sees only a difference BETWEEN the two sides, so the whole s8 spec is also pinned to a literal, scalar types included
+        self.assertEqual(type_tagged(spec), type_tagged(cpu_scale8_expected_spec(spec["displayMode"])), f"{rel}: the s8 spec is the literal expected spec")
         # the copy pin cannot see both sides drift together, so the two scalars a type change breaks are pinned by literal type AND value here too
         frames = spec["look"]["contactSheetFrames"]
         self.assertTrue(type(frames) is int and frames == 6, f"{rel}: contactSheetFrames is the integer 6, independently of the s4 source (got {frames!r})")
@@ -9167,9 +9197,26 @@ class LegSpecSchemaTests(unittest.TestCase):
             for label, needle, replacement in (("frames 5 on both", '"contactSheetFrames": 6', '"contactSheetFrames": 5'),
                                                ("frames 6.0 on both", '"contactSheetFrames": 6', '"contactSheetFrames": 6.0'),
                                                ("frames true on both", '"contactSheetFrames": 6', '"contactSheetFrames": true'),
-                                               ("criterion 1 on both", '"op": "eq", "value": true', '"op": "eq", "value": 1')):
-                with self.assertRaises((AssertionError, self.jsonschema.ValidationError), msg=f"{rel}: {label}"):   # the schema refuses a boolean frame count first
+                                               ("criterion 1 on both", '"op": "eq", "value": true', '"op": "eq", "value": 1'),
+                                               # adversary r6 A1/A2/A4 (one class: a field no pin names drifts on both sides together)
+                                               ("acceptedEffectiveScale cpu 4 on both", '"backends": ["cpu"],', '"backends": ["cpu"], "acceptedEffectiveScale": {"cpu": 4},'),
+                                               ("criterion op ne on both", '"op": "eq", "value": true', '"op": "ne", "value": true'),
+                                               ("criterion op ge on both", '"op": "eq", "value": true', '"op": "ge", "value": true'),
+                                               ("quiescence 0.01 on both", '"cpuQuiescenceThresholdPercent": 95', '"cpuQuiescenceThresholdPercent": 0.01'),
+                                               ("playSeconds 5 on both", '"playSeconds": 25', '"playSeconds": 5')):
+                self.assertIn(needle, spec_text, f"{rel}: {label}: the needle must exist")
+                with self.subTest(rel=rel, label=label), self.assertRaises((AssertionError, self.jsonschema.ValidationError), msg=f"{rel}: {label}"):   # the schema refuses a boolean frame count first
                     self._assert_cpu_scale8_leg(spec_text.replace(needle, replacement), source_text.replace(needle, replacement), rel)
+
+    def test_the_venue_role_table_refuses_a_case_variant_card_key(self) -> None:
+        """CPU-SCALE8-X8-LEG-SPEC-1 r6 (adversary A3): ConvertFrom-DvVenueTableText refuses a roles table holding two keys that differ only in case
+        (DVE_VENUE_TABLE_INVALID), which json.loads and a duplicate-member hook both accept, so the committed table is checked for it here."""
+        roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
+        assert_role_keys_unambiguous(roles)
+        for card in ("CPU-SCALE8-X8-VENUE-LEG-1", "CPU-DUALISO-REDUCED-ISO-NOTCH-1"):
+            bad = dict(roles, **{card.lower(): {"bachelor": "supplementary", "ultra-magnus": "supplementary"}})
+            with self.assertRaisesRegex(AssertionError, "case", msg=card):
+                assert_role_keys_unambiguous(bad)
 
     def test_no_committed_leg_spec_or_venue_table_repeats_a_json_member(self) -> None:
         """CPU-SCALE8-X8-LEG-SPEC-1 r6 sibling sweep: every committed leg spec and venues.json parses with a repeated member refused, at any depth."""
@@ -9192,7 +9239,8 @@ class LegSpecSchemaTests(unittest.TestCase):
         # A card venues.json does not name takes defaultRole supplementary on BOTH venues (adversary A1 on 17a37331), so no s8 leg could supply
         # acceptance evidence: the card declares the roles of the s4 card it copies, pinned by value too (r2 adversary A2 on c63d5c29: equality alone passes
         # when both cards drift to supplementary on Bachelor together).
-        roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
+        roles = loads_leg_spec((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
+        assert_role_keys_unambiguous(roles)
         self.assertEqual(roles["CPU-SCALE8-X8-VENUE-LEG-1"], {"bachelor": "acceptance", "ultra-magnus": "supplementary"})
         self.assertEqual(roles["CPU-SCALE8-X8-VENUE-LEG-1"], roles["CPU-DUALISO-REDUCED-ISO-NOTCH-1"])
 
