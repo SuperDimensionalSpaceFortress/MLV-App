@@ -1269,7 +1269,8 @@ void GpuDisplayViewport::cleanupGLResources()
     }
 
     const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent && glContext->isValid() ) makeCurrent();
+    const bool madeCurrent = needsCurrent && QOpenGLContext::currentContext() == glContext;
 
     destroyTexture();
     destroyProcessingTextures();

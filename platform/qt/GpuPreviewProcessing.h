@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLTexture>
+#include <QPointer>
 #include <QString>
 #include <QStringList>
 #include <QVector2D>
@@ -460,6 +461,7 @@ struct GpuPreviewProcessingLutTextureSet
      * uploads in GpuShBlurUploadPbo mode so mapping never stalls or orphans per-frame staging pages. */
     static constexpr int kShBlurPboRingSize = 3;
     unsigned int shadowsHighlightsBlurPbos[kShBlurPboRingSize] = { 0, 0, 0 };
+    QPointer<QOpenGLContext> shadowsHighlightsBlurPboOwner;
     int shadowsHighlightsBlurPboBytes[kShBlurPboRingSize] = { 0, 0, 0 };
     int shadowsHighlightsBlurPboNext = 0;
 };

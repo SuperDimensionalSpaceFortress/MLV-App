@@ -2751,7 +2751,10 @@ void gpuPreviewProcessingDestroyLutTextureSet(GpuPreviewProcessingLutTextureSet 
     if ( hasAnyBlurPbo )
     {
         QOpenGLContext * currentContext = QOpenGLContext::currentContext();
-        if ( currentContext )
+        // The old context may already be lost or makeCurrent may have failed.
+        // Buffer names can alias live objects in an unrelated current context.
+        if ( currentContext && currentContext == set.shadowsHighlightsBlurPboOwner.data()
+             && currentContext->isValid() )
         {
             for ( int i = 0; i < GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize; ++i )
             {
@@ -2769,6 +2772,7 @@ void gpuPreviewProcessingDestroyLutTextureSet(GpuPreviewProcessingLutTextureSet 
         }
         set.shadowsHighlightsBlurPboNext = 0;
     }
+    set.shadowsHighlightsBlurPboOwner.clear();
 }
 
 void gpuPreviewProcessingMarkShadowsHighlightsBlurStale(GpuPreviewProcessingLutTextureSet * set)
@@ -3195,6 +3199,11 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
         || ( !context->isOpenGLES() && context->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
     if ( !canMapRange ) return noteShBlurPboFallback("no_map_buffer_range");
     QOpenGLExtraFunctions * gl = context->extraFunctions();
+    if ( set.shadowsHighlightsBlurPboOwner.data() != context )
+    {
+        for ( auto name : set.shadowsHighlightsBlurPbos )
+            if ( name ) return noteShBlurPboFallback("foreign_context");
+    }
     const int ringSlot = set.shadowsHighlightsBlurPboNext % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
     set.shadowsHighlightsBlurPboNext = (ringSlot + 1) % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
     if ( !set.shadowsHighlightsBlurPbos[ringSlot] )
@@ -3202,6 +3211,7 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
         GLuint pbo = 0;
         gl->glGenBuffers(1, &pbo);
         if ( !pbo ) return noteShBlurPboFallback("gen_buffers");
+        set.shadowsHighlightsBlurPboOwner = context;
         set.shadowsHighlightsBlurPbos[ringSlot] = pbo;
         set.shadowsHighlightsBlurPboBytes[ringSlot] = 0;
     }

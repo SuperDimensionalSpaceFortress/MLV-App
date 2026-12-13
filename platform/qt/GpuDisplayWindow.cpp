@@ -3107,7 +3107,8 @@ void GpuDisplayWindow::releaseStagedReconSlot()
     if ( !m_stagedReconOutput && !m_stagedReconSource ) return;
     QOpenGLContext *glContext = context();
     const bool needsCurrent = glContext && QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent && glContext->isValid() ) makeCurrent();
+    const bool madeCurrent = needsCurrent && QOpenGLContext::currentContext() == glContext;
     const bool drainQuarantined =
         gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     // unregister the staged pair from both runtimes' CUDA-GL caches before its GL names are freed
@@ -3140,7 +3141,8 @@ void GpuDisplayWindow::cleanupGLResources()
     // QOpenGLContext::aboutToBeDestroyed handler with a different context current).
     QOpenGLContext *glContext = context();
     const bool needsCurrent = glContext && QOpenGLContext::currentContext() != glContext;
-    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    if ( needsCurrent && glContext->isValid() ) makeCurrent();
+    const bool madeCurrent = needsCurrent && QOpenGLContext::currentContext() == glContext;
 
     // Row A: a staged prewarm pair is context-bound too (a window/fullscreen toggle or context loss frees it)
     m_glComputeAmaze.cleanup(m_glComputeContext);
@@ -3149,20 +3151,17 @@ void GpuDisplayWindow::cleanupGLResources()
     releaseStagedReconSlot();
     const QSize retainedDisplaySize(m_pendingDisplayWidth, m_pendingDisplayHeight);
     destroyTexture();
-    if ( QOpenGLContext *ctx = context() )
+    // QOpenGLWindow::makeCurrent() returns void. A failed acquisition may
+    // leave a different context current, with its own objects at these names.
+    const bool ownsCurrent = glContext && glContext->isValid()
+        && QOpenGLContext::currentContext() == glContext;
+    auto *gl = ownsCurrent ? glContext->extraFunctions() : nullptr;
+    for ( int i = 0; i < kUploadPboRingSize; ++i )
     {
-        if ( QOpenGLExtraFunctions *gl = ctx->extraFunctions() )
-        {
-            for ( int i = 0; i < kUploadPboRingSize; ++i )
-            {
-                if ( m_uploadPbos[i] != 0 )
-                {
-                    gl->glDeleteBuffers(1, &m_uploadPbos[i]);
-                    m_uploadPbos[i] = 0;
-                }
-                m_uploadPboBytes[i] = 0;
-            }
-        }
+        if ( gl && m_uploadPbos[i] != 0 )
+            gl->glDeleteBuffers(1, &m_uploadPbos[i]);
+        m_uploadPbos[i] = 0;
+        m_uploadPboBytes[i] = 0;
     }
     m_uploadPboNext = 0;
     gpuPreviewProcessingDestroyLutTextureSet(m_lutSet);
@@ -3184,7 +3183,7 @@ void GpuDisplayWindow::cleanupGLResources()
     m_controlBarTexture = nullptr;
     m_controlBar.dropRaster();
 
-    if ( madeCurrent ) doneCurrent();
+    if ( madeCurrent && QOpenGLContext::currentContext() == glContext ) doneCurrent();
 
     // FAIL CLOSED (GPU-TEXNR-S1-DARK-GREEN-1 round 3, sol minor 1): destroyTexture()
     // above just deleted the GL texture holding whatever was last presented, without
@@ -3510,6 +3509,14 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
 
 void GpuDisplayWindow::paintGL()
 {
+    // Qt can recreate the native context on the existing QObject without
+    // invoking initializeGL again. Refresh the renderer and capabilities.
+    if ( !m_glInitialized )
+    {
+        if ( !context() || !context()->isValid() || QOpenGLContext::currentContext() != context() )
+            return;
+        initializeGL();
+    }
     // The GL window paints the preview outside the QGraphicsView: same preview paint sink.
     const preview_paint_timing::Scope paintTiming;
     glDisable(GL_DEPTH_TEST);
