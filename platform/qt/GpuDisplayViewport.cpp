@@ -1400,6 +1400,7 @@ void GpuDisplayViewport::setPresentedBayer16(const uint16_t *imageData,
     m_pendingTextureHeight = height;
     m_pendingTextureIs16Bit = true;
     m_textureDirty = true;
+    m_uploadRetryPending = false;
     setPresentationOptions(options);
     // CUDA-PLAYBACK-LOOK-PARITY-2 (fable r2): no fresh S/H blur on this route.
     gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
@@ -2203,6 +2204,9 @@ void GpuDisplayViewport::updateTextureIfNeeded()
     const auto retryUpload = [&]() {
         unpack.restore();
         destroyTexture();
+        // Failed incremental transfers may have updated the cache stamp.
+        // The retry must rebuild the LUT contents before crediting the frame.
+        destroyProcessingTextures();
         if (!m_uploadRetryPending && !m_pendingTextureFromGpuRecon && !m_pendingTextureFromGpuAmaze)
         {
             m_uploadRetryPending = true;
@@ -2221,8 +2225,9 @@ void GpuDisplayViewport::updateTextureIfNeeded()
         return;
     }
     updateProcessingTexturesIfNeeded();
-    if (m_presentationOptions.previewProcessing.enabled
-        && !gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_presentationOptions.previewProcessing))
+    if (!unpack.succeeded()
+        || (m_presentationOptions.previewProcessing.enabled
+            && !gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_presentationOptions.previewProcessing)))
     {
         retryUpload();
         return;

@@ -1120,6 +1120,10 @@ TEST(GlComputeAmazeR5, RetainedUploadsRefuseLostContextsOrFailedTransfers)
     ASSERT_TRUE(vp.contains("!viewport->hasPendingFrame()"));
     ASSERT_TRUE(vp.contains("m_uploadRetryPending = true;"));
     ASSERT_TRUE(vp.contains("!gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_presentationOptions.previewProcessing)"));
+    const auto viewportRetry = vp.section("const auto retryUpload = ", 1, 1).section("};", 0, 0);
+    ASSERT_TRUE(viewportRetry.contains("destroyProcessingTextures();"));
+    const auto windowRetry = win.section("const auto retryUpload = ", 1, 1).section("};", 0, 0);
+    ASSERT_TRUE(windowRetry.contains("m_pendingDisplayHeight = pendingDisplaySize.height();"));
     ASSERT_TRUE(win.contains("QOpenGLContext::currentContext() != glContext || glContext->surface() != win"));
     const auto overlay = win.section("void GpuDisplayWindow::drawLookLabel(", 1, 1).section("void GpuDisplayWindow::paintGL(", 0, 0);
     ASSERT_TRUE(overlay.contains("GpuPixelUnpackScope unpack"));

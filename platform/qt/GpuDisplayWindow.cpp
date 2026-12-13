@@ -3412,10 +3412,13 @@ void GpuDisplayWindow::updateTextureIfNeeded()
     ensureProgram();
     if ( !m_program ) return;
 
+    const QSize pendingDisplaySize(m_pendingDisplayWidth, m_pendingDisplayHeight);
     GpuPixelUnpackScope unpack;
     const auto retryUpload = [&]() {
         unpack.restore();
         destroyTexture();
+        m_pendingDisplayWidth = pendingDisplaySize.width();
+        m_pendingDisplayHeight = pendingDisplaySize.height();
         if (!m_replayRetryPending)
         {
             m_replayRetryPending = true;
@@ -3433,8 +3436,6 @@ void GpuDisplayWindow::updateTextureIfNeeded()
         retryUpload();
         return;
     }
-    const QSize pendingDisplaySize(m_pendingDisplayWidth,
-                                   m_pendingDisplayHeight);
     if ( m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader )
     {
         destroyTexture();
