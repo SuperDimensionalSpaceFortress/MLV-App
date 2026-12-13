@@ -3,7 +3,7 @@
 
 #include "../../platform/qt/GpuGlComputeContext.h"
 #include "../../platform/qt/GpuGlComputeRecon.h"
-#include "../../platform/qt/PlaybackBackendPolicy.h"
+#include "../../platform/qt/PlaybackBackend.h"
 
 #include <QFile>
 #include <QString>
@@ -124,9 +124,9 @@ TEST(GlComputeRecon, ProjectAndPipelineWiringPresent)
     ASSERT_TRUE(winCpp.contains(QStringLiteral("m_glComputeRecon.cleanup(m_glComputeContext)")));
     ASSERT_TRUE(winCpp.contains(QStringLiteral("gl_compute_r16_zero_readback")));
 
-    const QString cfCpp = readRepoText("platform/qt/CrashForensics.cpp");
-    ASSERT_FALSE(cfCpp.isEmpty());
-    ASSERT_TRUE(cfCpp.contains(QStringLiteral("kOpenGlPlaybackReconBackendName")));
+    ASSERT_EQ(5, int(winCpp.count(QStringLiteral("playback_backend::useOpenGlCompute("))));
+    ASSERT_FALSE(winCpp.contains(QStringLiteral("|| llrpGpuCudaSuppressed() != 0")));
+    ASSERT_TRUE(winCpp.contains(QStringLiteral("playback_backend::openGlComputeReconEligible(")));
 
     const QString mwCpp = readRepoText("platform/qt/MainWindow.cpp");
     ASSERT_FALSE(mwCpp.isEmpty());
@@ -163,4 +163,21 @@ TEST(PlaybackBackendPolicy, OpenGlComputeReconGatingRejectsBelow43SoftwareCoreSu
     ASSERT_FALSE(playback_backend::openGlComputeReconEligible(4, 6, false, false, true, true));
     ASSERT_EQ(std::string(playback_backend::openGlComputeReconRefusalReason(4, 6, false, false, true, true)),
               std::string("core_profile_unsupported"));
+}
+
+TEST(GlComputeRecon, ExplicitOverrideRequiredAndSuppressionAlwaysWins)
+{
+    using namespace playback_backend;
+    ASSERT_FALSE(openGlComputeRequested(QByteArray(), false));
+    ASSERT_FALSE(openGlComputeRequested("cuda", false));
+    ASSERT_FALSE(openGlComputeRequested("opengl", true));
+    ASSERT_TRUE(openGlComputeRequested(" OpenGL ", false));
+    for (unsigned flags = 0; flags < 16; ++flags)
+    {
+        const bool request = flags & 1;
+        const bool support = flags & 2;
+        const bool failure = flags & 4;
+        const bool suppression = flags & 8;
+        ASSERT_EQ(flags == 3, useOpenGlCompute(request, support, failure, suppression));
+    }
 }

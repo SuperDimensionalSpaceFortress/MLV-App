@@ -2612,21 +2612,9 @@ static bool playback_start_preroll_disabled_by_environment()
         && value.compare(QStringLiteral("false"), Qt::CaseInsensitive) != 0;
 }
 
-static bool openGlComputeBackendRequested()
-{
-    if( qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_BACKEND" )
-            .trimmed()
-            .compare( QLatin1String( CrashForensics::kOpenGlPlaybackReconBackendName ),
-                      Qt::CaseInsensitive ) == 0 )
-    {
-        return true;
-    }
-    return playback_backend::sessionDecision().effective == playback_backend::Backend::OpenGl;
-}
-
 static bool openGlComputePlaybackActive()
 {
-    return openGlComputeBackendRequested()
+    return !llrpGpuCudaSuppressed() && playback_backend::openGlComputeRequested()
         && GpuDisplayWindow::supportsGl43ComputeIfActive();
 }
 
@@ -2644,15 +2632,14 @@ static bool playback_recon_texture_present_requested_by_environment()
 
 static bool playback_recon_requested_by_environment()
 {
-    const bool openGlActive = openGlComputePlaybackActive();
-    // GPU-DEVICE-LOSS-SELF-HEAL-1: no CUDA recon after a device loss or on a safe start,
-    // unless OpenGL 4.3+ compute is active.
-    if( llrpGpuCudaSuppressed() && !openGlActive ) return false;
+    // GPU-DEVICE-LOSS-SELF-HEAL-1: no CUDA recon after a device loss or on a safe start.
+    if( llrpGpuCudaSuppressed() ) return false;
+    if( playback_backend::openGlComputeRequested() && !openGlComputePlaybackActive() ) return false;
     const QString value =
         qEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON").trimmed();
     if( value.isEmpty() )
     {
-        return openGlActive;
+        return openGlComputePlaybackActive();
     }
     return value != QStringLiteral("0")
         && value.compare(QStringLiteral("false"), Qt::CaseInsensitive) != 0;
@@ -7153,12 +7140,6 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             else
             {
                 r16AmazeAvailability = gpuAmazeDebayerProbeR16TextureBackend();
-                if( !r16AmazeAvailability.available && GpuDisplayWindow::supportsGl43ComputeIfActive() )
-                {
-                    r16AmazeAvailability.available = true;
-                    r16AmazeAvailability.rendererDescription = GpuDisplayWindow::rendererDescription();
-                    r16AmazeAvailability.reason.clear();
-                }
             }
             m_r16AdmissionSeedState.admission = r16AmazeAvailability.available
                 ? R16AmazeTextureAdmissionState::Admitted
@@ -8843,12 +8824,10 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     renderPolicy.gpuWidgetViewportInstalled =
         GpuDisplayViewport::isInstalledOn( ui->graphicsView );
     renderPolicy.gpuPreviewProcessingBackendRequest = m_gpuPreviewProcessingBackendRequest;
-    const bool cudaSuppressedForPolicy =
-        llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive();
     renderPolicy.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
-            cudaSuppressedForPolicy );
+            llrpGpuCudaSuppressed() != 0 );
     renderPolicy.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
         && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
@@ -8867,7 +8846,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     renderPolicy.gpuAmazeDebayerBackendRequest = m_gpuAmazeDebayerBackendRequest;
     renderPolicy.gpuAmazeDebayerEnvironmentRequested =
         ( gpuAmazeDebayerRequestedByEnvironment() || openGlComputePlaybackActive() )
-        && !( llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive() );
+        && !llrpGpuCudaSuppressed();
     renderPolicy.gpuAmazeTexturePresentationEnvironmentRequested =
         gpuAmazeTexturePresentRequestedByEnvironment() || openGlComputePlaybackActive();
     renderPolicy.gpuPlaybackReconEnvironmentRequested =
@@ -9048,12 +9027,6 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
             else
             {
                 r16AmazeTextureAvailability = gpuAmazeDebayerProbeR16TextureBackend();
-                if( !r16AmazeTextureAvailability.available && GpuDisplayWindow::supportsGl43ComputeIfActive() )
-                {
-                    r16AmazeTextureAvailability.available = true;
-                    r16AmazeTextureAvailability.rendererDescription = GpuDisplayWindow::rendererDescription();
-                    r16AmazeTextureAvailability.reason.clear();
-                }
             }
             m_r16AdmissionSeedState.admission = r16AmazeTextureAvailability.available
                 ? R16AmazeTextureAdmissionState::Admitted
@@ -9867,7 +9840,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         mainWindowDefaultPlaybackDebayerLabel(
             false,
             gpuAmazeDebayerRequestedByEnvironment() || openGlComputePlaybackActive(),
-            llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive(),
+            llrpGpuCudaSuppressed() != 0,
             m_gpuAmazeDebayerBackendRequest ) ) );
     setPlaybackProfileDebayerRequest( options.playbackDebayer );
     ui->actionUseFastProcessingForPlayback->setChecked( false );
@@ -16328,7 +16301,7 @@ void MainWindow::readSettings()
         mainWindowDefaultPlaybackDebayerLabel(
             set.value( "caching", false ).toBool(),
             gpuAmazeDebayerRequestedByEnvironment() || openGlComputePlaybackActive(),
-            llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive(),
+            llrpGpuCudaSuppressed() != 0,
             m_gpuAmazeDebayerBackendRequest ) );
     restorePlaybackDebayerSelection(
         set.value( "playbackDebayerMode", defaultPlaybackDebayerMode ).toString() );
@@ -27044,7 +27017,7 @@ bool MainWindow::shouldUseGpuPreviewProcessingPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
-            llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive() );
+            llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
         && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
@@ -27071,7 +27044,7 @@ bool MainWindow::shouldUseGpuBilinearDebayerPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
-            llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive() );
+            llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
         && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
@@ -27103,14 +27076,14 @@ bool MainWindow::shouldUseGpuAmazeDebayerPath( void ) const
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
-            llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive() );
+            llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
         && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
     policyState.gpuAmazeDebayerBackendRequest = m_gpuAmazeDebayerBackendRequest;
     policyState.gpuAmazeDebayerEnvironmentRequested =
         ( gpuAmazeDebayerRequestedByEnvironment() || openGlComputePlaybackActive() )
-        && !( llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive() );
+        && !llrpGpuCudaSuppressed();
     policyState.gpuAmazeDebayerCompatible =
         m_pMlvObject
         && doesMlvAlwaysUseAmaze( m_pMlvObject ) != 0
@@ -30850,7 +30823,7 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
     policyState.gpuPreviewProcessingEnvironmentRequested =
         mainWindowGpuPreviewProcessingRequestedForSession(
             gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),
-            llrpGpuCudaSuppressed() != 0 && !openGlComputePlaybackActive() );
+            llrpGpuCudaSuppressed() != 0 );
     policyState.gpuPreviewProcessingCompatible =
         gpuPreviewProcessingIsSupported( m_pProcessingObject )
         && !( openGlHybridDisplaySessionActive() && GpuDisplayWindow::previewProcessingShaderRefusedIfActive() );
@@ -30862,7 +30835,8 @@ MainWindowGpuPreviewPolicyState MainWindow::gpuPreviewPolicyForCurrentScopeState
         m_pMlvObject && doesMlvAlwaysUseAmaze( m_pMlvObject ) == 0;
     policyState.gpuAmazeDebayerBackendRequest = m_gpuAmazeDebayerBackendRequest;
     policyState.gpuAmazeDebayerEnvironmentRequested =
-        gpuAmazeDebayerRequestedByEnvironment() && !llrpGpuCudaSuppressed();
+        ( gpuAmazeDebayerRequestedByEnvironment() || openGlComputePlaybackActive() )
+        && !llrpGpuCudaSuppressed();
     policyState.gpuAmazeTexturePresentationEnvironmentRequested =
         gpuAmazeTexturePresentRequestedByEnvironment();
     policyState.gpuPlaybackReconEnvironmentRequested =
@@ -31117,8 +31091,7 @@ void MainWindow::seedR16AmazeTextureAdmissionIfNeeded( void )
         {
             const GpuAmazeDebayerBackendAvailability availability =
                 gpuAmazeDebayerProbeR16TextureBackend();
-            r16Admitted = availability.available
-                || GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
+            r16Admitted = availability.available;
         }
         std::lock_guard<std::mutex> lock( guard->mutex );
         if( !guard->alive )
@@ -37744,10 +37717,7 @@ void MainWindow::runPlaybackRoutePrewarm( quint64 clipGeneration )
     // set_clip, set_luts or run.
     int backendPreloadOk = 0;
     double backendPreloadMs = 0.0;
-    const bool cudaReconBackendRequested =
-        qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_BACKEND" ).trimmed().compare(
-            QLatin1String( CrashForensics::kOpenGlPlaybackReconBackendName ),
-            Qt::CaseInsensitive ) != 0;
+    const bool cudaReconBackendRequested = !playback_backend::openGlComputeRequested();
     const bool backendPreload = !mlvappPlaybackReconBackendPreloadDisabled() && playback_recon_requested_by_environment();
     if( cudaReconBackendRequested
      && ( llrpGpuPlaybackReconBackendInstalled() != 0 || !GpuDisplayWindow::supportsGl43ComputeIfActive() ) )

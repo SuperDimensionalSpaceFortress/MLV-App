@@ -1941,7 +1941,8 @@ TEST(GpuDeviceLossBreaker, SuppressedSessionTurnsOffGpuPreviewProcessingAtEveryP
     const QString gated = QStringLiteral(
         "gpuPreviewProcessingEnvironmentRequested =\n"
         "        mainWindowGpuPreviewProcessingRequestedForSession(\n"
-        "            gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );");
+        "            gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),\n"
+        "            llrpGpuCudaSuppressed() != 0 );");
     int builders = 0;
     int forced = 0;
     for (int at = source.indexOf(assign); at >= 0; at = source.indexOf(assign, at + 1))

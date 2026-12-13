@@ -9,9 +9,33 @@
 #define PLAYBACKBACKEND_H
 
 #include "PlaybackBackendPolicy.h"
+#include "CrashForensics.h"
 
 namespace playback_backend
 {
+
+// A hardware display adapter alone only authorizes the display shader. Compute
+// requires an explicit process-start override. Never read mutable session state
+// on render workers, or carry an inherited GUI-managed override into playback.
+inline bool openGlComputeRequested( const QByteArray &backend, bool guiManaged )
+{
+    return !guiManaged && backend.trimmed().compare(
+        CrashForensics::kOpenGlPlaybackReconBackendName, Qt::CaseInsensitive ) == 0;
+}
+
+inline bool openGlComputeRequested()
+{
+    static const bool requested = openGlComputeRequested(
+        qgetenv( "MLVAPP_GPU_PLAYBACK_RECON_BACKEND" ),
+        guiManagedMarkerSet( qgetenv( "MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED" ) ) );
+    return requested;
+}
+
+inline bool useOpenGlCompute( bool requested, bool supported, bool failed, bool suppressed )
+{
+    return requested && supported && !failed && !suppressed;
+}
+
 
 /*! \brief Reads the setting, the preset and the overrides; probes CUDA only when it can change the outcome (never when CUDA is
  *  suppressed: no CUDA call at all); applies the decided environment; logs one line. Called once, normal GUI starts only. */

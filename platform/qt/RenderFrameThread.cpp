@@ -5631,28 +5631,21 @@ bad_frame_redraw:
                             getMlvBlackLevel( m_pMlvObject ) );
                 if ( useGpuAmazeTexturePresent )
                 {
-                    const bool openGlComputeSelected =
-                        qEnvironmentVariable("MLVAPP_GPU_PLAYBACK_RECON_BACKEND")
-                            .trimmed()
-                            .compare(QLatin1String("opengl"), Qt::CaseInsensitive) == 0
-                        || playback_backend::sessionDecision().effective == playback_backend::Backend::OpenGl;
-                    const bool openGlComputeAvailable =
-                        openGlComputeSelected && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
+                    const bool openGlComputeAvailable = GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
                     GpuAmazeDebayerBackendAvailability availability;
                     if ( openGlComputeAvailable )
                     {
                         availability.available = true;
                         availability.rendererDescription = QStringLiteral("OpenGL 4.3+ Compute");
                     }
+                    else if ( playback_backend::openGlComputeRequested() )
+                    {
+                        availability.available = false;
+                        availability.reason = QStringLiteral("OpenGL compute AMaZE unavailable");
+                    }
                     else
                     {
                         availability = gpuAmazeDebayerProbeBackend();
-                        if ( !availability.available && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread() )
-                        {
-                            availability.available = true;
-                            availability.rendererDescription = QStringLiteral("OpenGL 4.3+ Compute");
-                            availability.reason.clear();
-                        }
                     }
                     slot.stageTimingTelemetry.insert(
                         QStringLiteral("gpu_amaze_texture_present_preflight_available"),
@@ -6381,9 +6374,7 @@ bad_frame_redraw:
             postReconBadPixelMapReady );
         if( slot.gpuPlaybackReconTexturePresentCandidate )
         {
-            const bool glComputeReconBackend =
-                qEnvironmentVariable( "MLVAPP_GPU_PLAYBACK_RECON_BACKEND" ).trimmed().compare(
-                    QLatin1String( "opengl" ), Qt::CaseInsensitive ) == 0;
+            const bool glComputeReconBackend = GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
             slot.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_source"),
                 noReadbackCandidate

@@ -636,17 +636,13 @@ inline bool mainWindowCudaPlaybackReconBackendUsable(
     bool observedCudaPlaybackReconInSession,
     bool openGlComputePlaybackActive = false)
 {
-    if (sessionDeviceLost)
+    if (cudaSuppressed || sessionDeviceLost)
     {
         return false;
     }
     if (openGlComputePlaybackActive)
     {
         return true;
-    }
-    if (cudaSuppressed)
-    {
-        return false;
     }
     if (backendDecisionManaged)
     {
@@ -702,7 +698,7 @@ inline bool mainWindowCanSeedR16AmazeTextureAdmission(
         || !in.fileLoaded
         || in.playbackActive
         || in.automationSession
-        || (in.cudaSuppressed && !in.openGlComputePlaybackActive)
+        || in.cudaSuppressed
         || in.sessionDeviceLost
         || in.reconWedged
         || !in.gpuPreviewSurfaceActive
