@@ -1858,7 +1858,7 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4WiringThreadWaitTotalAndProducer)
     ASSERT_TRUE( key > slotRef );
     ASSERT_TRUE( draw.mid( key, 300 ).contains( QStringLiteral( "playbackCpuAutoActiveSpanMs( ( renderThreadEndStageTime - cpuAutoRenderEntryStageTime ) * 1000.0" ) ) );
     ASSERT_TRUE( draw.contains( QStringLiteral( "getMlvThreadWaitTotalMilliseconds() - cpuAutoRenderEntryThreadWaitMs" ) ) );
-    const int gate = draw.indexOf( QStringLiteral( "playbackCpuAutoWorkerRawContributed( workerDecodedRaw, decodedRawFrame != nullptr, cpuAutoRenderReadOwnRaw )" ) );
+    const int gate = draw.indexOf( QStringLiteral( "playbackCpuAutoWorkerRawContributed( workerDecodedRaw,\n                                             decodedRawFrame != nullptr && !cpuAutoRenderRefusedWorkerRaw,\n                                             cpuAutoRenderReadOwnRaw );" ) );
     const int removed = draw.indexOf( QStringLiteral( "slot.stageTimingTelemetry.remove( QStringLiteral(\"phase3_decode_active_ms\") );" ) );
     ASSERT_TRUE( gate > key && removed > gate );
     ASSERT_TRUE( draw.contains( QStringLiteral( "QStringLiteral(\"cpu_auto_raw_producer_ms\")" ) ) );
@@ -1868,4 +1868,73 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4WiringThreadWaitTotalAndProducer)
         source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
         QStringLiteral( "splitStep( playback_startup_split::StepAuto );" ) );
     ASSERT_TRUE( finish.contains( QStringLiteral( "workSpans.rawProducerMs = stageTiming.value( QStringLiteral(\"cpu_auto_raw_producer_ms\") ).toDouble();" ) ) );
+}
+
+/* r4 fix iteration 1 (adversary r4 pass on d128b634) A1/A3/A4 wiring.
+ * A1: a render that held the worker's raw but made its frame another way (the Processed8 fallback to a processed8
+ * cache hit; a refused Debayered16 reconned slot) sets cpuAutoRenderRefusedWorkerRaw, which the gate reads.
+ * A3: only a prefetch WORKER's decode is an uncharged producer cost -- a foreground-stored slot records 0, and the
+ * first copy takes the cost and zeroes it (counts once); the sample reads producerMs, never frameLj92Ms.
+ * A4: an inline recon's saved read counts only when the inline recon was consumed. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4bWiringRefusedRawUnchargedProducerInlineGate)
+{
+    const QString render = cpuAutoScaleSourceFile( "platform/qt/RenderFrameThread.cpp" );
+    ASSERT_FALSE( render.isEmpty() );
+    const QString draw = cpuAutoScaleBodyBetween(
+        render, QStringLiteral( "void RenderFrameThread::drawFrame( int slotIndex," ),
+        QStringLiteral( "QStringLiteral(\"render_thread_total_ms\")" ) );
+    ASSERT_FALSE( draw.isEmpty() );
+    const int decl = draw.indexOf( QStringLiteral( "bool cpuAutoRenderRefusedWorkerRaw = false;" ) );
+    const int p8Fallback = draw.indexOf( QStringLiteral( "getMlvProcessedFrame8Scaled( m_pMlvObject," ) );
+    const int p8Refused = draw.indexOf( QStringLiteral( "if( decodedRawFrame ) cpuAutoRenderRefusedWorkerRaw = true;" ) );
+    ASSERT_TRUE( decl >= 0 && p8Fallback > decl && p8Refused > p8Fallback );
+    const int d16Consumed = draw.indexOf( QStringLiteral( "const bool consumedPhase3Recon =" ) );
+    const int d16Refused = draw.indexOf( QStringLiteral( "if( decodedRawFrame != nullptr && decodedRawFrameAlreadyReconned && !consumedPhase3Recon )\n            cpuAutoRenderRefusedWorkerRaw = true;" ) );
+    ASSERT_TRUE( d16Consumed > decl && d16Refused > d16Consumed );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "const bool inlineReconReadTelemetry = rawFromWorker && !workerDecodedRaw && inlineReconConsumed;" ) ) );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "producerMs = workerRawTelemetry.producerMs;" ) ) );
+    ASSERT_TRUE( draw.contains( QStringLiteral( "producerMs = getMlvLastRawUint16ProducerMilliseconds();" ) ) );
+    const int producerKey = draw.indexOf( QStringLiteral( "QStringLiteral(\"cpu_auto_raw_producer_ms\")" ) );
+    ASSERT_TRUE( producerKey >= 0 );
+    ASSERT_FALSE( draw.mid( producerKey - 1200, 1200 ).contains( QStringLiteral( "frameLj92Ms" ) ) );
+    ASSERT_TRUE( render.contains( QStringLiteral( "raw.producerMs = getMlvLastRawUint16ProducerMilliseconds();" ) ) );
+
+    const QString core = cpuAutoScaleSourceFile( "src/mlv/video_mlv.c" );
+    ASSERT_FALSE( core.isEmpty() );
+    /* the foreground store (mlv_raw_uint16_prefetch_store_frame) records no uncharged cost */
+    ASSERT_TRUE( core.contains( QStringLiteral( "video->raw_uint16_prefetch_slot_decode_ms[slot] = decodeMs;\n                /* r4 (adversary r4 A3): a foreground reader's decode is charged in that reader's span. */\n                video->raw_uint16_prefetch_slot_uncharged_ms[slot] = 0.0;" ) ) );
+    /* the worker's publish records it */
+    ASSERT_TRUE( core.contains( QStringLiteral( "video->raw_uint16_prefetch_slot_uncharged_ms[slot] = workerLj92Ms;" ) ) );
+    /* the copy takes it once */
+    const QString tryCopy = cpuAutoScaleBodyBetween(
+        core, QStringLiteral( "static int mlv_raw_uint16_prefetch_try_copy(mlvObject_t * video," ),
+        QStringLiteral( "else if (!video->raw_uint16_prefetch_stop" ) );
+    const int take = tryCopy.indexOf( QStringLiteral( "g_mlv_last_raw_uint16_producer_ms = video->raw_uint16_prefetch_slot_uncharged_ms[slot];" ) );
+    const int zero = tryCopy.indexOf( QStringLiteral( "video->raw_uint16_prefetch_slot_uncharged_ms[slot] = 0.0;" ) );
+    ASSERT_TRUE( take >= 0 && zero > take );
+    /* a direct decode leaves it 0 (reset at entry and in the per-entry reset list) */
+    ASSERT_TRUE( core.contains( QStringLiteral( "X(double, g_mlv_last_raw_uint16_producer_ms, 0.0)" ) ) );
+    ASSERT_TRUE( core.contains( QStringLiteral( "g_mlv_last_raw_uint16_inflight_wait_ms = 0.0;\n    g_mlv_last_raw_uint16_producer_ms = 0.0;" ) ) );
+}
+
+/* r4 fix iteration 1 A3 behaviour: the producer cost of one worker-decoded slot counts once over any number of copies,
+ * and a foreground-stored slot (whose decode its reader already paid) adds nothing however often it is copied. The
+ * model is the slot rule above: uncharged = worker ? decode : 0; a copy takes uncharged and zeroes it. */
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleR4bProducerCostCountsOncePerWorkerDecode)
+{
+    for ( int copies = 1; copies <= 6; ++copies )
+    {
+        for ( int worker = 0; worker <= 1; ++worker )
+        {
+            double uncharged = worker ? 24.0 : 0.0;   /* the publish */
+            double charged = 0.0;
+            for ( int c = 0; c < copies; ++c )
+            {
+                const double taken = uncharged;     /* the copy */
+                uncharged = 0.0;
+                charged += playbackCpuAutoRawProducerMs( true, taken );
+            }
+            ASSERT_TRUE( std::fabs( charged - ( worker ? 24.0 : 0.0 ) ) < 1e-12 );
+        }
+    }
 }
