@@ -340,6 +340,7 @@ $legCheckout = try { [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDir
 if ($CommittedSpecRepoRoot -and ($umRunIsReal -or ([bool]$legCheckout -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venues.json') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venue-clip-consent.json') -PathType Leaf)))) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
 $script:CommittedSpecRepo = $(if ($CommittedSpecRepoRoot) { $CommittedSpecRepoRoot } else { $legCheckout })
 $script:CommittedSpecLegRepo = $legCheckout
+$script:CommittedSpecLegScript = try { [IO.Path]::GetFullPath($LegScript) } catch { '' }   # r5 (adversary-a4296bcc.json A2): line 316 found it; the child says LEG_GONE when it is not there any more
 $script:SpecBudgetLegSpecSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # spec digest key -> Get-DvLegSpecSha256 of the bytes the export budget preflight judged
 $script:CommittedSpecCheckCapSec = 300   # the bounded child's hard cap (the first lookup reads every committed leg blob once: about 21 s for 195 legs on this host)
 $script:CommittedSpecCheckReserveSec = 2
@@ -1750,7 +1751,8 @@ function Get-UncommittedLegRefusal([object[]]$Legs, [double]$CapSec = [double]::
     # - asks the absolute -DeadlineUtc before EVERY read (adversary-b8d83682.json A6, adversary-b2f435be.json A8): nothing is read at or after it;
     # - decides the gate (adversary-b8d83682.json A1, A2, A8; adversary-b2f435be.json A1): both admission files on disk, OR the checkout is its own git top level and HEAD commits both,
     #   is GATE_ON. NO_CHECK only on positive evidence the real leg could not pass its admission read (no such folder; git says "not a git repository"; a top level whose HEAD lacks
-    #   them; a folder inside another repository). Any other git answer (a malformed config, a corrupt HEAD) is GATE_UNKNOWN, which fails closed;
+    #   them; a folder inside another repository). Any other git answer (a malformed config, a corrupt HEAD) is GATE_UNKNOWN, which fails closed; r5 (adversary-a4296bcc.json A2):
+    #   off the seam, no such folder (or no -LegScript in it) is LEG_GONE, UNKNOWN: the script was found there at startup, so it went away during the run;
     # - A7 of 79b2c54e: a digest the lookup does not find is looked up once more; and (adversary-b8d83682.json A5, adversary-b2f435be.json A6) when one is still missing, every committed
     #   leg blob at that HEAD is read again with the module's own Get-DvBlobById and hashed with its own Get-DvLegSpecSha256: a blob that cannot be read is BLOB_UNREADABLE and a
     #   missing digest that this second read finds is FOUND_LATE; either one makes the answer UNKNOWN, so "not committed" is said only when every committed leg blob was read.
@@ -1760,17 +1762,27 @@ function Get-UncommittedLegRefusal([object[]]$Legs, [double]$CapSec = [double]::
 $ErrorActionPreference = 'Stop'
     function Get-CscInput([string]$Name) { [string][Environment]::GetEnvironmentVariable("MLV_CSC_$($csc)_$Name") }
 # r2 fix 2 (adversary-8278018d.json A6): exactly the variables Invoke-DvGit drops (DualVenueRunner.psm1:517), so a GIT_CONFIG_* the leg inherits (and its git honours) is honoured here too
-foreach ($n in @(Get-ChildItem Env: | ForEach-Object { $_.Name } | Where-Object { $_ -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$' -or $_ -match '^GIT_TRACE' -or $_ -match '^GIT_REDIRECT_' })) { Remove-Item -LiteralPath "Env:$n" }
+# r5 (CI on a4296bcc, RouteDeleteSurfaceTests): cleared with SetEnvironmentVariable, so no file-delete primitive sits on the owner leg route for a process variable. [NullString]::Value,
+# never $null: PowerShell passes $null to a .NET string parameter as "", which leaves the variable SET to an empty value (GIT_DIR= would then be a git input of its own)
+foreach ($n in @(Get-ChildItem Env: | ForEach-Object { $_.Name } | Where-Object { $_ -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$' -or $_ -match '^GIT_TRACE' -or $_ -match '^GIT_REDIRECT_' })) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value) }
 foreach ($n in 'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF') { Set-Item -LiteralPath "Env:$n" -Value '0' }
 $env:GIT_TERMINAL_PROMPT = '0'; $env:GIT_NO_LAZY_FETCH = '1'; $env:LC_ALL = 'C'; $env:LANGUAGE = 'C'
 # r4 pass 3 (adversary-c364ba7c.json A2): git writes paths in UTF-8; a -NoProfile console decodes a native command's stdout with the OEM code page (IBM437), so a leg checkout
-# under a non-ASCII folder (C:\mlvtmp\cafe with an acute e) came back misspelt from --show-toplevel, compared unequal, skipped ls-tree and read as NO_CHECK
+# under a non-ASCII folder (C:\mlvtmp\cafe with an acute e) came back misspelt from --show-toplevel, compared unequal, skipped the tree listing and read as NO_CHECK
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
 $deadlineUtc = [DateTime]::Parse((Get-CscInput 'DEADLINE'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
     function Assert-Room { if ([DateTime]::UtcNow -ge $deadlineUtc) { 'PAST_DEADLINE'; exit 0 } }
 Assert-Room
-$legRepo = Get-CscInput 'LEGREPO'; $repo = Get-CscInput 'REPO'; $seam = (Get-CscInput 'SEAM') -ceq '1'
+$legRepo = Get-CscInput 'LEGREPO'; $repo = Get-CscInput 'REPO'; $seam = (Get-CscInput 'SEAM') -ceq '1'; $legScript = Get-CscInput 'LEGSCRIPT'
 $gate = 'off'
+# r5 (adversary-a4296bcc.json A2): the parent found -LegScript at startup (its line 316), so the leg checkout three folders above it existed then. A checkout folder, or a leg script,
+# that is not there now went away during the run (renamed, unmounted, deleted): the leg will not load, which is not "no check" (NO_CHECK reads as success). Off the offline seam only.
+if (-not $seam -and $legRepo) {
+    Assert-Room
+    if (-not (Test-Path -LiteralPath $legRepo -PathType Container)) { 'LEG_GONE the checkout folder is gone'; exit 0 }
+    Assert-Room
+    if ($legScript -and -not (Test-Path -LiteralPath $legScript -PathType Leaf)) { "LEG_GONE the leg script '$legScript' is gone"; exit 0 }
+}
 if ($legRepo) {
     $dv = [IO.Path]::Combine($legRepo, 'tools', 'profiling', 'dual-venue')
     $onDisk = Test-Path -LiteralPath ([IO.Path]::Combine($dv, 'venues.json')) -PathType Leaf
@@ -1791,7 +1803,8 @@ if ($legRepo) {
         if ($topExit -ne 0) { if (-not $noRepo) { $gate = 'unknown: ' + (($top -join ' ') -replace '\s+', ' ') } }
         elseif ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([string]$top[-1])) -ieq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($legRepo))) {
             Assert-Room
-            $ls = @(& git --no-replace-objects -C $legRepo ls-tree --name-only HEAD -- tools/profiling/dual-venue/venues.json tools/profiling/dual-venue/venue-clip-consent.json 2>&1)
+            # r5 (CI DG-GIT-PATHLIST on a4296bcc): quotepath off, so a listed path is never read back in git's quoted form (both names are ASCII; this keeps the read exact)
+            $ls = @(& git --no-replace-objects -c core.quotepath=false -C $legRepo ls-tree --name-only HEAD -- tools/profiling/dual-venue/venues.json tools/profiling/dual-venue/venue-clip-consent.json 2>&1)
             if ($LASTEXITCODE -ne 0) { $gate = 'unknown: ' + (($ls -join ' ') -replace '\s+', ' ') }
             elseif (@($ls | Where-Object { [string]$_ -ceq 'tools/profiling/dual-venue/venues.json' -or [string]$_ -ceq 'tools/profiling/dual-venue/venue-clip-consent.json' }).Count -eq 2) { $gate = 'on' }
         }
@@ -1844,7 +1857,14 @@ Assert-Room
         # r2 fix 2 (adversary-8278018d.json A7): the variable names carry a fresh id for THIS child (32 hex digits, the program's only per-launch text), so another runspace of the same
         # process launching its own check can neither overwrite nor remove these inputs
         $csc = [guid]::NewGuid().ToString('N')
-        $childEnv = [ordered]@{ "MLV_CSC_$($csc)_DEADLINE" = $deadline.ToUniversalTime().ToString('o'); "MLV_CSC_$($csc)_LEGREPO" = [string]$script:CommittedSpecLegRepo; "MLV_CSC_$($csc)_REPO" = [string]$script:CommittedSpecRepo
+        # r5 (adversary-a4296bcc.json A1): the child's own deadline is the EARLIER of -DeadlineUtc and the caller's cap less the cleanup budget (both absolute). Its bound below is a
+        # relative stopwatch started at the launch, so a parent held between sampling that bound and the launch used to start a child that read on, with -DeadlineUtc as its only
+        # limit, past the claim's renewal margin; the child now asks this absolute time before every read, however late it starts
+        $childDeadlineUtc = $deadline.ToUniversalTime()
+        $childDeadlineIsCap = $false
+        if ($capUtc -ne [DateTime]::MaxValue) { $capChildUtc = $capUtc.AddMilliseconds(-$script:CommittedSpecCheckCleanupMs); if ($capChildUtc -lt $childDeadlineUtc) { $childDeadlineUtc = $capChildUtc; $childDeadlineIsCap = $true } }
+        $childEnv = [ordered]@{ "MLV_CSC_$($csc)_DEADLINE" = $childDeadlineUtc.ToString('o'); "MLV_CSC_$($csc)_LEGREPO" = [string]$script:CommittedSpecLegRepo; "MLV_CSC_$($csc)_REPO" = [string]$script:CommittedSpecRepo
+            "MLV_CSC_$($csc)_LEGSCRIPT" = [string]$script:CommittedSpecLegScript
             "MLV_CSC_$($csc)_SEAM" = $(if ($CommittedSpecRepoRoot) { '1' } else { '0' }); "MLV_CSC_$($csc)_MODULE" = [IO.Path]::Combine($here, 'DualVenueRunner.psm1'); "MLV_CSC_$($csc)_SHAS" = (@($chunk) -join ',') }
         # A6 (both passes): the bound is what is left before -DeadlineUtc, read in the statement that starts the child, less the reserve and the cleanup budget; no room starts nothing
         $boundFloor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))
@@ -1859,7 +1879,8 @@ Assert-Room
             foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [string]$childEnv[$k]) }
             $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', ("`$csc = '$csc'`n" + $childProgram)) -TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs
         } catch { return (& $unknown "the check could not be started ($($_.Exception.Message -replace '\s+', ' '))") }
-        finally { foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $null) } }
+        # r5: [NullString]::Value removes the input ($null reached .NET as "" and left every MLV_CSC_* name set, empty, in this process and every child it starts after)
+        finally { foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [NullString]::Value) } }
         # r2 (adversary-b8d83682.json A6): an answer that lands at or after -DeadlineUtc (a parent suspended past it, whatever the child's own bound) is not acted on
         if ([DateTime]::UtcNow -ge $deadline) { return (& $unknown "the check answered at or after -DeadlineUtc $($deadline.ToUniversalTime().ToString('o'))") }
         # r4 pass 2 (adversary-0d08fb36.json A2): nor one that lands after the caller's cap (a parent paused between the bound's sampling and the launch): the claim just granted may
@@ -1867,8 +1888,12 @@ Assert-Room
         if ([DateTime]::UtcNow -ge $capUtc) { return (& $unknown "the check answered after what the claim just granted had left of its renewal margin") }
         if ($bp.timedOut) { return (& $unknown "the check did not answer in $([int]$boundFloor) s$(if ($capBound) { ' (what the claim just granted had left of its renewal margin)' }) ($(if ($bp.started -eq $false) { 'not started' } elseif ($bp.killConfirmed) { 'killed, kill confirmed' } else { 'killed, kill UNCONFIRMED' }))") }
         $lines = @(([string]$bp.stdout) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        if (@($lines | Where-Object { $_ -ceq 'PAST_DEADLINE' }).Count) { return (& $unknown "the check reached -DeadlineUtc $($deadline.ToUniversalTime().ToString('o')) before it could answer") }
-        $gateUnknown = @($lines | Where-Object { $_.StartsWith('GATE_UNKNOWN ', [StringComparison]::Ordinal) })
+        if (@($lines | Where-Object { $_ -ceq 'PAST_DEADLINE' }).Count) { return (& $unknown $(if ($childDeadlineIsCap) { "the check reached $($childDeadlineUtc.ToString('o')), the end of what the claim just granted had left of its renewal margin less the cleanup budget, before it could answer" } else { "the check reached -DeadlineUtc $($deadline.ToUniversalTime().ToString('o')) before it could answer" })) }
+        # r5 (adversary-a4296bcc.json A2): the leg checkout folder or the -LegScript in it is gone since this run found the script at startup (line 316): the leg will not load from it,
+        # so it is UNKNOWN whether or not an earlier check saw it readable (the r4 pass 2 A5 case keeps its words)
+        $legGone = @($lines | Where-Object { $_.StartsWith('LEG_GONE ', [StringComparison]::Ordinal) })
+        if ($legGone.Count) { return (& $unknown "the leg checkout '$($script:CommittedSpecLegRepo)' $(if ($script:CommittedSpecGateWasOn) { 'was readable at an earlier check of this run' } else { 'held -LegScript when this run started' }) and now reads as no checkout the leg could load from ($($legGone[0].Substring(9)))") }
+        $gateUnknown =@($lines | Where-Object { $_.StartsWith('GATE_UNKNOWN ', [StringComparison]::Ordinal) })
         if ($gateUnknown.Count) { return (& $unknown "whether the leg checkout '$($script:CommittedSpecLegRepo)' is one the leg can read could not be decided ($($gateUnknown[0].Substring(13)))") }
         $chunkGate = $(if ($bp.exit -eq 0 -and $lines.Count -eq 1 -and $lines[0] -ceq 'NO_CHECK') { 'off' } elseif ($bp.exit -eq 0 -and $lines.Count -eq 1 -and $lines[0] -ceq 'SEAM_REFUSED') { 'seam' } elseif (@($lines | Where-Object { $_ -ceq 'GATE_ON' }).Count) { 'on' } else { '' })
         if ($null -ne $gateSeen -and $chunkGate -cne $gateSeen) { return (& $unknown "the leg checkout's gate changed between the check's children ($gateSeen, then $(if ($chunkGate) { $chunkGate } else { 'no answer' }))") }
@@ -2889,7 +2914,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $letGoText = & $letGoNote $letGo
                 # A7: a claim NOT confirmed let go is not "no claim taken": the detail then says no lease is taken, and the note says what became of the claim
                 # r4 pass 3 (adversary-c364ba7c.json A3): wherever the phrase sits (a detail goes on after it: "... on it (commit the spec first)")
-                $rejudgeWhy = $(if ($letGoText) { [string]$rejudge.detail -replace 'no claim or lease is taken', 'no lease is taken' } else { [string]$rejudge.detail })
+                # r5 (adversary-a4296bcc.json A7): only the detail's own fixed prose, its LAST occurrence (every builder names its paths before it), so a path holding the phrase is kept
+                $rejudgeWhy = [string]$rejudge.detail
+                $proseAt = $rejudgeWhy.LastIndexOf('no claim or lease is taken', [StringComparison]::Ordinal)
+                if ($letGoText -and $proseAt -ge 0) { $rejudgeWhy = $rejudgeWhy.Substring(0, $proseAt) + 'no lease is taken' + $rejudgeWhy.Substring($proseAt + 'no claim or lease is taken'.Length) }
                 $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $rejudgeWhy$letGoText"
                 # r3 (adversary-32aedc36.json A4): once a batch receipt exists this refusal ends the run like the claim guard's below: the stop is set and the summary (LEASE_BATCH_RESULT,
                 # prior results, pending legs NOT_RUN) prints right before the typed exit 2
