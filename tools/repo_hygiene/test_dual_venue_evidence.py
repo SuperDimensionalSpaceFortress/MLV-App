@@ -369,7 +369,8 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
 # CPU-SCALE8-X8-LEG-SPEC-1 (for CPU-SCALE8-X8-VENUE-LEG-1; Invoke-VenueLeg.ps1 refuses an uncommitted spec, LEG_SPEC_NOT_COMMITTED): the scale-8 copies of
 # the two s4 cpu-reduced look legs, keyed to the s4 cell each one copies. The -cpu-reduced- pair keeps playbackProcessing receipt (the Processed8 consumer);
 # the -cpu-subset- pair sets playbackProcessing subset (the Debayered16 consumer). Each differs from its source only in legId, card, scaleFactor 8 and,
-# for the subset pair, playbackProcessing; Look Assist stays forced Cinematic (legType look). test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8 pins that.
+# for the subset pair, playbackProcessing plus two route gates appended to every criteria list (processed8MeasuredFrames eq 0, processed16MeasuredFrames
+# eq 0; adversary A1 on 997174ac); Look Assist stays forced Cinematic (legType look). test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8 pins that.
 CPU_SCALE8_LEGS = {f"legs/m16-1243-cpu-{consumer}-{mode}-s8.json": f"legs/m16-1243-cpu-reduced-{mode}-s4.json"
                    for consumer in ("reduced", "subset") for mode in ("fullscreen", "windowed")}
 SHIPPED_LEGS = (*SHIPPED_LEGS, *CPU_SCALE8_LEGS)
@@ -9061,7 +9062,8 @@ class LegSpecSchemaTests(unittest.TestCase):
 
     def test_each_cpu_scale8_leg_is_its_s4_cell_at_scale_8(self) -> None:
         """CPU-SCALE8-X8-LEG-SPEC-1: each scale-8 cpu leg is the s4 cpu-reduced look leg of its display mode except legId, card, scaleFactor 8 and, for the
-        -cpu-subset- pair only, playbackProcessing subset (the Debayered16 consumer; receipt is the Processed8 consumer). Look Assist stays forced Cinematic,
+        -cpu-subset- pair only, playbackProcessing subset (the Debayered16 consumer; receipt is the Processed8 consumer) and the two route gates appended to
+        every criteria list (processed8MeasuredFrames eq 0, processed16MeasuredFrames eq 0). Look Assist stays forced Cinematic,
         so a later edit cannot quietly switch it off, move a leg to another consumer, or change any other field of the measured shape."""
         self.assertEqual(len(CPU_SCALE8_LEGS), 4)
         for rel, source_rel in CPU_SCALE8_LEGS.items():
