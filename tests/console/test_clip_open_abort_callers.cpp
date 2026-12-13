@@ -1408,6 +1408,22 @@ TEST(ClipOpenAbortWiring, R1_WaitHoldsFileOpenAndAdoptsOnlyIntoTheSameSession)
     ASSERT_TRUE(resolve.contains(QStringLiteral(" offthread=%1\" ).arg( resolved.offthread )")));
 }
 
+// r10 (adversary d6f72f9e A11): the GUI's frame-admission budget is restarted from resolveWithRecording's beforeResolve
+// hook (after the staleness stat, before the resolver's first key or frame read), so the stat's wait is never charged
+// against the live resolve's 2000 ms budget.
+TEST(ClipOpenAbortWiring, R10_A11_FrameAdmissionBudgetRestartsAfterTheStalenessStat)
+{
+    const QString source = mainWindowSource();
+    const QString resolve = bodyBetween(source, QStringLiteral("void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure )"),
+                                        QStringLiteral("void MainWindow::markActiveRawLevelsSource( int source )"));
+    ASSERT_FALSE(resolve.isEmpty());
+    const int call = resolve.indexOf(QStringLiteral("clipload::resolveWithRecording("));
+    const int hook = resolve.indexOf(QStringLiteral("[&budget]() { budget.restart(); }"));
+    ASSERT_TRUE(call >= 0);
+    ASSERT_TRUE(hook > call);
+    ASSERT_TRUE(resolve.indexOf(QStringLiteral("logInteractionEvent( QStringLiteral( \"raw_levels.validate\" )")) > hook);
+}
+
 // r4 (adversary 7b5bdc50 A1/A9/A10): the open scope. Every open path that still uses the session it opens into holds the
 // scope; the two that replace the loaded clip refuse a nested open BEFORE their prep guard (A10: the guard has side
 // effects); the held names are replayed from a zero timer only once no open is in progress, through event() itself.

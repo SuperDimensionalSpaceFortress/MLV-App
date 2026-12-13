@@ -1303,6 +1303,136 @@ TEST(ClipLoadWorker, R5_B1_StatThreadFailureDefersWithNoGuiKeyOrFrameRead)
     ASSERT_TRUE( sameFields( before, fieldsOf( receipt ) ) );
 }
 
+// r10 (adversary d6f72f9e A5, TIMING-BOUND SWEEP): the GUI's staleness stat hands its stat a cancel predicate that is true
+// from the deadline on, so a stat past the deadline starts no further chunk query and frees its slot sooner. Swept on the
+// fake steady clock against the 250 ms wait: (1) the base query's duration b 0..500 ms in 25 ms steps on a two-file clip:
+// the .M00 query starts iff b < 250, and a stat that saw the predicate true never counts as an answer (an empty print is
+// never a fingerprint); (2) the stat thread's first schedule s 0..500 ms in 25 ms steps: the base query starts iff s < 250.
+TEST(ClipLoadWorker, R10_A5_StatPastItsDeadlineStartsNoFurtherQuery)
+{
+    const int wait = clipload::kStatFingerprintWaitMs;
+    int points = 0;
+    int mismatches = 0;
+    for( int b = 0; b <= 500; b += 25 )
+    {
+        std::atomic<int> baseQueries{ 0 };
+        std::atomic<int> chunkQueries{ 0 };
+        clipload::StatSeams seams = fakeClockSeams( clipload::StatFn(), &startInline );
+        seams.statCancellable = [b, &baseQueries, &chunkQueries]( const QString &, int filenum,
+                                                                  const std::function<bool()> &cancelled ) -> QString
+        {
+            if( cancelled && cancelled() ) return QString();
+            ++baseQueries;
+            advanceStatFake( b );
+            for( int i = 1; i < filenum; ++i )
+            {
+                if( cancelled && cancelled() ) return QString();
+                ++chunkQueries;
+            }
+            return QStringLiteral( "1:2|3:4" );
+        };
+        clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
+        const QString print = clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 2, wait, &outcome, seams );
+        const bool inTime = b < wait;
+        const bool ok = baseQueries.load() == 1 && chunkQueries.load() == ( inTime ? 1 : 0 )
+                     && ( inTime ? outcome == clipload::StatOutcome::Answered && print == QStringLiteral( "1:2|3:4" )
+                                 : outcome == clipload::StatOutcome::TimedOut && print.isEmpty() );
+        if( !ok )
+        {
+            ++mismatches;
+            std::printf( "A5 base b=%d base=%d chunk=%d outcome=%d print=%s\n", b, baseQueries.load(), chunkQueries.load(),
+                         static_cast<int>( outcome ), qPrintable( print ) );
+        }
+        ++points;
+    }
+    for( int s = 0; s <= 500; s += 25 )
+    {
+        std::atomic<int> baseQueries{ 0 };
+        const clipload::StartFn late = [s]( const std::function<void()> &work )
+        {
+            advanceStatFake( s );
+            work();
+        };
+        clipload::StatSeams seams = fakeClockSeams( clipload::StatFn(), late );
+        seams.statCancellable = [&baseQueries]( const QString &, int, const std::function<bool()> &cancelled ) -> QString
+        {
+            if( cancelled && cancelled() ) return QString();
+            ++baseQueries;
+            return QStringLiteral( "1:2" );
+        };
+        clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
+        clipload::statFingerprintChecked( QStringLiteral( "seam:stat" ), 1, wait, &outcome, seams );
+        const bool inTime = s < wait;
+        if( baseQueries.load() != ( inTime ? 1 : 0 )
+         || ( inTime ? outcome != clipload::StatOutcome::Answered : outcome != clipload::StatOutcome::TimedOut ) )
+        {
+            ++mismatches;
+            std::printf( "A5 late s=%d base=%d outcome=%d\n", s, baseQueries.load(), static_cast<int>( outcome ) );
+        }
+        ++points;
+    }
+    ASSERT_EQ( 42, points );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// r10 (adversary d6f72f9e A11): the GUI's frame-admission clock is restarted by resolveWithRecording's beforeResolve hook,
+// which runs once, AFTER the staleness stat settled and BEFORE the resolver reads any key or frame, on every route (changed,
+// hit, unanswered, no recording). A 220 ms stat is then never charged against the live resolve's 2000 ms budget.
+TEST(ClipLoadWorker, R10_A11_BeforeResolveRunsAfterTheStatAndBeforeAnyLiveRead)
+{
+    QByteArray path = QByteArrayLiteral( "seam:stat" );
+    Latch latch;
+    StatDrain drain{ latch, clipload::statThreadsRunning().load() };
+    Latch *const gate = &latch;
+    const clipload::StatFn changedSlow = []( const QString &, int ) -> QString
+    {
+        advanceStatFake( 220 );
+        return QStringLiteral( "1:2" );
+    };
+    const clipload::StatFn matches = []( const QString &, int ) -> QString { return QString(); };
+    const clipload::StatFn stuck = [gate]( const QString &, int ) -> QString
+    {
+        gate->wait();
+        return QString();
+    };
+    struct Route { const char *name; clipload::StatFn stat; clipload::StartFn start; bool withRecording; const char *offthread; };
+    const Route routes[] = {
+        { "changed", changedSlow, &startInline, true, "changed" },
+        { "hit", matches, &startInline, true, "hit" },
+        { "unanswered", stuck, clipload::StartFn(), true, "stat-timeout" },
+        { "none", matches, &startInline, false, "none" },
+    };
+    for( const Route &route : routes )
+    {
+        Clip clip( 2174, 16200 );
+        clip.video.path = path.data();
+        clip.video.filenum = 1;
+        const auto recording = route.withRecording ? completeRecording( clip ) : std::shared_ptr<const clipload::Prefetch>();
+        ReceiptSettings receipt = queuedReceipt();
+        GuiReads gui;
+        int calls = 0;
+        long long calledAtNs = -1;
+        int readsAtCall = -1;
+        int keysAtCall = -1;
+        const long long startNs = g_statFakeNs.load();
+        const clipload::RecordedResolve resolved = clipload::resolveWithRecording(
+            &receipt, &clip.video, rawlevels::importPolicy( true ), recording, gui.reader(), gui.key(),
+            clipload::kStatFingerprintWaitMs, fakeClockSeams( route.stat, route.start ),
+            [&]() { ++calls; calledAtNs = g_statFakeNs.load(); readsAtCall = gui.reads.load(); keysAtCall = gui.keys.load(); } );
+        std::printf( "A11 route=%s calls=%d at=%lld reads=%d keys=%d offthread=%s\n", route.name, calls,
+                     ( calledAtNs - startNs ) / 1000000LL, readsAtCall, keysAtCall, qPrintable( resolved.offthread ) );
+        ASSERT_EQ( 1, calls );
+        ASSERT_EQ( 0, readsAtCall );
+        ASSERT_EQ( 0, keysAtCall );
+        ASSERT_TRUE( resolved.offthread == QString::fromLatin1( route.offthread ) );
+        if( QString::fromLatin1( route.name ) == QStringLiteral( "changed" ) )
+        {
+            ASSERT_TRUE( calledAtNs - startNs >= 220LL * 1000000LL );   // after the 220 ms stat
+            ASSERT_TRUE( gui.reads.load() > 0 );                          // and the live resolve read after the hook
+        }
+    }
+}
+
 // r5 (TIMING-BOUND SWEEP, opus key3 r4 hardening, fable H2): the stat's duration swept 0..500 ms in 25 ms steps against the
 // 250 ms wait on a fake steady clock. An answer published at or before the deadline is taken; one published after it is
 // not (timed out, empty), whatever the waiter sees later. And a stat that never answers: the wait swept 0..500 ms in 25 ms
