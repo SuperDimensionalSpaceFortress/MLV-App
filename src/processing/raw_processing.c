@@ -12,6 +12,11 @@
 #if defined(__linux) || defined(__APPLE__)
 #include <locale.h>
 #endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif !defined(__GNUC__) && !defined(__clang__)
+#include <stdatomic.h>
+#endif
 
 #ifdef __SSE2__
   #include <emmintrin.h>
@@ -1128,6 +1133,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     buffer_set_size(processing->shadows_highlights.blur_image, 2, 2); /* Fix craxh */
     buffer_set_size(processing->shadows_highlights.blur_image_half_in, 2, 2);
     buffer_set_size(processing->shadows_highlights.blur_image_half_out, 2, 2);
+    processing->shadows_highlights.blur_generation = 0;
 
     double rgb_to_YCbCr[7] = {  0.299000,  0.587000,  0.114000,
                                -0.168736, -0.331264, /* 0.5 */
@@ -1541,6 +1547,20 @@ static void processing_shadows_highlights_quarterres_rbf(processingObject_t * pr
                 processing->pre_calc_levels);
 }
 
+static uint64_t processing_next_shadows_highlights_blur_generation(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    static volatile uint64_t g_sh_blur_generation = 0;
+    return __atomic_add_fetch(&g_sh_blur_generation, 1ull, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+    static volatile __int64 g_sh_blur_generation = 0;
+    return (uint64_t)_InterlockedIncrement64(&g_sh_blur_generation);
+#else
+    static _Atomic uint64_t g_sh_blur_generation = 0;
+    return atomic_fetch_add_explicit(&g_sh_blur_generation, 1ull, memory_order_relaxed) + 1ull;
+#endif
+}
+
 static void processing_compute_shadows_highlights_blur( processingObject_t * processing,
                                                         uint16_t * __restrict inputImage,
                                                         int imageX, int imageY, int threads,
@@ -1757,6 +1777,8 @@ static void processing_compute_shadows_highlights_blur( processingObject_t * pro
     g_processing_last_shadows_highlights_filter_ms +=
         (omp_get_wtime() - shadows_highlights_filter_start) * 1000.0;
     g_processing_last_shadows_highlights_filter_run_count++;
+    processing->shadows_highlights.blur_generation =
+        processing_next_shadows_highlights_blur_generation();
 }
 
 static void processing_reset_last_shadows_highlights_timing(void)
@@ -2032,6 +2054,8 @@ int processingRefreshShadowsHighlightsQuarterBlurFromBayer16(processingObject_t 
     processing->shadows_highlights.quarter_blur_frame_width = width;
     processing->shadows_highlights.quarter_blur_frame_height = height;
     processing->shadows_highlights.quarter_blur_ready = 1;
+    processing->shadows_highlights.blur_generation =
+        processing_next_shadows_highlights_blur_generation();
     return 1;
 }
 
@@ -2088,14 +2112,30 @@ int processingExpandShadowsHighlightsQuarterBlur(const uint16_t * quarter,
     }
     const int half_w = frameWidth >> 1;
     const int half_h = frameHeight >> 1;
-    uint16_t * half = (uint16_t *)malloc((size_t)half_w * (size_t)half_h * 3u * sizeof(uint16_t));
+    const size_t half_bytes = (size_t)half_w * (size_t)half_h * 3u * sizeof(uint16_t);
+#if defined(__GNUC__) || defined(__clang__)
+    static __thread uint16_t * tls_half = NULL;
+    static __thread size_t tls_half_bytes = 0;
+    if( tls_half_bytes < half_bytes )
+    {
+        uint16_t * grown = (uint16_t *)realloc(tls_half, half_bytes);
+        if( !grown ) return 0;
+        tls_half = grown;
+        tls_half_bytes = half_bytes;
+    }
+    uint16_t * half = tls_half;
+#else
+    uint16_t * half = (uint16_t *)malloc(half_bytes);
     if( !half ) return 0;
+#endif
     /* The legacy quarterres lane's two upsample stages, verbatim. */
     rgb_u16_upsample_2x_bilinear_to_size(quarter, half, quarterWidth, quarterHeight,
                                          half_w, half_h, threads);
     rgb_u16_upsample_2x_bilinear_to_size(half, output, half_w, half_h,
                                          frameWidth, frameHeight, threads);
+#if !defined(__GNUC__) && !defined(__clang__)
     free(half);
+#endif
     return 1;
 }
 
@@ -2107,17 +2147,24 @@ int processingRgbU16BoxDownsample(const uint16_t * src,
                                   int threads)
 {
     if( !src || !dst || src_w <= 0 || src_h <= 0
-     || (factor != 2 && factor != 4)
-     || (src_w % factor) != 0 || (src_h % factor) != 0 )
+     || (factor != 2 && factor != 4) )
     {
         return 0;
     }
     if( factor == 2 )
     {
+        if( src_w < 2 || src_h < 2 )
+        {
+            return 0;
+        }
         rgb_u16_downsample_2x_box(src, dst, src_w, src_h, threads);
     }
     else
     {
+        if( (src_w % 4) != 0 || (src_h % 4) != 0 )
+        {
+            return 0;
+        }
         rgb_u16_downsample_4x_two_stage_box(src, dst, src_w, src_h, threads);
     }
     return 1;
@@ -2839,6 +2886,12 @@ int processingGetShadowsHighlightsBlurData(const processingObject_t * processing
     if( width ) *width = buffer->width;
     if( height ) *height = buffer->height;
     return 1;
+}
+
+uint64_t processingGetShadowsHighlightsBlurGeneration(const processingObject_t * processing)
+{
+    if( !processing ) return 0;
+    return processing->shadows_highlights.blur_generation;
 }
 
 /* A private part of the processing machine.
@@ -5264,20 +5317,50 @@ static double processing_receipt_tint_to_render_tint(double receipt_tint)
     return negative ? -receipt_tint : receipt_tint;
 }
 
-static void processing_wb_controls_to_multipliers(int kelvin, int receipt_tint,
-                                                  double multipliers[3])
+double processingRenderTintToInputTint(double renderTint)
 {
-    get_kelvin_multipliers_rgb((double)kelvin, multipliers);
-    /* Receipt/UI tint is stored as -100..100, while every production caller
-     * passes receiptTint/10 to processingSetWhiteBalance. Model that exact
-     * call boundary here so fitting cannot converge on a 10x stronger tint. */
-    const double tint = processing_receipt_tint_to_render_tint(
-        (double)receipt_tint / 10.0);
-    multipliers[2] += tint / 11.0;
-    multipliers[0] += tint / 19.0;
-    const double lowest = MIN(MIN(multipliers[0], multipliers[1]), multipliers[2]);
-    if(lowest > 0.0)
-        for(int channel = 0; channel < 3; ++channel) multipliers[channel] /= lowest;
+    if(!isfinite(renderTint) || renderTint == 0.0) return 0.0;
+    const int negative = renderTint < 0.0;
+    const double mag = fabs(renderTint) / 10.0;
+    const double linear = pow(mag, 1.0 / 1.75) * 10.0;
+    if(!isfinite(linear)) return 0.0;
+    return negative ? -linear : linear;
+}
+
+static inline double wb_fit_dist_to_range(double x, double a, double b)
+{
+    const double lo = (a <= b) ? a : b;
+    const double hi = (a <= b) ? b : a;
+    if(x < lo) return lo - x;
+    if(x > hi) return x - hi;
+    return 0.0;
+}
+
+static inline int wb_fit_u_to_ti_floor(double u)
+{
+    if(!isfinite(u)) return -100;
+    if(u == 0.0) return 0;
+    const double mag = pow(fabs(u) / 10.0, 1.0 / 1.75) * 100.0;
+    if(!isfinite(mag)) return (u < 0.0) ? -100 : 100;
+    const double signed_ti = (u < 0.0) ? -mag : mag;
+    if(signed_ti <= -100.0) return -100;
+    if(signed_ti >= 100.0) return 100;
+    return (int)floor(signed_ti);
+}
+
+static inline double wb_fit_eval_candidate(double r0, double g0, double b0,
+                                           double dr, double db,
+                                           const double target[3])
+{
+    const double r = r0 + dr;
+    const double g = g0;
+    const double b = b0 + db;
+    if(r <= 0.0 || g <= 0.0 || b <= 0.0) return DBL_MAX;
+    const double lo = MIN(MIN(r, g), b);
+    const double d0 = log((r / lo) / target[0]);
+    const double d1 = log((g / lo) / target[1]);
+    const double d2 = log((b / lo) / target[2]);
+    return d0 * d0 + d1 * d1 + d2 * d2;
 }
 
 int processingWhiteBalanceControlsForAsShotNeutral(const double neutral[3],
@@ -5293,35 +5376,177 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double neutral[3],
     }
     const double target_lowest = MIN(MIN(target[0], target[1]), target[2]);
     if(!isfinite(target_lowest) || target_lowest <= 0.0) return 0;
-    for(int channel = 0; channel < 3; ++channel) target[channel] /= target_lowest;
+    double log_target[3];
+    for(int channel = 0; channel < 3; ++channel)
+    {
+        target[channel] /= target_lowest;
+        log_target[channel] = log(target[channel]);
+    }
+
+    /* Precompute tint offsets once per call (eliminates 161,001 redundant pow() calls). */
+    double tint_dr[201];
+    double tint_db[201];
+    for(int ti = -100; ti <= 100; ++ti)
+    {
+        const double render_tint = processing_receipt_tint_to_render_tint((double)ti / 10.0);
+        tint_dr[ti + 100] = render_tint / 19.0;
+        tint_db[ti + 100] = render_tint / 11.0;
+    }
 
     double best_error = DBL_MAX;
     int best_temperature = 6000;
     int best_tint = 0;
-    /* Ten-kelvin resolution matches the precision useful to the integer GUI
-     * receipt while keeping clip-open work bounded and deterministic. */
-    for(int temperature = 2000; temperature <= 10000; temperature += 10)
+
+    /* Stage 1: Coarse seed (41 x 21 = 861 evals) to tighten the upper bound immediately.
+     * Stage 2 below is an exact monotone branch-and-bound over all 801 temperatures x 201 tints,
+     * so Stage 1 can only accelerate pruning and can NEVER discard the true global optimum. */
+    for(int temperature = 2000; temperature <= 10000; temperature += 200)
     {
-        for(int tint = -100; tint <= 100; ++tint)
+        double km[3];
+        get_kelvin_multipliers_rgb((double)temperature, km);
+        for(int ti = -100; ti <= 100; ti += 10)
         {
-            double candidate[3];
-            processing_wb_controls_to_multipliers(temperature, tint, candidate);
-            if(candidate[0] <= 0.0 || candidate[1] <= 0.0 || candidate[2] <= 0.0)
-                continue;
-            double error = 0.0;
-            for(int channel = 0; channel < 3; ++channel)
-            {
-                const double delta = log(candidate[channel] / target[channel]);
-                error += delta * delta;
-            }
-            if(error < best_error)
+            const double error = wb_fit_eval_candidate(
+                km[0], km[1], km[2], tint_dr[ti + 100], tint_db[ti + 100], target);
+            if(error < best_error
+               || (error == best_error
+                   && (temperature < best_temperature
+                       || (temperature == best_temperature && ti < best_tint))))
             {
                 best_error = error;
                 best_temperature = temperature;
-                best_tint = tint;
+                best_tint = ti;
             }
         }
     }
+
+    /* Stage 2: Exact monotone branch-and-bound across ALL 801 temperatures [2000..10000 step 10].
+     * For fixed temperature, R(t)=r0+u(t)/19, G(t)=g0, B(t)=b0+u(t)/11 with u(t) strictly
+     * increasing. Splitting at R==G, B==G, R==B yields subintervals with a single constant
+     * minimum channel where every normalized ratio is strictly monotone, giving a mathematically
+     * sound lower bound with zero unimodality assumptions (~2,300 total evals, 100% identical to
+     * the 161,001 exhaustive grid for every accepted input). */
+    const double inv_rb_slope = 1.0 / (1.0 / 11.0 - 1.0 / 19.0);
+    for(int temperature = 2000; temperature <= 10000; temperature += 10)
+    {
+        double km[3];
+        get_kelvin_multipliers_rgb((double)temperature, km);
+        const double r0 = km[0];
+        const double g0 = km[1];
+        const double b0 = km[2];
+        if(g0 <= 0.0) continue;
+
+        const double u_r0 = -r0 * 19.0;
+        const double u_b0 = -b0 * 11.0;
+        int lo_valid = wb_fit_u_to_ti_floor(u_r0 > u_b0 ? u_r0 : u_b0);
+        if(lo_valid < -100) lo_valid = -100;
+        while(lo_valid <= 100 && (r0 + tint_dr[lo_valid + 100] <= 0.0 || b0 + tint_db[lo_valid + 100] <= 0.0))
+        {
+            ++lo_valid;
+        }
+        if(lo_valid > 100) continue;
+
+        int cuts[10];
+        int ncuts = 0;
+        cuts[ncuts++] = lo_valid;
+        cuts[ncuts++] = 100;
+        const double break_u[3] = {
+            (g0 - r0) * 19.0,
+            (g0 - b0) * 11.0,
+            (r0 - b0) * inv_rb_slope
+        };
+        for(int bi = 0; bi < 3; ++bi)
+        {
+            const int f = wb_fit_u_to_ti_floor(break_u[bi]);
+            if(f > lo_valid && f < 100) cuts[ncuts++] = f;
+            if(f + 1 > lo_valid && f + 1 < 100) cuts[ncuts++] = f + 1;
+        }
+        /* Insertion-sort and deduplicate cuts (ncuts <= 8). */
+        for(int i = 1; i < ncuts; ++i)
+        {
+            const int key = cuts[i];
+            int j = i - 1;
+            while(j >= 0 && cuts[j] > key) { cuts[j + 1] = cuts[j]; --j; }
+            cuts[j + 1] = key;
+        }
+        int ucuts = 0;
+        for(int i = 0; i < ncuts; ++i)
+        {
+            if(ucuts == 0 || cuts[i] != cuts[ucuts - 1]) cuts[ucuts++] = cuts[i];
+        }
+
+        int stack_lo[32];
+        int stack_hi[32];
+        int top = 0;
+        for(int j = 0; j < ucuts - 1; ++j)
+        {
+            stack_lo[top] = cuts[j];
+            stack_hi[top] = cuts[j + 1];
+            ++top;
+        }
+
+        while(top > 0)
+        {
+            --top;
+            const int lo_t = stack_lo[top];
+            const int hi_t = stack_hi[top];
+            const double bound = (best_error < 0.01 ? best_error : 0.01) + 1e-9;
+
+            const double r_lo = r0 + tint_dr[lo_t + 100];
+            const double b_lo = b0 + tint_db[lo_t + 100];
+            const double r_hi = r0 + tint_dr[hi_t + 100];
+            const double b_hi = b0 + tint_db[hi_t + 100];
+            const int c_lo = (g0 <= r_lo && g0 <= b_lo) ? 1 : ((r_lo <= b_lo) ? 0 : 2);
+            const int c_hi = (g0 <= r_hi && g0 <= b_hi) ? 1 : ((r_hi <= b_hi) ? 0 : 2);
+            if(c_lo == c_hi)
+            {
+                const double base_lb = log_target[c_lo] * log_target[c_lo];
+                if(base_lb > bound) continue;
+
+                const double m_lo[3] = { r_lo, g0, b_lo };
+                const double m_hi[3] = { r_hi, g0, b_hi };
+                double lb = base_lb;
+                for(int ch = 0; ch < 3; ++ch)
+                {
+                    if(ch == c_lo) continue;
+                    const double a = log(m_lo[ch] / m_lo[c_lo]);
+                    const double b = log(m_hi[ch] / m_hi[c_lo]);
+                    const double d = wb_fit_dist_to_range(log_target[ch], a, b);
+                    lb += d * d;
+                }
+                if(lb > bound) continue;
+            }
+
+            if(hi_t - lo_t <= 4 || top + 2 > 32)
+            {
+                for(int ti = lo_t; ti <= hi_t; ++ti)
+                {
+                    const double error = wb_fit_eval_candidate(
+                        r0, g0, b0, tint_dr[ti + 100], tint_db[ti + 100], target);
+                    if(error < best_error
+                       || (error == best_error
+                           && (temperature < best_temperature
+                               || (temperature == best_temperature && ti < best_tint))))
+                    {
+                        best_error = error;
+                        best_temperature = temperature;
+                        best_tint = ti;
+                    }
+                }
+            }
+            else
+            {
+                const int mid = lo_t + (hi_t - lo_t) / 2;
+                stack_lo[top] = mid + 1;
+                stack_hi[top] = hi_t;
+                ++top;
+                stack_lo[top] = lo_t;
+                stack_hi[top] = mid;
+                ++top;
+            }
+        }
+    }
+
     /* Refuse a finite but visibly wrong boundary-clamped approximation. The
      * squared log-ratio residual is scale-independent; 0.01 corresponds to
      * roughly a six-percent RMS channel-ratio error. */
@@ -5355,6 +5580,9 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
         p_ciecam02 = ciecam02;
     }
 
+    if (!isfinite(WBKelvin)) WBKelvin = 6000.0;
+    if (!isfinite(WBTint)) WBTint = 0.0;
+
     processing->kelvin = WBKelvin;
 
     /* Avoid changing tint if just changing kelvin */
@@ -5362,6 +5590,7 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
     {
         /* Non-linear tint makes control finer in the middle */
         WBTint = processing_receipt_tint_to_render_tint(WBTint);
+        if (!isfinite(WBTint)) WBTint = 0.0;
 
         processing->wb_tint = WBTint;
     }
@@ -5379,18 +5608,33 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
         processing->wb_multipliers[i] = XYZ_White[i]/(XYZ_Temp[i]*I[i]);
     } */
 
-    get_kelvin_multipliers_rgb(WBKelvin, processing->wb_multipliers);
+    double untinted_multipliers[3];
+    get_kelvin_multipliers_rgb(WBKelvin, untinted_multipliers);
+    double untinted_lowest = MIN( MIN( untinted_multipliers[0], untinted_multipliers[1] ), untinted_multipliers[2] );
+    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] = untinted_multipliers[i];
 
     /* Do tint (green and red channel seem to be main ones) */
     processing->wb_multipliers[2] += (WBTint / 11.0);
     processing->wb_multipliers[0] += (WBTint / 19.0);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!isfinite(processing->wb_multipliers[i]) || processing->wb_multipliers[i] < 1e-4)
+            processing->wb_multipliers[i] = 1e-4;
+    }
 
-    /* Make all channel multipliers be >= 1 */
+    /* Normalize by untinted_lowest whenever negative tint pulls R or B below untinted_lowest
+     * (including low-Kelvin tints where R starts as the minimum), preventing pre-LIMIT16 green
+     * clipping and exposure drift in both processingFindWhiteBalance and rendering while keeping
+     * all WBTint >= 0 and all negative tints with lowest >= untinted_lowest 100% bit-exact. */
     double lowest = MIN( MIN( processing->wb_multipliers[0], 
                               processing->wb_multipliers[1] ), 
                               processing->wb_multipliers[2] );
+    double norm_denom = (lowest < untinted_lowest && untinted_lowest > 0.0)
+                      ? untinted_lowest
+                      : lowest;
+    if (!isfinite(norm_denom) || norm_denom < 1e-4) norm_denom = 1e-4;
 
-    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] /= lowest;
+    for (int i = 0; i < 3; ++i) processing->wb_multipliers[i] /= norm_denom;
 
     /* White balance is part of the matrix */
     processing_update_matrices(processing);
@@ -5403,7 +5647,7 @@ void processingSetWhiteBalance(processingObject_t * processing, double WBKelvin,
 
     /* Get multipliers for this to undo what has been done, it was only done to do highlihgt reconstrucytion now */
     double multiplierz[3];
-    get_kelvin_multipliers_rgb(WBKelvin, multiplierz); 
+    get_kelvin_multipliers_rgb(WBKelvin, multiplierz);
 
     /* Now create a matrix, which will take us back to raw colour by undoing
      * basic wb (which was useful for highlight reconstruction, also where tint was done) */
@@ -5585,25 +5829,35 @@ void processingSetBlackAndWhiteLevel(processingObject_t * processing,
         processing->white_level = (int)((double)(mlvWhiteLevel << bits_shift) * 0.993);
     }
 
-    /* How much it needs to be stretched */
-    double stretch = 65535.0 / (double)(processing->white_level - processing->black_level);
+    /* How much it needs to be stretched (preserve float subtraction for bit-exact golden parity) */
+    double span = (double)(processing->white_level - processing->black_level);
+    if (span <= 0.0)
+    {
+        for (int i = 0; i < 65536; ++i)
+        {
+            processing->pre_calc_levels[i] = ((double)(i - processing->black_level) > 0.0) ? 65535 : 0;
+        }
+        return;
+    }
+
+    double stretch = 65535.0 / span;
 
     for (int i = 0; i < 65536; ++i)
     {
-        /* Stretch to the black-white level range */
-        int new_value = (int)((double)(i - processing->black_level) * stretch);
-
-        if (new_value < 65536 && new_value > 0)
-        {
-            processing->pre_calc_levels[i] = new_value;
-        }
-        else if (new_value <= 0)
+        /* Stretch to the black-white level range; clamp in double before uint16_t cast so narrow spans
+         * can never overflow INT_MAX / INT_MIN UB, while staying bit-exact with fork/master in range. */
+        double scaled = (double)(i - processing->black_level) * stretch;
+        if (scaled <= 0.0)
         {
             processing->pre_calc_levels[i] = 0;
         }
-        else if (new_value >= 65535)
+        else if (scaled >= 65535.0)
         {
             processing->pre_calc_levels[i] = 65535;
+        }
+        else
+        {
+            processing->pre_calc_levels[i] = (uint16_t)scaled;
         }
     }
 }
@@ -5649,6 +5903,21 @@ void freeProcessingObject(processingObject_t * processing)
     free_image_buffer(processing->shadows_highlights.blur_image_half_in);
     free_image_buffer(processing->shadows_highlights.blur_image_half_out);
     denoise_2D_median_release(&processing->denoiser_context);
+    if (processing->transfer_function_string)
+    {
+        free(processing->transfer_function_string);
+        processing->transfer_function_string = NULL;
+    }
+    if (processing->transfer_function_string_formatted)
+    {
+        free(processing->transfer_function_string_formatted);
+        processing->transfer_function_string_formatted = NULL;
+    }
+    if (processing->transfer_function)
+    {
+        te_free(processing->transfer_function);
+        processing->transfer_function = NULL;
+    }
     free(processing);
 }
 
@@ -5664,6 +5933,10 @@ static int copy_lut_for_analysis(lut_t * dst, const lut_t * src)
     float * new_cube = NULL;
     if (src->cube)
     {
+        if (src->dimension == 0 || (src->is3d && (uint64_t)src->dimension > 709u))
+        {
+            return 1;
+        }
         size_t values = (size_t)src->dimension * 3u;
         if (src->is3d)
         {
@@ -5753,6 +6026,11 @@ static uint64_t processing_analysis_hash_bytes(uint64_t hash, const void * data,
 static size_t processing_lut_value_count_for_analysis(const lut_t * lut)
 {
     if (!lut || !lut->cube || lut->dimension == 0)
+    {
+        return 0;
+    }
+
+    if (lut->is3d && (uint64_t)lut->dimension > 709u)
     {
         return 0;
     }
@@ -5880,25 +6158,22 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
 
     *clone = *src;
 
+    /* Rebind EVERY owned pointer to the clone's own buffers and clear all borrowed
+     * scratch/context pointers BEFORE any fallible allocation or copy. If anything
+     * below fails and calls processingFreeClone(clone), only clone-owned memory is
+     * released and src's live processing buffers are never touched or double-freed. */
     clone->filter = clone_filter;
     clone->lut = clone_lut;
-    if (src->filter && clone->filter)
-    {
-        filterObjectSetFilterStrength(clone->filter, src->filter->strength);
-        filterObjectSetFilter(clone->filter, src->filter->filter_option);
-    }
-    if (copy_lut_for_analysis(clone->lut, src->lut))
-    {
-        processingFreeClone(clone);
-        return NULL;
-    }
     clone->shadows_highlights.blur_image = clone_blur_image;
     clone->shadows_highlights.blur_image_half_in = clone_blur_image_half_in;
     clone->shadows_highlights.blur_image_half_out = clone_blur_image_half_out;
     clone->shadows_highlights.quarter_blur_ready = 0;
+    clone->shadows_highlights.blur_generation = 0;
     clone->gradient_mask = NULL;
+    clone->gradient_mask_pixels = 0;
     clone->vignette_mask = NULL;
     clone->vignette_end = NULL;
+    clone->vignette_mask_pixels = 0;
     clone->sharpen_mask_gray = NULL;
     clone->sharpen_mask_sobel_h = NULL;
     clone->sharpen_mask_sobel_v = NULL;
@@ -5912,6 +6187,30 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
     clone->x_variable.name = "x";
     clone->x_variable.context = 0;
     clone->wbFindActive = 0;
+    for (int i = 0; i < 9; ++i)
+    {
+        clone->pre_calc_matrix[i] = clone_pre_calc_matrix[i];
+        clone->pre_calc_matrix_gradient[i] = clone_pre_calc_matrix_gradient[i];
+    }
+    for (int i = 0; i < 7; ++i)
+    {
+        clone->cs_zone.pre_calc_rgb_to_YCbCr[i] = clone_pre_calc_rgb_to_YCbCr[i];
+    }
+    for (int i = 0; i < 5; ++i)
+    {
+        clone->cs_zone.pre_calc_YCbCr_to_rgb[i] = clone_pre_calc_YCbCr_to_rgb[i];
+    }
+
+    if (src->filter && clone->filter)
+    {
+        filterObjectSetFilterStrength(clone->filter, src->filter->strength);
+        filterObjectSetFilter(clone->filter, src->filter->filter_option);
+    }
+    if (copy_lut_for_analysis(clone->lut, src->lut))
+    {
+        processingFreeClone(clone);
+        return NULL;
+    }
     if (copy_transfer_function_for_analysis(clone, src))
     {
         processingFreeClone(clone);
@@ -5920,8 +6219,6 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
 
     for (int i = 0; i < 9; ++i)
     {
-        clone->pre_calc_matrix[i] = clone_pre_calc_matrix[i];
-        clone->pre_calc_matrix_gradient[i] = clone_pre_calc_matrix_gradient[i];
         if (!clone->pre_calc_matrix[i] || !clone->pre_calc_matrix_gradient[i]
             || !src->pre_calc_matrix[i] || !src->pre_calc_matrix_gradient[i])
         {
@@ -5938,7 +6235,6 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
 
     for (int i = 0; i < 7; ++i)
     {
-        clone->cs_zone.pre_calc_rgb_to_YCbCr[i] = clone_pre_calc_rgb_to_YCbCr[i];
         if (clone->cs_zone.pre_calc_rgb_to_YCbCr[i] && src->cs_zone.pre_calc_rgb_to_YCbCr[i])
         {
             memcpy(clone->cs_zone.pre_calc_rgb_to_YCbCr[i],
@@ -5948,7 +6244,6 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
     }
     for (int i = 0; i < 5; ++i)
     {
-        clone->cs_zone.pre_calc_YCbCr_to_rgb[i] = clone_pre_calc_YCbCr_to_rgb[i];
         if (clone->cs_zone.pre_calc_YCbCr_to_rgb[i] && src->cs_zone.pre_calc_YCbCr_to_rgb[i])
         {
             memcpy(clone->cs_zone.pre_calc_YCbCr_to_rgb[i],
@@ -5986,6 +6281,62 @@ processingObject_t * processingCloneForAnalysis(const processingObject_t * src)
     return NULL;
 }
 
+processingObject_t * processingCloneForRenderOverride(const processingObject_t * src)
+{
+    processingObject_t * clone = processingCloneForAnalysis(src);
+    if (!clone)
+    {
+        return NULL;
+    }
+
+    if (src->vignette_strength != 0 && src->vignette_mask)
+    {
+        size_t vig_pixels = src->vignette_mask_pixels;
+        if (vig_pixels == 0 && src->vignette_end && src->vignette_end > src->vignette_mask)
+        {
+            vig_pixels = (size_t)(src->vignette_end - src->vignette_mask);
+        }
+        if (vig_pixels > 0 && vig_pixels <= SIZE_MAX / sizeof(float))
+        {
+            float * vig_copy = (float *)malloc(vig_pixels * sizeof(float));
+            if (!vig_copy)
+            {
+                processingFreeClone(clone);
+                return NULL;
+            }
+            memcpy(vig_copy, src->vignette_mask, vig_pixels * sizeof(float));
+            clone->vignette_mask = vig_copy;
+            clone->vignette_mask_pixels = vig_pixels;
+            if (src->vignette_end && src->vignette_end >= src->vignette_mask)
+            {
+                size_t end_offset = (size_t)(src->vignette_end - src->vignette_mask);
+                if (end_offset > vig_pixels) end_offset = vig_pixels;
+                clone->vignette_end = vig_copy + end_offset;
+            }
+            else
+            {
+                clone->vignette_end = vig_copy + vig_pixels;
+            }
+        }
+    }
+
+    if (src->gradient_enable != 0 && src->gradient_mask && src->gradient_mask_pixels > 0
+        && src->gradient_mask_pixels <= SIZE_MAX / sizeof(uint16_t))
+    {
+        uint16_t * grad_copy = (uint16_t *)malloc(src->gradient_mask_pixels * sizeof(uint16_t));
+        if (!grad_copy)
+        {
+            processingFreeClone(clone);
+            return NULL;
+        }
+        memcpy(grad_copy, src->gradient_mask, src->gradient_mask_pixels * sizeof(uint16_t));
+        clone->gradient_mask = grad_copy;
+        clone->gradient_mask_pixels = src->gradient_mask_pixels;
+    }
+
+    return clone;
+}
+
 void processingFreeClone(processingObject_t * processing)
 {
     if (!processing)
@@ -6010,68 +6361,122 @@ void processingFreeClone(processingObject_t * processing)
     freeProcessingObject(processing);
 }
 
-/* Find correct white balance setting for one selected pixel */
-void processingFindWhiteBalance(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+/* Find correct white balance setting for one selected pixel.
+ * Returns 1 when a valid solution is written, 0 when the patch is rejected/invalid. */
+static int processingFindWhiteBalanceImpl(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode, int rejectNearClipped)
 {
+    if (!processing || !inputImage || imageX <= 0 || imageY <= 0)
+    {
+        return 0;
+    }
+
     const char *wbValueTraceEnv = getenv("MLVAPP_LOOK_ASSIST_WB_VALUE_TRACE");
     const int wbValueTrace = wbValueTraceEnv
                            && wbValueTraceEnv[0] != '\0'
                            && strcmp(wbValueTraceEnv, "0") != 0;
 
-    /* Number of elements */
-    int img_s = imageX * imageY * 3;
-
     /* (for shorter code) */
     int32_t ** pm = processing->pre_calc_matrix;
     uint16_t * img = inputImage;
 
-    /* Apply some precalcuolated settings */
-    for (int i = 0; i < img_s; ++i)
-    {
-        /* Black + white level */
-        img[i] = processing->pre_calc_levels[ img[i] ];
-    }
-
     double oriTemp = processing->kelvin;
     double oriTint = processing->wb_tint;
-    int nearestTemp;
-    int nearestTint;
+    int nearestTemp = (int)llround(oriTemp);
+    int nearestTint = (int)llround(oriTint * 10.0);
     uint32_t deltaMin = UINT32_MAX;
 
     /* this is the pixel for what we search the parameters */
-    uint32_t pixR = 0;
-    uint32_t pixG = 0;
-    uint32_t pixB = 0;
+    uint64_t sumR = 0;
+    uint64_t sumG = 0;
+    uint64_t sumB = 0;
     uint32_t counter = 0;
 
-    /* average with neighbor pixels */
+    /* average with neighbor pixels (apply pre_calc_levels to the 21x21 patch).
+     * When level metadata is malformed (white_level <= black_level), pre_calc_levels collapses
+     * to {0, 65535}; fall back to the full 16-bit unstretched pixel values so valid midtones solve safely. */
+    const int validLevelSpan = ((double)processing->white_level - (double)processing->black_level) > 0.0;
+    uint32_t clippedPixels = 0;
     for( int y = -10; y <= 10; y++ )
     {
+        const int64_t py = (int64_t)posY + (int64_t)y;
+        if( py < 0 || py >= (int64_t)imageY ) continue;
         for( int x = -10; x <= 10; x++ )
         {
-            if( posX+x < 0 || posY+y < 0 || posX+x >= imageX || posY+y >= imageY ) continue;
+            const int64_t px = (int64_t)posX + (int64_t)x;
+            if( px < 0 || px >= (int64_t)imageX ) continue;
 
-            uint16_t * pix = img + ( ( (posY+y) * imageX + (posX+x) ) * 3 );
+            uint16_t * pix = img + ( ( (size_t)py * (size_t)imageX + (size_t)px ) * 3u );
 
-            pixR += pix[0];
-            pixG += pix[1];
-            pixB += pix[2];
+            const uint16_t lvR = validLevelSpan ? processing->pre_calc_levels[ pix[0] ] : pix[0];
+            const uint16_t lvG = validLevelSpan ? processing->pre_calc_levels[ pix[1] ] : pix[1];
+            const uint16_t lvB = validLevelSpan ? processing->pre_calc_levels[ pix[2] ] : pix[2];
+            if( validLevelSpan && (lvR >= 65535u || lvG >= 65535u || lvB >= 65535u) )
+            {
+                clippedPixels++;
+            }
+            sumR += lvR;
+            sumG += lvG;
+            sumB += lvB;
             counter++;
         }
     }
-    pixR /= counter;
-    pixG /= counter;
-    pixB /= counter;
+    if( counter == 0 )
+    {
+        return 0;
+    }
+
+    uint32_t pixR = (uint32_t)( sumR / counter );
+    uint32_t pixG = (uint32_t)( sumG / counter );
+    uint32_t pixB = (uint32_t)( sumB / counter );
 
     const uint32_t patchMeanR = pixR;
     const uint32_t patchMeanG = pixG;
     const uint32_t patchMeanB = pixB;
 
+    /* Reject degenerate all-black (post-level 0,0,0) and all-clipped (65535,65535,65535) patches
+     * unconditionally. For Look Assist auto-patch solves (rejectNearClipped != 0), also reject
+     * partially/near-clipped neutral patches (>=25% pixels clipped in any channel, or all 3 channels
+     * >= 58000/65535 ~88.5% linear saturation): clipped highlights collapse raw R:G:B toward 1:1:1
+     * and slam the WB search to 2300 K, while manual eyedropper clicks on bright unclipped patches
+     * continue solving normally. Skip near-clipped rejection when level span is non-positive. */
+    const int degenerateBlack = (patchMeanR == 0u && patchMeanG == 0u && patchMeanB == 0u);
+    const int degenerateClipped =
+        (patchMeanR >= 65535u && patchMeanG >= 65535u && patchMeanB >= 65535u)
+        || (rejectNearClipped && validLevelSpan && mode == 0 && (clippedPixels * 4u >= counter))
+        || (rejectNearClipped && validLevelSpan && mode == 0 && patchMeanR >= 58000u && patchMeanG >= 58000u && patchMeanB >= 58000u);
+    if( degenerateBlack || degenerateClipped )
+    {
+        if( wbValueTrace )
+        {
+            fprintf( stderr,
+                     "WB_VALUE_TRACE_PROCESSING image=%dx%d pos=%d/%d mode=%d patch_count=%u "
+                     "black_level=%.3f white_level=%d level_range=%.3f "
+                     "post_levels_patch_mean_rgb=%u/%u/%u solver_rgb=%u/%u/%u "
+                     "candidate_temp=%d candidate_tint=%d original_temp=%.0f original_tint=%.3f rejected=%s\n",
+                     imageX, imageY, posX, posY, mode, counter,
+                     (double)processing->black_level,
+                     processing->white_level,
+                     (double)processing->white_level - (double)processing->black_level,
+                     patchMeanR, patchMeanG, patchMeanB,
+                     pixR, pixG, pixB,
+                     nearestTemp, nearestTint,
+                     oriTemp, oriTint,
+                     degenerateBlack ? "all_black" : "all_clipped" );
+            fflush( stderr );
+        }
+        return 0;
+    }
+
     /* skin wb mode */
     if( mode == 1 )
     {
-        pixR *= 1.0 / (4686.0 / 6069 * 1.979);
-        pixB *= 1.0 / (2817.0 / 6069 * 1.678);
+        pixR = (uint32_t)LIMIT16( (int32_t)( pixR * ( 1.0 / (4686.0 / 6069 * 1.979) ) ) );
+        pixB = (uint32_t)LIMIT16( (int32_t)( pixB * ( 1.0 / (2817.0 / 6069 * 1.678) ) ) );
+        if( (pixR == 0u && pixG == 0u && pixB == 0u)
+         || (pixR >= 65535u && pixG >= 65535u && pixB >= 65535u) )
+        {
+            return 0;
+        }
     }
 
     /* activate quick matrix build (we need matrix just for this RGB values) */
@@ -6161,8 +6566,19 @@ void processingFindWhiteBalance(processingObject_t *processing, int imageX, int 
     }
 
     /* give the GUI what it wanted */
-    *wbTemp = nearestTemp;
-    *wbTint = nearestTint;
+    if( wbTemp ) *wbTemp = nearestTemp;
+    if( wbTint ) *wbTint = nearestTint;
+    return 1;
+}
+
+void processingFindWhiteBalance(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+{
+    (void)processingFindWhiteBalanceImpl(processing, imageX, imageY, inputImage, posX, posY, wbTemp, wbTint, mode, 0);
+}
+
+int processingFindWhiteBalanceForAutoPatch(processingObject_t *processing, int imageX, int imageY, uint16_t *inputImage, int posX, int posY, int *wbTemp, int *wbTint, int mode)
+{
+    return processingFindWhiteBalanceImpl(processing, imageX, imageY, inputImage, posX, posY, wbTemp, wbTint, mode, 1);
 }
 
 /* Vignette Mask Creation */

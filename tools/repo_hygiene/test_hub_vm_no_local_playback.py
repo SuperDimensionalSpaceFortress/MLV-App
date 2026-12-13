@@ -72,6 +72,7 @@ GUARDED_LAUNCHERS = [
     "run-local-gpu-capability.ps1",
     SMOKE_SCRIPT,
     "run-release-playback-profile.ps1",
+    "run-um-auto-smoke.ps1",
     "start-release-cuda-playback.ps1",
     "test-app-play-gate-offscreen.ps1",
     "validate-visible-playback.ps1",
@@ -6198,10 +6199,11 @@ class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
     class Scripted:
         """A finished probe: what Popen.communicate() would hand back, and when it started and ended (time.monotonic())."""
 
-        def __init__(self, returncode: int, stdout: str, stderr: str, lasted: float = 0.9, name: str = "r13-pass-probe.ps1"):
+        def __init__(self, returncode: int, stdout: str, stderr: str, lasted: float = 0.9,
+                     name: str = "r13-pass-probe.ps1", *, started_at: float | None = None):
             self.args = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", name]
             self.returncode = returncode
-            self.started_at = time.monotonic()
+            self.started_at = time.monotonic() if started_at is None else started_at
             self.ended_at = self.started_at + lasted
             self._streams = (stdout, stderr)
 
@@ -6258,12 +6260,17 @@ class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
     def test_a_genuine_lint_failure_is_not_re_probed_and_keeps_the_generic_message(self):
         """Guard rows: each is a pwsh failure that is NOT a start fault, so it fails once, as before, with "lint probe failed"."""
         row = '[{"op":"lint","findings":[]}]'
+        # A real monotonic timestamp can round start + window down when it
+        # crosses a precision boundary. Give this synthetic boundary exact endpoints.
+        at_boundary = self.Scripted(
+            -6, "", self.REAL_STDERR, lasted=LINT_PROBE_START_WINDOW_SEC, started_at=0.0
+        )
         rows = (
             ("(a) lint output present", self.Scripted(-6, row, self.REAL_STDERR)),
             ("(a) lint output beside the banner", self.Scripted(-6, self.BANNER + "\n[1]", self.REAL_STDERR)),
             ("(b) a plain non-zero exit", self.Scripted(1, "", self.REAL_STDERR)),
             ("(b) exit 134", self.Scripted(134, "", self.REAL_STDERR)),
-            ("(c) at the start window", self.Scripted(-6, "", self.REAL_STDERR, lasted=5.0)),
+            ("(c) at the start window", at_boundary),
             ("(c) past the start window", self.Scripted(-6, "", self.REAL_STDERR, lasted=30.0)),
             ("(d) another stderr text", self.Scripted(-6, "", "Segmentation fault")),
             ("(d) a lint error", self.Scripted(1, "", "Get-LocalPlaybackPromptFindings : the term is not recognized")),

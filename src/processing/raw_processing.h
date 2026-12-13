@@ -13,6 +13,10 @@ processingObject_t * initProcessingObject();
 void freeProcessingObject(processingObject_t * processing);
 /* Clone enough processing state for isolated analysis routines that mutate WB/search tables. */
 processingObject_t * processingCloneForAnalysis(const processingObject_t * processing);
+/* Deep clone for per-frame CPU render overrides (e.g. Dynamic Look Assist):
+ * extends processingCloneForAnalysis by also cloning vignette_mask / vignette_end
+ * and gradient_mask so CPU preview matches rendered export 1:1. Free with processingFreeClone(). */
+processingObject_t * processingCloneForRenderOverride(const processingObject_t * processing);
 void processingFreeClone(processingObject_t * processing);
 
 
@@ -46,6 +50,11 @@ int processingGetShadowsHighlightsBlurData(const processingObject_t * processing
                                            int * width,
                                            int * height,
                                            int * curveIndexMask);
+/* Monotonic globally-unique generation bumped atomically whenever this
+ * processingObject_t's S/H blur (full-res or quarter-res) is recomputed.
+ * Callers reading blur data and generation (e.g., gpuPreviewProcessingAttachFrameState)
+ * must serialize with blur recomputation on the same processingObject_t. */
+uint64_t processingGetShadowsHighlightsBlurGeneration(const processingObject_t * processing);
 int processingRefreshShadowsHighlightsBlurFromRgb16(processingObject_t * processing,
                                                     uint16_t * inputImage,
                                                     int width,
@@ -499,11 +508,23 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double neutral[3],
                                                     int * wbTint);
 #define processingGetWhiteBalanceKelvin(processing) (processing)->kelvin
 #define processingGetWhiteBalanceTint(processing) (processing)->wb_tint
+/* Invert the nonlinear render tint stored in processing->wb_tint back to the
+ * linear input tint scale [-10.0, +10.0] accepted by processingSetWhiteBalance(). */
+double processingRenderTintToInputTint(double renderTint);
 void processingFindWhiteBalance(processingObject_t * processing,
                                 int imageX, int imageY,
                                 uint16_t * __restrict inputImage,
                                 int posX, int posY,
                                 int *wbTemp, int *wbTint, int mode);
+/* Look Assist auto-patch variant: additionally rejects partially/near-clipped neutral
+ * highlights so clipped windows cannot slam auto-WB to 2300 K, while keeping manual
+ * eyedropper clicks (processingFindWhiteBalance) unaffected on bright unclipped patches.
+ * Returns 1 when a valid white-balance solution was found, 0 when the patch was rejected. */
+int processingFindWhiteBalanceForAutoPatch(processingObject_t * processing,
+                                           int imageX, int imageY,
+                                           uint16_t * __restrict inputImage,
+                                           int posX, int posY,
+                                            int *wbTemp, int *wbTint, int mode);
 
 
 /* Black/white level set */

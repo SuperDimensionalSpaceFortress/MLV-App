@@ -179,14 +179,26 @@ void HueVsDiagram::setConfiguration(QString config)
     line = &m_whiteLine;
 
     line->clear();
+    //sol A6 sibling: a value without a trailing ";" used to remove nothing and loop forever; take it up to the
+    //next "?" or the end instead (the same rule as Curves::setConfiguration and the headless parser)
+    auto takeValue = [&config]() {
+        const int sep = config.indexOf( ";" );
+        const int mark = config.indexOf( "?" );
+        if( sep < 0 || ( mark >= 0 && mark < sep ) )
+        {
+            const int end = mark < 0 ? config.size() : mark;
+            const QString value = config.left( end );
+            config.remove( 0, end );
+            return value;
+        }
+        const QString value = config.left( sep );
+        config.remove( 0, sep + 1 );
+        return value;
+    };
     while( config.size() > 0 && !config.startsWith( "?" ) )
     {
-        QString val = config.left( config.indexOf( ";" ) );
-        config.remove( 0, config.indexOf( ";" )+1 );
-        float valueX = val.toFloat();
-        val = config.left( config.indexOf( ";" ) );
-        config.remove( 0, config.indexOf( ";" )+1 );
-        float valueY = val.toFloat();
+        float valueX = takeValue().toFloat();
+        float valueY = takeValue().toFloat();
         line->append( QPointF( valueX, valueY ) );
     }
 

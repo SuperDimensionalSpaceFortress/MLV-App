@@ -49,6 +49,12 @@ from .core import (
     stable_id,
     verify_policy,
 )
+from .ci_pipeline_part_plan import (
+    ONCE_PER_RUN_OWNERS,
+    once_per_run_owners as _once_per_run_owners,
+    strategy_block as _strategy_block,
+    stray_matrix_part_lines as _stray_matrix_part_lines,
+)
 from .protected_check_router import RouteError, build_receipt, classify_paths
 from .sealed_real_clip_receipt import SealedReceiptError, validate_sealed_receipt
 
@@ -1635,6 +1641,18 @@ class RepoHygieneTests(unittest.TestCase):
         # Any other condition would let the job skip, and the aggregate would then be the only guard.
         self.assertEqual(re.findall(r"(?m)^    if:.*$", strip_comments(containment_job)), [DISPATCH_ORDER_IF])
 
+    def _assert_pytest_commands_unfiltered(self, tokens: list[str], expected_count: int) -> None:
+        pytest_indices = [i for i, t in enumerate(tokens) if t == "pytest"]
+        self.assertEqual(len(pytest_indices), expected_count)
+        for idx in pytest_indices:
+            step_end = next(
+                (i for i in range(idx + 1, len(tokens) - 1) if tokens[i] == "-" and tokens[i + 1] == "name:"),
+                len(tokens),
+            )
+            command = tokens[idx + 1 : step_end]
+            for narrowing in ("--ignore", "--deselect", "--ignore-glob", "-k", "-m"):
+                self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
+
     def test_heavy_coordination_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
         heavy_id = "repo-hygiene-python-windows-coordination-heavy"
@@ -1650,10 +1668,10 @@ class RepoHygieneTests(unittest.TestCase):
         def strip_comments(text: str) -> str:
             return re.sub(r"(?m)^\s*#.*$", "", text)
 
-        # The heavy job runs exactly the four files shard 8 ignores, as named targets and nothing else.
+        # The heavy job runs exactly the four files shard 8 ignores, split across two literal pytest steps.
         heavy_tokens = strip_comments(heavy_job).replace("`", " ").split()
         self.assertEqual([t for t in heavy_tokens if t.startswith("tests\\")], heavy_paths)
-        self.assertEqual(sum(1 for t in heavy_tokens if t == "pytest"), 1)
+        self._assert_pytest_commands_unfiltered(heavy_tokens, expected_count=2)
         self.assertNotIn("--ignore", " ".join(heavy_tokens))
         for path in heavy_paths:
             self.assertIn(f"--ignore={path}", strip_comments(shard_job).replace("`", " ").split())
@@ -2027,12 +2045,7 @@ class RepoHygieneTests(unittest.TestCase):
 
         tokens = strip_comments(slot_job).replace("`", " ").split()
         self.assertEqual([t for t in tokens if t.startswith(("tests\\", "tools\\"))], SLOT_HEAVY_PATHS)
-        self.assertEqual(sum(1 for t in tokens if t == "pytest"), 1)
-        command = tokens[tokens.index("pytest") + 1 :]
-        for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
-            self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
-        for narrowing in ("-k", "-m"):
-            self.assertNotIn(narrowing, command)
+        self._assert_pytest_commands_unfiltered(tokens, expected_count=1)
         shard_tokens = strip_comments(shard_job).replace("`", " ").split()
         for path in SLOT_HEAVY_PATHS:
             self.assertIn(f"--ignore={path}", shard_tokens)
@@ -2072,15 +2085,10 @@ class RepoHygieneTests(unittest.TestCase):
         def strip_comments(text: str) -> str:
             return re.sub(r"(?m)^\s*#.*$", "", text)
 
-        # The job runs exactly these two files as named targets, in one pytest command, with no filter.
+        # The job runs exactly these two files as literal targets across two matrix pytest steps, with no filter.
         tokens = strip_comments(guardrails_job).replace("`", " ").split()
         self.assertEqual([t for t in tokens if t.startswith(("tests\\", "tools\\"))], guardrails_paths)
-        self.assertEqual(sum(1 for t in tokens if t == "pytest"), 1)
-        command = tokens[tokens.index("pytest") + 1 :]
-        for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
-            self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
-        for narrowing in ("-k", "-m"):
-            self.assertNotIn(narrowing, command)
+        self._assert_pytest_commands_unfiltered(tokens, expected_count=2)
 
         # Shard 8 gave up exactly these two: the first is no longer a target, the second is ignored.
         shard_tokens = strip_comments(shard_job).replace("`", " ").split()
@@ -2113,6 +2121,23 @@ class RepoHygieneTests(unittest.TestCase):
         )
         # Any other condition would let the job skip, and the aggregate would then be the only guard.
         self.assertEqual(re.findall(r"(?m)^    if:.*$", strip_comments(guardrails_job)), [DISPATCH_ORDER_IF])
+
+    def test_pytest_step_narrowing_check_catches_flags_after_quiet(self) -> None:
+        base_tokens = (
+            "- name: part1 run: python -m pytest a.py -q "
+            "- name: part2 run: python -m pytest b.py -q"
+        ).split()
+        self._assert_pytest_commands_unfiltered(base_tokens, expected_count=2)
+        after_part1_q = base_tokens.index("-q") + 1
+        for flag in ("-k", "-kfoo", "-m", "-m=slow", "--ignore=foo"):
+            with self.subTest(part=1, flag=flag):
+                mutated = base_tokens[:after_part1_q] + [flag] + base_tokens[after_part1_q:]
+                with self.assertRaises(AssertionError):
+                    self._assert_pytest_commands_unfiltered(mutated, expected_count=2)
+            with self.subTest(part=2, flag=flag):
+                mutated = base_tokens + [flag]
+                with self.assertRaises(AssertionError):
+                    self._assert_pytest_commands_unfiltered(mutated, expected_count=2)
 
     def test_shard_8_guardrails_step_keeps_its_remaining_paths(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -2149,11 +2174,20 @@ class RepoHygieneTests(unittest.TestCase):
         # Part count is bound three ways: the matrix, the part name, and `$partCount`.
         matrix = re.search(r"(?m)^        part: \[([0-9, ]+)\]$", part)
         self.assertIsNotNone(matrix)
+        # PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1 adversary A1: an `exclude:` (or `include:`, or a
+        # second axis) beside `part:` would dispatch fewer jobs than `$partCount` plans for, and the
+        # shards of the missing part would never run. The strategy block holds exactly these lines.
+        self.assertEqual(_strategy_block(part), ["strategy:", "fail-fast: false", "matrix:", matrix.group(0).strip()])
         part_numbers = [int(number) for number in matrix.group(1).split(",")]
         self.assertEqual(part_numbers, list(range(1, len(part_numbers) + 1)))
-        self.assertIn(f"Windows Product Oracles part ${{{{ matrix.part }}}}/{len(part_numbers)}", part)
+        # The check name is the line right under the job id (adversary pass 3 A2: a copy anywhere else,
+        # such as an unused env block scalar, does not name the job).
+        self.assertEqual(
+            part.lstrip("\n").split("\n")[1], f"    name: Windows Product Oracles part ${{{{ matrix.part }}}}/{len(part_numbers)}"
+        )
         self.assertEqual(re.findall(r"(?m)^\s*\$partCount = (\d+)$", part), [str(len(part_numbers))])
-        self.assertIn("$part = [int]'${{ matrix.part }}'", part)
+        self.assertIn("\n          $partText = '${{ matrix.part }}'\n", part)
+        self.assertIn("\n          $part = [int]$partText\n", part)
         # The seeds are measured data (CI-FLAKE-PRODUCT-ORACLES-PART1-CHECK-GOLDEN-CAP-1), one per
         # part; test_ci_pipeline_part_budget.py prices every part against a stated budget.
         self.assertEqual(len(re.findall(r"(?m)^\s*\$partLoad = @\(", part)), 1)
@@ -2167,16 +2201,11 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertIn("pipeline parts do not cover each shard exactly once", part)
         self.assertIn("foreach ($shard in $myShards) {", part)
         self.assertNotIn("foreach ($shard in $shards)", part)
-        # Once-per-run work stays on exactly one part each.
-        for step, owner in (
-            ("Test screenshot fresh-render provenance gate", 1),
-            ("Test color-artifact scan capture-invalid contract", 1),
-            ("Build console_tests", 1),
-            ("Run console_tests --check-golden", 1),
-            ("Display parity (software GL required, never skipped)", 2),
-        ):
-            block = part[part.index(f"- name: {step}") :].split("\n      - ")[0]
-            self.assertIn(f"matrix.part == {owner}", block, step)
+        # Once-per-run work stays on exactly one part each. The `if:` line is compared whole
+        # (adversary A3: `(matrix.part == 2 || matrix.part == 5)` ran display parity twice and
+        # made part 5 carry work its seed does not price), and no other step names a part.
+        self.assertEqual(_once_per_run_owners(part), ONCE_PER_RUN_OWNERS)
+        self.assertEqual(_stray_matrix_part_lines(part, len(part_numbers)), [])
         self.assertIn("if ($part -eq 2) {", part)
         golden_start = part.index("if ($part -eq 2) {")
         for owned in ("GOLDEN PRODUCERS", "STRESS-COMPLETE", "$stressFilter = 'ProcessingFilters.AggressiveX*'"):
@@ -2188,7 +2217,8 @@ class RepoHygieneTests(unittest.TestCase):
             part.index("STRESS-COMPLETE achieved"),
         )
         # upload-artifact refuses a duplicate artifact name within a run.
-        self.assertIn("pipeline-crash-forensics-part-${{ matrix.part }}", part)
+        # _stray_matrix_part_lines above also pins it as a direct key of the upload step's `with:`.
+        self.assertIn("\n          name: windows-product-oracles-pipeline-crash-forensics-part-${{ matrix.part }}\n", part)
 
     def test_protected_check_router_is_conservative_and_provider_specific(self) -> None:
         provider = classify_paths(
@@ -2701,9 +2731,12 @@ class RepoHygieneTests(unittest.TestCase):
 
         expected_remote_inventory = Counter(
             {
-                ("actions/checkout", "v5"): 17,
+                # WINDOWS-RELEASE-CUDA-DLL-PACKAGING-1: Windows.yml's cuda-backend job adds one
+                # checkout and one upload; its build job downloads that artifact (download v8).
+                ("actions/checkout", "v5"): 18,
                 ("actions/setup-python", "v6"): 16,
-                ("actions/upload-artifact", "v7"): 13,
+                ("actions/upload-artifact", "v7"): 14,
+                ("actions/download-artifact", "v8"): 1,
                 ("ConorMacBride/install-package", "v1"): 3,
             }
         )
@@ -3826,7 +3859,8 @@ class RepoHygieneTests(unittest.TestCase):
         # read exactly once (gpu_playback_current_frame_index) and threaded explicitly
         # into every consuming path below it, rather than re-read at each call site.
         self.assertRegex(source, r"(?s)if \(gpu_playback_prepare_only_allowed\)\s*\{\s*"
-                         r"/\*.*?\*/\s*\(void\)llrpGpuPlaybackReconPreuploadFrame\(\s*"
+                         r"/\*.*?\*/\s*(?:if \(!g_open_gl_recon_route\)\s*)?"
+                         r"\(void\)llrpGpuPlaybackReconPreuploadFrame\(\s*"
                          r"gpu_playback_current_frame_index,\s*gpu_playback_input,\s*raw_image_size\);")
         for call in ("preupload_frame", "run_preuploaded"):
             with self.subTest(call=call):

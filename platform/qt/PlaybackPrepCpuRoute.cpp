@@ -77,13 +77,42 @@ PlaybackPrepReducedDecision playbackPrepDecideReduced(const PlaybackPrepReducedI
     if ( in.spatialPostPass ) return refuse(PlaybackPrepReducedRefusal::SpatialPostPass);
     if ( in.highlightReconExact ) return refuse(PlaybackPrepReducedRefusal::HighlightReconExact);
     if ( in.sourceWidth <= 0 || in.sourceHeight <= 0
-      || in.sourceWidth % d.residual != 0 || in.sourceHeight % d.residual != 0 )
+      || ( d.residual == 2 ? ( in.sourceWidth < 2 || in.sourceHeight < 2 )
+                           : ( in.sourceWidth % d.residual != 0 || in.sourceHeight % d.residual != 0 ) ) )
         return refuse(PlaybackPrepReducedRefusal::DimsNotDivisible);
     if ( in.shQuarterBlur && ( in.sourceWidth % 4 != 0 || in.sourceHeight % 4 != 0 ) )
         return refuse(PlaybackPrepReducedRefusal::ShQuarterDimsNotDivisible);
     d.factor = d.residual;
     d.refusal = PlaybackPrepReducedRefusal::None;
     return d;
+}
+
+int playbackPrepHonourScaleOverallFactor(const PlaybackPrepReducedInputs & fullFrame, int reconScale)
+{
+    const int requested = fullFrame.requestedScale;
+    const int mlvWidth = fullFrame.mlvWidth > 0 ? fullFrame.mlvWidth : fullFrame.sourceWidth;
+    const int mlvHeight = fullFrame.mlvHeight > 0 ? fullFrame.mlvHeight : fullFrame.sourceHeight;
+    if ( reconScale <= 1 || requested <= 1 || mlvWidth <= 0 || mlvHeight <= 0 ) return 1;
+    PlaybackPrepReducedInputs in = fullFrame;
+    in.mlvWidth = mlvWidth;
+    in.mlvHeight = mlvHeight;
+    if ( reconScale == requested )
+    {
+        in.sourceWidth = mlvWidth;
+        in.sourceHeight = mlvHeight;
+        return playbackPrepDecideReduced(in).factor;
+    }
+    const bool x8FromQuarterRecon = ( reconScale == 4 && requested == 8 );
+    if ( reconScale > requested || requested % reconScale != 0
+      || ( x8FromQuarterRecon ? ( mlvWidth % reconScale != 0 || mlvHeight % reconScale != 0 )
+                              : ( mlvWidth % requested != 0 || mlvHeight % requested != 0 ) ) )
+    {
+        return 1;
+    }
+    in.sourceWidth = mlvWidth / reconScale;
+    in.sourceHeight = mlvHeight / reconScale;
+    const PlaybackPrepReducedDecision d = playbackPrepDecideReduced(in);
+    return d.factor > 1 ? reconScale * d.factor : 1;
 }
 
 void PlaybackPrepCpuWorkspace::touch()
@@ -300,8 +329,13 @@ bool playbackPrepBuildReducedConfig(PlaybackPrepCpuWorkspace & workspace,
                                     int factor,
                                     GpuPreviewProcessingConfig * reduced)
 {
-    if ( !reduced || (factor != 2 && factor != 4)
-      || width <= 0 || height <= 0 || width % factor != 0 || height % factor != 0 )
+    /* Factor 8 (CPU-SCALE8-CONSUMER-SCOPE-1 adversary A2): the output geometry of an x8
+     * frame the prep develops from an x4 source. Allow non-8-divisible heights (e.g. 1808x2268
+     * -> 452x567 -> 226x283) as long as the x4 source dimensions are exact. */
+    const bool validDims = factor == 8
+        ? ( width >= 8 && height >= 8 && (width % 4) == 0 && (height % 4) == 0 )
+        : ( width > 0 && height > 0 && (width % factor) == 0 && (height % factor) == 0 );
+    if ( !reduced || (factor != 2 && factor != 4 && factor != 8) || !validDims )
     {
         return false;
     }
@@ -345,6 +379,16 @@ bool playbackPrepBuildReducedConfig(PlaybackPrepCpuWorkspace & workspace,
                 /* The quarter blur IS the blur at the x4 dims: no expansion. */
                 reduced->shadowsHighlightsBlur = config.shadowsHighlightsBlur;
             }
+            else if ( factor == 8 )
+            {
+                /* x8: the quarter blur box-reduced by 2. */
+                QByteArray eighth(static_cast<int>(static_cast<size_t>(rw) * rh * 3u * sizeof(uint16_t)),
+                                  Qt::Uninitialized);
+                ok = processingRgbU16BoxDownsample(
+                         reinterpret_cast<const uint16_t *>(config.shadowsHighlightsBlur.constData()),
+                         reinterpret_cast<uint16_t *>(eighth.data()), width / 4, height / 4, 2, threads) != 0;
+                reduced->shadowsHighlightsBlur = eighth;
+            }
             else
             {
                 QByteArray half(static_cast<int>(static_cast<size_t>(rw) * rh * 3u * sizeof(uint16_t)),
@@ -355,6 +399,22 @@ bool playbackPrepBuildReducedConfig(PlaybackPrepCpuWorkspace & workspace,
                          reinterpret_cast<uint16_t *>(half.data()), rw, rh, threads) != 0;
                 reduced->shadowsHighlightsBlur = half;
             }
+        }
+        else if ( ok && factor == 8 )
+        {
+            /* x8 from the full-size blur: box-reduce by 4, then by 2 (equal blocks, so the
+             * same 8x8 box mean up to the intermediate rounding). */
+            QByteArray quarter(static_cast<int>(static_cast<size_t>(width / 4) * (height / 4) * 3u * sizeof(uint16_t)),
+                               Qt::Uninitialized);
+            QByteArray blur(static_cast<int>(static_cast<size_t>(rw) * rh * 3u * sizeof(uint16_t)),
+                            Qt::Uninitialized);
+            ok = processingRgbU16BoxDownsample(
+                     reinterpret_cast<const uint16_t *>(config.shadowsHighlightsBlur.constData()),
+                     reinterpret_cast<uint16_t *>(quarter.data()), width, height, 4, threads) != 0
+              && processingRgbU16BoxDownsample(
+                     reinterpret_cast<const uint16_t *>(quarter.constData()),
+                     reinterpret_cast<uint16_t *>(blur.data()), width / 4, height / 4, 2, threads) != 0;
+            reduced->shadowsHighlightsBlur = blur;
         }
         else if ( ok )
         {
@@ -386,15 +446,28 @@ bool playbackPrepReducedSourceConfig(PlaybackPrepCpuWorkspace & workspace,
 {
     const int scale = decision.achievedScale;
     if ( !reduced
-      || decision.refusal != PlaybackPrepReducedRefusal::SourceAlreadyReduced
       || (scale != 2 && scale != 4)
       || sourceWidth <= 0 || sourceHeight <= 0
       || sourceWidth * scale != mlvWidth || sourceHeight * scale != mlvHeight )
     {
         return false;
     }
+    if ( decision.factor <= 1 )
+    {
+        /* The prep develops the reduced source as it is (SourceAlreadyReduced, or any
+         * refusal: CPU-SCALE8-CONSUMER-SCOPE-1 adversary A2). */
+        return playbackPrepBuildReducedConfig(workspace, config, configGeneration,
+                                              mlvWidth, mlvHeight, scale, reduced);
+    }
+    /* A2: the prep reduces the reduced source by decision.factor more; the config
+     * describes that output (the route takes it as it is). */
+    const int outputScale = scale * decision.factor;
+    if ( decision.refusal != PlaybackPrepReducedRefusal::None || (outputScale != 4 && outputScale != 8) )
+    {
+        return false;
+    }
     return playbackPrepBuildReducedConfig(workspace, config, configGeneration,
-                                          mlvWidth, mlvHeight, scale, reduced);
+                                          mlvWidth, mlvHeight, outputScale, reduced);
 }
 
 PlaybackPrepCpuRouteResult playbackPrepCpuRouteRun(PlaybackPrepCpuWorkspace & workspace,
@@ -404,7 +477,8 @@ PlaybackPrepCpuRouteResult playbackPrepCpuRouteRun(PlaybackPrepCpuWorkspace & wo
                                                    int width,
                                                    int height,
                                                    const PlaybackPrepReducedDecision & decision,
-                                                   std::vector<uint8_t> * out8)
+                                                   std::vector<uint8_t> * out8,
+                                                   bool configAtOutputGeometry)
 {
     PlaybackPrepCpuRouteResult result;
     QElapsedTimer clock;
@@ -432,7 +506,8 @@ PlaybackPrepCpuRouteResult playbackPrepCpuRouteRun(PlaybackPrepCpuWorkspace & wo
     };
     const int factor = decision.factor;
     if ( factor > 1 && input16
-      && width % factor == 0 && height % factor == 0 )
+      && ( factor == 2 ? ( width >= 2 && height >= 2 )
+                       : ( width % factor == 0 && height % factor == 0 ) ) )
     {
         const int rw = width / factor;
         const int rh = height / factor;
@@ -448,12 +523,14 @@ PlaybackPrepCpuRouteResult playbackPrepCpuRouteRun(PlaybackPrepCpuWorkspace & wo
         const bool built =
             processingRgbU16BoxDownsample(input16, reducedInput, width, height, factor,
                                           omp_get_max_threads()) != 0
-            && playbackPrepBuildReducedConfig(workspace, config, configGeneration,
-                                              width, height, factor, &reducedConfig);
+            && ( configAtOutputGeometry
+                 || playbackPrepBuildReducedConfig(workspace, config, configGeneration,
+                                                   width, height, factor, &reducedConfig) );
         result.reduceMs = spanMs(clock, startNs);
         if ( built )
         {
-            gpuPreviewProcessingApplyCpuReferenceTo8(reducedConfig, reducedInput, scratch,
+            gpuPreviewProcessingApplyCpuReferenceTo8(configAtOutputGeometry ? config : reducedConfig,
+                                                     reducedInput, scratch,
                                                      out8->data(), rw, rh, &result.spans);
             result.processedWidth = rw;
             result.processedHeight = rh;

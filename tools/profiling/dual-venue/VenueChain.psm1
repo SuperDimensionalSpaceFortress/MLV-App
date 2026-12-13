@@ -1248,6 +1248,10 @@ $script:VenueTestPostReadDelayMs = 0
 # between the read's own end check and the classification is. Production leaves it 0.
 $script:VenueTestPostBytesDelayMs = 0
 $script:VenueTestPostReceiptBytesDelayMs = 0   # the same stall after the RECEIPT read (the export-exemption return acts on that answer)
+# Test-only (BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r3): simulated elapsed seconds added before read 1 and between read 1 and read 2 in
+# Test-VenueLegSummaryBoundByReceipt so the per-read 1 s floor ($readFloor) can be swept deterministically without real sleeps. Production leaves both 0.0.
+$script:VenueTestBindPreRead1ElapsedSec = 0.0
+$script:VenueTestBindAfterRead1ElapsedSec = 0.0
 # Test-only (R2-NARROW-1 r7, adversary-aab90f89.json A1): Get-VenueLegHostLoad sleeps this many ms after it starts its read stopwatch and before it samples the caller's deadline, as a caller descheduled there is. Production leaves it 0.
 $script:VenueTestPreDeadlineSampleDelayMs = 0
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A3): the worker of Read-VenueFileBytesBounded. It is handed the ABSOLUTE UTC end of the caller's budget (endUtcTicks, 0 = none) and
@@ -1787,28 +1791,183 @@ function Get-VenueInterleavedLegPlan {
     }
 }
 
+function Get-VenueLegPreLoadSample {
+    <#
+    .SYNOPSIS
+    The leg's own pre-load sample, read ONCE from the run's summary.json, never from the receipt file. Invoke-VenueLeg writes the receipt as
+    <root>\<card>\<legId>\<venue>\<receiptId>.json and the run evidence to <parent of root>\evidence\<receiptId>. Returns { mean; countableWithoutVerdict }:
+    mean is cpuQuiescence.timeMeanPercent ($null when absent; the same value Get-VenueLegPreLoadMean has always returned), and countableWithoutVerdict says whether
+    a leg classed by that mean may be counted with an outcome that is no verdict (Test-VenueLegTerminalSampleCountable). BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2
+    (adversary A1/A2/A4 on 682bf7e7): both come from the same bytes, so nothing re-reads the file after the class is formed -- a summary replaced, moved, truncated
+    or stalled after this read changes neither. countableWithoutVerdict is $true only for a single JSON object whose result is absent or a string that is not
+    PRESENTMON_UNAVAILABLE; a root that is no object (an array at any depth), a result that is not a plain string, an empty, missing or unreadable summary is $false
+    (fail closed).
+    r2 fix 1 (adversary A1/A2 on 0e2657ae): the summary is judged only as the bytes the leg's receipt bound. -ExpectReceiptSha256 is the sha256 the leg child
+    published for its receipt (DVE_RECEIPT_SHA256, the same value Get-VenueLegHostLoad binds); when it is given, the receipt read here must be those bytes ('' or
+    another hash: $false). A receipt that repeats a member or is no JSON object is $false. A receipt that carries evidence.summaryJsonSha256 (every real receipt
+    does: DualVenueRunner.psm1 builds the member, the dual-venue leg runner fills it) binds the summary: its value must be 64 hex digits equal to the sha256 of the summary
+    bytes read here, or $false (a summary changed after publication, or a binding that is null). A summary that repeats a member anywhere is $false
+    (ConvertFrom-Json keeps the last of two). The mean is unchanged by all of this (its callers' values stay what they were).
+    r2 fix 2 (adversary A1/A2/A3 on 5bd81413): the job's own RESULT token (evidence\um-run.json, bound by evidence.umRunJsonSha256) must not be
+    PRESENTMON_UNAVAILABLE either; a summary provably not the bytes its receipt bound has NO mean (A3: a FAIL leg's mean edited after publication); the receipt and
+    um-run.json reads share one budget, min(-ReadTimeoutSec, seconds to -CallDeadlineUtc), and under 1 s are not started (the sample may then not count without a
+    verdict). The details are Test-VenueLegSummaryBoundByReceipt's.
+    #>
+    param([string]$ReceiptPath, [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc)
+    $mean = $null; $countable = $false; $unverifiedQuiet = $false
+    try {
+        if ($ReceiptPath) {
+            $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
+            $evidence = Join-Path (Join-Path (Split-Path -Parent $root) 'evidence') ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath))
+            # A playback leg publishes <evidence>\<receiptId>\summary.json; an export leg publishes <evidence>\<receiptId>\export\summary.json (EXPORT-VENUE-LEG-1 r3: the
+            # first venue proof read UNKNOWN because only the first was looked at). The first that exists is read.
+            $summary = $null
+            foreach ($candidate in @((Join-Path $evidence 'summary.json'), (Join-Path (Join-Path $evidence 'export') 'summary.json'))) {
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
+            }
+            if ($null -ne $summary) {
+                $bytes = [IO.File]::ReadAllBytes($summary)
+                # decoded as File.ReadAllText decodes (BOM detection, UTF-8 otherwise), so the mean is read from the same text as before
+                $text = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes), [Text.Encoding]::UTF8, $true).ReadToEnd()
+                try {
+                    # the mean exactly as it was always read (the enumerating parse and member access), so no other caller's value changes
+                    $q = ($text | ConvertFrom-Json).cpuQuiescence
+                    if ($null -ne $q -and $null -ne $q.timeMeanPercent) { $mean = [double]$q.timeMeanPercent }
+                } catch { $mean = $null }
+                $rawMean = $mean
+                try {
+                    $bindArgs = @{ ReceiptPath = $ReceiptPath; SummaryBytes = $bytes; ExpectReceiptSha256 = $ExpectReceiptSha256; CheckReceiptSha = $PSBoundParameters.ContainsKey('ExpectReceiptSha256'); ReadTimeoutSec = $ReadTimeoutSec }
+                    if ($PSBoundParameters.ContainsKey('CallDeadlineUtc')) { $bindArgs['CallDeadlineUtc'] = $CallDeadlineUtc }
+                    $binding = Test-VenueLegSummaryBoundByReceipt @bindArgs
+                    # r2 fix 2 (adversary A3 on 5bd81413): a summary that is provably not the bytes its receipt bound has no mean at all (UNKNOWN), whatever the outcome.
+                    # r2 fix 3 (adversary A1 on 8c2d9440): with a published receipt sha to verify against, the mean is kept ONLY when the receipt was read and verified
+                    # (a read that failed, timed out or had no budget is no verification); with no published sha the mean stays as it always was (the host-load read
+                    # refuses such a leg anyway).
+                    $verifyRequired = $PSBoundParameters.ContainsKey('ExpectReceiptSha256') -and -not [string]::IsNullOrEmpty($ExpectReceiptSha256)
+                    if ($binding.summaryTampered -or ($verifyRequired -and -not $binding.summaryVerified)) {
+                        $unverifiedQuiet = ($null -ne $rawMean -and $rawMean -le 30.0)
+                        $mean = $null
+                    }
+                    if ($binding.countableOk -and -not (Find-VenueJsonDuplicateMember -Text $text -All)) {
+                        # the shape from the SAME text, its root not unwrapped (-NoEnumerate): exactly one object, and its result absent or one plain string
+                        $doc = ConvertFrom-Json -InputObject $text -NoEnumerate
+                        if ($doc -is [System.Management.Automation.PSCustomObject]) {
+                            $r = $doc.PSObject.Properties['result']
+                            if ($null -eq $r) { $countable = $true }
+                            elseif ($r.Value -is [string]) { $countable = -not [string]::Equals($r.Value.Trim(), 'PRESENTMON_UNAVAILABLE', [StringComparison]::OrdinalIgnoreCase) }
+                        }
+                    }
+                } catch { $countable = $false }
+            }
+        }
+    } catch { $mean = $null; $countable = $false; $unverifiedQuiet = $false }
+    [pscustomobject]@{ mean = $mean; countableWithoutVerdict = [bool]$countable; unverifiedQuiet = [bool]$unverifiedQuiet }
+}
+
+function Test-VenueLegSummaryBoundByReceipt {
+    # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2 (adversary A1/A2 on 0e2657ae; A1/A2/A3 on 5bd81413): are these summary bytes the ones the leg's receipt bound, and may a
+    # sample from them count without a verdict? Returns { countableOk; summaryTampered }.
+    # countableOk: the receipt is the published bytes (when -CheckReceiptSha: '' or another hash is no), one duplicate-free JSON object; when it carries
+    # evidence.summaryJsonSha256 that is 64 hex digits equal to these bytes' sha256; when it carries evidence.umRunJsonSha256 (the job's own exit code and RESULT
+    # token, Invoke-VenueLeg.ps1) evidence\um-run.json is exactly those bytes, one duplicate-free object, and its resultToken is a string that is not
+    # PRESENTMON_UNAVAILABLE (the job's own token decides beside summary.result, so a summary edited before collection cannot pass for another terminal).
+    # summaryTampered: the receipt is provably not the published bytes, or it binds the summary to other bytes (or to no hex): the summary's mean is then unusable.
+    # The reads (the receipt, um-run.json) share ONE budget, as Get-VenueLegHostLoad's do: min(-ReadTimeoutSec, seconds to -CallDeadlineUtc); under 1 s nothing is read,
+    # and an answer arriving past the end is not acted on (countableOk $false). Any error is countableOk $false.
+    # r2 fix 3 (adversary A1/A2 on 8c2d9440): summaryVerified says the receipt was READ and verified (its bytes the published ones when -CheckReceiptSha, one
+    # duplicate-free object, binding these summary bytes or no summary at all); a failed, timed-out or unbudgeted read is never verified. The 1 s floor is applied
+    # before EACH read ($readFloor: the budget left on the shared stopwatch and the seconds left to -CallDeadlineUtc), not only on entry.
+    param([string]$ReceiptPath, [byte[]]$SummaryBytes, [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [bool]$CheckReceiptSha = $false,
+        [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc)
+    $no = [pscustomobject]@{ countableOk = $false; summaryTampered = $false; summaryVerified = $false }
+    try {
+        if (-not ($ReadTimeoutSec -ge 1.0)) { return $no }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $budgetSec = $ReadTimeoutSec
+        $endArgs = @{}
+        $absEnd = $null
+        if ($PSBoundParameters.ContainsKey('CallDeadlineUtc')) {
+            $absEnd = $CallDeadlineUtc.ToUniversalTime()
+            $sampleSec = $clock.Elapsed.TotalSeconds
+            $toDeadline = Get-VenueUtcLeftSec -DeadlineUtc $absEnd
+            if (-not ($toDeadline -ge 1.0)) { return $no }
+            if (($sampleSec + $toDeadline) -lt $budgetSec) { $budgetSec = $sampleSec + $toDeadline }
+            $endArgs['EndUtc'] = $absEnd
+        }
+        $simElapsedSec = 0.0
+        $pastEnd = { ($null -ne $absEnd -and ((Get-VenueUtcLeftSec -DeadlineUtc $absEnd) - $simElapsedSec) -le 0) -or ($clock.Elapsed.TotalSeconds + $simElapsedSec) -gt $budgetSec }
+        # $true when under 1 s is left of the shared budget or before the absolute end: the next read is then not started
+        $readFloor = { (($budgetSec - ($clock.Elapsed.TotalSeconds + $simElapsedSec)) -lt 1.0) -or ($null -ne $absEnd -and -not (((Get-VenueUtcLeftSec -DeadlineUtc $absEnd) - $simElapsedSec) -ge 1.0)) }
+        if ($script:VenueTestBindPreRead1ElapsedSec -gt 0) { $simElapsedSec += $script:VenueTestBindPreRead1ElapsedSec }
+        if (& $readFloor) { return $no }
+        $rcBytes = Read-VenueFileBytesBounded -Path $ReceiptPath -TimeoutSec $budgetSec -Clock $clock -EndSec $budgetSec @endArgs
+        if ($CheckReceiptSha) {
+            if ([string]::IsNullOrEmpty($ExpectReceiptSha256)) { return $no }
+            $rcGot = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rcBytes))
+            if (-not [string]::Equals($rcGot, $ExpectReceiptSha256, [StringComparison]::OrdinalIgnoreCase)) { return [pscustomobject]@{ countableOk = $false; summaryTampered = $true; summaryVerified = $false } }
+        }
+        $rcText = ConvertFrom-VenueBomBytes $rcBytes
+        if ($rcText.Length -gt 0 -and $rcText[0] -eq [char]0xFEFF) { $rcText = $rcText.Substring(1) }
+        if (Find-VenueJsonDuplicateMember -Text $rcText -All) { return $no }
+        $rc = ConvertFrom-Json -InputObject $rcText -NoEnumerate
+        if (-not (Test-VenueHlObject $rc)) { return $no }
+        $ev = Get-VenueHlMember $rc 'evidence'
+        if ($null -ne $ev -and -not (Test-VenueHlObject $ev)) { return $no }
+        if ($null -ne $ev -and (Test-VenueHlHasMember $ev 'summaryJsonSha256')) {
+            $want = Get-VenueHlMember $ev 'summaryJsonSha256'
+            $got = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($SummaryBytes))
+            if (-not ($want -is [string] -and [regex]::IsMatch($want, '\A[0-9a-fA-F]{64}\z') -and [string]::Equals($got, $want, [StringComparison]::OrdinalIgnoreCase))) {
+                return [pscustomobject]@{ countableOk = $false; summaryTampered = $true; summaryVerified = $false }
+            }
+        }
+        # the receipt is read and verified, and it binds these summary bytes (or binds no summary): the mean is usable from here on, whatever else refuses the count
+        $no = [pscustomobject]@{ countableOk = $false; summaryTampered = $false; summaryVerified = $true }
+        if ($null -ne $ev -and (Test-VenueHlHasMember $ev 'umRunJsonSha256')) {
+            $umWant = Get-VenueHlMember $ev 'umRunJsonSha256'
+            if (-not ($umWant -is [string] -and [regex]::IsMatch($umWant, '\A[0-9a-fA-F]{64}\z'))) { return $no }
+            $umPath = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath))))) (Join-Path 'evidence' (Join-Path ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath)) 'um-run.json'))
+            if ($script:VenueTestBindAfterRead1ElapsedSec -gt 0) { $simElapsedSec += $script:VenueTestBindAfterRead1ElapsedSec }
+            if (& $readFloor) { return $no }
+            $umBytes = Read-VenueFileBytesBounded -Path $umPath -TimeoutSec $budgetSec -MissingIsNull -Clock $clock -EndSec $budgetSec @endArgs
+            if ($null -eq $umBytes) { return $no }
+            if (-not [string]::Equals([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($umBytes)), $umWant, [StringComparison]::OrdinalIgnoreCase)) { return $no }
+            $umText = ConvertFrom-VenueBomBytes $umBytes
+            if ($umText.Length -gt 0 -and $umText[0] -eq [char]0xFEFF) { $umText = $umText.Substring(1) }
+            if (Find-VenueJsonDuplicateMember -Text $umText -All) { return $no }
+            $um = ConvertFrom-Json -InputObject $umText -NoEnumerate
+            if (-not (Test-VenueHlObject $um)) { return $no }
+            $token = Get-VenueHlMember $um 'resultToken'
+            if (-not ($token -is [string]) -or [string]::Equals($token.Trim(), 'PRESENTMON_UNAVAILABLE', [StringComparison]::OrdinalIgnoreCase)) { return $no }
+        }
+        if (& $pastEnd) { return $no }
+        [pscustomobject]@{ countableOk = $true; summaryTampered = $false; summaryVerified = $true }
+    } catch { $no }
+}
+
 function Get-VenueLegPreLoadMean {
     <#
     .SYNOPSIS
-    The leg's own pre-load mean, read from the run's summary.json (cpuQuiescence.timeMeanPercent), never from the receipt file. Invoke-VenueLeg writes the receipt as
-    <root>\<card>\<legId>\<venue>\<receiptId>.json and the run evidence to <parent of root>\evidence\<receiptId>. $null when absent. (Same rule as Invoke-VenueChain's own.)
+    The leg's own pre-load mean (cpuQuiescence.timeMeanPercent of the run's summary.json, never the receipt file): the mean of Get-VenueLegPreLoadSample's one read,
+    so the two never drift. $null when absent. (Same rule as Invoke-VenueChain's own.)
     #>
     param([string]$ReceiptPath)
-    try {
-        if (-not $ReceiptPath) { return $null }
-        $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
-        $evidence = Join-Path (Join-Path (Split-Path -Parent $root) 'evidence') ([IO.Path]::GetFileNameWithoutExtension($ReceiptPath))
-        # A playback leg publishes <evidence>\<receiptId>\summary.json; an export leg publishes <evidence>\<receiptId>\export\summary.json (EXPORT-VENUE-LEG-1 r3: the
-        # first venue proof read UNKNOWN because only the first was looked at). The first that exists is read.
-        $summary = $null
-        foreach ($candidate in @((Join-Path $evidence 'summary.json'), (Join-Path (Join-Path $evidence 'export') 'summary.json'))) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $summary = $candidate; break }
-        }
-        if ($null -eq $summary) { return $null }
-        $q = ([IO.File]::ReadAllText($summary) | ConvertFrom-Json).cpuQuiescence
-        if ($null -eq $q -or $null -eq $q.timeMeanPercent) { return $null }
-        [double]$q.timeMeanPercent
-    } catch { $null }
+    (Get-VenueLegPreLoadSample -ReceiptPath $ReceiptPath).mean
+}
+
+function Test-VenueLegTerminalSampleCountable {
+    <#
+    .SYNOPSIS
+    BACHELOR-QUIET-PRELOAD-UNKNOWN-1 (adversary A1 on c42da8ac and on 047211cd; r2: A1/A2/A4/A8 on 682bf7e7): may a leg whose pre-load reads quiet be COUNTED,
+    given its receipt outcome? The playback job publishes its pre-load sample on a PRESENTMON_UNAVAILABLE terminal too, so such a leg is classed by that sample; it
+    is counted only when its receipt is a verdict (PASS or FAIL, compared ordinally: no culture-aware match). The receipt can still be downgraded after the job
+    (INVALID: no derivable backend, a missing toggle metric, ...; UNRESOLVED: a run log that will not read), and a terminal that is no verdict is no counted leg.
+    It judges the SAME sample the class was formed from (Get-VenueLegPreLoadSample) and does no I/O of its own: no path, no read, nothing that can run late after the
+    caller's deadline check. $true for PASS or FAIL; otherwise the sample's countableWithoutVerdict ($false for a missing sample).
+    #>
+    param([object]$Sample, [string]$Outcome)
+    if ([string]::Equals($Outcome, 'PASS', [StringComparison]::Ordinal) -or [string]::Equals($Outcome, 'FAIL', [StringComparison]::Ordinal)) { return $true }
+    if ($null -eq $Sample -or $null -eq $Sample.PSObject.Properties['countableWithoutVerdict']) { return $false }
+    return ($Sample.countableWithoutVerdict -is [bool] -and $Sample.countableWithoutVerdict)
 }
 
 function Test-VenueHlObject([object]$O) {
@@ -2848,5 +3007,5 @@ Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
-    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadMean, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
+    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
     Get-VenueClaimAgeSec, Update-VenueClaim, Start-VenueKeeper, Stop-VenueKeeper, Start-VenueClaimKeeper, Get-VenueClaimKeeperLoss, New-VenueJobLivenessWrite, Write-VenueJobLiveness, Test-VenueJobLivenessReadback, Start-VenueJobLiveness, Stop-VenueJobLiveness

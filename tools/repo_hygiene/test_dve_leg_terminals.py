@@ -86,6 +86,28 @@ def presentmon_functions(text: str = TEMPLATE) -> str:
     return _slice(text, "function Start-PresentMonCapture(", "\nfunction Get-FrameRows(")
 
 
+# BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the job's pre-load gate variables as they stand once the sample passed (the gate's `exit 12` not taken), then the job's REAL
+# definition region (the first BACHELOR-QUIET-PRELOAD-UNKNOWN-1 region, verbatim). The base has no region, so its terminals then carry no record and R2/R3 are RED.
+PRELOAD_OPEN = "# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>"
+PRELOAD_CLOSE = "# BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<"
+PRELOAD_GATE_VARIABLES = ("$cpuUtilitySamples = @(20, 21, 22); $avgUtility = 21\n$cpuTimeSamples = @(12, 12.5, 13); $avgTime = 12.5\n"
+                          "$cpuTimeUnknown = $false; $cpuThresholdPercent = 20; $topCpuProcesses = @()\n")
+
+
+def preload_prelude(text: str = TEMPLATE) -> str:
+    region = _slice(text, PRELOAD_OPEN, PRELOAD_CLOSE) if PRELOAD_OPEN in text else ""
+    return PRELOAD_GATE_VARIABLES + region + "\n"
+
+
+def assert_preload_record(case: unittest.TestCase, summary: dict) -> None:
+    """The record the gate variables above yield: the manifest cpuQuiescence block's 8 keys, in its order, with the sample's values."""
+    case.assertIn("cpuQuiescence", summary, "the terminal drops the pre-load sample the job already measured")
+    q = summary["cpuQuiescence"]
+    case.assertEqual(list(q), ["utilitySamples", "utilityMeanPercent", "timeSamples", "timeMeanPercent", "timeUnknown", "thresholdPercent", "pass", "topCpuProcesses"])
+    case.assertEqual((q["timeMeanPercent"], q["timeSamples"], q["timeUnknown"], q["pass"], q["thresholdPercent"]), (12.5, [12, 12.5, 13], False, True, 20))
+    case.assertEqual((q["utilitySamples"], q["utilityMeanPercent"], q["topCpuProcesses"]), ([20, 21, 22], 21, []))
+
+
 # --- the real Ultra-Magnus shapes (VENUE-OWNER-LEGS-UM-1 r1, evidence summary.json key lists; the display block is cut to what the validator reads) ----------------
 PM_TIMEOUT_REASON = "PRESENTMON_TIMEOUT: did not exit within 35 s after playback (confirmedExited=True killError=<none> waitError=<none>)"
 UM_GPU_SUMMARY_LINE = ("[2026-10-02T16:12:29.519Z] [INFO] [0xec40] playback_smoke.gpu_summary session=1 cpu_frames=0 gpu_preview_frames=0 "
@@ -134,7 +156,7 @@ class SliceHarness:
         self.stmp = Path(self._stmp.name)
 
     def run_wait_failure(self, name: str, run_log: str | None, backend: str | None = None, contact_frames: dict[str, bytes] | None = None,
-                         enabled: bool = True, text: str | None = None, rows: int = 0, block_contact_dir: bool = False) -> tuple[int, dict, Path, str]:
+                         enabled: bool = True, text: str | None = None, rows: int = 0, block_contact_dir: bool = False, prelude: str = "") -> tuple[int, dict, Path, str]:
         pub = self.stmp / name / "pub"
         pub.mkdir(parents=True)
         if block_contact_dir:
@@ -170,7 +192,7 @@ class SliceHarness:
         with script.open("a", encoding="utf-8") as fh:
             fh.write(f"$rawLog = [IO.File]::ReadAllText('{log_file}')\n$measuredSmokeSessionId = '1'\n"
                      f"$ContactSheetEnabled = ${'true' if enabled else 'false'}\n$contactSheetDir = '{cs}'\n"
-                     + wait_block(body) + "\nWrite-Output 'RESULT=NO_FAILURE_BRANCH_TAKEN'\n")
+                     + prelude + wait_block(body) + "\nWrite-Output 'RESULT=NO_FAILURE_BRANCH_TAKEN'\n")
         proc = run_pwsh(["-File", str(script)])
         summary_path = pub / "summary.json"
         summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
@@ -285,6 +307,83 @@ class PresentMonWaitFailureCarriesTheCountersTests(SliceHarness, unittest.TestCa
         self.assertEqual(code, 23, out)
         self.assertNotIn("gpuSummary", summary)
         self.assertEqual(self.derived_backend(summary), "<none>", "the UM shape of 2026-10-02: no counters, no backend, no receipt")
+
+
+@requires_windows_pwsh
+class PresentMonWaitFailureCarriesThePreloadSampleTests(SliceHarness, unittest.TestCase):
+    """BACHELOR-QUIET-PRELOAD-UNKNOWN-1 R2: the wait-failure terminal (result PRESENTMON_UNAVAILABLE, reason $presentMonWaitError) runs long after the pre-load
+    sample passed the job's gate, and dropped it: the batch read no pre-load and classed the leg QUIET_PRELOAD_UNKNOWN (uncounted) instead of by its sample."""
+
+    def setUp(self) -> None:
+        self.make_slice_dir()
+
+    # r2 (adversary A3 on 682bf7e7): the gate mirrors the validator's cuda derivation (DualVenueRunner.psm1 Get-DvDerivedBackend: gpu frames > 0), not mere non-null counters
+    WAIT_RECORD_LINE = ("    if ($null -ne $waitFailureGpuSummary -and $null -ne $waitFailureGpuFramesTotal -and $waitFailureGpuFramesTotal -gt 0) "
+                        "{ $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord }\n")
+
+    def test_r2_the_wait_failure_summary_carries_the_measured_preload_sample(self) -> None:
+        # counters present (478 gpu frames, no cpu frame): the runner writes the advisory FAIL receipt, so the leg is classed by its quiet sample
+        code, summary, _pub, out = self.run_wait_failure("preload", um_run_log(), prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertEqual((summary["result"], summary["reason"]), ("PRESENTMON_UNAVAILABLE", PM_TIMEOUT_REASON))
+        self.assertEqual(summary["gpuFramesTotal"], 478)
+        assert_preload_record(self, summary)
+        self.assertEqual(self.derived_backend(summary), "cuda", "the record rides only where the backend is derivable")
+
+    def test_r2_a1_a_wait_failure_without_counters_carries_no_record(self) -> None:
+        # adversary A1 on c42da8ac, its input: CPU time [12, 12.5, 13] under threshold 20 and the um_run_log(None) wait shape (no gpu_summary line, so null
+        # counters). Its receipt is a typed INVALID (backend not derivable); with the record it read QUIET_PRELOAD_OK and was COUNTED. It keeps today's shape.
+        code, summary, _pub, out = self.run_wait_failure("preload-nocounters", um_run_log(None), prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertIsNone(summary["gpuFramesTotal"])
+        self.assertNotIn("cpuQuiescence", summary)
+
+    def test_r2_a2_a_partly_fallen_back_wait_failure_still_carries_the_sample(self) -> None:
+        # adversary A2 on 047211cd, its input: cpu_frames=12 beside 466 gpu texture frames. The production validator derives cuda from the gpu counters (it is an
+        # advisory FAIL receipt, not BACKEND_MISMATCH), so 047211cd's contact-frame gate dropped a sample a product FAIL needed. The record follows the counters alone.
+        code, summary, _pub, out = self.run_wait_failure("preload-partial", um_run_log(UM_PARTIAL_GPU_SUMMARY_LINE), prelude=preload_prelude())
+        self.assertEqual(code, 23, out)
+        self.assertEqual(summary["gpuSummary"]["cpuFrames"], 12)
+        assert_preload_record(self, summary)
+        self.assertEqual(self.derived_backend(summary), "cuda")
+
+    def test_r2_pass3_a3_counters_that_derive_no_cuda_backend_carry_no_record(self) -> None:
+        # adversary A3 on 682bf7e7, its inputs: every counter 0, and cpu_frames=478 with every gpu counter 0. Both parse to non-null counters, so 682bf7e7 attached
+        # the sample; but the validator derives no backend (all zero: a typed INVALID) or cpu (contradicting the cuda receipt), so neither can be a PASS/FAIL receipt.
+        # The record rides only where the counters derive the leg's own backend (cuda: gpu frames > 0), the same rule as DualVenueRunner.psm1 Get-DvDerivedBackend.
+        zero = UM_GPU_SUMMARY_LINE.replace("gpu_texture_no_readback_frames=478", "gpu_texture_no_readback_frames=0")
+        cpu_only = UM_CPU_GPU_SUMMARY_LINE.replace("cpu_frames=520", "cpu_frames=478")
+        for name, line, want_backend in (("a3-zero", zero, "<none>"), ("a3-cpu", cpu_only, "cpu")):
+            with self.subTest(name):
+                code, summary, _pub, out = self.run_wait_failure(name, um_run_log(line), prelude=preload_prelude())
+                self.assertEqual(code, 23, out)
+                self.assertEqual(summary["gpuFramesTotal"], 0)
+                self.assertEqual(self.derived_backend(summary), want_backend)
+                self.assertNotIn("cpuQuiescence", summary, "a terminal whose counters derive no cuda backend can never be a PASS/FAIL receipt")
+
+    def test_r2_the_record_is_its_own_bracketed_region_after_the_wait_failure_literal(self) -> None:
+        block = wait_block()
+        literal = _slice(block, "    $displayFailure = [ordered]@{\n        schema='playback-attr-3-cuda-venue.v1'; result='PRESENTMON_UNAVAILABLE'", "    Save-Json $displayFailure")
+        self.assertIn("        reason=$presentMonWaitError\n", literal)
+        self.assertNotIn("cpuQuiescence", literal.split("    }\n", 1)[0], "the literal itself names no record")
+        self.assertEqual(literal.count(f"    {PRELOAD_OPEN}\n"), 1)
+        self.assertIn(self.WAIT_RECORD_LINE + f"    {PRELOAD_CLOSE}\n", literal)
+        self.assertLess(block.index("$waitFailureGpuFramesTotal = $waitFailureGpuSummary."), block.index(self.WAIT_RECORD_LINE), "the counters it reads are computed first")
+
+    def test_r2_mutation_without_the_line_the_sample_is_dropped_again(self) -> None:
+        block = wait_block()
+        self.assertEqual(block.count(self.WAIT_RECORD_LINE), 1, "the wait-failure terminal carries the record once")
+        mutated = TEMPLATE.replace(block, block.replace(self.WAIT_RECORD_LINE, "", 1), 1)
+        _code, summary, _pub, _out = self.run_wait_failure("preload-mut", um_run_log(), prelude=preload_prelude(), text=mutated)
+        self.assertNotIn("cpuQuiescence", summary)
+
+    def test_r2_mutation_without_the_counter_gate_a_counterless_wait_failure_is_classed_again(self) -> None:
+        block = wait_block()
+        ungated = "    $displayFailure['cpuQuiescence'] = $cpuQuiescenceRecord\n"
+        mutated = TEMPLATE.replace(block, block.replace(self.WAIT_RECORD_LINE, ungated, 1), 1)
+        self.assertNotEqual(mutated, TEMPLATE)
+        _code, summary, _pub, _out = self.run_wait_failure("preload-mut-gate", um_run_log(None), prelude=preload_prelude(), text=mutated)
+        self.assertIn("cpuQuiescence", summary, "the A1 shape: a counter-less (INVALID) terminal carrying a countable sample")
 
 
 @requires_windows_pwsh

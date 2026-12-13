@@ -6,13 +6,17 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/PlaybackFpsMeterPolicy.h"
+#include "../../platform/qt/PlaybackFrameRange.h"
 #include "../../platform/qt/PlaybackInfoLabelPolicy.h"
+#include "../../platform/qt/PlaybackNativePaceGuard.h"
 #include "../../platform/qt/PlaybackScaleLabel.h"
+#include "../../platform/qt/ResizePlaybackPolicy.h"
 
 #include <QChar>
 #include <QDir>
 #include <QFile>
 #include <QList>
+#include <QRegularExpression>
 #include <QString>
 #include <QTextStream>
 #include <QUuid>
@@ -100,11 +104,101 @@ TEST(PlaybackScaleLabel, FractionWord)
 TEST(PlaybackInfoLabel, OwnerShapeStopped)
 {
     const QString text = playback_info_label::compose(ownerFacts(), playback_info_label::Toggles(), true);
-    ASSERT_QSTR_EQ(QStringLiteral("GPU display GPU Preview") + dot() + QStringLiteral("Full") + dot()
+    ASSERT_QSTR_EQ(QStringLiteral("GPU Preview processing") + dot() + QStringLiteral("GPU display") + dot() + QStringLiteral("Full") + dot()
                        + QStringLiteral("AMaZE (GPU)") + QStringLiteral("\n")
                        + QStringLiteral("24 fps") + dot() + QStringLiteral("DF on") + dot()
                        + QStringLiteral("Dual-ISO on") + dot() + QStringLiteral("1920x1080"),
                    text);
+}
+
+// PLAYBACK-BACKEND-SETTING-UI-1: the pipeline field names the session's playback backend first. An empty backend (no
+// decision this session: smoke, profile, batch, or a backend nobody chose) leaves every existing string identical.
+TEST(PlaybackInfoLabel, BackendPrefixesThePipelineFieldAndEmptyIsByteIdentical)
+{
+    playback_info_label::Facts f = ownerFacts();
+    const QString before = playback_info_label::compose(f, playback_info_label::Toggles(), true);
+    const QString beforeTwin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+    const QString beforeField = playback_info_label::pipelineField(f);
+    for (const QString &empty : {QString(), QStringLiteral(""), QStringLiteral("   "), QStringLiteral("\t")})
+    {
+        f.backend = empty;
+        ASSERT_QSTR_EQ(beforeField, playback_info_label::pipelineField(f));
+        ASSERT_QSTR_EQ(before, playback_info_label::compose(f, playback_info_label::Toggles(), true));
+        ASSERT_QSTR_EQ(beforeTwin, playback_info_label::compose(f, playback_info_label::Toggles(), false));
+    }
+
+    f.backend = QStringLiteral("CUDA");
+    f.processingBadge = QStringLiteral("GPU Tex NR");
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA: GPU Tex NR processing") + dot() + QStringLiteral("GPU display"), playback_info_label::pipelineField(f));
+    f.backend = QStringLiteral("CUDA (Auto)");
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (Auto): GPU Tex NR processing") + dot() + QStringLiteral("GPU display"), playback_info_label::pipelineField(f));
+    f.gpuDisplay = false;
+    f.processingBadge = QStringLiteral("CPU");
+    f.backend = QStringLiteral("CPU (Auto: no usable CUDA device)");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: no usable CUDA device): CPU processing") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+    // the twin and the overlay both carry it, first on line A
+    ASSERT_TRUE(playback_info_label::compose(f, playback_info_label::Toggles(), false)
+                    .startsWith(QStringLiteral("CPU (Auto: no usable CUDA device): CPU processing") + dot() + QStringLiteral("CPU display") + dot()));
+    // the Pipeline toggle hides it with the rest of the field
+    playback_info_label::Toggles noPipeline;
+    noPipeline.pipeline = false;
+    ASSERT_FALSE(playback_info_label::compose(f, noPipeline, true).contains(QStringLiteral("CUDA")));
+    // surrounding whitespace is trimmed
+    f.backend = QStringLiteral("  CPU  ");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU: CPU processing") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+}
+
+TEST(PlaybackInfoLabel, ACrOrLfInsideTheBackendNeverAddsALine)
+{
+    playback_info_label::Facts f = ownerFacts();
+    const int linesBefore = playback_info_label::compose(f, playback_info_label::Toggles(), true).count(QLatin1Char('\n'));
+    for (const QString &evil : {QStringLiteral("CUDA\nlost"), QStringLiteral("CUDA\rlost"), QStringLiteral("CUDA\r\nlost"),
+                                QStringLiteral("\nCUDA"), QStringLiteral("CUDA\n")})
+    {
+        f.backend = evil;
+        const QString overlay = playback_info_label::compose(f, playback_info_label::Toggles(), true);
+        const QString twin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+        ASSERT_EQ(linesBefore, static_cast<int>(overlay.count(QLatin1Char('\n'))));
+        ASSERT_FALSE(overlay.contains(QLatin1Char('\r')));
+        ASSERT_FALSE(twin.contains(QLatin1Char('\r')));
+        ASSERT_EQ(linesBefore, static_cast<int>(twin.count(QLatin1Char('\n'))));
+        ASSERT_FALSE(playback_info_label::pipelineField(f).contains(QLatin1Char('\n')));
+        ASSERT_FALSE(playback_info_label::pipelineField(f).contains(QLatin1Char('\r')));
+    }
+}
+
+TEST(PlaybackInfoLabel, PlaybackInfoFactsReadsTheSessionBackendLabel)
+{
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int fn = mw.indexOf(QStringLiteral("playback_info_label::Facts MainWindow::playbackInfoFacts( void )"));
+    ASSERT_TRUE(fn > 0);
+    const int next = mw.indexOf(QStringLiteral("\n}\n"), fn);
+    ASSERT_TRUE(mw.mid(fn, next - fn).contains(QStringLiteral("facts.backend = playbackBackendSessionLabel();")));
+    // pass-2 A2 (10a55068): a loss in THIS session is the breaker's own record, not a launch-time copy
+    const int helper = mw.indexOf(QStringLiteral("static QString playbackBackendSessionLabel()"));
+    ASSERT_TRUE(helper > 0);
+    const QString helperBody = mw.mid(helper, mw.indexOf(QStringLiteral("\n}\n"), helper) - helper);
+    ASSERT_TRUE(helperBody.contains(QStringLiteral(
+        "playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, GpuDeviceLossBreaker::sessionLost() )")));
+}
+
+// pass-2 A3 (10a55068): the relabel key carries the backend label, so a CUDA suppression that changes nothing else on the
+// presented frame (a CPU route already) still relabels both surfaces instead of returning on equal inputs.
+TEST(PlaybackInfoLabel, TheRelabelKeyCarriesTheBackendLabel)
+{
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    const int structAt = header.indexOf(QStringLiteral("struct PlaybackInfoInputs"));
+    ASSERT_TRUE(structAt >= 0);
+    const QString key = header.mid(structAt, header.indexOf(QStringLiteral("PlaybackInfoInputs m_playbackInfoInputs;"), structAt) - structAt);
+    ASSERT_TRUE(key.contains(QStringLiteral("QString backend;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("&& backend == o.backend")));
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int fn = mw.indexOf(QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange("));
+    ASSERT_TRUE(fn > 0);
+    const QString body = mw.mid(fn, mw.indexOf(QStringLiteral("\n}\n"), fn) - fn);
+    const int set = body.indexOf(QStringLiteral("inputs.backend = playbackBackendSessionLabel();"));
+    ASSERT_TRUE(set > 0);
+    ASSERT_TRUE(set < body.indexOf(QStringLiteral("if( inputs == m_playbackInfoInputs ) return;")));
 }
 
 TEST(PlaybackInfoLabel, PlayingShowsAchievedOverClip)
@@ -169,7 +263,7 @@ TEST(PlaybackInfoLabel, ScaleWordsAndRequestedToPresented)
                     .contains(dot() + QStringLiteral("Full") + dot()));
     // Unknown requested scale: the field is omitted.
     f.requestedScale = 0;
-    ASSERT_QSTR_EQ(QStringLiteral("GPU display GPU Preview") + dot() + QStringLiteral("AMaZE (GPU)"),
+    ASSERT_QSTR_EQ(QStringLiteral("GPU Preview processing") + dot() + QStringLiteral("GPU display") + dot() + QStringLiteral("AMaZE (GPU)"),
                    playback_info_label::compose(f, playback_info_label::Toggles(), true).section(QLatin1Char('\n'), 0, 0));
 }
 
@@ -181,11 +275,82 @@ TEST(PlaybackInfoLabel, PipelineAndDebayerForms)
     f.debayer = QStringLiteral("Bilinear");
     f.debayerOnGpu = false;
     const QString lineA = playback_info_label::compose(f, playback_info_label::Toggles(), true).section(QLatin1Char('\n'), 0, 0);
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("Bilinear"), lineA);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("Bilinear"), lineA);
     f.processingBadge.clear();
     f.debayer.clear();
     ASSERT_QSTR_EQ(QStringLiteral("CPU display") + dot() + QStringLiteral("Full"),
                    playback_info_label::compose(f, playback_info_label::Toggles(), true).section(QLatin1Char('\n'), 0, 0));
+}
+
+// PLAYBACK-INFO-LABEL-CPU-WORDING-1 (owner, 2026-12-07): "CPU display CPU" read as a doubled CPU. The pipeline field names both
+// halves, processing first, then display; a badge qualifier stays after the word "processing".
+TEST(PlaybackInfoLabel, CpuWordingNamesProcessingAndDisplay)
+{
+    struct Row { bool gpuDisplay; const char *badge; const char *expected; };
+    const Row rows[] = {
+        {false, "CPU", "CPU processing|CPU display"},
+        {true, "GPU Preview", "GPU Preview processing|GPU display"},
+        {true, "GPU Tex NR", "GPU Tex NR processing|GPU display"},
+        {true, "GPU Tex RB", "GPU Tex RB processing|GPU display"},
+        {true, "GPU RB", "GPU RB processing|GPU display"},
+        {false, "CPU - scopes active", "CPU processing - scopes active|CPU display"},
+        {false, "GPU Preview", "GPU Preview processing|CPU display"},
+    };
+    for ( const Row &row : rows )
+    {
+        playback_info_label::Facts f;
+        f.gpuDisplay = row.gpuDisplay;
+        f.processingBadge = QString::fromLatin1(row.badge);
+        ASSERT_QSTR_EQ(QString::fromLatin1(row.expected).replace(QLatin1Char('|'), dot()), playback_info_label::pipelineField(f));
+    }
+
+    playback_info_label::Facts f = ownerFacts();
+    f.gpuDisplay = false;
+    f.processingBadge = QStringLiteral("CPU");
+    f.debayer = QStringLiteral("Bilinear");
+    f.debayerOnGpu = false;
+    const QString expectedLineA = QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot()
+                                + QStringLiteral("Full") + dot() + QStringLiteral("Bilinear");
+    for ( int includeFps = 0; includeFps < 2; ++includeFps )
+    {
+        const QString lineA =
+            playback_info_label::compose(f, playback_info_label::Toggles(), includeFps != 0).section(QLatin1Char('\n'), 0, 0);
+        ASSERT_QSTR_EQ(expectedLineA, lineA);
+        ASSERT_FALSE(lineA.contains(QStringLiteral("display CPU")));
+        ASSERT_FALSE(lineA.contains(QStringLiteral("display GPU")));
+    }
+}
+
+// r1b (adversary advisory A2 on 93e5e38c): the qualifier was matched before compose turned field newlines into spaces, so a badge
+// "CPU\n-\nscopes active" put the word after the qualifier. pipelineField flattens CR and LF to spaces before it looks.
+// (Advisory A3, a qualifier index past 2^31 narrowed to int, is fixed by a qsizetype index; pinned in the source.)
+TEST(PlaybackInfoLabel, CpuWordingQualifierMatchedAfterNewlinesFlatten)
+{
+    playback_info_label::Facts f;
+    f.gpuDisplay = false;
+    for ( const char *badge : { "CPU\n-\nscopes active", "CPU\r-\rscopes active", "CPU\n- scopes active" } )
+    {
+        f.processingBadge = QString::fromLatin1(badge);
+        const QString field = playback_info_label::pipelineField(f);
+        ASSERT_TRUE(field.startsWith(QStringLiteral("CPU processing")));
+        ASSERT_TRUE(field.endsWith(dot() + QStringLiteral("CPU display")));
+        ASSERT_FALSE(field.contains(QLatin1Char('\n')));
+        ASSERT_FALSE(field.contains(QLatin1Char('\r')));
+    }
+    f.processingBadge = QStringLiteral("CPU\n-\nscopes active");
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing - scopes active") + dot() + QStringLiteral("CPU display"), playback_info_label::pipelineField(f));
+    // r2 (adversary advisory A4 on d651eccb and 25898b43): a tab or NBSP around the hyphen still finds the qualifier.
+    for ( const char *badge : { "CPU\t-\tscopes active", "CPU\xA0-\xA0scopes active", " CPU \t - \xA0 scopes active " } )
+    {
+        f.processingBadge = QString::fromLatin1(badge);
+        ASSERT_QSTR_EQ(QStringLiteral("CPU processing - scopes active") + dot() + QStringLiteral("CPU display"),
+                       playback_info_label::pipelineField(f));
+    }
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
+    const QString body = functionBody(policy, QStringLiteral("inline QString pipelineField( const Facts &facts )"));
+    ASSERT_TRUE(body.contains(QStringLiteral("QString processing = facts.processingBadge.simplified();")));
+    ASSERT_TRUE(body.contains(QStringLiteral("const qsizetype qualifier = processing.indexOf( QStringLiteral( \" - \" ) );")));
+    ASSERT_TRUE(body.contains(QStringLiteral("return text;")));
 }
 
 TEST(PlaybackInfoLabel, DualIsoOmittedForNonDualIsoClip)
@@ -690,7 +855,7 @@ TEST(PlaybackInfoLabel, R1A5FieldNewlinesNeverAddLines)
     f.debayer = QStringLiteral("X\nY");
     const QString text = playback_info_label::compose(f, playback_info_label::Toggles(), true);
     ASSERT_EQ(2, static_cast<int>(text.split(QLatin1Char('\n')).size()));
-    ASSERT_TRUE(text.startsWith(QStringLiteral("GPU display A B C")));
+    ASSERT_TRUE(text.startsWith(QStringLiteral("A B C processing") + dot() + QStringLiteral("GPU display")));
     ASSERT_TRUE(text.contains(QStringLiteral("X Y (GPU)")));
 }
 
@@ -1306,8 +1471,10 @@ TEST(PlaybackInfoLabel, R18B2ReducedCudaFrameMadeFullSizeByTheCpuRouteNamesFullA
     ASSERT_TRUE(widthKeyAt > slotAt);
     ASSERT_TRUE(heightKeyAt > slotAt);
     // the class sweep: every write of the rendered size after the first key insert is followed by its key rewrite
-    ASSERT_EQ(3, render.count(QStringLiteral("QStringLiteral(\"render_thread_rendered_width\"),")));
-    ASSERT_EQ(3, render.count(QStringLiteral("QStringLiteral(\"render_thread_rendered_height\"),")));
+    // (4 sites: initial slot write, CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 full-res fallback align,
+    //  reduced-CUDA-to-CPU-route full-size restore, and debayered16 reduced-recon consume)
+    ASSERT_EQ(4, render.count(QStringLiteral("QStringLiteral(\"render_thread_rendered_width\"),")));
+    ASSERT_EQ(4, render.count(QStringLiteral("QStringLiteral(\"render_thread_rendered_height\"),")));
 
     // the frame's telemetry after the fix: no CPU processed stage, not texture-presented, 1920 of 1920, render active 1
     const int source = 1920;
@@ -1920,7 +2087,7 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1Row1PendingQuarterOverFullFrameRead
     const playback_info_label::Facts f = pendingScaleFacts(4, 1, 1);
     ASSERT_FALSE(f.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Full"), playback_info_label::scaleField(f));
-    const QString lineA = QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("LMMSE");
+    const QString lineA = QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("LMMSE");
     ASSERT_QSTR_EQ(lineA, cornerLineA(f));
     ASSERT_QSTR_EQ(lineA, twinLineA(f));
 }
@@ -1932,7 +2099,7 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1Row2PendingFullOverQuarterFrameRead
     const playback_info_label::Facts f = pendingScaleFacts(1, 4, 4);
     ASSERT_FALSE(f.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Quarter"), playback_info_label::scaleField(f));
-    const QString lineA = QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled");
+    const QString lineA = QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled");
     ASSERT_QSTR_EQ(lineA, cornerLineA(f));
     ASSERT_QSTR_EQ(lineA, twinLineA(f));
 }
@@ -1944,7 +2111,7 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1Row3MatchingRequestKeepsQuarterToFu
     const playback_info_label::Facts f = pendingScaleFacts(4, 1, 4);
     ASSERT_TRUE(f.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Quarter->Full"), playback_info_label::scaleField(f));
-    const QString lineA = QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Quarter->Full") + dot() + QStringLiteral("LMMSE");
+    const QString lineA = QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Quarter->Full") + dot() + QStringLiteral("LMMSE");
     ASSERT_QSTR_EQ(lineA, cornerLineA(f));
     ASSERT_QSTR_EQ(lineA, twinLineA(f));
 }
@@ -1956,20 +2123,20 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1ArrowClearsControls)
 {
     const playback_info_label::Facts matched = pendingScaleFacts(4, 4, 4);
     ASSERT_QSTR_EQ(QStringLiteral("Quarter"), playback_info_label::scaleField(matched));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled"),
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled"),
                    cornerLineA(matched));
     ASSERT_QSTR_EQ(cornerLineA(matched), twinLineA(matched));
 
     const playback_info_label::Facts left = pendingScaleFacts(1, 1, 4);
     ASSERT_FALSE(left.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Full"), playback_info_label::scaleField(left));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("LMMSE"), cornerLineA(left));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Full") + dot() + QStringLiteral("LMMSE"), cornerLineA(left));
     ASSERT_QSTR_EQ(cornerLineA(left), twinLineA(left));
 
     const playback_info_label::Facts clamp = pendingScaleFacts(8, 1, 8);
     ASSERT_TRUE(clamp.presentedValid);
     ASSERT_QSTR_EQ(QStringLiteral("Eighth->Full"), playback_info_label::scaleField(clamp));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Eighth->Full") + dot() + QStringLiteral("LMMSE"),
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Eighth->Full") + dot() + QStringLiteral("LMMSE"),
                    cornerLineA(clamp));
     ASSERT_QSTR_EQ(cornerLineA(clamp), twinLineA(clamp));
 
@@ -1980,14 +2147,14 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1ArrowClearsControls)
     none.presentedFrameScale = 0;
     none.presentedScale = 0;
     ASSERT_QSTR_EQ(QStringLiteral("Quarter"), playback_info_label::scaleField(none));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled"),
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("Quarter") + dot() + QStringLiteral("LMMSE->Scaled"),
                    cornerLineA(none));
     ASSERT_QSTR_EQ(cornerLineA(none), twinLineA(none));
 
     // an unknown request: the scale field is omitted on both surfaces, even with a retained frame
     const playback_info_label::Facts unknown = pendingScaleFacts(0, 1, 4);
     ASSERT_TRUE(playback_info_label::scaleField(unknown).isEmpty());
-    ASSERT_QSTR_EQ(QStringLiteral("CPU display CPU") + dot() + QStringLiteral("LMMSE"), cornerLineA(unknown));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU processing") + dot() + QStringLiteral("CPU display") + dot() + QStringLiteral("LMMSE"), cornerLineA(unknown));
     ASSERT_QSTR_EQ(cornerLineA(unknown), twinLineA(unknown));
 }
 
@@ -2917,4 +3084,1223 @@ TEST(PlaybackInfoLabel, InfoTwoR2A8TheCornerRelabelsOnAConformRateChangeIndepend
     ASSERT_TRUE(relabelAt > statusAt);
     // nothing in the relabel reads a measured rate (the key is the conform rate, not the achieved fps)
     ASSERT_FALSE(key.contains(QStringLiteral("m_playbackInfoFpsShown")));
+}
+
+// PLAYBACK-INFO-DF-DROPPED-COUNT-1. Owner, 2026-12-03: "If DF is on, shouldnt we show the number of frames dropped in the
+// metadata next to "DF On"?" The overlay's DF field reads "DF on (N dropped)": N = whole timeline frames the drop-frame tick
+// jumped past in this run (playback_frame_range::dropFrameTickSkippedFrames), counted only in playbackHandling's Drop Frame branch.
+namespace
+{
+
+playback_frame_range::DropFrameTickResult dfTick(double correctedStart, double position, int wrapWidth = 0, int wrapLaps = 0)
+{
+    playback_frame_range::DropFrameTickResult t;
+    t.correctedStart = correctedStart;
+    t.position = position;
+    t.wrapWidth = wrapWidth;
+    t.wrapLaps = wrapLaps;
+    t.wrapped = wrapLaps > 0;
+    return t;
+}
+
+QString lineB(const playback_info_label::Facts &f, bool includeFps)
+{
+    return playback_info_label::compose(f, playback_info_label::Toggles(), includeFps).section(QLatin1Char('\n'), 1, 1);
+}
+
+} // namespace
+
+TEST(PlaybackInfoLabel, DfCountZeroAndN)
+{
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = true;
+    f.droppedFrames = 0;
+    ASSERT_TRUE(lineB(f, true).contains(QStringLiteral("DF on (0 dropped)")));
+    f.droppedFrames = 42;
+    ASSERT_QSTR_EQ(QStringLiteral("24 fps") + dot() + QStringLiteral("DF on (42 dropped)") + dot() + QStringLiteral("Dual-ISO on")
+                       + dot() + QStringLiteral("1920x1080"),
+                   lineB(f, true));
+    f.playing = true;
+    f.achievedFps = 23.9;
+    ASSERT_TRUE(lineB(f, true).contains(QStringLiteral("23.9/24 fps") + dot() + QStringLiteral("DF on (42 dropped)") + dot()));
+    // not known (stopped before any Play, after a seek while stopped, a clip change): exactly "DF on"
+    f.dropCountKnown = false;
+    ASSERT_TRUE(lineB(f, true).contains(dot() + QStringLiteral("DF on") + dot()));
+    ASSERT_FALSE(lineB(f, true).contains(QStringLiteral("dropped")));
+    ASSERT_QSTR_EQ(QStringLiteral("DF on"), playback_info_label::dropFrameField(f, true));
+    f.dropCountKnown = true;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (42 dropped)"), playback_info_label::dropFrameField(f, true));
+    // the fps toggle off hides the whole DF field, count included
+    playback_info_label::Toggles t;
+    t.fps = false;
+    ASSERT_FALSE(playback_info_label::compose(f, t, true).contains(QStringLiteral("DF")));
+}
+
+TEST(PlaybackInfoLabel, DfCountReset)
+{
+    playback_info_label::DropFrameRunCount run;
+    ASSERT_FALSE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(5);   // disarmed: a no-op
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.restart(true);
+    ASSERT_TRUE(run.armed);
+    run.add(3);
+    run.add(0);    // no-op
+    run.add(-7);   // no-op
+    run.add(std::numeric_limits<qint64>::min());   // no-op, no overflow
+    ASSERT_EQ(static_cast<qint64>(3), run.dropped);
+    run.restart(true);   // Play start / a seek while playing / DF toggle while playing
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(2);
+    run.restart(false);   // clip change / a seek or DF toggle while stopped
+    ASSERT_FALSE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(9);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = run.armed;
+    f.droppedFrames = run.dropped;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on"), playback_info_label::dropFrameField(f, true));
+}
+
+TEST(PlaybackInfoLabel, DfCountSaturates)
+{
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.dropped = std::numeric_limits<qint64>::max() - 1;
+    run.add(5);
+    ASSERT_EQ(std::numeric_limits<qint64>::max(), run.dropped);
+    run.add(std::numeric_limits<qint64>::max());
+    ASSERT_EQ(std::numeric_limits<qint64>::max(), run.dropped);
+    ASSERT_QSTR_EQ(QStringLiteral("999999+"), playback_info_label::droppedCountText(1000000));
+    ASSERT_QSTR_EQ(QStringLiteral("999999"), playback_info_label::droppedCountText(999999));
+    ASSERT_QSTR_EQ(QStringLiteral("999999+"), playback_info_label::droppedCountText(std::numeric_limits<qint64>::max()));
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_info_label::droppedCountText(0));
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_info_label::droppedCountText(-1));
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_info_label::droppedCountText(std::numeric_limits<qint64>::min()));
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = true;
+    f.droppedFrames = run.dropped;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (999999+ dropped)"), playback_info_label::dropFrameField(f, true));
+}
+
+TEST(PlaybackInfoLabel, DfOffUnchanged)
+{
+    playback_info_label::Facts f = ownerFacts();
+    f.dropFrame = false;
+    f.dropCountKnown = true;
+    f.droppedFrames = 7;
+    ASSERT_TRUE(lineB(f, true).contains(dot() + QStringLiteral("DF off") + dot()));
+    ASSERT_TRUE(lineB(f, false).startsWith(QStringLiteral("DF off") + dot()));
+    ASSERT_FALSE(playback_info_label::compose(f, playback_info_label::Toggles(), true).contains(QStringLiteral("dropped")));
+    ASSERT_FALSE(playback_info_label::compose(f, playback_info_label::Toggles(), false).contains(QStringLiteral("dropped")));
+    ASSERT_QSTR_EQ(QStringLiteral("DF off"), playback_info_label::dropFrameField(f, true));
+    ASSERT_QSTR_EQ(QStringLiteral("DF off"), playback_info_label::dropFrameField(f, false));
+}
+
+// PLAYBACK-INFO-DF-DROPPED-COUNT-WINDOWED-1: the status-bar twin carries "DF on (N dropped)" too, while the 4th-arg
+// log-diff key (includeDroppedCount=false) omits the count so updatePlaybackInfoLabel never spams playback_info_label.update.
+TEST(PlaybackInfoLabel, TwinShowsDroppedCountAndLogKeyOmitsIt)
+{
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = true;
+    f.droppedFrames = 9;
+    for ( int playing = 0; playing < 2; ++playing )
+    {
+        f.playing = playing != 0;
+        const QString twin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+        const QString logKey = playback_info_label::compose(f, playback_info_label::Toggles(), false, false);
+        ASSERT_TRUE(twin.contains(QStringLiteral("\nDF on (9 dropped)") + dot()));
+        ASSERT_FALSE(twin.contains(QStringLiteral(" fps")));
+        ASSERT_TRUE(logKey.contains(QStringLiteral("\nDF on") + dot()));
+        ASSERT_FALSE(logKey.contains(QStringLiteral("dropped")));
+        f.droppedFrames = 10;
+        const QString twinNext = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+        ASSERT_TRUE(twinNext.contains(QStringLiteral("\nDF on (10 dropped)") + dot()));
+        ASSERT_QSTR_EQ(logKey, playback_info_label::compose(f, playback_info_label::Toggles(), false, false));
+        f.droppedFrames = 9;
+    }
+    ASSERT_QSTR_EQ(QStringLiteral("DF on"), playback_info_label::dropFrameField(f, false));
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (9 dropped)"), playback_info_label::dropFrameField(f, true));
+}
+
+TEST(PlaybackInfoLabel, DfCountTickSkipped)
+{
+    using playback_frame_range::dropFrameTickSkippedFrames;
+    // not lapped: equals playback_native_pace::skippedFrames(correctedStart, position) on every row
+    struct Row { double from; double to; int64_t expected; };
+    const Row rows[] = {
+        { 5.0, 6.0, 0 },          // one-frame step
+        { 10.2, 13.7, 2 },        // 11 and 12 jumped past
+        { 7.3, 7.3, 0 },          // hold
+        { 7.3, 7.9, 0 },          // sub-frame
+        { 10.0, 5.0, 0 },         // backward
+        { 0.0, 24.0, 23 },        // a stall's catch-up
+        { 6.9999999999, 9.0, 1 }, // the 1e-9 band reads 7 -> 9, as skippedFrames
+    };
+    for ( const Row &r : rows )
+    {
+        const playback_frame_range::DropFrameTickResult t = dfTick(r.from, r.to);
+        ASSERT_EQ(r.expected, dropFrameTickSkippedFrames(t));
+        ASSERT_EQ(static_cast<int64_t>(playback_native_pace::skippedFrames(r.from, r.to)), dropFrameTickSkippedFrames(t));
+    }
+    // the real engine, not lapped, at random-ish positions: equal to skippedFrames from correctedStart
+    for ( int i = 0; i < 200; ++i )
+    {
+        const double start = 1.0 + ( i * 7 % 40 ) + ( i % 10 ) * 0.1;
+        const double delta = ( i % 13 ) * 0.37;
+        const playback_frame_range::DropFrameTickResult t =
+            playback_frame_range::advanceDropFrameTick(start, delta, 1, 1000, false, false);
+        ASSERT_FALSE(playback_frame_range::dropFrameTickLapped(t));
+        ASSERT_EQ(static_cast<int64_t>(playback_native_pace::skippedFrames(t.correctedStart, t.position)),
+                  dropFrameTickSkippedFrames(t));
+    }
+    // lapped, non-conform, cut 1..50 (wrapWidth 49): the cut's last frame 49 is never shown, so 48.5 -> 0.5 skips nothing
+    {
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(48.5, 1.0, 1, 50, true, false);
+        ASSERT_EQ(49, t.wrapWidth);
+        ASSERT_EQ(1, t.wrapLaps);
+        ASSERT_TRUE(t.position == 0.5);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+    }
+    // 40 -> 5 over one lap: 41..48 and 0..4 jumped past (13); counting the travel once, never the lap twice
+    ASSERT_EQ(static_cast<int64_t>(13), dropFrameTickSkippedFrames(dfTick(40.0, 5.0, 49, 1)));
+    {
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(40.0, 14.0, 1, 50, true, false);
+        ASSERT_EQ(1, t.wrapLaps);
+        ASSERT_TRUE(t.position == 5.0);
+        ASSERT_EQ(static_cast<int64_t>(13), dropFrameTickSkippedFrames(t));
+    }
+    // conform, cut 1..50 (wrapWidth 50): the last frame 49 IS shown, 49 -> 0 is a one-frame step
+    {
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(49.0, 1.0, 1, 50, true, true);
+        ASSERT_EQ(50, t.wrapWidth);
+        ASSERT_EQ(1, t.wrapLaps);
+        ASSERT_TRUE(t.position == 0.0);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+    }
+    // multi-lap: wrapWidth 2, three laps, 0 -> 1 travelled 7 frames, 6 jumped past
+    ASSERT_EQ(static_cast<int64_t>(6), dropFrameTickSkippedFrames(dfTick(0.0, 1.0, 2, 3)));
+    // a correction (fold or clamp) is a rebase: only the delta's step from correctedStart counts
+    {
+        // Loop cut 41..50 under a stale playhead at 10: folded onto 40, then 1.5 frames -> 41.5 (from 10 it would read 30)
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(10.0, 1.5, 41, 50, true, false);
+        ASSERT_TRUE(t.corrected);
+        ASSERT_TRUE(t.correctedStart == 40.0);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+    }
+    {
+        // Loop cut 1..50, stale 120 + 1.2: folded onto 22 (wrapped, zero laps), 22 -> 23.2
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(120.0, 1.2, 1, 50, true, false);
+        ASSERT_TRUE(t.corrected);
+        ASSERT_TRUE(t.wrapped);
+        ASSERT_EQ(0, t.wrapLaps);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+        // and a stale fold whose delta then skips: 22 -> 25.2 jumps 23 and 24
+        const playback_frame_range::DropFrameTickResult s = playback_frame_range::advanceDropFrameTick(120.0, 3.2, 1, 50, true, false);
+        ASSERT_EQ(static_cast<int64_t>(2), dropFrameTickSkippedFrames(s));
+    }
+    {
+        // non-Loop clamp of a stale 100 onto the last frame 49: nothing travelled
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(100.0, 1.0, 1, 50, false, false);
+        ASSERT_TRUE(t.corrected);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+    }
+    // a "wrapped" flag with no lap (the fold) or a non-positive width / lap count adds no lap term
+    {
+        playback_frame_range::DropFrameTickResult t = dfTick(22.0, 25.2, 49, 0);
+        t.wrapped = true;
+        ASSERT_EQ(static_cast<int64_t>(2), dropFrameTickSkippedFrames(t));
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(40.0, 5.0, 0, 1)));
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(40.0, 5.0, -49, 1)));
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(40.0, 5.0, 49, -1)));
+    }
+    // non-finite or absurd positions count nothing
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(1.0, nan)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(nan, 10.0)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(1.0, inf)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(-inf, 10.0)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(1.0, 2e15)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(-2e15, 10.0)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(1.0, nan, 49, 1)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(
+        playback_frame_range::advanceDropFrameTick(nan, 1.0, 1, 50, true, false)));
+    // wrapWidth * wrapLaps beyond INT_MAX is formed in int64 (an int product overflows)
+    ASSERT_EQ(static_cast<int64_t>(99999900000LL),
+              dropFrameTickSkippedFrames(dfTick(99999.5, 0.5, 100000, 1000000)));
+    ASSERT_EQ(static_cast<int64_t>(std::numeric_limits<int>::max()) * std::numeric_limits<int>::max() - 1,
+              dropFrameTickSkippedFrames(dfTick(0.0, 0.0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max())));
+}
+
+// The MainWindow wiring of the count (MainWindow is not linked into console_tests, so it is pinned as source text).
+TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString addLine = QStringLiteral("m_dropFrameRun.add( playback_frame_range::dropFrameTickSkippedFrames( dropFrameTick ) );");
+    // exactly once in the source, inside playbackHandling's Drop Frame branch
+    ASSERT_EQ(1, static_cast<int>(source.count(addLine)));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dropFrameRun.add("))));
+    const QString handling = functionBody(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
+    const int addAt = handling.indexOf(addLine);
+    ASSERT_TRUE(addAt >= 0);
+    // after the paced-hold landing clamp and after the source counter's tick
+    const int clampAt = handling.indexOf(QStringLiteral("playback_frame_range::pacedMeasuredHoldLandTick( dropFrameTick, pacedLanding );"));
+    const int counterAt = handling.indexOf(QStringLiteral(
+        "m_sourceAdvance.noteEngineTick( dropFrameTick.correctedStart, dropFrameTick.position, dropFrameLapped );"));
+    ASSERT_TRUE(clampAt >= 0);
+    ASSERT_TRUE(counterAt > clampAt);
+    ASSERT_TRUE(addAt > counterAt);
+    // not inside the smoke-only block that follows (never gated on m_playbackSmokeActive)
+    const QString betweenCounterAndAdd = handling.mid(counterAt, addAt - counterAt);
+    ASSERT_FALSE(betweenCounterAndAdd.contains(QStringLiteral("m_playbackSmokeActive")));
+    ASSERT_FALSE(betweenCounterAndAdd.contains(QLatin1Char('{')));
+    const int smokeAt = handling.indexOf(QStringLiteral("if( m_playbackSmokeActive )"), counterAt);
+    ASSERT_TRUE(smokeAt > addAt);
+    // nothing else of the count in playbackHandling: no relabel, no dirty flag, no per-frame string
+    ASSERT_FALSE(handling.contains(QStringLiteral("updatePlaybackInfoLabel")));
+    ASSERT_FALSE(handling.contains(QStringLiteral("m_playbackInfoInputsDirty")));
+    ASSERT_FALSE(handling.contains(QStringLiteral("droppedCountText")));
+    ASSERT_FALSE(handling.contains(QStringLiteral("restartDropFrameRunCount")));
+    ASSERT_EQ(1, static_cast<int>(handling.count(QStringLiteral("m_dropFrameRun"))));
+
+    // the restart helper: one relabel (through the playing gate) only when the overlay's DF text changes and the caller does
+    // not relabel itself (r1 iteration 2, adversary pass 2 A1 on c5a17f60)
+    const QString restart = functionBody(source, QStringLiteral("void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )"));
+    ASSERT_TRUE(restart.contains(QStringLiteral("const bool hadShown = m_dropFrameRun.armed;")));
+    ASSERT_TRUE(restart.contains(QStringLiteral("const qint64 hadDropped = m_dropFrameRun.dropped;")));
+    ASSERT_TRUE(restart.contains(QStringLiteral("m_dropFrameRun.restart( armed );")));
+    ASSERT_TRUE(restart.contains(QStringLiteral(
+        "if( !callerRelabels && m_fileLoaded && playback_info_label::dropRunRestartChangesShownText( hadShown, hadDropped, armed ) )")));
+    ASSERT_EQ(1, static_cast<int>(restart.count(QStringLiteral("updatePlaybackInfoLabel();"))));
+
+    // Play start arms it BEFORE the toggle's relabel (which it leaves to the toggle); Stop does not reset it
+    const QString play = functionBody(source, QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)"));
+    const int playRestartAt = play.indexOf(QStringLiteral("if( checked ) restartDropFrameRunCount( true, true );"));
+    ASSERT_TRUE(playRestartAt >= 0);
+    ASSERT_TRUE(play.indexOf(QStringLiteral("updatePlaybackInfoLabel();")) > playRestartAt);
+    ASSERT_EQ(1, static_cast<int>(play.count(QStringLiteral("restartDropFrameRunCount"))));
+
+    // a user/programmatic seek (not an engine move) restarts it, armed only while playing
+    const QString slider = functionBody(source, QStringLiteral("void MainWindow::on_horizontalSliderPosition_valueChanged(int position)"));
+    const int userBlockAt = slider.indexOf(QStringLiteral("if( !m_playbackInternalSliderAdvance )\n    {"));
+    ASSERT_TRUE(userBlockAt >= 0);
+    const int userBlockEnd = slider.indexOf(QStringLiteral("\n    }"), userBlockAt);
+    const int sliderRestartAt = slider.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );"));
+    ASSERT_TRUE(sliderRestartAt > userBlockAt);
+    ASSERT_TRUE(sliderRestartAt < userBlockEnd);
+    ASSERT_EQ(1, static_cast<int>(slider.count(QStringLiteral("restartDropFrameRunCount"))));
+
+    // a clip load (both open paths) restarts it, armed only while Play stays on (r5 hub ruling, adversary b99b193b A1);
+    // the session's clear disarms it
+    const QString playingRestart = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"));
+    ASSERT_EQ(1, static_cast<int>(open.count(playingRestart)));
+    ASSERT_FALSE(open.contains(QStringLiteral("restartDropFrameRunCount( false );")));
+    ASSERT_TRUE(open.indexOf(playingRestart) > open.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( 0 );")));
+    const QString preview = functionBody(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"));
+    ASSERT_EQ(1, static_cast<int>(preview.count(playingRestart)));
+    ASSERT_FALSE(preview.contains(QStringLiteral("restartDropFrameRunCount( false );")));
+    ASSERT_TRUE(preview.indexOf(playingRestart) > preview.indexOf(QStringLiteral("m_fileLoaded = true;")));
+    const QString del = functionBody(source, QStringLiteral("void MainWindow::deleteSession()"));
+    ASSERT_TRUE(del.contains(QStringLiteral("restartDropFrameRunCount( false );")));
+
+    // the DF toggle restarts it BEFORE its relabel
+    const int dfConnectAt = source.indexOf(QStringLiteral("connect( ui->actionDropFrameMode,"));
+    ASSERT_TRUE(dfConnectAt >= 0);
+    const int dfLambdaEnd = source.indexOf(QStringLiteral("} );"), dfConnectAt);
+    const QString dfLambda = source.mid(dfConnectAt, dfLambdaEnd - dfConnectAt);
+    const int dfRestartAt = dfLambda.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked(), true );"));
+    ASSERT_TRUE(dfRestartAt >= 0);
+    ASSERT_TRUE(dfLambda.indexOf(QStringLiteral("updatePlaybackInfoLabel();")) > dfRestartAt);
+
+    // the facts read the run
+    const QString facts = functionBody(source, QStringLiteral("playback_info_label::Facts MainWindow::playbackInfoFacts("));
+    ASSERT_TRUE(facts.contains(QStringLiteral("facts.dropCountKnown = m_dropFrameRun.armed;")));
+    ASSERT_TRUE(facts.contains(QStringLiteral("facts.droppedFrames = m_dropFrameRun.dropped;")));
+
+    // the overlay picks the count up through the existing dirty flag and 250 ms gate (the fps gate, and since r2 the relabel key:
+    // DfCountR2A1APresentedFrameWhoseCountGrewRelabelsThroughTheGate); no new relabel source while playing
+    ASSERT_TRUE(source.contains(QStringLiteral("if( m_lookLabelFullscreenShown && m_playbackInfoToggles.fps ) m_playbackInfoInputsDirty = true;")));
+
+    // the policy: compose takes includeDroppedCount (default true, so overlay and twin both show count; logKey passes false)
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
+    ASSERT_TRUE(policy.contains(QStringLiteral("if( toggles.fps ) lineB << dropFrameField( facts, includeDroppedCount );")));
+
+    // the header declares the member and the helper
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("playback_info_label::DropFrameRunCount m_dropFrameRun;")));
+    ASSERT_TRUE(header.contains(QStringLiteral("void restartDropFrameRunCount( bool armed, bool callerRelabels = false );")));
+}
+
+// r1 iteration 2 (adversary pass 2 A1 on c5a17f60, introduced major): 24 fps fullscreen, DF on, 8 dropped shown, frames presented
+// 800 ms apart (the fps meter resets every 500 ms, so its gate never marks the label dirty), then Home while playing: the run
+// restarted to 0 but nothing relabelled, so the overlay kept the previous run's "8 dropped" indefinitely. A restart whose overlay
+// text changes relabels once through the playing gate (a user event, never per frame); one that leaves the text alone adds nothing.
+TEST(PlaybackInfoLabel, DfCountR1I2ARestartThatChangesTheTextRelabels)
+{
+    using playback_info_label::dropRunRestartChangesShownText;
+    ASSERT_TRUE(dropRunRestartChangesShownText(true, 8, true));     // the adversary's row: Home while playing, "(8)" -> "(0)"
+    ASSERT_FALSE(dropRunRestartChangesShownText(true, 0, true));    // "(0)" -> "(0)": scrubbing a clean run adds no relabel
+    ASSERT_TRUE(dropRunRestartChangesShownText(true, 0, false));    // "(0)" -> "DF on": a seek while stopped, a clip change
+    ASSERT_TRUE(dropRunRestartChangesShownText(true, 8, false));
+    ASSERT_TRUE(dropRunRestartChangesShownText(false, 0, true));    // "DF on" -> "(0)": a seek while playing after a disarm
+    ASSERT_FALSE(dropRunRestartChangesShownText(false, 0, false));  // "DF on" -> "DF on"
+    ASSERT_TRUE(dropRunRestartChangesShownText(true, std::numeric_limits<qint64>::max(), true));
+    // the text it decides on is the overlay's own
+    playback_info_label::Facts before = ownerFacts();
+    before.dropCountKnown = true;
+    before.droppedFrames = 8;
+    playback_info_label::Facts after = before;
+    after.droppedFrames = 0;
+    ASSERT_FALSE(playback_info_label::dropFrameField(before, true) == playback_info_label::dropFrameField(after, true));
+    // the playing relabel goes through the one gate (deferred within 250 ms, flushed by the timer tick), never around it
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restart = functionBody(source, QStringLiteral("void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )"));
+    ASSERT_FALSE(restart.contains(QStringLiteral("updatePlaybackInfoLabel( true )")));
+    ASSERT_FALSE(restart.contains(QStringLiteral("m_playbackInfoInputsDirty")));
+    ASSERT_FALSE(restart.contains(QStringLiteral("isChecked()")));   // no longer stopped-only
+    // the seeks reach it with the default (they do not relabel themselves)
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_horizontalSliderPosition_valueChanged(int position)"))
+                    .contains(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );")));
+}
+
+// r1 iteration 1 (adversary pass 1 A1 on daa62fee, introduced major): a seek that lands on the slider's CURRENT value emits no
+// valueChanged, yet the handler still moves m_newPosDropMode (Home with the slider on 0 after a lapped tick left 0.5 with 8
+// drops counted). Every handler that seeks by setValue followed by a direct m_newPosDropMode write restarts the run itself.
+TEST(PlaybackInfoLabel, DfCountR1A1EverySameValueSeekRestartsTheRun)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString first = functionBody(source, QStringLiteral("void MainWindow::on_actionGoto_First_Frame_triggered()"));
+    const QString last = functionBody(source, QStringLiteral("void MainWindow::on_actionGoto_Last_Frame_triggered()"));
+    for ( const QString &body : { first, last } )
+    {
+        const int restartAt = body.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );"));
+        ASSERT_TRUE(restartAt >= 0);
+        // after both branches' position writes, so it runs whichever branch moved the playhead
+        ASSERT_TRUE(restartAt > body.lastIndexOf(QStringLiteral("m_newPosDropMode = ")));
+    }
+    // the class: every "setValue( x ); m_newPosDropMode = x" seek outside the engine restarts the run in its own body
+    const QRegularExpression seek(QStringLiteral("ui->horizontalSliderPosition->setValue\\([^\\n]*\\);\\n\\s*m_newPosDropMode = "));
+    QRegularExpressionMatchIterator it = seek.globalMatch(source);
+    int sites = 0;
+    while ( it.hasNext() )
+    {
+        const QRegularExpressionMatch m = it.next();
+        const int fnAt = source.lastIndexOf(QRegularExpression(QStringLiteral("\\n[A-Za-z][^\\n]*MainWindow::[A-Za-z_]+\\(")), m.capturedStart());
+        ASSERT_TRUE(fnAt >= 0);
+        const QString body = functionBody(source, source.mid(fnAt + 1, source.indexOf(QLatin1Char('('), fnAt) - fnAt));
+        ASSERT_FALSE(body.contains(QStringLiteral("void MainWindow::playbackHandling(")));
+        ASSERT_TRUE(body.contains(QStringLiteral("restartDropFrameRunCount(")) || body.contains(QStringLiteral("m_dropFrameRun")));
+        ++sites;
+    }
+    ASSERT_TRUE(sites >= 5);   // Home (2 branches), End (2 branches), Stop
+}
+
+// r1 iteration 1 (adversary pass 1 A1 notes: Stop's return-to-cut-in seek vs the Stop retention rule): the transport Stop is a seek
+// to cut-in then a pause. A playing run keeps its count across that seek (Stop never resets: the last run stays shown); a Stop
+// pressed while already stopped is a plain seek, so the stopped label loses its count.
+TEST(PlaybackInfoLabel, DfCountR1A1TransportStopKeepsThePlayingRunsCount)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString stop = functionBody(source, QStringLiteral("void MainWindow::on_actionStop_triggered()"));
+    const int savedAt = stop.indexOf(QStringLiteral("const playback_info_label::DropFrameRunCount runBeforeStopSeek = m_dropFrameRun;"));
+    const int seekAt = stop.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( cutInFrame );"));
+    const int restoredAt = stop.indexOf(QStringLiteral("if( stopWasPlaying ) m_dropFrameRun = runBeforeStopSeek;"));
+    const int stoppedAt = stop.indexOf(QStringLiteral("else restartDropFrameRunCount( false );"));
+    const int pauseAt = stop.indexOf(QStringLiteral("ui->actionPlay->setChecked( false );"));
+    ASSERT_TRUE(savedAt >= 0);
+    ASSERT_TRUE(seekAt > savedAt);
+    ASSERT_TRUE(restoredAt > seekAt);
+    ASSERT_TRUE(stoppedAt > restoredAt);
+    ASSERT_TRUE(pauseAt > stoppedAt);
+    ASSERT_TRUE(stop.contains(QStringLiteral("const bool stopWasPlaying = ui->actionPlay->isChecked();")));
+    // the run struct is plain data, so the restore is exact
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(8);
+    const playback_info_label::DropFrameRunCount saved = run;
+    run.restart(true);   // the seek's valueChanged while playing
+    run = saved;
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(8), run.dropped);
+}
+
+// r2 (adversary pass 3 A1 on ca3839a6, introduced major): 24 fps clip, DF on, playing fullscreen with FPS/DF shown and stable
+// presentation inputs, frames presented 800 ms apart. The fps meter resets after every > 500 ms gap, so its 250 ms gate never marks
+// the label dirty; the drop-frame tick lands on 127 from 125.992 and adds one drop, yet refreshPlaybackInfoOnInputChange (run by
+// every presented frame) compared equal because the count was not in its key, and the overlay kept "DF on (0 dropped)". The key
+// carries the run (armed, dropped): a presented frame whose count changed marks the info dirty, and the one 250 ms gate relabels.
+// Presentation-driven only: playbackHandling gains nothing, and a stall (no presented frame) adds no paint.
+TEST(PlaybackInfoLabel, DfCountR2A1APresentedFrameWhoseCountGrewRelabelsThroughTheGate)
+{
+    // the adversary's row on the policy: the count grows 0 -> 1 in an armed run; the overlay text changes, the twin does not
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    playback_info_label::Facts before = ownerFacts();
+    before.dropFrame = true;
+    before.dropCountKnown = run.armed;
+    before.droppedFrames = run.dropped;
+    run.add(playback_frame_range::dropFrameTickSkippedFrames(
+        playback_frame_range::advanceDropFrameTick(125.992, 1.008, 1, 10000, true, false)));
+    ASSERT_EQ(static_cast<qint64>(1), run.dropped);
+    playback_info_label::Facts after = before;
+    after.dropCountKnown = run.armed;
+    after.droppedFrames = run.dropped;
+    const playback_info_label::Toggles toggles;
+    ASSERT_TRUE(toggles.fps);
+    ASSERT_TRUE(playback_info_label::compose(before, toggles, true).contains(QStringLiteral("DF on (0 dropped)")));
+    ASSERT_TRUE(playback_info_label::compose(after, toggles, true).contains(QStringLiteral("DF on (1 dropped)")));
+    // the twin grows (0 dropped) -> (1 dropped) too, while the log-diff key omits dropped so counter growth never spams logs
+    ASSERT_TRUE(playback_info_label::compose(before, toggles, false).contains(QStringLiteral("DF on (0 dropped)")));
+    ASSERT_TRUE(playback_info_label::compose(after, toggles, false).contains(QStringLiteral("DF on (1 dropped)")));
+    ASSERT_QSTR_EQ(playback_info_label::compose(before, toggles, false, false),
+                   playback_info_label::compose(after, toggles, false, false));
+    ASSERT_FALSE(playback_info_label::compose(after, toggles, false, false).contains(QStringLiteral("dropped")));
+
+    // the relabel key (MainWindow.h) carries the run and compares it
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    const int structAt = header.indexOf(QStringLiteral("struct PlaybackInfoInputs"));
+    ASSERT_TRUE(structAt >= 0);
+    const int structEnd = header.indexOf(QStringLiteral("PlaybackInfoInputs m_playbackInfoInputs;"), structAt);
+    ASSERT_TRUE(structEnd > structAt);
+    const QString key = header.mid(structAt, structEnd - structAt);
+    ASSERT_TRUE(key.contains(QStringLiteral("bool dropCountArmed = false;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("qint64 droppedFrames = 0;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("dropCountArmed == o.dropCountArmed")));
+    ASSERT_TRUE(key.contains(QStringLiteral("droppedFrames == o.droppedFrames")));
+
+    // the refresh sets them from the same run the facts read, before its equality return
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString refresh = functionBody(source, QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange("));
+    ASSERT_FALSE(refresh.isEmpty());
+    const int equalAt = refresh.indexOf(QStringLiteral("if( inputs == m_playbackInfoInputs ) return;"));
+    ASSERT_TRUE(equalAt >= 0);
+    const int armedAt = refresh.indexOf(QStringLiteral("inputs.dropCountArmed = m_dropFrameRun.armed;"));
+    const int droppedAt = refresh.indexOf(QStringLiteral("inputs.droppedFrames = m_dropFrameRun.dropped;"));
+    ASSERT_TRUE(armedAt >= 0);
+    ASSERT_TRUE(droppedAt >= 0);
+    ASSERT_TRUE(armedAt < equalAt);
+    ASSERT_TRUE(droppedAt < equalAt);
+    const QString facts = functionBody(source, QStringLiteral("playback_info_label::Facts MainWindow::playbackInfoFacts( void )"));
+    ASSERT_TRUE(facts.contains(QStringLiteral("facts.dropCountKnown = m_dropFrameRun.armed;")));
+    ASSERT_TRUE(facts.contains(QStringLiteral("facts.droppedFrames = m_dropFrameRun.dropped;")));
+    // while playing a changed key only marks the info dirty (the one 250 ms gate relabels, <= 4 Hz); never a direct relabel
+    const int playingAt = refresh.indexOf(QStringLiteral("if( ui->actionPlay->isChecked() ) { m_playbackInfoInputsDirty = true; return; }"));
+    ASSERT_TRUE(playingAt > equalAt);
+    ASSERT_FALSE(refresh.contains(QStringLiteral("updatePlaybackInfoLabel( true )")));
+    // every presented frame runs the refresh (presentation-driven), and the timer tick flushes the dirty info when due
+    const QString presented = functionBody(source, QStringLiteral("void MainWindow::recordPresentedFrame("));
+    ASSERT_TRUE(presented.contains(QStringLiteral("refreshPlaybackInfoOnInputChange( gpuPlaybackPipelineStatus, m_playbackInfoInputs.scopeCaveat );")));
+    const QString tick = functionBody(source, QStringLiteral("void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )"));
+    ASSERT_TRUE(tick.contains(QStringLiteral("flushPlaybackInfoIfDue();")));
+    ASSERT_TRUE(playback_info_label::deferredRelabelDue(true, true, 250));
+    ASSERT_FALSE(playback_info_label::deferredRelabelDue(true, true, 249));
+    ASSERT_TRUE(playback_info_label::deferredRelabelDue(true, false, 0));
+    // nothing added to playbackHandling: it only adds to the run (no relabel, no dirty flag, no key write)
+    const QString handling = functionBody(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
+    ASSERT_FALSE(handling.contains(QStringLiteral("refreshPlaybackInfoOnInputChange")));
+    ASSERT_FALSE(handling.contains(QStringLiteral("m_playbackInfoInputs")));
+    ASSERT_EQ(1, static_cast<int>(handling.count(QStringLiteral("m_dropFrameRun"))));
+}
+
+// r2 iteration 1 (adversary pass 4 A1 on bdd2c06a, introduced major): the key held (armed, 18) from the last presented frame; Home
+// restarts the run and relabels "DF on (0 dropped)", but the cached key keeps (armed, 18). One 800 ms tick then advances 0 -> 19.2
+// and adds 18 drops, the frame is presented, and the key rebuilds (armed, 18): equal, so nothing marks the info dirty and the
+// overlay keeps "(0 dropped)" over a run of 18. The key carries a run generation, bumped by every restart (a MainWindow member,
+// never part of the run struct, so the transport Stop's restore of the playing run cannot roll it back and repeat an older value).
+TEST(PlaybackInfoLabel, DfCountR2I1ARestartedRunThatRegrowsToTheCachedCountStillRelabels)
+{
+    // the adversary's row on the value: (armed, dropped) alone repeats across the restart
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(18);
+    const playback_info_label::DropFrameRunCount cached = run;   // what the key last saw
+    run.restart(true);                                           // Home while playing
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(playback_frame_range::dropFrameTickSkippedFrames(
+        playback_frame_range::advanceDropFrameTick(0.0, 19.2, 1, 10000, true, false)));
+    ASSERT_EQ(static_cast<qint64>(18), run.dropped);
+    ASSERT_TRUE(run.armed == cached.armed && run.dropped == cached.dropped);   // why the count alone cannot key the run
+
+    // the key carries the generation and compares it
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    const int structAt = header.indexOf(QStringLiteral("struct PlaybackInfoInputs"));
+    ASSERT_TRUE(structAt >= 0);
+    const int structEnd = header.indexOf(QStringLiteral("PlaybackInfoInputs m_playbackInfoInputs;"), structAt);
+    ASSERT_TRUE(structEnd > structAt);
+    const QString key = header.mid(structAt, structEnd - structAt);
+    ASSERT_TRUE(key.contains(QStringLiteral("quint64 dropRunGeneration = 0;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("dropRunGeneration == o.dropRunGeneration")));
+    // the generation is a MainWindow member beside the run, not a field of the run struct (the Stop restore copies the struct)
+    ASSERT_TRUE(header.contains(QStringLiteral("quint64 m_dropFrameRunGeneration = 0;")));
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
+    const int runAt = policy.indexOf(QStringLiteral("struct DropFrameRunCount"));
+    ASSERT_TRUE(runAt >= 0);
+    ASSERT_FALSE(policy.mid(runAt, policy.indexOf(QStringLiteral("};"), runAt) - runAt).contains(QStringLiteral("eneration")));
+
+    // every restart goes through the one helper, which bumps the generation after the restart
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dropFrameRun.restart("))));
+    const QString restart = functionBody(source, QStringLiteral("void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )"));
+    const int restartAt = restart.indexOf(QStringLiteral("m_dropFrameRun.restart( armed );"));
+    const int bumpAt = restart.indexOf(QStringLiteral("++m_dropFrameRunGeneration;"));
+    ASSERT_TRUE(restartAt >= 0);
+    ASSERT_TRUE(bumpAt > restartAt);
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("++m_dropFrameRunGeneration;"))));
+    ASSERT_FALSE(source.contains(QStringLiteral("m_dropFrameRunGeneration =")));   // never assigned back (only the header's initialiser)
+    // the refresh keys it before its equality return
+    const QString refresh = functionBody(source, QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange("));
+    const int genAt = refresh.indexOf(QStringLiteral("inputs.dropRunGeneration = m_dropFrameRunGeneration;"));
+    ASSERT_TRUE(genAt >= 0);
+    ASSERT_TRUE(genAt < refresh.indexOf(QStringLiteral("if( inputs == m_playbackInfoInputs ) return;")));
+    // the Stop restore copies the run struct only, so the generation the seek's restart bumped stays bumped
+    const QString stop = functionBody(source, QStringLiteral("void MainWindow::on_actionStop_triggered()"));
+    ASSERT_FALSE(stop.contains(QStringLiteral("m_dropFrameRunGeneration")));
+    ASSERT_FALSE(functionBody(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)")).contains(QStringLiteral("m_dropFrameRunGeneration")));
+}
+
+// r2 iteration 2 (adversary pass 5 A1 on 89b317d6, introduced major): 50-frame 24 fps clip, DF on, 8 dropped, Stop with Cut In 1
+// (slider 0, the run kept), then Back 1 Second: the target clamps to 0, setValue emits no valueChanged, and the stopped overlay kept
+// "DF on (8 dropped)" instead of "DF on". The same holds for Next/Previous Frame and Forward 1 Second at the clip's ends. Every
+// user seek handler that moves the slider restarts the run in its own body, after its setValue (as Home, End and Stop do).
+TEST(PlaybackInfoLabel, DfCountR2I2AEverySeekHandlerRestartsTheRunItself)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    for ( const char *slot : { "void MainWindow::on_actionNextFrame_triggered()",
+                               "void MainWindow::on_actionPreviousFrame_triggered()",
+                               "void MainWindow::on_actionSeekBackwardOneSecond_triggered()",
+                               "void MainWindow::on_actionSeekForwardOneSecond_triggered()" } )
+    {
+        const QString body = functionBody(source, QString::fromLatin1(slot));
+        ASSERT_FALSE(body.isEmpty());
+        const int seekAt = body.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue("));
+        const int restartAt = body.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );"));
+        ASSERT_TRUE(seekAt >= 0);
+        ASSERT_TRUE(restartAt > seekAt);
+    }
+    // the class: every user action slot (on_*) that moves the position slider restarts or restores the run in its own body
+    const QRegularExpression slotDecl(QStringLiteral("\\nvoid MainWindow::(on_[A-Za-z0-9_]+)\\(([^)\\n]*)\\)\\n\\{"));
+    QRegularExpressionMatchIterator it = slotDecl.globalMatch(source);
+    int seekSlots = 0;
+    while ( it.hasNext() )
+    {
+        const QRegularExpressionMatch m = it.next();
+        const QString body = functionBody(source, m.captured(0).mid(1, m.captured(0).indexOf(QLatin1Char('(')) ));
+        if ( !body.contains(QStringLiteral("ui->horizontalSliderPosition->setValue(")) ) continue;
+        if ( m.captured(1) == QStringLiteral("on_horizontalSliderPosition_valueChanged") ) continue;
+        ASSERT_TRUE(body.contains(QStringLiteral("restartDropFrameRunCount(")) || body.contains(QStringLiteral("m_dropFrameRun")));
+        ++seekSlots;
+    }
+    ASSERT_TRUE(seekSlots >= 7);   // Home, End, Stop, Next, Previous, Back 1 s, Forward 1 s
+    // the adversary's row: Back 1 s at slider 0 targets 0 (no valueChanged), so only the handler's own restart disarms the run
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(8);
+    run.restart(false);   // the handler's restart while stopped
+    playback_info_label::Facts f = ownerFacts();
+    f.dropFrame = true;
+    f.dropCountKnown = run.armed;
+    f.droppedFrames = run.dropped;
+    ASSERT_TRUE(playback_info_label::dropFrameField(f, true) == QStringLiteral("DF on"));
+}
+
+// r3 (adversary pass 6 A1 on 1fc35084, introduced major): DF on, 8 dropped, Stop at Cut In 1 (slider 0), then a press at the left end of
+// the fullscreen bar: the seek sets the slider's current value 0, no valueChanged, and the stopped overlay kept "DF on (8 dropped)". The
+// same holds for a wheel step or groove click at the slider's end, a receipt's saved position and the smoke runner's seek. Every seek
+// outside the on_* slots restarts the run itself, after its setValue.
+TEST(PlaybackInfoLabel, DfCountR3I1ASameValueSeekOutsideTheActionSlotsRestartsTheRun)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+
+    // the adversary's row: the fullscreen bar's Seek, before its break
+    const QString bar = functionBody(source, QStringLiteral("bool MainWindow::fullscreenBarInput("));
+    const int barSeekAt = bar.indexOf(QStringLiteral("slider->setValue( slider->minimum() + fullscreen_bar::seekFrameAt("));
+    ASSERT_TRUE(barSeekAt >= 0);
+    const int barBreakAt = bar.indexOf(QStringLiteral("break;"), barSeekAt);
+    const int barRestartAt = bar.indexOf(restartCall, barSeekAt);
+    ASSERT_TRUE(barRestartAt > barSeekAt);
+    ASSERT_TRUE(barRestartAt < barBreakAt);
+
+    // the native slider: QAbstractSlider emits actionTriggered for a wheel, key, groove or drag step even when the value stays
+    const int actionAt = source.indexOf(QStringLiteral("connect( ui->horizontalSliderPosition, &QAbstractSlider::actionTriggered,"));
+    ASSERT_TRUE(actionAt >= 0);
+    ASSERT_TRUE(source.mid(actionAt, source.indexOf(QStringLiteral("} );"), actionAt) - actionAt).contains(restartCall));
+
+    // the receipt's saved position
+    const int receiptAt = source.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );"));
+    ASSERT_TRUE(receiptAt >= 0);
+    const int receiptRestartAt = source.indexOf(restartCall, receiptAt);
+    ASSERT_TRUE(receiptRestartAt > receiptAt);
+    ASSERT_TRUE(receiptRestartAt < source.indexOf(QStringLiteral("ui->comboBoxDebayer->setCurrentIndex( receipt->debayer() );"), receiptAt));
+
+    // the smoke runner's seek, before its event pump
+    const int smokeAt = source.indexOf(QStringLiteral("auto seekAndSettleLoadedClip = [&]("));
+    ASSERT_TRUE(smokeAt >= 0);
+    const int smokeSeekAt = source.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( frameIndex );"), smokeAt);
+    const int smokeRestartAt = source.indexOf(restartCall, smokeAt);
+    ASSERT_TRUE(smokeSeekAt > smokeAt);
+    ASSERT_TRUE(smokeRestartAt > smokeSeekAt);
+    ASSERT_TRUE(smokeRestartAt < source.indexOf(QStringLiteral("qApp->processEvents"), smokeSeekAt));
+
+    // the class: every function that moves the slider restarts (or, for Stop, restores) the run. Exempt: the engine's own moves (the
+    // pinned stop and the normalizer are engine corrections) and the headless profiler, which never plays with a label on screen.
+    const QStringList exempt = { QStringLiteral("playbackHandling"), QStringLiteral("notePlaybackSmokePresentedFrame"),
+                                 QStringLiteral("normalizePlaybackRequestedFrame"), QStringLiteral("runHeadlessPlaybackProfile") };
+    const QRegularExpression declaration(QStringLiteral("\\n[A-Za-z][^\\n]*MainWindow::([A-Za-z_0-9]+)\\("));
+    const QRegularExpression seek(QStringLiteral("ui->horizontalSliderPosition->setValue\\("));
+    QRegularExpressionMatchIterator it = seek.globalMatch(source);
+    int sites = 0;
+    while ( it.hasNext() )
+    {
+        const int at = static_cast<int>(it.next().capturedStart());
+        QRegularExpressionMatch fn;
+        const int fnAt = static_cast<int>(source.lastIndexOf(declaration, at, &fn));
+        ASSERT_TRUE(fnAt >= 0);
+        ++sites;
+        if ( exempt.contains(fn.captured(1)) ) continue;
+        const int fnEnd = source.indexOf(QStringLiteral("\n}\n"), at);
+        ASSERT_TRUE(source.mid(at, fnEnd - at).contains(QStringLiteral("restartDropFrameRunCount("))
+                    || source.mid(at, fnEnd - at).contains(QStringLiteral("m_dropFrameRun = runBeforeStopSeek;"))
+                    || fn.captured(1) == QStringLiteral("openMlv"));   // openMlv restarts between its two seeks, so its Cut In seek is disarmed
+    }
+    ASSERT_EQ(22, sites);   // a new seek site must be reviewed here
+    // one local alias moves the slider (the bar above); a second one must be reviewed here too
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("= ui->horizontalSliderPosition;"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("const QSlider *slider = ui->horizontalSliderPosition;"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QRegularExpression(QStringLiteral("\\bslider->setValue\\(")))));
+}
+
+// r3 iteration 2 (adversary pass 7 A1 on 0e9b8a6c, introduced major): 8 dropped, Stop (slider 0), then the handle is dragged 1000 px left
+// and released. Qt clamps the position to 0 and returns early: no actionTriggered, no valueChanged, and the overlay kept "DF on (8
+// dropped)". JumpSlider announces every held drag that leaves the position alone, and every click jump (one onto the current value may
+// send nothing either), through the signal the run restart listens to. A plain press on the handle is not a seek and announces nothing.
+TEST(PlaybackInfoLabel, DfCountR3I2AHeldDragThatLeavesThePositionAloneIsAnnounced)
+{
+    const QString header = readRepoFile(QStringLiteral("platform/qt/JumpSlider.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("void mouseMoveEvent( QMouseEvent * event );")));
+    const QString slider = readRepoFile(QStringLiteral("platform/qt/JumpSlider.cpp"));
+    const QString announce = QStringLiteral("emit actionTriggered( QAbstractSlider::SliderMove );");
+    ASSERT_EQ(2, static_cast<int>(slider.count(announce)));
+
+    // the drag: only while the handle is held, and only when QSlider left the position alone (a moved one announces itself)
+    const int moveAt = slider.indexOf(QStringLiteral("void JumpSlider::mouseMoveEvent(QMouseEvent *event)"));
+    ASSERT_TRUE(moveAt >= 0);
+    const int beforeAt = slider.indexOf(QStringLiteral("const int positionBefore = sliderPosition();"), moveAt);
+    const int baseAt = slider.indexOf(QStringLiteral("QSlider::mouseMoveEvent(event);"), moveAt);
+    const int guardAt = slider.indexOf(QStringLiteral("if( isSliderDown() && sliderPosition() == positionBefore )"), moveAt);
+    ASSERT_TRUE(beforeAt > moveAt);
+    ASSERT_TRUE(baseAt > beforeAt);
+    ASSERT_TRUE(guardAt > baseAt);
+    ASSERT_TRUE(slider.indexOf(announce, guardAt) > guardAt);
+
+    // the click jump: after both setValue branches, inside the jump block (before event->accept)
+    const int jumpAt = slider.indexOf(QStringLiteral("setValue( newVal );"));
+    ASSERT_TRUE(jumpAt >= 0);
+    const int jumpAnnounceAt = slider.indexOf(announce, jumpAt);
+    ASSERT_TRUE(jumpAnnounceAt > jumpAt);
+    ASSERT_TRUE(jumpAnnounceAt < slider.indexOf(QStringLiteral("event->accept();"), jumpAt));
+
+    // the one listener: JumpSlider is the position slider's class and nothing else uses it
+    const QString form = readRepoFile(QStringLiteral("platform/qt/MainWindow.ui"));
+    ASSERT_EQ(1, static_cast<int>(form.count(QStringLiteral("<widget class=\"JumpSlider\""))));
+    ASSERT_TRUE(form.contains(QStringLiteral("<widget class=\"JumpSlider\" name=\"horizontalSliderPosition\">")));
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"))
+                    .contains(QStringLiteral("connect( ui->horizontalSliderPosition, &QAbstractSlider::actionTriggered,")));
+}
+
+// r4 (hub ruling 2026-12-03, what counts as a seek): an input that changes the position, a Stop/Play/Cut/Go-to action, or a press or
+// drag of the slider handle. A plain press on the handle sends no actionTriggered and no valueChanged, only sliderPressed. A wheel
+// movement smaller than one step is not a seek, so the slider has no wheel handler.
+TEST(PlaybackInfoLabel, DfCountR4APressOfTheSliderHandleRestartsTheRunAndASubStepWheelHasNoHook)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    const int pressAt = source.indexOf(QStringLiteral("connect( ui->horizontalSliderPosition, &QAbstractSlider::sliderPressed,"));
+    ASSERT_TRUE(pressAt >= 0);
+    ASSERT_TRUE(source.mid(pressAt, source.indexOf(QStringLiteral("} );"), pressAt) - pressAt).contains(restartCall));
+
+    // JumpSlider hands every press to QSlider, which sends sliderPressed when the handle is under the cursor
+    const QString press = functionBody(readRepoFile(QStringLiteral("platform/qt/JumpSlider.cpp")),
+                                       QStringLiteral("void JumpSlider::mousePressEvent(QMouseEvent *event)"));
+    ASSERT_EQ(1, static_cast<int>(press.count(QStringLiteral("QSlider::mousePressEvent(event);"))));
+    ASSERT_FALSE(press.contains(QStringLiteral("return")));
+
+    ASSERT_FALSE(readRepoFile(QStringLiteral("platform/qt/JumpSlider.h")).contains(QStringLiteral("wheelEvent")));
+}
+
+// r4 (adversary a015eea3 A2): a Cut action is a seek under the hub ruling even when the position stays. The four Cut buttons restart
+// the run when they change or delete a cut. The two spin boxes restart it only for the user's own edit (the box has focus), because a
+// clip load sets them too.
+TEST(PlaybackInfoLabel, DfCountR4A2ACutActionRestartsTheRun)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    const QStringList buttons = { QStringLiteral("void MainWindow::on_toolButtonCutIn_clicked(void)"),
+                                  QStringLiteral("void MainWindow::on_toolButtonCutOut_clicked(void)"),
+                                  QStringLiteral("void MainWindow::on_toolButtonCutInDelete_clicked(void)"),
+                                  QStringLiteral("void MainWindow::on_toolButtonCutOutDelete_clicked()") };
+    for ( const QString &button : buttons )
+    {
+        const QString body = functionBody(source, button);
+        ASSERT_EQ(1, static_cast<int>(body.count(restartCall)));
+        ASSERT_TRUE(body.indexOf(restartCall) > body.indexOf(QStringLiteral("->setValue( ")));
+    }
+    // r9 (sol DC-07): the user's own edit is focus AND a moved value; focus alone is not (DfCountR9DC07* below)
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)"))
+                    .contains(QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ) ") + restartCall));
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)"))
+                    .contains(QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutOut->hasFocus(), cutOutMoved ) ) ") + restartCall));
+}
+
+// r4 (adversary 4ecca9af A1): text the user types or pastes over a Cut box with the same number ("01" over 1) sends no valueChanged.
+// The box's own line edit sends textEdited for every user edit, and never for a programmatic set.
+TEST(PlaybackInfoLabel, DfCountR4P10A1ATypedCutWithTheSameNumberRestartsTheRun)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int loopAt = source.indexOf(QStringLiteral("for( QSpinBox *cutBox : { ui->spinBoxCutIn, ui->spinBoxCutOut } )"));
+    ASSERT_TRUE(loopAt >= 0);
+    const QString loop = source.mid(loopAt, source.indexOf(QStringLiteral("} );"), loopAt) - loopAt);
+    ASSERT_TRUE(loop.contains(QStringLiteral("cutBox->findChild<QLineEdit *>()")));
+    ASSERT_TRUE(loop.contains(QStringLiteral("&QLineEdit::textEdited,")));
+    ASSERT_TRUE(loop.contains(QStringLiteral("if( m_fileLoaded ) restartDropFrameRunCount( ui->actionPlay->isChecked() );")));
+}
+
+// r6 (adversary b99b193b A1, r5 hub ruling): a clip opened while Play stays on (a session-list pick, a drop, a Fast Open load) is a
+// new run that keeps counting. Both open paths restart the run armed only while Play is on; r4 disarmed it unconditionally, so the
+// overlay of a clip that kept playing read "DF on" with no count until the next Play toggle or seek.
+TEST(PlaybackInfoLabel, DfCountR6A1AClipOpenedWhilePlayingKeepsCounting)
+{
+    // behaviour: a playing run with drops, then a clip open while Play stays on
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(4);
+    const bool playOn = true;
+    const bool hadShown = run.armed;
+    const qint64 hadDropped = run.dropped;
+    run.restart(playOn);   // the open path's restart, armed by the Play action
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    ASSERT_TRUE(playback_info_label::dropRunRestartChangesShownText(hadShown, hadDropped, playOn));   // "4 dropped" -> "0 dropped"
+    run.add(2);   // drops of the new clip count
+    ASSERT_EQ(static_cast<qint64>(2), run.dropped);
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = run.armed;
+    f.droppedFrames = run.dropped;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (2 dropped)"), playback_info_label::dropFrameField(f, true));
+    // control: the same open with Play off leaves no count (a stopped clip has no run)
+    run.restart(false);
+    run.add(3);
+    ASSERT_FALSE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+
+    // wiring: each open path restarts the run once, armed by the Play action, never disarmed outright
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString playingRestart = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    for ( const QString &signature : { QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+                                       QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)") } )
+    {
+        const QString body = functionBody(source, signature);
+        ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("restartDropFrameRunCount("))));
+        ASSERT_EQ(1, static_cast<int>(body.count(playingRestart)));
+    }
+    // the session's clear has no clip and keeps the disarming restart
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::deleteSession()"))
+                    .contains(QStringLiteral("restartDropFrameRunCount( false );")));
+}
+
+// r9 (sol DC-07): the behaviour. One handler run = the box's (clamped) value observed on EVERY run, signal or direct, then the gate.
+namespace {
+void cutHandlerRun(playback_info_label::DropFrameRunCount &run, playback_info_label::CutValueSeen &seen, int boxValue, bool focused,
+                   bool playOn)
+{
+    const bool moved = seen.moved(boxValue);
+    if ( playback_info_label::cutBoxChangeRestartsDropRun(true, focused, moved) ) run.restart(playOn);
+}
+}
+
+TEST(PlaybackInfoLabel, DfCountR9DC07ResetReceiptWithUnchangedCutsKeepsTheCount)
+{
+    // cuts 1..3000, Play and DF on, 8 dropped; the seen values are the boxes' (start-up sync or the last handler run)
+    playback_info_label::CutValueSeen cutIn;
+    playback_info_label::CutValueSeen cutOut;
+    cutIn.value = 1;
+    cutOut.value = 3000;
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(8);
+
+    // Reset Receipt, Cut In focused, no edit: setValue(1)/setValue(3000) send no signal; setSliders calls each handler directly,
+    // twice (the default receipt has Look Assist on, so setSliders runs again). The count stays 8.
+    for ( int pass = 0; pass < 2; ++pass )
+    {
+        cutHandlerRun(run, cutIn, 1, true, true);
+        cutHandlerRun(run, cutOut, 3000, false, true);
+    }
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(8), run.dropped);
+    // the same with Cut Out focused
+    for ( int pass = 0; pass < 2; ++pass )
+    {
+        cutHandlerRun(run, cutIn, 1, false, true);
+        cutHandlerRun(run, cutOut, 3000, true, true);
+    }
+    ASSERT_EQ(static_cast<qint64>(8), run.dropped);
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = run.armed;
+    f.droppedFrames = run.dropped;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (8 dropped)"), playback_info_label::dropFrameField(f, true));
+
+    // twin: the cut really changes (Cut In focused, arrow up 1 -> 2: the signal runs the handler) -> the run restarts
+    cutHandlerRun(run, cutIn, 2, true, true);
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(3);
+    // a reapply of that same cut afterwards (direct call, value 2 again) keeps the new run's count
+    cutHandlerRun(run, cutIn, 2, true, true);
+    ASSERT_EQ(static_cast<qint64>(3), run.dropped);
+    // twin through a receipt reapply that really moves Cut Out (3000 -> 2999, focused): the setValue signal restarts once,
+    // and setSliders' direct call with the same value right after does not restart again
+    run.add(5);
+    cutHandlerRun(run, cutOut, 2999, true, true);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(1);
+    cutHandlerRun(run, cutOut, 2999, true, true);
+    ASSERT_EQ(static_cast<qint64>(1), run.dropped);
+    // a moved cut without focus (a clip load, an engine repair with focus elsewhere) is not the user's Cut edit
+    cutHandlerRun(run, cutIn, 7, false, true);
+    ASSERT_EQ(static_cast<qint64>(1), run.dropped);
+    // and the seen value followed it, so a later focused direct reapply of 7 is not a move either
+    cutHandlerRun(run, cutIn, 7, true, true);
+    ASSERT_EQ(static_cast<qint64>(1), run.dropped);
+
+    // the gate itself: every input combination
+    for ( int bits = 0; bits < 8; ++bits )
+    {
+        const bool loaded = bits & 1, focused = bits & 2, moved = bits & 4;
+        ASSERT_EQ(loaded && focused && moved, playback_info_label::cutBoxChangeRestartsDropRun(loaded, focused, moved));
+    }
+}
+
+// r9 (sol CHANGES_REQUESTED on ad200690, DC-07): Reset Receipt reapplies the cuts through setSliders, which calls both Cut handlers
+// directly even when the boxes keep the same values. Cuts 1..3000, Play and DF on, 8 dropped, Remember Playback Position off, Use
+// Default Receipt off, Cut In focused with no edit, Ctrl+Alt+R: the focus-only check restarted the run and the 8 were lost. Each
+// handler now restarts only when its box's value moved since the last value it saw, so focus alone is not a Cut edit.
+TEST(PlaybackInfoLabel, DfCountR9DC07ResetReceiptWithUnchangedCutsKeepsTheCountWiring)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    struct Box { const char *signature; const char *seen; const char *box; const char *moved; };
+    const Box boxes[] = {
+        { "void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)", "m_cutInSeen", "ui->spinBoxCutIn", "cutInMoved" },
+        { "void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)", "m_cutOutSeen", "ui->spinBoxCutOut", "cutOutMoved" },
+    };
+    for ( const Box &b : boxes )
+    {
+        const QString body = functionBody(source, QString::fromLatin1(b.signature));
+        const QString box = QString::fromLatin1(b.box);
+        const QString moved = QString::fromLatin1(b.moved);
+        // the seen value is updated on every call (signal or direct), from the box itself (post-clamp), before the gate reads it
+        const QString observe = QStringLiteral("const bool %1 = %2.moved( %3->value() );").arg(moved, QString::fromLatin1(b.seen), box);
+        ASSERT_EQ(1, static_cast<int>(body.count(observe)));
+        const QString gate = QStringLiteral("if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, %1->hasFocus(), %2 ) ) ")
+                                 .arg(box, moved) + restartCall;
+        ASSERT_EQ(1, static_cast<int>(body.count(gate)));
+        ASSERT_TRUE(body.indexOf(observe) < body.indexOf(gate));
+        // the focus-only restart is gone
+        ASSERT_FALSE(body.contains(QStringLiteral("if( m_fileLoaded && %1->hasFocus() ) ").arg(box) + restartCall));
+        ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("restartDropFrameRunCount("))));
+    }
+    // the seen values start from the boxes, so the first direct reapply after start-up is not a move
+    const int loopAt = source.indexOf(QStringLiteral("for( QSpinBox *cutBox : { ui->spinBoxCutIn, ui->spinBoxCutOut } )"));
+    ASSERT_TRUE(loopAt >= 0);
+    const QString before = source.mid(loopAt - 400, 400);
+    ASSERT_TRUE(before.contains(QStringLiteral("m_cutInSeen.value = ui->spinBoxCutIn->value();")));
+    ASSERT_TRUE(before.contains(QStringLiteral("m_cutOutSeen.value = ui->spinBoxCutOut->value();")));
+    // setSliders still reapplies the cuts through both handlers (the timecode label refresh); the gate above makes that harmless
+    const int reapplyAt = source.indexOf(QStringLiteral("ui->spinBoxCutIn->setValue( receipt->cutIn() );"));
+    ASSERT_TRUE(reapplyAt >= 0);
+    ASSERT_TRUE(source.mid(reapplyAt, 300).contains(QStringLiteral("on_spinBoxCutIn_valueChanged( receipt->cutIn() );")));
+}
+
+// r9 (adversary 320bc93e A1, introduced major, the DC-07 class): cuts 1..3000, DF on, 8 dropped, Remember Playback Position ON,
+// Stop at slider 0, Ctrl+Alt+R: the receipt asks for frame 0, setValue does not move the slider, and setSliders restarted the run
+// anyway (r3), so the count was lost. Only a moved position restarts there now (a move also restarts through valueChanged).
+TEST(PlaybackInfoLabel, DfCountR9A1ReceiptPositionThatStaysKeepsTheCount)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    const int beforeAt = source.indexOf(QStringLiteral("const int receiptPositionBefore = ui->horizontalSliderPosition->value();"));
+    const int setAt = source.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );"));
+    const int endAt = source.indexOf(QStringLiteral("ui->comboBoxDebayer->setCurrentIndex( receipt->debayer() );"), setAt);
+    ASSERT_TRUE(beforeAt >= 0);
+    ASSERT_TRUE(beforeAt < setAt);
+    const QString after = source.mid(setAt, endAt - setAt);
+    ASSERT_EQ(1, static_cast<int>(after.count(QStringLiteral("restartDropFrameRunCount("))));
+    ASSERT_TRUE(after.contains(QStringLiteral("if( ui->horizontalSliderPosition->value() != receiptPositionBefore ) ") + restartCall));
+    // a moved position reaches the slider's valueChanged, which restarts the run for every non-engine move
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_horizontalSliderPosition_valueChanged(int position)"))
+                    .contains(restartCall));
+}
+
+// r10 (adversary 1841f201 A1, introduced major): the model of timerFrameEvent's tail for one playing Drop Frame tick. The engine
+// tick (advanceDropFrameTick) adds its skipped frames to the run; a tick that lands on the last drawn frame is suppressed as a
+// duplicate draw (suppressDuplicatePlaybackDraw), otherwise the frame is drawn and its presentation keys the run (drawFrameReady's
+// refreshPlaybackInfoOnInputChange). `republishOnSuppressed` is the r10 branch; false is the pre-r10 code.
+namespace {
+struct DfTailModel
+{
+    playback_info_label::DropFrameRunCount run;
+    quint64 generation = 1;
+    bool keyArmed = false;          // m_playbackInfoInputs.dropCountArmed
+    qint64 keyDropped = 0;          // m_playbackInfoInputs.droppedFrames
+    quint64 keyGeneration = 0;      // m_playbackInfoInputs.dropRunGeneration
+    int relabelKeyChanges = 0;      // each one marks the playing label dirty (the one 250 ms gate relabels)
+    double position = 0.0;          // m_newPosDropMode
+    int lastDrawn = -1;
+    bool republishOnSuppressed = true;
+    void keyRun()
+    {
+        if ( keyArmed == run.armed && keyDropped == run.dropped && keyGeneration == generation ) return;   // refresh's equality return
+        keyArmed = run.armed;
+        keyDropped = run.dropped;
+        keyGeneration = generation;
+        ++relabelKeyChanges;
+    }
+    void tick(double frameDelta, int cutIn, int cutOut)
+    {
+        const playback_frame_range::DropFrameTickResult t =
+            playback_frame_range::advanceDropFrameTick(position, frameDelta, cutIn, cutOut, true, false);
+        position = t.position;
+        run.add(playback_frame_range::dropFrameTickSkippedFrames(t));
+        const int frame = playback_frame_range::dropFrameCorrectionFrame(position);
+        if ( resize_playback_policy::suppressDuplicatePlaybackDraw(true, frame, lastDrawn, false) )
+        {
+            if ( republishOnSuppressed
+              && playback_info_label::suppressedDrawRepublishesDropCount(run.armed, run.dropped, generation,
+                                                                         keyArmed, keyDropped, keyGeneration) )
+                keyRun();
+            return;
+        }
+        lastDrawn = frame;
+        keyRun();   // the presented frame keys the run
+    }
+};
+}
+
+TEST(PlaybackInfoLabel, DfCountR10A1SuppressedDuplicateDrawRepublishesTheCount)
+{
+    // the adversary's input: 24 fps, Cut In 1, Cut Out 2, Loop and DF on, conform off, MLVAPP_PLAYBACK_TIMER_POLL_MS=125, due-wake
+    // off, frame 0 already presented, then credited 125 ms ticks (24 * 125 / 1000 = 3 frames each)
+    const double delta = playback_fps_meter::dropFrameRequestFrames(24.0, 125);
+    ASSERT_TRUE(delta == 3.0);
+    // the engine fact the finding rests on: from frame 0 each tick laps back onto frame 0 and skips two
+    {
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(0.0, delta, 1, 2, true, false);
+        ASSERT_EQ(0, playback_frame_range::dropFrameCorrectionFrame(t.position));
+        ASSERT_EQ(static_cast<int64_t>(2), playback_frame_range::dropFrameTickSkippedFrames(t));
+    }
+    for ( int fixed = 0; fixed < 2; ++fixed )
+    {
+        DfTailModel m;
+        m.republishOnSuppressed = fixed != 0;
+        m.run.restart(true);
+        m.tick(0.0, 1, 2);   // frame 0 presented: the run keyed at 0
+        ASSERT_EQ(0, m.lastDrawn);
+        ASSERT_EQ(static_cast<qint64>(0), m.keyDropped);
+        for ( int i = 0; i < 4; ++i ) m.tick(delta, 1, 2);
+        ASSERT_EQ(static_cast<qint64>(8), m.run.dropped);   // the run grew
+        playback_info_label::Facts f = ownerFacts();
+        f.dropCountKnown = m.keyArmed;
+        f.droppedFrames = m.keyDropped;
+        if ( fixed )
+        {
+            // GREEN: the published key follows the run, one key change per tick that added drops (dirty; the gate relabels <= 4 Hz)
+            ASSERT_EQ(static_cast<qint64>(8), m.keyDropped);
+            ASSERT_EQ(5, m.relabelKeyChanges);
+            ASSERT_QSTR_EQ(QStringLiteral("DF on (8 dropped)"), playback_info_label::dropFrameField(f, true));
+        }
+        else
+        {
+            // the pre-r10 code: every tick was suppressed, so the shown count froze at 0 while the run reached 8
+            ASSERT_EQ(static_cast<qint64>(0), m.keyDropped);
+            ASSERT_EQ(1, m.relabelKeyChanges);
+            ASSERT_QSTR_EQ(QStringLiteral("DF on (0 dropped)"), playback_info_label::dropFrameField(f, true));
+        }
+    }
+}
+
+TEST(PlaybackInfoLabel, DfCountR10A1SuppressedDuplicateWithNoSkipKeepsTheCount)
+{
+    // twin: a suppressed duplicate that skipped nothing (polls owing less than a frame: cut 1..3000, 0.2 -> 0.25 -> 0.3 -> 0.35, all
+    // on the frame 0 already drawn) never moves the key and adds no relabel
+    DfTailModel m;
+    m.run.restart(true);
+    m.run.add(8);   // a count already published
+    m.position = 0.2;
+    m.tick(0.0, 1, 3000);
+    ASSERT_EQ(static_cast<qint64>(8), m.keyDropped);
+    const int changesAfterPresent = m.relabelKeyChanges;
+    for ( int i = 0; i < 3; ++i ) m.tick(0.05, 1, 3000);   // 0.2 -> 0.35, all frame 0, suppressed, no skip
+    ASSERT_EQ(0, m.lastDrawn);
+    ASSERT_EQ(static_cast<qint64>(8), m.run.dropped);
+    ASSERT_EQ(static_cast<qint64>(8), m.keyDropped);
+    ASSERT_EQ(changesAfterPresent, m.relabelKeyChanges);
+    // the helper itself: equal keys never republish; any one field that differs does
+    using playback_info_label::suppressedDrawRepublishesDropCount;
+    ASSERT_FALSE(suppressedDrawRepublishesDropCount(true, 8, 3, true, 8, 3));
+    ASSERT_FALSE(suppressedDrawRepublishesDropCount(false, 0, 0, false, 0, 0));
+    ASSERT_TRUE(suppressedDrawRepublishesDropCount(true, 10, 3, true, 8, 3));   // the run grew (the finding)
+    ASSERT_TRUE(suppressedDrawRepublishesDropCount(true, 8, 4, true, 8, 3));    // a restarted run regrew to the keyed count
+    ASSERT_TRUE(suppressedDrawRepublishesDropCount(false, 8, 3, true, 8, 3));   // disarmed
+    ASSERT_TRUE(suppressedDrawRepublishesDropCount(true, std::numeric_limits<qint64>::max(), 3, true, 8, 3));
+}
+
+// r10 wiring: timerFrameEvent's duplicate-draw suppression branch republishes the run's key through refreshPlaybackInfoOnInputChange,
+// which while playing only marks the label dirty (the one 250 ms gate, flushed at the top of every tick, relabels).
+TEST(PlaybackInfoLabel, DfCountR10A1SuppressedDuplicateDrawRepublishesTheCountWiring)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString body = functionBody(source, QStringLiteral("void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )"));
+    const int suppressAt = body.indexOf(QStringLiteral("else if( resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged, "));
+    const int drawAt = body.indexOf(QStringLiteral("if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess )"), suppressAt);
+    ASSERT_TRUE(suppressAt >= 0);
+    ASSERT_TRUE(drawAt > suppressAt);
+    const QString branch = body.mid(suppressAt, drawAt - suppressAt);
+    const int clearAt = branch.indexOf(QStringLiteral("m_frameChanged = false;"));
+    const int gateAt = branch.indexOf(QStringLiteral(
+        "if( playback_info_label::suppressedDrawRepublishesDropCount( m_dropFrameRun.armed, m_dropFrameRun.dropped, m_dropFrameRunGeneration,"));
+    const int keyAt = branch.indexOf(QStringLiteral(
+        "m_playbackInfoInputs.dropCountArmed, m_playbackInfoInputs.droppedFrames, m_playbackInfoInputs.dropRunGeneration ) )"));
+    const int refreshAt = branch.indexOf(QStringLiteral("refreshPlaybackInfoOnInputChange( infoStatus, m_playbackInfoInputs.scopeCaveat );"));
+    ASSERT_TRUE(clearAt >= 0);
+    ASSERT_TRUE(gateAt > clearAt);
+    ASSERT_TRUE(keyAt > gateAt);
+    ASSERT_TRUE(refreshAt > keyAt);
+    ASSERT_TRUE(branch.contains(QStringLiteral("presentedGpuPlaybackPipelineStatus( infoStatus, infoScopeCaveat );")));
+    // the gate the republish relies on: flushed every tick before the draw decision, and a playing refresh only marks dirty
+    const int flushAt = body.indexOf(QStringLiteral("flushPlaybackInfoIfDue();"));
+    ASSERT_TRUE(flushAt >= 0);
+    ASSERT_TRUE(flushAt < suppressAt);
+    const QString refresh = functionBody(source,
+        QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus status, bool scopePerformanceCaveat )"));
+    ASSERT_TRUE(refresh.contains(QStringLiteral("if( ui->actionPlay->isChecked() ) { m_playbackInfoInputsDirty = true; return; }")));
+    ASSERT_TRUE(refresh.contains(QStringLiteral("inputs.droppedFrames = m_dropFrameRun.dropped;")));
+}
+
+// PLAYBACK-INFO-DF-DROPPED-COUNT-WINDOWED-1: windowed status-bar twin updates DF on (N dropped) at <=4 Hz via
+// flushPlaybackInfoIfDue while updatePlaybackInfoLabel keys playback_info_label.update on includeDroppedCount=false.
+TEST(PlaybackInfoLabel, DfCountWindowedTwinUpdatesWithZeroLogSpam)
+{
+    const playback_info_label::Toggles toggles;
+    playback_info_label::Facts base = ownerFacts();
+    base.playing = true;
+    base.dropFrame = true;
+    base.dropCountKnown = true;
+    base.droppedFrames = 0;
+
+    const QString twinZero = playback_info_label::compose(base, toggles, false);
+    const QString logKeyZero = playback_info_label::compose(base, toggles, false, false);
+    ASSERT_TRUE(twinZero.contains(QStringLiteral("DF on (0 dropped)")));
+    ASSERT_FALSE(twinZero.contains(QStringLiteral("fps")));
+    ASSERT_FALSE(logKeyZero.contains(QStringLiteral("dropped")));
+
+    playback_info_label::Facts movedCount = base;
+    movedCount.droppedFrames = 42;
+    const QString twinMoved = playback_info_label::compose(movedCount, toggles, false);
+    const QString logKeyMoved = playback_info_label::compose(movedCount, toggles, false, false);
+    ASSERT_TRUE(twinMoved.contains(QStringLiteral("DF on (42 dropped)")));
+    ASSERT_TRUE(twinZero != twinMoved);
+    ASSERT_QSTR_EQ(logKeyZero, logKeyMoved);
+
+    // Structural non-fps changes must still change logKey so playback_info_label.update keeps logging.
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.debayer = QStringLiteral("LMMSE");
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.requestedScale = 2;
+        changed.presentedScale = 2;
+        changed.presentedFrameScale = 2;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.dualIsoOn = false;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.dropFrame = false;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.gpuDisplay = !movedCount.gpuDisplay;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.processingBadge = QStringLiteral("CPU");
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+    {
+        playback_info_label::Facts changed = movedCount;
+        changed.width = 1280;
+        ASSERT_TRUE(playback_info_label::compose(changed, toggles, false, false) != logKeyMoved);
+    }
+
+    // Source wiring checks for MainWindow.h and MainWindow.cpp.
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("QString m_playbackInfoLogKey;")));
+
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString update = functionBody(source, QStringLiteral("void MainWindow::updatePlaybackInfoLabel("));
+    ASSERT_FALSE(update.isEmpty());
+    // Codex K6 #1: hidden-twin early return must keep clearing m_playbackInfoStatusText & m_playbackInfoLogKey on clip close.
+    ASSERT_TRUE(update.contains(QStringLiteral(
+        "if( !m_lookLabelFullscreenShown && !twinVisible\n"
+        "     && m_playbackInfoText.isEmpty() && m_lookLabelOverlayText.isEmpty()\n"
+        "     && m_playbackInfoStatusText.isEmpty() && m_playbackInfoLogKey.isEmpty() ) { m_playbackInfoRateWithdrawn = false; return; }")));
+    ASSERT_TRUE(update.contains(QStringLiteral("const QString twin = clipLoaded ? playback_info_label::compose( facts, m_playbackInfoToggles, false ) : QString();")));
+    ASSERT_TRUE(update.contains(QStringLiteral("constexpr bool twinLogIncludeFps = false;")));
+    ASSERT_TRUE(update.contains(QStringLiteral("constexpr bool twinLogIncludeDroppedCount = false;")));
+    ASSERT_TRUE(update.contains(QStringLiteral("playback_info_label::compose( facts, m_playbackInfoToggles, twinLogIncludeFps, twinLogIncludeDroppedCount )")));
+    ASSERT_TRUE(update.contains(QStringLiteral(
+        "if( overlay == m_playbackInfoText && twin == m_playbackInfoStatusText && gpuWindow == m_lookLabelOverlayGpuWindow )")));
+    ASSERT_TRUE(update.contains(QStringLiteral("const bool nonFpsChange = twinLogKey != m_playbackInfoLogKey || gpuWindow != m_lookLabelOverlayGpuWindow;")));
+    ASSERT_TRUE(update.contains(QStringLiteral("m_playbackInfoLogKey = twinLogKey;")));
+    ASSERT_TRUE(update.contains(QStringLiteral("if( m_pPlaybackInfoStatus && m_pPlaybackInfoStatus->text() != twin ) m_pPlaybackInfoStatus->setText( twin );")));
+    const int logGuardAt = update.indexOf(QStringLiteral("if( nonFpsChange )"));
+    ASSERT_TRUE(logGuardAt >= 0);
+    const int blockOpenAt = update.indexOf(QLatin1Char('{'), logGuardAt);
+    ASSERT_TRUE(blockOpenAt > logGuardAt);
+    int braceDepth = 0;
+    int blockCloseAt = -1;
+    for (int i = blockOpenAt; i < update.size(); ++i)
+    {
+        if (update.at(i) == QLatin1Char('{')) ++braceDepth;
+        else if (update.at(i) == QLatin1Char('}') && --braceDepth == 0) { blockCloseAt = i; break; }
+    }
+    ASSERT_TRUE(blockCloseAt > blockOpenAt);
+    const QString logGuardBlock = update.mid(blockOpenAt, blockCloseAt - blockOpenAt + 1);
+    ASSERT_TRUE(logGuardBlock.contains(QStringLiteral("logInteractionEvent(")));
+    ASSERT_TRUE(logGuardBlock.contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(0, logGuardAt).contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(blockCloseAt + 1).contains(QStringLiteral("QStringLiteral(\"playback_info_label.update\")")));
+    ASSERT_FALSE(update.mid(0, logGuardAt).contains(QStringLiteral("logInteractionEvent(")));
+    ASSERT_FALSE(update.mid(blockCloseAt + 1).contains(QStringLiteral("logInteractionEvent(")));
+
+    // Windowed status-bar label must not cap width with setMaximumWidth.
+    const int statusInitAt = source.indexOf(QStringLiteral("m_pPlaybackInfoStatus = new QLabel( statusBar() );"));
+    ASSERT_TRUE(statusInitAt >= 0);
+    const QString statusInit = source.mid(statusInitAt, 450);
+    ASSERT_TRUE(statusInit.contains(QStringLiteral("statusBar()->addPermanentWidget( m_pPlaybackInfoStatus );")));
+    ASSERT_FALSE(statusInit.contains(QStringLiteral("setMaximumWidth")));
 }
