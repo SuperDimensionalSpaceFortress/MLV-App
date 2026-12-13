@@ -468,3 +468,67 @@ TEST(PlaybackQualityAutoSampler, IgnoresNonPositiveFrameMs)
     ASSERT_EQ( 4, d.scaleFactor );
     ASSERT_FALSE( d.useHqMean23 );
 }
+
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleStepsDownOnWeakCpuAndUpOnFastCpu)
+{
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset( 1 );
+    const double budgetMs = 1000.0 / 24.0; /* 41.67 ms */
+    int scale = 1;
+
+    /* 4 warmup frames even if slow do not trigger downgrade. */
+    for ( int i = 0; i < 4; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 60.0, 60.0, budgetMs );
+    ASSERT_EQ( 1, scale );
+
+    /* 10 over-budget frames step down 1 -> 2 -> 4 -> 8. */
+    for ( int i = 0; i < 10; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, budgetMs );
+    ASSERT_EQ( 2, scale );
+
+    for ( int i = 0; i < 4 + 10; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, budgetMs );
+    ASSERT_EQ( 4, scale );
+
+    for ( int i = 0; i < 4 + 10; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, budgetMs );
+    ASSERT_EQ( 8, scale );
+
+    /* Wait out cooldown (48 frames) + 4 warmup, then feed fast workMs (10 ms < 41.67*0.42). */
+    for ( int i = 0; i < 4 + 48 + 24; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
+    ASSERT_EQ( 4, scale );
+
+    /* Upgrades again 4 -> 2 -> 1 when CPU stays fast (even though paced presentIntervalMs = 41.7 ms). */
+    for ( int i = 0; i < 4 + 24; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
+    ASSERT_EQ( 2, scale );
+
+    for ( int i = 0; i < 4 + 24; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
+    ASSERT_EQ( 1, scale );
+}
+
+TEST(PlaybackQualityAutoSampler, CpuAutoScaleLocksMinAllowedScaleAfterFailedUpgrade)
+{
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset( 2 );
+    const double budgetMs = 1000.0 / 24.0;
+    int scale = 2;
+
+    /* Upgrade 2 -> 1 after warmup + 24 fast frames. */
+    for ( int i = 0; i < 4 + 24; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
+    ASSERT_EQ( 1, scale );
+
+    /* Upgraded rung (1) misses target -> steps back to 2 and pins minAllowedScale = 2. */
+    for ( int i = 0; i < 4 + 10; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 55.0, 55.0, budgetMs );
+    ASSERT_EQ( 2, scale );
+    ASSERT_EQ( 2, ctrl.minAllowedScale() );
+
+    /* Even if work drops again, it stays at 2 for the rest of the session (no oscillation). */
+    for ( int i = 0; i < 120; ++i )
+        scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
+    ASSERT_EQ( 2, scale );
+}

@@ -29591,9 +29591,11 @@ void MainWindow::seedPlaybackQualityActiveStateForCurrentContext( void )
         m_fileLoaded
         && m_pMlvObject
         && llrpGetDualIsoMode( m_pMlvObject ) != 0;
+    const int clipWidth = ( m_fileLoaded && m_pMlvObject ) ? getMlvWidth( m_pMlvObject ) : 0;
+    const int clipHeight = ( m_fileLoaded && m_pMlvObject ) ? getMlvHeight( m_pMlvObject ) : 0;
     m_playbackQualityActiveScale =
         playbackQualityScaleFactorForMode(
-            pqMode, dualIsoActive, cudaPlaybackReconBackendUsable() );
+            pqMode, dualIsoActive, cudaPlaybackReconBackendUsable(), clipWidth, clipHeight );
     m_playbackQualityActiveHq = playbackQualityWantsHqMean23( pqMode );
     if( pqMode == PlaybackQualityMode::Auto
      && playback_auto_fast_path_diag_mode()
@@ -29613,6 +29615,8 @@ void MainWindow::resetPlaybackQualityAutoRunState( void )
     m_playbackQualityFrameCounter = 0;
     m_playbackQualityLastPresentedTime = 0.0;
     m_playbackQualitySampler.reset();
+    m_cpuAutoScaleController.reset( m_playbackQualityActiveScale );
+    m_cpuAutoScaleLastPresentTime = 0.0;
     m_playbackQualityAutoCapabilityTracker.reset();
     m_playbackQualityAutoDecisionBudgetMs =
         1000.0 / static_cast<double>( m_playbackAutoTargetFps > 0
@@ -43281,6 +43285,50 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     else
     {
         m_playbackQualityLastPresentedTime = 0.0;
+    }
+    if( ui->actionPlay->isChecked()
+     && m_playbackQualityMode != static_cast<int>( PlaybackQualityMode::Auto )
+     && m_playbackScaleFactorOverride == 0
+     && playback_scale_factor_env_override() == 0
+     && !cudaPlaybackReconBackendUsable() )
+    {
+        const double presentIntervalMs =
+            ( m_cpuAutoScaleLastPresentTime > 0.0 && displayStart >= m_cpuAutoScaleLastPresentTime )
+                ? ( displayStart - m_cpuAutoScaleLastPresentTime ) * 1000.0
+                : 0.0;
+        m_cpuAutoScaleLastPresentTime = displayStart;
+        const double workMs =
+            readyFrame.stageTimingTelemetry.value( QStringLiteral("render_thread_work_ms") ).toDouble()
+            + m_lastDrawFrameReadyTotalMs;
+        const double paceFps =
+            getPlaybackFramerate() > 1.0 ? static_cast<double>( getPlaybackFramerate() ) : 24.0;
+        const double budgetMs = 1000.0 / paceFps;
+        const int previousScale = m_playbackQualityActiveScale;
+        const int nextScale =
+            m_cpuAutoScaleController.recordFrameAndDecide(
+                previousScale, workMs, presentIntervalMs, budgetMs );
+        if( nextScale != previousScale )
+        {
+            qInfo().noquote()
+                << QStringLiteral(
+                       "cpu_auto_scale_step from=%1 to=%2 work_ms=%3 present_ms=%4 budget_ms=%5 min_allowed=%6" )
+                       .arg( previousScale )
+                       .arg( nextScale )
+                       .arg( workMs, 0, 'f', 3 )
+                       .arg( presentIntervalMs, 0, 'f', 3 )
+                       .arg( budgetMs, 0, 'f', 3 )
+                       .arg( m_cpuAutoScaleController.minAllowedScale() );
+            m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );
+            m_playbackQualityActiveScale = nextScale;
+            invalidateDisplayPreviewCache();
+            m_frameChanged = true;
+            updatePlaybackQualityIndicator();
+            applyEffectiveDualIsoPlaybackSettings();
+        }
+    }
+    else
+    {
+        m_cpuAutoScaleLastPresentTime = 0.0;
     }
     splitStep( playback_startup_split::StepAuto );
     notePlayToFirstFramePresentation( displayFrame );
