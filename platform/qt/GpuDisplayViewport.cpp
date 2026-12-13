@@ -1246,6 +1246,14 @@ GpuPresentSetupTiming GpuDisplayViewport::lastPresentSetupTimingFor(const QGraph
 void GpuDisplayViewport::cleanupGLResources()
 {
     m_texturePresentationActive = false;
+    // A completed upload has cleared these flags. Rebuild from host pixels
+    // after context replacement, even when playback is paused. A GPU-only
+    // texture has no retained pixels and must be submitted again.
+    if ( !m_pendingTextureFromGpuAmaze && !m_pendingTextureFromGpuRecon && hasPendingFrame() )
+    {
+        m_textureDirty = true;
+        m_processingTexturesDirty = true;
+    }
 
     QOpenGLContext *glContext = context();
     if ( !glContext )

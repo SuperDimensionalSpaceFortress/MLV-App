@@ -410,6 +410,7 @@ GLuint GpuGlComputeContext::compileComputeProgram(const QString &cacheKey,
 
 void GpuGlComputeContext::deleteProgram(GLuint &program)
 {
+    if (!isCurrent()) return;
     if (program != 0 && m_gl)
     {
         m_gl->glDeleteProgram(program);
