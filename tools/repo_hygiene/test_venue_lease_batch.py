@@ -4554,18 +4554,109 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stderr)
         self.assertEqual(self.kinds(), [])
 
-    def test_committed_spec_r2_a4_the_lookup_uses_the_module_beside_the_leg_script(self) -> None:
-        # adversary-b8d83682.json A4: the lookups ran with THIS runner's DualVenueRunner.psm1, while the leg imports the module beside itself (Invoke-VenueLeg.ps1:97); an alternate
-        # checkout whose module answers differently was judged by the wrong reader. Here the leg checkout's module finds nothing, so a spec this runner's module finds is refused.
+    def test_committed_spec_r2_fix1_a5_one_module_judges_both_digests(self) -> None:
+        # adversary-b2f435be.json A5: b2f435be looked committed blobs up with the module beside -LegScript while the working copy's digest came from THIS runner's module, so two
+        # digest authorities could disagree. Both identities now come from this runner's module (adversary-b8d83682.json A4 is a DISTINGUISH in the PR body): a leg checkout whose
+        # sibling module would find nothing does not decide the verdict, and the committed spec runs.
         repo, specs, leg = self.committed_spec_leg_checkout()
         own = (RUNNER.parent / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         override = ("\nfunction Find-DvCommittedLegSpec {\n    param([string]$RepoRoot, [string]$Commit, [string]$LegSpecSha256)\n"
                     "    [pscustomobject]@{ ok = $false; relativePath = $null; blobSha = $null; text = $null }\n}\n")
         (repo / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1").write_text(own + override, encoding="utf-8")
         r = self.run_plan_with_leg(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]), leg)
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stdout + r.stderr)
+        self.assertNotIn("LEG_SPEC_COMMIT_UNKNOWN", r.stdout + r.stderr)
+
+    def test_committed_spec_r2_fix1_a1_a_checkout_git_cannot_read_fails_closed(self) -> None:
+        # adversary-b2f435be.json A1: with the consent working file missing AND the checkout's .git/config malformed, git discovery failed and b2f435be read that as NO_CHECK. Only
+        # git's "not a git repository" (or no folder, a HEAD without the files, a folder inside another repository) is NO_CHECK now; any other git failure is the typed UNKNOWN.
+        repo, _specs, leg = self.committed_spec_leg_checkout()
+        (repo / "tools" / "profiling" / "dual-venue" / "venue-clip-consent.json").unlink()
+        (repo / ".git" / "config").write_bytes(b"[\n")
+        loose = self.uncommitted_spec("cs-loose")
+        r = self.run_plan_with_leg(self.write_plan([self.item(loose, "A", self.commit_a)]), leg)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN ", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_r2_fix1_a4_a_path_carrying_a_placeholder_name_is_read_as_given(self) -> None:
+        # adversary-b2f435be.json A4: b2f435be substituted its inputs into the child's text one after another, so a checkout path containing '__SEAM__' was rewritten by the next
+        # substitution, the child probed a folder that does not exist and said NO_CHECK. The child's text is constant now and every input travels in an environment variable.
+        repo, _specs, leg = self.committed_spec_leg_checkout("x__SEAM__y")
+        loose = self.uncommitted_spec("cs-loose")
+        r = self.run_plan_with_leg(self.write_plan([self.item(loose, "A", self.commit_a)]), leg)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stderr)
+        self.assertIn(f"of '{repo}'", r.stderr)
         self.assertEqual(self.kinds(), [])
+
+    def test_committed_spec_r2_fix1_a7_an_inherited_git_trace_target_is_never_written(self) -> None:
+        # adversary-b2f435be.json A7: the child's direct git calls inherited GIT_TRACE2_EVENT and appended trace records to the file it names (here the accepted, uncommitted spec).
+        # The child drops every GIT_* variable and forces the trace variables off, as Invoke-DvGit does: the spec stays byte-identical and the refusal is the typed one.
+        repo, _specs = self.committed_spec_repo()
+        loose = self.uncommitted_spec("cs-loose")
+        before = loose.read_bytes()
+        args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]), "-CommittedSpecRepoRoot", str(repo))
+        e = dict(e); e["GIT_TRACE2_EVENT"] = str(loose)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(loose.read_bytes(), before, "no trace record was appended to the accepted spec")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stderr)
+
+    def test_committed_spec_r2_fix1_a2_admission_files_committed_during_the_claim_wait_are_checked_at_the_open(self) -> None:
+        # adversary-b2f435be.json A2: the post-claim check ran only when the pre-claim one had (its gate on). A checkout whose HEAD gained its admission files during the claim wait
+        # then opened a lease for an uncommitted spec. Every open now asks, whatever the pre-claim gate said.
+        repo, _specs, leg = self.committed_spec_leg_checkout()
+        dv = repo / "tools" / "profiling" / "dual-venue"
+        consent, venues = (dv / "venue-clip-consent.json").read_bytes(), (dv / "venues.json").read_bytes()
+        subprocess.run(["git", "-C", str(repo), "rm", "-q", "tools/profiling/dual-venue/venue-clip-consent.json", "tools/profiling/dual-venue/venues.json"], capture_output=True, text=True, check=True, timeout=60)
+        subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "no admission files"], capture_output=True, text=True, check=True, timeout=60)
+        loose = self.uncommitted_spec("cs-loose")
+        self._fresh_run_dir()
+        self._foreign_live_claim()
+        args, e = self.plan_cmd(self.write_plan([self.item(loose, "A", self.commit_a)]))
+        args[args.index("-LegScript") + 1] = str(leg)
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+        try:
+            self._wait_for_log("CLAIM_HELD")
+            (dv / "venue-clip-consent.json").write_bytes(consent); (dv / "venues.json").write_bytes(venues)
+            subprocess.run(["git", "-C", str(repo), "add", "tools/profiling/dual-venue/venue-clip-consent.json", "tools/profiling/dual-venue/venues.json"], capture_output=True, text=True, check=True, timeout=60)
+            subprocess.run(["git", "-C", str(repo), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "admission files back"], capture_output=True, text=True, check=True, timeout=60)
+            self.claim_path.unlink()
+            so, se = p.communicate(timeout=300)
+        finally:
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, text=True, timeout=60)
+                p.wait(timeout=60)
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
+        self.assertEqual(p.returncode, 2, so + se + log)
+        self.assertIn("LEG_SPEC_NOT_COMMITTED", so + se + log)
+        self.assertEqual(self.kinds(), [], "no open was handed to um-run")
+        self.assertEqual(self.leg_calls(), [])
+
+    def test_committed_spec_r2_fix1_a3_a8_a10_the_recheck_is_the_last_step_before_um_run_and_the_child_text_is_constant(self) -> None:
+        # adversary-b2f435be.json A3: the post-claim check ran before the open's sidecar and read-back, an interval in which HEAD could still move. It is now the last statement before
+        # um-run is called (after the dispatch's own Get-OpenDispatchRefusal). A10 / A4: the child's program is one constant text (no placeholder, no input on its command line).
+        # A8: the child asks the absolute deadline before every read.
+        text = RUNNER.read_text(encoding="utf-8")
+        sub = text[text.index("function Submit-AgentJob"):]
+        sub = sub[:sub.index("\nfunction ")]
+        last_dispatch = sub.rindex("if ($Open) { $script:openRefusal = Get-OpenDispatchRefusal $NotAfterUtc;")
+        recheck = sub.index("$rejudge = Get-UncommittedLegRefusal @($pending)")
+        um_run = sub.index("$o = @(& $UmRunScript")
+        self.assertLess(last_dispatch, recheck)
+        self.assertLess(recheck, um_run)
+        self.assertEqual(text.count("Get-UncommittedLegRefusal @($pending)"), 1, "one post-claim check, at the dispatch")
+        body = text[text.index("function Get-UncommittedLegRefusal"):]
+        body = body[:body.index("\nfunction ")]
+        prog = body[body.index("$childProgram = @'"):body.index("\n'@")]
+        self.assertNotRegex(prog, r"__[A-Z]+__", "no placeholder in the child's text")
+        self.assertNotIn(".Replace(", body)
+        self.assertIn("-Command', $childProgram)", body)
+        for read in ("Import-Module $env:MLV_CSC_MODULE", "$s1 = Resolve-DvAdmissionSources", "$b = Get-DvBlobById", "$s2 = Resolve-DvAdmissionSources"):
+            at = prog.index(read)
+            self.assertEqual(prog[:at].rstrip().splitlines()[-1].strip().endswith("Assert-Room"), True, f"the deadline is asked right before: {read}")
 
     def test_committed_spec_r2_03615f38_a4_head_moving_during_the_claim_wait_is_rechecked_before_the_open(self) -> None:
         # adversary-03615f38.json A4 (and b8d83682 A3): the pre-claim verdict was judged at HEAD A; during a foreign-claim wait HEAD moved to B, which drops the committed spec, and the
