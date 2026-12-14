@@ -32,8 +32,15 @@ QT6_ONLY_CALL = re.compile(
 # `%:` is the digraph spelling of `#` (pass 2 A3).
 DIRECTIVE = re.compile(r"^\s*(?:#|%:)\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 PREPROCESSOR = re.compile(r"^\s*(?:#|%:)")
-# A line that ends on a member operator (`e->`, `e.`, `e->QMouseEvent::`) with no name after it yet.
-DANGLING_MEMBER_OPERATOR = re.compile(r"(?:->|(?<!\.)\.)\s*(?:::\s*)?(?:\w+\s*::\s*)*$")
+# A backslash, optional blanks (the compiler accepts them), and the newline: a line splice.
+SPLICE = re.compile(r"\\[ \t\v\f]*\r?\n")
+# #include / #import inject tokens a lexical scan cannot see, so nothing joins across one.
+INCLUDE = re.compile(r"^\s*(?:#|%:)\s*(?:include|include_next|import)\b")
+# The tail of the code before a barrier: a member operator, then the qualifier chain written so far
+# (`e->`, `e.`, `e->QMouseEvent`, `e->QMouseEvent::`), which a later arm can complete with the name.
+DANGLING_MEMBER_TAIL = re.compile(
+    r"(?:->|(?<!\.)\.)\s*(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*(?:[A-Za-z_]\w*\s*)?$"
+)
 RAW_STRING_PREFIXES = ("R", "LR", "uR", "UR", "u8R")
 RAW_STRING_OPEN = re.compile(r'([^()\\\s"]{0,16})\(')
 # Only the plain condition counts as a Qt 6 branch: a negated or compound one (r3 adversary A1:
@@ -53,9 +60,10 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
-        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":  # splice: same logical line
+        splice = SPLICE.match(text, i) if ch == "\\" else None
+        if splice:  # splice: same logical line
             line += 1
-            i += 2
+            i = splice.end()
             continue
         if ch == "\n":
             if state == "line_comment":
@@ -71,8 +79,8 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
         # The next character after any backslash-newline splices: `/\<newline>/` is a `//` opener
         # and `*\<newline>/` a `*/` closer (the compiler removes splices before it lexes comments).
         after = i + 1
-        while text.startswith("\\\n", after):
-            after += 2
+        while (further := SPLICE.match(text, after)) is not None:
+            after = further.end()
         nxt = text[after] if after < n else ""
         if state == "code":
             if ch == "/" and nxt == "/":
@@ -121,6 +129,28 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
     return out
 
 
+def _code_tail(kinds: list[str], codes: list[str], index: int) -> str:
+    """The code lines ending at `index`, back to the previous barrier (preprocessor lines are gone)."""
+    parts: list[str] = []
+    k = index
+    while k >= 0 and kinds[k] in ("code", "pp") and len(parts) < 8:
+        if kinds[k] == "code":
+            parts.append(codes[k])
+        k -= 1
+    return "\n".join(reversed(parts))
+
+
+def _dangles(tail: str) -> bool:
+    """True when `tail` ends on a member operator and the qualifier written so far, so the name that
+    completes it is still to come. A `.` that follows a number (`1.`) is a floating-point token."""
+    match = DANGLING_MEMBER_TAIL.search(tail)
+    if not match:
+        return False
+    if tail[match.start()] == "." and re.search(r"[\w']*$", tail[: match.start()]).group(0)[:1].isdigit():
+        return False
+    return True
+
+
 def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
     """Return (line number, line) for each Qt 6-only call outside a Qt 6 version arm."""
     # Each frame: [kind, arm]. kind "qt6ge" (#if QT_VERSION >= ...(6), "qt6lt" (#if QT_VERSION < ...(6)
@@ -128,17 +158,19 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
     stack: list[list[str]] = []
     # Per logical line: its physical number, its code text ("" for a conditional directive), its kind
     # and whether it sits in a Qt 6 arm. The access is then matched over the newline-joined code, so
-    # `e->\n position()` is seen; the report names the member-name line.
+    # `e->\n position()` is seen; the report names the logical line (its physical start line) that
+    # holds the member name.
     # kind: "code"; "cond" (#if/#else/#endif...: the arms are alternatives, so nothing joins across
-    # it); "pp" (#define, #pragma, `#`...: gone after preprocessing, so the tokens around it join,
-    # while its own text is scanned alone).
+    # it); "incl" (#include/#import: injects tokens this scan cannot see, so nothing joins across it
+    # either); "pp" (#define, #pragma, `#`...: gone after preprocessing, so the tokens around it
+    # join, while its own text is scanned alone).
     numbers: list[int] = []
     codes: list[str] = []
     kinds: list[str] = []
     in_qt6_arm: list[bool] = []
     for number, line in _logical_lines(text):
         directive = DIRECTIVE.match(line)
-        line_kind = "pp" if PREPROCESSOR.match(line) else "code"
+        line_kind = "incl" if INCLUDE.match(line) else "pp" if PREPROCESSOR.match(line) else "code"
         if directive:
             line_kind = "cond"
             keyword, rest = directive.group(1), directive.group(2)
@@ -162,27 +194,31 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
         codes.append(line)
         kinds.append(line_kind)
         in_qt6_arm.append(any(arm == "qt6" for _, arm in stack))
-    # The joined text: a "pp" line has no piece (its own text is scanned below) and a "cond" line is
-    # a `;` barrier, so a match never spans two arms of one #if.
+    # The joined text: a "pp" line has no piece (its own text is scanned below) and a "cond" or
+    # "incl" line is a `;` barrier, so a match never spans two arms of one #if or an #include.
+    barriers = ("cond", "incl")
     offsets: list[int] = []
     pieces: list[str] = []
     position = 0
     for kind, code in zip(kinds, codes):
         offsets.append(position)
-        piece = {"code": code + "\n", "cond": ";\n", "pp": ""}[kind]
+        piece = {"code": code + "\n", "cond": ";\n", "incl": ";\n", "pp": ""}[kind]
         pieces.append(piece)
         position += len(piece)
     spans: list[tuple[int, int]] = []  # (first line index, last line index) of each access
     for match in QT6_ONLY_CALL.finditer("".join(pieces)):
         spans.append((bisect.bisect_right(offsets, match.start()) - 1, bisect.bisect_right(offsets, match.end() - 1) - 1))
     for index, kind in enumerate(kinds):
-        if kind == "pp" and QT6_ONLY_CALL.search(codes[index]):
+        if kind in ("pp", "incl") and QT6_ONLY_CALL.search(codes[index]):
             spans.append((index, index))
-        elif kind == "code" and DANGLING_MEMBER_OPERATOR.search(codes[index]):
-            # `e->` then a conditional: each arm may complete it differently, so it is judged
-            # as unresolved (fail closed) unless it sits in a Qt 6 arm itself.
-            following = next((kinds[k] for k in range(index + 1, len(kinds)) if kinds[k] == "cond" or codes[k].strip() and kinds[k] == "code"), "")
-            if following == "cond":
+        elif kind == "code" and codes[index].strip():
+            # `e->` (or `e->QMouseEvent`) then a barrier: each arm, or the included file, may complete
+            # it differently, so it is judged as unresolved (fail closed) unless it sits in a Qt 6 arm.
+            following = next(
+                (kinds[k] for k in range(index + 1, len(kinds)) if kinds[k] in barriers or (kinds[k] == "code" and codes[k].strip())),
+                "",
+            )
+            if following in barriers and _dangles(_code_tail(kinds, codes, index)):
                 spans.append((index, index))
     found: list[tuple[int, str]] = []
     reported: set[int] = set()
@@ -325,7 +361,8 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
 
     def test_scanner_sees_a_member_access_split_across_a_line_break(self) -> None:
         # QT-API-GUARD-LINE-BREAK-MEMBER-ACCESS-1: object, `.`/`->` and member name may be separated
-        # by whitespace that includes newlines; the report names the line of the member name.
+        # by whitespace that includes newlines; the report names the logical line that holds the
+        # member name (a logical line is numbered by its physical start line, as before).
         cases = {
             "arrow then newline": ("auto p = e->\n    position();\n", 2),
             "dot then newline": ("auto p = e.\n    globalPosition();\n", 2),
@@ -464,6 +501,58 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
                 self.assertEqual(unguarded_qt6_calls(fixture), [])
         # a split closer ends the comment, so code after it is seen
         self.assertEqual(len(unguarded_qt6_calls("/* note *\\\n/ auto p = e->position();\n")), 1)
+
+    def test_a_qualified_access_dangling_before_a_conditional_fails_closed(self) -> None:
+        # Adversary pass 2 A1: the operator, a qualifier and the member name may sit on separate
+        # lines around a conditional; the Qt 5 arm completes it, so the tail before the barrier is judged.
+        for operator in ("->", "."):
+            for opener in ("#if QT_VERSION >= QT_VERSION_CHECK(6,0,0)", "#ifdef X", "#ifndef X", "%:if X"):
+                with self.subTest(operator=operator, opener=opener):
+                    fixture = (
+                        "inline QPointF f(const QMouseEvent *e) {\n"
+                        f"  return e{operator}\n"
+                        "    QMouseEvent\n"
+                        f"{opener}\n"
+                        "    ::globalPosition();\n"
+                        "#else\n"
+                        "    ::position();\n"
+                        "#endif\n"
+                        "}\n"
+                    )
+                    self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [3])
+        scope_alone = "auto p = e->QMouseEvent::\n#if X\n  position();\n#else\n  position();\n#endif\n"
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(scope_alone)], [1])
+
+    def test_a_number_before_a_conditional_is_not_a_member_operator(self) -> None:
+        # Adversary pass 2 A2: `1.` and `.5` are floating-point tokens, not `.` operators.
+        for body in ("return 1.", "return 1. /* c */", "return 2.5", "return .5", "return 0x1p3", "auto n = 1'000."):
+            with self.subTest(body=body):
+                self.assertEqual(unguarded_qt6_calls(f"inline double f() {{\n  {body}\n#if FLAG\n    + 2\n#endif\n  ;\n}}\n"), [])
+
+    def test_an_include_between_the_operator_and_the_name_is_unresolved_so_it_fails_closed(self) -> None:
+        # Adversary pass 2 A3: an #include can inject any tokens; a lexical scanner cannot resolve
+        # it, so it is a barrier like a conditional and a dangling operator before it is reported.
+        for directive in ('#include "Member.inc"', "#include <Member.inc>", "%:include \"Member.inc\"", "#import <M>"):
+            with self.subTest(directive=directive):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(f"return e->\n{directive}\n    position();\n")], [1])
+        self.assertEqual(unguarded_qt6_calls('int a;\n#include "x.inc"\nposition();\n'), [])
+
+    def test_splices_tolerate_trailing_blanks_and_crlf(self) -> None:
+        # Adversary pass 2 A5 (and pass 1 A6): the compiler accepts blanks between the backslash and the newline.
+        self.assertEqual(len(unguarded_qt6_calls("auto p = e->posi\\ \ntion();\n")), 1)
+        self.assertEqual(len(unguarded_qt6_calls("auto p = e->posi\\\r\ntion();\n")), 1)
+        self.assertEqual(len(unguarded_qt6_calls("auto p = e->posi\\\t \ntion();\n")), 1)
+        self.assertEqual(len(unguarded_qt6_calls("/* note *\\ \n/ auto p = e->position();\n")), 1)
+        self.assertEqual(unguarded_qt6_calls("return\n/\\ \n/ e->\n    position();\n"), [])
+        self.assertEqual(unguarded_qt6_calls("return\n/\\\t\n* e->\n    position(); *\\ \n/\n"), [])
+
+    def test_header_name_with_a_comment_marker_is_the_same_before_and_after_a_splice(self) -> None:
+        # Adversary pass 2 A4 (DISTINGUISH): `<vendor/*types.h>` opens a comment in this lexer whether or
+        # not the header name is split (a pre-existing limit: this lexer does not know header names), so the
+        # splice-aware lookahead changes nothing for it. Header-name lexing is a different card.
+        split = "#if __has_include(<vendor/\\\n*types.h>)\n#endif\nauto p = e->position();\n"
+        joined = "#if __has_include(<vendor/*types.h>)\n#endif\nauto p = e->position();\n"
+        self.assertEqual(bool(unguarded_qt6_calls(split)), bool(unguarded_qt6_calls(joined)))
 
     def test_split_and_same_line_spellings_get_the_same_verdict(self) -> None:
         # Adversary A3/A4 (DISTINGUISH): the guard matches the accessor NAME after `.` or `->`, so a
