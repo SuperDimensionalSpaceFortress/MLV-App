@@ -1205,7 +1205,12 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             "RequireWindowStop default ignored": ("if ($RequireWindowStop -and ", "if ($true -and "),
             "presented-over-clip suppression dropped": (" -and -not $overranWithoutWrap", ""),
             # r8 (adversary A1): the exact double read and its 2^53 bound
-            "double counter read through a 15-digit decimal cast": ("$exact = [decimal][int64]$d }", "$exact = [decimal]$d }"),
+            # A direct [decimal]$d can preserve all 16 digits on newer runtimes.
+            # Force the intended precision loss even there. G15 may use an exponent.
+            "double counter read through a 15-digit decimal cast": (
+                "$exact = [decimal][int64]$d }",
+                "$exact = [decimal]::Parse($d.ToString('G15', [cultureinfo]::InvariantCulture), "
+                "[Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture) }"),
             "2^53 double accepted as exact": ("[Math]::Abs($d) -ge 9007199254740992.0", "[Math]::Abs($d) -gt 9007199254740992.0"),
             "a rounded fractional text read as an integer": ("-and (Test-GuiSmokeIntegerLiteral -Text ([string]$Value))", ""),
             "parser keeps a rounded fractional literal as a double": (
