@@ -384,6 +384,16 @@
       ]
     },
     {
+      "path": "tests/console/test_playback_prep_inflight_gate.cpp",
+      "anchor": "const bool unpainted = paintMs < 0.0 || paintMs > arrivalMs ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3: EveryFrameInlineNeverReplacesAnUnpaintedDisplayedSerialSweep models whether the displayed serial is still unpainted when the next frame arrives, from synthetic swept paint and arrival times (0..200 ms); it feeds the pure helper playbackPrepEveryFrameInlineRoutesThroughQueue. No clock is read and no run is proven.",
+      "lines": [
+        1141
+      ]
+    },
+    {
       "path": "platform/qt/PlaybackQualityPolicy.h",
       "anchor": "return frameMs > 0.0 ? 1000.0 / frameMs : 0.0 ;",
       "class": "division_guard",

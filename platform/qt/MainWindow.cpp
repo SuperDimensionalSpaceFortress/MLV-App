@@ -6565,13 +6565,12 @@ void MainWindow::onPlaybackPrepResultReady( void )
             if( m_playbackPrepResults.front().task.everyFrame )
             {
                 // r3 fix iteration 1 (adversary A3 on df91bcfe): only a result that will be presented waits for the paint; a stale
-                // (retired generation) or overtaken one is popped now and dropped below, its render slot released at once
+                // (retired generation) one is popped now and dropped below, its render slot released at once
                 const PlaybackPrepTask &frontTask = m_playbackPrepResults.front().task;
                 everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(
                     everyFramePaintPending,
                     playbackPrepCompletedResultShouldPresent(
-                        frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) ),
-                    playbackPrepEveryFrameResultOvertaken( frontTask.requestSerial, m_lastDisplayedPlaybackSerial ) );
+                        frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) ) );
                 everyFramePaintEscaped = everyFramePaintBoundExpired;
                 everyFrameHeldSerial = frontTask.requestSerial;
             }
@@ -6624,29 +6623,11 @@ void MainWindow::onPlaybackPrepResultReady( void )
         postEveryFramePresentRetryIfQueued();   // r1 fix iteration 1 (adversary A1): a current result behind this stale one
         return;
     }
-    // r2 fix iteration 1 (adversary A1 on d5ea984b): a NEWER serial already reached the display by another route (the inline GPU
-    // present of a later frame while this one waited in the prep queue). Presenting this one now would step the display backward,
-    // so it is dropped, as the base's superseded check did; the order of what is shown is never reversed.
-    if( result.task.everyFrame
-     && playbackPrepEveryFrameResultOvertaken( result.task.requestSerial, m_lastDisplayedPlaybackSerial ) )
-    {
-        ++m_playbackPrepStaleDropCount;
-        ++m_playbackPrepEveryFrameOvertakenDrops;
-        logInteractionEvent(
-            QStringLiteral("playback_prep.every_frame_overtaken_drop"),
-            QStringLiteral("serial=%1 displayed_serial=%2 generation=%3")
-                .arg( static_cast<qulonglong>( result.task.requestSerial ) )
-                .arg( static_cast<qulonglong>( m_lastDisplayedPlaybackSerial ) )
-                .arg( static_cast<qulonglong>( activeGeneration ) ),
-            true );
-        if( m_pRenderThread )
-            m_pRenderThread->releasePresentedFrameForRequestSerial( result.task.requestSerial );
-        m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );
-        m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
-        m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
-        postEveryFramePresentRetryIfQueued();
-        return;
-    }
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 2 (adversary A2 on 6cf8a9b4): a current-generation every-frame result is
+    // presented in acceptance order, never dropped by request-serial order (r2's "overtaken" drop is gone). Serials are not acceptance
+    // order -- a Cut In moved below a retained lookahead frame accepts an older serial after a newer one -- and no frame reaches the
+    // display ahead of one the queue owes (drawFrameReady routes the inline frame through the queue while it owes anything or the
+    // displayed serial is unpainted), so presenting it never steps the display backward.
     if( result.task.requestSerial != latest && interactiveTraceEnabled() )
     {
         logInteractionEvent(
@@ -8846,10 +8827,24 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         {
             pic.setDevicePixelRatio( devicePixelRatioF() );
         }
-        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 (adversary A4 on df91bcfe): a null pixmap (QPixmap::fromImage
-        // failed, e.g. a platform allocation failure) submits no frame: an armed present-paint escape is disarmed, so it is never
-        // counted for a result that supplied no image
-        if( pic.isNull() ) m_everyFramePresentEscapeArmedSerial = 0;
+        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 2 (adversary A4 on df91bcfe and on 6cf8a9b4): a null pixmap
+        // (QPixmap::fromImage failed, e.g. a platform allocation failure) is a present that shows nothing, exactly like the
+        // present_nothing exit above: it is never installed nor labelled with this serial, finishPresentedFrame never records it, so
+        // it creates no hand-off, no paint debt and no escape (the previous frame stays displayed); the slot is released.
+        if( pic.isNull() )
+        {
+            m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );
+            logInteractionEvent(
+                QStringLiteral("draw_frame_ready.present_nothing"),
+                QStringLiteral("serial=%1 display_frame=%2 null_pixmap=1 image_null=%3")
+                    .arg( static_cast<qulonglong>( task.requestSerial ) )
+                    .arg( static_cast<qulonglong>( display_frame ) )
+                    .arg( bool01( displayImage.isNull() ) ) );
+            if( m_pRenderThread && !releasePresentedFrameEarly )
+                m_pRenderThread->releasePresentedFrameForRequestSerial( readyFrame.requestSerial );
+            m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
+            return;
+        }
         m_pGraphicsItem->setPixmap( pic );
         notePresentHandOff( true );   // r11 (pass 24 A4, pass 26 A2 sibling): the swap itself, before any other work and the slot release
         m_graphicsItemPresentedSerial = task.requestSerial;
@@ -34901,7 +34896,6 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackPrepEveryFrameBacklogMax = 0;
     m_playbackPrepEveryFrameCapEscapes = 0;
     m_playbackPrepEveryFrameEnqueueBudgetEscapes = 0;
-    m_playbackPrepEveryFrameOvertakenDrops = 0;
     m_playbackEveryFramePrepHolds = 0;
     m_playbackEveryFrameHoldPaintEscapes = 0;
     m_playbackEveryFramePresentPaintWaits = 0;
@@ -38963,7 +38957,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         << QStringLiteral(
                "playback_smoke.every_frame_prep session=%1 drop_frame=%2 tick_holds=%3 hold_paint_escapes=%4 "
                "backlog_appends=%5 backlog_max=%6 cap_escapes=%7 enqueue_budget_escapes=%8 present_paint_waits=%9 "
-               "present_paint_escapes=%10 overtaken_drops=%11" )
+               "present_paint_escapes=%10" )
                .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
                .arg( bool01( ui->actionDropFrameMode->isChecked() ) )
                .arg( static_cast<qulonglong>( m_playbackEveryFramePrepHolds ) )
@@ -38973,8 +38967,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameCapEscapes ) )
                .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameEnqueueBudgetEscapes ) )
                .arg( static_cast<qulonglong>( m_playbackEveryFramePresentPaintWaits ) )
-               .arg( static_cast<qulonglong>( m_playbackEveryFramePresentPaintEscapes ) )
-               .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameOvertakenDrops ) );
+               .arg( static_cast<qulonglong>( m_playbackEveryFramePresentPaintEscapes ) );
 
     // PLAYBACK-BACHELOR-PRESENT-JITTER-1: the slip summary is taken here, before pace_summary, because the wait for the
     // first frame is mostly repaid AFTER the first present: no grant runs while the render thread is busy, so the

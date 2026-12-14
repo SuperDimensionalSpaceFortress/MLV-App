@@ -2358,8 +2358,6 @@ private:
     uint64_t m_playbackPrepEveryFrameBacklogMax = 0;
     uint64_t m_playbackPrepEveryFrameCapEscapes = 0;
     uint64_t m_playbackPrepEveryFrameEnqueueBudgetEscapes = 0;
-    // r2 fix iteration 1 (adversary A1 on d5ea984b): every-frame results dropped because a newer serial already reached the display
-    uint64_t m_playbackPrepEveryFrameOvertakenDrops = 0;
     uint64_t m_playbackEveryFramePrepHolds = 0;
     uint64_t m_playbackEveryFrameHoldPaintEscapes = 0;
     quint64 m_everyFrameHoldPaintEscapedSerial = 0;

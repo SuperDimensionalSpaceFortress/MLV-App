@@ -183,12 +183,12 @@ inline bool playbackPrepEveryFrameHeldAfterResample( bool heldUnderLock, bool pa
     return heldUnderLock && paintPendingAfterUnlock;
 }
 
-// r2 fix iteration 1 (adversary A1 on d5ea984b): an every-frame prep result is overtaken when a NEWER request serial already reached
-// the display by another route (a later frame's inline present while this one waited in the queue). Request serials only grow, so
-// presenting it would step the display backward; it is dropped instead.
 // r2 fix iteration 2 (adversary A1 on 417d5b1d): the prep queue owes a present while anything is pending, queued behind the head, in
 // flight or unconsumed. A Drop Frame OFF frame accepted then goes through the queue, never inline ahead of it. The caller holds the
-// queue mutex.
+// queue mutex. r3 fix iteration 2 (adversary A2 on 6cf8a9b4): that, with the inline route also diverted over an unpainted serial, is
+// what keeps acceptance order -- no frame reaches the display ahead of one the queue owes -- so a queued result is never dropped by
+// serial order (r2's "overtaken" drop is gone): request serials are NOT acceptance order (a Cut In moved below a retained lookahead
+// frame accepts an older serial after a newer one), and dropping by serial lost legitimate frames.
 inline bool playbackPrepQueueOwesPresentLocked( bool pendingValid, size_t backlogSize, const PlaybackPrepInFlightGate &gate,
                                                 size_t unconsumedResults )
 {
@@ -216,11 +216,11 @@ inline bool playbackPrepEveryFrameLastFrameTransitionHeld( bool dropFrameMode, b
 }
 
 // r3 fix iteration 1 (adversary A3 on df91bcfe): only a result that WILL be presented waits for the displayed frame's paint -- one of
-// the current presentation generation that no newer displayed serial has overtaken. A stale or overtaken result is popped at once,
-// dropped and its render slot released (the base behaviour); it never enters the paint wait nor counts a present-paint wait.
-inline bool playbackPrepEveryFrameResultHeldForPaint( bool paintPending, bool generationCurrent, bool overtaken )
+// the current presentation generation. A stale result is popped at once, dropped and its render slot released (the base behaviour);
+// it never enters the paint wait nor counts a present-paint wait. (Fix iteration 2: no serial-order "overtaken" input any more.)
+inline bool playbackPrepEveryFrameResultHeldForPaint( bool paintPending, bool generationCurrent )
 {
-    return paintPending && generationCurrent && !overtaken;
+    return paintPending && generationCurrent;
 }
 
 // r3 (adversary A3 on 94c04722): what the inline telemetry records -- the route the frame actually took. A frame eligible for the
@@ -228,11 +228,6 @@ inline bool playbackPrepEveryFrameResultHeldForPaint( bool paintPending, bool ge
 inline bool playbackPrepInlinePresentTaken( bool inlineEligible, bool divertedToQueue )
 {
     return inlineEligible && !divertedToQueue;
-}
-
-inline bool playbackPrepEveryFrameResultOvertaken( uint64_t resultSerial, uint64_t displayedSerial )
-{
-    return displayedSerial != 0 && resultSerial < displayedSerial;
 }
 
 // r2 fix iteration 1 (adversary A4 on d5ea984b): a present-paint escape counts only when the bound had run out (\a boundExpired) AND

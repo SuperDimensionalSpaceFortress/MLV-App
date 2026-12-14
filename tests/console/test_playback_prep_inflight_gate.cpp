@@ -4,6 +4,7 @@
 #include "../../platform/qt/PlaybackPrepInFlightGate.h"
 #include "../../platform/qt/PlaybackPrepPresentationPolicy.h"
 #include "../../platform/qt/PlaybackFrameRange.h"
+#include "../../platform/qt/PlaybackSourceAdvanceTracker.h"
 
 #include <QFile>
 #include <QString>
@@ -820,11 +821,12 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     const QString decideAndPop = ready.mid( lockAt, popAt - lockAt );
     ASSERT_EQ( 1, static_cast<int>( decideAndPop.count( QStringLiteral( "lock_guard" ) ) ) );
     ASSERT_FALSE( decideAndPop.contains( QStringLiteral( "\n        }\n" ) ) );   // the lock's block does not close before the pop
-    // r3 fix iteration 1 (adversary A3 on df91bcfe): only a presentable result (current generation, not overtaken) is held
+    // r3 fix iteration 1 (adversary A3 on df91bcfe): only a presentable (current-generation) result is held; fix iteration 2
+    // (adversary A2 on 6cf8a9b4): no serial-order input
     ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(\n"
                                                         "                    everyFramePaintPending,\n"
                                                         "                    playbackPrepCompletedResultShouldPresent(" ) ) );
-    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "playbackPrepEveryFrameResultOvertaken( frontTask.requestSerial, m_lastDisplayedPlaybackSerial ) );" ) ) );
+    ASSERT_FALSE( decideAndPop.contains( QStringLiteral( "requestSerial, m_lastDisplayedPlaybackSerial" ) ) );
     ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "if( !everyFrameHeldForPaint )" ) ) );
     ASSERT_EQ( 1, static_cast<int>( ready.count( QStringLiteral( "lock_guard" ) ) ) );   // no separate peek of the queue before it
     // r2 (adversary A3 on 61ab4b0c): a "held" decision is applied only after a paint sample taken AFTER the lock section still
@@ -872,22 +874,15 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     const QString owes = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFramePrepQueueOwesPresent()" ), QStringLiteral( "\n}\n" ) );
     ASSERT_TRUE( owes.contains( QStringLiteral( "playbackPrepQueueOwesPresentLocked( m_playbackPrepPendingValid, m_playbackPrepEveryFrameBacklog.size()," ) ) );
     ASSERT_TRUE( owes.contains( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) ) );
-    // r2 fix iteration 1 (adversary A1 on d5ea984b): an every-frame result a newer displayed serial has overtaken is dropped before
-    // the present (the display never steps backward), and the next queued result gets its turn
-    const int overtakenAt = ready.indexOf( QStringLiteral( "playbackPrepEveryFrameResultOvertaken( result.task.requestSerial, m_lastDisplayedPlaybackSerial )" ) );
-    ASSERT_TRUE( overtakenAt > ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) ) );
-    ASSERT_TRUE( overtakenAt < presentAt );
-    const int overtakenReturnAt = ready.indexOf( QStringLiteral( "        return;\n    }" ), overtakenAt );
-    ASSERT_TRUE( overtakenReturnAt > overtakenAt && overtakenReturnAt < presentAt );
-    const QString overtakenBlock = ready.mid( overtakenAt, overtakenReturnAt - overtakenAt );
-    ASSERT_TRUE( overtakenBlock.contains( QStringLiteral( "releasePresentedFrameForRequestSerial( result.task.requestSerial );" ) ) );
-    ASSERT_TRUE( overtakenBlock.contains( QStringLiteral( "++m_playbackPrepEveryFrameOvertakenDrops;" ) ) );
-    ASSERT_TRUE( overtakenBlock.contains( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) );
+    // r3 fix iteration 2 (adversary A2 on 6cf8a9b4): r2's serial-order "overtaken" drop is gone -- serials are not acceptance order,
+    // and the inline diversion above keeps acceptance order -- so a current-generation result is never dropped by serial
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "playbackPrepEveryFrameResultOvertaken" ) ) ) );
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "m_playbackPrepEveryFrameOvertakenDrops" ) ) ) );
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "every_frame_overtaken_drop" ) ) ) );
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "everyFramePresentHeldForPaint" ) ) ) );
     // r1 fix iteration 1 (adversary A1 on b570743d): after ANY pop -- the generation drop and the present -- a queued every-frame
-    // result gets its own turn
-    // r2 fix iteration 1: three pops now -- the generation drop, the overtaken drop and the present
-    ASSERT_EQ( 3, static_cast<int>( ready.count( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) ) );
+    // result gets its own turn (two pops again since r3 fix iteration 2)
+    ASSERT_EQ( 2, static_cast<int>( ready.count( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) ) );
     const int dropAt = ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) );
     const int dropRetryAt = ready.indexOf( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ), dropAt );
     const int dropReturnAt = ready.indexOf( QStringLiteral( "        return;\n    }" ), dropAt );
@@ -1069,18 +1064,24 @@ TEST(PlaybackPrepInFlightGate, EveryFramePaintBoundStartsAtTheActualHandOffSweep
     ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( 0.0, 0.0, 0.0 ) == 0.0 );
 }
 
-// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 1 (adversary A1 on d5ea984b): frame 10 / serial 110 waits in the prep queue
-// while frame 11 / serial 111 presents inline; when 110's result comes up it is overtaken (dropped, never presented: the display does
-// not step 11 -> 10). A result newer than the displayed serial, or with nothing displayed yet, is not.
-TEST(PlaybackPrepInFlightGate, EveryFrameOvertakenResultIsDroppedNeverPresentedBackward)
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 1 (adversary A1 on d5ea984b) dropped a queued result whose serial a newer
+// displayed serial had passed. r3 fix iteration 2 (adversary A2 on 6cf8a9b4) removed that drop: its literal input -- GPU no-readback,
+// Drop Frame OFF, Loop ON, lookahead depth 3, PAINT_PER_SUBMIT=0, immediate drain on; Cut In moved from 2 to 1 while frame 1 / serial
+// 102 is retained; at the wrap frame 0 / serial 105 presents, then frame 1 / 102 is accepted while 105 is unpainted -- has the
+// legitimate next frame carry an OLDER serial. 6cf8a9b4 released 102 unpresented (102 < 105). Now a current-generation result waits
+// only for the paint (bounded) and is then presented, whatever its serial. Acceptance order is kept by the inline diversion instead:
+// no frame reaches the display ahead of one the queue owes.
+TEST(PlaybackPrepInFlightGate, EveryFrameResultIsPresentedInAcceptanceOrderNeverDroppedBySerial)
 {
-    ASSERT_TRUE( playbackPrepEveryFrameResultOvertaken( 110, 111 ) );
-    ASSERT_FALSE( playbackPrepEveryFrameResultOvertaken( 111, 111 ) );
-    ASSERT_FALSE( playbackPrepEveryFrameResultOvertaken( 112, 111 ) );
-    ASSERT_FALSE( playbackPrepEveryFrameResultOvertaken( 110, 0 ) );
-    for( uint64_t displayed = 1; displayed <= 40; ++displayed )
-        for( uint64_t serial = 1; serial <= 40; ++serial )
-            ASSERT_EQ( serial < displayed, playbackPrepEveryFrameResultOvertaken( serial, displayed ) );
+    const auto dropped6cf8a9b4 = []( uint64_t resultSerial, uint64_t displayedSerial ) {
+        return displayedSerial != 0 && resultSerial < displayedSerial;   // the removed rule
+    };
+    ASSERT_TRUE( dropped6cf8a9b4( 102, 105 ) );
+    // 102 is current-generation: held while 105's paint is due (bounded), then presented -- never dropped
+    ASSERT_TRUE( playbackPrepEveryFrameResultHeldForPaint( playback_frame_range::conformDisplayPaintPending( true, 5.0 ),
+                                                           playbackPrepCompletedResultShouldPresent( 8, 8 ) ) );
+    ASSERT_FALSE( playbackPrepEveryFrameResultHeldForPaint( playback_frame_range::conformDisplayPaintPending( true, 100.5 ),
+                                                            playbackPrepCompletedResultShouldPresent( 8, 8 ) ) );
     // fix iteration 2 (adversary A1 on 417d5b1d): the pass's literal input -- 110 computing (in flight), queue otherwise empty, 111
     // accepted with a valid inline route: the queue owes a present, so 111 goes through the queue behind 110 (no overtake, no drop)
     PlaybackPrepInFlightGate idle;
@@ -1418,19 +1419,17 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWindowPaintBoundStartsWhereTheUpdateIsP
 // its post-build generation-7 check, Drop Frame toggled on (generation 8), inline GPU 111 presented with its paint deferred, 110's
 // result serviced 5 ms later before 111 paints. On df91bcfe the stale 110 entered the paint wait (present_paint_waits counted, its
 // render slot kept until paint or expiry); the base popped and released it at once. Only a presentable result waits now.
-TEST(PlaybackPrepInFlightGate, EveryFrameStaleOrOvertakenResultNeverWaitsForPaint)
+TEST(PlaybackPrepInFlightGate, EveryFrameStaleResultNeverWaitsForPaint)
 {
     const bool paintPendingAt5 = playback_frame_range::conformDisplayPaintPending( true, 5.0 );
     ASSERT_TRUE( paintPendingAt5 );   // df91bcfe held on this alone
     const bool generationCurrent = playbackPrepCompletedResultShouldPresent( 7, 8 );
     ASSERT_FALSE( generationCurrent );
-    ASSERT_FALSE( playbackPrepEveryFrameResultHeldForPaint( paintPendingAt5, generationCurrent,
-                                                            playbackPrepEveryFrameResultOvertaken( 110, 111 ) ) );
-    // a current, not-overtaken result still waits (the r1/r2 rule is unchanged for it)
-    ASSERT_TRUE( playbackPrepEveryFrameResultHeldForPaint( true, playbackPrepCompletedResultShouldPresent( 8, 8 ),
-                                                           playbackPrepEveryFrameResultOvertaken( 112, 111 ) ) );
-    for( int bits = 0; bits < 8; ++bits )
-        ASSERT_EQ( bits == 3, playbackPrepEveryFrameResultHeldForPaint( ( bits & 1 ) != 0, ( bits & 2 ) != 0, ( bits & 4 ) != 0 ) );
+    ASSERT_FALSE( playbackPrepEveryFrameResultHeldForPaint( paintPendingAt5, generationCurrent ) );
+    // a current result still waits (the r1/r2 rule is unchanged for it)
+    ASSERT_TRUE( playbackPrepEveryFrameResultHeldForPaint( true, playbackPrepCompletedResultShouldPresent( 8, 8 ) ) );
+    for( int bits = 0; bits < 4; ++bits )
+        ASSERT_EQ( bits == 3, playbackPrepEveryFrameResultHeldForPaint( ( bits & 1 ) != 0, ( bits & 2 ) != 0 ) );
 }
 
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 wiring (adversary A1-A4 on df91bcfe).
@@ -1477,23 +1476,63 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR3FixIteration1Wiring)
         from = clearAt + 1;
     }
 
-    // A3: the generation and overtaken checks are inputs of the hold, inside the decide-and-pop lock
+    // A3: the generation check is an input of the hold, inside the decide-and-pop lock
     const QString ready = efpoBodyBetween( source, QStringLiteral( "void MainWindow::onPlaybackPrepResultReady( void )" ),
                                            QStringLiteral( "void MainWindow::openGuiPresentGap( void )" ) );
     const int heldAt = ready.indexOf( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(" ) );
     ASSERT_TRUE( heldAt > ready.indexOf( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) ) );
     ASSERT_TRUE( heldAt < ready.indexOf( QStringLiteral( "m_playbackPrepResults.pop_front();" ) ) );
-    ASSERT_TRUE( ready.indexOf( QStringLiteral( "frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) )," ), heldAt ) > heldAt );
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) ) );" ), heldAt ) > heldAt );
 
-    // A4: a null pixmap disarms the escape before the swap
+    // A4 (fix iteration 2, adversary A4 on 6cf8a9b4): a null pixmap is a present that shows nothing -- counted with the present_nothing
+    // drops, the slot released, and a return BEFORE the swap, the serial label and finishPresentedFrame (no hand-off, no paint debt,
+    // no escape)
     const int fromImageAt = source.indexOf( QStringLiteral( "pic = QPixmap::fromImage( displayImage );" ) );
-    const int disarmAt = source.indexOf( QStringLiteral( "if( pic.isNull() ) m_everyFramePresentEscapeArmedSerial = 0;" ) );
+    const int nullAt = source.indexOf( QStringLiteral( "        if( pic.isNull() )\n        {\n" ) );
     const int swapAt = source.indexOf( QStringLiteral( "m_pGraphicsItem->setPixmap( pic );" ) );
     ASSERT_TRUE( fromImageAt > 0 );
-    ASSERT_TRUE( disarmAt > fromImageAt );
-    ASSERT_TRUE( swapAt > disarmAt );
+    ASSERT_TRUE( nullAt > fromImageAt );
+    ASSERT_TRUE( swapAt > nullAt );
+    const QString nullBlock = source.mid( nullAt, swapAt - nullAt );
+    ASSERT_TRUE( nullBlock.contains( QStringLiteral( "m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );" ) ) );
+    ASSERT_TRUE( nullBlock.contains( QStringLiteral( "null_pixmap=1" ) ) );
+    ASSERT_TRUE( nullBlock.contains( QStringLiteral( "m_pRenderThread->releasePresentedFrameForRequestSerial( readyFrame.requestSerial );" ) ) );
+    ASSERT_TRUE( nullBlock.contains( QStringLiteral( "            return;\n        }\n" ) ) );
+    ASSERT_FALSE( nullBlock.contains( QStringLiteral( "notePixmapPresentSerial" ) ) );
+    ASSERT_FALSE( nullBlock.contains( QStringLiteral( "m_everyFramePresentEscapeArmedSerial" ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "m_pGraphicsItem->setPixmap( pic );" ) ) ) );
-    // the literal input: 211's pixmap is null, the escape was armed -> disarmed -> not counted though 211 is recorded
-    ASSERT_FALSE( playbackPrepEveryFramePresentEscapeCounts( false, 211, 211 ) );
-    ASSERT_TRUE( playbackPrepEveryFramePresentEscapeCounts( true, 211, 211 ) );   // what df91bcfe counted
+    // the literal input: nothing reaches finishPresentedFrame, so the displayed serial stays 210 and 211's armed escape never counts
+    ASSERT_FALSE( playbackPrepEveryFramePresentEscapeCounts( true, 210, 211 ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 2 (adversary A3 on 6cf8a9b4). The pass's literal input (A2's cut and serial
+// ordering): frame 0 / serial 105 composed, frame 1 / serial 102 handed to the surface inline with its paint deferred, frame 2 / 103
+// accepted before 102 paints, prep queue empty. On 6cf8a9b4 the surface's paint query read a composed 105 as "102 or later", so 102
+// counted as painted and 103 replaced it inline with no escape. The surface's newest hand-off is painted only when THAT serial was
+// composed.
+TEST(PlaybackPrepInFlightGate, SurfaceNewestHandOffIsPaintedOnlyByItsOwnComposedSerial)
+{
+    playback_paint_credit::ComposedPaintSerial surface;
+    surface.notePaint( 105 );                       // frame 0 / 105 composed
+    uint64_t handedOver = 102;                      // frame 1 / 102 handed over after it (serials are not hand-off order)
+    ASSERT_TRUE( surface.pendingFor( handedOver, 102 ) );
+    ASSERT_TRUE( playbackPrepEveryFrameInlineRoutesThroughQueue( false, surface.pendingFor( handedOver, 102 ) ) );   // 103 queues
+    surface.notePaint( 102 );
+    ASSERT_FALSE( surface.pendingFor( handedOver, 102 ) );
+    // a monotonic sequence is unchanged: composed 10, newest 11 pending, an older hand-off counts as painted by a later paint
+    playback_paint_credit::ComposedPaintSerial mono;
+    mono.notePaint( 10 );
+    ASSERT_FALSE( mono.pendingFor( 10, 10 ) );
+    ASSERT_TRUE( mono.pendingFor( 11, 11 ) );
+    mono.notePaint( 12 );
+    ASSERT_FALSE( mono.pendingFor( 13, 11 ) );
+    ASSERT_TRUE( mono.pendingFor( 13, 13 ) );
+    // every ordering: the newest hand-off is pending unless its own serial is the composed one
+    for( uint64_t composed = 1; composed <= 20; ++composed )
+        for( uint64_t newest = 1; newest <= 20; ++newest )
+        {
+            playback_paint_credit::ComposedPaintSerial s;
+            s.notePaint( composed );
+            ASSERT_EQ( composed != newest, s.pendingFor( newest, newest ) );
+        }
 }
