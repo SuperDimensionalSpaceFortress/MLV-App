@@ -1785,9 +1785,16 @@ $gate = 'off'
     function Test-LegRequirements($Ast, [string]$What) {
     $req = $Ast.ScriptRequirements
     if ($null -eq $req) { return }
-    $v = $PSVersionTable.PSVersion
-    $have = [version]::new($v.Major, $v.Minor, [Math]::Max(0, [int]$(if ($v.PSObject.Properties['Patch']) { $v.Patch } else { $v.Build })))
-    if ($null -ne $req.RequiredPSVersion -and $req.RequiredPSVersion -gt $have) { "LEG_GONE $What has #requires -Version $($req.RequiredPSVersion), which this pwsh $have cannot meet"; exit 0 }
+    # r7 pass 2 (adversary-5bbf54a8.json A1): pwsh's own rule, never a full-version compare: a -Version is met when one of $PSVersionTable.PSCompatibleVersions has its major and a
+    # minor at least as high; the build is never compared (5.2 fails on pwsh 7, whose 5.x stops at 5.1; <this major>.<this minor>.999 runs). The table lists 7.0 last on pwsh 7.6, and
+    # pwsh still runs -Version 7.6, so this pwsh's own major.minor is a compatible version too
+    $want = $req.RequiredPSVersion
+    $compat = @($PSVersionTable.PSCompatibleVersions) + @([version]::new($PSVersionTable.PSVersion.Major, $PSVersionTable.PSVersion.Minor))
+    if ($null -ne $want -and -not @($compat | Where-Object { $_.Major -eq $want.Major -and $want.Minor -le $_.Minor }).Count) { "LEG_GONE $What has #requires -Version $want, which this pwsh $($PSVersionTable.PSVersion) cannot meet"; exit 0 }
+    # r7 pass 2 (adversary-5bbf54a8.json A2): every other requirement field too. pwsh -File refuses any -ShellId (RequiresShellIDInvalidForSingleShell), and an -Assembly the check
+    # cannot load-test is not known to load, so either one fails closed
+    if (-not [string]::IsNullOrEmpty([string]$req.RequiredApplicationId)) { "LEG_GONE $What has #requires -ShellId $($req.RequiredApplicationId), which pwsh -File refuses"; exit 0 }
+    if ($req.PSObject.Properties['RequiredAssemblies'] -and @($req.RequiredAssemblies | Where-Object { $null -ne $_ }).Count) { "LEG_GONE $What has #requires -Assembly, which this check cannot prove loads"; exit 0 }
     # a requirement the text does not state is a null collection, and @($null) counts one, so every list is read with its nulls left out
     $editions = @($req.RequiredPSEditions | Where-Object { $null -ne $_ })
     if ($editions.Count -and $editions -notcontains [string]$PSVersionTable.PSEdition) { "LEG_GONE $What has #requires -PSEdition $($editions -join ','), which this pwsh ($($PSVersionTable.PSEdition)) cannot meet"; exit 0 }
