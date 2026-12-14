@@ -2606,3 +2606,52 @@ TEST(ClipLoadWorker, R12_A3_NoCanonicalQueryStartsAfterTheFirstReturnedLate)
         ASSERT_EQ( 0, indexQueries.load() );
     }
 }
+
+// r12 (adversary 351d96d2 A3, TIMING-BOUND SWEEP): the first canonical query returns at t (fake clock), swept 100..300 ms in
+// 10 ms steps against a 200 ms deadline (21 points). Oracle: t < 200 -> the index query and the opener each run once and
+// the open is adopted; t >= 200 -> neither runs and the load is Stalled (deadline). No real sleep decides any point.
+TEST(ClipLoadWorker, R12_A3_FirstQueryReturnSweptAcrossTheDeadline)
+{
+    constexpr qint64 kDeadline = 200;
+    int points = 0;
+    int mismatches = 0;
+    for( qint64 t = 100; t <= 300; t += 10 )
+    {
+        FakeClock clock;
+        std::atomic<int> opens{ 0 };
+        std::atomic<int> indexQueries{ 0 };
+        Clip clip( 2048, 16200 );
+        clipload::ClipLoader loader(
+            [&opens, &clip]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; return &clip.video; },
+            []( mlvObject_t * ) {} );
+        loader.setClock( clock.fn() );
+        loader.setSidecarKey( [&clock, t]( const QString &path ) -> QString
+        {
+            clock.now.store( t, std::memory_order_release );
+            return clipload::sidecarStemKey( path );
+        } );
+        loader.setIndexKey( [&indexQueries]( const QString &path ) -> QString
+        {
+            ++indexQueries;
+            return clipload::fileSpellingKey( path );
+        } );
+        const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A3-sweep-%1" ).arg( t ) ),
+                                                  static_cast<int>( kDeadline ) );
+        ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+        ++points;
+        const bool before = t < kDeadline;
+        const bool ok = before ? ( res.outcome == clipload::Outcome::Adopted && opens.load() == 1 && indexQueries.load() == 1 )
+                               : ( res.outcome == clipload::Outcome::Stalled && res.stallReason == clipload::StallReason::Deadline
+                                   && opens.load() == 0 && indexQueries.load() == 0 );
+        if( !ok )
+        {
+            ++mismatches;
+            std::printf( "    A3 sweep t=%lld outcome=%s stall=%s indexQueries=%d opens=%d\n", static_cast<long long>( t ),
+                         clipload::outcomeName( res.outcome ), clipload::stallReasonName( res.stallReason ),
+                         indexQueries.load(), opens.load() );
+        }
+    }
+    std::printf( "    first-query sweep: points=%d mismatches=%d\n", points, mismatches );
+    ASSERT_EQ( 21, points );
+    ASSERT_EQ( 0, mismatches );
+}
