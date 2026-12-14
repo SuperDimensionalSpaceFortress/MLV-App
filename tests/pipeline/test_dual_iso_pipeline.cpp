@@ -161,6 +161,32 @@ TEST(DualIsoPipeline, RestrictedRangeScalingRejectsInvalidStateBeforeMutation)
     ASSERT_EQ(12976, raw.white_level);
 }
 
+TEST(DualIsoPipeline, RestrictedRangeScalingCountsBothEndpointsAtBitBoundaries)
+{
+    constexpr int black = 2048;
+    for (int span : {1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193})
+    for (int highIso : {200, 6400})
+    {
+        struct raw_info raw = {};
+        raw.width = 5;
+        raw.height = 1;
+        raw.pitch = 5;
+        raw.bits_per_pixel = 14;
+        raw.black_level = black;
+        raw.white_level = black + span;
+        const int bits = span < 1024 ? 10 : span < 2048 ? 11 : span < 4096 ? 12 : span < 8192 ? 13 : 14;
+        const int maxCode = (1 << (bits + (highIso == 6400))) - 1;
+        uint16_t frame[] = {0, black, uint16_t(black + span / 2), uint16_t(black + span),
+                            uint16_t(black + maxCode)};
+        ASSERT_EQ(1, llrawprocScaleRestrictedRangeForTesting(&raw, frame, 5, 100, highIso));
+        ASSERT_EQ(black, raw.black_level);
+        ASSERT_EQ(span << (14 - bits), raw.white_level);
+        ASSERT_EQ(black, frame[1]);
+        ASSERT_EQ(raw.white_level, frame[4]);
+        ASSERT_TRUE(std::is_sorted(frame, frame + 5));
+    }
+}
+
 TEST(DualIsoPipeline, PreviewHistogramCountsTheFinalPartialStride)
 {
     uint16_t samples[] = {2, 0, 0, 0, 12, 0, 0, 0};

@@ -6323,12 +6323,12 @@ static int scale_restricted_range(struct raw_info * raw_info,
     }
 
     const int32_t signal_span = raw_info->white_level - raw_info->black_level;
-    const double bd_value = ceil(log2((double)signal_span));
-    if (!isfinite(bd_value) || bd_value < 0.0 || bd_value > 14.0)
-    {
-        return 0;
-    }
-    const int32_t bd = (int32_t)bd_value;
+    /* The maximum signal is inclusive: a span of 4096 needs codes 0..4096
+     * and therefore 13 bits. Counting only 12 scales white to 16384,
+     * causing the valid frame to be rejected by the 14-bit guard below. */
+    int32_t bd = 0;
+    for (uint32_t code = (uint32_t)signal_span; code != 0; code >>= 1)
+        ++bd;
 
     // Digital gain? Add 1 bit…
     int32_t add_bit = 0;
