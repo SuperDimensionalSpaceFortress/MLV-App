@@ -743,6 +743,10 @@ private:
         PresentationRequestContext requestContext;
         uint64_t requestSerial = 0;
         uint64_t presentationGeneration = 0;
+        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: Play with Drop Frame OFF, set by drawFrameReady on the GUI thread before the
+        // enqueue. The prep worker reads only this flag, never the UI: the task is neither replaced pending, nor dropped as
+        // superseded, nor its result cleared by a newer one (every accepted frame is prepared and presented, in order).
+        bool everyFrame = false;
         double displayStart = 0.0;
         double enqueueTime = 0.0;
         double preEnqueueMs = 0.0;
@@ -1683,6 +1687,13 @@ private:
     bool conformAcceptedTargetPresentPending( double position );   // r2: the tick's corrected start
     bool conformDisplayedFramePaintPending();
     long long conformDisplayedPlaybackFrame();
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the three-surface paint check conformDisplayedFramePaintPending and the every-frame
+    // holds share, each with its own bounded wait and escape counter.
+    bool displayedPlaybackSerialSubmittedUnpainted();
+    bool everyFrameDisplayedPaintPending( quint64 &escapedSerial, uint64_t &escapes );
+    bool everyFramePrepAdvanceHeld();
+    bool everyFramePresentHeldForPaint();
+    void postEveryFramePresentRetry();
     bool renderThreadIdleNoWait( int activePlaybackTarget, uint64_t *epochOut );
     bool clearStaleStillDrawingIfIdle( int activePlaybackTarget, uint64_t epoch );
     bool waitForResizeStillDrawing( const QString &site );
@@ -2310,6 +2321,10 @@ private:
     std::thread m_playbackPrepThread;
     std::mutex m_playbackPrepMutex;
     std::condition_variable m_playbackPrepCv;
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: notified by the worker right after it moves the pending task out, so an every-frame
+    // enqueue that found the slot full stores without replacing (bounded by kEveryFramePrepEnqueueWaitMs; its predicate also
+    // wakes on m_playbackPrepStop).
+    std::condition_variable m_playbackPrepTakenCv;
     std::atomic<bool> m_playbackPrepStop{false};
     bool m_playbackPrepPendingValid = false;
     PlaybackPrepTask m_playbackPrepPending;
@@ -2326,6 +2341,21 @@ private:
     std::atomic<uint64_t> m_playbackPrepGenerationDropCount{0};
     std::atomic<uint64_t> m_playbackPrepReplacedBeforeComputeCount{0};
     std::atomic<uint64_t> m_playbackPrepReplacedAfterComputeCount{0};
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 (Drop Frame OFF). GUI-thread counters, zeroed at each smoke session's start and printed
+    // on playback_smoke.every_frame_prep. Enqueue: waits for the worker to take the pending task, and waits whose bound ran out so
+    // the pending task was replaced anyway (also counted in m_playbackPrepReplacedBeforeComputeCount, as before). Tick: holds, and
+    // displayed-paint waits that ran out (kConformPaintWaitMs). Present: results whose present waited for the displayed frame's
+    // paint, and those presented anyway when that bound ran out.
+    uint64_t m_playbackPrepEveryFrameEnqueueWaits = 0;
+    uint64_t m_playbackPrepEveryFrameOverwriteEscapes = 0;
+    uint64_t m_playbackEveryFramePrepHolds = 0;
+    uint64_t m_playbackEveryFrameHoldPaintEscapes = 0;
+    quint64 m_everyFrameHoldPaintEscapedSerial = 0;
+    uint64_t m_playbackEveryFramePresentPaintWaits = 0;
+    uint64_t m_playbackEveryFramePresentPaintEscapes = 0;
+    quint64 m_everyFramePresentPaintEscapedSerial = 0;
+    uint64_t m_everyFramePresentPaintWaitSerial = 0;
+    bool m_everyFramePresentRetryPosted = false;
     // CPU-S1-PACE-NEXT-LEVER-1: borrowed RGB16 frames whose sampled hash changed between the
     // enqueue and the end of the prep worker's build (must stay 0).
     std::atomic<uint64_t> m_playbackPrepBorrowedRgb16MutatedCount{0};

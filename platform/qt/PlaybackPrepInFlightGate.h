@@ -106,20 +106,30 @@ inline bool playbackPrepHoldsFrameLocked( bool pendingValid, int64_t pendingFram
     return false;
 }
 
-// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: RED stub (never holds).
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the Drop Frame OFF tick hold (MainWindow::everyFramePrepAdvanceHeld). The engine requests
+// no next frame while the prep queue still owes a present: a task pending (the next accepted frame would find the slot full), a
+// result unconsumed (\a unconsumedResults), or -- inside drawFrameReady's dispatch window (\a dispatchActive), whose accepted frame
+// is about to be enqueued -- the worker in flight; nor while the displayed frame's paint is still to come (\a displayedPaintPending,
+// already bounded by the caller). Outside the window an in-flight task alone does not hold: the next render overlaps its prep and
+// its accepted frame is enqueued into the free pending slot. The caller holds the queue mutex. With this hold the queue holds at most
+// one task in flight, one pending and two unconsumed results.
 inline bool playbackPrepEveryFrameAdvanceHeldLocked( bool pendingValid, size_t unconsumedResults, bool dispatchActive,
                                                      const PlaybackPrepInFlightGate &gate, bool displayedPaintPending )
 {
-    (void)pendingValid; (void)unconsumedResults; (void)dispatchActive; (void)gate; (void)displayedPaintPending;
-    return false;
+    return pendingValid || unconsumedResults > 0 || ( dispatchActive && gate.inFlightLocked() ) || displayedPaintPending;
 }
 
-// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: RED stub (never waits).
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: an every-frame enqueue that finds the pending slot full (\a pendingValid) waits on \a takenCv
+// -- the worker notifies it right after it moves the pending task out -- for at most \a timeoutMs, waking early on \a stopRequested.
+// Returns true when the slot is free (store without replacing), false when it is still full (stop, or the bound ran out: the caller
+// replaces it and counts the escape). The caller holds \a lock on the queue mutex; the wait releases it.
 template <class StopRequested>
 inline bool playbackPrepEveryFrameWaitForPendingSlot( std::unique_lock<std::mutex> &lock, std::condition_variable &takenCv,
                                                       const bool &pendingValid, int timeoutMs, StopRequested stopRequested )
 {
-    (void)lock; (void)takenCv; (void)timeoutMs; (void)stopRequested;
+    if( !pendingValid ) return true;
+    takenCv.wait_for( lock, std::chrono::milliseconds( timeoutMs > 0 ? timeoutMs : 0 ),
+                      [&]{ return !pendingValid || stopRequested(); } );
     return !pendingValid;
 }
 
