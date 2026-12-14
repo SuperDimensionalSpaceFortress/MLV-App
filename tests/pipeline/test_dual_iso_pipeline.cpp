@@ -918,6 +918,64 @@ static QByteArray export_tiny_dng_for_profiler_gate(int raw_state,
     return read_all_bytes(dng_path);
 }
 
+TEST(DualIsoPipeline, GbrgFallbackReconstructsTheSkippedBorderAtOutputPrecision)
+{
+    constexpr int width = 768;
+    for (const int height : {96, 97})
+    for (const int interpolation : {1, 0})
+    {
+        struct raw_info raw = {};
+        raw.width = raw.pitch = raw.active_area.x2 = width;
+        raw.height = raw.active_area.y2 = height;
+        raw.bits_per_pixel = 14;
+        raw.black_level = 2048;
+        raw.white_level = 15000;
+        raw.cfa_pattern = 0x01000201;
+        std::vector<uint16_t> guarded(width * height + 2, 0xbeef);
+        uint16_t *pixels = guarded.data() + 1;
+        for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const int gain = (y % 4 == 1 || y % 4 == 2) ? 4 : 1;
+            pixels[y * width + x] = 2048 + gain * (25 + x * 377 % 1000);
+        }
+        const auto original = guarded;
+        int pattern = 1, correction = 0, delta = 0;
+        double ev = -2.0;
+        dualiso_gpu_recon_state_t state = {};
+        dualiso_full20bit_scratch_t scratch = {};
+        const int prepared = diso_prepare_gpu_recon_state(raw, pixels, 1, 100, 400,
+            &pattern, &correction, &ev, &delta, interpolation, 0, 1, 0, 1, 1, &scratch, &state);
+        free_dualiso_full20bit_scratch(&scratch);
+        ASSERT_EQ(0, prepared);
+        ASSERT_TRUE(guarded == original);
+
+        auto reconstruct = [interpolation](struct raw_info info, uint16_t *data) {
+            dualiso_full20bit_scratch_t workspace = {};
+            int phase = 1, automatic = 0, offset = 0;
+            double stops = -2.0;
+            const int ok = diso_get_full20bit(info, data, 1, 100, 400, &phase,
+                &automatic, &stops, &offset, interpolation, 0, 1, 0, 1, 1, &workspace);
+            free_dualiso_full20bit_scratch(&workspace);
+            return ok;
+        };
+        ASSERT_EQ(1, reconstruct(raw, pixels));
+        ASSERT_EQ(0xbeef, guarded.front());
+        ASSERT_EQ(0xbeef, guarded.back());
+
+        // The shifted RGGB core covers every row except the top GBRG row.
+        auto aligned = raw;
+        aligned.cfa_pattern = 0x02010100;
+        aligned.active_area.y1 = 1;
+        aligned.height = aligned.active_area.y2 = height - 1;
+        std::vector<uint16_t> control(original.begin() + width + 1, original.end() - 1);
+        ASSERT_EQ(1, reconstruct(aligned, control.data()));
+        ASSERT_TRUE(std::equal(control.begin(), control.end(), pixels + width));
+        ASSERT_TRUE(pixels[0] > 2 * original[1]);
+        ASSERT_TRUE(std::equal(pixels, pixels + width, control.data() + width));
+    }
+}
+
 TEST(DualIsoPipeline, DualIsoPatternMappingPreservesAutoAndCorePatternValues)
 {
     ASSERT_EQ(0, dualIsoCorePatternFromUiIndex(0));

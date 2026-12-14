@@ -8647,6 +8647,14 @@ int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark
 
     if (!rggb) /* back to GBRG */
     {
+        if (ret)
+        {
+            /* The shifted core starts at original row 1. Extend the first
+             * reconstructed G/B row (original row 2) into row 0 so the whole
+             * successful frame has the same CFA phase and 16-bit precision. */
+            memcpy(image_data - raw_info.pitch, image_data + raw_info.pitch,
+                   (size_t)w * sizeof(*image_data));
+        }
         raw_info.active_area.y1--;
         raw_info.active_area.y2++;
         raw_info.height++;
