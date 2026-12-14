@@ -7429,7 +7429,8 @@ exit 0
     BATCH_STOP_OWN = ("foreach ($pl in $plan) { \"DVT_PLANNED spec=$([IO.Path]::GetFileName([string]$pl.spec)) bound=$([string]$script:SpecBudgetSha256[(Get-SpecDigestKey ([string]$pl.spec))]) own=$([string]$pl.specSha256)\" }; exit 0   # TEST FIXTURE\n"
                       + BATCH_STOP_ANCHOR)
     # (R9-R2 A3: the maps are keyed by the file's canonical name; the simulated case-sensitive directory keeps each EXACT name its own key, as the real one does)
-    BATCH_CASE_KEY_ANCHOR = "    $digestFull = try { [IO.Path]::GetFullPath($Path) } catch { return $Path }\n"
+    # (VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r10: the anchor follows r9's lexical memo key, Get-LexicalFullPath; the fixture's case-sensitive directory is keyed the same way)
+    BATCH_CASE_KEY_ANCHOR = "    $digestFull = try { Get-LexicalFullPath $Path } catch { return $Path }\n"
     BATCH_CASE_KEY = (BATCH_CASE_KEY_ANCHOR
                       + "    if ($env:DVT_CASE_LEAF -and [string]::Equals([IO.Path]::GetFileName($Path), $env:DVT_CASE_LEAF, [StringComparison]::Ordinal)) { return $digestFull }   # TEST FIXTURE: a case-sensitive directory\n")
 

@@ -281,7 +281,10 @@ param(
     [string]$GuardReadDelay = '',
     # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1: '<n>:<ms>[,<n>:<ms>...]' makes the n-th file-system key lookup of the run (Get-SpecDigestKey's LocateWithin; counted from 1, one per spelled
     # path, as the memo answers every later call) answer <ms> late, so a test can time out one lookup (its bound is 1 s) while the others answer. Offline only: refused with the real um-run.ps1.
-    [string]$SpecDigestKeyDelay = ''
+    [string]$SpecDigestKeyDelay = '',
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: the repository whose HEAD the committed-leg-spec preflight reads (Get-LegSpecNotCommittedRefusal), in place of the leg script's own
+    # checkout, so a test can commit specs in a temp repo while a stub leg runs. Offline only: refused with the real um-run.ps1.
+    [string]$CommittedSpecRepoRoot = ''
 )
 $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
@@ -302,6 +305,49 @@ $script:summaryBeforeExit = $null   # r3: set once a refusal ends a run that alr
 # LEASE-BATCH-CLAIM-WAIT-GUARD-READ-REFUSAL-1 r3 (fable r2): a claim wait can go on past a read given up on, so a later usage stop must not wait out that stuck read, as Stop-PlanRefused does not
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("BATCH_USAGE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }
 
+function Get-LexicalFullPath([string]$Path) {
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r9 (adversary-39dd4518.json A1): [IO.Path]::GetFullPath with its last step left out. .NET takes GetFullPathNameW's answer (lexical: the
+    # process current directory and the path's own text) and then, when it holds a '~', expands each 8.3 name through GetLongPathNameW: a synchronous filesystem read, which a share
+    # that stopped answering holds before -DeadlineUtc applies. The expansion names the same file by its long name, so leaving it out changes no file a path opens; it only keeps
+    # the spelling. A \\?\ (or \??\) path is returned as given, as .NET does. Throws on an empty path or one with a null character, as GetFullPath does.
+    if (-not $IsWindows) { return [IO.Path]::GetFullPath($Path) }
+    if (-not ('VenueLeaseBatchLexicalPath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class VenueLeaseBatchLexicalPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFullPathNameW(string name, uint length, StringBuilder buffer, IntPtr filePart);
+    public static string Full(string path) {
+        if (string.IsNullOrEmpty(path)) { throw new ArgumentException("The path is empty.", "path"); }
+        if (path.IndexOf('\0') >= 0) { throw new ArgumentException("Null character in path.", "path"); }
+        if (path.Length >= 4 && path[0] == '\\' && (path[1] == '\\' || path[1] == '?') && path[2] == '?' && path[3] == '\\') { return path; }
+        uint size = 512;
+        while (true) {
+            StringBuilder sb = new StringBuilder((int)size);
+            uint n = GetFullPathNameW(path, size, sb, IntPtr.Zero);
+            if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (n < size) { return sb.ToString(); }
+            size = n + 1;
+        }
+    }
+}
+'@
+    }
+    [VenueLeaseBatchLexicalPath]::Full($Path)
+}
+
+function Test-VenueScriptPs1Name([string]$Path) {
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r10 (adversary-9a212436.json A2): pwsh -File's own rule on Windows (CommandLineParameterParser) is EndsWith('.ps1', OrdinalIgnoreCase) on
+    # [IO.Path]::GetFullPath of the name with '/' made '\', not the extension of the raw name. GetFullPathNameW drops a trailing space or dot, so 'Invoke-VenueLeg.ps1 ' runs. It is
+    # judged here on the lexical full path, which reads no file. The 8.3 expansion .NET then adds is a disk read, so it is left out here; a leaf holding '~' is judged again on
+    # its expanded form after the startup Test-Path (SCRIPT_NOT_PS1 below). A name the lexical call cannot take is judged as written.
+    $full = try { Get-LexicalFullPath ($Path.Replace('/', '\')) } catch { $Path }
+    $full.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase)
+}
+
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json is split on commas (an entry that is itself an existing path is kept whole;
 # PWSH-FILE-ARRAY-PASSTHRU-1, test_pwsh_string_array_file_params.py).
 # adversary r2b A5: a $null list (-HeatFrom $null) or null entry binds, and Test-Path -LiteralPath $null throws: nulls are dropped first, on their own line so the pinned line below is unchanged
@@ -310,8 +356,60 @@ $LegSpec = @($LegSpec | ForEach-Object { if (Test-Path -LiteralPath $_) { $_ } e
 if (-not $QuietScript) { $QuietScript = Join-Path $here 'Wait-VenueQuiet.ps1' }
 if (-not $LegScript) { $LegScript = Join-Path $here 'Invoke-VenueLeg.ps1' }
 if (-not $UmRunScript) { $UmRunScript = Join-Path $here '..\um-run.ps1' }
+# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r8 (adversary-c5f7f0c8.json A3): pwsh -File's own rule on Windows: the file's extension is .ps1, in any case. A -LegScript, -QuietScript or
+# -ExportBudgetScript named otherwise (Invoke-VenueLeg.txt) parses at every probe and is refused by pwsh -File only at its launch, the leg's inside the open lease; a -UmRunScript
+# named otherwise is no script for & at all (& hands it to its file association). Each is refused here, before anything is read or claimed.
+# r10 (adversary-9a212436.json A2): a script pwsh -File launches is judged by pwsh's own rule (Test-VenueScriptPs1Name: the normalised name, so a trailing space or dot is
+# dropped as pwsh drops it). -UmRunScript is run with &, not pwsh -File, and keeps the raw-extension rule.
+foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-UmRunScript', $UmRunScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
+    if (-not $named[1]) { continue }
+    $isPs1 = $(if ($named[0] -ceq '-UmRunScript') { [string]::Equals([IO.Path]::GetExtension([string]$named[1]), '.ps1', [StringComparison]::OrdinalIgnoreCase) } else { Test-VenueScriptPs1Name ([string]$named[1]) })
+    if (-not $isPs1) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' does not end in .ps1: pwsh -File refuses any other file, and & would hand it to its file association" }
+}
 foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
+# r10 (adversary-9a212436.json A2): an 8.3 alias ends .PS1 for a long name ending .ps1x too, and pwsh -File expands it and refuses that file after open, the leg's inside the
+# lease. When the leaf of -QuietScript or -LegScript holds '~', it is judged again on [IO.Path]::GetFullPath, the very name pwsh -File tests. The expansion is a metadata lookup
+# of the path the Test-Path above has just found, like the real um-run.ps1 comparison below. -ExportBudgetScript (an offline seam with no startup read) keeps the lexical rule;
+# an alias of a .ps1x budget seam stays OPEN, card=owed.
+# r10 pass 1 (adversary-84818a45.json A5): .NET expands when the full path holds a '~' ANYWHERE (an ancestor alias CTOUCH~1 makes it expand a custom short leaf QUIET.PS1 with
+# no '~' of its own), so that is the trigger here too (Test-VenueScriptPs1Expanded; the expander is a parameter so the rule is tested without a custom short name).
+function Test-VenueScriptPs1Expanded([string]$Path, [scriptblock]$Expand) {
+    $lexical = try { Get-LexicalFullPath ($Path.Replace('/', '\')) } catch { return [pscustomobject]@{ ok = $true; name = $Path } }
+    if (-not $lexical.Contains('~')) { return [pscustomobject]@{ ok = $true; name = $lexical } }
+    $expanded = try { [string](& $Expand $lexical) } catch { '' }
+    [pscustomobject]@{ ok = $expanded.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase); name = $expanded }
+}
+foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript))) {
+    $judged = Test-VenueScriptPs1Expanded ([string]$named[1]) { param($p) [IO.Path]::GetFullPath($p) }
+    if (-not $judged.ok) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' is the short name of '$($judged.name)', which does not end in .ps1: pwsh -File expands the name and refuses that file" }
+}
+# r8 pass 1 (adversary-42be4245.json A1): a script pwsh -File launches must be a file at the path pwsh -File opens, the .NET one. 'FileSystem::C:\...\Invoke-VenueLeg.ps1' is a Leaf
+# to Test-Path, but [IO.Path]::GetFullPath reads it as a folder under the current directory: the leg checkout above it did not exist, the commitment check had nothing to judge,
+# and pwsh -File refused the leg inside the lease. A script whose path PowerShell resolves to another file than pwsh -File opens is refused here (& resolves provider paths, so
+# -UmRunScript is not).
+# r8 pass 2 (adversary-4acaa79e.json A1): decided with NO filesystem read (a second Test-Path and an [IO.File]::Exists stalled on a share before -DeadlineUtc applies): both sides
+# are lexical, the path PowerShell resolves (GetUnresolvedProviderPathFromPSPath) and the .NET path pwsh -File opens (GetFullPath). The Test-Path above stays each script's one read.
+# r9 (adversary-39dd4518.json A1): the .NET side is Get-LexicalFullPath, GetFullPath without its 8.3 expansion (GetLongPathNameW read the disk, and since the PowerShell side keeps
+# the short spelling, a script named by its 8.3 form, under a hosted runner's C:\Users\RUNNER~1, was refused). The leg checkout and leg script below are lexical the same way.
+# r9 pass 1 (adversary-b0cb1327.json A2): a drive-absolute (X:\, X:/) or UNC (\\, //) spelling is a native path as written, so it is not handed to the session resolver, which
+# looks a drive letter up (and auto-mounts a mapped letter that is no PSDrive yet: a volume request a stalled share holds) before any bound; -ExportBudgetScript has no startup
+# Test-Path to have done that already. Only another spelling (relative, provider-qualified, a PSDrive name) is resolved by the session, the one place it can differ.
+# r9 pass 2 (adversary-c40121f3.json A3): that shortcut is for -ExportBudgetScript ALONE. A drive letter can be a session-only PSDrive (New-PSDrive Q -Root C:\x in a session
+# that runs this script with &): Test-Path finds the file through the provider and pwsh -File cannot open Q:\... -QuietScript and -LegScript had their startup Test-Path, which
+# looked the drive up already, so the session resolver answers them with no new lookup and refuses that spelling. (-ExportBudgetScript is an offline test seam, refused with
+# the real um-run.ps1; a session PSDrive spelling of it stays OPEN, card=owed.)
+foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
+    if (-not $named[1]) { continue }
+    $netSide = try { [IO.Path]::TrimEndingDirectorySeparator((Get-LexicalFullPath ([string]$named[1]))) } catch { '' }
+    # r10 (adversary-9a212436.json A2): the session's answer is made lexical the same way (it keeps a trailing space or dot that pwsh -File drops, so 'x.ps1 ' named one file
+    # on both sides and was refused). A provider path or session-only PSDrive still resolves to another full path than pwsh -File opens.
+    $psSide = $(if ($named[0] -ceq '-ExportBudgetScript' -and [string]$named[1] -match '^([A-Za-z]:[\\/]|[\\/]{2})') { $netSide } else { try { [IO.Path]::TrimEndingDirectorySeparator((Get-LexicalFullPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])))) } catch { '' } })
+    if (-not $psSide -or -not [string]::Equals($psSide, $netSide, [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' resolves to '$psSide' here, but pwsh -File opens '$netSide' (GetFullPathNameW); a PowerShell provider path such as FileSystem::C:\... is not a path pwsh -File opens" }
+}
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
+# r9 pass 1 (adversary-b0cb1327.json A1): this one comparison keeps [IO.Path]::GetFullPath, 8.3 expansion and all, as before this card: an 8.3 spelling of the real file must
+# equal its long path here, or the content comparison below reads its bytes (a file held without read sharing failed the start untyped). The expansion is a metadata lookup of
+# the path the startup Test-Path above already looked up; no "no read" promise covers this line.
 $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
 $umRunIsReal = ([IO.Path]::GetFullPath($UmRunScript) -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-FileHash -LiteralPath $UmRunScript).Hash -ceq (Get-FileHash -LiteralPath $realUmRun).Hash)
 if ($umRunIsReal -and $LeaseBudgetWindowSec -lt 10800) {
@@ -322,6 +420,27 @@ if ($umRunIsReal -and $ExportBudgetScript) { Stop-Usage '-ExportBudgetScript is 
 if ($umRunIsReal -and $ExportBudgetSpecReadFault) { Stop-Usage '-ExportBudgetSpecReadFault is an offline test seam: with the real um-run.ps1 the export budget preflight reads the spec as it is' }
 if ($umRunIsReal -and $ExportBudgetSpecReadDelaySec -gt 0) { Stop-Usage '-ExportBudgetSpecReadDelaySec is an offline test seam: with the real um-run.ps1 the export budget preflight reads the spec as it is' }
 if (-not $ExportBudgetScript) { $ExportBudgetScript = Join-Path $here '..\bachelor\export-stage-job.ps1' }
+# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 (receipt f53762f1): the real Invoke-VenueLeg refuses a leg spec that is not committed (LEG_SPEC_NOT_COMMITTED, Invoke-VenueLeg.ps1:559) inside the
+# open lease; the preflight asks it the same question first (Get-UncommittedLegRefusal), of the checkout that leg reads: its own default -RepoRoot, three folders above the script.
+# r1 fix 2 (adversary-03615f38.json A1, A6; fix 1 for adversary-79b2c54e.json A3, A4, A7): no script is classified by its bytes (a copy with one comment or other line endings defeated
+# that). The leg reaches LEG_SPEC_NOT_COMMITTED only after its admission read, which refuses first unless its checkout has BOTH admission files on disk (Get-DvCommittedFile: a missing
+# working file is ADMISSION_SOURCE_DIRTY). So the check runs exactly when -LegScript's checkout (three folders above it) has both files, whatever the script is, and then fails closed.
+# A run whose um-run.ps1 is the real one, or whose leg checkout has them, may not name -CommittedSpecRepoRoot. Nothing here reads a file's bytes. '' = no check.
+# r2 fix 2 (adversary-8278018d.json A11): .NET path calls only, so no caller's $PSDefaultParameterValues (Split-Path:Resolve on a name with wildcard characters) can empty it
+$legCheckout = try { Get-LexicalFullPath ([IO.Path]::Combine([IO.Path]::GetDirectoryName((Get-LexicalFullPath $LegScript)), '..', '..', '..')) } catch { '' }   # r9: lexical (A1)
+# r2 (adversary-b8d83682.json A1, A2, A8): the production gate is no longer decided here. A startup Test-Path obeyed a caller's $PSDefaultParameterValues (A1), cached a file briefly
+# missing at startup for the whole run (A2), and could stall on an SMB checkout before any deadline applied (A8). The bounded child decides it at the check itself (Get-UncommittedLegRefusal):
+# the check runs when the leg checkout holds both admission files on disk OR commits both at its HEAD (a file missing then is the leg's unreadable source: fail closed). Here only the
+# offline seam is screened (-PathType Leaf, so no caller default narrows it), and only when it is named: production reads nothing at startup. The child screens it again.
+if ($CommittedSpecRepoRoot -and ($umRunIsReal -or ([bool]$legCheckout -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venues.json') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venue-clip-consent.json') -PathType Leaf)))) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
+$script:CommittedSpecRepo = $(if ($CommittedSpecRepoRoot) { $CommittedSpecRepoRoot } else { $legCheckout })
+$script:CommittedSpecLegRepo = $legCheckout
+$script:CommittedSpecLegScript = try { Get-LexicalFullPath $LegScript } catch { '' }   # r9: lexical (A1). r5 (adversary-a4296bcc.json A2): line 322 found it; the child says LEG_GONE when it is not there any more
+$script:SpecBudgetLegSpecSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # spec digest key -> Get-DvLegSpecSha256 of the bytes the export budget preflight judged
+$script:CommittedSpecCheckCapSec = 300   # the bounded child's hard cap (the first lookup reads every committed leg blob once: about 21 s for 195 legs on this host)
+$script:CommittedSpecCheckReserveSec = 2
+$script:CommittedSpecCheckCleanupMs = 1500
+$script:CommittedSpecGateWasOn = $false   # r4 pass 2 (adversary-0d08fb36.json A5): set once a check of this run found the leg checkout readable (GATE_ON)
 # r11 (sol r9 B1): the export-budget preflight child's bounds (Get-ExportBudgetRefusal): a hard cap per child, and the seconds kept back from the room before -DeadlineUtc for the typed refusal
 $script:ExportBudgetPreflightCapSec = 120
 $script:ExportBudgetPreflightReserveSec = 2
@@ -437,7 +556,9 @@ function Stop-PlanRefused([string]$Reason, [int]$Item, [string]$Detail) {
     $logPlain = $false
     # r7: nor for an input that no longer resolves (it is exactly when a write is unsafe), and only through the write guard (Test-RunDirWrite)
     # r7 pass 3 (adversary r7 pass 2 A4): nor for OUTPUT_ZONE_UNRESOLVED: the guard could not tell whether the refused input is batch.log (before any input is accepted nothing is compared)
-    if (-not $script:RunOutputAliased -and $Reason -cnotin @('LEG_SPEC_IS_RUN_OUTPUT', 'LEG_PLAN_IS_RUN_OUTPUT', 'BUILD_MANIFEST_IS_RUN_OUTPUT', 'INPUT_VANISHED', 'INPUT_UNREADABLE', 'OUTPUT_ZONE_UNRESOLVED')) {
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r1 fix 2 (adversary-03615f38.json A2): nor for the committed-spec refusals, which come after a check that runs for seconds (an input alias can be
+    # retargeted onto batch.log while it runs): stderr alone carries them
+    if (-not $script:RunOutputAliased -and $Reason -cnotin @('LEG_SPEC_IS_RUN_OUTPUT', 'LEG_PLAN_IS_RUN_OUTPUT', 'BUILD_MANIFEST_IS_RUN_OUTPUT', 'INPUT_VANISHED', 'INPUT_UNREADABLE', 'OUTPUT_ZONE_UNRESOLVED', 'LEG_SPEC_NOT_COMMITTED', 'LEG_SPEC_COMMIT_UNKNOWN')) {
         try {
             Wait-RunDirReadSeam
             if (-not (Test-Path -LiteralPath $batchLog)) { $logPlain = $true }
@@ -1110,7 +1231,8 @@ function Invoke-InputGuard {
 function Assert-TempOutsideRunDir([string]$RunDirPath, [string]$TempPath, [string]$Shown) {
     # TEMP set inside -RunDir would put the close redirect back in it: a pure comparison of two spellings (no file system call), thrown as the redirect's failure
     $runDirPrefix = Remove-TrailingSeparator $RunDirPath; if (-not $runDirPrefix.EndsWith('\')) { $runDirPrefix += '\' }
-    $tp = Remove-TrailingSeparator ([IO.Path]::GetFullPath($TempPath)); if (-not $tp.EndsWith('\')) { $tp += '\' }
+    # r9 (adversary-39dd4518.json A1 sibling): lexical, so the "no file system call" above holds for an 8.3 spelling too (GetFullPath expanded it through GetLongPathNameW)
+    $tp = Remove-TrailingSeparator (Get-LexicalFullPath $TempPath); if (-not $tp.EndsWith('\')) { $tp += '\' }
     if ($tp.StartsWith($runDirPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw "TEMP ($Shown) is inside -RunDir (physical $TempPath)" }
 }
 
@@ -1225,7 +1347,9 @@ function Enable-WriteSuppression($Hit) {
         $unknownLoc = [bool]$Hit.locationUnknown
         # r16 (fable r15 H1): and by identity, as Get-RunDirOutputRefusal compares (volume serial + file index): a loopback UNC TEMP (\\localhost\C$\<RunDir>) has no
         # prefix in common with -RunDir by spelling or by final path, so every existing folder from TEMP up is compared with -RunDir itself
-        $tempFull = Remove-TrailingSeparator ([IO.Path]::GetFullPath($tempDir))
+        # r9 (adversary-39dd4518.json A1 sibling): lexical. A hosted runner's TEMP is C:\Users\RUNNER~1\...: GetFullPath's 8.3 expansion read TEMP's folders unbounded, before the
+        # 2 s walk below, when TEMP can reach the -RunDir that stopped answering. The walk and the identity reads still judge where TEMP physically is.
+        $tempFull = Remove-TrailingSeparator (Get-LexicalFullPath $tempDir)
         $ancestors = [Collections.Generic.List[string]]::new(); $up = $tempFull
         while ($up) { $ancestors.Add($up); $up = [IO.Path]::GetDirectoryName($up) }
         if ($unknownLoc) {
@@ -1246,7 +1370,8 @@ function Enable-WriteSuppression($Hit) {
             $ph = $null; $ik = $null
             # r7 (sol r6 B2 = adversary r6 A1): a re-read that does not answer (or fails) leaves where -RunDir IS NOW unknown. Never the preflight's location in its place: a
             # junction re-pointed at TEMP since then had the redirect made inside the current -RunDir while the run said it wrote nothing more there. The redirect fails closed.
-            if (-not [VenueLeaseBatchFinalPath]::LocateWithin([IO.Path]::GetFullPath($RunDir), $seamMs, 2000, [ref]$ph, [ref]$ik)) {
+            # r9 (adversary-39dd4518.json A1 sibling): the path is lexical, so no 8.3 expansion reads the disk ahead of the bounded read
+            if (-not [VenueLeaseBatchFinalPath]::LocateWithin((Get-LexicalFullPath $RunDir), $seamMs, 2000, [ref]$ph, [ref]$ik)) {
                 throw "-RunDir ($RunDir) did not answer within 2 s once the guard gave up on a location: where it is now is unknown, so TEMP is not known to be outside it"
             }
             $runLoc = [pscustomobject]@{ physical = $ph; idKey = $ik }
@@ -1488,7 +1613,8 @@ function Get-SpecDigestKey([string]$Path) {
     # first call got no answer in 1 s stored a digest under the spelled path and was looked up under the final one: an entry with no digest, which '' -cne '' did not refuse, and a leg
     # launched with no -ExpectSpecSha256. The key is now resolved ONCE per spelled path for the run (the memo, by the full path), so every call for one spelling gets the same key whichever way the
     # first one went; and an entry with no judged digest is refused before any claim in every form (Get-UnjudgedSpecRefusal), whatever the key did.
-    $digestFull = try { [IO.Path]::GetFullPath($Path) } catch { return $Path }
+    # r9 (adversary-39dd4518.json A1 sibling): the memo key is the lexical full path (no 8.3 expansion read outside the 1 s bound); Get-UnresolvedSpecKeyRefusal uses the same form
+    $digestFull = try { Get-LexicalFullPath $Path } catch { return $Path }
     if ($script:SpecDigestKeyMemo.ContainsKey($digestFull)) { return [string]$script:SpecDigestKeyMemo[$digestFull] }
     if (-not ('VenueLeaseBatchFinalPath' -as [type])) { try { $null = Get-PhysicalPath $PSScriptRoot } catch { } }
     if (-not ('VenueLeaseBatchFinalPath' -as [type])) { return $digestFull }
@@ -1518,7 +1644,7 @@ function Get-SpecDigestKey([string]$Path) {
 function Get-UnresolvedSpecKeyRefusal([string]$Spec) {
     # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (adversary pass 1 A1): $null unless this spec's key is the spelled-path fallback (the file system gave no final path in time, or none), in which case a
     # readable spec cannot be told from a twin spelling of another entry, and the run is refused before any claim: a rerun, not a claim taken and given back by the content guard
-    $full = try { [IO.Path]::GetFullPath($Spec) } catch { return $null }
+    $full = try { Get-LexicalFullPath $Spec } catch { return $null }   # r9: the same lexical form Get-SpecDigestKey keys by
     if (-not $script:SpecDigestKeyFallback.ContainsKey($full)) { return $null }
     "SPEC_KEY_UNRESOLVED '$Spec' cannot be run: the file system gave no final path for this leg spec in time, so it cannot be told apart from another spelling of the same file; no claim or lease is taken on it (run it again)"
 }
@@ -1551,8 +1677,8 @@ public static class VenueLeaseBatchBoundedRead {
     }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $b = $null; $e = $null
-    $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
-    $rc = [VenueLeaseBatchBoundedRead]::ReadWithin($full, $DelayMs, $ms, [ref]$b, [ref]$e)
+    # r9 (adversary-39dd4518.json A1 sibling): the full path is taken inside the bounded task (ReadAllBytes normalises it there), never inline, where an 8.3 expansion read the disk unbounded
+    $rc = [VenueLeaseBatchBoundedRead]::ReadWithin($Path, $DelayMs, $ms, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 
@@ -1567,8 +1693,9 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # Same reads as Invoke-VenueLeg: the file's bytes as UTF-8, ConvertFrom-Json, the schema, then the backend against the spec's own list.
     # sol r3 second pass A1: then the spec fields Invoke-VenueLeg casts or validates BEFORE its terminal try (playSeconds, visualCapture and its opt-out reason,
     # scaleFactor and acceptedEffectiveScale, displayMode), by calling the functions it calls. r5 (key3 F2): and the card and legId it binds to New-DvReceipt's
-    # Mandatory [string] parameters. NOT mirrored: the leg's pre-submit REFUSALS (LEG_SPEC_NOT_COMMITTED, the playSeconds floor, clipId admission; OPEN
-    # LEASE-BATCH-PLAN-PREFLIGHT-ADMISSION-PARITY-1) and the generatorArgs casts, which sit inside the leg's try and end as a typed receipt.
+    # Mandatory [string] parameters. NOT mirrored: the leg's other pre-submit REFUSALS (the playSeconds floor, clipId admission; OPEN
+    # LEASE-BATCH-PLAN-PREFLIGHT-ADMISSION-PARITY-1) and the generatorArgs casts, which sit inside the leg's try and end as a typed receipt. LEG_SPEC_NOT_COMMITTED is
+    # mirrored by Get-UncommittedLegRefusal (VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1), which judges every leg of every form before any claim.
     # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r6 (adversary r5 A1): the leg's root, control-container and look.pairedSeekFrames refusals, by the SAME
     # module predicate the leg calls (Get-DvLegSpecShapeRefusal), and -NoEnumerate as the leg reads it (a one-element array root is an array).
     # r19 (sol r18 B2 sibling :1340): the read is bounded (Read-SpecBytesWithin), by what is left before -DeadlineUtc or by the caller's guard budget; no answer in it is the typed
@@ -1631,6 +1758,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
         return 'SPEC_CHANGED_AFTER_PREFLIGHT', "'$Path' cannot be run: the leg spec changed between the preflight's shape check (sha256 $($script:SpecShapeSha256[$digestKey])) and its export budget read (sha256 $judgedSha); no claim or lease is taken on bytes no single check judged"
     }
     $script:SpecBudgetSha256[$digestKey] = $judgedSha
+    $script:SpecBudgetLegSpecSha256[$digestKey] = Get-DvLegSpecSha256 $specBytes   # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: the leg's own identity of THESE bytes (line endings normalised)
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6 (adversary-fa329743.json A3/A4): the planned leg type is judged HERE, from the judged bytes, and recorded; the
     # host-load read after the leg uses the record and never reopens the spec (no unbounded read at classification, no later file change can grant or revoke)
     $script:SpecPlannedLegType[$digestKey] = Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specBytes).TrimStart([char]0xFEFF))
@@ -1684,6 +1812,341 @@ function Get-ExportBudgetRefusal([string]$Path) {
         return 'EXPORT_BUDGET_PREFLIGHT_FAILED', "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor could not be evaluated (exit $($fp.exit)$(if ($firstLine.Count) { ': ' + ($firstLine[0] -replace '\s+', ' ') })), so its job budget is unchecked; no claim or lease is taken on it"
     }
     return '', ''
+}
+
+function Get-UncommittedLegRefusal([object[]]$Legs, [double]$CapSec = [double]::PositiveInfinity, [DateTime]$CapUtc = [DateTime]::MaxValue) {
+    # r4 (adversary-67b88b8a.json A5): -CapSec, when given, bounds the WHOLE check (every child, its cleanup included) from this call's start, on top of -DeadlineUtc: the claim loop
+    # passes what is left of a just-granted claim's renewal margin, so a check that cannot answer in it is the typed UNKNOWN and never a claim that lapses and is asked for again.
+    # r5 (adversary-e8732c68.json A3): the claim loop passes -CapUtc, the ABSOLUTE end of that margin; a relative -CapSec added to a later clock read moved the cap late by however
+    # long the caller was held between sampling the claim's age and this line
+    $capUtc = $(if ($CapUtc -ne [DateTime]::MaxValue) { $CapUtc.ToUniversalTime() } elseif ([double]::IsPositiveInfinity($CapSec)) { [DateTime]::MaxValue } else { [DateTime]::UtcNow.AddSeconds([Math]::Max(-1.0, [Math]::Min(86400.0, $CapSec))) })
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 (receipt f53762f1, 2026-12-12T23:47Z: a plan of uncommitted specs was accepted and its first leg was refused LEG_SPEC_NOT_COMMITTED inside the
+    # open Bachelor lease, one lease and a cooldown spent): $null when the leg would find every planned leg's bytes committed, else @{ code; legs; detail }. It asks the leg's OWN question
+    # with the leg's own module functions, never a second implementation: Find-DvCommittedLegSpec at the HEAD Resolve-DvAdmissionSources reads, over Get-DvLegSpecSha256 of the bytes the
+    # export budget preflight judged (line endings normalised, so a CRLF working copy of an LF blob is the committed spec: Invoke-VenueLeg.ps1:316). EVERY leg is judged in one call.
+    # r1 fix 1 (adversary-79b2c54e.json): one BOUNDED child (Invoke-VenueBoundedProcess, the export budget preflight's pattern) does every read, under what is left before -DeadlineUtc (A6;
+    # a fresh -NoProfile process, so no caller's $PSDefaultParameterValues reaches the admission read, A2). It reads HEAD before and after the lookups, and a HEAD that moved is not judged
+    # (A5). What cannot be judged (no room, no answer, admission sources unreadable or dirty, HEAD moved, an unparsable answer) is the typed LEG_SPEC_COMMIT_UNKNOWN, never a pass (A2).
+    # The caller runs it after every input guard of every form (A1: a refusal here never appends to a batch.log some input aliases).
+    # r2 (adversary-b8d83682.json A1, A2, A8): the gate is decided HERE, in the bounded child, at the check itself: no startup probe is cached, obeys a caller's defaults, or runs unbounded.
+    # The check runs when the leg checkout holds both admission files on disk OR commits both at its HEAD (a working file briefly missing then is the leg's unreadable admission source,
+    # so it fails closed as LEG_SPEC_COMMIT_UNKNOWN, never as "no check"). Neither (a stub leg) is 'NO_CHECK': the real leg would refuse ADMISSION_SOURCE_* before this question.
+    if (-not $script:CommittedSpecRepo) { return $null }
+    $want = [ordered]@{}
+    $unrecorded = $null
+    foreach ($leg in $Legs) {
+        $lf = [string]$script:SpecBudgetLegSpecSha256[(Get-SpecDigestKey ([string]$leg.spec))]
+        if ($lf -cnotmatch '^[0-9a-f]{64}\z') { if ($null -eq $unrecorded) { $unrecorded = $leg }; continue }
+        if (-not $want.Contains($lf)) { $want[$lf] = [Collections.Generic.List[object]]::new() }
+        $want[$lf].Add($leg)
+    }
+    $unknown = { param([string]$Why) [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = "whether the planned leg specs are committed at the checkout '$($script:CommittedSpecRepo)' the leg reads is unknown: $Why; no claim or lease is taken" } }
+    $pwshExe = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $shas = @($want.Keys)
+    $missingShas = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $unreadable = [Collections.Generic.List[string]]::new()
+    $headSha = $null
+    # r2 fix 1 (adversary-b2f435be.json A4, A10): the child's program is ONE constant text: nothing is substituted into it (a value carrying a placeholder name rewrote a later field) and
+    # no path or digest rides on its command line (a long checkout path pushed it past 32767 characters). Every input reaches it in an MLV_CSC_* environment variable of this process,
+    # set for the launch and removed after it (each value is far under the 32767-character variable limit). The child's program:
+    # - drops every inherited GIT_* variable and forces the trace variables off, as Invoke-DvGit does (A7: a GIT_TRACE2_EVENT naming an input file made the direct git calls append to it);
+    # - asks the absolute -DeadlineUtc before EVERY read (adversary-b8d83682.json A6, adversary-b2f435be.json A8): nothing is read at or after it;
+    # - decides the gate (adversary-b8d83682.json A1, A2, A8; adversary-b2f435be.json A1): both admission files on disk, OR the checkout is its own git top level and HEAD commits both,
+    #   is GATE_ON. NO_CHECK only on positive evidence the real leg could not pass its admission read (no such folder; git says "not a git repository"; a top level whose HEAD lacks
+    #   them; a folder inside another repository). Any other git answer (a malformed config, a corrupt HEAD) is GATE_UNKNOWN, which fails closed; r5 (adversary-a4296bcc.json A2):
+    #   off the seam, no such folder (or no -LegScript in it) is LEG_GONE, UNKNOWN: the script was found there at startup, so it went away during the run;
+    # - A7 of 79b2c54e: a digest the lookup does not find is looked up once more; and (adversary-b8d83682.json A5, adversary-b2f435be.json A6) when one is still missing, every committed
+    #   leg blob at that HEAD is read again with the module's own Get-DvBlobById and hashed with its own Get-DvLegSpecSha256: a blob that cannot be read is BLOB_UNREADABLE and a
+    #   missing digest that this second read finds is FOUND_LATE; either one makes the answer UNKNOWN, so "not committed" is said only when every committed leg blob was read.
+    # The lookups use THIS runner's DualVenueRunner.psm1 for both identities (the working copy's digest, judged above, and the committed blobs'): one digest authority (adversary-b2f435be.json
+    # A5: a lookup with the leg's sibling module split it; adversary-b8d83682.json A4 is answered in the PR body, DISTINGUISH).
+    $childProgram = @'
+$ErrorActionPreference = 'Stop'
+    function Get-CscInput([string]$Name) { [string][Environment]::GetEnvironmentVariable("MLV_CSC_$($csc)_$Name") }
+# r2 fix 2 (adversary-8278018d.json A6): exactly the variables Invoke-DvGit drops (DualVenueRunner.psm1:517), so a GIT_CONFIG_* the leg inherits (and its git honours) is honoured here too
+# r5 (CI on a4296bcc, RouteDeleteSurfaceTests): cleared with SetEnvironmentVariable, so no file-delete primitive sits on the owner leg route for a process variable. [NullString]::Value,
+# never $null: PowerShell passes $null to a .NET string parameter as "", which leaves the variable SET to an empty value (GIT_DIR= would then be a git input of its own)
+foreach ($n in @(Get-ChildItem Env: | ForEach-Object { $_.Name } | Where-Object { $_ -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$' -or $_ -match '^GIT_TRACE' -or $_ -match '^GIT_REDIRECT_' })) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value) }
+foreach ($n in 'GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF') { Set-Item -LiteralPath "Env:$n" -Value '0' }
+$env:GIT_TERMINAL_PROMPT = '0'; $env:GIT_NO_LAZY_FETCH = '1'; $env:LC_ALL = 'C'; $env:LANGUAGE = 'C'
+# r4 pass 3 (adversary-c364ba7c.json A2): git writes paths in UTF-8; a -NoProfile console decodes a native command's stdout with the OEM code page (IBM437), so a leg checkout
+# under a non-ASCII folder (C:\mlvtmp\cafe with an acute e) came back misspelt from --show-toplevel, compared unequal, skipped the tree listing and read as NO_CHECK
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch { }
+$deadlineUtc = [DateTime]::Parse((Get-CscInput 'DEADLINE'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+    function Assert-Room { if ([DateTime]::UtcNow -ge $deadlineUtc) { 'PAST_DEADLINE'; exit 0 } }
+Assert-Room
+$legRepo = Get-CscInput 'LEGREPO'; $repo = Get-CscInput 'REPO'; $seam = (Get-CscInput 'SEAM') -ceq '1'; $legScript = Get-CscInput 'LEGSCRIPT'
+$gate = 'off'
+# r7 (adversary-27c50f53.json A1): the leg script is PARSED (never run) right after each open of it below: the first probe, the re-probe before NO_CHECK and the final probe before
+# DONE. A script that opens but does not parse passed every open, and the leg's -File launch then failed to parse it inside the lease. A parse error is LEG_GONE, UNKNOWN.
+# r7 pass 1 (adversary-6013b961.json A6): and its #requires lines (and the leg module's) are checked against THIS pwsh, the one the leg runs on (the runner launches it with its own
+# process path): a text that parses but requires a newer -Version, another -PSEdition, elevation, a snap-in or a -Modules name no module path holds fails pwsh -File (or the leg's
+# Import-Module under Stop) inside the lease. One this pwsh cannot meet is LEG_GONE, UNKNOWN. What the module itself imports when it loads is not followed (the check never runs it).
+    function Test-LegRequirements($Ast, [string]$What) {
+    $req = $Ast.ScriptRequirements
+    if ($null -eq $req) { return }
+    # r7 pass 2 (adversary-5bbf54a8.json A1): pwsh's own rule, never a full-version compare: a -Version is met when one of $PSVersionTable.PSCompatibleVersions has its major and a
+    # minor at least as high; the build is never compared (5.2 fails on pwsh 7, whose 5.x stops at 5.1; <this major>.<this minor>.999 runs).
+    # r8 (adversary-c5f7f0c8.json A1): that table was still a re-implementation, and pwsh 7.6 runs -Version 6.1 and 6.2 (its 6.x reaches 6.2; its table lists 6.0). The answer is
+    # now the engine's OWN: pwsh -File refuses a -Version exactly when PSVersionInfo.IsValidPSVersion says no (CommandDiscovery.VerifyPSVersion; agreed on every row of a 146-version
+    # grid). A pwsh whose engine has no such method leaves the rule unknown, which fails closed.
+    $want = $req.RequiredPSVersion
+    if ($null -ne $want) {
+        $versionInfo = [psobject].Assembly.GetType('System.Management.Automation.PSVersionInfo')
+        $rule = $(if ($null -ne $versionInfo) { $versionInfo.GetMethod('IsValidPSVersion', [Reflection.BindingFlags]'NonPublic,Static', $null, [type[]]@([version]), $null) })
+        if ($null -eq $rule -or $rule.ReturnType -ne [bool]) { "LEG_GONE $What has #requires -Version $want, and this pwsh's own -Version rule (PSVersionInfo.IsValidPSVersion) cannot be read"; exit 0 }
+        if (-not $rule.Invoke($null, @($want))) { "LEG_GONE $What has #requires -Version $want, which this pwsh $($PSVersionTable.PSVersion) cannot meet"; exit 0 }
+    }
+    # r7 pass 2 (adversary-5bbf54a8.json A2): every other requirement field too. pwsh -File refuses any -ShellId (RequiresShellIDInvalidForSingleShell), and an -Assembly the check
+    # cannot load-test is not known to load, so either one fails closed
+    if (-not [string]::IsNullOrEmpty([string]$req.RequiredApplicationId)) { "LEG_GONE $What has #requires -ShellId $($req.RequiredApplicationId), which pwsh -File refuses"; exit 0 }
+    if ($req.PSObject.Properties['RequiredAssemblies'] -and @($req.RequiredAssemblies | Where-Object { $null -ne $_ }).Count) { "LEG_GONE $What has #requires -Assembly, which this check cannot prove loads"; exit 0 }
+    # a requirement the text does not state is a null collection, and @($null) counts one, so every list is read with its nulls left out
+    $editions = @($req.RequiredPSEditions | Where-Object { $null -ne $_ })
+    if ($editions.Count -and $editions -notcontains [string]$PSVersionTable.PSEdition) { "LEG_GONE $What has #requires -PSEdition $($editions -join ','), which this pwsh ($($PSVersionTable.PSEdition)) cannot meet"; exit 0 }
+    if ($req.IsElevationRequired -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { "LEG_GONE $What has #requires -RunAsAdministrator and this pwsh is not elevated"; exit 0 }
+    if (@($req.RequiresPSSnapIns | Where-Object { $null -ne $_ }).Count) { "LEG_GONE $What has #requires -PSSnapin, which pwsh cannot load"; exit 0 }
+    foreach ($m in @($req.RequiredModules | Where-Object { $null -ne $_ })) {
+        Assert-Room
+        if (-not @(Get-Module -ListAvailable -FullyQualifiedName $m -ErrorAction SilentlyContinue).Count) { "LEG_GONE $What has #requires -Modules $($m.Name), which no module path of this pwsh holds"; exit 0 }
+    }
+}
+    function Test-LegScriptParses {
+    Assert-Room
+    $scriptErrors = $null
+    try { $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile($legScript, [ref]$null, [ref]$scriptErrors) }
+    catch { "LEG_GONE the leg script '$legScript' cannot be read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    if (@($scriptErrors).Count) { "LEG_GONE the leg script '$legScript' does not parse ($((@($scriptErrors)[0].Message) -replace '\s+', ' '))"; exit 0 }
+    Test-LegRequirements $scriptAst "the leg script '$legScript'"
+    # r10 pass 1 (adversary-84818a45.json A1): the r6 wildcard guard (below) is decided by the leg script's OWN text. The leg now finds its checkout with Resolve-Path -LiteralPath
+    # (r10, A3), so a checkout under co[1] is the folder read here, and refusing it refused a valid batch. A leg from an older checkout still resolves with a wildcard, so a path
+    # holding a wildcard character fails closed while any Resolve-Path in the leg (parsed, never run; comments are not commands) lacks -LiteralPath.
+    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($legRepo)) {
+        # r10 pass 2 (adversary-e6e86d40.json A1): a module-qualified name (Microsoft.PowerShell.Management\Resolve-Path) is the same cmdlet, so the qualifier is left out first
+        $wildResolve = @($scriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Resolve-Path', 'rvpa') -icontains ([string]$n.GetCommandName() -split '\\')[-1] -and
+                -not @($n.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and (@('PSPath', 'LP') -icontains $_.ParameterName -or 'LiteralPath'.StartsWith([string]$_.ParameterName, [StringComparison]::OrdinalIgnoreCase)) -and $_.ParameterName }).Count }, $true))
+        if ($wildResolve.Count) { "GATE_UNKNOWN the leg checkout path '$legRepo' holds a wildcard character, and the leg script resolves a path with a wildcard Resolve-Path (line $($wildResolve[0].Extent.StartLineNumber)), so it may read another folder"; exit 0 }
+    }
+}
+# r5 (adversary-a4296bcc.json A2): the parent found -LegScript at startup (its line 322), so the leg checkout three folders above it existed then. A checkout folder, or a leg script,
+# that is not there now went away during the run (renamed, unmounted, deleted): the leg will not load, which is not "no check" (NO_CHECK reads as success). Off the offline seam only.
+if (-not $seam -and $legRepo) {
+    # r6 (adversary-8ac44c9f.json A6): the leg finds its checkout with a wildcard Resolve-Path (Invoke-VenueLeg.ps1:134), so a checkout path holding a wildcard character
+    # (C:\review\co[1]) may be another folder to the leg (co1) than the literal one read here: which checkout the leg reads is unknown, so the check fails closed
+    # r10 pass 1 (adversary-84818a45.json A1): with a leg script to parse, Test-LegScriptParses decides this from the leg's own text; with none, which checkout a leg reads is unknown
+    if (-not $legScript -and [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($legRepo)) { "GATE_UNKNOWN the leg checkout path '$legRepo' holds a wildcard character, and the leg resolves its checkout with a wildcard Resolve-Path, so it may read another folder"; exit 0 }
+    Assert-Room
+    if (-not (Test-Path -LiteralPath $legRepo -PathType Container)) { 'LEG_GONE the checkout folder is gone'; exit 0 }
+    Assert-Room
+    if ($legScript -and -not (Test-Path -LiteralPath $legScript -PathType Leaf)) { "LEG_GONE the leg script '$legScript' is gone"; exit 0 }
+    # r5 (adversary-e8732c68.json A6): and OPENED for read, sharing everything (as pwsh -File opens it): a script held without read sharing passes both metadata probes and only
+    # fails at the leg's launch, inside the lease. A script that cannot be opened is UNKNOWN too.
+    if ($legScript) {
+        Assert-Room
+        try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
+        catch { "LEG_GONE the leg script '$legScript' cannot be opened for read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+        Test-LegScriptParses
+    }
+}
+if ($legRepo) {
+    $dv = [IO.Path]::Combine($legRepo, 'tools', 'profiling', 'dual-venue')
+    # r6 (adversary-5c360444.json A2): asked again here, so a leg script open that returned past the deadline starts no further read
+    Assert-Room
+    $onDisk = Test-Path -LiteralPath ([IO.Path]::Combine($dv, 'venues.json')) -PathType Leaf
+    Assert-Room
+    if ($onDisk -and (Test-Path -LiteralPath ([IO.Path]::Combine($dv, 'venue-clip-consent.json')) -PathType Leaf)) { $gate = 'on' }
+    elseif ($(Assert-Room; Test-Path -LiteralPath $legRepo -PathType Container)) {
+        Assert-Room
+        $top = @(& git --no-replace-objects -C $legRepo rev-parse --show-toplevel 2>&1); $topExit = $LASTEXITCODE
+        # r3 (adversary-32aedc36.json A7): only a line that STARTS with git's own "fatal: not a git repository" (LC_ALL=C above) is no repository; an error that merely quotes the
+        # phrase (a config key or value of that text: "fatal: bad boolean config value 'not a git repository' for 'core.bare'") is GATE_UNKNOWN and fails closed
+        # r4 (adversary-67b88b8a.json A3): and only git's DISCOVERY message, "fatal: not a git repository (or any of the parent directories)" or "(or any parent up to mount point",
+        # i.e. no repository was found above the folder. The colon form "fatal: not a git repository: <path>" is a .git file naming a gitdir that is gone (a broken linked worktree),
+        # a checkout git cannot read rather than none, so it is GATE_UNKNOWN too
+        # r4 pass 2 (adversary-0d08fb36.json A3): and it must be git's WHOLE answer: its first line, with at most git's own "Stopping at filesystem boundary" line after it. A config
+        # diagnostic that quotes a value carrying line breaks (GIT_CONFIG_VALUE_0 holding that text) starts with its own line, so it stays GATE_UNKNOWN
+        $topLines = @($top | ForEach-Object { [string]$_ })
+        $noRepo = $topLines.Count -ge 1 -and $topLines.Count -le 2 -and $topLines[0].StartsWith('fatal: not a git repository (or any ', [StringComparison]::Ordinal) -and ($topLines.Count -eq 1 -or $topLines[1].StartsWith('Stopping at filesystem boundary', [StringComparison]::Ordinal))
+        if ($topExit -ne 0) { if (-not $noRepo) { $gate = 'unknown: ' + (($top -join ' ') -replace '\s+', ' ') } }
+        elseif ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([string]$top[-1])) -ieq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($legRepo))) {
+            Assert-Room
+            # r5 (CI DG-GIT-PATHLIST on a4296bcc): quotepath off, so a listed path is never read back in git's quoted form (both names are ASCII; this keeps the read exact)
+            $ls = @(& git --no-replace-objects -c core.quotepath=false -C $legRepo ls-tree --name-only HEAD -- tools/profiling/dual-venue/venues.json tools/profiling/dual-venue/venue-clip-consent.json 2>&1)
+            if ($LASTEXITCODE -ne 0) { $gate = 'unknown: ' + (($ls -join ' ') -replace '\s+', ' ') }
+            elseif (@($ls | Where-Object { [string]$_ -ceq 'tools/profiling/dual-venue/venues.json' -or [string]$_ -ceq 'tools/profiling/dual-venue/venue-clip-consent.json' }).Count -eq 2) { $gate = 'on' }
+        }
+    }
+}
+# r6 (adversary-63a4d54e.json A6): the probes above ran BEFORE the gate was decided, so a checkout renamed away after them (or a leg script that went) made the admission-file probe
+# and git's discovery come back empty, which is the gate OFF, and the very first check answered NO_CHECK for a leg that cannot load. Before NO_CHECK, the folder and the leg script are
+# probed once more (the script opened for read, as above); either one gone is LEG_GONE, UNKNOWN.
+# r6 (adversary-63a4d54e.json A5): with the gate on, the leg imports its OWN DualVenueRunner.psm1, the one beside -LegScript (Invoke-VenueLeg.ps1:97, under Stop), so a module there
+# that is missing or held without read sharing aborts the leg inside the lease while this check passes with this runner's module. It is opened for read here; one that cannot be
+# opened is LEG_GONE. The digest authority stays this runner's module (adversary-b2f435be.json A5).
+if (-not $seam -and $legRepo -and $gate -ceq 'off') {
+    Assert-Room
+    if (-not (Test-Path -LiteralPath $legRepo -PathType Container)) { 'LEG_GONE the checkout folder went away during this check'; exit 0 }
+    if ($legScript) {
+        Assert-Room
+        try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
+        catch { "LEG_GONE the leg script '$legScript' went away during this check ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+        Test-LegScriptParses
+    }
+}
+# r6 (adversary-5c360444.json A3): and PARSED (never run): a module that opens but does not parse fails the leg's import under Stop just the same. Whether its functions answer the
+# commitment question as this runner's do stays this runner's module's call (one digest authority, adversary-b2f435be.json A5).
+# r6 (adversary-5c360444.json A5): the leg script and this module are probed once more right before DONE (Test-LegLoadable), so one lost during the check's reads is not a pass.
+    function Test-LegLoadable([bool]$Final) {
+    if ($Final) {
+        Assert-Room
+        try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
+        catch { "LEG_GONE the leg script '$legScript' went away during this check ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+        Test-LegScriptParses
+    }
+    Assert-Room
+    try { $fs = [IO.FileStream]::new($legModule, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
+    catch { "LEG_GONE the leg's module '$legModule' cannot be opened for read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    # r6 (adversary-8ac44c9f.json A1): parsed on the final probe too, so a module rewritten during the check to text that does not parse is not a pass
+    Assert-Room
+    $parseErrors = $null
+    try { $moduleAst = [System.Management.Automation.Language.Parser]::ParseFile($legModule, [ref]$null, [ref]$parseErrors) }
+    catch { "LEG_GONE the leg's module '$legModule' cannot be read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    if (@($parseErrors).Count) { "LEG_GONE the leg's module '$legModule' does not parse ($((@($parseErrors)[0].Message) -replace '\s+', ' '))"; exit 0 }
+    Test-LegRequirements $moduleAst "the leg's module '$legModule'"
+}
+$legLoad = -not $seam -and $legRepo -and $legScript -and $gate -ceq 'on'
+if ($legLoad) {
+    $legModule = [IO.Path]::Combine([IO.Path]::GetDirectoryName($legScript), 'DualVenueRunner.psm1')
+    Test-LegLoadable $false
+}
+if ($gate -cne 'on' -and $gate -cne 'off') { 'GATE_UNKNOWN ' + $gate; exit 0 }
+# r7 pass 1 (adversary-6013b961.json A5): asked after the last read too, as DONE is: a re-probe or parse that ended past the child's deadline answers PAST_DEADLINE, never NO_CHECK
+if ($seam) { if ($gate -ceq 'on') { 'SEAM_REFUSED'; exit 0 } } elseif ($gate -ceq 'off') { Assert-Room; 'NO_CHECK'; exit 0 }
+'GATE_ON'
+Assert-Room
+$dvModule = @(Import-Module (Get-CscInput 'MODULE') -Force -DisableNameChecking -PassThru) | Where-Object { $_.Name -eq [IO.Path]::GetFileNameWithoutExtension((Get-CscInput 'MODULE')) } | Select-Object -First 1
+# r5 (adversary-e8732c68.json A2): Assert-Room ran only between the module calls, so a call that makes several git reads (Resolve-DvAdmissionSources) could start one after the
+# child's deadline. In THIS process only, the module's own Invoke-DvGit (every git read the module makes) first asks the same absolute deadline: past it, PAST_DEADLINE and exit
+if ($null -eq $dvModule) { 'GATE_UNKNOWN the module could not be bounded by the deadline'; exit 0 }
+& $dvModule { param($d) $script:CscDeadlineUtc = $d; Set-Item -LiteralPath function:script:Invoke-DvGitCscInner -Value ${function:Invoke-DvGit}
+    Set-Item -LiteralPath function:script:Invoke-DvGit -Value { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs)
+        if ([DateTime]::UtcNow -ge $script:CscDeadlineUtc) { [Console]::Out.WriteLine('PAST_DEADLINE'); [Console]::Out.Flush(); [Environment]::Exit(0) }
+        Invoke-DvGitCscInner -RepoRoot $RepoRoot -GitArgs $GitArgs } } $deadlineUtc
+Assert-Room
+$s1 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
+if (-not $s1.ok) { 'SOURCES_NOT_OK ' + [string]$s1.reason; exit 0 }
+$head = [string]$s1.headCommit
+'HEAD ' + $head
+$miss = [Collections.Generic.List[string]]::new()
+foreach ($sha in @((Get-CscInput 'SHAS') -split ',' | Where-Object { $_ })) {
+    Assert-Room
+    if (-not (Find-DvCommittedLegSpec -RepoRoot $repo -Commit $head -LegSpecSha256 $sha).ok) { Assert-Room; if (-not (Find-DvCommittedLegSpec -RepoRoot $repo -Commit $head -LegSpecSha256 $sha).ok) { $miss.Add($sha) } }
+}
+foreach ($sha in $miss) { 'MISSING ' + $sha }
+if ($miss.Count) {
+    Assert-Room
+    $tree = @(& git --no-replace-objects -c core.quotePath=false -C $repo ls-tree -r -z $head -- tools/profiling/dual-venue/legs 2>$null)
+    if ($LASTEXITCODE -ne 0) { 'BLOB_UNREADABLE tree' } else {
+        foreach ($rec in @(($tree -join "`n") -split "`0")) {
+            if ($rec.Trim() -cnotmatch '^[0-7]{6} blob (?<id>[0-9a-f]{40})\t(?<p>.+)$' -or -not $Matches['p'].EndsWith('.json', [StringComparison]::Ordinal)) { continue }
+            $id = $Matches['id']
+            Assert-Room
+            $b = Get-DvBlobById -RepoRoot $repo -BlobSha $id
+            if (-not $b.ok) { 'BLOB_UNREADABLE ' + $id; continue }
+            $d = Get-DvLegSpecSha256 $b.bytes
+            if ($miss.Contains($d)) { 'FOUND_LATE ' + $d }
+        }
+    }
+}
+Assert-Room
+$s2 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
+'HEAD_END ' + $(if ($s2.ok) { [string]$s2.headCommit } else { 'unreadable ' + [string]$s2.reason })
+if ($legLoad) { Test-LegLoadable $true }
+Assert-Room
+'DONE'
+'@
+    # r1 fix 2 (adversary-03615f38.json A3): at most 150 digests per child, so a plan of any size launches; every child must report the SAME HEAD at its start and its end.
+    # r2: at least one child runs (it decides the gate) even when no digest was recorded; and every chunk must see the SAME gate (adversary-b2f435be.json A2: a later chunk's NO_CHECK
+    # returned from the whole function and discarded an earlier chunk's miss).
+    $gateSeen = $null
+    for ($at = 0; $at -lt [Math]::Max(1, $shas.Count); $at += 150) {
+        $chunkEnd = $at + 150; if ($chunkEnd -gt $shas.Count) { $chunkEnd = $shas.Count }
+        $chunk = @(if ($chunkEnd -gt $at) { $shas[$at..($chunkEnd - 1)] })
+        # r2 fix 2 (adversary-8278018d.json A7): the variable names carry a fresh id for THIS child (32 hex digits, the program's only per-launch text), so another runspace of the same
+        # process launching its own check can neither overwrite nor remove these inputs
+        $csc = [guid]::NewGuid().ToString('N')
+        # r5 (adversary-a4296bcc.json A1): the child's own deadline is the EARLIER of -DeadlineUtc and the caller's cap less the cleanup budget (both absolute). Its bound below is a
+        # relative stopwatch started at the launch, so a parent held between sampling that bound and the launch used to start a child that read on, with -DeadlineUtc as its only
+        # limit, past the claim's renewal margin; the child now asks this absolute time before every read, however late it starts
+        $childDeadlineUtc = $deadline.ToUniversalTime()
+        $childDeadlineIsCap = $false
+        if ($capUtc -ne [DateTime]::MaxValue) { $capChildUtc = $capUtc.AddMilliseconds(-$script:CommittedSpecCheckCleanupMs); if ($capChildUtc -lt $childDeadlineUtc) { $childDeadlineUtc = $capChildUtc; $childDeadlineIsCap = $true } }
+        $childEnv = [ordered]@{ "MLV_CSC_$($csc)_DEADLINE" = $childDeadlineUtc.ToString('o'); "MLV_CSC_$($csc)_LEGREPO" = [string]$script:CommittedSpecLegRepo; "MLV_CSC_$($csc)_REPO" = [string]$script:CommittedSpecRepo
+            "MLV_CSC_$($csc)_LEGSCRIPT" = [string]$script:CommittedSpecLegScript
+            "MLV_CSC_$($csc)_SEAM" = $(if ($CommittedSpecRepoRoot) { '1' } else { '0' }); "MLV_CSC_$($csc)_MODULE" = [IO.Path]::Combine($here, 'DualVenueRunner.psm1'); "MLV_CSC_$($csc)_SHAS" = (@($chunk) -join ',') }
+        # A6 (both passes): the bound is what is left before -DeadlineUtc, read in the statement that starts the child, less the reserve and the cleanup budget; no room starts nothing
+        $boundFloor = [Math]::Floor([Math]::Min([double]$script:CommittedSpecCheckCapSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))
+        if ($boundFloor -lt 1) { return (& $unknown "the check was not started: under $($script:CommittedSpecCheckReserveSec) s and the cleanup budget were left before -DeadlineUtc") }
+        # r4 (A5): the caller's cap, less the cleanup budget, so a child killed at its bound still ends inside it
+        $capFloor = $(if ($capUtc -eq [DateTime]::MaxValue) { [double]::PositiveInfinity } else { [Math]::Floor(($capUtc - [DateTime]::UtcNow).TotalSeconds - ($script:CommittedSpecCheckCleanupMs / 1000.0)) })
+        if ($capFloor -lt 1) { return (& $unknown "the check was not started: under 1 s of the claim just granted was left for it once the claim guard's minimum and the cleanup budget are kept (-ClaimTtlSec less -ClaimRenewSec is too short for this check)") }
+        $capBound = $capFloor -lt $boundFloor
+        if ($capBound) { $boundFloor = $capFloor }
+        # r2 (adversary-b8d83682.json A7): a child that cannot be started (Process.Start throwing: quota, ERROR_NOT_ENOUGH_QUOTA) is the typed UNKNOWN, never an untyped exit
+        try {
+            foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [string]$childEnv[$k]) }
+            $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', ("`$csc = '$csc'`n" + $childProgram)) -TimeoutSec ([int]$boundFloor) -CleanupWaitMs $script:CommittedSpecCheckCleanupMs
+        } catch { return (& $unknown "the check could not be started ($($_.Exception.Message -replace '\s+', ' '))") }
+        # r5: [NullString]::Value removes the input ($null reached .NET as "" and left every MLV_CSC_* name set, empty, in this process and every child it starts after)
+        finally { foreach ($k in $childEnv.Keys) { [Environment]::SetEnvironmentVariable($k, [NullString]::Value) } }
+        # r2 (adversary-b8d83682.json A6): an answer that lands at or after -DeadlineUtc (a parent suspended past it, whatever the child's own bound) is not acted on
+        if ([DateTime]::UtcNow -ge $deadline) { return (& $unknown "the check answered at or after -DeadlineUtc $($deadline.ToUniversalTime().ToString('o'))") }
+        # r4 pass 2 (adversary-0d08fb36.json A2): nor one that lands after the caller's cap (a parent paused between the bound's sampling and the launch): the claim just granted may
+        # have aged past its renewal margin behind it
+        if ([DateTime]::UtcNow -ge $capUtc) { return (& $unknown "the check answered after what the claim just granted had left of its renewal margin") }
+        if ($bp.timedOut) { return (& $unknown "the check did not answer in $([int]$boundFloor) s$(if ($capBound) { ' (what the claim just granted had left of its renewal margin)' }) ($(if ($bp.started -eq $false) { 'not started' } elseif ($bp.killConfirmed) { 'killed, kill confirmed' } else { 'killed, kill UNCONFIRMED' }))") }
+        $lines = @(([string]$bp.stdout) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (@($lines | Where-Object { $_ -ceq 'PAST_DEADLINE' }).Count) { return (& $unknown $(if ($childDeadlineIsCap) { "the check reached $($childDeadlineUtc.ToString('o')), the end of what the claim just granted had left of its renewal margin less the cleanup budget, before it could answer" } else { "the check reached -DeadlineUtc $($deadline.ToUniversalTime().ToString('o')) before it could answer" })) }
+        # r5 (adversary-a4296bcc.json A2): the leg checkout folder or the -LegScript in it is gone since this run found the script at startup (line 322): the leg will not load from it,
+        # so it is UNKNOWN whether or not an earlier check saw it readable (the r4 pass 2 A5 case keeps its words)
+        $legGone = @($lines | Where-Object { $_.StartsWith('LEG_GONE ', [StringComparison]::Ordinal) })
+        if ($legGone.Count) { return (& $unknown "the leg checkout '$($script:CommittedSpecLegRepo)' $(if ($script:CommittedSpecGateWasOn) { 'was readable at an earlier check of this run' } else { 'held -LegScript when this run started' }) and now reads as no checkout the leg could load from ($($legGone[0].Substring(9)))") }
+        $gateUnknown =@($lines | Where-Object { $_.StartsWith('GATE_UNKNOWN ', [StringComparison]::Ordinal) })
+        if ($gateUnknown.Count) { return (& $unknown "whether the leg checkout '$($script:CommittedSpecLegRepo)' is one the leg can read could not be decided ($($gateUnknown[0].Substring(13)))") }
+        $chunkGate = $(if ($bp.exit -eq 0 -and $lines.Count -eq 1 -and $lines[0] -ceq 'NO_CHECK') { 'off' } elseif ($bp.exit -eq 0 -and $lines.Count -eq 1 -and $lines[0] -ceq 'SEAM_REFUSED') { 'seam' } elseif (@($lines | Where-Object { $_ -ceq 'GATE_ON' }).Count) { 'on' } else { '' })
+        if ($null -ne $gateSeen -and $chunkGate -cne $gateSeen) { return (& $unknown "the leg checkout's gate changed between the check's children ($gateSeen, then $(if ($chunkGate) { $chunkGate } else { 'no answer' }))") }
+        # r4 pass 2 (adversary-0d08fb36.json A5): a leg checkout an EARLIER check of this run found readable (GATE_ON) that now reads as no checkout (gone, unmounted, renamed) is
+        # not "no check": the leg will not load from it, so the answer is UNKNOWN. A checkout that gains its admission files (off, then on) is still checked, as before.
+        if ($chunkGate -ceq 'off' -and $script:CommittedSpecGateWasOn) { return (& $unknown "the leg checkout '$($script:CommittedSpecLegRepo)' was readable at an earlier check of this run and now reads as no checkout the leg could load from") }
+        if ($chunkGate -ceq 'on') { $script:CommittedSpecGateWasOn = $true }
+        if ($chunkGate -ceq 'off') { return $null }   # only the FIRST child can say so (a later one is compared above), so no earlier miss is discarded
+        # r5 (adversary-e8732c68.json A5): RETURNED as a usage refusal (usage = $true), never Stop-Usage from in here: on the grant re-check the caller must release the claim and set
+        # the run summary first, as for every other refusal, and the pre-claim caller turns it into the same Stop-Usage as before
+        if ($chunkGate -ceq 'seam') { return [pscustomobject]@{ code = 'BATCH_USAGE'; usage = $true; legs = @(); detail = '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' } }
+        $gateSeen = $chunkGate
+        if ($null -ne $unrecorded) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @($unrecorded); detail = "'$($unrecorded.spec)' cannot be run: no line-ending-normalised identity of its judged bytes was recorded, so whether it is committed is unknown; no claim or lease is taken on it" } }
+        $notOk = @($lines | Where-Object { $_.StartsWith('SOURCES_NOT_OK', [StringComparison]::Ordinal) })
+        if ($notOk.Count) { return (& $unknown "the leg's admission sources (its consent file and venue table, committed and clean at HEAD) cannot be read: $($notOk[0])") }
+        $head = @($lines | Where-Object { $_ -cmatch '^HEAD [0-9a-f]{40}\z' })
+        $headEnd = @($lines | Where-Object { $_.StartsWith('HEAD_END ', [StringComparison]::Ordinal) })
+        if ($bp.exit -ne 0 -or $lines.Count -eq 0 -or $lines[-1] -cne 'DONE' -or $head.Count -ne 1 -or $headEnd.Count -ne 1) {
+            $why = (@(([string]$bp.stderr) -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1) -replace '\s+', ' '
+            return (& $unknown "the check ended without a full answer (exit $($bp.exit)$(if ($why) { ": $why" }))")
+        }
+        $chunkHead = $head[0].Substring(5)
+        if ($headEnd[0] -cne "HEAD_END $chunkHead" -or ($null -ne $headSha -and $chunkHead -cne $headSha)) { return (& $unknown "HEAD moved while the specs were checked ($(if ($headSha) { "$headSha, " })$chunkHead, then $($headEnd[0].Substring(9)))") }
+        $headSha = $chunkHead
+        foreach ($m in @($lines | Where-Object { $_ -cmatch '^MISSING [0-9a-f]{64}\z' })) { [void]$missingShas.Add($m.Substring(8)) }
+        foreach ($m in @($lines | Where-Object { $_.StartsWith('BLOB_UNREADABLE ', [StringComparison]::Ordinal) })) { $unreadable.Add($m.Substring(16)) }
+        foreach ($m in @($lines | Where-Object { $_.StartsWith('FOUND_LATE ', [StringComparison]::Ordinal) })) { $unreadable.Add("found on a second read: $($m.Substring(11))") }
+    }
+    if ($missingShas.Count -and $unreadable.Count) { return (& $unknown "$($missingShas.Count) planned leg spec(s) were not found at HEAD $headSha, and a second read of every committed leg blob there could not confirm it ($((@($unreadable) | Select-Object -First 3) -join ', ')): a committed blob was unreadable or answered differently, so a committed spec may be among them") }
+    $missing = [Collections.Generic.List[object]]::new()
+    foreach ($sha in $shas) { if ($missingShas.Contains($sha)) { foreach ($leg in $want[$sha]) { $missing.Add([pscustomobject]@{ leg = $leg; sha = $sha }) } } }
+    if ($missing.Count -eq 0) { return $null }
+    $sorted = @($missing | Sort-Object -Stable -Property { if ($null -ne $_.leg.PSObject.Properties['planItem']) { [int]$_.leg.planItem } else { 0 } })
+    $names = (@($sorted | ForEach-Object { "'$($_.leg.spec)' (leg $($_.leg.name), sha256 $($_.sha) line endings normalised)" }) -join '; ')
+    [pscustomobject]@{ code = 'LEG_SPEC_NOT_COMMITTED'; legs = @($sorted | ForEach-Object { $_.leg }); detail = "$($sorted.Count) planned leg(s) cannot be run: $names $(if ($sorted.Count -eq 1) { 'is not a leg spec' } else { 'are not leg specs' }) committed under tools/profiling/dual-venue/legs/ at HEAD $headSha of '$($script:CommittedSpecRepo)', so Invoke-VenueLeg would refuse LEG_SPEC_NOT_COMMITTED inside the lease; no claim or lease is taken (commit the spec first)" }
 }
 
 function Get-ScalarLegShapeRefusal([string]$Path) {
@@ -1909,6 +2372,14 @@ $script:runDirKnown = $(try { [pscustomobject]@{ physical = (Get-PhysicalPath $R
 $script:tempSeamPlan = Get-TempReadSeamPlan   # r6: offline seam only ($null in production, no read)
 # The scalar form's one build rides on every leg, so each leg is launched with its own build in either form.
 if (-not $legPlanMode) { foreach ($p in $plan) { $p | Add-Member -NotePropertyName sourceCommit -NotePropertyValue $SourceCommit; $p | Add-Member -NotePropertyName buildManifestSha256 -NotePropertyValue $BuildManifestSha256 } }
+# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1: every leg of every form is judged committed (the leg's own LEG_SPEC_NOT_COMMITTED question) here, after EVERY pre-claim input guard (the generated
+# names, the accepted identities, the -LegSet alias guard: adversary-03615f38.json A2) and before any claim. Its refusal writes no batch.log line (Stop-PlanRefused's list below).
+$uncommitted = Get-UncommittedLegRefusal @($plan)
+if ($null -ne $uncommitted) {
+    if ($uncommitted.PSObject.Properties['usage'] -and $uncommitted.usage) { Stop-Usage ([string]$uncommitted.detail) }   # r5 (A5): the seam refusal, unchanged at this site
+    if ($legPlanMode) { Stop-PlanRefused $uncommitted.code $(if (@($uncommitted.legs).Count) { [int]@($uncommitted.legs)[0].planItem } else { 0 }) $uncommitted.detail }
+    else { Stop-Usage "$($uncommitted.code) $($uncommitted.detail)" }
+}
 
 function Add-PlanIdentity([object]$Row, [object]$Leg) {
     # LEASE-BATCH-MULTI-BUILD-1 (item 9c): a -LegPlan leg's batch row names its own leg, arm, backend and build. A scalar run's rows are left as they were.
@@ -2559,6 +3030,14 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # r6 (sol r5 blocker): a retry's request (a pass before it did not finish) is bounded by the room left before -DeadlineUtc; one not answered in it, not started for want of it, or
         # granted too late is the saved refusal below, no lease and no leg. The first request of a run is master's inline call. r6 pass 3: a claim granted on a retry is let go bounded too.
         $grantedOnRetry = $unfinished -gt 0
+        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r4 (adversary-67b88b8a.json A6 and its siblings): every let-go of a granted claim below (the re-check refused, the claim guard threw or
+        # refused, the claim lapsed in its guard) used to drop the release's answer, so a release a reader refused (BUSY: the claim still names this batch until its expiry) read as
+        # nothing at all, and the re-check's refusal still said no claim was taken. The answer is kept, and the refusal or log line says when the claim was NOT confirmed let go.
+        $letGoGranted = { try { [string]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { 'ERROR ' + ($_.Exception.Message -replace '\s+', ' ') } }
+        $letGoNote = { param([string]$Answer) if ($Answer -cin @('RELEASED', 'ABSENT', 'NOT_OURS')) { '' } else { " (the claim granted for this batch was NOT confirmed let go: its release answered $Answer; it may still name this batch until its expiry or its owner's exit)" } }
+        # r4 pass 2 (adversary-0d08fb36.json A1): the granted claim's age is the longer of the time since the request returned and its OWN claimedUtc age (a census inside the
+        # request is spent from the same expiry), as the lapse check below measures it
+        $grantedAgeSec = { $a = ([DateTime]::UtcNow - $grantReadUtc).TotalSeconds; $c = Get-VenueClaimAgeSec -Claim $req.claim; if ($null -ne $c -and [double]$c -gt $a) { [double]$c } else { $a } }
         try {
             # VENUE-FIFO-TICKET-BEFORE-PRECLAIM-1: every request carries the batch's ticket (taken here on the first one when the batch had no wait before it), so the claim goes to the oldest ready ticket
             $ticketArgs = $(if ($script:TicketOn) { @{ UseTicket = $true; Ticket = $script:batchTicket; TicketStaleAfterSec = $ticketStaleSec } } else { @{} })
@@ -2632,7 +3111,59 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # guard's budget keeps 1 s of that for its own end (the worker's return, the checks after it), as the post-open guard keeps 1 s ahead of the leg budget.
         # r3 (fable r2): a claim that follows an unfinished pass may be going onto a share that is still stuck, so its guard ends at the run's deadline at the latest, the claim released and
         # refused on its first failure as ever. A claim with no such pass before it keeps its whole budget, as a healthy slow hash needs it.
-        $claimGuardSec = [double]($ClaimTtlSec - $ClaimRenewSec - 1); $claimGuardWhat = "the claim guard (-ClaimTtlSec $ClaimTtlSec less -ClaimRenewSec $ClaimRenewSec and 1 s)"
+        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r2 (adversary-03615f38.json A4, adversary-b8d83682.json A3, adversary-b2f435be.json A2/A3, adversary-8278018d.json A1/A2/A5): the
+        # pre-claim verdict was judged at the HEAD of its time, and the claim wait (a foreign holder, minutes) can move HEAD. Each claim granted asks again HERE, for every leg still
+        # pending, whatever the pre-claim gate said: BEFORE the claim guard re-reads every input's bytes (so an input edited during this check is still caught there), before the
+        # claim-age margin below is measured (so a check that outlasts the claim's renewal margin lets the claim go and asks again), and before the keeper, the sidecar and the open's
+        # submit time (so neither the sidecar's read-back nor the claim's renewal can go stale behind it, and the ledger's open time excludes it). A refusal releases the claim and is the
+        # typed pre-claim refusal (exit 2, no batch.log line). The leg's own read inside the lease comes after the agent admits the open: no batch-side read can bind that later read.
+        # r3 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1, introduced by r2): and BEFORE the room a retry-granted claim's guard is cut from is measured just below. r2 asked after it, so the
+        # check's time came out of the 1 s kept for the release and the refusal, and a check of 1 s or more printed the refusal at or past -DeadlineUtc (sweep test
+        # test_committed_spec_r3_retry_grant_recheck_runs_before_the_guard_cut_fake_clock_sweep). The check is bounded by -DeadlineUtc less its own reserve, so the room left after
+        # it still holds the release and the refusal.
+        # r4 (adversary-67b88b8a.json A5, = 32aedc36 A2; TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the check is bounded by what the claim has left of its renewal margin too (-ClaimTtlSec
+        # less -ClaimRenewSec and 1 s, less the claim guard's minimum read time and the time since the grant), and the claim guard's budget below is cut by the check's time. r3 let
+        # a check plus guard run to or past the margin: the claim lapsed, was asked for again, re-checked again and lapsed again until -DeadlineUtc. Now a check that cannot answer in
+        # it is the typed LEG_SPEC_COMMIT_UNKNOWN (the claim released), and one that answers leaves its guard the rest (sweep test
+        # test_committed_spec_r4_a5_a_recheck_past_the_renewal_margin_never_loops_fake_clock_sweep).
+        if ($req.granted -and -not $retryRoomGone) {
+            # r5 (adversary-e8732c68.json A3): the margin's END as one absolute time: the clock is read FIRST, then the claim's age, so a pause between them only makes the start
+            # earlier (the cap earlier, never later); the helper no longer adds a relative allowance to its own later clock read
+            $capNowUtc = [DateTime]::UtcNow; $capAgeSec = [Math]::Max(($capNowUtc - $grantReadUtc).TotalSeconds, [double]$(& $grantedAgeSec))
+            $rejudge = Get-UncommittedLegRefusal @($pending) -CapUtc $capNowUtc.AddSeconds([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - $capAgeSec)
+            if ($null -ne $rejudge) {
+                # r4 pass 2 (adversary-0d08fb36.json A6): this refusal can come seconds before -DeadlineUtc (the check is bounded by it), so its release is the bounded one whichever
+                # request granted the claim (Invoke-ClaimRetryRelease: the reserve at most, never past the refusal's own print; one not answered turns the write suppression on)
+                $letGo = try { [string](Invoke-ClaimRetryRelease $deadline $req.claim.nonce) } catch { 'ERROR ' + ($_.Exception.Message -replace '\s+', ' ') }
+                $letGoText = & $letGoNote $letGo
+                # A7: a claim NOT confirmed let go is not "no claim taken": the detail then says no lease is taken, and the note says what became of the claim
+                # r4 pass 3 (adversary-c364ba7c.json A3): wherever the phrase sits (a detail goes on after it: "... on it (commit the spec first)")
+                # r5 (adversary-a4296bcc.json A7): only the detail's own fixed prose, its LAST occurrence (every builder names its paths before it), so a path holding the phrase is kept
+                $rejudgeWhy = [string]$rejudge.detail
+                $proseAt = $rejudgeWhy.LastIndexOf('no claim or lease is taken', [StringComparison]::Ordinal)
+                if ($letGoText -and $proseAt -ge 0) { $rejudgeWhy = $rejudgeWhy.Substring(0, $proseAt) + 'no lease is taken' + $rejudgeWhy.Substring($proseAt + 'no claim or lease is taken'.Length) }
+                $rejudgeDetail = "re-checked after the claim was taken, before its guard and any open: $rejudgeWhy$letGoText"
+                # r3 (adversary-32aedc36.json A4): once a batch receipt exists this refusal ends the run like the claim guard's below: the stop is set and the summary (LEASE_BATCH_RESULT,
+                # prior results, pending legs NOT_RUN) prints right before the typed exit 2
+                # r4 (adversary-67b88b8a.json A2): with the write suppression turned on FIRST, as the claim guard's no-room refusal does: the summary's write guard would re-read every
+                # accepted input with no bound, and this refusal comes after a check that ran for seconds (Stop-PlanRefused's rule for it: an alias can be retargeted onto batch.log
+                # while it runs). The summary is then on stdout only (BATCH_RESULT_NOT_LOGGED), and nothing more goes into -RunDir.
+                if ($batches.Count -gt 0) {
+                    Enable-WriteSuppression ([pscustomobject]@{ kind = 'content'; item = 0; code = [string]$rejudge.code; locationUnknown = $true; noAnswer = $false
+                        why = "the committed-spec re-check refused after a batch receipt, so nothing more is written into -RunDir (an input alias may have been retargeted while it ran)" })
+                    Set-Stop $rejudge.code 2; $script:summaryBeforeExit = { Write-RunSummary }
+                }
+                # r5 (adversary-e8732c68.json A5): the seam refusal reaches here as a usage refusal, after the release and the summary above, and exits as the usage error it is
+                if ($rejudge.PSObject.Properties['usage'] -and $rejudge.usage) { Stop-Usage "$([string]$rejudge.detail)$letGoText" }
+                if ($legPlanMode) { Stop-PlanRefused $rejudge.code $(if (@($rejudge.legs).Count) { [int]@($rejudge.legs)[0].planItem } else { 0 }) $rejudgeDetail } else { Stop-Usage "$($rejudge.code) $rejudgeDetail" }
+            }
+        }
+        $claimGuardSec = [double]($ClaimTtlSec - $ClaimRenewSec - 1); $claimGuardWhat ="the claim guard (-ClaimTtlSec $ClaimTtlSec less -ClaimRenewSec $ClaimRenewSec and 1 s)"
+        # r4 (A5): less the time the re-check took since the grant (never under the guard's minimum read time; a guard that then outlasts the margin is let go below, as before)
+        if ($req.granted -and -not $retryRoomGone) {
+            $recheckSpentSec = & $grantedAgeSec
+            if ($recheckSpentSec -gt 0) { $claimGuardSec = [Math]::Max([double]$script:GuardReadMinSec, $claimGuardSec - $recheckSpentSec); $claimGuardWhat += ", less the claim's $([Math]::Round($recheckSpentSec, 2)) s age at its guard (the commitment re-check)" }
+        }
         # r7 (adversary r6 pass 3 A1): cut to the room less Invoke-InputGuard's grace and the reserve, not the whole room, which the guard's worker waits for plus 0.5 s (or a fixed 2 s
         # under 2 s): the release and the refusal then fit before -DeadlineUtc. Too little for a content read to start: no guard, the saved refusal now, the claim released.
         $retryGrantNoRoom = ''
@@ -2640,7 +3171,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $retryRoom = ($deadline - [DateTime]::UtcNow).TotalSeconds
             $retryGuardSec = $retryRoom - $script:ClaimRetryGuardGraceSec - $script:ClaimRetryRequestReserveSec
             if ($retryGuardSec -lt $claimGuardSec) { $claimGuardSec = $retryGuardSec; $claimGuardWhat += ", cut to the run's deadline after an unfinished read (less $($script:ClaimRetryGuardGraceSec) s and $($script:ClaimRetryRequestReserveSec) s)" }
-            if ($claimGuardSec -lt $script:GuardReadMinSec) { $retryGrantNoRoom = "the claim was then granted with $([Math]::Round([Math]::Max(0.0, $retryRoom), 2)) s left before -DeadlineUtc, too little for its guard (under $($script:GuardReadMinSec) s once $($script:ClaimRetryGuardGraceSec) s and $($script:ClaimRetryRequestReserveSec) s are kept), so it was released and no guard ran" }
+            if ($claimGuardSec -lt $script:GuardReadMinSec) { $retryGrantNoRoom = "the claim was then granted with $([Math]::Round([Math]::Max(0.0, $retryRoom), 2)) s left before -DeadlineUtc, too little for its guard (under $($script:GuardReadMinSec) s once $($script:ClaimRetryGuardGraceSec) s and $($script:ClaimRetryRequestReserveSec) s are kept), so no guard ran and it is let go" }
         }
         if ($retryRoomGone) { $hit = $unfinishedHit; if ($requestThrew) { $hit.why = "$($hit.why) (the claim request then threw: $requestThrew)" } elseif ($requestUnanswered) { $hit.why = "$($hit.why) ($requestUnanswered)" } }
         elseif ($retryGrantNoRoom) { $hit = $unfinishedHit; $hit.why = "$($hit.why) ($retryGrantNoRoom) $(Get-ClaimWaitUnfinishedText $unfinished $noAnswers)" } else {
@@ -2649,8 +3180,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             # r4 (key3 H3): this runs before the batch try below, so a throw here once the claim is granted releases the claim and ends typed (exit 2), never an exit 1 with the claim held to its TTL
             try { $hit = Invoke-InputGuard }
             catch {
-                if ($req.granted) { try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { } }
-                Stop-PlanRefused 'LEG_PLAN_INVALID' 0 "the plan could not be re-validated once the claim was held: $($_.Exception.Message -replace '\s+', ' ')"
+                $guardThrew = $_.Exception.Message -replace '\s+', ' '
+                $letGoText = $(if ($req.granted) { & $letGoNote (& $letGoGranted) } else { '' })   # r4 (A6 sibling): the release's answer is said
+                Stop-PlanRefused 'LEG_PLAN_INVALID' 0 "the plan could not be re-validated once the claim was held: $guardThrew$letGoText"
             }
             $script:guardBudget = $null
         }
@@ -2677,7 +3209,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         }
         if ($hit) {
             # the ticket is left to be reaped as dead-pid (the process ends in this refusal): no claim-folder I/O ahead of the bounded release and the typed refusal
-            if ($req.granted) { try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { } }
+            if ($req.granted) { $letGoText = & $letGoNote (& $letGoGranted); if ($letGoText) { $hit | Add-Member -NotePropertyName why -NotePropertyValue "$($hit.why)$letGoText" -Force } }   # r4 (A6 sibling): the release's answer is said
             # r3 (opus r2b H3): once a batch receipt exists, this refusal ends the run like any other stop: the summary (receiptPersistFailures included) is printed before the typed
             # exit 2. A location hit turns the write suppression on first (Test-OpenOutputAlias's rule): the refused input may be batch.log itself, so nothing more goes into -RunDir.
             # r3 pass 3 (adversary r3 A1): the summary runs inside the refusal, AFTER its own log line, so the logWriteFailures it reports counts that line too.
@@ -2698,8 +3230,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # r8 rule 4 (adversary r7 pass 3 A5): the margin is the claim's age by its OWN claimedUtc when that is the longer (a long census inside the request is spent from the same expiry); an unreadable stamp keeps the measure above
         if ($req.granted) { $claimAgeSec = Get-VenueClaimAgeSec -Claim $req.claim; if ($null -ne $claimAgeSec -and $claimAgeSec -gt $guardSec) { $guardSec = $claimAgeSec } }
         if ($req.granted -and $guardSec -ge ($ClaimTtlSec - $ClaimRenewSec)) {
-            try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { }
-            LogBest "CLAIM_LAPSED_IN_GUARD batch=$batchNo guardSec=$([int]$guardSec) ttlSec=$ClaimTtlSec renewSec=$ClaimRenewSec (the claim was let go before the keeper started; asked for again)"
+            $letGo = & $letGoGranted   # r4 (A6 sibling): the release's answer is said
+            $letGoText = & $letGoNote $letGo
+            LogBest "CLAIM_LAPSED_IN_GUARD batch=$batchNo guardSec=$([int]$guardSec) ttlSec=$ClaimTtlSec renewSec=$ClaimRenewSec ($(if ($letGoText) { 'its release was tried' } else { 'the claim was let go' }) before the keeper started; asked for again)$letGoText"
             if ([DateTime]::UtcNow.AddSeconds($ClaimPollSec) -ge $deadline) { break }
             continue
         }

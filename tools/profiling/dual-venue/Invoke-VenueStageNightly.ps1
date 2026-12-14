@@ -426,7 +426,8 @@ function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [stri
 function Get-LastLine([string]$Text, [string]$Pattern) { @($Text -split "`r?`n" | Where-Object { $_ -match $Pattern }) | Select-Object -Last 1 }
 
 # ------------------------------------------------------------------ 1. the plan ----------------------------------------------------------------------------------------
-$repo = $(if ($RepoRoot) { $RepoRoot } else { (Resolve-Path (Join-Path $here '..\..\..')).Path })
+# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r10 (adversary-9a212436.json A3 sibling): -LiteralPath, as the leg's own default; a wildcard resolve read a checkout named co[1] as 'co1'
+$repo = $(if ($RepoRoot) { $RepoRoot } else { (Resolve-Path -LiteralPath (Join-Path $here '..\..\..')).Path })
 $mainRoot = Get-VenueMainRoot -From $repo
 $tablePath = $(if ($VenueTablePath) { $VenueTablePath } else { Join-Path $here 'venues.json' })
 $canonicalReceipt = [IO.Path]::GetFullPath((Join-Path $mainRoot '.claude-state\dual-venue\stage-nightly.jsonl'))
