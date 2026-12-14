@@ -39,16 +39,16 @@ struct Reference
         seen = true;
         return ms;
     }
-    // How many bad frames the first counted trial found already known bad before its timed visits (-1: none yet; the
-    // entry row's key is 0 or 1, the span row's 0..4). A later trial is comparable only with the same key (adversary
-    // pass-2 A4 on b21ab6aa; the span row too since pass-3 A3 on 93fb8829). The probe is racy (pass-3 A2: BAD can be
-    // published between the probe and the timer), so this is defence in depth: what keeps a stall in a bad-frame visit
-    // from being retried away is the BadFrameStalled refusal, which needs no probe.
-    int badKnownAtStart = -1;
-    bool comparable( int knownAtStart )
+    // How many of the trial's timed bad-frame visits took the known-bad shortcut (no decode, no cache wait), read from
+    // each visit itself (-1: no trial recorded yet; the entry row's key is its first visit, 0 or 1; the span row's is
+    // its four damaged visits, 0..4). A later trial is comparable only with the first trial's key (adversary pass-2 A4
+    // on b21ab6aa, pass-3 A3 on 93fb8829). No probe before the visit is used: BAD can be published between a probe and
+    // the timer (pass-3 A2 on 93fb8829, pass-4 A2 on ed43b75e), but which path the timed visit took is what it timed.
+    int badShortcutKey = -1;
+    bool comparable( int shortcuts )
     {
-        if( badKnownAtStart < 0 ) badKnownAtStart = knownAtStart;
-        return badKnownAtStart == knownAtStart;
+        if( badShortcutKey < 0 ) badShortcutKey = shortcuts;
+        return badShortcutKey == shortcuts;
     }
 };
 
@@ -57,19 +57,11 @@ inline bool finite( double ms )
     return std::isfinite( ms );
 }
 
-// A clean render the reference may admit: it succeeded, and its time is finite and positive (pass-3 A5, A7).
+// A clean render the reference may admit: the render reported success and its time is finite (pass-3 A5, A7). Success
+// is the reader's own flag (LiveR4Ops::cleanRender), never inferred from the elapsed time (pass-4 A1 on ed43b75e).
 inline bool admissibleClean( bool ok, double ms )
 {
-    return ok && finite( ms ) && ms > 0.0;
-}
-
-// Runs trial(0), trial(1), ... until one returns true or maxTrials have run; the index of that trial, or -1.
-template <typename Trial>
-int firstTrialWithinBounds( int maxTrials, Trial trial )
-{
-    for( int t = 0; t < maxTrials; ++t )
-        if( trial( t ) ) return t;
-    return -1;
+    return ok && finite( ms );
 }
 
 // Held / OutOfBounds are counted trial verdicts; NotComparable / CleanRenderFailed are not counted (a later trial may
@@ -134,20 +126,21 @@ struct EntrySample
 {
     double cleanMs = 0.0, refMs = 0.0, badFirstMs = 0.0, badSecondMs = 0.0, worstGoodMs = 0.0;
     uint64_t cachedGood = 0;   // timed good visits (k + 1 ..) that a cache worker served
-    bool badKnownAtStart = false;
+    bool badFirstShortcut = false;   // the timed first visit to the bad frame took the known-bad shortcut
 };
 
 struct SpanSample
 {
     double cleanMs = 0.0, refMs = 0.0, worstSpanMs = 0.0, worstDamagedMs = 0.0, seekMs = 0.0;
     uint64_t cachedGood = 0;   // timed good visits (spanFirst - 1 and the seek target) that a cache worker served
-    int knownAtStart = 0;      // span frames already known bad before the timed visits
+    int shortcutVisits = 0;    // timed damaged visits that took the known-bad shortcut
     bool seekRan = false;      // the seek was timed (seekMs is a measurement, not the default)
 };
 
 // Ops (the live reader or a fake): bool cleanRender(double *ms) (false: the render failed); bool startCache() (true
 // when the cache holds frames); double visit(uint64_t frame); bool lastVisitServedByCache() (the visit just made was
 // served by a cache worker, read from that visit itself, never from residency afterwards: pass-3 A4); bool
+// lastVisitTookShortcut() (the visit just made returned on the known-bad check, before any decode or cache wait); bool
 // knownBad(uint64_t frame); uint64_t frames(). The caller prints the sample and then disables the cache.
 template <typename Ops>
 Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
@@ -163,9 +156,10 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     s.refMs = ref->admit( s.cleanMs );
     *out = s;
     if( !ops.startCache() ) return Outcome::NoCache;   // A2: the cache holds no frame
-    s.badKnownAtStart = ops.knownBad( k );
-    const bool comparable = ref->comparable( s.badKnownAtStart ? 1 : 0 );   // recorded by the first counted trial
     s.badFirstMs = ops.visit( k );
+    s.badFirstShortcut = ops.lastVisitTookShortcut();
+    // Pass-4 A2: the key is the path the timed visit took, recorded by the first trial that gets here.
+    const bool comparable = ref->comparable( s.badFirstShortcut ? 1 : 0 );
     *out = s;
     if( !finite( s.badFirstMs ) ) return Outcome::TimingNotFinite;
     // Pass-3 A2: a first visit past one clean render is the stall R4 exists to catch. It is refused, never retried: a
@@ -177,21 +171,25 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     *out = s;
     if( !finite( s.badSecondMs ) ) return Outcome::TimingNotFinite;
     if( !( s.badSecondMs <= kSlackMs ) ) return Outcome::BadFrameStalled;
-    bool allFinite = true;
     for( uint64_t i = k + 1; i < frames; ++i )
     {
         const double ms = ops.visit( i );
         if( ops.lastVisitServedByCache() ) ++s.cachedGood;
-        if( !finite( ms ) ) allFinite = false;   // A7: a NaN never drops out of the maximum
-        else if( ms > s.worstGoodMs ) s.worstGoodMs = ms;
+        if( !finite( ms ) )   // A7: a NaN never drops out of the maximum
+        {
+            *out = s;
+            return Outcome::TimingNotFinite;
+        }
+        if( ms > s.worstGoodMs ) s.worstGoodMs = ms;
     }
     *out = s;
-    if( !allFinite ) return Outcome::TimingNotFinite;
     // A2 (pass 1) / A1 (pass 2) / A4 (pass 3): at least one TIMED good visit was served by a cache worker; a frame the
     // trial never timed, or one a worker published after the foreground rendered it itself, does not count.
     if( s.cachedGood == 0 ) return Outcome::NoCache;
-    if( !entryBoundsHold( s.refMs, s.badFirstMs, s.badSecondMs, s.worstGoodMs ) ) return Outcome::OutOfBounds;
-    return comparable ? Outcome::Held : Outcome::NotComparable;
+    // Pass-4 A4: a trial on another path than the first is not counted, in or out of bounds.
+    if( !comparable ) return Outcome::NotComparable;
+    return entryBoundsHold( s.refMs, s.badFirstMs, s.badSecondMs, s.worstGoodMs ) ? Outcome::Held
+                                                                                 : Outcome::OutOfBounds;
 }
 
 // The span row: C1 on spanFirst..spanLast, a visit to every frame from spanFirst - 1 to spanLast, then a seek past it.
@@ -211,39 +209,44 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     s.refMs = ref->admit( s.cleanMs );
     *out = s;
     if( !ops.startCache() ) return Outcome::NoCache;   // A2 sibling
-    for( uint64_t i = spanFirst; i <= spanLast; ++i )
-        if( ops.knownBad( i ) ) ++s.knownAtStart;
-    const bool comparable = ref->comparable( s.knownAtStart );   // pass-3 A3: the entry row's rule, per span
-    bool allFinite = true;
     for( uint64_t i = spanFirst - 1; i <= spanLast; ++i )
     {
         const double ms = ops.visit( i );
         const bool served = ops.lastVisitServedByCache();
+        const bool shortcut = ops.lastVisitTookShortcut();
         if( !finite( ms ) )
         {
-            allFinite = false;
-            continue;
+            *out = s;
+            return Outcome::TimingNotFinite;
         }
         if( ms > s.worstSpanMs ) s.worstSpanMs = ms;
         if( i == spanFirst - 1 )
         {
             if( served ) ++s.cachedGood;
+            continue;
         }
-        else if( ms > s.worstDamagedMs )
-            s.worstDamagedMs = ms;
+        if( shortcut ) ++s.shortcutVisits;
+        if( ms > s.worstDamagedMs ) s.worstDamagedMs = ms;
+        // Pass-3 A3 / pass-4 A3: a damaged-frame visit past two clean renders is a stall, refused at once (no later
+        // visit, no seek), never retried.
+        if( !( ms <= 2.0 * s.refMs + kSlackMs ) )
+        {
+            *out = s;
+            return Outcome::BadFrameStalled;
+        }
     }
+    // Pass-3 A3 / pass-4 A2: the entry row's rule, keyed by how many damaged visits took the shortcut.
+    const bool comparable = ref->comparable( s.shortcutVisits );
     s.seekMs = ops.visit( seekTo );
+    s.seekRan = true;
     if( ops.lastVisitServedByCache() ) ++s.cachedGood;
-    if( !finite( s.seekMs ) ) allFinite = false;
     *out = s;
+    if( !finite( s.seekMs ) ) return Outcome::TimingNotFinite;
     for( uint64_t i = spanFirst; i <= spanLast; ++i )
         if( !ops.knownBad( i ) ) return Outcome::SpanNotKnownBad;
-    if( !allFinite ) return Outcome::TimingNotFinite;
-    // Pass-3 A3: a damaged-frame visit past two clean renders is a stall, refused, never retried.
-    if( !( s.worstDamagedMs <= 2.0 * s.refMs + kSlackMs ) ) return Outcome::BadFrameStalled;
     if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2 sibling: no good visit was served by a cache worker
-    if( !spanBoundsHold( s.refMs, s.worstSpanMs, s.seekMs ) ) return Outcome::OutOfBounds;
-    return comparable ? Outcome::Held : Outcome::NotComparable;
+    if( !comparable ) return Outcome::NotComparable;   // pass-4 A4
+    return spanBoundsHold( s.refMs, s.worstSpanMs, s.seekMs ) ? Outcome::Held : Outcome::OutOfBounds;
 }
 
 // A recorded or adversarial trial for the pure rows: fixed timings, and a known-bad registry the test controls.
