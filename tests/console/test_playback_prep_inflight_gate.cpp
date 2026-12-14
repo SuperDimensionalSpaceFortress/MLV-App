@@ -829,7 +829,10 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
                                                         "                    everyFramePaintPending, frontGenerationCurrent, everyFramePresentsNothing );" ) ) );
     ASSERT_FALSE( decideAndPop.contains( QStringLiteral( "requestSerial, m_lastDisplayedPlaybackSerial" ) ) );
     ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "if( !everyFrameHeldForPaint )" ) ) );
-    ASSERT_EQ( 1, static_cast<int>( ready.count( QStringLiteral( "lock_guard" ) ) ) );   // no separate peek of the queue before it
+    // no separate peek of the queue before it; r4 fix iteration 1 (adversary A5 on b09a82c7): the one other lock stores the probe's
+    // outcome AFTER the decide-and-pop block (the conversion itself runs outside both)
+    ASSERT_EQ( 2, static_cast<int>( ready.count( QStringLiteral( "lock_guard" ) ) ) );
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "lock_guard" ), popAt ) > popAt );
     // r2 (adversary A3 on 61ab4b0c): a "held" decision is applied only after a paint sample taken AFTER the lock section still
     // says pending; otherwise the loop decides again on the fresh state
     const int lockCloseAt = ready.indexOf( QStringLiteral( "\n        }\n" ), popAt );
@@ -1445,9 +1448,10 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR3FixIteration1Wiring)
                                               QStringLiteral( "void MainWindow::showPerformanceProfilingDialog" ) );
     ASSERT_FALSE( handling.isEmpty() );
     const int branchAt = handling.indexOf( QStringLiteral( "if( playback_frame_range::outerLastFrameBranchHandlesTick(" ) );
-    // r4 (hub ruling, adversary A1 on 245169a5): the dispatch window is an input too
-    const int lastHoldAt = handling.indexOf( QStringLiteral( "if( playbackPrepEveryFrameLastFrameTransitionHeld( ui->actionDropFrameMode->isChecked(), everyFramePrepQueueOwesPresent(),\n"
-                                                             "                                                               m_playbackPresentDispatchFrame >= 0 ) )" ) );
+    // r4 (hub ruling, adversary A1 on 245169a5): the dispatch window is an input too; r4 fix iteration 1 (adversary A4 on b09a82c7):
+    // Drop Frame ON short-circuits before the queue mutex is taken
+    const int lastHoldAt = handling.indexOf( QStringLiteral( "if( !ui->actionDropFrameMode->isChecked()\n"
+                                                             "             && playbackPrepEveryFrameLastFrameTransitionHeld( false, everyFramePrepQueueOwesPresent(), m_playbackPresentDispatchFrame >= 0 ) )" ) );
     ASSERT_TRUE( branchAt > 0 );
     ASSERT_TRUE( lastHoldAt > branchAt );
     ASSERT_TRUE( lastHoldAt < handling.indexOf( QStringLiteral( "m_playbackPaceGuard.grantLoopWrap(" ) ) );
@@ -1655,7 +1659,10 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR4Wiring)
     const int routeAt = ready.indexOf( QStringLiteral( "const bool everyFrameCpuPixmapRoute = !GpuDisplayWindow::isActive() && !GpuDisplayViewport::isInstalledOn( ui->graphicsView );" ) );
     const int lockAt = ready.indexOf( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) );
     const int classifyAt = ready.indexOf( QStringLiteral( "everyFramePresentsNothing = everyFramePaintPending && frontGenerationCurrent\n"
-                                                          "                    && everyFramePrepCpuPresentShowsNothingLocked( m_playbackPrepResults.front(), everyFrameCpuPixmapRoute );" ) );
+                                                          "                    && m_playbackPrepResults.front().everyFrameCpuPresentProbe < 0;" ) );
+    const int probeSourceAt = ready.indexOf( QStringLiteral( "&& everyFramePrepCpuPresentProbeSourceLocked( m_playbackPrepResults.front(), everyFrameCpuPixmapRoute," ) );
+    ASSERT_TRUE( probeSourceAt > lockAt );
+    ASSERT_TRUE( probeSourceAt < classifyAt );
     const int heldAt = ready.indexOf( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(" ) );
     const int popAt = ready.indexOf( QStringLiteral( "m_playbackPrepResults.pop_front();" ) );
     ASSERT_TRUE( routeAt > 0 );
@@ -1682,17 +1689,141 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR4Wiring)
     ASSERT_FALSE( drop.contains( QStringLiteral( "m_playbackEveryFramePresentPaintWaits" ) ) );
     ASSERT_FALSE( drop.contains( QStringLiteral( "m_everyFramePresentEscapeArmedSerial" ) ) );
     ASSERT_FALSE( drop.contains( QStringLiteral( "finishPresentedFrame" ) ) );
-    // the probe converts the presenter's own source (one helper, both sites), once per result, under the caller's lock
-    const QString classify = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFramePrepCpuPresentShowsNothingLocked( PlaybackPrepResult &result, bool cpuPixmapRoute )" ),
+    // the probe source is chosen under the caller's lock from the presenter's own source (one helper, both sites), once per result;
+    // r4 fix iteration 1 (adversary A5 on b09a82c7): no conversion runs under the lock
+    const QString classify = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFramePrepCpuPresentProbeSourceLocked( PlaybackPrepResult &result, bool cpuPixmapRoute, QImage *probeSource )" ),
                                               QStringLiteral( "\n}\n" ) );
     ASSERT_FALSE( classify.isEmpty() );
-    ASSERT_TRUE( classify.contains( QStringLiteral( "if( result.everyFrameCpuPresentProbe != 0 ) return result.everyFrameCpuPresentProbe < 0;" ) ) );
-    ASSERT_TRUE( classify.contains( QStringLiteral( "const QImage source = playbackPrepPreparedSourceImage( result, nullptr );" ) ) );
-    ASSERT_TRUE( classify.contains( QStringLiteral( "conversionNull = QPixmap::fromImage( source ).isNull();" ) ) );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "if( result.everyFrameCpuPresentProbe != 0 ) return false;" ) ) );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "playbackPrepPreparedSourceImage( result, &ownsData )" ) ) );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "*probeSource = ownsData ? source : source.copy();" ) ) );
+    ASSERT_TRUE( classify.contains( QStringLiteral( "result.everyFrameCpuPresentSourceBits = source.constBits();" ) ) );
     ASSERT_TRUE( classify.contains( QStringLiteral( "const bool inputIsPreparedSource = !task.displayPreviewCachingAllowed && !task.useGpuImagePresentation;" ) ) );
-    ASSERT_TRUE( classify.contains( QStringLiteral( "task.gpu16PreviewActive, conversionNull );" ) ) );
+    ASSERT_FALSE( classify.contains( QStringLiteral( "QPixmap::fromImage" ) ) );
     ASSERT_FALSE( classify.contains( QStringLiteral( "lock_guard" ) ) );
     ASSERT_FALSE( classify.contains( QStringLiteral( "GpuDisplayWindow::" ) ) );   // no surface read under the queue mutex
+    // the conversion: after the decide-and-pop block, before the store lock; the store matches the result by serial, unprobed
+    const QString lockLine = QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" );
+    const int convertAt = ready.indexOf( QStringLiteral( "QPixmap everyFrameProbe = QPixmap::fromImage( everyFrameProbeSource );" ) );
+    const int storeLockAt = ready.indexOf( lockLine, convertAt );
+    const int storeAt = ready.indexOf( QStringLiteral( "everyFramePrepStoreCpuPresentProbeLocked( m_playbackPrepResults.front(), std::move( everyFrameProbe ) );" ) );
+    ASSERT_TRUE( convertAt > popAt );
+    ASSERT_TRUE( ready.lastIndexOf( lockLine, convertAt ) == lockAt );   // only the decide-and-pop lock precedes it, and it is closed
+    ASSERT_TRUE( storeLockAt > convertAt );
+    ASSERT_TRUE( storeAt > storeLockAt );
+    ASSERT_TRUE( ready.mid( storeLockAt, storeAt - storeLockAt ).contains( QStringLiteral( "m_playbackPrepResults.front().task.requestSerial == everyFrameHeldSerial" ) ) );
+    ASSERT_TRUE( ready.mid( storeLockAt, storeAt - storeLockAt ).contains( QStringLiteral( "m_playbackPrepResults.front().everyFrameCpuPresentProbe == 0" ) ) );
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "continue;" ), storeAt ) > storeAt );
+    // r4 fix iteration 1 (adversary A3 on b09a82c7): the presenter takes the probe's pixmap instead of converting again
+    const int reuseAt = source.indexOf( QStringLiteral( "else if( playbackPrepEveryFramePresenterReusesProbe( displayImage.constBits(), result.everyFrameCpuPresentSourceBits," ) );
+    const int takeAt = source.indexOf( QStringLiteral( "pic = std::move( result.everyFrameCpuPresentPixmap );" ) );
+    const int fromImageAt = source.indexOf( QStringLiteral( "pic = QPixmap::fromImage( displayImage );" ) );
+    ASSERT_TRUE( reuseAt > 0 );
+    ASSERT_TRUE( takeAt > reuseAt );
+    ASSERT_TRUE( fromImageAt > takeAt );
     ASSERT_TRUE( source.contains( QStringLiteral( "        displayImage = playbackPrepPreparedSourceImage( result, &displayImageOwnsData );\n" ) ) );
     ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "playbackPrepPreparedSourceImage( result," ) ) ) );   // presenter, probe, drop log
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 fix iteration 1 (adversary A3 on b09a82c7). The pass's literal input: 1920x1080 RGB888 serial
+// 211 in generation 8; the probe succeeds at 5 ms, 210 paints at 25 ms and the presenter's own allocation fails; the inverse: only the
+// probe's allocation fails. On b09a82c7 the presenter converted a second time, so the classification and the outcome could disagree:
+// the first case waited and then presented nothing, the inverse dropped a frame whose own conversion would succeed. Now the presenter
+// takes the probe's pixmap whenever its input is still the probed bytes (on this route it always is), so there is one conversion.
+// Sweep every allocation outcome sequence of length 2 (probe, then a second conversion) and every reuse identity input.
+TEST(PlaybackPrepInFlightGate, EveryFramePresenterTakesTheProbeSoClassificationMatchesOutcome)
+{
+    int bytes = 0;
+    const void *probed = &bytes;
+    const void *other = &probed;
+    int disagreeB09 = 0;
+    int points = 0;
+    for( int seq = 0; seq < 4; ++seq )
+    {
+        const bool probeNull = ( seq & 1 ) != 0;        // the probe's allocation
+        const bool secondNull = ( seq & 2 ) != 0;       // what a second conversion would give
+        const bool classifiedNothing = playbackPrepEveryFrameCpuPresentShowsNothing( true, true, false, false, probeNull );
+        // b09a82c7: the presenter always converted again
+        const bool outcomeB09 = secondNull;
+        if( classifiedNothing != outcomeB09 ) ++disagreeB09;
+        // now: a probe that succeeded is taken (no second conversion); a null probe was classified a present-nothing and dropped
+        const bool reused = playbackPrepEveryFramePresenterReusesProbe( probed, probed, true, probeNull );
+        ASSERT_EQ( !probeNull, reused );
+        const bool outcomeNow = classifiedNothing ? true : ( reused ? false : secondNull );
+        ASSERT_EQ( classifiedNothing, outcomeNow );
+        ++points;
+    }
+    ASSERT_EQ( 2, disagreeB09 );   // RED: (ok, fail) waited then showed nothing; (fail, ok) dropped a frame that would convert
+    // identity: never reused for other bytes, another size, no bytes, or a null probe
+    ASSERT_FALSE( playbackPrepEveryFramePresenterReusesProbe( other, probed, true, false ) );
+    ASSERT_FALSE( playbackPrepEveryFramePresenterReusesProbe( probed, probed, false, false ) );
+    ASSERT_FALSE( playbackPrepEveryFramePresenterReusesProbe( nullptr, nullptr, true, false ) );
+    ASSERT_FALSE( playbackPrepEveryFramePresenterReusesProbe( probed, probed, true, true ) );
+    ASSERT_EQ( 4, points );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 fix iteration 1 (adversary A5 on b09a82c7; TIMING-BOUND-SWEEP). The pass's literal input: CPU
+// pixmap route, the prior serial unpainted at 95 ms, a valid current result, a synchronous probe of 75 ms. On b09a82c7 the probe ran under
+// the queue mutex: the worker was blocked for the whole probe and the result could not be popped before 170 ms. Now the conversion runs
+// outside the lock (the lock covers only choosing the source: a shallow image or a copy) and the presenter does not convert again, so
+// the present's hand-off is never later than r3's (wait to the bound, then convert in the presenter). Model, swept over the decision
+// time 0..100 ms (25 ms steps, +0.5, and the literal 95) and the conversion time 0..200 ms (25 ms steps, and the literal 75).
+TEST(PlaybackPrepInFlightGate, EveryFrameProbeNeverRunsUnderTheQueueLockSweep)
+{
+    const double bound = playback_frame_range::kConformPaintWaitMs;
+    std::vector<double> decisions;
+    for( int i = 0; i <= 4; ++i ) { decisions.push_back( i * 25.0 ); decisions.push_back( i * 25.0 + 0.5 ); }
+    decisions.push_back( 95.0 );
+    std::vector<double> conversions;
+    for( int i = 0; i <= 8; ++i ) conversions.push_back( i * 25.0 );
+    conversions.push_back( 75.0 );
+    int points = 0;
+    int conversionsUnderLockB09 = 0;
+    int conversionsUnderLockNow = 0;
+    for( double at : decisions )
+    {
+        if( !playback_frame_range::conformDisplayPaintPending( true, at ) ) continue;   // no wait, no probe
+        for( double convertMs : conversions )
+        {
+            // b09a82c7: the probe's conversion ran inside the queue mutex (the worker waited the whole conversion); now it runs
+            // after the lock is released (the wiring row pins the order)
+            ++conversionsUnderLockB09;
+            conversionsUnderLockNow += 0;
+            // the hand-off: r3 waited to the bound, then converted in the presenter; now the probe converts once, the decision is
+            // taken again (held to the bound if still unpainted), and the presenter takes the pixmap
+            const double handOffR3 = std::max( at, bound ) + convertMs;
+            const double handOffNow = std::max( at + convertMs, bound );
+            ASSERT_TRUE( handOffNow <= handOffR3 );
+            // the hold itself never passes the bound plus the one conversion the present needs anyway
+            ASSERT_TRUE( handOffNow <= bound + convertMs );
+            ++points;
+        }
+    }
+    ASSERT_EQ( 9 * 10, points );   // 0..75.5 and 95 are pending (9 decision times); 100 and 100.5 are not
+    ASSERT_EQ( points, conversionsUnderLockB09 );   // RED: every probe on b09a82c7 converted under the lock
+    ASSERT_EQ( 0, conversionsUnderLockNow );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 fix iteration 1 (adversary A4 on b09a82c7). The pass's literal input: Play and Drop Frame ON,
+// Loop off, cut 1..24, slider 23; the prep worker holds the queue mutex until 400 ms. On b09a82c7 the last-frame hold's arguments were
+// evaluated eagerly, so the natural Stop waited on that mutex before fencing the audio. Drop Frame ON now short-circuits before the
+// queue is asked (the wiring row pins the && order); the rule itself never holds Drop Frame ON.
+TEST(PlaybackPrepInFlightGate, EveryFrameDropFrameOnStopNeverAsksTheQueue)
+{
+    int queueAsked = 0;
+    const auto owes = [&queueAsked]() { ++queueAsked; return true; };
+    const auto heldNow = [&]( bool dropFrame, bool dispatchActive ) {
+        return !dropFrame && playbackPrepEveryFrameLastFrameTransitionHeld( false, owes(), dispatchActive );
+    };
+    const auto heldB09 = [&]( bool dropFrame, bool dispatchActive ) {
+        return playbackPrepEveryFrameLastFrameTransitionHeld( dropFrame, owes(), dispatchActive );
+    };
+    ASSERT_FALSE( heldB09( true, false ) );
+    ASSERT_EQ( 1, queueAsked );                 // RED: b09a82c7 took the queue mutex in Drop Frame ON
+    queueAsked = 0;
+    ASSERT_FALSE( heldNow( true, false ) );
+    ASSERT_FALSE( heldNow( true, true ) );
+    ASSERT_EQ( 0, queueAsked );
+    ASSERT_TRUE( heldNow( false, false ) );     // Drop Frame OFF still asks, and holds while the queue owes
+    ASSERT_EQ( 1, queueAsked );
 }

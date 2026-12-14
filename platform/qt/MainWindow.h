@@ -898,6 +898,11 @@ private:
         // taken once before any paint wait (MainWindow::everyFramePrepCpuPresentShowsNothingLocked): 0 = not yet, 1 = presents,
         // -1 = shows nothing.
         int everyFrameCpuPresentProbe = 0;
+        // r4 fix iteration 1 (adversary A3/A5 on b09a82c7): the probe's conversion and the bytes it converted. The presenter uses this
+        // pixmap when its conversion input is still those bytes, unmodified, so the probe IS the conversion (never a second one that
+        // could disagree with the classification). Taken out of the queue mutex; mutable so the const presenter can move it out.
+        mutable QPixmap everyFrameCpuPresentPixmap;
+        const uchar *everyFrameCpuPresentSourceBits = nullptr;
     };
 
     Ui::MainWindow *ui;
@@ -1695,7 +1700,8 @@ private:
     // holds share, each with its own bounded wait and escape counter.
     bool displayedPlaybackSerialSubmittedUnpainted();
     bool everyFrameDisplayedPaintPending( bool *boundExpired );
-    bool everyFramePrepCpuPresentShowsNothingLocked( PlaybackPrepResult &result, bool cpuPixmapRoute );
+    bool everyFramePrepCpuPresentProbeSourceLocked( PlaybackPrepResult &result, bool cpuPixmapRoute, QImage *probeSource );
+    static void everyFramePrepStoreCpuPresentProbeLocked( PlaybackPrepResult &result, QPixmap &&probe );
     static QImage playbackPrepPreparedSourceImage( const PlaybackPrepResult &result, bool *ownsData );
     bool everyFramePrepAdvanceHeld();
     void postEveryFramePresentRetry();

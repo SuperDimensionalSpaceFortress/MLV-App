@@ -246,6 +246,15 @@ inline bool playbackPrepEveryFrameCpuPresentShowsNothing( bool cpuPixmapRoute, b
     return conversionNull;
 }
 
+// r4 fix iteration 1 (adversary A3 on b09a82c7): the probe's pixmap is the presenter's conversion -- the presenter takes it instead of
+// converting again -- whenever its conversion input is still the probed bytes (\a displayBits == \a probedBits, same size), unmodified
+// since. Then the classification and the outcome are one conversion and cannot disagree (a probe that succeeds is never followed by a
+// conversion that fails; a probe that fails was that conversion). A null probe is never reused (it was classified a present-nothing).
+inline bool playbackPrepEveryFramePresenterReusesProbe( const void *displayBits, const void *probedBits, bool sameSize, bool probeNull )
+{
+    return !probeNull && displayBits != nullptr && displayBits == probedBits && sameSize;
+}
+
 // r3 (adversary A3 on 94c04722): what the inline telemetry records -- the route the frame actually took. A frame eligible for the
 // inline route but diverted to the queue is a worker-prepared frame: neither inline field is true for it.
 inline bool playbackPrepInlinePresentTaken( bool inlineEligible, bool divertedToQueue )

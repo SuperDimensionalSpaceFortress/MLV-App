@@ -3518,28 +3518,47 @@ QImage MainWindow::playbackPrepPreparedSourceImage( const PlaybackPrepResult &re
 
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 (adversary A2 on 245169a5): whether the presenter would show nothing for \a result on the
 // CPU pixmap route -- no image to convert (its first present_nothing exit) or a null QPixmap conversion (its null-pixmap exit) --
-// decided BEFORE any paint wait, so such a result is never retained with its slot nor counted as a present-paint wait. Taken once per
-// result and stored on it (everyFrameCpuPresentProbe), under the decide-and-pop lock (the worker may replace the unconsumed results
-// otherwise); \a cpuPixmapRoute is sampled by the caller before that lock (no surface read under m_playbackPrepMutex). The probe
-// converts the same source the presenter does (playbackPrepPreparedSourceImage); a conversion input the probe cannot see (preview
-// cache, GPU-presentation rescale, the 16-bit fallback) is not classified and keeps the presenter's own exits.
-bool MainWindow::everyFramePrepCpuPresentShowsNothingLocked( PlaybackPrepResult &result, bool cpuPixmapRoute )
+// decided BEFORE any paint wait, so such a result is never retained with its slot nor counted as a present-paint wait. Decided once
+// per result and stored on it (everyFrameCpuPresentProbe); \a cpuPixmapRoute is sampled by the caller before the queue mutex (no
+// surface read under m_playbackPrepMutex). The probe converts the same source the presenter does (playbackPrepPreparedSourceImage);
+// a conversion input the probe cannot see (preview cache, GPU-presentation rescale, the 16-bit fallback) is not classified and keeps
+// the presenter's own exits.
+// r4 fix iteration 1 (adversary A5 on b09a82c7): the conversion never runs under the queue mutex. Called under it, this decides what
+// needs no conversion (not classified, or no image at all) and otherwise returns true with \a probeSource set to an image the caller
+// may convert AFTER releasing the lock -- the owned QImage (shared, so a replace that frees the result leaves it valid) or a deep copy
+// of a wrapped buffer -- and records the live bytes (everyFrameCpuPresentSourceBits) the presenter later matches to reuse the probe.
+bool MainWindow::everyFramePrepCpuPresentProbeSourceLocked( PlaybackPrepResult &result, bool cpuPixmapRoute, QImage *probeSource )
 {
-    if( result.everyFrameCpuPresentProbe != 0 ) return result.everyFrameCpuPresentProbe < 0;
+    if( result.everyFrameCpuPresentProbe != 0 ) return false;
     const PlaybackPrepTask &task = result.task;
     const bool inputIsPreparedSource = !task.displayPreviewCachingAllowed && !task.useGpuImagePresentation;
-    bool conversionNull = false;
-    bool preparedSourceNull = true;
-    if( cpuPixmapRoute && inputIsPreparedSource )
+    bool ownsData = false;
+    const QImage source = ( cpuPixmapRoute && inputIsPreparedSource ) ? playbackPrepPreparedSourceImage( result, &ownsData ) : QImage();
+    if( !cpuPixmapRoute || !inputIsPreparedSource || source.isNull() )
     {
-        const QImage source = playbackPrepPreparedSourceImage( result, nullptr );
-        preparedSourceNull = source.isNull();
-        if( !preparedSourceNull ) conversionNull = QPixmap::fromImage( source ).isNull();
+        result.everyFrameCpuPresentProbe = playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, inputIsPreparedSource,
+                                                                                         source.isNull(), task.gpu16PreviewActive,
+                                                                                         false ) ? -1 : 1;
+        return false;
     }
-    const bool showsNothing = playbackPrepEveryFrameCpuPresentShowsNothing( cpuPixmapRoute, inputIsPreparedSource, preparedSourceNull,
-                                                                            task.gpu16PreviewActive, conversionNull );
+    *probeSource = ownsData ? source : source.copy();
+    if( probeSource->isNull() )   // the copy itself failed: not classified (the presenter converts and keeps its own exit)
+    {
+        result.everyFrameCpuPresentProbe = 1;
+        return false;
+    }
+    result.everyFrameCpuPresentSourceBits = source.constBits();
+    return true;
+}
+
+// r4 fix iteration 1 (adversary A3/A5 on b09a82c7): stores the probe's outcome on the result it was taken for (the caller holds the
+// queue mutex and has matched the result): a null conversion is a present-nothing; a non-null one is kept for the presenter to use.
+void MainWindow::everyFramePrepStoreCpuPresentProbeLocked( PlaybackPrepResult &result, QPixmap &&probe )
+{
+    const bool showsNothing = playbackPrepEveryFrameCpuPresentShowsNothing( true, true, false, result.task.gpu16PreviewActive,
+                                                                            probe.isNull() );
     result.everyFrameCpuPresentProbe = showsNothing ? -1 : 1;
-    return showsNothing;
+    if( !showsNothing ) result.everyFrameCpuPresentPixmap = std::move( probe );
 }
 
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the Drop Frame OFF tick hold (playbackHandling). The engine asks for no next frame while the
@@ -6611,6 +6630,8 @@ void MainWindow::onPlaybackPrepResultReady( void )
         const bool everyFrameCpuPixmapRoute = !GpuDisplayWindow::isActive() && !GpuDisplayViewport::isInstalledOn( ui->graphicsView );
         bool everyFrameHeldForPaint = false;
         uint64_t everyFrameHeldSerial = 0;
+        bool everyFrameProbeNeeded = false;
+        QImage everyFrameProbeSource;
         everyFramePaintEscaped = false;
         everyFramePresentsNothing = false;
         {
@@ -6624,20 +6645,39 @@ void MainWindow::onPlaybackPrepResultReady( void )
                 const bool frontGenerationCurrent = playbackPrepCompletedResultShouldPresent(
                     frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
                 // r4 (adversary A2 on 245169a5): nor one the presenter would show nothing for -- classified before the wait, only
-                // when it would otherwise wait, then popped and dropped below as a present-nothing (no slot kept, no wait counted)
+                // when it would otherwise wait, then popped and dropped below as a present-nothing (no slot kept, no wait counted).
+                // r4 fix iteration 1 (adversary A5 on b09a82c7): a classification that needs the conversion takes it after this lock
+                // (below), never under it; nothing is decided or popped on this pass then
+                everyFrameProbeNeeded = everyFramePaintPending && frontGenerationCurrent
+                    && everyFramePrepCpuPresentProbeSourceLocked( m_playbackPrepResults.front(), everyFrameCpuPixmapRoute,
+                                                                  &everyFrameProbeSource );
                 everyFramePresentsNothing = everyFramePaintPending && frontGenerationCurrent
-                    && everyFramePrepCpuPresentShowsNothingLocked( m_playbackPrepResults.front(), everyFrameCpuPixmapRoute );
+                    && m_playbackPrepResults.front().everyFrameCpuPresentProbe < 0;
                 everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(
                     everyFramePaintPending, frontGenerationCurrent, everyFramePresentsNothing );
                 everyFramePaintEscaped = everyFramePaintBoundExpired;
                 everyFrameHeldSerial = frontTask.requestSerial;
             }
-            if( !everyFrameHeldForPaint )
+            if( !everyFrameHeldForPaint && !everyFrameProbeNeeded )
             {
                 result = std::move( m_playbackPrepResults.front() );
                 result.task.rebindOwnedImagePointers();
                 m_playbackPrepResults.pop_front();
             }
+        }
+        if( everyFrameProbeNeeded )
+        {
+            // r4 fix iteration 1 (adversary A5 on b09a82c7): the probe conversion runs outside the queue mutex (the worker never waits
+            // on it). Its outcome is stored only on the result it was taken for, if that is still the unprobed front; then the decision
+            // is taken again on the fresh paint state. The presenter later uses this pixmap (adversary A3: one conversion, not two).
+            QPixmap everyFrameProbe = QPixmap::fromImage( everyFrameProbeSource );
+            everyFrameProbeSource = QImage();
+            std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
+            if( !m_playbackPrepResults.empty()
+             && m_playbackPrepResults.front().task.requestSerial == everyFrameHeldSerial
+             && m_playbackPrepResults.front().everyFrameCpuPresentProbe == 0 )
+                everyFramePrepStoreCpuPresentProbeLocked( m_playbackPrepResults.front(), std::move( everyFrameProbe ) );
+            continue;
         }
         if( !everyFrameHeldForPaint ) break;
         bool resampleBoundExpired = false;
@@ -8871,6 +8911,15 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         if( cachedPixmapAvailable )
         {
             pic = cachedPixmap;
+        }
+        else if( playbackPrepEveryFramePresenterReusesProbe( displayImage.constBits(), result.everyFrameCpuPresentSourceBits,
+                                                             displayImage.size() == result.everyFrameCpuPresentPixmap.size(),
+                                                             result.everyFrameCpuPresentPixmap.isNull() ) )
+        {
+            // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 fix iteration 1 (adversary A3 on b09a82c7): the pre-wait probe converted these
+            // very bytes, unmodified since, so it IS this conversion: taken, never converted a second time (the classification and
+            // the outcome cannot disagree)
+            pic = std::move( result.everyFrameCpuPresentPixmap );
         }
         else
         {
@@ -15138,9 +15187,10 @@ void MainWindow::playbackHandling(int timeDiff)
             // ahead of it. No pace credit is spent while held.
             // r4 (hub ruling, adversary A1 on 245169a5): and while drawFrameReady's dispatch window is open -- its early advance runs
             // after the accept and before the enqueue, so the queue does not owe the accepted final frame yet. The window closes when
-            // that call returns; the periodic timer retries the held tick.
-            if( playbackPrepEveryFrameLastFrameTransitionHeld( ui->actionDropFrameMode->isChecked(), everyFramePrepQueueOwesPresent(),
-                                                               m_playbackPresentDispatchFrame >= 0 ) )
+            // that call returns; the periodic timer retries the held tick. r4 fix iteration 1 (adversary A4 on b09a82c7): Drop Frame ON
+            // never asks -- the queue mutex is taken only in Drop Frame OFF, so its natural Stop fences the audio without waiting on prep.
+            if( !ui->actionDropFrameMode->isChecked()
+             && playbackPrepEveryFrameLastFrameTransitionHeld( false, everyFramePrepQueueOwesPresent(), m_playbackPresentDispatchFrame >= 0 ) )
             {
                 ++m_playbackEveryFramePrepHolds;
                 return;
