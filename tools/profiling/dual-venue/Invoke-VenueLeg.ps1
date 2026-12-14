@@ -131,7 +131,9 @@ if ($PSCmdlet.ParameterSetName -eq 'Set') {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = (Resolve-Path (Join-Path $here '..\..\..')).Path }
+# VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r10 (adversary-9a212436.json A3): -LiteralPath. A wildcard resolve read a checkout folder named co[1] as the pattern for 'co1' (another
+# checkout, or none), while the lease batch's commitment check judged co[1] itself.
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $here '..\..\..')).Path }
 if ([string]::IsNullOrWhiteSpace($UmRunScript)) { $UmRunScript = Join-Path $here '..\um-run.ps1' }
 # EXPORT-VENUE-LEG-1: an export leg's default generator is ..\bachelor\export-stage-job.ps1 (chosen once the spec is read, below)
 $generatorDefaulted = [string]::IsNullOrWhiteSpace($GeneratorScript)

@@ -10827,7 +10827,11 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         leg_text = (RUNNER.parent / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
         lines = [ln for ln in leg_text.splitlines() if ln.startswith("if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot =")]
         self.assertEqual(len(lines), 1, "the premise: the leg's default -RepoRoot line")
-        for name, twin in (("with-twin-co1", True), ("alone", False)):
+        # sibling (a caller of this batch): Invoke-VenueStageNightly.ps1's default checkout, the same three folders up; its line sets $repo, printed as the leg's $RepoRoot here
+        nightly = [ln for ln in (RUNNER.parent / "Invoke-VenueStageNightly.ps1").read_text(encoding="utf-8").splitlines() if ln.startswith("$repo = $(if ($RepoRoot) { $RepoRoot } else {")]
+        self.assertEqual(len(nightly), 1, "the premise: the nightly's default checkout line")
+        for name, twin, line in (("with-twin-co1", True, lines[0]), ("alone", False, lines[0]),
+                                 ("nightly-with-twin-co1", True, nightly[0] + "\n$RepoRoot = $repo"), ("nightly-alone", False, nightly[0] + "\n$RepoRoot = $repo")):
             with self.subTest(row=name):
                 root = self.tmp / f"r10-a3-{name}"
                 here = root / "co[1]" / "tools" / "profiling" / "dual-venue"
@@ -10835,7 +10839,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 if twin:
                     (root / "co1" / "tools" / "profiling" / "dual-venue").mkdir(parents=True)
                 script = self.tmp / f"r10-a3-{name}.ps1"
-                script.write_text(f"$here = '{psq(here)}'\n$RepoRoot = ''\ntry {{\n{lines[0]}\n}} catch {{ \"THREW $($_.Exception.Message)\" }}\n\"ROOT=$RepoRoot\"\n", encoding="utf-8")
+                script.write_text(f"$here = '{psq(here)}'\n$RepoRoot = ''\ntry {{\n{line}\n}} catch {{ \"THREW $($_.Exception.Message)\" }}\n\"ROOT=$RepoRoot\"\n", encoding="utf-8")
                 r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=60)
                 self.assertIn(f"ROOT={root / 'co[1]'}\n", r.stdout + "\n", f"{name}: the leg must read the checkout the batch judged: {r.stdout} {r.stderr}")
                 lexical = os.path.normpath(os.path.join(str(here), "..", "..", ".."))
