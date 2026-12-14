@@ -2795,6 +2795,7 @@ function Get-DvTeamPartitionEvidence {
     $consistent = $false
     $rec = $null
     $startRead = $null
+    $teamUnreadable = $false
     if (-not [string]::IsNullOrEmpty($LogText)) {
         $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
         if ($null -ne $session) {
@@ -2887,6 +2888,12 @@ function Get-DvTeamPartitionEvidence {
                                     })
                 }
             }
+            # r8 (adversary pass 10 A1-A3 on 60dbc397): the omp_teams record obeys the SAME exact-record rule as the start record (Get-DvSmokeSessionLineRead,
+            # hub ruling 20261214T0259Z): a record of the marker in any case and at any prefix depth that is not the app's exact line shape (an uppercase
+            # marker, a forbidden character anywhere in the raw line, prefix or location included, a non-canonical or above-uint64 session such as `03` or
+            # 18446744073709551616, an inexact location) competes, and an unreadable read makes the team evidence unreadable, never skipped as another session's
+            $teamRead = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'omp_teams'
+            if ($teamRead.found -and $teamRead.unreadable) { $teamUnreadable = $true; $mentions++ }
         }
     }
     # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (hub ruling 20261214T0259Z): a start record that is there but unreadable (more than one competing record, a
@@ -2897,6 +2904,7 @@ function Get-DvTeamPartitionEvidence {
     # observed is the EFFECTIVE split ("off", or "<recon_omp>+<prep_omp>"), never the request text (adversary A1 on 84d66a4b)
     if ($null -ne $rec) { $observed = $(if ($rec.part -ceq 'off') { 'off' } else { "$($rec.recon)+$($rec.prep)" }) }
     $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one (off = 0/0 with equal counts, or the product''s default split (Wave F4a) for logical_cpus and the start line''s worker_threads)'
+    if ($teamUnreadable) { $unreadable = 'TEAM_RECORD_NOT_EXACT: a playback_smoke.omp_teams record that may name the measured session is not the app''s exact line shape, or there is more than one, so the team record is unreadable; ' + $unreadable }
     if ($startUnreadable -and $startRead.notExact) { $unreadable = 'START_RECORD_NOT_EXACT: the run log has a playback_smoke.start record that is not the app''s exact line shape, so the measured session''s start record is unreadable; ' + $unreadable }
     elseif ($startUnreadable) { $unreadable = 'the measured session''s playback_smoke.start record is unreadable (more than one, a repeated session key or a forbidden character); ' + $unreadable }
     if ($requested) {

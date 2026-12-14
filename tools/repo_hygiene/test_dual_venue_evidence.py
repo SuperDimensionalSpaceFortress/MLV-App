@@ -26602,6 +26602,63 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                                 self.OMP_OFF))
         self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
 
+    def test_r8_pass10_a1_a3_the_omp_teams_record_obeys_the_start_records_exact_rule(self) -> None:
+        # adversary pass 10 on 60dbc397 (sol, introduced majors), each input verbatim over the off control fixture (OMP_OFF, which alone reads off)
+        start = "playback_smoke.start session=3 worker_threads=16"
+        team_12_6 = ("playback_smoke.OMP_TEAMS session=3 partition=12+6 recon_omp=12 recon_cpu_cores=12 prep_omp=6 prep_pointwise=6 prefetch_decoders=2"
+                     " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+        over = (self.OMP_OFF.replace("session=3", "session=18446744073709551616").replace("partition=off recon_omp=0", "partition=12+6 recon_omp=12")
+                .replace("prep_omp=0", "prep_omp=6"))
+        cases = {
+            "A1 uppercase competitor": self.wrap(start, self.OMP_OFF, team_12_6),
+            "A2 U+200B in the location": self.wrap(start, self.OMP_OFF + " (C:/b\u200b/M.cpp:1)"),
+            "A2 U+200B in the prefix": self.wrap(start, "[2026-12-12T00:00:00.000Z\u200b] [INFO] [0x1] " + self.OMP_OFF),
+            "A3 a session above uint64": self.wrap(start, self.OMP_OFF, over),
+            "A3 a zero-padded team session": ("playback_smoke.measured_session id=03\n" + start + "\n" + self.OMP_OFF.replace("session=3 ", "session=03 ", 1)
+                                              + "\nplayback_smoke.summary session=3 reason=reached presented_frames=600\n"),
+        }
+        for name, log in cases.items():
+            with self.subTest(case=name):
+                v = self.team(log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # control: the fixture alone reads off
+        v = self.team(self.wrap(start, self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r8_property_the_omp_teams_reader_matches_an_exact_oracle_over_marker_session_and_character(self) -> None:
+        # pass 10 differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): the ONE omp_teams record of the off fixture, with its marker spelled three ways,
+        # four session spellings (the measured 3, zero-padded 03, another canonical session at the uint64 bound, one past it) and a prefix or location
+        # holding nothing, U+200B, a tab or NBSP. Oracle (Python int, unicodedata): the record is exact iff the marker is lowercase, the session is
+        # canonical and at most 2**64 - 1 and the raw line holds no forbidden character; a non-exact record competes (NOT_HONOURED), an exact one of
+        # session 3 reads off, an exact one of another session is skipped (no record: NOT_REQUESTED, observed None).
+        import unicodedata
+        u64 = 2**64 - 1
+        start = "playback_smoke.start session=3 worker_threads=16"
+        cases, expected, names = [], [], []
+        for marker in ("omp_teams", "OMP_TEAMS", "Omp_teams"):
+            for sid in ("3", "03", str(u64), str(u64 + 1)):
+                for place in ("prefix", "location"):
+                    for c in ("", "\u200b", "\t", "\u00a0"):
+                        body = self.OMP_OFF.replace("playback_smoke.omp_teams session=3 ", f"playback_smoke.{marker} session={sid} ", 1)
+                        line = (f"[2026-12-12T00:00:00.000Z{c}] [INFO] [0x1] " + body) if place == "prefix" else (body + f" (C:/b{c}/M.cpp:1)")
+                        bad = any((ch.isspace() and ch != " ") or unicodedata.category(ch) in ("Cc", "Cf") for ch in line)
+                        exact = marker == "omp_teams" and sid == str(int(sid)) and int(sid) <= u64 and not bad
+                        if not exact:
+                            want = ("NOT_HONOURED", True, None)
+                        elif sid == "3":
+                            want = ("NOT_REQUESTED", False, "off")
+                        else:
+                            want = ("NOT_REQUESTED", False, None)
+                        cases.append(({}, self.wrap(start, line)))
+                        expected.append(want)
+                        names.append(f"{marker}/{sid}/{place}/{c!r}")
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(expected))
+        for name, got, want in zip(names, out, expected):
+            with self.subTest(case=name):
+                self.assertEqual((got["verdict"], got["blocks"], got["observed"]), want, got)
+
     def test_r8_pass9_a3_a_marker_with_a_trailing_line_feed_is_refused(self) -> None:
         # adversary pass 9 advisory A3: `$` admitted "start\n"; the validator anchors with \z
         log = "playback_smoke.measured_session id=3\nplayback_smoke.start session=3 worker_threads=16"
