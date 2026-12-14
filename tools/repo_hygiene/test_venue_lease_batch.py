@@ -10715,6 +10715,32 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 self.assertNotIn("SCRIPT_PATH_NOT_NATIVE", r.stderr, f"{name}: {r.stderr}")
                 self.assertIn("BATCH_USAGE -ClaimRenewSec 99 is over half", r.stderr, f"{name}: {r.stdout} {r.stderr}")
 
+    def test_committed_spec_r9_p2_a3_a_session_psdrive_script_is_still_refused(self) -> None:
+        # adversary-c40121f3.json A3: the A2 fix compared every drive-letter spelling with itself, so a session-only FileSystem PSDrive (New-PSDrive Q -Root <dir>, no OS Q:) passed:
+        # Test-Path finds the file through the provider, pwsh -File cannot open Q:\... and the quiet child fails after lease admission. -QuietScript and -LegScript have a startup
+        # Test-Path, which has already looked the drive up, so the session resolver answers them with no new lookup and the provider path is refused again. The runner is invoked
+        # with & from a session that holds the drive (pwsh -File never inherits one).
+        if os.name != "nt":
+            self.skipTest("drive letters are Windows only")
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        free = [l for i, l in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ") if l not in "AB" and not mask & (1 << i)]
+        if not free:
+            self.skipTest("no unused drive letter")
+        letter = free[0]
+        _repo, specs = self.committed_spec_repo("r9-p2-a3")
+        plan = self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)])
+        for name, param, leaf in (("quiet-psdrive", "-QuietScript", "fake-quiet.ps1"), ("leg-psdrive", "-LegScript", "fake-leg-args.ps1")):
+            with self.subTest(row=name):
+                self._fresh_run_dir()
+                args, e = self.plan_cmd(plan, "-ClaimTtlSec", "100", "-ClaimRenewSec", "99")
+                args[args.index(param) + 1] = f"{letter}:\\{leaf}"
+                runner_args = args[args.index("-File") + 2:]
+                cmd = (f"$null = New-PSDrive -Name {letter} -PSProvider FileSystem -Root '{psq(self.tmp)}'\n"
+                       f"& '{psq(RUNNER)}' " + " ".join(a if re.fullmatch(r"-[A-Za-z]+", a) else f"'{psq(a)}'" for a in runner_args) + "\nexit $LASTEXITCODE\n")
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=600, env=e)
+                self.assertIn(f"BATCH_USAGE SCRIPT_PATH_NOT_NATIVE {param} '{letter}:\\{leaf}'", r.stderr, f"{name}: {r.stdout} {r.stderr}")
+                self.assertEqual(self.kinds(), [], "nothing is submitted")
+
     def test_committed_spec_r9_a1_lexical_full_path_differential_against_get_full_path(self) -> None:
         # Oracle: [IO.Path]::GetFullPath of the same spelling with every '~' swapped for a private-use character and swapped back (GetFullPathNameW treats both as ordinary
         # characters, and with no '~' in the result .NET does not expand), run with a tilde-free current directory. Generated spellings: roots (drive, UNC, root-relative,
