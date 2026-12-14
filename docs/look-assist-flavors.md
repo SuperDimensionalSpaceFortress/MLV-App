@@ -36,7 +36,9 @@ scale before and after sampling. Record both luma and RGB on neutral surfaces. I
 lighting change as a control and compare complete curves across worker counts. Run
 `tools/profiling/compare_look_assist_apply.py CONTROL TREATMENT --require-dynamic --json`
 for matching smoke runs. The report separates initial analysis from `dynamic_ms` and
-matches logged sampling inputs, keyframe summaries, refresh and Play positions. It rejects
+matches logged sampling inputs, keyframe summaries, refresh and Play positions.
+The dynamic interval includes result delivery and GPU configuration prewarming.
+Use separate instrumentation to isolate sampling compute time. It rejects
 Play before completion and the corresponding frame refresh request. The request alone
 does not prove presentation. A stable clip may legitimately have one keyframe.
 The log check establishes ordering. Check rendered images separately for color and clipping.
@@ -69,6 +71,9 @@ Keep camera footage, captures and identifying paths on the authorized machines.
 
 Run the synthetic negative controls with
 `python -m unittest discover -s tools/repo_hygiene -p "test_*look_assist*.py"`.
+When adding a test class run
+`python -m unittest tools.repo_hygiene.test_ci_unittest_shard` to verify measured
+runtime rows in both profiles and the resulting shard budgets.
 For local PNG checks install Pillow and run
 `python tools/profiling/check_look_assist_frames.py preview.png final.png`.
 Use `--reference-content` and `--candidate-content` to exclude letterboxing.

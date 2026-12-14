@@ -304,6 +304,8 @@ class DynamicCompletionTests(unittest.TestCase):
                        (play,), (start, play), (done, refresh, play), (start, play, done),
                        (start, done, refresh, start, play), (start, done), (start, done, refresh, play, start),
                        (start, done.replace("keyframes=4", "keyframes=0"), refresh, play),
+                       (start, done.replace("dynamic=1", "dynamic=0"), refresh, play),
+                       (start, done, refresh.replace("file_loaded=1", "file_loaded=0"), play),
                        (start, done, play), (start, refresh, done, play), (start, done, play, refresh),
                        (start, done, refresh.replace("dynamic-ready", "other"), play),
                        (start, done, refresh.replace("reset_current=1", "reset_current=0"), play),
