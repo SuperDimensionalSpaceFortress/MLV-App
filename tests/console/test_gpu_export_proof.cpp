@@ -75,17 +75,24 @@ QString hex64(char ch)
     return QString(64, QLatin1Char(ch));
 }
 
-/* adversary 14b07074 A6: backendUsable() refuses a file at the DLL path that is not a PE image. The smallest file it
- * takes: "MZ", e_lfanew (offset 0x3C) = 0x40, then "PE\0\0" and a 20-byte COFF header, then the payload. */
+QByteArray readAllBytes(const QString &path);
+
+/* adversary 14b07074 A6 / ad126a4c A5: backendUsable() refuses a DLL path Windows cannot map as an image. A loadable image
+ * with distinct bytes: this test binary (a real x64 PE) with the payload appended (overlay data the loader ignores). */
 QByteArray fakePeImage(const QByteArray &payload)
 {
-    QByteArray b(0x40, '\0');
+    return readAllBytes(QCoreApplication::applicationFilePath()) + payload;
+}
+
+/* The adversary's 88-byte header-only file (ad126a4c A5): "MZ", e_lfanew 0x40, "PE\0\0" at 0x40, every other byte 0. */
+QByteArray headerOnlyPe()
+{
+    QByteArray b(88, '\0');
     b[0] = 'M';
     b[1] = 'Z';
     b[0x3C] = 0x40;
-    b.append("PE\0\0", 4);
-    b.append(QByteArray(20, '\0'));
-    b.append(payload);
+    b[0x40] = 'P';
+    b[0x41] = 'E';
     return b;
 }
 
@@ -1771,6 +1778,14 @@ TEST(GpuExportProof, DevProofReceiptIsRecordedAndPassing)
     if( status == QStringLiteral("passed") )
     {
         ASSERT_TRUE(valid);
+        /* adversary ad126a4c A4: activation opens the measured evidence. The packet is in the repo beside the receipt and its
+         * bytes hash to the SHA-256 the receipt and the build both record. */
+        const QString packet = repo_file_path(o.value(QStringLiteral("evidencePacket")).toString());
+        ASSERT_TRUE(QFileInfo(packet).isFile());
+        ASSERT_EQ(o.value(QStringLiteral("evidencePacketSha256")).toString().toStdString(),
+                  gpu_export_proof::fileSha256(packet).toStdString());
+        ASSERT_EQ(gpu_export_dev_proof::compiledBinding().evidencePacketSha256.toStdString(),
+                  gpu_export_proof::fileSha256(packet).toStdString());
     }
     else
     {
@@ -1814,7 +1829,8 @@ QJsonObject goodDevReceipt()
     o.insert(QStringLiteral("dngPairsMatched"), 24.0);
     o.insert(QStringLiteral("gpuReplacedFrames"), 24.0);
     o.insert(QStringLiteral("mismatched"), 0.0);
-    o.insert(QStringLiteral("evidencePacket"), QStringLiteral(".claude-state/profiling/ultramagnus-cdng-export/packet.zip"));
+    /* adversary ad126a4c A4: the packet is committed with the receipt, so the activation test can open and hash it. */
+    o.insert(QStringLiteral("evidencePacket"), QStringLiteral("docs/receipts/gpu-export-dev-proof-packet.zip"));
     o.insert(QStringLiteral("evidencePacketSha256"), hex64('c'));
     o.insert(QStringLiteral("createdUtc"), QStringLiteral("2026-12-14T16:00:00Z"));
     return o;
@@ -2506,6 +2522,13 @@ TEST(GpuExportProof, DevProofReceiptIsBoundToItsCommitPacketNamedTestsAndAUtcTim
         }
         o->insert(QStringLiteral("tests"), tests);
     };
+    /* adversary ad126a4c A4: the packet is a repo path under docs/receipts/ (the activation test opens and hashes it), never an
+     * absolute, parent-relative or out-of-repo path that no check can open. */
+    ASSERT_TRUE(refusedWith([](QJsonObject *o) { o->insert(QStringLiteral("evidencePacket"), QStringLiteral("C:/missing/packet.zip")); }));
+    ASSERT_TRUE(refusedWith([](QJsonObject *o) { o->insert(QStringLiteral("evidencePacket"), QStringLiteral("docs/receipts/../../x.zip")); }));
+    ASSERT_TRUE(refusedWith([](QJsonObject *o) {
+        o->insert(QStringLiteral("evidencePacket"), QStringLiteral(".claude-state/profiling/ultramagnus-cdng-export/packet.zip"));
+    }));
     /* bound fields */
     ASSERT_TRUE(refusedWith([](QJsonObject *o) { o->insert(QStringLiteral("sourceCommit"), QString(40, QLatin1Char('1'))); }));
     ASSERT_TRUE(refusedWith([](QJsonObject *o) { o->insert(QStringLiteral("evidencePacketSha256"), hex64('d')); }));
@@ -2590,13 +2613,16 @@ TEST(GpuExportProof, ANonPeDllIsNotAUsableBackendAndZeroGpuFramesSetsAQueueFallb
 #ifdef Q_OS_WIN
     ASSERT_TRUE(!usableWith(QByteArray("not a PE"), &why));
     ASSERT_TRUE(why.contains(QStringLiteral("not a Windows DLL")));
-    QByteArray mzOnly = fakePeImage(QByteArray("backend"));
+    QByteArray mzOnly = headerOnlyPe();
     mzOnly[0x40] = 'X'; /* "MZ" but no "PE\0\0" at e_lfanew */
     ASSERT_TRUE(!usableWith(mzOnly, &why));
-    QByteArray pastEnd = fakePeImage(QByteArray());
+    QByteArray pastEnd = headerOnlyPe();
     pastEnd[0x3C] = static_cast<char>(0xF0); /* e_lfanew past the end of the file */
     ASSERT_TRUE(!usableWith(pastEnd, &why));
     ASSERT_TRUE(!usableWith(QByteArray("MZ"), &why));
+    /* adversary ad126a4c A5: the right signatures and nothing else; Windows cannot map it, so it is no backend. */
+    ASSERT_TRUE(!usableWith(headerOnlyPe(), &why));
+    ASSERT_TRUE(why.contains(QStringLiteral("not a Windows DLL")));
 #endif
 
     /* The queue side: a GPU job whose child reconstructed no frame on the GPU says so and why. */
@@ -2814,4 +2840,156 @@ TEST(GpuExportProof, ExportInputFingerprintCoversChunksContentDarkFrameDefaultRe
             [&](BatchJob *job) { job->clips[0].path = clip; }, []() {});
         ASSERT_TRUE(status.startsWith(QStringLiteral("DELTA: ")));
     }
+}
+
+TEST(GpuExportProof, ExportInputFingerprintCoversTheMappIndexAndTheLastDarkFrameTag)
+{
+    /* adversary ad126a4c A1: the clip's .MAPP index (video_mlv.c load_mapp: its name up to the last '.' + ".MAPP"), which a
+     * full open reads instead of walking the clip, changed after the CPU stage. */
+    ScopedSettings settings;
+    {
+        QTemporaryDir inputs;
+        ASSERT_TRUE(inputs.isValid());
+        const QString clip = copyFixtureClip(inputs.path());
+        const QString mapp = QDir(inputs.path()).filePath(QFileInfo(clip).completeBaseName() + QStringLiteral(".MAPP"));
+        writeFile(mapp, QByteArray(256, 'm'));
+        const QString status = compareWithInputChange(QStringLiteral("a1mapp"),
+            [&](BatchJob *job) { job->clips[0].path = clip; },
+            [&]() { flipByteKeepingSizeAndTime(mapp); });
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+    /* adversary ad126a4c A2: a receipt with two darkFrameFileName tags; the loader keeps the last one. */
+    {
+        QTemporaryDir inputs;
+        ASSERT_TRUE(inputs.isValid());
+        const QString clip = copyFixtureClip(inputs.path());
+        const QFileInfo fixture(fixtureClipPath());
+        const QString decoy = QDir(inputs.path()).filePath(fixture.completeBaseName() + QStringLiteral("_decoy.") + fixture.suffix());
+        const QString actual = QDir(inputs.path()).filePath(fixture.completeBaseName() + QStringLiteral("_actual.") + fixture.suffix());
+        ASSERT_TRUE(QFile::copy(fixtureClipPath(), decoy));
+        ASSERT_TRUE(QFile::copy(fixtureClipPath(), actual));
+        const QString receipt = QDir(inputs.path()).filePath(QStringLiteral("two-darks.marxml"));
+        writeFile(receipt, QStringLiteral("<receipt version=\"1\"><darkFrameFileName>%1</darkFrameFileName>"
+                                          "<darkFrameFileName>%2</darkFrameFileName></receipt>").arg(decoy, actual).toUtf8());
+        const QString status = compareWithInputChange(QStringLiteral("a1twodarks"),
+            [&](BatchJob *job) { job->clips[0].path = clip; job->clips[0].receiptPath = receipt; },
+            [&]() { flipByteKeepingSizeAndTime(actual); });
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+}
+
+TEST(GpuExportProof, AReportWhoseTextVanishesBeforeTheJsonIsPublishedIsNotSaved)
+{
+    /* adversary ad126a4c A8: another process moves the published .txt away before the .json is published. */
+    QTemporaryDir store;
+    QTemporaryDir elsewhere;
+    ASSERT_TRUE(store.isValid() && elsewhere.isValid());
+    GpuExportProof p = passingProof();
+    p.mismatchedCount = 1;
+    p.mismatched << QStringLiteral("M16-1327/M16-1327_000001.dng");
+    QString error;
+    QString jsonPath;
+    const QString saved = BatchManager::saveCompareReport(store.path(), p, &error, QStringLiteral("20261214T230000000Z"), false,
+        [&](const QString &txt, const QString &json) {
+            jsonPath = json;
+            QFile::rename(txt, QDir(elsewhere.path()).filePath(QStringLiteral("moved.txt")));
+        });
+    ASSERT_TRUE(saved.isEmpty());
+    ASSERT_TRUE(!error.isEmpty());
+    ASSERT_TRUE(!QFileInfo::exists(jsonPath));
+}
+
+TEST(GpuExportProof, TheGateSnapshotIsRefreshedAfterEveryCompare)
+{
+    /* adversary ad126a4c A6: an allowed refresh finished, then the CUDA DLL is removed and Compare runs; no other refresh
+     * event happens. The compare finds the backend unusable; the cached snapshot must not stay "allowed". */
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    ScopedUnsetEnvVar unsetCvd("CUDA_VISIBLE_DEVICES");
+    ScopedUnsetEnvVar unsetOrder("CUDA_DEVICE_ORDER");
+    ScopedUnsetEnvVar unsetExport("MLVAPP_GPU_EXPORT_BACKEND");
+    ScopedUnsetEnvVar unsetRecon("MLVAPP_GPU_RECON_BACKEND");
+    QTemporaryDir dllDir;
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(dllDir.isValid() && store.isValid() && scratchParent.isValid() && outDir.isValid());
+    const QString dllPath = QDir(dllDir.path()).filePath(QStringLiteral("igpu_recon_cuda.dll"));
+    writeFile(dllPath, fakePeImage(QByteArray("a6")));
+    ScopedEnvVar dllOverride("MLVAPP_GPU_EXPORT_DLL", dllPath.toUtf8());
+
+    BatchManager m(store.path());
+    m.setDevProofRecordedForTest(true);
+    m.setGpuHardwareProbeForTest(QStringLiteral("NVIDIA GeForce RTX 4090"), QStringLiteral("566.36"),
+                                 QStringLiteral("GPU-11111111-2222-3333-4444-555555555555"));
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("a6gate"), outDir.path()), 2, &error, false));
+    m.refreshGpuGateAsync(false);
+    ASSERT_TRUE(waitUntil([&]() { return m.cachedGpuGateSnapshot().ready; }));
+    ASSERT_TRUE(m.cachedGpuGateSnapshot().allowed);
+
+    ASSERT_TRUE(QFile::remove(dllPath));
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("a6gate"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.lastGpuCompareStatus().startsWith(QStringLiteral("Compare inconclusive: ")));
+    ASSERT_TRUE(waitUntil([&]() {
+        const BatchManager::GpuGateSnapshot s = m.cachedGpuGateSnapshot();
+        return s.ready && !s.allowed;
+    }, 5000));
+    ASSERT_TRUE(m.cachedGpuGateSnapshot().reason.contains(QStringLiteral("not found")));
+}
+
+TEST(GpuExportProof, AJobWithClipsOnTheGpuAndOneOnTheCpuSaysItRanPartlyOnTheCpu)
+{
+    /* adversary ad126a4c A7: clip A reconstructed no frame on the GPU, clip B did, in either order. */
+    ScopedSettings settings;
+    for( int order = 0; order < 2; ++order )
+    {
+        QTemporaryDir store;
+        QTemporaryDir outDir;
+        ASSERT_TRUE(store.isValid() && outDir.isValid());
+        BatchManager m(store.path());
+        m.setGpuIdentityForTest(identity());
+        m.setDevProofRecordedForTest(true);
+        QString error;
+        ASSERT_TRUE(m.loadQueue(&error));
+        const QString id = QStringLiteral("a7-%1").arg(order);
+        ASSERT_TRUE(m.addJob(cdngTestJob(id, outDir.path()), 2, &error, true));
+        const QJsonObject zero = gpuEvent(0, 1, QStringLiteral("A"));
+        const QJsonObject onGpu = gpuEvent(1, 1, QStringLiteral("B"));
+        emit m.pool().jobEvent(id, order == 0 ? zero : onGpu);
+        emit m.pool().jobEvent(id, order == 0 ? onGpu : zero);
+        emit m.pool().jobFinished(id, 0, false);
+        const QueuedJob *q = findQueuedJob(m, id);
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(!q->message.startsWith(QStringLiteral("Ran on CPU")));
+        ASSERT_TRUE(q->message.contains(QStringLiteral("partly")));
+        ASSERT_TRUE(q->message.contains(QStringLiteral("clip A")));
+    }
+    /* Every clip without GPU frames: the whole job ran on the CPU, and says so. */
+    {
+        QTemporaryDir store;
+        QTemporaryDir outDir;
+        ASSERT_TRUE(store.isValid() && outDir.isValid());
+        BatchManager m(store.path());
+        m.setGpuIdentityForTest(identity());
+        m.setDevProofRecordedForTest(true);
+        QString error;
+        ASSERT_TRUE(m.loadQueue(&error));
+        ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("a7-all"), outDir.path()), 2, &error, true));
+        emit m.pool().jobEvent(QStringLiteral("a7-all"), gpuEvent(0, 1, QStringLiteral("A")));
+        emit m.pool().jobFinished(QStringLiteral("a7-all"), 0, false);
+        const QueuedJob *q = findQueuedJob(m, QStringLiteral("a7-all"));
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->message.startsWith(QStringLiteral("Ran on CPU")));
+    }
+    /* adversary ad126a4c A12 (advisory): a fractional or non-numeric gpuFrames is not "zero GPU frames". */
+    QueuedJob frac;
+    frac.gpuExport = true;
+    QJsonObject half = gpuEvent(0, 1, QStringLiteral("A"));
+    half.insert(QStringLiteral("gpuFrames"), 0.5);
+    BatchJobStore::applyEvent(&frac, half);
+    ASSERT_TRUE(frac.gpuFallbackReason.isEmpty());
 }
