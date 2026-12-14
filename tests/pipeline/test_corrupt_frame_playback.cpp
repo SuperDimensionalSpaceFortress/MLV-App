@@ -104,8 +104,10 @@ struct LiveR4Ops
     //   (1, frame)                          -> the foreground rendered this frame itself;
     //   anything else                       -> a failed decode, allocation or recentre on the foreground.
     // A worker served the visit when the sentinel survived with a picture, or after a recentre with a picture (the
-    // wait loop's copy). A bad-frame visit took the known-bad shortcut when the sentinel survived (the reader never
-    // copies a bad frame out of the cache, and a slow path always ends in the foreground's own decode attempt).
+    // wait loop's copy). A visit took the known-bad shortcut when the sentinel survived with no picture (the shortcut
+    // zeroes the output; the reader never copies a bad frame out of the cache, and a slow path always ends in the
+    // foreground's own decode attempt). The clock starts before the sentinel is planted (r4policy::timedVisit, pass-5
+    // A1), so a wait on g_mutexFind is timed exactly as the reader's own wait on it would be.
     static constexpr uint64_t kSentinel = ~0ull;
     double visit( uint64_t frame )
     {
@@ -131,7 +133,10 @@ struct LiveR4Ops
             } );
         const bool picture = anyNonZero();
         lastRendered = active && current == frame && picture;
-        lastShortcut = active && current == kSentinel;
+        // Pass-5 A3 on 6f72c6e5: the sentinel also survives a copy out of a worker's cache slot, which carries a
+        // picture; the known-bad shortcut zeroes the output (video_mlv.c), so only a surviving sentinel with NO picture
+        // is a shortcut.
+        lastShortcut = active && current == kSentinel && !picture;
         lastServed = picture && !( active && current == frame );
         return ms;
     }
@@ -850,9 +855,12 @@ TEST(CorruptFramePlayback, R4_Sweep_EveryTimingInputAcrossItsBound)
     };
     for( double ref : { 100.0, 242.4, 356.6 } )
     {
-        const double firstBound = ref + r4policy::kSlackMs;
-        const double secondBound = r4policy::kSlackMs;
-        const double twoRenders = 2.0 * ref + r4policy::kSlackMs;
+        // Pass-5 A6 on 6f72c6e5: the oracle's slack is the literal budget, never r4policy::kSlackMs, so a mutated slack
+        // moves the policy and not the oracle.
+        const double kPinnedSlackMs = 41.7;
+        const double firstBound = ref + kPinnedSlackMs;
+        const double secondBound = kPinnedSlackMs;
+        const double twoRenders = 2.0 * ref + kPinnedSlackMs;
         auto sweep = [&]( double bound, auto body )
         {
             for( int step = 0; step <= 120; ++step ) body( bound * step / 40.0 );
@@ -1230,6 +1238,15 @@ TEST(CorruptFramePlayback, R4_A2p5_ASpanRetryWithSwappedShortcutPathsIsNotCounte
         }
     std::fprintf( stderr, "R4 A2p5: 256 pairs, %d mismatches\n", mismatches );
     ASSERT_EQ( 0, mismatches );
+
+    // The key holds one bit per damaged position: a span of 64 frames is measured, one of 65 is refused.
+    FakeR4Ops wide;
+    wide.frameCount = 80;
+    wide.clean = 356.6;
+    wide.visits = { 3.0 };
+    r4policy::Reference wideReference;
+    ASSERT_TRUE( r4policy::runSpanTrial( wide, 1, 65, 70, &wideReference, &s ) == r4policy::Outcome::InvalidFrames );
+    ASSERT_TRUE( r4policy::runSpanTrial( wide, 1, 64, 70, &wideReference, &s ) != r4policy::Outcome::InvalidFrames );
 }
 
 // Adversary pass-5 A4 on 6f72c6e5 (pure, its input): a worker's late BAD mark persists in the fake's registry after the
@@ -1464,9 +1481,10 @@ TEST(CorruptFramePlayback, R4_SeekPastADamagedSpanIsBounded)
             std::snprintf( seek, sizeof seek, "not run" );
         std::fprintf( stderr, "R4 span: clean %.1f ms, worst in span %.1f ms (damaged frames %.1f ms), seek past span "
                               "%s (reference %.1f ms, cached good frames %llu, damaged visits that took the known-bad "
-                              "shortcut %d; trial %d of at most %d: %s)\n",
+                              "shortcut %d, positions 0x%llx; trial %d of at most %d: %s)\n",
                       s.cleanMs, s.worstSpanMs, s.worstDamagedMs, seek, s.refMs, (unsigned long long)s.cachedGood,
-                      s.shortcutVisits, trial + 1, kR4Trials, r4policy::outcomeName( outcome ) );
+                      s.shortcutVisits, (unsigned long long)s.shortcutMask, trial + 1, kR4Trials,
+                      r4policy::outcomeName( outcome ) );
         disableMlvCaching( ops.video );
         return outcome;
     } );

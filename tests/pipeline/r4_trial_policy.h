@@ -39,16 +39,20 @@ struct Reference
         seen = true;
         return ms;
     }
-    // How many of the trial's timed bad-frame visits took the known-bad shortcut (no decode, no cache wait), read from
-    // each visit itself (-1: no trial recorded yet; the entry row's key is its first visit, 0 or 1; the span row's is
-    // its four damaged visits, 0..4). A later trial is comparable only with the first trial's key (adversary pass-2 A4
-    // on b21ab6aa, pass-3 A3 on 93fb8829). No probe before the visit is used: BAD can be published between a probe and
-    // the timer (pass-3 A2 on 93fb8829, pass-4 A2 on ed43b75e), but which path the timed visit took is what it timed.
-    int badShortcutKey = -1;
-    bool comparable( int shortcuts )
+    // WHICH of the trial's timed bad-frame visits took the known-bad shortcut (no decode, no cache wait), read from each
+    // visit itself: bit i is set when damaged position i did (the entry row's key is its first visit, 0 or 1; the span
+    // row's is one bit per damaged frame, spanFirst at bit 0). A later trial is comparable only with the first measured
+    // trial's key (adversary pass-2 A4 on b21ab6aa, pass-3 A3 on 93fb8829). Pass-5 A2 on 6f72c6e5: the key is the set of
+    // positions, never their count, so a retry in which frames 4 and 5 swapped paths is not counted. No probe before the
+    // visit is used: BAD can be published between a probe and the timer (pass-3 A2 on 93fb8829, pass-4 A2 on ed43b75e),
+    // but which path the timed visit took is what it timed.
+    bool keySeen = false;
+    uint64_t badShortcutKey = 0;
+    bool comparable( uint64_t shortcutPositions )
     {
-        if( badShortcutKey < 0 ) badShortcutKey = shortcuts;
-        return badShortcutKey == shortcuts;
+        if( !keySeen ) badShortcutKey = shortcutPositions;
+        keySeen = true;
+        return badShortcutKey == shortcutPositions;
     }
 };
 
@@ -66,11 +70,15 @@ inline bool admissibleClean( bool ok, double ms )
 
 // One timed visit, the order LiveR4Ops::visit uses: plant() plants the sentinel under the reader's lock, call() is the
 // reader, read() reads the reader's state back; now() is a clock in ms (steady_clock live, a fake one in the sweep).
+// Adversary pass-5 A1 on 6f72c6e5: the clock starts BEFORE plant(), so a wait on the lock the reader also takes (a
+// worker publishing under g_mutexFind) is inside the timed interval; with the clock after plant() that wait was absorbed
+// untimed and a worker could mark the frame BAD during it, leaving only the 3 ms known-bad shortcut on the clock. The
+// read-back after the clock stops cannot hide anything: the reader has already returned.
 template <typename Now, typename Plant, typename Call, typename Read>
 double timedVisit( Now now, Plant plant, Call call, Read read )
 {
-    plant();
     const double start = now();
+    plant();
     call();
     const double ms = now() - start;
     read();
@@ -85,7 +93,7 @@ enum class Outcome
 {
     Held,
     OutOfBounds,
-    NotComparable,         // the bad frame's state before the timed first visit differs from the first trial's
+    NotComparable,         // the set of timed bad-frame visits that took the shortcut differs from the first measured trial's
     NoCache,               // the cache never held a frame, or no TIMED good frame was served by a cache worker
     BadFrameNotKnownBad,   // the second visit to the bad frame would not measure the known-bad path
     SpanNotKnownBad,       // a frame of the damaged span is not known bad after the trial
@@ -123,7 +131,8 @@ inline const char *outcomeName( Outcome o )
     {
     case Outcome::Held: return "within bounds";
     case Outcome::OutOfBounds: return "OUT OF BOUNDS";
-    case Outcome::NotComparable: return "NOT COUNTED: bad frame state before the first visit differs from trial 1";
+    case Outcome::NotComparable:
+        return "NOT COUNTED: the bad-frame visits that took the known-bad shortcut differ from the first measured trial";
     case Outcome::NoCache: return "REFUSED: cache path not exercised";
     case Outcome::BadFrameNotKnownBad: return "REFUSED: bad frame not known bad after the first visit";
     case Outcome::SpanNotKnownBad: return "REFUSED: a span frame is not known bad";
@@ -147,6 +156,7 @@ struct SpanSample
     double cleanMs = 0.0, refMs = 0.0, worstSpanMs = 0.0, worstDamagedMs = 0.0, seekMs = 0.0;
     uint64_t cachedGood = 0;   // timed good visits (spanFirst - 1 and the seek target) that a cache worker served
     int shortcutVisits = 0;    // timed damaged visits that took the known-bad shortcut
+    uint64_t shortcutMask = 0; // which ones: bit (frame - spanFirst), the trial's comparability key (pass-5 A2)
     bool seekRan = false;      // the seek was timed (seekMs is a measurement, not the default)
 };
 
@@ -214,7 +224,9 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     *out = s;
     // A8: a good frame before the span, the span inside the clip, and the seek target after the span.
     const uint64_t frames = ops.frames();
-    if( spanFirst == 0 || spanFirst > spanLast || spanLast >= frames || seekTo <= spanLast || seekTo >= frames )
+    // Pass-5 A2: at most 64 damaged positions, one bit of the key each.
+    if( spanFirst == 0 || spanFirst > spanLast || spanLast >= frames || seekTo <= spanLast || seekTo >= frames ||
+        spanLast - spanFirst >= 64 )
         return Outcome::InvalidFrames;
     const bool cleanOk = ops.cleanRender( &s.cleanMs );
     *out = s;
@@ -238,7 +250,11 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
             if( served ) ++s.cachedGood;
             continue;
         }
-        if( shortcut ) ++s.shortcutVisits;
+        if( shortcut )
+        {
+            ++s.shortcutVisits;
+            s.shortcutMask |= 1ull << ( i - spanFirst );
+        }
         if( ms > s.worstDamagedMs ) s.worstDamagedMs = ms;
         // Pass-3 A3 / pass-4 A3: a damaged-frame visit past two clean renders is a stall, refused at once (no later
         // visit, no seek), never retried.
@@ -248,8 +264,8 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
             return Outcome::BadFrameStalled;
         }
     }
-    // Pass-3 A3 / pass-4 A2: the entry row's rule, keyed by how many damaged visits took the shortcut.
-    const bool comparable = ref->comparable( s.shortcutVisits );
+    // Pass-3 A3 / pass-4 A2 / pass-5 A2: the entry row's rule, keyed by which damaged visits took the shortcut.
+    const bool comparable = ref->comparable( s.shortcutMask );
     s.seekMs = ops.visit( seekTo );
     s.seekRan = true;
     if( ops.lastVisitServedByCache() ) ++s.cachedGood;
@@ -328,7 +344,9 @@ struct FakeOps
         bool isDamaged = false;
         for( uint64_t d : damaged ) isDamaged = isDamaged || d == frame;
         if( !isDamaged ) return false;
-        return badBeforeVisits || ( visitsToBad.size() > frame && visitsToBad[frame] >= badAfterVisits );
+        const int seen = visitsToBad.size() > frame ? visitsToBad[frame] : 0;
+        // Pass-5 A4: a worker's late mark persists once the visit that saw it has run.
+        return badBeforeVisits || seen >= badAfterVisits || ( markedLate( frame ) && seen >= 1 );
     }
     uint64_t frames() { return frameCount; }
     bool isCached( uint64_t frame )
