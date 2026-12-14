@@ -1509,7 +1509,7 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
 bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount );
 
 /* Resolves one dynamic sample's white balance from an optional neutral-patch solve
- * (stability-checked against the anchor) with neutral-balance residual fallback,
+ * (stability-checked against the anchor) with anchor-relative residual fallback,
  * clamped to wbBounds. Lives in LookAssistAnalysis so consumers share one stability gate. */
 void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistStats &sampleStats,
@@ -1521,7 +1521,7 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistWhiteBalanceBounds &wbBounds,
     int *outTemperature,
     int *outTint,
-    const LookAssistStats *neutralReference = nullptr );
+    const LookAssistStats &neutralReference );
 
 /* Strict XML boundary parser for <lookAssistDynamic>: accepts only "1"/"true" (true)
  * and "0"/"false" (false), case-insensitively after trimming; rejects garbage as false. */

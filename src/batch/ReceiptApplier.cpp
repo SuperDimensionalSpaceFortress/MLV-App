@@ -2047,7 +2047,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             anchorTargetMedian = anchorStats.median;
     }
 
-    const bool hasNeutralReference = lookAssistPreferDynamicNeutralBalance( anchorStats, width * height );
+    const bool broadAnchor = lookAssistPreferDynamicNeutralBalance( anchorStats, width * height );
     const int totalSamples = static_cast<int>( sampleFrames.size() );
     std::vector<LookAssistDynamicSample> orderedSamples( sampleFrames.size() );
 
@@ -2102,10 +2102,11 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
 
         // The isolated patch solve decodes and reconstructs this frame again.
-        // Measure changes from the graded anchor only when both frames support it.
-        const bool relativeBalance = hasNeutralReference && lookAssistPreferDynamicNeutralBalance( sStats, width * height );
+        // Only skip the patch when both frames have broad neutral midtones.
+        // A rejected patch still needs the graded reference for the residual.
+        const bool skipPatch = broadAnchor && lookAssistPreferDynamicNeutralBalance( sStats, width * height );
         LookAssistAutoWhiteBalancePatch patch;
-        if( !relativeBalance )
+        if( !skipPatch )
             patch = findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
         bool hasPatchSolve = false;
         int solvedTemp = anchorKeyframe.temperature;
@@ -2133,7 +2134,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             wbBounds,
             &sample.temperature,
             &sample.tint,
-            relativeBalance ? &anchorStats : nullptr );
+            anchorStats );
 
         sample.valid = true;
         return sample;

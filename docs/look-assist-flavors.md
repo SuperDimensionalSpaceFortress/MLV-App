@@ -30,7 +30,9 @@ from neutral surfaces. When both frames have enough near-neutral midtones, tempe
 and tint follow the difference between the sample and the graded reference frame.
 This preserves intentional warmth or coolness under constant light and avoids a second
 decode for a single patch. Dark frames, strong casts and sparse neutral evidence retain the
-isolated RAW patch solve and its stability checks.
+isolated RAW patch solve and its stability checks. If the patch is missing or rejected,
+the fallback measures color relative to the graded anchor even below the midtone
+threshold. If either frame lacks usable neutral samples, it keeps the anchor balance.
 
 For regression checks, compare the same frame, clip, receipt, anchor, flavor and display
 scale before and after sampling. Record both luma and RGB on neutral surfaces. Include a

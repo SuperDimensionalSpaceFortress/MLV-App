@@ -6550,7 +6550,7 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistWhiteBalanceBounds &wbBounds,
     int *outTemperature,
     int *outTint,
-    const LookAssistStats *neutralReference )
+    const LookAssistStats &neutralReference )
 {
     int temp = anchorKeyframe.temperature;
     int tint = anchorKeyframe.tint;
@@ -6571,17 +6571,15 @@ void lookAssistResolveDynamicSampleWhiteBalance(
             wbSolved = true;
         }
     }
-    if( !wbSolved && lookAssistHasNeutralBalanceSamples( sampleStats ) )
+    if( !wbSolved && lookAssistHasNeutralBalanceSamples( sampleStats )
+        && lookAssistHasNeutralBalanceSamples( neutralReference ) )
     {
         double ba = sampleStats.balanceB - sampleStats.balanceR;
         double ga = sampleStats.balanceG - ( ( sampleStats.balanceR + sampleStats.balanceB ) * 0.5 );
         // Both thumbnails carry the same grade. Remove its residual on both
         // axes so constant lighting reproduces the anchor, including Film warmth.
-        if( neutralReference && lookAssistHasNeutralBalanceSamples( *neutralReference ) )
-        {
-            ba -= neutralReference->balanceB - neutralReference->balanceR;
-            ga -= neutralReference->balanceG - ( neutralReference->balanceR + neutralReference->balanceB ) * 0.5;
-        }
+        ba -= neutralReference.balanceB - neutralReference.balanceR;
+        ga -= neutralReference.balanceG - ( neutralReference.balanceR + neutralReference.balanceB ) * 0.5;
         const double anchorMired = kelvinToMired( static_cast<double>( anchorKeyframe.temperature ) );
         const double dMired = qBound( -80.0, -ba * 1.6, 80.0 );
         const double targetMired = qBound( 100.0, anchorMired + dMired, 500.0 );
