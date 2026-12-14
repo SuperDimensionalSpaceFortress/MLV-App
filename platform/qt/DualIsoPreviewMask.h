@@ -13,7 +13,7 @@ namespace dual_iso_preview {
 // exposure step (GpuGlComputeRecon kSrcPromoteMatch) before filtering, without
 // modifying the input that the presenter may still borrow.
 inline void matchMaskRows(const uint16_t *src, uint16_t *dst, int width, int height,
-                          const std::array<int, 4> &isBright, int black20,
+                          const std::array<int, 4> &isBright, int black20, int white20,
                           int delta20, double correctionEv, bool averagePairs,
                           int threads)
 {
@@ -32,13 +32,38 @@ inline void matchMaskRows(const uint16_t *src, uint16_t *dst, int width, int hei
         lut[0][i] = to16((p - delta) + delta * factor);
         lut[1][i] = to16((p - black + delta) * factor + black);
     }
+    // Use physical sensor white, not the lower reconstruction blend threshold.
+    // Only a clipped high gain site has lost its signal above this point.
+    const unsigned clip = white20 > black20 && white20 <= 16383 * 64
+        ? static_cast<unsigned>((white20 + 63) / 64) : 16384u;
     #pragma omp parallel for if(threads > 1) num_threads(threads) schedule(static)
     for (int y = 0; y < height; ++y)
     {
         const size_t offset = static_cast<size_t>(y) * width;
-        const auto &row = lut[isBright[y & 3] != 0];
+        const bool high = isBright[y & 3] != 0;
+        const auto &row = lut[high];
+        // The same CFA colour recurs two rows away at the opposite gain.
+        // Read only the immutable input so row workers remain independent.
+        const bool useLow = high && !isBright[(y + 2) & 3];
+        const auto *above = useLow && y >= 2 ? src + offset - 2 * width : nullptr;
+        const auto *below = useLow && y + 2 < height ? src + offset + 2 * width : nullptr;
         for (int x = 0; x < width; ++x)
-            dst[offset + x] = row[src[offset + x] & 0x3fffU];
+        {
+            const unsigned sample = src[offset + x] & 0x3fffU;
+            uint16_t value = row[sample];
+            if (useLow && sample >= clip)
+            {
+                const unsigned a = above ? above[x] & 0x3fffU : 0;
+                const unsigned b = below ? below[x] & 0x3fffU : 0;
+                // Zero marks a missing tap. The clipped reading remains a
+                // lower bound even at an edge where both neighbours are dark.
+                const uint16_t low = a && b
+                    ? static_cast<uint16_t>((lut[0][a] + lut[0][b] + 1u) >> 1)
+                    : lut[0][a ? a : b];
+                value = std::max(value, low);
+            }
+            dst[offset + x] = value;
+        }
     }
 
     // The x1 box filter already spans both exposures. Reduced playback

@@ -269,7 +269,7 @@ TEST(ShFrameStateProxy, PreparedDualIsoSkyMatchesReconstructedGradient)
         ASSERT_EQ(0, *std::min_element(bad.begin(), bad.end()));
         ASSERT_TRUE(*std::max_element(bad.begin(), bad.end()) > 0);
         dual_iso_preview::matchMaskRows(src.data(), matched.data(), w, h,
-                                        bright, black * 64, 0, -4.0, false, 2);
+                                        bright, black * 64, 16200 * 64, 0, -4.0, false, 2);
         ASSERT_TRUE(src == original);
         ASSERT_TRUE(matched == reference);
         const auto fixed = quarter_blur(processing, matched, w, h, 2, 0);
@@ -278,12 +278,85 @@ TEST(ShFrameStateProxy, PreparedDualIsoSkyMatchesReconstructedGradient)
     }
 }
 
+TEST(ShFrameStateProxy, ClippedHighRowsUseUnclippedSameColourSignal)
+{
+    MlvPipelineFixture fixture;
+    open_fixture(fixture);
+    auto *processing = fixture.processing();
+    constexpr int w = 768, h = 96, black = 2048, white = 15000;
+    processingSetBlackAndWhiteLevel(processing, black, white, 14);
+    processingSetShadows(processing, -0.27);
+    processingSetHighlights(processing, -0.735);
+    for (int phase = 0; phase < 4; ++phase)
+    {
+        std::array<int, 4> bright{};
+        for (int k = 0; k < 4; ++k) bright[k] = ((k + phase) & 2) != 0;
+        for (int ev : {2, 3})
+        for (int delta : {0, 8, -8})
+        {
+            std::vector<uint16_t> src(w * h), reference(w * h), matched(w * h);
+            const int gain = 1 << ev;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                {
+                    // Ramp across high-ISO clipping, a saturated flat and a hard edge.
+                    const int signal = x < 512 ? x * 20 : (x < 704 ? 10000 : 500);
+                    const int low = black + signal + delta;
+                    const int high = std::min(white, black + signal * gain);
+                    src[y * w + x] = bright[y & 3] ? high : low;
+                    reference[y * w + x] = 4 * (black + signal) + 4 * delta / gain;
+                }
+            const auto original = src;
+            for (bool reduced : {false, true})
+            {
+                dual_iso_preview::matchMaskRows(src.data(), matched.data(), w, h,
+                    bright, black * 64, white * 64, delta * 64, ev, reduced, 2);
+                ASSERT_EQ(reference[600], matched[600]);
+                ASSERT_TRUE(matched == reference);
+                ASSERT_TRUE(src == original);
+            }
+            if (delta == 0 && ev == 2)
+                ASSERT_TRUE(quarter_blur(processing, matched, w, h, 2, 0) ==
+                            quarter_blur(processing, reference, w, h, 1, 0));
+        }
+    }
+}
+
+TEST(ShFrameStateProxy, ClippedMaskUsesOnlyValidSameColourNeighbours)
+{
+    const std::array<int, 4> bright{{1, 1, 0, 0}};
+    // Odd tail with only one low neighbour. The two Bayer colours have
+    // different intensities. A zero tap must not pull the estimate down.
+    constexpr int black = 2048, white = 15000;
+    const uint16_t src[] = {white, white, 11000, 9000, white, white, 13000, 0, white};
+    uint16_t dst[9]{};
+    dual_iso_preview::matchMaskRows(src, dst, 1, 9, bright, black * 64, white * 64,
+                                    0, 2.0, false, 1);
+    ASSERT_EQ(44000, dst[0]);
+    ASSERT_EQ(36000, dst[1]);
+    ASSERT_EQ(48000, dst[4]);
+    ASSERT_EQ(36000, dst[5]);
+    ASSERT_EQ(0, dst[7]);
+    ASSERT_EQ(52000, dst[8]);
+
+    // Neither neighbours below the high-ISO floor nor missing neighbours
+    // justify darkening a saturated highlight. Values one code below white
+    // keep their own signal even against a much brighter background.
+    const uint16_t edge[] = {white, white, 0, 2048, white, white - 1, 0, white};
+    dual_iso_preview::matchMaskRows(edge, dst, 1, 8, bright, black * 64, white * 64,
+                                    0, 2.0, false, 2);
+    ASSERT_EQ(21144, dst[0]);
+    ASSERT_EQ(21144, dst[1]);
+    ASSERT_EQ(21144, dst[4]);
+    ASSERT_EQ(21143, dst[5]);
+}
+
 TEST(ShFrameStateProxy, PreparedMaskHonoursDeltaZeroSamplesAndPartialPairs)
 {
     const std::array<int, 4> bright{{0, 1, 1, 0}};
     const uint16_t src[] = {0, 2100, 2400, 2600, 2200, 2300};
     uint16_t dst[6]{};
-    dual_iso_preview::matchMaskRows(src, dst, 1, 6, bright, 2000 * 64,
+    dual_iso_preview::matchMaskRows(src, dst, 1, 6, bright, 2000 * 64, 15000 * 64,
                                     10 * 64, 1.0, true, 1);
     // The first and third rows share a colour, as do the second and fourth.
     ASSERT_EQ((0 + 8820) / 2, dst[0]);

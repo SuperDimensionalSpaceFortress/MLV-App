@@ -5247,7 +5247,7 @@ bad_frame_redraw:
             dual_iso_preview::matchMaskRows(
                 maskSource.data(), m_gpuMatchedShSourceBayer.data(),
                 gpuReconTextureWidth, gpuReconTextureHeight,
-                state.isBright, state.blackLevel, state.blackDelta, state.evCorrection,
+                state.isBright, state.blackLevel, state.whiteLevel, state.blackDelta, state.evCorrection,
                 gpuReducedReconSlot, workerThreads );
         }
         catch( const std::bad_alloc & )
