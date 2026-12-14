@@ -5474,7 +5474,9 @@ class PlaybackWorkerThreadsEvidenceTests(unittest.TestCase):
             with self.subTest(case=name):
                 v = self.verdict(self.CAPPED, self.log(self.start("8") + tail), self.PROOF)
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
-                self.assertIn("DUPLICATE_START_FIELD", v["reason"])
+                # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z; adversary pass 8 A3 on c9c6c02d): a bare `|` token is not the
+                # app's exact line shape, so the folded line is START_RECORD_NOT_EXACT (still refused), not a duplicate of one exact record
+                self.assertIn("START_RECORD_NOT_EXACT" if "|" in tail else "DUPLICATE_START_FIELD", v["reason"])
         v = self.verdict(self.CAPPED, self.log(self.start("12") + " env_force_singlethread=0 worker_threads=8"), self.PROOF)
         # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a) on r2 pass 4 A4): the line above holds a U+00A0 between the two fields, so the
         # record is UNREADABLE whole, never split one way or the other: the worker count is refused, not read as the first value

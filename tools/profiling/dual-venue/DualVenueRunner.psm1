@@ -2145,7 +2145,9 @@ function Test-DvRecordMentionsSession {
     # applied ONLY at the record start. Anywhere else in a body the marker counts only when the Unicode word class ends it (the reading before r4), so a
     # file name in another record's text never adds a competitor. -AnchoredOnly (the omp_teams reader) counts the record start alone; prep_route and
     # recon_release keep the anywhere tier, so their pinned "session before the marker" and embedded-record rows still count.
-    $anchored = $Body -cmatch ($script:DvRecordStart + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')')
+    # r7 pass 8 (adversary A1 on c9c6c02d, its input: a FOURTH `[extra] ` prefix group before the marker): the anchored tier admits any number of
+    # leading `[...] ` groups, so a record the canonical pattern cannot read is still a mention (unreadable), never skipped
+    $anchored = $Body -cmatch ('^(?:\[[^\]]*\] )*' + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')')
     if (-not $anchored -and ($AnchoredOnly -or $Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!\w))'))) { return $false }
     $other = [regex]::Match($Body, (Get-DvCanonicalRecordPattern -Marker $Marker -Session '(?<dvsign>[+\-]?)(?<dvdigits>[0-9]+)' -Fields $Fields))
     if (-not $other.Success) { return $true }
@@ -2836,11 +2838,17 @@ function Get-DvTeamPartitionEvidence {
                     else { $maxThreads = -1L }
                 }
             }
-            foreach ($l in (Get-DvLogRecordBodies -LogText $LogText)) {
+            # r7 pass 8 (adversary A2 on c9c6c02d, its input: an off record ending ` (C:/Build !/override=1/MainWindow.cpp:1)`): a record whose cut location
+            # text holds `=` may have lost a field to the cut, so it is a mention but never the record (unreadable); the raw lines are index for index with
+            # the bodies. (The prep_route and recon_release readers have the same cut gap from before this card: OPEN, card=owed.)
+            $bodies = Get-DvLogRecordBodies -LogText $LogText
+            $rawLines = [string[]]($LogText -split $script:DvLogLineBreak)
+            for ($bi = 0; $bi -lt $bodies.Count; $bi++) {
+                $l = $bodies[$bi]
                 if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields -AnchoredOnly)) { continue }
                 $mentions++
                 $m = [regex]::Match($l, $whole)
-                if ($m.Success) {
+                if ($m.Success -and (Get-DvLogRecordDiscardedText -Line $rawLines[$bi]).IndexOf([char]'=') -lt 0) {
                     $records++
                     $rec = [ordered]@{ part = $m.Groups['part'].Value; reconReq = $m.Groups['pr'].Value; prepReq = $m.Groups['pp'].Value
                                        recon = [long]$m.Groups['r'].Value; prep = [long]$m.Groups['q'].Value; cores = [long]$m.Groups['rc'].Value
@@ -3265,6 +3273,7 @@ function Get-DvSmokeSessionLineRead {
     $characterUnreadable = $false
     $notExact = $false
     $found = $null
+    $foundLocation = ''
     $count = 0
     if (-not [string]::IsNullOrEmpty($LogText)) {
         $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
@@ -3284,7 +3293,9 @@ function Get-DvSmokeSessionLineRead {
             # This retires the r3/r4 declaration machinery (Get-DvSessionDeclarations, Test-DvIndexInClosedQuote, the cut-in-quote branch, the glue skip).
             $anyRx = [regex]::new('\A(?<pre>(?:\[[^\]]*\] )*)(?<rec>playback_smoke\.' + $Marker + ')(?!' + $script:DvNameChar + ')', $script:DvCi)
             $prefixRx = [regex]::new($script:DvRecordStart + '\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-            $exactRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=(?<s>0|[1-9][0-9]{0,17})(?<f>(?> [A-Za-z0-9_]+=[^ "''()=]*)*)(?: \([^=]+:(?:[0-9]+|%2)\))?\z',
+            # r7 pass 8 (adversary A4 on c9c6c02d, its input `worker_threads=16 (env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)`): the location path
+            # holds no `=` and no second ` (`, so body text before a real location can never pass as part of the path (fail closed)
+            $exactRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=(?<s>0|[1-9][0-9]{0,17})(?<f>(?> [A-Za-z0-9_]+=[^ "''()=]*)*)(?<loc> \((?:(?! \()[^=])+:(?:[0-9]+|%2)\))?\z',
                                     [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
             $sv = [regex]::Match([string]$session, '\A(?<s>[+\-]?)(?<d>[0-9]+)\z')
             $want = $(if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $null })
@@ -3306,6 +3317,7 @@ function Get-DvSmokeSessionLineRead {
                 if ($secondSession) { $ambiguous = $true }
                 # the fields are read from the exact record only, from the marker to the location (a build path never adds a token)
                 $found = 'playback_smoke.' + $Marker + ' session=' + $exact.Groups['s'].Value + $exact.Groups['f'].Value
+                $foundLocation = $exact.Groups['loc'].Value
             }
         }
     }
@@ -3323,8 +3335,10 @@ function Get-DvSmokeSessionLineRead {
         # token (`key:8`, a bare word, `x.key=8`, a value `y=key`) is UNREADABLE, never absent: it joins the duplicates, which every consumer refuses
         # (the team gate's cap and no-override checks, Get-DvInheritedWorkerOverrides, Get-DvWorkerThreadsEvidence). The mention is name-bounded, so a
         # longer name that only contains the key (`env_playback_max_threads_x`) is another key.
+        # r7 pass 8 (adversary A4 sibling): a key named in the Qt location's path counts as a mention too, so a path never carries a thread-count key
+        # the body did not write as one field (fail closed)
         foreach ($tk in $script:DvStartThreadCountKeys) {
-            $named = [regex]::Matches($found, '(?<!' + $script:DvNameChar + ')' + $tk + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count
+            $named = [regex]::Matches($found + $foundLocation, '(?<!' + $script:DvNameChar + ')' + $tk + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count
             if ($named -eq 0) { continue }
             $asField = 0
             foreach ($m in [regex]::Matches($found, '(?<![^ ])(?<k>[A-Za-z0-9_]+)=')) { if ([string]::Equals($m.Groups['k'].Value, $tk, [StringComparison]::OrdinalIgnoreCase)) { $asField++ } }

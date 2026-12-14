@@ -21777,7 +21777,7 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
         self.assertEqual(out["cpuKeys"], [])
         proc, out = run_pwsh_json("$c = Get-DvSmokeSessionLineRead -LogText $env:DVE_LOG -Marker 'cpu_summary'\n"
                                   "[ordered]@{ rates = (Get-DvMatrixRates -LogText $env:DVE_LOG); cpuKeys = @($c.fields.Keys | Sort-Object) } | ConvertTo-Json -Compress -Depth 4",
-                                  DVE_LOG=log.replace("(C:/b x=1 (y)/MainWindow.cpp:9)", "(C:/b x1 (y)/MainWindow.cpp:9)"))
+                                  DVE_LOG=log.replace("(C:/b x=1 (y)/MainWindow.cpp:9)", "(C:/b x1/(y)/MainWindow.cpp:9)"))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual(out["rates"]["dualIsoMs"], 4.5)
         self.assertEqual(out["cpuKeys"], ["avg_llrawproc_dual_iso_ms", "session"], "the location suffix's path adds no field")
@@ -26418,10 +26418,14 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
         self.assertIn("START_RECORD_NOT_EXACT", w["reason"])
         # Qt location text is never read: an exact session 4 record with a location (no `=` in its path) stays session 4's, whatever the path holds
-        for loc in (" (C:/O'Brien x !/MainWindow.cpp:1)", " (C:/b (x/MainWindow.cpp:34892)", " (C:/playback_smoke.start session/MainWindow.cpp:2)"):
+        for loc in (" (C:/O'Brien x !/MainWindow.cpp:1)", " (C:/b(x/MainWindow.cpp:34892)", " (C:/playback_smoke.start session/MainWindow.cpp:2)"):
             with self.subTest(loc=loc):
                 v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8" + loc, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
                 self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        # r7 pass 8 (adversary A4): a path holding a second ` (` could swallow body text before the real location, so that line is not exact
+        v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8 (C:/b (x/MainWindow.cpp:34892)", "playback_smoke.start session=3 worker_threads=16",
+                                self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
         # a location path holding `=` could hide a `<key>=<value>` the record lost, so the line is not exact (fail closed)
         v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8 (C:/O'Brien session=3 !/MainWindow.cpp:1)",
                                 "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
@@ -26520,6 +26524,30 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                                 "playback_smoke.omp_teamś session=3 partition=off recon_omp=0 recon_cpu_cores=16 prep_omp=0 prep_pointwise=16"
                                 " prefetch_decoders=2 logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=1"))
         self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r7_pass8_a1_a2_a4_a_fourth_prefix_group_a_location_holding_equals_and_a_swallowed_body_fail_closed(self) -> None:
+        # adversary pass 8 on c9c6c02d (sol, introduced majors), each input verbatim.
+        # A1: a FOURTH `[extra] ` prefix group before the only omp_teams record; the three-group anchor skipped it, so a 12+6 record read NOT_REQUESTED
+        team_12_6 = ("playback_smoke.omp_teams session=3 partition=12+6 recon_omp=12 recon_cpu_cores=12 prep_omp=6 prep_pointwise=6 prefetch_decoders=2"
+                     " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", "[2026-12-12T00:00:00.000Z] [INFO] [0x1] [extra] " + team_12_6))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # A2: an off record whose Qt location path holds `=` (`override=1`): the cut hid it and the 12/6 default split read off. (The prep_route and
+        # recon_release variants are the same cut gap from before this card: OPEN, card=owed.)
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF + " (C:/Build !/override=1/MainWindow.cpp:1)"))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # an `=`-free location keeps each record readable
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF + " (C:/Build !/MainWindow.cpp:1)"))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        # A4: body text before a real location (`(env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)`) never passes as the location path
+        start = "playback_smoke.start session=3 worker_threads=16 (env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)"
+        v = self.team(self.wrap(start, self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        w = self.workers({}, self.wrap(start, self.OMP_OFF))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        # its sibling: a location path that names a thread-count key is unreadable for that key
+        w = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=16 (C:/env_omp_num_threads:4/MainWindow.cpp:1)"))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
 
     @staticmethod
     def oracle_start_read(bodies: list) -> dict:
