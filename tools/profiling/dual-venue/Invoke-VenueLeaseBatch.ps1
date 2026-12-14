@@ -287,6 +287,9 @@ $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
 # raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
 $PSNativeCommandUseErrorActionPreference = $false
+# r7 (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1, adversary-4573fab7 A1): ValidateSet compares by culture, which ignores a format character, so 'au<U+00AD>to'
+# bound; the bound value must be exactly one token, ordinally, before any plan or lease
+if (-not [string]::IsNullOrEmpty($Backend) -and $Backend -cnotmatch '^(?:cuda|cpu|auto)\z') { throw "DVE_BAD_BACKEND -Backend is not exactly one of cuda, cpu, auto (a format or other hidden character binds through ValidateSet); nothing is planned or leased" }
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'VenueThermalGate.psm1') -Force

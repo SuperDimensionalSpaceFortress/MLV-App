@@ -96,6 +96,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# r7 (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1, adversary-4573fab7 A1): ValidateSet compares by culture, which ignores a format character, so 'au<U+00AD>to'
+# bound; the bound value must be exactly one token, ordinally, before anything else runs
+if (-not [string]::IsNullOrEmpty($Backend) -and $Backend -cnotmatch '^(?:cuda|cpu|auto)\z') { throw "DVE_BAD_BACKEND -Backend is not exactly one of cuda, cpu, auto (a format or other hidden character binds through ValidateSet); nothing is planned, generated or submitted" }
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
@@ -178,6 +181,19 @@ if ($null -ne $setPlan) {
         $plannedTypes[[string]$pe.seq] = $(if ($pePlanned -is [string] -and ($pePlanned -ceq 'export' -or $pePlanned -ceq 'playback')) { $pePlanned } else { 'unknown' })
     }
     foreach ($entry in $setPlan.plan) {
+        # r7 (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1, adversary-ff5bdbac A10 / adversary-4573fab7 A9): a leg the PLANNER judged unrunnable (its venue route is
+        # not wired: Get-DvAutoSessionRunRefusal on the planned bytes) is a typed prelaunch row, written HERE without launching a child. It read NO_RECEIPT and
+        # counted in `ran` when the child refused, or failed before refusing (a locked venue table). Outcome ROUTE_NOT_WIRED is left out of `ran` (0/0).
+        $routeRefusal = $(if ($null -ne $entry.PSObject.Properties['routeRefusal']) { $entry.PSObject.Properties['routeRefusal'].Value } else { $null })
+        if ($routeRefusal -is [string] -and $routeRefusal.Length -gt 0) {
+            $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $null -HostLoad $null
+            Write-Output ('DVE_MATRIX_ROUTE_NOT_WIRED {0}/{1} repeat={2} cell={3} leg={4} planned_sha256={5} (the leg''s venue route is not wired; it was refused at planning, nothing was launched, and it is no measurement)' -f $entry.seq, $total, $entry.repeat, $entry.cellId, $entry.legId, $entry.specSha256)
+            $row.outcome = 'ROUTE_NOT_WIRED'
+            $row.note = $routeRefusal
+            $rows.Add($row)
+            Write-Output ('DVE_MATRIX_LEG {0}/{1} repeat={2} cell={3} outcome={4} receipt=none' -f $entry.seq, $total, $entry.repeat, $entry.cellId, $row.outcome)
+            continue
+        }
         $childArgs = @('-NoProfile', '-File', $PSCommandPath, '-Venue', $Venue, '-LegSpec', $entry.specPath, '-SourceCommit', $SourceCommit,
             '-BuildManifestSha256', $BuildManifestSha256, '-Backend', $entry.backend, '-ReceiptRoot', $ReceiptRoot, '-Actor', $Actor)
         # r7 (sol r6 INV-3): the child runs the bytes the PLANNER approved or nothing. The planned sha256 of the spec (Get-DvLegSetPlan) is passed as -ExpectSpecSha256, so a path whose bytes
@@ -248,16 +264,6 @@ if ($null -ne $setPlan) {
             Write-Output ('DVE_MATRIX_SPEC_UNREADABLE {0}/{1} repeat={2} cell={3} leg={4} planned_sha256={5} (the planned spec could not be read at launch; the leg was refused and is no measurement)' -f $entry.seq, $total, $entry.repeat, $entry.cellId, $entry.legId, $entry.specSha256)
             $row.outcome = 'SPEC_UNREADABLE'
             $row.note = 'DVE_LEG_SPEC_UNREADABLE: the planned spec could not be read at launch; the leg was refused before anything ran'
-        }
-        # r7 (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1, adversary-ff5bdbac A10): the same shape for a leg whose venue route is not wired (an auto-session leg,
-        # AUTO_SESSION_ROUTE_NOT_WIRED): classified ONLY by the child's own whole-line STDOUT record naming THIS entry's planned hash; outcome ROUTE_NOT_WIRED is a
-        # prelaunch refusal, so the table's `ran` leaves it out (0/0), and it is never a NO_RECEIPT leg
-        $notWired = $false
-        foreach ($childLine in $childStdout) { if ($childLine -cmatch '^DVE_LEG_ROUTE_NOT_WIRED planned_sha256=(?<p>[0-9a-f]{64})$' -and $Matches['p'] -ceq [string]$entry.specSha256) { $notWired = $true } }
-        if ($null -eq $legReceipt -and $null -eq $refusedRead -and -not $unreadable -and $notWired) {
-            Write-Output ('DVE_MATRIX_ROUTE_NOT_WIRED {0}/{1} repeat={2} cell={3} leg={4} planned_sha256={5} (the leg''s venue route is not wired; the leg was refused before anything ran and is no measurement)' -f $entry.seq, $total, $entry.repeat, $entry.cellId, $entry.legId, $entry.specSha256)
-            $row.outcome = 'ROUTE_NOT_WIRED'
-            $row.note = 'AUTO_SESSION_ROUTE_NOT_WIRED: the leg''s venue job is not wired; the leg was refused before anything ran'
         }
         $rows.Add($row)
         Write-Output ('DVE_MATRIX_LEG {0}/{1} repeat={2} cell={3} outcome={4} receipt={5}' -f $entry.seq, $total, $entry.repeat, $entry.cellId, $row.outcome, $(if ($receiptPath) { $receiptPath } else { 'none' }))
@@ -337,12 +343,7 @@ $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
 if ($null -ne $shapeRefusal) { throw "DVE_LEG_SPEC_INVALID $shapeRefusal" }
 # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2: an auto-session leg is refused typed until its venue job is wired (Get-DvAutoSessionRunRefusal)
 $autoSessionRunRefusal = Get-DvAutoSessionRunRefusal -Spec $spec
-if ($null -ne $autoSessionRunRefusal) {
-    # r7 (adversary-ff5bdbac A10): a typed prelaunch refusal like SPEC_UNREADABLE: with a planned hash (a matrix child) the anchored STDOUT record below names it,
-    # so the set parent shows ROUTE_NOT_WIRED (a leg that never ran), not a NO_RECEIPT leg counted in `ran`. Nothing has been generated or submitted.
-    if ($ExpectSpecSha256) { Write-Output "DVE_LEG_ROUTE_NOT_WIRED planned_sha256=$ExpectSpecSha256" }
-    throw "DVE_LEG_SPEC_INVALID $autoSessionRunRefusal"
-}
+if ($null -ne $autoSessionRunRefusal) { throw "DVE_LEG_SPEC_INVALID $autoSessionRunRefusal" }
 if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
 if ([string]::IsNullOrWhiteSpace($Backend)) { $Backend = [string]@($spec.backends)[0] }
 if ($Backend -notin @($spec.backends)) { throw "DVE_LEG_SPEC_INVALID backend '$Backend' is not one of this leg's backends ($(@($spec.backends) -join ', '))" }

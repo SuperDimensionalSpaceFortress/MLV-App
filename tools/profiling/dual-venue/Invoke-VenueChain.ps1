@@ -118,6 +118,9 @@ $ErrorActionPreference = 'Stop'
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.
 $PSNativeCommandUseErrorActionPreference = $false
+# r7 (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1, adversary-4573fab7 A1): ValidateSet compares by culture, which ignores a format character, so 'au<U+00AD>to'
+# bound and the ordinal pair guard below missed it; the bound value must be exactly one token, ordinally, before any probe or claim
+if (-not [string]::IsNullOrEmpty($Backend) -and $Backend -cnotmatch '^(?:cuda|cpu|auto)\z') { throw "DVE_BAD_BACKEND -Backend is not exactly one of cuda, cpu, auto (a format or other hidden character binds through ValidateSet); nothing is probed or claimed" }
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2: the bounded supplementary child's warm-up (Invoke-VenueBoundedProcess, below), as the lease batch runner does: the job type's background
@@ -241,8 +244,14 @@ if ($LegSet) {
         $sLegType = $(if ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['legType']) { $sSpec.PSObject.Properties['legType'].Value } else { $null })
         # r6 (adversary-ff5bdbac A1): the setting token ("auto") binds here too, so the pair is judged before any probe or claim: a setting token runs only on an
         # auto-session leg and an auto-session leg only on its own backends (Get-DvBackendPairRefusal). A route token on a route leg loads nothing, as before.
-        if (($sLegType -is [string] -and [string]::Equals($sLegType, 'auto-session', [StringComparison]::Ordinal)) -or [string]::Equals($Backend, 'auto', [StringComparison]::Ordinal)) {
-            if (-not (Get-Command -Name Get-DvBackendPairRefusal -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Function Get-DvAutoSessionRunRefusal, Get-DvBackendPairRefusal -DisableNameChecking -ErrorAction Stop }
+        # r7 (adversary-4573fab7 A2): also when the spec's backends name anything but the route tokens (a look spec naming "auto", omitted -Backend), and the leg's own
+        # shape check (Get-DvLegSpecShapeRefusal, the predicate the child, the set planner and the batch preflight call) runs first, before any probe or claim
+        $sOwnBackends = @($(if ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['backends']) { @($sSpec.PSObject.Properties['backends'].Value) } else { @() }))
+        $sOffRoute = @($sOwnBackends | Where-Object { -not ($_ -is [string] -and $_ -cmatch '^(?:cuda|cpu)\z') }).Count -gt 0
+        if (($sLegType -is [string] -and [string]::Equals($sLegType, 'auto-session', [StringComparison]::Ordinal)) -or [string]::Equals($Backend, 'auto', [StringComparison]::Ordinal) -or $sOffRoute) {
+            if (-not (Get-Command -Name Get-DvLegSpecShapeRefusal -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Function Get-DvAutoSessionRunRefusal, Get-DvBackendPairRefusal, Get-DvLegSpecShapeRefusal -DisableNameChecking -ErrorAction Stop }
+            $sShapeRefusal = Get-DvLegSpecShapeRefusal -Spec $sSpec
+            if ($null -ne $sShapeRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sShapeRefusal" }
             $sPairRefusal = Get-DvBackendPairRefusal -Spec $sSpec -Backend $Backend
             if ($null -ne $sPairRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sPairRefusal" }
             $sAutoRefusal = Get-DvAutoSessionRunRefusal -Spec $sSpec

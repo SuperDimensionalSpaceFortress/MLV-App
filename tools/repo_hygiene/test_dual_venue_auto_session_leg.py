@@ -54,7 +54,9 @@ BACKEND_LINE = {
     "auto": 'playback_backend setting=auto stale=0 probe=usable probe_ms=14.000 effective=cuda applied=backend reason="cuda usable"',
     "cpu": 'playback_backend setting=cpu stale=0 probe=notprobed probe_ms=0.000 effective=cpu applied=none reason="setting cpu"',
 }
-PIPELINE = {"auto": "CUDA (Auto): GPU processing . Full", "cpu": "CPU: CPU processing . Full"}
+# r7 (adversary-4573fab7 A5): the app's own field (PlaybackInfoLabelPolicy.h pipelineField, separator " · "; badges from MainWindowGpuPreviewPolicy.h)
+DOT = " · "
+PIPELINE = {"auto": f"CUDA (Auto): GPU Tex NR processing{DOT}GPU display", "cpu": f"CPU: CPU processing{DOT}CPU display"}
 
 
 def clip_report(token: str, **over: str) -> str:
@@ -312,7 +314,8 @@ class AutoDefaultVenueProofShapeTests(unittest.TestCase):
         text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         start = text.index("function Test-DvAutoSessionReceiptValid {")
         body = text[start:text.index("\nfunction ", start + 10)]
-        self.assertEqual(body.count("ConvertFrom-DvAutoSessionJsonStrict"), 2, "um-run.json and summary.json")
+        # r7 (adversary-4573fab7 A6): and the offline contract spec, the third hashed JSON the branch reads
+        self.assertEqual(body.count("ConvertFrom-DvAutoSessionJsonStrict -Text"), 3, "um-run.json, summary.json and the offline leg spec")
         self.assertNotIn("ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json", body)
 
     def test_r4_adversary_fb9fd8e3_a12_the_nonzero_terminal_needs_a_nonzero_app_exit(self) -> None:
@@ -450,14 +453,19 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             "graded thumbnails absent": case("auto", run_log("auto", report=clip_report("auto", graded_thumbnails=None))),
             "empty look": case("auto", run_log("auto", report=clip_report("auto", look='""'))),
             # ---- the owner shape (FAIL)
-            "fallback": case("auto", run_log("auto", report=clip_report("auto", fallback="1"))),
+            # r7 (adversary-4573fab7 A7): the summary is the app's tally of the one clip report, so each FAIL row carries the coherent pair the app writes
+            "fallback": case("auto", run_log("auto", report=clip_report("auto", fallback="1"), summ=summary(fallbacks="1"))),
             "not full screen": case("auto", run_log("auto", report=clip_report("auto", fullscreen="0"))),
-            "zero source frames": case("auto", run_log("auto", report=clip_report("auto", source_frames="0"))),
-            "auto pipeline on cpu": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CPU (Auto: cuda unavailable): CPU processing . Full"'))),
-            "cpu pipeline on cuda": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline='"CUDA (Auto): GPU processing . Full"'))),
+            "zero source frames": case("auto", run_log("auto", report=clip_report("auto", source_frames="0"), summ=summary(zero_source_frames="1")), exit_code=2),
+            "auto pipeline on cpu": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CPU (Auto: cuda unavailable): CPU processing{DOT}CPU display"'))),
+            "cpu pipeline on cuda": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline=f'"CUDA (Auto): GPU Tex NR processing{DOT}GPU display"'))),
+            # r7 (adversary-4573fab7 A5): a badge the app never writes, or no display half, names no backend
+            "A5 unknown cuda badge": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): GPU nonsense processing"'))),
+            "A5 unknown cpu badge": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline='"CPU: CPU nonsense processing"'))),
+            "A5 cuda badge without display": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): GPU Tex NR processing"'))),
             "clips tested 2": case("auto", run_log("auto", summ=summary(clips_tested="2"))),
-            "summary fallbacks": case("auto", run_log("auto", summ=summary(fallbacks="1"))),
-            "summary zero source frames": case("auto", run_log("auto", summ=summary(zero_source_frames="1")), exit_code=2),
+            "summary fallbacks": case("auto", run_log("auto", report=clip_report("auto", fallback="1"), summ=summary(fallbacks="1"))),
+            "summary zero source frames": case("auto", run_log("auto", report=clip_report("auto", source_frames="-1"), summ=summary(zero_source_frames="1")), exit_code=2),
             # ---- adversary-ddbc1624 rows (r2 fix iteration 1)
             # A6: the session start binds the leg (one begin, imported/target 1, play_sec = playSeconds, flavor = lookFlavor)
             "A6 begin absent": case("auto", run_log("auto", start=None)),
@@ -488,7 +496,7 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             "A6r look label without the Look prefix": case("auto", run_log("auto", report=clip_report("auto", look='"Cinematic"'))),
             "A6r look label off": case("auto", run_log("auto", report=clip_report("auto", look='"Look: Off"'))),
             "A6r look label baseline while not fallen back": case("auto", run_log("auto", report=clip_report("auto", look='"Look: Baseline"'))),
-            "A6r fallback control": case("auto", run_log("auto", report=clip_report("auto", fallback="1", look='"Look: Baseline (fallback)"'))),
+            "A6r fallback control": case("auto", run_log("auto", report=clip_report("auto", fallback="1", look='"Look: Baseline (fallback)"'), summ=summary(fallbacks="1"))),
             "A6r source frames 1": case("auto", run_log("auto", report=clip_report("auto", source_frames="1"))),
             "A6r source frames 19": case("auto", run_log("auto", report=clip_report("auto", source_frames="19"))),
             "A6r source frames 20": case("auto", run_log("auto", report=clip_report("auto", source_frames="20"))),
@@ -508,9 +516,9 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
                 "[2026-12-13T03:00:02.000Z] [info] [main] " + clip_report("auto") + " (C:/build (Qt)/rig source_frames=600 qt/MainWindow.cpp:32120)",
                 rec(summary(), 3)]) + "\n"),
             # A13: the CUDA (Auto) label over a CPU-processed, CPU-displayed session names no CUDA backend
-            "A13r auto label over cpu processing": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): CPU processing . CPU display"'))),
-            "A13r cpu label over gpu processing": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline='"CPU: GPU Tex NR processing . GPU display"'))),
-            "A13r auto label gpu badge with qualifier control": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): GPU RB processing - scopes active . GPU display"'))),
+            "A13r auto label over cpu processing": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): CPU processing{DOT}CPU display"'))),
+            "A13r cpu label over gpu processing": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline=f'"CPU: GPU Tex NR processing{DOT}GPU display"'))),
+            "A13r auto label gpu badge with qualifier control": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): GPU RB processing - scopes active{DOT}GPU display"'))),
         }
         for c in rows.values():
             c["criteria"] = cls.criteria[c["backend"]]
@@ -649,7 +657,7 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
 
     def test_the_owner_shape_and_the_pipeline_backend_fail_closed(self) -> None:
         for label in ("fallback", "not full screen", "zero source frames", "auto pipeline on cpu", "cpu pipeline on cuda", "clips tested 2", "summary fallbacks",
-                      "summary zero source frames"):
+                      "summary zero source frames", "A5 unknown cuda badge", "A5 unknown cpu badge", "A5 cuda badge without display"):
             with self.subTest(case=label):
                 self.verdict(label, "FAIL")
 
@@ -811,6 +819,9 @@ class AutoDefaultVenueProofR6Tests(unittest.TestCase):
                     listed.append(t)
                 listed = [n for n in listed if n not in c["unlisted"]]
                 spec = DV / "legs" / ("m16-1243-backend-auto-session-fullscreen-s1.json" if c["backend"] == "auto" else "m16-1243-backend-cpu-session-fullscreen-s1.json")
+                if "spec_text" in c:   # r7 (adversary-4573fab7 A6): the exact spec bytes the runner ran (an ambiguous spec, a root array)
+                    spec = root / "spec.json"
+                    spec.write_text(c["spec_text"], encoding="utf-8", newline="")
                 payload.append({"label": label, "dir": str(root), "spec": str(spec), "backend": c["backend"], "listed": listed, "outcome": c["outcome"],
                                 "boundThumbs": c.get("boundThumbs", 1), "subjectFlavor": c["subjectFlavor"]})
             path = Path(d) / "cases.json"
@@ -917,7 +928,7 @@ class AutoDefaultVenueProofR6Tests(unittest.TestCase):
             "A6 summary before the clip report": ("auto", "\n".join(rec(m, i) for i, m in enumerate([auto_lines[0], auto_lines[1], auto_lines[3], auto_lines[2]])) + "\n", "AUTO_SESSION_CAPTURED"),
             "A7 forged row inside a broken value": ("auto", run_log("auto", report=clip_report("auto", row='1"bad" junk=" row=0 "garbage')), "AUTO_SESSION_CAPTURED"),
             "A7 trailing junk after the fields": ("auto", run_log("auto", report=clip_report("auto") + ' "junk'), "AUTO_SESSION_CAPTURED"),
-            "A8 GPU Preview badge": ("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): GPU Preview processing . CPU display"')), "AUTO_SESSION_CAPTURED"),
+            "A8 GPU Preview badge": ("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): GPU Preview processing{DOT}CPU display"')), "AUTO_SESSION_CAPTURED"),
             "A11 soft hyphen in the reason": ("auto", run_log("auto", backend=BACKEND_LINE["auto"].replace('"cuda usable"', '"cuda­usable"')), "AUTO_SESSION_CAPTURED"),
             "A11 soft hyphen in the terminal": ("auto", run_log("auto"), "AUTO_SESSION_CAPTU­RED"),
         }
@@ -1213,15 +1224,145 @@ class AutoDefaultVenueProofR7Tests(unittest.TestCase):
                     self.assertIn("| 0/0 |", row, "the refused leg never ran, so it is not counted in `ran`")
                     self.assertTrue(row.endswith("ROUTE_NOT_WIRED x1 |"), row)
 
-    def test_r7_ff5bdbac_a10_the_parent_classifies_only_the_childs_anchored_record_for_its_planned_hash(self) -> None:
-        """A10 class (as SPEC_CHANGED / SPEC_UNREADABLE): the child prints one whole-line STDOUT record naming the planned hash before it throws, and the parent
-        classifies only that (never a substring, a stderr line or another entry's hash); ROUTE_NOT_WIRED is left out of `ran` with the other prelaunch refusals."""
+    def test_r7_ff5bdbac_a10_the_route_refusal_is_judged_at_planning_and_no_child_is_launched(self) -> None:
+        """A10 / adversary-4573fab7 A9: the planner records each cell's route refusal from the planned bytes (Get-DvAutoSessionRunRefusal), and the set walk writes
+        the ROUTE_NOT_WIRED row BEFORE it builds a child's arguments, so no child runs (one that failed before its own refusal read NO_RECEIPT); the outcome is
+        left out of `ran` with the other prelaunch refusals."""
         leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
-        self.assertIn('Write-Output "DVE_LEG_ROUTE_NOT_WIRED planned_sha256=$ExpectSpecSha256"', leg_text)
-        self.assertLess(leg_text.index('Write-Output "DVE_LEG_ROUTE_NOT_WIRED planned_sha256=$ExpectSpecSha256"'), leg_text.index('throw "DVE_LEG_SPEC_INVALID $autoSessionRunRefusal"'))
-        self.assertIn("foreach ($childLine in $childStdout) { if ($childLine -cmatch '^DVE_LEG_ROUTE_NOT_WIRED planned_sha256=(?<p>[0-9a-f]{64})$' -and $Matches['p'] -ceq [string]$entry.specSha256)", leg_text)
+        walk = leg_text[leg_text.index("    foreach ($entry in $setPlan.plan) {"):]
+        self.assertLess(walk.index("$routeRefusal = "), walk.index("$childArgs = @("))
+        self.assertLess(walk.index("$row.outcome = 'ROUTE_NOT_WIRED'"), walk.index("$childArgs = @("))
         runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        self.assertIn("routeRefusal = (Get-DvAutoSessionRunRefusal -Spec $s.spec)", runner)
         self.assertIn("@('SPEC_CHANGED', 'SPEC_UNREADABLE', 'ROUTE_NOT_WIRED') -cnotcontains [string]$_.outcome", runner)
+        proc, got = run_pwsh_json(f"Import-Module '{DV / 'VenueChain.psm1'}' -Function Get-VenuePlannedLegType -DisableNameChecking\n"
+                                  f"@((Get-DvLegSetPlan -LegSetPath '{LEGSET}' -Repeats 1).plan | ForEach-Object {{ [ordered]@{{ cell = $_.cellId; refused = [bool]$_.routeRefusal }} }}) | ConvertTo-Json -Compress -AsArray")
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        for e in got:
+            with self.subTest(cell=e["cell"]):
+                self.assertEqual(e["refused"], e["cell"].endswith("-auto-session-s1"), got)
+
+    def test_r7_4573fab7_a9_a_set_leg_not_wired_is_typed_even_when_the_child_could_not_start(self) -> None:
+        """adversary-4573fab7 A9, its input: the r7 offline set run with an existing venue table held open with FileShare.None. The child threw on the table read
+        before its own refusal, so the row read NO_RECEIPT and 0/1."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            stub = root / "um-run-stub.ps1"
+            stub.write_text("throw 'the stub um-run must never be called'\n", encoding="utf-8")
+            table = root / "venue-table.json"
+            table.write_text("{}", encoding="utf-8")
+            receipts = root / ".claude-state" / "receipts"
+            q = lambda s: "'" + str(s).replace("'", "''") + "'"
+            script = (f"$fs = [IO.File]::Open({q(table)}, 'Open', 'Read', 'None'); try {{ & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File {q(DV / 'Invoke-VenueLeg.ps1')} "
+                      f"-LegSet playback-backend-auto-proof -Backend auto -Venue bachelor -SourceCommit {'a' * 40} -BuildManifestSha256 {'b' * 64} -ReceiptRoot {q(receipts)} "
+                      f"-OfflineTestMode -UmRunScript {q(stub)} -VenueTablePath {q(table)} -ConsentPath {q(root / 'no-consent.json')} -Actor unit-test }} finally {{ $fs.Dispose() }}")
+            proc = run_pwsh(["-Command", script])
+            legs = [l for l in proc.stdout.splitlines() if l.startswith("DVE_MATRIX_LEG ")]
+            self.assertEqual(len(legs), 1, proc.stdout + proc.stderr)
+            self.assertIn("outcome=ROUTE_NOT_WIRED", legs[0], proc.stdout + proc.stderr)
+            text = Path(re.search(r"DVE_MATRIX_SUMMARY=(.+)", proc.stdout).group(1).strip()).read_text(encoding="utf-8")
+            row = next(l for l in text.splitlines() if l.startswith("| auto-auto-session-s1 "))
+            self.assertIn("| 0/0 |", row)
+
+    def test_r7_4573fab7_a1_a_backend_with_a_hidden_character_never_binds(self) -> None:
+        """adversary-4573fab7 A1: ValidateSet compares by culture and ignores U+00AD, so 'au<U+00AD>to' bound on the leg, chain and batch, and the set planner's
+        -ceq filter selected the auto cell for it. Each entry script now refuses a value that is not exactly one token, ordinally, before anything else."""
+        soft = "('au' + [char]0x00AD + 'to')"
+        proc = run_pwsh(["-Command", f"& '{DV / 'Invoke-VenueLeg.ps1'}' -LegSet playback-backend-auto-proof -PlanOnly -Backend {soft}"])
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("DVE_BAD_BACKEND", proc.stdout + proc.stderr)
+        self.assertFalse([l for l in proc.stdout.splitlines() if l.startswith("DVE_PLAN ")], proc.stdout)
+        proc, got = run_pwsh_json(f"Import-Module '{DV / 'VenueChain.psm1'}' -Function Get-VenuePlannedLegType -DisableNameChecking\n"
+                                  f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{LEGSET}' -Repeats 1 -Backend {soft}; [ordered]@{{ refused = $false; cells = @($p.plan | ForEach-Object {{ $_.cellId }}) }} | ConvertTo-Json -Compress }} "
+                                  "catch { [ordered]@{ refused = $true; cells = @() } | ConvertTo-Json -Compress }")
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        self.assertTrue(got["refused"], got)
+        for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
+            with self.subTest(script=name):
+                text = (DV / name).read_text(encoding="utf-8")
+                guard = "if (-not [string]::IsNullOrEmpty($Backend) -and $Backend -cnotmatch '^(?:cuda|cpu|auto)\\z') { throw \"DVE_BAD_BACKEND"
+                self.assertIn(guard, text)
+                body = text[text.index("\n)\n") if "\n)\n" in text else 0:]
+                self.assertLess(body.index(guard), body.index("$here = $PSScriptRoot") if "$here = $PSScriptRoot" in body else len(body))
+
+    def test_r7_4573fab7_a2_a_route_leg_naming_the_setting_token_is_refused_before_any_probe(self) -> None:
+        """adversary-4573fab7 A2: a look spec whose backends is ["auto"], run on the scalar chain with -Backend omitted (or cuda), skipped the pair check and was
+        refused by the child only after the probe and the claim. The pair refusal now refuses a setting token the spec names whatever -Backend is, and the chain
+        runs the leg's own shape check first."""
+        look = leg("m16-1243-display-fullscreen-s1")
+        rows = {"no backend": (dict(look, backends=["auto"]), ""), "cuda": (dict(look, backends=["cuda", "auto"]), "cuda"), "control": (look, "")}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "rows.json"
+            path.write_text(json.dumps({k: {"spec": s, "backend": b} for k, (s, b) in rows.items()}), encoding="utf-8")
+            proc, got = run_pwsh_json("$rows = Get-Content -Raw -LiteralPath $env:DVE_ROWS -Encoding utf8 | ConvertFrom-Json; $m = Get-Module DualVenueRunner; $o = [ordered]@{}\n"
+                                      "foreach ($p in $rows.PSObject.Properties) { $o[$p.Name] = & $m { param($r) Get-DvBackendPairRefusal -Spec $r.spec -Backend ([string]$r.backend) } $p.Value }; "
+                                      "$o | ConvertTo-Json -Compress", DVE_ROWS=str(path))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        for label in ("no backend", "cuda"):
+            with self.subTest(case=label):
+                self.assertTrue(str(got[label]).startswith("BAD_BACKEND: "), got)
+        self.assertIsNone(got["control"], got)
+        chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        scalar = chain[chain.index("foreach ($ref in $LegSpec) {"):]
+        self.assertLess(scalar.index("Get-DvLegSpecShapeRefusal -Spec $sSpec"), scalar.index("$plan.Add("))
+        self.assertIn("-or $sOffRoute)", scalar)
+
+    def test_r7_4573fab7_a3_a4_a7_reader_rows(self) -> None:
+        """A3: a bare CR ends a record (an error CR-joined to the summary was cut away with its location). A4: a begin dir holding an emoji or a combining mark
+        binds (the hidden-character refusal covers the compared fields, not the path). A7: the summary is the tally of the one clip report."""
+        honest = run_log("auto")
+        lines = honest.split("\n")
+        err = "[2026-12-13T03:00:04.000Z] [info] [main] auto_session_smoke.error reason=import_empty (MainWindow.cpp:104)"
+        cr_joined = "\n".join(lines[:-2]) + "\n" + lines[-2] + "\r" + err + "\n"
+        cases = {
+            "A3 error CR-joined to the summary": cr_joined,
+            "A4 emoji in dir": self.log_with_begin_line(BEGIN_PREFIX + begin(dir="C:/Runs/Proof \U0001F3AC/view") + " (MainWindow.cpp:101)"),
+            "A4 combining mark in dir": self.log_with_begin_line(BEGIN_PREFIX + begin(dir="C:/Runs/Cafe\u0301/view") + " (MainWindow.cpp:101)"),
+            "A4 hidden char in a compared field": self.log_with_begin_line(BEGIN_PREFIX + begin(flavor="cine\u00admatic") + " (MainWindow.cpp:101)"),
+            "A7 zero_source_frames=1 with 600 source frames": run_log("auto", summ=summary(zero_source_frames="1")),
+            "A7 total_dropped=7 with a report dropped=0": run_log("auto", summ=summary(total_dropped="7")),
+            "A7 fallbacks=1 with a report fallback=0": run_log("auto", summ=summary(fallbacks="1")),
+            "control": honest,
+        }
+        got = self.evidence(cases)
+        self.assertEqual(got["control"]["verdict"], "PASS", got["control"])
+        for label in ("A4 emoji in dir", "A4 combining mark in dir"):
+            with self.subTest(case=label):
+                self.assertEqual(got[label]["verdict"], "PASS", got[label])
+        with self.subTest(case="A3"):
+            r = got["A3 error CR-joined to the summary"]
+            self.assertEqual(r["verdict"], "INVALID", r)
+            self.assertTrue(any(x.startswith("AUTO_SESSION_ERROR") for x in r["reasons"]), r)
+        with self.subTest(case="A4 hidden char in a compared field"):
+            self.assertEqual(got["A4 hidden char in a compared field"]["verdict"], "INVALID", got["A4 hidden char in a compared field"])
+        for label in ("A7 zero_source_frames=1 with 600 source frames", "A7 total_dropped=7 with a report dropped=0", "A7 fallbacks=1 with a report fallback=0"):
+            with self.subTest(case=label):
+                self.assertEqual(got[label]["verdict"], "INVALID", got[label])
+                self.assertTrue(any(x.startswith("SUMMARY_CONTRADICTS_CLIP_REPORT") for x in got[label]["reasons"]), got[label])
+
+    def test_r7_4573fab7_a6_a8_receipt_rows(self) -> None:
+        """A6: the contract spec is parsed strictly (a repeated nativeFpsMilli, a root array). A8: summary.json backend and the exit codes must BE a string and
+        JSON integers (["auto"], "0", [0] cast to the expected values)."""
+        spec_text = (DV / "legs" / "m16-1243-backend-auto-session-fullscreen-s1.json").read_text(encoding="utf-8")
+        dup = spec_text.replace('"nativeFpsMilli": 23976 }', '"nativeFpsMilli": 23976, "nativeFpsMilli": 1000 }')
+        self.assertNotEqual(dup, spec_text)
+        cases = {
+            "auto control": receipt_case("auto"),
+            "A6 repeated nativeFpsMilli": receipt_case("auto", spec_text=dup, report={"source_frames": "25"}),
+            "A6 root array": receipt_case("auto", spec_text="[" + spec_text + "]"),
+            "A8 backend array": receipt_case("auto", summary={"backend": ["auto"]}),
+            "A8 appExitCode string": receipt_case("auto", summary={"appExitCode": "0"}),
+            "A8 um exitCode array": receipt_case("auto", um={"schema": "mlv-app/dual-venue-um-run/v1", "exitCode": [0], "resultToken": "AUTO_SESSION_CAPTURED"}),
+        }
+        got = AutoDefaultVenueProofR6Tests.receipts(self, cases)
+        self.assertEqual(got["auto control"]["status"], "VERIFIED_OFFLINE_TEST", got["auto control"])
+        for label in ("A6 repeated nativeFpsMilli", "A6 root array"):
+            with self.subTest(case=label):
+                self.assertNotEqual(got[label]["status"], "VERIFIED_OFFLINE_TEST", got[label])
+                self.assertTrue(any(str(x).startswith("AUTO_SESSION_CONTRACT_ABSENT") for x in got[label]["reasons"]), got[label])
+        AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A8 backend array", "INVALID", "AUTO_SESSION_SUMMARY_MISMATCH: auto-session/summary.json backend")
+        AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A8 appExitCode string", "INVALID", "EVIDENCE_UNPARSABLE: auto-session/summary.json appExitCode")
+        AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A8 um exitCode array", "INVALID", "EVIDENCE_UNPARSABLE: um-run.json carries no 32-bit integer exitCode")
 
 
 if __name__ == "__main__":
