@@ -4,6 +4,7 @@
 #ifndef MLVAPP_TESTS_PIPELINE_R4_TRIAL_POLICY_H
 #define MLVAPP_TESTS_PIPELINE_R4_TRIAL_POLICY_H
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -38,16 +39,29 @@ struct Reference
         seen = true;
         return ms;
     }
-    // Whether the first trial found the bad frame already known bad before its timed first visit (-1: no trial yet).
-    // A later trial is comparable only in the same state (adversary pass-2 A4 on b21ab6aa: a stall in the first decode or
-    // mark of the bad frame, timed in trial 1, must not pass a retry in which the open's prefetch absorbed it untimed).
+    // How many bad frames the first counted trial found already known bad before its timed visits (-1: none yet; the
+    // entry row's key is 0 or 1, the span row's 0..4). A later trial is comparable only with the same key (adversary
+    // pass-2 A4 on b21ab6aa; the span row too since pass-3 A3 on 93fb8829). The probe is racy (pass-3 A2: BAD can be
+    // published between the probe and the timer), so this is defence in depth: what keeps a stall in a bad-frame visit
+    // from being retried away is the BadFrameStalled refusal, which needs no probe.
     int badKnownAtStart = -1;
-    bool comparable( bool knownAtStart )
+    bool comparable( int knownAtStart )
     {
-        if( badKnownAtStart < 0 ) badKnownAtStart = knownAtStart ? 1 : 0;
-        return badKnownAtStart == ( knownAtStart ? 1 : 0 );
+        if( badKnownAtStart < 0 ) badKnownAtStart = knownAtStart;
+        return badKnownAtStart == knownAtStart;
     }
 };
+
+inline bool finite( double ms )
+{
+    return std::isfinite( ms );
+}
+
+// A clean render the reference may admit: it succeeded, and its time is finite and positive (pass-3 A5, A7).
+inline bool admissibleClean( bool ok, double ms )
+{
+    return ok && finite( ms ) && ms > 0.0;
+}
 
 // Runs trial(0), trial(1), ... until one returns true or maxTrials have run; the index of that trial, or -1.
 template <typename Trial>
@@ -58,8 +72,10 @@ int firstTrialWithinBounds( int maxTrials, Trial trial )
     return -1;
 }
 
-// Held / OutOfBounds / NotComparable are trial verdicts (a later trial may hold); the rest are refusals that fail the
-// row at once.
+// Held / OutOfBounds are counted trial verdicts; NotComparable / CleanRenderFailed are not counted (a later trial may
+// hold, and a failed clean render never enters the reference). OutOfBounds is only ever a GOOD frame past its bound
+// (contention can do that once); a bad frame past its bound is BadFrameStalled. The rest are refusals that fail the row
+// at once.
 enum class Outcome
 {
     Held,
@@ -74,10 +90,12 @@ enum class Outcome
     InvalidFrames          // the frames asked for are outside the clip, or the row has no good frame to time
 };
 
-// The live rows' predicate: whether the row may run another trial after this verdict.
+// The live rows' predicate: whether the row may run another trial after this verdict. A verdict that is not counted
+// does not stop the row (adversary pass-3 A1 on 93fb8829: the old in-lambda assert failed the row on NotComparable).
 inline bool trialMayContinue( Outcome o )
 {
-    return o == Outcome::Held || o == Outcome::OutOfBounds;
+    return o == Outcome::Held || o == Outcome::OutOfBounds || o == Outcome::NotComparable ||
+           o == Outcome::CleanRenderFailed;
 }
 
 // Runs trial(0), trial(1), ... (each returns an Outcome) until one is Held (its index), one is a refusal (-2), or
@@ -115,71 +133,116 @@ inline const char *outcomeName( Outcome o )
 struct EntrySample
 {
     double cleanMs = 0.0, refMs = 0.0, badFirstMs = 0.0, badSecondMs = 0.0, worstGoodMs = 0.0;
-    uint64_t cachedGood = 0;   // timed good frames (k + 1 ..) published by a cache worker
+    uint64_t cachedGood = 0;   // timed good visits (k + 1 ..) that a cache worker served
     bool badKnownAtStart = false;
 };
 
 struct SpanSample
 {
-    double cleanMs = 0.0, refMs = 0.0, worstSpanMs = 0.0, seekMs = 0.0;
-    uint64_t cachedGood = 0;   // timed good frames (spanFirst - 1 and the seek target) published by a cache worker
+    double cleanMs = 0.0, refMs = 0.0, worstSpanMs = 0.0, worstDamagedMs = 0.0, seekMs = 0.0;
+    uint64_t cachedGood = 0;   // timed good visits (spanFirst - 1 and the seek target) that a cache worker served
+    int knownAtStart = 0;      // span frames already known bad before the timed visits
 };
 
-// Ops (the live reader or a fake): double cleanRender(); bool startCache() (true when the cache holds frames);
-// double visit(uint64_t frame); bool knownBad(uint64_t frame); uint64_t frames(); bool isCached(uint64_t frame)
-// (a cache worker published it; read under the cache's lock). The caller prints the sample and then disables the cache.
+// Ops (the live reader or a fake): bool cleanRender(double *ms) (false: the render failed); bool startCache() (true
+// when the cache holds frames); double visit(uint64_t frame); bool lastVisitServedByCache() (the visit just made was
+// served by a cache worker, read from that visit itself, never from residency afterwards: pass-3 A4); bool
+// knownBad(uint64_t frame); uint64_t frames(). The caller prints the sample and then disables the cache.
 template <typename Ops>
 Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
 {
     EntrySample s;
-    s.cleanMs = ops.cleanRender();
+    *out = s;
+    // A8: k is in the clip and at least one good frame follows it.
+    const uint64_t frames = ops.frames();
+    if( k >= frames || frames - k < 2 ) return Outcome::InvalidFrames;
+    const bool cleanOk = ops.cleanRender( &s.cleanMs );
+    *out = s;
+    if( !admissibleClean( cleanOk, s.cleanMs ) ) return Outcome::CleanRenderFailed;   // A5: never admitted
     s.refMs = ref->admit( s.cleanMs );
     *out = s;
     if( !ops.startCache() ) return Outcome::NoCache;   // A2: the cache holds no frame
     s.badKnownAtStart = ops.knownBad( k );
-    const bool comparable = ref->comparable( s.badKnownAtStart );   // recorded by the first trial whatever its verdict
+    const bool comparable = ref->comparable( s.badKnownAtStart ? 1 : 0 );   // recorded by the first counted trial
     s.badFirstMs = ops.visit( k );
     *out = s;
+    if( !finite( s.badFirstMs ) ) return Outcome::TimingNotFinite;
+    // Pass-3 A2: a first visit past one clean render is the stall R4 exists to catch. It is refused, never retried: a
+    // retry could find the frame marked before its timer started and take the known-bad shortcut.
+    if( !( s.badFirstMs <= s.refMs + kSlackMs ) ) return Outcome::BadFrameStalled;
     // A3: the second visit measures the known-bad path (no decode, no cache wait) only if the first visit marked it.
     if( !ops.knownBad( k ) ) return Outcome::BadFrameNotKnownBad;
     s.badSecondMs = ops.visit( k );
-    for( uint64_t i = k + 1; i < ops.frames(); ++i )
+    *out = s;
+    if( !finite( s.badSecondMs ) ) return Outcome::TimingNotFinite;
+    if( !( s.badSecondMs <= kSlackMs ) ) return Outcome::BadFrameStalled;
+    bool allFinite = true;
+    for( uint64_t i = k + 1; i < frames; ++i )
     {
         const double ms = ops.visit( i );
-        if( ms > s.worstGoodMs ) s.worstGoodMs = ms;
+        if( ops.lastVisitServedByCache() ) ++s.cachedGood;
+        if( !finite( ms ) ) allFinite = false;   // A7: a NaN never drops out of the maximum
+        else if( ms > s.worstGoodMs ) s.worstGoodMs = ms;
     }
-    for( uint64_t i = k + 1; i < ops.frames(); ++i )
-        if( ops.isCached( i ) ) ++s.cachedGood;
     *out = s;
-    // A2 (pass 1) / A1 (pass 2): at least one TIMED good frame came from a cache worker; a frame the trial never timed
-    // (frame 0, say) does not count.
+    if( !allFinite ) return Outcome::TimingNotFinite;
+    // A2 (pass 1) / A1 (pass 2) / A4 (pass 3): at least one TIMED good visit was served by a cache worker; a frame the
+    // trial never timed, or one a worker published after the foreground rendered it itself, does not count.
     if( s.cachedGood == 0 ) return Outcome::NoCache;
     if( !entryBoundsHold( s.refMs, s.badFirstMs, s.badSecondMs, s.worstGoodMs ) ) return Outcome::OutOfBounds;
     return comparable ? Outcome::Held : Outcome::NotComparable;
 }
 
-// The span row: C1 on spanFirst..spanLast, a visit to every frame from spanFirst - 1 to spanLast, then a seek.
+// The span row: C1 on spanFirst..spanLast, a visit to every frame from spanFirst - 1 to spanLast, then a seek past it.
 template <typename Ops>
 Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t seekTo, Reference *ref,
                       SpanSample *out )
 {
     SpanSample s;
-    s.cleanMs = ops.cleanRender();
+    *out = s;
+    // A8: a good frame before the span, the span inside the clip, and the seek target after the span.
+    const uint64_t frames = ops.frames();
+    if( spanFirst == 0 || spanFirst > spanLast || spanLast >= frames || seekTo <= spanLast || seekTo >= frames )
+        return Outcome::InvalidFrames;
+    const bool cleanOk = ops.cleanRender( &s.cleanMs );
+    *out = s;
+    if( !admissibleClean( cleanOk, s.cleanMs ) ) return Outcome::CleanRenderFailed;   // A5 sibling
     s.refMs = ref->admit( s.cleanMs );
     *out = s;
     if( !ops.startCache() ) return Outcome::NoCache;   // A2 sibling
+    for( uint64_t i = spanFirst; i <= spanLast; ++i )
+        if( ops.knownBad( i ) ) ++s.knownAtStart;
+    const bool comparable = ref->comparable( s.knownAtStart );   // pass-3 A3: the entry row's rule, per span
+    bool allFinite = true;
     for( uint64_t i = spanFirst - 1; i <= spanLast; ++i )
     {
         const double ms = ops.visit( i );
+        const bool served = ops.lastVisitServedByCache();
+        if( !finite( ms ) )
+        {
+            allFinite = false;
+            continue;
+        }
         if( ms > s.worstSpanMs ) s.worstSpanMs = ms;
+        if( i == spanFirst - 1 )
+        {
+            if( served ) ++s.cachedGood;
+        }
+        else if( ms > s.worstDamagedMs )
+            s.worstDamagedMs = ms;
     }
     s.seekMs = ops.visit( seekTo );
-    s.cachedGood = ( ops.isCached( spanFirst - 1 ) ? 1u : 0u ) + ( ops.isCached( seekTo ) ? 1u : 0u );
+    if( ops.lastVisitServedByCache() ) ++s.cachedGood;
+    if( !finite( s.seekMs ) ) allFinite = false;
     *out = s;
     for( uint64_t i = spanFirst; i <= spanLast; ++i )
         if( !ops.knownBad( i ) ) return Outcome::SpanNotKnownBad;
-    if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2 sibling: no good frame came from a cache worker
-    return spanBoundsHold( s.refMs, s.worstSpanMs, s.seekMs ) ? Outcome::Held : Outcome::OutOfBounds;
+    if( !allFinite ) return Outcome::TimingNotFinite;
+    // Pass-3 A3: a damaged-frame visit past two clean renders is a stall, refused, never retried.
+    if( !( s.worstDamagedMs <= 2.0 * s.refMs + kSlackMs ) ) return Outcome::BadFrameStalled;
+    if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2 sibling: no good visit was served by a cache worker
+    if( !spanBoundsHold( s.refMs, s.worstSpanMs, s.seekMs ) ) return Outcome::OutOfBounds;
+    return comparable ? Outcome::Held : Outcome::NotComparable;
 }
 
 // A recorded or adversarial trial for the pure rows: fixed timings, and a known-bad registry the test controls.
@@ -203,7 +266,6 @@ struct FakeOps
     std::vector<uint64_t> servedOnly;
     bool lastServed = false;
     uint64_t outOfRangeVisits = 0;  // visits to a frame past frameCount (never written into visitsToBad)
-    double cleanRender() { return clean; }
     bool cleanRender( double *ms )
     {
         *ms = clean;

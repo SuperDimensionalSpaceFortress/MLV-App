@@ -76,6 +76,9 @@ bool waitCacheIdle( mlvObject_t *video, int timeoutMs )
 // a contention spike on one trial does not. A trial that did not exercise the cache path or the known-bad path is
 // refused outright, and a retry whose bad frame was already known bad before its timed first visit when the first
 // trial's was not (or the reverse) is not counted (r4_trial_policy.h; adversary A1-A3 on 5c647142, A1-A4 on b21ab6aa).
+// Only a GOOD frame past its bound is retried: a bad-frame visit past its bound is a stall and fails the row at once
+// (pass-3 A2/A3 on 93fb8829), a good visit counts as cache-served only from that visit's own result (A4), and a failed
+// clean render is not counted and never becomes the reference (A5).
 // The budget is a constant: the env override r1 had (MLV_R4_TRIALS) made the recorded-sample row fail by construction
 // (pass-2 A3 on b21ab6aa) and is gone; the one-trial RED lives in the run dir's standalone driver.
 const int kR4Trials = 3;
@@ -91,13 +94,37 @@ struct LiveR4Ops
     {
         setMlvAlwaysUseAmaze( video );
     }
+    // One timed call into the debayered entry. Afterwards (outside the timer) the call is classified from its own
+    // results (pass-3 A4 on 93fb8829: residency read after the visits credited a frame a worker published only after the
+    // foreground had rendered it itself). getMlvRawFrameDebayered leaves this thread's debayered-frame time at 0 unless
+    // the foreground decoded the frame and succeeded (src/mlv/video_mlv.c getMlvRawFrameDebayered); a 0 with a picture
+    // is a copy out of the cache, and the one copy that is not a worker's (rgb_raw_current_frame) holds the
+    // foreground's own last fresh frame, which is excluded by number. A failed call leaves the picture all zero.
     double visit( uint64_t frame )
     {
         const auto start = std::chrono::steady_clock::now();
         getMlvRawFrameDebayered( video, frame, out.data() );
-        return msSince( start );
+        const double ms = msSince( start );
+        const bool fresh = getMlvLastDebayeredFrameMilliseconds() > 0.0;
+        const bool picture = anyNonZero();
+        lastPicture = picture;
+        lastServed = !fresh && picture && !( haveFresh && frame == lastFreshFrame );
+        if( fresh && picture )
+        {
+            haveFresh = true;
+            lastFreshFrame = frame;
+        }
+        lastFresh = fresh;
+        return ms;
     }
-    double cleanRender() { return visit( 1 ); }   // one clean render (no cache), the trial's reference interval
+    bool lastVisitServedByCache() { return lastServed; }
+    // One clean render (no cache yet), the trial's reference interval. It counts only when the foreground decoded the
+    // frame and produced a picture (pass-3 A5: a failed render returns fast and must never become the reference).
+    bool cleanRender( double *ms )
+    {
+        *ms = visit( 1 );
+        return lastFresh && lastPicture;
+    }
     bool startCache()
     {
         enableCache( video, 2 );
@@ -105,17 +132,16 @@ struct LiveR4Ops
     }
     bool knownBad( uint64_t frame ) { return mlvFrameIsKnownBad( video, frame ) != 0; }
     uint64_t frames() { return getMlvFrames( video ); }
-    // A cache worker published this frame. Read under g_mutexFind, the lock the workers publish under (pass-2 A2 on
-    // b21ab6aa), and before disableMlvCaching, which marks every frame uncached.
-    bool isCached( uint64_t frame )
+    bool anyNonZero() const
     {
-        pthread_mutex_lock( &video->g_mutexFind );
-        const bool cached = video->cached_frames[frame] == MLV_FRAME_IS_CACHED;
-        pthread_mutex_unlock( &video->g_mutexFind );
-        return cached;
+        for( uint16_t v : out )
+            if( v != 0 ) return true;
+        return false;
     }
     mlvObject_t *video;
     std::vector<uint16_t> out;
+    bool lastServed = false, lastFresh = false, lastPicture = false, haveFresh = false;
+    uint64_t lastFreshFrame = 0;
 };
 
 using FakeR4Ops = r4policy::FakeOps;
@@ -458,6 +484,7 @@ TEST(CorruptFramePlayback, R4_A1b_OnlyAnUntimedFrameCachedIsRefused)
                  r4policy::Outcome::NoCache );
     span.cachedOnly = { 12 };   // the seek target was served by a worker: counted
     span.next = 0;
+    span.visitsToBad.clear();   // a fresh trial is a fresh open (span comparability reads the registry since r2)
     ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &spanSample ) == r4policy::Outcome::Held );
 }
 
@@ -487,7 +514,9 @@ TEST(CorruptFramePlayback, R4_A4_ARetryThatSkippedTheTimedFirstDecodeIsNotCounte
     } );
     std::fprintf( stderr, "R4 A4: passing trial %d after %zu trial(s)\n", passing, outcomes.size() );
     ASSERT_EQ( -1, passing );
-    ASSERT_TRUE( outcomes[0] == r4policy::Outcome::OutOfBounds );
+    // Since pass-3 A2 on 93fb8829 the timed 803 ms first visit is itself refused (a stall, never retried); the
+    // prefetch-marked retries are still not counted.
+    ASSERT_TRUE( outcomes[0] == r4policy::Outcome::BadFrameStalled );
     ASSERT_TRUE( outcomes[1] == r4policy::Outcome::NotComparable );
 
     FakeR4Ops same = trials[1];   // the first trial's state (prefetch-marked) in both: the retry counts
@@ -1057,10 +1086,12 @@ TEST(CorruptFramePlayback, R4_SeekPastADamagedSpanIsBounded)
         r4policy::SpanSample s;
         const r4policy::Outcome outcome = r4policy::runSpanTrial( ops, 4, 7, 12, &reference, &s );
         // Printed before the cache is disabled (which waits for every worker), so a measured failure is always logged.
-        std::fprintf( stderr, "R4 span: clean %.1f ms, worst in span %.1f ms, seek past span %.1f ms (500 ms cap %s) "
-                              "(reference %.1f ms, cached good frames %llu; trial %d of at most %d: %s)\n",
-                      s.cleanMs, s.worstSpanMs, s.seekMs, s.seekMs <= 500.0 ? "met" : "MISSED", s.refMs,
-                      (unsigned long long)s.cachedGood, trial + 1, kR4Trials, r4policy::outcomeName( outcome ) );
+        std::fprintf( stderr, "R4 span: clean %.1f ms, worst in span %.1f ms (damaged frames %.1f ms), seek past span "
+                              "%.1f ms (500 ms cap %s) (reference %.1f ms, cached good frames %llu, span frames known "
+                              "bad before the visits %d; trial %d of at most %d: %s)\n",
+                      s.cleanMs, s.worstSpanMs, s.worstDamagedMs, s.seekMs, s.seekMs <= 500.0 ? "met" : "MISSED",
+                      s.refMs, (unsigned long long)s.cachedGood, s.knownAtStart, trial + 1, kR4Trials,
+                      r4policy::outcomeName( outcome ) );
         disableMlvCaching( ops.video );
         return outcome;
     } );
