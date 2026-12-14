@@ -144,6 +144,12 @@ if (-not (Test-Path -LiteralPath $windeployqt)) {
 & $windeployqt --release --no-translations --compiler-runtime $destExe 2>&1 | Out-Host
 if ($LASTEXITCODE -ne 0) { Write-Host "FAIL: windeployqt failed ($LASTEXITCODE)" -ForegroundColor Red; exit 7 }
 $deploy.windeployqt = $true
+try {
+    $deploy['qtPlatforms'] = & (Join-Path $PSScriptRoot 'Install-QtProfilePlatform.ps1') -QtBin $QtBin -Package $dest
+} catch {
+    Write-Host "FAIL: Qt platform deployment failed: $_" -ForegroundColor Red
+    exit 7
+}
 
 # 2) MinGW runtime DLLs. libgomp-1 (OpenMP) is NOT covered by --compiler-runtime, so copy the
 #    full load-time set explicitly. Missing any one of these is a 0xC0000135 at launch.
@@ -234,8 +240,14 @@ $cleanPath = @(
 ) -join ';'
 $probeExit = $null; $probeTimedOut = $false; $probeKillConfirmed = $null; $probeKillError = ''
 $savedPath = $env:Path
+$savedQpa = $env:QT_QPA_PLATFORM
+$savedPluginPath = $env:QT_QPA_PLATFORM_PLUGIN_PATH
+$savedQtPath = $env:QT_PLUGIN_PATH
 try {
     $env:Path = $cleanPath
+    $env:QT_QPA_PLATFORM = 'windows'
+    $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $dest 'platforms'
+    $env:QT_PLUGIN_PATH = $dest
     # PR 862 r8 (adversary 500e2892-A1): listed before the probe exists, so a timeout's kill can place other processes outside its tree.
     $probeBaseline = Get-PinnedPayloadBaseline
     $p = Start-Process -FilePath $destExe -ArgumentList '--batch','--help' `
@@ -251,6 +263,9 @@ try {
     }
 } finally {
     $env:Path = $savedPath
+    $env:QT_QPA_PLATFORM = $savedQpa
+    $env:QT_QPA_PLATFORM_PLUGIN_PATH = $savedPluginPath
+    $env:QT_PLUGIN_PATH = $savedQtPath
     Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 $probeDllFailure = ($null -ne $probeExit -and $dllLoadFailures -contains $probeExit)
