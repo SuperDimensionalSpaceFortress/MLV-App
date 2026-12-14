@@ -918,6 +918,71 @@ static QByteArray export_tiny_dng_for_profiler_gate(int raw_state,
     return read_all_bytes(dng_path);
 }
 
+TEST(DualIsoPipeline, MatchedBlackOffsetPreservesFinePrecisionInGpuState)
+{
+    struct raw_info raw = {};
+    raw.width = raw.pitch = raw.active_area.x2 = 768;
+    raw.height = raw.active_area.y2 = 96;
+    raw.black_level = 2048;
+    raw.white_level = 15000;
+    raw.bits_per_pixel = 14;
+    raw.cfa_pattern = 0x02010100;
+    std::vector<uint16_t> input(raw.width * raw.height);
+    for (int y = 0; y < raw.height; ++y)
+    for (int x = 0; x < raw.width; ++x)
+    {
+        const int signal = 25 + (377 * x) % 1000;
+        input[y * raw.width + x] = 2048 + (y % 4 < 2 ? 4 * signal + 1 : signal + 15);
+    }
+
+    // The histogram fit yields 252 in 20-bit units. The public receipt can
+    // only express 3, which maps to 192 when explicitly selected later.
+    enum Route { Playback, TrustedExport, Capture };
+    for (const bool histogram : {true, false})
+    for (const Route route : {Playback, TrustedExport, Capture})
+    {
+        auto frame = input;
+        int phase = 1, match = histogram ? -2 : 0, delta = histogram ? -1 : 3;
+        double ev = histogram ? 1.0 : -1.97;
+        dualiso_gpu_recon_state_t state = {};
+        dualiso_full20bit_scratch_t scratch = {};
+        int ok = 0;
+        if (route == Capture)
+        {
+            dualiso_debug_set_gpu_recon_state_capture_enabled(1);
+            ok = diso_get_full20bit(raw, frame.data(), 1, 100, 400, &phase, &match,
+                &ev, &delta, 1, 0, 1, 0, 1, 1, &scratch);
+            ok = ok && dualiso_debug_get_last_gpu_recon_state(&state);
+            dualiso_debug_set_gpu_recon_state_capture_enabled(0);
+        }
+        else if (route == TrustedExport)
+        {
+            ok = diso_prepare_gpu_export_recon_state(raw, frame.data(), 1, 100, 400,
+                &phase, &match, &ev, &delta, 1, 0, 1, 0, 0, 1, 1, &scratch, &state);
+        }
+        else
+        {
+            ok = diso_prepare_gpu_recon_state(raw, frame.data(), 1, 100, 400, &phase,
+                &match, &ev, &delta, 1, 0, 1, 0, 1, 1, &scratch, &state);
+        }
+        const bool checkMatched = histogram && route != Capture && scratch.raw_buffer_32;
+        const uint32_t matchedDark = checkMatched ? scratch.raw_buffer_32[2 * raw.width] : 0;
+        free_dualiso_full20bit_scratch(&scratch);
+        ASSERT_TRUE(ok && state.valid);
+        ASSERT_EQ(3, delta);
+        ASSERT_EQ(histogram ? 252 : 192, state.black_delta);
+        ASSERT_TRUE(std::abs(state.ev_correction - 1.97) < 1e-6);
+        const double factor = std::exp2(-state.ev_correction);
+        ASSERT_EQ(int((raw.white_level * 32 - state.black_level + state.black_delta)
+                      * factor + state.black_level), state.white_darkened);
+        if (histogram && route != Capture)
+        {
+            const int dark = input[2 * raw.width] * 64;
+            ASSERT_EQ(uint32_t(dark - state.black_delta + state.black_delta * factor), matchedDark);
+        }
+    }
+}
+
 TEST(DualIsoPipeline, GbrgFallbackReconstructsTheSkippedBorderAtOutputPrecision)
 {
     constexpr int width = 768;

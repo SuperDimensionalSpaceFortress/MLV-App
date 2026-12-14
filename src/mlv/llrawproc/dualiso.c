@@ -2805,6 +2805,7 @@ static int match_exposures(struct raw_info raw_info,
                            int * auto_correction,
                            double * ev_correction,
                            int * black_delta,
+                           int * applied_delta20,
                            int * white_darkened,
                            int * is_bright,
                            dualiso_full20bit_scratch_t * scratch)
@@ -2833,6 +2834,9 @@ static int match_exposures(struct raw_info raw_info,
         return scalar_rc;
     }
 
+    /* Preserve the exact offset used for this frame and its matched white.
+     * The integer receipt loses up to 63 codes during histogram matching. */
+    *applied_delta20 = applied_black_delta;
     const int _black_delta = applied_black_delta;
     const double _ev_correction = applied_ev_correction;
     double factor = pow(2, -_ev_correction);
@@ -7063,7 +7067,7 @@ static void dualiso_debug_publish_gpu_recon_state(int ret,
                                                   uint32_t white_darkened,
                                                   const int is_bright[4],
                                                   double corr_ev,
-                                                  int black_delta_14,
+                                                  int applied_delta20,
                                                   double dark_noise,
                                                   int interp_method,
                                                   int use_alias_map,
@@ -7133,7 +7137,7 @@ static void dualiso_debug_publish_gpu_recon_state(int ret,
     state.black_level = (int)black;
     state.white_level = (int)white;
     state.white_darkened = (int)white_darkened;
-    state.black_delta = black_delta_14 * 64;
+    state.black_delta = applied_delta20;
     state.ev_correction = corr_ev;
     state.dark_noise = diso_gpu_state_dark_noise(dark_noise);
     state.interp_method = interp_method;
@@ -7656,6 +7660,7 @@ int diso_prepare_gpu_recon_state(struct raw_info raw_info,
     }
 
     stage_start = mlv_stage_timing_now();
+    int applied_delta20 = 0;
     const int expo_matched = requires_full20_match
         ? match_exposures(raw_info,
                           raw_buffer_32,
@@ -7665,6 +7670,7 @@ int diso_prepare_gpu_recon_state(struct raw_info raw_info,
                           &staged_auto_correction,
                           &staged_ev_correction,
                           &staged_black_delta,
+                          &applied_delta20,
                           &white_darkened,
                           is_bright,
                           scratch)
@@ -7681,7 +7687,7 @@ int diso_prepare_gpu_recon_state(struct raw_info raw_info,
                                          scratch,
                                          0,
                                          NULL,
-                                         NULL);
+                                         &applied_delta20);
     if (expo_matched <= 0)
     {
         DUALISO_GPU_PREP_RETURN(0);
@@ -7739,7 +7745,7 @@ int diso_prepare_gpu_recon_state(struct raw_info raw_info,
     state->black_level = black;
     state->white_level = white;
     state->white_darkened = white_darkened;
-    state->black_delta = staged_black_delta * 64;
+    state->black_delta = applied_delta20;
     state->ev_correction = corr_ev;
     state->dark_noise = diso_gpu_state_dark_noise(dark_noise);
     state->interp_method = interp_method;
@@ -7851,11 +7857,8 @@ int diso_prepare_gpu_export_recon_state(struct raw_info raw_info,
     {
         DUALISO_GPU_EXPORT_PREP_RETURN(0);
     }
-    /* r2 adversary 92af8544 A2: histogram matching (auto_correction == -2) applies a 20-bit
-     * black_delta inside match_exposures but publishes it rounded through the 14-bit domain, so the
-     * backend's k_promote_match (which re-applies the published value) cannot reproduce the
-     * post-match buffer the CPU planes were demosaiced from. Refused before anything is committed,
-     * so the CPU recon runs with the caller's values untouched. */
+    /* Keep unresolved histogram matching out of the hybrid AMaZE export
+     * until its CPU planes and GPU replay have independent parity coverage. */
     if (staged_auto_correction == -2)
     {
         DUALISO_GPU_EXPORT_PREP_RETURN(0);
@@ -7947,6 +7950,7 @@ int diso_prepare_gpu_export_recon_state(struct raw_info raw_info,
 
     int white_darkened = white_bright;
     stage_start = mlv_stage_timing_now();
+    int applied_delta20 = 0;
     const int expo_matched = match_exposures(raw_info,
                                              raw_buffer_32,
                                              dark_frame,
@@ -7955,6 +7959,7 @@ int diso_prepare_gpu_export_recon_state(struct raw_info raw_info,
                                              &staged_auto_correction,
                                              &staged_ev_correction,
                                              &staged_black_delta,
+                                             &applied_delta20,
                                              &white_darkened,
                                              is_bright,
                                              scratch);
@@ -8030,7 +8035,7 @@ int diso_prepare_gpu_export_recon_state(struct raw_info raw_info,
     state->black_level = black;
     state->white_level = white;
     state->white_darkened = white_darkened;
-    state->black_delta = staged_black_delta * 64;
+    state->black_delta = applied_delta20;
     state->ev_correction = corr_ev;
     state->dark_noise = diso_gpu_state_dark_noise(dark_noise);
     state->interp_method = 0;
@@ -8286,6 +8291,7 @@ int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark
     /* estimate ISO difference between bright and dark exposures */
     int white_darkened = white_bright;
     stage_start = mlv_stage_timing_now();
+    int applied_delta20 = 0;
     int expo_matched = match_exposures(raw_info,
                                        raw_buffer_32,
                                        dark_frame,
@@ -8294,6 +8300,7 @@ int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark
                                        &staged_auto_correction,
                                        &staged_ev_correction,
                                        &staged_black_delta,
+                                       &applied_delta20,
                                        &white_darkened,
                                        is_bright,
                                        scratch);
@@ -8594,7 +8601,7 @@ int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark
                 fprintf(pou_f, "corr_ev=%.17g\n", corr_ev);
                 fprintf(pou_f, "ev_correction_ptr=%.17g\n", *ev_correction);
                 fprintf(pou_f, "black_delta_ptr=%d\n", *black_delta);
-                fprintf(pou_f, "black_delta20_published=%d\n", (*black_delta) * 64);
+                fprintf(pou_f, "black_delta20_published=%d\n", applied_delta20);
                 fprintf(pou_f, "dark_noise=%.17g\n", dark_noise);
                 fprintf(pou_f, "dark_noise_int_round=%d\n", (int)(dark_noise + 0.5));
                 fprintf(pou_f, "dark_noise_int_trunc=%d\n", (int)dark_noise);
@@ -8635,7 +8642,7 @@ int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark
                                           (uint32_t)white_darkened,
                                           is_bright,
                                           corr_ev,
-                                          *black_delta,
+                                          applied_delta20,
                                           dark_noise,
                                           interp_method,
                                           use_alias_map,
