@@ -1186,6 +1186,10 @@ function Invoke-LaneBoundedChild {
     )
     $p = $null
     $keep = $false   # r4: a child whose termination is unconfirmed keeps its Process handle (it is the only owner left)
+    # NARROWED-1 r3 (pass on e1ec1c42 A3): the accepted result is handed out only after the finally, and only when the
+    # finally recorded no deadline overrun. A `return` inside the try would emit it before the finally could refuse it.
+    $result = $null
+    $overran = $false
     # r5: the deadline clock starts BEFORE the process does, so start-up time counts against it
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
@@ -1279,7 +1283,7 @@ function Invoke-LaneBoundedChild {
         # or decoded after it, reads null.
         $res = [System.Text.UTF8Encoding]::new($false, $true).GetString($outBuf.ToArray())
         if ((Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'accept') -gt $TimeoutMs) { return $null }
-        return $res
+        $result = $res
     } catch {
         if ($null -ne $p) {
             $live = $true
@@ -1291,9 +1295,10 @@ function Invoke-LaneBoundedChild {
         # NARROWED-1 r2 (adversary pass 2 A2): between a grant and its call (WriteAsync, WaitForExit, a kill) the parent
         # can still be descheduled, and no check closes that gap: the result is refused by the clock checks, but the time
         # is spent. A call that ends past TimeoutMs + the grace is recorded, so the receipt names the overrun.
-        $spent = $sw.Elapsed.TotalMilliseconds
+        $spent = Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'finally'
         $bound = [double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
         if ($spent -gt $bound + $script:LANE_BOUNDED_CHILD_OVERRUN_SLACK_MS) {
+            $overran = $true
             $overrunPid = 0
             try { if ($null -ne $p) { $overrunPid = [int]$p.Id } } catch { }
             Register-LaneUnconfirmedChild -ProcessId $overrunPid -Process $null -Reason 'deadline-overrun' `
@@ -1301,6 +1306,9 @@ function Invoke-LaneBoundedChild {
         }
         if ($null -ne $p -and -not $keep) { $p.Dispose() }
     }
+    # a diagnosed overrun and a result never travel together: the receipt that names the overrun never books the kind
+    if ($overran) { return $null }
+    return $result
 }
 
 # r2 adversary pass 1 A4: the keys the rollout read takes from a line. A line is refused when any object in it holds two
