@@ -1696,8 +1696,9 @@ class PlanCheckStallTests(unittest.TestCase):
         # TIMING_SWEEP (sol r20 B2, the waiter's cost per queued record a seam, VenueTestPerRecordDelayMs): READY, the ZIP's FILE and n timely 'READ 1048576' lines
         # stamped and received at 1.0 s, then the child's next read blocks; stall 30 s (no interval expires), end E = 3.0 s. The waiter resumes at W = 2.8 s (before the
         # end) or 3.1 s (after it) and spends C = 5 or 20 ms per record; n = 50, 100, 200 (a scaling ratio: n, 2n, 4n). The fixed end interrupts the drain at the first
-        # record boundary past it, so termination is requested within one record (plus 0.3 s of host slack) of max(E, W) at every point, and the lateness does not grow
-        # with n (n = 200 within 0.2 s of n = 50). RED on 144659c0: the drain ran every queued record first (about W + n * C).
+        # record boundary one wait grant (50 ms) past max(E, W), so termination is requested within that grant and one record (plus 0.25 s of host slack) of max(E, W)
+        # at every point, and the lateness does not grow with n (n = 200 within 0.2 s of n = 50). RED on 144659c0: the drain ran every queued record first (about
+        # W + n * C).
         cases = []
         for n in (50, 100, 200):
             body = ('$a = At 1.0; Till $a; Burst (@("$a READY", "$a FILE packageZip z.zip") + @(for ($k = 0; $k -lt ' + str(n) + '; $k++) { "$a READ 1048576" })); '
@@ -1711,8 +1712,8 @@ class PlanCheckStallTests(unittest.TestCase):
         for row, w, c, kill_at, _s, end_at, _got, pumped, err in rows:
             lateness = float(kill_at) - max(float(end_at), int(w) / 1000.0)
             late[(row, w, c)] = lateness
-            if lateness > int(c) / 1000.0 + 0.3 or pumped != "True":
-                bad.append(("termination past the end by more than one record", row, w, c, round(lateness, 3), pumped, err))
+            if lateness > int(c) / 1000.0 + 0.05 + 0.25 or pumped != "True":
+                bad.append(("termination past max(end, resume) by more than one grant and one record", row, w, c, round(lateness, 3), pumped, err))
         for w in ("2800", "3100"):
             for c in ("5", "20"):
                 if late[("n200", w, c)] - late[("n50", w, c)] > 0.2:

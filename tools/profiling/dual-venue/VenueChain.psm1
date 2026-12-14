@@ -1703,12 +1703,17 @@ function Invoke-VenueArtifactHashChild {
             $script:VenueTestDrainBlindOnce = $false
             # r21 (sol r20 B2): set when the fixed end interrupted this drain ($drainCutTs: the counter read that found the end passed)
             $drainCut = $false; $drainCutTs = [long]0
+            # r21 (sol r20 B2): a backlog of queued records (each judged by its own ticks, never by the clock) could hold the end's decision past the fixed end for as long
+            # as the drain takes. Between records the counter is read: once it is past this drain's cut, no further record is taken and the drain is judged as one that
+            # found nothing, by that read (below): the end (or an interval that expired before it), and termination starts. The cut is ONE grant ($script:VenueWaitGrantMs,
+            # the overshoot every wait of this waiter is allowed) past the later of the end and this drain's start, so a waiter that resumes past the end still reads the few
+            # lines already delivered (a HALT naming an earlier stall, r9 pass 20 A2's priority row), and the first record is always taken: the decision comes at most one
+            # grant and one record after max(end, the drain's start), whatever the backlog.
+            $drainCutAt = [Diagnostics.Stopwatch]::GetTimestamp()
+            if ($drainCutAt -lt $endTs) { $drainCutAt = $endTs }
+            $drainCutAt += [long][Math]::Ceiling([double]$script:VenueWaitGrantMs * $freq / 1000.0)
             while ($null -eq $v -and $pending.IsCompleted -and -not $blind) {
-                # r21 (sol r20 B2): a backlog of queued records (each judged by its own ticks, never by the clock) could hold the end's decision past the fixed end for as
-                # long as the drain takes. Between records the counter is read: once it is past the end, no further record is taken and the drain is judged as one that
-                # found nothing, by that read (below): the end (or an interval that expired before it), and termination starts. The first record of a drain is always taken,
-                # so the decision comes at most one record after the end, whatever the backlog.
-                if ($moved) { $drainCutTs = [Diagnostics.Stopwatch]::GetTimestamp(); if ($drainCutTs -gt $endTs) { $drainCut = $true; break } }
+                if ($moved) { $drainCutTs = [Diagnostics.Stopwatch]::GetTimestamp(); if ($drainCutTs -gt $drainCutAt) { $drainCut = $true; break } }
                 if ($pending.Status -ne [Threading.Tasks.TaskStatus]::RanToCompletion) { $closed = 'protocol'; $detail = 'its output could not be read'; break }
                 $line = $pending.Result
                 # r17 (sol r16 B1): the pump's [line, received tick]
