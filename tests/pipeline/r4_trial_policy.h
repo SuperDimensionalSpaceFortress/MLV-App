@@ -64,6 +64,19 @@ inline bool admissibleClean( bool ok, double ms )
     return ok && finite( ms );
 }
 
+// One timed visit, the order LiveR4Ops::visit uses: plant() plants the sentinel under the reader's lock, call() is the
+// reader, read() reads the reader's state back; now() is a clock in ms (steady_clock live, a fake one in the sweep).
+template <typename Now, typename Plant, typename Call, typename Read>
+double timedVisit( Now now, Plant plant, Call call, Read read )
+{
+    plant();
+    const double start = now();
+    call();
+    const double ms = now() - start;
+    read();
+    return ms;
+}
+
 // Held / OutOfBounds are counted trial verdicts; NotComparable / CleanRenderFailed are not counted (a later trial may
 // hold, and a failed clean render never enters the reference). OutOfBounds is only ever a GOOD frame past its bound
 // (contention can do that once); a bad frame past its bound is BadFrameStalled. The rest are refusals that fail the row

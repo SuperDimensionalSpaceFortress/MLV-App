@@ -109,17 +109,26 @@ struct LiveR4Ops
     static constexpr uint64_t kSentinel = ~0ull;
     double visit( uint64_t frame )
     {
-        pthread_mutex_lock( &video->g_mutexFind );
-        video->current_cached_frame_active = 1;
-        video->current_cached_frame = kSentinel;
-        pthread_mutex_unlock( &video->g_mutexFind );
-        const auto start = std::chrono::steady_clock::now();
-        getMlvRawFrameDebayered( video, frame, out.data() );
-        const double ms = msSince( start );
-        pthread_mutex_lock( &video->g_mutexFind );
-        const bool active = video->current_cached_frame_active != 0;
-        const uint64_t current = video->current_cached_frame;
-        pthread_mutex_unlock( &video->g_mutexFind );
+        bool active = false;
+        uint64_t current = 0;
+        const auto origin = std::chrono::steady_clock::now();
+        const double ms = r4policy::timedVisit(
+            [&] { return msSince( origin ); },
+            [&]
+            {
+                pthread_mutex_lock( &video->g_mutexFind );
+                video->current_cached_frame_active = 1;
+                video->current_cached_frame = kSentinel;
+                pthread_mutex_unlock( &video->g_mutexFind );
+            },
+            [&] { getMlvRawFrameDebayered( video, frame, out.data() ); },
+            [&]
+            {
+                pthread_mutex_lock( &video->g_mutexFind );
+                active = video->current_cached_frame_active != 0;
+                current = video->current_cached_frame;
+                pthread_mutex_unlock( &video->g_mutexFind );
+            } );
         const bool picture = anyNonZero();
         lastRendered = active && current == frame && picture;
         lastShortcut = active && current == kSentinel;
@@ -1029,6 +1038,242 @@ TEST(CorruptFramePlayback, R4_A4p4_AMismatchedRetryIsNotCountedEvenOutOfBounds)
                  r4policy::Outcome::OutOfBounds );
     ASSERT_TRUE( r4policy::runSpanTrial( spans[1], 4, 7, 12, &spanReference, &spanSample ) ==
                  r4policy::Outcome::NotComparable );
+}
+
+// Adversary pass-5 A1 on 6f72c6e5 (TIMING-BOUND SWEEP, fake clock): the timed interval of one visit includes every wait
+// the reader could see, the sentinel's lock included. plant() waits `lockWait` ms on the reader's lock (a worker holds
+// it) and the reader takes `call` ms (the known-bad shortcut). lockWait is swept from 0 to 1000 ms in 25 ms steps plus
+// each bound minus `call` and the next double above it, for three clean references and two shortcut durations. The
+// timed visit must equal lockWait + call, and that time, fed to the entry first visit, the entry second visit and each
+// damaged span position, must stall exactly when it passes its bound (slack pinned at the literal 41.7 ms).
+TEST(CorruptFramePlayback, R4_A1p5_TheTimerIncludesTheSentinelLockWait)
+{
+    using r4policy::Outcome;
+    const double kPinnedSlackMs = 41.7;
+    int points = 0;
+    int mismatches = 0;
+    auto check = [&]( const char *what, double wait, bool ok )
+    {
+        ++points;
+        if( ok ) return;
+        ++mismatches;
+        if( mismatches <= 10 ) std::fprintf( stderr, "R4 A1p5 MISMATCH %s lock wait %.6f ms\n", what, wait );
+    };
+    for( double ref : { 100.0, 242.4, 356.6 } )
+    {
+        const double firstBound = ref + kPinnedSlackMs;
+        const double secondBound = kPinnedSlackMs;
+        const double twoRenders = 2.0 * ref + kPinnedSlackMs;
+        for( double call : { 0.4, 3.0 } )
+        {
+            std::vector<double> waits;
+            for( int step = 0; step <= 40; ++step ) waits.push_back( 25.0 * step );
+            for( double bound : { firstBound, secondBound, twoRenders } )
+            {
+                waits.push_back( bound - call );
+                waits.push_back( std::nextafter( bound - call, 1e300 ) );
+            }
+            for( double wait : waits )
+            {
+                double clock = 0.0;
+                const double ms = r4policy::timedVisit( [&] { return clock; }, [&] { clock += wait; },
+                                                        [&] { clock += call; }, [] {} );
+                const double want = wait + call;
+                check( "timed interval", wait, ms == want );
+                FakeR4Ops first;
+                first.clean = ref;
+                first.visits = { ms, 3.2, ref };
+                first.damaged = { 4 };
+                first.markedBeforeTimer = { 4 };   // the worker marked frame 4 during its hold
+                r4policy::Reference r1;
+                r4policy::EntrySample e;
+                check( "entry first visit", wait, r4policy::runEntryTrial( first, 4, &r1, &e ) ==
+                                                      ( want <= firstBound ? Outcome::Held : Outcome::BadFrameStalled ) );
+                FakeR4Ops second;
+                second.clean = ref;
+                second.visits = { 3.0, ms, ref };
+                second.damaged = { 4 };
+                r4policy::Reference r2;
+                check( "entry second visit", wait, r4policy::runEntryTrial( second, 4, &r2, &e ) ==
+                                                       ( want <= secondBound ? Outcome::Held : Outcome::BadFrameStalled ) );
+                for( uint64_t at = 4; at <= 7; ++at )
+                {
+                    FakeR4Ops span;
+                    span.clean = ref;
+                    span.visits = { ref };
+                    for( uint64_t f = 4; f <= 7; ++f ) span.visits.push_back( f == at ? ms : 3.0 );
+                    span.visits.push_back( ref );
+                    span.damaged = { 4, 5, 6, 7 };
+                    span.markedBeforeTimer = { at };
+                    r4policy::Reference r3;
+                    r4policy::SpanSample s;
+                    check( "span damaged visit", wait, r4policy::runSpanTrial( span, 4, 7, 12, &r3, &s ) ==
+                                                           ( want <= twoRenders ? Outcome::Held : Outcome::BadFrameStalled ) );
+                }
+            }
+        }
+    }
+    std::fprintf( stderr, "R4 A1p5 sweep: %d points, %d mismatches\n", points, mismatches );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// Adversary pass-5 A1 on 6f72c6e5 (live): another thread holds g_mutexFind when the foreground's visit to a known-bad
+// frame starts. The visit cannot return before that lock is released, and the wait is inside its timed interval: the
+// time outside the timer (taken around the whole call) exceeds the timed time by no more than the read-back.
+TEST(CorruptFramePlayback, R4_A1p5_ALockHeldWhenTheVisitStartsIsTimed)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    const std::string path = ws.build( Damage::C1_SoiOverwritten, 4 );
+    ASSERT_TRUE( !path.empty() );
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openDamaged( &fixture, path ) );
+    LiveR4Ops ops( &fixture );
+    ops.visit( 4 );   // the failed decode marks frame 4 bad
+    ASSERT_TRUE( ops.knownBad( 4 ) );
+    std::atomic<bool> held( false );
+    std::thread holder( [&]
+    {
+        pthread_mutex_lock( &ops.video->g_mutexFind );
+        held = true;
+        std::this_thread::sleep_for( std::chrono::milliseconds( 400 ) );
+        pthread_mutex_unlock( &ops.video->g_mutexFind );
+    } );
+    while( !held ) std::this_thread::yield();
+    const auto start = std::chrono::steady_clock::now();
+    const double timed = ops.visit( 4 );
+    const double outside = msSince( start );
+    holder.join();
+    std::fprintf( stderr, "R4 A1p5 live: timed %.1f ms, around the call %.1f ms, shortcut %d\n", timed, outside,
+                  ops.lastVisitTookShortcut() ? 1 : 0 );
+    ASSERT_TRUE( ops.lastVisitTookShortcut() );
+    ASSERT_TRUE( outside - timed <= 50.0 );
+}
+
+// Adversary pass-5 A3 on 6f72c6e5 (live): a good frame copied out of a worker's cache slot is served by the cache and
+// is NOT a known-bad shortcut (the shortcut returns no picture: video_mlv.c zeroes the output on that path).
+TEST(CorruptFramePlayback, R4_A3p5_ACacheCopyOfAGoodFrameIsNotAShortcut)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    const std::string path = ws.build( Damage::C1_SoiOverwritten, 4 );
+    ASSERT_TRUE( !path.empty() );
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openDamaged( &fixture, path ) );
+    LiveR4Ops ops( &fixture );
+    mlvObject_t *video = ops.video;
+    enableCache( video, 2 );
+    const uint64_t frames = getMlvFrames( video );
+    mlv_cache_request_playback_preroll( video, 0, frames - 1, frames - 1 );
+    ASSERT_TRUE( waitCacheIdle( video, 20000 ) );
+    ASSERT_TRUE( video->cached_frames[5] == MLV_FRAME_IS_CACHED );
+    ops.visit( 5 );
+    const bool served = ops.lastVisitServedByCache();
+    const bool shortcut = ops.lastVisitTookShortcut();
+    disableMlvCaching( video );
+    std::fprintf( stderr, "R4 A3p5 live: good frame 5 served %d shortcut %d\n", served ? 1 : 0, shortcut ? 1 : 0 );
+    ASSERT_TRUE( served );
+    ASSERT_TRUE( !shortcut );
+}
+
+// Adversary pass-5 A2 on 6f72c6e5 (pure, its input 1:1, then every pair): the span key is WHICH damaged positions took
+// the shortcut, not how many. Trial 1 shortcut {4} and contended on the seek (OUT OF BOUNDS); trial 2 shortcut {5}
+// within bounds is not counted. The property: for every pair of shortcut sets over 4..7 (256 pairs), the retry holds
+// exactly when its set equals trial 1's (oracle: set equality), and is not counted otherwise.
+TEST(CorruptFramePlayback, R4_A2p5_ASpanRetryWithSwappedShortcutPathsIsNotCounted)
+{
+    FakeR4Ops trials[2];
+    trials[0].visits = { 100.0, 3.0, 300.0, 300.0, 300.0, 800.0 };
+    trials[0].markedBeforeTimer = { 4 };
+    trials[1].visits = { 100.0, 300.0, 3.0, 300.0, 300.0, 400.0 };
+    trials[1].markedBeforeTimer = { 5 };
+    for( FakeR4Ops &t : trials )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4, 5, 6, 7 };
+    }
+    r4policy::Reference reference;
+    r4policy::SpanSample s;
+    ASSERT_TRUE( r4policy::runSpanTrial( trials[0], 4, 7, 12, &reference, &s ) == r4policy::Outcome::OutOfBounds );
+    ASSERT_TRUE( r4policy::runSpanTrial( trials[1], 4, 7, 12, &reference, &s ) == r4policy::Outcome::NotComparable );
+
+    int mismatches = 0;
+    for( unsigned a = 0; a < 16; ++a )
+        for( unsigned b = 0; b < 16; ++b )
+        {
+            FakeR4Ops pair[2];
+            const unsigned sets[2] = { a, b };
+            for( int t = 0; t < 2; ++t )
+            {
+                pair[t].clean = 356.6;
+                pair[t].damaged = { 4, 5, 6, 7 };
+                pair[t].visits = { 100.0 };
+                for( unsigned bit = 0; bit < 4; ++bit )
+                {
+                    const bool marked = ( sets[t] >> bit ) & 1u;
+                    if( marked ) pair[t].markedBeforeTimer.push_back( 4 + bit );
+                    pair[t].visits.push_back( marked ? 3.0 : 300.0 );
+                }
+                pair[t].visits.push_back( t == 0 ? 800.0 : 400.0 );
+            }
+            r4policy::Reference r;
+            r4policy::SpanSample ps;
+            const r4policy::Outcome o1 = r4policy::runSpanTrial( pair[0], 4, 7, 12, &r, &ps );
+            const r4policy::Outcome o2 = r4policy::runSpanTrial( pair[1], 4, 7, 12, &r, &ps );
+            const r4policy::Outcome want = a == b ? r4policy::Outcome::Held : r4policy::Outcome::NotComparable;
+            if( o1 != r4policy::Outcome::OutOfBounds || o2 != want )
+            {
+                if( ++mismatches <= 10 )
+                    std::fprintf( stderr, "R4 A2p5 MISMATCH sets %u / %u: %s, %s\n", a, b, r4policy::outcomeName( o1 ),
+                                  r4policy::outcomeName( o2 ) );
+            }
+        }
+    std::fprintf( stderr, "R4 A2p5: 256 pairs, %d mismatches\n", mismatches );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// Adversary pass-5 A4 on 6f72c6e5 (pure, its input): a worker's late BAD mark persists in the fake's registry after the
+// shortcut, also when the fake's own visit counter would mark the frame only on a second visit (badAfterVisits = 2).
+TEST(CorruptFramePlayback, R4_A4p5_AWorkersLateMarkPersistsInTheFake)
+{
+    FakeR4Ops entry;
+    entry.clean = 356.6;
+    entry.damaged = { 4 };
+    entry.markedBeforeTimer = { 4 };
+    entry.badAfterVisits = 2;
+    entry.visits = { 3.0, 3.2, 400.0 };
+    r4policy::Reference reference;
+    r4policy::EntrySample e;
+    ASSERT_TRUE( r4policy::runEntryTrial( entry, 4, &reference, &e ) == r4policy::Outcome::Held );
+
+    FakeR4Ops span;
+    span.clean = 356.6;
+    span.damaged = { 4, 5, 6, 7 };
+    span.markedBeforeTimer = { 4, 5, 6, 7 };
+    span.badAfterVisits = 2;
+    span.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    r4policy::Reference spanReference;
+    r4policy::SpanSample s;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &s ) == r4policy::Outcome::Held );
+}
+
+// Adversary pass-5 A5 and A6 on 6f72c6e5 (pure): the not-counted verdict names the first MEASURED trial (a trial whose
+// clean render failed records no key, so the first key may come from trial 2), and the slack is pinned by literal
+// examples on both sides of 41.7 ms, independent of r4policy::kSlackMs (a kSlackMs mutation to 41.75 fails here).
+TEST(CorruptFramePlayback, R4_A5A6p5_DiagnosticsNameTheMeasuredTrialAndTheSlackIsPinned)
+{
+    const std::string name = r4policy::outcomeName( r4policy::Outcome::NotComparable );
+    ASSERT_TRUE( name.find( "trial 1" ) == std::string::npos );
+    ASSERT_TRUE( name.find( "first measured trial" ) != std::string::npos );
+    ASSERT_TRUE( entryBoundsHold( 356.6, 3.0, 41.7, 400.0 ) );
+    ASSERT_TRUE( !entryBoundsHold( 356.6, 3.0, 41.71, 400.0 ) );
+    ASSERT_TRUE( entryBoundsHold( 356.6, 398.29, 3.0, 400.0 ) );
+    ASSERT_TRUE( !entryBoundsHold( 356.6, 398.31, 3.0, 400.0 ) );
+    ASSERT_TRUE( entryBoundsHold( 356.6, 3.0, 3.0, 754.89 ) );
+    ASSERT_TRUE( !entryBoundsHold( 356.6, 3.0, 3.0, 754.91 ) );
+    ASSERT_TRUE( spanBoundsHold( 356.6, 754.89, 754.89 ) );
+    ASSERT_TRUE( !spanBoundsHold( 356.6, 754.91, 3.0 ) );
+    ASSERT_TRUE( !spanBoundsHold( 356.6, 3.0, 754.91 ) );
 }
 
 // R2 (decode registry), C1: each bad frame is BAD after one request, a second request does not call the decoder, the
