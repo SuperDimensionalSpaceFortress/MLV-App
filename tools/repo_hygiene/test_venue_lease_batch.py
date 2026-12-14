@@ -723,6 +723,33 @@ def wvq_wall_clock_timing_lines(text: str) -> list[str]:
             if not ln.strip().startswith("#") and _WALL_CLOCK_READ.search(ln) and _WAIT_TIMING_NAME.search(ln)]
 
 
+RECEIPT_ROOT_HELPER_CALL = "    $rrCert = Test-DvLocalReceiptRoot -Path $ReceiptRoot\n"
+_RECEIPT_ROOT_PRE_HELPER_ALLOWED = frozenset({"[string]$ReceiptRoot = '',", "if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) { $ReceiptRoot = '' }"})
+
+
+def receipt_root_pre_helper_offenders(text: str) -> list[str]:
+    """Code lines of Invoke-VenueLeaseBatch.ps1, ahead of the one Test-DvLocalReceiptRoot call on the RAW value, that name ReceiptRoot (any case) other than its parameter
+    declaration and the blank reset. Any such line could normalise or copy the value before the helper judges its raw spelling (r5 ADV-A1), so each is reported. Comment lines
+    and <# #> blocks are skipped. An anchor that is missing or not unique is itself reported, so the check cannot pass vacuously."""
+    text = text.replace("\r\n", "\n")
+    if text.count(RECEIPT_ROOT_HELPER_CALL) != 1:
+        return [f"helper call anchor occurs {text.count(RECEIPT_ROOT_HELPER_CALL)} times: {RECEIPT_ROOT_HELPER_CALL!r}"]
+    offenders, in_block = [], False
+    for n, line in enumerate(text[:text.index(RECEIPT_ROOT_HELPER_CALL)].splitlines(), 1):
+        code = line.strip()
+        if in_block:
+            in_block = "#>" not in code
+            continue
+        if code.startswith("<#"):
+            in_block = "#>" not in code[2:]
+            continue
+        if code.startswith("#") or "receiptroot" not in code.lower():
+            continue
+        if code not in _RECEIPT_ROOT_PRE_HELPER_ALLOWED:
+            offenders.append(f"{n}: {code[:160]}")
+    return offenders
+
+
 def leg_receipt_root_guard_ps(leg: Path, root: str, offline: bool = False) -> str:
     """PowerShell (to follow an Import-Module of DualVenueRunner.psm1) that runs the REAL receipt-root admission of Invoke-VenueLeg.ps1 on `root`: its own three statements, from
     `$rrCert = ...` (certify) through the refusal to `$ReceiptRoot = $rrCert` (replace the raw value). Prints `ACCEPTED <the root the leg would write to>` or `REFUSED <message>`."""
@@ -12603,7 +12630,17 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
                 got_leg = self.run_ps(f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n" + leg_receipt_root_guard_ps(DV / "Invoke-VenueLeg.ps1", bad[name]))
                 self.assertTrue(got_leg.startswith("REFUSED DVE_RECEIPT_ROOT_MUST_STAY_LOCAL"), got_leg)
         batch_text = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
-        self.assertNotIn("GetUnresolvedProviderPathFromPSPath", batch_text, "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
+        # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r10 (adversary-9a212436.json A1): the pin is scoped to -ReceiptRoot's own path. A whole-file assertNotIn went red when the script-path
+        # check (an unrelated guard that never sees -ReceiptRoot) asked the session resolver about -LegScript. What it guards: no code before the one helper call touches -ReceiptRoot
+        # except the blank reset, so nothing normalises it first. The control proves the scoped check still catches a normalisation inserted ahead of the helper.
+        self.assertEqual(receipt_root_pre_helper_offenders(batch_text), [], "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
+        for label, inserted in (("session-resolver", "    $ReceiptRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReceiptRoot)\n"),
+                                ("net-fullpath", "    $ReceiptRoot = [IO.Path]::GetFullPath($ReceiptRoot)\n"),
+                                ("copy-then-resolve", "    $rrRaw = (Resolve-Path -LiteralPath $ReceiptRoot).Path\n")):
+            with self.subTest(control=label):
+                mutated = batch_text.replace(RECEIPT_ROOT_HELPER_CALL, inserted + RECEIPT_ROOT_HELPER_CALL, 1)
+                self.assertNotEqual(mutated, batch_text, "the control's anchor is gone")
+                self.assertNotEqual(receipt_root_pre_helper_offenders(mutated), [], f"control {label}: a normalisation ahead of the helper was not caught")
         # a provider-qualified or drive-relative spelling stays refused (the helper resolves a relative value through the file system only)
         base = self.clean_base()
         odd = {"registry": "HKLM:\\Software\\.claude-state\\r", "env-drive": "Env:\\x\\.claude-state\\r", "drive-relative": "C:rel\\.claude-state\\r",
