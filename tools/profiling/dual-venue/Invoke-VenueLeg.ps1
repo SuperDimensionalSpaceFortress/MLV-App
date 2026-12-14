@@ -67,7 +67,8 @@ param(
     # In set mode, only the cells of this backend are run (default: every backend the set lists).
     # 'auto' (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2, adversary-ddbc1624 A3): an auto-session leg's setting token, so a planned auto cell reaches the typed
     # AUTO_SESSION_ROUTE_NOT_WIRED refusal instead of a parameter-binding error; the shape check refuses 'auto' on every other leg type and line 327 refuses a backend the spec lacks
-    [ValidateSet('cuda', 'cpu', 'auto')][string]$Backend = '',
+    # r4 (adversary-fb9fd8e3 A10): case-sensitive, so every spelling that binds selects its set cell (Get-DvLegSetPlan matches cells -ceq); 'AUTO' is a binding error
+    [ValidateSet('cuda', 'cpu', 'auto', IgnoreCase = $false)][string]$Backend = '',
     # Run only the health probe (and P6) and stop: records the venue's state without running the leg.
     [switch]$HealthOnly,
     # BACHELOR-LEASE-BATCH-LEGS-1: the batch token of Invoke-VenueLeaseBatch.ps1. The leg's job id then ends "-lb<token>", so the venue agent runs

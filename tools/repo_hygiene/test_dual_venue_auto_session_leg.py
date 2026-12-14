@@ -49,8 +49,9 @@ def rec(msg: str, n: int) -> str:
 
 
 BACKEND_LINE = {
-    "auto": 'playback_backend setting=auto stale=0 probe=usable probe_ms=14 effective=cuda applied=backend reason="cuda usable"',
-    "cpu": 'playback_backend setting=cpu stale=0 probe=not_probed probe_ms=0 effective=cpu applied=none reason="setting cpu"',
+    # r4 (adversary-fb9fd8e3 A1): the app's own format (PlaybackBackend.cpp: probe_ms .arg(probe.ms, 0, 'f', 3); probeToken(NotProbed) = "notprobed")
+    "auto": 'playback_backend setting=auto stale=0 probe=usable probe_ms=14.000 effective=cuda applied=backend reason="cuda usable"',
+    "cpu": 'playback_backend setting=cpu stale=0 probe=notprobed probe_ms=0.000 effective=cpu applied=none reason="setting cpu"',
 }
 PIPELINE = {"auto": "CUDA (Auto): GPU processing . Full", "cpu": "CPU: CPU processing . Full"}
 
@@ -243,7 +244,107 @@ class AutoDefaultVenueProofShapeTests(unittest.TestCase):
         self.assertLess(chain_text.index("Get-DvAutoSessionRunRefusal -Spec $eSpec"), chain_text.index("$plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq"))
         # adversary-ddbc1624 A3: the setting token binds on the leg, chain and batch, so a planned auto cell reaches the typed refusal, never a binding error
         for name, text in (("Invoke-VenueLeg.ps1", leg_text), ("Invoke-VenueChain.ps1", chain_text), ("Invoke-VenueLeaseBatch.ps1", batch_text)):
-            self.assertIn("[ValidateSet('cuda', 'cpu', 'auto')][string]$Backend", text, name)
+            # r4 (adversary-fb9fd8e3 A10): case-sensitive, so a spelling that binds is one the set planner's -ceq cell filter selects ('AUTO' is a binding error)
+            self.assertIn("[ValidateSet('cuda', 'cpu', 'auto', IgnoreCase = $false)][string]$Backend", text, name)
+
+    def test_r4_adversary_fb9fd8e3_a10_an_uppercase_backend_does_not_bind(self) -> None:
+        # (only spellings that fail at binding are invoked: nothing runs; the lowercase token binds, pinned statically above)
+        proc, got = run_pwsh_json(f"$r = [ordered]@{{}}; foreach ($b in 'AUTO', 'Cpu') {{ try {{ $null = & '{DV / 'Invoke-VenueLeg.ps1'}' -LegSet playback-backend-auto-proof -PlanOnly -Backend $b -ErrorAction Stop 6>$null; $r[$b] = 'bound' }} "
+                                  "catch { $r[$b] = $(if ($_.FullyQualifiedErrorId -like 'ParameterArgumentValidationError*') { 'binding' } else { 'other: ' + ($_.Exception.Message -replace '\\s+', ' ') }) } }; $r | ConvertTo-Json -Compress")
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        self.assertEqual((got["AUTO"], got["Cpu"]), ("binding", "binding"), got)
+
+    def test_r4_adversary_fb9fd8e3_a2_the_chain_refuses_an_auto_session_leg_on_both_routes_from_the_planned_bytes(self) -> None:
+        text = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        # the set route judges the bytes the planner hashed: one read, the planned sha256, an unreadable or unparsable spec refused (never a $null that skips the refusal)
+        set_block = text[text.index("foreach ($e in $sp.plan) {"):text.index("} else {", text.index("foreach ($e in $sp.plan) {"))]
+        self.assertNotIn("catch { $null }\n        $eAutoRefusal", set_block)
+        self.assertIn("if ($eSha -cne [string]$e.specSha256) { Stop-Usage \"DVE_LEG_SPEC_CHANGED", set_block)
+        self.assertIn("if ($null -eq $eSpec) { Stop-Usage", set_block)
+        self.assertEqual(set_block.count("ReadAllBytes($e.specPath)"), 1)
+        self.assertNotIn("ReadAllText($e.specPath)", set_block)
+        # the scalar route refuses before the leg is appended to the plan
+        scalar = text[text.index("foreach ($ref in $LegSpec) {"):]
+        self.assertLess(scalar.index("Get-DvAutoSessionRunRefusal -Spec $sSpec"), scalar.index("$plan.Add("))
+        self.assertIn("$sSpec = try { $specText | ConvertFrom-Json", scalar)
+
+    def test_r4_adversary_fb9fd8e3_a4_the_window_is_bounded_on_both_sides(self) -> None:
+        good = leg("m16-1243-backend-auto-session-fullscreen-s1")
+        got = self.shape({"p1": dict(good, playSeconds=1), "p19": dict(good, playSeconds=19), "p121": dict(good, playSeconds=121), "p25.5": dict(good, playSeconds=25.5),
+                          "absent": {k: v for k, v in good.items() if k != "playSeconds"}, "p20": dict(good, playSeconds=20), "p120": dict(good, playSeconds=120)})
+        for label in ("p1", "p19", "p121", "p25.5", "absent"):
+            with self.subTest(case=label):
+                self.assertIn("playSeconds", str(got[label]["shape"]), got[label])
+        for label in ("p20", "p120"):
+            with self.subTest(case=label):
+                self.assertIsNone(got[label]["shape"], got[label])
+        # sibling (leg-spec.schema.json's auto-session rule): the schema bounds the same window
+        import jsonschema
+        schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
+        for value, ok in ((19, False), (20, True), (120, True), (121, False)):
+            with self.subTest(schema_play_seconds=value):
+                if ok:
+                    jsonschema.validate(dict(good, playSeconds=value), schema)
+                else:
+                    with self.assertRaises(jsonschema.ValidationError):
+                        jsonschema.validate(dict(good, playSeconds=value), schema)
+
+    def test_r4_adversary_fb9fd8e3_a9_a_hashed_record_with_a_repeated_member_is_refused(self) -> None:
+        rows = {"dup": '{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":9,"exitCode":0,"resultToken":"AUTO_SESSION_TIMEOUT","resultToken":"AUTO_SESSION_CAPTURED"}',
+                "dup case": '{"exitCode":0,"ExitCode":9}', "nested dup": '{"a":{"b":1,"b":2}}', "not json": '{"a":', "array": '[1]',
+                "clean": '{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"AUTO_SESSION_CAPTURED"}'}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "rows.json"
+            path.write_text(json.dumps(rows), encoding="utf-8")
+            proc, got = run_pwsh_json("$rows = Get-Content -Raw -LiteralPath $env:DVE_ROWS -Encoding utf8 | ConvertFrom-Json; $m = Get-Module DualVenueRunner; $o = [ordered]@{}\n"
+                                      "foreach ($p in $rows.PSObject.Properties) { $r = & $m { param($t) ConvertFrom-DvAutoSessionJsonStrict -Text $t -Name 'um-run.json' } $p.Value; "
+                                      "$o[$p.Name] = [ordered]@{ problem = $r.problem; exitCode = $(if ($null -ne $r.value) { $r.value.exitCode } else { $null }) } }; $o | ConvertTo-Json -Compress", DVE_ROWS=str(path))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        for label in ("dup", "dup case", "nested dup", "not json", "array"):
+            with self.subTest(case=label):
+                self.assertTrue(str(got[label]["problem"]).startswith("EVIDENCE_UNPARSABLE: um-run.json"), got[label])
+        self.assertEqual((got["clean"]["problem"], got["clean"]["exitCode"]), (None, 0), got["clean"])
+        # both hashed JSON records of the auto-session receipt branch go through the strict parse
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        start = text.index("function Test-DvAutoSessionReceiptValid {")
+        body = text[start:text.index("\nfunction ", start + 10)]
+        self.assertEqual(body.count("ConvertFrom-DvAutoSessionJsonStrict"), 2, "um-run.json and summary.json")
+        self.assertNotIn("ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json", body)
+
+    def test_r4_adversary_fb9fd8e3_a12_the_nonzero_terminal_needs_a_nonzero_app_exit(self) -> None:
+        cases = {
+            # the adversary's input: a short session (source_frames 19, a FAIL) with app exit 0 under AUTO_SESSION_EXIT_NONZERO
+            "short session exit 0": {"log": run_log("auto", report=clip_report("auto", source_frames="19")), "exit": 0},
+            # control: zero source frames, app exit 2 (the app's own rule) is the product FAIL the terminal names
+            "zero source frames exit 2": {"log": run_log("auto", report=clip_report("auto", source_frames="0"), summ=summary(zero_source_frames="1")), "exit": 2},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$cs = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json; $o = [ordered]@{}\n"
+                                      "foreach ($p in $cs.PSObject.Properties) { $c = $p.Value; $e = Get-DvAutoSessionEvidence -Backend 'auto' -LogText ([string]$c.log) -ClipFileName 'CLIPVIEW_A' "
+                                      "-AppExitCode $c.exit -ThumbCount 1 -PlaySeconds 25 -LookFlavor 'cinematic'; $r = Get-DvAutoSessionOutcome -ResultToken 'AUTO_SESSION_EXIT_NONZERO' -ExitCode 1 -Evidence $e -Criteria @(); "
+                                      "$o[$p.Name] = [ordered]@{ verdict = $e.verdict; outcome = $r.outcome; detail = $r.detail } }; $o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        self.assertEqual(got["short session exit 0"]["verdict"], "FAIL", got)
+        self.assertEqual(got["short session exit 0"]["outcome"], "INVALID", got)
+        self.assertIn("contradicts the run", got["short session exit 0"]["detail"])
+        self.assertEqual((got["zero source frames exit 2"]["verdict"], got["zero source frames exit 2"]["outcome"]), ("FAIL", "FAIL"), got)
+
+    def test_r4_adversary_fb9fd8e3_a8_the_receipt_token_must_be_one_of_the_contract_specs_backends(self) -> None:
+        # Test-DvAutoSessionReceiptValid with the committed Auto-only spec as the offline contract and a 'cpu' receipt: BACKEND_MISMATCH, whatever the evidence
+        spec_bytes = (DV / "legs" / "m16-1243-backend-auto-session-fullscreen-s1.json").read_bytes()
+        with tempfile.TemporaryDirectory() as d:
+            sp = Path(d) / "spec.bin"
+            sp.write_bytes(spec_bytes)
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner; $bytes = [IO.File]::ReadAllBytes($env:DVE_SPEC); $o = [ordered]@{}\n"
+                                      "foreach ($b in 'cpu', 'auto') { $o[$b] = & $m { param($bytes, $b) $inv = [System.Collections.Generic.List[string]]::new(); $inc = [System.Collections.Generic.List[string]]::new(); "
+                                      "$rcpt = [pscustomobject]@{ autoSession = [pscustomobject]@{}; subject = [pscustomobject]@{ backend = $b; legSpecSha256 = (Get-DvLegSpecSha256 $bytes) }; evidence = [pscustomobject]@{}; venue = [pscustomobject]@{ name = 'x'; role = 'acceptance' } }; "
+                                      "$null = Test-DvAutoSessionReceiptValid -Receipt $rcpt -Production $false -CommittedSpec $null -AllowOffline $true -OfflineLegSpecBytes $bytes -EvidenceDir '' -Invalid $inv -Incomplete $inc -Unbound @() -Outcome 'PASS' -Mode 'offline-test'; "
+                                      "@($inv | Where-Object { $_.StartsWith('BACKEND_MISMATCH') }) } $bytes $b }; $o | ConvertTo-Json -Compress -Depth 4", DVE_SPEC=str(sp))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        self.assertTrue(any("not one of the leg spec's backends" in x for x in (got["cpu"] if isinstance(got["cpu"], list) else [got["cpu"]])), got)
+        self.assertFalse(got["auto"], got)
 
     def test_adversary_ddbc1624_a10_the_receipt_branch_reads_each_file_once_and_never_throws_on_a_read(self) -> None:
         """A10: a hashed file that cannot be read is a typed INCOMPLETE, and um-run.json is parsed from the very bytes it was hashed from (no second read)."""
@@ -312,17 +413,17 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             "auto pass": case("auto", run_log("auto")),
             "cpu pass": case("cpu", run_log("cpu")),
             # ---- 1d: the Auto leg's resolution (FAIL = the setting resolved to something else)
-            "auto effective cpu": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=unavailable probe_ms=9 effective=cpu applied=none reason="cuda unavailable"')),
-            "auto applied none": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=usable probe_ms=9 effective=cuda applied=none reason="cuda usable"')),
-            "auto probe suppressed": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=suppressed probe_ms=0 effective=cpu applied=none reason="probe suppressed"')),
-            "auto probe timed out": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=not_probed probe_ms=5000 effective=cpu applied=none reason="probe timed out"')),
-            "auto stale": case("auto", run_log("auto", backend='playback_backend setting=auto stale=1 probe=usable probe_ms=9 effective=cuda applied=backend reason="cuda usable"')),
-            "cpu effective cuda": case("cpu", run_log("cpu", backend='playback_backend setting=cpu stale=0 probe=usable probe_ms=9 effective=cuda applied=backend reason="cuda usable"')),
+            "auto effective cpu": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=unavailable probe_ms=9.000 effective=cpu applied=none reason="cuda unavailable"')),
+            "auto applied none": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=usable probe_ms=9.000 effective=cuda applied=none reason="cuda usable"')),
+            "auto probe suppressed": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=suppressed probe_ms=0.000 effective=cpu applied=none reason="probe suppressed"')),
+            "auto probe timed out": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=notprobed probe_ms=5000.000 effective=cpu applied=none reason="probe timed out"')),
+            "auto stale": case("auto", run_log("auto", backend='playback_backend setting=auto stale=1 probe=usable probe_ms=9.000 effective=cuda applied=backend reason="cuda usable"')),
+            "cpu effective cuda": case("cpu", run_log("cpu", backend='playback_backend setting=cpu stale=0 probe=usable probe_ms=9.000 effective=cuda applied=backend reason="cuda usable"')),
             "cpu seeded auto": case("cpu", run_log("cpu", backend=BACKEND_LINE["auto"])),
             # ---- 1d: INVALID (the evidence cannot decide)
-            "unmanaged automation run": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=not_probed probe_ms=0 effective=unmanaged applied=none reason="automation run"')),
-            "unmanaged gpu env": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=not_probed probe_ms=0 effective=unmanaged applied=none reason="gpu backend set in the environment"')),
-            "unmanaged gpu flag": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=not_probed probe_ms=0 effective=unmanaged applied=none reason="gpu flag on the command line"')),
+            "unmanaged automation run": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=notprobed probe_ms=0.000 effective=unmanaged applied=none reason="automation run"')),
+            "unmanaged gpu env": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=notprobed probe_ms=0.000 effective=unmanaged applied=none reason="gpu backend set in the environment"')),
+            "unmanaged gpu flag": case("auto", run_log("auto", backend='playback_backend setting=auto stale=0 probe=notprobed probe_ms=0.000 effective=unmanaged applied=none reason="gpu flag on the command line"')),
             "backend line absent": case("auto", run_log("auto", backend=None)),
             "two backend lines": case("auto", run_log("auto", extra=(BACKEND_LINE["cpu"],))),
             "backend field repeated": case("auto", run_log("auto", backend=BACKEND_LINE["auto"] + " effective=cpu")),
@@ -363,7 +464,7 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             # A7: fields are consumed whole and the Qt location suffix is ignored
             "A7 reason with trailing garbage": case("auto", run_log("auto", backend=BACKEND_LINE["auto"].replace('"cuda usable"', '"cuda usable"garbage'))),
             "A7 clip with trailing quote": case("auto", run_log("auto", report=clip_report("auto", clip=f'{CLIP}"OTHER"'))),
-            "A7 probe_ms garbage": case("auto", run_log("auto", backend=BACKEND_LINE["auto"].replace("probe_ms=14", "probe_ms=garbage"))),
+            "A7 probe_ms garbage": case("auto", run_log("auto", backend=BACKEND_LINE["auto"].replace("probe_ms=14.000", "probe_ms=garbage"))),
             "A7 bare pipeline prefix": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): "'))),
             # (the clip_report line carries the adversary's legal location suffix as its ONE suffix, as the app's log line does)
             "A7 location suffix control": case("auto", "\n".join([rec(BACKEND_LINE["auto"], 0), rec(begin(), 1),
@@ -391,6 +492,21 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             # the adversary's input verbatim: begin play_sec=1 flavor=classic, look "Look: Classic", source_frames=1, exit 0, one thumbnail
             "A6r adversary input": case("auto", run_log("auto", start=begin(dir="C:\\clipview", play_sec="1", flavor="classic"),
                                                         report=clip_report("auto", look='"Look: Classic"', source_frames="1"))),
+            # ---- r4: adversary-fb9fd8e3 rows
+            # A1: the app writes probe_ms with three decimals (the PASS premises above now use that format); an integer is not the app's record
+            "A1r cpu notprobed 0.000": case("cpu", run_log("cpu", backend='playback_backend setting=cpu stale=0 probe=notprobed probe_ms=0.000 effective=cpu applied=none reason="setting cpu"')),
+            "A1r integer probe_ms": case("auto", run_log("auto", backend=BACKEND_LINE["auto"].replace("probe_ms=14.000", "probe_ms=14"))),
+            # A3: a Qt location whose path holds parentheses and a key=value text is cut whole; it never supplies a field
+            "A3r paren location supplies source_frames": case("auto", "\n".join([rec(BACKEND_LINE["auto"], 0), rec(begin(), 1),
+                "[2026-12-13T03:00:02.000Z] [info] [main] " + clip_report("auto", source_frames=None) + " (C:/build (Qt)/rig source_frames=600 qt/MainWindow.cpp:32120)",
+                rec(summary(), 3)]) + "\n"),
+            "A3r paren location honest companion": case("auto", "\n".join([rec(BACKEND_LINE["auto"], 0), rec(begin(), 1),
+                "[2026-12-13T03:00:02.000Z] [info] [main] " + clip_report("auto") + " (C:/build (Qt)/rig source_frames=600 qt/MainWindow.cpp:32120)",
+                rec(summary(), 3)]) + "\n"),
+            # A13: the CUDA (Auto) label over a CPU-processed, CPU-displayed session names no CUDA backend
+            "A13r auto label over cpu processing": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): CPU processing . CPU display"'))),
+            "A13r cpu label over gpu processing": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline='"CPU: GPU Tex NR processing . GPU display"'))),
+            "A13r auto label gpu badge with qualifier control": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): GPU RB processing - scopes active . GPU display"'))),
         }
         for c in rows.values():
             c["criteria"] = cls.criteria[c["backend"]]
@@ -505,6 +621,29 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
         start = text.index("# PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the AUTO-SESSION leg")
         end = text.index("\nfunction ", text.index("function Test-DvAutoSessionReceiptValid") + 1)
         self.assertEqual(re.findall(r"-c(?:not)?in\b[^\n]{0,60}", text[start:end]), [])
+
+    def test_r4_adversary_fb9fd8e3_reader_rows(self) -> None:
+        # A1: the app's own record format passes on both arms; an integer probe_ms is not the app's record
+        for label in ("auto pass", "cpu pass", "A1r cpu notprobed 0.000"):
+            with self.subTest(case=label):
+                r = self.got[label]
+                self.assertEqual((r["verdict"], r["outcome"]), ("PASS", "PASS"), r)
+        with self.subTest(case="A1r integer probe_ms"):
+            self.verdict("A1r integer probe_ms", "INVALID", "BACKEND_LINE_UNREADABLE")
+        # A3: the location's source_frames text never stands in for the body field, and the honest record is not made ambiguous by it
+        with self.subTest(case="A3r paren location supplies source_frames"):
+            self.verdict("A3r paren location supplies source_frames", "INVALID", "CLIP_REPORT_UNREADABLE: the clip_report has no source_frames")
+        with self.subTest(case="A3r paren location honest companion"):
+            r = self.got["A3r paren location honest companion"]
+            self.assertEqual((r["verdict"], r["outcome"]), ("PASS", "PASS"), r)
+            self.assertEqual(r["metrics"]["clipReportSourceFrames"], 600, r)
+        # A13: the backend is read from the label AND the processing badge
+        for label in ("A13r auto label over cpu processing", "A13r cpu label over gpu processing"):
+            with self.subTest(case=label):
+                self.verdict(label, "FAIL", "the pipeline field names another backend")
+        with self.subTest(case="A13r auto label gpu badge with qualifier control"):
+            r = self.got["A13r auto label gpu badge with qualifier control"]
+            self.assertEqual((r["verdict"], r["metrics"]["pipelineBackend"]), ("PASS", "cuda"), r)
 
     def test_the_owner_shape_and_the_pipeline_backend_fail_closed(self) -> None:
         for label in ("fallback", "not full screen", "zero source frames", "auto pipeline on cpu", "cpu pipeline on cuda", "clips tested 2", "summary fallbacks",

@@ -193,7 +193,7 @@ param(
     [Parameter(ParameterSetName = 'Scalar')][string[]]$LegSpec = @(),
     [Parameter(ParameterSetName = 'Scalar')][string]$LegSet = '',
     [Parameter(ParameterSetName = 'Scalar')][ValidateRange(1, 20)][int]$Repeats = 1,
-    [Parameter(ParameterSetName = 'Scalar')][ValidateSet('cuda', 'cpu', 'auto')][string]$Backend,   # 'auto': an auto-session leg's setting token (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2)
+    [Parameter(ParameterSetName = 'Scalar')][ValidateSet('cuda', 'cpu', 'auto', IgnoreCase = $false)][string]$Backend,   # 'auto': an auto-session leg's setting token (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2); case-sensitive (r4, adversary-fb9fd8e3 A10)
     [Parameter(Mandatory = $true)][string]$RunDir,
     [Parameter(ParameterSetName = 'Scalar', Mandatory = $true)][ValidatePattern('^[0-9a-f]{40}\z')][string]$SourceCommit,
     [Parameter(ParameterSetName = 'Scalar', Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$BuildManifestSha256,

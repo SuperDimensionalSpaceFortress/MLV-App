@@ -131,7 +131,7 @@
                 "not": { "anyOf": [ { "required": ["look"] }, { "required": ["displayMode"] }, { "required": ["visualCapture"] }, { "required": ["visualCaptureOptOutReason"] }, { "required": ["acceptedEffectiveScale"] }, { "required": ["presentTearingExpectedReason"] } ] } },
       "else": { "not": { "required": ["export"] } } },
     { "if": { "properties": { "legType": { "const": "auto-session" } }, "required": ["legType"] },
-      "then": { "required": ["autoSession"], "properties": { "backends": { "items": { "enum": ["auto", "cpu"] } }, "scaleFactor": { "const": 1 } },
+      "then": { "required": ["autoSession"], "properties": { "backends": { "items": { "enum": ["auto", "cpu"] } }, "scaleFactor": { "const": 1 }, "playSeconds": { "type": "integer", "minimum": 20, "maximum": 120 } },
                 "not": { "anyOf": [ { "required": ["look"] }, { "required": ["export"] }, { "required": ["displayMode"] }, { "required": ["generatorArgs"] }, { "required": ["visualCapture"] }, { "required": ["visualCaptureOptOutReason"] }, { "required": ["acceptedEffectiveScale"] }, { "required": ["presentTearingExpectedReason"] } ] } },
       "else": { "not": { "required": ["autoSession"] }, "properties": { "backends": { "items": { "enum": ["cuda", "cpu"] } } } } },
     { "if": { "properties": { "visualCapture": { "const": false } }, "required": ["visualCapture"] }, "then": { "required": ["visualCaptureOptOutReason"] }, "else": { "not": { "required": ["visualCaptureOptOutReason"] } } },
