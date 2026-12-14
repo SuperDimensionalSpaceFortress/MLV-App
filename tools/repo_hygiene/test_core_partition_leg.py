@@ -5489,13 +5489,20 @@ class PlaybackWorkerThreadsEvidenceTests(unittest.TestCase):
         for name, line in (("empty after", self.start("12") + " worker_threads="), ("empty before", self.start("12").replace("worker_threads=12", "worker_threads= worker_threads=12")),
                            ("empty upper case after", self.start("12") + " WORKER_THREADS="),
                            ("empty upper case before", self.start("12").replace("worker_threads=12", "WORKER_THREADS= worker_threads=12")),
-                           ("empty before a location suffix", self.start("12") + " worker_threads= (C:/build (x)/MainWindow.cpp:25848)")):
+                           ("empty before a location suffix", self.start("12") + " worker_threads= (C:/build x/MainWindow.cpp:25848)")):
             with self.subTest(case=name):
                 v = self.verdict(self.CAPPED, self.log(line), self.PROOF)
                 self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
                 self.assertIn("DUPLICATE_START_FIELD", v["reason"])
-        v = self.verdict(self.CAPPED, self.log("[2026-10-31T00:00:00.000Z] [INFO] [0x1] " + self.start("12") + " (C:/build (x)/MainWindow.cpp:25848)"), self.PROOF)
+        v = self.verdict(self.CAPPED, self.log("[2026-10-31T00:00:00.000Z] [INFO] [0x1] " + self.start("12") + " (C:/build x/MainWindow.cpp:25848)"), self.PROOF)
         self.assertEqual((v["observed"], v["verdict"]), (12, "HONOURED"), "one genuine count with a location suffix still honours")
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r8 (forced companion of r7 pass 8 A4 on c9c6c02d: a location path holds no second ` (`, so body text can
+        # never pass as the path): the same rows with a `(x)` directory read START_RECORD_NOT_EXACT, refused, never HONOURED
+        for line in (self.start("12") + " worker_threads= (C:/build (x)/MainWindow.cpp:25848)", self.start("12") + " (C:/build (x)/MainWindow.cpp:25848)"):
+            with self.subTest(case=line[-40:]):
+                v = self.verdict(self.CAPPED, self.log(line), self.PROOF)
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+                self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
 
     def test_only_a_recognised_failure_terminal_may_omit_the_proof(self) -> None:
         # adversary r1 A1 (2166f68a): a summary with no result, or a result that is not exactly a capture or a known failure terminal, skipped the proof
