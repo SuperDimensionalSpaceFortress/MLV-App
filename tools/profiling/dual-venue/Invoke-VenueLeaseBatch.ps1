@@ -1777,6 +1777,15 @@ $deadlineUtc = [DateTime]::Parse((Get-CscInput 'DEADLINE'), [Globalization.Cultu
 Assert-Room
 $legRepo = Get-CscInput 'LEGREPO'; $repo = Get-CscInput 'REPO'; $seam = (Get-CscInput 'SEAM') -ceq '1'; $legScript = Get-CscInput 'LEGSCRIPT'
 $gate = 'off'
+# r7 (adversary-27c50f53.json A1): the leg script is PARSED (never run) right after each open of it below: the first probe, the re-probe before NO_CHECK and the final probe before
+# DONE. A script that opens but does not parse passed every open, and the leg's -File launch then failed to parse it inside the lease. A parse error is LEG_GONE, UNKNOWN.
+    function Test-LegScriptParses {
+    Assert-Room
+    $scriptErrors = $null
+    try { [void][System.Management.Automation.Language.Parser]::ParseFile($legScript, [ref]$null, [ref]$scriptErrors) }
+    catch { "LEG_GONE the leg script '$legScript' cannot be read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+    if (@($scriptErrors).Count) { "LEG_GONE the leg script '$legScript' does not parse ($((@($scriptErrors)[0].Message) -replace '\s+', ' '))"; exit 0 }
+}
 # r5 (adversary-a4296bcc.json A2): the parent found -LegScript at startup (its line 316), so the leg checkout three folders above it existed then. A checkout folder, or a leg script,
 # that is not there now went away during the run (renamed, unmounted, deleted): the leg will not load, which is not "no check" (NO_CHECK reads as success). Off the offline seam only.
 if (-not $seam -and $legRepo) {
@@ -1793,6 +1802,7 @@ if (-not $seam -and $legRepo) {
         Assert-Room
         try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
         catch { "LEG_GONE the leg script '$legScript' cannot be opened for read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+        Test-LegScriptParses
     }
 }
 if ($legRepo) {
@@ -1837,6 +1847,7 @@ if (-not $seam -and $legRepo -and $gate -ceq 'off') {
         Assert-Room
         try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
         catch { "LEG_GONE the leg script '$legScript' went away during this check ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+        Test-LegScriptParses
     }
 }
 # r6 (adversary-5c360444.json A3): and PARSED (never run): a module that opens but does not parse fails the leg's import under Stop just the same. Whether its functions answer the
@@ -1847,6 +1858,7 @@ if (-not $seam -and $legRepo -and $gate -ceq 'off') {
         Assert-Room
         try { $fs = [IO.FileStream]::new($legScript, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
         catch { "LEG_GONE the leg script '$legScript' went away during this check ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
+        Test-LegScriptParses
     }
     Assert-Room
     try { $fs = [IO.FileStream]::new($legModule, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete); $fs.Dispose() }
