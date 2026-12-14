@@ -1,0 +1,96 @@
+# GPU evidence for MLV-App
+
+The hub scans the local fork/master tracking ref. Its regular fetch owns freshness.
+The first scan establishes a cursor. Subsequent scans compare the last observed
+commit to the current tip. A burst of integrations is tested as one resulting
+tree. An unrelated change does not request hardware. The source of the deployed
+scanner stays pinned outside the checkout. Never run a watcher from a PR tree.
+
+Use PowerShell 7 on the hub. For installation, export this directory from the
+reviewed tools commit into a new version directory under the private GPU evidence
+state. Invoke its Invoke-GpuEvidence.ps1 with -Repo set to the absolute primary
+checkout and -Watch -Dispatch. Keep a single watcher for that checkout. The
+existing Add-PendingAction helper schedules the next scan after 15 minutes.
+A file named paused in the state directory stops rearming. Existing queued
+work retains its normal cancellation and admission rules. For a one-shot
+inspection use -Base and -Head with full commit hashes, -Preview and a disposable
+-StateDir. Preview writes requests into that directory only.
+
+## From a change to work
+
+- One job per affected host and source revision. The hub records a P1 card
+  through Update-CardQueue. Dispatch uses Test-DispatchPreflight and a
+  when-slot-free dispatch-perf-lane action. The acknowledgment follows readback
+  of both the card and the exact action. A replay reconciles the same identities.
+- The worker reads request.json. Its parent directory is the evidence directory.
+  Follow the board's existing venue claims, quiet and thermal gates, exact
+  revision stage cache, space floor and owner-footage admission. Verify the
+  source revision and exe/DLL SHA-256 against the build manifest. Refuse a
+  mismatched build even if the job launcher exits zero. No production change,
+  shared deploy, release or new end-user accelerator gate is implied.
+- Select a compatible GPU with the normal scheduler and honor the other host's
+  separate assignment. Never claim both devices from one result. For a failure
+  keep the original log, first differing pixel or tag, inputs and command.
+  Reproduce on the old build, add a regression, route the exact repair for
+  independent review and repeat the failed checks with unchanged controls.
+  Use a new revision request and retain the previous one. No golden edits.
+
+## What workers run
+
+1. Obtain binding.json independently from the exact build receipt and approved
+   reference. It contains source (full revision), host (lowercase), exe and dll
+   (lowercase SHA-256). Never populate reference values from candidate output.
+2. For mesh, build the production scalar oracle with tools/gpu/oracle/build-oracle.ps1
+   at 1920 by 512 and a private output directory. Require the normal CUDA DLL
+   harness with -RequireParityHarness and explicit -ParityVectors. Save the
+   job manifest as recon-manifest.json. Run
+   dll_test.exe --factory-mesh VECTOR_DIRECTORY DLL_FILE using the harness from
+   this tools revision against the candidate DLL. Require zero exit and preserve
+   stdout as mesh.log. The textured pass tests hints 0, 1 and 2 twenty times
+   each, then restores the clip for the independent oracle. The 1× full-resolution
+   alias-off 2×2 case must differ from the bypass controls.
+   Run the following filter on pipeline_tests.exe and retain oracles.log.
+
+       --gtest_filter=DualIsoPipeline.GreenBalanceReadsOneStabilizedPlaneAcrossThreads:DualIsoPipeline.PreviewHistogramKeepsBlackAndRecoversClippedRampFromLowRows
+
+3. For export, use a private, empty output directory on the booked host.
+   Use the release Qt kit and its matching CUDA DLL. Run the following command.
+
+       py -3 -B gpu_fixture.py --source FULL_SHA --exe ABSOLUTE_EXE --clip TRACKED_LARGE_DUAL_ISO --out NEW_DIR
+
+   Keep matrix.json, the per-case profiles, receipts and logs in the evidence
+   directory. The runner uses a verified copy of the tracked fixture. It checks
+   CPU no-attempt and trusted CUDA replacement on every frame, two interpolation
+   methods, both lossless and uncompressed, disabled, sampled, invalid and saved
+   curves, the actual DNG tags, and edited-keyframe resume versus clean export.
+   The CPU-only diagnostic cannot satisfy this gate. Keep generated frames private.
+   Add long to the binding for a real-footage performance decision and provide
+   long.log with the same three-pair format checked by gpu_export_check.verify_export.
+   Pin saved.marxml (SHA-256), ordered part hashes in parts, frames, width,
+   height and scale from RAWI and RAWC. Time outside the sequence includes
+   opening, metering, safety renders and setup. Never attribute it all to analysis.
+4. For preview use the standard venue smoke and display captures. Save a preview
+   list in result.json. Include every combination of requested scale 1, 2, 4, 8
+   and mode cold, warm, seek, pause, aba and no-readback. Each row records
+   scale, mode, actual_scale, frames, cuda_frames, ordered frame/clip identities
+   in trace, display_hash, display_width, display_height and readbacks.
+   An independently approved binding.reference[scale][mode] provides trace,
+   backend, actual_scale, display_hash, rawc_width and rawc_height. A supported
+   cpu-fallback control needs its expected reason and zero accelerated frames.
+   The no-readback case requires CUDA and zero readbacks. Do not invent a
+   reference or silently substitute unavailable coverage.
+
+## Terminal receipts
+
+When a venue baseline job participates, include its raw summary as
+venue-baseline.json. Zero measured rows cannot satisfy a request. An
+unconfirmed termination goes to reconciliation. Write result.json atomically
+last. Copy source, host, cases and attempt from
+request.json. Add status, running, exe, dll and any required preview evidence.
+Use measured only for finished work with running false. A confirmed terminal
+busy, skipped or NO_MEASUREMENT retries on the next scan up to three total
+attempts. A timeout, outstanding job or missing result after a day routes to
+reconciliation. It cannot automatically repeat the hardware run. A failed or
+malformed receipt routes to repair. Inspect assessment.json for the evidence
+decision. A verified result only completes the requested evidence. It cannot
+approve a merge, certify an installation, or establish fleet-wide performance.

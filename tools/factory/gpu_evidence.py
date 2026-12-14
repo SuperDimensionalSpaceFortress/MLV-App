@@ -1,0 +1,276 @@
+"""Plan exact-revision GPU bench cards, check evidence and route retry/repair work."""
+import argparse
+import json
+import math
+import re
+import subprocess
+import time
+from pathlib import Path
+
+if __package__:
+    from .gpu_export_check import CLIP_HASH, check_tags, digest, require, saved_curve_check, verify_export
+    from .gpu_fixture import recipe_for
+else:
+    from gpu_export_check import CLIP_HASH, check_tags, digest, require, saved_curve_check, verify_export
+    from gpu_fixture import recipe_for
+
+HOSTS = ('ultra-magnus', 'bachelor')
+ORACLES = ('GreenBalanceReadsOneStabilizedPlaneAcrossThreads',
+           'PreviewHistogramKeepsBlackAndRecoversClippedRampFromLowRows')
+HEX = re.compile('[0-9a-f]{64}')
+
+
+def affected(paths):
+    cases = set()
+    for path in paths:
+        p = path.lower().replace('\\', '/')
+        if not p.startswith(('src/', 'platform/qt/', 'tools/gpu/', 'tools/profiling/',
+                             'tools/factory/', 'tests/pipeline/')):
+            continue
+        if not p.endswith(('.c', '.cpp', '.cu', '.cuh', '.h', '.hpp', '.glsl', '.frag',
+                           '.vert', '.comp', '.cl', '.inl', '.ps1', '.py', '.psm1', '.pro', '.marxml')):
+            continue
+        if p.startswith('tools/factory/gpu-'):
+            cases.add('export')
+        if re.search('dual_?iso|recon|llraw|video_mlv|gpu_|gpu/|shframestate|demosaic|debayer|'
+                     'processing|mlv_object|pixel|raw|cuda|cache|amaze|look_?assist', p):
+            cases.update(('mesh', 'export', 'preview'))
+        if re.search('export|batch|receipt|dng|lj92|codec|compression', p):
+            cases.add('export')
+        if re.search('playback|mainwindow|render|texture|viewport|display|frame|scheduler|'
+                     'prefetch|glcompute|shader|gpu|preview', p):
+            cases.add('preview')
+    return sorted(cases)
+
+
+def profile_ok(p, gpu, sha, compressed):
+    require(p['build_id'] == p['machineFingerprint']['build_sha'] == sha and
+            p['frame_count'] == len(p['frames']) == 16, 'profile identity')
+    for key in ('attempted', 'replaced', 'trusted', 'skipped'):
+        expected = 16 if (gpu != (key == 'skipped')) else 0
+        require(p['gpu_export_' + key + '_frames'] == expected, key + ' count')
+    for i, r in enumerate(p['frames']):
+        require(r['frame_index'] == i and r['success'] is True and r['gpu_export_rc'] == 0 and
+                r['raw_output_state'] == ('compressed_raw' if compressed else 'uncompressed_raw') and
+                all(r['gpu_export_' + k] is gpu for k in ('attempted', 'replaced', 'trusted')),
+                'wrong backend frame ' + str(i))
+    for k in ('frame_total_ms', 'llrawproc_dual_iso_ms', 'raw_read_decode_unpack_ms'):
+        value = p['stages'][k]['avg_ms']
+        require(math.isfinite(value) and value > 0, 'empty timing ' + k)
+
+
+def fixture(folder, binding):
+    data = json.loads((folder / 'matrix.json').read_text())
+    require(data['identity'] == dict(source=binding['source'], exe=binding['exe'],
+            dll=binding['dll'], clip=CLIP_HASH, host=binding['host'].upper()), 'build or host')
+    expected = {'amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')}
+    expected.update(('amaze-uncompressed-saved', 'mean-lossless-saved', 'mean-uncompressed-saved'))
+    rows = {r['name']: r for r in data['rows']}
+    require(len(rows) == len(data['rows']) and set(rows) ==
+            {k + '-' + a for k in expected for a in ('cpu', 'cuda')}, 'incomplete matrix')
+    for name, row in rows.items():
+        require(math.isfinite(row['seconds']) and row['seconds'] > 0, 'invalid duration')
+        profile = folder / (name + '.json')
+        log = folder / (name + '.log')
+        receipt = folder / (name + '.marxml')
+        method, codec, mode, arm = name.split('-')
+        require(digest(profile) == row['profile'] and digest(log) == row['log'] and
+                digest(receipt) == row['sidecar'] and
+                receipt.read_text(encoding='utf-8') == recipe_for(mode, method == 'mean'),
+                'changed evidence')
+        text = log.read_text(encoding='utf-8')
+        require(f"disoAveraging={int(method == 'mean')} " in text and
+                'DONE input exported=16 skipped=0' in text and
+                f" la={int(mode != 'off')}" in row['levels'], 'wrong mode')
+        if mode in ('saved', 'resume', 'fresh'):
+            require('source=saved keyframes=2 dynamic=true' in text and ' dyn=' in row['levels'],
+                    'ignored saved curve')
+            check_tags([{int(k): v for k, v in t.items()} for t in row['tags']], mode)
+        if mode in ('invalid', 'sampled'):
+            require('source=sampled' in text and 'source=saved' not in text, 'wrong curve source')
+        profile_ok(json.loads(profile.read_text()), arm == 'cuda', binding['source'], codec == 'lossless')
+        require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
+    for case in expected:
+        a, b = rows[case + '-cpu'], rows[case + '-cuda']
+        require(all(a[k] == b[k] for k in ('sidecar', 'levels', 'hashes', 'tags')), 'route mismatch ' + case)
+    def images(mode):
+        return rows['amaze-lossless-' + mode + '-cpu']['hashes']
+    saved_curve_check(images('saved'), images('resume'), images('fresh'))
+    require(images('sampled') == images('invalid') and images('off') != images('saved'), 'controls')
+
+
+def check_mesh(log):
+    require(log.count('[dll_test] factory mesh 20 byte-identical repeats PASS') == 1 and
+            log.count('[dll_test] RESULT: PASS') == 1 and 'RESULT: FAIL' not in log, 'mesh harness')
+    rows = [r for r in log.splitlines() if r.startswith('repeat 1920 x 512 hint=')]
+    require(len(rows) == 3, 'mesh case count')
+    for hint in range(3):
+        require(sum(r.startswith(f'repeat 1920 x 512 hint={hint} differs=0/20 peak=0 ')
+                    and 'firstVsLast neq=0 ' in r for r in rows) == 1, 'unstable mesh ' + str(hint))
+    require(len({r.split('hash=')[-1] for r in rows}) == 2, 'flat control')
+    hashes = {int(r.split('hint=')[1][0]): r.split('hash=')[-1] for r in rows}
+    require(hashes[0] == hashes[2] != hashes[1] and
+            all(re.fullmatch('[0-9a-f]{16}', h) for h in hashes.values()), 'wrong hint')
+
+
+def check_oracles(log):
+    for case in ORACLES:
+        require(log.splitlines().count('[PASS] DualIsoPipeline.' + case) == 1, 'oracle ' + case)
+    require(len(re.findall(r'^\[SUMMARY\] tests=2 assertions=[1-9]\d* skipped=0 failed=0$',
+                           log, re.M)) == 1, 'oracle summary')
+
+
+def check_preview(rows, baseline):
+    cases = {(s, mode) for s in (1, 2, 4, 8)
+             for mode in ('cold', 'warm', 'seek', 'pause', 'aba', 'no-readback')}
+    require(len(rows) == len(cases) and {(r['scale'], r['mode']) for r in rows} == cases, 'preview coverage')
+    for r in rows:
+        pin = baseline[str(r['scale'])][r['mode']]
+        cuda = pin['backend'] == 'cuda'
+        require(pin['backend'] in ('cuda', 'cpu-fallback') and
+                (cuda or (r['mode'] != 'no-readback' and r['reason'] == pin['reason'] != '')) and
+                r['frames'] == len(r['trace']) >= (3 if r['mode'] == 'aba' else 1) and
+                r['cuda_frames'] == r['frames'] * cuda and r['trace'] == pin['trace'] and
+                r['actual_scale'] == pin['actual_scale'] and
+                (not cuda or r['scale'] == r['actual_scale']) and
+                r['display_hash'] == pin['display_hash'] != '0'*64 and HEX.fullmatch(r['display_hash']) and
+                pin['rawc_height'] == r['display_height'] > 1 and
+                pin['rawc_width'] == r['display_width'] > 1 and
+                (r['mode'] != 'no-readback' or r['readbacks'] == 0), 'presentation regression')
+        if r['mode'] == 'aba':
+            a, b, c = r['trace'][:3]
+            require(a == c and a != b, 'clip reuse')
+
+
+def assess(plan, folder):
+    """Markers commit completed writes. Absence is not permission to replay a job."""
+    terminal = folder / 'result.json'
+    if not terminal.is_file():
+        if any(time.time() - marker.stat().st_mtime > 86400 for marker in folder.glob('GPU-BENCH-*.sent')):
+            return 'reconcile', 'no terminal receipt after 24 hours'
+        return 'pending', 'no terminal receipt'
+    result = json.loads(terminal.read_text())
+    require(all(result[k] == plan[k] for k in ('source', 'host', 'attempt', 'cases')), 'wrong request')
+    status = result['status']
+    if status in ('busy', 'skipped', 'NO_MEASUREMENT') and result.get('running') is False:
+        return ('retry' if plan['attempt'] < 3 else 'escalate'), status
+    if status in ('unknown', 'timeout') or result.get('running') is not False:
+        return 'reconcile', 'unknown execution state'
+    if status != 'measured':
+        return 'repair', 'retain original failure and reproduce'
+    baseline = folder / 'venue-baseline.json'
+    if baseline.exists():
+        summary = json.loads(baseline.read_text(encoding='utf-8-sig'))
+        require(summary['schema'] == 'mlv-app/venue-baseline-result/v1' and
+                summary['sourceCommit'] == plan['source'] and
+                summary['venue'].lower() == plan['host'], 'wrong venue baseline')
+        if summary['reason'] == 'NO_MEASUREMENT' or not summary['measuredRows']:
+            if any(c.get('terminationConfirmed') is False for c in summary['chains']):
+                return 'reconcile', 'baseline process unresolved'
+            return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
+        require(summary['exitCode'] == 0 and summary['reason'] == 'OK' and
+                summary['measuredRows'] > 0, 'invalid baseline')
+    binding = json.loads((folder / 'binding.json').read_text())
+    require(binding['source'] == plan['source'] and binding['host'] == plan['host'] and
+            all(HEX.fullmatch(binding[k]) and binding[k] == result[k] for k in ('exe', 'dll')),
+            'source or binary mismatch')
+    if 'mesh' in plan['cases']:
+        manifest = json.loads((folder / 'recon-manifest.json').read_text(encoding='utf-8-sig'))
+        parity = manifest['reconBackendScript']
+        require(parity['parityHarnessRequired'] is True and parity['parityHarnessPassed'] is True
+                and parity['exitCode'] == 0, 'parity not required or failed')
+        check_mesh((folder / 'mesh.log').read_text(encoding='utf-8-sig'))
+        check_oracles((folder / 'oracles.log').read_text(encoding='utf-8-sig'))
+    if 'preview' in plan['cases']:
+        check_preview(result['preview'], binding['reference'])
+    if 'export' in plan['cases']:
+        fixture(folder, binding)
+        if 'long' in binding:
+            pins = dict(binding['long'], source=plan['source'], host=plan['host'])
+            pins.update({'MLVApp.exe': binding['exe'], 'igpu_recon_cuda.dll': binding['dll']})
+            publish(folder / 'timings.json', verify_export((folder / 'long.log').read_text(), pins))
+    return 'verified', 'all requested checks passed'
+
+
+def decision(plan, folder):
+    try:
+        return assess(plan, folder)
+    except (ValueError, KeyError, IndexError, TypeError, OSError, AttributeError) as error:
+        return 'repair', str(error)[:200]
+
+
+def plan_for(sha, paths, host, attempt=1):
+    require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3), 'request')
+    return dict(source=sha, host=host, attempt=attempt, cases=affected(paths))
+
+
+def publish(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(value, indent=2) + '\n')
+    tmp.replace(path)
+
+
+def scan(state, repo, before, head):
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(repo), *args], timeout=30)
+    require(re.fullmatch('[0-9a-f]{40}', head) and re.fullmatch('[0-9a-f]{40}', before), 'exact refs')
+    git('merge-base', '--is-ancestor', before, head)
+    paths = git('diff', '--no-renames', '--name-only', '-z', before, head).decode('utf8').split('\0')
+    if before == head:
+        return []
+    for host in HOSTS:
+        plan = plan_for(head, paths, host)
+        path = state / head / host / '1/request.json'
+        if plan['cases']:
+            if path.exists():
+                previous = json.loads(path.read_text())
+                require(set(plan['cases']) <= set(previous['cases']), 'broader plan needs new base directory')
+            else:
+                publish(path, plan)
+    return affected(paths)
+
+
+def work(state):
+    cards = []
+    for path in sorted(state.glob('*/*/*/request.json')):
+        folder = path.parent
+        plan = json.loads(path.read_text())
+        sha, host, attempt = plan['source'], plan['host'], plan['attempt']
+        require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and attempt in (1, 2, 3)
+                and folder == state / sha / host / str(attempt) and plan['cases']
+                and set(plan['cases']) <= {'mesh', 'export', 'preview'}, 'bad queue record')
+        status, reason = decision(plan, folder)
+        publish(folder / 'assessment.json', dict(status=status, reason=reason))
+        if status == 'verified':
+            continue
+        if status == 'retry':
+            plan = dict(plan, attempt=attempt+1)
+            folder = folder.parent / str(attempt+1)
+            if (folder / 'request.json').exists():
+                continue
+            publish(folder / 'request.json', plan)
+            status = 'pending'
+        role = {'pending': 'BENCH', 'repair': 'REPAIR', 'escalate': 'REVIEW',
+                'reconcile': 'RECONCILE'}[status]
+        card = f"GPU-{role}-{sha[:12].upper()}-{host.upper()}-{plan['attempt']}"
+        if not (folder / (card + '.sent')).exists():
+            cards.append(dict(card=card, kind='bench' if role == 'BENCH' else 'factory',
+                              plan=plan, folder=str(folder), role=role))
+    return cards
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--state', type=Path, required=True)
+    p.add_argument('--repo', type=Path, default=Path.cwd())
+    p.add_argument('--base')
+    p.add_argument('--head')
+    args = p.parse_args()
+    if args.base or args.head:
+        scan(args.state, args.repo, args.base, args.head)
+    print(json.dumps(work(args.state)))
+
+
+if __name__ == '__main__':
+    main()

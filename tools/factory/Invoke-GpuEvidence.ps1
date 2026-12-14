@@ -1,0 +1,120 @@
+# Local MLV-HubAutopilot action. Enqueue work through its public helpers.
+# A worker owns execution and venue admission. This scanner never launches a candidate.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Repo,
+    [string]$StateDir,
+    [string]$Base,
+    [string]$Head,
+    [switch]$Watch,
+    [switch]$Dispatch,
+    [switch]$Preview
+)
+$ErrorActionPreference = 'Stop'
+$Repo = (Resolve-Path -LiteralPath $Repo).Path
+if (!$StateDir) { $StateDir = Join-Path $Repo '.claude-state\gpu-evidence' }
+$hub = Join-Path $Repo '.claude-state\hub-autopilot'
+function Register-ProofWorker($Item, $Request) {
+    $id = $Item.card.ToLowerInvariant()
+    $pending = Join-Path $hub 'pending-actions.json'
+    $dispatcher = Join-Path $hub 'dispatch-perf-lane.ps1'
+    $runs = Join-Path $Repo '.claude-state\fleet-runs'
+    $stamp = (Get-Item -LiteralPath $Request).CreationTimeUtc.ToString('yyyyMMddTHHmmZ')
+    $work = Join-Path $runs "lane-$($Item.card)-r1-$stamp"
+    $prompt = Join-Path $work 'producer-prompt.md'
+    $argsText = '-Card {0} -RunDir "{1}" -TimeoutSec 12600 -Profile measured-objective' -f $Item.card, $work
+    $existing = @(([IO.File]::ReadAllText($pending) | ConvertFrom-Json) | Where-Object { $_.id -eq $id })
+    if ($existing.Count -eq 0) {
+        $body = @"
+Hardware evidence assignment for $($Item.card). Scope is limited to the requested revision and host.
+Read the operating instructions in $PSScriptRoot\gpu-evidence.md and the exact request at $Request.
+Role $($Item.role). Work from $($Item.plan.source) on $($Item.plan.host). Acquire standard venue
+admission. Preserve owner media, use verified private clip views, and respect simultaneous claims.
+Record actual backend and binary identities. Write result.json last. Never mark missing coverage as a pass.
+For RECONCILE establish prior termination before any replay. For REVIEW adjudicate the three failures
+before further execution. For REPAIR preserve failing input, add regression, route repair and independent
+retest via the hub. No deployments, approval bypass, publication or golden changes are authorized here.
+"@
+        if (!(Test-Path -LiteralPath $work)) { [void][IO.Directory]::CreateDirectory($work) }
+        if (Test-Path -LiteralPath $prompt) {
+            if ([IO.File]::ReadAllText($prompt) -cne $body) { throw "Occupied worker directory $id" }
+        } else { [IO.File]::WriteAllText($prompt, $body) }
+        & pwsh -NoProfile -NonInteractive -File (Join-Path $runs 'hub-tools\Test-DispatchPreflight.ps1') -Root $Repo -Card $Item.card -RunDir $work -WorkDir $Repo -PromptFile $prompt -Lane opus -Dispatcher perf
+        if ($LASTEXITCODE) { throw "Preflight refused $id" }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($argsText))
+        & pwsh -NoProfile -NonInteractive -File (Join-Path $hub 'Add-PendingAction.ps1') -Run $dispatcher -Id $id -RunArgsB64 $encoded -WhenSlotFree -Trigger not-dot
+        if ($LASTEXITCODE) { throw "Unconfirmed worker scheduling $id" }
+        $existing = @(([IO.File]::ReadAllText($pending) | ConvertFrom-Json) | Where-Object { $_.id -eq $id })
+    }
+    if ($existing.Count -ne 1 -or $existing[0].run -ne $dispatcher -or
+        $existing[0].runArgs -cne $argsText -or $existing[0].status -notin 'pending','fired','running','done') {
+        throw "Cannot reconcile worker $id"
+    }
+}
+if ($Watch -and ($Head -or $Base)) { throw 'Watch follows the integrated ref only' }
+if ($Preview -and !$PSBoundParameters.ContainsKey('StateDir')) { throw 'Preview needs a private StateDir' }
+[void][IO.Directory]::CreateDirectory($StateDir)
+$StateDir = (Resolve-Path -LiteralPath $StateDir).Path
+if ($Repo -match '[%"&|<>^]' -or $StateDir -match '[%"&|<>^]') { throw 'Unsupported scheduler path' }
+if (Test-Path -LiteralPath (Join-Path $StateDir 'paused')) {
+    Write-Output 'ACTION-OK GPU scanner paused'
+    return
+}
+$lock = [IO.File]::Open((Join-Path $StateDir 'tick.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+try {
+    $cursor = Join-Path $StateDir 'last-master'
+    $options = @('--repo', $Repo, '--state', $StateDir)
+    if ($Watch) {
+        $Head = & git -C $Repo rev-parse --verify refs/remotes/fork/master
+        if ($LASTEXITCODE -or $Head -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot read fork/master' }
+        # First activation starts from the observed head. Never create a historical backlog.
+        $Base = if (Test-Path -LiteralPath $cursor) { [IO.File]::ReadAllText($cursor).Trim() } else { $Head }
+    }
+    if ($Head -or $Base) {
+        if ($Head -cnotmatch '^[0-9a-f]{40}$' -or $Base -cnotmatch '^[0-9a-f]{40}$') { throw 'Two full hashes required' }
+        $options += @('--head', $Head, '--base', $Base)
+    }
+    $response = & py -3 -B (Join-Path $PSScriptRoot 'gpu_evidence.py') @options
+    if ($LASTEXITCODE -ne 0) { throw 'GPU evidence scan failed. Preserve the cursor.' }
+    $cards = ConvertFrom-Json -InputObject $response
+    foreach ($item in $cards) {
+        $card = $item.card
+        $request = Join-Path $item.folder 'request.json'
+        $note = "GPU evidence $($item.role) for $($item.plan.source) on $($item.plan.host). Cases $($item.plan.cases -join ','). See $request and $PSScriptRoot\gpu-evidence.md."
+        if ($item.role -eq 'RECONCILE') { $note += ' Confirm original job termination before any replay.' }
+        if ($item.role -eq 'REPAIR') { $note += ' Hub owns reproduction, regression, repair and independent rerun. Preserve the failure.' }
+        if ($item.role -eq 'REVIEW') { $note += ' Three unmeasured attempts. Hub adjudication required.' }
+        if ($Preview) { Write-Output "PLAN $card $note"; continue }
+        $queue = Join-Path $hub 'card-queue.json'
+        function Get-RequestedCard {
+            $data = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($queue))
+            if ($data.schema -ne 'mlv-app/card-queue/v1') { throw 'Unexpected hub schema' }
+            @($data.rows | Where-Object { $_.card -ceq $card })
+        }
+        $row = @(Get-RequestedCard)
+        # A crash between a successful enqueue and marker creation must not reset an active row.
+        if ($row.Count -eq 0) {
+            & pwsh -NoProfile -NonInteractive -File (Join-Path $hub 'Update-CardQueue.ps1') -NoGh -Set $card -State queued -Kind $item.kind -Priority 1 -Origin hub -Note $note
+            if ($LASTEXITCODE) { throw "Queue returned $LASTEXITCODE for $card" }
+            $row = @(Get-RequestedCard)
+        }
+        if ($row.Count -ne 1 -or !$row[0].notes.Contains($request)) { throw "Unconfirmed queue receipt for $card" }
+        if ($Dispatch) { Register-ProofWorker $item $request }
+        [IO.File]::WriteAllText((Join-Path $item.folder "$card.sent"), [datetime]::UtcNow.ToString('o'))
+        Write-Output "QUEUED $card"
+    }
+    if ($Watch -and !$Preview) {
+        $due = [datetime]::UtcNow.AddMinutes(15)
+        $id = 'gpu-proof-' + $due.ToString('yyyyMMddHHmm')
+        $next = '-Watch -Repo "{0}" -StateDir "{1}"' -f $Repo, $StateDir
+        if ($Dispatch) { $next += ' -Dispatch' }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($next))
+        & pwsh -NoProfile -NonInteractive -File (Join-Path $hub 'Add-PendingAction.ps1') -Run $PSCommandPath -Id $id -RunArgsB64 $encoded -NotBeforeUtc $due.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        if ($LASTEXITCODE) { throw "GPU scan rearm failed $id" }
+        [IO.File]::WriteAllText("$cursor.tmp", $Head)
+        [IO.File]::Move("$cursor.tmp", $cursor, $true)
+    }
+    if (!$Preview) { Write-Output "ACTION-OK GPU queue scan finished, $(@($cards | Where-Object { $_ }).Count) enqueued" }
+} finally {
+    $lock.Dispose()
+}

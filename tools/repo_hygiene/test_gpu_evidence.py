@@ -1,0 +1,265 @@
+"""No device, fleet access, or private footage is needed for these regressions."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from tools.factory import gpu_evidence as gate
+from tools.factory.gpu_export_check import check_tags, saved_curve_check, verify_export
+
+
+SHA = '5' * 40
+HEX = '1' * 64
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def trial_log():
+    n = 16
+    pins = {'host': 'bachelor', 'source': SHA, 'frames': n, 'width': 1808, 'height': 2268,
+            'scale': [3, 1], 'MLVApp.exe': HEX, 'igpu_recon_cuda.dll': HEX,
+            'saved.marxml': HEX, 'parts': [HEX]}
+    lines = ['HOST BACHELOR logical=20', 'DEVICE NVIDIA test driver=123',
+             'PART 0 ' + HEX] + ['FILE ' + k + ' ' + HEX for k in
+                                  ('MLVApp.exe', 'igpu_recon_cuda.dll', 'saved.marxml')]
+    hashes = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(n)]
+    for t, arm in enumerate(('gpu', 'cpu', 'cpu', 'gpu', 'gpu', 'cpu'), 1):
+        g = arm == 'gpu'
+        flags = '111' if g else '000'
+        lines.extend([f'BEGIN {t} {arm} utc', '[BATCH] LOOK_ASSIST applied frame=0',
+                      '[BATCH] LOOK_ASSIST dynamic_curve source=saved keyframes=3 dynamic=true',
+                      '[BATCH] FINGERPRINT dualIso=1 disoAveraging=0 disoAliasMap=1',
+                      '[BATCH] DONE owner-clip exported=16 skipped=0 elapsed=2.1',
+                      '[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=3.0',
+                      f'TRIAL {t} {(t+1)//2} saved {arm} 3100 0 128 raw diso=1 codec=7 props=none la=1 dyn=123456789abcdef0',
+                      f'ROUTE {t} ' + ','.join(f'{j}:{flags}' for j in range(n)),
+                      f'PROFILE {t} {SHA[:9]} lossless 16 ' + ('16 16 16 0' if g else '0 0 0 16') +
+                      ' 1,2,3,4,5,6'])
+        if g:
+            lines.append('[BATCH] GPU_EXPORT owner-clip gpuFrames=16 frames=16')
+        for i in (0, 8):
+            lines.append(f'HASH {t} {i} ' + ','.join(hashes[i:i+8]))
+        for i, ev in [(0, 0.1), (8, 0.4), (15, 0.2)]:
+            for tag, v in [(256, 1808), (257, 2268), (50728, f'0.{i+1},1,0.5'),
+                           (50718, '3,1'), (50730, ev)]:
+                lines.append(f'TAG {t} {i} {tag} {v}')
+    return '\n'.join(lines + ['VIEWS_CLOSED']), pins
+
+
+class GpuEvidenceTests(unittest.TestCase):
+    def test_actual_route_coverage(self):
+        log, pins = trial_log()
+        self.assertEqual(len(verify_export(log, pins)['runs']), 6)
+        for before, after in [('0:111', '0:000'), ('0:000', '0:111'), ('keyframes=3', 'keyframes=0'),
+                              ('TRIAL 6', 'TRIAL 8'), ('HASH 2 8 ', 'HASH 2 16 '),
+                              ('TAG 3 8 50730 0.4', 'TAG 3 8 50730 0.1'), ('DEVICE NVIDIA', 'DEVICE CPU'),
+                              ('disoAveraging=0', 'disoAveraging=1'), ('VIEWS_CLOSED', ''),
+                              ('1,2,3,4,5,6', '1,nan,3,4,5,6'), ('TRIAL 2', 'GPU_FALLBACK\nTRIAL 2'),
+                              (hashlib.sha256(b'5').hexdigest(), HEX)]:
+            with self.subTest(before=before):
+                self.assertIn(before, log)
+                with self.assertRaises(ValueError):
+                    verify_export(log.replace(before, after, 1), pins)
+        for name, value in [('width', 1), ('scale', [1, 1]), ('igpu_recon_cuda.dll', '0'*64),
+                            ('source', '3'*40), ('saved.marxml', '4'*64), ('parts', ['5'*64])]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                verify_export(log, dict(pins, **{name: value}))
+
+    def test_identical_invalid_tags_fail(self):
+        log, pins = trial_log()
+        with self.assertRaises(ValueError):
+            verify_export(log.replace('50718 3,1', '50718 99,99'), pins)
+        for i in range(16):
+            log = log.replace(hashlib.sha256(str(i).encode()).hexdigest(), HEX)
+        with self.assertRaises(ValueError):
+            verify_export(log, pins)
+
+    def test_tag_interpolation_and_changed_resume(self):
+        saved_curve_check('abc', 'axy', 'axy')
+        for resumed in ('abc', 'abx', 'axyz'):
+            with self.assertRaises(ValueError):
+                saved_curve_check('abc', resumed, 'axy')
+        tags = [{50730: [(10+2*i)/100], 50728: [.2+i, 1, .3], 50718: [3, 1]} for i in range(16)]
+        check_tags(tags, 'saved')
+        tags[7][50730] = [.1]
+        with self.assertRaises(ValueError):
+            check_tags(tags, 'saved')
+
+    def test_mesh_checks_the_trigger_and_negative_controls(self):
+        log = '\n'.join([f'repeat 1920 x 512 hint={k} differs=0/20 peak=0 firstVsLast neq=0 hash={k%2:016x}'
+                         for k in range(3)] + ['[dll_test] factory mesh 20 byte-identical repeats PASS',
+                                               '[dll_test] RESULT: PASS'])
+        gate.check_mesh(log)
+        for bad in ('[dll_test] RESULT: PASS', log.replace('hint=1', 'hint=2'),
+                    log.replace('0/20', '1/20'), log.replace('0001', '0000'),
+                    log.replace('1920 x 512', '512 x 512')):
+            with self.assertRaises(ValueError):
+                gate.check_mesh(bad)
+
+    def test_compile_stamp_and_codec(self):
+        frames = [dict(frame_index=i, success=True, gpu_export_rc=0, raw_output_state='compressed_raw',
+                       gpu_export_attempted=True, gpu_export_replaced=True, gpu_export_trusted=True)
+                  for i in range(16)]
+        stages = {k: {'avg_ms': 1} for k in ('frame_total_ms', 'llrawproc_dual_iso_ms',
+                                             'raw_read_decode_unpack_ms')}
+        p = dict(build_id=SHA, frame_count=16, machineFingerprint={'build_sha': SHA}, frames=frames,
+                 gpu_export_attempted_frames=16, gpu_export_replaced_frames=16,
+                 gpu_export_trusted_frames=16, gpu_export_skipped_frames=0, stages=stages)
+        gate.profile_ok(p, True, SHA, True)
+        with self.assertRaises(ValueError):
+            gate.profile_ok(p, True, SHA, False)
+        with self.assertRaises(ValueError):
+            gate.profile_ok(dict(p, machineFingerprint={'build_sha': '0'*40}), True, SHA, True)
+
+    def test_preview_requires_independent_geometry_and_actual_scale(self):
+        reference, rows = {}, []
+        for scale in (1, 2, 4, 8):
+            reference[str(scale)] = {}
+            for mode in ('cold', 'warm', 'seek', 'pause', 'aba', 'no-readback'):
+                pin = dict(backend='cuda', actual_scale=scale, trace=['a', 'b', 'a'],
+                           display_hash=HEX, rawc_height=756, rawc_width=1808)
+                reference[str(scale)][mode] = pin
+                rows.append(dict(scale=scale, actual_scale=scale, frames=3, cuda_frames=3,
+                                 mode=mode, trace=list(pin['trace']), display_hash=HEX,
+                                 display_height=756, display_width=1808, readbacks=0))
+        gate.check_preview(rows, reference)
+        for bad in [rows[:-1], [dict(r, actual_scale=1) for r in rows],
+                    [dict(r, display_width=1) for r in rows], [dict(r, readbacks=3) for r in rows],
+                    [dict(r, trace=['a', 'a', 'a']) for r in rows]]:
+            with self.assertRaises(ValueError):
+                gate.check_preview(bad, reference)
+
+    def test_missing_job_and_skipped_oracles(self):
+        with tempfile.TemporaryDirectory() as td:
+            here = Path(td)
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'bachelor')
+            marker = here / 'GPU-BENCH-test.sent'
+            marker.touch()
+            os.utime(marker, (1, 1))
+            self.assertEqual(gate.decision(plan, here)[0], 'reconcile')
+        log = '\n'.join('[PASS] DualIsoPipeline.' + s for s in gate.ORACLES)
+        log += '\n[SUMMARY] tests=2 assertions=9 skipped=0 failed=0'
+        gate.check_oracles(log)
+        with self.assertRaises(ValueError):
+            gate.check_oracles(log.replace('skipped=0', 'skipped=1'))
+
+    def test_change_selection_including_deletions(self):
+        self.assertEqual(gate.affected(['docs/how-to.md']), [])
+        for path in ('src/batch/BatchRunner.cpp', 'tools/factory/gpu-look.marxml'):
+            self.assertIn('export', gate.affected([path]))
+        for path in ('src/mlv/llrawproc/dualiso.c', 'tools/gpu/backend/igpu_recon_cuda.cu',
+                     'platform/qt/GpuDisplayWindow.cpp', 'src/mlv/cache.c'):
+            self.assertIn('preview', gate.affected([path]))
+
+    def test_retry_only_terminal_jobs_and_escalate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            plan = gate.plan_for(SHA, ['src/mlv/llrawproc/dualiso.c'], 'bachelor')
+            base = state / SHA / 'bachelor'
+            for i in range(1, 4):
+                plan['attempt'] = i
+                route = base / str(i)
+                gate.publish(route / 'request.json', plan)
+                self.assertEqual(gate.decision(plan, route)[0], 'pending')
+                gate.publish(route / 'result.json', dict(plan, status='timeout', running=True))
+                self.assertEqual(gate.work(state)[0]['role'], 'RECONCILE')
+                gate.publish(route / 'result.json', dict(plan, status='NO_MEASUREMENT', running=False))
+                item, = gate.work(state)
+                self.assertEqual(item['role'], 'BENCH' if i < 3 else 'REVIEW')
+            gate.publish(route / 'result.json', dict(plan, status='measured', running=False))
+            item, = gate.work(state)
+            self.assertEqual(item['role'], 'REPAIR')
+            (route / (item['card'] + '.sent')).touch()
+            self.assertEqual(gate.work(state), [])
+
+    def test_zero_exit_unmeasured_and_build_only_do_not_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = gate.plan_for(SHA, ['tools/gpu/backend/dll_test.cpp'], 'bachelor')
+            gate.publish(root / 'result.json', dict(plan, status='measured', running=False,
+                                                    exe=HEX, dll=HEX))
+            gate.publish(root / 'binding.json', dict(source=SHA, host='bachelor', exe=HEX, dll=HEX))
+            baseline = dict(schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA,
+                            venue='bachelor', exitCode=0, measuredRows=0, reason='NO_MEASUREMENT', chains=[])
+            gate.publish(root / 'venue-baseline.json', baseline)
+            self.assertEqual(gate.assess(plan, root)[0], 'retry')
+            baseline['chains'] = [{'terminationConfirmed': False}]
+            gate.publish(root / 'venue-baseline.json', baseline)
+            self.assertEqual(gate.assess(plan, root)[0], 'reconcile')
+            gate.publish(root / 'venue-baseline.json', dict(baseline, chains=[], measuredRows=1, reason='OK'))
+            gate.publish(root / 'recon-manifest.json', dict(reconBackendScript={
+                'parityHarnessRequired': False, 'parityHarnessPassed': True, 'exitCode': 0}))
+            self.assertEqual(gate.decision(plan, root)[0], 'repair')
+
+    @unittest.skipUnless(shutil.which('pwsh') and shutil.which('py'), 'Windows hub')
+    def test_watch_updates_cursor_only_after_rearm(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            hub = repo / '.claude-state/hub-autopilot'
+            hub.mkdir(parents=True)
+            cursor = repo / '.claude-state/gpu-evidence/last-master'
+            for args in (['init', '-q'], ['-c', 'user.name=Test', '-c', 'user.email=test@invalid',
+                                            'commit', '--allow-empty', '-qm', 'base'],
+                         ['update-ref', 'refs/remotes/fork/master', 'HEAD']):
+                subprocess.run(['git', *args], cwd=repo, capture_output=True, check=True, timeout=15)
+            helper = hub / 'Add-PendingAction.ps1'
+            helper.write_text('exit 3')
+            command = ['pwsh', '-NoProfile', '-File', str(ROOT / 'tools/factory/Invoke-GpuEvidence.ps1'),
+                       '-Repo', temp, '-Watch', '-Dispatch']
+            self.assertNotEqual(subprocess.run(command, capture_output=True, timeout=30).returncode, 0)
+            self.assertFalse(cursor.exists())
+            helper.write_text("""param($Id,$Run,$RunArgsB64,$NotBeforeUtc)
+if (!$NotBeforeUtc -or $Id -notlike 'gpu-proof-*') { exit 3 }
+[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RunArgsB64))
+""")
+            good = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertIn(b'-Dispatch', good.stdout)
+            self.assertEqual(cursor.read_text(), subprocess.check_output(
+                ['git', 'rev-parse', 'HEAD'], cwd=repo, text=True, timeout=10).strip())
+            cursor.with_name('paused').touch()
+            helper.write_text('exit 3')
+            self.assertIn(b'paused', subprocess.run(command, capture_output=True, timeout=30).stdout)
+
+    @unittest.skipUnless(shutil.which('pwsh') and shutil.which('py'), 'Windows hub')
+    def test_enqueue_confirm_then_deduplicate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp)
+            state = fake / 'scanner'
+            hub = fake / '.claude-state/hub-autopilot'
+            hub.mkdir(parents=True)
+            gate.publish(hub / 'card-queue.json', dict(schema='mlv-app/card-queue/v1', rows=[]))
+            plan = gate.plan_for(SHA, ['src/batch/BatchRunner.cpp'], 'bachelor')
+            req = state / SHA / 'bachelor/1/request.json'
+            gate.publish(req, plan)
+            command = ['pwsh', '-NoProfile', '-File', str(ROOT / 'tools/factory/Invoke-GpuEvidence.ps1'),
+                       '-Repo', tmp, '-StateDir', str(state)]
+            helper = hub / 'Update-CardQueue.ps1'
+            command.append('-Dispatch')
+            preflight = fake / '.claude-state/fleet-runs/hub-tools/Test-DispatchPreflight.ps1'
+            preflight.parent.mkdir(parents=True)
+            preflight.write_text("exit 0")
+            (hub / 'pending-actions.json').write_text("[]")
+            (hub / 'Add-PendingAction.ps1').write_text("""param($Id,$Run,$RunArgsB64,[switch]$WhenSlotFree,$Trigger)
+if (!$WhenSlotFree) { exit 3 }
+$row=@{id=$Id;run=$Run;runArgs=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RunArgsB64));status='pending'}
+ConvertTo-Json -InputObject @($row) | Set-Content "$PSScriptRoot/pending-actions.json"
+Add-Content "$PSScriptRoot/calls" $Id
+""")
+            helper.write_text('exit 0')
+            self.assertNotEqual(subprocess.run(command, capture_output=True, timeout=30).returncode, 0)
+            self.assertFalse(list(req.parent.glob('*.sent')))
+            helper.write_text("""param([switch]$NoGh,$Set,$State,$Kind,$Priority,$Origin,$Note)
+@{schema='mlv-app/card-queue/v1';rows=@(@{card=$Set;notes=$Note})} |
+ ConvertTo-Json -Depth 4 | Set-Content "$PSScriptRoot/card-queue.json"
+""")
+            for count in (1, 0):
+                res = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.count(b'QUEUED GPU-'), count)
+                self.assertEqual(len(list(req.parent.glob('*.sent'))), 1)
+            self.assertEqual(len((hub / 'calls').read_text().splitlines()), 1)
+            self.assertEqual(len(list((fake / '.claude-state/fleet-runs').glob('lane-*/producer-prompt.md'))), 1)

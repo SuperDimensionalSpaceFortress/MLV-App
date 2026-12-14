@@ -1,0 +1,155 @@
+"""Verify the measured export protocol. No clip access or rendering on the hub."""
+import hashlib
+import math
+import re
+import struct
+from pathlib import Path
+from statistics import median
+
+CLIP_HASH = '4815051e7e95d8ed861bf0c71b51ee88d052d63ed49afceedebdf14f993ed267'
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(path):
+    with Path(path).open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def saved_curve_check(data, candidate, reference):
+    """A changed final keyframe must invalidate resume, including interior frames."""
+    require(len(data) == len(candidate) == len(reference) >= 3, 'resume frame count')
+    require(candidate == reference, 'resume differs from clean re-export')
+    require(data[0] == reference[0] and all(a != b for a, b in zip(data[1:], reference[1:])),
+            'keyframe change not reflected')
+
+
+def read_tags(path):
+    """Read the numeric IFD entries directly from a little-endian CinemaDNG."""
+    with path.open('rb') as f:
+        buf = f.read(65536)
+    require(buf[:4] == b'II*\x00', 'DNG byte order or header')
+    table, = struct.unpack_from('<I', buf, 4)
+    count, = struct.unpack_from('<H', buf, table)
+    tags = {}
+    for i in range(count):
+        tag, kind, n, offset = struct.unpack_from('<HHII', buf, table + 2 + 12 * i)
+        if tag in (50730, 50728, 50718):
+            require(tag not in tags and kind in (5, 10) and
+                    n == {50730: 1, 50728: 3, 50718: 2}[tag], 'DNG tag layout')
+            fmt = '<ii' if kind == 10 else '<II'
+            tags[tag] = tuple(a / b for a, b in
+                              (struct.unpack_from(fmt, buf, offset + 8 * j) for j in range(n)))
+    require(len(tags) == 3, 'missing DNG exposure, white balance or geometry')
+    return tags
+
+
+def check_tags(tags, mode):
+    require(len(tags) == 16, 'tag count')
+    for i, tag in enumerate(tags):
+        step = 2 if mode == 'saved' else 4
+        require(tuple(tag[50730]) == ((10 + step * i) / 100,), 'wrong exposure')
+        require(tuple(tag[50718]) == (3., 1.), 'wrong RAWC geometry')
+        require(len(tag[50728]) == 3 and tag[50728][1] == 1 and
+                all(math.isfinite(n) and n > 0 for n in tag[50728]), 'white balance')
+    require(len({tuple(t[50728]) for t in tags}) == 16, 'constant WB')
+
+
+def single(lines, prefix):
+    values = [line for line in lines if line.startswith(prefix)]
+    require(len(values) == 1, 'missing or duplicate ' + prefix)
+    return values[0][len(prefix):]
+
+
+def verify_export(text, pins):
+    """Read every line of a paired three-round trial, including the individual frame flags."""
+    host = pins['host'].lower()
+    require(host in ('bachelor', 'ultra-magnus'), 'unknown host')
+    n = pins['frames']
+    require(type(n) is int and 16 <= n <= 100000, 'frame budget')
+    require(re.fullmatch('[a-f0-9]{40}', pins['source']), 'source')
+    lines = text.splitlines()
+    require(single(lines, 'HOST ').split()[0].lower() == host, 'wrong hardware')
+    require(any(s.startswith('DEVICE ') and 'NVIDIA' in s and 'driver=' in s for s in lines),
+            'NVIDIA driver record')
+    require('VIEWS_CLOSED' in lines and not re.search(r'GPU_FALLBACK|ATTRCUDA_OWNER_VIEW_LEFT|'
+            r'\[BATCH\] ERROR|NO_MEASUREMENT', text), 'incomplete or failed job')
+    for name in ('MLVApp.exe', 'igpu_recon_cuda.dll', 'saved.marxml'):
+        actual = single(lines, 'FILE ' + name + ' ').lower()
+        require(re.fullmatch('[0-9a-f]{64}', actual) and actual == pins[name].lower(), name)
+    parts = pins['parts']
+    require(parts and len(parts) == len([s for s in lines if s.startswith('PART ')]), 'input parts')
+    for i, h in enumerate(parts):
+        require(re.fullmatch('[0-9A-Fa-f]{64}', h) and
+                single(lines, f'PART {i} ').lower() == h.lower(), 'input hash')
+    starts = [i for i, line in enumerate(lines) if line.startswith('BEGIN ')]
+    require(len(starts) == 6, 'missing trial')
+    starts.append(len(lines))
+    first = 'gpu' if host == 'bachelor' else 'cpu'
+    second = 'cpu' if first == 'gpu' else 'gpu'
+    reference = None
+    runs = []
+    for t, arm in enumerate([first, second, second, first, first, second], 1):
+        block = lines[starts[t-1]:starts[t]]
+        require(single(block, f'BEGIN {t} ').split()[0] == arm, 'order')
+        gpu = arm == 'gpu'
+        prefix = f'TRIAL {t} {(t+1)//2} saved {arm} '
+        wall, rc, size, record = single(block, prefix).split(maxsplit=3)
+        require(rc == '0' and int(size) > 0 and int(wall) > 0, 'failed trial')
+        require(re.search(r' diso=1 codec=7 .* la=1 dyn=[0-9a-f]{16}$', record), 'dynamic grade')
+        require(single(block, '[BATCH] LOOK_ASSIST dynamic_curve ') ==
+                'source=saved keyframes=3 dynamic=true', 'ignored saved look')
+        grade = single(block, '[BATCH] LOOK_ASSIST applied ')
+        fp = single(block, '[BATCH] FINGERPRINT ')
+        require('dualIso=1 ' in fp and 'disoAveraging=0 ' in fp, 'wrong reconstruction')
+        gpu_lines = [s for s in block if s.startswith('[BATCH] GPU_EXPORT ')]
+        expected = [f'[BATCH] GPU_EXPORT owner-clip gpuFrames={n} frames={n}'] if gpu else []
+        require(gpu_lines == expected, 'GPU total')
+        seq = float(single(block, f'[BATCH] DONE owner-clip exported={n} skipped=0 elapsed='))
+        app = float(single(block, '[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed='))
+        elapsed = int(wall) / 1000
+        require(0 < seq <= app <= elapsed + .15, 'timing')
+        flags = '111' if gpu else '000'
+        require(single(block, f'ROUTE {t} ').split(',') ==
+                [f'{i}:{flags}' for i in range(n)], 'per-frame fallback or reordered frames')
+        counts = [n, n*gpu, n*gpu, n*gpu, n*(not gpu)]
+        prefix = f"PROFILE {t} {pins['source'][:9]} lossless " + ' '.join(map(str, counts)) + ' '
+        stages = list(map(float, single(block, prefix).split(',')))
+        require(len(stages) == 6 and all(math.isfinite(v) and v > 0 for v in stages), 'stage timing')
+        hashes = []
+        for i in range(0, n, 8):
+            group = single(block, f'HASH {t} {i} ').split(',')
+            require(len(group) == min(8, n-i), 'DNG chunk')
+            hashes.extend(group)
+        require(len({hashes[i] for i in (0, n//2, n-1)}) == 3, 'identical anchor DNGs')
+        require(len(hashes) == n and all(re.fullmatch('[0-9A-Fa-f]{64}', h) for h in hashes),
+                'DNG set')
+        tags = []
+        for i, ev in [(0, .1), (n//2, .4), (n-1, .2)]:
+            values = {j: tuple(map(float, single(block, f'TAG {t} {i} {j} ').split(',')))
+                      for j in (256, 257, 50728, 50730, 50718)}
+            require(values[50730] == (ev,), 'ignored exposure')
+            require(len(values[50728]) == 3 and all(math.isfinite(x) and x > 0
+                    for x in values[50728]), 'white balance')
+            require(values[256] == (pins['width'],) and values[257] == (pins['height'],)
+                    and pins['width'] > 0 and pins['height'] > 0 and
+                    values[50718] == tuple(pins['scale']) and len(values[50718]) == 2 and
+                    all(math.isfinite(x) and x > 0 for x in values[50718]), 'geometry')
+            tags.append(values)
+        require(len({r[50728] for r in tags}) == 3, 'constant white balance')
+        proof = (record, grade, fp, tags, hashes)
+        if reference is None:
+            reference = proof
+        if reference != proof:
+            changed = next((i for i, (a, b) in enumerate(zip(reference[-1], hashes)) if a != b), None)
+            raise ValueError(f'output differs trial {t}, first DNG {changed}, check grade and tags')
+        runs.append(dict(arm=arm, wall=elapsed, sequence=seq, setup=app-seq, read=stages[0],
+                         dual_iso=stages[1], raw=stages[2], encode=stages[3], write=stages[4],
+                         frame=stages[5]))
+    medians = {a: {k: median(r[k] for r in runs if r['arm'] == a)
+                   for k in runs[0] if k != 'arm'} for a in ['cpu', 'gpu']}
+    return dict(runs=runs, medians=medians, tags=reference[-2], rawlevels=reference[0],
+                dng_set=hashlib.sha256(''.join(reference[-1]).encode('ascii')).hexdigest())
