@@ -1593,7 +1593,7 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     $autoSessionRunRefusal = Get-DvAutoSessionRunRefusal -Spec $spec
     if ($null -ne $autoSessionRunRefusal) { return 'LEG_SPEC_INVALID', "'$Path' cannot be run: $autoSessionRunRefusal" }
     if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { return 'LEG_SPEC_INVALID', "'$Path' schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
-    if ($Backend -notin @($spec.backends)) { return 'BAD_BACKEND', "backend '$Backend' is not one of this leg's backends ($(@($spec.backends) -join ', ')) in '$Path'" }
+    if (-not (Test-DvOrdinalIn $Backend @($spec.backends))) { return 'BAD_BACKEND', "backend '$Backend' is not one of this leg's backends ($(@($spec.backends) -join ', ')) in '$Path'" }
     try {
         if ($null -ne $spec.PSObject.Properties['playSeconds']) { $null = [int]$spec.playSeconds }
         $null = Get-DvVisualCaptureRequest -Spec $spec
@@ -1689,7 +1689,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
     return '', ''
 }
 
-function Get-ScalarLegShapeRefusal([string]$Path) {
+function Get-ScalarLegShapeRefusal([string]$Path, [string]$PairBackend = '') {
     # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): the -LegSpec / -LegSet modes run the leg's SHAPE predicate (Get-DvLegSpecShapeRefusal, the one
     # the leg and Get-LegSpecRefusal call) before any claim, read the way the leg reads the spec (-NoEnumerate). A spec that does not parse is left to the
     # existing paths (unchanged); only a shape the leg would throw on after the lease opened is refused here. '' when the shape is runnable.
@@ -1711,6 +1711,9 @@ function Get-ScalarLegShapeRefusal([string]$Path) {
         return "the leg spec cannot be run: its legType cannot be judged by the strict spec reader (a member repeated in any spelling): a spec whose legType is ambiguous is never planned or run"
     }
     # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2: the leg's typed auto-session refusal on the -LegSpec / -LegSet modes too, before any claim (Get-DvAutoSessionRunRefusal)
+    # r6 (adversary-ff5bdbac A1): on the scalar -LegSpec route the bound -Backend must be a token this spec runs (a setting token only on an auto-session leg), judged on
+    # the same parsed bytes before any claim or lease; the -LegSet route passes no -PairBackend (its planner picks each cell's token from the spec's own backends)
+    if ($null -eq $refusal) { try { $refusal = Get-DvBackendPairRefusal -Spec $spec -Backend $PairBackend } catch { return "the leg spec cannot be shape-checked ($($_.Exception.Message -replace '\s+', ' '))" } }
     if ($null -eq $refusal) { try { $refusal = Get-DvAutoSessionRunRefusal -Spec $spec } catch { return "the leg spec cannot be shape-checked ($($_.Exception.Message -replace '\s+', ' '))" } }
     $(if ($null -ne $refusal) { [string]$refusal } else { '' })
 }
@@ -1748,7 +1751,8 @@ if ($legPlanMode) {
             # the scalar form's own patterns (ValidatePattern, case-insensitive) and backend set; \z, not $, so a final LF is not accepted (sol r3 A3)
             if ($sc -notmatch '^[0-9a-f]{40}\z') { Stop-PlanRefused 'BAD_SOURCE_COMMIT' $n "sourceCommit '$sc' is not 40 hex" }
             if ($ms -notmatch '^[0-9a-f]{64}\z') { Stop-PlanRefused 'BAD_MANIFEST_SHA256' $n "buildManifestSha256 '$ms' is not 64 hex" }
-            if ($be -notin @('cuda', 'cpu')) { Stop-PlanRefused 'BAD_BACKEND' $n "backend '$be' is not cuda or cpu" }
+            # r6 (adversary-ff5bdbac A2): ORDINAL, as the leg's case-sensitive binder is (-notin let "CUDA" through to a lease the leg then refused)
+            if ($be -cnotmatch '^(?:cuda|cpu)\z') { Stop-PlanRefused 'BAD_BACKEND' $n "backend '$be' is not cuda or cpu" }
             if ($arm -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\z') { Stop-PlanRefused 'BAD_ARM' $n "arm '$arm' is not a label of 1-32 of [A-Za-z0-9._-]" }
             $path = $(if ($ref) { Resolve-LegSpecPath $ref $planDir } else { $null })
             if (-not $path) { Stop-PlanRefused 'LEG_SPEC_MISSING' $n "no leg spec at '$ref'" }
@@ -1846,7 +1850,7 @@ if ($legPlanMode) {
         # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): the leg's shape refusals (Get-DvLegSpecShapeRefusal: a non-object control container, a look
         # leg with no look, a malformed look.pairedSeekFrames) are refused HERE, before any claim or lease, as the -LegPlan preflight refuses them; the leg would
         # throw them only after the lease opened (LEG_FAILED, no receipt).
-        $shapeRefusal = Get-ScalarLegShapeRefusal $path
+        $shapeRefusal = Get-ScalarLegShapeRefusal $path $Backend   # r6 (adversary-ff5bdbac A1): with the bound -Backend, so the pair is judged before any claim
         if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *') { Stop-Usage $shapeRefusal }   # r19 (sol r18 B2 sibling): the read's own typed code
         if ($shapeRefusal) { Stop-Usage "LEG_SPEC_INVALID '$path' cannot be run: $shapeRefusal" }
         $budgetRefusal = Get-ExportBudgetRefusal $path   # r8 (adversary r7 A3): before any claim or lease, as -LegPlan does

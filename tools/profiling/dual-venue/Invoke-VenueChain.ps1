@@ -239,8 +239,12 @@ if ($LegSet) {
         # auto-session spec still fails CLOSED when the module is missing (Import-Module throws and the chain stops before any probe or claim)
         $sSpec = try { $specText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $null }
         $sLegType = $(if ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['legType']) { $sSpec.PSObject.Properties['legType'].Value } else { $null })
-        if ($sLegType -is [string] -and [string]::Equals($sLegType, 'auto-session', [StringComparison]::Ordinal)) {
-            if (-not (Get-Command -Name Get-DvAutoSessionRunRefusal -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Function Get-DvAutoSessionRunRefusal -DisableNameChecking -ErrorAction Stop }
+        # r6 (adversary-ff5bdbac A1): the setting token ("auto") binds here too, so the pair is judged before any probe or claim: a setting token runs only on an
+        # auto-session leg and an auto-session leg only on its own backends (Get-DvBackendPairRefusal). A route token on a route leg loads nothing, as before.
+        if (($sLegType -is [string] -and [string]::Equals($sLegType, 'auto-session', [StringComparison]::Ordinal)) -or [string]::Equals($Backend, 'auto', [StringComparison]::Ordinal)) {
+            if (-not (Get-Command -Name Get-DvBackendPairRefusal -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Function Get-DvAutoSessionRunRefusal, Get-DvBackendPairRefusal -DisableNameChecking -ErrorAction Stop }
+            $sPairRefusal = Get-DvBackendPairRefusal -Spec $sSpec -Backend $Backend
+            if ($null -ne $sPairRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sPairRefusal" }
             $sAutoRefusal = Get-DvAutoSessionRunRefusal -Spec $sSpec
             if ($null -ne $sAutoRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sAutoRefusal" }
         }
