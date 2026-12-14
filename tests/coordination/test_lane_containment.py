@@ -41,6 +41,54 @@ def run_lane(cmd, env, timeout=None, **kwargs):
             f"lane run exceeded its {budget} s budget (LANE_RUN_TIMEOUT_SEC): {subprocess.list2cmdline([str(c) for c in cmd])}"
         ) from exc
 
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r11 (r10 verdict, sol): fixture cleanup must end only the process the fixture started. A bare
+# `taskkill /F /PID <number read from a file>` kills whatever Windows has since given that number to, when the fixture child exited and
+# the pid was reused before the finally block ran. A fixture process writes its (or its child's) pid file AFTER it was created, so the
+# process the file names was created at or before the file's last write; a process created after that is a reuse and is left alone.
+# A process that cannot be read (gone, or no access) is never killed blind.
+_PID_REUSE_SLACK_NS = 100_000_000
+
+
+def _process_created_ns(pid):
+    """Creation time of `pid` as Unix nanoseconds, or None when the process is gone or unreadable."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not k.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        if exited.dwHighDateTime or exited.dwLowDateTime:
+            return None   # already exited (a handle held elsewhere keeps the object readable): nothing left to end
+        filetime = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return (filetime - 116444736000000000) * 100
+    finally:
+        k.CloseHandle(handle)
+
+
+def _kill_fixture_pid(pid_file, tree=False):
+    """taskkill the process a fixture's pid file names, only if it is that fixture's own process. True when a kill was sent."""
+    pid_file = Path(pid_file)
+    if not pid_file.exists():
+        return False
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8-sig").strip())
+    except ValueError:
+        return False
+    created = _process_created_ns(pid)
+    if created is None or created > pid_file.stat().st_mtime_ns + _PID_REUSE_SLACK_NS:
+        return False
+    subprocess.run(["taskkill", "/F"] + (["/T"] if tree else []) + ["/PID", str(pid)], capture_output=True, check=False)
+    return True
+
+
 # PR #105 round 4: Invoke-Lane.ps1 classifies containment.ownerAbsentReason into a
 # CLOSED set of fixed tokens, chosen by WHERE a failure happened rather than by what
 # its raw exception message said -- free text is not admissible evidence about a
@@ -2781,11 +2829,12 @@ def test_r13_iter2_a1_sibling_the_mcp_probe_starts_no_process_after_its_deadline
     # budget is spent on any host and this test pins only the branch it names.
     # r10 (r9 pass 4 A1): the probe's deadline is an absolute point on the lane's clock; the mutation puts it 1 ms after entry.
     old="    # For the messages only: what was left of the deadline when the probe was asked for.\n"
-    check="        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { throw [TimeoutException]::new('launch-budget-exhausted') }\n"
+    check="        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { Stop-McpProbeExpired $null }\n"
     def mutation(text):
         assert text.count(old)==1, "the probe budget moved; update this fixture mutation"
         assert text.count(check)==1, "the probe's pre-start deadline check moved; update this fixture mutation"
-        text=text.replace(old,"    $DeadlineMs = $Clock.Elapsed.TotalMilliseconds + 1\n"+old)
+        # r11: which budget ran out decides the typed answer, so the mutation spends the LANE's budget (its deadline is this same point).
+        text=text.replace(old,"    $DeadlineMs = $Clock.Elapsed.TotalMilliseconds + 1\n    $LaneDeadlineMs = $DeadlineMs\n"+old)
         return text.replace(check,"        Start-Sleep -Milliseconds 50\n"+check)
     cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol",mutation=mutation)
     r=run_lane(cmd,env)
@@ -4623,7 +4672,13 @@ def test_codex_workspace_write_lane_keeps_mcp_servers_unchanged(fixture_tree):
     # r4 pass A6: -notmatch is case-insensitive, so [A-Za-z] also matched U+212A KELVIN SIGN and U+0130
     ('[{"name":"\\u212a","enabled":true}]', "0"),
     ('[{"name":"\\u0130","enabled":true}]', "0"),
-], ids=["exit-nonzero","unparseable","not-an-array","nameless-entry","unsafe-name","name-trailing-lf","name-kelvin","name-dotted-i"])
+    # r11 (r10 verdict, sol): [string] cast these into names that passed the pattern ('7', 'True', 'node_repl'); a name must BE a JSON string
+    ('[{"name":7,"enabled":true}]', "0"),
+    ('[{"name":true,"enabled":true}]', "0"),
+    ('[{"name":["node_repl"],"enabled":true}]', "0"),
+    ('[{"name":null,"enabled":true}]', "0"),
+], ids=["exit-nonzero","unparseable","not-an-array","nameless-entry","unsafe-name","name-trailing-lf","name-kelvin","name-dotted-i",
+        "name-number","name-boolean","name-array","name-null"])
 def test_codex_read_only_lane_refuses_launch_when_mcp_list_is_unreadable(fixture_tree, output, exit_code):
     cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
     listing=fixture_tree["root"]/"mcp-list.json"; listing.write_text(output,encoding="utf-8")
@@ -4640,9 +4695,15 @@ def test_codex_read_only_lane_refuses_launch_when_mcp_list_is_unreadable(fixture
 # stream is capped. (a) the wrapper exits 0 while a descendant keeps the inherited stdout open for far
 # longer than the probe budget -> a named stream refusal inside budget plus margin, not an unbounded wait.
 def test_codex_read_only_lane_refuses_when_a_descendant_holds_the_mcp_list_pipe(fixture_tree):
-    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
-    budget_sec=10; hold_sec=40
-    cmd[cmd.index("-TimeoutSec")+1]=str(budget_sec)
+    # r11 (r10 verdict, sol): an expiry is classified by WHICH budget ran out. This is the probe's OWN cap running out on a lane that still
+    # has time (the cap is mutated to 8 s on a 60 s lane), so it is the probe's typed refusal; the lane-budget twin is the next test.
+    cap="$mcpListDeadlineMs = [math]::Min($sw.Elapsed.TotalMilliseconds + 60000.0, $TimeoutSec * 1000.0)"
+    def mutation(text):
+        assert text.count(cap)==1, "the probe cap moved; update this fixture mutation"
+        return text.replace(cap, cap.replace("60000.0","8000.0"))
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol",mutation=mutation)
+    budget_sec=8; hold_sec=40
+    cmd[cmd.index("-TimeoutSec")+1]="60"
     hold_pid=fixture_tree["root"]/"hold.pid"
     env["MLV_FIXTURE_MCP_LIST_HOLD_PIPE_SECONDS"]=str(hold_sec); env["MLV_FIXTURE_MCP_HOLD_PID"]=str(hold_pid)
     # Files, not pipes: the lingering descendant may inherit the launcher's own handles, and only the
@@ -4653,15 +4714,35 @@ def test_codex_read_only_lane_refuses_when_a_descendant_holds_the_mcp_list_pipe(
         with open(out,"wb") as f:
             r=subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=hold_sec+30)
     finally:
-        if hold_pid.exists():
-            subprocess.run(["taskkill","/F","/PID",hold_pid.read_text(encoding="utf-8-sig").strip()],capture_output=True,check=False)
+        _kill_fixture_pid(hold_pid)
     elapsed=time.monotonic()-started
     assert r.returncode!=0,out.read_text(encoding="utf-8",errors="replace")
     q=json.loads(receipt.read_text(encoding="utf-8"))
     assert q["state"]=="failed"
-    assert "codex-mcp-list-unreadable: output streams did not close within" in (q["failure"] or ""), q["failure"]
-    assert "a descendant may hold the pipe" in q["failure"], q["failure"]
+    assert "codex-mcp-list-unreadable: 'codex mcp list --json' did not complete within its" in (q["failure"] or ""), q["failure"]
+    assert "probe budget (the lane budget is not spent)" in q["failure"], q["failure"]
     assert elapsed<budget_sec+10, f"refusal took {elapsed:.1f}s against a {budget_sec}s probe budget (descendant held the pipe {hold_sec}s)"
+    assert not (fixture_tree["root"]/"args.json").exists(), "the codex exec lane must never start"
+
+
+def test_r11_a4_a_descendant_holding_the_mcp_list_pipe_past_the_lane_budget_is_the_lane_timeout(fixture_tree):
+    # r10 verdict (sol) INV-1 twin: -TimeoutSec 10 is the budget that binds (the probe cap is 60 s), and the wrapper exited while a
+    # descendant held the pipe. The lane ran out of time: timedOut, exit 124, never 'codex-mcp-list-unreadable'. r10 classified this from the
+    # pipe state ('output streams did not close') and booked an unreadable listing on a lane whose own deadline had expired.
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    budget_sec=10; hold_sec=40
+    cmd[cmd.index("-TimeoutSec")+1]=str(budget_sec)
+    hold_pid=fixture_tree["root"]/"hold.pid"
+    env["MLV_FIXTURE_MCP_LIST_HOLD_PIPE_SECONDS"]=str(hold_sec); env["MLV_FIXTURE_MCP_HOLD_PID"]=str(hold_pid)
+    out=fixture_tree["root"]/"launcher.out.txt"
+    try:
+        with open(out,"wb") as f:
+            r=subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=hold_sec+30)
+    finally:
+        _kill_fixture_pid(hold_pid)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert r.returncode==124, (r.returncode, q.get("failure"), out.read_text(encoding="utf-8",errors="replace")[-1500:])
+    assert q["timedOut"] is True and "codex-mcp-list-unreadable" not in (q["failure"] or ""), q.get("failure")
     assert not (fixture_tree["root"]/"args.json").exists(), "the codex exec lane must never start"
 
 
@@ -4709,8 +4790,7 @@ def _run_with_held_pipe(fixture_tree, lane):
             except subprocess.TimeoutExpired:
                 hung=True; r=None
     finally:
-        if hold_pid.exists():
-            subprocess.run(["taskkill","/F","/T","/PID",hold_pid.read_text(encoding="utf-8-sig").strip()],capture_output=True,check=False)
+        _kill_fixture_pid(hold_pid, tree=True)
     return r,hung,time.monotonic()-started,receipt,out
 
 
@@ -4757,7 +4837,7 @@ def _real_codex_is_shim(fixture_tree):
 
 
 def _pin_case(fixture_tree, pin=None, exe_version=PIN_VERSION, create_exe=True, real_is_shim=True,
-              editing=False, keep_low_effort=False):
+              editing=False, keep_low_effort=False, extra_mutation=None):
     root = fixture_tree["root"]; pin_root = root / "codex-pin"
     pinned = pin_root / PIN_VERSION / "node_modules" / ".bin" / "codex.cmd"
     if create_exe:
@@ -4779,6 +4859,7 @@ def _pin_case(fixture_tree, pin=None, exe_version=PIN_VERSION, create_exe=True, 
     mutations = []
     if real_is_shim: mutations.append(_real_codex_is_shim(fixture_tree))
     if editing: mutations.append(_bypass_codex_never_edits)
+    if extra_mutation: mutations.append(extra_mutation)
     def mutation(text):
         for m in mutations: text = m(text)
         return text
@@ -4831,6 +4912,10 @@ def test_codex_pin_present_and_matching_runs_the_pinned_exe_on_its_promoted_sand
     ("version-trailing-lf", "PIN_INVALID"),
     # r4 pass A6: a case-insensitive match let U+212A KELVIN SIGN pass as [A-Za-z] in the prerelease
     ("version-kelvin", "PIN_INVALID"),
+    # r11 (r10 verdict, sol): [string] cast a one-element JSON array into a valid-looking value; both fields must BE strings
+    ("version-array", "PIN_INVALID"),
+    ("sandbox-array", "PIN_INVALID"),
+    ("version-number", "PIN_INVALID"),
 ])
 def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason(fixture_tree, case, state):
     kw = {"no-pin": dict(pin=False), "exe-missing": dict(create_exe=False),
@@ -4840,6 +4925,9 @@ def test_codex_pin_unusable_falls_back_to_the_global_codex_with_the_named_reason
           "sandbox-case": dict(pin={"version": PIN_VERSION, "windowsSandbox": "Elevated"}),
           "sandbox-soft-hyphen": dict(pin={"version": PIN_VERSION, "windowsSandbox": "elev­ated"}),
           "version-trailing-lf": dict(pin={"version": PIN_VERSION + "\n", "windowsSandbox": "elevated"}),
+          "version-array": dict(pin={"version": [PIN_VERSION], "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}),
+          "sandbox-array": dict(pin={"version": PIN_VERSION, "windowsSandbox": ["elevated"], "probedModels": ["gpt-6-sol"]}),
+          "version-number": dict(pin={"version": 9, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}),
           "version-kelvin": dict(pin={"version": "0.168.0-K", "windowsSandbox": "elevated"}),
           # the exe directory is found case-insensitively and reports PIN_VERSION's own spelling
           "version-case": dict(pin={"version": PIN_VERSION.upper(), "windowsSandbox": "elevated"})}[case]
@@ -5010,13 +5098,36 @@ def test_codex_pin_version_is_the_one_the_workstation_setup_installs_and_promote
     assert readme_calls and all(f"-Version {version}`" in l for l in readme_calls), readme_calls
 
 
+def _read_only_git(*args, cwd=None):
+    # r11 (r10 verdict, sol hardening): a read-only provenance query runs with every inherited GIT_TRACE* destination removed. A trace
+    # variable naming a tracked file (GIT_TRACE2_EVENT=<path>) made this guard's own git child APPEND to that file, so the guard was
+    # not read-only in an environment that set one. GIT_TRACE, GIT_TRACE2, GIT_TRACE2_EVENT and GIT_TRACE2_PERF are all dropped.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_TRACE")}
+    return subprocess.run(["git", "-C", str(cwd or ROOT), *args], capture_output=True, text=True, encoding="utf-8", env=env)
+
+
+def test_r11_h2_the_read_only_provenance_guard_scrubs_inherited_git_trace_destinations(tmp_path, monkeypatch):
+    # Hardening, its input: GIT_TRACE2_EVENT (and GIT_TRACE, GIT_TRACE2, GIT_TRACE2_PERF) name files in a disposable fixture. The guard's git
+    # child must not inherit them, so none of the files is created or written.
+    traces = {name: tmp_path / (name.lower() + ".log") for name in ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF")}
+    for name, path in traces.items():
+        monkeypatch.setenv(name, str(path))
+    done = _read_only_git("rev-parse", "HEAD")
+    assert done.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", done.stdout.strip()), (done.stdout, done.stderr)
+    assert [name for name, path in traces.items() if path.exists()] == []
+    # the guard itself uses this helper (no inherited-environment subprocess.run of git is left in it)
+    source = Path(__file__).read_text(encoding="utf-8")
+    start = re.search(r"^def test_codex_pin_was_written_by_the_promoter_and_resolver_that_ship", source, re.M).start()
+    body = source[start:source.index("\ndef ", start + 10)]
+    assert "git = _read_only_git" in body and 'subprocess.run(["git"' not in body, body[:400]
+
+
 def test_codex_pin_was_written_by_the_promoter_and_resolver_that_ship():
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r7 (Grok CoS #998 G2): the tracked pin must be the output of the promoter and
     # resolver that ship beside it. The last commit that changed codex-pin.json must carry the same
     # Promote-CodexPin.ps1 and resolve-codex-tier.py blobs as HEAD; a later change to either one leaves a pin no
     # shipped promoter has written. Compared by blob, not by date, so a squash or rebase merge keeps it true.
-    def git(*args):
-        return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, encoding="utf-8")
+    git = _read_only_git
     if git("rev-parse", "--is-shallow-repository").stdout.strip() != "false":
         # r9 (Grok CoS #998 G16, ACKed for r8): on hosted CI a shallow checkout would make this guard skip silently,
         # so it fails there; a local shallow worktree still skips.
@@ -5070,7 +5181,12 @@ def test_codex_pin_provenance_fields_are_well_formed_and_consistent_with_the_pro
     entries = pin["gate"]["execProbe"].split("; ")
     assert len(entries) == len(pin["probedModels"]), entries
     for model, entry in zip(pin["probedModels"], entries):
-        assert re.fullmatch(r"EXEC_OK ok=[1-9][0-9]* rejected=0 model=" + re.escape(model), entry), (model, entry)
+        assert re.fullmatch(_EXEC_PROBE_RECORD + re.escape(model), entry), (model, entry)
+
+
+# r11 (r10 verdict, sol): the ONE shape of a published exec-probe record. The hosted guard above and the promoter's own output are both
+# tested against it (test_r11_a6_*), so they can no longer disagree: the promoter refuses a transcript with a rejected exec (EXEC_MIXED).
+_EXEC_PROBE_RECORD = r"EXEC_OK ok=[1-9][0-9]* rejected=0 model="
 
 
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
@@ -5109,6 +5225,8 @@ if($a[0] -eq 'exec'){
     # a pinned CLI that cannot run this model: the exec is rejected, no shell command ever succeeds
     [Console]::Error.WriteLine('Failed to create unified exec process'); exit 0
   }
+  # r11: a transcript with a successful shell exec AND a rejected one (the producer used to call it EXEC_OK; the hosted guard refuses it)
+  if($env:MLV_FAKE_CODEX_REJECT_TOO){ [Console]::Error.WriteLine('Failed to create unified exec process') }
   [Console]::Error.WriteLine('exec'); [Console]::Error.WriteLine(' succeeded in 5ms:'); [Console]::Out.Write("$nonce`n")
   # r4 (A9): a genuine shell status line, then the CLI stops answering (77 = the shim sleeps) or fails
   if($env:MLV_FAKE_CODEX_EXEC_EXIT){ exit ([int]$env:MLV_FAKE_CODEX_EXEC_EXIT) }
@@ -5152,9 +5270,7 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
         with open(out, "wb") as f:
             r = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, timeout=timeout, cwd=cwd)
     finally:
-        if orphan.exists():
-            subprocess.run(["taskkill", "/F", "/PID", orphan.read_text(encoding="utf-8-sig").strip()],
-                           capture_output=True, check=False)
+        _kill_fixture_pid(orphan)
     elapsed = time.monotonic() - started
     if not read_evidence:
         # r4: a refusal before the evidence dir is usable (an argument refusal, or promotion.json unwritable)
@@ -5376,6 +5492,8 @@ def test_codex_pin_promoter_accepts_the_resolvers_own_result_shape(tmp_path):
 _BOUNDED_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
 $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
 . ([scriptblock]::Create($fn.Extent.Text))
 $CLEANUP_BUDGET_SEC = 10
@@ -5408,6 +5526,8 @@ def test_codex_pin_promoter_bounded_step_counts_the_time_spent_before_the_exit_w
 _BOUNDED_STDIN_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
 $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
 . ([scriptblock]::Create($fn.Extent.Text))
 $CLEANUP_BUDGET_SEC = 10
@@ -5440,6 +5560,8 @@ def test_codex_pin_promoter_bounded_step_bounds_the_stdin_write_itself(tmp_path)
 _BOUNDED_DRAIN_HARNESS = r'''param([string]$Promoter, [string]$Py, [string]$Out)
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$remainingFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+. ([scriptblock]::Create($remainingFn.Extent.Text))
 $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-Bounded' }, $true)
 . ([scriptblock]::Create($fn.Extent.Text))
 $CLEANUP_BUDGET_SEC = 10
@@ -5911,7 +6033,12 @@ def test_codex_pin_promoter_refuses_an_exec_probe_that_did_not_finish_cleanly(tm
 
 
 @pytest.mark.parametrize("name,value", [("-ProbeTimeoutSec", "2147484"), ("-ExecTimeoutSec", "2147484"),
-                                        ("-InstallTimeoutSec", "0"), ("-ExecTimeoutSec", "-5"), ("-ProbeTimeoutSec", "86401")])
+                                        ("-InstallTimeoutSec", "0"), ("-ExecTimeoutSec", "-5"), ("-ProbeTimeoutSec", "86401"),
+                                        # r11 (r10 verdict, sol): an [int] parameter ROUNDED these into range before any check ran
+                                        # ('0.6' -> 1, '86400.4' -> 86400); the timeouts are whole decimal seconds or exit 2.
+                                        ("-ExecTimeoutSec", "0.6"), ("-ProbeTimeoutSec", "86400.4"), ("-InstallTimeoutSec", "1e2"),
+                                        ("-ExecTimeoutSec", "0x10"), ("-ProbeTimeoutSec", "+5"), ("-InstallTimeoutSec", "5.0"),
+                                        ("-ExecTimeoutSec", "123456789"), ("-ProbeTimeoutSec", "٣")])
 def test_codex_pin_promoter_refuses_a_timeout_outside_one_second_to_one_day(tmp_path, name, value):
     # r4 (r2b pass 3 A10): a timeout's milliseconds overflowed Int32 (2147484 s), so the bounded wait threw
     # an untyped error, and 0 or a negative value silently became 1 s. Each timeout is 1..86400 s, else exit 2.
@@ -6057,7 +6184,7 @@ def test_codex_lane_resolver_timeout_stops_the_resolvers_whole_tree(fixture_tree
 
 
 _R10_A4_OLD_START = "        $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)\n"
-_R10_A4_NEW_START = "        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob)\n"
+_R10_A4_NEW_START = "        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $resolverDeadlineTs)\n"
 
 
 def test_r10_a4_a_descendant_the_resolver_starts_at_once_is_inside_the_job_however_late_the_launcher_runs(fixture_tree):
@@ -6087,8 +6214,7 @@ def test_r10_a4_a_descendant_the_resolver_starts_at_once_is_inside_the_job_howev
         listed = subprocess.run(["tasklist", "/FI", "PID eq " + pid, "/NH"], capture_output=True, text=True).stdout
         assert (" " + pid + " ") not in listed, "a descendant the resolver started before its job assignment outlived the job kill: " + listed
     finally:
-        if pid_file.exists():
-            subprocess.run(["taskkill", "/F", "/PID", pid_file.read_text(encoding="ascii").strip()], capture_output=True, check=False)
+        _kill_fixture_pid(pid_file)
 
 
 def test_r10_a4_control_a_failed_job_assignment_stops_the_resolver_before_it_ran_and_fails_typed(fixture_tree):
@@ -6141,6 +6267,7 @@ foreach ($name in @('CODEX_MCP_DISABLED_FEATURES', 'CODEX_MCP_LIST_STREAM_CAP_CH
 }
 . ([scriptblock]::Create($fn.Extent.Text))
 $relative = $fn.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'TimeoutMs' }
+$hasLane = [bool]($fn.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'LaneDeadlineMs' })
 $script:ChildMs = 0; $script:Marker = ''
 function Set-CodexLaunchStartInfo { param($Psi, $Launch, $Argv)
     $Psi.FileName = $Py
@@ -6155,12 +6282,16 @@ foreach ($p in (ConvertFrom-Json $PointsJson)) {
     $script:ChildMs = $p.childMs; $script:Marker = Join-Path $Dir "point-$i.txt"
     $clock = [System.Diagnostics.Stopwatch]::StartNew(); $t1 = [System.Diagnostics.Stopwatch]::GetTimestamp()
     # The lane's deadline: a point on its clock, read where the lane reads its budget.
-    $deadlineMs = $clock.Elapsed.TotalMilliseconds + [double]$p.deadlineMs
+    $base = $clock.Elapsed.TotalMilliseconds
+    $deadlineMs = $base + [double]$p.deadlineMs
+    # r11: the LANE's own deadline on the same clock; a point without laneMs has the probe's deadline BE the lane's (the lane budget binds).
+    $laneDeadlineMs = if ($null -ne $p.PSObject.Properties['laneMs']) { $base + [double]$p.laneMs } else { $deadlineMs }
     $countMs = [int][math]::Max(1.0, [math]::Floor($deadlineMs - $clock.Elapsed.TotalMilliseconds))
     Start-Sleep -Milliseconds $p.descheduleMs
     $accepted = $false; $err = ''
     try {
         if ($relative) { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -TimeoutMs $countMs) }
+        elseif ($hasLane) { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -Clock $clock -DeadlineMs $deadlineMs -LaneDeadlineMs $laneDeadlineMs) }
         else { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -Clock $clock -DeadlineMs $deadlineMs) }
         $accepted = $true
     } catch { $err = $_.Exception.Message }
@@ -7134,3 +7265,369 @@ def test_lane_runs_share_one_named_budget_that_outlasts_a_cold_first_launch():
     source = Path(__file__).read_text(encoding="utf-8")
     bare = re.findall(r"subprocess\.run\(\s*(?:cmd|_with_prompt_file\([^)]*\)),\s*env=env[^)]*timeout=(?:10|15|20|30)\b", source)
     assert bare == [], bare
+
+
+# ====================================================================================================================
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r11: the r10 verdict of sol on PR #998 (review-pr998-sol-r10). One section, F1..F8 + H2.
+# ====================================================================================================================
+PROMOTER_SOURCE = ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1"
+
+
+def _mklink_junction(link, target):
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    assert made.returncode == 0, (made.stdout, made.stderr)
+
+
+def test_r11_f1_a_pin_file_that_is_a_junction_to_the_evidence_dir_is_refused_not_moved_into_it(tmp_path):
+    # r10 verdict INV-4, its input: -PinFile C:\...\alias where alias is a directory junction to -EvidenceDir. The physical parent walk
+    # started at the PARENT of alias, found nothing, and the final Move-Item treated the leaf as a container: the staged pin went INTO the
+    # evidence dir and the run reported success while -PinFile was still a directory. The pin is a FILE: an existing directory is exit 2.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir(); alias = tmp_path / "alias"
+    _mklink_junction(alias, ev_dir)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=alias, read_evidence=False)
+    assert code == 2, log
+    assert "is an existing directory" in log, log
+    assert list(ev_dir.iterdir()) == [], "nothing may be written into the evidence dir by a refused promotion"
+
+
+def test_r11_f1_a_pin_file_that_names_an_existing_plain_directory_is_refused(tmp_path):
+    folder = tmp_path / "adir"; folder.mkdir()
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=folder, read_evidence=False)
+    assert code == 2 and "is an existing directory" in log, log
+    assert list(folder.iterdir()) == []
+
+
+def _free_drive_letter():
+    for letter in "ZYXWVUTSRQPONMLKJIHGFED":
+        if not os.path.exists(letter + ":\\"):
+            return letter
+    return None
+
+
+@pytest.mark.parametrize("shape", ["inside-evidence", "outside-evidence"])
+def test_r11_f1_a_pin_on_a_subst_drive_is_judged_by_where_that_drive_really_is(tmp_path, shape):
+    # r10 verdict INV-4, its input: R: maps to <evidence>\sub and -PinFile is R:\codex-pin.json. A SUBST drive is not a link: the walk
+    # stopped at 'R:\' and never saw the evidence ancestor, so the pin sat physically inside the evidence scratch. The operating system's own
+    # final path for the pin's directory (GetFinalPathNameByHandle) resolves it. The outside shape is the control: it still promotes.
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter for SUBST on this host")
+    ev_dir = tmp_path / "evidence"; sub = ev_dir / "sub"; sub.mkdir(parents=True)
+    other = tmp_path / "pin-home"; other.mkdir()
+    target = sub if shape == "inside-evidence" else other
+    made = subprocess.run(["subst", f"{letter}:", str(target)], capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip(f"subst is unavailable here: {made.stdout} {made.stderr}")
+    try:
+        code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=Path(f"{letter}:\\codex-pin.json"), read_evidence=(shape == "outside-evidence"))
+    finally:
+        subprocess.run(["subst", f"{letter}:", "/d"], capture_output=True)
+    if shape == "inside-evidence":
+        assert code == 2 and "inside -EvidenceDir" in log, log
+        assert not (sub / "codex-pin.json").exists()
+        assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
+    else:
+        assert code == 0, log
+        assert (other / "codex-pin.json").exists()
+
+
+@pytest.mark.parametrize("leaf", ["NUL.json", "nul", "Aux.txt", "com1.json", "LPT9", "CON", "prn.x.y", "conin$", "COM\u00b2.json",
+                                  "pin.json.", "pin.json "])
+def test_r11_f2_a_models_cache_naming_a_dos_device_or_a_stripped_spelling_is_refused_before_any_side_effect(tmp_path, leaf):
+    # r10 verdict INV-4, its input: -ModelsCache C:\...\NUL.json. A device name passed every lexical check and reached the resolver; Win32 also
+    # strips a trailing dot or space. exit 2 before anything is written.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", extra_args=["-ModelsCache", str(tmp_path) + "\\" + leaf], read_evidence=False)
+    assert code == 2 and "-ModelsCache" in log, log
+    assert ("reserved DOS device name" in log) or ("ends with a dot or a space" in log), log
+    assert not pin.exists() and not (tmp_path / "evidence").exists()
+
+
+@pytest.mark.parametrize("leaf", ["console.json", "nulls.json", "com10.json", "lpt.json", "aux1", "my.nul.json", ".nul"])
+def test_r11_f2_control_names_that_only_resemble_a_device_still_pass_the_path_gate(tmp_path, leaf):
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", extra_args=["-ModelsCache", str(tmp_path) + "\\" + leaf])
+    assert code == 0, log
+
+
+def test_r11_f2_a_pin_file_that_is_a_dos_device_is_refused(tmp_path):
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=tmp_path / "NUL.json", read_evidence=False)
+    assert code == 2 and "-PinFile" in log and "reserved DOS device name" in log, log
+
+
+_R11_REMAINING_HARNESS = r"""
+param([string]$Src, [string]$PairsJson)
+$ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$tokens, [ref]$errs)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-RemainingMs' }, $true)
+if ($null -eq $fn) { throw 'Get-RemainingMs is not defined in the promoter' }
+. ([scriptblock]::Create($fn.Extent.Text))
+$inv = [cultureinfo]::InvariantCulture
+$out = foreach ($pair in (ConvertFrom-Json $PairsJson)) { Get-RemainingMs ([double]::Parse($pair[0], $inv)) ([double]::Parse($pair[1], $inv)) }
+ConvertTo-Json -Compress -InputObject @($out)
+"""
+
+
+def test_r11_f3_promoter_remaining_wait_is_the_exact_floor_of_what_is_left_on_both_sides_of_the_bound(tmp_path):
+    # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 (promoter) + a differential test against an exact oracle (fractions.Fraction).
+    # r10 verdict INV-2: the waits subtracted the TRUNCATED ElapsedMilliseconds, so 999.8 ms into a 1000 ms budget granted a 1 ms wait with
+    # 0.2 ms left (and the cleanup drain used the same arithmetic). Get-RemainingMs is the floor of the exact remainder, clamped to 0..Int32.
+    # Swept: every wait budget the promoter uses (1 s, 0.5 s as a cleanup-style 10 s budget scaled down, one day, 1 ms) against elapsed
+    # values from 3 ms before the bound to 3 ms after it in 0.05 ms steps, plus 200 seeded random pairs.
+    import random
+    from fractions import Fraction
+    from math import floor
+    limits = [1000.0, 10000.0, 86400000.0, 1.0, 250.0]
+    pairs = []
+    for limit in limits:
+        for step in range(-60, 61):
+            pairs.append((limit, limit - step * 0.05))
+    rng = random.Random(1129)
+    for _ in range(200):
+        limit = float(rng.choice([1, 30, 1000, 10000, 600000, 86400000]))
+        pairs.append((limit, limit - rng.uniform(-5.0, 5.0)))
+    harness = tmp_path / "remaining.ps1"; harness.write_text(_R11_REMAINING_HARNESS, encoding="ascii")
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(PROMOTER_SOURCE), "-PairsJson",
+                           json.dumps([[repr(a), repr(b)] for a, b in pairs])], capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    got = json.loads(done.stdout)
+    assert len(got) == len(pairs)
+    old_disagrees = 0
+    bad = []
+    for (limit, elapsed), value in zip(pairs, got):
+        exact = Fraction(limit) - Fraction(elapsed)
+        expected = 0 if exact < 0 else min(2147483647, floor(exact))
+        if value != expected:
+            bad.append((limit, elapsed, value, expected))
+        # the r10 arithmetic: max(0, limit - truncated elapsed ms)
+        old = max(0, int(limit) - (int(elapsed) if elapsed >= 0 else -int(-elapsed)))
+        if old != expected:
+            old_disagrees += 1
+    assert not bad, bad[:5]
+    assert old_disagrees > 50, "the swept inputs must discriminate the r10 arithmetic (999.8 ms into 1000 ms)"
+    assert 0 in got and any(v > 0 for v in got), "both sides of the bound were exercised"
+
+
+def test_r11_f3_the_promoter_derives_every_wait_from_the_exact_remainder_never_from_truncated_elapsed_milliseconds():
+    code_lines = [l for l in PROMOTER_SOURCE.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#")]
+    assert [l for l in code_lines if "ElapsedMilliseconds" in l] == []
+    assert len([l for l in code_lines if "Get-RemainingMs " in l]) >= 4
+
+
+def test_r11_f6_a_transcript_with_a_successful_and_a_rejected_exec_is_refused_and_never_published(tmp_path):
+    # r10 verdict INV-7, its input: exit 0 with one ' succeeded in 5ms:' and one 'Failed to create unified exec process'. The producer
+    # published 'EXEC_OK ok=1 rejected=1' and the hosted provenance guard (rejected=0 only) then rejected its own pin.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_REJECT_TOO": "1"})
+    assert code == 14, log
+    probe = step["exec-probe:fake-model"]
+    assert probe["outcome"] == "FAILED: EXEC_MIXED", probe["outcome"]
+    assert probe["execOkCount"] >= 1 and probe["execRejectedCount"] >= 1, probe
+    assert not pin.exists()
+
+
+def test_r11_f6_every_exec_record_the_promoter_publishes_satisfies_the_hosted_provenance_guard(tmp_path):
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    record = json.loads(pin.read_text(encoding="utf-8"))["gate"]["execProbe"]
+    assert re.fullmatch(_EXEC_PROBE_RECORD + "fake-model", record), record
+
+
+@pytest.mark.parametrize("name_json", ['[{"name":7}]', '[{"name":true}]', '[{"name":["node_repl"]}]', '[{"name":null}]', '[{"name":{"a":1}}]'])
+def test_r11_f7_the_promoter_refuses_an_mcp_server_name_that_is_not_a_json_string(tmp_path, name_json):
+    # r10 verdict INV-6: [string]7, [string]$true and [string]@('node_repl') cast into names the pattern accepted.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_JSON": name_json})
+    assert code == 17, log
+    assert step["mcp-list"]["outcome"].startswith("FAILED: unusable server name"), step["mcp-list"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+def test_r11_f7_a_scalar_probed_models_is_not_a_one_model_list(fixture_tree):
+    # r10 verdict INV-6: a pin with "probedModels": "gpt-6-sol" (a string, not an array) kept the matching executable pinned.
+    pin = {"version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": "gpt-6-sol"}
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, pin=pin)
+    env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
+    r, q = _run_pin_case(cmd, env, receipt)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert q["codexExe"]["pinState"] == "PIN_MODEL_UNPROBED" and q["codexExe"]["probedModels"] == [], q["codexExe"]
+    assert not (fixture_tree["root"] / "via.txt").exists(), "the pinned exe must not run a model the pin never listed"
+
+
+def test_r11_f3_a_resolver_whose_job_assignment_ends_past_its_deadline_is_never_resumed(fixture_tree):
+    # r10 verdict INV-2, its input: the assignment completes after the resolver's deadline. The launcher checked the clock BEFORE the start and
+    # the resume happened inside it, so the resolver ran past its deadline. The deadline now travels into MlvSuspendedChild.Start and is read
+    # between the assignment and the resume; a child still suspended at it is terminated and never runs (the marker is never written).
+    assign = 'if (!AssignProcessToJobObject(job, pi.hProcess)) throw new Win32Exception(Marshal.GetLastWin32Error(), "AssignProcessToJobObject");'
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    def mutation(text):
+        assert text.count(assign) == 1 and text.count(needle) == 1, "the suspended start moved; update this fixture mutation"
+        return text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 1000").replace(assign, assign + "\n      System.Threading.Thread.Sleep(1600);")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    marker = fixture_tree["root"] / "resolver-ran.txt"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("open(%r, 'w').write('ran')\n" % str(marker), encoding="utf-8")
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "timed out" in q["failure"], (q.get("failure"), r.stdout[-1500:])
+    time.sleep(2)
+    assert not marker.exists(), "the resolver ran although its deadline had passed before it was resumed"
+
+
+def test_r11_f3_a_resolver_result_accepted_only_after_the_deadline_is_refused(fixture_tree):
+    # r10 verdict INV-2, its input: valid resolver JSON drains in time but parsing ends after the deadline. The sleep is injected after the
+    # drain check and before the result checks; the clock is read once more as the last step before the result is returned.
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    anchor = "    if (-not (Test-CodexFetchedAtStamp $stjText['fetchedAt'])) {\n"
+    def mutation(text):
+        assert text.count(needle) == 1 and text.count(anchor) == 1, "the resolver result checks moved; update this fixture mutation"
+        return text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 5000").replace(anchor, "    Start-Sleep -Milliseconds 5500\n" + anchor)
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "after the deadline" in q["failure"], (q.get("failure"), r.stdout[-1500:])
+
+
+def test_r11_f3_a_version_banner_decoded_after_the_probe_deadline_is_no_answer(fixture_tree):
+    # r10 verdict INV-2, its input: a valid 'codex-cli <v>' banner, decoded after the version probe's deadline. The probe's budget is 3 s here
+    # and the injected delay (after the last deadline check, before the banner is read) is 3.5 s, so the pin must NOT read as PINNED.
+    old = "        [int]$TimeoutMs = 15000\n"
+    anchor = "        if ($vProc.ExitCode -ne 0) { return $null }\n"
+    def mutation(text):
+        assert text.count(old) == 1 and text.count(anchor) == 1, "the version probe moved; update this fixture mutation"
+        return text.replace(old, "        [int]$TimeoutMs = 3000\n").replace(anchor, anchor + "        Start-Sleep -Milliseconds 3500\n")
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, extra_mutation=mutation)
+    env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
+    r = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=120)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["codexExe"]["pinState"] == "PIN_VERSION_MISMATCH", (q["codexExe"], r.stdout[-1200:])
+    assert not (fixture_tree["root"] / "via.txt").exists(), "a version answered after its deadline must not pin the lane"
+
+
+def test_r11_f4_the_mcp_probe_names_the_budget_that_expired_across_both_clocks_and_both_orders(tmp_path):
+    # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for the MCP expiry class, driven through the REAL Get-CodexMcpDisableArgs (parsed out of
+    # Invoke-Lane.ps1) with a child that answers after childMs. r10 verdict INV-1: expiry was classified from process and pipe state, so a
+    # 900 s lane whose probe ran past its own 60 s cap read as the LANE's timeout, and a 2 s lane with the probe still running read as an
+    # unreadable listing. Now: lane deadline <= probe deadline -> launch-budget-exhausted (lane timeout); probe cap earlier -> the probe's own
+    # refusal. Swept: the child's answer time 0-800 ms and the launcher's deschedule 0-800 ms (100 ms steps) against a 400 ms probe deadline,
+    # for a lane deadline equal to it (the lane binds) and 600 ms later (the probe cap binds): 36 points, both classes, both sides of the bound.
+    points = []
+    for lane_ms in (400, 1000):
+        points += [{"descheduleMs": 0, "childMs": c, "deadlineMs": 400, "laneMs": lane_ms} for c in range(0, 801, 100)]
+        points += [{"descheduleMs": s, "childMs": 0, "deadlineMs": 400, "laneMs": lane_ms} for s in range(0, 801, 100)]
+    harness = tmp_path / "sweep.ps1"; harness.write_text(_R10_A1_SWEEP_HARNESS, encoding="ascii")
+    lane_src = ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(lane_src), "-Py", sys.executable,
+                           "-Dir", str(tmp_path), "-PointsJson", json.dumps(points)], capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
+    rows = json.loads(done.stdout)
+    assert len(rows) == len(points) == 36
+    bad = []
+    for row, point in zip(rows, points):
+        if row["accepted"]:
+            if not (row["answeredSec"] is not None and row["answeredSec"] < row["deadlineSec"]):
+                bad.append(("accepted-after-deadline", row))
+            continue
+        lane_binds = point["laneMs"] <= point["deadlineMs"]
+        if lane_binds and "launch-budget-exhausted" not in row["error"]:
+            bad.append(("lane budget expired but the answer is not the lane timeout", row))
+        if not lane_binds and not ("codex-mcp-list-unreadable" in row["error"] and "probe budget" in row["error"] and "launch-budget-exhausted" not in row["error"]):
+            bad.append(("probe cap expired on a lane with time left but the answer is not the probe's own refusal", row))
+    assert not bad, bad[:5]
+    refused = [(p["laneMs"] <= p["deadlineMs"]) for r_, p in zip(rows, points) if not r_["accepted"]]
+    assert True in refused and False in refused, "both classes of expiry were exercised"
+    assert any(r_["accepted"] for r_ in rows), "the in-budget side of the bound was exercised"
+
+
+_R11_HANDLE_HARNESS = r"""
+param([string]$Src, [string]$Dir, [int]$Stage, [string]$Mode)
+$ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+$text = Get-Content -LiteralPath $Src -Raw
+foreach ($m in [regex]::Matches($text, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")) {
+    foreach ($cls in @('MlvLaneJob', 'MlvSuspendedChild')) {
+        if ($m.Groups[1].Value.Contains("class $cls") -and -not ("$cls" -as [type])) { Add-Type -TypeDefinition $m.Groups[1].Value }
+    }
+}
+$job = [MlvLaneJob]::CreateKillOnClose()
+$marker = Join-Path $Dir 'child-ran.txt'
+$cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+$deadline = if ($Mode -eq 'past') { [System.Diagnostics.Stopwatch]::GetTimestamp() - 1 } else { [long]::MaxValue }
+[MlvSuspendedChild]::CloseLog = [System.Collections.Generic.List[long]]::new()
+[MlvSuspendedChild]::FailAtStage = $Stage
+$threw = $null; $kind = $null; $child = $null
+try { $child = [MlvSuspendedChild]::Start($cmdExe, [string[]]@('/c', 'echo x>child-ran.txt'), $Dir, $job, $deadline) }
+catch { $threw = $_.Exception.GetBaseException().Message; $kind = $_.Exception.GetBaseException().GetType().Name }
+if ($null -ne $child) { [void]$child.WaitForExit(15000); $child.Dispose() }
+[MlvSuspendedChild]::FailAtStage = 0
+for ($i = 0; $i -lt 3; $i++) { [GC]::Collect(); [GC]::WaitForPendingFinalizers() }
+Start-Sleep -Milliseconds 500
+[ordered]@{ threw = $threw; kind = $kind; closed = @([MlvSuspendedChild]::CloseLog); ran = (Test-Path -LiteralPath $marker) } | ConvertTo-Json -Compress
+"""
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3])
+def test_r11_f5_a_partial_suspended_child_initialisation_closes_each_native_handle_exactly_once(tmp_path, stage):
+    # r10 verdict INV-3, its input: the first stream constructor throws after child.process received pi.hProcess. The factory's finally closed
+    # pi.hProcess and the partial object's finalizer closed the same raw value again. Here the n-th adoption step throws (n = 1: the stdin writer,
+    # 2: stdout, 3: stderr); every native close the class makes is logged, and after the finalizers have run none may repeat.
+    harness = tmp_path / "handles.ps1"; harness.write_text(_R11_HANDLE_HARNESS, encoding="ascii")
+    work = tmp_path / "w"; work.mkdir()
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"),
+                           "-Dir", str(work), "-Stage", str(stage), "-Mode", "far"], capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    row = json.loads(done.stdout)
+    assert row["kind"] == "IOException" and "injected failure at adoption stage" in row["threw"], row
+    assert len(row["closed"]) == len(set(row["closed"])), ("a native handle was closed twice", row)
+    assert len(row["closed"]) >= 2, row
+
+
+def test_r11_f5_control_with_no_fault_the_child_runs_and_closes_its_process_handle_once(tmp_path):
+    harness = tmp_path / "handles.ps1"; harness.write_text(_R11_HANDLE_HARNESS, encoding="ascii")
+    work = tmp_path / "w"; work.mkdir()
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"),
+                           "-Dir", str(work), "-Stage", "0", "-Mode", "far"], capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    row = json.loads(done.stdout)
+    assert row["threw"] is None and row["ran"] is True, row
+    assert len(row["closed"]) == len(set(row["closed"])), row
+
+
+def test_r11_f3_a_child_still_suspended_at_its_deadline_is_terminated_and_never_runs(tmp_path):
+    harness = tmp_path / "handles.ps1"; harness.write_text(_R11_HANDLE_HARNESS, encoding="ascii")
+    work = tmp_path / "w"; work.mkdir()
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"),
+                           "-Dir", str(work), "-Stage", "0", "-Mode", "past"], capture_output=True, text=True, timeout=180)
+    assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
+    row = json.loads(done.stdout)
+    assert row["kind"] == "TimeoutException" and row["ran"] is False, row
+    assert len(row["closed"]) == len(set(row["closed"])), row
+
+
+def test_r11_f8_fixture_cleanup_kills_only_its_own_process_never_a_reused_pid(tmp_path):
+    # r10 verdict INV-8, its input: the pid file names a process that exited and whose number Windows then gave to an unrelated process. The
+    # old cleanup sent taskkill /F to that number unconditionally. A pid file is written after the process it names was created, so a
+    # process created AFTER the file's last write is a reuse and is left alone; a process created before it is the fixture's own.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        reused = tmp_path / "reused.pid"; reused.write_text(str(child.pid), encoding="ascii")
+        long_ago = time.time() - 3600
+        os.utime(reused, (long_ago, long_ago))   # the file was "written" an hour BEFORE this process was created: the number was reused
+        assert _kill_fixture_pid(reused) is False
+        time.sleep(0.5)
+        assert child.poll() is None, "an unrelated process (a reused pid) was killed"
+        own = tmp_path / "own.pid"; own.write_text(str(child.pid), encoding="ascii")   # written after the process exists: its own
+        assert _kill_fixture_pid(own) is True
+        assert child.wait(timeout=20) is not None
+        # a pid that no longer exists, a missing file and an unreadable value are never killed blind
+        assert _kill_fixture_pid(own) is False
+        assert _kill_fixture_pid(tmp_path / "absent.pid") is False
+        junk = tmp_path / "junk.pid"; junk.write_text("not a pid", encoding="ascii")
+        assert _kill_fixture_pid(junk) is False
+    finally:
+        if child.poll() is None:
+            child.kill()
+    # no fixture in this file ends a process by a bare numeric pid read from a file any more
+    import ast
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    callers = set()
+    for function in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        for node in ast.walk(function):
+            if isinstance(node, ast.List) and any(isinstance(e, ast.Constant) and e.value == "taskkill" for e in node.elts):
+                callers.add(function.name)
+    assert callers == {"_kill_fixture_pid"}, f"a fixture ends a process by a bare numeric pid outside the identity-checked helper: {callers}"

@@ -416,7 +416,10 @@ function Resolve-CodexModelTier {
         # r10 (r9 pass 4 A4): created suspended, assigned to $resolverJob, then resumed (MlvSuspendedChild), so the resolver
         # and everything it starts are in the job from the resolver's first instruction. A failed assignment terminates
         # it before it ran, and the throw below is the typed codex-tier-resolution-failed.
-        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob)
+        # r11 (r10 verdict, sol): the deadline travels INTO the start as an absolute Stopwatch timestamp, so a child whose job assignment
+        # finished at or after it is terminated suspended and never resumed (the launcher cannot check between the assignment and the resume).
+        $resolverDeadlineTs = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds) * [double][System.Diagnostics.Stopwatch]::Frequency / 1000.0)
+        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob, $resolverDeadlineTs)
         $resolverStdout = $resolverProc.StandardOutput.ReadToEndAsync()
         $resolverStderr = $resolverProc.StandardError.ReadToEndAsync()
         $resolverProc.StandardInput.Close()
@@ -427,6 +430,9 @@ function Resolve-CodexModelTier {
     } catch {
         if ($null -ne $resolverProc) { try { $resolverProc.Kill($true) } catch { } }
         if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
+        if ($_.Exception.GetBaseException() -is [TimeoutException]) {
+            throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (the deadline passed before the resolver was resumed)"
+        }
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
     if (-not $resolverExited) {
@@ -550,6 +556,11 @@ function Resolve-CodexModelTier {
     if (-not (Test-CodexFetchedAtFresh $stjText['fetchedAt'])) {
         throw "codex-tier-resolution-failed: tier '$Tier' produced a fetchedAt more than 7 days old or more than 1 day ahead"
     }
+    # r11 (r10 verdict, sol): the answer is read AFTER the drain check, and parsing it takes time of its own. A result completed at or
+    # after the deadline is no result: the clock is read once more as the last step before it is returned.
+    if (-not ($Clock.Elapsed.TotalMilliseconds -lt $DeadlineMs)) {
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out (its result was accepted only after the deadline)"
+    }
     return [pscustomobject]@{
         Model         = $stjModel
         FetchedAt     = $stjText['fetchedAt']
@@ -583,10 +594,23 @@ function Get-CodexMcpDisableArgs {
         # when the launcher was descheduled before this call, and a fresh stopwatch here then started the probe past the
         # lane deadline and accepted its result against an allowance the lane no longer had.
         [Parameter(Mandatory = $true)][System.Diagnostics.Stopwatch]$Clock,
-        [Parameter(Mandatory = $true)][double]$DeadlineMs
+        [Parameter(Mandatory = $true)][double]$DeadlineMs,
+        # r11 (r10 verdict, sol): the LANE's own deadline on the same clock. $DeadlineMs is min(probe cap, lane deadline); which of the two
+        # it IS decides what an expiry means (see Stop-McpProbeExpired), never what the child or its pipes happened to be doing.
+        [Parameter(Mandatory = $true)][double]$LaneDeadlineMs
     )
     # For the messages only: what was left of the deadline when the probe was asked for.
     $TimeoutMs = [int][math]::Max(0.0, [math]::Min(2147483647.0, [math]::Floor($DeadlineMs - $Clock.Elapsed.TotalMilliseconds)))
+    # r11: an expired probe is classified by the BUDGET that ran out, not by process or pipe state. The lane's budget binds when the probe's
+    # deadline IS the lane's (the probe's own cap is not earlier): expiry is the lane's typed timeout (launch-budget-exhausted, exit 124),
+    # whether the child exited, was still running, or held a pipe. When the probe's own cap is the earlier point, expiry is the probe's own
+    # typed refusal and the lane still has time. The child is stopped either way.
+    $laneBudgetBinds = $DeadlineMs -ge $LaneDeadlineMs
+    function Stop-McpProbeExpired($Process) {
+        if ($null -ne $Process) { try { if (-not $Process.HasExited) { $Process.Kill($true) } } catch { } }
+        if ($laneBudgetBinds) { throw [TimeoutException]::new('launch-budget-exhausted') }
+        throw "codex-mcp-list-unreadable: 'codex mcp list --json' did not complete within its $TimeoutMs ms probe budget (the lane budget is not spent)"
+    }
     $featureArgs = @()
     foreach ($f in $CODEX_MCP_DISABLED_FEATURES) { $featureArgs += @('-c', "features.$f=false") }
     $listPsi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -605,7 +629,7 @@ function Get-CodexMcpDisableArgs {
         # r10 (r9 pass 4 A1): every check reads the LANE's clock at full precision against the absolute deadline, and
         # refuses AT it (-ge). Nothing is started once it has passed: that is the typed launch-budget timeout.
         Set-CodexLaunchStartInfo -Psi $listPsi -Launch $CodexLaunch -Argv @('mcp', 'list', '--json', '-c', 'features.plugins=false')
-        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { throw [TimeoutException]::new('launch-budget-exhausted') }
+        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { Stop-McpProbeExpired $null }
         $listProc = [System.Diagnostics.Process]::Start($listPsi)
         $listProc.StandardInput.Close()
         $pipes = @(
@@ -631,14 +655,10 @@ function Get-CodexMcpDisableArgs {
             # r5 (r4 pass A1 sibling :563): the deadline is checked BEFORE the success break, so an exit and EOF
             # that land after it (the loop was descheduled, or a descendant held the pipe until then) are refused.
             if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
-                # r10 pass 5 A3: a probe that exited with both streams at EOF only ran out of the LANE's time (the
-                # launcher resumed late); that is the typed lane timeout, never "streams did not close".
-                if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { throw [TimeoutException]::new('launch-budget-exhausted') }
-                if (-not $listExited) {
-                    try { $listProc.Kill($true) } catch { }
-                    throw "codex-mcp-list-unreadable: 'codex mcp list --json' did not exit within $TimeoutMs ms"
-                }
-                throw "codex-mcp-list-unreadable: output streams did not close within $TimeoutMs ms (a descendant may hold the pipe)"
+                # r11 (r10 verdict, sol): classified by WHICH budget expired (Stop-McpProbeExpired), not by whether the child exited and the
+                # pipes closed. The r10 state test reported the lane's timeout for an exit seen just after the probe's own 60 s cap on a
+                # 900 s lane, and an 'unreadable listing' for a probe still running when a 2 s lane ended.
+                Stop-McpProbeExpired $listProc
             }
             if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { break }
             $pending = @($pipes | Where-Object { -not $_.Eof -and $null -ne $_.Task } | ForEach-Object { $_.Task })
@@ -671,7 +691,9 @@ function Get-CodexMcpDisableArgs {
     $names = @()
     foreach ($server in $listed) {
         $nameProp = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
-        $name = if ($null -ne $nameProp) { [string]$nameProp.Value } else { '' }
+        # r11 (r10 verdict, sol): the name must BE a JSON string. [string]7, [string]$true and [string]@('node_repl') cast a number, a
+        # boolean and a one-element array into names that passed the pattern below, so a malformed inventory was accepted.
+        $name = if ($null -ne $nameProp -and $nameProp.Value -is [string]) { $nameProp.Value } else { '' }
         # A name outside [A-Za-z0-9_-] cannot be addressed as a bare dotted -c key, so it could
         # not be disabled -- refuse rather than launch with that server still live. r4: \A...\z, since `$`
         # also matches before a final LF ('node_repl<LF>' passed); -cnotmatch, since a case-insensitive
@@ -685,7 +707,7 @@ function Get-CodexMcpDisableArgs {
     foreach ($n in $names) { $serverArgs += @('-c', "mcp_servers.$n.enabled=false") }
     # r10 (r9 pass 4 A1; pass 5 A1): read once more, as the LAST step before the result is returned (after the exit
     # check and the parse); an answer completed at or after the deadline is no answer (the lane's typed timeout).
-    if (-not ($Clock.Elapsed.TotalMilliseconds -lt $DeadlineMs)) { throw [TimeoutException]::new('launch-budget-exhausted') }
+    if (-not ($Clock.Elapsed.TotalMilliseconds -lt $DeadlineMs)) { Stop-McpProbeExpired $null }
     return [pscustomobject]@{ Args = @($featureArgs + $serverArgs); Servers = @($names) }
 }
 
@@ -763,8 +785,12 @@ function Get-CodexCliVersion {
         # r5 (r4 pass A5): full precision and refused AT the deadline, so a 0.4 ms overrun is not truncated onto it.
         if (-not $vDrained -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $vDeadline) { return $null }
         if ($vProc.ExitCode -ne 0) { return $null }
-        if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
-        return $null
+        $vVersion = $null
+        if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { $vVersion = $Matches[1] }
+        # r11 (r10 verdict, sol): decoding the banner is work past the last deadline check; the clock is read once more as the last step,
+        # and a version answered at or after the deadline is no answer.
+        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $vDeadline) { return $null }
+        return $vVersion
     } catch {
         return $null
     } finally {
@@ -798,8 +824,10 @@ function Resolve-CodexExe {
         try { $pin = Get-Content -LiteralPath $PinFile -Raw | ConvertFrom-Json } catch { $pin = $null }
         $versionProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['version'] } else { $null }
         $sandboxProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['windowsSandbox'] } else { $null }
-        $pinVersion = if ($null -ne $versionProp) { [string]$versionProp.Value } else { '' }
-        $pinSandbox = if ($null -ne $sandboxProp) { [string]$sandboxProp.Value } else { '' }
+        # r11 (r10 verdict, sol): both fields must BE JSON strings; [string]@('0.168.0') and [string]@('elevated') cast a one-element array
+        # into a valid-looking value and a wrong-shaped pin kept its executable pinned.
+        $pinVersion = if ($null -ne $versionProp -and $versionProp.Value -is [string]) { $versionProp.Value } else { '' }
+        $pinSandbox = if ($null -ne $sandboxProp -and $sandboxProp.Value -is [string]) { $sandboxProp.Value } else { '' }
         # r4 pass A6: -cnotmatch -- a case-insensitive match lets U+212A KELVIN SIGN pass as [A-Za-z].
         if ($pinVersion -cnotmatch $CODEX_PIN_VERSION_PATTERN) {
             $r.pinState = 'PIN_INVALID'; $r.detail = "pin file $PinFile has no plain semver 'version' (got '$pinVersion')"
@@ -811,7 +839,8 @@ function Resolve-CodexExe {
             # MODEL-POSTURE-R16-1: the model slugs Promote-CodexPin actually exec-probed on this
             # pinned version. Only plain strings count; an absent or malformed list is "none probed".
             $probedProp = $pin.PSObject.Properties['probedModels']
-            if ($null -ne $probedProp -and $null -ne $probedProp.Value) {
+            # r11: and the list itself must be a JSON ARRAY; a scalar string 'gpt-6.2-sol' was wrapped into a one-model list.
+            if ($null -ne $probedProp -and $probedProp.Value -is [System.Array]) {
                 $r.probedModels = @($probedProp.Value | Where-Object { $_ -is [string] -and $_ })
             }
             # [IO.Path]::Combine, not Join-Path: Join-Path throws for a drive PowerShell does not
@@ -1401,7 +1430,32 @@ public sealed class MlvSuspendedChild : IDisposable {
     if (!CreatePipe(out read, out write, ref sa, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe");
     if (!SetHandleInformation(parentReads ? read : write, 1, 0)) throw new Win32Exception(Marshal.GetLastWin32Error(), "SetHandleInformation");
   }
-  public static MlvSuspendedChild Start(string exe, string[] args, string cwd, IntPtr job) {
+  // r11 (r10 verdict, sol): ownership of a native handle passes to exactly ONE owner at a time. The raw value is zeroed the moment a
+  // SafeFileHandle takes it (so the cleanup below can never close it a second time), and a constructor that throws after that point
+  // disposes what it was handed. Test hook: when CloseLog is set, every native close this class makes is appended to it.
+  public static System.Collections.Generic.List<long> CloseLog;
+  public static int FailAtStage;   // test hook only: 1..4 throws an IOException after the n-th adoption step; 0 (the default) never
+  static int stage;
+  static void Close(IntPtr h) {
+    System.Collections.Generic.List<long> log = CloseLog;
+    if (log != null) lock (log) log.Add(h.ToInt64());
+    CloseHandle(h);
+  }
+  static void Step() { if (FailAtStage != 0 && ++stage == FailAtStage) throw new IOException("injected failure at adoption stage " + FailAtStage); }
+  static FileStream Adopt(ref IntPtr h, FileAccess access) {
+    SafeFileHandle owner = new SafeFileHandle(h, true); h = IntPtr.Zero;
+    try { return new FileStream(owner, access, 4096, false); } catch { owner.Dispose(); throw; }
+  }
+  static StreamWriter AdoptWriter(ref IntPtr h, UTF8Encoding enc) {
+    FileStream fs = Adopt(ref h, FileAccess.Write);
+    try { return new StreamWriter(fs, enc); } catch { fs.Dispose(); throw; }
+  }
+  static StreamReader AdoptReader(ref IntPtr h, UTF8Encoding enc) {
+    FileStream fs = Adopt(ref h, FileAccess.Read);
+    try { return new StreamReader(fs, enc, false); } catch { fs.Dispose(); throw; }
+  }
+  // deadlineTimestamp is an absolute System.Diagnostics.Stopwatch.GetTimestamp() value: a child still suspended at or after it is terminated, never resumed.
+  public static MlvSuspendedChild Start(string exe, string[] args, string cwd, IntPtr job, long deadlineTimestamp) {
     StringBuilder cmd = new StringBuilder();
     if (exe.IndexOf('"') >= 0) throw new ArgumentException("an executable path cannot hold a double quote", "exe");
     cmd.Append('"').Append(exe).Append('"');
@@ -1409,6 +1463,8 @@ public sealed class MlvSuspendedChild : IDisposable {
     IntPtr inR = IntPtr.Zero, inW = IntPtr.Zero, outR = IntPtr.Zero, outW = IntPtr.Zero, errR = IntPtr.Zero, errW = IntPtr.Zero;
     PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
     bool started = false, done = false;
+    MlvSuspendedChild child = null;
+    stage = 0;
     try {
       Pipe(out inR, out inW, false); Pipe(out outR, out outW, true); Pipe(out errR, out errW, true);
       STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(si); si.dwFlags = STARTF_USESTDHANDLES;
@@ -1416,22 +1472,33 @@ public sealed class MlvSuspendedChild : IDisposable {
       if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, IntPtr.Zero, cwd, ref si, out pi))
         throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess");
       started = true;
-      CloseHandle(inR); inR = IntPtr.Zero; CloseHandle(outW); outW = IntPtr.Zero; CloseHandle(errW); errW = IntPtr.Zero;
+      Close(inR); inR = IntPtr.Zero; Close(outW); outW = IntPtr.Zero; Close(errW); errW = IntPtr.Zero;
       if (!AssignProcessToJobObject(job, pi.hProcess)) throw new Win32Exception(Marshal.GetLastWin32Error(), "AssignProcessToJobObject");
+      // r11 (r10 verdict, sol): the assignment can finish after the caller's deadline (the launcher was descheduled, the job call was slow).
+      // A child suspended at or past the deadline is terminated by the cleanup below and never runs.
+      if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTimestamp) throw new TimeoutException("the deadline passed before the suspended child was resumed");
       if (ResumeThread(pi.hThread) == -1) throw new Win32Exception(Marshal.GetLastWin32Error(), "ResumeThread");
-      MlvSuspendedChild child = new MlvSuspendedChild();
+      child = new MlvSuspendedChild();
       child.process = pi.hProcess; child.Id = pi.dwProcessId;
       UTF8Encoding utf8 = new UTF8Encoding(false);
-      child.StandardInput = new StreamWriter(new FileStream(new SafeFileHandle(inW, true), FileAccess.Write, 4096, false), utf8); inW = IntPtr.Zero;
+      Step(); child.StandardInput = AdoptWriter(ref inW, utf8);
       child.StandardInput.AutoFlush = true;
-      child.StandardOutput = new StreamReader(new FileStream(new SafeFileHandle(outR, true), FileAccess.Read, 4096, false), utf8, false); outR = IntPtr.Zero;
-      child.StandardError = new StreamReader(new FileStream(new SafeFileHandle(errR, true), FileAccess.Read, 4096, false), utf8, false); errR = IntPtr.Zero;
+      Step(); child.StandardOutput = AdoptReader(ref outR, utf8);
+      Step(); child.StandardError = AdoptReader(ref errR, utf8);
       done = true;
       return child;
     } finally {
-      if (!done && started) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 5000); CloseHandle(pi.hProcess); }
-      if (started) CloseHandle(pi.hThread);
-      foreach (IntPtr h in new[] { inR, inW, outR, outW, errR, errW }) if (h != IntPtr.Zero) CloseHandle(h);
+      if (!done && child != null) {
+        // The factory's own cleanup below owns pi.hProcess on a failure: the partial object must not close it again from Dispose or its
+        // finalizer (one raw handle value, two closes, the second possibly on an unrelated handle that reused the number).
+        child.process = IntPtr.Zero; GC.SuppressFinalize(child);
+        if (child.StandardInput != null) try { child.StandardInput.Dispose(); } catch { }
+        if (child.StandardOutput != null) try { child.StandardOutput.Dispose(); } catch { }
+        if (child.StandardError != null) try { child.StandardError.Dispose(); } catch { }
+      }
+      if (!done && started) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 5000); Close(pi.hProcess); }
+      if (started) Close(pi.hThread);
+      foreach (IntPtr h in new[] { inR, inW, outR, outW, errR, errW }) if (h != IntPtr.Zero) Close(h);
     }
   }
   public bool WaitForExit(int ms) { return WaitForSingleObject(process, (uint)Math.Max(0, ms)) == 0; }
@@ -1449,10 +1516,10 @@ public sealed class MlvSuspendedChild : IDisposable {
   // r10 pass 5 A4: the handle is released by Dispose and, failing that, by the finalizer; the streams own their pipes.
   public void Dispose() {
     IntPtr h = System.Threading.Interlocked.Exchange(ref process, IntPtr.Zero);
-    if (h != IntPtr.Zero) CloseHandle(h);
+    if (h != IntPtr.Zero) Close(h);
     GC.SuppressFinalize(this);
   }
-  ~MlvSuspendedChild() { IntPtr h = System.Threading.Interlocked.Exchange(ref process, IntPtr.Zero); if (h != IntPtr.Zero) CloseHandle(h); }
+  ~MlvSuspendedChild() { IntPtr h = System.Threading.Interlocked.Exchange(ref process, IntPtr.Zero); if (h != IntPtr.Zero) Close(h); }
 }
 '@
 }
@@ -3091,7 +3158,7 @@ if ($cfg.engine -eq 'claude') {
         # helper re-reads the clock against it before it starts anything and before it accepts any result.
         $mcpListDeadlineMs = [math]::Min($sw.Elapsed.TotalMilliseconds + 60000.0, $TimeoutSec * 1000.0)
         if ($sw.Elapsed.TotalMilliseconds -ge $mcpListDeadlineMs) { throw [TimeoutException]::new('launch-budget-exhausted') }
-        $mcpDisable = Get-CodexMcpDisableArgs -CodexLaunch $codexLaunch -WorkDir $WorkDir -Clock $sw -DeadlineMs $mcpListDeadlineMs
+        $mcpDisable = Get-CodexMcpDisableArgs -CodexLaunch $codexLaunch -WorkDir $WorkDir -Clock $sw -DeadlineMs $mcpListDeadlineMs -LaneDeadlineMs ($TimeoutSec * 1000.0)
         $mcpServers = 'disabled'; $mcpDisabledServers = @($mcpDisable.Servers); $mcpArgs = @($mcpDisable.Args)
     }
     # VISUAL-JUDGE-TERRA-LANE-1: `-i, --image <FILE>...` is VARIADIC on codex 0.160.1 (codex-image-flag.txt), so

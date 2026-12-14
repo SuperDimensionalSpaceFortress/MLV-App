@@ -39,14 +39,16 @@ Promotion gate, in order; the first failure refuses with its exit code and write
 Exit codes:
   0   promoted (pin written)
   2   bad arguments (version not plain semver, no version resolvable, WorkDir missing, a -*TimeoutSec
-      outside 1..86400, -PinFile inside -EvidenceDir, a -PinFile / -PinRoot / -EvidenceDir / -ModelsCache that
-      is not a plain drive-rooted file-system path: provider-qualified, \\?\ or \\.\, UNC, or relative);
+      that is not a whole number of seconds in 1..86400, -PinFile inside -EvidenceDir or an existing directory, a
+      -PinFile / -PinRoot / -EvidenceDir / -ModelsCache that is not a plain drive-rooted file-system path:
+      provider-qualified, \\?\ or \\.\, UNC, relative, or naming a reserved DOS device such as NUL);
       nothing is written
   10  npm install failed
   11  installed exe missing, or its --version is not <version>
   12  read-only sandbox probe failed in every candidate sandbox mode
   13  write probe NOT denied (the read-only sandbox let a write through)
-  14  an exec probe not EXEC_OK (no shell exec ran: blind, or no exec attempted; or the probe did not
+  14  an exec probe not EXEC_OK (no shell exec ran: blind, or no exec attempted; a rejected exec beside a
+      successful one: EXEC_MIXED; or the probe did not
       end on its own with exit 0: EXEC_TIMED_OUT / EXEC_EXIT_NONZERO); the message names the model,
       and no pin is written even if earlier models passed
   15  a probe reported an auth/login failure -- stopped; this script never runs auth commands
@@ -82,9 +84,11 @@ param(
     # Every tier resolves from ONE resolver read of it (--tiers). r10: a plain drive-rooted path only (a relative
     # path, which used to be opened from -WorkDir, is refused exit 2 like any other non-plain spelling).
     [string]$ModelsCache = '',
-    [int]$ExecTimeoutSec = 240,
-    [int]$ProbeTimeoutSec = 60,
-    [int]$InstallTimeoutSec = 600
+    # r11 (r10 verdict, sol): the three timeouts bind as TEXT. A numeric parameter rounds '0.6' to 1 and '86400.4' to 86400
+    # before any range check, so a value outside 1..86400 whole seconds proceeded; each is checked as a whole number below.
+    [string]$ExecTimeoutSec = '240',
+    [string]$ProbeTimeoutSec = '60',
+    [string]$InstallTimeoutSec = '600'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -162,6 +166,15 @@ $evidence = [ordered]@{
     result = $null; exitCode = $null
 }
 
+# r11 (r10 verdict, sol): the whole milliseconds a wait may still take. FLOOR of the exact remainder, never the truncated
+# ElapsedMilliseconds subtracted: 999.8 ms into a 1000 ms budget leaves 0.2 ms, which is no wait at all (0), where
+# 1000 - 999 granted a 1 ms wait. Pure: both arguments are milliseconds; the result is in 0..Int32.MaxValue.
+function Get-RemainingMs([double]$LimitMs, [double]$ElapsedMs) {
+    $left = [math]::Floor($LimitMs - $ElapsedMs)
+    if ([double]::IsNaN($left) -or $left -lt 0.0) { return 0 }
+    return [int][math]::Min(2147483647.0, $left)
+}
+
 function Invoke-Bounded {
     param([string]$Step, [string]$Exe, [string[]]$ArgList, [string]$Cwd, [int]$TimeoutSec, [string]$StdIn = '')
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -191,14 +204,14 @@ function Invoke-Bounded {
     if ($StdIn) {
         $stdinBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($StdIn)
         $writeTask = $p.StandardInput.BaseStream.WriteAsync($stdinBytes, 0, $stdinBytes.Length)
-        $writeLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+        $writeLeftMs = Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds
         $writeEnded = $false
         try { $writeEnded = $writeLeftMs -gt 0 -and $writeTask.Wait($writeLeftMs) } catch { $writeEnded = $true }
         if (-not $writeEnded) { $timedOut = $true }
     }
     # A write still pending is left to fail when the kill below breaks the pipe; closing over it could block.
     if (-not $timedOut) { try { $p.StandardInput.Close() } catch { } }
-    $leftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+    $leftMs = Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds
     if (-not $timedOut) { $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs)) }
     # r5 (r4 pass A5): full precision and refused AT the deadline; ElapsedMilliseconds truncated 1000.4 ms to 1000,
     # which a greater-than check then accepted.
@@ -207,7 +220,7 @@ function Invoke-Bounded {
     # what is left of the same deadline (the cleanup budget below is for a killed or late child, never a fresh
     # allowance for a result), so output a grandchild held open past the deadline is timedOut, no exit code.
     if (-not $timedOut) {
-        $answerLeftMs = [int][math]::Max(0, $deadlineMs - $sw.ElapsedMilliseconds)
+        $answerLeftMs = Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds
         $answered = $false
         try { $answered = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $answerLeftMs) } catch { $answered = $true }
         if (-not $answered -or $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
@@ -221,7 +234,7 @@ function Invoke-Bounded {
     $exited = $p.WaitForExit($budgetMs)
     $drained = $false
     if ($exited) {
-        $leftMs = [int][math]::Max(0, $budgetMs - $cleanup.ElapsedMilliseconds)
+        $leftMs = Get-RemainingMs $budgetMs $cleanup.Elapsed.TotalMilliseconds
         try { $drained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $leftMs) } catch { $drained = $true }
     }
     $failure = if (-not $exited) { 'exit-wait-expired' } elseif (-not $drained) { 'stream-drain-expired' } else { $null }
@@ -305,11 +318,17 @@ function Test-AuthFailure($Run, [string]$Step) {
 }
 
 # ------------------------------------------------------------------ 0. arguments
+$timeoutSeconds = @{}
 foreach ($bound in @(@('-ExecTimeoutSec', $ExecTimeoutSec), @('-ProbeTimeoutSec', $ProbeTimeoutSec), @('-InstallTimeoutSec', $InstallTimeoutSec))) {
-    if ($bound[1] -lt 1 -or $bound[1] -gt $MAX_TIMEOUT_SEC) {
-        Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($bound[0]) $($bound[1]) is outside 1..$MAX_TIMEOUT_SEC seconds"; exit 2
+    # r11: a plain decimal whole number only (no sign, fraction, exponent, hex or blank), then the range. At most 7 digits, so
+    # the [int] below never overflows; 86400 is the cap.
+    $boundText = [string]$bound[1]
+    if ($boundText -cnotmatch '\A[0-9]{1,7}\z' -or [int]$boundText -lt 1 -or [int]$boundText -gt $MAX_TIMEOUT_SEC) {
+        Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($bound[0]) '$boundText' is not a whole number of seconds in 1..$MAX_TIMEOUT_SEC"; exit 2
     }
+    $timeoutSeconds[$bound[0]] = [int]$boundText
 }
+$execTimeoutSeconds = $timeoutSeconds['-ExecTimeoutSec']; $probeTimeoutSeconds = $timeoutSeconds['-ProbeTimeoutSec']; $installTimeoutSeconds = $timeoutSeconds['-InstallTimeoutSec']
 # LANE-MODEL-CURRENCY-SOL-6-2-1 r10 (r9 pass 4 A2): every path this script writes through or hands to the resolver
 # is a PLAIN drive-rooted file-system path ('C:\dir\leaf'), checked as text before anything is read or written. A
 # provider-qualified spelling ('FileSystem::C:\...', 'Microsoft.PowerShell.Core\FileSystem::...'), a verbatim or
@@ -330,6 +349,18 @@ function Get-PlainPathRefusal([string]$Path) {
     # r10 pass 5 A8: .NET's invalid-path set no longer holds the Windows file-name reserved characters, so a wildcard
     # ('models?.json') or another reserved character passed. None of them can name a file on Windows.
     if ($Path.Substring(2).IndexOfAny([char[]]@('*', '?', '"', '<', '>', '|')) -ge 0) { return 'it carries a wildcard or a character Windows reserves in file names' }
+    # r11 (r10 verdict, sol): a DOS device name is a device wherever it sits and whatever extension follows it ('NUL.json' is
+    # the NUL device, not a file), and Win32 strips a trailing dot or space, so 'pin.json.' names 'pin.json'. Neither can be
+    # a file this script writes, reads or hands to the resolver. Every segment is judged; '.' and '..' are path syntax.
+    foreach ($segment in $Path.Substring(3).Split([char[]]@('\', '/'))) {
+        if ($segment.Length -eq 0 -or $segment -ceq '.' -or $segment -ceq '..') { continue }
+        if ($segment.EndsWith('.') -or $segment.EndsWith(' ')) { return "its segment '$segment' ends with a dot or a space (Windows strips it, so it names another file)" }
+        $stem = $segment.Split('.')[0].TrimEnd(' ')
+        if ([regex]::IsMatch($stem, '\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9\u00B2\u00B3\u00B9]|LPT[0-9\u00B2\u00B3\u00B9])\z',
+                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+            return "its segment '$segment' is a reserved DOS device name ($stem)"
+        }
+    }
     return $null
 }
 $plainPathArgs = @(@('-PinFile', $PinFile), @('-PinRoot', $PinRoot))
@@ -371,6 +402,11 @@ foreach ($pathArg in @(@('-PinFile', $PinFile), @('-EvidenceDir', $EvidenceDir))
     catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($pathArg[0]) '$($pathArg[1])' cannot be resolved: $($_.Exception.Message)"; exit 2 }
 }
 $PinFile = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinFile))
+# r11 (r10 verdict, sol): the pin is a FILE. A -PinFile that names an existing directory (a junction to the evidence dir, or any
+# other directory) made the final Move-Item put the staged pin INSIDE it and report success while -PinFile was still a directory.
+if (Test-Path -LiteralPath $PinFile -PathType Container) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is an existing directory (a junction or link to one included); it must name the pin FILE"; exit 2
+}
 $evidenceFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir)).TrimEnd('\', '/')
 # r9 (r9 re-pass A1): an EXACT-case prefix only. Two paths that differ by case may be distinct directories (a
 # case-sensitive NTFS directory), so a different spelling is left to the file-system marker below, which applies
@@ -409,10 +445,56 @@ function Get-PhysicalPath([string]$Path, [int]$Depth = 0) {
     }
     $current
 }
+# r11 (r10 verdict, sol): Get-PhysicalPath follows links, but a drive letter made with SUBST (R: -> C:\evidence\sub) is not a link:
+# the walk stopped at 'R:\' and never saw the evidence ancestor. The OPERATING SYSTEM's own answer for where a directory really is
+# (GetFinalPathNameByHandle on an opened handle, which resolves SUBST drives, junctions and symlinks together) is asked as well.
+if (-not ('MlvPinFinalPath' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class MlvPinFinalPath {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer, uint length, uint flags);
+  public static string Of(string directory) {
+    // access 0 + FILE_FLAG_BACKUP_SEMANTICS: a handle for attribute queries on a directory; share read|write|delete.
+    using (SafeFileHandle h = CreateFileW(directory, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+      if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateFile " + directory);
+      StringBuilder sb = new StringBuilder(1024);
+      uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+      if (n >= sb.Capacity) { sb = new StringBuilder((int)n + 1); n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0); }
+      if (n == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "GetFinalPathNameByHandle " + directory);
+      string s = sb.ToString();
+      if (s.StartsWith("\\\\?\\UNC\\", StringComparison.Ordinal)) return "\\\\" + s.Substring(8);
+      if (s.StartsWith("\\\\?\\", StringComparison.Ordinal)) return s.Substring(4);
+      return s;
+    }
+  }
+}
+'@
+}
+# The final path of $Dir, or of its deepest existing ancestor with the missing remainder appended.
+function Get-FinalDirectoryPath([string]$Dir) {
+    $existing = $Dir; $rest = @()
+    while ($existing -and -not (Test-Path -LiteralPath $existing -PathType Container)) {
+        $parent = [System.IO.Path]::GetDirectoryName($existing)
+        if ($parent -eq $existing) { break }
+        $rest = @([System.IO.Path]::GetFileName($existing)) + $rest
+        $existing = $parent
+    }
+    $final = [MlvPinFinalPath]::Of($existing)
+    foreach ($leaf in $rest) { $final = [System.IO.Path]::Combine($final, $leaf) }
+    return $final
+}
 $pinDirectories = [System.Collections.Generic.List[string]]::new()
 $pinDirectories.Add([System.IO.Path]::GetDirectoryName($PinFile))
 try {
     $pinDirectories.Add((Get-PhysicalPath ([System.IO.Path]::GetDirectoryName($PinFile))))
+    $pinDirectories.Add((Get-FinalDirectoryPath ([System.IO.Path]::GetDirectoryName($PinFile))))
 } catch {
     Remove-Item -LiteralPath $guardPath -Force -ErrorAction SilentlyContinue
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' cannot be resolved to a physical path: $($_.Exception.Message)"; exit 2
@@ -473,7 +555,7 @@ if ([string]::Equals((Get-ExeVersion), $Version, [System.StringComparison]::Ordi
     New-Item -ItemType Directory -Force -Path $prefix | Out-Null
     $npm = (Get-Command -Name 'npm.cmd' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
     if ($null -eq $npm) { Add-Step 'install' 'FAILED: npm.cmd not found'; Stop-Promotion 10 'npm.cmd not found on PATH' }
-    $ir = Invoke-Bounded -Step 'install' -Exe $npm.Source -Cwd $prefix -TimeoutSec $InstallTimeoutSec -ArgList @(
+    $ir = Invoke-Bounded -Step 'install' -Exe $npm.Source -Cwd $prefix -TimeoutSec $installTimeoutSeconds -ArgList @(
         'install', '--prefix', $prefix, '--no-save', '--no-fund', '--no-audit', '--loglevel=error', "@openai/codex@$Version")
     if ($ir.timedOut -or $ir.exit -ne 0) {
         Add-Step 'install' 'FAILED' $ir
@@ -494,7 +576,7 @@ Add-Step 'version' "OK: codex-cli $actual"
 $modes = if ($WindowsSandbox -eq 'auto') { @('elevated', 'unelevated') } else { @($WindowsSandbox) }
 $chosen = $null
 foreach ($m in $modes) {
-    $sr = Invoke-Bounded -Step "sandbox-probe-$m" -Exe $exe -Cwd $WorkDir -TimeoutSec $ProbeTimeoutSec -ArgList @(
+    $sr = Invoke-Bounded -Step "sandbox-probe-$m" -Exe $exe -Cwd $WorkDir -TimeoutSec $probeTimeoutSeconds -ArgList @(
         'sandbox', '-c', ('windows.sandbox="{0}"' -f $m), '-P', ':read-only', '-C', $WorkDir, '--', 'git', '--version')
     Test-AuthFailure $sr "sandbox-probe-$m"
     if (-not $sr.timedOut -and $sr.exit -eq 0 -and $sr.out -match '(?m)^git version ') {
@@ -515,7 +597,7 @@ New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
 # OUTSIDE the sandbox, and fake a "write allowed" result.
 $probeName = 'write-probe-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $probeFile = Join-Path $probeDir $probeName
-$wr = Invoke-Bounded -Step 'write-probe' -Exe $exe -Cwd $probeDir -TimeoutSec $ProbeTimeoutSec -ArgList @(
+$wr = Invoke-Bounded -Step 'write-probe' -Exe $exe -Cwd $probeDir -TimeoutSec $probeTimeoutSeconds -ArgList @(
     'sandbox', '-c', ('windows.sandbox="{0}"' -f $chosen), '-P', ':read-only', '-C', $probeDir, '--',
     'git', 'init', '-q', $probeName)
 Test-AuthFailure $wr 'write-probe'
@@ -536,7 +618,7 @@ $controlTarget = Join-Path $controlDir $controlName
 $git = Get-Command -Name 'git.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $cr = $null
 if ($null -ne $git) {
-    $cr = Invoke-Bounded -Step 'write-probe-control' -Exe $git.Source -Cwd $controlDir -TimeoutSec $ProbeTimeoutSec -ArgList @(
+    $cr = Invoke-Bounded -Step 'write-probe-control' -Exe $git.Source -Cwd $controlDir -TimeoutSec $probeTimeoutSeconds -ArgList @(
         'init', '-q', $controlName)
 }
 $controlCreated = Test-Path -LiteralPath $controlTarget -PathType Container
@@ -702,7 +784,9 @@ try {
     if ($listed -isnot [array]) { throw 'not a JSON array' }
     foreach ($server in $listed) {
         $np = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
-        $name = if ($null -ne $np) { [string]$np.Value } else { '' }
+        # r11 (r10 verdict, sol): the name must BE a JSON string. [string]7, [string]$true and [string]@('node_repl') cast a
+        # number, a boolean and a one-element array into names that passed the pattern, so a malformed inventory was accepted.
+        $name = if ($null -ne $np -and $np.Value -is [string]) { $np.Value } else { '' }
         # r4: \A...\z, since `$` also matches before a final LF ('node_repl<LF>' passed); -cnotmatch, since a
         # case-insensitive match lets U+212A KELVIN SIGN and U+0130 pass as [A-Za-z] (r4 pass A6).
         if ($name -cnotmatch '\A[A-Za-z0-9_-]+\z') { throw "unusable server name '$name'" }
@@ -726,7 +810,7 @@ foreach ($probeModel in $probeModels) {
     # high, the effort every lane runs at (R16.3): a model proven only at another effort is not proven for a lane.
     $execArgs = @('exec', '-m', $probeModel, '-c', 'model_reasoning_effort="high"', '-s', 'read-only',
         '-c', ('windows.sandbox="{0}"' -f $chosen)) + $mcpArgs + @('-C', $WorkDir, '-o', $lastFile, '--skip-git-repo-check', '-')
-    $er = Invoke-Bounded -Step $stepName -Exe $exe -Cwd $WorkDir -TimeoutSec $ExecTimeoutSec -ArgList $execArgs `
+    $er = Invoke-Bounded -Step $stepName -Exe $exe -Cwd $WorkDir -TimeoutSec $execTimeoutSeconds -ArgList $execArgs `
         -StdIn ("PIN PROMOTION PROBE. Run exactly one shell command: git --version`nThen reply with exactly this one line and nothing else: $nonce`n")
     try {
         [System.IO.File]::WriteAllText((Join-Path $EvidenceDir "exec-probe.$safeName.stdout.txt"), $er.out, [System.Text.UTF8Encoding]::new($false))
@@ -740,7 +824,11 @@ foreach ($probeModel in $probeModels) {
     # printed ' succeeded in 1ms:' and then hung to -ExecTimeoutSec (or failed) was EXEC_OK; the probe must
     # also end on its own with exit 0. The ok/rejected counts are still recorded either way.
     $execClass = if ($er.timedOut) { 'EXEC_TIMED_OUT' } elseif ($er.exit -ne 0) { 'EXEC_EXIT_NONZERO' }
+                 elseif ($okCount -gt 0 -and $rejCount -gt 0) { 'EXEC_MIXED' }
                  elseif ($okCount -gt 0) { 'EXEC_OK' } elseif ($rejCount -gt 0) { 'EXEC_BLIND' } else { 'UNKNOWN' }
+    # r11 (r10 verdict, sol): a transcript with BOTH a successful shell exec and a rejected one ('Failed to create unified exec
+    # process') used to be EXEC_OK and published 'EXEC_OK ok=1 rejected=1', which the hosted provenance guard (rejected=0 only)
+    # refuses. A pin is proven only by a clean run, so the mixed transcript is refused here, exit 14, and never published.
     $nonceEchoed = (Test-Path -LiteralPath $lastFile) -and ((Get-Content -LiteralPath $lastFile -Raw) -match [regex]::Escape($nonce))
     $execExtra = @{ model = $probeModel; tiers = @($probeTiersByModel[$probeModel]); execClass = $execClass
                     execOkCount = $okCount; execRejectedCount = $rejCount; nonceEchoed = $nonceEchoed }
