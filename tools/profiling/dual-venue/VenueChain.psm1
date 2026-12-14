@@ -1309,6 +1309,9 @@ $script:VenueTestPreDispatchDelayMs = 0
 # Test-only (r12, sol r11 B2 / pass 22 A4): once, inside a drain, after a LINE line is accepted (a drain that takes long, so the sample taken before it is stale when the
 # same drain then finds the EOF). Production 0.
 $script:VenueTestPostLineDelayMs = 0
+# Test-only (r21, sol r20 B2): inside a drain, this many ms after EVERY record is taken (the waiter's cost per queued line, so a pump backlog takes known time to drain).
+# Production 0.
+$script:VenueTestPerRecordDelayMs = 0
 # Test-only (r9 fix iteration 1, adversary-6c7f510e.json A2/A4): the waiter's FIRST drain sees no line even when one is buffered (an async read still pending across a poll),
 # and the kill sleeps this many ms before it calls Kill (a kill that returns late). Production $false / 0.
 $script:VenueTestDrainBlindOnce = $false
@@ -1347,6 +1350,25 @@ function Complete-VenueProcess {
     #>
     param([Parameter(Mandatory)][int]$ExitCode)
     if ($script:VenueAbandonedReads -gt 0) { [Console]::Out.Flush(); [Console]::Error.Flush(); [Environment]::Exit($ExitCode) }
+}
+
+function Get-VenueRollbackKeep {
+    <#
+    .SYNOPSIS
+    VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r21 (sol r20 B1): the ONE cut of a stall's rollback in Invoke-VenueArtifactHashChild, on integers only. -Hist holds the waiter's
+    accepted lines after READY, in order: [stamp, kind, payload, received tick or $null (no pump), the instant of the interval the line closed]. The rollback is to the
+    interval that began at stamp -Ts; the answer is how many lines, from the first, stay evidence. Module-private (no clock read, no I/O).
+    #>
+    param($Hist, [long]$Ts, [long]$LaunchTs, [long]$ReadyTs, [bool]$ReadyRcvLate)
+    if ($Ts -eq $LaunchTs -and $ReadyRcvLate) { return 0 }
+    $keep = 0
+    for ($i = 0; $i -lt $Hist.Count; $i++) {
+        $h = $Hist[$i]
+        if ($null -ne $h[3]) { if ([long]$h[0] -ge $Ts -and [long]$h[3] -gt [long]$h[4]) { break } }
+        elseif ([long]$h[0] -gt $Ts) { break }
+        $keep = $i + 1
+    }
+    $keep
 }
 
 function Invoke-VenueArtifactHashChild {
@@ -1494,6 +1516,8 @@ function Invoke-VenueArtifactHashChild {
     $rolledTo = $null
     # r17b (adversary-0d01f992.json A1, A7): READY was received through the pump past the start bound (a late READY: nothing after it counts at the start's rollback)
     $readyRcvLate = $false
+    # r21 (sol r20 B1): READY's own stamp ($null until READY), handed to the rollback's cut
+    $readyTs = $null
     $rollTo = {
         param([long]$Ts)
         if ($null -ne $rolledTo -and $rolledTo -le $Ts) { return }
@@ -1504,10 +1528,10 @@ function Invoke-VenueArtifactHashChild {
         # time is kept even when the child's own 'HALT late' (its post-write stamp, taken after a pause) says otherwise. A7: a line received late is dropped even when
         # its stamp equals the interval's start. adversary-e5edd523.json A3: a line stamped BEFORE $Ts belongs to an earlier interval and is never cut here, even when
         # it was received late (the child's later lines confirmed it). Without the pump ([3] is $null), the first line stamped after $Ts, as before r17b.
-        if ($Ts -eq $launchTs -and $readyRcvLate) { return }
-        foreach ($h in $hist) {
-            if ($null -ne $h[3]) { if ([long]$h[0] -ge $Ts -and [long]$h[3] -gt [long]$h[4]) { break } }
-            elseif ([long]$h[0] -gt $Ts) { break }
+        # r21 (sol r20 B1): the cut is Get-VenueRollbackKeep's (one implementation, on integers, pinned by its own sweep); READY's stamp ($readyTs) goes with it
+        $keepN = Get-VenueRollbackKeep -Hist $hist -Ts $Ts -LaunchTs $launchTs -ReadyTs $(if ($null -ne $readyTs) { [long]$readyTs } else { [long]-1 }) -ReadyRcvLate $readyRcvLate
+        for ($hi = 0; $hi -lt $keepN; $hi++) {
+            $h = $hist[$hi]
             $hn = [long]0
             if ($h[1] -ceq 'FILE') { $lastFile = $h[2]; $lastBytes = [int64]0 }
             elseif ($h[1] -ceq 'READ' -and [long]::TryParse($h[2], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$hn)) { $lastBytes += $hn }
@@ -1672,6 +1696,7 @@ function Invoke-VenueArtifactHashChild {
                 if ($null -eq $line) { $closed = 'partial'; break }
                 $pending = $(if ($null -ne $pump) { $pump.NextAsync() } else { $reader.ReadLineAsync() })
                 $moved = $true
+                if ($script:VenueTestPerRecordDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPerRecordDelayMs) }
                 $parts = $line.Split(' ', 3)
                 $ts = [long]0
                 if ($parts.Count -lt 2 -or -not [long]::TryParse($parts[0], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$ts) -or $ts -lt $lastTs) { $v = 'protocol'; $detail = $line; break }
@@ -1712,7 +1737,7 @@ function Invoke-VenueArtifactHashChild {
                 if ($null -eq $unconfFrom -and $bound -lt $endTs -and $deliveredTs -gt $bound) { $unconfFrom = $(if ($ready) { $lastTs } else { $launchTs }); $unconfStart = -not $ready }
                 if (-not $ready) {
                     if ($kind -cne 'READY') { $v = 'protocol'; $detail = $line; break }
-                    $ready = $true; $lastTs = $ts; [void]$accepted.Add($ts)
+                    $ready = $true; $lastTs = $ts; [void]$accepted.Add($ts); $readyTs = $ts
                     $readyRcvLate = ($null -ne $rcvTs -and $deliveredTs -gt $bound)
                     continue
                 }

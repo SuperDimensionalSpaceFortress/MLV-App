@@ -1560,6 +1560,165 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertEqual(self.r16_judge(rows, {"earlier": "STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip]"}), [], rows)
         self.assert_every_row_pumped(len(cases))
 
+    # ---- r21 (sol r20 B1 and B2 on 144659c0) ----
+
+    def rollback_keep(self, cases: list[tuple[str, int, int, int, bool, list[tuple[int, str, str, int | None, int]]]]) -> dict[str, int]:
+        # Get-VenueRollbackKeep (the rollback's one cut, integers only) for each case: (name, Ts, launch tick, READY's stamp, READY received late, the accepted lines
+        # [stamp, kind, payload, received tick or None (no pump), the instant of the interval the line closed]); {name: lines kept}
+        def line(h: tuple[int, str, str, int | None, int]) -> str:
+            return f"[object[]]@([long]{h[0]}, {q(h[1])}, {q(h[2])}, {'$null' if h[3] is None else f'[long]{h[3]}'}, [long]{h[4]})"
+        body = ["$out = [Collections.Generic.List[string]]::new()"]
+        for name, ts, launch, ready, rcv_late, hist in cases:
+            body.append("$h = [Collections.Generic.List[object]]::new(); " + "".join(f"$h.Add({line(x)}); " for x in hist)
+                        + f"$out.Add('RKEEP {name} ' + (& (Get-Module VenueChain) {{ param($hh) Get-VenueRollbackKeep -Hist $hh -Ts {ts} -LaunchTs {launch} -ReadyTs {ready} "
+                        + f"-ReadyRcvLate ${str(rcv_late).lower()} }} $h))")
+        body.append("$out -join [Environment]::NewLine")
+        # hundreds of cases: the script goes in a file (-File), never on the command line (its length limit)
+        script = self.case / f"rollback-keep-{len(cases)}.ps1"
+        script.write_text(f"Import-Module {q(MODULE)} -Force -DisableNameChecking\n" + "\n".join(body) + "\n", encoding="utf-8")
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+        out = p.stdout + p.stderr
+        got = {m.group(1): int(m.group(2)) for m in re.finditer(r"^RKEEP (\S+) (\d+)\s*$", out, re.M)}
+        self.assertEqual(len(got), len(cases), out)
+        return got
+
+    # sol r20 B1's catalogue row in ms ticks (launch 0, stall 1500): READY 1.900 s, the ZIP's FILE 2.000 s (its interval ends 3.400 s), the anchor stamped 3.490 s (its
+    # interval ends 3.500 s) and RECEIVED at R, the next line stamped 3.510 s (its interval ends 4.990 s) received at N, then 'HALT late 3490 5200': Ts = 3490.
+    # The anchor kinds (sol: "The MISMATCH, FILE and READ rows share this cutoff"), each with the timely lines the real child writes before it.
+    R21_KINDS = {
+        "missing": ([], ("LINE", "MISSING:packageZip:z.zip"), ("FILE", "exe e.exe")),
+        "mismatch": ([("STEP", "lookup"), ("STEP", "open"), ("READ", "4099"), ("READ", "0")], ("LINE", "MISMATCH:packageZip:z.zip:00"), ("FILE", "exe e.exe")),
+        "file": ([("LINE", "MISSING:packageZip:z.zip")], ("FILE", "dll d.dll"), ("STEP", "lookup")),
+        "read": ([("STEP", "lookup"), ("STEP", "open")], ("READ", "4099"), ("READ", "0")),
+    }
+
+    def r21_b1_hist(self, kind: str, r: int, n: int) -> list[tuple[int, str, str, int | None, int]]:
+        pre, anchor, nxt = self.R21_KINDS[kind]
+        hist: list[tuple[int, str, str, int | None, int]] = [(2000, "FILE", "packageZip z.zip", 2000, 3400)]
+        for pk, pp in pre:
+            hist.append((2000, pk, pp, 2000, 3500))
+        hist.append((3490, anchor[0], anchor[1], r, hist[-1][0] + 1500))
+        hist.append((3510, nxt[0], nxt[1], n, 3490 + 1500))
+        return hist
+
+    def test_r21_b1_timing_sweep_the_halts_own_anchor_is_kept_whatever_its_receipt(self) -> None:
+        # TIMING_SWEEP (sol r20 B1, deterministic: integer ticks, no clock): the anchor's receipt R swept across its interval's end (3.500 s) from 3.480 to 3.520 s in
+        # 1 ms steps, the next line's receipt N = 4.980, 4.990, 4.991 and 5.200 s against ITS end (4.990 s), for each anchor kind. The child names the anchor's stamp in
+        # 'HALT late 3490 5200' only because its own post-write stamp found the anchor delivered in time (its late record is set at the FIRST late delivery, and a later
+        # line follows only a timely one), and either stamp bounds the delivery, so the anchor stays evidence at every R. The line after it is judged by its receipt
+        # (r17b A1/A7): kept at N <= 4.990, cut past it. RED on 144659c0 at every R > 3.500 (sol's replay: kept on r16, dropped on r20).
+        cases = []
+        for kind in self.R21_KINDS:
+            for r in range(3480, 3521):
+                for n in (4980, 4990, 4991, 5200):
+                    cases.append((f"{kind}-{r}-{n}", 3490, 0, 1900, False, self.r21_b1_hist(kind, r, n)))
+        got = self.rollback_keep(cases)
+        bad = []
+        for kind, (pre, _a, _n) in self.R21_KINDS.items():
+            for r in range(3480, 3521):
+                for n in (4980, 4990, 4991, 5200):
+                    want = 1 + len(pre) + 1 + (1 if n <= 4990 else 0)
+                    if got[f"{kind}-{r}-{n}"] != want:
+                        bad.append((kind, r, n, got[f"{kind}-{r}-{n}"], want))
+        self.assertEqual(bad, [])
+
+    def test_r21_b1_the_anchor_rule_holds_only_where_the_anchor_is_one_line(self) -> None:
+        # the contrasts the anchor rule must not move (GREEN before and after r21):
+        # - r17b A7: READY, the FILE and the MISSING all stamped t0 = 2.000 s, the MISSING received at 3.600 s (past 3.500 s), 'HALT late t0 3600': the anchor may be
+        #   READY, the FILE or the MISSING, so no line is exempt and the late MISSING is cut (keep 1); the same with READY at 1.900 s (two lines stamped t0): keep 1;
+        # - e5edd523 A3: a line stamped BEFORE Ts and received late stays, and the line after the anchor received past its interval is cut (keep 4);
+        # - a late READY's start rollback keeps nothing; without the pump (no receipt) the lines stamped at or before Ts stay.
+        a7 = [(2000, "FILE", "packageZip z.zip", 2000, 3500), (2000, "LINE", "MISSING:packageZip:z.zip", 3600, 3500)]
+        a7b = [(2000, "FILE", "packageZip z.zip", 2000, 3400), (2000, "LINE", "MISSING:packageZip:z.zip", 3600, 3500)]
+        a3 = [(2000, "FILE", "packageZip z.zip", 2000, 3500), (2010, "LINE", "MISSING:packageZip:z.zip", 3900, 3500), (2500, "FILE", "dll d.dll", 3900, 3510),
+              (2510, "STEP", "lookup", 3900, 4000), (2520, "STEP", "open", 4200, 4010)]
+        nopump = [(2000, "FILE", "packageZip z.zip", None, 3500), (3490, "LINE", "MISSING:packageZip:z.zip", None, 3500), (3510, "FILE", "exe e.exe", None, 4990)]
+        got = self.rollback_keep([("a7", 2000, 0, 2000, False, a7), ("a7b", 2000, 0, 1900, False, a7b), ("a3", 2510, 0, 1900, False, a3),
+                                  ("startlate", 0, 0, 500, True, a3), ("nopump", 3490, 0, 1900, False, nopump)])
+        self.assertEqual(got, {"a7": 1, "a7b": 1, "a3": 4, "startlate": 0, "nopump": 2})
+
+    # sol r20 B1's row through the REAL waiter and the pump, scaled (stall 1.5 s, end 30 s; times from the launch): READY and the ZIP's FILE stamped t0 = 2 s with the
+    # timely lines before the anchor; the anchor stamped 3.3 s and written at 3.8 s (received past its interval's end at about 3.5 s: the pump receipt that lags the
+    # child's flush), the next line stamped 3.4 s and written at 5.2 s (past the anchor's interval end at 4.8 s), and 'HALT late 3.3 5.2' written at {h} s.
+    R21_ANCHOR_ROW = ('$t0 = At 2.0; Till $t0; Burst (@("$t0 READY", "$t0 FILE packageZip z.zip") + @({pre})); Till (At 3.8); Say {ak} {ap} (At 3.3); Till (At 5.2); '
+                      "Say {nk} {np} (At 3.4); Till (At {h}); Say HALT ('late ' + (At 3.3) + ' ' + (At 5.2)); [Threading.Thread]::Sleep(20000)")
+
+    def r21_sweep(self, cases: list[tuple[str, str, float, int, float, int, int]]) -> list[tuple[str, ...]]:
+        # each case (row, child body, stall S, waiter resume W ms, end E s, pre-stop delay ms, per-record cost ms), read through the pump
+        rows_ps = ", ".join(f"@('{row}', {q(self.fake(self.AT + self.BURST + body))}, {s}, {w}, {e}, {p}, {c})" for row, body, s, w, e, p, c in cases)
+        body = (
+            self.PUMP_WAIT
+            + "$items = @(@{ label = 'packageZip'; name = 'z.zip'; path = 'unused'; sha = 'unused' })\n"
+            f"foreach ($case in @({rows_ps})) {{\n"
+            "  & (Get-Module VenueChain) { param($f, $w, $p, $c) $script:VenueTestArtifactHashChildPath = $f; $script:VenueTestPreWaitDelayMs = $w; $script:VenueTestPreStopDelayMs = $p\n"
+            "    $script:VenueTestPerRecordDelayMs = $c; $script:VenueTestKillLogOn = $true; $script:VenueTestKillLog = $null } $case[1] $case[3] $case[5] $case[6]\n"
+            "  $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "  $r = & (Get-Module VenueChain) { param($cl, $i, $s, $e) Invoke-VenueArtifactHashChild -Items $i -Clock $cl -EndSec $e -StallSec $s -TimeoutSec 30 } $clock $items $case[2] $case[4]\n"
+            "  'R21SWEEP ' + $case[0] + ' ' + $case[3] + ' ' + $case[6] + ' ' + " + self.KILL_AT + " + ' STALLED=' + [bool]$r.stalled + ' ON=[' + $r.stalledOn + '] PARTIAL=[' + "
+            "(@($r.partial) -join ',') + '] PUMPED=' + (& (Get-Module VenueChain) { [bool]$script:VenueTestLastReadPumped }) + ' ERR=' + $r.error\n"
+            "}\n"
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 0; $script:VenueTestPerRecordDelayMs = 0; $script:VenueTestKillLogOn = $false }")
+        out = self.run_ps(body)
+        rows = re.findall(r"^R21SWEEP (\S+) (\d+) (\d+) " + self.KILL_RE + r" (STALLED=\w+ ON=\[[^\]]*\] PARTIAL=\[[^\]]*\]) PUMPED=(\w+) ERR=(.*)$", out, re.M)
+        self.assertEqual(len(rows), len(cases), out)
+        return rows
+
+    def test_r21_b1_sol_row_a_timely_anchor_received_late_survives_every_rollback_path(self) -> None:
+        # sol r20 B1 (expect BUILD_ARTIFACT_MISSING), each anchor kind through each path that rolls back to the anchor's interval:
+        # - main: the waiter resumes at 5.8 s, after the HALT (5.3 s): the drain reads the HALT ($haltOf -> $rollTo);
+        # - trail: it resumes at 5.5 s, decides the stall on its own read (the next line's interval ended at 4.9 s), and its kill is held 1 s (VenueTestPreStopDelayMs) so
+        #   the HALT (5.7 s) is in the pipe when the trailing read takes it ($haltOf -> $rollTo);
+        # - unconf: the same decision with the HALT due at 7.5 s, after the kill: the next line is the unconfirmed candidate and the rollback is to its interval.
+        # The anchor stays at every point: ZIP MISSING / MISMATCH, the DLL's FILE (the stall names the DLL), the READ (4099 bytes). RED on 144659c0 everywhere.
+        pre = {"missing": "", "mismatch": '"$($t0 + 1) STEP lookup", "$($t0 + 2) STEP open", "$($t0 + 3) READ 4099", "$($t0 + 4) READ 0"',
+               "file": '"$($t0 + 1) LINE MISSING:packageZip:z.zip"', "read": '"$($t0 + 1) STEP lookup", "$($t0 + 2) STEP open"'}
+        ps = {"missing": ("LINE MISSING:packageZip:z.zip", "FILE 'exe e.exe'"), "mismatch": ("LINE MISMATCH:packageZip:z.zip:00", "FILE 'exe e.exe'"),
+              "file": ("FILE 'dll d.dll'", "STEP lookup"), "read": ("READ 4099", "READ 0")}
+        paths = {"main": (5800, "5.3", 0), "trail": (5500, "5.7", 1000), "unconf": (5500, "7.5", 0)}
+        cases = []
+        for kind in pre:
+            ak, ap = ps[kind][0].split(" ", 1)
+            nk, np_ = ps[kind][1].split(" ", 1)
+            for path, (w, h, stop) in paths.items():
+                cases.append((f"{kind}-{path}", self.R21_ANCHOR_ROW.format(pre=pre[kind], ak=ak, ap=ap, nk=nk, np=np_, h=h), 1.5, w, 30, stop, 0))
+        rows = self.r21_sweep(cases)
+        want = {"missing": "STALLED=True ON=[packageZip z.zip] PARTIAL=[MISSING:packageZip:z.zip]",
+                "mismatch": "STALLED=True ON=[packageZip z.zip] PARTIAL=[MISMATCH:packageZip:z.zip:00]",
+                "file": "STALLED=True ON=[dll d.dll] PARTIAL=[MISSING:packageZip:z.zip]", "read": "STALLED=True ON=[packageZip z.zip] PARTIAL=[]"}
+        bad = []
+        for row, _w, _c, _k, _s, _e, got, pumped, err in rows:
+            kind = row.split("-")[0]
+            if got != want[kind] or pumped != "True" or (kind == "read" and "after 4099 bytes" not in err):
+                bad.append((row, got, pumped, err))
+        self.assertEqual(bad, [], rows)
+
+    def test_r21_b2_timing_sweep_a_pump_backlog_never_holds_termination_past_the_end(self) -> None:
+        # TIMING_SWEEP (sol r20 B2, the waiter's cost per queued record a seam, VenueTestPerRecordDelayMs): READY, the ZIP's FILE and n timely 'READ 1048576' lines
+        # stamped and received at 1.0 s, then the child's next read blocks; stall 30 s (no interval expires), end E = 3.0 s. The waiter resumes at W = 2.8 s (before the
+        # end) or 3.1 s (after it) and spends C = 5 or 20 ms per record; n = 50, 100, 200 (a scaling ratio: n, 2n, 4n). The fixed end interrupts the drain at the first
+        # record boundary past it, so termination is requested within one record (plus 0.3 s of host slack) of max(E, W) at every point, and the lateness does not grow
+        # with n (n = 200 within 0.2 s of n = 50). RED on 144659c0: the drain ran every queued record first (about W + n * C).
+        cases = []
+        for n in (50, 100, 200):
+            body = ('$a = At 1.0; Till $a; Burst (@("$a READY", "$a FILE packageZip z.zip") + @(for ($k = 0; $k -lt ' + str(n) + '; $k++) { "$a READ 1048576" })); '
+                    "[Threading.Thread]::Sleep(30000)")
+            for w in (2800, 3100):
+                for c in (5, 20):
+                    cases.append((f"n{n}", body, 30, w, 3.0, 0, c))
+        rows = self.r21_sweep(cases)
+        late: dict[tuple[str, str, str], float] = {}
+        bad = []
+        for row, w, c, kill_at, _s, end_at, _got, pumped, err in rows:
+            lateness = float(kill_at) - max(float(end_at), int(w) / 1000.0)
+            late[(row, w, c)] = lateness
+            if lateness > int(c) / 1000.0 + 0.3 or pumped != "True":
+                bad.append(("termination past the end by more than one record", row, w, c, round(lateness, 3), pumped, err))
+        for w in ("2800", "3100"):
+            for c in ("5", "20"):
+                if late[("n200", w, c)] - late[("n50", w, c)] > 0.2:
+                    bad.append(("lateness grows with the backlog", w, c, round(late[("n50", w, c)], 3), round(late[("n200", w, c)], 3)))
+        self.assertEqual(bad, [], rows)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
