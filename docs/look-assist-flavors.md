@@ -26,9 +26,10 @@ defaults to Classic; Classic returns before any flavor code runs. The flavor is 
 The initial look is a preview. During the last 30% of analysis, private workers sample
 the clip with the same RAW corrections, Dual ISO settings and exposure anchor. The
 sampler keeps thumbnail color at neutral vibrance so colored objects can be distinguished
-from neutral surfaces. A sufficiently bright frame with broad, near-neutral midtones uses
-the median residual to adjust temperature and tint. This avoids decoding the same frame
-again for a single patch. Dark frames, strong casts and sparse neutral evidence retain the
+from neutral surfaces. When both frames have enough near-neutral midtones, temperature
+and tint follow the difference between the sample and the graded reference frame.
+This preserves intentional warmth or coolness under constant light and avoids a second
+decode for a single patch. Dark frames, strong casts and sparse neutral evidence retain the
 isolated RAW patch solve and its stability checks.
 
 For regression checks, compare the same frame, clip, receipt, anchor, flavor and display

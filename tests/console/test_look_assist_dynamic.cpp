@@ -725,6 +725,58 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::applyDynamicLookaheadPreviewConfig(")));
 }
 
+TEST(LookAssistDynamic, ConstantWarmGradeKeepsAnchorButActualLightingChangeMoves)
+{
+    const LookAssistKeyframe anchor{0, 0, 5600, 3};
+    const LookAssistWhiteBalanceBounds bounds{2000, 10000, -100, 100};
+    LookAssistStats reference;
+    reference.median = 122;
+    reference.balanceSamples = 30000;
+    reference.balanceR = 128.5;
+    reference.balanceG = 123.3;
+    reference.balanceB = 116.3;
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(reference, 64000));
+    for (bool changeLight : {false, true})
+    {
+        std::vector<LookAssistDynamicSample> samples;
+        for (int i = 0; i < 11; ++i)
+        {
+            LookAssistStats stats = reference;
+            if (changeLight && i >= 4)
+            {
+                stats.balanceR = 116;
+                stats.balanceB = 128;
+                stats.balanceG = 132;
+            }
+            ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(stats, 64000));
+            LookAssistDynamicSample sample;
+            sample.frameIndex = i * 30;
+            sample.exposure = anchor.exposure;
+            sample.temperature = anchor.temperature;
+            sample.tint = anchor.tint;
+            sample.valid = true;
+            if (i != 0)
+                lookAssistResolveDynamicSampleWhiteBalance(stats, {}, false, 0, 0, anchor, bounds,
+                                                          &sample.temperature, &sample.tint, &reference);
+            samples.push_back(sample);
+        }
+        const auto curve = buildLookAssistKeyframeCurve(samples, anchor, bounds);
+        ASSERT_FALSE(curve.isEmpty());
+        if (!changeLight)
+        {
+            ASSERT_EQ(anchor.temperature, curve.keyframes.front().temperature);
+            ASSERT_EQ(anchor.tint, curve.keyframes.front().tint);
+            ASSERT_FALSE(curve.isDynamic());
+        }
+        else
+        {
+            ASSERT_TRUE(curve.isDynamic());
+            ASSERT_TRUE(curve.keyframes.back().temperature > anchor.temperature);
+            ASSERT_TRUE(curve.keyframes.back().tint > anchor.tint);
+        }
+    }
+}
+
 TEST(LookAssistDynamic, BroadMidtoneNeutralsResistChangingPatchColors)
 {
     const LookAssistKeyframe anchor{0, 380, 6330, -12};

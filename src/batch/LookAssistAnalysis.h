@@ -1520,7 +1520,8 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistKeyframe &anchorKeyframe,
     const LookAssistWhiteBalanceBounds &wbBounds,
     int *outTemperature,
-    int *outTint );
+    int *outTint,
+    const LookAssistStats *neutralReference = nullptr );
 
 /* Strict XML boundary parser for <lookAssistDynamic>: accepts only "1"/"true" (true)
  * and "0"/"false" (false), case-insensitively after trimming; rejects garbage as false. */

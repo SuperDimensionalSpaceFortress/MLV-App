@@ -2038,14 +2038,16 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     // Render anchor frame once to establish the target midtone luminance.
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
+    LookAssistStats anchorStats;
     if( get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
-        const LookAssistStats anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
 
+    const bool hasNeutralReference = lookAssistPreferDynamicNeutralBalance( anchorStats, width * height );
     const int totalSamples = static_cast<int>( sampleFrames.size() );
     std::vector<LookAssistDynamicSample> orderedSamples( sampleFrames.size() );
 
@@ -2100,9 +2102,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
 
         // The isolated patch solve decodes and reconstructs this frame again.
-        // When broad neutrals are reliable, use the thumbnail residual directly.
+        // Measure changes from the graded anchor only when both frames support it.
+        const bool relativeBalance = hasNeutralReference && lookAssistPreferDynamicNeutralBalance( sStats, width * height );
         LookAssistAutoWhiteBalancePatch patch;
-        if( !lookAssistPreferDynamicNeutralBalance( sStats, width * height ) )
+        if( !relativeBalance )
             patch = findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
         bool hasPatchSolve = false;
         int solvedTemp = anchorKeyframe.temperature;
@@ -2129,7 +2132,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             anchorKeyframe,
             wbBounds,
             &sample.temperature,
-            &sample.tint );
+            &sample.tint,
+            relativeBalance ? &anchorStats : nullptr );
 
         sample.valid = true;
         return sample;
