@@ -1985,8 +1985,12 @@ function Get-DvInheritedWorkerOverrides {
     if ($overrides.Count -gt 0) { $parts.Add("the leg's spec does not name $($overrides -join ', '), yet the app saw it in its environment (worker_threads=$($StartRead.fields['worker_threads'])); the venue's variable, not the leg, set a thread count, so it is not the arm its spec describes") }
     # r3 (hub ruling (a)): a start record with a forbidden character is named as such
     if ($StartRead.character -eq $true) { $parts.Add("START_RECORD_UNREADABLE_CHARACTER: a playback_smoke.start record that may name the measured session holds whitespace other than a space, or a control or format character, so its fields cannot be split and whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
-    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): an ambiguous start record (a second one, or a repeated session key) is named as such
-    elseif ($StartRead.ambiguous -eq $true) { $parts.Add("START_RECORD_AMBIGUOUS: the run log has $($StartRead.count) playback_smoke.start record(s) that name the measured session (the app writes one) or one that names a session more than once, so whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
+    elseif ($StartRead.notExact -eq $true -or $StartRead.ambiguous -eq $true) {
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (hub ruling 20261214T0259Z): a record of the marker that is not the app's exact line shape is named as such
+        if ($StartRead.notExact -eq $true) { $parts.Add("START_RECORD_NOT_EXACT: the run log has a playback_smoke.start record that is not the app's exact line shape (playback_smoke.start session=<n> then only <key>=<value> tokens with no space, quote, parenthesis or = in a value, then at most a Qt location), so its session cannot be trusted and whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): an ambiguous start record (a second one, or a repeated session key) is named as such
+        if ($StartRead.ambiguous -eq $true) { $parts.Add("START_RECORD_AMBIGUOUS: the run log has $($StartRead.count) playback_smoke.start record(s) that name the measured session (the app writes one) or one that names a session more than once, so whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
+    }
     elseif ($unreadable.Count -gt 0) { $parts.Add("the measured session's playback_smoke.start line carries the field for $($unreadable -join ', ') more than once (or names it other than as one <key>=<value> field), so whether the leg ran under an inherited thread-count variable is unreadable") }
     @{ overrides = $overrides; unreadable = $unreadable; reason = $(if ($parts.Count -gt 0) { 'INHERITED_WORKER_OVERRIDE: ' + ($parts -join '; ') } else { $null }) }
 }
@@ -2027,10 +2031,14 @@ function Get-DvWorkerThreadsEvidence {
         elseif (-not $read.found) { $problems.Add('the worker count is unreadable: the run log has no playback_smoke.start line for the measured session') }
         # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a)): named as such, never as a cut record
         elseif ($read.character) { $problems.Add("START_RECORD_UNREADABLE_CHARACTER: a playback_smoke.start record that may name the measured session holds whitespace other than a space, or a control or format character, so the worker count is unreadable") }
-        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): a second start record or a repeated session key is ambiguous
-        elseif ($read.ambiguous -and $read.count -ne 1) { $problems.Add("START_RECORD_AMBIGUOUS: the run log has $($read.count) playback_smoke.start records that name the measured session (the app writes one), so the worker count is unreadable") }
-        elseif ($read.ambiguous) { $problems.Add("START_RECORD_AMBIGUOUS: the measured session's playback_smoke.start record names a session more than once (or not as its first field), so the worker count is unreadable") }
-        elseif ($read.unreadable) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start record is cut (its location is unreadable)") }
+        elseif ($read.notExact -or $read.ambiguous) {
+            # r7 (hub ruling 20261214T0259Z): a record of the marker that is not the app's exact line shape competes and is named as such
+            if ($read.notExact) { $problems.Add("START_RECORD_NOT_EXACT: the run log has $($read.count) playback_smoke.start record(s) that may name the measured session, and one is not the app's exact line shape (playback_smoke.start session=<n> then only <key>=<value> tokens with no space, quote, parenthesis or = in a value, then at most a Qt location), so the worker count is unreadable") }
+            # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): a second start record or a repeated session key is ambiguous
+            if ($read.ambiguous -and $read.count -ne 1) { $problems.Add("START_RECORD_AMBIGUOUS: the run log has $($read.count) playback_smoke.start records that name the measured session (the app writes one), so the worker count is unreadable") }
+            elseif ($read.ambiguous) { $problems.Add("START_RECORD_AMBIGUOUS: the measured session's playback_smoke.start record names a session more than once, so the worker count is unreadable") }
+        }
+        elseif ($read.unreadable) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start record is unreadable") }
         elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once (or names worker_threads other than as one worker_threads=<value> field), so the worker count is unreadable (a second one can only come from a launcher env value)") }
         elseif ($null -eq $observed) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start line has no integer worker_threads= ('$($f['worker_threads'])')") }
         elseif ($observed -ne $requested) { $problems.Add("the measured session's playback_smoke.start says worker_threads=$observed, not the $requested the leg names") }
@@ -2128,12 +2136,17 @@ function Test-DvRecordMentionsSession {
     Pure; shared by the recon_release and prep_route readers.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Body, [Parameter(Mandatory)][string]$Marker, [Parameter(Mandatory)][string]$Session,
-          [Parameter(Mandatory)][string]$Fields)
+          [Parameter(Mandatory)][string]$Fields, [switch]$AnchoredOnly)
     if ([string]::IsNullOrEmpty($Body)) { return $false }
-    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (r4 adversary A2 on aa8bab95, its input `playback_smoke.omp_teams<U+0301> session=3 ... override=1`): the
-    # marker ends at any non-NAME character ($script:DvNameChar, ASCII), never the Unicode word class, which holds combining marks and U+212A and so hid
-    # a competing record
-    if ($Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + '))')) { return $false }
+    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (r4 adversary A2 on aa8bab95, its input `playback_smoke.omp_teams<U+0301> session=3 ... override=1`): at
+    # the RECORD START ($script:DvRecordStart) the marker ends at any non-NAME character ($script:DvNameChar, ASCII), never the Unicode word class, which
+    # holds combining marks and U+212A and so hid a competing record.
+    # r7 (adversary pass 7 A4 on 3850345e, its input `run_metadata={"command_line":"playback_smoke.omp_teams<U+0301>.<ext>"}`): that ASCII boundary is
+    # applied ONLY at the record start. Anywhere else in a body the marker counts only when the Unicode word class ends it (the reading before r4), so a
+    # file name in another record's text never adds a competitor. -AnchoredOnly (the omp_teams reader) counts the record start alone; prep_route and
+    # recon_release keep the anywhere tier, so their pinned "session before the marker" and embedded-record rows still count.
+    $anchored = $Body -cmatch ($script:DvRecordStart + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')')
+    if (-not $anchored -and ($AnchoredOnly -or $Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!\w))'))) { return $false }
     $other = [regex]::Match($Body, (Get-DvCanonicalRecordPattern -Marker $Marker -Session '(?<dvsign>[+\-]?)(?<dvdigits>[0-9]+)' -Fields $Fields))
     if (-not $other.Success) { return $true }
     $want = $(if ($Session -cmatch '^\d+$') { ConvertTo-DvSessionKey -Sign '' -Digits $Session } else { $Session })
@@ -2774,6 +2787,7 @@ function Get-DvTeamPartitionEvidence {
     $mentions = 0
     $consistent = $false
     $rec = $null
+    $startRead = $null
     if (-not [string]::IsNullOrEmpty($LogText)) {
         $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
         if ($null -ne $session) {
@@ -2823,7 +2837,7 @@ function Get-DvTeamPartitionEvidence {
                 }
             }
             foreach ($l in (Get-DvLogRecordBodies -LogText $LogText)) {
-                if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields)) { continue }
+                if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields -AnchoredOnly)) { continue }
                 $mentions++
                 $m = [regex]::Match($l, $whole)
                 if ($m.Success) {
@@ -2855,10 +2869,16 @@ function Get-DvTeamPartitionEvidence {
             }
         }
     }
-    if ($records -ne 1 -or $mentions -ne 1 -or -not $consistent) { $rec = $null }
+    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (hub ruling 20261214T0259Z): a start record that is there but unreadable (more than one competing record, a
+    # second session key, a forbidden character, or a record of the marker that is not the app's exact line shape) makes the team evidence unreadable,
+    # whatever the omp_teams record says: the measured session's start cannot be told apart from another, so no partition is read beside it
+    $startUnreadable = ($null -ne $startRead -and $startRead.found -and $startRead.unreadable)
+    if ($records -ne 1 -or $mentions -ne 1 -or -not $consistent -or $startUnreadable) { $rec = $null }
     # observed is the EFFECTIVE split ("off", or "<recon_omp>+<prep_omp>"), never the request text (adversary A1 on 84d66a4b)
     if ($null -ne $rec) { $observed = $(if ($rec.part -ceq 'off') { 'off' } else { "$($rec.recon)+$($rec.prep)" }) }
     $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one (off = 0/0 with equal counts, or the product''s default split (Wave F4a) for logical_cpus and the start line''s worker_threads)'
+    if ($startUnreadable -and $startRead.notExact) { $unreadable = 'START_RECORD_NOT_EXACT: the run log has a playback_smoke.start record that is not the app''s exact line shape, so the measured session''s start record is unreadable; ' + $unreadable }
+    elseif ($startUnreadable) { $unreadable = 'the measured session''s playback_smoke.start record is unreadable (more than one, a repeated session key or a forbidden character); ' + $unreadable }
     if ($requested) {
         $verdict = 'NOT_HONOURED'
         if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 20 (both or neither)" }
@@ -3232,6 +3252,9 @@ function Get-DvSmokeSessionLineRead {
     r3 (hub ruling on r2 pass 4 A1, A2, A4 on 8bfb581e): (a) a record of the marker with any whitespace but U+0020, or any control or format character
     ($script:DvForbiddenRecordChar), competes and is UNREADABLE whole (`character` true); (b) a declaration is a TOKEN (Get-DvSessionDeclarations):
     `session="3"` declares 3, an env value `x=session=3` declares nothing, and a declaration whose value is no integer may name any session (it competes).
+    r7 (HUB RULING 20261214T0259Z; adversary pass 7 A1-A3 on 3850345e): (b) is retired. A record of the marker counts as evidence only in the app's own
+    exact line shape, anchored at the record start (see the rule in the body); any other record of the marker competes and makes the read UNREADABLE
+    (`notExact` true, START_RECORD_NOT_EXACT). No quoted span, glued key or location text is interpreted.
     #>
     param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Marker)
     $fields = @{}
@@ -3240,91 +3263,61 @@ function Get-DvSmokeSessionLineRead {
     $unreadableRecord = $false
     $ambiguous = $false
     $characterUnreadable = $false
+    $notExact = $false
     $found = $null
     $count = 0
     if (-not [string]::IsNullOrEmpty($LogText)) {
         $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
         if ($null -ne $session) {
-            # r3 (r2 adversary pass 6 A3): the record only where it starts the record body
-            # r4 (r3 adversary A2 on #726): the marker is matched on each line's record body, so a later line whose build path holds
-            # `playback_smoke.<Marker> session=<n>` is never selected
-            # r13 (r12 adversary A1 sibling): culture-invariant ($script:DvCi)
-            # F4A r2 (A2): $found is the body FROM THE MARKER on, so a prefix bracket group never adds a token; (A1) every record is counted
-            # r2 pass 3 (adversary A3 on 72be4cc3): the marker ends at any non-name character (`playback_smoke.start: session=3` is a record of the marker)
-            $markerRx = [regex]::new($script:DvRecordStart + '(?<rec>playback_smoke\.' + $Marker + ')(?!' + $script:DvNameChar + ')', $script:DvCi)
-            $selectRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=' + [regex]::Escape([string]$session) + '(?: |\z)', $script:DvCi)
-            $sessionKeyOf = { param([string]$v) $sv = [regex]::Match($v, '\A(?<s>[+\-]?)(?<d>[0-9]+)\z'); if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $null } }
-            $want = & $sessionKeyOf ([string]$session)
-            # r2 pass 3 (adversary A2 on 72be4cc3): declarations are found on the UNMASKED body, while fields are read from the masked body (a quoted
-            # value never supplies a field); the two are index-aligned
-            $maskedBodies = Get-DvLogRecordBodies -LogText $LogText
-            $plainBodies = Get-DvLogRecordBodies -LogText $LogText -Unmasked
-            # r4 (A1): the raw lines, split by the same rule, so index for index with the bodies (each body is a prefix of its raw line)
-            $rawLines = [string[]]($LogText -split $script:DvLogLineBreak)
-            for ($li = 0; $li -lt $maskedBodies.Count; $li++) {
-                $line = $maskedBodies[$li]
-                $hit = $markerRx.Match($line)
+            # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z on adversary pass 7 A1-A3 on 3850345e; planned in r6): the reader
+            # fails CLOSED with ONE anchored line-shape rule and no tolerated spellings. It reads each RAW line (the Qt location included), never a cut
+            # or quote-masked body, so no location cut, quote pairing or glue skip decides what a record says.
+            # (1) A raw line is a RECORD of the marker when, after any leading `[...] ` groups, it starts with `playback_smoke.<Marker>` (any case,
+            #     culture-invariant) followed by a non-name character or the end of the line.
+            # (2) It is EXACT only when its prefix is at most 3 groups ($script:DvRecordStart), it holds no forbidden character
+            #     (Test-DvRecordHasForbiddenCharacter), and the text from the marker on is, case-sensitively, `playback_smoke.<Marker> session=<canonical
+            #     int>` then only ` <key>=<value>` tokens (ASCII name keys; values hold no space, quote, parenthesis or `=`), then at most one Qt location
+            #     ` (<path without =>:<digits or %2>)`. A path holding `=` could hide a field the record lost, so that line is not exact.
+            # (3) An exact record of ANOTHER session with no second `session` key is skipped. Every other record of the marker competes: an exact one of
+            #     the measured session, an exact one with a second `session` key (ambiguous), and every non-exact one (`notExact`; its session cannot be
+            #     trusted). More than one competitor, or any ambiguous or non-exact one, makes the read UNREADABLE whole.
+            # This retires the r3/r4 declaration machinery (Get-DvSessionDeclarations, Test-DvIndexInClosedQuote, the cut-in-quote branch, the glue skip).
+            $anyRx = [regex]::new('\A(?<pre>(?:\[[^\]]*\] )*)(?<rec>playback_smoke\.' + $Marker + ')(?!' + $script:DvNameChar + ')', $script:DvCi)
+            $prefixRx = [regex]::new($script:DvRecordStart + '\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            $exactRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=(?<s>0|[1-9][0-9]{0,17})(?<f>(?> [A-Za-z0-9_]+=[^ "''()=]*)*)(?: \([^=]+:(?:[0-9]+|%2)\))?\z',
+                                    [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            $sv = [regex]::Match([string]$session, '\A(?<s>[+\-]?)(?<d>[0-9]+)\z')
+            $want = $(if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $null })
+            foreach ($raw in [string[]]($LogText -split $script:DvLogLineBreak)) {
+                $hit = $anyRx.Match($raw)
                 if (-not $hit.Success) { continue }
-                $body = $line.Substring($hit.Groups['rec'].Index)
-                $plain = $plainBodies[$li].Substring($hit.Groups['rec'].Index)
-                # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a); r2 pass 4 A4 on 8bfb581e, its input ` probe=x<TAB>env_omp_num_threads=4`):
-                # a record of the marker holds only U+0020 as whitespace and no control or format character, or it is UNREADABLE. Such a character
-                # hides which tokens (and which session) the record names, so the record competes whatever it seems to declare (fail closed).
-                # r3 pass 5 (adversary A2 on 4421f5d8, its input U+E0001): a supplementary-plane format character counts too (Test-DvRecordHasForbiddenCharacter)
-                $badCharacter = Test-DvRecordHasForbiddenCharacter -Text $plain
-                # r3 (hub ruling (b); r2 pass 4 A1, A2 on 8bfb581e): declarations are TOKENS (Get-DvSessionDeclarations): `session="3"` names 3 (A1),
-                # an env value `x=session=3` is no declaration (A2). A declaration whose value is no integer may name any session, so it competes.
-                # r4 (r4 adversary A3 on aa8bab95, its input `playback_smoke.start=session=3 worker_threads=8`): the declarations are read AFTER the
-                # marker and the punctuation glued to it, so the marker's own `=` (or `:` / `.`) is never the key of the token that follows it
-                $afterMarker = $plain.Substring($hit.Groups['rec'].Length)
-                # r4 (r4 adversary A1 on aa8bab95, its inputs `... note='a (b)' env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:34892)` and
-                # `playback_smoke.start session=4 worker_threads=8 x='a (b) session=3 c'`): when the location cut (Get-DvLocationOpenIndex) falls INSIDE a
-                # closed quoted span of the raw line, the body lost text the record wrote. The declarations and the character check then read the RAW
-                # line from the marker on (quote-aware, so a closed span stays one token and the session 4 record stays session 4's), and a record that
-                # names the session is UNREADABLE whole (a field it lost may be any thread-count key), never read from the cut body.
-                $raw = $rawLines[$li]
-                $cutInQuote = $false
-                if ($raw.IndexOf(' (', [StringComparison]::Ordinal) -ge 0) {
-                    $open = Get-DvLocationOpenIndex -Line $raw
-                    if ($open -ge 0 -and (Test-DvIndexInClosedQuote -Text $raw -Index $open)) { $cutInQuote = $true }
+                $text = $raw.Substring($hit.Groups['rec'].Index)
+                $badCharacter = Test-DvRecordHasForbiddenCharacter -Text $text
+                $exact = $null
+                if (-not $badCharacter -and $prefixRx.IsMatch($hit.Groups['pre'].Value)) { $m = $exactRx.Match($text); if ($m.Success) { $exact = $m } }
+                $secondSession = $false
+                if ($null -ne $exact) {
+                    $secondSession = [regex]::IsMatch($exact.Groups['f'].Value, ' session=', $script:DvCi)
+                    if (-not $secondSession -and $null -ne $want -and $exact.Groups['s'].Value -cne $want) { continue }
                 }
-                if ($cutInQuote) {
-                    $afterMarker = $raw.Substring($hit.Groups['rec'].Index + $hit.Groups['rec'].Length)
-                    if (Test-DvRecordHasForbiddenCharacter -Text $afterMarker) { $badCharacter = $true }
-                }
-                $glue = 0
-                while ($glue -lt $afterMarker.Length -and $afterMarker[$glue] -cne [char]' ' -and -not ($afterMarker[$glue] -cmatch $script:DvNameChar)) { $glue++ }
-                $decls = @(Get-DvSessionDeclarations -Body $afterMarker.Substring($glue))
-                $names = $badCharacter
-                foreach ($d in $decls) { $dk = & $sessionKeyOf $d; if ($null -eq $dk -or $dk -ceq $want) { $names = $true } }
-                # r3 pass 5 (adversary A4 on 4421f5d8, its input `playback_smoke.start session=4 worker_threads=8 (session=3 env_omp_num_threads=4`): a
-                # record cut to the LOCATION_UNREADABLE sentinel may have named any session in the text it lost, so it competes (fail closed); r4 (A1): a cut
-                # inside a quoted span lost nothing the raw-line declarations above did not read
-                if (-not $cutInQuote -and $plain.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $names = $true }
-                if (-not $names) { continue }
                 $count++
-                $found = $body
-                if ($cutInQuote) { $ambiguous = $true }
                 if ($badCharacter) { $characterUnreadable = $true }
-                if ($decls.Count -ne 1 -or -not $selectRx.IsMatch($body)) { $ambiguous = $true }
+                if ($null -eq $exact) { $notExact = $true; $found = ''; continue }
+                if ($secondSession) { $ambiguous = $true }
+                # the fields are read from the exact record only, from the marker to the location (a build path never adds a token)
+                $found = 'playback_smoke.' + $Marker + ' session=' + $exact.Groups['s'].Value + $exact.Groups['f'].Value
             }
         }
     }
     if ($null -ne $found) {
         $seen = @{}
         # r3 (sol ADV-A2 on #726): a key counts whatever its value, EMPTY included, so `worker_threads=8 worker_threads=` (either order, either case) is a
-        # duplicate too; $found is already the record body (no Qt location suffix), so a build path never adds a token.
+        # duplicate too; $found is the exact record from the marker to its location (r7), so a build path never adds a token.
         foreach ($m in [regex]::Matches($found, '(?<![^ ])(?<k>[A-Za-z0-9_]+)=(?<v>[^ ]*)')) {
             $k = $m.Groups['k'].Value
             if ($seen.ContainsKey($k)) { [void]$duplicates.Add($k) }
             else { $seen[$k] = $m.Groups['v'].Value }
         }
-        # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (r24 adversary A1 on c1b10b4f, its input: a start line whose
-        # env_playback_scope_interval_ms value is a lone `'`, so the mask hid the real env_omp_num_threads=1 after it and the inherited override read
-        # absent, HONOURED): a key written with a MASKED `=` (inside a quoted span, ConvertTo-DvQuoteMaskedBody) is UNREADABLE, never absent. It joins
-        # the duplicates, which every consumer already refuses (Get-DvInheritedWorkerOverrides names it unreadable; Get-DvSmokeSessionLineFields leaves
-        # it out, fail closed). The key is bounded by any non-name character, so a quote-glued key counts too.
-        foreach ($m in [regex]::Matches($found, '(?<![A-Za-z0-9_])(?<k>[A-Za-z0-9_]+)\x1A')) { [void]$duplicates.Add($m.Groups['k'].Value) }
         # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (sol r3 B1 on a88c17bd, its inputs `worker_threads=16 env_playback_max_threads:8` and a bare
         # `env_playback_max_threads`): a thread-count key ($script:DvStartThreadCountKeys) the record names anywhere but as the key of a `<key>=` field
         # token (`key:8`, a bare word, `x.key=8`, a value `y=key`) is UNREADABLE, never absent: it joins the duplicates, which every consumer refuses
@@ -3337,23 +3330,17 @@ function Get-DvSmokeSessionLineRead {
             foreach ($m in [regex]::Matches($found, '(?<![^ ])(?<k>[A-Za-z0-9_]+)=')) { if ([string]::Equals($m.Groups['k'].Value, $tk, [StringComparison]::OrdinalIgnoreCase)) { $asField++ } }
             if ($named -gt $asField) { [void]$duplicates.Add($tk) }
         }
-        # r24 (r24 adversary pass 2 A1 sibling): a record that lost its tail to the LOCATION_UNREADABLE sentinel may have named any key there, so it is
-        # UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as clean
-        # (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too
-        # F4A r2 pass 2 (advisory A3): ambiguity is read BEFORE the cut rule below adds every key, so a cut record is not ambiguous.
-        # r3 pass 5 (adversary A1 on 4421f5d8, its input `env_playback_scope_interval_ms='session=3'`): a quote-masked `session` is an env VALUE, not a
-        # second declaration (hub ruling (b)); a repeated declaration, quoted or not, is already counted by Get-DvSessionDeclarations above
+        # F4A r2 (A1): more than one competing record for the session, or an exact record with a second session key, is ambiguous; a non-exact
+        # competing record (r7: `notExact`, START_RECORD_NOT_EXACT; a cut location, a quote, a glued marker, a forbidden character) is unreadable. Either
+        # way the read is UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as
+        # clean (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too. A lone non-exact record is not ambiguous (pass 2 advisory A3).
         if ($count -gt 1) { $ambiguous = $true }
         # F4A r2 pass 2 (advisory A7, pre-existing): get_Keys(), never .Keys -- a `keys=` data key shadows Hashtable.Keys and dropped every other field
-        if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $unreadableRecord = $true; foreach ($k in @($seen.get_Keys())) { [void]$duplicates.Add($k) } }
-        # F4A r2 (A1): more than one record for the session, a record that is not exactly `<marker> session=<n>` with one declaration, or a repeated (or
-        # quote-masked) session key, is ambiguous: UNREADABLE whole, like the cut record above
-        # r3 (hub ruling (a)): a competing record with a forbidden character is UNREADABLE whole too
-        if ($ambiguous -or $characterUnreadable) { $unreadableRecord = $true; foreach ($k in @($seen.get_Keys())) { [void]$duplicates.Add($k) } }
+        if ($ambiguous -or $characterUnreadable -or $notExact) { $unreadableRecord = $true; foreach ($k in @($seen.get_Keys())) { [void]$duplicates.Add($k) } }
         foreach ($k in @($seen.get_Keys())) { if (-not $duplicates.Contains($k)) { $fields[$k] = $seen[$k] } }
     }
     @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord; ambiguous = [bool]$ambiguous; count = $count
-       character = [bool]$characterUnreadable }
+       character = [bool]$characterUnreadable; notExact = [bool]$notExact }
 }
 
 # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a)): a character a record body may not hold -- any whitespace but U+0020 (tab, VT, FF, CR, LF, NEL,
@@ -3386,65 +3373,6 @@ function Test-DvRecordHasForbiddenCharacter {
         $i++
     }
     $false
-}
-
-function Test-DvIndexInClosedQuote {
-    <#
-    .SYNOPSIS
-    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (r4 adversary A1 on aa8bab95): true when $Index of $Text lies strictly inside a CLOSED quoted span, the span
-    ConvertTo-DvQuoteMaskedBody masks (any `"` or `'` to the next quote of the same kind; a quote with no closer opens no closed span). Linear.
-    #>
-    param([AllowNull()][AllowEmptyString()][string]$Text, [int]$Index)
-    if ([string]::IsNullOrEmpty($Text)) { return $false }
-    $i = $Text.IndexOfAny($script:DvQuoteChars)
-    while ($i -ge 0 -and $i -lt $Index) {
-        $close = $Text.IndexOf($Text[$i], $i + 1)
-        if ($close -lt 0) { return $false }
-        if ($Index -lt $close) { return $true }
-        $i = $Text.IndexOfAny($script:DvQuoteChars, $close + 1)
-    }
-    $false
-}
-
-function Get-DvSessionDeclarations {
-    <#
-    .SYNOPSIS
-    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (b); r2 pass 4 A1, A2 on 8bfb581e): the values of every session DECLARATION in one record body
-    (from the marker on, unmasked), in order. The body is split on U+0020 only (a body with any other whitespace is refused before this, ruling (a)), and
-    never inside a closed quoted span (r4, sol r3 B2: the span the field reader's quote mask reads as one value); a token is
-    a declaration when, with every `"` and `'` removed, it is `<key>=<value>` and the key is exactly `session` in ASCII, any case. So `session="3"` and
-    `SESSION='03'` declare, and an env value `x=session=3` (or `x='session=3'`) does not: a value from outside the app never holds a space
-    (log_line_field::fieldValue), so it never starts a token. The value is returned as written, quotes removed; a caller reads it as an integer or, when it
-    is none (`4/session=3`, `3x`, empty), as a declaration that may name any session.
-    #>
-    param([AllowNull()][AllowEmptyString()][string]$Body)
-    # the values are emitted one by one (a caller collects them with @(...)); no declaration emits nothing
-    if ([string]::IsNullOrEmpty($Body)) { return }
-    # r3 pass 5 (adversary A4 on 4421f5d8, its input `playback_smoke.start:session=3`): the key is the trailing run of ASCII name characters before the
-    # token's FIRST `=`, so a key bounded on the left by punctuation (`start:session=3`, `(session=3`, `/session=3`) still declares; `x=session=3` does not
-    # (its key is `x`) and neither does `xsession=3`
-    $keyRx = [regex]::new('(?-i:[A-Za-z0-9_]+)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    # r4 (sol r3 B2 on a88c17bd, its input `playback_smoke.start session=4 worker_threads=8 x='a session=3 b'`): a CLOSED quoted span is one token, the
-    # span ConvertTo-DvQuoteMaskedBody masks (any `"` or `'` to the next quote of the same kind), so its spaces never split and `x='a session=3 b'`
-    # is the value of x, as every field reader sees it. A quote with no closer protects nothing: its spaces still split (fail closed). Linear: a quote
-    # with no closer has no later quote of its kind, so each IndexOf that runs to the end runs at most once per kind.
-    $tokens = [System.Collections.Generic.List[string]]::new()
-    $start = 0
-    $i = 0
-    while ($i -lt $Body.Length) {
-        $c = $Body[$i]
-        if ($c -ceq [char]' ') { $tokens.Add($Body.Substring($start, $i - $start)); $start = $i + 1 }
-        elseif ($c -ceq [char]'"' -or $c -ceq [char]"'") { $close = $Body.IndexOf($c, $i + 1); if ($close -ge 0) { $i = $close } }
-        $i++
-    }
-    $tokens.Add($Body.Substring($start))
-    foreach ($token in $tokens) {
-        $t = $token.Replace('"', '').Replace("'", '')
-        $eq = $t.IndexOf([char]'=')
-        if ($eq -lt 1) { continue }
-        $key = $keyRx.Match($t.Substring(0, $eq)).Value
-        if ([string]::Equals($key, 'session', [StringComparison]::OrdinalIgnoreCase)) { [string]$t.Substring($eq + 1) }
-    }
 }
 
 # r5 (sol r4 B1 on #726): what Get-DvLogRecordBody puts in place of a location it cannot read. It holds no `=` and no record marker, so no field or
