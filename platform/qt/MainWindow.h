@@ -1690,10 +1690,10 @@ private:
     // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the three-surface paint check conformDisplayedFramePaintPending and the every-frame
     // holds share, each with its own bounded wait and escape counter.
     bool displayedPlaybackSerialSubmittedUnpainted();
-    bool everyFrameDisplayedPaintPending( quint64 &escapedSerial, uint64_t &escapes );
+    bool everyFrameDisplayedPaintPending( bool *boundExpired );
     bool everyFramePrepAdvanceHeld();
-    bool everyFramePresentHeldForPaint();
     void postEveryFramePresentRetry();
+    void postEveryFramePresentRetryIfQueued();
     bool renderThreadIdleNoWait( int activePlaybackTarget, uint64_t *epochOut );
     bool clearStaleStillDrawingIfIdle( int activePlaybackTarget, uint64_t epoch );
     bool waitForResizeStillDrawing( const QString &site );
@@ -2356,6 +2356,10 @@ private:
     quint64 m_everyFramePresentPaintEscapedSerial = 0;
     uint64_t m_everyFramePresentPaintWaitSerial = 0;
     bool m_everyFramePresentRetryPosted = false;
+    // r1 fix iteration 1 (adversary A3): the hand-off to the surface of the frame presentPlaybackPreparedFrame last presented
+    // (m_lastPlaybackPresentEndStageTime for that serial); the every-frame paint bound runs from it.
+    quint64 m_everyFramePaintSubmitSerial = 0;
+    double m_everyFramePaintSubmitStageTime = 0.0;
     // CPU-S1-PACE-NEXT-LEVER-1: borrowed RGB16 frames whose sampled hash changed between the
     // enqueue and the end of the prep worker's build (must stay 0).
     std::atomic<uint64_t> m_playbackPrepBorrowedRgb16MutatedCount{0};

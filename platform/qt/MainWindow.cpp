@@ -3462,19 +3462,21 @@ long long MainWindow::conformDisplayedPlaybackFrame()
     return conformDisplayedFramePaintPending() ? -1 : m_lastDisplayedPlaybackFrame;
 }
 
-// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: whether the frame last handed to a surface (finishPresentedFrame) is still unpainted, bounded
-// by kConformPaintWaitMs from its hand-off. A submission before that paint would supersede it. When the bound runs out the wait ends
-// (a hidden surface never paints) and the escape is counted once per displayed serial in the caller's counter.
-bool MainWindow::everyFrameDisplayedPaintPending( quint64 &escapedSerial, uint64_t &escapes )
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: whether the frame last handed to a surface is still unpainted, bounded by kConformPaintWaitMs
+// from its hand-off. A submission before that paint would supersede it. r1 fix iteration 1 (adversary A3 on b570743d): the bound runs
+// from presentPlaybackPreparedFrame's hand-off stamp for that serial (m_everyFramePaintSubmitStageTime), never from
+// finishPresentedFrame's later entry; a serial with no hand-off stamp falls back to that entry. When the bound runs out the wait ends
+// (a hidden surface never paints): \a boundExpired is set and the caller counts the escape once per displayed serial. GUI thread
+// only: only a paint, on this thread, changes the answer.
+bool MainWindow::everyFrameDisplayedPaintPending( bool *boundExpired )
 {
-    const bool submittedUnpainted = displayedPlaybackSerialSubmittedUnpainted();
-    const bool pending = playback_frame_range::conformDisplayPaintPending(
-        submittedUnpainted, ( mlv_stage_timing_now() - m_lastDisplayedPlaybackStageTime ) * 1000.0 );
-    if( submittedUnpainted && !pending && escapedSerial != m_lastDisplayedPlaybackSerial )
-    {
-        escapedSerial = m_lastDisplayedPlaybackSerial;
-        ++escapes;
-    }
+    if( boundExpired ) *boundExpired = false;
+    if( !displayedPlaybackSerialSubmittedUnpainted() ) return false;
+    double submitStageTime = m_lastDisplayedPlaybackStageTime;
+    if( m_everyFramePaintSubmitSerial == m_lastDisplayedPlaybackSerial && m_everyFramePaintSubmitStageTime > 0.0 )
+        submitStageTime = qMin( submitStageTime, m_everyFramePaintSubmitStageTime );
+    const bool pending = playback_frame_range::conformDisplayPaintPending( true, ( mlv_stage_timing_now() - submitStageTime ) * 1000.0 );
+    if( !pending && boundExpired ) *boundExpired = true;
     return pending;
 }
 
@@ -3484,38 +3486,21 @@ bool MainWindow::everyFrameDisplayedPaintPending( quint64 &escapedSerial, uint64
 // accepted frame then finds the pending slot free, so nothing replaces it. The periodic playback timer retries a held tick.
 bool MainWindow::everyFramePrepAdvanceHeld()
 {
-    const bool displayedPaintPending =
-        everyFrameDisplayedPaintPending( m_everyFrameHoldPaintEscapedSerial, m_playbackEveryFrameHoldPaintEscapes );
+    bool paintBoundExpired = false;
+    const bool displayedPaintPending = everyFrameDisplayedPaintPending( &paintBoundExpired );
+    if( paintBoundExpired && m_everyFrameHoldPaintEscapedSerial != m_lastDisplayedPlaybackSerial )
+    {
+        m_everyFrameHoldPaintEscapedSerial = m_lastDisplayedPlaybackSerial;
+        ++m_playbackEveryFrameHoldPaintEscapes;
+    }
     std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
     return playbackPrepEveryFrameAdvanceHeldLocked( m_playbackPrepPendingValid, m_playbackPrepResults.size(),
                                                     m_playbackPresentDispatchFrame >= 0, m_playbackPrepInFlight,
                                                     displayedPaintPending );
 }
 
-// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the display rule. An every-frame result is not presented over a displayed frame whose paint
-// is still to come (bounded by kConformPaintWaitMs; past it the result is presented anyway and the escape counted). It stays at the
-// front of the queue and one retry is posted. Drop Frame ON results (everyFrame false) are presented exactly as before.
-bool MainWindow::everyFramePresentHeldForPaint()
-{
-    uint64_t frontSerial = 0;
-    {
-        std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
-        if( m_playbackPrepResults.empty() || !m_playbackPrepResults.front().task.everyFrame ) return false;
-        frontSerial = m_playbackPrepResults.front().task.requestSerial;
-    }
-    if( !everyFrameDisplayedPaintPending( m_everyFramePresentPaintEscapedSerial, m_playbackEveryFramePresentPaintEscapes ) )
-        return false;
-    if( m_everyFramePresentPaintWaitSerial != frontSerial )   // one wait per result, however many retries it takes
-    {
-        m_everyFramePresentPaintWaitSerial = frontSerial;
-        ++m_playbackEveryFramePresentPaintWaits;
-    }
-    postEveryFramePresentRetry();
-    return true;
-}
-
-// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: at most one posted retry of onPlaybackPrepResultReady. It also gives a queued every-frame
-// result its turn when the signal that announced it was absorbed (it found a present already deferred, whose one retry pops one).
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: at most one posted retry of onPlaybackPrepResultReady (a present deferred for the displayed
+// frame's paint, or an every-frame result still queued after a pop).
 void MainWindow::postEveryFramePresentRetry()
 {
     if( m_everyFramePresentRetryPosted ) return;
@@ -3524,6 +3509,20 @@ void MainWindow::postEveryFramePresentRetry()
         m_everyFramePresentRetryPosted = false;
         onPlaybackPrepResultReady();
     } );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r1 fix iteration 1 (adversary A1 on b570743d): after ANY pop -- a present, or a result dropped
+// for its generation -- an every-frame result still queued gets its own turn. Its own signal may already have been absorbed by a
+// deferred present (one retry pops one), so without this a current result can sit behind a dropped stale one with no call to come
+// while the tick holds on it.
+void MainWindow::postEveryFramePresentRetryIfQueued()
+{
+    bool everyFrameResultQueued = false;
+    {
+        std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
+        everyFrameResultQueued = !m_playbackPrepResults.empty() && m_playbackPrepResults.front().task.everyFrame;
+    }
+    if( everyFrameResultQueued ) postEveryFramePresentRetry();
 }
 
 // GUI-SMOKE-FOREGROUND-HANG-NOLA-1 (adversary r3 pass 3 A1): the resize wait's renderIdle() sample. The same decision as
@@ -6452,16 +6451,47 @@ void MainWindow::onPlaybackPrepResultReady( void )
         m_lookAssistPump.hold( [this]() { onPlaybackPrepResultReady(); } );
         return;
     }
-    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: an every-frame result waits (bounded) for the displayed frame's paint
-    if( everyFramePresentHeldForPaint() ) return;
-
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the display rule. An every-frame result is not presented over a displayed frame whose
+    // paint is still to come (bounded by kConformPaintWaitMs; past it the result is presented and the escape counted): it stays at
+    // the front and one retry is posted. r1 fix iteration 1 (adversary A2 on b570743d): the paint state is read first (only a paint,
+    // on this thread, changes it), then the hold decision and the pop are taken under ONE lock, so the result the rule decided on is
+    // the result popped. A Drop Frame ON result (everyFrame false) is popped exactly as before.
+    bool everyFramePaintBoundExpired = false;
+    const bool everyFramePaintPending = everyFrameDisplayedPaintPending( &everyFramePaintBoundExpired );
+    bool everyFrameHeldForPaint = false;
+    bool everyFramePaintEscaped = false;
+    uint64_t everyFrameHeldSerial = 0;
     PlaybackPrepResult result;
     {
         std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
         if( m_playbackPrepResults.empty() ) return;
-        result = std::move( m_playbackPrepResults.front() );
-        result.task.rebindOwnedImagePointers();
-        m_playbackPrepResults.pop_front();
+        if( m_playbackPrepResults.front().task.everyFrame )
+        {
+            everyFrameHeldForPaint = everyFramePaintPending;
+            everyFramePaintEscaped = everyFramePaintBoundExpired;
+            everyFrameHeldSerial = m_playbackPrepResults.front().task.requestSerial;
+        }
+        if( !everyFrameHeldForPaint )
+        {
+            result = std::move( m_playbackPrepResults.front() );
+            result.task.rebindOwnedImagePointers();
+            m_playbackPrepResults.pop_front();
+        }
+    }
+    if( everyFrameHeldForPaint )
+    {
+        if( m_everyFramePresentPaintWaitSerial != everyFrameHeldSerial )   // one wait per result, however many retries it takes
+        {
+            m_everyFramePresentPaintWaitSerial = everyFrameHeldSerial;
+            ++m_playbackEveryFramePresentPaintWaits;
+        }
+        postEveryFramePresentRetry();
+        return;
+    }
+    if( everyFramePaintEscaped && m_everyFramePresentPaintEscapedSerial != m_lastDisplayedPlaybackSerial )
+    {
+        m_everyFramePresentPaintEscapedSerial = m_lastDisplayedPlaybackSerial;
+        ++m_playbackEveryFramePresentPaintEscapes;
     }
     closeGuiPresentGap();
 
@@ -6489,6 +6519,7 @@ void MainWindow::onPlaybackPrepResultReady( void )
         m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );   // r3 (adversary A1 on e7e5271e)
         m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
         m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
+        postEveryFramePresentRetryIfQueued();   // r1 fix iteration 1 (adversary A1): a current result behind this stale one
         return;
     }
     if( result.task.requestSerial != latest && interactiveTraceEnabled() )
@@ -6509,14 +6540,8 @@ void MainWindow::onPlaybackPrepResultReady( void )
     m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );
     m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
     openGuiPresentGap();
-    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: an every-frame result still queued behind this one gets its own turn, even when the
-    // signal that announced it was absorbed by a deferred present (one retry, one pop)
-    bool everyFrameResultQueued = false;
-    {
-        std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
-        everyFrameResultQueued = !m_playbackPrepResults.empty() && m_playbackPrepResults.front().task.everyFrame;
-    }
-    if( everyFrameResultQueued ) postEveryFramePresentRetry();
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: an every-frame result still queued behind this one gets its own turn
+    postEveryFramePresentRetryIfQueued();
 }
 
 // CPU-S2-WINDOWED-GUI-PRESENT-TELEMETRY-1: a gap opens when a worker prep present returns and
@@ -8783,6 +8808,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     const double presentEndStageTime = mlv_stage_timing_now();
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): not the finish entry; r11 (pass 24 A4): the presenter's hand-off, not after the release
     m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 ? presentHandOffStageTime : presentEndStageTime;
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r1 fix iteration 1 (adversary A3 on b570743d): the every-frame paint bound runs from this
+    // hand-off to the surface, never from finishPresentedFrame (which runs after the render-slot release)
+    m_everyFramePaintSubmitSerial = static_cast<quint64>( readyFrame.requestSerial );
+    m_everyFramePaintSubmitStageTime = m_lastPlaybackPresentEndStageTime;
     m_lastDrawFrameReadyPresentMs = (presentEndStageTime - present_start) * 1000.0;
     if( m_playbackSmokeTimelineTelemetry )
     {

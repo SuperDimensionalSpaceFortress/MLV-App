@@ -530,8 +530,20 @@ TEST(PlaybackPrepInFlightGate, EveryFrameAcceptedPendingFrameIsNeverReplacedByTh
         model.firstInFlight.get_future().wait();   // in flight on 4
         model.enqueue( { 5, 5, true }, 5000 );     // pending 5
         std::future<void> enqueueSix = std::async( std::launch::async, [&]() { model.enqueue( { 6, 6, true }, 5000 ); } );
-        // the worker is held on 4, so 5 cannot be taken and the enqueue of 6 must still be waiting
-        const bool sixWaitedWhileFiveWasPending = enqueueSix.wait_for( std::chrono::milliseconds( 40 ) ) == std::future_status::timeout;
+        // r1 fix iteration 1 (adversary A6 on b570743d): no fixed 40 ms observation. Wait (bounded) until the enqueue of 6 has
+        // entered its wait (it counts it under the queue mutex, which the wait releases); the worker is held on 4, so 5 cannot be
+        // taken and the enqueue of 6 must still be waiting then.
+        bool sixEnteredItsWait = false;
+        for( int i = 0; i < 5000 && !sixEnteredItsWait; ++i )
+        {
+            {
+                std::lock_guard<std::mutex> lk( model.mutex );
+                sixEnteredItsWait = model.enqueueWaits == 1;
+            }
+            if( !sixEnteredItsWait ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        }
+        const bool sixWaitedWhileFiveWasPending =
+            sixEnteredItsWait && enqueueSix.wait_for( std::chrono::milliseconds( 20 ) ) == std::future_status::timeout;
         model.releaseFirst.set_value();
         enqueueSix.wait();
         const bool idle = model.waitIdle( 5000 );
@@ -702,18 +714,74 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
                                            QStringLiteral( "void MainWindow::openGuiPresentGap( void )" ) );
     ASSERT_FALSE( ready.isEmpty() );
     const int pumpAt = ready.indexOf( QStringLiteral( "m_lookAssistPump.holdsPresentation()" ) );
-    const int deferAt = ready.indexOf( QStringLiteral( "if( everyFramePresentHeldForPaint() ) return;" ) );
+    const int paintAt = ready.indexOf( QStringLiteral( "const bool everyFramePaintPending = everyFrameDisplayedPaintPending( &everyFramePaintBoundExpired );" ) );
     const int popAt = ready.indexOf( QStringLiteral( "m_playbackPrepResults.pop_front();" ) );
     ASSERT_TRUE( pumpAt > 0 );
-    ASSERT_TRUE( deferAt > pumpAt );
-    ASSERT_TRUE( popAt > deferAt );
-    const QString defer = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFramePresentHeldForPaint()" ), QStringLiteral( "\n}\n" ) );
-    ASSERT_FALSE( defer.isEmpty() );
-    ASSERT_TRUE( defer.contains( QStringLiteral( ".task.everyFrame" ) ) );
-    ASSERT_TRUE( defer.contains( QStringLiteral( "++m_playbackEveryFramePresentPaintWaits;" ) ) );
+    ASSERT_TRUE( paintAt > pumpAt );
+    ASSERT_TRUE( popAt > paintAt );
+    // r1 fix iteration 1 (adversary A2 on b570743d): the hold decision and the pop are taken under ONE lock -- a result published
+    // after an empty peek is never popped past the paint rule
+    const int lockAt = ready.indexOf( QStringLiteral( "        std::lock_guard<std::mutex> lk( m_playbackPrepMutex );\n"
+                                                      "        if( m_playbackPrepResults.empty() ) return;\n"
+                                                      "        if( m_playbackPrepResults.front().task.everyFrame )\n" ) );
+    ASSERT_TRUE( lockAt > paintAt );
+    ASSERT_TRUE( popAt > lockAt );
+    const QString decideAndPop = ready.mid( lockAt, popAt - lockAt );
+    ASSERT_EQ( 1, static_cast<int>( decideAndPop.count( QStringLiteral( "lock_guard" ) ) ) );
+    ASSERT_FALSE( decideAndPop.contains( QStringLiteral( "\n    }\n" ) ) );   // the lock's block does not close before the pop
+    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "everyFrameHeldForPaint = everyFramePaintPending;" ) ) );
+    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "if( !everyFrameHeldForPaint )" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( ready.count( QStringLiteral( "lock_guard" ) ) ) );   // no separate peek of the queue before it
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "++m_playbackEveryFramePresentPaintWaits;" ) ) > popAt );
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "++m_playbackEveryFramePresentPaintEscapes;" ) ) > popAt );
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "everyFramePresentHeldForPaint" ) ) ) );
+    // r1 fix iteration 1 (adversary A1 on b570743d): after ANY pop -- the generation drop and the present -- a queued every-frame
+    // result gets its own turn
+    ASSERT_EQ( 2, static_cast<int>( ready.count( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) ) );
+    const int dropAt = ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) );
+    const int dropRetryAt = ready.indexOf( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ), dropAt );
+    const int dropReturnAt = ready.indexOf( QStringLiteral( "        return;\n    }" ), dropAt );
+    ASSERT_TRUE( dropAt > popAt );
+    ASSERT_TRUE( dropRetryAt > dropAt );
+    ASSERT_TRUE( dropReturnAt > dropRetryAt );
+    ASSERT_TRUE( ready.lastIndexOf( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) )
+                 > ready.indexOf( QStringLiteral( "presentPlaybackPreparedFrame( result );" ) ) );
+    const QString queued = efpoBodyBetween( source, QStringLiteral( "void MainWindow::postEveryFramePresentRetryIfQueued()" ), QStringLiteral( "\n}\n" ) );
+    ASSERT_TRUE( queued.contains( QStringLiteral( "!m_playbackPrepResults.empty() && m_playbackPrepResults.front().task.everyFrame" ) ) );
+    ASSERT_TRUE( queued.contains( QStringLiteral( "if( everyFrameResultQueued ) postEveryFramePresentRetry();" ) ) );
     const QString retry = efpoBodyBetween( source, QStringLiteral( "void MainWindow::postEveryFramePresentRetry()" ), QStringLiteral( "\n}\n" ) );
     ASSERT_FALSE( retry.isEmpty() );
     ASSERT_TRUE( retry.contains( QStringLiteral( "if( m_everyFramePresentRetryPosted ) return;" ) ) );
     ASSERT_TRUE( retry.contains( QStringLiteral( "QTimer::singleShot( 1, this, [this]() {" ) ) );
     ASSERT_TRUE( retry.contains( QStringLiteral( "onPlaybackPrepResultReady();" ) ) );
+
+    // r1 fix iteration 1 (adversary A3 on b570743d): the every-frame paint bound runs from the hand-off to the surface
+    // (presentPlaybackPreparedFrame's stamp, taken before the render-slot release), never from finishPresentedFrame's later entry
+    const int anchorAt = source.indexOf( QStringLiteral( "m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 ? presentHandOffStageTime : presentEndStageTime;" ) );
+    const int submitAt = source.indexOf( QStringLiteral( "    m_everyFramePaintSubmitSerial = static_cast<quint64>( readyFrame.requestSerial );\n"
+                                                         "    m_everyFramePaintSubmitStageTime = m_lastPlaybackPresentEndStageTime;" ) );
+    ASSERT_TRUE( anchorAt > 0 );
+    ASSERT_TRUE( submitAt > anchorAt );
+    ASSERT_TRUE( submitAt < source.indexOf( QStringLiteral( "finishPresentedFrame( display_frame," ), anchorAt ) );
+    const QString bound = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFrameDisplayedPaintPending( bool *boundExpired )" ), QStringLiteral( "\n}\n" ) );
+    ASSERT_FALSE( bound.isEmpty() );
+    ASSERT_TRUE( bound.contains( QStringLiteral( "if( m_everyFramePaintSubmitSerial == m_lastDisplayedPlaybackSerial && m_everyFramePaintSubmitStageTime > 0.0 )" ) ) );
+    ASSERT_TRUE( bound.contains( QStringLiteral( "submitStageTime = qMin( submitStageTime, m_everyFramePaintSubmitStageTime );" ) ) );
+    ASSERT_TRUE( bound.contains( QStringLiteral( "( mlv_stage_timing_now() - submitStageTime ) * 1000.0" ) ) );
+    ASSERT_FALSE( bound.contains( QStringLiteral( "++" ) ) );   // counting is the caller's (each wait has its own counter)
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r1 fix iteration 1 (adversary A3 on b570743d), its literal input: a CPU pixmap handed over at
+// 0 ms, the GUI delayed at the render-slot release until 120 ms (finishPresentedFrame's entry), still unpainted, a valid next result
+// checked at 121 ms. Measured from the hand-off the bound has run out; measured from the finish entry (the base of b570743d) it had not.
+TEST(PlaybackPrepInFlightGate, EveryFramePaintBoundRunsFromTheHandOffNotTheFinishEntry)
+{
+    const double handOffMs = 0.0;
+    const double finishEntryMs = 120.0;
+    const double checkMs = 121.0;
+    const double submitMs = std::min( finishEntryMs, handOffMs );   // MainWindow::everyFrameDisplayedPaintPending
+    ASSERT_FALSE( playback_frame_range::conformDisplayPaintPending( true, checkMs - submitMs ) );
+    ASSERT_TRUE( playback_frame_range::conformDisplayPaintPending( true, checkMs - finishEntryMs ) );   // what b570743d measured
+    // a serial with no hand-off stamp falls back to the finish entry
+    ASSERT_TRUE( playback_frame_range::conformDisplayPaintPending( true, checkMs - std::min( finishEntryMs, finishEntryMs ) ) );
 }
