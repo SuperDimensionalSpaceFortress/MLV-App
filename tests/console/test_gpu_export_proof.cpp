@@ -39,10 +39,13 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QDateTime>
 #include <QProcessEnvironment>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
+#include <QUuid>
 
 #include <atomic>
 #include <functional>
@@ -2622,4 +2625,193 @@ TEST(GpuExportProof, ANonPeDllIsNotAUsableBackendAndZeroGpuFramesSetsAQueueFallb
     cpuJob.job = q.job;
     BatchJobStore::applyEvent(&cpuJob, gpuEvent(0, 2, QStringLiteral("a6")));
     ASSERT_TRUE(cpuJob.gpuFallbackReason.isEmpty());
+}
+
+namespace {
+
+/* adversary 14b07074 A1 (HUB RULING 20261214T2113Z): the clip bytes come from the committed fixture only. */
+QString fixtureClipPath()
+{
+    return repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+}
+
+/* A copy of the fixture in dir under the fixture's own file name. */
+QString copyFixtureClip(const QString &dir)
+{
+    const QString to = QDir(dir).filePath(QFileInfo(fixtureClipPath()).fileName());
+    QFile::copy(fixtureClipPath(), to);
+    return to;
+}
+
+/* The spanned chunk the MLV reader opens next to a clip: its name with the last two characters replaced by the
+ * two-digit chunk number (video_mlv.c load_all_chunks), i.e. completeBaseName + "." + the suffix's first letter + "00". */
+QString spannedChunkPath(const QString &clip, int n)
+{
+    const QFileInfo fi(clip);
+    return QDir(fi.absolutePath()).filePath(QStringLiteral("%1.%2%3").arg(fi.completeBaseName(), fi.suffix().left(1))
+                                                .arg(n, 2, 10, QLatin1Char('0')));
+}
+
+/* Change one byte in the middle of the file, keeping its size and its modification time. */
+void flipByteKeepingSizeAndTime(const QString &path)
+{
+    const QDateTime mtime = QFileInfo(path).lastModified();
+    QByteArray bytes = readAllBytes(path);
+    if( bytes.isEmpty() ) return;
+    bytes[bytes.size() / 2] = static_cast<char>(bytes.at(bytes.size() / 2) ^ 0x5A);
+    QFile f(path);
+    if( !f.open(QIODevice::ReadWrite) ) return;
+    f.write(bytes);
+    f.flush();
+    f.setFileTime(mtime, QFileDevice::FileModificationTime);
+    f.close();
+}
+
+/* One compare of a one-clip CDNG job: setup edits the job, changeAfterCpu runs when the CPU stage reports done, and the
+ * GPU stage's first DNG gets one different byte (so an input change not caught reads as a DELTA). Returns the final
+ * status. */
+QString compareWithInputChange(const QString &id, const std::function<void(BatchJob *)> &setup,
+                               const std::function<void()> &changeAfterCpu)
+{
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    ScopedUnsetEnvVar unsetExport("MLVAPP_GPU_EXPORT_BACKEND");
+    ScopedUnsetEnvVar unsetRecon("MLVAPP_GPU_RECON_BACKEND");
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    if( !store.isValid() || !scratchParent.isValid() || !outDir.isValid() ) return QStringLiteral("no temp dirs");
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setDevProofRecordedForTest(true);
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    if( !m.loadQueue(&error) ) return QStringLiteral("loadQueue: ") + error;
+    BatchJob job = cdngTestJob(id, outDir.path());
+    setup(&job);
+    if( !m.addJob(job, 2, &error, false) ) return QStringLiteral("addJob: ") + error;
+    QMetaObject::Connection c = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &jid, const QJsonObject &ev) {
+            const QString kind = ev.value(QStringLiteral("event")).toString();
+            if( jid == QLatin1String(BatchManager::kProofCpuId) && kind == QStringLiteral("done") ) changeAfterCpu();
+            if( jid == QLatin1String(BatchManager::kProofGpuId) && kind == QStringLiteral("done") )
+            {
+                const QString f = gpuStageOutputFile(scratchParent.path(), id, QStringLiteral("%1_000001.dng").arg(id));
+                QByteArray bytes = readAllBytes(f);
+                if( !bytes.isEmpty() ) { bytes[3] = static_cast<char>(bytes.at(3) ^ 0x10); writeFile(f, bytes); }
+            }
+        });
+    QString lastStatus;
+    QMetaObject::Connection cs = QObject::connect(&m, &BatchManager::gpuProofStatus, [&](const QString &s) { lastStatus = s; });
+    if( !m.verifyGpuExport(id, &error) ) lastStatus = QStringLiteral("verifyGpuExport: ") + error;
+    else waitUntil([&]() { return !m.gpuVerificationRunning(); }, 30000);
+    QObject::disconnect(c);
+    QObject::disconnect(cs);
+    return lastStatus;
+}
+
+bool inconclusiveOnInputChange(const QString &status)
+{
+    return status.startsWith(QStringLiteral("Compare inconclusive: ")) && status.contains(QStringLiteral("export input"))
+        && !status.contains(QStringLiteral("DELTA"));
+}
+
+} // namespace
+
+TEST(GpuExportProof, ExportInputFingerprintCoversChunksContentDarkFrameDefaultReceiptAndChildWorkingDir)
+{
+    /* adversary 14b07074 A1: inputs the export reads, changed after the CPU stage, make the compare inconclusive. */
+    ScopedSettings settings;
+    ASSERT_TRUE(QFileInfo::exists(fixtureClipPath()));
+
+    /* (1) a spanned chunk replaced with a same-size chunk of different bytes */
+    {
+        QTemporaryDir inputs;
+        ASSERT_TRUE(inputs.isValid());
+        const QString clip = copyFixtureClip(inputs.path());
+        const QString chunk = spannedChunkPath(clip, 0);
+        writeFile(chunk, QByteArray(4096, 'a'));
+        const QString status = compareWithInputChange(QStringLiteral("a1chunk"),
+            [&](BatchJob *job) { job->clips[0].path = clip; },
+            [&]() { flipByteKeepingSizeAndTime(chunk); });
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+    /* (2) the clip edited in place, its size and modification time restored */
+    {
+        QTemporaryDir inputs;
+        ASSERT_TRUE(inputs.isValid());
+        const QString clip = copyFixtureClip(inputs.path());
+        const QString status = compareWithInputChange(QStringLiteral("a1clip"),
+            [&](BatchJob *job) { job->clips[0].path = clip; },
+            [&]() { flipByteKeepingSizeAndTime(clip); });
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+    /* (3) the external dark frame a receipt names, swapped at the same path */
+    {
+        QTemporaryDir inputs;
+        ASSERT_TRUE(inputs.isValid());
+        const QString clip = copyFixtureClip(inputs.path());
+        const QFileInfo fixture(fixtureClipPath());
+        const QString dark = QDir(inputs.path()).filePath(fixture.completeBaseName() + QStringLiteral("_dark.") + fixture.suffix());
+        ASSERT_TRUE(QFile::copy(fixtureClipPath(), dark));
+        const QString receipt = QDir(inputs.path()).filePath(QStringLiteral("dark.marxml"));
+        writeFile(receipt, QStringLiteral("<receipt version=\"1\"><darkFrameFileName>%1</darkFrameFileName></receipt>")
+                               .arg(dark).toUtf8());
+        const QString status = compareWithInputChange(QStringLiteral("a1dark"),
+            [&](BatchJob *job) { job->clips[0].path = clip; job->clips[0].receiptPath = receipt; },
+            [&]() { flipByteKeepingSizeAndTime(dark); });
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+    /* (4) the enabled GUI default receipt, for a job whose job and clip receipts are empty */
+    {
+        QTemporaryDir inputs;
+        ASSERT_TRUE(inputs.isValid());
+        const QString clip = copyFixtureClip(inputs.path());
+        const QString defaultReceipt = QDir(inputs.path()).filePath(QStringLiteral("default.marxml"));
+        writeFile(defaultReceipt, QByteArray("<receipt>UniqueCameraModel: Camera A</receipt>"));
+        {
+            std::unique_ptr<QSettings> set = automation_settings::openAppSettings();
+            set->setValue(QStringLiteral("defaultReceiptEnabled"), true);
+            set->setValue(QStringLiteral("defaultReceiptFileName"), defaultReceipt);
+            set->sync();
+        }
+        const QString status = compareWithInputChange(QStringLiteral("a1default"),
+            [&](BatchJob *job) { job->clips[0].path = clip; },
+            [&]() { writeFile(defaultReceipt, QByteArray("<receipt>UniqueCameraModel: Camera B</receipt>")); });
+        {
+            std::unique_ptr<QSettings> set = automation_settings::openAppSettings();
+            set->remove(QStringLiteral("defaultReceiptEnabled"));
+            set->remove(QStringLiteral("defaultReceiptFileName"));
+        }
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+    /* (5) a relative receipt is the one in the child's working directory (the program's folder), not the parent's CWD */
+    {
+        QTemporaryDir inputs;
+        QTemporaryDir parentCwd;
+        ASSERT_TRUE(inputs.isValid() && parentCwd.isValid());
+        const QString clip = copyFixtureClip(inputs.path());
+        const QString name = QStringLiteral("a1-relative-%1.marxml").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const QString childDir = QFileInfo(QCoreApplication::applicationFilePath()).absolutePath();
+        const QString inChildDir = QDir(childDir).filePath(name);
+        writeFile(inChildDir, QByteArray("<receipt>UniqueCameraModel: Camera A</receipt>"));
+        writeFile(QDir(parentCwd.path()).filePath(name), QByteArray("<receipt>decoy</receipt>"));
+        const QString savedCwd = QDir::currentPath();
+        QDir::setCurrent(parentCwd.path());
+        const QString status = compareWithInputChange(QStringLiteral("a1relative"),
+            [&](BatchJob *job) { job->clips[0].path = clip; job->clips[0].receiptPath = name; },
+            [&]() { writeFile(inChildDir, QByteArray("<receipt>UniqueCameraModel: Camera B</receipt>")); });
+        QDir::setCurrent(savedCwd);
+        QFile::remove(inChildDir);
+        ASSERT_TRUE(inconclusiveOnInputChange(status));
+    }
+    /* Control: nothing changes -> the GPU byte flip is a DELTA, so the rows above are not inconclusive by accident. */
+    {
+        QTemporaryDir inputs;
+        ASSERT_TRUE(inputs.isValid());
+        const QString clip = copyFixtureClip(inputs.path());
+        writeFile(spannedChunkPath(clip, 0), QByteArray(4096, 'a'));
+        const QString status = compareWithInputChange(QStringLiteral("a1control"),
+            [&](BatchJob *job) { job->clips[0].path = clip; }, []() {});
+        ASSERT_TRUE(status.startsWith(QStringLiteral("DELTA: ")));
+    }
 }
