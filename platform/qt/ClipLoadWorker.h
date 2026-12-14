@@ -3,8 +3,8 @@
  * \brief GUI-CLIP-LOAD-IO-OFF-THREAD-1: a GUI clip load's disk reads (the clip open, the raw-levels clip key and the
  * validator's sampled frames) run on a worker thread that owns the new clip object ALONE until it publishes it.
  *
- * The GUI thread waits on a bounded QEventLoop that ignores user input (the latch-then-quit order of SyncDownloadWaiter.h)
- * and never blocks in a native read. The job's state moves Running -> Published (the worker, once) or Running -> Abandoned
+ * The GUI thread waits in a bounded poll that dispatches no event (r18 D3: it only reads the job's state and sleeps) and
+ * never blocks in a native read. The job's state moves Running -> Published (the worker, once) or Running -> Abandoned
  * (the waiter at its deadline, once), and Published -> Claimed (the waiter). Exactly one side owns the object at any time:
  * a worker whose publish loses to the abandon frees its own object on its own thread, so a stalled read is never abandoned
  * on an object the GUI shares (the predecessor's use-after-free: design-RAW-LEVELS-ASYNC-READ-BUDGET-1).
@@ -75,6 +75,7 @@ constexpr int kStampGraceMs = 50;
 // with. Any other return is the application's: QCoreApplication::exit( code ) ends every running loop with its code (0
 // included), and exec returns -1 at once while the application is quitting. So the wait tells a quit from its own wakes by
 // its own exec, and no event loop runs after it decided (the r8 probe ran one, which dispatched arbitrary queued events).
+// r18 (D3): the wait runs no event loop at all; the worker's wake post (postWake) still exits a loop it finds, and finds none.
 constexpr int kWaitWakeExitCode = 0x434C5741;
 
 inline int clipLoadDeadlineMs()
@@ -357,10 +358,12 @@ inline QString statFingerprintChecked( const QString &base, int filenum, int wai
 // (or one past its deadline) starts no further prefetch I/O (A3); the recording is then dropped (nullptr). It is dropped
 // too when the files' size / mtime differ between before the first read and after the last one, or when the keys the
 // resolver compared differ (A4): the GUI then resolves live, as fork/master does. clock is the load's clock (A6).
+// r18 (D1): key (empty = rawlevels::clipKey( mlvObject, cancelled )) is a test seam only; the app passes nothing.
 inline std::shared_ptr<Prefetch> prefetchRawLevels( ReceiptSettings receipt, const rawlevels::Policy &policy,
                                                     mlvObject_t *mlvObject, const rawlevels::FrameReader &live,
                                                     const std::function<bool()> &cancelled = std::function<bool()>(),
-                                                    const MonoClock &clock = MonoClock() )
+                                                    const MonoClock &clock = MonoClock(),
+                                                    const std::function<QString()> &key = std::function<QString()>() )
 {
     auto prefetch = std::make_shared<Prefetch>();
     if( !mlvObject ) return prefetch;
@@ -373,20 +376,32 @@ inline std::shared_ptr<Prefetch> prefetchRawLevels( ReceiptSettings receipt, con
     // r6 (adversary 22a419ce A6): the "before" fingerprint is taken when the resolver first asks for a key or a frame, not
     // up front: a resolve that reads nothing (validation off, not applicable, Raw Fix off) takes no stat at all, so a
     // stalled pathname query can never abandon an open that needed no raw-levels I/O.
+    // r18 (D1 = adversary pass-10 A4): admissionStart is where MainWindow::resolveRawLevelsForReceipt restarts its
+    // frame-admission budget (beforeResolve: after the stat, before the resolver's first key or frame read).
     QString before;
     bool touched = false;
-    const std::function<bool()> touch = [&before, &touched, mlvObject, &stop]() -> bool
+    qint64 admissionStart = 0;
+    const std::function<bool()> touch = [&before, &touched, &admissionStart, mlvObject, &stop, &now]() -> bool
     {
         if( !touched )
         {
             touched = true;
             before = statFingerprint( mlvObject, stop );
+            admissionStart = now();
         }
         return !stop();
     };
-    const rawlevels::FrameReader recording = [p, elems, &live, &stop, &now, &touch]( uint32_t frame, uint16_t *buf ) -> bool
+    const rawlevels::FrameReader recording = [p, elems, &live, &stop, &now, &touch, &admissionStart]( uint32_t frame,
+                                                                                                    uint16_t *buf ) -> bool
     {
         if( stop() || !touch() ) return false;   // abandoned: no read starts (the recording is dropped below)
+        // r18 (D1): the GUI's admission rule. Once rawlevels::kBudgetMs have elapsed since admissionStart its reader starts
+        // no read and returns false; the recording refuses the same frame, so the replay hands the resolver the same false.
+        if( static_cast<double>( now() - admissionStart ) >= rawlevels::kBudgetMs )
+        {
+            p->unreadable.push_back( frame );
+            return false;
+        }
         const qint64 started = now();
         const bool ok = live ? live( frame, buf ) : false;
         p->readMs[frame] = static_cast<double>( now() - started );
@@ -400,13 +415,13 @@ inline std::shared_ptr<Prefetch> prefetchRawLevels( ReceiptSettings receipt, con
         }
         return ok;
     };
-    const rawlevels::KeyProvider keys = [p, mlvObject, &stop, &touch]() -> QString
+    const rawlevels::KeyProvider keys = [p, mlvObject, &stop, &touch, &key]() -> QString
     {
         if( stop() || !touch() ) return QString();   // abandoned: no key read starts
         // r6 (adversary 22a419ce A11): the key's chunk queries and sampled payload reads stop at the deadline too
-        const QString key = rawlevels::clipKey( mlvObject, stop );
-        p->keys.push_back( key );
-        return key;
+        const QString value = key ? key() : rawlevels::clipKey( mlvObject, stop );
+        p->keys.push_back( value );
+        return value;
     };
     const qint64 origin = now();
     const rawlevels::Clock recordingClock = [p, &now, origin]() -> double
@@ -568,6 +583,17 @@ struct RecordedResolve
 // r10 (adversary d6f72f9e A11): beforeResolve (empty = none) runs once, after the staleness stat settled and before the
 // resolver reads any key or frame, on every route: the GUI restarts its frame-admission budget there, so the stat's wait
 // is never charged against the live resolve's 2000 ms budget (fork/master has no stat before its resolve).
+// r18 (D2 = adversary pass-10 A5 / pass-12 A6, accepted): the staleness stat is a heuristic, not a lock. Neither fork/master
+// nor this path excludes writers, so a rewrite between the published fingerprint and the replay (or one inside a POSIX
+// whole-millisecond change time) can go unseen. That window cannot cause a wrong frame, a crash or a lost edit:
+// (1) rendering always reads the live file; only the levels measurement can describe pre-edit bytes, and fork/master gives
+//     the same outcome for a rewrite that lands after its keyAfter read;
+// (2) Replay serves fixed-size copies and frameElems checks the geometry, so nothing can crash;
+// (3) the replay applies the same policy as the live route, so a user-owned level is never overridden (a queued Auto-fix is
+//     applied because the user asked for it);
+// (4) the stamp written on replay names the RECORDED key, the key of the bytes that were measured, so the next validated
+//     open computes a different live key and measures again (pinned by R18_D2_AReplayedStampNamesTheRecordedKey).
+// A nanosecond-precise POSIX change time is HARDENING (GUI-CLIP-LOAD-IO-OFF-THREAD-HARDENING-1).
 inline RecordedResolve resolveWithRecording( ReceiptSettings *receipt, mlvObject_t *clip, rawlevels::Policy policy,
                                              std::shared_ptr<const Prefetch> prefetch, const rawlevels::FrameReader &liveReader,
                                              const std::function<QString()> &liveKey, int statWaitMs = kStatFingerprintWaitMs,
@@ -639,8 +665,8 @@ enum class StallReason
     None,
     Deadline,   // its worker missed the deadline (abandoned, or it gave up itself past the deadline)
     Busy,       // refused without contacting the file: the abandoned cap, or an abandoned open of the same file or sidecar
-    NoThread,   // no worker thread could be started
-    Quitting    // the application is quitting during the wait (the wait's event loop cannot run any more)
+    NoThread    // no worker thread could be started
+    // r18 (D3): Quitting is gone. The wait runs no event loop, so it never sees a quit; a quit stays pending for the caller.
 };
 
 inline const char *stallReasonName( StallReason reason )
@@ -651,19 +677,16 @@ inline const char *stallReasonName( StallReason reason )
     case StallReason::Deadline: return "deadline";
     case StallReason::Busy: return "busy";
     case StallReason::NoThread: return "no_thread";
-    case StallReason::Quitting: return "quitting";
     }
     return "unknown";
 }
 
 // r4 (advisory A11): the report for a Stalled load, by its reason. Busy and NoThread never contacted the file, so they do
-// not say it failed to respond; Quitting is logged only (empty: no dialog while the application quits).
+// not say it failed to respond.
 inline QString stallMessage( const QString &name, StallReason reason, int deadlineMs )
 {
     switch( reason )
     {
-    case StallReason::Quitting:
-        return QString();
     case StallReason::Busy:
         return QCoreApplication::translate( "MainWindow", "%1 was not opened: an earlier open of this file (or of a file "
                                             "sharing its index) is still waiting on the disk, or too many opens are. The "
@@ -797,16 +820,24 @@ inline QString canonicalSidecarKey( const QString &path )
 // spelling (strrchr '.' replaced by ".MAPP", video_mlv.c) in the requested folder, so a file link resolves to another
 // canonical file while its index stays beside the link. The key is that index path with its FOLDER resolved (junctions,
 // links, short names) and its file name kept, normalized like fileSpellingKey. Worker only (a filesystem call).
+// r18 (D4 = adversary pass-12 A1): a folder with its junctions, links and short names resolved: finalPathOf; if that is
+// empty and the start gate still allows a query, canonicalFilePath; otherwise the lexical folder. The key of a file in it
+// keeps the file's own name (the file itself may be absent). Worker only (filesystem calls).
+inline QString resolvedFolderOf( const QString &folder )
+{
+    QString resolved = finalPathOf( folder );
+    // r12 (A3): as in canonicalSidecarKey, no second query after a late first one
+    if( resolved.isEmpty() && clipOpenMayStart() ) resolved = QFileInfo( folder ).canonicalFilePath();
+    if( resolved.isEmpty() ) resolved = folder;
+    return resolved;
+}
+
 inline QString canonicalIndexKey( const QString &path )
 {
     const QString native = QDir::fromNativeSeparators( path );
     const int dot = native.lastIndexOf( QLatin1Char( '.' ) );
     const QFileInfo index( dot >= 0 ? native.left( dot ) + QStringLiteral( ".MAPP" ) : native );
-    QString folder = finalPathOf( index.absolutePath() );
-    // r12 (A3): as in canonicalSidecarKey, no second query after a late first one
-    if( folder.isEmpty() && clipOpenMayStart() ) folder = QFileInfo( index.absolutePath() ).canonicalFilePath();
-    if( folder.isEmpty() ) folder = index.absolutePath();
-    return fileSpellingKey( folder + QLatin1Char( '/' ) + index.fileName() );
+    return fileSpellingKey( resolvedFolderOf( index.absolutePath() ) + QLatin1Char( '/' ) + index.fileName() );
 }
 
 // r16 (adversary P8-A2): the PHYSICAL identity of the index file the loader writes (the requested spelling's index, as
@@ -840,7 +871,15 @@ inline QStringList physicalIndexKeys( const QString &path )
             if( further.isEmpty() ) break;
             target = further;
         }
-        if( !target.isEmpty() ) keys << fileSpellingKey( target );
+        // r18 (D4 = adversary pass-12 A1): the chain's last target is keyed with its FOLDER resolved and its name kept (as
+        // canonicalIndexKey keys an index), so A.MAPP -> Alias/shared.MAPP and B.MAPP -> Real/shared.MAPP, Alias a
+        // directory alias of Real, share a key while shared.MAPP is still absent. The folder query is gated like each hop.
+        if( !target.isEmpty() )
+        {
+            if( !clipOpenMayStart() ) return keys;
+            const QFileInfo last( target );
+            keys << fileSpellingKey( resolvedFolderOf( last.absolutePath() ) + QLatin1Char( '/' ) + last.fileName() );
+        }
     }
     if( !clipOpenMayStart() ) return keys;
 #ifdef Q_OS_WIN
@@ -985,15 +1024,6 @@ public:
             result.outcome = Outcome::InFlight;
             return result;
         }
-        // r16 (adversary P8-A4): a wait of this loader already saw the application quit. A batch (several files, one loader)
-        // goes on after that load, and a later worker that publishes before its waiter's first check would be adopted
-        // without its exec ever running: every later load is refused here, before any clock read, and starts no worker.
-        if( m_quitSeen )
-        {
-            result.outcome = Outcome::Stalled;
-            result.stallReason = StallReason::Quitting;
-            return result;
-        }
         // Past the cap, or while an abandoned open of the same file or of a file sharing its sidecar is still running (in
         // MAPP mode both would write one index; and a retry of a file still stuck would only stall again). Lexical here;
         // the worker repeats the check on the canonical path before it may enter the loader (r3 A7).
@@ -1052,12 +1082,11 @@ public:
         }
         detachOrKeep( worker );
 
-        // r1 (adversary 0debdc36 A3): the deadline LATCHES. The abandon happens in the timer's own handler, at the deadline,
-        // also while a nested modal loop (a dialog an event or timer opened inside this wait) keeps exec() from returning;
-        // a worker that publishes after it loses the exchange and frees its own result.
-        // r3 (adversary 7b5bdc50 A2): the timer is not the judge. The worker itself gives up once the clock reaches the
+        // r1 (adversary 0debdc36 A3): the deadline LATCHES: the wait abandons the job when it leaves without a result, and a
+        // worker that publishes after that loses the exchange and frees its own result.
+        // r3 (adversary 7b5bdc50 A2): this thread is not the judge. The worker itself gives up once the clock reaches the
         // deadline (before it enters the loader and before it publishes), so a result is adopted only when it was
-        // published before the deadline, however late this thread runs the timer or the wake-up.
+        // published before the deadline, however late this thread reads the state.
         const auto abandonNow = [&shared, &abandoned, &job]()
         {
             if( shared->state.load( std::memory_order_acquire ) != kRunning ) return;
@@ -1067,83 +1096,51 @@ public:
             if( !shared->state.compare_exchange_strong( expected, kAbandoned, std::memory_order_acq_rel ) )
                 abandoned->remove( job.path );   // published before the deadline: it is ours
         };
-        bool deadlinePassed = false;
-        bool quitting = false;
+        // r18 (D3 = adversary pass-10 A6 / pass-12 A3): the wait dispatches NOTHING. It blocks this thread in a bounded poll
+        // that only reads the worker's state and sleeps (steady_poll, as the stat wait, PlaybackBackend and GpuCardIdentity
+        // do on this thread), so no timer, posted event, sent message or drop runs inside it: no modal can be entered and
+        // no nested open or session load can replace the model under a live row (pass-12 A10: the drop route), and a quit
+        // the caller pumped stays pending for the caller's own loop (pass-12 A2), as fork/master's synchronous open left it.
+        // The cost: the window does not repaint during the wait, which the deadline bounds (fork/master blocked for as long
+        // as the native open took). Each pass reads the state first; the wait leaves once the state is not Running, once
+        // the load clock reaches deadlineAt, or once the steady clock reaches the real-time bound fixed before the poll
+        // (what is left of the deadline, at most deadlineMs). onSlow runs once, on the first pass at or after slowMs.
         {
-            QEventLoop loop;
-            shared->loop = &loop;
-            QTimer deadline;
-            deadline.setSingleShot( true );
-            deadline.setTimerType( Qt::PreciseTimer );
-            QObject::connect( &deadline, &QTimer::timeout, &loop, [&deadlinePassed, &abandonNow, &loop]()
+            const std::chrono::milliseconds bound( std::max<qint64>( 0, std::min<qint64>( deadlineAt - clock(), deadlineMs ) ) );
+            const std::chrono::steady_clock::time_point waitStart = m_stampNow();
+            const std::chrono::steady_clock::time_point waitEnd = waitStart + bound;
+            const std::chrono::steady_clock::time_point slowAt = waitStart + std::chrono::milliseconds( std::max( 0, slowMs ) );
+            const steady_poll::Duration slice = std::chrono::milliseconds( steady_poll::kSliceMs );
+            bool slowShown = false;
+            for( ;; )
             {
-                deadlinePassed = true;
-                abandonNow();
-                loop.exit( kWaitWakeExitCode );   // r12 (A1): the wait's own wake code
-            } );
-            QTimer slow;
-            slow.setSingleShot( true );
-            if( onSlow ) QObject::connect( &slow, &QTimer::timeout, &loop, [&onSlow]() { onSlow(); } );
-            deadline.start( static_cast<int>( std::max<qint64>( 0, std::min<qint64>( deadlineAt - clock(), deadlineMs ) ) ) );
-            if( onSlow ) slow.start( std::max( 0, slowMs ) );
-            // r17 (adversary pass 10 A7): a worker that published BEFORE the first check below skips every exec, so a quit
-            // that the CALLER's own event pump dispatched (between two loads of a batch) went unseen and the clip was
-            // adopted. One exec runs then, ended by a zero timer: under a pending quit QEventLoop::exec returns at once with
-            // a code that is not the wake code, so the load reports Quitting and m_quitSeen refuses every later load.
-            if( shared->state.load( std::memory_order_acquire ) != kRunning )
-            {
-                QTimer::singleShot( 0, &loop, [&loop]() { loop.exit( kWaitWakeExitCode ); } );
-                if( loop.exec( QEventLoop::ExcludeUserInputEvents ) != kWaitWakeExitCode ) quitting = true;
-            }
-            // latch then quit: a result published before exec() is seen by this condition, one published during it posts a quit
-            while( !quitting && shared->state.load( std::memory_order_acquire ) == kRunning && !deadlinePassed )
-            {
-                if( clock() >= deadlineAt ) break;   // r3 (A2): the clock, not the timer, ends the wait
-                // r3 (Dot 1339a2e): once the application is quitting, QEventLoop::exec returns -1 at once and runs no
-                // timer, so the deadline could never fire and this loop would spin on a stuck worker. Leave instead.
-                // r12 (adversary 351d96d2 A1/A2): and QCoreApplication::exit( code ) ends this exec with the application's
-                // code (0 included). Only the wait's own wakes return kWaitWakeExitCode; any other return is a quit. Read
-                // here, from the wait's own exec, so nothing after the decision runs an event loop (the r8 probe did).
-                if( loop.exec( QEventLoop::ExcludeUserInputEvents ) != kWaitWakeExitCode )
+                if( shared->state.load( std::memory_order_acquire ) != kRunning ) break;
+                if( clock() >= deadlineAt ) break;   // r3 (A2): the load clock ends the wait
+                const std::chrono::steady_clock::time_point t = m_stampNow();
+                if( t >= waitEnd ) break;
+                if( onSlow && !slowShown && t >= slowAt )
                 {
-                    quitting = true;
-                    break;
+                    slowShown = true;
+                    onSlow();
                 }
+                const steady_poll::Duration left = waitEnd - t;
+                m_stampSleep( left < slice ? left : slice );
             }
-            shared->loop = nullptr;
-            deadline.stop();
-            slow.stop();
         }
-        if( quitting ) m_quitSeen = true;   // r16 (P8-A4): every later load of this loader is refused
-        if( shared->state.load( std::memory_order_acquire ) == kRunning ) abandonNow();   // the loop ended without a result
+        if( shared->state.load( std::memory_order_acquire ) == kRunning ) abandonNow();   // the wait ended without a result
 
         const int state = shared->state.load( std::memory_order_acquire );
         if( state == kAbandoned )
         {
             result.outcome = Outcome::Stalled;
-            // r8 (adversary d6f72f9e A10): QCoreApplication::exit makes the running exec return the exit code (0, not -1);
-            // r12 (A1/A2): that return is not the wait's wake code, so the loop above already set quitting (no probe)
-            result.stallReason = quitting ? StallReason::Quitting : StallReason::Deadline;
+            result.stallReason = StallReason::Deadline;
             // r17 (A9): a worker whose preparation failed gave itself up: no resource, not a stalled file
-            if( !quitting && shared->prepFailed.load( std::memory_order_acquire ) ) result.stallReason = StallReason::NoThread;
+            if( shared->prepFailed.load( std::memory_order_acquire ) ) result.stallReason = StallReason::NoThread;
             result.elapsedMs = elapsed.elapsed();
             return result;
         }
         // state == kPublished, and only this thread moves it on
         shared->state.store( kClaimed, std::memory_order_release );
-        // r12 (adversary 351d96d2 A1): the application quit while the wait ran. Nothing is handed to a window that is shutting
-        // down, however timely the publication: the object is retired (freed off this thread, counted until done), never
-        // adopted, and the wait reports Quitting (no stall dialog on the shutdown path).
-        if( quitting )
-        {
-            if( !shared->busy && shared->object ) retire( shared->object, job.path );
-            shared->object = nullptr;
-            shared->prefetch.reset();
-            result.outcome = Outcome::Stalled;
-            result.stallReason = StallReason::Quitting;
-            result.elapsedMs = elapsed.elapsed();
-            return result;
-        }
         // r6 (adversary 22a419ce A3): the worker's last clock read before its exchange can be early while the exchange
         // itself is late. The worker stamps the clock right AFTER the exchange; a stamp at or past the deadline proves
         // nothing about the exchange, so the publication is not adopted.
@@ -1173,8 +1170,6 @@ public:
             shared->object = nullptr;
             shared->prefetch.reset();
             result.outcome = Outcome::Stalled;
-            // r11 (adversary b4b0f82c A4): a quit that ended the wait is Quitting on this branch too; r12 (A1): the quit
-            // branch above already returned it, so this one is the deadline
             result.stallReason = StallReason::Deadline;
             result.elapsedMs = elapsed.elapsed();
             return result;
@@ -1183,7 +1178,6 @@ public:
         {
             // r3 (A7): the worker found the file's canonical sidecar held by an abandoned open and never entered the loader
             result.outcome = Outcome::Stalled;
-            // r11 (A4 sibling) / r12 (A1): a quit that ended the wait returned Quitting above
             result.stallReason = StallReason::Busy;
             result.elapsedMs = elapsed.elapsed();
             return result;
@@ -1561,7 +1555,6 @@ private:
     SidecarKeyFn m_sidecarKey;
     SidecarKeyFn m_indexKey;
     IndexIdentityFn m_indexIdentity;   // r16 (P8-A2)
-    bool m_quitSeen = false;           // r16 (P8-A4): GUI thread only
     steady_poll::NowFn m_stampNow = steady_poll::steadyNow;        // r11 (A2)
     steady_poll::SleepFn m_stampSleep = steady_poll::relativeSleep;  // r11 (A2)
     std::shared_ptr<Abandoned> m_abandoned;

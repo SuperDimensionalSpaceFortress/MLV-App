@@ -494,9 +494,10 @@ TEST(ClipLoadWorker, W7_ReentrantLoadIsRefusedAsInFlight)
     DrainAtEnd drainAtEnd{ latch, loader };
     clipload::Result nested;
     bool nestedRan = false;
-    // a timer that fires inside the wait (as a FileOpen or a playback tick would) asks for another load
-    QTimer::singleShot( 20, [&]() { nested = loader.load( job( 2 ), 1000 ); nestedRan = true; latch.release(); } );
-    const clipload::Result outer = loader.load( job( 1 ), 3000 );
+    // r18 (D3): the wait dispatches no event, so the one code that runs on this thread inside it is the caller's own onSlow
+    // (and stillCurrent); a load asked from there is refused as in flight
+    const clipload::Result outer = loader.load( job( 1 ), 3000, std::function<bool()>(),
+                                                [&]() { nested = loader.load( job( 2 ), 1000 ); nestedRan = true; latch.release(); }, 20 );
     ASSERT_TRUE( nestedRan );
     ASSERT_TRUE( nested.outcome == clipload::Outcome::InFlight );
     ASSERT_TRUE( outer.outcome == clipload::Outcome::Adopted );
@@ -587,9 +588,10 @@ TEST(ClipLoadWorker, R13_W10_AWorkerLateToTheOpenerStillProvesTheRefusal)
     runW10SameFileRefusal( 120 );
 }
 
-// r1 (adversary 0debdc36 A3): a nested modal loop inside the wait (a save prompt an event opened) keeps exec() from
-// returning past the deadline. The deadline still latches: the job is abandoned AT the deadline, a worker that publishes
-// later loses and frees its own object, and the waiter reports Stalled when the nested loop unwinds.
+// r1 (adversary 0debdc36 A3): the deadline latches: the job is abandoned AT the deadline, and a worker that publishes later
+// loses and frees its own object. r18 (D3): a timer due during the wait (it would open a modal that outlives the deadline
+// and the late publish) is no longer run inside the wait at all (the control of R18_D3_ATimerDueDuringTheWaitIsNotRunInsideLoad):
+// the waiter reports Stalled at its deadline, before the timer ran, and the late object is freed once, off the waiter.
 TEST(ClipLoadWorker, W11_DeadlineLatchesUnderANestedModalLoop)
 {
     Clip clip( 2048, 16200 );
@@ -601,16 +603,20 @@ TEST(ClipLoadWorker, W11_DeadlineLatchesUnderANestedModalLoop)
             return &clip.video;
         },
         [&]( mlvObject_t *obj ) { freed.note( obj ); } );
-    QTimer::singleShot( 20, []()
+    auto modalRan = std::make_shared<std::atomic<int>>( 0 );
+    QTimer::singleShot( 20, [modalRan]()
     {
+        modalRan->fetch_add( 1 );
         QEventLoop modal;   // stands in for a dialog's exec(): it outlives the deadline and the late publish
         QTimer::singleShot( 700, &modal, &QEventLoop::quit );
         modal.exec();
     } );
     const clipload::Result res = loader.load( job( 1 ), 200 );
+    ASSERT_EQ( 0, modalRan->load() );   // r18 (D3): not run inside the wait
     ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
     ASSERT_TRUE( res.object == nullptr );
-    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1; }, 5000 ) );
+    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1 && modalRan->load() == 1; }, 5000 ) );
     ASSERT_EQ( 1, freed.count( &clip.video ) );
     ASSERT_TRUE( freed.threads.at( 0 ) != std::this_thread::get_id() );
 }
@@ -1092,8 +1098,10 @@ TEST(ClipLoadWorker, R4_A7_ASharedSidecarIsNeverOpenedTwice)
     }
 }
 
-// r4 (Dot 1339a2e): the application quits during a stuck open. QEventLoop::exec then returns -1 at once and runs no timer;
-// the wait leaves at once as Stalled (quitting) instead of spinning until the worker returns.
+// r4 (Dot 1339a2e): the application quits during a stuck open; the wait must not spin until the worker returns.
+// r18 (D3): the wait runs no event loop, so a quit cannot reach it (the timer below is not dispatched inside it) and the
+// wait never depends on one: it is bounded by its own deadline (here 300 ms), reports Deadline, and the quit stays pending
+// for the caller's loop (it ends the exec below).
 TEST(ClipLoadWorker, R4_Dot_QuitDuringAStuckOpenLeavesTheWaitAtOnce)
 {
     auto latch = std::make_shared<Latch>();
@@ -1112,19 +1120,22 @@ TEST(ClipLoadWorker, R4_Dot_QuitDuringAStuckOpenLeavesTheWaitAtOnce)
         lock.unlock();
         latch->release();
     } );
-    QTimer::singleShot( 20, []() { QCoreApplication::exit( 0 ); } );
+    auto quitRan = std::make_shared<std::atomic<int>>( 0 );
+    QTimer::singleShot( 20, [quitRan]() { quitRan->fetch_add( 1 ); QCoreApplication::exit( 0 ); } );
     QElapsedTimer t;
     t.start();
-    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:quit" ) ), 60000 );
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:quit" ) ), 300 );
     const qint64 ms = t.elapsed();
-    // undo the quit for the rows after this one: exec() clears quitNow before and after its loop
-    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );
+    const int quitInside = quitRan->load();
+    // the caller's loop runs the quit timer (it ends this exec); exec() clears quitNow before and after its loop
     QCoreApplication::exec();
     stopWatchdog->release();
     watchdog.join();
     ASSERT_TRUE( pumpUntil( [&]() { return freed.load() == 1 && loader.abandonedRunning() == 0; }, 5000 ) );
+    ASSERT_EQ( 0, quitInside );
+    ASSERT_EQ( 1, quitRan->load() );
     ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
-    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
     ASSERT_TRUE( ms < 2000 );
 }
 
@@ -1140,7 +1151,6 @@ TEST(ClipLoadWorker, R4_A11_A8_StallReportAndStalledFileRecord)
     const QString noThread = clipload::stallMessage( QStringLiteral( "the clip" ), clipload::StallReason::NoThread, 20000 );
     ASSERT_FALSE( noThread.contains( QStringLiteral( "did not respond" ) ) );
     ASSERT_TRUE( noThread.contains( QStringLiteral( "thread" ) ) );
-    ASSERT_TRUE( clipload::stallMessage( QStringLiteral( "the clip" ), clipload::StallReason::Quitting, 20000 ).isEmpty() );
     // past the abandoned cap: Busy, no worker started
     {
         Latch latch;
@@ -2328,43 +2338,6 @@ TEST(ClipLoadWorker, R8_A6_AKeyCancelledBeforeItStartsQueriesNoPath)
     ASSERT_EQ( 1, asks.load() );
 }
 
-// r8 (adversary d6f72f9e A10): the application quits just before the deadline. QCoreApplication::exit makes the running
-// exec return the exit code (0), not -1, and the clock has reached the deadline by the next turn: the wait still reports
-// Quitting (no stall dialog on the shutdown path), never Deadline. Fake clock: the quit callback moves it to the deadline.
-TEST(ClipLoadWorker, R8_A10_AQuitAtTheDeadlineIsQuittingNotDeadline)
-{
-    auto latch = std::make_shared<Latch>();
-    Clip clip( 2048, 16200 );
-    std::atomic<int> freed{ 0 };
-    FakeClock clock;
-    clipload::ClipLoader loader(
-        [latch, &clip]( const QString &, int, int *, char * ) -> mlvObject_t * { latch->wait(); return &clip.video; },
-        [&freed]( mlvObject_t * ) { ++freed; } );
-    loader.setClock( clock.fn() );
-    auto stopWatchdog = std::make_shared<Latch>();
-    std::thread watchdog( [latch, stopWatchdog]()
-    {
-        std::unique_lock<std::mutex> lock( stopWatchdog->m );
-        stopWatchdog->cv.wait_for( lock, std::chrono::milliseconds( 3000 ), [&stopWatchdog]() { return stopWatchdog->open; } );
-        lock.unlock();
-        latch->release();
-    } );
-    QTimer::singleShot( 20, [&clock]()
-    {
-        clock.now.store( 60000, std::memory_order_release );   // the deadline, as the quit lands
-        QCoreApplication::exit( 0 );
-    } );
-    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:quit-at-deadline" ) ), 60000 );
-    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
-    QCoreApplication::exec();
-    stopWatchdog->release();
-    watchdog.join();
-    ASSERT_TRUE( pumpUntil( [&]() { return freed.load() == 1 && loader.abandonedRunning() == 0; }, 5000 ) );
-    std::printf( "    quit at deadline: outcome=%s stall=%s\n", clipload::outcomeName( res.outcome ), clipload::stallReasonName( res.stallReason ) );
-    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
-    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
-}
-
 // r8 (adversary d6f72f9e A9): an object the waiter does not adopt (a publication stamped at or past the deadline, or one
 // superseded during the wait) is never freed on the waiter's thread: freeing a full open waits for its cache workers, which
 // can be stalled in a share read. It is freed on another thread and counted among the abandoned workers until the free ends.
@@ -2535,42 +2508,32 @@ TEST(ClipLoadWorker, R11_A2_TheWaitAfterAPublicationIsBoundedWhenTheStampIsLate)
     ASSERT_EQ( 0, mismatches );
 }
 
-// r11 (adversary b4b0f82c A4): the worker publishes at 199 ms and stamps at 200 ms (deadline 200 ms), and the application
-// quits while the wait is in exec. QCoreApplication::exit makes that exec return 0, so the loop leaves on Published; the
-// late publication is not adopted, and the wait reports Quitting (no stall dialog on the shutdown path), never Deadline.
-TEST(ClipLoadWorker, R11_A4_AQuitAfterALatePublicationIsQuittingNotDeadline)
+// r11 (adversary b4b0f82c A4): the worker publishes at 199 ms and stamps at 200 ms (deadline 200 ms) while the application
+// is quitting. r18 (D3): the wait runs no event loop and never reads the quit, so the late publication is judged by the
+// stamp alone: not adopted, Stalled (Deadline), its object freed off the waiter; the quit stays pending for the caller.
+TEST(ClipLoadWorker, R11_A4_AQuitPendingDuringALatePublicationIsDeadline)
 {
     auto clock = std::make_shared<StampClock>();
-    auto opened = std::make_shared<Latch>();
     Clip clip( 2048, 16200 );
     FreeLog freed;
     clipload::ClipLoader loader(
-        [clock, opened, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
+        [clock, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
         {
-            opened->wait();
             clock->arm( 199, 200 );
             return &clip.video;
         },
         [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
     loader.setClock( stampClockFn( clock ) );
-    QTimer::singleShot( 20, [clock, opened]()
-    {
-        opened->release();
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
-        while( !clock->stampTaken.load( std::memory_order_acquire ) && std::chrono::steady_clock::now() < until )
-            std::this_thread::yield();
-        QCoreApplication::exit( 0 );
-    } );
+    QCoreApplication::exit( 0 );   // pending before the load (the caller pumped it)
     const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A4-quit-after-publish" ) ), 200 );
     QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
     QCoreApplication::exec();
     ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1 && loader.abandonedRunning() == 0; }, 5000 ) );
-    std::printf( "    quit after late publish: outcome=%s stall=%s stamped=%d\n", clipload::outcomeName( res.outcome ),
+    std::printf( "    quit pending, late publish: outcome=%s stall=%s stamped=%d\n", clipload::outcomeName( res.outcome ),
                  clipload::stallReasonName( res.stallReason ), clock->stampTaken.load() ? 1 : 0 );
-    ASSERT_TRUE( clock->stampTaken.load() );
     ASSERT_TRUE( res.object == nullptr );
     ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
-    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
 }
 
 namespace
@@ -2593,7 +2556,8 @@ R12PostAfterDecision &r12PostAfterDecision()
 // the exchange 205 ms, deadline 200 ms) is NOT dispatched inside load(): A2, a close request whose save prompt has no
 // deadline would hold load() for as long as the prompt stays open; A1, a QCoreApplication::exit(0) dispatched in such a
 // nested loop made it return 0 and read "not quitting". Variant 0 posts exit(0) (A1), variant 1 a plain marker (A2).
-// Oracle: nothing posted after the decision ran inside load(); and a quit that did run inside load() is reported Quitting.
+// r18 (D3): the sleep seam now also paces the wait itself, so the event is posted on its first sleep; the wait dispatches
+// nothing either. Oracle: nothing posted during load() ran inside it (it runs from the caller's exec after it).
 TEST(ClipLoadWorker, R12_A1_A2_NoEventRunsInsideLoadAfterTheWaitDecided)
 {
     for( const int variant : { 0, 1 } )
@@ -2649,50 +2613,10 @@ TEST(ClipLoadWorker, R12_A1_A2_NoEventRunsInsideLoadAfterTheWaitDecided)
         ASSERT_TRUE( posted->load() );   // control: the event really was posted after the decision, during load()
         ASSERT_TRUE( ran->load() );      // control: and it ran once load() had returned
         ASSERT_FALSE( ranInside );
-        ASSERT_TRUE( !ranInside || res.stallReason == clipload::StallReason::Quitting );
         ASSERT_TRUE( res.object == nullptr );
         ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
         ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
     }
-}
-
-// r12 (adversary 351d96d2 A1, the adoption route): the worker publishes in time (its check reads 10 ms, deadline 200 ms)
-// and the application quits, with a non-zero code, while the wait is in exec. The wait's exec then returns the
-// application's code, which is not the wait's own wake code: the publication is not adopted (nothing is handed to a window
-// that is shutting down), its object is freed exactly once off the waiter, and the wait reports Quitting.
-TEST(ClipLoadWorker, R12_A1_ATimelyPublicationIsNotAdoptedUnderAQuit)
-{
-    auto clock = std::make_shared<StampClock>();
-    auto opened = std::make_shared<Latch>();
-    Clip clip( 2048, 16200 );
-    FreeLog freed;
-    clipload::ClipLoader loader(
-        [clock, opened, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
-        {
-            opened->wait();
-            clock->arm( 10, 11 );
-            return &clip.video;
-        },
-        [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
-    loader.setClock( stampClockFn( clock ) );
-    QTimer::singleShot( 20, [clock, opened]()
-    {
-        opened->release();
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
-        while( !clock->stampTaken.load( std::memory_order_acquire ) && std::chrono::steady_clock::now() < until )
-            std::this_thread::yield();
-        QCoreApplication::exit( 3 );
-    } );
-    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A1-quit-timely" ) ), 200 );
-    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
-    QCoreApplication::exec();
-    std::printf( "    quit after timely publish: outcome=%s stall=%s stamped=%d\n", clipload::outcomeName( res.outcome ),
-                 clipload::stallReasonName( res.stallReason ), clock->stampTaken.load() ? 1 : 0 );
-    ASSERT_TRUE( clock->stampTaken.load() );   // control: the publication was timely and complete before the quit
-    ASSERT_TRUE( res.object == nullptr );
-    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
-    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
-    ASSERT_TRUE( pumpUntil( [&]() { return freed.total() == 1 && loader.abandonedRunning() == 0; }, 5000 ) );
 }
 
 // r12 (adversary 351d96d2 A3): the worker's canonical lookups are two filesystem queries (the file's sidecar key, then the
@@ -2817,77 +2741,6 @@ TEST(ClipLoadWorker, R15_P8A3_FinalPathAsksTheStartGateBeforeItsSecondQuery)
     ASSERT_TRUE( gated.isEmpty() );
     ASSERT_TRUE( asks.load() >= 1 );
 #endif
-}
-
-namespace
-{
-// r15 (adversary P8-A4): the clock of the load that follows a quit. The GUI thread's 2nd read (the deadline timer's start,
-// taken before the first wait check) returns only once the worker has made two reads after its opener returned (its check
-// right before the exchange, and its stamp right after it), so the worker has published BEFORE the waiter's first check.
-struct PublishFirstClock
-{
-    std::atomic<int> guiReads{ 0 };
-    std::atomic<int> workerReadsAfterOpen{ 0 };
-    std::atomic<bool> openerReturned{ false };
-    std::thread::id gui = std::this_thread::get_id();
-    clipload::MonoClock fn()
-    {
-        return [this]() -> qint64
-        {
-            if( std::this_thread::get_id() == gui )
-            {
-                if( guiReads.fetch_add( 1, std::memory_order_acq_rel ) == 1 )
-                {
-                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
-                    while( workerReadsAfterOpen.load( std::memory_order_acquire ) < 2 && std::chrono::steady_clock::now() < until )
-                        std::this_thread::yield();
-                }
-                return 0;
-            }
-            if( openerReturned.load( std::memory_order_acquire ) ) workerReadsAfterOpen.fetch_add( 1, std::memory_order_acq_rel );
-            return 0;
-        };
-    }
-};
-}
-
-// r15 (adversary P8-A4 / P9-A2): a batch open (several files, one loader) continues after a load that returned Quitting.
-// The next load's worker publishes before the waiter's first wait check, so its exec never runs and cannot report the
-// quit: that load was adopted during shutdown. Oracle: after a Quitting load, every later load of the loader is Stalled
-// (Quitting) and starts no worker (its opener is never entered); nothing is handed to a window that is shutting down.
-TEST(ClipLoadWorker, R15_P8A4_ALoadAfterAQuittingLoadIsNeverAdopted)
-{
-    Latch latch;
-    LatchReleaser releaseAtEnd{ latch };
-    Clip clipA( 2048, 16200 );
-    Clip clipB( 2048, 16200 );
-    std::atomic<int> opensB{ 0 };
-    PublishFirstClock clockB;
-    clipload::ClipLoader loader(
-        [&]( const QString &path, int, int *, char * ) -> mlvObject_t *
-        {
-            if( path.endsWith( QStringLiteral( "A15" ) ) ) { latch.wait(); return &clipA.video; }
-            ++opensB;
-            clockB.openerReturned.store( true, std::memory_order_release );
-            return &clipB.video;
-        },
-        []( mlvObject_t * ) {} );
-    DrainAtEnd drainAtEnd{ latch, loader };
-    QTimer::singleShot( 20, []() { QCoreApplication::exit( 0 ); } );
-    const clipload::Result first = loader.load( job( 1, QStringLiteral( "seam:quit-batch-A15" ) ), 60000 );
-    loader.setClock( clockB.fn() );
-    const clipload::Result second = loader.load( job( 2, QStringLiteral( "seam:quit-batch-B15" ) ), 200 );
-    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
-    QCoreApplication::exec();
-    pumpUntil( [&]() { return opensB.load() > 0; }, 50 );
-    std::printf( "    first=%s/%s second=%s/%s opensB=%d\n", clipload::outcomeName( first.outcome ),
-                 clipload::stallReasonName( first.stallReason ), clipload::outcomeName( second.outcome ),
-                 clipload::stallReasonName( second.stallReason ), opensB.load() );
-    ASSERT_TRUE( first.stallReason == clipload::StallReason::Quitting );   // control: the first load saw the quit
-    ASSERT_TRUE( second.object == nullptr );
-    ASSERT_TRUE( second.outcome == clipload::Outcome::Stalled );
-    ASSERT_TRUE( second.stallReason == clipload::StallReason::Quitting );
-    ASSERT_EQ( 0, opensB.load() );
 }
 
 namespace
@@ -3200,41 +3053,6 @@ TEST(ClipLoadWorker, R17_A2_ARelativeSpellingOfAStalledFileIsHeld)
     ASSERT_FALSE( other );
 }
 
-// r17 (adversary pass 10 A7): a quit dispatched by the CALLER's own event pump between two loads of a batch (no wait of
-// this loader saw it). The next worker publishes before the waiter's first check (PublishFirstClock), so the wait ran no
-// exec and r16 adopted the clip during shutdown. Oracle: that load is Stalled (Quitting) with no object, and the load after
-// it starts no worker.
-TEST(ClipLoadWorker, R17_A7_AQuitPumpedByTheCallerBetweenLoadsIsNeverAdopted)
-{
-    Clip clip( 2048, 16200 );
-    std::atomic<int> opens{ 0 };
-    PublishFirstClock clock;
-    clipload::ClipLoader loader(
-        [&]( const QString &, int, int *, char * ) -> mlvObject_t *
-        {
-            ++opens;
-            clock.openerReturned.store( true, std::memory_order_release );
-            return &clip.video;
-        },
-        []( mlvObject_t * ) {} );
-    loader.setClock( clock.fn() );
-    QCoreApplication::exit( 0 );   // the batch's processEvents ran the scheduled exit, outside any wait of this loader
-    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:quit-pumped-A17" ) ), 200 );
-    const clipload::Result next = loader.load( job( 2, QStringLiteral( "seam:quit-pumped-B17" ) ), 200 );
-    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
-    QCoreApplication::exec();
-    pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 );
-    std::printf( "    res=%s/%s next=%s/%s opens=%d\n", clipload::outcomeName( res.outcome ),
-                 clipload::stallReasonName( res.stallReason ), clipload::outcomeName( next.outcome ),
-                 clipload::stallReasonName( next.stallReason ), opens.load() );
-    ASSERT_TRUE( res.object == nullptr );
-    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
-    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
-    ASSERT_TRUE( next.outcome == clipload::Outcome::Stalled );
-    ASSERT_TRUE( next.stallReason == clipload::StallReason::Quitting );
-    ASSERT_EQ( 1, opens.load() );
-}
-
 namespace
 {
 struct R17StampAfterGrace
@@ -3244,6 +3062,7 @@ struct R17StampAfterGrace
     std::atomic<bool> released{ false };
     std::atomic<int> releaseAt{ clipload::kStampGraceMs };   // the grace clock's read on which the stamp is released
     std::atomic<qint64> stampValue{ 199 };                    // the worker's stamp (publishedAt)
+    std::atomic<bool> inGrace{ false };                       // r18 (D3): the wait itself has ended
     std::chrono::steady_clock::time_point base = std::chrono::steady_clock::now();
 };
 R17StampAfterGrace &r17StampAfterGrace()
@@ -3254,9 +3073,17 @@ R17StampAfterGrace &r17StampAfterGrace()
 // The grace poll's fake clock: 1 ms per read. On the read that reaches the cutoff (base + kStampGraceMs), the worker is
 // released first and makes its stamp (publishedAt 199), so the poll's last finished() read (taken BEFORE this read) was
 // false while the stamp exists when the waiter decides.
+// r18 (D3, forced companion): this seam now also paces the wait itself (setStampWaitClock). During the wait it stands
+// still (base) until the worker has made its exchange (its second clock read, the blocked stamp); the next read is the
+// grace poll's first, read 0, as before r18.
 std::chrono::steady_clock::time_point r17StampAfterGraceNow()
 {
     R17StampAfterGrace &s = r17StampAfterGrace();
+    if( !s.inGrace.load( std::memory_order_acquire ) )
+    {
+        if( s.clock->workerReads.load( std::memory_order_acquire ) < 2 ) return s.base;
+        s.inGrace.store( true, std::memory_order_release );
+    }
     const int n = s.calls.fetch_add( 1, std::memory_order_acq_rel );
     if( n >= s.releaseAt.load( std::memory_order_acquire ) && !s.released.exchange( true ) )
     {
@@ -3269,7 +3096,16 @@ std::chrono::steady_clock::time_point r17StampAfterGraceNow()
     }
     return s.base + std::chrono::milliseconds( n );
 }
-void r17NoSleep( steady_poll::Duration ) {}
+// r18 (D3, forced companion): the grace poll sleeps no real time; the wait's own sleep waits (bounded) until the worker
+// has made its exchange, so the wait leaves on the publication, not on a fake clock that ran ahead of a real thread.
+void r17NoSleep( steady_poll::Duration )
+{
+    R17StampAfterGrace &s = r17StampAfterGrace();
+    if( s.inGrace.load( std::memory_order_acquire ) ) return;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+    while( s.clock->workerReads.load( std::memory_order_acquire ) < 2 && std::chrono::steady_clock::now() < until )
+        std::this_thread::yield();
+}
 }
 
 // r17 (adversary pass 10 A8): the grace wait returned false (no stamp by its cutoff), then the waiter re-read the stamp and
@@ -3285,6 +3121,7 @@ TEST(ClipLoadWorker, R17_A8_AStampAfterTheGraceCutoffIsNotAdmitted)
     r17StampAfterGrace().released.store( false );
     r17StampAfterGrace().releaseAt.store( clipload::kStampGraceMs );
     r17StampAfterGrace().stampValue.store( 199 );
+    r17StampAfterGrace().inGrace.store( false );
     FreeLog freed;
     Clip clip( 2174, 16200 );
     clipload::ClipLoader loader(
@@ -3341,6 +3178,7 @@ TEST(ClipLoadWorker, R17_A8_StampReleaseSweptAcrossTheGraceCutoff)
             r17StampAfterGrace().released.store( false );
             r17StampAfterGrace().releaseAt.store( r );
             r17StampAfterGrace().stampValue.store( stampValue );
+            r17StampAfterGrace().inGrace.store( false );
             Clip clip( 2174, 16200 );
             clipload::ClipLoader loader(
                 [clock, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
@@ -3748,4 +3586,186 @@ TEST(ClipLoadWorker, R18_D4_ADirectoryAliasInTheChainToOneAbsentIndexSharesAKey)
     clipload::clipOpenStartGate() = nullptr;
     ASSERT_TRUE( gated.isEmpty() );
     ASSERT_TRUE( asks.load() >= 1 );
+}
+
+// r18 (D1, TIMING-BOUND SWEEP): the admission contract across its 2000 ms bound, fake clock only (no real sleep). The key
+// costs 0..4000 ms in 100 ms steps against per-frame read costs {0, 400, 1000} ms: 41 x 3 = 123 points. Oracle at every
+// point: the replayed fields equal the admission-wrapped live control (runD1Point), and the replay reads nothing live.
+TEST(ClipLoadWorker, R18_D1_AdmissionSweptAcrossTheBudget)
+{
+    int points = 0;
+    int mismatches = 0;
+    int refusedAll = 0;
+    for( qint64 keyCost = 0; keyCost <= 4000; keyCost += 100 )
+    {
+        for( const qint64 frameCost : { qint64( 0 ), qint64( 400 ), qint64( 1000 ) } )
+        {
+            const D1Point p = runD1Point( keyCost, frameCost );
+            ++points;
+            if( p.controlAsked > 0 && p.unreadable == static_cast<size_t>( p.controlAsked ) ) ++refusedAll;
+            if( !p.seam || !p.hadPrefetch || !sameFields( p.control, p.replay ) || p.replayLiveReads != 0 )
+            {
+                ++mismatches;
+                std::printf( "    D1 sweep key=%lld frame=%lld control=%d/%s replay=%d/%s replayLive=%d\n",
+                             static_cast<long long>( keyCost ), static_cast<long long>( frameCost ), p.control.validatorVersion,
+                             qPrintable( p.control.verdict ), p.replay.validatorVersion, qPrintable( p.replay.verdict ),
+                             p.replayLiveReads );
+            }
+        }
+    }
+    std::printf( "    admission sweep: points=%d refusedAll=%d mismatches=%d\n", points, refusedAll, mismatches );
+    ASSERT_EQ( 123, points );
+    ASSERT_TRUE( refusedAll > 0 );   // control: the sweep crosses the bound
+    ASSERT_EQ( 0, mismatches );
+}
+
+namespace
+{
+// r18 (D3 sweep): one fake time T (ms) behind the load clock and the steady clock of the wait; only the wait's sleep moves
+// it. The worker waits inside the opener until T reaches the publication time P (the sleep opens its gate there, then waits
+// until the worker has made its exchange and its stamp); its own clock reads after the gate return P, so P is the
+// publication clock. P >= the deadline never opens during the wait: that worker is released after load() returned.
+struct D3Sweep
+{
+    std::atomic<qint64> now{ 0 };
+    std::atomic<qint64> publishAt{ 0 };
+    std::atomic<bool> inOpener{ false };
+    std::atomic<bool> gateOpen{ false };
+    std::atomic<int> workerReads{ 0 };
+    std::atomic<int> sleeps{ 0 };
+    std::mutex m;
+    std::thread::id worker;
+    bool hasWorker = false;
+    std::chrono::steady_clock::time_point base = std::chrono::steady_clock::now();
+    qint64 deadline = 200;
+};
+D3Sweep &d3Sweep()
+{
+    static D3Sweep state;
+    return state;
+}
+bool d3OnWorker()
+{
+    D3Sweep &s = d3Sweep();
+    std::lock_guard<std::mutex> lock( s.m );
+    return s.hasWorker && s.worker == std::this_thread::get_id();
+}
+std::chrono::steady_clock::time_point d3Now()
+{
+    D3Sweep &s = d3Sweep();
+    return s.base + std::chrono::milliseconds( s.now.load( std::memory_order_acquire ) );
+}
+void d3Sleep( steady_poll::Duration span )
+{
+    D3Sweep &s = d3Sweep();
+    s.sleeps.fetch_add( 1, std::memory_order_acq_rel );
+    // the worker's preparation takes real time: fake time moves only once it waits inside the opener
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+    while( !s.inOpener.load( std::memory_order_acquire ) && std::chrono::steady_clock::now() < until ) std::this_thread::yield();
+    const qint64 step = std::chrono::duration_cast<std::chrono::milliseconds>( span ).count();
+    const qint64 t = s.now.fetch_add( step, std::memory_order_acq_rel ) + step;
+    const qint64 p = s.publishAt.load( std::memory_order_acquire );
+    if( p < s.deadline && t >= p && !s.gateOpen.exchange( true ) )
+    {
+        while( s.workerReads.load( std::memory_order_acquire ) < 2 && std::chrono::steady_clock::now() < until + std::chrono::seconds( 3 ) )
+            std::this_thread::yield();
+        for( int i = 0; i < 20000; ++i ) std::this_thread::yield();   // the stamp's store right after its read
+    }
+}
+}
+
+// r18 (D3, TIMING-BOUND SWEEP): the non-dispatching wait, every timing input swept across its bounds. Fake load clock and
+// fake steady clock and sleep (setClock / setStampWaitClock), no real sleep. The publication clock P runs 0..200 + 3 x
+// kSliceMs in 1 ms steps against slowMs {0, 100, 200, 201}, deadline 200 ms. Oracle at every point: adopted iff P < 200
+// (published before deadlineAt, or by the stamp-grace rule when the wait sees it at 200); otherwise Stalled (deadline).
+// onSlow ran exactly once iff a pass of the poll at or after slowMs found the job still running before the wait left
+// (passes run at T = 0, 2, ... while T < 200; the job runs until the first T >= max( P, 2 ) when P < 200); never otherwise.
+// The wait slept at most ceil( 200 / kSliceMs ) + 2 times, and a zero timer armed before load() had not run at its return.
+TEST(ClipLoadWorker, R18_D3_NonDispatchingWaitSweep)
+{
+    D3Sweep &s = d3Sweep();
+    const qint64 kDeadline = s.deadline;
+    const int maxSleeps = static_cast<int>( ( kDeadline + steady_poll::kSliceMs - 1 ) / steady_poll::kSliceMs ) + 2;
+    int points = 0;
+    int adopted = 0;
+    int slowCalls = 0;
+    int mismatches = 0;
+    for( const int slowMs : { 0, 100, 200, 201 } )
+    {
+        for( qint64 p = 0; p <= kDeadline + 3 * steady_poll::kSliceMs; ++p )
+        {
+            s.now.store( 0 );
+            s.publishAt.store( p );
+            s.inOpener.store( false );
+            s.gateOpen.store( false );
+            s.workerReads.store( 0 );
+            s.sleeps.store( 0 );
+            {
+                std::lock_guard<std::mutex> lock( s.m );
+                s.hasWorker = false;
+            }
+            Clip clip( 2048, 16200 );
+            clipload::ClipLoader loader(
+                [&clip]( const QString &, int, int *, char * ) -> mlvObject_t *
+                {
+                    D3Sweep &st = d3Sweep();
+                    {
+                        std::lock_guard<std::mutex> lock( st.m );
+                        st.worker = std::this_thread::get_id();
+                        st.hasWorker = true;
+                    }
+                    st.inOpener.store( true, std::memory_order_release );
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 10 );
+                    while( !st.gateOpen.load( std::memory_order_acquire ) && std::chrono::steady_clock::now() < until )
+                        std::this_thread::yield();
+                    return &clip.video;
+                },
+                []( mlvObject_t * ) {} );
+            loader.setClock( []() -> qint64
+            {
+                D3Sweep &st = d3Sweep();
+                if( st.gateOpen.load( std::memory_order_acquire ) && d3OnWorker() )
+                {
+                    st.workerReads.fetch_add( 1, std::memory_order_acq_rel );
+                    return st.publishAt.load( std::memory_order_acquire );
+                }
+                return st.now.load( std::memory_order_acquire );
+            } );
+            loader.setStampWaitClock( &d3Now, &d3Sleep );
+            auto zeroTimer = std::make_shared<std::atomic<int>>( 0 );
+            QTimer::singleShot( 0, [zeroTimer]() { zeroTimer->fetch_add( 1 ); } );
+            int slow = 0;
+            const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:D3-sweep-%1-%2" ).arg( slowMs ).arg( p ) ),
+                                                      static_cast<int>( kDeadline ), std::function<bool()>(), [&slow]() { ++slow; },
+                                                      slowMs );
+            const int timerAtReturn = zeroTimer->load();
+            const int sleeps = s.sleeps.load();
+            s.gateOpen.store( true, std::memory_order_release );   // a worker still in the opener is released now
+            pumpUntil( [&]() { return loader.abandonedRunning() == 0 && zeroTimer->load() == 1; }, 5000 );
+            const bool isAdopted = res.outcome == clipload::Outcome::Adopted && res.object == &clip.video;
+            const bool expectAdopted = p < kDeadline;
+            const qint64 firstPass = ( slowMs + 1 ) / 2 * 2;   // the first pass at or after slowMs (passes run at even T)
+            const qint64 published = std::max<qint64>( p, 2 );   // the job runs on every pass before this T
+            const bool expectSlow = firstPass < kDeadline && ( p >= kDeadline || firstPass < published );
+            const bool stalledRight = isAdopted
+                                   || ( res.object == nullptr && res.outcome == clipload::Outcome::Stalled
+                                        && res.stallReason == clipload::StallReason::Deadline );
+            const bool ok = isAdopted == expectAdopted && stalledRight && slow == ( expectSlow ? 1 : 0 )
+                         && sleeps <= maxSleeps && timerAtReturn == 0;
+            ++points;
+            if( isAdopted ) ++adopted;
+            slowCalls += slow;
+            if( !ok )
+            {
+                ++mismatches;
+                std::printf( "    D3 sweep slowMs=%d P=%lld outcome=%s stall=%s slow=%d expectSlow=%d sleeps=%d timer=%d\n", slowMs,
+                             static_cast<long long>( p ), clipload::outcomeName( res.outcome ),
+                             clipload::stallReasonName( res.stallReason ), slow, expectSlow ? 1 : 0, sleeps, timerAtReturn );
+            }
+        }
+    }
+    std::printf( "    non-dispatching wait sweep: points=%d adopted=%d slowCalls=%d maxSleeps=%d mismatches=%d\n", points, adopted,
+                 slowCalls, maxSleeps, mismatches );
+    ASSERT_EQ( 4 * ( static_cast<int>( kDeadline ) + 3 * steady_poll::kSliceMs + 1 ), points );
+    ASSERT_EQ( 0, mismatches );
 }

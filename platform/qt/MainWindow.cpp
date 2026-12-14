@@ -14336,9 +14336,9 @@ void MainWindow::on_actionFcpxmlSelectionAssistant_triggered()
 }
 
 // GUI-CLIP-LOAD-IO-OFF-THREAD-1: the clip open (and, with a receipt hint, that receipt's raw-levels key and sampled frame
-// reads) runs on a worker that owns the new object ALONE until it publishes it (ClipLoadWorker.h). This thread waits on a
-// bounded event loop that defers user input and never blocks in a native read; at the deadline the worker is abandoned
-// and frees its own late result. 0: *newObject is the adopted object (*mlvErr / mlvErrMsg as the loader set them, the
+// reads) runs on a worker that owns the new object ALONE until it publishes it (ClipLoadWorker.h). This thread waits in a
+// bounded poll that dispatches no event (r18 D3: no timer, posted event or drop runs inside it) and never blocks in a native
+// read; at the deadline the worker is abandoned and frees its own late result. 0: *newObject is the adopted object (*mlvErr / mlvErrMsg as the loader set them, the
 // caller frees it on an error as before) and *prefetch the worker's recording. Otherwise a refusal code: nothing was
 // adopted and the retained clip is untouched.
 int MainWindow::loadClipOffGuiThread( const QString &fileName, int mlvOpenMode, const ReceiptSettings *receiptHint,
@@ -14392,6 +14392,7 @@ int MainWindow::loadClipOffGuiThread( const QString &fileName, int mlvOpenMode, 
         [this, &status, &statusShown]()
         {
             statusBar()->showMessage( status, 0 );
+            statusBar()->repaint();   // r18 (D3): the wait runs no event loop, so the status is painted here
             statusShown = true;
         } );
     if( statusShown && statusBar()->currentMessage() == status ) statusBar()->clearMessage();
@@ -14416,12 +14417,12 @@ int MainWindow::loadClipOffGuiThread( const QString &fileName, int mlvOpenMode, 
         // r4 (advisory A11): the message says what happened to THIS file
         const QString message = clipload::stallMessage( QFileInfo( fileName ).fileName(), loaded.stallReason,
                                                         clipload::clipLoadDeadlineMs() );
-        if( message.isEmpty() ) return kClipOpenAbortedStalled;   // the application is quitting: logged only
         if( !reportUnattended( message, true ) )
         QMessageBox::warning( this, tr( "MLV Error" ), message );
         return kClipOpenAbortedStalled;
     }
-    // The wait ran timers and queued events: a playback-prep task may have started since the guard before it.
+    // r18 (D3): the wait dispatches no event, so nothing on this thread starts a playback-prep task during it. The check
+    // stays as the guard right before the install, which pumps events itself.
     if( !playbackPrepQuiescentBeforeClipReplacement( reason ) )
     {
         logInteractionEvent( QStringLiteral( "clip_load.offthread" ), fields + QStringLiteral( " refused=prep_busy_after_wait" ) );
