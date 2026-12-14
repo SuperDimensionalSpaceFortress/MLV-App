@@ -1586,6 +1586,38 @@ TEST(ClipOpenAbortR12Wiring, A7_ASessionRowNeverReopensAFileThatStalled)
     ASSERT_EQ(body.count(QStringLiteral("openResult = openMlv( fileName );")), 1);
 }
 
+// r15 (adversary P8-A5 / P9-A1): the r12 refusal came AFTER the row's existence probes (the first QFile::exists, the
+// not-found loop and the open guard), so a row naming a file whose open stalled still queried that file (a share that
+// stopped answering blocks the GUI there). The stalled check is taken before the row's first pathname query, again after
+// the relative-path rewrite, and every automatic existence probe of the row is skipped for a stalled file. The user's own
+// Search pick stays a probe of the file the user chose.
+TEST(ClipOpenAbortR15Wiring, P8A5_TheStalledCheckComesBeforeEverySessionRowProbe)
+{
+    const QString source = mainWindowSource();
+    const QString body = bodyBetween(source, QStringLiteral("void MainWindow::openSession(QString fileNameSession)"),
+                                     QStringLiteral("void MainWindow::saveSession(QString fileName)"));
+    ASSERT_FALSE(body.isEmpty());
+    const int stalled = body.indexOf(QStringLiteral("bool stalledRow = clipLoadStalledSinceLastOpen( fileName );"));
+    const int firstProbe = body.indexOf(QStringLiteral("QFile( fileName ).exists()"));
+    const int rewrite = body.indexOf(QStringLiteral("fileName = QDir( QFileInfo( fileNameSession ).path() ).filePath( relativeName );"));
+    const int again = body.indexOf(QStringLiteral("stalledRow = clipLoadStalledSinceLastOpen( fileName );"), rewrite);
+    std::printf("    stalled=%d firstProbe=%d rewrite=%d again=%d\n", stalled, firstProbe, rewrite, again);
+    ASSERT_TRUE(stalled >= 0);
+    ASSERT_TRUE(firstProbe > stalled);
+    ASSERT_TRUE(rewrite > stalled);
+    ASSERT_TRUE(again > rewrite);
+    // every automatic probe of the row is guarded by the stalled check
+    const int probes = body.count(QStringLiteral("QFile( fileName ).exists()"));
+    const int guarded = body.count(QStringLiteral("!stalledRow && !QFile( fileName ).exists()"))
+                        + body.count(QStringLiteral("stalledRow || QFile( fileName ).exists()"));
+    std::printf("    probes=%d guarded=%d\n", probes, guarded);
+    ASSERT_EQ(3, probes);
+    ASSERT_EQ(probes, guarded);
+    ASSERT_TRUE(body.contains(QStringLiteral("if( QFile( fn ).exists() )")));   // the user's Search pick
+    // the r12 refusal stays: a stalled row opens nothing
+    ASSERT_TRUE(body.contains(QStringLiteral("if( clipLoadStalledSinceLastOpen( fileName ) ) openResult = kClipOpenAbortedStalled;")));
+}
+
 // r12 (adversary 351d96d2 A3): the dispatch's own filesystem query (is the path a CinemaDNG folder?) can return after the
 // waiter abandoned the open; the native loader is entered only when the worker's start gate still allows it, asked AFTER
 // that query, and no loader call precedes the gate.

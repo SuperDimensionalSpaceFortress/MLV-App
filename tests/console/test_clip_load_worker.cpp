@@ -2779,3 +2779,219 @@ TEST(ClipLoadWorker, R12_A3_FirstQueryReturnSweptAcrossTheDeadline)
     ASSERT_EQ( 21, points );
     ASSERT_EQ( 0, mismatches );
 }
+
+// r15 (adversary P8-A3 / P9-A4): finalPathOf is two filesystem queries on Windows (CreateFileW, then
+// GetFinalPathNameByHandleW on the handle). A CreateFileW that returned after the deadline or the abandon starts no second
+// query: the start gate is asked between them. Gate closed: the result is empty and the gate was asked. Control: with no
+// gate set (every thread but a clip-load worker) the same existing file resolves.
+TEST(ClipLoadWorker, R15_P8A3_FinalPathAsksTheStartGateBeforeItsSecondQuery)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString file = dir.filePath( QStringLiteral( "final-path.bin" ) );
+    {
+        QFile f( file );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 32, 'f' ) );
+    }
+    const QString open = clipload::finalPathOf( file );
+    std::atomic<int> asks{ 0 };
+    clipload::clipOpenStartGate() = [&asks]() { ++asks; return false; };
+    const QString gated = clipload::finalPathOf( file );
+    clipload::clipOpenStartGate() = nullptr;
+    std::printf( "    open=%s gated=%s asks=%d\n", qPrintable( open ), qPrintable( gated ), asks.load() );
+    ASSERT_FALSE( open.isEmpty() );   // control: the file resolves with no gate
+#ifdef Q_OS_WIN
+    ASSERT_TRUE( gated.isEmpty() );
+    ASSERT_TRUE( asks.load() >= 1 );
+#endif
+}
+
+namespace
+{
+// r15 (adversary P8-A4): the clock of the load that follows a quit. The GUI thread's 2nd read (the deadline timer's start,
+// taken before the first wait check) returns only once the worker has made two reads after its opener returned (its check
+// right before the exchange, and its stamp right after it), so the worker has published BEFORE the waiter's first check.
+struct PublishFirstClock
+{
+    std::atomic<int> guiReads{ 0 };
+    std::atomic<int> workerReadsAfterOpen{ 0 };
+    std::atomic<bool> openerReturned{ false };
+    std::thread::id gui = std::this_thread::get_id();
+    clipload::MonoClock fn()
+    {
+        return [this]() -> qint64
+        {
+            if( std::this_thread::get_id() == gui )
+            {
+                if( guiReads.fetch_add( 1, std::memory_order_acq_rel ) == 1 )
+                {
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+                    while( workerReadsAfterOpen.load( std::memory_order_acquire ) < 2 && std::chrono::steady_clock::now() < until )
+                        std::this_thread::yield();
+                }
+                return 0;
+            }
+            if( openerReturned.load( std::memory_order_acquire ) ) workerReadsAfterOpen.fetch_add( 1, std::memory_order_acq_rel );
+            return 0;
+        };
+    }
+};
+}
+
+// r15 (adversary P8-A4 / P9-A2): a batch open (several files, one loader) continues after a load that returned Quitting.
+// The next load's worker publishes before the waiter's first wait check, so its exec never runs and cannot report the
+// quit: that load was adopted during shutdown. Oracle: after a Quitting load, every later load of the loader is Stalled
+// (Quitting) and starts no worker (its opener is never entered); nothing is handed to a window that is shutting down.
+TEST(ClipLoadWorker, R15_P8A4_ALoadAfterAQuittingLoadIsNeverAdopted)
+{
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    Clip clipA( 2048, 16200 );
+    Clip clipB( 2048, 16200 );
+    std::atomic<int> opensB{ 0 };
+    PublishFirstClock clockB;
+    clipload::ClipLoader loader(
+        [&]( const QString &path, int, int *, char * ) -> mlvObject_t *
+        {
+            if( path.endsWith( QStringLiteral( "A15" ) ) ) { latch.wait(); return &clipA.video; }
+            ++opensB;
+            clockB.openerReturned.store( true, std::memory_order_release );
+            return &clipB.video;
+        },
+        []( mlvObject_t * ) {} );
+    DrainAtEnd drainAtEnd{ latch, loader };
+    QTimer::singleShot( 20, []() { QCoreApplication::exit( 0 ); } );
+    const clipload::Result first = loader.load( job( 1, QStringLiteral( "seam:quit-batch-A15" ) ), 60000 );
+    loader.setClock( clockB.fn() );
+    const clipload::Result second = loader.load( job( 2, QStringLiteral( "seam:quit-batch-B15" ) ), 200 );
+    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
+    QCoreApplication::exec();
+    pumpUntil( [&]() { return opensB.load() > 0; }, 50 );
+    std::printf( "    first=%s/%s second=%s/%s opensB=%d\n", clipload::outcomeName( first.outcome ),
+                 clipload::stallReasonName( first.stallReason ), clipload::outcomeName( second.outcome ),
+                 clipload::stallReasonName( second.stallReason ), opensB.load() );
+    ASSERT_TRUE( first.stallReason == clipload::StallReason::Quitting );   // control: the first load saw the quit
+    ASSERT_TRUE( second.object == nullptr );
+    ASSERT_TRUE( second.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( second.stallReason == clipload::StallReason::Quitting );
+    ASSERT_EQ( 0, opensB.load() );
+}
+
+namespace
+{
+// r15: a hard link (no elevation needed on Windows), so two index names are one physical file.
+bool makeHardLink( const QString &link, const QString &target )
+{
+#ifdef Q_OS_WIN
+    const QStringList args{ QStringLiteral( "/c" ), QStringLiteral( "mklink" ), QStringLiteral( "/H" ),
+                            QDir::toNativeSeparators( link ), QDir::toNativeSeparators( target ) };
+    return QProcess::execute( QStringLiteral( "cmd" ), args ) == 0 && QFileInfo( link ).exists();
+#else
+    return QProcess::execute( QStringLiteral( "ln" ), { target, link } ) == 0 && QFileInfo( link ).exists();
+#endif
+}
+}
+
+// r15 (adversary P8-A2 / P9-A3): two clips whose index names differ but are ONE physical file (B.MAPP a hard link to
+// A.MAPP; a symbolic link to one shared index is the same class) write one index, so their opens must never overlap. The
+// canonical keys keep the two index names apart; the claim must also hold the index's physical identity. A is held inside
+// the opener (abandoned), then B is loaded with the default keys. Oracle: B is refused Busy and never enters the loader;
+// once A is done, B opens. Identity rows: A's and B's identities share a key; a clip with no index file has none.
+TEST(ClipLoadWorker, R15_P8A2_TwoIndexNamesOfOnePhysicalFileAreNeverOpenedTogether)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString root = QDir::fromNativeSeparators( dir.path() );
+    for( const QString &name : { QStringLiteral( "A.bin" ), QStringLiteral( "B.bin" ), QStringLiteral( "C.bin" ),
+                                 QStringLiteral( "A.MAPP" ) } )
+    {
+        QFile f( root + QLatin1Char( '/' ) + name );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 64, 'x' ) );
+    }
+    ASSERT_TRUE( makeHardLink( root + QStringLiteral( "/B.MAPP" ), root + QStringLiteral( "/A.MAPP" ) ) );
+    const QString pathA = root + QStringLiteral( "/A.bin" );
+    const QString pathB = root + QStringLiteral( "/B.bin" );
+    std::printf( "    index keys: A=%s B=%s\n", qPrintable( clipload::canonicalIndexKey( pathA ) ),
+                 qPrintable( clipload::canonicalIndexKey( pathB ) ) );
+    Latch latch;
+    LatchReleaser releaseAtEnd{ latch };
+    Clip clipA( 2174, 16200 );
+    Clip clipB( 2174, 16200 );
+    std::atomic<int> opens{ 0 };
+    std::atomic<int> opensA{ 0 };
+    clipload::ClipLoader loader(
+        [&]( const QString &path, int, int *, char * ) -> mlvObject_t *
+        {
+            ++opens;
+            if( path.endsWith( QStringLiteral( "A.bin" ) ) ) { ++opensA; latch.wait(); return &clipA.video; }
+            return &clipB.video;
+        },
+        []( mlvObject_t * ) {} );
+    DrainAtEnd drainAtEnd{ latch, loader };
+    const clipload::Result first = stallInsideOpener( loader, job( 1, pathA ), [&]() { return opensA.load(); }, 150 );
+    ASSERT_TRUE( first.outcome == clipload::Outcome::Stalled );
+    const int opensBefore = opens.load();
+    const clipload::Result second = loader.load( job( 2, pathB ), 3000 );
+    std::printf( "    one physical index: second=%s stall=%s opens=%d->%d\n", clipload::outcomeName( second.outcome ),
+                 clipload::stallReasonName( second.stallReason ), opensBefore, opens.load() );
+    ASSERT_TRUE( second.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( second.stallReason == clipload::StallReason::Busy );
+    ASSERT_EQ( opensBefore, opens.load() );   // B never entered the loader
+    latch.release();
+    ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+    const clipload::Result third = loader.load( job( 3, pathB ), 3000 );
+    ASSERT_TRUE( third.outcome == clipload::Outcome::Adopted );
+}
+
+namespace
+{
+// r15: rewrites file with `fill` at its own size and sets its modification time back to exactly `mtimeMs`.
+bool rewriteKeepingSizeAndTime( const QString &file, char fill, qint64 mtimeMs )
+{
+    QFile f( file );
+    if( !f.open( QIODevice::ReadWrite ) ) return false;
+    const qint64 size = f.size();
+    if( !f.seek( 0 ) || f.write( QByteArray( static_cast<int>( size ), fill ) ) != size ) return false;
+    f.flush();
+    return f.setFileTime( QDateTime::fromMSecsSinceEpoch( mtimeMs ), QFileDevice::FileModificationTime );
+}
+}
+
+// r15 (adversary P8-A1 / P7-A7): a payload rewrite that keeps the size and sets the modification time back (a copy tool
+// that preserves times, or a deliberate touch) left statFingerprintOf equal, so a recording of the old payload replayed
+// over the new one. Variant 0 rewrites the base file, variant 1 its first chunk. A wall-clock gap of one timestamp tick
+// comes first (the change time is what must move). Oracle: the fingerprint differs after either rewrite, while the size
+// and modification time read back exactly as before (control).
+TEST(ClipLoadWorker, R15_P8A1_ASameSizeSameTimeRewriteChangesTheFingerprint)
+{
+    constexpr qint64 kMtime = 1500000000000;
+    for( const int variant : { 0, 1 } )
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE( dir.isValid() );
+        const QString base = dir.filePath( QStringLiteral( "fp-take.bin" ) );
+        const QString chunk = dir.filePath( QStringLiteral( "fp-take.b00" ) );
+        for( const QString &file : { base, chunk } )
+        {
+            QFile f( file );
+            ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+            f.write( QByteArray( 4096, 'a' ) );
+            f.close();
+            ASSERT_TRUE( f.open( QIODevice::ReadWrite ) );
+            ASSERT_TRUE( f.setFileTime( QDateTime::fromMSecsSinceEpoch( kMtime ), QFileDevice::FileModificationTime ) );
+        }
+        const QString before = clipload::statFingerprintOf( base, 2 );
+        pumpUntil( []() { return false; }, 40 );   // one timestamp tick, so the rewrite's change time differs
+        const QString target = variant == 0 ? base : chunk;
+        ASSERT_TRUE( rewriteKeepingSizeAndTime( target, 'b', kMtime ) );
+        const QFileInfo info( target );
+        ASSERT_EQ( 4096, static_cast<int>( info.size() ) );                       // control: same size
+        ASSERT_TRUE( info.lastModified().toMSecsSinceEpoch() == kMtime );        // control: same modification time
+        const QString after = clipload::statFingerprintOf( base, 2 );
+        std::printf( "    variant=%d before=%s after=%s\n", variant, qPrintable( before ), qPrintable( after ) );
+        ASSERT_FALSE( before.isEmpty() );
+        ASSERT_TRUE( before != after );
+    }
+}
