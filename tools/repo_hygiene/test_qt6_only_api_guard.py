@@ -10,6 +10,7 @@ not inside the Qt 6 arm of a version check (precedent: GpuWindowViewerInputForwa
 """
 from __future__ import annotations
 
+import bisect
 import re
 import unittest
 from pathlib import Path
@@ -30,6 +31,7 @@ QT6_ONLY_CALL = re.compile(
 )
 # `%:` is the digraph spelling of `#` (pass 2 A3).
 DIRECTIVE = re.compile(r"^\s*(?:#|%:)\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
+PREPROCESSOR = re.compile(r"^\s*(?:#|%:)")
 RAW_STRING_PREFIXES = ("R", "LR", "uR", "UR", "u8R")
 RAW_STRING_OPEN = re.compile(r'([^()\\\s"]{0,16})\(')
 # Only the plain condition counts as a Qt 6 branch: a negated or compound one (r3 adversary A1:
@@ -114,7 +116,12 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
     # Each frame: [kind, arm]. kind "qt6ge" (#if QT_VERSION >= ...(6), "qt6lt" (#if QT_VERSION < ...(6)
     # or "other"; arm is "qt6" when the current arm compiles only on Qt 6, else "no".
     stack: list[list[str]] = []
-    found: list[tuple[int, str]] = []
+    # Per logical line: its physical number, its code text ("" for a conditional directive) and
+    # whether it sits in a Qt 6 arm. The access is then matched over the
+    # newline-joined text, so `e->\n position()` is seen; the report names the member-name line.
+    numbers: list[int] = []
+    codes: list[str] = []
+    in_qt6_arm: list[bool] = []
     for number, line in _logical_lines(text):
         directive = DIRECTIVE.match(line)
         if directive:
@@ -134,9 +141,31 @@ def unguarded_qt6_calls(text: str) -> list[tuple[int, str]]:
                 stack[-1][1] = "qt6" if kind == "qt6lt" else "no"
             elif keyword == "endif" and stack:
                 stack.pop()
-            continue
-        if QT6_ONLY_CALL.search(line) and not any(arm == "qt6" for _, arm in stack):
-            found.append((number, line.strip()))
+            line = ""
+        numbers.append(number)
+        codes.append(line)
+        in_qt6_arm.append(any(arm == "qt6" for _, arm in stack))
+    # A preprocessor line (a `#define` body) ends at its newline: a `;` after it stops the next line
+    # from joining a trailing `->`. A conditional directive is blank above, so a match joins across
+    # it like whitespace and is judged by the arm at both of its ends (fail closed).
+    offsets: list[int] = []
+    pieces: list[str] = []
+    position = 0
+    for code in codes:
+        offsets.append(position)
+        piece = code + ("\n;\n" if PREPROCESSOR.match(code) else "\n")
+        pieces.append(piece)
+        position += len(piece)
+    found: list[tuple[int, str]] = []
+    reported: set[int] = set()
+    for match in QT6_ONLY_CALL.finditer("".join(pieces)):
+        first = bisect.bisect_right(offsets, match.start()) - 1
+        last = bisect.bisect_right(offsets, match.end() - 1) - 1
+        if (in_qt6_arm[first] and in_qt6_arm[last]) or last in reported:
+            continue  # guarded by a Qt 6 arm at both ends, or this line is already reported
+        reported.add(last)
+        source = " ".join(part.strip() for part in codes[first : last + 1] if part.strip())
+        found.append((numbers[last], source))
     return found
 
 
@@ -267,6 +296,95 @@ class Qt6OnlyApiGuardTests(unittest.TestCase):
             "auto q = e->position();\n"
         )
         self.assertEqual([n for n, _ in unguarded_qt6_calls(guarded)], [6])
+
+    def test_scanner_sees_a_member_access_split_across_a_line_break(self) -> None:
+        # QT-API-GUARD-LINE-BREAK-MEMBER-ACCESS-1: object, `.`/`->` and member name may be separated
+        # by whitespace that includes newlines; the report names the line of the member name.
+        cases = {
+            "arrow then newline": ("auto p = e->\n    position();\n", 2),
+            "dot then newline": ("auto p = e.\n    globalPosition();\n", 2),
+            "newline then arrow": ("auto p = e\n    ->scenePosition();\n", 2),
+            "newline then dot": ("auto p = e\n    .position();\n", 2),
+            "newline around the arrow": ("auto p = e\n    ->\n    position();\n", 3),
+            "qualified name split after the scope operator": (
+                "auto p = e->QMouseEvent::\n    position();\n",
+                2,
+            ),
+            "qualified name split on every token": (
+                "auto p = e->\n    QMouseEvent\n    ::\n    position();\n",
+                4,
+            ),
+            # a logical line is reported at its physical start line, here the `/* more` line
+            "blank lines and comments between": (
+                "auto p = e->\n\n    // note\n    /* more\n       note */ position();\n",
+                4,
+            ),
+            "after a statement on an earlier line": ("int a = 1;\nauto p = e->\n position();\n", 3),
+        }
+        for label, (fixture, line) in cases.items():
+            with self.subTest(label=label):
+                self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [line])
+
+    def test_split_member_access_reports_the_joined_source_text(self) -> None:
+        hits = unguarded_qt6_calls("auto p = e->\n    position();\n")
+        self.assertEqual(hits, [(2, "auto p = e-> position();")])
+
+    def test_split_member_access_is_reported_once_per_line(self) -> None:
+        fixture = "auto p = e->\n position(); auto q = e->globalPosition();\n"
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(fixture)], [2])
+
+    def test_split_member_access_follows_the_version_arm(self) -> None:
+        guarded = (
+            "#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\n"
+            "    return mouse->\n"
+            "        position();\n"
+            "#else\n"
+            "    return mouse->localPos();\n"
+            "#endif\n"
+        )
+        self.assertEqual(unguarded_qt6_calls(guarded), [])
+        wrong_arm = (
+            "#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\n"
+            "    return mouse->localPos();\n"
+            "#else\n"
+            "    return mouse->\n"
+            "        position();\n"
+            "#endif\n"
+        )
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(wrong_arm)], [5])
+        straddling = (
+            "#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)\n"
+            "    auto a = mouse->\n"
+            "#else\n"
+            "    auto a = mouse->\n"
+            "#endif\n"
+            "        position();\n"
+        )
+        self.assertEqual([n for n, _ in unguarded_qt6_calls(straddling)], [6])
+
+    def test_split_member_access_in_comments_and_literals_is_ignored(self) -> None:
+        fixtures = {
+            "line comment": "// auto p = e->\n// position();\nauto q = e->localPos();\n",
+            "line comment then code": "// e->\nposition();\n",
+            "block comment": "/* auto p = e->\n   position(); */\nauto q = e->localPos();\n",
+            "string with a splice": 'const char *s = "e->\\\n position()";\n',
+            "raw string": 'const char *s = R"(e->\nposition())";\n',
+            "char literal": "char c = '.';\nposition();\n",
+        }
+        for label, fixture in fixtures.items():
+            with self.subTest(label=label):
+                self.assertEqual(unguarded_qt6_calls(fixture), [])
+
+    def test_unrelated_neighbouring_lines_are_not_a_member_access(self) -> None:
+        fixtures = {
+            "statement end between": "auto a = e;\nposition();\n",
+            "operator elsewhere": "auto a = x->y;\nposition = 3;\n",
+            "directive between statements": "#define P e->\nposition();\n",
+            "identifier before dot-free line": "int position = 0;\nposition++;\n",
+        }
+        for label, fixture in fixtures.items():
+            with self.subTest(label=label):
+                self.assertEqual(unguarded_qt6_calls(fixture), [])
 
     def test_spliced_lines_keep_their_physical_line_numbers(self) -> None:
         fixture = "#define X a \\\n  b\nint y;\nauto p = e->position();\n"
