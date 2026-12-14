@@ -31,7 +31,11 @@
 #include <QtGlobal>
 #ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>   // r8 (A2): GetFinalPathNameByHandleW resolves junctions (finalPathOf)
+#else
+#include <sys/stat.h>            // r16 (P8-A2): stat's dev:ino is the index file's physical identity
 #endif
+#include <QFile>
+#include <QStringList>
 
 #include <algorithm>
 #include <atomic>
@@ -117,24 +121,66 @@ inline std::atomic<int> &statFingerprintCallsForTesting()
     static std::atomic<int> calls{ 0 };
     return calls;
 }
+// r16 (adversary P8-A1 / P7-A7): an existing file's metadata change time, which every payload write moves and which no
+// time-preserving copy or touch can set back (the modification time can be). "?" when it cannot be read. On Windows two
+// queries (the handle, then its basic info); cancelled is asked between them, so a late open starts no second query, and
+// *cut says so (the caller then drops its whole print).
+inline QString changeTimeOf( const QString &file, const std::function<bool()> &cancelled, bool *cut )
+{
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators( QFileInfo( file ).absoluteFilePath() );
+    const HANDLE h = CreateFileW( reinterpret_cast<const wchar_t *>( native.utf16() ), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_BACKUP_SEMANTICS, nullptr );
+    if( h == INVALID_HANDLE_VALUE ) return QStringLiteral( "?" );
+    if( cancelled && cancelled() )
+    {
+        CloseHandle( h );
+        *cut = true;
+        return QString();
+    }
+    FILE_BASIC_INFO basic{};
+    const BOOL ok = GetFileInformationByHandleEx( h, FileBasicInfo, &basic, sizeof( basic ) );
+    CloseHandle( h );
+    return ok ? QString::number( static_cast<qint64>( basic.ChangeTime.QuadPart ) ) : QStringLiteral( "?" );
+#else
+    Q_UNUSED( cancelled );
+    Q_UNUSED( cut );
+    const QDateTime changed = QFileInfo( file ).metadataChangeTime();
+    return changed.isValid() ? QString::number( changed.toMSecsSinceEpoch() ) : QStringLiteral( "?" );
+#endif
+}
+
 // r6 (adversary 22a419ce A11): cancelled (empty = never) is asked before every file's query, so a stat of a split clip
 // started for a load that then passed its deadline starts no further chunk query (the caller drops the partial result).
+// r16 (adversary P8-A1): each existing file's entry also carries its change time (changeTimeOf), so a rewrite that keeps
+// the size and sets the modification time back still changes the print; cancelled is asked before that second query too.
 inline QString statFingerprintOf( const QString &base, int filenum, const std::function<bool()> &cancelled = std::function<bool()>() )
 {
     if( base.isEmpty() ) return QString();
     statFingerprintCallsForTesting().fetch_add( 1, std::memory_order_acq_rel );
-    auto one = []( const QString &file ) -> QString
+    bool cut = false;
+    auto one = [&cancelled, &cut]( const QString &file ) -> QString
     {
         const QFileInfo info( file );
-        return info.exists() ? QStringLiteral( "%1:%2" ).arg( info.size() ).arg( info.lastModified().toMSecsSinceEpoch() )
-                             : QStringLiteral( "-" );
+        if( !info.exists() ) return QStringLiteral( "-" );
+        const QString entry = QStringLiteral( "%1:%2" ).arg( info.size() ).arg( info.lastModified().toMSecsSinceEpoch() );
+        if( cancelled && cancelled() )
+        {
+            cut = true;
+            return QString();
+        }
+        const QString changed = changeTimeOf( file, cancelled, &cut );
+        return cut ? QString() : entry + QLatin1Char( ':' ) + changed;
     };
     if( cancelled && cancelled() ) return QString();
     QString print = one( base );
+    if( cut ) return QString();
     for( int i = 1; i < filenum && base.size() >= 2; ++i )
     {
         if( cancelled && cancelled() ) return QString();
         print += QLatin1Char( '|' ) + one( base.left( base.size() - 2 ) + QStringLiteral( "%1" ).arg( i - 1, 2, 10, QLatin1Char( '0' ) ) );
+        if( cut ) return QString();
     }
     return print;
 }
@@ -690,6 +736,12 @@ inline QString finalPathOf( const QString &path )
                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                   FILE_FLAG_BACKUP_SEMANTICS, nullptr );
     if( h == INVALID_HANDLE_VALUE ) return QString();
+    // r16 (adversary P8-A3): an open that returned after the deadline or the abandon starts no second query
+    if( !clipOpenMayStart() )
+    {
+        CloseHandle( h );
+        return QString();
+    }
     std::vector<wchar_t> buf( 32768 );
     const DWORD n = GetFinalPathNameByHandleW( h, buf.data(), static_cast<DWORD>( buf.size() ),
                                                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS );
@@ -731,6 +783,50 @@ inline QString canonicalIndexKey( const QString &path )
     if( folder.isEmpty() && clipOpenMayStart() ) folder = QFileInfo( index.absolutePath() ).canonicalFilePath();
     if( folder.isEmpty() ) folder = index.absolutePath();
     return fileSpellingKey( folder + QLatin1Char( '/' ) + index.fileName() );
+}
+
+// r16 (adversary P8-A2): the PHYSICAL identity of the index file the loader writes (the requested spelling's index, as
+// canonicalIndexKey names it). Two index names can be one file (a hard link, or symbolic links to one shared index), and
+// the spelling keys keep them apart. Up to two keys: the symbolic link's target in the spelling keys' own form (a
+// dangling link included, so it collides with the clip whose index it names), and "id:" the volume and file index of the
+// file it opens to (stat dev:ino off Windows), when it exists. The start gate is asked between each two queries. Empty
+// for an index that does not exist and is no link. Worker only (filesystem calls).
+inline QStringList physicalIndexKeys( const QString &path )
+{
+    QStringList keys;
+    const QString native = QDir::fromNativeSeparators( path );
+    const int dot = native.lastIndexOf( QLatin1Char( '.' ) );
+    const QFileInfo index( dot >= 0 ? native.left( dot ) + QStringLiteral( ".MAPP" ) : native );
+    const QString indexPath = index.absoluteFilePath();
+    if( index.isSymbolicLink() )
+    {
+        if( !clipOpenMayStart() ) return keys;
+        const QString target = index.symLinkTarget();
+        if( !target.isEmpty() ) keys << fileSpellingKey( target );
+    }
+    if( !clipOpenMayStart() ) return keys;
+#ifdef Q_OS_WIN
+    const QString nativeIndex = QDir::toNativeSeparators( indexPath );
+    const HANDLE h = CreateFileW( reinterpret_cast<const wchar_t *>( nativeIndex.utf16() ), 0,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_BACKUP_SEMANTICS, nullptr );
+    if( h == INVALID_HANDLE_VALUE ) return keys;
+    if( !clipOpenMayStart() )
+    {
+        CloseHandle( h );
+        return keys;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = GetFileInformationByHandle( h, &info );
+    CloseHandle( h );
+    if( ok )
+        keys << QStringLiteral( "id:%1:%2:%3" ).arg( info.dwVolumeSerialNumber ).arg( info.nFileIndexHigh ).arg( info.nFileIndexLow );
+#else
+    struct stat st;
+    if( ::stat( QFile::encodeName( indexPath ).constData(), &st ) == 0 )
+        keys << QStringLiteral( "id:%1:%2" ).arg( static_cast<qulonglong>( st.st_dev ) ).arg( static_cast<qulonglong>( st.st_ino ) );
+#endif
+    return keys;
 }
 
 // r6 (adversary 22a419ce A10): a worker may outlive the application object (the waiter claims a publication without its
@@ -801,6 +897,7 @@ public:
     using Freer = std::function<void( mlvObject_t * )>;
     using ReaderFactory = std::function<rawlevels::FrameReader( mlvObject_t * )>;
     using SidecarKeyFn = std::function<QString( const QString &path )>;
+    using IndexIdentityFn = std::function<QStringList( const QString &path )>;   // r16 (P8-A2)
 
     ClipLoader( Opener opener, Freer freer, ReaderFactory readerFactory = ReaderFactory() )
         : m_opener( std::move( opener ) ),
@@ -809,6 +906,7 @@ public:
           m_clock( &steadyNowMs ),
           m_sidecarKey( &canonicalSidecarKey ),
           m_indexKey( &canonicalIndexKey ),
+          m_indexIdentity( &physicalIndexKeys ),
           m_abandoned( std::make_shared<Abandoned>() )
     {
     }
@@ -818,6 +916,8 @@ public:
     void setClock( MonoClock clock ) { m_clock = clock ? std::move( clock ) : MonoClock( &steadyNowMs ); }
     void setSidecarKey( SidecarKeyFn fn ) { m_sidecarKey = fn ? std::move( fn ) : SidecarKeyFn( &canonicalSidecarKey ); }
     void setIndexKey( SidecarKeyFn fn ) { m_indexKey = fn ? std::move( fn ) : SidecarKeyFn( &canonicalIndexKey ); }
+    // r16 (adversary P8-A2): the worker's physical identity keys of the index it writes (a test seam)
+    void setIndexIdentity( IndexIdentityFn fn ) { m_indexIdentity = fn ? std::move( fn ) : IndexIdentityFn( &physicalIndexKeys ); }
     // r11 (adversary b4b0f82c A2): the steady clock of the bounded wait for a late worker's stamp (a test seam)
     void setStampWaitClock( steady_poll::NowFn now, steady_poll::SleepFn sleep )
     {
@@ -847,6 +947,15 @@ public:
             result.outcome = Outcome::InFlight;
             return result;
         }
+        // r16 (adversary P8-A4): a wait of this loader already saw the application quit. A batch (several files, one loader)
+        // goes on after that load, and a later worker that publishes before its waiter's first check would be adopted
+        // without its exec ever running: every later load is refused here, before any clock read, and starts no worker.
+        if( m_quitSeen )
+        {
+            result.outcome = Outcome::Stalled;
+            result.stallReason = StallReason::Quitting;
+            return result;
+        }
         // Past the cap, or while an abandoned open of the same file or of a file sharing its sidecar is still running (in
         // MAPP mode both would write one index; and a retry of a file still stuck would only stall again). Lexical here;
         // the worker repeats the check on the canonical path before it may enter the loader (r3 A7).
@@ -869,6 +978,7 @@ public:
         const ReaderFactory readerFactory = m_readerFactory;
         const SidecarKeyFn sidecarKey = m_sidecarKey;
         const SidecarKeyFn indexKey = m_indexKey;
+        const IndexIdentityFn indexIdentity = m_indexIdentity;
         const MonoClock clock = m_clock;
         const std::shared_ptr<Abandoned> abandoned = m_abandoned;
         QObject *const receiver = openWakeGate();   // r6 (A10): every wake of this load goes through the gate
@@ -878,10 +988,11 @@ public:
         std::thread *worker = nullptr;
         try
         {
-            worker = new std::thread( [shared, job, opener, readerFactory, sidecarKey, indexKey, abandoned, receiver, clock,
-                                       deadlineAt]()
+            worker = new std::thread( [shared, job, opener, readerFactory, sidecarKey, indexKey, indexIdentity, abandoned,
+                                       receiver, clock, deadlineAt]()
             {
-                runWorker( shared, job, opener, readerFactory, sidecarKey, indexKey, abandoned, receiver, clock, deadlineAt );
+                runWorker( shared, job, opener, readerFactory, sidecarKey, indexKey, indexIdentity, abandoned, receiver, clock,
+                           deadlineAt );
             } );
         }
         catch( const std::system_error & ) { worker = nullptr; }
@@ -948,6 +1059,7 @@ public:
             deadline.stop();
             slow.stop();
         }
+        if( quitting ) m_quitSeen = true;   // r16 (P8-A4): every later load of this loader is refused
         if( shared->state.load( std::memory_order_acquire ) == kRunning ) abandonNow();   // the loop ended without a result
 
         const int state = shared->state.load( std::memory_order_acquire );
@@ -1085,21 +1197,20 @@ private:
             claimed.push_back( key );
             return true;
         }
-        // r8 (adversary d6f72f9e A2): both keys of one open (its canonical file's index and the index it really writes),
-        // claimed together under one lock: either one held refuses the open, and nothing is claimed then.
-        bool claimBoth( const QString &a, const QString &b )
+        // r8 (adversary d6f72f9e A2): every key of one open (its canonical file's index and the index it really writes; r16
+        // P8-A2: and that index's physical identity keys), claimed together under one lock: any one held refuses the open,
+        // and nothing is claimed then. The caller passes distinct keys (runWorker).
+        bool claimAll( const QStringList &keys )
         {
             std::lock_guard<std::mutex> lock( mutex );
-            if( std::find( claimed.begin(), claimed.end(), a ) != claimed.end() ) return false;
-            if( std::find( claimed.begin(), claimed.end(), b ) != claimed.end() ) return false;
-            claimed.push_back( a );
-            if( b != a ) claimed.push_back( b );
+            for( const QString &key : keys )
+                if( std::find( claimed.begin(), claimed.end(), key ) != claimed.end() ) return false;
+            for( const QString &key : keys ) claimed.push_back( key );
             return true;
         }
-        void unclaimBoth( const QString &a, const QString &b )
+        void unclaimAll( const QStringList &keys )
         {
-            unclaim( a );
-            if( b != a ) unclaim( b );
+            for( const QString &key : keys ) unclaim( key );
         }
         void unclaim( const QString &key )
         {
@@ -1183,8 +1294,9 @@ private:
 
     static void runWorker( const std::shared_ptr<Shared> &shared, const Job &job, const Opener &opener,
                            const ReaderFactory &readerFactory, const SidecarKeyFn &sidecarKey,
-                           const SidecarKeyFn &indexKey, const std::shared_ptr<Abandoned> &abandoned, QObject *receiver,
-                           const MonoClock &clock, qint64 deadlineAt )
+                           const SidecarKeyFn &indexKey, const IndexIdentityFn &indexIdentity,
+                           const std::shared_ptr<Abandoned> &abandoned, QObject *receiver, const MonoClock &clock,
+                           qint64 deadlineAt )
     {
         int err = 0;
         char msg[256] = { 0 };
@@ -1248,7 +1360,25 @@ private:
             return;
         }
         const QString written = indexKey ? indexKey( job.path ) : canonicalIndexKey( job.path );
-        if( !abandoned->claimBoth( key, written ) )
+        // r16 (adversary P8-A2): as between the first two keys, a late index query starts no identity query
+        if( !running() )
+        {
+            abandoned->remove( job.path );
+            return;
+        }
+        if( pastDeadline() )
+        {
+            giveUp();
+            abandoned->remove( job.path );
+            return;
+        }
+        // r16 (adversary P8-A2): the index's physical identity too, so two index names of one file (a hard link, links to
+        // one shared index) never overlap; every non-empty, distinct key is claimed together
+        QStringList keys{ key };
+        if( written != key ) keys << written;
+        for( const QString &id : indexIdentity ? indexIdentity( job.path ) : physicalIndexKeys( job.path ) )
+            if( !id.isEmpty() && !keys.contains( id ) ) keys << id;
+        if( !abandoned->claimAll( keys ) )
         {
             // r6 (A3 sibling): a canonical query that returned past the deadline reports the deadline, not Busy
             if( pastDeadline() )
@@ -1273,14 +1403,14 @@ private:
         // loader, which cannot be interrupted without touching video_mlv.c (successor GUI-CLIP-LOAD-CANCEL-1).
         if( !running() )
         {
-            abandoned->unclaimBoth( key, written );
+            abandoned->unclaimAll( keys );
             abandoned->remove( job.path );
             return;
         }
         if( pastDeadline() )
         {
             giveUp();
-            abandoned->unclaimBoth( key, written );
+            abandoned->unclaimAll( keys );
             abandoned->remove( job.path );
             return;
         }
@@ -1312,7 +1442,7 @@ private:
             if( shared->state.compare_exchange_strong( expected, kPublished, std::memory_order_acq_rel ) )
             {
                 stampPublished( shared, clock );   // r6 (A3): the waiter adopts only a stamp before the deadline
-                abandoned->unclaimBoth( key, written );   // the loader has returned: the object is the waiter's, its sidecar written
+                abandoned->unclaimAll( keys );   // the loader has returned: the object is the waiter's, its sidecar written
                 postWake( shared, receiver );
                 return;
             }
@@ -1324,7 +1454,7 @@ private:
         prefetch.reset();
         giveUp();
         if( obj && shared->freer ) shared->freer( obj );
-        abandoned->unclaimBoth( key, written );
+        abandoned->unclaimAll( keys );
         abandoned->remove( job.path );   // after the free: a retry of this file starts only once nothing holds it
     }
 
@@ -1334,6 +1464,8 @@ private:
     MonoClock m_clock;
     SidecarKeyFn m_sidecarKey;
     SidecarKeyFn m_indexKey;
+    IndexIdentityFn m_indexIdentity;   // r16 (P8-A2)
+    bool m_quitSeen = false;           // r16 (P8-A4): GUI thread only
     steady_poll::NowFn m_stampNow = steady_poll::steadyNow;        // r11 (A2)
     steady_poll::SleepFn m_stampSleep = steady_poll::relativeSleep;  // r11 (A2)
     std::shared_ptr<Abandoned> m_abandoned;

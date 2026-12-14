@@ -18469,17 +18469,23 @@ void MainWindow::openSession(QString fileNameSession)
                     //qDebug() << "Clip!" << Rxml.attributes().at(0).name() << Rxml.attributes().at(0).value();
                     //A clip with no attribute names no file (fable SESSION-CLIP-NO-ATTRIBUTE-BOUNDS-1)
                     QString fileName = Rxml.attributes().size() > 0 ? Rxml.attributes().at(0).value().toString() : QString();
+                    // r16 (adversary P8-A5): a row naming a file whose open stalled since the last successful open is not
+                    // queried at all (a share that stopped answering would block the GUI in the probe). The check is
+                    // lexical, taken before the row's first pathname query and again after the relative-path rewrite; every
+                    // automatic existence probe below is skipped for a stalled row, which the r12 refusal then opens nothing for.
+                    bool stalledRow = clipLoadStalledSinceLastOpen( fileName );
                     //If file is not there, search at alternative relative path for file
-                    if( !QFile( fileName ).exists() )
+                    if( !stalledRow && !QFile( fileName ).exists() )
                     {
                         if( Rxml.attributes().size() > 1 )
                         {
                             QString relativeName = Rxml.attributes().at(1).value().toString();
                             fileName = QDir( QFileInfo( fileNameSession ).path() ).filePath( relativeName );
+                            stalledRow = clipLoadStalledSinceLastOpen( fileName );
                         }
                     }
 
-                    while( !QFile( fileName ).exists() && !skipAll )
+                    while( !stalledRow && !QFile( fileName ).exists() && !skipAll )
                     {
                         if( !skipAll )
                         {
@@ -18525,7 +18531,7 @@ void MainWindow::openSession(QString fileNameSession)
                         mark = Rxml.attributes().value( "mark" ).toUShort();
                     }
 
-                    if( QFile( fileName ).exists() )
+                    if( stalledRow || QFile( fileName ).exists() )
                     {
                         //Save last file name
                         m_lastSessionFileName = fileName;

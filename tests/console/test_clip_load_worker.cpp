@@ -808,6 +808,12 @@ static R4A2SweepCounts runR4A2Sweep( const SweepRealDelayFn &realDelayMs )
                     if( !ok )
                         *realTimerWon = res.outcome == clipload::Outcome::Stalled && res.stallReason == clipload::StallReason::Deadline
                                         && res.object == nullptr && res.prefetch == nullptr && res.elapsedMs >= kDeadline;
+                    if( !ok && !*realTimerWon )
+                        std::printf( "[clip-load] R4 sweep adopted-point mismatch finish=%lld extra=%lld attempt=%d delay=%d "
+                                     "outcome=%s stall=%s elapsed=%lld object=%d prefetch=%d\n",
+                                     static_cast<long long>( finish ), static_cast<long long>( extra ), attempt, delayMs,
+                                     clipload::outcomeName( res.outcome ), clipload::stallReasonName( res.stallReason ),
+                                     static_cast<long long>( res.elapsedMs ), res.object ? 1 : 0, res.prefetch ? 1 : 0 );
                 }
                 else
                 {
@@ -2994,4 +3000,122 @@ TEST(ClipLoadWorker, R15_P8A1_ASameSizeSameTimeRewriteChangesTheFingerprint)
         ASSERT_FALSE( before.isEmpty() );
         ASSERT_TRUE( before != after );
     }
+}
+
+// r16 (adversary P8-A2, identity unit row): physicalIndexKeys of two clips whose index names are one hard-linked file share
+// a key; a clip with no index file has none; and with the start gate closed no identity query runs past the first.
+TEST(ClipLoadWorker, R16_P8A2_PhysicalIndexKeysOfOneHardLinkedIndexShareAKey)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString root = QDir::fromNativeSeparators( dir.path() );
+    for( const QString &name : { QStringLiteral( "A.bin" ), QStringLiteral( "B.bin" ), QStringLiteral( "C.bin" ),
+                                 QStringLiteral( "A.MAPP" ) } )
+    {
+        QFile f( root + QLatin1Char( '/' ) + name );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 64, 'x' ) );
+    }
+    ASSERT_TRUE( makeHardLink( root + QStringLiteral( "/B.MAPP" ), root + QStringLiteral( "/A.MAPP" ) ) );
+    const QStringList a = clipload::physicalIndexKeys( root + QStringLiteral( "/A.bin" ) );
+    const QStringList b = clipload::physicalIndexKeys( root + QStringLiteral( "/B.bin" ) );
+    const QStringList c = clipload::physicalIndexKeys( root + QStringLiteral( "/C.bin" ) );
+    std::atomic<int> asks{ 0 };
+    clipload::clipOpenStartGate() = [&asks]() { ++asks; return false; };
+    const QStringList gated = clipload::physicalIndexKeys( root + QStringLiteral( "/A.bin" ) );
+    clipload::clipOpenStartGate() = nullptr;
+    std::printf( "    A=%s B=%s C=%s gated=%s asks=%d\n", qPrintable( a.join( QLatin1Char( ',' ) ) ),
+                 qPrintable( b.join( QLatin1Char( ',' ) ) ), qPrintable( c.join( QLatin1Char( ',' ) ) ),
+                 qPrintable( gated.join( QLatin1Char( ',' ) ) ), asks.load() );
+    ASSERT_EQ( 1, static_cast<int>( a.size() ) );
+    ASSERT_TRUE( a == b );                // one physical file: one identity key
+    ASSERT_TRUE( c.isEmpty() );           // no index file, no link: no identity
+    ASSERT_TRUE( gated.isEmpty() );       // gate closed: no open query starts
+    ASSERT_TRUE( asks.load() >= 1 );
+    // a second file with its own index has another identity
+    {
+        QFile f( root + QStringLiteral( "/C.MAPP" ) );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 64, 'y' ) );
+    }
+    const QStringList c2 = clipload::physicalIndexKeys( root + QStringLiteral( "/C.bin" ) );
+    ASSERT_EQ( 1, static_cast<int>( c2.size() ) );
+    ASSERT_TRUE( c2 != a );
+}
+
+// r16 (adversary P8-A2, TIMING-BOUND SWEEP): the identity query added after the index query. Phase 0: the index query
+// returns at t; phase 1: the identity query itself returns at t (fake clock). t swept 100..300 ms in 10 ms steps against a
+// 200 ms deadline (21 points per phase). Oracle, phase 0: t < 200 -> the identity query and the opener each run once and
+// the open is adopted; t >= 200 -> neither runs, Stalled (deadline). Phase 1: the identity query runs once at every point;
+// t < 200 -> adopted with one open; t >= 200 -> no open, Stalled (deadline). Nothing stays claimed: a later load of the
+// same path is adopted. No real sleep decides any point.
+TEST(ClipLoadWorker, R16_P8A2_IdentityQuerySweptAcrossTheDeadline)
+{
+    constexpr qint64 kDeadline = 200;
+    int points = 0;
+    int mismatches = 0;
+    for( const int phase : { 0, 1 } )
+    {
+        for( qint64 t = 100; t <= 300; t += 10 )
+        {
+            FakeClock clock;
+            std::atomic<int> opens{ 0 };
+            std::atomic<int> identityQueries{ 0 };
+            Clip clip( 2048, 16200 );
+            clipload::ClipLoader loader(
+                [&opens, &clip]( const QString &, int, int *, char * ) -> mlvObject_t * { ++opens; return &clip.video; },
+                []( mlvObject_t * ) {} );
+            loader.setClock( clock.fn() );
+            loader.setSidecarKey( []( const QString &path ) -> QString { return clipload::sidecarStemKey( path ); } );
+            loader.setIndexKey( [&clock, t, phase]( const QString &path ) -> QString
+            {
+                if( phase == 0 ) clock.now.store( t, std::memory_order_release );
+                return clipload::fileSpellingKey( path );
+            } );
+            loader.setIndexIdentity( [&clock, &identityQueries, t, phase]( const QString & ) -> QStringList
+            {
+                ++identityQueries;
+                if( phase == 1 ) clock.now.store( t, std::memory_order_release );
+                return QStringList{ QStringLiteral( "id:sweep" ) };
+            } );
+            const QString path = QStringLiteral( "seam:P8A2-sweep-%1-%2" ).arg( phase ).arg( t );
+            const clipload::Result res = loader.load( job( 1, path ), static_cast<int>( kDeadline ) );
+            ASSERT_TRUE( pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 ) );
+            ++points;
+            const bool before = t < kDeadline;
+            const int wantIdentity = phase == 1 ? 1 : ( before ? 1 : 0 );
+            const bool ok = identityQueries.load() == wantIdentity
+                            && ( before ? ( res.outcome == clipload::Outcome::Adopted && opens.load() == 1 )
+                                        : ( res.outcome == clipload::Outcome::Stalled
+                                            && res.stallReason == clipload::StallReason::Deadline && opens.load() == 0 ) );
+            // nothing stays claimed: the same path (and its identity key) loads again once the clock is reset
+            clock.now.store( 0, std::memory_order_release );
+            loader.setIndexKey( []( const QString &p ) -> QString { return clipload::fileSpellingKey( p ); } );
+            loader.setIndexIdentity( []( const QString & ) -> QStringList { return QStringList{ QStringLiteral( "id:sweep" ) }; } );
+            // the first worker unclaims right after its exchange, which the waiter can see before that unclaim: retried
+            // (bounded) until the reload is adopted; a key that stays claimed never is
+            clipload::Result again;
+            bool released = false;
+            pumpUntil( [&]()
+            {
+                if( !released )
+                {
+                    again = loader.load( job( 2, path ), static_cast<int>( kDeadline ) );
+                    released = again.outcome == clipload::Outcome::Adopted;
+                }
+                return released;
+            }, 3000 );
+            if( !ok || !released )
+            {
+                ++mismatches;
+                std::printf( "    P8A2 sweep phase=%d t=%lld outcome=%s stall=%s identity=%d opens=%d again=%s\n", phase,
+                             static_cast<long long>( t ), clipload::outcomeName( res.outcome ),
+                             clipload::stallReasonName( res.stallReason ), identityQueries.load(), opens.load(),
+                             clipload::outcomeName( again.outcome ) );
+            }
+        }
+    }
+    std::printf( "    identity-query sweep: points=%d mismatches=%d\n", points, mismatches );
+    ASSERT_EQ( 42, points );
+    ASSERT_EQ( 0, mismatches );
 }
