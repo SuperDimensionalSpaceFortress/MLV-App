@@ -305,6 +305,40 @@ $script:summaryBeforeExit = $null   # r3: set once a refusal ends a run that alr
 # LEASE-BATCH-CLAIM-WAIT-GUARD-READ-REFUSAL-1 r3 (fable r2): a claim wait can go on past a read given up on, so a later usage stop must not wait out that stuck read, as Stop-PlanRefused does not
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("BATCH_USAGE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }
 
+function Get-LexicalFullPath([string]$Path) {
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r9 (adversary-39dd4518.json A1): [IO.Path]::GetFullPath with its last step left out. .NET takes GetFullPathNameW's answer (lexical: the
+    # process current directory and the path's own text) and then, when it holds a '~', expands each 8.3 name through GetLongPathNameW: a synchronous filesystem read, which a share
+    # that stopped answering holds before -DeadlineUtc applies. The expansion names the same file by its long name, so leaving it out changes no file a path opens; it only keeps
+    # the spelling. A \\?\ (or \??\) path is returned as given, as .NET does. Throws on an empty path or one with a null character, as GetFullPath does.
+    if (-not $IsWindows) { return [IO.Path]::GetFullPath($Path) }
+    if (-not ('VenueLeaseBatchLexicalPath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class VenueLeaseBatchLexicalPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFullPathNameW(string name, uint length, StringBuilder buffer, IntPtr filePart);
+    public static string Full(string path) {
+        if (string.IsNullOrEmpty(path)) { throw new ArgumentException("The path is empty.", "path"); }
+        if (path.IndexOf('\0') >= 0) { throw new ArgumentException("Null character in path.", "path"); }
+        if (path.Length >= 4 && path[0] == '\\' && (path[1] == '\\' || path[1] == '?') && path[2] == '?' && path[3] == '\\') { return path; }
+        uint size = 512;
+        while (true) {
+            StringBuilder sb = new StringBuilder((int)size);
+            uint n = GetFullPathNameW(path, size, sb, IntPtr.Zero);
+            if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (n < size) { return sb.ToString(); }
+            size = n + 1;
+        }
+    }
+}
+'@
+    }
+    [VenueLeaseBatchLexicalPath]::Full($Path)
+}
+
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json is split on commas (an entry that is itself an existing path is kept whole;
 # PWSH-FILE-ARRAY-PASSTHRU-1, test_pwsh_string_array_file_params.py).
 # adversary r2b A5: a $null list (-HeatFrom $null) or null entry binds, and Test-Path -LiteralPath $null throws: nulls are dropped first, on their own line so the pinned line below is unchanged
@@ -326,15 +360,18 @@ foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -Li
 # -UmRunScript is not).
 # r8 pass 2 (adversary-4acaa79e.json A1): decided with NO filesystem read (a second Test-Path and an [IO.File]::Exists stalled on a share before -DeadlineUtc applies): both sides
 # are lexical, the path PowerShell resolves (GetUnresolvedProviderPathFromPSPath) and the .NET path pwsh -File opens (GetFullPath). The Test-Path above stays each script's one read.
+# r9 (adversary-39dd4518.json A1): the .NET side is Get-LexicalFullPath, GetFullPath without its 8.3 expansion (GetLongPathNameW read the disk, and since the PowerShell side keeps
+# the short spelling, a script named by its 8.3 form, under a hosted runner's C:\Users\RUNNER~1, was refused). Every startup normalisation below is lexical the same way.
 foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
     if (-not $named[1]) { continue }
     $psSide = try { [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])) } catch { '' }
-    $netSide = try { [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([string]$named[1])) } catch { '' }
-    if (-not $psSide -or -not [string]::Equals($psSide, $netSide, [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' resolves to '$psSide' here, but pwsh -File opens '$netSide' ([IO.Path]::GetFullPath); a PowerShell provider path such as FileSystem::C:\... is not a path pwsh -File opens" }
+    $netSide = try { [IO.Path]::TrimEndingDirectorySeparator((Get-LexicalFullPath ([string]$named[1]))) } catch { '' }
+    if (-not $psSide -or -not [string]::Equals($psSide, $netSide, [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' resolves to '$psSide' here, but pwsh -File opens '$netSide' (GetFullPathNameW); a PowerShell provider path such as FileSystem::C:\... is not a path pwsh -File opens" }
 }
-# The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
-$realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
-$umRunIsReal = ([IO.Path]::GetFullPath($UmRunScript) -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-FileHash -LiteralPath $UmRunScript).Hash -ceq (Get-FileHash -LiteralPath $realUmRun).Hash)
+# The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window. r9: two spellings of the real one that
+# differ only by an 8.3 name compare unequal here and are then compared by content, as any other copy is.
+$realUmRun = Get-LexicalFullPath (Join-Path $here '..\um-run.ps1')
+$umRunIsReal = ((Get-LexicalFullPath $UmRunScript) -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-FileHash -LiteralPath $UmRunScript).Hash -ceq (Get-FileHash -LiteralPath $realUmRun).Hash)
 if ($umRunIsReal -and $LeaseBudgetWindowSec -lt 10800) {
     Stop-Usage "LEASE_CAP_RELAXED -LeaseBudgetWindowSec $LeaseBudgetWindowSec is looser than Bachelor's 10800 s window"
 }
@@ -350,7 +387,7 @@ if (-not $ExportBudgetScript) { $ExportBudgetScript = Join-Path $here '..\bachel
 # working file is ADMISSION_SOURCE_DIRTY). So the check runs exactly when -LegScript's checkout (three folders above it) has both files, whatever the script is, and then fails closed.
 # A run whose um-run.ps1 is the real one, or whose leg checkout has them, may not name -CommittedSpecRepoRoot. Nothing here reads a file's bytes. '' = no check.
 # r2 fix 2 (adversary-8278018d.json A11): .NET path calls only, so no caller's $PSDefaultParameterValues (Split-Path:Resolve on a name with wildcard characters) can empty it
-$legCheckout = try { [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($LegScript)), '..', '..', '..')) } catch { '' }
+$legCheckout = try { Get-LexicalFullPath ([IO.Path]::Combine([IO.Path]::GetDirectoryName((Get-LexicalFullPath $LegScript)), '..', '..', '..')) } catch { '' }   # r9: lexical (A1)
 # r2 (adversary-b8d83682.json A1, A2, A8): the production gate is no longer decided here. A startup Test-Path obeyed a caller's $PSDefaultParameterValues (A1), cached a file briefly
 # missing at startup for the whole run (A2), and could stall on an SMB checkout before any deadline applied (A8). The bounded child decides it at the check itself (Get-UncommittedLegRefusal):
 # the check runs when the leg checkout holds both admission files on disk OR commits both at its HEAD (a file missing then is the leg's unreadable source: fail closed). Here only the
@@ -358,7 +395,7 @@ $legCheckout = try { [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDir
 if ($CommittedSpecRepoRoot -and ($umRunIsReal -or ([bool]$legCheckout -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venues.json') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $legCheckout 'tools\profiling\dual-venue\venue-clip-consent.json') -PathType Leaf)))) { Stop-Usage '-CommittedSpecRepoRoot is an offline test seam: with the real um-run.ps1, or a leg script whose checkout holds the admission files, the committed leg specs are read from that checkout' }
 $script:CommittedSpecRepo = $(if ($CommittedSpecRepoRoot) { $CommittedSpecRepoRoot } else { $legCheckout })
 $script:CommittedSpecLegRepo = $legCheckout
-$script:CommittedSpecLegScript = try { [IO.Path]::GetFullPath($LegScript) } catch { '' }   # r5 (adversary-a4296bcc.json A2): line 322 found it; the child says LEG_GONE when it is not there any more
+$script:CommittedSpecLegScript = try { Get-LexicalFullPath $LegScript } catch { '' }   # r9: lexical (A1). r5 (adversary-a4296bcc.json A2): line 322 found it; the child says LEG_GONE when it is not there any more
 $script:SpecBudgetLegSpecSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # spec digest key -> Get-DvLegSpecSha256 of the bytes the export budget preflight judged
 $script:CommittedSpecCheckCapSec = 300   # the bounded child's hard cap (the first lookup reads every committed leg blob once: about 21 s for 195 legs on this host)
 $script:CommittedSpecCheckReserveSec = 2
@@ -1154,7 +1191,8 @@ function Invoke-InputGuard {
 function Assert-TempOutsideRunDir([string]$RunDirPath, [string]$TempPath, [string]$Shown) {
     # TEMP set inside -RunDir would put the close redirect back in it: a pure comparison of two spellings (no file system call), thrown as the redirect's failure
     $runDirPrefix = Remove-TrailingSeparator $RunDirPath; if (-not $runDirPrefix.EndsWith('\')) { $runDirPrefix += '\' }
-    $tp = Remove-TrailingSeparator ([IO.Path]::GetFullPath($TempPath)); if (-not $tp.EndsWith('\')) { $tp += '\' }
+    # r9 (adversary-39dd4518.json A1 sibling): lexical, so the "no file system call" above holds for an 8.3 spelling too (GetFullPath expanded it through GetLongPathNameW)
+    $tp = Remove-TrailingSeparator (Get-LexicalFullPath $TempPath); if (-not $tp.EndsWith('\')) { $tp += '\' }
     if ($tp.StartsWith($runDirPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw "TEMP ($Shown) is inside -RunDir (physical $TempPath)" }
 }
 
@@ -1269,7 +1307,9 @@ function Enable-WriteSuppression($Hit) {
         $unknownLoc = [bool]$Hit.locationUnknown
         # r16 (fable r15 H1): and by identity, as Get-RunDirOutputRefusal compares (volume serial + file index): a loopback UNC TEMP (\\localhost\C$\<RunDir>) has no
         # prefix in common with -RunDir by spelling or by final path, so every existing folder from TEMP up is compared with -RunDir itself
-        $tempFull = Remove-TrailingSeparator ([IO.Path]::GetFullPath($tempDir))
+        # r9 (adversary-39dd4518.json A1 sibling): lexical. A hosted runner's TEMP is C:\Users\RUNNER~1\...: GetFullPath's 8.3 expansion read TEMP's folders unbounded, before the
+        # 2 s walk below, when TEMP can reach the -RunDir that stopped answering. The walk and the identity reads still judge where TEMP physically is.
+        $tempFull = Remove-TrailingSeparator (Get-LexicalFullPath $tempDir)
         $ancestors = [Collections.Generic.List[string]]::new(); $up = $tempFull
         while ($up) { $ancestors.Add($up); $up = [IO.Path]::GetDirectoryName($up) }
         if ($unknownLoc) {
@@ -1290,7 +1330,8 @@ function Enable-WriteSuppression($Hit) {
             $ph = $null; $ik = $null
             # r7 (sol r6 B2 = adversary r6 A1): a re-read that does not answer (or fails) leaves where -RunDir IS NOW unknown. Never the preflight's location in its place: a
             # junction re-pointed at TEMP since then had the redirect made inside the current -RunDir while the run said it wrote nothing more there. The redirect fails closed.
-            if (-not [VenueLeaseBatchFinalPath]::LocateWithin([IO.Path]::GetFullPath($RunDir), $seamMs, 2000, [ref]$ph, [ref]$ik)) {
+            # r9 (adversary-39dd4518.json A1 sibling): the path is lexical, so no 8.3 expansion reads the disk ahead of the bounded read
+            if (-not [VenueLeaseBatchFinalPath]::LocateWithin((Get-LexicalFullPath $RunDir), $seamMs, 2000, [ref]$ph, [ref]$ik)) {
                 throw "-RunDir ($RunDir) did not answer within 2 s once the guard gave up on a location: where it is now is unknown, so TEMP is not known to be outside it"
             }
             $runLoc = [pscustomobject]@{ physical = $ph; idKey = $ik }
@@ -1532,7 +1573,8 @@ function Get-SpecDigestKey([string]$Path) {
     # first call got no answer in 1 s stored a digest under the spelled path and was looked up under the final one: an entry with no digest, which '' -cne '' did not refuse, and a leg
     # launched with no -ExpectSpecSha256. The key is now resolved ONCE per spelled path for the run (the memo, by the full path), so every call for one spelling gets the same key whichever way the
     # first one went; and an entry with no judged digest is refused before any claim in every form (Get-UnjudgedSpecRefusal), whatever the key did.
-    $digestFull = try { [IO.Path]::GetFullPath($Path) } catch { return $Path }
+    # r9 (adversary-39dd4518.json A1 sibling): the memo key is the lexical full path (no 8.3 expansion read outside the 1 s bound); Get-UnresolvedSpecKeyRefusal uses the same form
+    $digestFull = try { Get-LexicalFullPath $Path } catch { return $Path }
     if ($script:SpecDigestKeyMemo.ContainsKey($digestFull)) { return [string]$script:SpecDigestKeyMemo[$digestFull] }
     if (-not ('VenueLeaseBatchFinalPath' -as [type])) { try { $null = Get-PhysicalPath $PSScriptRoot } catch { } }
     if (-not ('VenueLeaseBatchFinalPath' -as [type])) { return $digestFull }
@@ -1562,7 +1604,7 @@ function Get-SpecDigestKey([string]$Path) {
 function Get-UnresolvedSpecKeyRefusal([string]$Spec) {
     # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (adversary pass 1 A1): $null unless this spec's key is the spelled-path fallback (the file system gave no final path in time, or none), in which case a
     # readable spec cannot be told from a twin spelling of another entry, and the run is refused before any claim: a rerun, not a claim taken and given back by the content guard
-    $full = try { [IO.Path]::GetFullPath($Spec) } catch { return $null }
+    $full = try { Get-LexicalFullPath $Spec } catch { return $null }   # r9: the same lexical form Get-SpecDigestKey keys by
     if (-not $script:SpecDigestKeyFallback.ContainsKey($full)) { return $null }
     "SPEC_KEY_UNRESOLVED '$Spec' cannot be run: the file system gave no final path for this leg spec in time, so it cannot be told apart from another spelling of the same file; no claim or lease is taken on it (run it again)"
 }
@@ -1595,8 +1637,8 @@ public static class VenueLeaseBatchBoundedRead {
     }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $b = $null; $e = $null
-    $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
-    $rc = [VenueLeaseBatchBoundedRead]::ReadWithin($full, $DelayMs, $ms, [ref]$b, [ref]$e)
+    # r9 (adversary-39dd4518.json A1 sibling): the full path is taken inside the bounded task (ReadAllBytes normalises it there), never inline, where an 8.3 expansion read the disk unbounded
+    $rc = [VenueLeaseBatchBoundedRead]::ReadWithin($Path, $DelayMs, $ms, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 

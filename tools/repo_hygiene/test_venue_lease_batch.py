@@ -10598,7 +10598,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         code = "\n".join(ln for ln in text[start:end].splitlines() if not ln.strip().startswith("#"))
         reads = re.findall(r"Test-Path\b|\[IO\.(?:File|Directory|FileInfo|DirectoryInfo|FileStream)\]|Get-Item\b|Resolve-Path\b|Get-ChildItem\b|Get-FileHash\b|Get-Content\b|Convert-Path\b", code)
         self.assertEqual(reads, [], f"the script path check reads the filesystem: {code}")
-        self.assertIn("GetFullPath", code, "the premise: the block is the path check")
+        self.assertIn("Get-LexicalFullPath", code, "the premise: the block is the path check (r9: its .NET side is the lexical GetFullPathNameW, adversary-39dd4518.json A1)")
 
     @staticmethod
     def _r9_short_spelling(path: Path) -> str:
@@ -10647,7 +10647,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         code = "\n".join(ln for ln in text[start:end].splitlines() if not ln.strip().startswith("#"))
         self.assertEqual(re.findall(r"\[IO\.Path\]::GetFullPath\b", code), [], f"a startup path normalisation can expand an 8.3 name (a disk read): {code}")
         self.assertGreaterEqual(code.count("Get-LexicalFullPath"), 5, code)
-        for fn in ("Enable-WriteSuppression", "Get-SpecDigestKey", "Get-UnresolvedSpecKeyRefusal", "Read-SpecBytesWithin"):
+        for fn in ("Enable-WriteSuppression", "Assert-TempOutsideRunDir", "Get-SpecDigestKey", "Get-UnresolvedSpecKeyRefusal", "Read-SpecBytesWithin"):
             body = text[text.index(f"function {fn}("):]
             body = body[:body.index("\n}\n")]
             body = "\n".join(ln for ln in body.splitlines() if not ln.strip().startswith("#"))
