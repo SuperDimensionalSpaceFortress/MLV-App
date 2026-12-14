@@ -3204,6 +3204,7 @@ MainWindow::~MainWindow()
         std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
         m_playbackPrepStop.store( true, std::memory_order_release );
         m_playbackPrepPendingValid = false;
+        m_playbackPrepEveryFrameBacklog.clear();
     }
     m_playbackPrepCv.notify_all();
     m_playbackPrepTakenCv.notify_all();   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: an every-frame enqueue's wait ends on stop
@@ -3417,6 +3418,9 @@ bool MainWindow::conformAcceptedTargetPresentPending( double position )
     // fix iteration 1 (adversary A1 on e052947c): handed to a GL surface whose deferred paint has not drawn it yet
     if( m_lastDisplayedPlaybackFrame == target && conformDisplayedFramePaintPending() ) return true;
     std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: a frame queued behind the pending head (the every-frame FIFO) is held too
+    for( const PlaybackPrepTask &queued : m_playbackPrepEveryFrameBacklog )
+        if( static_cast<long long>( queued.displayFrame ) == target ) return true;
     return playbackPrepHoldsFrameLocked( m_playbackPrepPendingValid,
                                          static_cast<int64_t>( m_playbackPrepPending.displayFrame ),
                                          m_playbackPrepInFlight,
@@ -3483,9 +3487,20 @@ bool MainWindow::everyFrameDisplayedPaintPending( bool *boundExpired )
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the Drop Frame OFF tick hold (playbackHandling). The engine asks for no next frame while the
 // non-inline prep queue still owes a present -- a task pending, a result unconsumed, or (inside drawFrameReady's dispatch window,
 // whose accepted frame is about to be enqueued) the worker in flight -- or while the displayed frame's paint is still to come. Each
-// accepted frame then finds the pending slot free, so nothing replaces it. The periodic playback timer retries a held tick.
+// accepted frame then usually finds the pending slot free; one that does not queues behind it (r2: the FIFO, never a replace). The
+// periodic playback timer retries a held tick. r2 (adversary A3 on 61ab4b0c): the queue part is decided under the lock and the paint
+// part is sampled AFTER it, so a paint state sampled before a blocking acquire is never applied (the surface read stays outside
+// m_playbackPrepMutex: no new lock-order edge).
 bool MainWindow::everyFramePrepAdvanceHeld()
 {
+    bool queueHeld = false;
+    {
+        std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
+        queueHeld = playbackPrepEveryFrameAdvanceHeldLocked( m_playbackPrepPendingValid, m_playbackPrepResults.size(),
+                                                             m_playbackPresentDispatchFrame >= 0, m_playbackPrepInFlight,
+                                                             false );
+    }
+    if( queueHeld ) return true;
     bool paintBoundExpired = false;
     const bool displayedPaintPending = everyFrameDisplayedPaintPending( &paintBoundExpired );
     if( paintBoundExpired && m_everyFrameHoldPaintEscapedSerial != m_lastDisplayedPlaybackSerial )
@@ -3493,10 +3508,7 @@ bool MainWindow::everyFramePrepAdvanceHeld()
         m_everyFrameHoldPaintEscapedSerial = m_lastDisplayedPlaybackSerial;
         ++m_playbackEveryFrameHoldPaintEscapes;
     }
-    std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
-    return playbackPrepEveryFrameAdvanceHeldLocked( m_playbackPrepPendingValid, m_playbackPrepResults.size(),
-                                                    m_playbackPresentDispatchFrame >= 0, m_playbackPrepInFlight,
-                                                    displayedPaintPending );
+    return displayedPaintPending;
 }
 
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: at most one posted retry of onPlaybackPrepResultReady (a present deferred for the displayed
@@ -5324,53 +5336,93 @@ void MainWindow::enqueuePlaybackPrepTask( PlaybackPrepTask &&task, double handof
     }
 
     m_latestRequestedSerial.store( ownedTask.requestSerial, std::memory_order_release );
-    bool everyFrameOverwriteEscaped = false;
-    uint64_t everyFrameReplacedSerial = 0;
-    uint64_t everyFrameEnqueuedSerial = 0;
+    const bool everyFrame = ownedTask.everyFrame;
+    const uint64_t enqueuedSerial = ownedTask.requestSerial;
+    bool everyFrameCapEscaped = false;
+    size_t everyFramePendingDepth = 0;
+    // r2 (adversary A4 on 61ab4b0c): the budget covers the WHOLE enqueue, from before the initial acquire
+    const double enqueueStageStart = mlv_stage_timing_now();
     {
         std::unique_lock<std::mutex> lk( m_playbackPrepMutex );
-        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: Drop Frame OFF never replaces an accepted pending frame. The tick hold
-        // (everyFramePrepAdvanceHeld) keeps the slot free, so this wait is the race path only (the worker not yet woken for the
-        // previous task); it lasts at most kEveryFramePrepEnqueueWaitMs, and a slot still full then takes the replacement below,
-        // counted as an escape. A Drop Frame ON task never enters it.
-        if( ownedTask.everyFrame && m_playbackPrepPendingValid )
+        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 (hub ruling shape (i), adversary A1/A2 on 61ab4b0c): Drop Frame OFF never replaces
+        // an accepted pending frame. The tick hold does not gate frames already Ready in render slots, so two accepts can meet a
+        // full slot however late the worker is: the every-frame task queues behind the head (FIFO), with no wait. Only at the
+        // defensive cap (unreachable while each task pins a render slot) does it wait for room, for what is left of the budget,
+        // and past that it is STILL appended and counted. A Drop Frame ON task replaces what is pending, as before.
+        const PlaybackPrepEnqueueAction action = playbackPrepEnqueueActionLocked( everyFrame, m_playbackPrepPendingValid );
+        if( action == PlaybackPrepEnqueueAction::AppendBacklog )
         {
-            ++m_playbackPrepEveryFrameEnqueueWaits;
-            if( !playbackPrepEveryFrameWaitForPendingSlot( lk, m_playbackPrepTakenCv, m_playbackPrepPendingValid,
-                                                           kEveryFramePrepEnqueueWaitMs,
-                                                           [this]{ return m_playbackPrepStop.load( std::memory_order_acquire ); } ) )
+            if( !playbackPrepEveryFrameWaitForQueueRoom(
+                    lk, m_playbackPrepTakenCv, m_playbackPrepPendingValid, m_playbackPrepEveryFrameBacklog,
+                    playbackPrepEveryFrameRemainingWaitMs( kEveryFramePrepEnqueueWaitMs,
+                                                           ( mlv_stage_timing_now() - enqueueStageStart ) * 1000.0 ),
+                    [this]{ return m_playbackPrepStop.load( std::memory_order_acquire ); } ) )
             {
-                ++m_playbackPrepEveryFrameOverwriteEscapes;
-                everyFrameOverwriteEscaped = true;
-                everyFrameReplacedSerial = m_playbackPrepPending.requestSerial;
-                everyFrameEnqueuedSerial = ownedTask.requestSerial;
+                ++m_playbackPrepEveryFrameCapEscapes;
+                everyFrameCapEscaped = true;
             }
         }
-        if( m_playbackPrepPendingValid )
+        // the wait released the lock: re-decide on what the queue holds now (the worker may have taken the head)
+        const PlaybackPrepEnqueueAction storeAction = playbackPrepEnqueueActionLocked( everyFrame, m_playbackPrepPendingValid );
+        if( storeAction == PlaybackPrepEnqueueAction::AppendBacklog )
         {
-            ++m_playbackPrepReplacedBeforeComputeCount;
-            if( m_pRenderThread )
-                m_pRenderThread->releasePresentedFrameForRequestSerial(
-                    m_playbackPrepPending.requestSerial );
+            ++m_playbackPrepEveryFrameBacklogAppends;
+            m_playbackPrepEveryFrameBacklog.push_back( std::move( ownedTask ) );
+            m_playbackPrepEveryFrameBacklog.back().rebindOwnedImagePointers();
+            if( handoffStartStageTime > 0.0 )
+            {
+                m_playbackPrepEveryFrameBacklog.back().readyFrame.stageTimingTelemetry.insert(
+                    QStringLiteral("playback_prep_handoff_ms"),
+                    ( mlv_stage_timing_now() - handoffStartStageTime ) * 1000.0 );
+            }
         }
-        m_playbackPrepPending = std::move( ownedTask );
-        m_playbackPrepPending.rebindOwnedImagePointers();
-        m_playbackPrepPendingValid = true;
-        if( handoffStartStageTime > 0.0 )
+        else
         {
-            m_playbackPrepPending.readyFrame.stageTimingTelemetry.insert(
-                QStringLiteral("playback_prep_handoff_ms"),
-                ( mlv_stage_timing_now() - handoffStartStageTime ) * 1000.0 );
+            if( storeAction == PlaybackPrepEnqueueAction::ReplacePending )
+            {
+                ++m_playbackPrepReplacedBeforeComputeCount;
+                if( m_pRenderThread )
+                    m_pRenderThread->releasePresentedFrameForRequestSerial(
+                        m_playbackPrepPending.requestSerial );
+                // a Drop Frame ON task wins over every-frame tasks still queued (a mode change mid-queue; the generation bump
+                // drops them first in the normal path)
+                for( const PlaybackPrepTask &queued : m_playbackPrepEveryFrameBacklog )
+                {
+                    ++m_playbackPrepReplacedBeforeComputeCount;
+                    if( m_pRenderThread )
+                        m_pRenderThread->releasePresentedFrameForRequestSerial( queued.requestSerial );
+                }
+                m_playbackPrepEveryFrameBacklog.clear();
+            }
+            m_playbackPrepPending = std::move( ownedTask );
+            m_playbackPrepPending.rebindOwnedImagePointers();
+            m_playbackPrepPendingValid = true;
+            if( handoffStartStageTime > 0.0 )
+            {
+                m_playbackPrepPending.readyFrame.stageTimingTelemetry.insert(
+                    QStringLiteral("playback_prep_handoff_ms"),
+                    ( mlv_stage_timing_now() - handoffStartStageTime ) * 1000.0 );
+            }
         }
+        everyFramePendingDepth = playbackPrepPendingCountLocked( m_playbackPrepPendingValid, m_playbackPrepEveryFrameBacklog.size() );
     }
     m_playbackPrepCv.notify_one();
-    if( everyFrameOverwriteEscaped )
+    if( !everyFrame ) return;
+    if( everyFramePendingDepth > m_playbackPrepEveryFrameBacklogMax )
+        m_playbackPrepEveryFrameBacklogMax = everyFramePendingDepth;
+    const double enqueueElapsedMs = ( mlv_stage_timing_now() - enqueueStageStart ) * 1000.0;
+    const bool budgetEscaped = playbackPrepEveryFrameEnqueueBudgetEscaped( kEveryFramePrepEnqueueWaitMs, enqueueElapsedMs );
+    if( budgetEscaped ) ++m_playbackPrepEveryFrameEnqueueBudgetEscapes;
+    if( everyFrameCapEscaped || budgetEscaped )
     {
         logInteractionEvent(
-            QStringLiteral("playback_prep.every_frame_overwrite_escape"),
-            QStringLiteral("replaced_serial=%1 serial=%2 wait_ms=%3")
-                .arg( static_cast<qulonglong>( everyFrameReplacedSerial ) )
-                .arg( static_cast<qulonglong>( everyFrameEnqueuedSerial ) )
+            QStringLiteral("playback_prep.every_frame_enqueue_escape"),
+            QStringLiteral("serial=%1 pending_depth=%2 cap=%3 cap_escape=%4 elapsed_ms=%5 budget_ms=%6")
+                .arg( static_cast<qulonglong>( enqueuedSerial ) )
+                .arg( static_cast<qulonglong>( everyFramePendingDepth ) )
+                .arg( static_cast<qulonglong>( kPlaybackPrepEveryFramePendingCap ) )
+                .arg( everyFrameCapEscaped ? 1 : 0 )
+                .arg( enqueueElapsedMs, 0, 'f', 2 )
                 .arg( kEveryFramePrepEnqueueWaitMs ),
             true );
     }
@@ -5388,6 +5440,7 @@ void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )
     m_lastDisplayedPlaybackFrame = -1;
     std::vector<uint64_t> serialsToRelease;
     bool droppedPending = false;
+    size_t droppedBacklog = 0;
     size_t droppedResults = 0;
     int cancelledRenderRequests = 0;
 
@@ -5400,6 +5453,11 @@ void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )
             m_playbackPrepPendingValid = false;
             m_playbackPrepPending = PlaybackPrepTask();
         }
+        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: every task queued behind the head is dropped with it (its slot released)
+        for( const PlaybackPrepTask &queued : m_playbackPrepEveryFrameBacklog )
+            serialsToRelease.push_back( queued.requestSerial );
+        droppedBacklog = m_playbackPrepEveryFrameBacklog.size();
+        m_playbackPrepEveryFrameBacklog.clear();
         droppedResults = m_playbackPrepResults.size();
         for( PlaybackPrepResult &result : m_playbackPrepResults )
         {
@@ -5412,7 +5470,7 @@ void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )
     }
 
     const uint64_t droppedCount =
-        static_cast<uint64_t>( droppedResults + ( droppedPending ? 1 : 0 ) );
+        static_cast<uint64_t>( droppedResults + droppedBacklog + ( droppedPending ? 1 : 0 ) );
     if( droppedCount > 0 )
     {
         m_playbackPrepStaleDropCount.fetch_add( droppedCount, std::memory_order_acq_rel );
@@ -6339,7 +6397,15 @@ void MainWindow::playbackPrepThreadLoop( void )
             task.rebindOwnedImagePointers();
             m_playbackPrepPending = PlaybackPrepTask();
             m_playbackPrepPendingValid = false;
-            m_playbackPrepTakenCv.notify_all();   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: a waiting every-frame enqueue stores now
+            // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: the next every-frame task queued behind the head becomes the head, in order
+            if( !m_playbackPrepEveryFrameBacklog.empty() )
+            {
+                m_playbackPrepPending = std::move( m_playbackPrepEveryFrameBacklog.front() );
+                m_playbackPrepPending.rebindOwnedImagePointers();
+                m_playbackPrepEveryFrameBacklog.pop_front();
+                m_playbackPrepPendingValid = true;
+            }
+            m_playbackPrepTakenCv.notify_all();   // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: a waiting every-frame enqueue has room now
             m_playbackPrepInFlight.beginLocked( task.requestSerial, static_cast<int64_t>( task.displayFrame ) );
         }
 
@@ -6456,30 +6522,39 @@ void MainWindow::onPlaybackPrepResultReady( void )
     // the front and one retry is posted. r1 fix iteration 1 (adversary A2 on b570743d): the paint state is read first (only a paint,
     // on this thread, changes it), then the hold decision and the pop are taken under ONE lock, so the result the rule decided on is
     // the result popped. A Drop Frame ON result (everyFrame false) is popped exactly as before.
-    bool everyFramePaintBoundExpired = false;
-    const bool everyFramePaintPending = everyFrameDisplayedPaintPending( &everyFramePaintBoundExpired );
-    bool everyFrameHeldForPaint = false;
+    // r2 (adversary A3 on 61ab4b0c): a "held" decision is applied only if a paint sample taken AFTER the lock still says pending;
+    // otherwise the decision is taken again on the fresh state (the paint state only moves pending -> not pending, on this thread,
+    // so the second pass never holds on a stale sample). The surface read stays outside m_playbackPrepMutex (no new lock edge).
     bool everyFramePaintEscaped = false;
-    uint64_t everyFrameHeldSerial = 0;
     PlaybackPrepResult result;
+    for( ;; )
     {
-        std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
-        if( m_playbackPrepResults.empty() ) return;
-        if( m_playbackPrepResults.front().task.everyFrame )
+        bool everyFramePaintBoundExpired = false;
+        const bool everyFramePaintPending = everyFrameDisplayedPaintPending( &everyFramePaintBoundExpired );
+        bool everyFrameHeldForPaint = false;
+        uint64_t everyFrameHeldSerial = 0;
+        everyFramePaintEscaped = false;
         {
-            everyFrameHeldForPaint = everyFramePaintPending;
-            everyFramePaintEscaped = everyFramePaintBoundExpired;
-            everyFrameHeldSerial = m_playbackPrepResults.front().task.requestSerial;
+            std::lock_guard<std::mutex> lk( m_playbackPrepMutex );
+            if( m_playbackPrepResults.empty() ) return;
+            if( m_playbackPrepResults.front().task.everyFrame )
+            {
+                everyFrameHeldForPaint = everyFramePaintPending;
+                everyFramePaintEscaped = everyFramePaintBoundExpired;
+                everyFrameHeldSerial = m_playbackPrepResults.front().task.requestSerial;
+            }
+            if( !everyFrameHeldForPaint )
+            {
+                result = std::move( m_playbackPrepResults.front() );
+                result.task.rebindOwnedImagePointers();
+                m_playbackPrepResults.pop_front();
+            }
         }
-        if( !everyFrameHeldForPaint )
-        {
-            result = std::move( m_playbackPrepResults.front() );
-            result.task.rebindOwnedImagePointers();
-            m_playbackPrepResults.pop_front();
-        }
-    }
-    if( everyFrameHeldForPaint )
-    {
+        if( !everyFrameHeldForPaint ) break;
+        bool resampleBoundExpired = false;
+        if( !playbackPrepEveryFrameHeldAfterResample( everyFrameHeldForPaint,
+                                                      everyFrameDisplayedPaintPending( &resampleBoundExpired ) ) )
+            continue;   // painted, or the bound ran out, while the lock was awaited: decide again on the fresh state
         if( m_everyFramePresentPaintWaitSerial != everyFrameHeldSerial )   // one wait per result, however many retries it takes
         {
             m_everyFramePresentPaintWaitSerial = everyFrameHeldSerial;
@@ -6487,11 +6562,6 @@ void MainWindow::onPlaybackPrepResultReady( void )
         }
         postEveryFramePresentRetry();
         return;
-    }
-    if( everyFramePaintEscaped && m_everyFramePresentPaintEscapedSerial != m_lastDisplayedPlaybackSerial )
-    {
-        m_everyFramePresentPaintEscapedSerial = m_lastDisplayedPlaybackSerial;
-        ++m_playbackEveryFramePresentPaintEscapes;
     }
     closeGuiPresentGap();
 
@@ -6521,6 +6591,13 @@ void MainWindow::onPlaybackPrepResultReady( void )
         m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
         postEveryFramePresentRetryIfQueued();   // r1 fix iteration 1 (adversary A1): a current result behind this stale one
         return;
+    }
+    // r2 (adversary A7 on 61ab4b0c): the present-paint escape counts only a result that is actually presented (it passed the
+    // generation check above), never a stale one dropped there
+    if( everyFramePaintEscaped && m_everyFramePresentPaintEscapedSerial != m_lastDisplayedPlaybackSerial )
+    {
+        m_everyFramePresentPaintEscapedSerial = m_lastDisplayedPlaybackSerial;
+        ++m_playbackEveryFramePresentPaintEscapes;
     }
     if( result.task.requestSerial != latest && interactiveTraceEnabled() )
     {
@@ -6852,6 +6929,11 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     const uint64_t display_frame = task.displayFrame;
     const double display_start = task.displayStart;
     const double prepPresentStart = mlv_stage_timing_now();
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 (adversary A8 on 61ab4b0c): the every-frame paint bound starts no later than this
+    // entry. On the deferred GL window route the surface takes the serial and posts its update inside the presenter, which can
+    // return long after; the hand-off stamp below then keeps the earlier of the two for this serial (a guaranteed lower bound).
+    m_everyFramePaintSubmitSerial = static_cast<quint64>( readyFrame.requestSerial );
+    m_everyFramePaintSubmitStageTime = prepPresentStart;
     const double prepResultQueueMs =
         ( result.resultReadyTime > 0.0 && prepPresentStart >= result.resultReadyTime )
             ? ( prepPresentStart - result.resultReadyTime ) * 1000.0
@@ -8810,8 +8892,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 ? presentHandOffStageTime : presentEndStageTime;
     // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r1 fix iteration 1 (adversary A3 on b570743d): the every-frame paint bound runs from this
     // hand-off to the surface, never from finishPresentedFrame (which runs after the render-slot release)
+    m_everyFramePaintSubmitStageTime = playbackPrepEveryFramePaintBoundStart(
+        m_everyFramePaintSubmitSerial, m_everyFramePaintSubmitStageTime,
+        static_cast<quint64>( readyFrame.requestSerial ), m_lastPlaybackPresentEndStageTime );
     m_everyFramePaintSubmitSerial = static_cast<quint64>( readyFrame.requestSerial );
-    m_everyFramePaintSubmitStageTime = m_lastPlaybackPresentEndStageTime;
     m_lastDrawFrameReadyPresentMs = (presentEndStageTime - present_start) * 1000.0;
     if( m_playbackSmokeTimelineTelemetry )
     {
@@ -34752,8 +34836,10 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokePaintCredit.reset();   // r29: a paint before this session's first hand-off credits nothing of it
     m_playbackSmokeConformPaintWaitEscapes = 0;
     // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: this session's every-frame counters (playback_smoke.every_frame_prep)
-    m_playbackPrepEveryFrameEnqueueWaits = 0;
-    m_playbackPrepEveryFrameOverwriteEscapes = 0;
+    m_playbackPrepEveryFrameBacklogAppends = 0;
+    m_playbackPrepEveryFrameBacklogMax = 0;
+    m_playbackPrepEveryFrameCapEscapes = 0;
+    m_playbackPrepEveryFrameEnqueueBudgetEscapes = 0;
     m_playbackEveryFramePrepHolds = 0;
     m_playbackEveryFrameHoldPaintEscapes = 0;
     m_playbackEveryFramePresentPaintWaits = 0;
@@ -38808,17 +38894,22 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     }
 
     // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the Drop Frame OFF holds and waits beside the summary's replaced counts (a NEW line, so
-    // no consumer of the pinned summary format changes). overwrite_escapes are also in the summary's replaced-before-compute count.
+    // no consumer of the pinned summary format changes). r2: the every-frame FIFO never overwrites; backlog_appends counts tasks
+    // queued behind a pending head, backlog_max the deepest it got, cap_escapes appends past the cap, enqueue_budget_escapes
+    // enqueues whose whole duration exceeded the budget.
     qInfo().noquote()
         << QStringLiteral(
                "playback_smoke.every_frame_prep session=%1 drop_frame=%2 tick_holds=%3 hold_paint_escapes=%4 "
-               "enqueue_waits=%5 overwrite_escapes=%6 present_paint_waits=%7 present_paint_escapes=%8" )
+               "backlog_appends=%5 backlog_max=%6 cap_escapes=%7 enqueue_budget_escapes=%8 present_paint_waits=%9 "
+               "present_paint_escapes=%10" )
                .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
                .arg( bool01( ui->actionDropFrameMode->isChecked() ) )
                .arg( static_cast<qulonglong>( m_playbackEveryFramePrepHolds ) )
                .arg( static_cast<qulonglong>( m_playbackEveryFrameHoldPaintEscapes ) )
-               .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameEnqueueWaits ) )
-               .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameOverwriteEscapes ) )
+               .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameBacklogAppends ) )
+               .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameBacklogMax ) )
+               .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameCapEscapes ) )
+               .arg( static_cast<qulonglong>( m_playbackPrepEveryFrameEnqueueBudgetEscapes ) )
                .arg( static_cast<qulonglong>( m_playbackEveryFramePresentPaintWaits ) )
                .arg( static_cast<qulonglong>( m_playbackEveryFramePresentPaintEscapes ) );
 

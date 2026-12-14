@@ -348,9 +348,39 @@
       "anchor": "takenCv . wait_for ( lock , std :: chrono :: milliseconds ( timeoutMs > 0 ? timeoutMs : 0 ) ,",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "EVERY-FRAME-PREP-PENDING-OVERWRITE-1: playbackPrepEveryFrameWaitForPendingSlot clamps its caller-supplied budget (kEveryFramePrepEnqueueWaitMs = 250 at the one MainWindow::enqueuePlaybackPrepTask call site) to zero before condition_variable::wait_for, so a negative argument cannot become an undefined wait. Whether the every-frame enqueue may store without replacing is the pending slot's own state (pendingValid, the wait_for predicate, read again after the wait), never this duration; a slot still full after the bound takes the existing replacement and is counted (m_playbackPrepEveryFrameOverwriteEscapes).",
+      "justification": "EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: playbackPrepEveryFrameWaitForQueueRoom clamps its caller-supplied budget (what is left of kEveryFramePrepEnqueueWaitMs = 250 after the initial acquire, playbackPrepEveryFrameRemainingWaitMs, at the one MainWindow::enqueuePlaybackPrepTask call site) to zero before condition_variable::wait_for, so a negative argument cannot become an undefined wait. Whether there is room in the every-frame FIFO is the queue's own state (pendingValid plus the backlog size against kPlaybackPrepEveryFramePendingCap, the wait_for predicate, read again after the wait), never this duration; a FIFO still at its cap after the bound is STILL appended (nothing is overwritten) and counted (m_playbackPrepEveryFrameCapEscapes).",
       "lines": [
-        131
+        155
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackPrepInFlightGate.h",
+      "anchor": "if ( ! ( elapsedMs >= 0.0 ) ) elapsedMs = 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 (adversary A4): playbackPrepEveryFrameRemainingWaitMs clamps a negative or NaN elapsed (mlv_stage_timing_now differences at the enqueue) to zero, so a clock step back can never lengthen the room wait past the budget. It only selects how much of the 250 ms budget the wait may still use; it proves nothing about a run, and the queue's own state decides whether the task is appended.",
+      "lines": [
+        166
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_prep_inflight_gate.cpp",
+      "anchor": "ASSERT_TRUE ( waitMs >= 0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: EveryFrameEnqueueBudgetCoversTheWholeEnqueueSweep checks the pure helper playbackPrepEveryFrameRemainingWaitMs over synthetic swept elapsed values (0..1000 ms); no clock is read and no run is proven.",
+      "lines": [
+        917
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_prep_inflight_gate.cpp",
+      "anchor": "if ( acquireMs >= budget ) ASSERT_EQ ( 0 , waitMs ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2: the same sweep's row that a synthetic acquire at or past the budget leaves the room wait nothing; a pure-function check, no clock read, no run proven.",
+      "lines": [
+        919
       ]
     },
     {

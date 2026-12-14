@@ -107,30 +107,89 @@ inline bool playbackPrepHoldsFrameLocked( bool pendingValid, int64_t pendingFram
 }
 
 // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the Drop Frame OFF tick hold (MainWindow::everyFramePrepAdvanceHeld). The engine requests
-// no next frame while the prep queue still owes a present: a task pending (the next accepted frame would find the slot full), a
-// result unconsumed (\a unconsumedResults), or -- inside drawFrameReady's dispatch window (\a dispatchActive), whose accepted frame
-// is about to be enqueued -- the worker in flight; nor while the displayed frame's paint is still to come (\a displayedPaintPending,
-// already bounded by the caller). Outside the window an in-flight task alone does not hold: the next render overlaps its prep and
-// its accepted frame is enqueued into the free pending slot. The caller holds the queue mutex. With this hold the queue holds at most
-// one task in flight, one pending and two unconsumed results.
+// no next frame while the prep queue still owes a present: a task pending, a result unconsumed (\a unconsumedResults), or -- inside
+// drawFrameReady's dispatch window (\a dispatchActive), whose accepted frame is about to be enqueued -- the worker in flight; nor
+// while the displayed frame's paint is still to come (\a displayedPaintPending, already bounded by the caller). Outside the window an
+// in-flight task alone does not hold. The caller holds the queue mutex. r2 (adversary A1/A2 on 61ab4b0c): the hold gates engine
+// advances only; frames already Ready in render slots are accepted without a tick, so it is NOT what keeps an accepted frame: the
+// every-frame pending FIFO is (playbackPrepEnqueueActionLocked). Invariant I3: at most kPlaybackPrepEveryFramePendingCap pending,
+// none ever overwritten; every-frame results queue in order and none is dropped.
 inline bool playbackPrepEveryFrameAdvanceHeldLocked( bool pendingValid, size_t unconsumedResults, bool dispatchActive,
                                                      const PlaybackPrepInFlightGate &gate, bool displayedPaintPending )
 {
     return pendingValid || unconsumedResults > 0 || ( dispatchActive && gate.inFlightLocked() ) || displayedPaintPending;
 }
 
-// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: an every-frame enqueue that finds the pending slot full (\a pendingValid) waits on \a takenCv
-// -- the worker notifies it right after it moves the pending task out -- for at most \a timeoutMs, waking early on \a stopRequested.
-// Returns true when the slot is free (store without replacing), false when it is still full (stop, or the bound ran out: the caller
-// replaces it and counts the escape). The caller holds \a lock on the queue mutex; the wait releases it.
-template <class StopRequested>
-inline bool playbackPrepEveryFrameWaitForPendingSlot( std::unique_lock<std::mutex> &lock, std::condition_variable &takenCv,
-                                                      const bool &pendingValid, int timeoutMs, StopRequested stopRequested )
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 (hub ruling shape (i), adversary A1/A2 on 61ab4b0c): the every-frame pending slot is a FIFO
+// (the pending head plus a backlog behind it). Each pending task pins a render slot until it is presented or dropped, so the FIFO is
+// naturally bounded by the render slot count; the cap mirrors RenderFrameThread::kMaxFrameSlotCount (private there, as in
+// PlaybackFrameRange.h).
+static constexpr size_t kPlaybackPrepEveryFramePendingCap = 12;
+
+inline size_t playbackPrepPendingCountLocked( bool pendingValid, size_t backlogSize )
 {
-    if( !pendingValid ) return true;
+    return ( pendingValid ? 1u : 0u ) + backlogSize;
+}
+
+// What an enqueue does with the queue it finds. A free slot stores. A Drop Frame ON task (everyFrame false) replaces whatever is
+// pending (latest wins, as before). An every-frame task NEVER replaces: it is appended behind the pending head.
+enum class PlaybackPrepEnqueueAction { StorePending, AppendBacklog, ReplacePending };
+
+inline PlaybackPrepEnqueueAction playbackPrepEnqueueActionLocked( bool everyFrame, bool pendingValid )
+{
+    if( !pendingValid ) return PlaybackPrepEnqueueAction::StorePending;
+    return everyFrame ? PlaybackPrepEnqueueAction::AppendBacklog : PlaybackPrepEnqueueAction::ReplacePending;
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: an every-frame enqueue that finds the FIFO at kPlaybackPrepEveryFramePendingCap (it cannot
+// while each task pins a slot; this is the defensive bound) waits on \a takenCv -- the worker notifies it right after it takes the
+// head -- for at most \a timeoutMs, waking early on \a stopRequested. Returns true when there is room. A false return is counted by
+// the caller as a cap escape and the task is STILL appended (nothing is overwritten). The caller holds \a lock; the wait releases it.
+template <class Backlog, class StopRequested>
+inline bool playbackPrepEveryFrameWaitForQueueRoom( std::unique_lock<std::mutex> &lock, std::condition_variable &takenCv,
+                                                    const bool &pendingValid, const Backlog &backlog, int timeoutMs,
+                                                    StopRequested stopRequested )
+{
+    const auto hasRoom = [&]{ return playbackPrepPendingCountLocked( pendingValid, backlog.size() ) < kPlaybackPrepEveryFramePendingCap; };
+    if( hasRoom() ) return true;
     takenCv.wait_for( lock, std::chrono::milliseconds( timeoutMs > 0 ? timeoutMs : 0 ),
-                      [&]{ return !pendingValid || stopRequested(); } );
-    return !pendingValid;
+                      [&]{ return hasRoom() || stopRequested(); } );
+    return hasRoom();
+}
+
+// r2 (adversary A4 on 61ab4b0c): the every-frame enqueue's GUI budget covers the WHOLE enqueue -- the initial queue-mutex acquire,
+// the room wait and the reacquire wait_for does before it returns -- not the wait alone. The wait gets what is left of the budget
+// after the acquire; an enqueue whose total elapsed exceeds the budget is counted as an escape (a worker holding the mutex past the
+// deadline can delay the reacquire; that is reported, never hidden).
+inline int playbackPrepEveryFrameRemainingWaitMs( int budgetMs, double elapsedMs )
+{
+    if( !( elapsedMs >= 0.0 ) ) elapsedMs = 0.0;
+    const double remaining = static_cast<double>( budgetMs ) - elapsedMs;
+    return remaining > 0.0 ? static_cast<int>( remaining ) : 0;
+}
+
+inline bool playbackPrepEveryFrameEnqueueBudgetEscaped( int budgetMs, double elapsedMs )
+{
+    return elapsedMs > static_cast<double>( budgetMs );
+}
+
+// r2 (adversary A3 on 61ab4b0c): a "held for paint" decision is applied only when a paint-state sample taken AFTER the queue-mutex
+// section still says pending. The surface read stays outside m_playbackPrepMutex (GpuDisplayWindow takes g_activeMutex: no new
+// lock-order edge); the paint state only moves pending -> not pending, on the GUI thread, so a sample taken after the lock is the
+// fresher one, and a stale "held" taken before a blocking acquire is never applied.
+inline bool playbackPrepEveryFrameHeldAfterResample( bool heldUnderLock, bool paintPendingAfterUnlock )
+{
+    return heldUnderLock && paintPendingAfterUnlock;
+}
+
+// r2 (adversary A8 on 61ab4b0c): the every-frame paint bound's start for \a serial. presentPlaybackPreparedFrame stamps its entry
+// (\a stampedSerial / \a stampedTime) before the presenter runs; the later hand-off stamp (\a handOffTime) keeps the EARLIER of the
+// two for the same serial, so a presenter that returns long after the surface took the frame never restarts the bound. A serial
+// with no entry stamp (the inline route) starts at its hand-off.
+inline double playbackPrepEveryFramePaintBoundStart( uint64_t stampedSerial, double stampedTime, uint64_t serial, double handOffTime )
+{
+    if( stampedSerial == serial && stampedTime > 0.0 && ( !( handOffTime > 0.0 ) || stampedTime < handOffTime ) ) return stampedTime;
+    return handOffTime;
 }
 
 // CPU-SCOPE-PLAYSTOP-LIFETIME-HARDENING-1 r2 (CoS B1): one drain, and what it allows.

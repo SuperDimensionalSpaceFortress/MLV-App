@@ -2316,18 +2316,24 @@ private:
     //   underneath it, such as Playback Scale x2/x4 -> x1.
     // - Conflation queue semantics: at most one in-flight task ("current") and
     //   at most one queued task ("pending"). New enqueues replace pending.
+    //   Drop Frame OFF (task.everyFrame) never replaces: it queues behind pending
+    //   in m_playbackPrepEveryFrameBacklog (EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2).
     std::atomic<uint64_t> m_latestRequestedSerial{0};
     std::atomic<uint64_t> m_playbackPresentationGeneration{1};
     std::thread m_playbackPrepThread;
     std::mutex m_playbackPrepMutex;
     std::condition_variable m_playbackPrepCv;
-    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: notified by the worker right after it moves the pending task out, so an every-frame
-    // enqueue that found the slot full stores without replacing (bounded by kEveryFramePrepEnqueueWaitMs; its predicate also
-    // wakes on m_playbackPrepStop).
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1: notified by the worker right after it takes the pending head, so an every-frame
+    // enqueue that found the FIFO at its cap gets room (bounded by kEveryFramePrepEnqueueWaitMs; its predicate also wakes on
+    // m_playbackPrepStop).
     std::condition_variable m_playbackPrepTakenCv;
     std::atomic<bool> m_playbackPrepStop{false};
     bool m_playbackPrepPendingValid = false;
     PlaybackPrepTask m_playbackPrepPending;
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 (hub ruling shape (i)): Drop Frame OFF tasks that arrived while the pending head was
+    // full, in order. Non-empty only while m_playbackPrepPendingValid; the worker promotes its front into the head when it takes
+    // the head. At most kPlaybackPrepEveryFramePendingCap pending in all (each pins a render slot); nothing in it is overwritten.
+    std::deque<PlaybackPrepTask> m_playbackPrepEveryFrameBacklog;
     std::deque<PlaybackPrepResult> m_playbackPrepResults;
     PlaybackPrepInFlightGate m_playbackPrepInFlight;
     // CPU-S1-PACE-NEXT-LEVER-1 r3: the CPU route's 8-bit buffers, taken by the prep thread and
@@ -2342,12 +2348,15 @@ private:
     std::atomic<uint64_t> m_playbackPrepReplacedBeforeComputeCount{0};
     std::atomic<uint64_t> m_playbackPrepReplacedAfterComputeCount{0};
     // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 (Drop Frame OFF). GUI-thread counters, zeroed at each smoke session's start and printed
-    // on playback_smoke.every_frame_prep. Enqueue: waits for the worker to take the pending task, and waits whose bound ran out so
-    // the pending task was replaced anyway (also counted in m_playbackPrepReplacedBeforeComputeCount, as before). Tick: holds, and
+    // on playback_smoke.every_frame_prep. Enqueue (r2): tasks appended behind a pending head (the FIFO), the deepest the FIFO got,
+    // appends past kPlaybackPrepEveryFramePendingCap after the room wait ran out (still appended, never overwritten), and enqueues
+    // whose WHOLE duration (initial lock + wait + reacquire) exceeded kEveryFramePrepEnqueueWaitMs. Tick: holds, and
     // displayed-paint waits that ran out (kConformPaintWaitMs). Present: results whose present waited for the displayed frame's
-    // paint, and those presented anyway when that bound ran out.
-    uint64_t m_playbackPrepEveryFrameEnqueueWaits = 0;
-    uint64_t m_playbackPrepEveryFrameOverwriteEscapes = 0;
+    // paint, and those presented anyway when that bound ran out (counted only for a result that is then presented).
+    uint64_t m_playbackPrepEveryFrameBacklogAppends = 0;
+    uint64_t m_playbackPrepEveryFrameBacklogMax = 0;
+    uint64_t m_playbackPrepEveryFrameCapEscapes = 0;
+    uint64_t m_playbackPrepEveryFrameEnqueueBudgetEscapes = 0;
     uint64_t m_playbackEveryFramePrepHolds = 0;
     uint64_t m_playbackEveryFrameHoldPaintEscapes = 0;
     quint64 m_everyFrameHoldPaintEscapedSerial = 0;
