@@ -21659,9 +21659,11 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
                                   DVE_LOG=log)
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         # workers / look: a marker in a later line's location selects nothing; summary / presentedFps: the summary's location adds no field (r3 advisory A3)
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z): the pace_summary record's location path holds `=`, so it is not the
+        # exact line shape (a path with `=` could hide a field the record lost) and timelineFpsAfterFirstPresent reads None (fail closed; it read 59.9)
         self.assertEqual({"workers": out["workers"], "look": out["look"], "summary": out["summary"], "presentedFps": out["rates"]["presentedFps"],
                           "timelineFpsAfterFirstPresent": out["rates"]["timelineFpsAfterFirstPresent"]},
-                         {"workers": "8", "look": "0", "summary": "24", "presentedFps": 24, "timelineFpsAfterFirstPresent": 59.9})
+                         {"workers": "8", "look": "0", "summary": "24", "presentedFps": 24, "timelineFpsAfterFirstPresent": None})
 
     # r5 (sol r4 B1 on #726): the writer before r5 built the location with `.arg(file).arg(line)`, so a legal path holding `%1` took the line number and
     # the location ended `:%2)` (`C:/build %1/MainWindow.cpp`, line 25846 -> ` (C:/build 25846/MainWindow.cpp:%2)`). The reader left that suffix in the
@@ -21708,7 +21710,9 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
         # whole: summary, presentedFps and timelineFpsAfterFirstPresent read None (before r24 the fields before the cut read 24 / 24 / 59.9). workers and
         # look come from the intact start and visual-state records and still read; 999 is never read in either case.
         intact = {"workers": "8", "look": "0"}
-        for name, end, expected in (("old writer :%2)", "", dict(intact, summary="24", presentedFps=24, timelineFpsAfterFirstPresent=59.9)),
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z): the pace_summary record's location path holds `=`, so it is not the
+        # exact line shape and timelineFpsAfterFirstPresent reads None in the `:%2)` case too (fail closed; it read 59.9)
+        for name, end, expected in (("old writer :%2)", "", dict(intact, summary="24", presentedFps=24, timelineFpsAfterFirstPresent=None)),
                                     ("unreadable tail", " x", dict(intact, summary=None, presentedFps=None, timelineFpsAfterFirstPresent=None))):
             with self.subTest(case=name):
                 log = "\n".join(["playback_smoke.measured_session id=3", "playback_smoke.start session=3 worker_threads=8 (C:/a/MainWindow.cpp:1)",
@@ -21767,6 +21771,14 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
         self.assertEqual(out["unpaced"], "NOT_HONOURED")
         self.assertEqual(out["duplicates"], ["active"])
         self.assertIsNone(out["rates"]["timelineFpsAfterFirstPresent"])
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z): a location path holding `=` (`x=1`) is not the exact line shape, so the
+        # cpu_summary record is unreadable whole (it read 4.5); the same record with an `=`-free path below still reads, and its path adds no field
+        self.assertIsNone(out["rates"]["dualIsoMs"])
+        self.assertEqual(out["cpuKeys"], [])
+        proc, out = run_pwsh_json("$c = Get-DvSmokeSessionLineRead -LogText $env:DVE_LOG -Marker 'cpu_summary'\n"
+                                  "[ordered]@{ rates = (Get-DvMatrixRates -LogText $env:DVE_LOG); cpuKeys = @($c.fields.Keys | Sort-Object) } | ConvertTo-Json -Compress -Depth 4",
+                                  DVE_LOG=log.replace("(C:/b x=1 (y)/MainWindow.cpp:9)", "(C:/b x1 (y)/MainWindow.cpp:9)"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual(out["rates"]["dualIsoMs"], 4.5)
         self.assertEqual(out["cpuKeys"], ["avg_llrawproc_dual_iso_ms", "session"], "the location suffix's path adds no field")
 
