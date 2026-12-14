@@ -112,11 +112,15 @@ private:
          * object (HANDLE) of its own, kill-on-close. Elsewhere: the process group the child leads (its pid). */
         void *job = nullptr;
         int pid = 0;
-        /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 (Windows): SYNCHRONIZE handles of the tree's processes, taken
-         * while they still ran, and their pids. The job's ActiveProcesses drops before an exiting process is signaled,
-         * so the slot waits for these handles too. */
+        /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 (Windows): SYNCHRONIZE handles of the tree's processes and their
+         * pids. The job's ActiveProcesses drops before an exiting process is signaled, so the slot waits for these
+         * handles too. Adversary b18048d4 A1: the job names each process it takes in on port (an I/O completion port);
+         * membersSeen counts those named and accounted for, and the job is pending until it reaches the job's
+         * TotalProcesses. */
         QVector<void*> members;
         QVector<quint32> memberPids;
+        void *port = nullptr;
+        quint32 membersSeen = 0;
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;
