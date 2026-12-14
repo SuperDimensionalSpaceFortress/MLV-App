@@ -2588,6 +2588,25 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.sources = _load_play_sources()
 
+    def test_compute_function_boundaries_once_per_source_revision(self) -> None:
+        # Each mutation must have its own offsets, shared by the four write/site checks.
+        with mock.patch.object(_app_play_scan, "function_spans", wraps=_app_play_scan.function_spans) as spans:
+            for prefix in ("", "// revision\n\n"):
+                text = prefix + 'void MainWindow::changed() { if (true) { play(); } }\n'
+                scan_app_play_sources({self.MAIN_WINDOW: text})
+                spans.assert_called_once_with(strip_cpp(text)[0])
+                spans.reset_mock()
+
+    def test_plain_text_runs_stop_before_cpp_tokens(self) -> None:
+        prefix = "alpha_8 + β::count / rate + "
+        tokens = ['R"z(/*raw*/)z"', '"//literal"', "'x'", "1'000", ".5e+2", "/*a\nb*/", "//tail\n"]
+        for token in tokens:
+            with self.subTest(token=token):
+                suffix = " + value;"
+                blank, keep = strip_cpp(token)
+                self.assertEqual(strip_cpp(prefix + token + suffix),
+                                 (prefix + blank + suffix, prefix + keep + suffix))
+
     def test_the_real_sources_are_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])
 
