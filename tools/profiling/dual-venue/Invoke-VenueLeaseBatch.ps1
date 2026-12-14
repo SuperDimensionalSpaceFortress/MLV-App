@@ -300,7 +300,10 @@ $PSNativeCommandUseErrorActionPreference = $false
 $pdpVar = $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues')
 $pdpShared = ($null -ne $pdpVar -and ($pdpVar.Options -band [Management.Automation.ScopedItemOptions]::AllScope))
 if ($pdpShared -or [string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal)) {
-    [Console]::Error.WriteLine("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED $(if ($pdpShared) { "the caller's `$PSDefaultParameterValues is $($pdpVar.Options)" } else { 'this script was dot-sourced, so its scope is the caller''s' }): this script cannot start its own scope with no caller default without changing the caller's map; run it with & or by path; nothing was written")
+    # r11 (hosted CI red on bd71f3d4): the reason is built first, so the message holds no quoted literal inside $(...). test_pwsh_string_array_file_params's scanner
+    # left the nested '...''s' literal open there, ran the rest of the body into one statement and stopped crediting the -LegSpec split below.
+    $pdpWhy = if ($pdpShared) { "the caller's `$PSDefaultParameterValues is $($pdpVar.Options)" } else { "this script was dot-sourced, so its scope is the caller's" }
+    [Console]::Error.WriteLine("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED ${pdpWhy}: this script cannot start its own scope with no caller default without changing the caller's map; run it with & or by path; nothing was written")
     exit 2
 }
 $PSDefaultParameterValues = @{}
