@@ -15,6 +15,7 @@
 #include "BatchRenderStageTiming.h"
 
 #include <QAtomicInt>
+#include <QScopeGuard>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -2684,11 +2685,20 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * clip-wide, so a resumed run must analyze the same anchor as the first run
      * or the remaining DNGs would get different BaselineExposure / AsShotNeutral
      * / raw-level defaults. See CdngSequenceExport::lookAssistAnalysisFrameIndex. */
-    const bool lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist(
-        receipt,
-        mlvObject,
-        processingObject,
-        CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, effectiveCutIn ) );
+    // Meter and safety frames are evaluated in order. Parallelize only the
+    // isolated raw reconstruction inside a frame, keeping the same grade,
+    // analysis settings, and single-threaded behavior for other callers.
+    const bool lookAssistApplied = [&]() {
+        const int threads = mlvObject->llrawproc && llrpGetDualIsoMode( mlvObject ) == 1
+            ? mlvappEffectiveWorkerThreadCount() : 1;
+        const int previous = llrpSetIsolatedAnalysisThreadsForCurrentThread( threads );
+        const auto restore = qScopeGuard( [previous]() {
+            llrpSetIsolatedAnalysisThreadsForCurrentThread( previous );
+        } );
+        return ReceiptApplier::applyHeadlessLookAssist(
+            receipt, mlvObject, processingObject,
+            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, effectiveCutIn ) );
+    }();
     lookassist::LookAssistKeyframeCurve cdngDynamicCurve;
     const bool cdngDynamicActive =
         ReceiptApplier::resolveBatchDynamicLookAssistCurve(

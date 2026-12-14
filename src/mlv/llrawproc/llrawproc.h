@@ -60,6 +60,9 @@ void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(mlvObject_t * vi
  * the vertical-stripe one-shot all land in a private per-thread shadow. Off by default; only measure-only analysis
  * (the Look Assist window-lit verification) turns it on. Returns the previous value. */
 int llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(int enabled);
+/* Isolated raw analysis defaults to one worker. A serial batch caller may lend
+ * it a bounded team. Restore the returned thread-local limit after the call. */
+int llrpSetIsolatedAnalysisThreadsForCurrentThread(int threads);
 /* Tells this thread that the frame being processed is a DNG export frame. Dual ISO AMaZE runs on the GPU only while it
  * is on. dng.c turns it on around its applyLLRawProcObject call and puts the old value back; playback, preview and
  * rendered export never set it. Off by default. Returns the previous value. */

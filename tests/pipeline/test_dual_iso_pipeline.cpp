@@ -11,6 +11,7 @@
 #include "../../src/mlv/llrawproc/llrawproc.h"
 extern "C" {
 #include "../../src/mlv/llrawproc/hist.h"
+#include "../../src/mlv/liblj92/lj92.h"
 }
 #include "../../src/dng/dng_reader.h"
 #include "../../src/dng/dng_tag_codes.h"
@@ -1565,6 +1566,114 @@ static void assert_gpu_export_fixture_ready(MlvPipelineFixture & fixture,
     ASSERT_TRUE(fixture.openClipFile(repo_file_path(clip_relative_path), &error_message));
     ASSERT_TRUE(fixture.loadReceipt(receipt_relative_path, &error_message));
     ASSERT_TRUE(fixture.applyReceipt(&error_message));
+}
+
+extern "C" int dualiso_last_clear_team_for_testing(void);
+
+TEST(DualIsoPipeline, BatchAnalysisTeamsPreserveRawSamplesAndThreadLimits)
+{
+    OpenMpThreadCountScope team(4);
+    const int previous = llrpSetIsolatedAnalysisThreadsForCurrentThread(64);
+    ASSERT_EQ(1, previous);
+    ASSERT_EQ(16, llrpSetIsolatedAnalysisThreadsForCurrentThread(0));
+    ASSERT_EQ(1, llrpSetIsolatedAnalysisThreadsForCurrentThread(previous));
+    for (const int method : { DISOI_AMAZE, DISOI_MEAN23 }) {
+        MlvPipelineFixture fixture;
+        assert_gpu_export_fixture_ready(fixture,
+            QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"),
+            QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"));
+        setMlvCpuCores(fixture.video(), 4);
+        configure_gpu_export_dual_iso(fixture, {method, 1, 1, CS_2x2});
+        ASSERT_EQ(1, llrpGetDualIsoMode(fixture.video()));
+        std::vector<uint16_t> reference(getMlvWidth(fixture.video()) * getMlvHeight(fixture.video()));
+        std::vector<uint16_t> actual(reference.size());
+        for (int frame : {0, 1}) {
+            int shift = 0;
+            ASSERT_EQ(0, getMlvRawFrameProcessedUint16Direct(fixture.video(), frame, reference.data(), &shift));
+            for (int threads : {4, 2, 1}) {
+                const int old = llrpSetIsolatedAnalysisThreadsForCurrentThread(threads);
+                int actualShift = -1;
+                const int rc = getMlvRawFrameProcessedUint16Direct(fixture.video(), frame, actual.data(), &actualShift);
+                ASSERT_EQ(threads, llrpSetIsolatedAnalysisThreadsForCurrentThread(old));
+                ASSERT_EQ(0, rc);
+                ASSERT_EQ(shift, actualShift);
+                ASSERT_TRUE(reference == actual);
+#ifdef _OPENMP
+                ASSERT_EQ(4, omp_get_max_threads());
+                if (!omp_get_dynamic() && omp_get_thread_limit() >= threads) {
+                    ASSERT_EQ(threads, dualiso_last_clear_team_for_testing());
+                }
+#else
+                ASSERT_EQ(1, dualiso_last_clear_team_for_testing());
+#endif
+            }
+        }
+    }
+}
+
+TEST(DualIsoPipeline, LosslessPackingMatchesOriginalEncoder)
+{
+    // Pre-optimization streams. Odd dimensions, three padding samples per row,
+    // zero deltas, category 16, signed gradients, byte stuffing and partial tails.
+    const char *expected[] = {
+        "6c75daafe7dab00f3826105fe04fc2ff3dabe2de32d3dc55d57aa1173078fbcb",
+        "dae316105196eee31019f32a7c324bf78863ac6af8f4ad3ed130702a05c899f3",
+        "b043b728bf788c457e141601cf103134ecf04cbb8a8aaa7c708a28c2ae497f3b",
+        "09a9fb1439b8f8b8ccb222e15435433c651a2adb10b78ee66750f24469ebe7f4",
+        "9a76638136692d706d9502da1c8233080bf8187ce4b753cae5a9d98429b09e94",
+        "0a0bd62c6a67a0065d983d480c4be2ac1bd9f42dc35b3b487de2fdca7f4a8f6b"
+    };
+    constexpr int width = 127, height = 81, stride = width + 3;
+    for (unsigned kind = 0; kind < 6; ++kind) {
+        std::vector<uint16_t> input(stride * height, 0);
+        uint32_t state = 0x917D62u + kind;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const int i = x + y * width;
+                state = 1664525u * state + 1013904223u;
+                const unsigned value[] = {0, (i & 1) ? 32768u : 0u, unsigned(i),
+                    unsigned((x ^ y) * 257), state >> 16, (state >> 20) + 2000u};
+                input[x + y * stride] = uint16_t(value[kind]);
+            }
+        }
+        uint8_t *out = nullptr;
+        int size = 0;
+        ASSERT_EQ(0, lj92_encode(input.data(), width, height, 16, width, stride - width, nullptr, 0, &out, &size));
+        ASSERT_TRUE(out && size > 2);
+        const auto hash = sha256_bytes(out, static_cast<size_t>(size));
+        std::free(out);
+        ASSERT_EQ(std::string(expected[kind]), hash);
+    }
+}
+
+TEST(DualIsoPipeline, LosslessPackingRoundTripsCameraDepths)
+{
+    constexpr int width = 127, height = 81;
+    for (int depth : {10, 12, 14, 16}) {
+        std::vector<uint16_t> input(width * height), decoded(input.size());
+        uint32_t state = 71;
+        for (auto &sample : input) {
+            state = 1664525u * state + 1013904223u;
+            sample = uint16_t(state >> (32 - depth));
+        }
+        uint8_t *out = nullptr;
+        int size = 0;
+        ASSERT_EQ(0, lj92_encode(input.data(), width, height, depth, width, 0, nullptr, 0, &out, &size));
+        lj92 decoder = nullptr;
+        int w = 0, h = 0, bpp = 0, components = 0;
+        int rc = lj92_open(&decoder, out, size, &w, &h, &bpp, &components);
+        if (rc == 0) {
+            rc = lj92_decode(decoder, decoded.data(), width * height, 0, nullptr, 0);
+            lj92_close(decoder);
+        }
+        std::free(out);
+        ASSERT_EQ(0, rc);
+        ASSERT_EQ(width, w);
+        ASSERT_EQ(height, h);
+        ASSERT_EQ(depth, bpp);
+        ASSERT_EQ(1, components);
+        ASSERT_TRUE(input == decoded);
+    }
 }
 
 static QByteArray export_dng_for_gpu_export_gate_cfg(int raw_state,

@@ -115,10 +115,27 @@ static MLV_THREAD_LOCAL int g_llrawproc_last_output_bit_depth = 0;
 static MLV_THREAD_LOCAL int g_llrawproc_last_output_black_level = 0;
 static MLV_THREAD_LOCAL int g_llrawproc_last_output_white_level = 0;
 
+static MLV_THREAD_LOCAL int g_isolated_analysis_threads = 1;
+
+int llrpSetIsolatedAnalysisThreadsForCurrentThread(int threads)
+{
+    const int previous = g_isolated_analysis_threads;
+    g_isolated_analysis_threads = threads < 1 ? 1 : threads > 16 ? 16 : threads;
+    return previous;
+}
+
 static int llrawproc_analysis_thread_count(mlvObject_t * video, int isolated_analysis)
 {
     if (isolated_analysis)
     {
+#ifdef _OPENMP
+        if (video && video->cpu_cores > 1 && !omp_in_parallel()) {
+            int threads = g_isolated_analysis_threads;
+            if (threads > video->cpu_cores) threads = video->cpu_cores;
+            const int limit = omp_get_max_threads();
+            return threads < limit ? threads : limit;
+        }
+#endif
         return 1;
     }
     return video ? video->cpu_cores : 1;
@@ -7423,6 +7440,10 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                     capture_gpu_recon_state = 2;
                 }
                 dualiso_debug_set_gpu_recon_state_capture_enabled(capture_gpu_recon_state);
+                const int recon_threads = isolated_analysis ? g_isolated_analysis_threads : llrawproc_threads;
+#ifdef _OPENMP
+                if (isolated_analysis && recon_threads > 1) omp_set_num_threads(recon_threads);
+#endif
                 dual_iso_recon_ok =
                     diso_get_full20bit(raw_info,
                                        raw_image_buff,
@@ -7444,8 +7465,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                                ? video->playback_scale_factor_active
                                                : processingPlaybackPreviewScaleFactor())
                                            : 0,
-                                       llrawproc_threads,
+                                       recon_threads,
                                        &worker->diso_full20bit_scratch);
+#ifdef _OPENMP
+                if (isolated_analysis && recon_threads > 1) omp_set_num_threads(1);
+#endif
             }
             /* P3 diagnostic (gated, one-shot): snapshot the RECON-ONLY bayer here --
              * raw_image_buff is the diso_get_full20bit output, BEFORE the post-recon
@@ -7876,6 +7900,10 @@ static void applyLLRawProcObjectWorkerIsolatedAnalysisInternal(
     const int previous_override = g_llrawproc_analysis_chroma_smooth_override;
 #ifdef _OPENMP
     const int previous_omp_threads = omp_get_max_threads();
+    // Keep in-place focus and bad-pixel corrections serial. Only the HQ
+    // reconstruction below borrows the caller's team.
+    const int previous_budget = g_isolated_analysis_threads;
+    g_isolated_analysis_threads = llrawproc_analysis_thread_count(video, 1);
     omp_set_num_threads(1);
 #endif
     g_llrawproc_analysis_isolation_enabled = 1;
@@ -7893,6 +7921,7 @@ static void applyLLRawProcObjectWorkerIsolatedAnalysisInternal(
     g_llrawproc_analysis_chroma_smooth_override = previous_override;
     g_llrawproc_analysis_isolation_enabled = previous_isolation;
 #ifdef _OPENMP
+    g_isolated_analysis_threads = previous_budget;
     omp_set_num_threads(previous_omp_threads);
 #endif
 }

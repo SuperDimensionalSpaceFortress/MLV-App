@@ -35,7 +35,7 @@ static void trace_look_assist_thumbnail(const char * kind,
                                         int thumb_w,
                                         int thumb_h,
                                         int downscale_factor,
-                                        uint64_t hash)
+                                        const void *data, size_t bytes)
 {
     if (!look_assist_thumb_trace_enabled()) return;
 
@@ -48,7 +48,7 @@ static void trace_look_assist_thumbnail(const char * kind,
             thumb_w,
             thumb_h,
             downscale_factor,
-            (unsigned long long)hash);
+            (unsigned long long)fnv1a64_bytes(data, bytes));
 }
 
 static void downscale_rgb16_average_to_rgb16(const uint16_t * input,
@@ -188,8 +188,7 @@ static int render_downscaled_processed_thumbnail_from_rgb16(
     downscale_rgb16_average_to_rgb16(debayered_raw_frame, raw_w, downscale_factor,
                                      thumbW, thumbH, downscaled_image);
     trace_look_assist_thumbnail("processed-input16", frame_index, raw_w, raw_h, thumbW, thumbH,
-                                downscale_factor, fnv1a64_bytes(downscaled_image,
-                                                               (size_t)thumbW * (size_t)thumbH * 3u * sizeof(uint16_t)));
+                                downscale_factor, downscaled_image, (size_t)thumbW * (size_t)thumbH * 3u * sizeof(uint16_t));
 
     uint16_t *downscaled_processed_image = (uint16_t *) malloc(
         (size_t)thumbW * (size_t)thumbH * 3u * sizeof(uint16_t));
@@ -205,15 +204,14 @@ static int render_downscaled_processed_thumbnail_from_rgb16(
                           downscaled_processed_image,
                           cpu_cores, 1, frame_index);
     trace_look_assist_thumbnail("processed-output16", frame_index, raw_w, raw_h, thumbW, thumbH,
-                                downscale_factor, fnv1a64_bytes(downscaled_processed_image,
-                                                               (size_t)thumbW * (size_t)thumbH * 3u * sizeof(uint16_t)));
+                                downscale_factor, downscaled_processed_image, (size_t)thumbW * (size_t)thumbH * 3u * sizeof(uint16_t));
 
     size_t size = (size_t)thumbW * (size_t)thumbH * 3u;
     for (size_t i = 0; i < size; i++) {
         out_buffer[i] = downscaled_processed_image[i] >> 8;
     }
     trace_look_assist_thumbnail("processed", frame_index, raw_w, raw_h, thumbW, thumbH,
-                                downscale_factor, fnv1a64_bytes(out_buffer, size));
+                                downscale_factor, out_buffer, size);
 
     free(downscaled_processed_image);
     free(downscaled_image);
@@ -292,8 +290,7 @@ static int try_render_cachefree_scaled_processed_thumbnail(
             && actual_h == expected_h) {
             trace_look_assist_thumbnail("processed-source-cachefree-scaled",
                                         frame_index, raw_w, raw_h, actual_w, actual_h,
-                                        actual_scale, fnv1a64_bytes(scaled_rgb,
-                                                                    (size_t)actual_w * (size_t)actual_h * 3u * sizeof(uint16_t)));
+                                        actual_scale, scaled_rgb, (size_t)actual_w * (size_t)actual_h * 3u * sizeof(uint16_t));
             set_analysis_processing_levels(video, analysis_processing, settings);
 
             const int result =
@@ -440,8 +437,7 @@ int get_area_average_downscale_thumnail_with_processing(
 
     debayerBasic(debayered_raw_frame, raw_frame, raw_w, raw_h, 1);
     trace_look_assist_thumbnail("processed-source-live", frame_index, raw_w, raw_h, raw_w, raw_h,
-                                1, fnv1a64_bytes(debayered_raw_frame,
-                                                 (size_t)raw_w * (size_t)raw_h * 3u * sizeof(uint16_t)));
+                                1, debayered_raw_frame, (size_t)raw_w * (size_t)raw_h * 3u * sizeof(uint16_t));
 
     int result = render_downscaled_processed_thumbnail_from_rgb16(frame_index,
                                                                   raw_w,
@@ -521,8 +517,7 @@ int get_area_average_downscale_thumnail_with_processing_cachefree(
     }
     set_analysis_processing_levels(video, analysis_processing, settings);
     trace_look_assist_thumbnail("processed-source-cachefree", frame_index, raw_w, raw_h, raw_w, raw_h,
-                                1, fnv1a64_bytes(debayered_raw_frame,
-                                                 (size_t)raw_w * (size_t)raw_h * 3u * sizeof(uint16_t)));
+                                1, debayered_raw_frame, (size_t)raw_w * (size_t)raw_h * 3u * sizeof(uint16_t));
 
     int result = render_downscaled_processed_thumbnail_from_rgb16(frame_index,
                                                                   raw_w,
@@ -751,14 +746,13 @@ void get_area_average_downscale_raw_thumnail(mlvObject_t *video, int frame_index
 
     debayerBasic(debayered_raw_frame, raw_frame, raw_w, raw_h, 1);
     trace_look_assist_thumbnail("raw-source-live", frame_index, raw_w, raw_h, raw_w, raw_h,
-                                1, fnv1a64_bytes(debayered_raw_frame,
-                                                 (size_t)raw_w * (size_t)raw_h * 3u * sizeof(uint16_t)));
+                                1, debayered_raw_frame, (size_t)raw_w * (size_t)raw_h * 3u * sizeof(uint16_t));
 
     size_t size = (size_t)thumbW * (size_t)thumbH * 3u;
     downscale_rgb16_average_to_rgb8(debayered_raw_frame, raw_w, downscale_factor,
                                     thumbW, thumbH, out_buffer);
     trace_look_assist_thumbnail("raw", frame_index, raw_w, raw_h, thumbW, thumbH,
-                                downscale_factor, fnv1a64_bytes(out_buffer, size));
+                                downscale_factor, out_buffer, size);
 
     free(debayered_raw_frame);
     free(raw_frame);

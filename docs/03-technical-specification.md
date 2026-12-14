@@ -313,6 +313,17 @@ documented mechanism for keeping the hot decode path lock-light.
 `UNCOMPRESSED_RAW=0`, `COMPRESSED_RAW=1`, `UNCOMPRESSED_ORIG=2`,
 `COMPRESSED_ORIG=3`.
 
+Headless CinemaDNG export evaluates Look Assist meter and safety samples in
+order. For HQ Dual ISO, the isolated reconstruction of each sample may use
+up to 16 CPU workers within the clip and OpenMP limits. In-place pixel fixes
+stay serial during analysis. The prior thread settings are restored afterward.
+The CPU and trusted CUDA export paths share this preprocessing and the
+lossless JPEG encoder. The encoder packs each Huffman prefix and signed
+amplitude together, preserving category 16, byte stuffing and final padding.
+Compare full job time separately from per-frame reconstruction and compression.
+Verify the per-frame attempt, replacement and trusted flags before crediting
+a CUDA speedup.
+
 `dngFramePayload_t` is the immutable header+image payload produced by
 `buildDngFramePayload()` and released with `freeDngFramePayload()`. It carries
 the frame index plus raw input/output state so writer-worker experiments can

@@ -64,6 +64,14 @@
 #define DUALISO_THREAD_LOCAL __thread
 #endif
 
+/* Report the actual team for the last HQ scratch clear on this thread.
+ * A requested thread count alone cannot establish that analysis used it. */
+static DUALISO_THREAD_LOCAL int g_dualiso_last_clear_team = 0;
+int dualiso_last_clear_team_for_testing(void)
+{
+    return g_dualiso_last_clear_team;
+}
+
 static DUALISO_THREAD_LOCAL unsigned long long g_dualiso_hq_amaze_count = 0;
 static DUALISO_THREAD_LOCAL unsigned long long g_dualiso_hq_mean23_count = 0;
 static DUALISO_THREAD_LOCAL unsigned long long g_dualiso_alias_map_taken_count = 0;
@@ -8274,21 +8282,30 @@ int diso_get_full20bit(struct raw_info raw_info, uint16_t * image_data, int dark
     const int clear_fullres_buffer = !use_fullres;
     if (clear_interpolation_buffers || clear_fullres_buffer || alias_map)
     {
-        #pragma omp parallel for
-        for (int i = 0; i < pixel_count; i++)
+        #pragma omp parallel
         {
-            if (clear_interpolation_buffers)
+#ifdef _OPENMP
+            #pragma omp master
+            g_dualiso_last_clear_team = omp_get_num_threads();
+#else
+            g_dualiso_last_clear_team = 1;
+#endif
+            #pragma omp for
+            for (int i = 0; i < pixel_count; i++)
             {
-                dark[i] = 0;
-                bright[i] = 0;
-            }
-            if (clear_fullres_buffer)
-            {
-                fullres[i] = 0;
-            }
-            if (alias_map)
-            {
-                alias_map[i] = 0;
+                if (clear_interpolation_buffers)
+                {
+                    dark[i] = 0;
+                    bright[i] = 0;
+                }
+                if (clear_fullres_buffer)
+                {
+                    fullres[i] = 0;
+                }
+                if (alias_map)
+                {
+                    alias_map[i] = 0;
+                }
             }
         }
     }
