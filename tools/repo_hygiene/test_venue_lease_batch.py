@@ -9672,7 +9672,9 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "function Invoke-ClaimRetryRequest { param($DeadlineUtc, $RequestArgs) throw 'no retry in this harness' }\n"
                   "function Invoke-ClaimRetryRelease { param($d, $n) $script:releases++; $script:boundedReleases++; $script:release }\n"
                   "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir, $MaxAttempts) $script:releases++; $script:release }\n"
-                  "function Get-VenueClaimAgeSec { param($Claim) if ($null -ne $script:claimAge -and $null -ne $script:grantAt) { ($script:fake - $script:grantAt).TotalSeconds + $script:claimAge } else { $null } }\n"
+                  "function Get-VenueClaimAgeSec { param($Claim) $v = $(if ($null -ne $script:claimAge -and $null -ne $script:grantAt) { ($script:fake - $script:grantAt).TotalSeconds + $script:claimAge } else { $null })\n"
+                  "    if ($script:pauseAfterAge -gt 0) { $script:fake = $script:fake.AddSeconds($script:pauseAfterAge); $script:pauseAfterAge = 0 }   # r5 (A3): the caller held right after it sampled the age\n"
+                  "    $v }\n"
                   "function New-GuardBudget { param($a, $b, $c, $d, $e, $f) $script:budget = [double]$a; [pscustomobject]@{} }\n"
                   "function Invoke-InputGuard { if (-not $req.granted) { return $null }\n"
                   "    $script:guards++; $script:guardBudget2 = $script:budget\n"
@@ -9682,7 +9684,10 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "    if ($script:guardSec -le $script:budget) { $script:fake = $script:fake.AddSeconds($script:guardSec); return $null }\n"
                   "    $script:fake = $script:fake.AddSeconds($(if ($script:budget -lt 2) { 2.0 } else { $script:budget + 0.5 }))\n"
                   "    [pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; why = 'GRANTED-GUARD' } }\n"
-                  "function Get-UncommittedLegRefusal { param($Legs, [double]$CapSec = [double]::PositiveInfinity) $script:rechecks++\n"
+                  "function Get-UncommittedLegRefusal { param($Legs, [double]$CapSec = [double]::PositiveInfinity, [DateTime]$CapUtc = [DateTime]::MaxValue) $script:rechecks++\n"
+                  "    if ($CapUtc -ne [DateTime]::MaxValue) { $CapSec = ($CapUtc - $script:fake).TotalSeconds }   # r5 (A3): the absolute cap, as the runner's helper reads it\n"
+                  "    $script:capAbs = $(if (-not [double]::IsPositiveInfinity($CapSec)) { ($script:fake.AddSeconds($CapSec) - $base).TotalSeconds })\n"
+                  "    if ($script:recheckRefuses -eq 2) { return [pscustomobject]@{ code = 'BATCH_USAGE'; usage = $true; legs = @(); detail = 'SEAM-USAGE' } }   # r5 (A5): the seam refusal, returned\n"
                   "    $floor = [Math]::Floor([Math]::Min([Math]::Min([double]$script:CommittedSpecCheckCapSec, $CapSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)), ($deadline - $script:fake).TotalSeconds - $script:CommittedSpecCheckReserveSec - ($script:CommittedSpecCheckCleanupMs / 1000.0)))\n"
                   "    if ($floor -lt 1) { return [pscustomobject]@{ code = 'LEG_SPEC_COMMIT_UNKNOWN'; legs = @(); detail = 'not started' } }\n"
                   "    $script:fake = $script:fake.AddSeconds([Math]::Min($script:recheckSec, $floor + $script:CommittedSpecCheckCleanupMs / 1000.0))\n"
@@ -9701,7 +9706,8 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "$batchNo = 1; $Venue = 'bachelor'; $RunDir = 'r'; $Purpose = 'p'; $ClaimDir = 'c'; $ClaimPollSec = 1; $batches = @()\n"
                   f"$points = ConvertFrom-Json ([IO.File]::ReadAllText('{psq(points_file)}'))\n"
                   "$out = foreach ($p in $points) {\n"
-                  "    $ClaimTtlSec = [int]$p[0]; $ClaimRenewSec = [int]$p[1]; $script:recheckSec = [double]$p[2]; $script:guardSec = [double]$p[3]; $script:recheckRefuses = [bool]$p[4]; $script:guardMode = [string]$p[5]\n"
+                  "    $ClaimTtlSec = [int]$p[0]; $ClaimRenewSec = [int]$p[1]; $script:recheckSec = [double]$p[2]; $script:guardSec = [double]$p[3]; $script:recheckRefuses = [int]$p[4]; $script:guardMode = [string]$p[5]\n"
+                  "    $script:pauseAfterAge = $(if ($p.Count -gt 9 -and $null -ne $p[9]) { [double]$p[9] } else { 0.0 }); $script:capAbs = $null   # r5 (A3): optional 10th field, the hold after the age read\n"
                   "    $script:release = [string]$p[6]; $script:claimAge = $(if ($null -ne $p[7]) { [double]$p[7] } else { $null })\n"
                   "    $script:recheckDetail = $(if ($p.Count -gt 8 -and $null -ne $p[8]) { [string]$p[8] } else { 'NOT-COMMITTED; no claim or lease is taken on it (commit the spec first)' })   # r5 (A7): an optional 9th field names the re-check's detail\n"
                   "    $script:fake = $base; $deadline = $base.AddSeconds(3600); $script:grantAt = $null\n"
@@ -9710,7 +9716,7 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                   "    try { . ([scriptblock]::Create($loopFake)) } catch { if ($_.Exception.Message -cne 'REFUSED') { $thrown = $_.Exception.Message } }\n"
                   "    [pscustomobject]@{ p = $p; requests = $script:requests; rechecks = $script:rechecks; guards = $script:guards; releases = $script:releases; boundedReleases = $script:boundedReleases; lapses = $script:lapses; lapseLine = $script:lapseLine\n"
                   "        refused = $script:refused; refusedLeft = $script:refusedLeft; budget = $script:guardBudget2; claim = $(if ($claim) { [string]$claim.nonce }); thrown = $thrown\n"
-                  "        keeperAge = $(if ($claim -and $script:grantAt) { ($script:fake - $script:grantAt).TotalSeconds }) }\n"
+                  "        keeperAge = $(if ($claim -and $script:grantAt) { ($script:fake - $script:grantAt).TotalSeconds }); capAbs = $script:capAbs; grantAt = $(if ($script:grantAt) { ($script:grantAt - $base).TotalSeconds }) }\n"
                   "}\n"
                   "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 5 -InputObject @($out))); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
@@ -9759,7 +9765,9 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         body = body[:body.index("\nfunction ")]
         self.assertIn("[Math]::Floor(($capUtc - [DateTime]::UtcNow).TotalSeconds - ($script:CommittedSpecCheckCleanupMs / 1000.0))", body)
         self.assertIn("if ($capBound) { $boundFloor = $capFloor }", body)
-        self.assertIn("$rejudge = Get-UncommittedLegRefusal @($pending) ([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - (& $grantedAgeSec))", text)
+        # r5 (adversary-e8732c68.json A3): the margin is passed as its absolute end, the clock read before the claim's age
+        self.assertIn("$capNowUtc = [DateTime]::UtcNow; $capAgeSec = [Math]::Max(($capNowUtc - $grantReadUtc).TotalSeconds, [double]$(& $grantedAgeSec))", text)
+        self.assertIn("$rejudge = Get-UncommittedLegRefusal @($pending) -CapUtc $capNowUtc.AddSeconds([double]($ClaimTtlSec - $ClaimRenewSec - 1) - [double]$script:GuardReadMinSec - $capAgeSec)", text)
         # r4 pass 2 (adversary-0d08fb36.json A2): an answer landing after the cap (a parent paused between sampling the bound and the launch) is not acted on, as one past -DeadlineUtc
         launch = body.index("$bp = Invoke-VenueBoundedProcess")
         self.assertLess(launch, body.index("if ([DateTime]::UtcNow -ge $capUtc) { return (& $unknown", launch))
@@ -10016,6 +10024,77 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertIn("NOT confirmed let go", busy["refused"], busy)
         self.assertIn(path, released["refused"], released)
         self.assertIn("; no claim or lease is taken (commit the spec first)", released["refused"], released)
+
+    def test_committed_spec_r5_pass2_a3_the_recheck_cap_is_absolute_fake_clock_sweep(self) -> None:
+        # adversary-e8732c68.json A3 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the claim loop passed the margin left as RELATIVE seconds, sampled with the claim's age, and the helper
+        # added them to its own later clock read, so a caller held between the two (here right after the age read) moved the cap late by the whole hold: a 31 s hold under a
+        # 60/30 claim put the cap at T+58 s, past the T+27 s margin. The loop now passes the margin's absolute end, its clock read first. Swept: hold 0..40 s x four claim
+        # settings x claim age 0/5 s older; the cap the check runs under never ends after the grant plus the margin less the guard's minimum.
+        holds = [0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 25.0, 27.0, 29.0, 31.0, 35.0, 40.0]
+        settings = [(40, 30), (60, 30), (90, 30), (600, 15)]
+        points = [[t, n, 0.0, 0.2, 0, "time", "RELEASED", off, None, h] for t, n in settings for off in (None, 5.0) for h in holds]
+        got = self._r4_inline_grant_loop(points)
+        for d in got:
+            ttl, renew, off, hold = d["p"][0], d["p"][1], d["p"][7] or 0.0, d["p"][9]
+            with self.subTest(ttl=ttl, renew=renew, older=off, hold=hold):
+                self.assertEqual(d["thrown"], "", d)
+                self.assertEqual(d["rechecks"], 1, d)
+                self.assertIsNotNone(d["capAbs"], d)
+                self.assertLessEqual(d["capAbs"], d["grantAt"] + (ttl - renew - 1) - 2 - off + 1e-6, f"the re-check's cap ends after the claim's margin: {d}")
+
+    def test_committed_spec_r5_pass2_a5_a_seam_refusal_on_the_grant_recheck_releases_the_claim_first(self) -> None:
+        # adversary-e8732c68.json A5: the grant re-check's SEAM_REFUSED called Stop-Usage from inside the helper, so the granted claim was never released (it stayed for stale-claim
+        # recovery) and a run with a batch receipt lost its summary. The helper returns it as a usage refusal now; the loop releases the claim (the bounded release) and then stops.
+        got = self._r4_inline_grant_loop([[600, 15, 0.0, 0.2, 2, "time", ans, None] for ans in ("RELEASED", "BUSY")])
+        for d in got:
+            with self.subTest(release=d["p"][6]):
+                self.assertEqual(d["thrown"], "", d)
+                self.assertTrue(d["refused"].startswith("USAGE SEAM-USAGE"), d)
+                self.assertEqual((d["releases"], d["boundedReleases"]), (1, 1), f"the granted claim was not released before the usage stop: {d}")
+                self.assertIsNone(d["claim"], d)
+                if d["p"][6] == "BUSY":
+                    self.assertIn("NOT confirmed let go", d["refused"], d)
+
+    def test_committed_spec_r5_pass2_a6_a2_a_held_leg_script_and_a_late_module_git_read_are_not_a_pass(self) -> None:
+        # adversary-e8732c68.json A6: a leg script held without read sharing passed the child's metadata probes, so the open went ahead and the leg's pwsh -File failed inside the
+        # lease; the child now opens it for read and a script it cannot open is LEG_GONE (UNKNOWN). Control: the same script, not held, is NO_CHECK (a stub checkout).
+        # adversary-e8732c68.json A2: Assert-Room ran only between module calls, so Resolve-DvAdmissionSources could start a git read past the child's deadline. Here a module of the
+        # same name whose Resolve-DvAdmissionSources makes one git read, waits past the deadline, and makes another: the second never starts (one GITCALL, then PAST_DEADLINE).
+        program = self._r5_child_program()
+        base = Path(tempfile.mkdtemp(prefix="r5-a6-", dir=self.case))
+        dv = base / "co" / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+        leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text("# stub\n", encoding="utf-8")
+
+        def run_child(checkout: Path, module: Path, deadline_s: float) -> list[str]:
+            csc = uuid.uuid4().hex
+            e = dict(os.environ)
+            e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(seconds=deadline_s)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                      f"MLV_CSC_{csc}_LEGREPO": str(checkout), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(checkout),
+                      f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(module), f"MLV_CSC_{csc}_SHAS": ""})
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+        hold = ExclusiveHold(leg)
+        try:
+            held = run_child(base / "co", DV / "DualVenueRunner.psm1", 600)
+        finally:
+            hold.release()
+        self.assertEqual(len(held), 1, held)
+        self.assertTrue(held[0].startswith("LEG_GONE the leg script ") and "cannot be opened for read" in held[0], held)
+        self.assertEqual(run_child(base / "co", DV / "DualVenueRunner.psm1", 600), ["NO_CHECK"], "control: the same script, not held")
+        # A2: both admission files on disk (gate on), and a module named DualVenueRunner whose admission read makes two git reads 8 s apart under a deadline 5 s after the module loads
+        (dv / "venues.json").write_text("{}\n", encoding="utf-8"); (dv / "venue-clip-consent.json").write_text("{}\n", encoding="utf-8")
+        fake = base / "fake-module" / "DualVenueRunner.psm1"; fake.parent.mkdir()
+        fake.write_text("function Invoke-DvGit { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs) [Console]::Out.WriteLine('GITCALL'); [Console]::Out.Flush(); [pscustomobject]@{ exitCode = 0; bytes = [byte[]]@(); stderr = '' } }\n"
+                        "function Resolve-DvAdmissionSources { param($RepoRoot, $ConsentPath, $VenueTablePath, [switch]$OfflineTestMode)\n"
+                        "    [void](Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', 'HEAD')); [Threading.Thread]::Sleep(8000); [void](Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', 'HEAD'))\n"
+                        "    [pscustomobject]@{ ok = $true; headCommit = ('c' * 40); reason = '' } }\n"
+                        "Export-ModuleMember -Function *\n", encoding="utf-8")
+        late = run_child(base / "co", fake, 5)
+        self.assertEqual(late.count("GITCALL"), 1 if "GITCALL" in late else 0, f"a module git read started after the child's deadline: {late}")
+        self.assertIn("PAST_DEADLINE", late, late)
+        self.assertNotIn("DONE", late, late)
 
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
