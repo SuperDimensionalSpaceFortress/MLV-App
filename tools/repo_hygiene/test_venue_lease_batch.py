@@ -10239,6 +10239,51 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[-1]]])[0]
                 self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
 
+    def test_committed_spec_r6_pass2_a1_a6_a_module_broken_during_the_check_and_a_wildcard_checkout_path_are_not_a_pass(self) -> None:
+        # adversary-8ac44c9f.json A1: the final probe opened the leg module but did not parse it again, so a module replaced during the check by text that does not parse let it
+        # answer DONE. The final probe parses it too. adversary-8ac44c9f.json A6: the leg finds its checkout with a wildcard Resolve-Path (Invoke-VenueLeg.ps1:134), so a checkout path
+        # holding [ ] (C:\review\co[1]) may be another folder (co1) to the leg while the check reads the literal one; such a path is GATE_UNKNOWN (fail closed). Control: a plain path.
+        program = self._r5_child_program()
+        base = Path(tempfile.mkdtemp(prefix="r6-p2-", dir=self.case))
+
+        def run_child(co: Path, leg: Path, module_input: Path) -> list[str]:
+            csc = uuid.uuid4().hex
+            e = dict(os.environ)
+            e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                      f"MLV_CSC_{csc}_LEGREPO": str(co), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(co),
+                      f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(module_input), f"MLV_CSC_{csc}_SHAS": ""})
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+        # A1: gate on; the fake module's first admission read rewrites the leg's own module to text that does not parse
+        co = base / "broken"; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+        leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text("# stub\n", encoding="utf-8")
+        (dv / "venues.json").write_text("{}\n", encoding="utf-8"); (dv / "venue-clip-consent.json").write_text("{}\n", encoding="utf-8")
+        module = dv / "DualVenueRunner.psm1"; module.write_text("# the leg's own module\n", encoding="utf-8")
+        fake = base / "broken-fake" / "DualVenueRunner.psm1"; fake.parent.mkdir()
+        fake.write_text("function Invoke-DvGit { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs) [pscustomobject]@{ exitCode = 0; bytes = [byte[]]@(); stderr = '' } }\n"
+                        "function Resolve-DvAdmissionSources { param($RepoRoot, $ConsentPath, $VenueTablePath, [switch]$OfflineTestMode) "
+                        f"if (-not $global:r6Broke) {{ $global:r6Broke = $true; [IO.File]::WriteAllText('{psq(module)}', \"function Broken {{`n\") }}; "
+                        "[pscustomobject]@{ ok = $true; headCommit = ('c' * 40); reason = '' } }\n"
+                        "Export-ModuleMember -Function *\n", encoding="utf-8")
+        broken = run_child(co, leg, fake)
+        self.assertEqual(module.read_text(encoding="utf-8"), "function Broken {\n", f"the premise: the check's own admission read broke the module: {broken}")
+        self.assertNotIn("DONE", broken, f"the check answered DONE for a leg module that no longer parses: {broken}")
+        self.assertTrue(broken[-1].startswith("LEG_GONE the leg's module ") and "does not parse" in broken[-1], broken)
+        # A6: a stub checkout (no admission files) under a folder whose name holds [ ]; and the same stub under a plain name (control)
+        for name, want in (("co[1]", "GATE_UNKNOWN "), ("co1", "NO_CHECK")):
+            with self.subTest(checkout=name):
+                co = base / "wild" / name; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text("# stub\n", encoding="utf-8")
+                lines = run_child(co, leg, DV / "DualVenueRunner.psm1")
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith(want), f"{name}: {lines}")
+                if want != "NO_CHECK":
+                    self.assertIn("wildcard", lines[0], lines)
+                    d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[0]]])[0]
+                    self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
