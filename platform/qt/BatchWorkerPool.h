@@ -56,8 +56,9 @@ public:
      * jobHasActiveProcesses is treeAlive(); memberHandles are SYNCHRONIZE handles (Windows) of the tree's processes.
      * Settled = no active process AND every handle signaled (Windows); elsewhere only the first (public for tests). */
     static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles );
-    /* Adversary b18048d4 A1: whether a Windows job still counts as running, from its accounting (activeProcesses,
-     * totalProcesses = every process it ever held) and the members this pool has been told of (public for tests). */
+    /* Whether a Windows job still counts as running, from its accounting (activeProcesses, totalProcesses = every process
+     * it ever held) and the names its port gave the pool (membersSeen). Adversary e242d87f A1/A2: only activeProcesses
+     * decides; names are best effort and may repeat, so they are never counted against the total (public for tests). */
     static bool jobPending( quint32 activeProcesses, quint32 totalProcesses, quint32 membersSeen );
     /* Adversary b18048d4 A2: what is left of one child's stopAndWaitAll wait once elapsedMs of it are spent (public for
      * tests). */
@@ -121,9 +122,9 @@ private:
         int pid = 0;
         /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 (Windows): SYNCHRONIZE handles of the tree's processes and their
          * pids. The job's ActiveProcesses drops before an exiting process is signaled, so the slot waits for these
-         * handles too. Adversary b18048d4 A1: the job names each process it takes in on port (an I/O completion port);
-         * membersSeen counts those named and accounted for, and the job is pending until it reaches the job's
-         * TotalProcesses. */
+         * handles too. Adversary b18048d4 A1: the job names each process it takes in on port (an I/O completion port),
+         * read once the job counts no active process. membersSeen counts the names read; it is not a count of members
+         * (adversary e242d87f A1/A2) and decides nothing. */
         QVector<void*> members;
         QVector<quint32> memberPids;
         void *port = nullptr;
@@ -136,6 +137,9 @@ private:
 
     static void killTree( Child &child );
     static void trackMembers( Child &child );
+    static bool addMember( Child &child, quint32 pid );
+    static bool readNews( Child &child );
+    static bool settledNow( Child &child );
     static bool treeAlive( const Child &child );
     static void closeTree( Child &child );
     void settle( const QString &jobId );
