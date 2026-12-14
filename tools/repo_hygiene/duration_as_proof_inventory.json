@@ -344,6 +344,16 @@
       ]
     },
     {
+      "path": "platform/qt/PlaybackPrepInFlightGate.h",
+      "anchor": "takenCv . wait_for ( lock , std :: chrono :: milliseconds ( timeoutMs > 0 ? timeoutMs : 0 ) ,",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "EVERY-FRAME-PREP-PENDING-OVERWRITE-1: playbackPrepEveryFrameWaitForPendingSlot clamps its caller-supplied budget (kEveryFramePrepEnqueueWaitMs = 250 at the one MainWindow::enqueuePlaybackPrepTask call site) to zero before condition_variable::wait_for, so a negative argument cannot become an undefined wait. Whether the every-frame enqueue may store without replacing is the pending slot's own state (pendingValid, the wait_for predicate, read again after the wait), never this duration; a slot still full after the bound takes the existing replacement and is counted (m_playbackPrepEveryFrameOverwriteEscapes).",
+      "lines": [
+        131
+      ]
+    },
+    {
       "path": "platform/qt/PlaybackQualityPolicy.h",
       "anchor": "return frameMs > 0.0 ? 1000.0 / frameMs : 0.0 ;",
       "class": "division_guard",
