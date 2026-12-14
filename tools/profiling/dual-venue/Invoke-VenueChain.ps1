@@ -75,7 +75,7 @@ param(
     [Parameter(ParameterSetName = 'Chain')][string[]]$LegSpec = @(),
     [Parameter(ParameterSetName = 'Chain')][string]$LegSet = '',
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(1, 20)][int]$Repeats = 1,
-    [Parameter(ParameterSetName = 'Chain')][ValidateSet('cuda', 'cpu')][string]$Backend,
+    [Parameter(ParameterSetName = 'Chain')][ValidateSet('cuda', 'cpu', 'auto', IgnoreCase = $false)][string]$Backend,   # 'auto': an auto-session leg's setting token (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1); case-sensitive (r4, adversary-fb9fd8e3 A10)
     [Parameter(ParameterSetName = 'Chain', Mandatory = $true)][string]$RunDir,
     [Parameter(ParameterSetName = 'Chain', Mandatory = $true)][ValidatePattern('^[0-9a-f]{40}\z')][string]$SourceCommit,
     [Parameter(ParameterSetName = 'Chain', Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$BuildManifestSha256,
@@ -118,6 +118,9 @@ $ErrorActionPreference = 'Stop'
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.
 $PSNativeCommandUseErrorActionPreference = $false
+# r7 (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1, adversary-4573fab7 A1): ValidateSet compares by culture, which ignores a format character, so 'au<U+00AD>to'
+# bound and the ordinal pair guard below missed it; the bound value must be exactly one token, ordinally, before any probe or claim
+if (-not [string]::IsNullOrEmpty($Backend) -and $Backend -cnotmatch '^(?:cuda|cpu|auto)\z') { throw "DVE_BAD_BACKEND -Backend is not exactly one of cuda, cpu, auto (a format or other hidden character binds through ValidateSet); nothing is probed or claimed" }
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2: the bounded supplementary child's warm-up (Invoke-VenueBoundedProcess, below), as the lease batch runner does: the job type's background
@@ -199,6 +202,18 @@ if ($LegSet) {
     # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 (sol r6 INV-3 sibling): each entry keeps the sha256 of the spec bytes the set planner judged (Get-DvLegSetPlan), and every leg child
     # below is bound to it with -ExpectSpecSha256, so bytes swapped in after planning (a committed visual twin's) are refused by the leg, never run in the planned speed slot
     foreach ($e in $sp.plan) {
+        # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r2 (adversary-ddbc1624 A2): an auto-session cell has no venue job yet; the leg's typed refusal is applied HERE, at
+        # planning, so the chain never queues, probes or claims for it (select the D4 cuda cells with -Backend cuda until the auto-session job is wired)
+        # r4 (adversary-fb9fd8e3 A2): judged on the PLANNED bytes. The spec is read once and must hash to the planner's raw sha256; a read that fails, bytes that
+        # changed since planning or bytes that do not parse are refused here, before any probe or claim (a $null spec used to skip the refusal)
+        [byte[]]$eBytes = $null
+        try { [byte[]]$eBytes = [IO.File]::ReadAllBytes($e.specPath) } catch { Stop-Usage "DVE_LEG_SPEC_UNREADABLE leg '$($e.legId)' ($($e.backend)) could not be re-read at planning ($($_.Exception.Message -replace '\s+', ' '))" }
+        $eSha = ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([byte[]]$eBytes)) -replace '-', '').ToLowerInvariant()
+        if ($eSha -cne [string]$e.specSha256) { Stop-Usage "DVE_LEG_SPEC_CHANGED leg '$($e.legId)' ($($e.backend)) read as sha256 $eSha, not the $($e.specSha256) the set planner judged" }
+        $eSpec = try { $eRdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$eBytes), [Text.Encoding]::UTF8, $true); try { $eRdr.ReadToEnd() | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } finally { $eRdr.Dispose() } } catch { $null }
+        if ($null -eq $eSpec) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$($e.legId)' ($($e.backend)): the planned spec bytes do not parse" }
+        $eAutoRefusal = Get-DvAutoSessionRunRefusal -Spec $eSpec
+        if ($null -ne $eAutoRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$($e.legId)' ($($e.backend)): $eAutoRefusal" }
         $ePlanned = $(if ($null -ne $e.PSObject.Properties['plannedLegType']) { $e.PSObject.Properties['plannedLegType'].Value } else { $null })
         $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend; specSha256 = [string]$e.specSha256
             plannedLegType = $(if ($ePlanned -is [string] -and ($ePlanned -ceq 'export' -or $ePlanned -ceq 'playback')) { $ePlanned } else { 'unknown' }) })
@@ -220,6 +235,30 @@ if ($LegSet) {
         $legId = try { [string](($specText | ConvertFrom-Json).legId) } catch { '' }
         if ($legId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$') { $legId = [IO.Path]::GetFileNameWithoutExtension($path) }
         $plannedType = Get-VenuePlannedLegType -SpecText $specText   # r6 (adversary-de8e3799.json A3): read at planning, before any leg runs
+        # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r4 (adversary-fb9fd8e3 A2): the scalar route applies the leg's typed auto-session refusal too, on the SAME decoded
+        # bytes it hashed, before it queues, probes or claims (it used to append the leg and let the child refuse after the probe and the claim)
+        # r5 (r4 fast-suites FAIL: 12 chain + 2 claim-fifo mutation tests): the module is imported ONLY for a spec whose legType is ordinally "auto-session", the one
+        # leg type the refusal can name. An unconditional import broke every chain run from a copy that carries no DualVenueRunner.psm1 (the mutant runners); an
+        # auto-session spec still fails CLOSED when the module is missing (Import-Module throws and the chain stops before any probe or claim)
+        $sSpec = try { $specText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $null }
+        $sLegType = $(if ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['legType']) { $sSpec.PSObject.Properties['legType'].Value } else { $null })
+        # r6 (adversary-ff5bdbac A1): the setting token ("auto") binds here too, so the pair is judged before any probe or claim: a setting token runs only on an
+        # auto-session leg and an auto-session leg only on its own backends (Get-DvBackendPairRefusal). A route token on a route leg loads nothing, as before.
+        # r7 (adversary-4573fab7 A2): also when the spec's backends name anything but the route tokens (a look spec naming "auto", omitted -Backend), and the leg's own
+        # shape check (Get-DvLegSpecShapeRefusal, the predicate the child, the set planner and the batch preflight call) runs first, before any probe or claim
+        $sOwnBackends = @($(if ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['backends']) { @($sSpec.PSObject.Properties['backends'].Value) } else { @() }))
+        # (r7, adversary-84187fea A2: a route spec carrying an autoSession field is off-route too, so the shape check refuses it before any probe or claim)
+        $sOffRoute = (@($sOwnBackends | Where-Object { -not ($_ -is [string] -and $_ -cmatch '^(?:cuda|cpu)\z') }).Count -gt 0) -or
+                     ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['autoSession'])
+        if (($sLegType -is [string] -and [string]::Equals($sLegType, 'auto-session', [StringComparison]::Ordinal)) -or [string]::Equals($Backend, 'auto', [StringComparison]::Ordinal) -or $sOffRoute) {
+            if (-not (Get-Command -Name Get-DvLegSpecShapeRefusal -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Function Get-DvAutoSessionRunRefusal, Get-DvBackendPairRefusal, Get-DvLegSpecShapeRefusal -DisableNameChecking -ErrorAction Stop }
+            $sShapeRefusal = Get-DvLegSpecShapeRefusal -Spec $sSpec
+            if ($null -ne $sShapeRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sShapeRefusal" }
+            $sPairRefusal = Get-DvBackendPairRefusal -Spec $sSpec -Backend $Backend
+            if ($null -ne $sPairRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sPairRefusal" }
+            $sAutoRefusal = Get-DvAutoSessionRunRefusal -Spec $sSpec
+            if ($null -ne $sAutoRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sAutoRefusal" }
+        }
         for ($r = 1; $r -le $Repeats; $r++) {
             $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f ($plan.Count + 1), $legId, $(if ($Backend) { $Backend } else { 'spec' })); spec = $path; backend = $(if ($Backend) { $Backend } else { '' }); specSha256 = $specSha256; plannedLegType = $plannedType })
         }

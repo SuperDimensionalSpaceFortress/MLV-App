@@ -155,7 +155,8 @@ class HeavyArmKeepsFrameRows(unittest.TestCase):
                 self.assert_rows_kept(["-Backend", "cpu", "-TelemetryArm", "HEAVY"], inherited)
 
     def test_a_shared_heavy_spec_retains_frame_rows_when_the_flag_is_inherited(self) -> None:
-        shared = [p for p in sorted(LEGS.glob("*.json")) if json.loads(p.read_text(encoding="utf-8"))["generatorArgs"].get("telemetryArm") == "HEAVY"]
+        # (.get: an auto-session leg, PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1, takes no generatorArgs at all)
+        shared = [p for p in sorted(LEGS.glob("*.json")) if (json.loads(p.read_text(encoding="utf-8")).get("generatorArgs") or {}).get("telemetryArm") == "HEAVY"]
         self.assertGreater(len(shared), 1, "expected the committed HEAVY specs")
         for path in shared[:3] + [NEW_SPEC]:
             with self.subTest(spec=path.name):

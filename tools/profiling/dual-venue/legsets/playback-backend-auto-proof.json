@@ -1,0 +1,17 @@
+{
+  "schema": "mlv-app/dual-venue-legset/v1",
+  "legSet": "playback-backend-auto-proof",
+  "card": "PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1",
+  "clipId": "M16-1243",
+  "description": "PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the Playback Backend setting's Auto default (PR #962) resolving to CUDA on the owner shape with Look Assist ON (the auto-session leg, setting token 'auto'), beside its CPU control on the same head (setting token 'cpu'), plus the D4 display matrix on the EXPLICIT CUDA route {fullscreen, windowed} x {scale 1, 2, 4} as cuda look twins of the display-matrix specs (Look Assist forced on, cinematic). The auto-session legs prove Auto's resolution and the bundle it applies; the D4 cells prove the explicit CUDA route. The auto-session arm runs only full screen at scale 1 with no mid-clip toggle (the app's auto-session smoke fixes that shape); more cells there need AUTO-SESSION-SMOKE-SHAPE-KNOBS-1.",
+  "legs": [
+    "legs/m16-1243-backend-auto-session-fullscreen-s1.json",
+    "legs/m16-1243-backend-cpu-session-fullscreen-s1.json",
+    "legs/m16-1243-backend-proof-cuda-display-fullscreen-s1.json",
+    "legs/m16-1243-backend-proof-cuda-display-windowed-s1.json",
+    "legs/m16-1243-backend-proof-cuda-display-fullscreen-s2.json",
+    "legs/m16-1243-backend-proof-cuda-display-windowed-s2.json",
+    "legs/m16-1243-backend-proof-cuda-display-fullscreen-s4.json",
+    "legs/m16-1243-backend-proof-cuda-display-windowed-s4.json"
+  ]
+}

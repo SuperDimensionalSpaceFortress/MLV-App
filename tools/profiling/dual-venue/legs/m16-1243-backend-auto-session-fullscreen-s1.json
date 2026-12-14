@@ -1,0 +1,44 @@
+{
+  "schema": "mlv-app/dual-venue-leg/v1",
+  "legId": "m16-1243-backend-auto-session-fullscreen-s1",
+  "card": "PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1",
+  "legType": "auto-session",
+  "clipId": "M16-1243",
+  "playSeconds": 25,
+  "backends": ["auto"],
+  "scaleFactor": 1,
+  "timeouts": { "queueWaitSec": 900, "extraClaimedWaitSec": 600 },
+  "autoSession": { "lookFlavor": "cinematic", "nativeFpsMilli": 23976 },
+  "criteria": {
+    "acceptance": {
+      "auto": [
+        { "metric": "backendSetting", "op": "eq", "value": "auto" },
+        { "metric": "backendProbe", "op": "eq", "value": "usable" },
+        { "metric": "backendEffective", "op": "eq", "value": "cuda" },
+        { "metric": "backendApplied", "op": "eq", "value": "backend" },
+        { "metric": "backendReason", "op": "eq", "value": "cuda usable" },
+        { "metric": "pipelineBackend", "op": "eq", "value": "cuda" },
+        { "metric": "lookAssistOn", "op": "eq", "value": true },
+        { "metric": "clipBound", "op": "eq", "value": true },
+        { "metric": "clipReportFullscreen", "op": "eq", "value": 1 },
+        { "metric": "clipReportFallback", "op": "eq", "value": 0 },
+        { "metric": "clipReportSourceFrames", "op": "ge", "value": 20 }
+      ]
+    },
+    "supplementary": {
+      "auto": [
+        { "metric": "backendSetting", "op": "eq", "value": "auto" },
+        { "metric": "backendProbe", "op": "eq", "value": "usable" },
+        { "metric": "backendEffective", "op": "eq", "value": "cuda" },
+        { "metric": "backendApplied", "op": "eq", "value": "backend" },
+        { "metric": "backendReason", "op": "eq", "value": "cuda usable" },
+        { "metric": "pipelineBackend", "op": "eq", "value": "cuda" },
+        { "metric": "lookAssistOn", "op": "eq", "value": true },
+        { "metric": "clipBound", "op": "eq", "value": true },
+        { "metric": "clipReportFullscreen", "op": "eq", "value": 1 },
+        { "metric": "clipReportFallback", "op": "eq", "value": 0 },
+        { "metric": "clipReportSourceFrames", "op": "ge", "value": 20 }
+      ]
+    }
+  }
+}
