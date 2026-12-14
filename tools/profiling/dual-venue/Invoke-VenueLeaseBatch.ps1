@@ -283,29 +283,29 @@ param(
     # path, as the memo answers every later call) answer <ms> late, so a test can time out one lookup (its bound is 1 s) while the others answer. Offline only: refused with the real um-run.ps1.
     [string]$SpecDigestKeyDelay = ''
 )
+# VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 (adversary-86d0baab.json A3): a caller's $PSDefaultParameterValues is inherited by `& script` too, and an entry such as
+# 'Resolve-Path:OutVariable'='deadlineGiven' overwrote this script's own variables from any cmdlet call. The cmdlets this script calls use no caller default, so its scope
+# starts with none (the reset below the preferences). (r3, adversary-65e4787d.json A1/A2: a default naming one of THIS script's own parameters is a caller argument, bound by
+# PowerShell before any line here runs, as on base aec316cb for every parameter. It is not detected in the body: wildcard names, invocation aliases and a scriptblock default
+# each defeated such a check.)
+# r8 (adversary-a1cc9796.json A3): a caller map that is AllScope (one variable shared by every scope, so the reset would replace the CALLER's map) cannot be reset in this
+# scope alone; it is refused typed (exit 2), nothing changed or written. Read with the engine API, never a cmdlet, so no caller default reaches the read.
+# r10 (adversary-bea5afe6.json A2): ReadOnly or Constant alone is NOT shared: run with & (or by path) this script has its own scope, and the reset makes a new variable
+# there, leaving the caller's map as it is, so it is not refused. What does reach the caller is AllScope, and a DOT-SOURCED run, whose scope IS the caller's: the
+# reset would replace the caller's writable map (or throw untyped on a ReadOnly one). Both are refused typed (exit 2) before the reset, nothing changed or written.
+# r11 (adversary-b44af20f.json A1, introduced by the r10 refusal): in a dot-sourced run EVERY assignment writes the caller's scope, so the refusal is the FIRST statement after
+# param() and assigns nothing: the preferences below ($ErrorActionPreference, $PSNativeCommandUseErrorActionPreference) were changed in the caller before it, and a caller's
+# ReadOnly $pdpVar / $pdpShared / $pdpWhy made the refusal's own assignments throw VariableNotWritable, untyped. Its message is built by concatenating single-quoted text, so
+# it holds no quoted literal inside $(...) of an expandable string (test_pwsh_string_array_file_params's scanner left such a nested literal open and stopped crediting the
+# -LegSpec split below: hosted CI red on bd71f3d4). The parameters themselves are bound into the caller's scope by PowerShell before any line here runs, as on the base.
+if ([string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal) -or ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues') -and ($ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options -band [Management.Automation.ScopedItemOptions]::AllScope))) {
+    [Console]::Error.WriteLine('BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED ' + $(if ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues') -and ($ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options -band [Management.Automation.ScopedItemOptions]::AllScope)) { 'the caller''s $PSDefaultParameterValues is ' + $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options } else { 'this script was dot-sourced, so its scope is the caller''s' }) + ': this script cannot start its own scope with no caller default without changing the caller''s map; run it with & or by path; nothing was written')
+    exit 2
+}
 $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
 # raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
 $PSNativeCommandUseErrorActionPreference = $false
-# VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 (adversary-86d0baab.json A3): a caller's $PSDefaultParameterValues is inherited by `& script` too, and an entry such as
-# 'Resolve-Path:OutVariable'='deadlineGiven' overwrote this script's own variables from any cmdlet call. The cmdlets this script calls use no caller default, so its scope
-# starts with none. (r3, adversary-65e4787d.json A1/A2: a default naming one of THIS script's own parameters is a caller argument, bound by PowerShell before any line here
-# runs, as on base aec316cb for every parameter. It is not detected in the body: wildcard names, invocation aliases and a scriptblock default each defeated such a check.)
-# r8 (adversary-a1cc9796.json A3): a caller map that is AllScope (one variable shared by every scope, so the reset below would replace the CALLER's map) or ReadOnly /
-# Constant (the reset throws untyped, before -DeadlineUtc is read) cannot be reset in this scope alone; it is refused typed (exit 2), nothing changed or written. Read with
-# the engine API, never a cmdlet, so no caller default reaches the read.
-# r10 (adversary-bea5afe6.json A2): ReadOnly or Constant alone is NOT shared: run with & (or by path) this script has its own scope, and the reset below makes a new variable
-# there, leaving the caller's map as it is, so it is no longer refused. What does reach the caller is AllScope, and a DOT-SOURCED run, whose scope IS the caller's: the
-# reset would replace the caller's writable map (or throw untyped on a ReadOnly one). Both are refused typed (exit 2) before the reset, nothing changed or written.
-$pdpVar = $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues')
-$pdpShared = ($null -ne $pdpVar -and ($pdpVar.Options -band [Management.Automation.ScopedItemOptions]::AllScope))
-if ($pdpShared -or [string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal)) {
-    # r11 (hosted CI red on bd71f3d4): the reason is built first, so the message holds no quoted literal inside $(...). test_pwsh_string_array_file_params's scanner
-    # left the nested '...''s' literal open there, ran the rest of the body into one statement and stopped crediting the -LegSpec split below.
-    $pdpWhy = if ($pdpShared) { "the caller's `$PSDefaultParameterValues is $($pdpVar.Options)" } else { "this script was dot-sourced, so its scope is the caller's" }
-    [Console]::Error.WriteLine("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED ${pdpWhy}: this script cannot start its own scope with no caller default without changing the caller's map; run it with & or by path; nothing was written")
-    exit 2
-}
 $PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
@@ -591,8 +591,11 @@ try {
     New-Item -ItemType Directory -Force -Path "Microsoft.PowerShell.Core\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))" | Out-Null
     # r8 (adversary-a1cc9796.json A2): New-Item -Force returns WITHOUT an error over an existing plain file named batch-jobs, so the write is proved, not assumed: the
     # failure is then classified by the catch below like any failed write (EXPIRED_IN_SETUP once the deadline has passed, otherwise this error).
-    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw "BATCH_JOBS_NOT_A_DIRECTORY the setup write did not make the directory $([IO.Path]::Combine($RunDir, 'batch-jobs') -replace '[\p{C}\p{Zl}\p{Zp}]', '?') (a file of that name is in the way)" }
+    # r11 (adversary-b44af20f.json A2, introduced by r8): the proof read the directory BEFORE the final resolution, so a run dir replaced between the two (renamed away, an
+    # empty directory put in its place) passed the proof and every later consumer used the replacement, whose batch-jobs is missing. The proof now reads the resolved value,
+    # the one $RunDir every later consumer joins.
     $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
+    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw "BATCH_JOBS_NOT_A_DIRECTORY the setup write did not make the directory $([IO.Path]::Combine($RunDir, 'batch-jobs') -replace '[\p{C}\p{Zl}\p{Zp}]', '?') (a file of that name is in the way)" }
 }
 catch {
     # r7 (the r6 A2 sibling): this re-check read the monotonic clock before the wall clock, so a pause between the two with the wall clock stepped back left both readings

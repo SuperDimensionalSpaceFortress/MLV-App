@@ -13020,6 +13020,30 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                 bad.append({"options": opts, "stdout": r.stdout[-300:], "stderr": r.stderr[-400:], "runDirMade": self.run_dir.exists()})
         self.assertEqual(bad, [], bad)
 
+    def test_deadline_utc_dot_sourced_refusal_leaves_every_caller_variable_alone(self) -> None:
+        # r11 (adversary-b44af20f.json A1, introduced by the r10 refusal): a dot-sourced run's scope IS the caller's, so every assignment before the refusal wrote the
+        # caller: $ErrorActionPreference and $PSNativeCommandUseErrorActionPreference were changed, and a caller's ReadOnly $pdpVar / $pdpShared / $pdpWhy made the
+        # refusal's own assignments throw VariableNotWritable, untyped. The refusal is now the first statement after param() and assigns nothing: typed (exit 2), the
+        # caller's preferences and map unchanged, nothing written. b44af20f is RED (preferences changed; with a ReadOnly name, UNTYPED).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "0001-01-01T00:00:00Z")
+        i = args.index("-File")
+        call = " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        bad = []
+        for locked in ((), ("pdpWhy",), ("pdpVar", "pdpShared", "pdpWhy")):
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            script = ("Set-Variable -Name PSDefaultParameterValues -Value @{'Get-Content:Encoding'='utf8'} -Force\n"
+                      "$ErrorActionPreference = 'Continue'\n$PSNativeCommandUseErrorActionPreference = $true\n"
+                      + "".join(f"Set-Variable -Name {n} -Option ReadOnly -Value 'outer'\n" for n in locked)
+                      + f"try {{ . {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                      "finally { [Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' EAP=' + $ErrorActionPreference + ' PNC=' + $PSNativeCommandUseErrorActionPreference"
+                      " + ' MAP=' + (@($PSDefaultParameterValues.Keys) -join ',')) }\n")
+            r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+            usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+            if (len(usage) != 1 or not usage[0].startswith("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED this script was dot-sourced, so its scope is the caller's: ")
+                    or "UNTYPED" in r.stderr or "RC=2 EAP=Continue PNC=True MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+                bad.append({"locked": locked, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-400:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
+
     def test_deadline_utc_run_dir_unnormalised_qualified_spellings_are_one_directory_not_refused(self) -> None:
         # r7 (adversary-8dc21bae.json A1, introduced): the provider-qualified resolution keeps the caller's spelling ('/' separators, a '\.' or '\sub\..' segment, a doubled
         # separator) while the unqualified re-read normalises it, so the raw comparison refused a valid file-system run dir with RUN_DIR_NOT_READ_FROM_THIS_LOCATION. The
@@ -13260,8 +13284,13 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                          "    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ")
         nk = setup.index("    Assert-DvDeadlineAhead\n    $dlWriteStarted = $true\n    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n")
         # (r8, adversary-a1cc9796.json A2: the write is proved before the run dir is resolved, inside the same try, so a batch-jobs file in the way is a failed write)
-        self.assertIn("    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw \"BATCH_JOBS_NOT_A_DIRECTORY ", setup[nk:])
-        self.assertIn("    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n}\ncatch {\n", setup[nk:])
+        # (r11, adversary-b44af20f.json A2, introduced by r8: the proof read the run dir BEFORE the final resolution, so a run dir replaced between the two passed it and every
+        # later consumer joined the replacement. The proof now reads the resolved value, last in the try, and nothing assigns $RunDir after it.)
+        self.assertIn("    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n"
+                      "    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw \"BATCH_JOBS_NOT_A_DIRECTORY ", setup[nk:])
+        proof = setup.index("    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw \"BATCH_JOBS_NOT_A_DIRECTORY ", nk)
+        self.assertIn(" (a file of that name is in the way)\" }\n}\ncatch {\n", setup[proof:], "the proof is the try's last statement")
+        self.assertIsNone(re.search(r"\$RunDir\s*=(?!=)", setup[proof:]), "nothing re-assigns $RunDir after the proof, so the proved directory is the one every consumer joins")
         # (r6, adversary-1e1d7a76.json A1: plus the drive-letter form of a \\?\ drive path and the refusal of a run dir this location reads in another provider)
         # (r7, adversary-8dc21bae.json A1: plus the one GetFullPath canonicalisation of the resolved value)
         # (r8, adversary-c47aee4a.json A1: plus adopting the re-read's spelling, which differs from the resolved value at most in the drive letter's case)
