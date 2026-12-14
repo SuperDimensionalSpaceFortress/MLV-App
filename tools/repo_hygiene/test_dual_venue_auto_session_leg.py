@@ -1443,11 +1443,26 @@ class AutoDefaultVenueProofR7Tests(unittest.TestCase):
         # the second input fails on its scale too: INVALID TAIL is no scale word
         self.assertTrue(any(x.startswith("SCALE_NOT_PROVEN") for x in got[1]["reasons"]), got[1])
 
+    def test_r8_adversary_121ab585_a2_the_field_holds_at_most_the_apps_one_line_joint(self) -> None:
+        """adversary-121ab585 A2 (input verbatim): compose joins at most two lines with one newline (PlaybackInfoLabelPolicy.h compose) and the run log folds
+        that newline to " | " (LogLineField.h), so a field with a second joint is not the app's and its Full does not read."""
+        rows = [("auto", f"CUDA (Auto): GPU Tex NR processing{DOT}GPU display{DOT}Full | DF off | DF on"),
+                ("cpu", f"{PIPELINE['cpu']}{DOT}Full | DF on (0 dropped) | DF on"),
+                ("auto", f"{PIPELINE['auto']}{DOT}Full | DF on (0 dropped){DOT}1920x1080")]   # control: one joint
+        got = self.pipeline_verdicts(rows)
+        for r in got[:2]:
+            with self.subTest(r=r):
+                self.assertEqual(r["verdict"], "INVALID", r)
+                self.assertTrue(any(x.startswith("PIPELINE_LINES_NOT_APP") for x in r["reasons"]), r)
+        self.assertEqual(got[2]["verdict"], "PASS", got[2])
+
     @staticmethod
-    def pipeline_oracle(label: str, badge: str, scopes: bool, scale) -> tuple:
+    def pipeline_oracle(label: str, badge: str, scopes: bool, scale, joints: int = 0) -> tuple:
         """The verdict decided from the components the app composes the field from (not from the text)."""
         if scopes and badge not in ("CPU", "GPU RB"):
             return "INVALID", "PIPELINE_QUALIFIER_NOT_APP"
+        if joints > 1:   # adversary-121ab585 A2: the app's twin has at most two lines, so at most one folded " | "
+            return "INVALID", "PIPELINE_LINES_NOT_APP"
         if scale is None:
             return "INVALID", "SCALE_NOT_PROVEN"
         if scale != "Full":
@@ -1463,7 +1478,7 @@ class AutoDefaultVenueProofR7Tests(unittest.TestCase):
         import itertools
         badges = ("CPU", "GPU Preview", "GPU RB", "GPU Tex RB", "GPU Tex NR")
         scales = ("Full", "Half", "Quarter", "Eighth", "1/3", "Full->Quarter", "Half->Full", None)
-        tails = ("", " | DF on (0 dropped)", f"{DOT}1920x1080")
+        tails = ("", " | DF on (0 dropped)", f"{DOT}1920x1080", " | DF off | DF on")   # the last: adversary-121ab585 A2, a second line joint
         combos = list(itertools.product(("CUDA (Auto)", "CPU"), badges, (False, True), ("GPU", "CPU"), scales, tails))
         rows = []
         for label, badge, scopes, display, scale, tail in combos:
@@ -1472,10 +1487,10 @@ class AutoDefaultVenueProofR7Tests(unittest.TestCase):
         got = self.pipeline_verdicts(rows)
         wrong = []
         for (label, badge, scopes, display, scale, tail), (token, field), r in zip(combos, rows, got):
-            verdict, reason = self.pipeline_oracle(label, badge, scopes, scale)
+            verdict, reason = self.pipeline_oracle(label, badge, scopes, scale, tail.count(" | "))
             if r["verdict"] != verdict or (reason is not None and not any(x.startswith(reason) for x in r["reasons"])):
                 wrong.append((field, verdict, reason, r))
-        self.assertEqual(len(combos), 960)
+        self.assertEqual(len(combos), 1280)
         self.assertEqual(wrong, [], f"{len(wrong)} of {len(combos)} disagree; first: {wrong[:3]}")
 
     def test_r8_79f89c23_a6_the_auto_criteria_key_is_refused_on_every_route_leg(self) -> None:

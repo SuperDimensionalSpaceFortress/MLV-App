@@ -7646,6 +7646,10 @@ function Get-DvAutoSessionEvidence {
                 $sm = $(if ($pm2.Groups['joint'].Success -and -not [string]::Equals($pm2.Groups['joint'].Value, ' | ', [StringComparison]::Ordinal)) { $script:DvAutoSessionScaleField.Match($pm2.Groups['rest'].Value) } else { $null })
                 $pipeScale = $(if ($null -ne $sm -and $sm.Success) { $sm.Groups['scale'].Value } else { $null })
                 if ($null -eq $pipeScale) { $invalid.Add('SCALE_NOT_PROVEN: the clip_report pipeline field carries no scale word after the display half (PlaybackInfoLabelPolicy.h scaleField), so the scale the session presented is not proven') }
+                # r8 (adversary-121ab585 A2): compose joins at most two lines with one newline (PlaybackInfoLabelPolicy.h compose) and the run log folds that
+                # newline to " | " (LogLineField.h), so a field holding a second joint is not the app's two-line twin and its scale word proves nothing
+                $pipeJoints = [regex]::Matches([string]$m.pipeline, ' \| ').Count
+                if ($pipeJoints -gt 1) { $invalid.Add("PIPELINE_LINES_NOT_APP: the clip_report pipeline field holds $pipeJoints "" | "" line joints; the app's status twin has at most two lines, so at most one") }
             }
             $m.pipelineBackend = $(if ($pm2.Success -and [string]::Equals($pm2.Groups['label'].Value, 'CUDA (Auto)', [StringComparison]::Ordinal) -and (Test-DvOrdinalIn $pipeBadge @('GPU RB', 'GPU Tex RB', 'GPU Tex NR')) -and -not $pipeGpuPreview) { 'cuda' }
                                    elseif ($pm2.Success -and [string]::Equals($pm2.Groups['label'].Value, 'CPU', [StringComparison]::Ordinal) -and [string]::Equals($pipeBadge, 'CPU', [StringComparison]::Ordinal)) { 'cpu' } else { 'other' })
