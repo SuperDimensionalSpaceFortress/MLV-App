@@ -35,7 +35,10 @@ the fallback measures color relative to the graded anchor even below the midtone
 threshold. If either frame lacks usable neutral samples, it keeps the anchor balance.
 
 For regression checks, compare the same frame, clip, receipt, anchor, flavor and display
-scale before and after sampling. Record both luma and RGB on neutral surfaces. Include a
+scale before and after sampling. Strict log comparisons require matching RAW levels,
+chroma smoothing, Dual ISO mode, interpolation, alias map, full-resolution setting,
+requested scale, quality mode and receipt presence. Verify the actual clip and receipt
+separately since the logged settings do not identify the files. Record both luma and RGB on neutral surfaces. Include a
 lighting change as a control and compare complete curves across worker counts. Run
 `tools/profiling/compare_look_assist_apply.py CONTROL TREATMENT --require-dynamic --json`
 for matching smoke runs. The report separates initial analysis from `dynamic_ms` and

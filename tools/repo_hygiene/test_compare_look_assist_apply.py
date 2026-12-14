@@ -31,6 +31,8 @@ def visual(enabled="1", temperature="5808", gpu="1"):
     return (
         "look_assist_enabled=%s look_assist_diagnostics_valid=1 look_assist_scene=night exposure=0 contrast=34 pivot=43 "
         "shadows=22 highlights=-28 vibrance=7 temperature=%s tint=8 raw_black=20470 raw_white=16200 chroma_smooth=0 "
+        "dual_iso_mode=1 dual_iso_interp=0 dual_iso_alias_map=0 dual_iso_fullres=1 "
+        "scale_request=1 quality_mode=4 receipt_supplied=0 "
         "gpu16_preview_active=%s look_assist_flavor=cinematic"
     ) % (enabled, temperature, gpu)
 
@@ -322,6 +324,21 @@ class DynamicCompletionTests(unittest.TestCase):
                 other = good.replace(field, field + "1")
                 self.assertEqual("identical", compare.run(good, other)["verdict"])
                 self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+
+    def test_strict_replay_requires_matching_raw_inputs(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for field in ("dual_iso_mode=1", "dual_iso_interp=0", "dual_iso_alias_map=0",
+                      "dual_iso_fullres=1", "scale_request=1", "quality_mode=4", "receipt_supplied=0"):
+            key = field.split("=")[0]
+            with self.subTest(field=field):
+                changed = good.replace(field, key + ("=2" if field.endswith("1") else "=1"))
+                self.assertEqual("identical", compare.run(good, changed)["verdict"])
+                self.assertEqual("differs", compare.run(good, changed, require_dynamic=True)["verdict"])
+                for replacement in ("", key + "=bad", key + "=0 " + field):
+                    broken = good.replace(field, replacement)
+                    self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
+        gpu = good.replace("gpu16_preview_active=1", "gpu16_preview_active=0")
+        self.assertEqual("identical", compare.run(good, gpu, require_dynamic=True)["verdict"])
 
     def test_stable_clip_can_finish_with_one_keyframe(self):
         done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")

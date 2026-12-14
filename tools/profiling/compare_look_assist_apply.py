@@ -60,14 +60,25 @@ _LINE_RX = re.compile(
 _FIELD_RX = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
 
 
-def parse_log(text):
+DYNAMIC_INPUT_FIELDS = (
+    "raw_black", "raw_white", "chroma_smooth", "dual_iso_mode", "dual_iso_interp",
+    "dual_iso_alias_map", "dual_iso_fullres", "scale_request", "quality_mode", "receipt_supplied",
+)
+
+
+def parse_log(text, *, strict_inputs=False):
     """Returns [(line number, stamp, event, {field: value})] for every interaction_trace line."""
     rows = []
     for number, line in enumerate(text.splitlines(), 1):
         match = _LINE_RX.match(line)
         if not match:
             continue
-        fields = {m.group("key"): m.group("value") for m in _FIELD_RX.finditer(match.group("body"))}
+        fields = {}
+        for key, value in _FIELD_RX.findall(match.group("body")):
+            # A duplicate cannot establish which RAW setting was applied.
+            if strict_inputs and match.group("event") == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS and key in fields:
+                value = None
+            fields[key] = value
         rows.append((number, match.group("stamp"), match.group("event"), fields))
     return rows
 
@@ -217,7 +228,9 @@ def dynamic_replay(rows, arm):
         if event in ANALYSIS_START_EVENTS:
             state = "idle"
             continue
-        if event == "look_assist.dynamic.sample_start":
+        if event == VISUAL_STATE_EVENT:
+            keys = DYNAMIC_INPUT_FIELDS
+        elif event == "look_assist.dynamic.sample_start":
             keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint")
             state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
@@ -272,8 +285,8 @@ def measures(rows):
 
 
 def run(control_text, treatment_text, require_walk=False, require_surface_search=False, require_dynamic=False):
-    control = parse_log(control_text)
-    treatment = parse_log(treatment_text)
+    control = parse_log(control_text, strict_inputs=require_dynamic)
+    treatment = parse_log(treatment_text, strict_inputs=require_dynamic)
     failures = []
     replays = {}
     for rows, arm in ((control, "control"), (treatment, "treatment")):
