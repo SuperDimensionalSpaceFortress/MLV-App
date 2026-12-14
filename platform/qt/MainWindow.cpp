@@ -6564,9 +6564,16 @@ void MainWindow::onPlaybackPrepResultReady( void )
             if( m_playbackPrepResults.empty() ) return;
             if( m_playbackPrepResults.front().task.everyFrame )
             {
-                everyFrameHeldForPaint = everyFramePaintPending;
+                // r3 fix iteration 1 (adversary A3 on df91bcfe): only a result that will be presented waits for the paint; a stale
+                // (retired generation) or overtaken one is popped now and dropped below, its render slot released at once
+                const PlaybackPrepTask &frontTask = m_playbackPrepResults.front().task;
+                everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(
+                    everyFramePaintPending,
+                    playbackPrepCompletedResultShouldPresent(
+                        frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) ),
+                    playbackPrepEveryFrameResultOvertaken( frontTask.requestSerial, m_lastDisplayedPlaybackSerial ) );
                 everyFramePaintEscaped = everyFramePaintBoundExpired;
-                everyFrameHeldSerial = m_playbackPrepResults.front().task.requestSerial;
+                everyFrameHeldSerial = frontTask.requestSerial;
             }
             if( !everyFrameHeldForPaint )
             {
@@ -8839,6 +8846,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         {
             pic.setDevicePixelRatio( devicePixelRatioF() );
         }
+        // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 (adversary A4 on df91bcfe): a null pixmap (QPixmap::fromImage
+        // failed, e.g. a platform allocation failure) submits no frame: an armed present-paint escape is disarmed, so it is never
+        // counted for a result that supplied no image
+        if( pic.isNull() ) m_everyFramePresentEscapeArmedSerial = 0;
         m_pGraphicsItem->setPixmap( pic );
         notePresentHandOff( true );   // r11 (pass 24 A4, pass 26 A2 sibling): the swap itself, before any other work and the slot release
         m_graphicsItemPresentedSerial = task.requestSerial;
@@ -15070,6 +15081,15 @@ void MainWindow::playbackHandling(int timeDiff)
                 ui->horizontalSliderPosition->value(), ui->spinBoxCutOut->value(),
                 ui->actionDropFrameMode->isChecked(), ui->actionLoop->isChecked(), playbackConformActive() ) )
         {
+            // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 (adversary A1 on df91bcfe): Drop Frame OFF, the Stop and the
+            // Loop wrap wait for every frame the prep queue owes -- the one the worker is still computing too (the hold above lets an
+            // in-flight task alone pass, for the ordinary advance's overlap). A Stop would retire it as stale; a wrap would show cut-in
+            // ahead of it. No pace credit is spent while held.
+            if( playbackPrepEveryFrameLastFrameTransitionHeld( ui->actionDropFrameMode->isChecked(), everyFramePrepQueueOwesPresent() ) )
+            {
+                ++m_playbackEveryFramePrepHolds;
+                return;
+            }
             if( ui->actionLoop->isChecked() )
             {
                 // The wrap to cut-in is a frame transition too: it waits for a whole frame of credit (held last frame).

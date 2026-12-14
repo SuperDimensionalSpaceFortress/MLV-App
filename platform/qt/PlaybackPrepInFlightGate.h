@@ -205,6 +205,24 @@ inline bool playbackPrepEveryFrameInlineRoutesThroughQueue( bool queueOwesPresen
     return queueOwesPresent || displayedSerialUnpainted;
 }
 
+// r3 fix iteration 1 (adversary A1 on df91bcfe): the last-frame transition -- natural Stop (which starts a new presentation
+// generation, so a result still computing is dropped as stale) and the Loop wrap (which would show cut-in ahead of it) -- waits,
+// in Drop Frame OFF, for EVERY frame the prep queue owes, the one the worker is computing included (\a queueOwesPresent:
+// playbackPrepQueueOwesPresentLocked). The ordinary next-frame advance keeps the in-flight overlap: the next accepted frame queues
+// behind it (FIFO), nothing is dropped.
+inline bool playbackPrepEveryFrameLastFrameTransitionHeld( bool dropFrameMode, bool queueOwesPresent )
+{
+    return !dropFrameMode && queueOwesPresent;
+}
+
+// r3 fix iteration 1 (adversary A3 on df91bcfe): only a result that WILL be presented waits for the displayed frame's paint -- one of
+// the current presentation generation that no newer displayed serial has overtaken. A stale or overtaken result is popped at once,
+// dropped and its render slot released (the base behaviour); it never enters the paint wait nor counts a present-paint wait.
+inline bool playbackPrepEveryFrameResultHeldForPaint( bool paintPending, bool generationCurrent, bool overtaken )
+{
+    return paintPending && generationCurrent && !overtaken;
+}
+
 // r3 (adversary A3 on 94c04722): what the inline telemetry records -- the route the frame actually took. A frame eligible for the
 // inline route but diverted to the queue is a worker-prepared frame: neither inline field is true for it.
 inline bool playbackPrepInlinePresentTaken( bool inlineEligible, bool divertedToQueue )

@@ -820,7 +820,11 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     const QString decideAndPop = ready.mid( lockAt, popAt - lockAt );
     ASSERT_EQ( 1, static_cast<int>( decideAndPop.count( QStringLiteral( "lock_guard" ) ) ) );
     ASSERT_FALSE( decideAndPop.contains( QStringLiteral( "\n        }\n" ) ) );   // the lock's block does not close before the pop
-    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "everyFrameHeldForPaint = everyFramePaintPending;" ) ) );
+    // r3 fix iteration 1 (adversary A3 on df91bcfe): only a presentable result (current generation, not overtaken) is held
+    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(\n"
+                                                        "                    everyFramePaintPending,\n"
+                                                        "                    playbackPrepCompletedResultShouldPresent(" ) ) );
+    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "playbackPrepEveryFrameResultOvertaken( frontTask.requestSerial, m_lastDisplayedPlaybackSerial ) );" ) ) );
     ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "if( !everyFrameHeldForPaint )" ) ) );
     ASSERT_EQ( 1, static_cast<int>( ready.count( QStringLiteral( "lock_guard" ) ) ) );   // no separate peek of the queue before it
     // r2 (adversary A3 on 61ab4b0c): a "held" decision is applied only after a paint sample taken AFTER the lock section still
@@ -1339,4 +1343,157 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR3WiringInlineGuardTelemetryViewportSta
     ASSERT_TRUE( invalidate.contains( QStringLiteral( "    m_everyFramePaintSubmitSerial = 0;\n" ) ) );
     // the only writers of the displayed serial: finishPresentedFrame (records) and the invalidation (clears)
     ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "    m_lastDisplayedPlaybackSerial = " ) ) ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 (adversary A1 on df91bcfe). The pass's literal input: 24 fps CPU playback,
+// Drop Frame OFF, Loop OFF, Cut Out 24; 110 / frame 22 unpainted when 111 / frame 23 is accepted (so 111 goes through the queue);
+// the worker takes 111, then 110 paints; the timer ticks while 111 is still computing, pending and results empty. The tick gate
+// lets an in-flight task alone pass (outside the dispatch window), so on df91bcfe the natural Stop ran, started a new generation
+// and 111 was dropped at the post-build check (Loop ON wrapped ahead of it). The last-frame transition now waits for it.
+TEST(PlaybackPrepInFlightGate, EveryFrameLastFrameTransitionWaitsForTheFrameStillComputing)
+{
+    PlaybackPrepInFlightGate idle;
+    PlaybackPrepInFlightGate computing111;
+    computing111.beginLocked( 111, 23 );
+    // df91bcfe's only gate: not held (no pending, no result, outside the dispatch window, 110 painted)
+    ASSERT_FALSE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, false, computing111, false ) );
+    // the last-frame transition: held while 111 computes, in Drop Frame OFF only
+    ASSERT_TRUE( playbackPrepEveryFrameLastFrameTransitionHeld( false, playbackPrepQueueOwesPresentLocked( false, 0, computing111, 0 ) ) );
+    ASSERT_FALSE( playbackPrepEveryFrameLastFrameTransitionHeld( true, playbackPrepQueueOwesPresentLocked( false, 0, computing111, 0 ) ) );
+    ASSERT_FALSE( playbackPrepEveryFrameLastFrameTransitionHeld( false, playbackPrepQueueOwesPresentLocked( false, 0, idle, 0 ) ) );
+    // every debt holds the Stop / wrap; none lets it run; Drop Frame ON never holds
+    for( int bits = 0; bits < 32; ++bits )
+    {
+        const bool owes = playbackPrepQueueOwesPresentLocked( bits & 1, ( bits & 2 ) ? 1u : 0u, ( bits & 4 ) ? computing111 : idle,
+                                                              ( bits & 8 ) ? 1u : 0u );
+        const bool dropFrame = ( bits & 16 ) != 0;
+        ASSERT_EQ( !dropFrame && ( bits & 15 ) != 0, playbackPrepEveryFrameLastFrameTransitionHeld( dropFrame, owes ) );
+    }
+    computing111.endLocked();
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 (adversary A2 on df91bcfe; TIMING-BOUND-SWEEP). The pass's literal input:
+// GPU no-readback GL window, Drop Frame OFF, PAINT_PER_SUBMIT=0; first texture serial 210 took its serial (and, on df91bcfe, its stamp)
+// at 10.000 s, the synchronous first-frame log blocked 120 ms, the update posted at 10.120 s, queued 211 checked at 10.122 s. The
+// window now clears the stamp where it takes the serial and stamps it where the update is posted. Sweep the synchronous block between
+// the two (0..200 ms in 25 ms steps, and the literal 120 ms) against the check time after the post (0..200 ms, 25 ms steps, +0.5 ms).
+TEST(PlaybackPrepInFlightGate, EveryFrameWindowPaintBoundStartsWhereTheUpdateIsPostedSweep)
+{
+    const double takenAt = 10.000;
+    const double postedAt = 10.120;
+    const double checkAt = 10.122;
+    ASSERT_TRUE( playback_frame_range::conformDisplayPaintPending(
+        true, ( checkAt - playbackPrepEveryFramePaintBoundStart( postedAt + 0.002, postedAt + 0.001, postedAt ) ) * 1000.0 ) );
+    ASSERT_FALSE( playback_frame_range::conformDisplayPaintPending(   // df91bcfe: 122 ms, escape after 2 ms of paint eligibility
+        true, ( checkAt - playbackPrepEveryFramePaintBoundStart( postedAt + 0.002, postedAt + 0.001, takenAt ) ) * 1000.0 ) );
+    std::vector<double> blocks;
+    for( int i = 0; i <= 8; ++i ) blocks.push_back( i * 25.0 );
+    blocks.push_back( 120.0 );
+    int points = 0;
+    int takeStampExpiredEarly = 0;
+    for( double blockMs : blocks )
+    {
+        for( int step = 0; step <= 8; ++step )
+        {
+            const double afterPostMs = step * 25.0 + 0.5;
+            const double take = 10.0;
+            const double post = take + blockMs / 1000.0;
+            const double check = post + afterPostMs / 1000.0;
+            const double start = playbackPrepEveryFramePaintBoundStart( post + 0.002, post + 0.001, post );
+            ASSERT_TRUE( start == post );
+            ASSERT_EQ( afterPostMs < playback_frame_range::kConformPaintWaitMs,
+                       playback_frame_range::conformDisplayPaintPending( true, ( check - start ) * 1000.0 ) );
+            if( afterPostMs < playback_frame_range::kConformPaintWaitMs
+             && !playback_frame_range::conformDisplayPaintPending(
+                    true, ( check - playbackPrepEveryFramePaintBoundStart( post + 0.002, post + 0.001, take ) ) * 1000.0 ) )
+                ++takeStampExpiredEarly;
+            ++points;
+        }
+    }
+    ASSERT_EQ( static_cast<int>( blocks.size() ) * 9, points );
+    ASSERT_TRUE( takeStampExpiredEarly > 0 );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 (adversary A3 on df91bcfe). The pass's literal input: every-frame 110 passed
+// its post-build generation-7 check, Drop Frame toggled on (generation 8), inline GPU 111 presented with its paint deferred, 110's
+// result serviced 5 ms later before 111 paints. On df91bcfe the stale 110 entered the paint wait (present_paint_waits counted, its
+// render slot kept until paint or expiry); the base popped and released it at once. Only a presentable result waits now.
+TEST(PlaybackPrepInFlightGate, EveryFrameStaleOrOvertakenResultNeverWaitsForPaint)
+{
+    const bool paintPendingAt5 = playback_frame_range::conformDisplayPaintPending( true, 5.0 );
+    ASSERT_TRUE( paintPendingAt5 );   // df91bcfe held on this alone
+    const bool generationCurrent = playbackPrepCompletedResultShouldPresent( 7, 8 );
+    ASSERT_FALSE( generationCurrent );
+    ASSERT_FALSE( playbackPrepEveryFrameResultHeldForPaint( paintPendingAt5, generationCurrent,
+                                                            playbackPrepEveryFrameResultOvertaken( 110, 111 ) ) );
+    // a current, not-overtaken result still waits (the r1/r2 rule is unchanged for it)
+    ASSERT_TRUE( playbackPrepEveryFrameResultHeldForPaint( true, playbackPrepCompletedResultShouldPresent( 8, 8 ),
+                                                           playbackPrepEveryFrameResultOvertaken( 112, 111 ) ) );
+    for( int bits = 0; bits < 8; ++bits )
+        ASSERT_EQ( bits == 3, playbackPrepEveryFrameResultHeldForPaint( ( bits & 1 ) != 0, ( bits & 2 ) != 0, ( bits & 4 ) != 0 ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 1 wiring (adversary A1-A4 on df91bcfe).
+TEST(PlaybackPrepInFlightGate, EveryFrameR3FixIteration1Wiring)
+{
+    const QString source = efpoReadRepoFile( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    ASSERT_FALSE( source.isEmpty() );
+    // A1: inside the last-frame branch, before the Loop wrap's credit and before the Stop
+    const QString handling = efpoBodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
+                                              QStringLiteral( "void MainWindow::showPerformanceProfilingDialog" ) );
+    ASSERT_FALSE( handling.isEmpty() );
+    const int branchAt = handling.indexOf( QStringLiteral( "if( playback_frame_range::outerLastFrameBranchHandlesTick(" ) );
+    const int lastHoldAt = handling.indexOf( QStringLiteral( "if( playbackPrepEveryFrameLastFrameTransitionHeld( ui->actionDropFrameMode->isChecked(), everyFramePrepQueueOwesPresent() ) )" ) );
+    ASSERT_TRUE( branchAt > 0 );
+    ASSERT_TRUE( lastHoldAt > branchAt );
+    ASSERT_TRUE( lastHoldAt < handling.indexOf( QStringLiteral( "m_playbackPaceGuard.grantLoopWrap(" ) ) );
+    ASSERT_TRUE( lastHoldAt < handling.indexOf( QStringLiteral( "ui->actionPlay->setChecked( false );" ), branchAt ) );
+    const int holdCountAt = handling.indexOf( QStringLiteral( "++m_playbackEveryFramePrepHolds;" ), lastHoldAt );
+    ASSERT_TRUE( holdCountAt > lastHoldAt );
+    ASSERT_TRUE( handling.indexOf( QStringLiteral( "return;" ), holdCountAt ) < handling.indexOf( QStringLiteral( "if( ui->actionLoop->isChecked() )" ), lastHoldAt ) );
+
+    // A2: the window clears the stamp where it takes the serial, and stamps it as the statement before its update post
+    const QString window = efpoReadRepoFile( QStringLiteral( "platform/qt/GpuDisplayWindow.cpp" ) );
+    ASSERT_FALSE( window.isEmpty() );
+    const QString clear = QStringLiteral( "m_pendingPresentationSerialStageTime = 0.0;" );
+    const QString stamp = QStringLiteral( "m_pendingPresentationSerialStageTime = mlv_stage_timing_now();" );
+    const int takes = static_cast<int>( window.count( QStringLiteral( "m_pendingPresentationSerialValid = presentationSerial != 0;" ) )
+                                      + window.count( QStringLiteral( "m_pendingPresentationSerialValid = options.presentationSerial != 0;" ) ) );
+    ASSERT_EQ( 4, takes );
+    ASSERT_EQ( takes, static_cast<int>( window.count( clear ) ) );
+    ASSERT_EQ( takes, static_cast<int>( window.count( stamp ) ) );
+    int from = 0;
+    for( int i = 0; i < takes; ++i )
+    {
+        const int clearAt = window.indexOf( clear, from );
+        const int stampAt = window.indexOf( stamp, clearAt );
+        const int nextClearAt = window.indexOf( clear, clearAt + 1 );
+        ASSERT_TRUE( clearAt > 0 && stampAt > clearAt );
+        ASSERT_TRUE( nextClearAt < 0 || stampAt < nextClearAt );
+        const int lineEnd = window.indexOf( QStringLiteral( "\n" ), stampAt );
+        const int updateAt = window.indexOf( QStringLiteral( "update();" ), lineEnd );
+        ASSERT_TRUE( updateAt > lineEnd );
+        ASSERT_EQ( 0, static_cast<int>( window.mid( lineEnd, updateAt - lineEnd ).count( QStringLiteral( ";" ) ) ) );   // the next statement
+        from = clearAt + 1;
+    }
+
+    // A3: the generation and overtaken checks are inputs of the hold, inside the decide-and-pop lock
+    const QString ready = efpoBodyBetween( source, QStringLiteral( "void MainWindow::onPlaybackPrepResultReady( void )" ),
+                                           QStringLiteral( "void MainWindow::openGuiPresentGap( void )" ) );
+    const int heldAt = ready.indexOf( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(" ) );
+    ASSERT_TRUE( heldAt > ready.indexOf( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) ) );
+    ASSERT_TRUE( heldAt < ready.indexOf( QStringLiteral( "m_playbackPrepResults.pop_front();" ) ) );
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "frontTask.presentationGeneration, m_playbackPresentationGeneration.load( std::memory_order_acquire ) )," ), heldAt ) > heldAt );
+
+    // A4: a null pixmap disarms the escape before the swap
+    const int fromImageAt = source.indexOf( QStringLiteral( "pic = QPixmap::fromImage( displayImage );" ) );
+    const int disarmAt = source.indexOf( QStringLiteral( "if( pic.isNull() ) m_everyFramePresentEscapeArmedSerial = 0;" ) );
+    const int swapAt = source.indexOf( QStringLiteral( "m_pGraphicsItem->setPixmap( pic );" ) );
+    ASSERT_TRUE( fromImageAt > 0 );
+    ASSERT_TRUE( disarmAt > fromImageAt );
+    ASSERT_TRUE( swapAt > disarmAt );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "m_pGraphicsItem->setPixmap( pic );" ) ) ) );
+    // the literal input: 211's pixmap is null, the escape was armed -> disarmed -> not counted though 211 is recorded
+    ASSERT_FALSE( playbackPrepEveryFramePresentEscapeCounts( false, 211, 211 ) );
+    ASSERT_TRUE( playbackPrepEveryFramePresentEscapeCounts( true, 211, 211 ) );   // what df91bcfe counted
 }
