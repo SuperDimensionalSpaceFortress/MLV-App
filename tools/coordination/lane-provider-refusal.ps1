@@ -1047,17 +1047,25 @@ function Get-LaneGraceLeftMs {
 # NARROWED-1 r2 (adversary pass 2 A2): start ONE kill call off the caller's thread, so a kill that blocks cannot hold the
 # caller past its grace. The real kill is a compiled delegate run on a pool thread (it needs no runspace); the test seam
 # runs in a runspace of its own (a seam that sleeps is then bounded the same way).
+# r2 adversary pass 1 A1: a queued kill can BEGIN late (its pool thread unscheduled until after the grace). With
+# -Stopwatch/-UntilMs the kill re-reads that clock when it actually begins and does nothing once UntilMs has passed, so
+# no kill starts after the grace. The tree kill passes no limit: it is the one cleanup that must always happen.
 function Start-LaneBoundedChildKill {
-    param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][bool]$Tree)
+    param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][bool]$Tree,
+        [System.Diagnostics.Stopwatch]$Stopwatch = $null, [double]$UntilMs = [double]::PositiveInfinity)
+    $sw = if ($null -ne $Stopwatch) { $Stopwatch } else { [System.Diagnostics.Stopwatch]::StartNew() }
     $hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK
     if ($null -ne $hook) {
         $ps = [powershell]::Create()
-        $null = $ps.AddScript([string]$hook).AddArgument($Process).AddArgument($Tree)
+        $null = $ps.AddScript('param($p, $tree, $sw, $until, $body) if ($sw.Elapsed.TotalMilliseconds -lt $until) { & ([scriptblock]::Create($body)) $p $tree }')
+        $null = $ps.AddArgument($Process).AddArgument($Tree).AddArgument($sw).AddArgument($UntilMs).AddArgument([string]$hook)
         return [pscustomobject]@{ Task = $null; Ps = $ps; Async = $ps.BeginInvoke() }
     }
     $x = [System.Linq.Expressions.Expression]
     $call = $x::Call($x::Constant($Process), [System.Diagnostics.Process].GetMethod('Kill', [Type[]]@([bool])), $x::Constant($Tree))
-    $action = $x::Lambda([Action], $call).Compile()
+    $now = $x::Property($x::Property($x::Constant($sw), 'Elapsed'), 'TotalMilliseconds')
+    $gated = $x::IfThen($x::LessThan($now, $x::Constant($UntilMs)), $call)
+    $action = $x::Lambda([Action], $gated).Compile()
     return [pscustomobject]@{ Task = [System.Threading.Tasks.Task]::Run($action); Ps = $null; Async = $null }
 }
 
@@ -1085,7 +1093,10 @@ function Wait-LaneBoundedChildKill {
 function Stop-LaneBoundedChild {
     param(
         [Parameter(Mandatory)]$Process,
-        [Parameter(Mandatory)][string]$Context
+        [Parameter(Mandatory)][string]$Context,
+        # r2 adversary pass 1 A2: the caller passes what is left of ITS bound (TimeoutMs + grace), so a parent that
+        # reaches cleanup late does not open a fresh full grace; never more than the grace
+        [double]$GraceMs = [double]::NaN
     )
     # r4 adversary A1: the two reaps SHARE one grace, so the caller's wall clock stays within TimeoutMs + one grace
     # however many kills fail (two full reaps doubled it).
@@ -1095,7 +1106,8 @@ function Stop-LaneBoundedChild {
     # it alone carried the termination past the grace. Each kill now runs off this thread (Start-LaneBoundedChildKill)
     # and is waited for only for what is left of its share; every wait re-reads the grace clock just before it; and no
     # second kill starts once the grace is spent. A kill still running when its share ends counts as a failed kill.
-    $grace = $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
+    $grace = [double]$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
+    if (-not [double]::IsNaN($GraceMs)) { $grace = [Math]::Max(0.0, [Math]::Min($grace, $GraceMs)) }
     $half = [Math]::Floor($grace / 2)
     $gsw = [System.Diagnostics.Stopwatch]::StartNew()
     $treeError = $null
@@ -1109,7 +1121,7 @@ function Stop-LaneBoundedChild {
     if (-not $gone) {
         if ((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single') -gt 0) {
             try {
-                $kill = Start-LaneBoundedChildKill -Process $Process -Tree $false
+                $kill = Start-LaneBoundedChildKill -Process $Process -Tree $false -Stopwatch $gsw -UntilMs $grace
                 $singleError = Wait-LaneBoundedChildKill -Kill $kill -WaitMs (Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-wait')
             } catch { $singleError = [string]$_.Exception.Message }
             try { $gone = [bool]$Process.WaitForExit((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-reap')) } catch { $gone = $false }
@@ -1157,12 +1169,29 @@ function Invoke-LaneBoundedChild {
         $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
         # NARROWED-1 r1 (adversary A2): no step starts after the deadline: not the process, and (below) not the write.
         if ((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'start') -le 0) { return $null }
-        $p = [System.Diagnostics.Process]::Start($psi)
+        # r2 adversary pass 1 A2: Process.Start is itself a synchronous call that can block (3500 ms in the finding). It
+        # runs off this thread and is waited for only for what is left of the deadline. A start that returns later is
+        # killed by a continuation the moment it does, and that is recorded, so no caller waits on it.
+        $x = [System.Linq.Expressions.Expression]
+        $startCall = $x::Call([System.Diagnostics.Process].GetMethod('Start', [Type[]]@([System.Diagnostics.ProcessStartInfo])), $x::Constant($psi))
+        $startTask = [System.Threading.Tasks.Task[System.Diagnostics.Process]]::new($x::Lambda([Func[System.Diagnostics.Process]], $startCall).Compile())
+        $startTask.Start()
+        if (-not $startTask.Wait((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'start-wait'))) {
+            $t = $x::Parameter([System.Threading.Tasks.Task[System.Diagnostics.Process]], 't')
+            $killLate = $x::TryCatch(
+                $x::Call($x::Property($t, 'Result'), [System.Diagnostics.Process].GetMethod('Kill', [Type[]]@([bool])), $x::Constant($true)),
+                $x::Catch([System.Exception], $x::Empty()))
+            $null = $startTask.ContinueWith($x::Lambda([Action[System.Threading.Tasks.Task[System.Diagnostics.Process]]], $killLate, $t).Compile())
+            Register-LaneUnconfirmedChild -ProcessId 0 -Process $null -Reason 'start-overran' `
+                -Detail ('Process.Start did not return within the {0} ms deadline; the child is killed when it does' -f $TimeoutMs)
+            return $null
+        }
+        $p = $startTask.Result
         # NARROWED-1 r2 (adversary pass 2 A2): the check above and the start are two steps; a parent descheduled between
         # them starts the child past the deadline. The deadline is read again once the child exists: past it, the child
         # goes straight to cleanup, and nothing is written to it.
         if ((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'started') -le 0) {
-            if (-not (Stop-LaneBoundedChild -Process $p -Context 'started-after-deadline')) { $keep = $true }
+            if (-not (Stop-LaneBoundedChild -Process $p -Context 'started-after-deadline' -GraceMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - $sw.Elapsed.TotalMilliseconds))) { $keep = $true }
             return $null
         }
         # stdout is read as RAW BYTES: a StreamReader would silently drop a leading byte-order mark, so a child printing
@@ -1189,13 +1218,17 @@ function Invoke-LaneBoundedChild {
         # finds the child already exited (WaitForExit(0) is true), so the elapsed time is checked as well: a result that
         # arrives after the deadline reads null, and the (already exited) child is still reaped through the same path.
         if (-not $wrote -or -not $p.WaitForExit($left) -or (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'exited') -gt $TimeoutMs) {
-            if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout')) { $keep = $true }
+            # r2 adversary pass 1 A2: a stale exit grant spent late must not open a fresh full grace: cleanup gets only
+            # what is left of TimeoutMs + grace on this call's clock
+            if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout' -GraceMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - $sw.Elapsed.TotalMilliseconds))) { $keep = $true }
             return $null
         }
         # WaitForExit() without a deadline would also wait for the redirected streams, which a grandchild can hold open.
         # The child itself is gone, so there is no handle to keep; but a descendant still holding stdout means the tree is
         # not provably gone, and that is reported rather than read as an ordinary null.
-        if (-not $out.Wait($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS)) {
+        $outLeft = [int][Math]::Ceiling([Math]::Max(0.0, [Math]::Min([double]$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS,
+            [double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - $sw.Elapsed.TotalMilliseconds)))
+        if (-not $out.Wait($outLeft)) {
             Register-LaneUnconfirmedChild -ProcessId $p.Id -Process $null -Reason 'output-held-open' `
                 -Detail 'the child exited but a descendant still holds its stdout open; the tree cannot be proven gone'
             return $null
@@ -1212,7 +1245,7 @@ function Invoke-LaneBoundedChild {
         if ($null -ne $p) {
             $live = $true
             try { $live = -not $p.HasExited } catch { $live = $true }
-            if ($live -and -not (Stop-LaneBoundedChild -Process $p -Context 'exception')) { $keep = $true }
+            if ($live -and -not (Stop-LaneBoundedChild -Process $p -Context 'exception' -GraceMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - $sw.Elapsed.TotalMilliseconds))) { $keep = $true }
         }
         return $null
     } finally {
@@ -1229,6 +1262,39 @@ function Invoke-LaneBoundedChild {
         }
         if ($null -ne $p -and -not $keep) { $p.Dispose() }
     }
+}
+
+# r2 adversary pass 1 A4: the keys the rollout read takes from a line. A line is refused when any object in it holds two
+# keys equal ignoring case (ConvertFrom-Json would keep one silently), or a key that equals one of these ignoring case
+# but not ordinally ("CODEX_ERROR_INFO" was read as codex_error_info by the case-insensitive member lookup).
+$script:LANE_ROLLOUT_READ_KEYS = @('type', 'payload', 'id', 'timestamp', 'last_agent_message', 'error', 'codex_error_info')
+function Test-LaneJsonKeysExact {
+    param([AllowEmptyString()][AllowNull()][string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return $false }
+    try {
+        $doc = [System.Text.Json.JsonDocument]::Parse($Line)
+    } catch { return $false }
+    try {
+        $todo = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+        $todo.Push($doc.RootElement)
+        while ($todo.Count -gt 0) {
+            $e = $todo.Pop()
+            if ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($prop in $e.EnumerateObject()) {
+                    if (-not $seen.Add($prop.Name)) { return $false }
+                    foreach ($k in $script:LANE_ROLLOUT_READ_KEYS) {
+                        if ([string]::Equals($prop.Name, $k, [System.StringComparison]::OrdinalIgnoreCase) -and
+                            -not [string]::Equals($prop.Name, $k, [System.StringComparison]::Ordinal)) { return $false }
+                    }
+                    $todo.Push($prop.Value)
+                }
+            } elseif ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+                foreach ($item in $e.EnumerateArray()) { $todo.Push($item) }
+            }
+        }
+        return $true
+    } catch { return $false } finally { $doc.Dispose() }
 }
 
 # The filesystem half of the lookup. It runs ONLY inside the bounded child (Get-CodexRolloutProviderEventKind), never in
@@ -1256,7 +1322,10 @@ function Find-CodexRolloutProviderEventKind {
         # NARROWED-1 r1 (sol r5b A4): the folder name is the GREGORIAN date in the invariant culture; '{0:yyyy}' -f used the
         # thread culture, so th-TH named 2569\12\04 and missed the real 2026\12\04 rollout.
         $inv = [Globalization.CultureInfo]::InvariantCulture
-        for ($d = $nb.ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
+        # r2 adversary pass 1 A3: the first folder is the local date of the EARLIEST eligible start (the UTC floor below,
+        # NotBefore - 1 day), less one more day for a clock or zone step; across a DST change the local date of the floor
+        # can be two days before NotBefore's, which the old "NotBefore's local date - 1" never read.
+        for ($d = $nb.AddDays(-1).ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
             $dir = [System.IO.Path]::Combine($root, $d.ToString('yyyy', $inv), $d.ToString('MM', $inv), $d.ToString('dd', $inv))
             $state = Get-LaneLocalPathState -Path $dir
             if ($state -ceq 'missing') { continue }
@@ -1270,6 +1339,9 @@ function Find-CodexRolloutProviderEventKind {
         # r3 (r2 pass 3 A2): ConvertFrom-Json unwraps a one-element array unless -NoEnumerate; each line must be an OBJECT.
         # NARROWED-1 r1 (adversary A4): no -DateKind (PowerShell 7.4 cannot bind it); the timestamp is read below as the
         # DateTime instant ConvertFrom-Json made, or as the writer's string, never through a culture string.
+        # r2 adversary pass 1 A4: member reads below are case-insensitive and ConvertFrom-Json keeps only the last of two
+        # equal keys, so both lines are first checked to carry every key EXACTLY once, in exactly the writer's spelling
+        if (-not (Test-LaneJsonKeysExact -Line $ends.first) -or -not (Test-LaneJsonKeysExact -Line $ends.last)) { return $null }
         $meta = $ends.first | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
         # r3b (adversary r3b A2): every NESTED object read below must be an object too -- member access on an array
         # enumerates, so {"payload":[{"id":..}]} would hand back the element's id as if payload were the object.
