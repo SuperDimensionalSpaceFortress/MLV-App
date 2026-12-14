@@ -4292,6 +4292,18 @@ def test_content_filter_r3_a1_an_overrunning_lookup_books_ended_incomplete_exit_
     assert w["state"] == "refused" and w["exit"] == 125, w
 
 
+def test_nr1_r3_p4a5_an_inherited_test_delay_variable_never_slows_the_production_lookup(tmp_path, monkeypatch):
+    # pass on e1ec1c42 A5 (major, introduced): the lookup child slept for MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS whenever the lane
+    # inherited it, so an ordinary codex lane with the genuine PR880 event booked ended-incomplete / 1. Test behaviour is
+    # in-process only now: the inherited variable is ignored and the run is refused / 125.
+    monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS", "120000")
+    monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS", "3000")
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout())
+    assert w["eventKind"] == "provider-content-filter" and w["state"] == "refused" and w["exit"] == 125, w
+    assert "MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS" not in REFUSAL_HELPER.read_text(encoding="utf-8")
+
+
 def test_content_filter_r3_a2_a_one_element_json_array_line_is_not_an_object(tmp_path):
     # adversary r2 pass 3 A2: ConvertFrom-Json unwraps a one-element array, so `[{"type":"session_meta",...}]` passed.
     stderr = REAL_CODEX_CONTENT_FILTER_STDERR
