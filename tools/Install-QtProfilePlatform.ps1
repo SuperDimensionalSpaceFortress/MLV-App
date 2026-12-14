@@ -4,7 +4,7 @@
 param([Parameter(Mandatory)][string]$QtBin, [Parameter(Mandatory)][string]$Package)
 $ErrorActionPreference = 'Stop'
 $source = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $QtBin).Path) 'plugins\platforms'
-$platforms = Join-Path $Package 'platforms'
+$platforms = (Resolve-Path -LiteralPath (Join-Path $Package 'platforms')).Path
 $expected = (Get-FileHash -LiteralPath (Join-Path $source 'qwindows.dll')).Hash
 if ((Get-FileHash -LiteralPath (Join-Path $platforms 'qwindows.dll')).Hash -ne $expected) {
     throw 'QT_PLATFORM_KIT_MISMATCH qwindows.dll differs from the active Qt kit'

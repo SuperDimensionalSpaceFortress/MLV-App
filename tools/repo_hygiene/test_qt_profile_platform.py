@@ -1,4 +1,5 @@
 """Exercise the Windows kit selection with disposable plugin stand-ins."""
+import os
 import shutil
 import subprocess
 import tempfile
@@ -30,6 +31,14 @@ class ProfilePlatform(unittest.TestCase):
             self.assertNotEqual(launch(), 0)
             (source / "qoffscreen.dll").write_bytes(b"offscreen")
             self.assertEqual(launch(), 0)
+            self.assertEqual((target / "qoffscreen.dll").read_bytes(), b"offscreen")
+            (target / "qoffscreen.dll").unlink()
+            # PowerShell provider cwd and .NET's process cwd can differ.
+            subprocess.run(["pwsh", "-NoProfile", "-Command",
+                            "Set-Location -LiteralPath $env:CASE_ROOT; "
+                            "& $env:DEPLOY -QtBin './a kit/bin' -Package ./app"],
+                           env=dict(os.environ, CASE_ROOT=tmp, DEPLOY=str(script)),
+                           capture_output=True, check=True, timeout=20)
             self.assertEqual((target / "qoffscreen.dll").read_bytes(), b"offscreen")
             self.assertEqual(launch(), 0)
             (target / "qwindows.dll").write_bytes(b"wrong")

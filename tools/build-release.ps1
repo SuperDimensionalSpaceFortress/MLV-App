@@ -112,6 +112,7 @@ elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != H
 
 $dest = Join-Path $OutRoot $tag
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
+$dest = (Resolve-Path -LiteralPath $dest).Path
 $destExe = Join-Path $dest ("MLVApp-" + $tag + ".exe")
 Copy-Item -LiteralPath $builtExe -Destination $destExe -Force
 
