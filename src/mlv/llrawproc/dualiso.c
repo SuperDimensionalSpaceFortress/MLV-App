@@ -1555,6 +1555,9 @@ static int ensure_full20bit_pixel_capacity(dualiso_full20bit_scratch_t * scratch
 //this is just meant to be fast
 int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int32_t black, int32_t white, int * iso_pattern, int diso_check, dualiso_preview_scratch_t * scratch)
 {
+    if (!image_data || !width || height <= 8 || (size_t)width * height > INT_MAX
+        || black < 0 || white <= black || white > UINT16_MAX)
+        return 0;
     struct histogram * hist[4];
     struct histogram * hist_hi = NULL;
     struct histogram * hist_lo = NULL;
@@ -1724,36 +1727,34 @@ int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int
 
     int data_num = 0;
     
-    int acc_lo = 0;
-    int acc_hi = 0;
+    const uint64_t total_lo = hist_lo->count;
+    const uint64_t total_hi = hist_hi->count;
+    uint64_t acc_lo = 0;
+    uint64_t acc_hi = 0;
     int raw_lo = 0;
     int raw_hi = 0;
-    int prev_acc_hi = 0;
-    
-    int hist_total = hist[0]->count;
+    uint64_t prev_acc_hi = 0;
 
-    /* Iterate over histogram BINS (sized white+1 in hist_create), not the
-     * pixel count. The previous loop bound `< hist_total` caused
-     * out-of-bounds reads at hist_hi->data[raw_hi] whenever the source
-     * frame contained more pixels than the white level (i.e., almost
-     * always at 1080p+). The percentile thresholds at the data_w cutoff
-     * below still use hist_total correctly. */
-    for (raw_hi = 0; raw_hi <= hist_hi->white; raw_hi++)
+    /* Every fifth row is sampled. The two exposures may have different
+     * populations, so match their cumulative fractions using wide products.
+     * raw_lo always denotes the bin that contributed the last count. */
+    if (total_lo) acc_lo = hist_get_bin(hist_lo, 0);
+    for (raw_hi = 0; total_lo && total_hi && raw_hi <= hist_hi->white; raw_hi++)
     {
         acc_hi += hist_get_bin(hist_hi, raw_hi);
 
-        while (acc_lo < acc_hi)
+        while (raw_lo < hist_lo->white && acc_lo * total_hi < acc_hi * total_lo)
         {
-            acc_lo += hist_get_bin(hist_lo, raw_lo);
             raw_lo++;
+            acc_lo += hist_get_bin(hist_lo, raw_lo);
         }
 
         if (raw_lo >= white)
             break;
 
-        if (acc_hi - prev_acc_hi > min_pix)
+        if (acc_hi - prev_acc_hi > (uint64_t)min_pix)
         {
-            if (acc_hi > hist_total * 1 / 100 && acc_hi < hist_total * 99.99 / 100)    /* throw away outliers */
+            if (acc_hi * 100 > total_hi && acc_hi * 10000 < total_hi * 9999)
             {
                 data_x[data_num] = raw_hi - black;
                 data_y[data_num] = raw_lo - black;
@@ -1781,10 +1782,13 @@ int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int
         mx2 += (double)data_x[i] * data_x[i] * data_w[i];
         weight += data_w[i];
     }
-    mx /= weight;
-    my /= weight;
-    mxy /= weight;
-    mx2 /= weight;
+    if (weight > 0)
+    {
+        mx /= weight;
+        my /= weight;
+        mxy /= weight;
+        mx2 /= weight;
+    }
 
     /* Guard against zero-variance bright-row sample. When all bright
      * samples are at the same x-value (e.g. clipped highlights or a flat
@@ -1834,13 +1838,15 @@ int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int
      * 47510cb1 A2), and on a restricted-range (LJ92) frame also after the caller's range pre-scale
      * (llrawproc.c scale_restricted_range) with the reset levels (sol r10 A2). It is the decode only when none
      * of those changed it. No restore is made on refusal. */
-    if( !(weight > 0) || !isfinite(a) || !isfinite(b) )
+    if( !(weight > 0) || !isfinite(a) || a <= 0 || !isfinite(b) )
     {
         return 0;
     }
 
-    //TODO: what's a better way to pick a value for this?
-    uint16_t shadow = (uint16_t)(black + 1 / (a * a) + b);
+    const double shadow_level = black + 1 / (a * a) + b;
+    if (!isfinite(shadow_level) || shadow_level < 0 || shadow_level > UINT16_MAX)
+        return 0;
+    const uint16_t shadow = (uint16_t)shadow_level;
     const double rowscale_start = mlv_stage_timing_now();
     const size_t pixel_count = (size_t)width * (size_t)height;
     uint16_t * output_image = scratch ? ensure_preview_output_buffer(scratch, pixel_count) : NULL;

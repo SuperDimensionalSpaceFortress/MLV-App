@@ -161,6 +161,76 @@ TEST(DualIsoPipeline, RestrictedRangeScalingRejectsInvalidStateBeforeMutation)
     ASSERT_EQ(12976, raw.white_level);
 }
 
+TEST(DualIsoPipeline, PreviewHistogramCountsTheFinalPartialStride)
+{
+    uint16_t samples[] = {2, 0, 0, 0, 12, 0, 0, 0};
+    auto *hist = hist_create(16);
+    ASSERT_TRUE(hist != nullptr);
+    for (unsigned size = 0; size <= 8; ++size)
+    {
+        ASSERT_TRUE(hist_reset(hist, 16));
+        hist_add(hist, samples, size, 3);
+        ASSERT_EQ(hist_get_bin(hist, 2) + hist_get_bin(hist, 12), hist->count);
+        ASSERT_EQ(size > 4 ? 12 : (size ? 2 : 0), hist_median(hist));
+    }
+    hist_destroy(hist);
+}
+
+TEST(DualIsoPipeline, PreviewHistogramPairsEqualQuantilesAcrossUnequalRowCounts)
+{
+    constexpr int black = 2048;
+    const int bright[4][4] = {{1,1,0,0}, {1,0,0,1}, {0,0,1,1}, {0,1,1,0}};
+    llrawprocWorkerState_t worker = {};
+    llrpInitWorkerState(&worker);
+    for (int height : {88, 92, 96, 804, 1072, 1080, 1088, 2160, 2268})
+    for (int phase = 1; phase <= 4; ++phase)
+    {
+        const int width = height == 92 ? 767 : 768;
+        std::vector<uint16_t> frame(width * height), expected(frame.size());
+        for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const int signal = 100 * (1 + x / 128);
+            frame[y * width + x] = black + (bright[phase-1][y%4] ? 4 : 1) * signal;
+            expected[y * width + x] = black + signal;
+        }
+        int pattern = phase;
+        ASSERT_EQ(1, diso_get_preview(frame.data(), width, height, black, 15000, &pattern, 0,
+                                      height == 88 ? nullptr : &worker.diso_preview_scratch));
+        ASSERT_TRUE(frame == expected);
+    }
+    llrpFreeWorkerState(&worker);
+}
+
+TEST(DualIsoPipeline, PreviewHistogramRefusesAZeroSlopeWithoutChangingTheFrame)
+{
+    constexpr int width = 768, height = 1080;
+    std::vector<uint16_t> frame(width * height, 2148);
+    for (int y = 0; y < height; ++y)
+    for (int x = 0; x < width; ++x)
+        if (y % 4 < 2) frame[y * width + x] = 2048 + 400 * (1 + x / 128);
+    const auto before = frame;
+    int pattern = 1;
+    ASSERT_EQ(0, diso_get_preview(frame.data(), width, height, 2048, 15000, &pattern, 0, nullptr));
+    ASSERT_TRUE(frame == before);
+}
+
+TEST(DualIsoPipeline, PreviewHistogramKeepsBlackAndRecoversClippedRampFromLowRows)
+{
+    constexpr int width = 1024, height = 1072, black = 2048, white = 15000;
+    std::vector<uint16_t> frame(width * height), expected(frame.size());
+    for (int y = 0; y < height; ++y)
+    for (int x = 0; x < width; ++x)
+    {
+        const int signal = 16 * (x / 4);
+        frame[y * width + x] = std::min(white, black + (y % 4 < 2 ? 4 : 1) * signal);
+        expected[y * width + x] = black + signal;
+    }
+    int pattern = 1;
+    ASSERT_EQ(1, diso_get_preview(frame.data(), width, height, black, white, &pattern, 0, nullptr));
+    ASSERT_TRUE(frame == expected);
+}
+
 TEST(DualIsoPipeline, HistogramBinsRemainExactAcrossUint16Boundary)
 {
     std::vector<uint16_t> samples(65536, 1234);
