@@ -298,8 +298,15 @@ param(
 # ReadOnly $pdpVar / $pdpShared / $pdpWhy made the refusal's own assignments throw VariableNotWritable, untyped. Its message is built by concatenating single-quoted text, so
 # it holds no quoted literal inside $(...) of an expandable string (test_pwsh_string_array_file_params's scanner left such a nested literal open and stopped crediting the
 # -LegSpec split below: hosted CI red on bd71f3d4). The parameters themselves are bound into the caller's scope by PowerShell before any line here runs, as on the base.
-if ([string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal) -or ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues') -and ($ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options -band [Management.Automation.ScopedItemOptions]::AllScope))) {
-    [Console]::Error.WriteLine('BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED ' + $(if ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues') -and ($ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options -band [Management.Automation.ScopedItemOptions]::AllScope)) { 'the caller''s $PSDefaultParameterValues is ' + $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options } else { 'this script was dot-sourced, so its scope is the caller''s' }) + ': this script cannot start its own scope with no caller default without changing the caller''s map; run it with & or by path; nothing was written')
+# r12 (adversary-adddfc75.json A1, introduced by the r10/r11 refusal): the dot is only ONE way to share the caller's scope. Invoke-Command -NoNewScope, ForEach-Object -Process
+# and InvokeScript($false, ...) on this script's script block run it in the caller's scope too, with no '.' InvocationName. In every such form the run has no $MyInvocation
+# of its own: it reads the caller's (its MyCommand names the caller) or one with no command. A run in its own scope (by path, -File, & on the path or on this script's
+# script block) has $MyInvocation.MyCommand = this file's script (ExternalScriptInfo by path; FunctionInfo for & on the script block of this [CmdletBinding()] script, ScriptInfo
+# for a plain one) whose ScriptBlock.File is this file, read lexically from {}.File. So
+# only such a run is admitted; any other is refused typed before the first assignment. Fail-closed: a script-block call that does start a scope but sets no $MyInvocation
+# (Invoke-Command without -NoNewScope, .Invoke(), InvokeScript($true, ...)) is refused too; the documented invocation is -File or & by path.
+if ([string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal) -or $null -eq {}.File -or -not (($MyInvocation.MyCommand -is [Management.Automation.ExternalScriptInfo] -or $MyInvocation.MyCommand -is [Management.Automation.ScriptInfo] -or $MyInvocation.MyCommand -is [Management.Automation.FunctionInfo]) -and [string]::Equals($MyInvocation.MyCommand.ScriptBlock.File, {}.File, [StringComparison]::Ordinal)) -or ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues') -and ($ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options -band [Management.Automation.ScopedItemOptions]::AllScope))) {
+    [Console]::Error.WriteLine('BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED ' + $(if ($null -ne $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues') -and ($ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options -band [Management.Automation.ScopedItemOptions]::AllScope)) { 'the caller''s $PSDefaultParameterValues is ' + $ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options } elseif ([string]::Equals($MyInvocation.InvocationName, '.', [StringComparison]::Ordinal)) { 'this script was dot-sourced, so its scope is the caller''s' } else { 'this script has no scope of its own (its $MyInvocation is not this script''s: Invoke-Command -NoNewScope, ForEach-Object -Process or a script-block call), so its scope may be the caller''s' }) + ': this script cannot start its own scope with no caller default without changing the caller''s map; run it with & or by path; nothing was written')
     exit 2
 }
 $ErrorActionPreference = 'Stop'
@@ -594,6 +601,10 @@ try {
     # r11 (adversary-b44af20f.json A2, introduced by r8): the proof read the directory BEFORE the final resolution, so a run dir replaced between the two (renamed away, an
     # empty directory put in its place) passed the proof and every later consumer used the replacement, whose batch-jobs is missing. The proof now reads the resolved value,
     # the one $RunDir every later consumer joins.
+    # r12 (adversary-adddfc75.json A2, DISTINGUISH): the proof binds by PATH, not by directory identity. A replacement that already holds its own batch-jobs, swapped in
+    # between the write and the resolve, passes it, and the run then uses that replacement throughout: the same run as a caller naming that directory (an existing run dir
+    # is accepted, as on the base, whose mkdir-then-resolve had the same gap). A swap after the proof is the by-path gap every later reader and writer has, base included.
+    # Binding the made directory to every later use needs a directory handle held for the run, which this script does not take.
     $RunDir = (Resolve-Path -LiteralPath "Microsoft.PowerShell.Core\FileSystem::$RunDir").ProviderPath
     if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw "BATCH_JOBS_NOT_A_DIRECTORY the setup write did not make the directory $([IO.Path]::Combine($RunDir, 'batch-jobs') -replace '[\p{C}\p{Zl}\p{Zp}]', '?') (a file of that name is in the way)" }
 }

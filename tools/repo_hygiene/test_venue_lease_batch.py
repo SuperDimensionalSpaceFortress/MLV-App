@@ -13044,6 +13044,52 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                 bad.append({"locked": locked, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-400:], "runDirMade": self.run_dir.exists()})
         self.assertEqual(bad, [], bad)
 
+    def test_deadline_utc_shared_scope_with_no_dot_is_refused_before_any_caller_variable_changes(self) -> None:
+        # r12 (adversary-adddfc75.json A1, introduced by the r10/r11 refusal): Invoke-Command -NoNewScope, ForEach-Object -Process and InvokeScript($false, ...) run the
+        # runner's script block in the CALLER's scope with no '.' InvocationName, so the '.'-only test let the preference and map lines change the caller's variables. In those
+        # forms the runner has no $MyInvocation of its own (it reads the caller's, or one with no command), so the refusal admits only a run whose $MyInvocation.MyCommand
+        # is this file's own script block. Callers here: the -Command global scope and a caller SCRIPT file. adddfc75 is RED (preferences and map changed, no typed refusal).
+        # The shared-scope calls pass positional arguments only (Venue, LegSpec, LegSet, Repeats, Backend, RunDir, SourceCommit, BuildManifestSha256); -RunDir names no
+        # file-system path, so a run that is NOT refused stops at RUN_DIR_NOT_A_FILE_SYSTEM_PATH before it writes anything or reads a venue seam.
+        # & on the runner's script block has its own scope and is still admitted (named arguments, an expired -DeadlineUtc: DEADLINE_UTC_PAST).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "0001-01-01T00:00:00Z")
+        i = args.index("-File")
+        named = " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 2:])
+        pos = f"'bachelor', '{psq(self.specs[0])}', '', 1, 'cpu', 'Env:\\VLB_SHARED_SCOPE_PROBE', '{SHA}', '{MANIFEST}'"
+        prelude = (f"$sb = (Get-Command -Name '{psq(self.runner)}').ScriptBlock\n"
+                   "Set-Variable -Name PSDefaultParameterValues -Value @{'Get-Content:Encoding'='utf8'} -Force\n"
+                   "$ErrorActionPreference = 'Continue'\n$PSNativeCommandUseErrorActionPreference = $true\n")
+        # (no $LASTEXITCODE read: an exit from a script block does not set it, and under strict mode reading it unset throws; the process exit code is read instead)
+        report = ("finally { [Console]::Out.WriteLine('CALLER EAP=' + $ErrorActionPreference + ' PNC=' + $PSNativeCommandUseErrorActionPreference"
+                  " + ' MAP=' + (@($PSDefaultParameterValues.Keys) -join ',')) }\n")
+        forms = {"icm-nonewscope": f"Invoke-Command -NoNewScope -ScriptBlock $sb -ArgumentList {pos}",
+                 "invokescript-shared": f"[void]$ExecutionContext.InvokeCommand.InvokeScript($false, $sb, $null, @({pos}))"}
+        bad = []
+        # ("strict": a caller's Set-StrictMode is inherited by the shared scope, so the refusal's own reads must not throw under it)
+        for caller in ("command", "script", "strict"):
+            for form, call in forms.items():
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                body = (("Set-StrictMode -Version Latest\n" if caller == "strict" else "") + prelude
+                        + f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report)
+                if caller == "script":
+                    caller_file = self.case / f"a1-caller-{form}.ps1"
+                    caller_file.write_text(body, encoding="utf-8")
+                    r = subprocess.run(args[:i] + ["-File", str(caller_file)], capture_output=True, text=True, timeout=600, env=e)
+                else:
+                    r = subprocess.run(args[:i] + ["-Command", body], capture_output=True, text=True, timeout=600, env=e)
+                usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+                if (r.returncode != 2 or len(usage) != 1 or not usage[0].startswith("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED this script has no scope of its own")
+                        or "UNTYPED" in r.stderr or "CALLER EAP=Continue PNC=True MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+                    bad.append({"caller": caller, "form": form, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        body = prelude + f"try {{ & $sb {named} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report
+        r = subprocess.run(args[:i] + ["-Command", body], capture_output=True, text=True, timeout=600, env=e)
+        usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+        if (r.returncode != 2 or len(usage) != 1 or not usage[0].startswith("BATCH_USAGE DEADLINE_UTC_PAST ") or "UNTYPED" in r.stderr
+                or "CALLER EAP=Continue PNC=True MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+            bad.append({"form": "amp-scriptblock (own scope, admitted)", "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
+        self.assertEqual(bad, [], bad)
+
     def test_deadline_utc_run_dir_unnormalised_qualified_spellings_are_one_directory_not_refused(self) -> None:
         # r7 (adversary-8dc21bae.json A1, introduced): the provider-qualified resolution keeps the caller's spelling ('/' separators, a '\.' or '\sub\..' segment, a doubled
         # separator) while the unqualified re-read normalises it, so the raw comparison refused a valid file-system run dir with RUN_DIR_NOT_READ_FROM_THIS_LOCATION. The
