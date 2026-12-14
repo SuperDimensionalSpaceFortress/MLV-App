@@ -2482,12 +2482,20 @@ def _receipt_outcome_statements(body):
     st = re.search(r"\bstate\s+= (if \(\$null -ne \$failure\).*?else \{ 'incomplete' \})", body, re.S)
     pr = re.search(r"(\$propagated = switch \(\$exitCode\) \{.*?\r?\n\})\r?\nexit \$propagated", body, re.S)
     assert wc and st and pr, "Invoke-Lane.ps1 lost its $workCompleted / receipt state / $propagated statements"
-    return ("$failure = $null\n$processEnded = ($exitCode -ne -999)\n" + wc.group(0) + "\n"
+    # NARROWED-1 r3 (r2 A3, pass on e1ec1c42 A1): $failure is no longer reset here; the harness sets it to $null before
+    # the K4 block as Invoke-Lane does, and a row's `post_lookup` may decide a runner failure after the lookup.
+    return ("$processEnded = ($exitCode -ne -999)\n" + wc.group(0) + "\n"
             + "$receiptState = " + st.group(1) + "\n" + pr.group(1) + "\n")
 
 
+def _optional_sentinel_block(body, name):
+    m = re.search(rf"# {name}-BEGIN\r?\n(.*?)# {name}-END", body, re.S)
+    return m.group(1) if m else ""
+
+
 def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False,
-                                  timed_out=False, rollout=None, rollout_mtime_offset_s=None):
+                                  timed_out=False, rollout=None, rollout_mtime_offset_s=None, pre_lookup="",
+                                  post_lookup=""):
     # r2 (PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 adversary A1): the codex sessions root is ALWAYS a private tmp dir, so a
     # wiring row never reads this host's real ~/.codex/sessions; `rollout` = (session id, jsonl text) writes one rollout
     # into today's local day folder, the shape codex writes.
@@ -2507,7 +2515,9 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
     body = LANE_RUNNER.read_text(encoding="utf-8")
     block_a, block_b = _sentinel_block(body, "K4-ANSWER"), _sentinel_block(body, "K4-EVIDENCE")
     block_c = _receipt_outcome_statements(body) if receipt else ""
-    out_obj = ("[pscustomobject]@{ refusal = $providerRefusal; evidence = $workEvidence"
+    # NARROWED-1 r3: the finally's statement that voids a provider-event refusal once the runner's own outcome is decided
+    block_v = _optional_sentinel_block(body, "NARROWED-1-OUTCOME-OUTRANKS-EVENT") if receipt else ""
+    out_obj = ("[pscustomobject]@{ refusal = $providerRefusal; evidence = $workEvidence; eventKind = $providerEventKind"
                + ("; state = $receiptState; complete = $workCompleted; exit = $propagated" if receipt else "")
                + " } | ConvertTo-Json -Compress -Depth 6\n")
     lf = tmp_path / "w.last.txt"
@@ -2521,6 +2531,9 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
     (tmp_path / "block-a.ps1").write_text(block_a, encoding="utf-8")
     (tmp_path / "block-b.ps1").write_text(block_b, encoding="utf-8")
     (tmp_path / "block-c.ps1").write_text(block_c, encoding="utf-8")
+    (tmp_path / "block-v.ps1").write_text(block_v, encoding="utf-8")
+    (tmp_path / "pre-lookup.ps1").write_text(pre_lookup, encoding="utf-8")
+    (tmp_path / "post-lookup.ps1").write_text(post_lookup, encoding="utf-8")
     script = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
         f". '{REFUSAL_HELPER}'\n"
@@ -2533,11 +2546,16 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         f"$timedOut = {'$true' if timed_out else '$false'}\n"
         # Invoke-Lane sets $failure = $null long before the K4 block (NARROWED-1 r2 pass on c998a5d6 A6 reads it there)
         "$failure = $null\n"
+        # Invoke-Lane sets $imageHoldRelease = $null before the try; a held image's release outcome is set before the K4 block
+        "$imageHoldRelease = $null\n"
         f"$env:MLV_CODEX_SESSIONS_DIR = '{sessions}'\n"
         "$startedUtc = (Get-Date).ToUniversalTime().AddMinutes(-1)\n"
         "$codexAnswerEvidence = ''\n"
+        f". '{tmp_path / 'pre-lookup.ps1'}'\n"
         f". '{tmp_path / 'block-a.ps1'}'\n"
         f". '{tmp_path / 'block-b.ps1'}'\n"
+        f". '{tmp_path / 'post-lookup.ps1'}'\n"
+        f". '{tmp_path / 'block-v.ps1'}'\n"
         f". '{tmp_path / 'block-c.ps1'}'\n"
         + out_obj
     )
@@ -3986,6 +4004,35 @@ def test_nr1_r2p2_a6_a_runner_failure_never_reads_the_provider_event():
     src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
     line = [l for l in src.splitlines() if l.startswith("$providerEventKind = ")]
     assert len(line) == 1 and "-not $timedOut -and -not $failure" in line[0], line
+
+
+def test_nr1_r3_a3_a_runner_outcome_decided_after_the_lookup_outranks_the_provider_event(tmp_path):
+    # r2 pass on 8753278e A3 (blocker, introduced) and pass on e1ec1c42 A1 (major, introduced): the runner's own outcome can
+    # be decided AFTER the provider-event lookup ran -- an uncertain image-hold release (the finally types it as a failure),
+    # a throw in the answer fallback write (the catch sets $failure), or a TimeoutException (the catch sets $timedOut). The
+    # receipt then says failed/timed out while the refusal propagated 125. Base kept the child's exit for this fixture.
+    stderr, prompt = REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880"
+    rows = (
+        # label, pre_lookup, post_lookup, expected state, expected exit
+        ("uncertain image release", "$imageHoldRelease = 'uncertain:job-wait-timeout'\n",
+         "$failure = 'image-hold-uncertain:job-wait-timeout: the image readers are not known to be gone'\n", "failed", 1),
+        ("fallback write throws", "",
+         "$failure = 'The process cannot access the file because it is being used by another process.'\n", "failed", 1),
+        ("timeout after the lookup", "", "$timedOut = $true; $exitCode = -1; $failure = $null\n", "ended-incomplete", 124),
+    )
+    for label, pre, post, state, code in rows:
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True,
+                                          rollout=_content_filter_rollout(), pre_lookup=pre, post_lookup=post)
+        assert w["refusal"] is None and w["state"] == state and w["exit"] == code, (label, w)
+    # an uncertain image release is decided BEFORE the lookup, so the provider event is never read at all
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout(),
+                                      pre_lookup="$imageHoldRelease = 'uncertain:job-wait-timeout'\n")
+    assert w["eventKind"] is None and w["refusal"] is None, w
+    # control: a released hold and no runner failure still books the provider event as refused / 125
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout(), pre_lookup="$imageHoldRelease = 'released'\n")
+    assert w["eventKind"] == "provider-content-filter" and w["state"] == "refused" and w["exit"] == 125, w
 
 
 def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_session(tmp_path):
