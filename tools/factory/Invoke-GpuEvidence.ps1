@@ -32,6 +32,11 @@ Role $($Item.role). Work from $($Item.plan.source) on $($Item.plan.host). Acquir
 admission. Preserve owner media, use verified private clip views, and respect simultaneous claims.
 Build the exact requested commit in a separate private checkout if the dispatch worktree differs.
 Do not merge into the measurement tree. Verify the source stamp before any hardware measurement.
+Use the --bind command in gpu-evidence.md with independent compiler and DLL-pair receipts.
+If the preview pin is missing, still run all requested mesh and export checks. Record partial
+after those checks, with the missing preview reference. Never promote candidate display hashes.
+The Ultra-Magnus worker coordinates the shared CUDA build. Bachelor reuses its verified artifacts.
+Use the tracked fixture only for this regression. A separate performance study requires its own scope.
 Record actual backend and binary identities. Write result.json last. Never mark missing coverage as a pass.
 For RECONCILE establish prior termination before any replay. For REVIEW adjudicate the three failures
 before further execution. For REPAIR preserve failing input, add regression, route repair and independent

@@ -150,6 +150,44 @@ def check_preview(rows, baseline):
             require(a == c and a != b, 'clip reuse')
 
 
+def build_identity(plan, folder, archive):
+    """Read the compiler and CUDA builder receipts independently of the run."""
+    app, pair = folder / 'build-manifest.json', folder / 'recon-manifest.json'
+    build = json.loads(app.read_text(encoding='utf-8-sig'))
+    cuda = json.loads(pair.read_text(encoding='utf-8-sig'))
+    source = plan['source']
+    require(re.fullmatch('[a-f0-9]{40}', source) and plan['host'] in HOSTS and
+            build['head'] == build['provenanceStampSha'] == source and
+            build['dirty'] is False and build['provenanceStampDirty'] == 0 and
+            build['provenanceStampShaMatchesHead'] is True and build['selfContained'] is True,
+            'unverified release')
+    require(cuda['schema'] == 'mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1' and
+            cuda['sourceCommit'] == source and HEX.fullmatch(archive) and
+            cuda['sourceArchiveSha256'].lower() == archive, 'wrong CUDA source')
+    parity = cuda['reconBackendScript']
+    require(parity['exitCode'] == 0 and parity['parityHarnessRequired'] is True and
+            parity['parityHarnessPassed'] is True, 'parity not required or failed')
+    exe = build['sha256'].lower()
+    dll = cuda['files']['igpu_recon_cuda.dll'].lower()
+    require(HEX.fullmatch(exe) and HEX.fullmatch(dll), 'bad artifact identity')
+    return dict(source=source, host=plan['host'], exe=exe, dll=dll, archive=archive,
+                release_manifest=digest(app), cuda_manifest=digest(pair))
+
+
+def bind(folder, exe, dll, archive):
+    plan = json.loads((folder / 'request.json').read_text())
+    binding = build_identity(plan, folder, archive.lower())
+    require(digest(exe) == binding['exe'] and digest(dll) == binding['dll'], 'staged binary mismatch')
+    stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
+    require(stamp in exe.read_bytes(), 'missing clean stamp')
+    path = folder / 'binding.json'
+    if path.exists():
+        require(json.loads(path.read_text()) == binding, 'binding already exists with other evidence')
+        return
+    require(not (folder / 'result.json').exists(), 'late binding')
+    publish(path, binding)
+
+
 def assess(plan, folder):
     """Markers commit completed writes. Absence is not permission to replay a job."""
     terminal = folder / 'result.json'
@@ -164,7 +202,7 @@ def assess(plan, folder):
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status in ('unknown', 'timeout') or result.get('running') is not False:
         return 'reconcile', 'unknown execution state'
-    if status != 'measured':
+    if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
     baseline = folder / 'venue-baseline.json'
     if baseline.exists():
@@ -179,24 +217,27 @@ def assess(plan, folder):
         require(summary['exitCode'] == 0 and summary['reason'] == 'OK' and
                 summary['measuredRows'] > 0, 'invalid baseline')
     binding = json.loads((folder / 'binding.json').read_text())
-    require(binding['source'] == plan['source'] and binding['host'] == plan['host'] and
-            all(HEX.fullmatch(binding[k]) and binding[k] == result[k] for k in ('exe', 'dll')),
+    identity = build_identity(plan, folder, binding['archive'])
+    require(all(binding[k] == v for k, v in identity.items()) and
+            all(binding[k] == result[k] for k in ('exe', 'dll')),
             'source or binary mismatch')
     if 'mesh' in plan['cases']:
-        manifest = json.loads((folder / 'recon-manifest.json').read_text(encoding='utf-8-sig'))
-        parity = manifest['reconBackendScript']
-        require(parity['parityHarnessRequired'] is True and parity['parityHarnessPassed'] is True
-                and parity['exitCode'] == 0, 'parity not required or failed')
         check_mesh((folder / 'mesh.log').read_text(encoding='utf-8-sig'))
         check_oracles((folder / 'oracles.log').read_text(encoding='utf-8-sig'))
-    if 'preview' in plan['cases']:
-        check_preview(result['preview'], binding['reference'])
     if 'export' in plan['cases']:
         fixture(folder, binding)
         if 'long' in binding:
             pins = dict(binding['long'], source=plan['source'], host=plan['host'])
             pins.update({'MLVApp.exe': binding['exe'], 'igpu_recon_cuda.dll': binding['dll']})
             publish(folder / 'timings.json', verify_export((folder / 'long.log').read_text(), pins))
+    if 'preview' in plan['cases']:
+        ref = folder / 'preview-reference.json'
+        if not plan.get('reference_sha256'):
+            return 'repair', 'missing approved preview reference after checking ' + ','.join(
+                case for case in plan['cases'] if case != 'preview')
+        require(digest(ref) == plan['reference_sha256'], 'preview reference changed')
+        check_preview(result['preview'], json.loads(ref.read_text(encoding='utf-8-sig')))
+    require(status == 'measured', 'incomplete measurement')
     return 'verified', 'all requested checks passed'
 
 
@@ -235,6 +276,14 @@ def scan(state, repo, before, head):
                 previous = json.loads(path.read_text())
                 require(set(plan['cases']) <= set(previous['cases']), 'broader plan needs new base directory')
             else:
+                # A candidate cannot supply its own display hashes. Copy the independently
+                # approved reference at planning time, before any worker is dispatched.
+                ref = state / 'approved' / host / 'preview-reference.json'
+                if 'preview' in plan['cases'] and ref.is_file():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    copy = path.parent / ref.name
+                    copy.write_bytes(ref.read_bytes())
+                    plan['reference_sha256'] = digest(copy)
                 publish(path, plan)
     return affected(paths)
 
@@ -253,10 +302,16 @@ def work(state):
         if status == 'verified':
             continue
         if status == 'retry':
+            previous = folder
             plan = dict(plan, attempt=attempt+1)
             folder = folder.parent / str(attempt+1)
             if (folder / 'request.json').exists():
                 continue
+            if plan.get('reference_sha256'):
+                ref = previous / 'preview-reference.json'
+                require(digest(ref) == plan['reference_sha256'], 'changed retry reference')
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / ref.name).write_bytes(ref.read_bytes())
             publish(folder / 'request.json', plan)
             status = 'pending'
         role = {'pending': 'BENCH', 'repair': 'REPAIR', 'escalate': 'REVIEW',
@@ -270,11 +325,21 @@ def work(state):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--state', type=Path, required=True)
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument('--state', type=Path)
+    action.add_argument('--bind', type=Path)
+    p.add_argument('--exe', type=Path)
+    p.add_argument('--dll', type=Path)
+    p.add_argument('--archive-sha256')
     p.add_argument('--repo', type=Path, default=Path.cwd())
     p.add_argument('--base')
     p.add_argument('--head')
     args = p.parse_args()
+    if args.bind:
+        if not (args.exe and args.dll and args.archive_sha256) or args.base or args.head:
+            p.error('--bind requires --exe --dll --archive-sha256 and no scan options')
+        bind(args.bind, args.exe, args.dll, args.archive_sha256)
+        return
     if args.base or args.head:
         scan(args.state, args.repo, args.base, args.head)
     print(json.dumps(work(args.state)))

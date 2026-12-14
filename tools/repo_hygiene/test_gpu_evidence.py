@@ -188,6 +188,81 @@ class GpuEvidenceTests(unittest.TestCase):
             (route / (item['card'] + '.sent')).touch()
             self.assertEqual(gate.work(state), [])
 
+    def test_binding_from_clean_build_and_cuda_receipts(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'bachelor')
+            gate.publish(root / 'request.json', plan)
+            exe = root / 'MLVApp.exe'
+            exe.write_bytes(b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            dll = root / 'igpu_recon_cuda.dll'
+            dll.write_bytes(b'recon')
+            build = dict(head=SHA, dirty=False, provenanceStampShaMatchesHead=True,
+                         provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
+                         sha256=gate.digest(exe).upper())
+            pair = dict(schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1', sourceCommit=SHA,
+                        sourceArchiveSha256=HEX, files={dll.name: gate.digest(dll)},
+                        reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True))
+            gate.publish(root / 'build-manifest.json', build)
+            for change in (dict(sourceCommit='0'*40), dict(sourceArchiveSha256='0'*64),
+                           dict(reconBackendScript=dict(pair['reconBackendScript'], parityHarnessRequired=False))):
+                gate.publish(root / 'recon-manifest.json', dict(pair, **change))
+                with self.assertRaises(ValueError):
+                    gate.bind(root, exe, dll, HEX)
+            gate.publish(root / 'recon-manifest.json', pair)
+            for change in (dict(dirty=True), dict(provenanceStampSha='0'*40), dict(sha256='0'*64)):
+                gate.publish(root / 'build-manifest.json', dict(build, **change))
+                with self.assertRaises(ValueError):
+                    gate.bind(root, exe, dll, HEX)
+            gate.publish(root / 'build-manifest.json', build)
+            self.assertFalse((root / 'binding.json').exists())
+            gate.bind(root, exe, dll, HEX)
+            binding = json.loads((root / 'binding.json').read_text())
+            self.assertEqual(binding['exe'], gate.digest(exe))
+            self.assertEqual(binding['dll'], gate.digest(dll))
+            self.assertNotIn('reference', binding)
+            dll.write_bytes(b'swapped')
+            with self.assertRaises(ValueError):
+                gate.bind(root, exe, dll, HEX)
+            run = dict(plan, status='measured', running=False, exe=binding['exe'], dll=binding['dll'])
+            gate.publish(root / 'result.json', run)
+            self.assertIn('mesh.log', gate.decision(plan, root)[1])
+            preview_plan = dict(plan, cases=['preview'])
+            gate.publish(root / 'result.json', dict(run, cases=['preview'], status='partial'))
+            self.assertIn('missing approved preview', gate.decision(preview_plan, root)[1])
+            gate.publish(root / 'result.json', run)
+            gate.publish(root / 'recon-manifest.json', dict(pair, sourceCommit='0'*40))
+            self.assertEqual(gate.decision(plan, root)[0], 'repair')
+
+    def test_pin_precedes_worker_and_survives_retry(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            state = root / 'state'
+            ref = state / 'approved/bachelor/preview-reference.json'
+            gate.publish(ref, {'fixture': 'first'})
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@invalid',
+                                                *args], cwd=root, timeout=15).decode().strip()
+            git('init', '-q')
+            git('commit', '--allow-empty', '-qm', 'base')
+            base = git('rev-parse', 'HEAD')
+            file = root / 'src/dualiso.c'
+            file.parent.mkdir()
+            file.write_text('fixture')
+            git('add', 'src/dualiso.c')
+            git('commit', '-qm', 'case')
+            head = git('rev-parse', 'HEAD')
+            gate.scan(state, root, base, head)
+            one = state / head / 'bachelor/1'
+            plan = json.loads((one / 'request.json').read_text())
+            self.assertEqual(plan['reference_sha256'], gate.digest(ref))
+            self.assertNotIn('reference_sha256', json.loads(
+                (state / head / 'ultra-magnus/1/request.json').read_text()))
+            gate.publish(ref, {'fixture': 'different'})
+            gate.publish(one / 'result.json', dict(plan, status='busy', running=False))
+            gate.work(state)
+            self.assertEqual(gate.digest(one.parent / '2' / ref.name), plan['reference_sha256'])
+
     def test_zero_exit_unmeasured_and_build_only_do_not_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

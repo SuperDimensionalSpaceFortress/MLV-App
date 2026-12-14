@@ -41,9 +41,22 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
 
 ## What workers run
 
-1. Obtain binding.json independently from the exact build receipt and approved
-   reference. It contains source (full revision), host (lowercase), exe and dll
-   (lowercase SHA-256). Never populate reference values from candidate output.
+1. Build a clean checkout of request.source with tools/build-release.ps1.
+   Before running any measurement, copy its build-manifest.json into the
+   request directory. The Ultra-Magnus worker coordinates the shared DLL pair
+   using tools/profiling/ultramagnus/playback-attr-3-cuda-dll-job.ps1 with the
+   parity vectors below. Both workers use Get-DllPairReuse in VenueStageReuse.psm1.
+   Reconcile a missing or running build with the host before submission. Never
+   submit twice. Get the archive digest from the generator on the hub.
+   Retain the original dll-pair-manifest.json as recon-manifest.json in each
+   request directory. Use the pinned scanner tools and the staged files.
+
+       py -3 -B gpu_evidence.py --bind REQUEST_DIR --exe APP --dll RECON_DLL --archive-sha256 GENERATOR_DIGEST
+
+   This validates the clean embedded stamp, both binary hashes, source archive
+   identity and required parity before writing binding.json. Preserve all three
+   receipts. A measurement may not author its own reference or revise these pins.
+   A missing preview pin does not prevent the mesh and export checks below.
 2. For mesh, build the production scalar oracle with tools/gpu/oracle/build-oracle.ps1
    at 1920 by 512 and a private output directory. Require the normal CUDA DLL
    harness with -RequireParityHarness and explicit -ParityVectors. Save the
@@ -78,7 +91,11 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    and mode cold, warm, seek, pause, aba and no-readback. Each row records
    scale, mode, actual_scale, frames, cuda_frames, ordered frame/clip identities
    in trace, display_hash, display_width, display_height and readbacks.
-   An independently approved binding.reference[scale][mode] provides trace,
+   Before scanning, the independent reviewer supplies a reference for the
+   selected host and fixture under approved/HOST/preview-reference.json in
+   the scanner state. The scanner snapshots it and pins its SHA-256 before
+   dispatch. Never edit that directory from a worker. A retry keeps the same
+   reference. An independently approved reference[scale][mode] provides trace,
    backend, actual_scale, display_hash, rawc_width and rawc_height. A supported
    cpu-fallback control needs its expected reason and zero accelerated frames.
    The CUDA texture path clamps an 8× request to 1×. Paused or scrubbed texture
@@ -86,7 +103,12 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    DECLARED_CLAMP as reason in both the reference and measured row. Verify the presented
    scale against the pin. Active 2× and 4× no-readback controls must stay native.
    The no-readback case requires CUDA and zero readbacks. Do not invent a
-   reference or silently substitute unavailable coverage.
+   reference or silently substitute unavailable coverage. If the request
+   lacks reference_sha256, finish the independent mesh and export work first.
+   Keep captures for review and report partial with running false, actual
+   binary hashes and a missing-reference reason. The verifier checks the
+   available evidence and routes missing coverage to repair. A partial result
+   cannot pass. A later approved baseline needs a new request.
 
 ## Terminal receipts
 
