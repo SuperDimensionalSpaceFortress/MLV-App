@@ -85,6 +85,34 @@ double timedVisit( Now now, Plant plant, Call call, Read read )
     return ms;
 }
 
+// Whether a visit returned a picture, the probe LiveR4Ops::visit uses: plant() runs inside the timer before the reader's
+// call, classify() after the timer stops. Adversary pass-7 A1 on ff5d5d47: what classify() reads runs untimed before the
+// next visit, and a worker holding the cache lock can drain there, so wordsRead is work the bound never sees.
+struct PictureProbe
+{
+    static constexpr size_t kWords = 64;
+    size_t wordsPlanted = 0;   // words plant() wrote (inside the timer)
+    size_t wordsRead = 0;      // words classify() read (after the timer, before the next visit)
+    bool picture = false;      // the call wrote a picture
+    bool zeroed = false;       // the call zeroed the output (every no-picture path of the reader)
+    void plant( uint16_t *, size_t ) { wordsPlanted = 0; }
+    void classify( const uint16_t *buf, size_t n )
+    {
+        wordsRead = 0;
+        picture = false;
+        for( size_t i = 0; i < n; ++i )
+        {
+            ++wordsRead;
+            if( buf[i] != 0 )
+            {
+                picture = true;
+                break;
+            }
+        }
+        zeroed = !picture;
+    }
+};
+
 // Held / OutOfBounds are counted trial verdicts; NotComparable / CleanRenderFailed are not counted (a later trial may
 // hold, and a failed clean render never enters the reference). OutOfBounds is only ever a GOOD frame past its bound
 // (contention can do that once); a bad frame past its bound is BadFrameStalled. The rest are refusals that fail the row

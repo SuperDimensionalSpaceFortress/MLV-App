@@ -16,6 +16,7 @@
 #include <QString>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -125,6 +126,7 @@ struct LiveR4Ops
             {
                 video->current_cached_frame_active = 1;
                 video->current_cached_frame = kSentinel;
+                probe.plant( out.data(), out.size() );
             },
             [&] { getMlvRawFrameDebayered( video, frame, out.data() ); },
             [&]
@@ -132,13 +134,14 @@ struct LiveR4Ops
                 active = video->current_cached_frame_active != 0;
                 current = video->current_cached_frame;
             } );
-        const bool picture = anyNonZero();
+        probe.classify( out.data(), out.size() );
+        const bool picture = probe.picture;
         lastPicture = picture;
         lastRendered = active && current == frame && picture;
         // Pass-5 A3 on 6f72c6e5: the sentinel also survives a copy out of a worker's cache slot, which carries a
-        // picture; the known-bad shortcut zeroes the output (video_mlv.c), so only a surviving sentinel with NO picture
-        // is a shortcut.
-        lastShortcut = active && current == kSentinel && !picture;
+        // picture; the known-bad shortcut zeroes the output (video_mlv.c), so only a surviving sentinel with a ZEROED
+        // output is a shortcut.
+        lastShortcut = active && current == kSentinel && probe.zeroed;
         lastServed = picture && !( active && current == frame );
         return ms;
     }
@@ -160,14 +163,9 @@ struct LiveR4Ops
     }
     bool knownBad( uint64_t frame ) { return mlvFrameIsKnownBad( video, frame ) != 0; }
     uint64_t frames() { return getMlvFrames( video ); }
-    bool anyNonZero() const
-    {
-        for( uint16_t v : out )
-            if( v != 0 ) return true;
-        return false;
-    }
     mlvObject_t *video;
     std::vector<uint16_t> out;
+    r4policy::PictureProbe probe;   // pass-7 A1: the picture bit, read with no per-frame work between visits
     bool lastServed = false, lastShortcut = false, lastRendered = false, lastPicture = false;
 };
 
@@ -1258,6 +1256,124 @@ TEST(CorruptFramePlayback, R4_A2p5_ASpanRetryWithSwappedShortcutPathsIsNotCounte
     r4policy::Reference wideReference;
     ASSERT_TRUE( r4policy::runSpanTrial( wide, 1, 65, 70, &wideReference, &s ) == r4policy::Outcome::InvalidFrames );
     ASSERT_TRUE( r4policy::runSpanTrial( wide, 1, 64, 70, &wideReference, &s ) != r4policy::Outcome::InvalidFrames );
+}
+
+// Adversary pass-7 A1 on ff5d5d47 (TIMING-BOUND SWEEP, fake clock): whatever LiveR4Ops::visit reads after its timer stops
+// runs untimed before the next visit, and a worker holding the cache lock can drain there. A full scan of the output
+// (about 1 ms over a 1920x1080 RGB frame of zeroes) let a damaged visit the base timed at 755.10 ms read 754.10 ms
+// against the 754.90 ms bound. Part 1 pins the probe's work (r4policy::PictureProbe, the one LiveR4Ops uses) at n, 2n
+// and 4n words for a zeroed output (every no-picture path of the reader), a picture, and an output the call never
+// wrote: the words planted and read are the same at every size and at most kWords, and each output is classified
+// right. Part 2 is the finding's shape: frame 6 takes the 1 ms shortcut through r4policy::timedVisit with the probe, the
+// words classify() reads are charged to the clock untimed, then frame 7's reader waits for a worker hold to end and
+// works `work` ms. The hold end is swept from 0 to 1000 ms in 25 ms steps plus the two-render bound minus `work` +/-
+// 1, 0.2 and 0.01 ms, for three references, three work durations and the three frame sizes (1 ms per 6220800 words
+// read or written, the finding's cost). At every point the time absorbed between the visits is at most 2 kWords
+// words, and the span trial fed frame 6 and 7's times gives the base's verdict (oracle: base time <= bound).
+TEST(CorruptFramePlayback, R4_A1p7_TheWorkBetweenVisitsDoesNotScaleWithTheFrame)
+{
+    using r4policy::Outcome;
+    using r4policy::PictureProbe;
+    const double kPinnedSlackMs = 41.7;
+    const double kWordMs = 1.0 / 6220800.0;
+    const size_t sizes[3] = { 1555200, 3110400, 6220800 };   // n, 2n, 4n words; 1920x1080 RGB is 6220800
+    int points = 0;
+    int mismatches = 0;
+    auto check = [&]( const char *what, double x, bool ok )
+    {
+        ++points;
+        if( ok ) return;
+        ++mismatches;
+        if( mismatches <= 10 ) std::fprintf( stderr, "R4 A1p7 MISMATCH %s at %.6f\n", what, x );
+    };
+    size_t planted[3][3] = {}, reads[3][3] = {};
+    std::vector<uint16_t> buf;
+    for( int z = 0; z < 3; ++z )
+    {
+        const size_t n = sizes[z];
+        for( int kind = 0; kind < 3; ++kind )   // 0: the call zeroed the output, 1: it wrote a picture, 2: it wrote nothing
+        {
+            buf.assign( n, 0 );
+            for( size_t i = 0; i < n; ++i ) buf[i] = (uint16_t)( 1 + i % 4093 );   // the previous visit's picture
+            PictureProbe probe;
+            probe.plant( buf.data(), n );
+            if( kind == 0 ) std::fill( buf.begin(), buf.end(), (uint16_t)0 );
+            if( kind == 1 )
+                for( size_t i = 0; i < n; ++i ) buf[i] = (uint16_t)( 1 + ( i * 7 ) % 4093 );
+            probe.classify( buf.data(), n );
+            planted[z][kind] = probe.wordsPlanted;
+            reads[z][kind] = probe.wordsRead;
+            check( "words bounded", (double)n,
+                   probe.wordsRead <= PictureProbe::kWords && probe.wordsPlanted <= PictureProbe::kWords );
+            const bool right = kind == 0 ? ( !probe.picture && probe.zeroed )
+                             : kind == 1 ? ( probe.picture && !probe.zeroed )
+                                         : ( !probe.picture && !probe.zeroed );
+            check( kind == 0 ? "zeroed output" : kind == 1 ? "picture" : "unwritten output", (double)n, right );
+        }
+    }
+    for( int kind = 0; kind < 3; ++kind )   // the scaling-ratio pin: the same work at n, 2n and 4n for every class
+        check( "same work at n, 2n, 4n", (double)kind, reads[0][kind] == reads[1][kind] && reads[1][kind] == reads[2][kind] &&
+                                                       planted[0][kind] == planted[1][kind] &&
+                                                       planted[1][kind] == planted[2][kind] );
+
+    const double absorbable = 2.0 * (double)PictureProbe::kWords * kWordMs + 1e-9;   // + rounding of the ms clock
+    for( size_t n : sizes )
+    {
+        std::vector<uint16_t> frame( n, 0 );
+        for( double ref : { 100.0, 242.4, 356.6 } )
+        {
+            const double bound = 2.0 * ref + kPinnedSlackMs;
+            for( double work : { 0.4, 3.0, 200.0 } )
+            {
+                std::vector<double> holds;   // when the hold ends, after the base's call on frame 7 starts
+                for( int step = 0; step <= 40; ++step ) holds.push_back( 25.0 * step );
+                for( double d : { -1.0, -0.2, -0.01, 0.01, 0.2, 1.0 } ) holds.push_back( bound + d - work );
+                for( double hold : holds )
+                {
+                    // The base: frame 6's timer starts at 0, its call ends at 1.0, frame 7's call starts there at once.
+                    const double baseMs = hold + work;
+                    const double holdEnd = 1.0 + hold;
+                    double clock = 0.0;
+                    PictureProbe probe;
+                    auto now = [&] { return clock; };
+                    auto plant = [&]
+                    {
+                        probe.plant( frame.data(), n );
+                        clock += (double)probe.wordsPlanted * kWordMs;
+                    };
+                    const double ms6 = r4policy::timedVisit( now, plant, [&]
+                    {
+                        std::fill( frame.begin(), frame.end(), (uint16_t)0 );   // the shortcut zeroes the output
+                        clock += 1.0;
+                    }, [] {} );
+                    probe.classify( frame.data(), n );
+                    clock += (double)probe.wordsRead * kWordMs;   // untimed, before the next visit
+                    const double ms7 = r4policy::timedVisit( now, plant, [&] { clock = std::max( clock, holdEnd ) + work; },
+                                                             [] {} );
+                    check( "absorbed between visits", hold, baseMs - ms7 <= absorbable );
+                    check( "charged to the visit", hold, ms7 - baseMs <= absorbable );
+                    FakeR4Ops span[2];
+                    Outcome got[2];
+                    const double times[2] = { ms7, baseMs };
+                    for( int t = 0; t < 2; ++t )
+                    {
+                        span[t].clean = ref;
+                        span[t].visits = { ref, 3.0, 3.0, t == 0 ? ms6 : 1.0, times[t], ref };
+                        span[t].damaged = { 4, 5, 6, 7 };
+                        span[t].badBeforeVisits = true;
+                        r4policy::Reference r;
+                        r4policy::SpanSample s;
+                        got[t] = r4policy::runSpanTrial( span[t], 4, 7, 12, &r, &s );
+                    }
+                    const Outcome want = baseMs <= bound ? Outcome::Held : Outcome::BadFrameStalled;
+                    check( "base verdict", hold, got[1] == want );
+                    check( "verdict", hold, got[0] == want );
+                }
+            }
+        }
+    }
+    std::fprintf( stderr, "R4 A1p7 sweep: %d points, %d mismatches\n", points, mismatches );
+    ASSERT_EQ( 0, mismatches );
 }
 
 // Adversary pass-7 A2 on ff5d5d47 (pure, its input): a visit at a position the row expects to be good (the frames after
