@@ -361,17 +361,22 @@ foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -Li
 # r8 pass 2 (adversary-4acaa79e.json A1): decided with NO filesystem read (a second Test-Path and an [IO.File]::Exists stalled on a share before -DeadlineUtc applies): both sides
 # are lexical, the path PowerShell resolves (GetUnresolvedProviderPathFromPSPath) and the .NET path pwsh -File opens (GetFullPath). The Test-Path above stays each script's one read.
 # r9 (adversary-39dd4518.json A1): the .NET side is Get-LexicalFullPath, GetFullPath without its 8.3 expansion (GetLongPathNameW read the disk, and since the PowerShell side keeps
-# the short spelling, a script named by its 8.3 form, under a hosted runner's C:\Users\RUNNER~1, was refused). Every startup normalisation below is lexical the same way.
+# the short spelling, a script named by its 8.3 form, under a hosted runner's C:\Users\RUNNER~1, was refused). The leg checkout and leg script below are lexical the same way.
+# r9 pass 1 (adversary-b0cb1327.json A2): a drive-absolute (X:\, X:/) or UNC (\\, //) spelling is a native path as written, so it is not handed to the session resolver, which
+# looks a drive letter up (and auto-mounts a mapped letter that is no PSDrive yet: a volume request a stalled share holds) before any bound; -ExportBudgetScript has no startup
+# Test-Path to have done that already. Only another spelling (relative, provider-qualified, a PSDrive name) is resolved by the session, the one place it can differ.
 foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
     if (-not $named[1]) { continue }
-    $psSide = try { [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])) } catch { '' }
     $netSide = try { [IO.Path]::TrimEndingDirectorySeparator((Get-LexicalFullPath ([string]$named[1]))) } catch { '' }
+    $psSide = $(if ([string]$named[1] -match '^([A-Za-z]:[\\/]|[\\/]{2})') { $netSide } else { try { [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])) } catch { '' } })
     if (-not $psSide -or -not [string]::Equals($psSide, $netSide, [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' resolves to '$psSide' here, but pwsh -File opens '$netSide' (GetFullPathNameW); a PowerShell provider path such as FileSystem::C:\... is not a path pwsh -File opens" }
 }
-# The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window. r9: two spellings of the real one that
-# differ only by an 8.3 name compare unequal here and are then compared by content, as any other copy is.
-$realUmRun = Get-LexicalFullPath (Join-Path $here '..\um-run.ps1')
-$umRunIsReal = ((Get-LexicalFullPath $UmRunScript) -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-FileHash -LiteralPath $UmRunScript).Hash -ceq (Get-FileHash -LiteralPath $realUmRun).Hash)
+# The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
+# r9 pass 1 (adversary-b0cb1327.json A1): this one comparison keeps [IO.Path]::GetFullPath, 8.3 expansion and all, as before this card: an 8.3 spelling of the real file must
+# equal its long path here, or the content comparison below reads its bytes (a file held without read sharing failed the start untyped). The expansion is a metadata lookup of
+# the path the startup Test-Path above already looked up; no "no read" promise covers this line.
+$realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
+$umRunIsReal = ([IO.Path]::GetFullPath($UmRunScript) -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-FileHash -LiteralPath $UmRunScript).Hash -ceq (Get-FileHash -LiteralPath $realUmRun).Hash)
 if ($umRunIsReal -and $LeaseBudgetWindowSec -lt 10800) {
     Stop-Usage "LEASE_CAP_RELAXED -LeaseBudgetWindowSec $LeaseBudgetWindowSec is looser than Bachelor's 10800 s window"
 }

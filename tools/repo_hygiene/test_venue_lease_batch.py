@@ -10645,8 +10645,13 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         start = text.rindex("foreach ($named in", 0, text.index("SCRIPT_PATH_NOT_NATIVE $("))
         end = text.index("\n", text.index("$script:CommittedSpecLegScript ="))
         code = "\n".join(ln for ln in text[start:end].splitlines() if not ln.strip().startswith("#"))
+        # r9 pass 1 (adversary-b0cb1327.json A1): the real um-run.ps1 comparison keeps the expanding GetFullPath on purpose (an 8.3 spelling of the real file must equal its long
+        # path, or the content comparison reads its bytes); test_committed_spec_r9_p1_a1 holds that behaviour. Every other startup normalisation is lexical.
+        um_lines = [ln for ln in code.splitlines() if ln.startswith(("$realUmRun =", "$umRunIsReal ="))]
+        self.assertEqual(len(um_lines), 2, code)
+        code = "\n".join(ln for ln in code.splitlines() if ln not in um_lines)
         self.assertEqual(re.findall(r"\[IO\.Path\]::GetFullPath\b", code), [], f"a startup path normalisation can expand an 8.3 name (a disk read): {code}")
-        self.assertGreaterEqual(code.count("Get-LexicalFullPath"), 5, code)
+        self.assertGreaterEqual(code.count("Get-LexicalFullPath"), 4, code)
         for fn in ("Enable-WriteSuppression", "Assert-TempOutsideRunDir", "Get-SpecDigestKey", "Get-UnresolvedSpecKeyRefusal", "Read-SpecBytesWithin"):
             body = text[text.index(f"function {fn}("):]
             body = body[:body.index("\n}\n")]
