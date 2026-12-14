@@ -10820,6 +10820,27 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 self.assertEqual(self.kinds(), [], "nothing is submitted")
                 self.assertFalse(self.claim_path.exists())
 
+    def test_committed_spec_r10_a3_the_leg_default_checkout_is_the_literal_folder_three_levels_up(self) -> None:
+        # adversary-9a212436.json A3: the commitment check judges the checkout three folders above -LegScript, read lexically (co[1], even when named through its 8.3 alias CO1~1).
+        # pwsh -File expands the alias, and the leg's default -RepoRoot was Resolve-Path (Join-Path $here '..\..\..'): a WILDCARD resolve, so co[1] is the pattern for 'co1'.
+        # With a twin co1 the leg read co1 (LEG_SPEC_NOT_COMMITTED inside the lease); with none it found no folder at all. The leg's own line runs here with $here inside co[1].
+        leg_text = (RUNNER.parent / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        lines = [ln for ln in leg_text.splitlines() if ln.startswith("if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot =")]
+        self.assertEqual(len(lines), 1, "the premise: the leg's default -RepoRoot line")
+        for name, twin in (("with-twin-co1", True), ("alone", False)):
+            with self.subTest(row=name):
+                root = self.tmp / f"r10-a3-{name}"
+                here = root / "co[1]" / "tools" / "profiling" / "dual-venue"
+                here.mkdir(parents=True)
+                if twin:
+                    (root / "co1" / "tools" / "profiling" / "dual-venue").mkdir(parents=True)
+                script = self.tmp / f"r10-a3-{name}.ps1"
+                script.write_text(f"$here = '{psq(here)}'\n$RepoRoot = ''\ntry {{\n{lines[0]}\n}} catch {{ \"THREW $($_.Exception.Message)\" }}\n\"ROOT=$RepoRoot\"\n", encoding="utf-8")
+                r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=60)
+                self.assertIn(f"ROOT={root / 'co[1]'}\n", r.stdout + "\n", f"{name}: the leg must read the checkout the batch judged: {r.stdout} {r.stderr}")
+                lexical = os.path.normpath(os.path.join(str(here), "..", "..", ".."))
+                self.assertEqual(lexical, str(root / "co[1]"), "the premise: the batch's lexical leg checkout is co[1]")
+
     def test_committed_spec_r10_a2_the_ps1_rule_differential_against_pwsh_file_normalisation(self) -> None:
         # Oracle for the lexical half of the rule (no 8.3 alias): pwsh -File's own test, [IO.Path]::GetFullPath(name with '/' made '\').EndsWith('.ps1', OrdinalIgnoreCase), run
         # on generated names with no '~' (so .NET does not expand). The runner's Test-VenueScriptPs1Name must agree on every one.
