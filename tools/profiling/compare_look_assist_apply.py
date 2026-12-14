@@ -223,6 +223,7 @@ def dynamic_replay(rows, arm):
     A refresh request is not evidence of presented pixels. Check the captured output separately.
     """
     events = []
+    refresh_position = None
     state = "idle"
     for number, _stamp, event, fields in rows:
         if event in ANALYSIS_START_EVENTS:
@@ -243,11 +244,21 @@ def dynamic_replay(rows, arm):
             keys = ("position",)
             if state != "completed" or fields.get("reset_current") != "1" or fields.get("file_loaded") != "1":
                 return events, f"{arm}: invalid dynamic refresh request at line {number}"
+            refresh_position = _int_or_none(fields.get("position"))
+            if refresh_position is None or refresh_position < 0:
+                return events, f"{arm}: invalid refresh position at line {number}"
             state = "refreshed"
         elif event == "play.toggled.begin" and fields.get("checked") == "1":
             keys = ("position",)
             if state not in ("refreshed", "played"):
                 return events, f"{arm}: Play at line {number} preceded dynamic completion or refresh request"
+            position = _int_or_none(fields.get("position"))
+            if position is None or position < 0:
+                return events, f"{arm}: invalid Play position at line {number}"
+            # A subsequent resume can start later. Only the first Play after each
+            # completed refresh is evidence that playback began on that frame.
+            if state == "refreshed" and position != refresh_position:
+                return events, f"{arm}: Play at line {number} started at {position}, refreshed {refresh_position}"
             state = "played"
         else:
             continue

@@ -325,6 +325,16 @@ class DynamicCompletionTests(unittest.TestCase):
                 self.assertEqual("identical", compare.run(good, other)["verdict"])
                 self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
 
+    def test_strict_replay_binds_first_play_to_refresh_in_each_arm(self):
+        for refresh, play in ((120, 45), (0, 1), (-1, -1)):
+            with self.subTest(refresh=refresh, play=play):
+                trace = self.trace(self.start, self.done,
+                                   self.refresh.replace("position=0", f"position={refresh}"),
+                                   self.play.replace("position=0", f"position={play}"))
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        trace = self.trace(self.start, self.done, self.refresh, self.play).replace("position=0", "position=45")
+        self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
+
     def test_strict_replay_requires_matching_raw_inputs(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)
         for field in ("dual_iso_mode=1", "dual_iso_interp=0", "dual_iso_alias_map=0",
