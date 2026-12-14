@@ -48,6 +48,7 @@
 #include <utility>
 #include <vector>
 
+#include "ClipLoadStartGate.h"
 #include "DetachedThread.h"
 #include "ReceiptSettings.h"
 #include "../../src/batch/RawLevelsValidator.h"
@@ -65,6 +66,12 @@ constexpr int kClipLoadStatusDelayMs = 250;
 // r11 (adversary b4b0f82c A2): how long a waiter that saw Published only at or past the deadline waits for the worker's
 // stamp (taken right after its exchange, no I/O in between) before it treats the publication as late.
 constexpr int kStampGraceMs = 50;
+
+// r12 (adversary 351d96d2 A1/A2): the code the wait's own wakes (the worker's post and the deadline timer) end its exec
+// with. Any other return is the application's: QCoreApplication::exit( code ) ends every running loop with its code (0
+// included), and exec returns -1 at once while the application is quitting. So the wait tells a quit from its own wakes by
+// its own exec, and no event loop runs after it decided (the r8 probe ran one, which dispatched arbitrary queued events).
+constexpr int kWaitWakeExitCode = 0x434C5741;
 
 inline int clipLoadDeadlineMs()
 {
@@ -703,7 +710,9 @@ inline QString canonicalSidecarKey( const QString &path )
 {
     const QFileInfo info( path );
     QString canonical = finalPathOf( path );   // r8 (A2): junctions too
-    if( canonical.isEmpty() ) canonical = info.canonicalFilePath();
+    // r12 (adversary 351d96d2 A3): a query that returned after the deadline or the abandon starts no second one (the
+    // worker gives the job up right after; the lexical fallback below is no filesystem call)
+    if( canonical.isEmpty() && clipOpenMayStart() ) canonical = info.canonicalFilePath();
     if( canonical.isEmpty() ) canonical = info.absoluteFilePath();
     return sidecarStemKey( canonical );
 }
@@ -718,7 +727,8 @@ inline QString canonicalIndexKey( const QString &path )
     const int dot = native.lastIndexOf( QLatin1Char( '.' ) );
     const QFileInfo index( dot >= 0 ? native.left( dot ) + QStringLiteral( ".MAPP" ) : native );
     QString folder = finalPathOf( index.absolutePath() );
-    if( folder.isEmpty() ) folder = QFileInfo( index.absolutePath() ).canonicalFilePath();
+    // r12 (A3): as in canonicalSidecarKey, no second query after a late first one
+    if( folder.isEmpty() && clipOpenMayStart() ) folder = QFileInfo( index.absolutePath() ).canonicalFilePath();
     if( folder.isEmpty() ) folder = index.absolutePath();
     return fileSpellingKey( folder + QLatin1Char( '/' ) + index.fileName() );
 }
@@ -912,7 +922,7 @@ public:
             {
                 deadlinePassed = true;
                 abandonNow();
-                loop.quit();
+                loop.exit( kWaitWakeExitCode );   // r12 (A1): the wait's own wake code
             } );
             QTimer slow;
             slow.setSingleShot( true );
@@ -925,7 +935,10 @@ public:
                 if( clock() >= deadlineAt ) break;   // r3 (A2): the clock, not the timer, ends the wait
                 // r3 (Dot 1339a2e): once the application is quitting, QEventLoop::exec returns -1 at once and runs no
                 // timer, so the deadline could never fire and this loop would spin on a stuck worker. Leave instead.
-                if( loop.exec( QEventLoop::ExcludeUserInputEvents ) < 0 )
+                // r12 (adversary 351d96d2 A1/A2): and QCoreApplication::exit( code ) ends this exec with the application's
+                // code (0 included). Only the wait's own wakes return kWaitWakeExitCode; any other return is a quit. Read
+                // here, from the wait's own exec, so nothing after the decision runs an event loop (the r8 probe did).
+                if( loop.exec( QEventLoop::ExcludeUserInputEvents ) != kWaitWakeExitCode )
                 {
                     quitting = true;
                     break;
@@ -941,15 +954,27 @@ public:
         if( state == kAbandoned )
         {
             result.outcome = Outcome::Stalled;
-            // r8 (adversary d6f72f9e A10): QCoreApplication::exit makes the running exec return the exit code (0, not -1),
-            // so a quit just before the deadline left the loop through the clock or the timer; ask before saying Deadline
-            if( !quitting ) quitting = applicationQuitting();
+            // r8 (adversary d6f72f9e A10): QCoreApplication::exit makes the running exec return the exit code (0, not -1);
+            // r12 (A1/A2): that return is not the wait's wake code, so the loop above already set quitting (no probe)
             result.stallReason = quitting ? StallReason::Quitting : StallReason::Deadline;
             result.elapsedMs = elapsed.elapsed();
             return result;
         }
         // state == kPublished, and only this thread moves it on
         shared->state.store( kClaimed, std::memory_order_release );
+        // r12 (adversary 351d96d2 A1): the application quit while the wait ran. Nothing is handed to a window that is shutting
+        // down, however timely the publication: the object is retired (freed off this thread, counted until done), never
+        // adopted, and the wait reports Quitting (no stall dialog on the shutdown path).
+        if( quitting )
+        {
+            if( !shared->busy && shared->object ) retire( shared->object, job.path );
+            shared->object = nullptr;
+            shared->prefetch.reset();
+            result.outcome = Outcome::Stalled;
+            result.stallReason = StallReason::Quitting;
+            result.elapsedMs = elapsed.elapsed();
+            return result;
+        }
         // r6 (adversary 22a419ce A3): the worker's last clock read before its exchange can be early while the exchange
         // itself is late. The worker stamps the clock right AFTER the exchange; a stamp at or past the deadline proves
         // nothing about the exchange, so the publication is not adopted.
@@ -977,10 +1002,9 @@ public:
             shared->object = nullptr;
             shared->prefetch.reset();
             result.outcome = Outcome::Stalled;
-            // r11 (adversary b4b0f82c A4): a quit that ended the wait (exec returned 0 under QCoreApplication::exit, or -1)
-            // is Quitting on this branch too, as on the abandoned branch above
-            if( !quitting ) quitting = applicationQuitting();
-            result.stallReason = quitting ? StallReason::Quitting : StallReason::Deadline;
+            // r11 (adversary b4b0f82c A4): a quit that ended the wait is Quitting on this branch too; r12 (A1): the quit
+            // branch above already returned it, so this one is the deadline
+            result.stallReason = StallReason::Deadline;
             result.elapsedMs = elapsed.elapsed();
             return result;
         }
@@ -988,9 +1012,8 @@ public:
         {
             // r3 (A7): the worker found the file's canonical sidecar held by an abandoned open and never entered the loader
             result.outcome = Outcome::Stalled;
-            // r11 (adversary b4b0f82c A4 sibling): a quit that ended the wait is Quitting here too (no dialog on shutdown)
-            if( !quitting ) quitting = applicationQuitting();
-            result.stallReason = quitting ? StallReason::Quitting : StallReason::Busy;
+            // r11 (A4 sibling) / r12 (A1): a quit that ended the wait returned Quitting above
+            result.stallReason = StallReason::Busy;
             result.elapsedMs = elapsed.elapsed();
             return result;
         }
@@ -1122,7 +1145,7 @@ private:
         postThroughWakeGate( receiver, [shared]()
         {
             wakeups().fetch_add( 1, std::memory_order_acq_rel );
-            if( shared->loop ) shared->loop->quit();
+            if( shared->loop ) shared->loop->exit( kWaitWakeExitCode );   // r12 (A1): the wait's own wake code
         } );
     }
 
@@ -1130,16 +1153,6 @@ private:
     {
         shared->publishedAt = clock();
         shared->stamped.store( true, std::memory_order_release );
-    }
-
-    // r8 (A10): true once the application is quitting. A probe loop's exec returns -1 at once then (quitNow) and runs
-    // nothing; otherwise it runs one turn of queued events (as the wait itself does) and returns 1.
-    static bool applicationQuitting()
-    {
-        if( !QCoreApplication::instance() ) return true;
-        QEventLoop probe;
-        QTimer::singleShot( 0, &probe, [&probe]() { probe.exit( 1 ); } );
-        return probe.exec( QEventLoop::ExcludeUserInputEvents ) < 0;
     }
 
     // r8 (A9): registered as abandoned BEFORE the thread starts, removed after the free, so the cap and holds() see it.
@@ -1207,6 +1220,14 @@ private:
             abandoned->remove( job.path );
             return;
         }
+        // r12 (adversary 351d96d2 A3): every filesystem query before the native loader (the two canonical lookups below and
+        // the dispatch's folder query, ClipLoadOpen.h) asks this gate once it returns, so a query that returned after the
+        // abandon or the deadline starts nothing more. Cleared on every return of this function.
+        clipOpenStartGate() = [&running, &pastDeadline]() { return running() && !pastDeadline(); };
+        struct StartGateReset
+        {
+            ~StartGateReset() { clipOpenStartGate() = nullptr; }
+        } startGateReset;
         // r3 (adversary 7b5bdc50 A7): claim the file's canonical sidecar (a filesystem call, on this thread) before the
         // loader. Held by an abandoned open (another spelling, a link or junction, or a second file with the same stem):
         // the loader is never entered and the waiter reports the file busy.
@@ -1214,6 +1235,18 @@ private:
         // resolved): a file link resolves elsewhere while its index stays beside the link, so the two keys can differ, and
         // a junction makes two folders' indexes one file. Both are claimed together; either one held refuses the open.
         const QString key = sidecarKey ? sidecarKey( job.path ) : canonicalSidecarKey( job.path );
+        // r12 (A3): the first query returned after the abandon or the deadline: the second one never starts
+        if( !running() )
+        {
+            abandoned->remove( job.path );
+            return;
+        }
+        if( pastDeadline() )
+        {
+            giveUp();
+            abandoned->remove( job.path );
+            return;
+        }
         const QString written = indexKey ? indexKey( job.path ) : canonicalIndexKey( job.path );
         if( !abandoned->claimBoth( key, written ) )
         {

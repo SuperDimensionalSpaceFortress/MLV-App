@@ -18533,7 +18533,14 @@ void MainWindow::openSession(QString fileNameSession)
                         addFileToSession( fileName );
                         //Open the file
                         int openResult;
-                        if( ui->actionFastOpen->isChecked() ) openResult = openMlvForPreview( fileName );
+                        // r12 (adversary 351d96d2 A7): a session opens each row automatically. A file whose open stalled
+                        // since the last successful open (an earlier row naming it, or a file sharing its sidecar) is not
+                        // contacted again: the stall was reported, and a retry would only stall again.
+                        if( clipLoadStalledSinceLastOpen( fileName ) )
+                            logInteractionEvent( QStringLiteral( "clip_load.offthread" ),
+                                                 QStringLiteral( "phase=auto-reopen outcome=skipped_stalled site=session" ) );
+                        if( clipLoadStalledSinceLastOpen( fileName ) ) openResult = kClipOpenAbortedStalled;
+                        else if( ui->actionFastOpen->isChecked() ) openResult = openMlvForPreview( fileName );
                         else openResult = openMlv( fileName );
                         SESSION_LAST_CLIP->setFileName( fileName );
                         SESSION_LAST_CLIP->setMark( mark );
