@@ -320,6 +320,14 @@ foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript
     if ($named[1] -and -not [string]::Equals([IO.Path]::GetExtension([string]$named[1]), '.ps1', [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' does not end in .ps1: pwsh -File refuses any other file, and & would hand it to its file association" }
 }
 foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
+# r8 pass 1 (adversary-42be4245.json A1): a script pwsh -File launches must be a file at the path pwsh -File opens, the .NET one. 'FileSystem::C:\...\Invoke-VenueLeg.ps1' is a Leaf
+# to Test-Path, but [IO.Path]::GetFullPath reads it as a folder under the current directory: the leg checkout above it did not exist, the commitment check had nothing to judge,
+# and pwsh -File refused the leg inside the lease. A script Test-Path finds that is no file at its .NET path is refused here (& resolves provider paths, so -UmRunScript is not).
+foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
+    if (-not $named[1] -or -not (Test-Path -LiteralPath $named[1] -PathType Leaf)) { continue }
+    $nativeFile = try { [IO.File]::Exists([IO.Path]::GetFullPath([string]$named[1])) } catch { $false }
+    if (-not $nativeFile) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' is no file at the path pwsh -File opens ([IO.Path]::GetFullPath); a PowerShell provider path such as FileSystem::C:\... is not one" }
+}
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.
 $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
 $umRunIsReal = ([IO.Path]::GetFullPath($UmRunScript) -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-FileHash -LiteralPath $UmRunScript).Hash -ceq (Get-FileHash -LiteralPath $realUmRun).Hash)
