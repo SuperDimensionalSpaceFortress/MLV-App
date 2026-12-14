@@ -801,6 +801,27 @@ TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
 }
 #endif
 
+/* Adversary b18048d4 A1 (the json's input): a census before the kill saw the worker (pid 4100) only; the worker then
+ * started its encoder (pid 4104), so the job has held two processes. At settlement it counts none active and the one
+ * handle the census took is signaled, yet one member was never seen and may still be unsignaled: the job is pending
+ * until every process it ever held has been named to the pool. */
+TEST(BatchWorkerPool, AJobWithAMemberThePoolNeverSawIsStillPending)
+{
+    ASSERT_TRUE(BatchWorkerPool::jobPending(0, 2, 1));
+    ASSERT_TRUE(BatchWorkerPool::jobPending(1, 2, 2));
+    ASSERT_TRUE(!BatchWorkerPool::jobPending(0, 2, 2));
+    ASSERT_TRUE(!BatchWorkerPool::jobPending(0, 0, 0));
+}
+
+/* Adversary b18048d4 A2 (the json's input): stopAndWaitAll(3000), and the child's own process ended at 2900 ms. The
+ * tree gets what is left of the one 3000 ms wait (100 ms), never a fresh 3000 ms of its own. */
+TEST(BatchWorkerPool, TheTreeWaitSharesOneDeadlineWithTheProcessWait)
+{
+    ASSERT_EQ(100, BatchWorkerPool::treeWaitBudgetMs(3000, 2900));
+    ASSERT_EQ(0, BatchWorkerPool::treeWaitBudgetMs(3000, 3300));
+    ASSERT_EQ(3000, BatchWorkerPool::treeWaitBudgetMs(3000, 0));
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles

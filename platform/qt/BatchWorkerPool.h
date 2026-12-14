@@ -54,6 +54,12 @@ public:
      * jobHasActiveProcesses is treeAlive(); memberHandles are SYNCHRONIZE handles (Windows) of the tree's processes.
      * Settled = no active process AND every handle signaled (Windows); elsewhere only the first (public for tests). */
     static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles );
+    /* Adversary b18048d4 A1: whether a Windows job still counts as running, from its accounting (activeProcesses,
+     * totalProcesses = every process it ever held) and the members this pool has been told of (public for tests). */
+    static bool jobPending( quint32 activeProcesses, quint32 totalProcesses, quint32 membersSeen );
+    /* Adversary b18048d4 A2: what is left of one child's stopAndWaitAll wait once elapsedMs of it are spent (public for
+     * tests). */
+    static int treeWaitBudgetMs( int waitMs, qint64 elapsedMs );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.

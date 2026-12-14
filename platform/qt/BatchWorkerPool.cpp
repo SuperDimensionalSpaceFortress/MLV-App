@@ -208,6 +208,19 @@ void BatchWorkerPool::trackMembers( Child &child )
 #endif
 }
 
+bool BatchWorkerPool::jobPending( quint32 activeProcesses, quint32 totalProcesses, quint32 membersSeen )
+{
+    Q_UNUSED( totalProcesses );
+    Q_UNUSED( membersSeen );
+    return activeProcesses > 0;
+}
+
+int BatchWorkerPool::treeWaitBudgetMs( int waitMs, qint64 elapsedMs )
+{
+    Q_UNUSED( elapsedMs );
+    return waitMs;
+}
+
 bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
 {
 #ifdef Q_OS_WIN
