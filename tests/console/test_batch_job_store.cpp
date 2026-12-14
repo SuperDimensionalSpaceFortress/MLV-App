@@ -801,16 +801,43 @@ TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
 }
 #endif
 
-/* Adversary b18048d4 A1 (the json's input): a census before the kill saw the worker (pid 4100) only; the worker then
- * started its encoder (pid 4104), so the job has held two processes. At settlement it counts none active and the one
- * handle the census took is signaled, yet one member was never seen and may still be unsignaled: the job is pending
- * until every process it ever held has been named to the pool. */
-TEST(BatchWorkerPool, AJobWithAMemberThePoolNeverSawIsStillPending)
+/* Adversary e242d87f A1 (the json's input): NEW_PROCESS(4100) was read, NEW_PROCESS(4104) never arrived (Windows does not
+ * promise a job's port messages), and both processes have since exited: ActiveProcesses=0, TotalProcesses=2, one name
+ * seen. A2 (the json's input): a nested job names 4104 twice and its encoder 4108 never, so three names are seen for
+ * three processes while 4108 is unaccounted. Counting names proves nothing either way: a job that counts no active
+ * process is not held by its count of names (the b18048d4 A1 rule is withdrawn), and one still active always is. */
+TEST(BatchWorkerPool, AJobsCountOfNamesNeitherHoldsNorFreesItsSlot)
 {
-    ASSERT_TRUE(BatchWorkerPool::jobPending(0, 2, 1));
+    ASSERT_TRUE(!BatchWorkerPool::jobPending(0, 2, 1));
+    ASSERT_TRUE(!BatchWorkerPool::jobPending(0, 3, 3));
     ASSERT_TRUE(BatchWorkerPool::jobPending(1, 2, 2));
-    ASSERT_TRUE(!BatchWorkerPool::jobPending(0, 2, 2));
-    ASSERT_TRUE(!BatchWorkerPool::jobPending(0, 0, 0));
+}
+
+/* Adversary e242d87f A3 (the json's input): stopAndWaitAll(3000) and the child's own process was confirmed at 2900 ms. A
+ * tree probe at 2999 ms says pending and leaves 1 ms; the 1 ms sleep resumes at 3025 ms, after the encoder signaled at
+ * 3010 ms. The wait is spent: no probe starts after it, and the tree is not confirmed gone. Siblings: a probe begun in
+ * time that ends late does not count, and no probe starts once the process wait spent the budget. */
+TEST(BatchWorkerPool, NoTreeProbeCountsAfterTheSharedDeadline)
+{
+    qint64 now = 2900;
+    int probes = 0;
+    const auto clock = [&]() { return now; };
+    const bool gone = BatchWorkerPool::waitForTree(
+        3000, clock, [&]() { ++probes; if (probes == 1) { now = 2999; return false; } return true; },
+        [&](int ms) { ASSERT_EQ(1, ms); now = 3025; });
+    ASSERT_TRUE(!gone);
+    ASSERT_EQ(1, probes);
+
+    now = 2990;
+    ASSERT_TRUE(!BatchWorkerPool::waitForTree(3000, clock, [&]() { now = 3010; return true; }, [&](int) { now += 10; }));
+
+    now = 3000;
+    probes = 0;
+    ASSERT_TRUE(!BatchWorkerPool::waitForTree(3000, clock, [&]() { ++probes; return true; }, [&](int) { now += 10; }));
+    ASSERT_EQ(0, probes);
+
+    now = 0;
+    ASSERT_TRUE(BatchWorkerPool::waitForTree(3000, clock, [&]() { now += 5; return true; }, [&](int) { now += 10; }));
 }
 
 /* Adversary b18048d4 A2 (the json's input): stopAndWaitAll(3000), and the child's own process ended at 2900 ms. The

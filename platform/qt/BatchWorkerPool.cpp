@@ -261,6 +261,18 @@ int BatchWorkerPool::treeWaitBudgetMs( int waitMs, qint64 elapsedMs )
     return elapsedMs >= waitMs ? 0 : static_cast<int>( waitMs - elapsedMs );
 }
 
+bool BatchWorkerPool::waitForTree( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool()> &probe,
+                                   const std::function<void( int )> &sleepMs )
+{
+    bool gone = probe();
+    for( int left = treeWaitBudgetMs( waitMs, elapsedMs() ); !gone && left > 0; left = treeWaitBudgetMs( waitMs, elapsedMs() ) )
+    {
+        sleepMs( qMin( 10, left ) );
+        gone = probe();
+    }
+    return gone;
+}
+
 bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
 {
 #ifdef Q_OS_WIN

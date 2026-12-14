@@ -16,6 +16,8 @@
 #include <QStringList>
 #include <QVector>
 
+#include <functional>
+
 class BatchWorkerPool : public QObject
 {
     Q_OBJECT
@@ -60,6 +62,11 @@ public:
     /* Adversary b18048d4 A2: what is left of one child's stopAndWaitAll wait once elapsedMs of it are spent (public for
      * tests). */
     static int treeWaitBudgetMs( int waitMs, qint64 elapsedMs );
+    /* Adversary e242d87f A3: polls probe until it reports the tree gone, inside what is left of one waitMs on the child's
+     * clock (elapsedMs, whole ms rounded up). No probe starts once the wait is spent, and one that ends after it does not
+     * count. sleepMs sleeps. Returns whether the tree was confirmed gone in time (public for tests). */
+    static bool waitForTree( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool()> &probe,
+                             const std::function<void( int )> &sleepMs );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
