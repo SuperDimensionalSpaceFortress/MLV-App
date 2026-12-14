@@ -1779,12 +1779,32 @@ $legRepo = Get-CscInput 'LEGREPO'; $repo = Get-CscInput 'REPO'; $seam = (Get-Csc
 $gate = 'off'
 # r7 (adversary-27c50f53.json A1): the leg script is PARSED (never run) right after each open of it below: the first probe, the re-probe before NO_CHECK and the final probe before
 # DONE. A script that opens but does not parse passed every open, and the leg's -File launch then failed to parse it inside the lease. A parse error is LEG_GONE, UNKNOWN.
+# r7 pass 1 (adversary-6013b961.json A6): and its #requires lines (and the leg module's) are checked against THIS pwsh, the one the leg runs on (the runner launches it with its own
+# process path): a text that parses but requires a newer -Version, another -PSEdition, elevation, a snap-in or a -Modules name no module path holds fails pwsh -File (or the leg's
+# Import-Module under Stop) inside the lease. One this pwsh cannot meet is LEG_GONE, UNKNOWN. What the module itself imports when it loads is not followed (the check never runs it).
+    function Test-LegRequirements($Ast, [string]$What) {
+    $req = $Ast.ScriptRequirements
+    if ($null -eq $req) { return }
+    $v = $PSVersionTable.PSVersion
+    $have = [version]::new($v.Major, $v.Minor, [Math]::Max(0, [int]$(if ($v.PSObject.Properties['Patch']) { $v.Patch } else { $v.Build })))
+    if ($null -ne $req.RequiredPSVersion -and $req.RequiredPSVersion -gt $have) { "LEG_GONE $What has #requires -Version $($req.RequiredPSVersion), which this pwsh $have cannot meet"; exit 0 }
+    # a requirement the text does not state is a null collection, and @($null) counts one, so every list is read with its nulls left out
+    $editions = @($req.RequiredPSEditions | Where-Object { $null -ne $_ })
+    if ($editions.Count -and $editions -notcontains [string]$PSVersionTable.PSEdition) { "LEG_GONE $What has #requires -PSEdition $($editions -join ','), which this pwsh ($($PSVersionTable.PSEdition)) cannot meet"; exit 0 }
+    if ($req.IsElevationRequired -and -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { "LEG_GONE $What has #requires -RunAsAdministrator and this pwsh is not elevated"; exit 0 }
+    if (@($req.RequiresPSSnapIns | Where-Object { $null -ne $_ }).Count) { "LEG_GONE $What has #requires -PSSnapin, which pwsh cannot load"; exit 0 }
+    foreach ($m in @($req.RequiredModules | Where-Object { $null -ne $_ })) {
+        Assert-Room
+        if (-not @(Get-Module -ListAvailable -FullyQualifiedName $m -ErrorAction SilentlyContinue).Count) { "LEG_GONE $What has #requires -Modules $($m.Name), which no module path of this pwsh holds"; exit 0 }
+    }
+}
     function Test-LegScriptParses {
     Assert-Room
     $scriptErrors = $null
-    try { [void][System.Management.Automation.Language.Parser]::ParseFile($legScript, [ref]$null, [ref]$scriptErrors) }
+    try { $scriptAst = [System.Management.Automation.Language.Parser]::ParseFile($legScript, [ref]$null, [ref]$scriptErrors) }
     catch { "LEG_GONE the leg script '$legScript' cannot be read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
     if (@($scriptErrors).Count) { "LEG_GONE the leg script '$legScript' does not parse ($((@($scriptErrors)[0].Message) -replace '\s+', ' '))"; exit 0 }
+    Test-LegRequirements $scriptAst "the leg script '$legScript'"
 }
 # r5 (adversary-a4296bcc.json A2): the parent found -LegScript at startup (its line 316), so the leg checkout three folders above it existed then. A checkout folder, or a leg script,
 # that is not there now went away during the run (renamed, unmounted, deleted): the leg will not load, which is not "no check" (NO_CHECK reads as success). Off the offline seam only.
@@ -1866,9 +1886,10 @@ if (-not $seam -and $legRepo -and $gate -ceq 'off') {
     # r6 (adversary-8ac44c9f.json A1): parsed on the final probe too, so a module rewritten during the check to text that does not parse is not a pass
     Assert-Room
     $parseErrors = $null
-    try { [void][System.Management.Automation.Language.Parser]::ParseFile($legModule, [ref]$null, [ref]$parseErrors) }
+    try { $moduleAst = [System.Management.Automation.Language.Parser]::ParseFile($legModule, [ref]$null, [ref]$parseErrors) }
     catch { "LEG_GONE the leg's module '$legModule' cannot be read ($($_.Exception.GetBaseException().Message -replace '\s+', ' '))"; exit 0 }
     if (@($parseErrors).Count) { "LEG_GONE the leg's module '$legModule' does not parse ($((@($parseErrors)[0].Message) -replace '\s+', ' '))"; exit 0 }
+    Test-LegRequirements $moduleAst "the leg's module '$legModule'"
 }
 $legLoad = -not $seam -and $legRepo -and $legScript -and $gate -ceq 'on'
 if ($legLoad) {
@@ -1876,7 +1897,8 @@ if ($legLoad) {
     Test-LegLoadable $false
 }
 if ($gate -cne 'on' -and $gate -cne 'off') { 'GATE_UNKNOWN ' + $gate; exit 0 }
-if ($seam) { if ($gate -ceq 'on') { 'SEAM_REFUSED'; exit 0 } } elseif ($gate -ceq 'off') { 'NO_CHECK'; exit 0 }
+# r7 pass 1 (adversary-6013b961.json A5): asked after the last read too, as DONE is: a re-probe or parse that ended past the child's deadline answers PAST_DEADLINE, never NO_CHECK
+if ($seam) { if ($gate -ceq 'on') { 'SEAM_REFUSED'; exit 0 } } elseif ($gate -ceq 'off') { Assert-Room; 'NO_CHECK'; exit 0 }
 'GATE_ON'
 Assert-Room
 $dvModule = @(Import-Module (Get-CscInput 'MODULE') -Force -DisableNameChecking -PassThru) | Where-Object { $_.Name -eq [IO.Path]::GetFileNameWithoutExtension((Get-CscInput 'MODULE')) } | Select-Object -First 1
