@@ -29,6 +29,7 @@ from tools.repo_hygiene.test_dual_venue_evidence import (
     DV,
     ROOT,
     requires_windows_pwsh,
+    run_pwsh,
     run_pwsh_json,
 )
 
@@ -1067,6 +1068,160 @@ class AutoDefaultVenueProofR6Tests(unittest.TestCase):
         end = text.index("\nfunction ", text.index("function Test-DvAutoSessionReceiptValid") + 1)
         ext = "." + "".join(chr(c) for c in (109, 108, 118))   # built at run time, so this file carries no literal either
         self.assertNotIn(ext, text[start:end].lower())
+
+
+BEGIN_HEAD = "auto_session_smoke.begin dir="
+BEGIN_PREFIX = "[2026-12-13T03:00:01.000Z] [info] [main] "
+
+
+def begin_parse_oracle(msg: str) -> str | None:
+    """r7 (adversary-ff5bdbac A5) brute-force oracle for the app's begin record, independent of the runner's scan: try EVERY place the Qt location could
+    start (none, or a ` (` whose rest is `<non-empty path>:<digits>)` to the end) and keep each body whose last four space-separated words are the app's
+    imported= target_clips= play_sec= flavor= fields (dir is everything before them, spaces and parentheses included). Exactly one body is the record;
+    none or several is no record (the reader fails closed)."""
+    if not msg.startswith(BEGIN_HEAD):
+        return None
+    rest = msg[len(BEGIN_HEAD):]
+    ends = [len(rest)]
+    if rest.endswith(")"):
+        for j in range(len(rest) - 1):
+            if rest.startswith(" (", j):
+                inner = rest[j + 2:-1]
+                k = inner.rfind(":")
+                digits = inner[k + 1:] if k >= 0 else ""
+                if k >= 1 and digits and all("0" <= ch <= "9" for ch in digits):
+                    ends.append(j)
+    bodies = set()
+    for e in ends:
+        words = rest[:e].split(" ")
+        if len(words) < 5:
+            continue
+        if all(w.startswith(n) and '"' not in w for w, n in zip(words[-4:], ("imported=", "target_clips=", "play_sec=", "flavor="))):
+            bodies.add(BEGIN_HEAD + rest[:e])
+    return bodies.pop() if len(bodies) == 1 else None
+
+
+@requires_windows_pwsh
+class AutoDefaultVenueProofR7Tests(unittest.TestCase):
+    """r7: adversary-ff5bdbac A5 (the app's begin record binds on a clip-view directory holding ` (`) and A10 (a set leg refused as not wired is its own
+    typed outcome and never a leg that ran), each from the adversary's own input, plus the honest controls."""
+
+    def evidence(self, cases: dict) -> dict:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$cs = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json; $o = [ordered]@{}\n"
+                                      "foreach ($p in $cs.PSObject.Properties) { $e = Get-DvAutoSessionEvidence -Backend 'auto' -LogText ([string]$p.Value) "
+                                      f"-ClipFileName 'CLIPVIEW_A' -AppExitCode 0 -ThumbCount 1 -PlaySeconds 25 -LookFlavor 'cinematic' {WINDOW_ARGS}; "
+                                      "$o[$p.Name] = [ordered]@{ verdict = $e.verdict; reasons = @($e.invalid) + @($e.failures) } }; $o | ConvertTo-Json -Compress -Depth 4",
+                                      DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        return got
+
+    @staticmethod
+    def log_with_begin_line(begin_line: str) -> str:
+        """The honest auto log with its begin record written as the RAW line given (prefix included, location as given or none)."""
+        return "\n".join([rec(BACKEND_LINE["auto"], 0), begin_line, rec(clip_report("auto"), 2), rec(summary(), 3)]) + "\n"
+
+    def test_r7_ff5bdbac_a5_a_begin_dir_holding_a_parenthesis_binds(self) -> None:
+        paren_dir = "C:/Runs/Proof (night)/view"
+        cases = {
+            # the adversary's input: the app-emitted record with its Qt location (MainWindow.cpp:32028)
+            "A5 paren dir, located": self.log_with_begin_line(BEGIN_PREFIX + begin(dir=paren_dir) + " (C:/src/MainWindow.cpp:32028)"),
+            "A5 paren dir, no location": self.log_with_begin_line(BEGIN_PREFIX + begin(dir=paren_dir)),
+            "A5 paren dir, located in a path with parentheses": self.log_with_begin_line(BEGIN_PREFIX + begin(dir=paren_dir) + " (C:/build (Qt)/MainWindow.cpp:32028)"),
+            "A5 a dir that reads like a location": self.log_with_begin_line(BEGIN_PREFIX + begin(dir="C:/Runs/x (a.cpp:1)") + " (MainWindow.cpp:101)"),
+            "A5 paren dir, another play_sec": self.log_with_begin_line(BEGIN_PREFIX + begin(dir=paren_dir, play_sec="30") + " (MainWindow.cpp:101)"),
+            "A5 paren dir, another flavor": self.log_with_begin_line(BEGIN_PREFIX + begin(dir=paren_dir, flavor="classic") + " (MainWindow.cpp:101)"),
+            "A5 paren dir, unreadable location": self.log_with_begin_line(BEGIN_PREFIX + begin(dir=paren_dir) + " (MainWindow.cpp: "),
+            # a location whose path holds a second copy of the four fields: two readings, so the record is ambiguous and binds nothing
+            "A5 fields forged in the location": self.log_with_begin_line(BEGIN_PREFIX + begin(dir=paren_dir) + " (C:/src imported=1 target_clips=1 play_sec=25 flavor=cinematic (MainWindow.cpp:101)"),
+            "A5 fields forged in the location, plain dir": self.log_with_begin_line(BEGIN_PREFIX + begin() + " (C:/src imported=1 target_clips=1 play_sec=25 flavor=cinematic (MainWindow.cpp:101)"),
+        }
+        got = self.evidence(cases)
+        for label in ("A5 paren dir, located", "A5 paren dir, no location", "A5 paren dir, located in a path with parentheses", "A5 a dir that reads like a location"):
+            with self.subTest(case=label):
+                self.assertEqual(got[label]["verdict"], "PASS", got[label])
+        with self.subTest(case="another play_sec"):
+            self.assertEqual(got["A5 paren dir, another play_sec"]["verdict"], "INVALID", got["A5 paren dir, another play_sec"])
+            self.assertTrue(any(x.startswith("SESSION_UNBOUND: begin play_sec=30") for x in got["A5 paren dir, another play_sec"]["reasons"]), got["A5 paren dir, another play_sec"])
+        with self.subTest(case="another flavor"):
+            self.assertEqual(got["A5 paren dir, another flavor"]["verdict"], "INVALID", got["A5 paren dir, another flavor"])
+            self.assertTrue(any(x.startswith("SESSION_UNBOUND: begin flavor=classic") for x in got["A5 paren dir, another flavor"]["reasons"]), got["A5 paren dir, another flavor"])
+        for label in ("A5 paren dir, unreadable location", "A5 fields forged in the location", "A5 fields forged in the location, plain dir"):
+            with self.subTest(case=label):
+                self.assertEqual(got[label]["verdict"], "INVALID", got[label])
+                self.assertTrue(any(x.startswith("RECORD_UNREADABLE") for x in got[label]["reasons"]), got[label])
+
+    def test_r7_ff5bdbac_a5_the_begin_reading_matches_the_brute_force_oracle(self) -> None:
+        """A5 property (FIX-ROUND-CLASS-SWEEP-1 item 4, a parser defect): generated begin records, with directories and locations built from spaces,
+        parentheses, colons, digits and copies of the four fields, against the brute-force oracle above."""
+        import random
+        rng = random.Random(20261214)
+        frags = ["C:/", "Runs", " ", "(", ")", "night", ":", "12", "/", "x.cpp", " (", ":7)", " imported=1 target_clips=1 play_sec=25 flavor=cinematic", " imported=", "flavor="]
+        locs = ["", " (C:/src/MainWindow.cpp:32028)", " (C:/a (b)/M.cpp:1)", " (M.cpp: )", " (:1)", " (M.cpp:1) ", " (M.cpp:x)"]
+        msgs = []
+        for _ in range(400):
+            d = "".join(rng.choice(frags) for _ in range(rng.randint(0, 6)))
+            vals = [rng.choice(["1", "2", "25", "", "1(2"]) for _ in range(3)] + [rng.choice(["cinematic", "classic", "c(x"])]
+            loc = rng.choice(locs) if rng.random() < 0.8 else " (" + "".join(rng.choice(frags) for _ in range(rng.randint(1, 4))) + ":" + str(rng.randint(0, 99)) + ")"
+            msgs.append(f"{BEGIN_HEAD}{d} imported={vals[0]} target_clips={vals[1]} play_sec={vals[2]} flavor={vals[3]}{loc}")
+        msgs += [BEGIN_HEAD + "C:/Runs/Proof (night)/view imported=1 target_clips=1 play_sec=25 flavor=cinematic (C:/src/MainWindow.cpp:32028)",
+                 "auto_session_smoke.begin", "auto_session_smoke.begin dir=", "auto_session_smoke.beginx dir=a imported=1 target_clips=1 play_sec=25 flavor=c"]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "msgs.json"
+            path.write_text(json.dumps(msgs), encoding="utf-8")
+            proc, got = run_pwsh_json("$ms = Get-Content -Raw -LiteralPath $env:DVE_MSGS -Encoding utf8 | ConvertFrom-Json -NoEnumerate; $m = Get-Module DualVenueRunner\n"
+                                      "@($ms | ForEach-Object { $x = $_; ,@(& $m { param($x) Get-DvAutoSessionBeginBody -Message $x } $x) }) | ConvertTo-Json -Compress -AsArray -Depth 3",
+                                      DVE_MSGS=str(path))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        self.assertEqual(len(got), len(msgs), got)
+        unique = 0
+        for msg, value in zip(msgs, got):
+            want = begin_parse_oracle(msg)
+            unique += want is not None
+            with self.subTest(msg=msg):
+                self.assertEqual(value[0] if value else None, want)
+        self.assertGreater(unique, 50, "the generated rows exercise the bound case")
+        self.assertGreater(len(msgs) - unique, 50, "the generated rows exercise the refused case")
+
+    def test_r7_ff5bdbac_a10_a_set_leg_refused_as_not_wired_is_its_own_outcome_and_never_ran(self) -> None:
+        """A10, the adversary's input: Invoke-VenueLeg -LegSet playback-backend-auto-proof -Backend auto (and cpu), not -PlanOnly. The child refuses
+        AUTO_SESSION_ROUTE_NOT_WIRED before anything is generated or submitted; the set parent read that as NO_RECEIPT and counted it in `ran`. Offline: no
+        venue table, a stub um-run that is never called, so nothing can reach a venue."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            stub = root / "um-run-stub.ps1"
+            stub.write_text("throw 'the stub um-run must never be called'\n", encoding="utf-8")
+            for token in ("auto", "cpu"):
+                with self.subTest(token=token):
+                    receipts = root / token / ".claude-state" / "receipts"
+                    proc = run_pwsh(["-File", str(DV / "Invoke-VenueLeg.ps1"), "-LegSet", "playback-backend-auto-proof", "-Backend", token, "-Venue", "bachelor",
+                                     "-SourceCommit", "a" * 40, "-BuildManifestSha256", "b" * 64, "-ReceiptRoot", str(receipts), "-OfflineTestMode",
+                                     "-UmRunScript", str(stub), "-VenueTablePath", str(root / "no-venue-table.json"), "-ConsentPath", str(root / "no-consent.json"),
+                                     "-Actor", "unit-test"])
+                    out = proc.stdout.splitlines()
+                    legs = [l for l in out if l.startswith("DVE_MATRIX_LEG ")]
+                    self.assertEqual(len(legs), 1, proc.stdout + proc.stderr)
+                    self.assertIn(f"cell={token}-auto-session-s1 ", legs[0])
+                    self.assertIn("outcome=ROUTE_NOT_WIRED", legs[0], "the typed prelaunch refusal is its own outcome, not NO_RECEIPT\n" + proc.stdout)
+                    self.assertIn("receipt=none", legs[0])
+                    self.assertTrue(any(l.startswith("DVE_MATRIX_ROUTE_NOT_WIRED ") and f"cell={token}-auto-session-s1" in l for l in out), proc.stdout)
+                    self.assertEqual(list(receipts.rglob("*.json")) if receipts.exists() else [], [], "no receipt is written for a leg that never ran")
+                    text = Path(re.search(r"DVE_MATRIX_SUMMARY=(.+)", proc.stdout).group(1).strip()).read_text(encoding="utf-8")
+                    row = next(l for l in text.splitlines() if l.startswith(f"| {token}-auto-session-s1 "))
+                    self.assertIn("| 0/0 |", row, "the refused leg never ran, so it is not counted in `ran`")
+                    self.assertTrue(row.endswith("ROUTE_NOT_WIRED x1 |"), row)
+
+    def test_r7_ff5bdbac_a10_the_parent_classifies_only_the_childs_anchored_record_for_its_planned_hash(self) -> None:
+        """A10 class (as SPEC_CHANGED / SPEC_UNREADABLE): the child prints one whole-line STDOUT record naming the planned hash before it throws, and the parent
+        classifies only that (never a substring, a stderr line or another entry's hash); ROUTE_NOT_WIRED is left out of `ran` with the other prelaunch refusals."""
+        leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn('Write-Output "DVE_LEG_ROUTE_NOT_WIRED planned_sha256=$ExpectSpecSha256"', leg_text)
+        self.assertLess(leg_text.index('Write-Output "DVE_LEG_ROUTE_NOT_WIRED planned_sha256=$ExpectSpecSha256"'), leg_text.index('throw "DVE_LEG_SPEC_INVALID $autoSessionRunRefusal"'))
+        self.assertIn("foreach ($childLine in $childStdout) { if ($childLine -cmatch '^DVE_LEG_ROUTE_NOT_WIRED planned_sha256=(?<p>[0-9a-f]{64})$' -and $Matches['p'] -ceq [string]$entry.specSha256)", leg_text)
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        self.assertIn("@('SPEC_CHANGED', 'SPEC_UNREADABLE', 'ROUTE_NOT_WIRED') -cnotcontains [string]$_.outcome", runner)
 
 
 if __name__ == "__main__":

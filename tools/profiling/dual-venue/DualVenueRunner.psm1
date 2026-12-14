@@ -3555,7 +3555,8 @@ function ConvertTo-DvMatrixTable {
         $meas = @($mine | Where-Object { Test-DvMatrixRowMeasured -Row $_ })
         # r7 (adversary r7 A3): a repeat the runner refused because its spec bytes changed after planning (row outcome SPEC_CHANGED) never ran: it is listed in `outcomes`, not counted in `ran`
         # r10 (sol r9 item 1): SPEC_UNREADABLE (the planned spec could not be read at launch) is the same prelaunch refusal and is left out of `ran` the same way
-        $ranCount = @($mine | Where-Object { @('SPEC_CHANGED', 'SPEC_UNREADABLE') -cnotcontains [string]$_.outcome }).Count
+        # r7 (PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1, adversary-ff5bdbac A10): ROUTE_NOT_WIRED (an auto-session leg refused before its unwired venue job) too
+        $ranCount = @($mine | Where-Object { @('SPEC_CHANGED', 'SPEC_UNREADABLE', 'ROUTE_NOT_WIRED') -cnotcontains [string]$_.outcome }).Count
         $pf = @($meas | ForEach-Object { $_.presentedFps })
         $range = $(if ($pf.Count -gt 0) { '(' + (& $f ($pf | Measure-Object -Minimum).Minimum 2) + '-' + (& $f ($pf | Measure-Object -Maximum).Maximum 2) + ')' } else { '' })
         $presented = ((& $f (Get-DvMedian $pf) 2) + ' ' + $range).Trim()
@@ -7224,6 +7225,47 @@ function Test-DvAutoSessionHasHiddenChar {
     $false
 }
 
+function Get-DvAutoSessionBeginBody {
+    # r7 (adversary-ff5bdbac A5): the app writes ONE record with an UNQUOTED free-text value, `auto_session_smoke.begin dir=%1 imported=%2 target_clips=%3
+    # play_sec=%4 flavor=%5` (MainWindow.cpp), and a legal clip-view directory may hold ` (` (`C:/Runs/Proof (night)/view`). The route's shared location cut
+    # (Get-DvLogRecordBody: the FIRST ` (` outside a quoted value) cut such a record inside dir, so the session read SESSION_UNBOUND, or RECORD_UNREADABLE when
+    # the line had no location. So begin is read by its own grammar: the four fixed fields, then either the end of the message or ONE Qt location
+    # ` (<path>:<digits>)` to the end. Every ` imported=` is tried as the start of that tail; exactly one must read, or the record is ambiguous (a location path
+    # or dir that holds a second copy of the tail) and binds nothing. -Message is the app message (CrashForensics prefix already stripped).
+    # Returns the message without its location, or $null when it is not exactly one begin record (the caller treats that as an unreadable record).
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    if ([string]::IsNullOrEmpty($Message) -or -not $Message.StartsWith('auto_session_smoke.begin dir=', [StringComparison]::Ordinal)) { return $null }
+    $hits = 0; $cut = -1; $i = 0
+    while ($i -lt $Message.Length) {
+        $i = $Message.IndexOf(' imported=', $i, [StringComparison]::Ordinal)
+        if ($i -lt 0) { break }
+        $m = $script:DvAutoSessionBeginTail.Match($Message, $i)
+        if ($m.Success) { $hits++; $cut = $(if ($m.Groups['loc'].Success) { $m.Groups['loc'].Index } else { $Message.Length }) }
+        $i++
+    }
+    if ($hits -ne 1) { return $null }
+    $Message.Substring(0, $cut)
+}
+# (\G anchors the tail at the ` imported=` being tried; the location's path is any non-empty text, its line number ASCII digits, and it ends the message)
+$script:DvAutoSessionBeginTail = [regex]::new('\G imported=[^\s"]* target_clips=[^\s"]* play_sec=[^\s"]* flavor=[^\s"]*(?<loc> \(.+:[0-9]+\))?(?![\s\S])')
+
+function Get-DvAutoSessionLineMessage {
+    # r7 (adversary-ff5bdbac A5): the app message of ONE run-log line, CrashForensics prefix `[<utc>] [<level>] [<thread>] ` stripped and Qt location cut, or
+    # $null when the line supplies no readable record (its location is unreadable, or it is a begin record Get-DvAutoSessionBeginBody cannot read exactly once).
+    # The ONE line reading of Get-DvAutoSessionMessages, Get-DvAutoSessionRecordOrder and Get-DvAutoSessionUnreadableRecordCount, so the three agree.
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    if ($null -eq $Line) { return '' }
+    $pm = [regex]::Match($Line, '^\[[^\]]*\] \[[^\]]*\] \[[^\]]*\] (?<m>.*)$')
+    $raw = $(if ($pm.Success) { $pm.Groups['m'].Value } else { $Line })
+    if ($raw.StartsWith('auto_session_smoke.begin ', [StringComparison]::Ordinal)) { return Get-DvAutoSessionBeginBody -Message $raw }
+    # r4 (adversary-fb9fd8e3 A3): every other record's Qt location is cut by the route's shared helper BEFORE the marker match; a line whose location is not
+    # readable (Get-DvLogRecordBody appends LOCATION_UNREADABLE) supplies no record, so the reader fails closed on it, never reads the path's text
+    $line = Get-DvLogRecordBody -Line $Line
+    if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { return $null }
+    $pm = [regex]::Match($line, '^\[[^\]]*\] \[[^\]]*\] \[[^\]]*\] (?<m>.*)$')
+    $(if ($pm.Success) { $pm.Groups['m'].Value } else { $line })
+}
+
 function Get-DvAutoSessionMessages {
     # Every app message in a run log whose text starts with -Marker (a whole word: the marker then a space or the end). A CrashForensics line is
     # `[<utc>] [<level>] [<thread>] <message>[ (<file>:<line>)]`; a bare message line (no prefix) is read as the message itself.
@@ -7234,13 +7276,9 @@ function Get-DvAutoSessionMessages {
     # summary counted once. Callers wrap the call in @(...), so no match is an empty array and one match is a one-element array.
     if ([string]::IsNullOrEmpty($LogText)) { return }
     foreach ($rawLine in ($LogText -split "`r?`n")) {
-        # r4 (adversary-fb9fd8e3 A3): the Qt location is cut by the route's shared helper BEFORE the marker match; a line whose location is not readable
-        # (Get-DvLogRecordBody appends LOCATION_UNREADABLE) supplies no record, so the reader fails closed on it (absent), never reads the path's text
-        $line = Get-DvLogRecordBody -Line $rawLine
-        if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { continue }
-        $msg = $line
-        $pm = [regex]::Match($line, '^\[[^\]]*\] \[[^\]]*\] \[[^\]]*\] (?<m>.*)$')
-        if ($pm.Success) { $msg = $pm.Groups['m'].Value }
+        # r7 (adversary-ff5bdbac A5): one line reading for every reader (Get-DvAutoSessionLineMessage); $null is a line that supplies no record
+        $msg = Get-DvAutoSessionLineMessage -Line $rawLine
+        if ($null -eq $msg) { continue }
         if ($msg.StartsWith($Marker + ' ', [StringComparison]::Ordinal) -or [string]::Equals($msg, $Marker, [StringComparison]::Ordinal)) { $out.Add($msg) }
     }
     foreach ($m in $out) { $m }
@@ -7249,12 +7287,13 @@ function Get-DvAutoSessionMessages {
 function Get-DvAutoSessionUnreadableRecordCount {
     # r6 (adversary-93f4d3e9 A3): how many run-log lines name an auto-session or playback_backend record (their message, prefix stripped, starts with
     # auto_session_smoke or playback_backend) while Get-DvLogRecordBody refuses their location (LOCATION_UNREADABLE). Every such line is a record the reader cannot read.
+    # r7 (adversary-ff5bdbac A5): "cannot read" is Get-DvAutoSessionLineMessage's $null, so a begin record read by its own grammar is not counted, and one it
+    # cannot read exactly once (ambiguous, or an unreadable location) is
     param([AllowNull()][AllowEmptyString()][string]$LogText)
     if ([string]::IsNullOrEmpty($LogText)) { return 0 }
     $n = 0
     foreach ($rawLine in ($LogText -split "`r?`n")) {
-        $line = Get-DvLogRecordBody -Line $rawLine
-        if (-not $line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { continue }
+        if ($null -ne (Get-DvAutoSessionLineMessage -Line $rawLine)) { continue }
         $msg = $rawLine
         $pm = [regex]::Match($rawLine, '^\[[^\]]*\] \[[^\]]*\] \[[^\]]*\] (?<m>.*)$')
         if ($pm.Success) { $msg = $pm.Groups['m'].Value }
@@ -7271,11 +7310,9 @@ function Get-DvAutoSessionRecordOrder {
     if ([string]::IsNullOrEmpty($LogText)) { return ,$at }
     $lines = $LogText -split "`r?`n"
     for ($n = 0; $n -lt $lines.Count; $n++) {
-        $line = Get-DvLogRecordBody -Line $lines[$n]
-        if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { continue }
-        $msg = $line
-        $pm = [regex]::Match($line, '^\[[^\]]*\] \[[^\]]*\] \[[^\]]*\] (?<m>.*)$')
-        if ($pm.Success) { $msg = $pm.Groups['m'].Value }
+        # r7 (adversary-ff5bdbac A5): the same line reading as Get-DvAutoSessionMessages
+        $msg = Get-DvAutoSessionLineMessage -Line $lines[$n]
+        if ($null -eq $msg) { continue }
         for ($k = 0; $k -lt $Prefixes.Count; $k++) {
             if ($at[$k] -ge 0) { continue }
             $p = $Prefixes[$k]
