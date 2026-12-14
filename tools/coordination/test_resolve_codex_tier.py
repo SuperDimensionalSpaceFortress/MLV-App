@@ -271,10 +271,18 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
         meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
         self.assertIsNone(error)
         self.assertEqual(meta["clientVersion"], "0.160.1")
+        # r10 (hub ruling on r9 pass 4 A3): a client_version of the wrong JSON type is no longer read as unknown;
+        # it refuses the whole cache (a miss), never coerced and never a value.
         payload["client_version"] = 160
         cache.write_text(json.dumps(payload), encoding="utf-8")
-        meta, _ = resolve_codex_tier.resolve_with_meta("sol", str(cache))
-        self.assertIsNone(meta["clientVersion"], "a non-string client_version is recorded as unknown, never coerced")
+        meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+        self.assertIsNone(meta, "a non-string client_version refuses the cache")
+        self.assertTrue(error.startswith("cache-malformed:client_version-not-a-string"), error)
+        payload["client_version"] = None
+        cache.write_text(json.dumps(payload), encoding="utf-8")
+        meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+        self.assertIsNone(error)
+        self.assertIsNone(meta["clientVersion"], "JSON null is the one non-string client_version, recorded as unknown")
         # LANE-MODEL-CURRENCY-SOL-6-2-1 r5 (r4 pass A8): a lone surrogate decodes from JSON but is not text either
         # consumer can read (System.Text.Json GetString refuses it), so it is recorded as unknown too, in both
         # the single-tier and the multi-tier result, and the printed result is strict UTF-8.
@@ -287,6 +295,71 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertIsNone(multi["clientVersion"])
         json.dumps(multi, ensure_ascii=False).encode("utf-8")
+
+    def test_r10_a3_a_non_finite_number_inside_the_freshness_window_is_a_cache_miss(self):
+        # r9 pass 4 A3, its input verbatim in shape: a fresh catalogue whose client_version is the bare constant NaN.
+        # json.load accepted it, _client_version normalized it to null, and both routes answered ok. Now both refuse.
+        cache = Path(self._tmp()) / "models_cache.json"
+        entry = '{"slug":"gpt-6.2-sol","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}'
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            for where in ("client", "entry", "levels"):
+                if where == "client":
+                    body = '{"fetched_at":"%s","models":[%s],"client_version":%s}' % (_now_text(), entry, constant)
+                elif where == "entry":
+                    body = '{"fetched_at":"%s","models":[%s],"client_version":"0.168.0"}' % (
+                        _now_text(), entry[:-1] + ',"context_window":%s}' % constant)
+                else:
+                    body = '{"fetched_at":"%s","models":[%s],"client_version":"0.168.0"}' % (
+                        _now_text(), entry.replace('{"effort":"high"}', '{"effort":"high","weight":%s}' % constant))
+                cache.write_text(body, encoding="utf-8")
+                meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+                self.assertIsNone(meta, (constant, where))
+                self.assertTrue(error.startswith("cache-unreadable:non-finite JSON number"), (constant, where, error))
+                multi, tier, error = resolve_codex_tier.resolve_tiers(["sol"], str(cache))
+                self.assertIsNone(multi, (constant, where))
+                self.assertIsNone(tier)
+                self.assertTrue(error.startswith("cache-unreadable:non-finite JSON number"), (constant, where, error))
+                for argv in (["--tier", "sol"], ["--tiers", "sol"]):
+                    proc = subprocess.run([sys.executable, str(SCRIPT), *argv, "--cache=" + str(cache)],
+                                          capture_output=True, text=True, timeout=60)
+                    self.assertEqual(proc.returncode, 1, (constant, where, argv, proc.stdout, proc.stderr))
+                    out = json.loads(proc.stdout)
+                    self.assertIs(out["ok"], False)
+                    self.assertTrue(out["error"].startswith("cache-unreadable:non-finite JSON number"), out)
+
+    def test_r10_a3_top_level_field_types_match_an_exact_type_oracle(self):
+        # r10 (hub ruling on A3, FIX-ROUND-CLASS-SWEEP-1 item 4): generated values for every top-level field the loader
+        # reads, checked against an independent oracle of the ONE JSON type each field may have. A refused cache is a
+        # miss (meta None, a typed error), never a value; an accepted one carries the field exactly.
+        values = [None, True, False, 0, 1, -1, 160, 0.5, 1e308, "", "0.168.0", "\ud800", [], ["0.168.0"], {}, {"v": 1}]
+        cache = Path(self._tmp()) / "models_cache.json"
+        fresh = _now_text()
+        checked = 0
+        for field in ("client_version", "fetched_at", "models"):
+            for value in values + ["<absent>"]:
+                payload = {"fetched_at": fresh, "models": [_entry("gpt-6.2-sol")], "client_version": "0.168.0"}
+                if value == "<absent>":
+                    del payload[field]
+                else:
+                    payload[field] = value
+                cache.write_text(json.dumps(payload), encoding="utf-8")
+                meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+                present = field in payload
+                if field == "client_version":
+                    oracle_ok = (not present) or value is None or type(value) is str
+                elif field == "fetched_at":
+                    # Only the fresh stamp is a usable fetched_at; no generated value is one.
+                    oracle_ok = False
+                else:
+                    # No generated value is a list holding a listed, high-capable sol entry.
+                    oracle_ok = False
+                self.assertEqual(meta is not None, oracle_ok, (field, value, error))
+                self.assertEqual(error is None, oracle_ok, (field, value, error))
+                if oracle_ok and field == "client_version":
+                    expected = value if present and type(value) is str and value != "\ud800" else None
+                    self.assertEqual(meta["clientVersion"], expected, (field, value))
+                checked += 1
+        self.assertEqual(checked, 3 * (len(values) + 1))
 
     def test_an_integer_past_the_digit_limit_is_a_typed_unreadable_cache(self):
         # r5 pass 2 A11: json.load raises a plain ValueError (not JSONDecodeError) for an integer past Python's

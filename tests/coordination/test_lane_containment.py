@@ -2779,12 +2779,13 @@ def test_r13_iter2_a1_sibling_the_mcp_probe_starts_no_process_after_its_deadline
     # with it, so a host that finishes the shim re-hash in under 1 ms reads 0 ms, starts the probe, and the probe's own expiry is codex-mcp-list-unreadable (127,
     # pinned elsewhere as the contract for a probe that ran) -- seen on three hosted jobs. The delay below sits between the stopwatch start and that check, so the
     # budget is spent on any host and this test pins only the branch it names.
-    old="$probeBudgetMs = [math]::Max(1, $TimeoutMs)"
-    check="        if ($probeSw.ElapsedMilliseconds -ge $probeBudgetMs) { throw [TimeoutException]::new('launch-budget-exhausted') }\n"
+    # r10 (r9 pass 4 A1): the probe's deadline is an absolute point on the lane's clock; the mutation puts it 1 ms after entry.
+    old="    # For the messages only: what was left of the deadline when the probe was asked for.\n"
+    check="        if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) { throw [TimeoutException]::new('launch-budget-exhausted') }\n"
     def mutation(text):
         assert text.count(old)==1, "the probe budget moved; update this fixture mutation"
         assert text.count(check)==1, "the probe's pre-start deadline check moved; update this fixture mutation"
-        text=text.replace(old,"$probeBudgetMs = 1")
+        text=text.replace(old,"    $DeadlineMs = $Clock.Elapsed.TotalMilliseconds + 1\n"+old)
         return text.replace(check,"        Start-Sleep -Milliseconds 50\n"+check)
     cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol",mutation=mutation)
     r=run_lane(cmd,env)
@@ -5118,7 +5119,8 @@ exit 99
 
 
 def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
-             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True, version=PIN_VERSION, sandbox="elevated"):
+             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True, version=PIN_VERSION, sandbox="elevated",
+             evidence_arg=None):
     pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
@@ -5136,7 +5138,8 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
     env.update(MLV_FAKE_CODEX_VERSION=PIN_VERSION, MLV_FAKE_CODEX_WRITE=write_mode,
                MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
     cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(promoter or PROMOTER), "-Version", version,
-           "-PinRoot", str(pin_root), "-PinFile", str(pin_file), "-WorkDir", str(work), "-EvidenceDir", str(ev),
+           "-PinRoot", str(pin_root), "-PinFile", str(pin_file), "-WorkDir", str(work),
+           "-EvidenceDir", str(ev) if evidence_arg is None else evidence_arg,
            "-WindowsSandbox", sandbox, "-ProbeTimeoutSec", str(probe_timeout)]
     if model:
         cmd += ["-Model", model]
@@ -5475,28 +5478,95 @@ def test_codex_pin_promoter_refuses_a_tier_list_outside_the_resolver_grammar(tmp
     assert "resolve-tiers" not in step and not pin.exists()
 
 
-def test_codex_pin_promoter_reads_a_relative_models_cache_from_the_work_dir(tmp_path):
-    # r2 pass A3: a relative -ModelsCache is the resolver's path, opened from -WorkDir (its cwd), not
-    # from the caller's PowerShell location. The caller's folder holds a different catalogue.
+def test_codex_pin_promoter_refuses_a_relative_models_cache_typed(tmp_path):
+    # r2 pass A3 opened a relative -ModelsCache from -WorkDir. r10 (hub ruling on r9 pass 4 A2): a relative cache path
+    # is refused, exit 2, before anything is read or written; neither the caller's nor the work dir's file is read.
     caller = tmp_path / "caller"; caller.mkdir()
     write_codex_models_cache(caller / "models.json", ("gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"))
     work_cache = tmp_path / "work-cache.json"
     write_codex_models_cache(work_cache, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", "models.json"],
-                                           cwd=str(caller), work_files={"models.json": work_cache.read_text(encoding="utf-8")})
-    assert code == 0, log
-    assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]
+                                           cwd=str(caller), work_files={"models.json": work_cache.read_text(encoding="utf-8")},
+                                           read_evidence=False)
+    assert code == 2 and "-ModelsCache 'models.json' cannot be resolved as a plain drive-rooted file-system path" in log, log
+    assert not pin.exists() and not (tmp_path / "evidence").exists()
 
 
-def test_codex_pin_promoter_passes_a_models_cache_name_that_starts_with_a_dash(tmp_path):
+def test_codex_pin_promoter_passes_an_absolute_models_cache_whose_leaf_starts_with_a_dash(tmp_path):
     # r5 pass 2 A5: '--cache', '-models.json' as two arguments made argparse read the file name as an option
-    # (exit 2, no JSON), so the promoter refused exit 18. The path now travels as one '--cache=<path>' argument.
+    # (exit 2, no JSON), so the promoter refused exit 18. The path travels as one '--cache=<path>' argument. r10: a
+    # relative '-models.json' is refused (see above), so the row passes the absolute path of a '-models.json' leaf.
     work_cache = tmp_path / "work-cache.json"
     write_codex_models_cache(work_cache, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
-    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache:-models.json"],
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None,
+                                           extra_args=["-ModelsCache:" + str(tmp_path / "work" / "-models.json")],
                                            work_files={"-models.json": work_cache.read_text(encoding="utf-8")})
     assert code == 0, log
     assert json.loads(pin.read_text(encoding="utf-8"))["probedModels"] == ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"]
+    shutil.rmtree(tmp_path / "pin-root"); shutil.rmtree(tmp_path / "work"); shutil.rmtree(tmp_path / "evidence")
+    (tmp_path / "codex-pin.json").unlink()
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache:-models.json"],
+                                           work_files={"-models.json": work_cache.read_text(encoding="utf-8")}, read_evidence=False)
+    assert code == 2 and "plain drive-rooted" in log, log
+
+
+def _r10_a2_spellings(target):
+    t = str(target)
+    return {
+        "provider": "FileSystem::" + t,
+        "provider-long": "Microsoft.PowerShell.Core\\FileSystem::" + t,
+        "verbatim": "\\\\?\\" + t,
+        "device": "\\\\.\\" + t,
+        "unc": "\\\\localhost\\" + t[0] + "$" + t[2:],
+        "drive-relative": t[:2] + t[3:],
+        "relative": target.name,
+        "stream": t + ":ads",
+    }
+
+
+@pytest.mark.parametrize("which", ["evidence", "pin", "cache", "pin-root"])
+@pytest.mark.parametrize("spelling", ["provider", "provider-long", "verbatim", "device", "unc", "drive-relative", "relative", "stream"])
+def test_r10_a2_a_path_that_is_not_plain_drive_rooted_is_refused_before_anything_is_read_or_written(tmp_path, which, spelling):
+    # r9 pass 4 A2, its input: -EvidenceDir 'FileSystem::C:\...\evidence' passed the path checks and the evidence went
+    # through the provider spelling (the guard write at Promote-CodexPin.ps1:355 used it; the directory was created
+    # before any refusal). Every path the promoter writes through or hands to the resolver is now checked as TEXT first:
+    # a provider-qualified, verbatim, device, UNC, relative, drive-relative or stream spelling is exit 2 and nothing is
+    # created, read or probed.
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    ev_real = tmp_path / "evidence"; pin_real = tmp_path / "codex-pin.json"
+    kwargs = dict(model=None, read_evidence=False, extra_args=["-ModelsCache", str(cache)])
+    if which == "evidence":
+        kwargs["evidence_arg"] = _r10_a2_spellings(ev_real)[spelling]; flag = "-EvidenceDir"
+    elif which == "pin":
+        kwargs["pin_file"] = _r10_a2_spellings(pin_real)[spelling]; flag = "-PinFile"
+    elif which == "cache":
+        kwargs["extra_args"] = ["-ModelsCache", _r10_a2_spellings(cache)[spelling]]; flag = "-ModelsCache"
+    else:
+        flag = "-PinRoot"
+    if which == "pin-root":
+        # _promote passes its own -PinRoot first; a second one is a PowerShell binding error, so this row runs the
+        # promoter with the spelling in place of the fixture's root.
+        cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION,
+               "-PinRoot", _r10_a2_spellings(tmp_path / "pin-root")[spelling], "-PinFile", str(pin_real),
+               "-WorkDir", str(tmp_path), "-EvidenceDir", str(ev_real), "-ModelsCache", str(cache)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        code, log = r.returncode, r.stdout + r.stderr
+    else:
+        code, log, _ev, _step, _pin, _ = _promote(tmp_path, "deny", **kwargs)
+    assert code == 2, log
+    assert f"[promote-codex-pin] REFUSED exit 2 -- {flag} '" in log and "cannot be resolved as a plain drive-rooted file-system path" in log, log
+    assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
+    assert not ev_real.exists(), "the evidence dir was created before the refusal"
+    assert not pin_real.exists(), "a pin was written"
+
+
+def test_r10_a2_control_a_plain_drive_rooted_spelling_with_forward_slashes_still_promotes(tmp_path):
+    # Control: the gate refuses spellings, not ordinary paths. A drive-rooted path written with '/' is plain.
+    cache = _models_cache_for_promoter(tmp_path, ("gpt-6.2-sol", "gpt-6-luna", "gpt-6.2-astra"))
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)],
+                                           evidence_arg=str(tmp_path / "evidence").replace("\\", "/"))
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["version"] == PIN_VERSION
 
 
 def test_codex_pin_promoter_claimed_evidence_is_never_an_empty_receipt(tmp_path):
@@ -5979,6 +6049,157 @@ def test_codex_lane_resolver_timeout_stops_the_resolvers_whole_tree(fixture_tree
     listed = subprocess.run(["tasklist", "/FI", "PID eq " + pid, "/NH"], capture_output=True, text=True).stdout
     assert (" " + pid + " ") not in listed, listed
     assert elapsed < 40, elapsed
+
+
+_R10_A4_OLD_START = "        $resolverProc = [System.Diagnostics.Process]::Start($resolverPsi)\n"
+_R10_A4_NEW_START = "        $resolverProc = [MlvSuspendedChild]::Start($PythonExe, [string[]]$resolverArgs, $resolverCwd, $resolverJob)\n"
+
+
+def test_r10_a4_a_descendant_the_resolver_starts_at_once_is_inside_the_job_however_late_the_launcher_runs(fixture_tree):
+    # r9 pass 4 A4, its input: the resolver descendant-cleanup fixture with the launcher descheduled right after the
+    # resolver's start. Process.Start ran the resolver at once and AssignProcessToJobObject came one statement later,
+    # so a descendant started in that window was never in the job and outlived the timeout's job kill. The delay is
+    # injected right after the start statement, wherever it is (the old Process.Start, or the suspended start that
+    # assigns before the resolver runs): the descendant must be gone when the lane fails.
+    needle = "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000"
+    def mutation(text):
+        start = _R10_A4_OLD_START if _R10_A4_OLD_START in text else _R10_A4_NEW_START
+        assert text.count(start) == 1, "the resolver start moved; update this fixture mutation"
+        return text.replace(needle, "$CODEX_TIER_RESOLVER_TIMEOUT_MS = 6000").replace(start, start + "        Start-Sleep -Milliseconds 1500\n")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    pid_file = fixture_tree["root"] / "early-descendant.pid"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text(
+        "import subprocess, sys, time\n"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,\n"
+        "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)\n"
+        "open(%r, 'w').write(str(g.pid))\n"
+        "time.sleep(60)\n" % str(pid_file), encoding="utf-8")
+    try:
+        r = run_lane(cmd, env, timeout=140)
+        q = json.loads(receipt.read_text(encoding="utf-8"))
+        assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "timed out" in q["failure"], (q.get("failure"), r.stdout[-1500:])
+        pid = pid_file.read_text(encoding="ascii").strip()
+        listed = subprocess.run(["tasklist", "/FI", "PID eq " + pid, "/NH"], capture_output=True, text=True).stdout
+        assert (" " + pid + " ") not in listed, "a descendant the resolver started before its job assignment outlived the job kill: " + listed
+    finally:
+        if pid_file.exists():
+            subprocess.run(["taskkill", "/F", "/PID", pid_file.read_text(encoding="ascii").strip()], capture_output=True, check=False)
+
+
+def test_r10_a4_control_a_failed_job_assignment_stops_the_resolver_before_it_ran_and_fails_typed(fixture_tree):
+    # The hub ruling's second half: if the assignment fails, the resolver is killed and the lane fails typed. Created
+    # suspended, the resolver never executed an instruction, so its first statement (a marker write) never happens.
+    assign = "if (!AssignProcessToJobObject(job, pi.hProcess)) throw"
+    def mutation(text):
+        assert text.count(assign) == 1, "the suspended start's assignment moved; update this fixture mutation"
+        return text.replace(assign, "if (job != IntPtr.Zero) throw")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    marker = fixture_tree["root"] / "resolver-ran.txt"
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("open(%r, 'w').write('ran')\n" % str(marker), encoding="utf-8")
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed: interpreter invocation threw" in (q["failure"] or ""), (q.get("failure"), r.stdout[-1500:])
+    assert "AssignProcessToJobObject" in q["failure"], q["failure"]
+    time.sleep(1)
+    assert not marker.exists(), "the resolver ran although it was never in its job"
+
+
+def test_r10_a1_the_mcp_probe_starts_nothing_after_the_lane_deadline_however_late_it_is_called(fixture_tree):
+    # r9 pass 4 A1, its input: the lane budget is read with a few hundred ms left, then the launcher is descheduled
+    # before the probe call, and the mcp list answers [] at once. The old probe took a millisecond COUNT and started a
+    # fresh stopwatch, so it started 'codex mcp list' after the lane deadline and accepted its answer. Here the lane
+    # deadline is set ~0.4-1.4 s ahead just before the budget read, and the launcher sleeps 1.6 s before the call.
+    root = fixture_tree["root"]
+    budget = "        # r5 (r4 pass A6 sibling): no budget is manufactured from a spent lane; zero or less is the typed launch-budget timeout.\n"
+    call = "        $mcpDisable = Get-CodexMcpDisableArgs "
+    def mutation(text):
+        assert text.count(budget) == 1 and text.count(call) == 1, "the probe's budget read or call moved; update this fixture mutation"
+        text = text.replace(budget, "        $TimeoutSec = [int][math]::Ceiling(($sw.Elapsed.TotalMilliseconds + 400.0) / 1000.0)\n" + budget)
+        return text.replace(call, "        Start-Sleep -Milliseconds 1600\n" + call)
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    r = run_lane(cmd, env)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert not (root / "mcp-args.json").exists(), "the mcp list probe started after the lane deadline"
+    assert r.returncode == 124 and "codex-mcp-list-unreadable" not in (q["failure"] or ""), (r.returncode, q.get("failure"))
+
+
+_R10_A1_SWEEP_HARNESS = r"""
+param([string]$Src, [string]$Py, [string]$Dir, [string]$PointsJson)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$tokens, [ref]$errs)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-CodexMcpDisableArgs' }, $true)
+foreach ($name in @('CODEX_MCP_DISABLED_FEATURES', 'CODEX_MCP_LIST_STREAM_CAP_CHARS')) {
+    $assign = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq ('$' + $name) }, $true)
+    . ([scriptblock]::Create($assign.Extent.Text))
+}
+. ([scriptblock]::Create($fn.Extent.Text))
+$relative = $fn.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'TimeoutMs' }
+$script:ChildMs = 0; $script:Marker = ''
+function Set-CodexLaunchStartInfo { param($Psi, $Launch, $Argv)
+    $Psi.FileName = $Py
+    [void]$Psi.ArgumentList.Add('-c')
+    [void]$Psi.ArgumentList.Add("import sys, time`nm = open(r'$($script:Marker)', 'w'); m.write(repr(time.perf_counter()) + ' '); m.flush()`ntime.sleep($($script:ChildMs) / 1000.0)`nm.write(repr(time.perf_counter())); m.close()`nsys.stdout.write('[]')")
+}
+$freq = [double][System.Diagnostics.Stopwatch]::Frequency
+$results = @()
+$i = 0
+foreach ($p in (ConvertFrom-Json $PointsJson)) {
+    $i++
+    $script:ChildMs = $p.childMs; $script:Marker = Join-Path $Dir "point-$i.txt"
+    $clock = [System.Diagnostics.Stopwatch]::StartNew(); $t1 = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    # The lane's deadline: a point on its clock, read where the lane reads its budget.
+    $deadlineMs = $clock.Elapsed.TotalMilliseconds + [double]$p.deadlineMs
+    $countMs = [int][math]::Max(1.0, [math]::Floor($deadlineMs - $clock.Elapsed.TotalMilliseconds))
+    Start-Sleep -Milliseconds $p.descheduleMs
+    $accepted = $false; $err = ''
+    try {
+        if ($relative) { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -TimeoutMs $countMs) }
+        else { [void](Get-CodexMcpDisableArgs -CodexLaunch 'stub' -WorkDir $Dir -Clock $clock -DeadlineMs $deadlineMs) }
+        $accepted = $true
+    } catch { $err = $_.Exception.Message }
+    Start-Sleep -Milliseconds ([int]$p.childMs + 400)
+    $marks = @(if (Test-Path -LiteralPath $script:Marker) { (Get-Content -LiteralPath $script:Marker -Raw).Trim() -split ' ' })
+    $results += [ordered]@{ deschedule = $p.descheduleMs; child = $p.childMs; accepted = $accepted; error = $err
+        deadlineSec = ($t1 + $deadlineMs * $freq / 1000.0) / $freq
+        startedSec = if ($marks.Count -ge 1) { [double]$marks[0] } else { $null }
+        answeredSec = if ($marks.Count -ge 2) { [double]$marks[1] } else { $null } }
+}
+$results | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def test_r10_a1_timing_sweep_the_mcp_probe_never_starts_or_answers_past_the_lane_deadline(tmp_path):
+    # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for A1. The real Get-CodexMcpDisableArgs (parsed out of Invoke-Lane.ps1) runs
+    # against a child that stamps QueryPerformanceCounter time (Python's perf_counter is QPC on Windows, the clock a
+    # Stopwatch reads) when it starts and when it answers. Swept: the launcher's deschedule between the budget read and
+    # the call, 0-1000 ms in 25 ms steps against a 300 ms deadline (41 points, child answers at once), and the child's
+    # answer time 0-800 ms in 50 ms steps against a 400 ms deadline (17 points, no deschedule). The property at every
+    # point: nothing starts once the deadline has passed (the typed launch-budget timeout), and a result is accepted
+    # only when the child answered before the deadline.
+    points = [{"descheduleMs": s, "childMs": 0, "deadlineMs": 300} for s in range(0, 1001, 25)]
+    points += [{"descheduleMs": 0, "childMs": c, "deadlineMs": 400} for c in range(0, 801, 50)]
+    harness = tmp_path / "sweep.ps1"; harness.write_text(_R10_A1_SWEEP_HARNESS, encoding="ascii")
+    lane_src = ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Src", str(lane_src), "-Py", sys.executable,
+                           "-Dir", str(tmp_path), "-PointsJson", json.dumps(points)], capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, (done.stdout[-2000:], done.stderr[-2000:])
+    rows = json.loads(done.stdout)
+    assert len(rows) == len(points) == 58
+    bad = []
+    for row, point in zip(rows, points):
+        # A child's first instruction runs after its interpreter starts, so the START instant is judged from the parent's
+        # side: once the deschedule alone has used up the deadline (Start-Sleep sleeps at least that long), nothing starts.
+        if point["descheduleMs"] >= point["deadlineMs"] and (row["startedSec"] is not None or "launch-budget-exhausted" not in row["error"]):
+            bad.append(("started-after-deadline", row))
+        if row["accepted"] and not (row["answeredSec"] is not None and row["answeredSec"] < row["deadlineSec"]):
+            bad.append(("accepted-after-deadline", row))
+        if not row["accepted"] and row["startedSec"] is None and "launch-budget-exhausted" not in row["error"]:
+            bad.append(("not-started-but-not-the-typed-timeout", row))
+    assert not bad, bad[:5]
+    # Both sides of the bound were exercised: some points answered in time and were accepted, some were refused.
+    assert any(r["accepted"] for r in rows) and any(not r["accepted"] for r in rows), rows
 
 
 def test_claude_lane_receipt_carries_a_null_codex_exe(fixture_tree):

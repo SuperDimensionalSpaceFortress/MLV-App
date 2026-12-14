@@ -101,13 +101,23 @@ def _supports_required_level(entry):
     return False
 
 
+class _NonFiniteJsonNumber(ValueError):
+    """r10 (r9 pass 4 A3): NaN, Infinity and -Infinity are not JSON (RFC 8259 section 6); json.load accepts them."""
+
+
+def _refuse_non_finite(constant):
+    raise _NonFiniteJsonNumber("non-finite JSON number %s" % constant)
+
+
 def _load_catalogue(cache_path, now=None):
     """Read and check the catalogue ONCE -> (data, None), or (None, errorToken)."""
     if not os.path.isfile(cache_path):
         return None, "cache-not-found:%s" % cache_path
     try:
         with open(cache_path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
+            # r10 (r9 pass 4 A3): parse_constant is called for exactly NaN, Infinity and -Infinity; each is refused,
+            # so a cache carrying one is cache-unreadable (a miss), never a value normalized further down.
+            data = json.load(handle, parse_constant=_refuse_non_finite)
     # r3 (r2b pass 3 advisory A6): a catalogue nested deeper than the decoder's stack is a RecursionError.
     # r5 pass 2 A11: and a plain ValueError -- an integer past the 4300-digit conversion limit is not a
     # JSONDecodeError, and it escaped with no JSON envelope at all.
@@ -116,6 +126,12 @@ def _load_catalogue(cache_path, now=None):
     models = data.get("models") if isinstance(data, dict) else None
     if not isinstance(models, list):
         return None, "cache-malformed:no-models-list"
+    # r10 (r9 pass 4 A3): every top-level field the loader reads has ONE JSON type. client_version is a JSON string,
+    # null or absent; any other type (a number, a Boolean, an object, a list) refuses the whole cache instead of being
+    # read as "unknown". fetched_at is a JSON string (checked by _parse_fetched_at below), models a JSON list (above).
+    client_version = data.get("client_version")
+    if client_version is not None and not isinstance(client_version, str):
+        return None, "cache-malformed:client_version-not-a-string:%s" % type(client_version).__name__
     fetched_text = data.get("fetched_at")
     fetched = _parse_fetched_at(fetched_text)
     if fetched is None:

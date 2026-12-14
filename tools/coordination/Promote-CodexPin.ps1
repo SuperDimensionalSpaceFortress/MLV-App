@@ -39,7 +39,9 @@ Promotion gate, in order; the first failure refuses with its exit code and write
 Exit codes:
   0   promoted (pin written)
   2   bad arguments (version not plain semver, no version resolvable, WorkDir missing, a -*TimeoutSec
-      outside 1..86400, -PinFile inside -EvidenceDir); nothing is written
+      outside 1..86400, -PinFile inside -EvidenceDir, a -PinFile / -PinRoot / -EvidenceDir / -ModelsCache that
+      is not a plain drive-rooted file-system path: provider-qualified, \\?\ or \\.\, UNC, or relative);
+      nothing is written
   10  npm install failed
   11  installed exe missing, or its --version is not <version>
   12  read-only sandbox probe failed in every candidate sandbox mode
@@ -77,7 +79,8 @@ param(
     # codex lanes: sol, luna, astra).
     [string[]]$Tiers = @('sol', 'luna', 'astra'),
     # Models cache the resolver reads (default: ~/.codex/models_cache.json); tests point it at a fixture.
-    # Every tier resolves from ONE resolver read of it (--tiers); a relative path is opened from -WorkDir.
+    # Every tier resolves from ONE resolver read of it (--tiers). r10: a plain drive-rooted path only (a relative
+    # path, which used to be opened from -WorkDir, is refused exit 2 like any other non-plain spelling).
     [string]$ModelsCache = '',
     [int]$ExecTimeoutSec = 240,
     [int]$ProbeTimeoutSec = 60,
@@ -305,6 +308,34 @@ function Test-AuthFailure($Run, [string]$Step) {
 foreach ($bound in @(@('-ExecTimeoutSec', $ExecTimeoutSec), @('-ProbeTimeoutSec', $ProbeTimeoutSec), @('-InstallTimeoutSec', $InstallTimeoutSec))) {
     if ($bound[1] -lt 1 -or $bound[1] -gt $MAX_TIMEOUT_SEC) {
         Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($bound[0]) $($bound[1]) is outside 1..$MAX_TIMEOUT_SEC seconds"; exit 2
+    }
+}
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r10 (r9 pass 4 A2): every path this script writes through or hands to the resolver
+# is a PLAIN drive-rooted file-system path ('C:\dir\leaf'), checked as text before anything is read or written. A
+# provider-qualified spelling ('FileSystem::C:\...', 'Microsoft.PowerShell.Core\FileSystem::...'), a verbatim or
+# device path ('\\?\C:\...', '\\.\...'), a UNC path, a relative or drive-relative path ('dir', 'C:dir') and a second
+# colon (an alternate data stream) are each a typed exit 2: PowerShell cmdlets and System.IO read such spellings
+# differently, so the containment check and the write could name two different files. Returns the reason, or $null.
+function Get-PlainPathRefusal([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path)) { return 'it is empty' }
+    if ($Path.StartsWith('\\') -or $Path.StartsWith('//') -or $Path.StartsWith('\/') -or $Path.StartsWith('/\')) {
+        return 'it is a UNC, verbatim or device path'
+    }
+    if ($Path -cnotmatch '\A[A-Za-z]:[\\/]') {
+        if ($Path.Contains('::')) { return 'it is provider-qualified' }
+        return 'it is not rooted at a drive letter (relative, drive-relative or provider path)'
+    }
+    if ($Path.IndexOf([char]':', 2) -ge 0) { return 'it carries a second colon (an alternate data stream or provider spelling)' }
+    if ($Path.IndexOfAny([System.IO.Path]::GetInvalidPathChars()) -ge 0) { return 'it carries a character no file-system path may hold' }
+    return $null
+}
+$plainPathArgs = @(@('-PinFile', $PinFile), @('-PinRoot', $PinRoot))
+if ($EvidenceDir) { $plainPathArgs += , @('-EvidenceDir', $EvidenceDir) }
+if ($ModelsCache) { $plainPathArgs += , @('-ModelsCache', $ModelsCache) }
+foreach ($pathArg in $plainPathArgs) {
+    $plainRefusal = Get-PlainPathRefusal $pathArg[1]
+    if ($plainRefusal) {
+        Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($pathArg[0]) '$($pathArg[1])' cannot be resolved as a plain drive-rooted file-system path: $plainRefusal"; exit 2
     }
 }
 if (-not (Test-Path -LiteralPath $WorkDir -PathType Container)) {
@@ -563,7 +594,7 @@ if ($Model) {
     # machine rewrites the shared cache, so one read per tier could pair a model from one catalogue
     # with the stamp of the next. ONE bounded resolver call (--tiers) reads the catalogue once and
     # resolves every tier from it: no copy beside the evidence or the pin, no live re-read per tier,
-    # a relative -ModelsCache still opened from -WorkDir, and all catalogue I/O under the timeout.
+    # a -ModelsCache that is a plain drive-rooted path (r10; checked in step 0), and all catalogue I/O under the timeout.
     $resolverArgs = $pyArgs + @($resolver, '--tiers', ($tierList -join ','))
     # r5 pass 2 A5: ONE '--cache=<path>' argument, so a path starting with '-' is never read as an option.
     if ($ModelsCache) { $resolverArgs += @("--cache=$ModelsCache") }
