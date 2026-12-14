@@ -3242,6 +3242,8 @@ struct R17StampAfterGrace
     std::shared_ptr<StampClock> clock;
     std::atomic<int> calls{ 0 };
     std::atomic<bool> released{ false };
+    std::atomic<int> releaseAt{ clipload::kStampGraceMs };   // the grace clock's read on which the stamp is released
+    std::atomic<qint64> stampValue{ 199 };                    // the worker's stamp (publishedAt)
     std::chrono::steady_clock::time_point base = std::chrono::steady_clock::now();
 };
 R17StampAfterGrace &r17StampAfterGrace()
@@ -3256,9 +3258,9 @@ std::chrono::steady_clock::time_point r17StampAfterGraceNow()
 {
     R17StampAfterGrace &s = r17StampAfterGrace();
     const int n = s.calls.fetch_add( 1, std::memory_order_acq_rel );
-    if( n >= clipload::kStampGraceMs && !s.released.exchange( true ) )
+    if( n >= s.releaseAt.load( std::memory_order_acquire ) && !s.released.exchange( true ) )
     {
-        s.clock->now.store( 199, std::memory_order_release );
+        s.clock->now.store( s.stampValue.load( std::memory_order_acquire ), std::memory_order_release );
         s.clock->gate.release();
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
         while( !s.clock->stampTaken.load( std::memory_order_acquire ) && std::chrono::steady_clock::now() < until )
@@ -3281,6 +3283,8 @@ TEST(ClipLoadWorker, R17_A8_AStampAfterTheGraceCutoffIsNotAdmitted)
     r17StampAfterGrace().clock = clock;
     r17StampAfterGrace().calls.store( 0 );
     r17StampAfterGrace().released.store( false );
+    r17StampAfterGrace().releaseAt.store( clipload::kStampGraceMs );
+    r17StampAfterGrace().stampValue.store( 199 );
     FreeLog freed;
     Clip clip( 2174, 16200 );
     clipload::ClipLoader loader(
@@ -3314,6 +3318,69 @@ TEST(ClipLoadWorker, R17_A8_AStampAfterTheGraceCutoffIsNotAdmitted)
     ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
     ASSERT_EQ( 1, freed.total() );
     r17StampAfterGrace().clock.reset();
+}
+
+// r17 (adversary pass 10 A8, TIMING-BOUND SWEEP): the stamp grace wait, every timing input swept across its bound. The
+// grace clock is fake (1 ms per read; read 0 fixes the cutoff at +kStampGraceMs, no real sleep). The stamp is released on
+// read r, r = 0..60 (the cutoff is read 50), with publishedAt 199 (before the 200 ms deadline) and 200 (at it): 122 points.
+// The poll reads finished() BEFORE the clock, so a stamp released on read r is seen with read r+1. Oracle: adopted iff that
+// read is at or before the cutoff (r + 1 <= kStampGraceMs) and publishedAt < 200; otherwise Stalled (Deadline), no object.
+// A stamp never released inside the poll (r > 50) is released after load() returned (the watchdog stop).
+TEST(ClipLoadWorker, R17_A8_StampReleaseSweptAcrossTheGraceCutoff)
+{
+    int points = 0;
+    int mismatches = 0;
+    for( const qint64 stampValue : { qint64( 199 ), qint64( 200 ) } )
+    {
+        for( int r = 0; r <= 60; ++r )
+        {
+            auto clock = std::make_shared<StampClock>();
+            clock->blockStamp.store( true, std::memory_order_release );
+            r17StampAfterGrace().clock = clock;
+            r17StampAfterGrace().calls.store( 0 );
+            r17StampAfterGrace().released.store( false );
+            r17StampAfterGrace().releaseAt.store( r );
+            r17StampAfterGrace().stampValue.store( stampValue );
+            Clip clip( 2174, 16200 );
+            clipload::ClipLoader loader(
+                [clock, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
+                {
+                    clock->arm( 190, 205 );
+                    return &clip.video;
+                },
+                []( mlvObject_t * ) {} );
+            loader.setClock( stampClockFn( clock ) );
+            loader.setStampWaitClock( &r17StampAfterGraceNow, &r17NoSleep );
+            auto stop = std::make_shared<Latch>();
+            std::thread watchdog( [clock, stop]()
+            {
+                std::unique_lock<std::mutex> lock( stop->m );
+                stop->cv.wait_for( lock, std::chrono::milliseconds( 1500 ), [&stop]() { return stop->open; } );
+                lock.unlock();
+                clock->gate.release();
+            } );
+            const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A8-sweep" ) ), 200 );
+            stop->release();
+            watchdog.join();
+            pumpUntil( [&]() { return clock->stampTaken.load() && loader.abandonedRunning() == 0; }, 5000 );
+            const bool adopted = res.outcome == clipload::Outcome::Adopted && res.object != nullptr;
+            const bool expect = r + 1 <= clipload::kStampGraceMs && stampValue < 200;
+            const bool refusedRight = adopted || ( res.object == nullptr && res.outcome == clipload::Outcome::Stalled
+                                                   && res.stallReason == clipload::StallReason::Deadline );
+            if( adopted != expect || !refusedRight )
+            {
+                ++mismatches;
+                std::printf( "    A8 sweep stamp=%lld release=%d outcome=%s stall=%s expectAdopted=%d\n",
+                             static_cast<long long>( stampValue ), r, clipload::outcomeName( res.outcome ),
+                             clipload::stallReasonName( res.stallReason ), expect ? 1 : 0 );
+            }
+            ++points;
+        }
+    }
+    r17StampAfterGrace().clock.reset();
+    std::printf( "    stamp-grace sweep: points=%d mismatches=%d\n", points, mismatches );
+    ASSERT_EQ( 122, points );
+    ASSERT_EQ( 0, mismatches );
 }
 
 // r17 (adversary pass 10 A9): an allocation failure in the worker's preparatory queries (finalPathOf's buffer, the key
