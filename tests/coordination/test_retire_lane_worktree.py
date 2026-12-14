@@ -4428,8 +4428,9 @@ UNRESOLVED_EXECUTED_SITES = {
         (". ([scriptblock]::Create([string]$q.prelude))",
          "PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r3 (classified r3b, adversary r3b A1): inside the single-quoted here-string "
          "$child (the bounded rollout-lookup child, classified in ENCODED_LAUNCH_SITES). $q.prelude is the -TestChildPrelude "
-         "parameter of Get-CodexRolloutProviderEventKind, a test-only seam: '' in production (the one production caller, "
-         "Invoke-Lane.ps1, never passes it, and the child guards it with `if ($q.prelude)`); only test_coordination_guardrails.py "
+         "parameter of Get-CodexRolloutProviderEventKind, else the in-process $script:LANE_ROLLOUT_LOOKUP_TEST_PRELUDE (reset to "
+         "$null at load, never read from the environment; NARROWED-1 r3), a test-only seam: '' in production (the one production "
+         "caller, Invoke-Lane.ps1, passes neither, and the child guards it with `if ($q.prelude)`); only test_coordination_guardrails.py "
          "passes a literal, to make the child hang, exit non-zero, kill itself or print a chosen stdout. It runs inside the "
          "synchronous child, under the same deadline"),
         ("& ([scriptblock]::Create($body)) $p $tree",

@@ -4269,12 +4269,13 @@ def test_content_filter_r4_a2_a_sessions_root_on_a_vanished_drive_reads_null_and
 
 def test_content_filter_r3_a1_an_overrunning_lookup_books_ended_incomplete_exit_1(tmp_path, monkeypatch):
     # (a) end to end: this run's genuine terminal cyber_policy event, but the child lookup overruns its deadline (the
-    # environment delay seam, which can only make the lookup slower). Ended-incomplete / 1, never refused, within budget.
-    monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS", "120000")
+    # in-process prelude seam, which can only make the lookup slower; NARROWED-1 r3 pass on e1ec1c42 A5 retired the
+    # environment delay variable). Ended-incomplete / 1, never refused, within budget.
     monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS", "3000")
     t0 = time.monotonic()
     w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
-                                      exit_code=1, receipt=True, rollout=_content_filter_rollout())
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout(),
+                                      pre_lookup="$script:LANE_ROLLOUT_LOOKUP_TEST_PRELUDE = 'Start-Sleep -Milliseconds 120000'\n")
     assert time.monotonic() - t0 < 60
     assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
     # the environment can lower the deadline but never raise it above the 15 s default
@@ -4285,7 +4286,6 @@ def test_content_filter_r3_a1_an_overrunning_lookup_books_ended_incomplete_exit_
         assert out.returncode == 0, out.stderr
         assert out.stdout.strip().splitlines()[-1] == f"MS={want}", (value, out.stdout)
     # control: without the delay the same run is refused / 125 through the child
-    monkeypatch.delenv("MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS")
     monkeypatch.delenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS")
     w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
                                       exit_code=1, receipt=True, rollout=_content_filter_rollout())

@@ -996,9 +996,13 @@ $script:LANE_BOUNDED_CHILD_KILL_HOOK = $null
 # simulates a parent descheduled between the two). Never read from the environment.
 $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = $null
 # NARROWED-1 r1 (sol r5b A1, A2) test seam, in-process only: a scriptblock taking ($realMs, $point) that returns the elapsed
-# milliseconds Invoke-LaneBoundedChild uses at $point ('start', 'write', 'stdin', 'exit', 'exited', 'accept'). Never read
-# from the environment.
+# milliseconds Invoke-LaneBoundedChild uses at $point ('start', 'write', 'stdin', 'exit', 'exited', 'accept', 'finally').
+# Never read from the environment.
 $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = $null
+# NARROWED-1 r3 (pass on e1ec1c42 A5) test seam, in-process only: the child prelude used when a caller passes no
+# -TestChildPrelude (the Invoke-Lane wiring harness sets it to slow the lookup). It replaces the child's environment delay
+# variable, which every lane inherited. Never read from the environment.
+$script:LANE_ROLLOUT_LOOKUP_TEST_PRELUDE = $null
 # NARROWED-1 r2 (adversary pass 2 A2) test seam, in-process only: a scriptblock taking ($realMs, $point) that returns the
 # elapsed milliseconds of the termination grace at $point ('tree', 'tree-reap', 'single', 'single-wait', 'single-reap').
 # Never read from the environment.
@@ -1512,7 +1516,8 @@ function Get-CodexRolloutProviderEventKind {
         }
         $json = [pscustomobject]@{
             helper = $helper; sid = $sid; root = $root
-            notBeforeTicks = $NotBefore.ToUniversalTime().Ticks; prelude = $TestChildPrelude
+            notBeforeTicks = $NotBefore.ToUniversalTime().Ticks
+            prelude = if ($TestChildPrelude) { $TestChildPrelude } else { [string]$script:LANE_ROLLOUT_LOOKUP_TEST_PRELUDE }
         } | ConvertTo-Json -Compress
         # NARROWED-1 r1 (sol r5b A3): the request crosses stdin as Base64 of its UTF-8 bytes, which is ASCII in every code
         # page: the child's console decoded raw UTF-8 in the input code page (437), so C:\Users\Rene-acute\.codex became
@@ -1525,7 +1530,6 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $q = [System.Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())) | ConvertFrom-Json -NoEnumerate
 . $q.helper
-if ($env:MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS) }
 if ($q.prelude) { . ([scriptblock]::Create([string]$q.prelude)) }
 $k = Find-CodexRolloutProviderEventKind -SessionId $q.sid -Root $q.root -NotBefore ([datetime]::new([long]$q.notBeforeTicks, [System.DateTimeKind]::Utc))
 if ($k) { [Console]::Out.Write([string]$k) }
