@@ -133,6 +133,7 @@ struct LiveR4Ops
                 current = video->current_cached_frame;
             } );
         const bool picture = anyNonZero();
+        lastPicture = picture;
         lastRendered = active && current == frame && picture;
         // Pass-5 A3 on 6f72c6e5: the sentinel also survives a copy out of a worker's cache slot, which carries a
         // picture; the known-bad shortcut zeroes the output (video_mlv.c), so only a surviving sentinel with NO picture
@@ -143,6 +144,7 @@ struct LiveR4Ops
     }
     bool lastVisitServedByCache() { return lastServed; }
     bool lastVisitTookShortcut() { return lastShortcut; }
+    bool lastVisitHadPicture() { return lastPicture; }   // pass-7 A2: an expected-good visit with none is refused
     // One clean render (no cache yet), the trial's reference interval. It counts only when the foreground rendered
     // frame 1 itself and produced a picture (pass-3 A5: a failed render returns fast and must never become the
     // reference).
@@ -166,7 +168,7 @@ struct LiveR4Ops
     }
     mlvObject_t *video;
     std::vector<uint16_t> out;
-    bool lastServed = false, lastShortcut = false, lastRendered = false;
+    bool lastServed = false, lastShortcut = false, lastRendered = false, lastPicture = false;
 };
 
 using FakeR4Ops = r4policy::FakeOps;

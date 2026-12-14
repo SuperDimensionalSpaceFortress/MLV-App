@@ -100,6 +100,7 @@ enum class Outcome
     BadFrameStalled,       // a visit to a bad frame went past its bound: a stall, never retried
     CleanRenderFailed,     // the clean render failed (not counted; never enters the reference)
     TimingNotFinite,       // a recorded visit time is NaN or infinite
+    GoodFrameNoPicture,    // a visit the row expects good returned no picture: a damaged frame, never retried (pass-7 A2)
     InvalidFrames          // the frames asked for are outside the clip, or the row has no good frame to time
 };
 
@@ -139,6 +140,7 @@ inline const char *outcomeName( Outcome o )
     case Outcome::BadFrameStalled: return "REFUSED: a bad-frame visit went past its bound (stall)";
     case Outcome::CleanRenderFailed: return "NOT COUNTED: the clean render failed";
     case Outcome::TimingNotFinite: return "REFUSED: a visit time is not finite";
+    case Outcome::GoodFrameNoPicture: return "REFUSED: a frame expected good returned no picture (damaged)";
     case Outcome::InvalidFrames: return "REFUSED: frames outside the clip";
     }
     return "?";
@@ -164,7 +166,8 @@ struct SpanSample
 // when the cache holds frames); double visit(uint64_t frame); bool lastVisitServedByCache() (the visit just made was
 // served by a cache worker, read from that visit itself, never from residency afterwards: pass-3 A4); bool
 // lastVisitTookShortcut() (the visit just made returned on the known-bad check, before any decode or cache wait); bool
-// knownBad(uint64_t frame); uint64_t frames(). The caller prints the sample and then disables the cache.
+// lastVisitHadPicture() (the visit just made returned a picture; a frame the row expects good that returns none is
+// damaged and refuses the row at once: pass-7 A2 on ff5d5d47); bool knownBad(uint64_t frame); uint64_t frames(). The caller prints the sample and then disables the cache.
 template <typename Ops>
 Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
 {
@@ -197,11 +200,19 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     for( uint64_t i = k + 1; i < frames; ++i )
     {
         const double ms = ops.visit( i );
+        const bool picture = ops.lastVisitHadPicture();
         if( ops.lastVisitServedByCache() ) ++s.cachedGood;
         if( !finite( ms ) )   // A7: a NaN never drops out of the maximum
         {
             *out = s;
             return Outcome::TimingNotFinite;
+        }
+        // Pass-7 A2: classified by what the visit returned, not by its position: a damaged frame here is never a
+        // retryable good-frame overrun.
+        if( !picture )
+        {
+            *out = s;
+            return Outcome::GoodFrameNoPicture;
         }
         if( ms > s.worstGoodMs ) s.worstGoodMs = ms;
     }
@@ -239,6 +250,7 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
         const double ms = ops.visit( i );
         const bool served = ops.lastVisitServedByCache();
         const bool shortcut = ops.lastVisitTookShortcut();
+        const bool picture = ops.lastVisitHadPicture();
         if( !finite( ms ) )
         {
             *out = s;
@@ -247,6 +259,11 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
         if( ms > s.worstSpanMs ) s.worstSpanMs = ms;
         if( i == spanFirst - 1 )
         {
+            if( !picture )   // pass-7 A2 sibling: a damaged predecessor
+            {
+                *out = s;
+                return Outcome::GoodFrameNoPicture;
+            }
             if( served ) ++s.cachedGood;
             continue;
         }
@@ -268,9 +285,11 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     const bool comparable = ref->comparable( s.shortcutMask );
     s.seekMs = ops.visit( seekTo );
     s.seekRan = true;
+    const bool seekPicture = ops.lastVisitHadPicture();
     if( ops.lastVisitServedByCache() ) ++s.cachedGood;
     *out = s;
     if( !finite( s.seekMs ) ) return Outcome::TimingNotFinite;
+    if( !seekPicture ) return Outcome::GoodFrameNoPicture;   // pass-7 A2 sibling: a damaged seek target
     for( uint64_t i = spanFirst; i <= spanLast; ++i )
         if( !ops.knownBad( i ) ) return Outcome::SpanNotKnownBad;
     if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2 sibling: no good visit was served by a cache worker
@@ -316,6 +335,8 @@ struct FakeOps
         return false;
     }
     bool lastVisitTookShortcut() { return lastShortcut; }
+    bool lastPicture = true;   // a damaged frame never returns a picture (pass-7 A2)
+    bool lastVisitHadPicture() { return lastPicture; }
     bool cleanRender( double *ms )
     {
         *ms = clean;
@@ -326,6 +347,7 @@ struct FakeOps
     {
         if( visitsToBad.size() < frameCount ) visitsToBad.assign( frameCount, 0 );
         lastShortcut = isDamaged( frame ) && ( knownBad( frame ) || markedLate( frame ) );
+        lastPicture = !isDamaged( frame );
         if( frame < frameCount )
             ++visitsToBad[frame];
         else
