@@ -3752,6 +3752,123 @@ def test_nr1_adv2_a4_an_acl_denied_day_folder_reads_unreadable_never_missing(tmp
     assert c["state"] == "ok" and c["absent"] == "missing" and c["kind"] == "provider-content-filter", c
 
 
+# ---- NARROWED-1 r2, adversary pass on e50eb512 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1-r2-e50eb512) ----
+def test_nr1_r2_a1_a_kill_that_begins_after_its_limit_does_nothing(tmp_path):
+    # r2 pass 1 A1: the single kill was queued inside the grace but its pool thread could begin after it, and it then
+    # killed with no check. The kill re-reads the clock when it begins: past its limit it does nothing.
+    line = _nr1_pwsh(tmp_path, "r2-a1.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$res = foreach ($until in 0, 1e9) {\n"
+        "  $p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "  $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "  $k = Start-LaneBoundedChildKill -Process $p -Tree $false -Stopwatch $sw -UntilMs $until\n"
+        "  $err = Wait-LaneBoundedChildKill -Kill $k -WaitMs 5000\n"
+        "  $alive = -not $p.WaitForExit(1500)\n"
+        "  try { $p.Kill($true) } catch { }\n"
+        "  'U' + $until + '=' + $alive\n"
+        "}\n"
+        "$res -join '|'\n"))
+    assert line == "U0=True|U1000000000=False", line
+
+
+def test_nr1_r2_a2_cleanup_gets_only_what_is_left_of_the_callers_bound(tmp_path):
+    # r2 pass 1 A2 (stale grant): a parent that reached cleanup late opened a fresh full 2000 ms grace. Stop takes the
+    # caller's remaining bound; with 300 ms left and both kills failing on a live child it returns within ~300 ms.
+    line = _nr1_pwsh(tmp_path, "r2-a2-grace.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) throw 'Access is denied' }\n"
+        "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' -GraceMs 300 3>$null\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|MS=' + $ms\n"))
+    ok, ms = line.split("|")
+    assert ok == "OK=False" and int(ms[len("MS="):]) <= 300 + 250, line
+
+
+def test_nr1_r2_a2_a_start_that_outlives_the_deadline_is_not_waited_for(tmp_path):
+    # r2 pass 1 A2 (Process.Start blocks): the start is waited for only for what is left of the deadline; a start still
+    # running then is recorded, the call returns null at once, and the child is killed when its start returns.
+    pid_file = tmp_path / "r2-start.pid"
+    line = _nr1_pwsh(tmp_path, "r2-a2-start.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait' -or $point -ceq 'started') { 1e9 } else { $realMs } }\n"
+        f"$cmd = \"[IO.File]::WriteAllText('{pid_file}', [string]`$PID); Start-Sleep 60\"\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', $cmd) -StdinText '' -TimeoutMs 3000 3>$null\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | ForEach-Object { $_.Reason })\n"
+        "$deadline = [Diagnostics.Stopwatch]::StartNew(); $alive = $true\n"
+        f"while ($deadline.ElapsedMilliseconds -lt 8000) {{ if (Test-Path '{pid_file}') {{ $cp = [int](Get-Content '{pid_file}'); if ($null -eq (Get-Process -Id $cp -ErrorAction SilentlyContinue)) {{ $alive = $false; break }} }} elseif ($deadline.ElapsedMilliseconds -gt 4000) {{ $alive = $false; break }}; [Threading.Thread]::Sleep(100) }}\n"
+        "'R=' + [string]($null -eq $r) + '|MS=' + $ms + '|U=' + ($u -join ',') + '|ALIVE=' + $alive\n"))
+    f = dict(kv.split("=", 1) for kv in line.split("|"))
+    assert f["R"] == "True" and f["ALIVE"] == "False", line
+    assert "start-overran" in f["U"].split(",") or "process-survived-kill" not in f["U"].split(","), line
+    assert int(f["MS"]) <= 2000 + 250, line
+
+
+_R2_A3_PS = r"""
+. 'HELPER'
+$inv = [Globalization.CultureInfo]::InvariantCulture
+# a local DST change: the day after it, the UTC floor (NotBefore - 1 day) falls on the local date TWO days before
+$found = $null
+for ($d = [datetime]::new(2026, 1, 2, 0, 15, 0, [DateTimeKind]::Local); $d.Year -eq 2026; $d = $d.AddDays(1)) {
+    $nbU = $d.ToUniversalTime()
+    if ($nbU.AddDays(-1).ToLocalTime().Date -lt $d.Date.AddDays(-1)) { $found = $nbU; break }
+}
+if ($null -eq $found) { 'SKIP no DST change in this zone'; return }
+$startU = $found.AddDays(-1).AddMinutes(15)
+$day = $startU.ToLocalTime()
+$dir = [IO.Path]::Combine('ROOT', $day.ToString('yyyy', $inv), $day.ToString('MM', $inv), $day.ToString('dd', $inv))
+$null = [IO.Directory]::CreateDirectory($dir)
+$lines = [IO.File]::ReadAllLines('ROLLOUT')
+$meta = $lines[0] | ConvertFrom-Json
+$meta.payload.timestamp = $startU.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", $inv)
+$lines[0] = $meta | ConvertTo-Json -Compress -Depth 10
+[IO.File]::WriteAllLines([IO.Path]::Combine($dir, 'rollout-x-SID.jsonl'), $lines)
+$k = Find-CodexRolloutProviderEventKind -SessionId 'SID' -Root 'ROOT' -NotBefore $found
+'KIND=' + [string]$k
+"""
+
+
+def test_nr1_r2_a3_a_rollout_inside_the_floor_across_a_dst_change_is_read(tmp_path):
+    # r2 pass 1 A3: in a DST zone, the day after the change, the UTC floor's local date is two days before NotBefore's,
+    # and the folder loop started one day before NotBefore's local date: the only eligible rollout was never read.
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    rollout = tmp_path / "r2-a3-rollout.jsonl"
+    rollout.write_text(_content_filter_rollout(sid=sid)[1], encoding="utf-8", newline="")
+    got = _nr1_pwsh(tmp_path, "r2-a3.ps1", _R2_A3_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("ROOT", str(tmp_path / "s"))
+                    .replace("ROLLOUT", str(rollout)).replace("SID", sid))
+    if got.startswith("SKIP"):
+        pytest.skip(got)
+    assert got == "KIND=provider-content-filter", got
+
+
+def test_nr1_r2_a4_a_key_in_another_spelling_or_twice_is_no_proof(tmp_path):
+    # r2 pass 1 A4: the member reads are case-insensitive and ConvertFrom-Json keeps the last of two equal keys, so
+    # {"CODEX_ERROR_INFO": "cyber_policy"} and {"codex_error_info": "usage_limit_exceeded", "codex_error_info":
+    # "cyber_policy"} both proved provider-content-filter. Each key must appear once, in the writer's spelling.
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    nb = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _, text = _content_filter_rollout(sid=sid)
+    good_last = text.splitlines()[-1]
+    variants = {
+        "upper": good_last.replace('"codex_error_info"', '"CODEX_ERROR_INFO"'),
+        "duplicate": good_last.replace('"codex_error_info": "cyber_policy"',
+                                       '"codex_error_info": "usage_limit_exceeded", "codex_error_info": "cyber_policy"'),
+        "type twice": good_last.replace('"type": "event_msg"', '"type": "x", "type": "event_msg"'),
+        "Payload": good_last.replace('"payload":', '"Payload":'),
+        "control": good_last,
+    }
+    for label, last in variants.items():
+        assert label == "control" or last != good_last, label
+        root = tmp_path / ("keys-" + label.replace(" ", "-"))
+        _write_rollout(root, "".join(l + "\n" for l in text.splitlines()[:-1] + [last]), sid=sid)
+        want = "KIND=provider-content-filter" if label == "control" else "KIND="
+        assert _nr1_find(tmp_path, root, sid, nb) == want, label
+
+
 def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_session(tmp_path):
     # adversary r5 pass 12 A2 (major, introduced), its EXACT input: tool output that prints "--------", an id line and a second
     # "--------" AFTER the prompt echo and an exec marker. The pair is closed, but it is not codex's own header, so the id
