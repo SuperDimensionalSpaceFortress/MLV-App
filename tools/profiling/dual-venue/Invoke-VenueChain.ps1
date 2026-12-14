@@ -234,10 +234,16 @@ if ($LegSet) {
         $plannedType = Get-VenuePlannedLegType -SpecText $specText   # r6 (adversary-de8e3799.json A3): read at planning, before any leg runs
         # PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1 r4 (adversary-fb9fd8e3 A2): the scalar route applies the leg's typed auto-session refusal too, on the SAME decoded
         # bytes it hashed, before it queues, probes or claims (it used to append the leg and let the child refuse after the probe and the claim)
-        if (-not (Get-Command -Name Get-DvAutoSessionRunRefusal -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Function Get-DvAutoSessionRunRefusal -DisableNameChecking }
+        # r5 (r4 fast-suites FAIL: 12 chain + 2 claim-fifo mutation tests): the module is imported ONLY for a spec whose legType is ordinally "auto-session", the one
+        # leg type the refusal can name. An unconditional import broke every chain run from a copy that carries no DualVenueRunner.psm1 (the mutant runners); an
+        # auto-session spec still fails CLOSED when the module is missing (Import-Module throws and the chain stops before any probe or claim)
         $sSpec = try { $specText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $null }
-        $sAutoRefusal = Get-DvAutoSessionRunRefusal -Spec $sSpec
-        if ($null -ne $sAutoRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sAutoRefusal" }
+        $sLegType = $(if ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['legType']) { $sSpec.PSObject.Properties['legType'].Value } else { $null })
+        if ($sLegType -is [string] -and [string]::Equals($sLegType, 'auto-session', [StringComparison]::Ordinal)) {
+            if (-not (Get-Command -Name Get-DvAutoSessionRunRefusal -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Function Get-DvAutoSessionRunRefusal -DisableNameChecking -ErrorAction Stop }
+            $sAutoRefusal = Get-DvAutoSessionRunRefusal -Spec $sSpec
+            if ($null -ne $sAutoRefusal) { Stop-Usage "DVE_LEG_SPEC_INVALID leg '$legId': $sAutoRefusal" }
+        }
         for ($r = 1; $r -le $Repeats; $r++) {
             $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f ($plan.Count + 1), $legId, $(if ($Backend) { $Backend } else { 'spec' })); spec = $path; backend = $(if ($Backend) { $Backend } else { '' }); specSha256 = $specSha256; plannedLegType = $plannedType })
         }
