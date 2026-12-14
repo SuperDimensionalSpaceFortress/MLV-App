@@ -13114,6 +13114,34 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
                     bad.append({"name": name, "options": opts, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:], "runDirMade": self.run_dir.exists()})
         self.assertEqual(bad, [], bad)
 
+    def test_deadline_utc_caller_allscope_census_is_not_blinded_by_a_shadowing_variable_drive(self) -> None:
+        # r13 (adversary-5e8e506a.json A1, introduced by the r13 census): the AllScope census listed 'Variable:\', and a caller's own drive named Variable (a FileSystem
+        # drive made in the caller's scope) shadows the built-in one, so the census saw files, no AllScope variable, and admitted the run: an AllScope $PSDefaultParameterValues
+        # was then emptied by the reset (or threw untyped when ReadOnly), and an AllScope $deadlineGiven overwritten. The census now requires the Variable drive it reads to
+        # be the variable provider and every item it lists to be a variable, and the map's own AllScope test reads the variable directly again. 5e8e506a is RED.
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "not-a-time")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        shadow_root = self.case / "shadow-variable-drive"
+        shadow_root.mkdir(exist_ok=True)
+        bad = []
+        for name, value, tag in (("PSDefaultParameterValues", "@{'Get-Date:Format'='o'}", "BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED "),
+                                 ("deadlineGiven", "'outer'", "BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ")):
+            for opts in ("AllScope,ReadOnly", "AllScope"):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                script = ("& {\n"
+                          f"Set-Variable -Name {name} -Value {value} -Option {opts} -Force\n"
+                          f"New-PSDrive -Name Variable -PSProvider FileSystem -Root '{psq(shadow_root)}' -Scope Local | Out-Null\n"
+                          f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                          f"finally {{ [Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' CALLER=' + $(if ('{name}' -ceq 'deadlineGiven') {{ [string]$ExecutionContext.SessionState.PSVariable.GetValue('{name}') }} else {{ @($ExecutionContext.SessionState.PSVariable.GetValue('{name}').Keys) -join ',' }})) }}\n"
+                          "}\n")
+                r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+                usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+                want_caller = "RC=2 CALLER=outer" if name == "deadlineGiven" else "RC=2 CALLER=Get-Date:Format"
+                if (len(usage) != 1 or not usage[0].startswith(tag) or "UNTYPED" in r.stderr or want_caller not in r.stdout or self.run_dir.exists()):
+                    bad.append({"name": name, "options": opts, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
+
     def test_deadline_utc_allscope_engine_allowlist_covers_every_engine_allscope_variable(self) -> None:
         # r13 (A2 above): the refusal admits an AllScope variable only when its name is one the engine itself makes AllScope. A pwsh that adds one would refuse every run,
         # so the list is pinned against a fresh pwsh, in -Command and in -File form: every AllScope name there is on the runner's list (the refusal assigns nothing, so the
