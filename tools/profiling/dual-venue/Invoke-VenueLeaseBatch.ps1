@@ -339,6 +339,15 @@ public static class VenueLeaseBatchLexicalPath {
     [VenueLeaseBatchLexicalPath]::Full($Path)
 }
 
+function Test-VenueScriptPs1Name([string]$Path) {
+    # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r10 (adversary-9a212436.json A2): pwsh -File's own rule on Windows (CommandLineParameterParser) is EndsWith('.ps1', OrdinalIgnoreCase) on
+    # [IO.Path]::GetFullPath of the name with '/' made '\', not the extension of the raw name. GetFullPathNameW drops a trailing space or dot, so 'Invoke-VenueLeg.ps1 ' runs. It is
+    # judged here on the lexical full path, which reads no file. The 8.3 expansion .NET then adds is a disk read, so it is left out here; a leaf holding '~' is judged again on
+    # its expanded form after the startup Test-Path (SCRIPT_NOT_PS1 below). A name the lexical call cannot take is judged as written.
+    $full = try { Get-LexicalFullPath ($Path.Replace('/', '\')) } catch { $Path }
+    $full.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase)
+}
+
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json is split on commas (an entry that is itself an existing path is kept whole;
 # PWSH-FILE-ARRAY-PASSTHRU-1, test_pwsh_string_array_file_params.py).
 # adversary r2b A5: a $null list (-HeatFrom $null) or null entry binds, and Test-Path -LiteralPath $null throws: nulls are dropped first, on their own line so the pinned line below is unchanged
@@ -350,10 +359,24 @@ if (-not $UmRunScript) { $UmRunScript = Join-Path $here '..\um-run.ps1' }
 # VENUE-LEASE-PLAN-LEG-SPEC-COMMITTED-1 r8 (adversary-c5f7f0c8.json A3): pwsh -File's own rule on Windows: the file's extension is .ps1, in any case. A -LegScript, -QuietScript or
 # -ExportBudgetScript named otherwise (Invoke-VenueLeg.txt) parses at every probe and is refused by pwsh -File only at its launch, the leg's inside the open lease; a -UmRunScript
 # named otherwise is no script for & at all (& hands it to its file association). Each is refused here, before anything is read or claimed.
+# r10 (adversary-9a212436.json A2): a script pwsh -File launches is judged by pwsh's own rule (Test-VenueScriptPs1Name: the normalised name, so a trailing space or dot is
+# dropped as pwsh drops it). -UmRunScript is run with &, not pwsh -File, and keeps the raw-extension rule.
 foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-UmRunScript', $UmRunScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
-    if ($named[1] -and -not [string]::Equals([IO.Path]::GetExtension([string]$named[1]), '.ps1', [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' does not end in .ps1: pwsh -File refuses any other file, and & would hand it to its file association" }
+    if (-not $named[1]) { continue }
+    $isPs1 = $(if ($named[0] -ceq '-UmRunScript') { [string]::Equals([IO.Path]::GetExtension([string]$named[1]), '.ps1', [StringComparison]::OrdinalIgnoreCase) } else { Test-VenueScriptPs1Name ([string]$named[1]) })
+    if (-not $isPs1) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' does not end in .ps1: pwsh -File refuses any other file, and & would hand it to its file association" }
 }
 foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
+# r10 (adversary-9a212436.json A2): an 8.3 alias ends .PS1 for a long name ending .ps1x too, and pwsh -File expands it and refuses that file after open, the leg's inside the
+# lease. When the leaf of -QuietScript or -LegScript holds '~', it is judged again on [IO.Path]::GetFullPath, the very name pwsh -File tests. The expansion is a metadata lookup
+# of the path the Test-Path above has just found, like the real um-run.ps1 comparison below. -ExportBudgetScript (an offline seam with no startup read) keeps the lexical rule;
+# an alias of a .ps1x budget seam stays OPEN, card=owed.
+foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript))) {
+    $spelled = ([string]$named[1]).Replace('/', '\')
+    if (-not [IO.Path]::GetFileName($spelled).Contains('~')) { continue }
+    $expanded = try { [IO.Path]::GetFullPath($spelled) } catch { '' }
+    if (-not $expanded.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_NOT_PS1 $($named[0]) '$($named[1])' is the short name of '$expanded', which does not end in .ps1: pwsh -File expands the name and refuses that file" }
+}
 # r8 pass 1 (adversary-42be4245.json A1): a script pwsh -File launches must be a file at the path pwsh -File opens, the .NET one. 'FileSystem::C:\...\Invoke-VenueLeg.ps1' is a Leaf
 # to Test-Path, but [IO.Path]::GetFullPath reads it as a folder under the current directory: the leg checkout above it did not exist, the commitment check had nothing to judge,
 # and pwsh -File refused the leg inside the lease. A script whose path PowerShell resolves to another file than pwsh -File opens is refused here (& resolves provider paths, so
@@ -372,7 +395,9 @@ foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -Li
 foreach ($named in @(@('-QuietScript', $QuietScript), @('-LegScript', $LegScript), @('-ExportBudgetScript', $ExportBudgetScript))) {
     if (-not $named[1]) { continue }
     $netSide = try { [IO.Path]::TrimEndingDirectorySeparator((Get-LexicalFullPath ([string]$named[1]))) } catch { '' }
-    $psSide = $(if ($named[0] -ceq '-ExportBudgetScript' -and [string]$named[1] -match '^([A-Za-z]:[\\/]|[\\/]{2})') { $netSide } else { try { [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])) } catch { '' } })
+    # r10 (adversary-9a212436.json A2): the session's answer is made lexical the same way (it keeps a trailing space or dot that pwsh -File drops, so 'x.ps1 ' named one file
+    # on both sides and was refused). A provider path or session-only PSDrive still resolves to another full path than pwsh -File opens.
+    $psSide = $(if ($named[0] -ceq '-ExportBudgetScript' -and [string]$named[1] -match '^([A-Za-z]:[\\/]|[\\/]{2})') { $netSide } else { try { [IO.Path]::TrimEndingDirectorySeparator((Get-LexicalFullPath ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$named[1])))) } catch { '' } })
     if (-not $psSide -or -not [string]::Equals($psSide, $netSide, [StringComparison]::OrdinalIgnoreCase)) { Stop-Usage "SCRIPT_PATH_NOT_NATIVE $($named[0]) '$($named[1])' resolves to '$psSide' here, but pwsh -File opens '$netSide' (GetFullPathNameW); a PowerShell provider path such as FileSystem::C:\... is not a path pwsh -File opens" }
 }
 # The caps hold against the real um-run.ps1 (by path or by content): only an offline stub may shorten the cooldown or the budget window.

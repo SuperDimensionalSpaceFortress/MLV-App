@@ -10831,21 +10831,26 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         names = sorted({f"C:{rng.choice(['/', chr(92)])}r10{rng.choice(['/', chr(92)])}{rng.choice(stems)}{rng.choice(exts)}{rng.choice(tails)}" for _ in range(400)})
         self.assertGreater(len(names), 120)
         text = RUNNER.read_text(encoding="utf-8")
-        fn = text[text.index("function Get-LexicalFullPath("):]
-        fn = fn[:fn.index("\n}\n") + 3]
-        rule = text[text.index("function Test-VenueScriptPs1Name("):]
-        rule = rule[:rule.index("\n}\n") + 3]
+        # Get-LexicalFullPath (its here-string holds a column-0 '}') through the end of Test-VenueScriptPs1Name, the function right after it
+        rule_at = text.index("function Test-VenueScriptPs1Name(")
+        fns = text[text.index("function Get-LexicalFullPath("):text.index("\n}\n", rule_at) + 3]
         lst = self.tmp / "r10-a2-names.json"
         lst.write_text(json.dumps(names), encoding="utf-8")
-        ps = (fn + rule + f"$names = Get-Content -LiteralPath '{psq(lst)}' -Raw | ConvertFrom-Json\n"
+        ps = (fns + f"$names = Get-Content -LiteralPath '{psq(lst)}' -Raw | ConvertFrom-Json\n"
               "foreach ($n in $names) { $o = [IO.Path]::GetFullPath($n.Replace('/', '\\')).EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase); "
-              "$g = Test-VenueScriptPs1Name $n; if ($o -ne $g) { \"DIFF [$n] oracle=$o got=$g\" } }\n'DONE'\n")
+              "$g = Test-VenueScriptPs1Name $n; if ($o -ne $g) { \"DIFF [$n] oracle=$o got=$g\" } }\n"
+              # control: the pre-r10 raw-extension rule must disagree with the oracle on some generated name, or the generator does not reach the defect
+              "$raw = @($names | Where-Object { [IO.Path]::GetFullPath($_.Replace('/', '\\')).EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase) -ne "
+              "[string]::Equals([IO.Path]::GetExtension($_), '.ps1', [StringComparison]::OrdinalIgnoreCase) }).Count\n\"RAWDIFF $raw\"\n'DONE'\n")
         script = self.tmp / "r10-a2-differential.ps1"
         script.write_text(ps, encoding="utf-8")
         r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=120)
         out = r.stdout + r.stderr
         self.assertTrue(r.stdout.strip().endswith("DONE"), out)
         self.assertEqual([ln for ln in out.splitlines() if ln.startswith("DIFF")], [])
+        raw = [int(ln.split()[1]) for ln in r.stdout.splitlines() if ln.startswith("RAWDIFF ")]
+        self.assertEqual(len(raw), 1, out)
+        self.assertGreater(raw[0], 10, f"control: the raw-extension rule agrees with pwsh on every generated name, so the generator misses the defect: {out}")
 
     def test_committed_spec_r9_a1_lexical_full_path_differential_against_get_full_path(self) -> None:
         # Oracle: [IO.Path]::GetFullPath of the same spelling with every '~' swapped for a private-use character and swapped back (GetFullPathNameW treats both as ordinary
