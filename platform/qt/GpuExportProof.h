@@ -191,7 +191,20 @@ namespace gpu_export_dev_proof {
 
 bool recorded();
 const char *receiptPath();
+/* adversary 6e788946 A5: true only for a measured, passing receipt: schema, status "passed", non-blank host, GPU name and
+ * driver, a 40-hex source commit, non-zero app/DLL/packet SHA-256s, a parsable createdUtc, a non-empty test list with no
+ * failures, integral counts with 0 < gpuReplacedFrames <= dngPairsMatched <= filesCompared and mismatched == 0. */
+bool validateReceipt( const QJsonObject &receipt, QString *why = nullptr );
 
 } // namespace gpu_export_dev_proof
+
+namespace gpu_export_proof {
+
+/* adversary 6e788946 A6: the backend name a GPU export child asks the DLL for (MLVAPP_GPU_EXPORT_BACKEND, else
+ * MLVAPP_GPU_RECON_BACKEND, else "cuda", the loader's order in llrawproc.c). The CUDA DLL accepts exactly "cuda";
+ * anything else makes GPU export unavailable, with *why naming the variable. */
+bool exportBackendSelectorUsable( QString *why = nullptr );
+
+} // namespace gpu_export_proof
 
 #endif // GPUEXPORTPROOF_H

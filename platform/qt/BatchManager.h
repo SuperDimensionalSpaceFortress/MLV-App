@@ -133,6 +133,24 @@ public:
     QString lastGpuVerificationError() const { return m_lastVerifyError; }
     /* The .json report of the latest completed compare (a .txt defect report sits beside it), or empty. */
     QString lastGpuCompareReportPath() const { return m_lastCompareReportPath; }
+    /* adversary 6e788946 A1: the final status of the latest compare (identical, DELTA, inconclusive or cancelled, with
+     * any report-save warning), kept so the panel can show it after the compare ends; empty before the first. */
+    QString lastGpuCompareStatus() const { return m_lastCompareStatus; }
+
+    /* Writes <storeDir>/gpu-compare-reports/<stem>.json and .txt (stem: the UTC time; -1..-99 when taken). Names are
+     * claimed exclusively, so an existing report is never overwritten (adversary 6e788946 A4), and a pair whose second
+     * file fails is removed again (A3). Returns the .json path, or empty with *error. failTextForTest makes the .txt
+     * write fail. Public for the console tests; runs on the compare worker thread. */
+    static QString saveCompareReport( const QString &storeDir, const GpuExportProof &proof, QString *error,
+                                      const QString &stem = QString(), bool failTextForTest = false );
+    /* How a finished compare worker's result is settled (adversary 6e788946 A7): decided = a late cancel may not
+     * discard it; compared = a report is written. A counted delta survives a cancel. Public for the console tests. */
+    struct CompareSettlement
+    {
+        bool decided = false;
+        bool compared = false;
+    };
+    static CompareSettlement settleComparison( GpuExportProof *work, bool compareOk, bool compareCancelled );
     /* Compare GPU and CPU export: export the job once on the CPU and once on the GPU into a local scratch folder,
      * compare every file, and write a report to <store>/gpu-compare-reports/. Needs the queue idle. */
     bool verifyGpuExport( const QString &jobId, QString *error );
@@ -210,6 +228,7 @@ private:
         QueuedJob cpuJob;
         QueuedJob gpuJob;
         GpuExportProof proof;
+        QStringList inputFingerprint; /* exportInputsFingerprint at setup */
         QThread *workerThread = nullptr;
     };
 
@@ -226,8 +245,12 @@ private:
     /* Says what the finished compare found (identical, DELTA or inconclusive); never touches the gate. */
     void publishCompareResult( const QString &reportPath, const QString &reportError );
     void reportCompareInconclusive( const QString &reason );
-    /* Writes <storeDir>/gpu-compare-reports/<utc stamp>.json and .txt; returns the .json path, or empty with *error. */
-    static QString saveCompareReport( const QString &storeDir, const GpuExportProof &proof, QString *error );
+    /* Emits a compare's final status and keeps it for lastGpuCompareStatus(). */
+    void endCompareStatus( const QString &text );
+    /* adversary 6e788946 A2: what the export reads besides the app, DLL and GPU: <Documents>/mlv-dng-params.txt and the
+     * job and clip receipts by SHA-256, each clip by size and time. A change between the stages is inconclusive. */
+    static QStringList exportInputsFingerprint( const BatchJob &job );
+    static QString describeExportInputChange( const QStringList &before, const QStringList &now );
     ProofProbeConfig currentProbeConfig() const;
     static GpuExportIdentity probeGpuIdentityOffThread( const ProofProbeConfig &cfg, QString *errorOut = nullptr );
     static QString chooseGpuProofScratchParent( const QString &scratchParentForTest,
@@ -283,6 +306,7 @@ private:
     std::shared_ptr<std::atomic<bool>> m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     QString m_lastVerifyError;
     QString m_lastCompareReportPath;
+    QString m_lastCompareStatus;
     bool m_devProofRecorded = gpu_export_dev_proof::recorded();
     GpuGateSnapshot m_gateSnapshot;
     uint64_t m_gpuGateRefreshGen = 0;

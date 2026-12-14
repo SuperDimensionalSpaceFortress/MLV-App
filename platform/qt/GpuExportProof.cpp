@@ -1755,4 +1755,88 @@ const char *receiptPath()
     return "docs/receipts/gpu-export-dev-proof.json";
 }
 
+bool validateReceipt( const QJsonObject &o, QString *why )
+{
+    auto fail = [why]( const QString &reason ) {
+        if( why ) *why = reason;
+        return false;
+    };
+    auto text = [&o]( const char *key ) { return o.value( QLatin1String( key ) ).toString().trimmed(); };
+    auto isText = [&o]( const char *key ) {
+        const QJsonValue v = o.value( QLatin1String( key ) );
+        return v.isString() && !v.toString().trimmed().isEmpty();
+    };
+    auto nonZeroSha = [&o]( const char *key ) {
+        const QString h = o.value( QLatin1String( key ) ).toString();
+        return gpu_export_proof::isValidSha256Hex( h ) && h != QString( 64, QLatin1Char('0') );
+    };
+    auto count = []( const QJsonObject &from, const char *key, qint64 *out ) {
+        return readExactInt64( from, QString::fromLatin1( key ), out );
+    };
+
+    if( o.value( QStringLiteral("schema") ).toString() != QLatin1String("mlvapp.gpu-export-dev-proof/1") )
+        return fail( QStringLiteral("unsupported dev proof schema") );
+    if( o.value( QStringLiteral("status") ).toString() != QLatin1String("passed") )
+        return fail( QStringLiteral("dev proof status is '%1', not passed").arg( text( "status" ) ) );
+    for( const char *key : { "host", "gpuName", "driverVersion", "evidencePacket" } )
+        if( !isText( key ) ) return fail( QStringLiteral("dev proof field %1 is missing or blank").arg( QLatin1String( key ) ) );
+    const QString commit = o.value( QStringLiteral("sourceCommit") ).toString();
+    bool commitHex = commit.size() == 40;
+    for( const QChar c : commit )
+        if( !( ( c >= QLatin1Char('0') && c <= QLatin1Char('9') ) || ( c >= QLatin1Char('a') && c <= QLatin1Char('f') ) ) ) commitHex = false;
+    if( !commitHex ) return fail( QStringLiteral("dev proof sourceCommit is not a 40-hex commit") );
+    for( const char *key : { "appSha256", "reconDllSha256", "evidencePacketSha256" } )
+        if( !nonZeroSha( key ) ) return fail( QStringLiteral("dev proof field %1 is not a SHA-256").arg( QLatin1String( key ) ) );
+    if( !QDateTime::fromString( o.value( QStringLiteral("createdUtc") ).toString(), Qt::ISODate ).isValid() )
+        return fail( QStringLiteral("dev proof createdUtc is not an ISO date") );
+
+    const QJsonValue testsVal = o.value( QStringLiteral("tests") );
+    if( !testsVal.isArray() || testsVal.toArray().isEmpty() ) return fail( QStringLiteral("dev proof lists no tests") );
+    qint64 passedTotal = 0;
+    for( const QJsonValue &t : testsVal.toArray() )
+    {
+        const QJsonObject to = t.toObject();
+        qint64 passed = -1, skipped = -1, failed = 0;
+        if( !t.isObject() || to.value( QStringLiteral("name") ).toString().trimmed().isEmpty()
+         || !count( to, "passed", &passed ) || !count( to, "skipped", &skipped ) || passed < 0 || skipped < 0
+         || ( to.contains( QStringLiteral("failed") ) && ( !count( to, "failed", &failed ) || failed != 0 ) ) )
+            return fail( QStringLiteral("dev proof test entry is malformed or has failures") );
+        if( !checkedAddInt64( passedTotal, passed, &passedTotal ) ) return fail( QStringLiteral("dev proof test counts overflow") );
+    }
+    if( passedTotal <= 0 ) return fail( QStringLiteral("dev proof tests passed nothing") );
+
+    qint64 files = 0, pairs = 0, gpuFrames = 0, mismatched = -1;
+    if( !count( o, "filesCompared", &files ) || !count( o, "dngPairsMatched", &pairs )
+     || !count( o, "gpuReplacedFrames", &gpuFrames ) || !count( o, "mismatched", &mismatched ) )
+        return fail( QStringLiteral("dev proof counts are missing or not whole numbers") );
+    if( mismatched != 0 ) return fail( QStringLiteral("dev proof has %1 mismatched file(s)").arg( mismatched ) );
+    if( files <= 0 || pairs <= 0 || gpuFrames <= 0 ) return fail( QStringLiteral("dev proof compared nothing on the GPU") );
+    if( pairs > files || gpuFrames > pairs )
+        return fail( QStringLiteral("dev proof counts contradict (files %1, DNG pairs %2, GPU frames %3)")
+                         .arg( files ).arg( pairs ).arg( gpuFrames ) );
+    if( why ) why->clear();
+    return true;
+}
+
 } // namespace gpu_export_dev_proof
+
+namespace gpu_export_proof {
+
+bool exportBackendSelectorUsable( QString *why )
+{
+    const char *names[] = { "MLVAPP_GPU_EXPORT_BACKEND", "MLVAPP_GPU_RECON_BACKEND" };
+    for( const char *name : names )
+    {
+        const QByteArray value = qgetenv( name );
+        if( value.isEmpty() ) continue; /* the loader skips an unset or empty variable */
+        if( value == "cuda" ) break;
+        if( why )
+            *why = QStringLiteral("%1=%2 selects a backend the CUDA DLL does not accept (it takes exactly \"cuda\")")
+                       .arg( QLatin1String( name ), QString::fromLocal8Bit( value ) );
+        return false;
+    }
+    if( why ) why->clear();
+    return true;
+}
+
+} // namespace gpu_export_proof

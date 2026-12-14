@@ -1618,9 +1618,9 @@ void BatchManager::updateGateSnapshotFromState( const GpuExportIdentity &id )
         m_gateSnapshot.reason = tr( "no developer GPU export proof is recorded in this build (%1)" )
                                     .arg( QString::fromLatin1( gpu_export_dev_proof::receiptPath() ) );
     }
-    else if( !id.backendUsable( &why ) )
+    else if( !id.backendUsable( &why ) || !gpu_export_proof::exportBackendSelectorUsable( &why ) )
     {
-        m_gateSnapshot.reason = why;
+        m_gateSnapshot.reason = why; /* adversary 6e788946 A6: the child inherits the selector; the DLL takes only "cuda" */
     }
     else
     {
@@ -1763,6 +1763,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         bool claimed = false;
         bool hasProbedIdentity = false;
         GpuExportIdentity identity;
+        QStringList inputFingerprint;
         QString error;
         QString base;
         QString root;
@@ -1801,11 +1802,12 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         res->identity = probeGpuIdentityOffThread( probeCfg, nullptr );
         res->hasProbedIdentity = true;
         QString unusable;
-        if( !res->identity.backendUsable( &unusable ) )
+        if( !res->identity.backendUsable( &unusable ) || !gpu_export_proof::exportBackendSelectorUsable( &unusable ) )
         {
             failSetup( unusable );
             return;
         }
+        res->inputFingerprint = exportInputsFingerprint( sourceJob );
         if( cancelFlag && cancelFlag->load( std::memory_order_acquire ) )
         {
             res->cancelled = true;
@@ -2052,12 +2054,12 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
                 m_proofRun.root = res->root;
                 m_proofRun.createdScratchParent = res->createdScratchParent;
                 m_proofRun.runDirPin = std::move( res->runDirPin );
-                emit gpuProofStatus( tr( "GPU/CPU compare cancelled" ) );
+                endCompareStatus( tr( "GPU/CPU compare cancelled" ) );
                 finishProof( false );
                 return;
             }
             m_proofRun.cleanupRefused = res->cleanupRefused;
-            emit gpuProofStatus( tr( "GPU/CPU compare cancelled" ) );
+            endCompareStatus( tr( "GPU/CPU compare cancelled" ) );
             finalizeProofCleanupDone();
             return;
         }
@@ -2072,6 +2074,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         m_proofRun.cpuJob = res->cpuJob;
         m_proofRun.gpuJob = res->gpuJob;
         m_proofRun.proof.identity = res->identity;
+        m_proofRun.inputFingerprint = res->inputFingerprint;
         m_proofRun.proof.expectedClips = expectedClips;
         m_proofRun.proof.createdUtc = res->createdUtc;
         m_proofRun.proof.jobName = res->jobName;
@@ -2116,7 +2119,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
     if( stopped || ( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
     {
         /* A cancelled compare shows nothing and reports nothing. */
-        emit gpuProofStatus( tr( "GPU/CPU compare cancelled" ) );
+        endCompareStatus( tr( "GPU/CPU compare cancelled" ) );
         finishProof( false );
         return;
     }
@@ -2141,6 +2144,8 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
         const QString gpuOutputPath = m_proofRun.gpuJob.job.outputPath;
         const QString gpuJobFile = m_proofRun.gpuJobFile;
         const bool createdParent = m_proofRun.createdScratchParent;
+        const QStringList inputFingerprint = m_proofRun.inputFingerprint;
+        const BatchJob sourceJob = m_proofRun.cpuJob.job;
         std::shared_ptr<std::atomic<bool>> cancelFlag = m_verifyCancelled;
 
         struct GpuProbeResult
@@ -2174,7 +2179,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
         res->runDirPin = std::move( m_proofRun.runDirPin );
 
         QThread *thread = QThread::create(
-            [res, probeCfg, expectedId, base, root, gpuOutputPath, gpuJobFile, createdParent, cancelFlag]() {
+            [res, probeCfg, expectedId, base, root, gpuOutputPath, gpuJobFile, createdParent, inputFingerprint, sourceJob, cancelFlag]() {
             auto cleanAndFail = [&]( const QString &errMsg, bool wasCancelled ) {
                 if( !wasCancelled )
                 {
@@ -2199,7 +2204,10 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             res->hasProbedIdentity = true;
             /* Evaluate the completed hardware/binary identity probe BEFORE checking late cancel so a
              * detected GPU/driver/DLL swap always makes the compare inconclusive. */
-            const QString changed = describeIdentityChange( expectedId, res->nowIdentity );
+            QString changed = describeIdentityChange( expectedId, res->nowIdentity );
+            if( changed.isEmpty() ) changed = describeExportInputChange( inputFingerprint, exportInputsFingerprint( sourceJob ) );
+            if( changed.isEmpty() && !gpu_export_proof::exportBackendSelectorUsable( &changed ) )
+                changed = QStringLiteral("the GPU backend became unusable (%1)").arg( changed );
             if( !changed.isEmpty() )
             {
                 cleanAndFail( QStringLiteral("%1 before the GPU stage launched").arg( changed ), false );
@@ -2266,7 +2274,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             }
             if( res->cancelled || ( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
             {
-                emit gpuProofStatus( tr( "GPU/CPU compare cancelled" ) );
+                endCompareStatus( tr( "GPU/CPU compare cancelled" ) );
                 finishProof( false );
                 return;
             }
@@ -2306,7 +2314,7 @@ void BatchManager::compareProof()
     if( !m_proofRun.confirmedReceiptFailure
      && m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) )
     {
-        emit gpuProofStatus( tr( "GPU/CPU compare cancelled" ) );
+        endCompareStatus( tr( "GPU/CPU compare cancelled" ) );
         finishProof( false );
         return;
     }
@@ -2318,7 +2326,7 @@ void BatchManager::compareProof()
     if( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) )
     {
         m_proofRun.comparing = false;
-        emit gpuProofStatus( tr( "GPU/CPU compare cancelled" ) );
+        endCompareStatus( tr( "GPU/CPU compare cancelled" ) );
         finishProof( false );
         return;
     }
@@ -2329,6 +2337,8 @@ void BatchManager::compareProof()
     const QString storeDir = m_store.directory();
     const bool createdParent = m_proofRun.createdScratchParent;
     const ProofProbeConfig probeCfg = currentProbeConfig();
+    const QStringList inputFingerprint = m_proofRun.inputFingerprint;
+    const BatchJob sourceJob = m_proofRun.cpuJob.job;
     std::shared_ptr<std::atomic<bool>> cancelFlag = m_verifyCancelled;
 
     struct CompareState
@@ -2347,7 +2357,8 @@ void BatchManager::compareProof()
     state->work = m_proofRun.proof;
     state->runDirPin = std::move( m_proofRun.runDirPin );
 
-    QThread *thread = QThread::create( [state, base, root, cpuRoot, gpuRoot, storeDir, createdParent, probeCfg, cancelFlag]() {
+    QThread *thread = QThread::create( [state, base, root, cpuRoot, gpuRoot, storeDir, createdParent, probeCfg,
+                                        inputFingerprint, sourceJob, cancelFlag]() {
         auto isCancelledNow = [&]() {
             return cancelFlag && cancelFlag->load( std::memory_order_acquire );
         };
@@ -2373,19 +2384,17 @@ void BatchManager::compareProof()
                 const bool compareOk = state->work.compareTrees( cpuRoot, gpuRoot, &error, cancelFlag.get(), &compareCancelled );
                 if( !compareOk && !compareCancelled && state->work.comparisonError.isEmpty() )
                     state->work.comparisonError = error.isEmpty() ? QStringLiteral("comparison failed") : error;
-                if( !compareCancelled )
+                const CompareSettlement settled = settleComparison( &state->work, compareOk, compareCancelled );
+                state->decided = settled.decided;
+                state->compared = settled.compared;
+                if( state->compared )
                 {
-                    /* A finished comparison (or a non-cancelled compare error) beats a late cancel. */
-                    state->decided = true;
-                    state->compared = compareOk;
-                }
-                if( compareOk )
-                {
-                    /* Re-check binaries/GPU identity off the GUI thread: a change mid-run makes the result
-                     * inconclusive (a delta could come from the change, not the GPU path). */
+                    /* Re-check binaries/GPU identity and the export inputs off the GUI thread: a change mid-run makes
+                     * the result inconclusive (a delta could come from the change, not the GPU path). */
                     state->nowIdentity = probeGpuIdentityOffThread( probeCfg, nullptr );
                     state->hasProbedIdentity = true;
-                    const QString changed = describeIdentityChange( state->work.identity, state->nowIdentity );
+                    QString changed = describeIdentityChange( state->work.identity, state->nowIdentity );
+                    if( changed.isEmpty() ) changed = describeExportInputChange( inputFingerprint, exportInputsFingerprint( sourceJob ) );
                     if( !changed.isEmpty() )
                         state->work.comparisonError = QStringLiteral("%1 during the compare").arg( changed );
                 }
@@ -2419,7 +2428,7 @@ void BatchManager::compareProof()
         }
         if( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) )
         {
-            emit gpuProofStatus( tr( "GPU/CPU compare cancelled" ) );
+            endCompareStatus( tr( "GPU/CPU compare cancelled" ) );
             finishProof( false );
             return;
         }
@@ -2428,22 +2437,13 @@ void BatchManager::compareProof()
     thread->start();
 }
 
-QString BatchManager::saveCompareReport( const QString &storeDir, const GpuExportProof &proof, QString *error )
+QString BatchManager::saveCompareReport( const QString &storeDir, const GpuExportProof &proof, QString *error,
+                                        const QString &stemIn, bool failTextForTest )
 {
     const QString dir = QDir( storeDir ).filePath( QStringLiteral("gpu-compare-reports") );
-    const QString stamp = QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmsszzzZ") );
-    QString jsonPath;
-    QString txtPath;
-    for( int n = 0; n < 100; ++n )
-    {
-        const QString name = n == 0 ? stamp : QStringLiteral("%1-%2").arg( stamp ).arg( n );
-        jsonPath = QDir( dir ).filePath( name + QStringLiteral(".json") );
-        txtPath = QDir( dir ).filePath( name + QStringLiteral(".txt") );
-        if( !QFileInfo::exists( jsonPath ) && !QFileInfo::exists( txtPath ) ) break;
-    }
-    if( gpu_export_proof::hasLinkedAncestorOrSelf( dir )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( jsonPath )
-     || gpu_export_proof::hasLinkedAncestorOrSelf( txtPath ) )
+    const QString stem = stemIn.isEmpty()
+        ? QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmsszzzZ") ) : stemIn;
+    if( gpu_export_proof::hasLinkedAncestorOrSelf( dir ) )
     {
         if( error ) *error = tr( "%1 crosses a link or reparse point" ).arg( QDir::toNativeSeparators( dir ) );
         return QString();
@@ -2453,21 +2453,118 @@ QString BatchManager::saveCompareReport( const QString &storeDir, const GpuExpor
         if( error ) *error = tr( "cannot create %1" ).arg( QDir::toNativeSeparators( dir ) );
         return QString();
     }
-    if( !proof.save( jsonPath, error ) ) return QString();
-    if( gpu_export_proof::hasLinkedAncestorOrSelf( txtPath )
+    /* Claim both names with NewOnly (fails when the name exists, without a check-then-write race), so an existing
+     * report is never overwritten (A4); then fill them atomically. Anything that fails removes only what we claimed. */
+    auto claim = []( const QString &path ) {
+        if( gpu_export_proof::hasLinkedAncestorOrSelf( path ) ) return false;
+        QFile f( path );
+        return f.open( QIODevice::WriteOnly | QIODevice::NewOnly );
+    };
+    QString jsonPath;
+    QString txtPath;
+    for( int n = 0; n < 100 && jsonPath.isEmpty(); ++n )
+    {
+        const QString name = n == 0 ? stem : QStringLiteral("%1-%2").arg( stem ).arg( n );
+        const QString j = QDir( dir ).filePath( name + QStringLiteral(".json") );
+        const QString t = QDir( dir ).filePath( name + QStringLiteral(".txt") );
+        if( QFileInfo::exists( j ) || QFileInfo::exists( t ) ) continue;
+        if( !claim( j ) ) continue;
+        if( !claim( t ) )
+        {
+            QFile::remove( j );
+            continue;
+        }
+        jsonPath = j;
+        txtPath = t;
+    }
+    if( jsonPath.isEmpty() )
+    {
+        if( error ) *error = tr( "no free report name for %1 in %2" ).arg( stem, QDir::toNativeSeparators( dir ) );
+        return QString();
+    }
+    auto rollback = [&]() {
+        QFile::remove( jsonPath );
+        QFile::remove( txtPath );
+    };
+    if( !proof.save( jsonPath, error ) )
+    {
+        rollback();
+        return QString();
+    }
+    if( failTextForTest || gpu_export_proof::hasLinkedAncestorOrSelf( txtPath )
      || !writeAtomically( txtPath, proof.defectReport().toUtf8() ) )
     {
-        if( error ) *error = tr( "cannot write %1" ).arg( QDir::toNativeSeparators( txtPath ) );
+        rollback(); /* A3: never leave a .json without its defect text */
+        if( error ) *error = tr( "cannot write %1; nothing was kept" ).arg( QDir::toNativeSeparators( txtPath ) );
         return QString();
     }
     return jsonPath;
+}
+
+BatchManager::CompareSettlement BatchManager::settleComparison( GpuExportProof *work, bool compareOk, bool compareCancelled )
+{
+    CompareSettlement s;
+    if( compareCancelled )
+    {
+        /* A7: a difference already counted is evidence; keep it as a (partial) compare and drop the cancel note. */
+        if( work->hasDelta() )
+        {
+            work->comparisonError.clear();
+            s.decided = true;
+            s.compared = true;
+        }
+        return s;
+    }
+    s.decided = true;          /* a finished comparison, or a non-cancelled compare error, beats a late cancel */
+    s.compared = compareOk;
+    return s;
+}
+
+QStringList BatchManager::exportInputsFingerprint( const BatchJob &job )
+{
+    QStringList out;
+    auto digest = [&out]( const QString &label, const QString &path ) {
+        if( path.isEmpty() ) return;
+        const QFileInfo fi( path );
+        out << QStringLiteral("%1 %2|%3").arg( label, QDir::toNativeSeparators( path ),
+                                                fi.exists() ? gpu_export_proof::fileSha256( path ) : QStringLiteral("missing") );
+    };
+    digest( QStringLiteral("DNG properties"), QStandardPaths::writableLocation( QStandardPaths::DocumentsLocation )
+                                                  + QStringLiteral("/mlv-dng-params.txt") );
+    digest( QStringLiteral("job receipt"), job.receiptPath );
+    for( const BatchJobClip &clip : job.clips )
+    {
+        digest( QStringLiteral("clip receipt"), clip.receiptPath );
+        const QFileInfo fi( clip.path );
+        out << QStringLiteral("clip %1|%2").arg( QDir::toNativeSeparators( clip.path ),
+                                                 fi.exists() ? QStringLiteral("%1@%2").arg( fi.size() )
+                                                                   .arg( fi.lastModified().toMSecsSinceEpoch() )
+                                                             : QStringLiteral("missing") );
+    }
+    return out;
+}
+
+QString BatchManager::describeExportInputChange( const QStringList &before, const QStringList &now )
+{
+    if( before == now ) return QString();
+    for( int i = 0; i < qMax( before.size(), now.size() ); ++i )
+        if( before.value( i ) != now.value( i ) )
+            return QStringLiteral("an export input changed (%1)")
+                       .arg( ( before.value( i ).isEmpty() ? now.value( i ) : before.value( i ) ).section( QLatin1Char('|'), 0, 0 ) );
+    return QStringLiteral("an export input changed");
+}
+
+void BatchManager::endCompareStatus( const QString &text )
+{
+    m_lastCompareStatus = text;
+    emit gpuProofStatus( text );
 }
 
 void BatchManager::reportCompareInconclusive( const QString &reason )
 {
     m_lastVerifyError = tr( "Compare inconclusive: %1" )
                             .arg( reason.isEmpty() ? tr( "the compare did not finish" ) : reason );
-    emit gpuProofStatus( m_lastVerifyError );
+    endCompareStatus( m_lastVerifyError );
 }
 
 void BatchManager::publishCompareResult( const QString &reportPath, const QString &reportError )
@@ -2495,7 +2592,7 @@ void BatchManager::publishCompareResult( const QString &reportPath, const QStrin
                   .arg( differ ).arg( where, reportError )
             : tr( "DELTA: %1 file(s) differ (%2); report saved to %3" )
                   .arg( differ ).arg( where, QDir::toNativeSeparators( reportPath ) );
-        emit gpuProofStatus( m_lastVerifyError );
+        endCompareStatus( m_lastVerifyError );
         emit gpuCompareDelta( p.defectReport(), reportPath );
         return;
     }
@@ -2504,12 +2601,12 @@ void BatchManager::publishCompareResult( const QString &reportPath, const QStrin
     if( !inconclusive.isEmpty() )
     {
         m_lastVerifyError = tr( "Compare inconclusive: %1" ).arg( inconclusive ) + saveNote;
-        emit gpuProofStatus( m_lastVerifyError );
+        endCompareStatus( m_lastVerifyError );
         return;
     }
     m_lastVerifyError.clear();
-    emit gpuProofStatus( tr( "GPU and CPU exports identical: %1 files (%2 GPU frames)" )
-                             .arg( p.filesCompared ).arg( p.gpuFramesTotal() ) + saveNote );
+    endCompareStatus( tr( "GPU and CPU exports identical: %1 files (%2 GPU frames)" )
+                          .arg( p.filesCompared ).arg( p.gpuFramesTotal() ) + saveNote );
 }
 
 void BatchManager::finishProof( bool record, bool confirmedFailure )

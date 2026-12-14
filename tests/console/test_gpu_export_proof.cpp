@@ -2033,7 +2033,10 @@ TEST(GpuExportProof, CompareResultStaysVisibleAfterTheCompareFinishes)
     ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
     ASSERT_TRUE(m.lastGpuCompareStatus().startsWith(QStringLiteral("GPU and CPU exports identical")));
 
+    /* The first compare created the reports folder; put a file where it goes so the next save fails. */
+    ASSERT_TRUE(QDir(QDir(store.path()).filePath(QStringLiteral("gpu-compare-reports"))).removeRecursively());
     writeFile(QDir(store.path()).filePath(QStringLiteral("gpu-compare-reports")), QByteArray("not a folder"));
+    ASSERT_TRUE(QFileInfo(QDir(store.path()).filePath(QStringLiteral("gpu-compare-reports"))).isFile());
     QString statusAtFinish;
     QMetaObject::Connection c = QObject::connect(&m, &BatchManager::gpuProofChanged, [&]() {
         if( !m.gpuVerificationRunning() ) statusAtFinish = m.lastGpuCompareStatus();

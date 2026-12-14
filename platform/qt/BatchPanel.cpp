@@ -251,11 +251,12 @@ void BatchPanel::updateGpuGate()
     m_gpu->setToolTip( allowed ? tr( "Dual ISO reconstruction runs on the GPU (validated byte-identical by the developers). "
                                      "Use Compare to check this machine." )
                                : tr( "Unavailable: %1" ).arg( snap.reason ) );
-    /* The latest compare's DELTA or inconclusive status stays visible; it never changes the option. */
-    const QString lastErr = m_manager->lastGpuVerificationError();
-    if( !lastErr.isEmpty() )
+    /* adversary 6e788946 A1: the latest compare's final status (identical, DELTA, inconclusive or cancelled, with any
+     * report-save warning) stays visible after the compare ends; it never changes the option. */
+    const QString lastCompare = m_manager->lastGpuCompareStatus();
+    if( !lastCompare.isEmpty() )
     {
-        m_gpuStatus->setText( lastErr );
+        m_gpuStatus->setText( lastCompare );
         return;
     }
     m_gpuStatus->setText( allowed ? tr( "GPU export available." ) : tr( "GPU export unavailable: %1." ).arg( snap.reason ) );
