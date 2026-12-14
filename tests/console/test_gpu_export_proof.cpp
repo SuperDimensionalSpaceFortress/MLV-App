@@ -1745,27 +1745,305 @@ TEST(GpuExportProof, DevProofReceiptIsRecordedAndPassing)
     ASSERT_EQ(std::string("mlvapp.gpu-export-dev-proof/1"), o.value(QStringLiteral("schema")).toString().toStdString());
     const QString status = o.value(QStringLiteral("status")).toString();
     ASSERT_TRUE(status == QStringLiteral("passed") || status == QStringLiteral("pending"));
-    /* The compile-time switch and the receipt move together: the gate opens only on a passing receipt. */
-    ASSERT_EQ(status == QStringLiteral("passed"), gpu_export_dev_proof::recorded());
+    /* adversary 6e788946 A5: the compile-time switch opens the gate only together with a receipt that passes the
+     * strict validator (every measured field present, integral and consistent; no blank or zero identifiers). */
+    QString why;
+    const bool valid = gpu_export_dev_proof::validateReceipt(o, &why);
+    ASSERT_EQ(valid, gpu_export_dev_proof::recorded());
     if( status == QStringLiteral("passed") )
     {
-        ASSERT_TRUE(o.value(QStringLiteral("mismatched")).isDouble());
-        ASSERT_EQ(0, o.value(QStringLiteral("mismatched")).toInt(-1));
-        ASSERT_TRUE(o.value(QStringLiteral("filesCompared")).toDouble() > 0);
-        ASSERT_TRUE(o.value(QStringLiteral("dngPairsMatched")).toDouble() > 0);
-        ASSERT_TRUE(o.value(QStringLiteral("gpuReplacedFrames")).toDouble() > 0);
-        ASSERT_TRUE(gpu_export_proof::isValidSha256Hex(o.value(QStringLiteral("reconDllSha256")).toString()));
-        ASSERT_TRUE(!o.value(QStringLiteral("gpuName")).toString().isEmpty());
-        ASSERT_TRUE(!o.value(QStringLiteral("driverVersion")).toString().isEmpty());
-        ASSERT_TRUE(!o.value(QStringLiteral("sourceCommit")).toString().isEmpty());
+        ASSERT_TRUE(valid);
     }
     else
     {
         /* Pending: says why, and claims no measurement. */
+        ASSERT_TRUE(!valid);
         ASSERT_TRUE(!o.value(QStringLiteral("reason")).toString().trimmed().isEmpty());
         ASSERT_TRUE(!o.contains(QStringLiteral("filesCompared")));
         ASSERT_TRUE(!o.contains(QStringLiteral("gpuReplacedFrames")));
     }
+}
+
+namespace {
+
+QJsonObject goodDevReceipt()
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("schema"), QStringLiteral("mlvapp.gpu-export-dev-proof/1"));
+    o.insert(QStringLiteral("status"), QStringLiteral("passed"));
+    o.insert(QStringLiteral("host"), QStringLiteral("ULTRA-MAGNUS"));
+    o.insert(QStringLiteral("gpuName"), QStringLiteral("NVIDIA GeForce RTX 4090"));
+    o.insert(QStringLiteral("driverVersion"), QStringLiteral("566.36"));
+    o.insert(QStringLiteral("sourceCommit"), QStringLiteral("9e08bee9a7bdd256974464e5ca98c40ac58872f6"));
+    o.insert(QStringLiteral("appSha256"), hex64('a'));
+    o.insert(QStringLiteral("reconDllSha256"), hex64('b'));
+    QJsonObject t;
+    t.insert(QStringLiteral("name"), QStringLiteral("DualIsoPipeline.GpuExport*"));
+    t.insert(QStringLiteral("passed"), 4.0);
+    t.insert(QStringLiteral("skipped"), 0.0);
+    t.insert(QStringLiteral("failed"), 0.0);
+    o.insert(QStringLiteral("tests"), QJsonArray{ t });
+    o.insert(QStringLiteral("filesCompared"), 24.0);
+    o.insert(QStringLiteral("dngPairsMatched"), 24.0);
+    o.insert(QStringLiteral("gpuReplacedFrames"), 24.0);
+    o.insert(QStringLiteral("mismatched"), 0.0);
+    o.insert(QStringLiteral("evidencePacket"), QStringLiteral(".claude-state/profiling/ultramagnus-cdng-export/packet.zip"));
+    o.insert(QStringLiteral("evidencePacketSha256"), hex64('c'));
+    o.insert(QStringLiteral("createdUtc"), QStringLiteral("2026-12-14T16:00:00Z"));
+    return o;
+}
+
+} // namespace
+
+TEST(GpuExportProof, DevProofReceiptValidatorRejectsContradictoryBlankOrMissingFields)
+{
+    QString why;
+    ASSERT_TRUE(gpu_export_dev_proof::validateReceipt(goodDevReceipt(), &why));
+
+    /* The adversary's receipt: fractional and contradictory counts, a zero DLL hash, blank identifiers, nothing else. */
+    QJsonObject bad;
+    bad.insert(QStringLiteral("schema"), QStringLiteral("mlvapp.gpu-export-dev-proof/1"));
+    bad.insert(QStringLiteral("status"), QStringLiteral("passed"));
+    bad.insert(QStringLiteral("mismatched"), 0.0);
+    bad.insert(QStringLiteral("filesCompared"), 1.5);
+    bad.insert(QStringLiteral("dngPairsMatched"), 2.5);
+    bad.insert(QStringLiteral("gpuReplacedFrames"), 999.0);
+    bad.insert(QStringLiteral("reconDllSha256"), QString(64, QLatin1Char('0')));
+    bad.insert(QStringLiteral("gpuName"), QStringLiteral(" "));
+    bad.insert(QStringLiteral("driverVersion"), QStringLiteral(" "));
+    bad.insert(QStringLiteral("sourceCommit"), QStringLiteral(" "));
+    ASSERT_TRUE(!gpu_export_dev_proof::validateReceipt(bad, &why));
+    ASSERT_TRUE(!why.isEmpty());
+
+    /* Each defect alone is refused. */
+    auto refuses = [&](const char *key, const QJsonValue &value) {
+        QJsonObject o = goodDevReceipt();
+        if( value.isUndefined() ) o.remove(QString::fromLatin1(key));
+        else o.insert(QString::fromLatin1(key), value);
+        QString w;
+        return !gpu_export_dev_proof::validateReceipt(o, &w) && !w.isEmpty();
+    };
+    ASSERT_TRUE(refuses("status", QStringLiteral("pending")));
+    ASSERT_TRUE(refuses("filesCompared", 1.5));
+    ASSERT_TRUE(refuses("filesCompared", 0.0));
+    ASSERT_TRUE(refuses("dngPairsMatched", 25.0));      /* more DNG pairs than files */
+    ASSERT_TRUE(refuses("gpuReplacedFrames", 999.0));   /* more GPU frames than DNG pairs */
+    ASSERT_TRUE(refuses("gpuReplacedFrames", 0.0));
+    ASSERT_TRUE(refuses("mismatched", 1.0));
+    ASSERT_TRUE(refuses("mismatched", QJsonValue()));
+    ASSERT_TRUE(refuses("reconDllSha256", QString(64, QLatin1Char('0'))));
+    ASSERT_TRUE(refuses("appSha256", QStringLiteral("aa")));
+    ASSERT_TRUE(refuses("gpuName", QStringLiteral(" ")));
+    ASSERT_TRUE(refuses("driverVersion", QJsonValue()));
+    ASSERT_TRUE(refuses("host", QStringLiteral("")));
+    ASSERT_TRUE(refuses("sourceCommit", QStringLiteral("9e08bee")));
+    ASSERT_TRUE(refuses("evidencePacket", QJsonValue()));
+    ASSERT_TRUE(refuses("evidencePacketSha256", QStringLiteral("x")));
+    ASSERT_TRUE(refuses("createdUtc", QStringLiteral("yesterday")));
+    ASSERT_TRUE(refuses("tests", QJsonArray()));
+    QJsonObject failedTest;
+    failedTest.insert(QStringLiteral("name"), QStringLiteral("DualIsoPipeline.GpuExport*"));
+    failedTest.insert(QStringLiteral("passed"), 3.0);
+    failedTest.insert(QStringLiteral("skipped"), 0.0);
+    failedTest.insert(QStringLiteral("failed"), 1.0);
+    ASSERT_TRUE(refuses("tests", QJsonArray{ failedTest }));
+}
+
+TEST(GpuExportProof, ExportBackendSelectorOtherThanCudaMakesGpuUnavailable)
+{
+    ScopedSettings settings;
+    ScopedUnsetEnvVar unsetExport("MLVAPP_GPU_EXPORT_BACKEND");
+    ScopedUnsetEnvVar unsetRecon("MLVAPP_GPU_RECON_BACKEND");
+    QTemporaryDir store;
+    ASSERT_TRUE(store.isValid());
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setDevProofRecordedForTest(true);
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.gpuExportAllowed());
+
+    QString why;
+    {
+        /* The CUDA DLL accepts exactly "cuda" (igpu_recon_create strcmp); the child inherits this variable. */
+        ScopedEnvVar upper("MLVAPP_GPU_EXPORT_BACKEND", QByteArrayLiteral("CUDA"));
+        ASSERT_TRUE(!m.gpuExportAllowed(&why));
+        ASSERT_TRUE(why.contains(QStringLiteral("MLVAPP_GPU_EXPORT_BACKEND")));
+    }
+    {
+        ScopedEnvVar recon("MLVAPP_GPU_RECON_BACKEND", QByteArrayLiteral("CUDA"));
+        ASSERT_TRUE(!m.gpuExportAllowed(&why));
+        ASSERT_TRUE(why.contains(QStringLiteral("MLVAPP_GPU_RECON_BACKEND")));
+        /* The export variable is read first, as llrawproc does. */
+        ScopedEnvVar exportOk("MLVAPP_GPU_EXPORT_BACKEND", QByteArrayLiteral("cuda"));
+        ASSERT_TRUE(m.gpuExportAllowed(&why));
+    }
+    {
+        ScopedEnvVar exact("MLVAPP_GPU_EXPORT_BACKEND", QByteArrayLiteral("cuda"));
+        ASSERT_TRUE(m.gpuExportAllowed(&why));
+    }
+    ASSERT_TRUE(m.gpuExportAllowed());
+}
+
+TEST(GpuExportProof, CompareReportPairsNeverOverwriteAndAHalfWrittenPairIsRolledBack)
+{
+    QTemporaryDir store;
+    ASSERT_TRUE(store.isValid());
+    const QString dir = QDir(store.path()).filePath(QStringLiteral("gpu-compare-reports"));
+    const QString stem = QStringLiteral("20261214T164500000Z");
+    GpuExportProof p = passingProof();
+    p.mismatchedCount = 1;
+    p.mismatched << QStringLiteral("M16-1327/M16-1327_000001.dng");
+
+    /* A4: every candidate name taken -> refuse, never overwrite. */
+    writeFile(QDir(dir).filePath(stem + QStringLiteral(".json")), QByteArray("keep"));
+    writeFile(QDir(dir).filePath(stem + QStringLiteral(".txt")), QByteArray("keep"));
+    for( int n = 1; n <= 99; ++n )
+    {
+        writeFile(QDir(dir).filePath(QStringLiteral("%1-%2.json").arg(stem).arg(n)), QByteArray("keep"));
+        writeFile(QDir(dir).filePath(QStringLiteral("%1-%2.txt").arg(stem).arg(n)), QByteArray("keep"));
+    }
+    QString error;
+    ASSERT_TRUE(BatchManager::saveCompareReport(store.path(), p, &error, stem).isEmpty());
+    ASSERT_TRUE(!error.isEmpty());
+    ASSERT_TRUE(readAllBytes(QDir(dir).filePath(stem + QStringLiteral("-99.json"))) == QByteArray("keep"));
+    ASSERT_TRUE(readAllBytes(QDir(dir).filePath(stem + QStringLiteral("-99.txt"))) == QByteArray("keep"));
+    ASSERT_TRUE(readAllBytes(QDir(dir).filePath(stem + QStringLiteral(".json"))) == QByteArray("keep"));
+
+    /* A half-taken name (only the .txt exists) is skipped too. */
+    QTemporaryDir store2;
+    ASSERT_TRUE(store2.isValid());
+    const QString dir2 = QDir(store2.path()).filePath(QStringLiteral("gpu-compare-reports"));
+    writeFile(QDir(dir2).filePath(stem + QStringLiteral(".txt")), QByteArray("keep"));
+    error.clear();
+    const QString saved = BatchManager::saveCompareReport(store2.path(), p, &error, stem);
+    ASSERT_EQ(QDir(dir2).filePath(stem + QStringLiteral("-1.json")).toStdString(), saved.toStdString());
+    ASSERT_TRUE(readAllBytes(QDir(dir2).filePath(stem + QStringLiteral(".txt"))) == QByteArray("keep"));
+    ASSERT_TRUE(QFileInfo::exists(QDir(dir2).filePath(stem + QStringLiteral("-1.txt"))));
+
+    /* A3: the .json commits, the .txt fails -> no half pair is left, and the error says so. */
+    QTemporaryDir store3;
+    ASSERT_TRUE(store3.isValid());
+    error.clear();
+    ASSERT_TRUE(BatchManager::saveCompareReport(store3.path(), p, &error, stem, true).isEmpty());
+    ASSERT_TRUE(error.contains(QStringLiteral(".txt")));
+    const QDir dir3(QDir(store3.path()).filePath(QStringLiteral("gpu-compare-reports")));
+    ASSERT_TRUE(dir3.entryList(QDir::Files | QDir::Hidden | QDir::System).isEmpty());
+}
+
+TEST(GpuExportProof, ACountedDeltaSurvivesALateCancel)
+{
+    /* adversary 6e788946 A7: the first pair differed, then the compare was cancelled while reading the second. */
+    GpuExportProof work = passingProof();
+    work.mismatchedCount = 1;
+    work.mismatched << QStringLiteral("M16-1327/M16-1327_000001.dng");
+    work.comparisonError = QStringLiteral("verification cancelled");
+    BatchManager::CompareSettlement s = BatchManager::settleComparison(&work, false, true);
+    ASSERT_TRUE(s.decided);
+    ASSERT_TRUE(s.compared);
+    ASSERT_TRUE(work.comparisonError.isEmpty());
+    ASSERT_TRUE(work.hasDelta());
+
+    /* A cancel before any difference proves nothing. */
+    GpuExportProof clean = passingProof();
+    clean.comparisonError = QStringLiteral("verification cancelled");
+    s = BatchManager::settleComparison(&clean, false, true);
+    ASSERT_TRUE(!s.decided);
+    ASSERT_TRUE(!s.compared);
+
+    /* A finished compare, and a non-cancelled compare error, both decide. */
+    GpuExportProof done = passingProof();
+    s = BatchManager::settleComparison(&done, true, false);
+    ASSERT_TRUE(s.decided && s.compared);
+    GpuExportProof refused = passingProof();
+    refused.comparisonError = QStringLiteral("refused symlink in export tree: x");
+    s = BatchManager::settleComparison(&refused, false, false);
+    ASSERT_TRUE(s.decided && !s.compared);
+}
+
+TEST(GpuExportProof, ExportInputChangeBetweenStagesIsInconclusiveNotADelta)
+{
+    /* adversary 6e788946 A2: an export input (here the clip's receipt; the same fingerprint covers
+     * <Documents>/mlv-dng-params.txt, the job receipt and each clip's size and time) changes after the CPU stage. */
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    QTemporaryDir inputs;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid() && inputs.isValid());
+    const QString receipt = QDir(inputs.path()).filePath(QStringLiteral("grade.marxml"));
+    writeFile(receipt, QByteArray("<receipt>UniqueCameraModel: Camera A</receipt>"));
+
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setDevProofRecordedForTest(true);
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    BatchJob job = cdngTestJob(QStringLiteral("M16-1500"), outDir.path());
+    job.clips[0].receiptPath = receipt;
+    ASSERT_TRUE(m.addJob(job, 2, &error, false));
+
+    QMetaObject::Connection c = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &id, const QJsonObject &ev) {
+            const QString kind = ev.value(QStringLiteral("event")).toString();
+            if( id == QLatin1String(BatchManager::kProofCpuId) && kind == QStringLiteral("done") )
+                writeFile(receipt, QByteArray("<receipt>UniqueCameraModel: Camera B</receipt>"));
+            if( id == QLatin1String(BatchManager::kProofGpuId) && kind == QStringLiteral("done") )
+            {
+                const QString f = gpuStageOutputFile(scratchParent.path(), QStringLiteral("M16-1500"),
+                                                     QStringLiteral("M16-1500_000001.dng"));
+                QByteArray bytes = readAllBytes(f);
+                if( !bytes.isEmpty() ) { bytes[3] = static_cast<char>(bytes.at(3) ^ 0x10); writeFile(f, bytes); }
+            }
+        });
+    QString lastStatus;
+    QMetaObject::Connection cs = QObject::connect(&m, &BatchManager::gpuProofStatus, [&](const QString &s) { lastStatus = s; });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("M16-1500"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(c);
+    QObject::disconnect(cs);
+
+    ASSERT_TRUE(lastStatus.startsWith(QStringLiteral("Compare inconclusive: ")));
+    ASSERT_TRUE(lastStatus.contains(QStringLiteral("export input")));
+    ASSERT_TRUE(!lastStatus.contains(QStringLiteral("DELTA")));
+    ASSERT_TRUE(m.gpuExportAllowed());
+}
+
+TEST(GpuExportProof, CompareResultStaysVisibleAfterTheCompareFinishes)
+{
+    /* adversary 6e788946 A1: the panel re-reads the manager when the compare ends; the identical result and its
+     * report-save warning must still be there to show, not replaced by the availability line. */
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setDevProofRecordedForTest(true);
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.lastGpuCompareStatus().startsWith(QStringLiteral("GPU and CPU exports identical")));
+
+    writeFile(QDir(store.path()).filePath(QStringLiteral("gpu-compare-reports")), QByteArray("not a folder"));
+    QString statusAtFinish;
+    QMetaObject::Connection c = QObject::connect(&m, &BatchManager::gpuProofChanged, [&]() {
+        if( !m.gpuVerificationRunning() ) statusAtFinish = m.lastGpuCompareStatus();
+    });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(c);
+    ASSERT_TRUE(statusAtFinish.contains(QStringLiteral("identical")));
+    ASSERT_TRUE(statusAtFinish.contains(QStringLiteral("could not be saved")));
+    ASSERT_TRUE(m.lastGpuCompareStatus().contains(QStringLiteral("could not be saved")));
 }
 
 TEST(GpuExportProof, VerifyGpuExportEnforcesPreconditionsAndOffThreadSetupExclusionAndShutdownCleanup)
