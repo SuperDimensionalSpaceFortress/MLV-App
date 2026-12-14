@@ -69,8 +69,9 @@ struct GpuExportIdentity
 
     /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, valid single GPU UUID, non-empty name & driver). */
     bool complete() const;
-    /* The GPU export gate's machine half: the CUDA backend DLL exists and hashed, one GPU UUID is pinnable,
-     * and nvidia-smi gave its name and driver. appSha256 is not required. *why says what is missing. */
+    /* The GPU export gate's machine half: the CUDA backend DLL exists and hashed (on Windows it must be a PE image:
+     * "MZ" and "PE\0\0" at e_lfanew, adversary 14b07074 A6), one GPU UUID is pinnable, and nvidia-smi gave its name
+     * and driver. appSha256 is not required. *why says what is missing. */
     bool backendUsable( QString *why = nullptr ) const;
     /* Returns gpuUuid if it names a single unambiguous GPU suitable for CUDA_VISIBLE_DEVICES pinning, else empty. */
     QString singlePinnedGpuUuid() const;
@@ -110,6 +111,10 @@ struct GpuExportProof
     qint64 missingInGpuCount = 0;
     qint64 extraInGpuCount = 0;
     QString comparisonError;    /* non-empty when receipts failed, compareTrees refused a link, cancelled, or failed */
+    /* adversary 14b07074 A3: a delta kept through a late cancel. The counts cover only the files compared before the
+     * cancel ("at least N differ"); partialReason says so. Written as "partial"/"partialReason" in the json. */
+    bool partial = false;
+    QString partialReason;
     QList<GpuExportProofClip> clips;
 
     qint64 framesTotal() const;
@@ -191,9 +196,27 @@ namespace gpu_export_dev_proof {
 
 bool recorded();
 const char *receiptPath();
-/* adversary 6e788946 A5: true only for a measured, passing receipt: schema, status "passed", non-blank host, GPU name and
- * driver, a 40-hex source commit, non-zero app/DLL/packet SHA-256s, a parsable createdUtc, a non-empty test list with no
- * failures, integral counts with 0 < gpuReplacedFrames <= dngPairsMatched <= filesCompared and mismatched == 0. */
+
+/* adversary 14b07074 A4: what a build binds its receipt to. The commit that records a passing receipt compiles in the
+ * receipt's source commit and evidence packet SHA-256 (next to kRecorded); requiredTests are the GPU byte-exact dev
+ * tests the receipt must list. An empty commit or packet hash binds nothing, and no receipt is valid against it. */
+struct ReceiptBinding
+{
+    QString sourceCommit;
+    QString evidencePacketSha256;
+    QStringList requiredTests;
+};
+/* The GPU byte-exact dev tests (Suite.Name) a receipt must list, each passed >= 1, skipped == 0 and failed == 0. */
+QStringList requiredDevTests();
+/* This build's binding (empty while the receipt is pending). */
+ReceiptBinding compiledBinding();
+/* adversary 6e788946 A5 + 14b07074 A4: true only for a measured, passing receipt: schema, status "passed", non-blank
+ * host, GPU name and driver, sourceCommit and evidencePacketSha256 equal to the binding's, non-zero app/DLL SHA-256s, a
+ * createdUtc with a time zone (Z or +hh:mm), every test entry with integral passed, skipped AND failed counters and no
+ * failure, each required test present with passed > 0 and skipped == 0, integral counts with
+ * 0 < gpuReplacedFrames <= dngPairsMatched <= filesCompared and mismatched == 0. */
+bool validateReceiptAgainst( const QJsonObject &receipt, const ReceiptBinding &binding, QString *why = nullptr );
+/* validateReceiptAgainst( receipt, compiledBinding() ). */
 bool validateReceipt( const QJsonObject &receipt, QString *why = nullptr );
 
 } // namespace gpu_export_dev_proof

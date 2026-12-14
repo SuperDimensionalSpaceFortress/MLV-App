@@ -12,6 +12,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonDocument>
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
@@ -1633,7 +1634,11 @@ void BatchManager::updateGateSnapshotFromState( const GpuExportIdentity &id )
 
 void BatchManager::refreshGpuGateAsync( bool forLaunch )
 {
-    if( m_proofRun.active ) return;
+    if( m_proofRun.active )
+    {
+        m_gateRefreshOwedAfterCompare = true; /* adversary 14b07074 A5: redone in finalizeProofCleanupDone */
+        return;
+    }
     if( m_gateRefreshThread )
     {
         if( forLaunch )
@@ -1674,6 +1679,10 @@ void BatchManager::refreshGpuGateAsync( bool forLaunch )
                 m_gpuLaunchRefreshGen = m_gpuGateRefreshGen;
             emit gpuProofChanged();
         }
+        else if( m_proofRun.active )
+        {
+            m_gateRefreshOwedAfterCompare = true; /* adversary 14b07074 A5: the result is dropped; redo it afterwards */
+        }
         if( m_gateRefreshQueued )
         {
             const bool queuedForLaunch = m_gateRefreshQueuedForLaunch;
@@ -1684,6 +1693,7 @@ void BatchManager::refreshGpuGateAsync( bool forLaunch )
                 refreshGpuGateAsync( queuedForLaunch );
                 return;
             }
+            m_gateRefreshOwedAfterCompare = true;
         }
         if( m_gpuLaunchRefreshPending )
         {
@@ -2437,12 +2447,57 @@ void BatchManager::compareProof()
     thread->start();
 }
 
+namespace {
+
+/* adversary 14b07074 A2: move a finished temporary file to its final name only if that name is free (never replacing a
+ * file, with no check-then-write race): MoveFileExW without MOVEFILE_REPLACE_EXISTING, or link() + unlink() on POSIX.
+ * QFile::rename is not used: when its rename fails it falls back to copying over the target. */
+bool publishWithoutReplacing( const QString &from, const QString &to )
+{
+#ifdef Q_OS_WIN
+    return MoveFileExW( reinterpret_cast<LPCWSTR>( QDir::toNativeSeparators( from ).utf16() ),
+                        reinterpret_cast<LPCWSTR>( QDir::toNativeSeparators( to ).utf16() ),
+                        MOVEFILE_WRITE_THROUGH ) != 0;
+#else
+    const QByteArray f = QFile::encodeName( from );
+    if( ::link( f.constData(), QFile::encodeName( to ).constData() ) != 0 ) return false;
+    ::unlink( f.constData() );
+    return true;
+#endif
+}
+
+/* A new file under a name of its own (".<stem>.<uuid>.tmp" in dir), holding bytes; empty on failure. */
+QString writeTemporarySibling( const QString &dir, const QString &stem, const QByteArray &bytes )
+{
+    const QString path = QDir( dir ).filePath( QStringLiteral(".%1.%2.tmp")
+                                                   .arg( stem, QUuid::createUuid().toString( QUuid::WithoutBraces ) ) );
+    QFile f( path );
+    if( !f.open( QIODevice::WriteOnly | QIODevice::NewOnly ) ) return QString();
+    const bool ok = f.write( bytes ) == bytes.size() && f.flush();
+    f.close();
+    if( !ok || f.error() != QFileDevice::NoError )
+    {
+        QFile::remove( path );
+        return QString();
+    }
+    return path;
+}
+
+} // namespace
+
 QString BatchManager::saveCompareReport( const QString &storeDir, const GpuExportProof &proof, QString *error,
-                                        const QString &stemIn, bool failTextForTest )
+                                        const QString &stemIn, bool failTextForTest,
+                                        const std::function<void( const QString &, const QString & )> &afterTextPublishedForTest )
 {
     const QString dir = QDir( storeDir ).filePath( QStringLiteral("gpu-compare-reports") );
     const QString stem = stemIn.isEmpty()
         ? QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmsszzzZ") ) : stemIn;
+    /* adversary 14b07074 A11: a stem is a file name, never a path out of gpu-compare-reports. */
+    if( stem.contains( QLatin1Char('/') ) || stem.contains( QLatin1Char('\\') ) || stem.startsWith( QLatin1Char('.') ) )
+    {
+        if( error ) *error = tr( "report name %1 is not a plain file name" ).arg( stem );
+        return QString();
+    }
     if( gpu_export_proof::hasLinkedAncestorOrSelf( dir ) )
     {
         if( error ) *error = tr( "%1 crosses a link or reparse point" ).arg( QDir::toNativeSeparators( dir ) );
@@ -2453,52 +2508,55 @@ QString BatchManager::saveCompareReport( const QString &storeDir, const GpuExpor
         if( error ) *error = tr( "cannot create %1" ).arg( QDir::toNativeSeparators( dir ) );
         return QString();
     }
-    /* Claim both names with NewOnly (fails when the name exists, without a check-then-write race), so an existing
-     * report is never overwritten (A4); then fill them atomically. Anything that fails removes only what we claimed. */
-    auto claim = []( const QString &path ) {
-        if( gpu_export_proof::hasLinkedAncestorOrSelf( path ) ) return false;
-        QFile f( path );
-        return f.open( QIODevice::WriteOnly | QIODevice::NewOnly );
+    /* adversary 14b07074 A2: no empty reservations under final names. Both files are written in full to temporary
+     * siblings, then published without replacing anything: the .txt first, the .json last (the .json marks a complete
+     * pair, so no reader ever finds a .json without its finished .txt; an abrupt exit in between leaves only a .txt).
+     * Every removal is checked, and the error names what could not be removed. */
+    QStringList kept;
+    auto removeOrKeep = [&kept]( const QString &path ) {
+        if( !path.isEmpty() && QFileInfo::exists( path ) && !QFile::remove( path ) )
+            kept << QDir::toNativeSeparators( path );
     };
-    QString jsonPath;
-    QString txtPath;
-    for( int n = 0; n < 100 && jsonPath.isEmpty(); ++n )
+    auto keptNote = [&kept]() {
+        return kept.isEmpty() ? tr( "nothing was kept" ) : tr( "kept: %1" ).arg( kept.join( QStringLiteral(", ") ) );
+    };
+    const QString txtTmp = failTextForTest ? QString() : writeTemporarySibling( dir, stem, proof.defectReport().toUtf8() );
+    if( txtTmp.isEmpty() )
+    {
+        if( error ) *error = tr( "cannot write the defect text for %1 in %2; nothing was kept" )
+                                 .arg( stem + QStringLiteral(".txt"), QDir::toNativeSeparators( dir ) );
+        return QString();
+    }
+    const QString jsonTmp = writeTemporarySibling( dir, stem, QJsonDocument( proof.toJson() ).toJson( QJsonDocument::Indented ) );
+    if( jsonTmp.isEmpty() )
+    {
+        removeOrKeep( txtTmp );
+        if( error ) *error = tr( "cannot write %1 in %2; %3" ).arg( stem + QStringLiteral(".json"), QDir::toNativeSeparators( dir ), keptNote() );
+        if( !kept.isEmpty() ) qWarning().noquote() << "BatchManager: GPU compare report" << keptNote();
+        return QString();
+    }
+    for( int n = 0; n < 100; ++n )
     {
         const QString name = n == 0 ? stem : QStringLiteral("%1-%2").arg( stem ).arg( n );
         const QString j = QDir( dir ).filePath( name + QStringLiteral(".json") );
         const QString t = QDir( dir ).filePath( name + QStringLiteral(".txt") );
         if( QFileInfo::exists( j ) || QFileInfo::exists( t ) ) continue;
-        if( !claim( j ) ) continue;
-        if( !claim( t ) )
-        {
-            QFile::remove( j );
-            continue;
-        }
-        jsonPath = j;
-        txtPath = t;
-    }
-    if( jsonPath.isEmpty() )
-    {
-        if( error ) *error = tr( "no free report name for %1 in %2" ).arg( stem, QDir::toNativeSeparators( dir ) );
+        if( gpu_export_proof::hasLinkedAncestorOrSelf( j ) || gpu_export_proof::hasLinkedAncestorOrSelf( t ) ) continue;
+        if( !publishWithoutReplacing( txtTmp, t ) ) continue; /* taken meanwhile: try the next name */
+        if( afterTextPublishedForTest ) afterTextPublishedForTest( t, j );
+        if( publishWithoutReplacing( jsonTmp, j ) ) return j;
+        /* The .json could not be published: take the .txt back so no half pair is left, and say what stayed. */
+        removeOrKeep( t );
+        removeOrKeep( jsonTmp );
+        if( error ) *error = tr( "cannot publish %1; %2" ).arg( QDir::toNativeSeparators( j ), keptNote() );
+        if( !kept.isEmpty() ) qWarning().noquote() << "BatchManager: GPU compare report" << keptNote();
         return QString();
     }
-    auto rollback = [&]() {
-        QFile::remove( jsonPath );
-        QFile::remove( txtPath );
-    };
-    if( !proof.save( jsonPath, error ) )
-    {
-        rollback();
-        return QString();
-    }
-    if( failTextForTest || gpu_export_proof::hasLinkedAncestorOrSelf( txtPath )
-     || !writeAtomically( txtPath, proof.defectReport().toUtf8() ) )
-    {
-        rollback(); /* A3: never leave a .json without its defect text */
-        if( error ) *error = tr( "cannot write %1; nothing was kept" ).arg( QDir::toNativeSeparators( txtPath ) );
-        return QString();
-    }
-    return jsonPath;
+    removeOrKeep( txtTmp );
+    removeOrKeep( jsonTmp );
+    if( error ) *error = tr( "no free report name for %1 in %2; %3" ).arg( stem, QDir::toNativeSeparators( dir ), keptNote() );
+    if( !kept.isEmpty() ) qWarning().noquote() << "BatchManager: GPU compare report" << keptNote();
+    return QString();
 }
 
 BatchManager::CompareSettlement BatchManager::settleComparison( GpuExportProof *work, bool compareOk, bool compareCancelled )
@@ -2506,18 +2564,38 @@ BatchManager::CompareSettlement BatchManager::settleComparison( GpuExportProof *
     CompareSettlement s;
     if( compareCancelled )
     {
-        /* A7: a difference already counted is evidence; keep it as a (partial) compare and drop the cancel note. */
+        /* A7: a difference already counted is evidence; keep it as a (partial) compare and drop the cancel note.
+         * adversary 14b07074 A3: and say it is partial, in the status, the json and the .txt: the counts cover only the
+         * files compared before the cancel, and the per-clip DNG tally never ran. */
         if( work->hasDelta() )
         {
             work->comparisonError.clear();
+            work->partial = true;
+            work->partialReason = QStringLiteral("the compare was cancelled after %1 file(s) were compared; files not yet "
+                                                 "compared were not checked, so more may differ")
+                                      .arg( work->filesCompared );
             s.decided = true;
             s.compared = true;
         }
         return s;
     }
+    work->partial = false;
+    work->partialReason.clear();
     s.decided = true;          /* a finished comparison, or a non-cancelled compare error, beats a late cancel */
     s.compared = compareOk;
     return s;
+}
+
+QString BatchManager::compareDeltaStatus( const GpuExportProof &p, const QString &reportPath, const QString &reportError )
+{
+    const qint64 differ = p.mismatchedCount + p.missingInGpuCount + p.extraInGpuCount;
+    const QString where = p.deltaSummary();
+    const QString saved = reportPath.isEmpty()
+        ? tr( "the report could not be saved: %1" ).arg( reportError )
+        : tr( "report saved to %1" ).arg( QDir::toNativeSeparators( reportPath ) );
+    if( p.partial )
+        return tr( "PARTIAL DELTA: at least %1 file(s) differ (%2); %3; %4" ).arg( differ ).arg( where, p.partialReason, saved );
+    return tr( "DELTA: %1 file(s) differ (%2); %3" ).arg( differ ).arg( where, saved );
 }
 
 QStringList BatchManager::exportInputsFingerprint( const BatchJob &job )
@@ -2585,13 +2663,7 @@ void BatchManager::publishCompareResult( const QString &reportPath, const QStrin
         inconclusive = tr( "the GPU produced no frames (not a Dual ISO clip, a setting outside the GPU's scope, or no CUDA backend)" );
     if( inconclusive.isEmpty() && p.hasDelta() )
     {
-        const qint64 differ = p.mismatchedCount + p.missingInGpuCount + p.extraInGpuCount;
-        const QString where = p.deltaSummary();
-        m_lastVerifyError = reportPath.isEmpty()
-            ? tr( "DELTA: %1 file(s) differ (%2); the report could not be saved: %3" )
-                  .arg( differ ).arg( where, reportError )
-            : tr( "DELTA: %1 file(s) differ (%2); report saved to %3" )
-                  .arg( differ ).arg( where, QDir::toNativeSeparators( reportPath ) );
+        m_lastVerifyError = compareDeltaStatus( p, reportPath, reportError ); /* adversary 14b07074 A3: PARTIAL when cut short */
         endCompareStatus( m_lastVerifyError );
         emit gpuCompareDelta( p.defectReport(), reportPath );
         return;
@@ -2660,6 +2732,14 @@ void BatchManager::finalizeProofCleanupDone()
                                .arg( QDir::toNativeSeparators( m_proofRun.cleanupRefused ) ) );
     }
     m_proofRun = ProofRun();
+    /* adversary 14b07074 A5: a gate refresh refused or dropped while the compare ran is redone now, so Use GPU never
+     * stays on a stale or unready snapshot after a compare. */
+    if( m_gateRefreshOwedAfterCompare )
+    {
+        m_gateRefreshOwedAfterCompare = false;
+        if( m_gateRefreshThread ) m_gateRefreshQueued = true; /* one is probing: run again when it ends */
+        else refreshGpuGateAsync( false );
+    }
     emit gpuProofChanged();
     schedule();
 }

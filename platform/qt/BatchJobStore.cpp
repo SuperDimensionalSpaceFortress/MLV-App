@@ -387,6 +387,19 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         }
         return false;
     }
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1 (adversary 14b07074 A6): a GPU job whose child reconstructed none of a clip's frames on
+     * the GPU (the DLL did not load, or the clip is outside the GPU's scope) ran on the CPU; the row says so and why. An
+     * earlier reason (the launch's own fallback, a GPU_FALLBACK line) is kept. */
+    if( kind == QLatin1String("gpu") )
+    {
+        const qint64 gpuFrames = static_cast<qint64>( event.value( QStringLiteral("gpuFrames") ).toDouble( -1 ) );
+        const qint64 frames = static_cast<qint64>( event.value( QStringLiteral("frames") ).toDouble( -1 ) );
+        if( !job->gpuExport || gpuFrames != 0 || frames <= 0 || !job->gpuFallbackReason.isEmpty() ) return false;
+        job->gpuFallbackReason = QStringLiteral("the CUDA backend reconstructed none of the %1 frame(s) of clip %2")
+                                     .arg( frames ).arg( event.value( QStringLiteral("clip") ).toString() );
+        job->message = QStringLiteral("GPU export unavailable (%1); running on the CPU").arg( job->gpuFallbackReason );
+        return true;
+    }
     /* sol r4b A7: a job can export one clip twice (two output names), and both exports report the clip's
      * name. The child exports its clips one after another and opens each with a FILE event, so progress is
      * counted per FILE event, not per name. */

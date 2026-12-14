@@ -607,6 +607,30 @@ bool GpuExportIdentity::backendUsable( QString *why ) const
                          .arg( QDir::toNativeSeparators( reconDllPath ) ) );
     if( !gpu_export_proof::isValidSha256Hex( reconDllSha256 ) )
         return fail( QStringLiteral("CUDA backend %1 could not be read").arg( QDir::toNativeSeparators( reconDllPath ) ) );
+#ifdef Q_OS_WIN
+    /* adversary 14b07074 A6: a file LoadLibraryExW cannot load is no backend; the child would then reconstruct every
+     * frame on the CPU with the trusted switches set. "MZ" at 0, e_lfanew at 0x3C, "PE\0\0" at e_lfanew. */
+    {
+        QFile dll( reconDllPath );
+        bool pe = false;
+        if( dll.open( QIODevice::ReadOnly ) )
+        {
+            const QByteArray dos = dll.read( 0x40 );
+            if( dos.size() == 0x40 && dos.startsWith( "MZ" ) )
+            {
+                const quint32 lfanew = static_cast<quint8>( dos.at( 0x3C ) )
+                                     | ( static_cast<quint32>( static_cast<quint8>( dos.at( 0x3D ) ) ) << 8 )
+                                     | ( static_cast<quint32>( static_cast<quint8>( dos.at( 0x3E ) ) ) << 16 )
+                                     | ( static_cast<quint32>( static_cast<quint8>( dos.at( 0x3F ) ) ) << 24 );
+                if( lfanew >= 0x40 && static_cast<qint64>( lfanew ) + 24 <= dll.size() && dll.seek( lfanew ) )
+                    pe = dll.read( 4 ) == QByteArray( "PE\0\0", 4 );
+            }
+        }
+        if( !pe )
+            return fail( QStringLiteral("CUDA backend %1 is not a Windows DLL (no PE image header)")
+                             .arg( QDir::toNativeSeparators( reconDllPath ) ) );
+    }
+#endif
     if( singlePinnedGpuUuid().isEmpty() )
     {
         /* The probe's own reason (selectGpuIdentityFromDevices / queryNvidiaSmiIdentity) when it gave one. */
@@ -853,6 +877,7 @@ QString GpuExportProof::defectReport() const
     out << QStringLiteral("Differing files: %1").arg( mismatchedCount );
     out << QStringLiteral("Missing in GPU export: %1").arg( missingInGpuCount );
     out << QStringLiteral("Only in GPU export: %1").arg( extraInGpuCount );
+    if( partial ) out << QStringLiteral("PARTIAL: %1").arg( partialReason ); /* adversary 14b07074 A3 */
     if( !comparisonError.isEmpty() ) out << QStringLiteral("Note: %1").arg( comparisonError );
     for( const QString &clip : order )
     {
@@ -938,6 +963,11 @@ QJsonObject GpuExportProof::toJson() const
     o.insert( QStringLiteral("extraInGpu"), QJsonArray::fromStringList( extraInGpu ) );
     if( !comparisonError.isEmpty() )
         o.insert( QStringLiteral("comparisonError"), comparisonError );
+    if( partial )
+    {
+        o.insert( QStringLiteral("partial"), true );
+        o.insert( QStringLiteral("partialReason"), partialReason );
+    }
     QJsonArray clipArray;
     for( const GpuExportProofClip &c : clips )
     {
@@ -1007,6 +1037,18 @@ bool GpuExportProof::fromJson( const QJsonObject &o, GpuExportProof *out, QStrin
             return false;
         }
         p.comparisonError = errVal.toString();
+    }
+    /* adversary 14b07074 A3: optional; when present "partial" is a bool and a true one carries its reason. */
+    if( o.contains( QStringLiteral("partial") ) )
+    {
+        const QJsonValue reasonVal = o.value( QStringLiteral("partialReason") );
+        if( !readBoolStrict( o, QStringLiteral("partial"), &p.partial )
+         || ( p.partial && ( !reasonVal.isString() || reasonVal.toString().trimmed().isEmpty() ) ) )
+        {
+            if( error ) *error = QStringLiteral("proof file has a malformed partial flag or no partialReason");
+            return false;
+        }
+        p.partialReason = reasonVal.toString();
     }
     if( !readStringArrayStrict( o, QStringLiteral("mismatched"), &p.mismatched )
      || !readStringArrayStrict( o, QStringLiteral("missingInGpu"), &p.missingInGpu )
@@ -1744,6 +1786,10 @@ namespace gpu_export_dev_proof {
 /* Flip to true ONLY in the commit that records a passing docs/receipts/gpu-export-dev-proof.json
  * ("status":"passed"); DevProofReceiptIsRecordedAndPassing fails if the two disagree. */
 constexpr bool kRecorded = false;
+/* adversary 14b07074 A4: flipped together with kRecorded: the recorded receipt's sourceCommit and evidencePacketSha256.
+ * Empty while the receipt is pending, so no receipt validates against this build. */
+constexpr const char *kRecordedSourceCommit = "";
+constexpr const char *kRecordedEvidencePacketSha256 = "";
 
 bool recorded()
 {
@@ -1755,7 +1801,31 @@ const char *receiptPath()
     return "docs/receipts/gpu-export-dev-proof.json";
 }
 
+QStringList requiredDevTests()
+{
+    /* The GPU byte-exact tests (they skip without MLVAPP_GPU_EXPORT_TEST_DLL, so a skip proves nothing). */
+    return QStringList()
+        << QStringLiteral("DualIsoPipeline.GpuExportCudaBackendIsByteExactForCompressedAndUncompressedDng")
+        << QStringLiteral("DualIsoPipeline.GpuExportTrustedCudaBackendIsByteExactForCompressedAndUncompressedDng")
+        << QStringLiteral("DualIsoPipeline.GpuExportParityMatrixIsByteExactAcrossEligibleConfigs")
+        << QStringLiteral("DualIsoGpuAmazeExport.GpuExportAmazeParityMatrixIsByteExact");
+}
+
+ReceiptBinding compiledBinding()
+{
+    ReceiptBinding b;
+    b.sourceCommit = QString::fromLatin1( kRecordedSourceCommit );
+    b.evidencePacketSha256 = QString::fromLatin1( kRecordedEvidencePacketSha256 );
+    b.requiredTests = requiredDevTests();
+    return b;
+}
+
 bool validateReceipt( const QJsonObject &o, QString *why )
+{
+    return validateReceiptAgainst( o, compiledBinding(), why );
+}
+
+bool validateReceiptAgainst( const QJsonObject &o, const ReceiptBinding &binding, QString *why )
 {
     auto fail = [why]( const QString &reason ) {
         if( why ) *why = reason;
@@ -1787,23 +1857,46 @@ bool validateReceipt( const QJsonObject &o, QString *why )
     if( !commitHex ) return fail( QStringLiteral("dev proof sourceCommit is not a 40-hex commit") );
     for( const char *key : { "appSha256", "reconDllSha256", "evidencePacketSha256" } )
         if( !nonZeroSha( key ) ) return fail( QStringLiteral("dev proof field %1 is not a SHA-256").arg( QLatin1String( key ) ) );
-    if( !QDateTime::fromString( o.value( QStringLiteral("createdUtc") ).toString(), Qt::ISODate ).isValid() )
-        return fail( QStringLiteral("dev proof createdUtc is not an ISO date") );
+    /* adversary 14b07074 A4: bound to the build. An empty binding (a pending receipt) admits no receipt. */
+    if( binding.sourceCommit.isEmpty() || binding.evidencePacketSha256.isEmpty() || binding.requiredTests.isEmpty() )
+        return fail( QStringLiteral("this build binds no dev proof receipt (kRecorded is false)") );
+    if( commit != binding.sourceCommit )
+        return fail( QStringLiteral("dev proof sourceCommit %1 is not the commit this build records (%2)")
+                         .arg( commit, binding.sourceCommit ) );
+    if( o.value( QStringLiteral("evidencePacketSha256") ).toString() != binding.evidencePacketSha256 )
+        return fail( QStringLiteral("dev proof evidencePacketSha256 is not the packet this build records") );
+    {
+        /* A UTC time with its zone: "Z" or "+hh:mm" / "-hh:mm". A bare local time means nothing on another machine. */
+        const QString created = o.value( QStringLiteral("createdUtc") ).toString().trimmed();
+        const QDateTime when = QDateTime::fromString( created, Qt::ISODate );
+        const bool zoned = created.endsWith( QLatin1Char('Z') )
+                        || ( created.size() > 6 && ( created.at( created.size() - 6 ) == QLatin1Char('+')
+                                                  || created.at( created.size() - 6 ) == QLatin1Char('-') )
+                             && created.at( created.size() - 3 ) == QLatin1Char(':') );
+        if( !when.isValid() || !zoned || when.timeSpec() == Qt::LocalTime )
+            return fail( QStringLiteral("dev proof createdUtc is not an ISO date with a time zone (Z or +hh:mm)") );
+    }
 
     const QJsonValue testsVal = o.value( QStringLiteral("tests") );
     if( !testsVal.isArray() || testsVal.toArray().isEmpty() ) return fail( QStringLiteral("dev proof lists no tests") );
     qint64 passedTotal = 0;
+    QSet<QString> provenTests;
     for( const QJsonValue &t : testsVal.toArray() )
     {
         const QJsonObject to = t.toObject();
-        qint64 passed = -1, skipped = -1, failed = 0;
+        qint64 passed = -1, skipped = -1, failed = -1;
+        /* adversary 14b07074 A4: the failed counter is required (missing = invalid), like passed and skipped. */
         if( !t.isObject() || to.value( QStringLiteral("name") ).toString().trimmed().isEmpty()
-         || !count( to, "passed", &passed ) || !count( to, "skipped", &skipped ) || passed < 0 || skipped < 0
-         || ( to.contains( QStringLiteral("failed") ) && ( !count( to, "failed", &failed ) || failed != 0 ) ) )
-            return fail( QStringLiteral("dev proof test entry is malformed or has failures") );
+         || !count( to, "passed", &passed ) || !count( to, "skipped", &skipped ) || !count( to, "failed", &failed )
+         || passed < 0 || skipped < 0 || failed != 0 )
+            return fail( QStringLiteral("dev proof test entry is malformed, lacks a failed counter, or has failures") );
         if( !checkedAddInt64( passedTotal, passed, &passedTotal ) ) return fail( QStringLiteral("dev proof test counts overflow") );
+        if( passed > 0 && skipped == 0 ) provenTests.insert( to.value( QStringLiteral("name") ).toString().trimmed() );
     }
     if( passedTotal <= 0 ) return fail( QStringLiteral("dev proof tests passed nothing") );
+    for( const QString &name : binding.requiredTests )
+        if( !provenTests.contains( name ) )
+            return fail( QStringLiteral("dev proof does not show %1 passed with nothing skipped").arg( name ) );
 
     qint64 files = 0, pairs = 0, gpuFrames = 0, mismatched = -1;
     if( !count( o, "filesCompared", &files ) || !count( o, "dngPairsMatched", &pairs )

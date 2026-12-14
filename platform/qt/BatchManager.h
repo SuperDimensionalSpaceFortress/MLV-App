@@ -137,12 +137,20 @@ public:
      * any report-save warning), kept so the panel can show it after the compare ends; empty before the first. */
     QString lastGpuCompareStatus() const { return m_lastCompareStatus; }
 
-    /* Writes <storeDir>/gpu-compare-reports/<stem>.json and .txt (stem: the UTC time; -1..-99 when taken). Names are
-     * claimed exclusively, so an existing report is never overwritten (adversary 6e788946 A4), and a pair whose second
-     * file fails is removed again (A3). Returns the .json path, or empty with *error. failTextForTest makes the .txt
-     * write fail. Public for the console tests; runs on the compare worker thread. */
+    /* Writes <storeDir>/gpu-compare-reports/<stem>.json and .txt (stem: the UTC time; -1..-99 when taken; a stem is a
+     * file name, never a path). Both are written to temporary files first, then published under their final names
+     * without replacing anything (an existing report is never overwritten, adversary 6e788946 A4): the .txt first,
+     * then the .json, which marks a complete pair (adversary 14b07074 A2). If the .json cannot be published the .txt is
+     * removed again; every removal is checked, and *error names each file that could not be removed ("kept: ...") or
+     * says "nothing was kept". Returns the .json path, or empty with *error. failTextForTest makes the .txt write fail;
+     * afterTextPublishedForTest( txtPath, jsonPath ) runs between the two publishes. Public for the console tests; runs
+     * on the compare worker thread. */
     static QString saveCompareReport( const QString &storeDir, const GpuExportProof &proof, QString *error,
-                                      const QString &stem = QString(), bool failTextForTest = false );
+                                      const QString &stem = QString(), bool failTextForTest = false,
+                                      const std::function<void( const QString &, const QString & )> &afterTextPublishedForTest = {} );
+    /* adversary 14b07074 A3: the status of a compare with a delta: "DELTA: N file(s) differ (...); report saved to ..."
+     * or, for a delta kept through a late cancel, "PARTIAL DELTA: at least N file(s) differ (...); <reason>; ...". */
+    static QString compareDeltaStatus( const GpuExportProof &proof, const QString &reportPath, const QString &reportError );
     /* How a finished compare worker's result is settled (adversary 6e788946 A7): decided = a late cancel may not
      * discard it; compared = a report is written. A counted delta survives a cancel. Public for the console tests. */
     struct CompareSettlement
@@ -314,6 +322,9 @@ private:
     bool m_gpuLaunchRefreshPending = false;
     bool m_gateRefreshQueued = false;
     bool m_gateRefreshQueuedForLaunch = false;
+    /* adversary 14b07074 A5: a gate refresh was refused or its result dropped while a compare ran; finalizeProofCleanupDone
+     * redoes it, so the snapshot never stays unready after a compare. */
+    bool m_gateRefreshOwedAfterCompare = false;
     QThread *m_gateRefreshThread = nullptr;
     ProofRun m_proofRun;
 };
