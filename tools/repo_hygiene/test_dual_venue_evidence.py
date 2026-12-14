@@ -26550,29 +26550,91 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
 
     @staticmethod
-    def oracle_start_read(bodies: list) -> dict:
+    def read_line(log: str, marker: str = "start", function: str = "Get-DvSmokeSessionLineRead") -> dict:
+        """One Get-DvSmokeSessionLineRead (or its fields wrapper) call; `refused` when parameter validation rejects the marker."""
+        proc, out = run_pwsh_json("$o = try { $r = & $env:DVE_FN -LogText $env:DVE_LOG -Marker $env:DVE_MARKER\n"
+                                  "  if ($env:DVE_FN -ceq 'Get-DvSmokeSessionLineFields') { [ordered]@{ refused = $false; wt = $r['worker_threads'] } }\n"
+                                  "  else { [ordered]@{ refused = $false; found = [bool]$r.found; unreadable = [bool]$r.unreadable; character = [bool]$r.character;"
+                                  " wt = $r.fields['worker_threads'] } } }\n"
+                                  "catch [System.Management.Automation.ParameterBindingException] { [ordered]@{ refused = $true } }\n"
+                                  "$o | ConvertTo-Json -Compress", DVE_LOG=log, DVE_MARKER=marker, DVE_FN=function)
+        assert out is not None, proc.stdout + proc.stderr
+        return out
+
+    def test_r8_pass8_a5_a6_a7_a_prefix_character_a_full_uint64_session_and_the_marker_case(self) -> None:
+        # adversary pass 8 on c9c6c02d, the minor introduced advisories, each input verbatim.
+        # A5: a tab inside the log prefix is a forbidden character of the RAW record line, so the read is unreadable, never worker_threads=16
+        r = self.read_line("playback_smoke.measured_session id=3\n[INFO\t] playback_smoke.start session=3 worker_threads=16")
+        self.assertEqual((r["found"], r["unreadable"], r["character"], r["wt"]), (True, True, True, None), r)
+        # its control: the same record with a clean prefix reads 16
+        r = self.read_line("playback_smoke.measured_session id=3\n[INFO] playback_smoke.start session=3 worker_threads=16")
+        self.assertEqual((r["found"], r["unreadable"], r["character"], r["wt"]), (True, False, False, "16"), r)
+        # A6: the app's session counter is a uint64_t, so a 19-digit id (and the largest one) is a canonical session
+        for sid in ("1000000000000000000", str(2**64 - 1)):
+            with self.subTest(session=sid):
+                r = self.read_line(f"playback_smoke.measured_session id={sid}\nplayback_smoke.start session={sid} worker_threads=16")
+                self.assertEqual((r["found"], r["unreadable"], r["wt"]), (True, False, "16"), r)
+        # A7: the app's marker spelling is lowercase and case-sensitive; an uppercase marker is refused by both entry points, never read as exact
+        log = "playback_smoke.measured_session id=3\nplayback_smoke.START session=3 worker_threads=16"
+        for fn in ("Get-DvSmokeSessionLineRead", "Get-DvSmokeSessionLineFields"):
+            with self.subTest(function=fn):
+                self.assertEqual(self.read_line(log, marker="START", function=fn), {"refused": True})
+                self.assertEqual(self.read_line(log, marker="Start", function=fn), {"refused": True})
+        r = self.read_line(log, marker="start")
+        self.assertEqual((r["found"], r["unreadable"], r["wt"]), (True, True, None), r)
+
+    def test_r8_property_the_start_reader_admits_exactly_the_canonical_uint64_session_ids(self) -> None:
+        # pass 8 A6 differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): session ids of every length from 1 to 22 digits, on and around the uint64_t
+        # bound, and non-canonical spellings, against the exact oracle (Python int: canonical decimal, 0 <= n <= 2**64 - 1)
+        rng = random.Random(20261214)
+        u64 = 2**64 - 1
+        ids = ["0", "3", "03", "00", "9" * 18, "1" + "0" * 18, "9" * 19, "1" + "0" * 19, str(u64), str(u64 + 1), "9" * 20, "1" + "0" * 20, "9" * 21]
+        ids += [str(rng.randrange(10 ** (n - 1), 10 ** n)) for n in range(1, 23)]
+        ids += [str(u64 - rng.randrange(0, 1000)) for _ in range(4)] + [str(u64 + 1 + rng.randrange(0, 1000)) for _ in range(4)]
+        logs, expected = [], []
+        for sid in ids:
+            body = f"playback_smoke.start session={sid} worker_threads=16"
+            logs.append(f"playback_smoke.measured_session id={sid}\n{body}\nplayback_smoke.summary session={sid} reason=reached presented_frames=600\n")
+            expected.append(self.oracle_start_read([body], session=str(int(sid))))
+        proc, out = run_pwsh_json("$logs = $env:DVE_LOGS | ConvertFrom-Json\n"
+                                  "$o = foreach ($l in $logs) { $r = Get-DvSmokeSessionLineRead -LogText $l -Marker 'start'; "
+                                  "[ordered]@{ found = [bool]$r.found; unreadable = [bool]$r.unreadable; wt = $r.fields['worker_threads'] } }\n"
+                                  "ConvertTo-Json -InputObject @($o) -Compress -Depth 4", DVE_LOGS=json.dumps(logs))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(expected))
+        for sid, got, want in zip(ids, out, expected):
+            with self.subTest(session=sid):
+                self.assertEqual(got, want)
+
+    @staticmethod
+    def oracle_start_read(bodies: list, session: str = "3", prefixes: list = None) -> dict:
         """An independent Python reading of the r6 rule (hub ruling 20261214T0259Z) for one log's `playback_smoke.start` record bodies (from the marker
         on). A body that starts with the marker (any case, then a non-name character or the end) is a record of the marker; it is EXACT only when it is
         `playback_smoke.start session=<canonical int>` then ` <key>=<value>` tokens (ASCII name keys, values with no space, quote, parenthesis or `=`)
-        and holds no forbidden character. An exact record of another session, with no second `session` key, is skipped; every other record competes."""
+        and holds no forbidden character. An exact record of another session, with no second `session` key, is skipped; every other record competes.
+        r8 (pass 8 A5, A6): the forbidden-character test covers the whole raw line (its log prefix, `prefixes[i]`, included), and the session is the
+        app's uint64_t counter: canonical decimal, 0 <= n <= 2**64 - 1 (Python int is the exact oracle); `session` is the measured session's canonical text."""
         import unicodedata
 
         def bad(text: str) -> bool:
             return any((c.isspace() and c != " ") or unicodedata.category(c) in ("Cc", "Cf") or 0xD800 <= ord(c) <= 0xDFFF for c in text)
 
-        exact_rx = re.compile(r"playback_smoke\.start session=(0|[1-9][0-9]{0,17})((?: [A-Za-z0-9_]+=[^ \"'()=]*)*)")
+        exact_rx = re.compile(r"playback_smoke\.start session=(0|[1-9][0-9]*)((?: [A-Za-z0-9_]+=[^ \"'()=]*)*)")
         competitors, unreadable, chosen = 0, False, None
-        for body in bodies:
+        for i, body in enumerate(bodies):
             if not re.match(r"playback_smoke\.start(?![A-Za-z0-9_])", body, re.IGNORECASE):
                 continue
-            m = None if bad(body) else exact_rx.fullmatch(body)
+            prefix = prefixes[i] if prefixes is not None else ""
+            m = None if bad(prefix + body) else exact_rx.fullmatch(body)
+            if m is not None and int(m.group(1)) > 2**64 - 1:
+                m = None
             if m is None:
                 competitors += 1
                 unreadable = True
                 continue
             keys = [t.split("=", 1)[0] for t in m.group(2).split(" ")[1:]]
             dup_session = any(k.lower() == "session" for k in keys)
-            if not dup_session and m.group(1) != "3":
+            if not dup_session and m.group(1) != session:
                 continue
             competitors += 1
             if dup_session:
@@ -26597,7 +26659,9 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         # session key is skipped, every other record of the marker competes; exactly one competitor, exact, of session 3 and with no second session
         # key, is readable, and worker_threads is read only when it appears once as a field and nowhere else.
         rng = random.Random(20261212)
-        prefixes = ("[2026-12-12T00:00:00.000Z] ", "[INFO] ", "[0x1a2b] ", "[fixture worker_threads=7 end] ", "[k worker_threads=9] ")
+        prefixes = ("[2026-12-12T00:00:00.000Z] ", "[INFO] ", "[0x1a2b] ", "[fixture worker_threads=7 end] ", "[k worker_threads=9] ",
+                    # r8 (pass 8 A5): a prefix holding a forbidden character (tab, NBSP, zero-width space) makes its record unreadable
+                    "[INFO\t] ", "[a b] ", "[x​z] ")
         glues = (" session={s}", "/session={s}", ",session={s}", " q='session={s}'", " session=\"{s}\"", " SESSION='0{s}'", " x=session={s}",
                  "\tsession={s}", " env_a=\"a b session={s}\"",
                  # r4 (sol r3 B2): quoted values that span spaces, closed (one token) and unclosed (a plain quote)
@@ -26607,7 +26671,7 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         chars = ("\t", " ", " ", "​", "﻿", " ", "\u0085", "­", "️", "\U000e0001", "\U0001f600")
         logs, expected = [], []
         for _ in range(160):
-            starts, bodies = [], []
+            starts, bodies, pres = [], [], []
             for _ in range(rng.choice((0, 1, 1, 1, 2, 3))):
                 session = rng.choice((3, 3, 3, 2))
                 # r2c (pass 3 A3): a colon-bounded marker is a record of the marker, read as ambiguous
@@ -26629,8 +26693,9 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
                 prefix = "".join(rng.choice(prefixes) for _ in range(rng.randint(0, 3)))
                 starts.append(prefix + body)
                 bodies.append(body)
+                pres.append(prefix)
             logs.append(self.wrap(*starts))
-            expected.append(self.oracle_start_read(bodies))
+            expected.append(self.oracle_start_read(bodies, prefixes=pres))
         proc, out = run_pwsh_json("$logs = $env:DVE_LOGS | ConvertFrom-Json\n"
                                   "$o = foreach ($l in $logs) { $r = Get-DvSmokeSessionLineRead -LogText $l -Marker 'start'; "
                                   "[ordered]@{ found = [bool]$r.found; unreadable = [bool]$r.unreadable; wt = $r.fields['worker_threads'] } }\n"

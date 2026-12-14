@@ -3239,7 +3239,9 @@ function Get-DvSmokeSessionLineFields {
     picks), or an empty table. Marker is e.g. 'pace_summary' or 'cpu_summary'. A key the line carries more than once is left out (Get-DvSmokeSessionLineRead), so it
     reads as absent: fail closed, never last-key-wins; a second record for the session (or a repeated session key) leaves the table empty (F4A r2, A1).
     #>
-    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Marker)
+    # r8 (adversary pass 8 A7 on c9c6c02d): the app's marker spelling is lowercase and case-sensitive, so the validator is too (Options None, not the
+    # default IgnoreCase); `START` is refused, never interpolated into the case-sensitive exact pattern
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$', Options = 'None')][string]$Marker)
     (Get-DvSmokeSessionLineRead -LogText $LogText -Marker $Marker).fields
 }
 
@@ -3263,8 +3265,10 @@ function Get-DvSmokeSessionLineRead {
     r7 (HUB RULING 20261214T0259Z; adversary pass 7 A1-A3 on 3850345e): (b) is retired. A record of the marker counts as evidence only in the app's own
     exact line shape, anchored at the record start (see the rule in the body); any other record of the marker competes and makes the read UNREADABLE
     (`notExact` true, START_RECORD_NOT_EXACT). No quoted span, glued key or location text is interpreted.
+    r8 (adversary pass 8 A5-A7 on c9c6c02d): the forbidden-character test reads the whole RAW line, log prefix included (A5); the session is the app's
+    uint64_t counter, any canonical decimal from 0 to 18446744073709551615 (A6); the marker is validated case-sensitively, lowercase only (A7).
     #>
-    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Marker)
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$', Options = 'None')][string]$Marker)
     $fields = @{}
     # keys compare case-insensitively, like the @{} table every caller indexes
     $duplicates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -3284,7 +3288,7 @@ function Get-DvSmokeSessionLineRead {
             # (1) A raw line is a RECORD of the marker when, after any leading `[...] ` groups, it starts with `playback_smoke.<Marker>` (any case,
             #     culture-invariant) followed by a non-name character or the end of the line.
             # (2) It is EXACT only when its prefix is at most 3 groups ($script:DvRecordStart), it holds no forbidden character
-            #     (Test-DvRecordHasForbiddenCharacter), and the text from the marker on is, case-sensitively, `playback_smoke.<Marker> session=<canonical
+            #     (Test-DvRecordHasForbiddenCharacter, judged on the whole raw line since r8), and the text from the marker on is, case-sensitively, `playback_smoke.<Marker> session=<canonical
             #     int>` then only ` <key>=<value>` tokens (ASCII name keys; values hold no space, quote, parenthesis or `=`), then at most one Qt location
             #     ` (<path without =>:<digits or %2>)`. A path holding `=` could hide a field the record lost, so that line is not exact.
             # (3) An exact record of ANOTHER session with no second `session` key is skipped. Every other record of the marker competes: an exact one of
@@ -3295,7 +3299,8 @@ function Get-DvSmokeSessionLineRead {
             $prefixRx = [regex]::new($script:DvRecordStart + '\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
             # r7 pass 8 (adversary A4 on c9c6c02d, its input `worker_threads=16 (env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)`): the location path
             # holds no `=` and no second ` (`, so body text before a real location can never pass as part of the path (fail closed)
-            $exactRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=(?<s>0|[1-9][0-9]{0,17})(?<f>(?> [A-Za-z0-9_]+=[^ "''()=]*)*)(?<loc> \((?:(?! \()[^=])+:(?:[0-9]+|%2)\))?\z',
+            # r8 (pass 8 A6, its input `session=1000000000000000000`): up to 20 digits here, and a 20-digit value above 2^64-1 is not exact below
+            $exactRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=(?<s>0|[1-9][0-9]{0,19})(?<f>(?> [A-Za-z0-9_]+=[^ "''()=]*)*)(?<loc> \((?:(?! \()[^=])+:(?:[0-9]+|%2)\))?\z',
                                     [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
             $sv = [regex]::Match([string]$session, '\A(?<s>[+\-]?)(?<d>[0-9]+)\z')
             $want = $(if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $null })
@@ -3303,9 +3308,14 @@ function Get-DvSmokeSessionLineRead {
                 $hit = $anyRx.Match($raw)
                 if (-not $hit.Success) { continue }
                 $text = $raw.Substring($hit.Groups['rec'].Index)
-                $badCharacter = Test-DvRecordHasForbiddenCharacter -Text $text
+                # r8 (pass 8 A5, its input `[INFO<TAB>] playback_smoke.start session=3 worker_threads=16`): the RAW line, prefix included, is judged
+                $badCharacter = Test-DvRecordHasForbiddenCharacter -Text $raw
                 $exact = $null
-                if (-not $badCharacter -and $prefixRx.IsMatch($hit.Groups['pre'].Value)) { $m = $exactRx.Match($text); if ($m.Success) { $exact = $m } }
+                if (-not $badCharacter -and $prefixRx.IsMatch($hit.Groups['pre'].Value)) {
+                    $m = $exactRx.Match($text)
+                    # A6: a 20-digit session above the uint64_t maximum is no session the app can write (equal-length digit strings compare ordinally)
+                    if ($m.Success -and -not ($m.Groups['s'].Length -eq 20 -and [string]::CompareOrdinal($m.Groups['s'].Value, '18446744073709551615') -gt 0)) { $exact = $m }
+                }
                 $secondSession = $false
                 if ($null -ne $exact) {
                     $secondSession = [regex]::IsMatch($exact.Groups['f'].Value, ' session=', $script:DvCi)
