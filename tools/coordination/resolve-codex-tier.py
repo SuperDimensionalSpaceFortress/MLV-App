@@ -109,6 +109,27 @@ def _refuse_non_finite(constant):
     raise _NonFiniteJsonNumber("non-finite JSON number %s" % constant)
 
 
+def _finite_float(text):
+    # r10 pass 5 A5: a JSON number past the double range ('1e400') decodes to infinity without parse_constant.
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise _NonFiniteJsonNumber("non-finite JSON number %s" % text)
+    return value
+
+
+class _RepeatedJsonMember(ValueError):
+    """r10 pass 5 A6: a repeated member name lets a later value hide an earlier one of the wrong type."""
+
+
+def _unique_members(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise _RepeatedJsonMember("repeated JSON member %r" % (key,))
+        seen[key] = value
+    return seen
+
+
 def _load_catalogue(cache_path, now=None):
     """Read and check the catalogue ONCE -> (data, None), or (None, errorToken)."""
     if not os.path.isfile(cache_path):
@@ -117,7 +138,10 @@ def _load_catalogue(cache_path, now=None):
         with open(cache_path, "r", encoding="utf-8") as handle:
             # r10 (r9 pass 4 A3): parse_constant is called for exactly NaN, Infinity and -Infinity; each is refused,
             # so a cache carrying one is cache-unreadable (a miss), never a value normalized further down.
-            data = json.load(handle, parse_constant=_refuse_non_finite)
+            # r10 pass 5: parse_float refuses a number that overflows to infinity, and object_pairs_hook refuses a
+            # repeated member name in any object, so no decoded value hides or replaces what the file says.
+            data = json.load(handle, parse_constant=_refuse_non_finite, parse_float=_finite_float,
+                             object_pairs_hook=_unique_members)
     # r3 (r2b pass 3 advisory A6): a catalogue nested deeper than the decoder's stack is a RecursionError.
     # r5 pass 2 A11: and a plain ValueError -- an integer past the 4300-digit conversion limit is not a
     # JSONDecodeError, and it escaped with no JSON envelope at all.

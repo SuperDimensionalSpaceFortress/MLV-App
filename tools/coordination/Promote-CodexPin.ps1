@@ -327,6 +327,9 @@ function Get-PlainPathRefusal([string]$Path) {
     }
     if ($Path.IndexOf([char]':', 2) -ge 0) { return 'it carries a second colon (an alternate data stream or provider spelling)' }
     if ($Path.IndexOfAny([System.IO.Path]::GetInvalidPathChars()) -ge 0) { return 'it carries a character no file-system path may hold' }
+    # r10 pass 5 A8: .NET's invalid-path set no longer holds the Windows file-name reserved characters, so a wildcard
+    # ('models?.json') or another reserved character passed. None of them can name a file on Windows.
+    if ($Path.Substring(2).IndexOfAny([char[]]@('*', '?', '"', '<', '>', '|')) -ge 0) { return 'it carries a wildcard or a character Windows reserves in file names' }
     return $null
 }
 $plainPathArgs = @(@('-PinFile', $PinFile), @('-PinRoot', $PinRoot))

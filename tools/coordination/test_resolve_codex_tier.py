@@ -327,6 +327,32 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
                     self.assertIs(out["ok"], False)
                     self.assertTrue(out["error"].startswith("cache-unreadable:non-finite JSON number"), out)
 
+    def test_r10_pass5_a5_a6_an_overflowing_number_or_a_repeated_member_is_a_cache_miss(self):
+        # r10 pass 5 A5: '1e400' decodes to infinity without parse_constant. A6: a repeated member hid an earlier value
+        # of the wrong type (client_version:true then a string; models:null then a list). Each is cache-unreadable.
+        cache = Path(self._tmp()) / "models_cache.json"
+        entry = '{"slug":"gpt-6.2-sol","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}'
+        bodies = {
+            "overflow": '{"fetched_at":"%s","models":[%s],"client_version":"0.168.0"}' % (_now_text(), entry[:-1] + ',"context_window":1e400}'),
+            "overflow-neg": '{"fetched_at":"%s","models":[%s],"client_version":"0.168.0"}' % (_now_text(), entry[:-1] + ',"w":-1e400}'),
+            "repeat-client": '{"fetched_at":"%s","models":[%s],"client_version":true,"client_version":"0.168.0"}' % (_now_text(), entry),
+            "repeat-models": '{"fetched_at":"%s","models":null,"models":[%s],"client_version":"0.168.0"}' % (_now_text(), entry),
+            "repeat-in-entry": '{"fetched_at":"%s","models":[%s],"client_version":"0.168.0"}' % (_now_text(), entry[:-1] + ',"slug":"gpt-6.2-sol"}'),
+        }
+        for name, body in bodies.items():
+            cache.write_text(body, encoding="utf-8")
+            meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+            self.assertIsNone(meta, name)
+            self.assertTrue(error.startswith("cache-unreadable:"), (name, error))
+            multi, _tier, error = resolve_codex_tier.resolve_tiers(["sol"], str(cache))
+            self.assertIsNone(multi, name)
+            self.assertTrue(error.startswith("cache-unreadable:"), (name, error))
+        # Control: an ordinary finite float and distinct members still resolve.
+        cache.write_text('{"fetched_at":"%s","models":[%s],"client_version":"0.168.0"}' % (_now_text(), entry[:-1] + ',"w":1e300}'), encoding="utf-8")
+        meta, error = resolve_codex_tier.resolve_with_meta("sol", str(cache))
+        self.assertIsNone(error)
+        self.assertEqual(meta["model"], "gpt-6.2-sol")
+
     def test_r10_a3_top_level_field_types_match_an_exact_type_oracle(self):
         # r10 (hub ruling on A3, FIX-ROUND-CLASS-SWEEP-1 item 4): generated values for every top-level field the loader
         # reads, checked against an independent oracle of the ONE JSON type each field may have. A refused cache is a

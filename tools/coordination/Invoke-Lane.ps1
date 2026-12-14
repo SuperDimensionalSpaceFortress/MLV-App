@@ -445,12 +445,13 @@ function Resolve-CodexModelTier {
         try { [MlvLaneJob]::TerminateOrThrow($resolverJob) } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
         throw "codex-tier-resolution-failed: tier '$Tier' resolver timed out draining its output after $([math]::Round($TimeoutMs / 1000.0, 1)) s (a child held the pipes)$resolverKillNote"
     }
+    $resolverExit = $resolverProc.ExitCode
     } finally {
         # Kill-on-close: whatever the resolver left running ends with this handle.
         if ($resolverJob -ne [IntPtr]::Zero) { [void][MlvLaneJob]::CloseHandle($resolverJob) }
+        # r10 pass 5 A4: the resolver's process handle is released on EVERY exit, timeout and refusal included.
+        if ($null -ne $resolverProc) { $resolverProc.Dispose() }
     }
-    $resolverExit = $resolverProc.ExitCode
-    $resolverProc.Dispose()
     $resolverOutputText = [string]$resolverStdout.Result
     $resolverErrorText = [string]$resolverStderr.Result
     try {
@@ -630,6 +631,9 @@ function Get-CodexMcpDisableArgs {
             # r5 (r4 pass A1 sibling :563): the deadline is checked BEFORE the success break, so an exit and EOF
             # that land after it (the loop was descheduled, or a descendant held the pipe until then) are refused.
             if ($Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
+                # r10 pass 5 A3: a probe that exited with both streams at EOF only ran out of the LANE's time (the
+                # launcher resumed late); that is the typed lane timeout, never "streams did not close".
+                if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { throw [TimeoutException]::new('launch-budget-exhausted') }
                 if (-not $listExited) {
                     try { $listProc.Kill($true) } catch { }
                     throw "codex-mcp-list-unreadable: 'codex mcp list --json' did not exit within $TimeoutMs ms"
@@ -638,7 +642,9 @@ function Get-CodexMcpDisableArgs {
             }
             if ($listExited -and $pipes[0].Eof -and $pipes[1].Eof) { break }
             $pending = @($pipes | Where-Object { -not $_.Eof -and $null -ne $_.Task } | ForEach-Object { $_.Task })
-            $napMs = [int][math]::Max(1, [math]::Min(25, [math]::Floor($DeadlineMs - $Clock.Elapsed.TotalMilliseconds)))
+            # r10 pass 5 A2: no wait longer than what is left; under 1 ms left is no wait at all (the check above ends it).
+            $napMs = [int][math]::Min(25.0, [math]::Floor($DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
+            if ($napMs -le 0) { continue }
             if ($pending.Count -gt 0) { [void][System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]$pending, $napMs) }
             else { Start-Sleep -Milliseconds $napMs }
         }
@@ -646,9 +652,6 @@ function Get-CodexMcpDisableArgs {
         $listExit = $listProc.ExitCode
         $listText = $pipes[0].Text.ToString()
         $listErrText = $pipes[1].Text.ToString()
-        # r10 (r9 pass 4 A1): read once more before the result is accepted; an answer completed at or after the deadline
-        # is no answer (the lane's typed timeout, as when nothing was started).
-        if (-not ($Clock.Elapsed.TotalMilliseconds -lt $DeadlineMs)) { throw [TimeoutException]::new('launch-budget-exhausted') }
     } catch {
         if ($_.Exception -is [TimeoutException]) { throw }
         if ($_.Exception.Message -like 'codex-mcp-list-unreadable:*' -or $_.Exception.Message -like 'codex-shim-*' -or $_.Exception.Message -like 'codex-args-too-long:*') { throw }
@@ -680,6 +683,9 @@ function Get-CodexMcpDisableArgs {
     }
     $serverArgs = @()
     foreach ($n in $names) { $serverArgs += @('-c', "mcp_servers.$n.enabled=false") }
+    # r10 (r9 pass 4 A1; pass 5 A1): read once more, as the LAST step before the result is returned (after the exit
+    # check and the parse); an answer completed at or after the deadline is no answer (the lane's typed timeout).
+    if (-not ($Clock.Elapsed.TotalMilliseconds -lt $DeadlineMs)) { throw [TimeoutException]::new('launch-budget-exhausted') }
     return [pscustomobject]@{ Args = @($featureArgs + $serverArgs); Servers = @($names) }
 }
 
@@ -743,7 +749,9 @@ function Get-CodexCliVersion {
         $vProc.StandardInput.Close()
         $vOut = $vProc.StandardOutput.ReadToEndAsync()
         $vErr = $vProc.StandardError.ReadToEndAsync()
-        if (-not $vProc.WaitForExit($vLeftMs)) {
+        # r10 pass 5 A2: the wait gets what is left AFTER the start (a slow start spends the deadline too).
+        $vLeftMs = [int][math]::Max(0.0, [math]::Floor(($vDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency))
+        if (-not ($vLeftMs -gt 0 -and $vProc.WaitForExit($vLeftMs))) {
             try { $vProc.Kill($true) } catch { }
             return $null
         }
@@ -1438,7 +1446,13 @@ public sealed class MlvSuspendedChild : IDisposable {
   }
   // The job owns the tree; this stops the direct child only (the caller terminates the job for the rest).
   public void Kill(bool entireTree) { TerminateProcess(process, 1); }
-  public void Dispose() { if (process != IntPtr.Zero) { CloseHandle(process); process = IntPtr.Zero; } }
+  // r10 pass 5 A4: the handle is released by Dispose and, failing that, by the finalizer; the streams own their pipes.
+  public void Dispose() {
+    IntPtr h = System.Threading.Interlocked.Exchange(ref process, IntPtr.Zero);
+    if (h != IntPtr.Zero) CloseHandle(h);
+    GC.SuppressFinalize(this);
+  }
+  ~MlvSuspendedChild() { IntPtr h = System.Threading.Interlocked.Exchange(ref process, IntPtr.Zero); if (h != IntPtr.Zero) CloseHandle(h); }
 }
 '@
 }
