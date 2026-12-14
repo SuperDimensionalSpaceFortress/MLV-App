@@ -7136,6 +7136,18 @@ function Get-DvAutoSessionShapeRefusal {
         if ($backends -is [array] -or $backends -is [string]) {
             foreach ($b in @($backends)) { if (-not ($b -is [string] -and (Test-DvOrdinalIn $b $script:PlaybackLegBackends))) { return "backends holds $(ConvertTo-Json -InputObject $b -Compress -Depth 3), which is not a route of this leg type (cuda, cpu); a setting token runs only on an auto-session leg" } }
         }
+        # r8 (adversary-79f89c23 A6): the criteria role maps of this leg are keyed by its routes (cuda, cpu), as the schema's else branch says (leg-spec.schema.json
+        # allOf auto-session rule): an 'auto' map would gate a backend the leg never runs, while the route it does run reads its absent map as informational
+        $criteria = Get-DvProp $Spec 'criteria'
+        if ($criteria -is [System.Management.Automation.PSCustomObject]) {
+            foreach ($role in 'acceptance', 'supplementary') {
+                $perBackend = Get-DvProp $criteria $role
+                if ($perBackend -isnot [System.Management.Automation.PSCustomObject]) { continue }
+                foreach ($p in $perBackend.PSObject.Properties) {
+                    if (-not (Test-DvOrdinalIn $p.Name $script:PlaybackLegBackends)) { return "CRITERIA_SETTING_TOKEN: criteria.$role keys $(ConvertTo-Json -InputObject $p.Name -Compress), which is not a route of this leg type (cuda, cpu); criteria keyed by a setting token belong only to an auto-session leg" }
+                }
+            }
+        }
         return $null
     }
     if ($null -eq $autoProp -or $autoProp.Value -isnot [System.Management.Automation.PSCustomObject]) { return 'an auto-session leg needs autoSession (one JSON object); it is absent or not an object' }
@@ -7258,10 +7270,16 @@ function Get-DvAutoSessionBeginBody {
     if ($hits -ne 1) { return $null }
     $Message.Substring(0, $cut)
 }
-# r7 (adversary-4573fab7 A5): the app's clip_report pipeline field, whole (Get-DvAutoSessionEvidence): <label>: <badge> processing[ - scopes active] · <GPU|CPU> display
-$script:DvAutoSessionPipelineGrammar = [regex]::new('^(?<label>CUDA \(Auto\)|CPU): (?<badge>CPU|GPU Preview|GPU RB|GPU Tex RB|GPU Tex NR) processing(?: - scopes active)? · (?:GPU|CPU) display(?: · [\s\S]*)?(?![\s\S])')
-# (r7, adversary-84187fea A1: the app composes further fields after the display half, ` · Full | DF on (0 dropped) · 1920x1080`, so the display half ends the
-# field or is followed by the separator; the label, badge and display words are the whole grammar this reader judges)
+# r7 (adversary-4573fab7 A5): the app's clip_report pipeline field, whole (Get-DvAutoSessionEvidence): <label>: <badge> processing[ - scopes active]
+# <separator> <GPU|CPU> display, the separator being " (middle dot, U+00B7) " (PlaybackInfoLabelPolicy.h separator(); the patterns write it as the regex escape \xB7 so this module stays ASCII)
+# r8 (adversary-79f89c23 A1): the qualifier is captured (it is the app's only after the CPU and GPU RB badges), and what follows the display half is captured
+# with the joint that precedes it: the separator (the next lineA field, the scale word) or " | " (the status twin's next line, so no scale field)
+$script:DvAutoSessionPipelineGrammar = [regex]::new('^(?<label>CUDA \(Auto\)|CPU): (?<badge>CPU|GPU Preview|GPU RB|GPU Tex RB|GPU Tex NR) processing(?<scopes> - scopes active)? \xB7 (?:GPU|CPU) display(?:(?<joint> \xB7 | \| )(?<rest>[\s\S]*))?(?![\s\S])')
+# (r7, adversary-84187fea A1: the app composes further fields after the display half, ` <separator> Full | DF on (0 dropped) <separator> 1920x1080`, so the
+# display half ends the field or is followed by a joint)
+# r8 (adversary-79f89c23 A1): the scale field (PlaybackInfoLabelPolicy.h scaleField: fractionWord(requested), or "<requested>-><presented>" when they differ;
+# PlaybackScaleLabel.h fractionWord: Full, Half, Quarter, Eighth, else 1/N), ending at the separator, " | " or the end of the field
+$script:DvAutoSessionScaleField = [regex]::new('^(?<scale>(?:Full|Half|Quarter|Eighth|1/[1-9][0-9]*)(?:->(?:Full|Half|Quarter|Eighth|1/[1-9][0-9]*))?)(?= \xB7 | \| |(?![\s\S]))')
 # (\G anchors the tail at the ` imported=` being tried; the location's path is any non-empty text, its line number ASCII digits, and it ends the message)
 $script:DvAutoSessionBeginTail = [regex]::new('\G imported=[^\s"]* target_clips=[^\s"]* play_sec=[^\s"]* flavor=[^\s"]*(?<loc> \(.+:[0-9]+\))?(?![\s\S])')
 
@@ -7459,6 +7477,7 @@ function Get-DvAutoSessionEvidence {
           [AllowNull()]$PlaySeconds, [AllowNull()][AllowEmptyString()][string]$LookFlavor, [AllowNull()]$NativeFpsMilli)
     $invalid = [System.Collections.Generic.List[string]]::new()
     $fail = [System.Collections.Generic.List[string]]::new()
+    $pipeScale = $null   # r8 (adversary-79f89c23 A1): the scale word of the pipeline field, read with the field below
     # r6 (adversary-fb9fd8e3 A5): the floor is the requested window (playSeconds at the job's native fps), never the bare 20 frames; an unknown window is no PASS
     $requiredFrames = Get-DvAutoSessionRequiredSourceFrames -PlaySeconds $PlaySeconds -NativeFpsMilli $NativeFpsMilli
     if ($null -eq $requiredFrames) { $invalid.Add("SOURCE_WINDOW_UNKNOWN: playSeconds=$PlaySeconds nativeFpsMilli=$NativeFpsMilli do not name a source window (whole numbers in range), so the source frames a passing session needs cannot be derived") }
@@ -7613,10 +7632,21 @@ function Get-DvAutoSessionEvidence {
             $pipeGpuPreview = ($null -ne $pipeProcessing -and ([string]::Equals($pipeProcessing, 'GPU Preview', [StringComparison]::Ordinal) -or $pipeProcessing.StartsWith('GPU Preview ', [StringComparison]::Ordinal)))
             # r7 (adversary-4573fab7 A5): the field must be the app's WHOLE grammar, never a prefix and a first word ("CUDA (Auto): GPU nonsense processing" read cuda):
             # the label, then one of the app's FINITE processing badges (MainWindowGpuPreviewPolicy.h mainWindowGpuPlaybackPipelineStatusBadgeLabel: CPU, GPU Preview,
-            # GPU RB, GPU Tex RB, GPU Tex NR; CPU and GPU RB may carry " - scopes active"), " processing" before any qualifier, the separator " · " and the display half
-            # (PlaybackInfoLabelPolicy.h pipelineField: "GPU display" or "CPU display"). CUDA processing is a GPU RB / GPU Tex RB / GPU Tex NR badge (never GPU Preview).
+            # GPU RB, GPU Tex RB, GPU Tex NR; CPU and GPU RB may carry " - scopes active"), " processing" before any qualifier, the separator (middle dot, U+00B7)
+            # and the display half (PlaybackInfoLabelPolicy.h pipelineField: "GPU display" or "CPU display"). CUDA processing is a GPU RB / GPU Tex RB / GPU Tex NR
+            # badge (never GPU Preview).
             $pm2 = $script:DvAutoSessionPipelineGrammar.Match([string]$m.pipeline)
             $pipeBadge = $(if ($pm2.Success) { $pm2.Groups['badge'].Value } else { $null })
+            if ($pm2.Success) {
+                # r8 (adversary-79f89c23 A1): the app writes " - scopes active" only after the CPU and GPU RB badges (MainWindowGpuPreviewPolicy.h
+                # mainWindowGpuPlaybackPipelineStatusBadgeLabel); after GPU Preview, GPU Tex RB or GPU Tex NR the field is not the app's and does not read
+                if ($pm2.Groups['scopes'].Success -and -not (Test-DvOrdinalIn $pipeBadge @('CPU', 'GPU RB'))) { $invalid.Add("PIPELINE_QUALIFIER_NOT_APP: the clip_report pipeline field carries "" - scopes active"" after the $pipeBadge badge; the app writes that qualifier only after the CPU and GPU RB badges") }
+                # r8 (adversary-79f89c23 A1): the field after the display half is the scale word (the owner shape needs exactly Full, judged below); a display
+                # half that ends the field, is followed by " | " (no scale field on this line) or by text that is no scale word proves no scale
+                $sm = $(if ($pm2.Groups['joint'].Success -and -not [string]::Equals($pm2.Groups['joint'].Value, ' | ', [StringComparison]::Ordinal)) { $script:DvAutoSessionScaleField.Match($pm2.Groups['rest'].Value) } else { $null })
+                $pipeScale = $(if ($null -ne $sm -and $sm.Success) { $sm.Groups['scale'].Value } else { $null })
+                if ($null -eq $pipeScale) { $invalid.Add('SCALE_NOT_PROVEN: the clip_report pipeline field carries no scale word after the display half (PlaybackInfoLabelPolicy.h scaleField), so the scale the session presented is not proven') }
+            }
             $m.pipelineBackend = $(if ($pm2.Success -and [string]::Equals($pm2.Groups['label'].Value, 'CUDA (Auto)', [StringComparison]::Ordinal) -and (Test-DvOrdinalIn $pipeBadge @('GPU RB', 'GPU Tex RB', 'GPU Tex NR')) -and -not $pipeGpuPreview) { 'cuda' }
                                    elseif ($pm2.Success -and [string]::Equals($pm2.Groups['label'].Value, 'CPU', [StringComparison]::Ordinal) -and [string]::Equals($pipeBadge, 'CPU', [StringComparison]::Ordinal)) { 'cpu' } else { 'other' })
         }
@@ -7678,6 +7708,9 @@ function Get-DvAutoSessionEvidence {
     if ($invalid.Count -eq 0) {
         if ($m.clipReportFallback -ne 0) { $fail.Add("clip_report fallback=$($m.clipReportFallback) (Look Assist fell back to the baseline)") }
         if ($m.clipReportFullscreen -ne 1) { $fail.Add("clip_report fullscreen=$($m.clipReportFullscreen) (the owner shape plays full screen)") }
+        # r8 (adversary-79f89c23 A1): the owner shape presents scale 1, so the pipeline field's scale word is exactly Full (a Half, a Quarter or a Full->X
+        # field is a session that presented another scale; a field that is not the app's grammar already fails as naming no backend below)
+        if ($null -ne $pipeScale -and -not [string]::Equals($pipeScale, 'Full', [StringComparison]::Ordinal)) { $fail.Add("OWNER_SHAPE_SCALE_NOT_FULL: the clip_report pipeline field's scale is ""$pipeScale"", not Full (the owner shape presents scale 1)") }
         # r6 (adversary-fb9fd8e3 A5): the floor is max(20, 9/10 of the requested window or of the whole clip), not the bare 20 frames
         if (-not ($m.clipReportSourceFrames -ge $requiredFrames)) { $fail.Add("clip_report source_frames=$($m.clipReportSourceFrames) is under the required $requiredFrames source frames (max($($script:AutoSessionMinSourceFrames), ceil(9/10 x min(playSeconds x native fps, clip frames))): the session advanced too few source frames for its window)") }
         if ($null -ne $contract -and [string]$m.pipelineBackend -cne $contract.pipelineBackend) { $fail.Add("the pipeline field names another backend than '$($contract.pipelineBackend)' (expected a ""$($contract.pipelinePrefix)"" prefix): ""$($m.pipeline)""") }

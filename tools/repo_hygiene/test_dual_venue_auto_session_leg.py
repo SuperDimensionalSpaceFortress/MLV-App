@@ -57,12 +57,15 @@ BACKEND_LINE = {
 # r7 (adversary-4573fab7 A5): the app's own field (PlaybackInfoLabelPolicy.h pipelineField, separator " · "; badges from MainWindowGpuPreviewPolicy.h)
 DOT = " · "
 PIPELINE = {"auto": f"CUDA (Auto): GPU Tex NR processing{DOT}GPU display", "cpu": f"CPU: CPU processing{DOT}CPU display"}
+# r8 (adversary-79f89c23 A1): the app's next field is the scale word (PlaybackInfoLabelPolicy.h compose: pipeline, scale, debayer; Toggles.scale defaults on),
+# and the owner shape plays scale 1, so the honest field carries " · Full"; a field without it no longer proves the owner shape
+FULL = f"{DOT}Full"
 
 
 def clip_report(token: str, **over: str) -> str:
     # look= is the status label the app shows (LookLabelPolicy.h text(): "Look: " + flavorDisplayName(flavor)), so a cinematic session reads "Look: Cinematic"
     f = {"row": "0", "clip": CLIP, "look": '"Look: Cinematic"', "fallback": "0", "fullscreen": "1", "landed_session_clips": "1/1", "graded_thumbnails": "1/1",
-         "pipeline": f'"{PIPELINE[token]}"', "source_frames": "600", "fps": "23.976", "dropped": "0"}
+         "pipeline": f'"{PIPELINE[token]}{FULL}"', "source_frames": "600", "fps": "23.976", "dropped": "0"}
     f.update(over)
     return "auto_session_smoke.clip_report " + " ".join(f"{k}={v}" for k, v in f.items() if v is not None)
 
@@ -457,8 +460,8 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
             "fallback": case("auto", run_log("auto", report=clip_report("auto", fallback="1"), summ=summary(fallbacks="1"))),
             "not full screen": case("auto", run_log("auto", report=clip_report("auto", fullscreen="0"))),
             "zero source frames": case("auto", run_log("auto", report=clip_report("auto", source_frames="0"), summ=summary(zero_source_frames="1")), exit_code=2),
-            "auto pipeline on cpu": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CPU (Auto: cuda unavailable): CPU processing{DOT}CPU display"'))),
-            "cpu pipeline on cuda": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline=f'"CUDA (Auto): GPU Tex NR processing{DOT}GPU display"'))),
+            "auto pipeline on cpu": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CPU (Auto: cuda unavailable): CPU processing{DOT}CPU display{FULL}"'))),
+            "cpu pipeline on cuda": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline=f'"CUDA (Auto): GPU Tex NR processing{DOT}GPU display{FULL}"'))),
             # r7 (adversary-4573fab7 A5): a badge the app never writes, or no display half, names no backend
             "A5 unknown cuda badge": case("auto", run_log("auto", report=clip_report("auto", pipeline='"CUDA (Auto): GPU nonsense processing"'))),
             "A5 unknown cpu badge": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline='"CPU: CPU nonsense processing"'))),
@@ -516,9 +519,9 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
                 "[2026-12-13T03:00:02.000Z] [info] [main] " + clip_report("auto") + " (C:/build (Qt)/rig source_frames=600 qt/MainWindow.cpp:32120)",
                 rec(summary(), 3)]) + "\n"),
             # A13: the CUDA (Auto) label over a CPU-processed, CPU-displayed session names no CUDA backend
-            "A13r auto label over cpu processing": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): CPU processing{DOT}CPU display"'))),
-            "A13r cpu label over gpu processing": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline=f'"CPU: GPU Tex NR processing{DOT}GPU display"'))),
-            "A13r auto label gpu badge with qualifier control": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): GPU RB processing - scopes active{DOT}GPU display"'))),
+            "A13r auto label over cpu processing": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): CPU processing{DOT}CPU display{FULL}"'))),
+            "A13r cpu label over gpu processing": case("cpu", run_log("cpu", report=clip_report("cpu", pipeline=f'"CPU: GPU Tex NR processing{DOT}GPU display{FULL}"'))),
+            "A13r auto label gpu badge with qualifier control": case("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): GPU RB processing - scopes active{DOT}GPU display{FULL}"'))),
         }
         for c in rows.values():
             c["criteria"] = cls.criteria[c["backend"]]
@@ -929,7 +932,7 @@ class AutoDefaultVenueProofR6Tests(unittest.TestCase):
             "A6 summary before the clip report": ("auto", "\n".join(rec(m, i) for i, m in enumerate([auto_lines[0], auto_lines[1], auto_lines[3], auto_lines[2]])) + "\n", "AUTO_SESSION_CAPTURED"),
             "A7 forged row inside a broken value": ("auto", run_log("auto", report=clip_report("auto", row='1"bad" junk=" row=0 "garbage')), "AUTO_SESSION_CAPTURED"),
             "A7 trailing junk after the fields": ("auto", run_log("auto", report=clip_report("auto") + ' "junk'), "AUTO_SESSION_CAPTURED"),
-            "A8 GPU Preview badge": ("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): GPU Preview processing{DOT}CPU display"')), "AUTO_SESSION_CAPTURED"),
+            "A8 GPU Preview badge": ("auto", run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): GPU Preview processing{DOT}CPU display{FULL}"')), "AUTO_SESSION_CAPTURED"),
             "A11 soft hyphen in the reason": ("auto", run_log("auto", backend=BACKEND_LINE["auto"].replace('"cuda usable"', '"cuda­usable"')), "AUTO_SESSION_CAPTURED"),
             "A11 soft hyphen in the terminal": ("auto", run_log("auto"), "AUTO_SESSION_CAPTU­RED"),
         }
@@ -1397,6 +1400,113 @@ class AutoDefaultVenueProofR7Tests(unittest.TestCase):
         AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A8 backend array", "INVALID", "AUTO_SESSION_SUMMARY_MISMATCH: auto-session/summary.json backend")
         AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A8 appExitCode string", "INVALID", "EVIDENCE_UNPARSABLE: auto-session/summary.json appExitCode")
         AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A8 um exitCode array", "INVALID", "EVIDENCE_UNPARSABLE: um-run.json carries no 32-bit integer exitCode")
+
+    # ---- r8 (NARROW FINAL): adversary-79f89c23 A1 (the scale word and the scopes qualifier) and A6 (the 'auto' criteria key on a route leg)
+    def pipeline_verdicts(self, rows: list) -> list:
+        """Get-DvAutoSessionEvidence over one honest run log per (arm token, pipeline field); returns each verdict and its typed reasons."""
+        cases = [{"backend": t, "log": run_log(t, report=clip_report(t, pipeline=f'"{p}"'))} for t, p in rows]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$cs = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json -NoEnumerate\n"
+                                      "@($cs | ForEach-Object { $c = $_; $e = Get-DvAutoSessionEvidence -Backend ([string]$c.backend) -LogText ([string]$c.log) "
+                                      f"-ClipFileName 'CLIPVIEW_A' -AppExitCode 0 -ThumbCount 1 -PlaySeconds 25 -LookFlavor 'cinematic' {WINDOW_ARGS}; "
+                                      "[ordered]@{ verdict = $e.verdict; reasons = @($e.invalid) + @($e.failures) } }) | ConvertTo-Json -Compress -Depth 4 -AsArray",
+                                      DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        self.assertEqual(len(got), len(rows), got)
+        return got
+
+    def test_r8_79f89c23_a1_the_owner_shape_needs_the_full_scale_word(self) -> None:
+        """A1, the adversary's two inputs verbatim plus Full->Half and a Half field: the field after the display half is the app's scale word
+        (PlaybackInfoLabelPolicy.h scaleField, PlaybackScaleLabel.h fractionWord), and the owner shape needs exactly `Full`; the scopes qualifier is the app's
+        only after the CPU and GPU RB badges (MainWindowGpuPreviewPolicy.h mainWindowGpuPlaybackPipelineStatusBadgeLabel)."""
+        auto = PIPELINE["auto"]
+        rows = [
+            ("auto", f"{auto}{DOT}Full->Quarter | DF on (0 dropped){DOT}1920x1080"),                  # A1 input 1 (verbatim)
+            ("auto", f"CUDA (Auto): GPU Tex NR processing - scopes active{DOT}GPU display{DOT}INVALID TAIL"),   # A1 input 2 (verbatim)
+            ("auto", f"{auto}{DOT}Full->Half | DF on (0 dropped){DOT}1920x1080"),
+            ("auto", f"{auto}{DOT}Half | DF on (0 dropped){DOT}1920x1080"),
+            ("auto", f"{auto}{DOT}Full | DF on (0 dropped){DOT}1920x1080"),                           # control: the app's whole field
+            ("auto", f"{auto}"),                                                                         # no scale field
+            ("auto", f"{auto} | DF on (0 dropped){DOT}1920x1080"),                                       # the scale toggle off: no scale field
+            ("cpu", f"{PIPELINE['cpu']}{DOT}Full{DOT}AMaZE | DF on (0 dropped){DOT}1920x1080"),         # control: Full, then the debayer field
+        ]
+        got = self.pipeline_verdicts(rows)
+        want = [("FAIL", "OWNER_SHAPE_SCALE_NOT_FULL"), ("INVALID", "PIPELINE_QUALIFIER_NOT_APP"), ("FAIL", "OWNER_SHAPE_SCALE_NOT_FULL"),
+                ("FAIL", "OWNER_SHAPE_SCALE_NOT_FULL"), ("PASS", None), ("INVALID", "SCALE_NOT_PROVEN"), ("INVALID", "SCALE_NOT_PROVEN"), ("PASS", None)]
+        for (token, field), r, (verdict, reason) in zip(rows, got, want):
+            with self.subTest(field=field):
+                self.assertEqual(r["verdict"], verdict, r)
+                if reason is not None:
+                    self.assertTrue(any(x.startswith(reason) for x in r["reasons"]), r)
+        # the second input fails on its scale too: INVALID TAIL is no scale word
+        self.assertTrue(any(x.startswith("SCALE_NOT_PROVEN") for x in got[1]["reasons"]), got[1])
+
+    @staticmethod
+    def pipeline_oracle(label: str, badge: str, scopes: bool, scale) -> tuple:
+        """The verdict decided from the components the app composes the field from (not from the text)."""
+        if scopes and badge not in ("CPU", "GPU RB"):
+            return "INVALID", "PIPELINE_QUALIFIER_NOT_APP"
+        if scale is None:
+            return "INVALID", "SCALE_NOT_PROVEN"
+        if scale != "Full":
+            return "FAIL", "OWNER_SHAPE_SCALE_NOT_FULL"
+        named = "cuda" if label == "CUDA (Auto)" and badge in ("GPU RB", "GPU Tex RB", "GPU Tex NR") else ("cpu" if label == "CPU" and badge == "CPU" else "other")
+        if named != ("cuda" if label == "CUDA (Auto)" else "cpu"):
+            return "FAIL", "the pipeline field names another backend"
+        return "PASS", None
+
+    def test_r8_79f89c23_a1_property_the_reader_agrees_with_the_component_oracle(self) -> None:
+        """A1 property (FIX-ROUND-CLASS-SWEEP item 4): every field the app's composition can build from label x badge x qualifier x display x scale x tail,
+        read by the reader, against the oracle that decides from the components."""
+        import itertools
+        badges = ("CPU", "GPU Preview", "GPU RB", "GPU Tex RB", "GPU Tex NR")
+        scales = ("Full", "Half", "Quarter", "Eighth", "1/3", "Full->Quarter", "Half->Full", None)
+        tails = ("", " | DF on (0 dropped)", f"{DOT}1920x1080")
+        combos = list(itertools.product(("CUDA (Auto)", "CPU"), badges, (False, True), ("GPU", "CPU"), scales, tails))
+        rows = []
+        for label, badge, scopes, display, scale, tail in combos:
+            field = f"{label}: {badge} processing{' - scopes active' if scopes else ''}{DOT}{display} display{'' if scale is None else DOT + scale}{tail}"
+            rows.append(("auto" if label == "CUDA (Auto)" else "cpu", field))
+        got = self.pipeline_verdicts(rows)
+        wrong = []
+        for (label, badge, scopes, display, scale, tail), (token, field), r in zip(combos, rows, got):
+            verdict, reason = self.pipeline_oracle(label, badge, scopes, scale)
+            if r["verdict"] != verdict or (reason is not None and not any(x.startswith(reason) for x in r["reasons"])):
+                wrong.append((field, verdict, reason, r))
+        self.assertEqual(len(combos), 960)
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(combos)} disagree; first: {wrong[:3]}")
+
+    def test_r8_79f89c23_a6_the_auto_criteria_key_is_refused_on_every_route_leg(self) -> None:
+        """A6: 'auto' keys criteria only on an auto-session leg. The adversary's input (the look display spec, backends ["cuda"], both role maps keyed only
+        'auto') and the same key on a speed and an export leg are refused by the schema AND by the runner's shape refusal; the committed specs still pass."""
+        import jsonschema
+        schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
+        rows = [{"metric": "gpuFramesTotal", "op": "gt", "value": 100}]
+        look = leg("m16-1243-display-fullscreen-s1")
+        speed = leg("m16-1457-native-windowed-s1")
+        export = leg("m16-1243-export-prores")
+        bad = {
+            "A6 adversary input": dict(look, backends=["cuda"], criteria={"acceptance": {"auto": rows}, "supplementary": {"auto": rows}}),
+            "speed leg, auto in acceptance": dict(speed, criteria=dict(speed["criteria"], acceptance=dict(speed["criteria"]["acceptance"], auto=rows))),
+            "export leg, auto in supplementary": dict(export, criteria=dict(export["criteria"], supplementary=dict(export["criteria"]["supplementary"], auto=rows))),
+        }
+        good = {"look control": look, "speed control": speed, "export control": export, **{n: leg(n) for n in SESSION_LEGS}}
+        for label, spec in bad.items():
+            with self.subTest(case=label, route="schema"):
+                with self.assertRaises(jsonschema.ValidationError):
+                    jsonschema.validate(spec, schema)
+        for label, spec in good.items():
+            with self.subTest(case=label, route="schema"):
+                jsonschema.validate(spec, schema)
+        got = AutoDefaultVenueProofShapeTests.shape(self, {**bad, **good})
+        for label in bad:
+            with self.subTest(case=label, route="shape"):
+                self.assertTrue(str(got[label]["shape"] or "").startswith("CRITERIA_SETTING_TOKEN"), got[label])
+        for label in good:
+            with self.subTest(case=label, route="shape"):
+                self.assertIsNone(got[label]["shape"], got[label])
 
 
 if __name__ == "__main__":
