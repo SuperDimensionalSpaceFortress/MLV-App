@@ -77,6 +77,26 @@
       ]
     },
     {
+      "path": "tests/console/test_clip_load_worker.cpp",
+      "anchor": "std :: atomic < bool > delayNextKey { firstKeyDelayMs > 0 } ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GUI-CLIP-LOAD-IO-OFF-THREAD-1 r13: runW10SameFileRefusal arms its one injected sidecar-key delay only when the row asks for one (a positive firstKeyDelayMs argument). A test-seam select on an input argument, never whether any stage ran; the row proves the opener was entered by the opens count, not by time.",
+      "lines": [
+        555
+      ]
+    },
+    {
+      "path": "tests/console/test_clip_load_worker.cpp",
+      "anchor": "if ( delayMs > 0 ) std :: this_thread :: sleep_for ( std :: chrono :: milliseconds ( delayMs ) ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GUI-CLIP-LOAD-IO-OFF-THREAD-1 r13: runR4A2Sweep's opener seam holds the worker only when the row's realDelayMs hook asks for a positive delay (standing in for a host that deschedules the worker). A test-seam select on an input, never whether any stage ran; adoption is judged by the outcome, the fake-clock stamp and the free count.",
+      "lines": [
+        792
+      ]
+    },
+    {
       "path": "tests/gui/test_gui_smoke.cpp",
       "anchor": "int firstLookMs ( ) const { return pollMs > 0 && pollMs < m_idleMs ? pollMs : m_idleMs ; }",
       "class": "value_fallback_select",
