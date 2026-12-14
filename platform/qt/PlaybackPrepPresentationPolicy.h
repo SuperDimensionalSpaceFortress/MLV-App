@@ -4,12 +4,23 @@
 #include <cstddef>
 #include <cstdint>
 
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: \a everyFrame is the task's own flag (PlaybackPrepTask::everyFrame, set on the GUI thread
+// when Play runs with Drop Frame OFF). RED stub: still latest-serial only.
 inline bool playbackPrepTaskShouldCompute( uint64_t taskSerial,
                                            uint64_t latestSerial,
                                            uint64_t taskGeneration,
-                                           uint64_t activeGeneration )
+                                           uint64_t activeGeneration,
+                                           bool everyFrame = false )
 {
+    (void)everyFrame;
     return taskSerial == latestSerial && taskGeneration == activeGeneration;
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: RED stub (every result still replaces the unconsumed ones).
+inline bool playbackPrepResultReplacesUnconsumed( bool everyFrame )
+{
+    (void)everyFrame;
+    return true;
 }
 
 inline bool playbackPrepCompletedResultShouldPresent( uint64_t taskGeneration,

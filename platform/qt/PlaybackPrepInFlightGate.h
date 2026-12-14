@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 
@@ -103,6 +104,23 @@ inline bool playbackPrepHoldsFrameLocked( bool pendingValid, int64_t pendingFram
     for( const auto &result : resultFrames )
         if( static_cast<int64_t>( frameOf( result ) ) == frame ) return true;
     return false;
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: RED stub (never holds).
+inline bool playbackPrepEveryFrameAdvanceHeldLocked( bool pendingValid, size_t unconsumedResults, bool dispatchActive,
+                                                     const PlaybackPrepInFlightGate &gate, bool displayedPaintPending )
+{
+    (void)pendingValid; (void)unconsumedResults; (void)dispatchActive; (void)gate; (void)displayedPaintPending;
+    return false;
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: RED stub (never waits).
+template <class StopRequested>
+inline bool playbackPrepEveryFrameWaitForPendingSlot( std::unique_lock<std::mutex> &lock, std::condition_variable &takenCv,
+                                                      const bool &pendingValid, int timeoutMs, StopRequested stopRequested )
+{
+    (void)lock; (void)takenCv; (void)timeoutMs; (void)stopRequested;
+    return !pendingValid;
 }
 
 // CPU-SCOPE-PLAYSTOP-LIFETIME-HARDENING-1 r2 (CoS B1): one drain, and what it allows.

@@ -1,7 +1,13 @@
 // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: a drain returns only after the prep worker has left its in-flight section.
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
 #include "../../platform/qt/PlaybackPrepInFlightGate.h"
+#include "../../platform/qt/PlaybackPrepPresentationPolicy.h"
 #include "../../platform/qt/PlaybackFrameRange.h"
+
+#include <QFile>
+#include <QString>
+#include <QTextStream>
 
 #include <algorithm>
 #include <atomic>
@@ -371,4 +377,343 @@ TEST(PlaybackPrepInFlightGate, R28A1aFrameHandedToADeferredGlSurfaceIsDisplayedO
     ASSERT_TRUE( playback_frame_range::conformDisplayPaintPending( true, playback_frame_range::kConformPaintWaitMs - 1.0 ) );
     ASSERT_FALSE( playback_frame_range::conformDisplayPaintPending( true, playback_frame_range::kConformPaintWaitMs ) );
     ASSERT_EQ( 102, tickLandsOn( 101, false ) );
+}
+
+namespace
+{
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the non-inline prep queue the way MainWindow drives it -- enqueuePlaybackPrepTask on the
+// caller's (GUI) thread, playbackPrepThreadLoop on a real worker thread -- through the production helpers. The first task the
+// worker takes stays inside its compute (buildPlaybackPrepResult) until releaseFirst is set.
+struct EveryFramePrepQueueModel
+{
+    struct Task
+    {
+        uint64_t serial = 0;
+        int64_t frame = -1;
+        bool everyFrame = false;
+    };
+
+    std::mutex mutex;
+    std::condition_variable workCv;    // m_playbackPrepCv
+    std::condition_variable takenCv;   // m_playbackPrepTakenCv
+    bool stop = false;
+    bool pendingValid = false;
+    Task pending;
+    std::atomic<uint64_t> latestSerial{ 0 };
+    const uint64_t generation = 1;
+    PlaybackPrepInFlightGate gate;
+    std::deque<int64_t> results;   // unconsumed results' display frames, FIFO
+    std::vector<int64_t> computed;
+    int replacedBeforeCompute = 0;
+    int enqueueWaits = 0;
+    int overwriteEscapes = 0;
+    int staleDrops = 0;
+    int taken = 0;
+    std::promise<void> firstInFlight;
+    std::promise<void> releaseFirst;
+    std::shared_future<void> releaseFirstSignal = releaseFirst.get_future().share();
+
+    void enqueue( const Task &task, int waitMs )
+    {
+        latestSerial.store( task.serial );
+        {
+            std::unique_lock<std::mutex> lk( mutex );
+            if( task.everyFrame && pendingValid )
+            {
+                ++enqueueWaits;
+                if( !playbackPrepEveryFrameWaitForPendingSlot( lk, takenCv, pendingValid, waitMs, [this]{ return stop; } ) )
+                    ++overwriteEscapes;
+            }
+            if( pendingValid ) ++replacedBeforeCompute;
+            pending = task;
+            pendingValid = true;
+        }
+        workCv.notify_one();
+    }
+
+    void workerLoop()
+    {
+        for( ;; )
+        {
+            Task task;
+            bool first = false;
+            {
+                std::unique_lock<std::mutex> lk( mutex );
+                workCv.wait( lk, [this]{ return stop || pendingValid; } );
+                if( stop ) return;
+                task = pending;
+                pendingValid = false;
+                takenCv.notify_all();
+                gate.beginLocked( task.serial, task.frame );
+                first = taken++ == 0;
+            }
+            if( !playbackPrepTaskShouldCompute( task.serial, latestSerial.load(), generation, generation, task.everyFrame ) )
+            {
+                std::lock_guard<std::mutex> lk( mutex );
+                ++staleDrops;
+                gate.endLocked();
+                continue;
+            }
+            if( first )
+            {
+                firstInFlight.set_value();
+                releaseFirstSignal.wait();
+            }
+            std::lock_guard<std::mutex> lk( mutex );
+            computed.push_back( task.frame );
+            if( playbackPrepResultReplacesUnconsumed( task.everyFrame ) ) results.clear();
+            results.push_back( task.frame );
+            gate.endLocked();
+        }
+    }
+
+    // waits (bounded) until the worker has nothing pending and nothing in flight
+    bool waitIdle( int timeoutMs )
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( timeoutMs );
+        while( std::chrono::steady_clock::now() < deadline )
+        {
+            {
+                std::lock_guard<std::mutex> lk( mutex );
+                if( !pendingValid && !gate.inFlightLocked() ) return true;
+            }
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        }
+        return false;
+    }
+
+    void shutdown( std::thread &worker )
+    {
+        {
+            std::lock_guard<std::mutex> lk( mutex );
+            stop = true;
+        }
+        workCv.notify_all();
+        takenCv.notify_all();
+        worker.join();
+    }
+};
+
+QString efpoReadRepoFile( const QString &relativePath )
+{
+    const QString path = repo_file_path( relativePath );
+    if( path.isEmpty() ) return QString();
+    QFile file( path );
+    if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+    QTextStream stream( &file );
+    return stream.readAll();
+}
+
+QString efpoBodyBetween( const QString &source, const QString &signature, const QString &nextSignature )
+{
+    const int at = source.indexOf( signature );
+    const int next = source.indexOf( nextSignature, at );
+    if( at < 0 || next <= at ) return QString();
+    return source.mid( at, next - at );
+}
+
+} // namespace
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 (adversary A4 on #912): Drop Frame OFF, non-inline prep. The worker is busy on 4 and 5 is
+// pending when drawFrameReady accepts 6. On 589dbb1e the enqueue of 6 replaced pending 5 (and a 5 the worker had already taken was
+// dropped as superseded, and an unconsumed 4 cleared by the next result): an accepted frame was never prepared or painted. Now an
+// every-frame enqueue waits (bounded) for the worker to take 5, the worker computes 5 although 6 is the latest serial, and the
+// results queue in order. Drop Frame ON (everyFrame=false) still conflates latest-wins at all three points.
+TEST(PlaybackPrepInFlightGate, EveryFrameAcceptedPendingFrameIsNeverReplacedByTheNextEnqueue)
+{
+    // Drop Frame OFF
+    {
+        EveryFramePrepQueueModel model;
+        std::thread worker( [&]() { model.workerLoop(); } );
+        model.enqueue( { 4, 4, true }, 5000 );
+        model.firstInFlight.get_future().wait();   // in flight on 4
+        model.enqueue( { 5, 5, true }, 5000 );     // pending 5
+        std::future<void> enqueueSix = std::async( std::launch::async, [&]() { model.enqueue( { 6, 6, true }, 5000 ); } );
+        // the worker is held on 4, so 5 cannot be taken and the enqueue of 6 must still be waiting
+        const bool sixWaitedWhileFiveWasPending = enqueueSix.wait_for( std::chrono::milliseconds( 40 ) ) == std::future_status::timeout;
+        model.releaseFirst.set_value();
+        enqueueSix.wait();
+        const bool idle = model.waitIdle( 5000 );
+        model.shutdown( worker );
+
+        ASSERT_TRUE( sixWaitedWhileFiveWasPending );
+        ASSERT_TRUE( idle );
+        ASSERT_EQ( 0, model.replacedBeforeCompute );
+        ASSERT_EQ( 0, model.overwriteEscapes );
+        ASSERT_EQ( 1, model.enqueueWaits );
+        ASSERT_EQ( 0, model.staleDrops );
+        ASSERT_EQ( static_cast<size_t>( 3 ), model.computed.size() );
+        ASSERT_EQ( static_cast<size_t>( 3 ), model.results.size() );
+        for( size_t i = 0; i < 3; ++i )
+        {
+            ASSERT_EQ( static_cast<int64_t>( 4 + i ), model.computed[i] );
+            ASSERT_EQ( static_cast<int64_t>( 4 + i ), model.results[i] );
+        }
+    }
+    // Drop Frame OFF, a worker that does not take 5 within the bound: the wait ends (I4), 5 is replaced and the escape counted
+    {
+        EveryFramePrepQueueModel model;
+        std::thread worker( [&]() { model.workerLoop(); } );
+        model.enqueue( { 4, 4, true }, 5000 );
+        model.firstInFlight.get_future().wait();
+        model.enqueue( { 5, 5, true }, 5000 );
+        const auto start = std::chrono::steady_clock::now();
+        model.enqueue( { 6, 6, true }, 30 );
+        const auto waited = std::chrono::steady_clock::now() - start;
+        model.releaseFirst.set_value();
+        const bool idle = model.waitIdle( 5000 );
+        model.shutdown( worker );
+
+        ASSERT_TRUE( waited >= std::chrono::milliseconds( 20 ) );
+        ASSERT_TRUE( waited < std::chrono::milliseconds( 4000 ) );
+        ASSERT_TRUE( idle );
+        ASSERT_EQ( 1, model.enqueueWaits );
+        ASSERT_EQ( 1, model.overwriteEscapes );
+        ASSERT_EQ( 1, model.replacedBeforeCompute );
+        ASSERT_EQ( static_cast<size_t>( 2 ), model.computed.size() );
+        ASSERT_EQ( static_cast<int64_t>( 4 ), model.computed[0] );
+        ASSERT_EQ( static_cast<int64_t>( 6 ), model.computed[1] );
+    }
+    // Drop Frame ON (I2): 6 replaces pending 5 at once, no wait; the result of 6 replaces the unconsumed 4
+    {
+        EveryFramePrepQueueModel model;
+        std::thread worker( [&]() { model.workerLoop(); } );
+        model.enqueue( { 4, 4, false }, 5000 );
+        model.firstInFlight.get_future().wait();
+        model.enqueue( { 5, 5, false }, 5000 );
+        const auto start = std::chrono::steady_clock::now();
+        model.enqueue( { 6, 6, false }, 5000 );
+        const auto waited = std::chrono::steady_clock::now() - start;
+        model.releaseFirst.set_value();
+        const bool idle = model.waitIdle( 5000 );
+        model.shutdown( worker );
+
+        ASSERT_TRUE( waited < std::chrono::milliseconds( 1000 ) );
+        ASSERT_TRUE( idle );
+        ASSERT_EQ( 0, model.enqueueWaits );
+        ASSERT_EQ( 1, model.replacedBeforeCompute );
+        ASSERT_EQ( static_cast<size_t>( 2 ), model.computed.size() );
+        ASSERT_EQ( static_cast<int64_t>( 6 ), model.computed[1] );
+        ASSERT_EQ( static_cast<size_t>( 1 ), model.results.size() );
+        ASSERT_EQ( static_cast<int64_t>( 6 ), model.results.front() );
+    }
+    // Drop Frame ON (I2): a task the worker takes after a newer serial was requested is dropped as superseded
+    ASSERT_FALSE( playbackPrepTaskShouldCompute( 5, 6, 1, 1, false ) );
+    ASSERT_TRUE( playbackPrepTaskShouldCompute( 5, 6, 1, 1, true ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: the tick hold (MainWindow::everyFramePrepAdvanceHeld). Held while a task is pending, a
+// result is unconsumed, the worker is in flight inside drawFrameReady's dispatch window (the accepted frame is about to be enqueued
+// behind it), or the displayed frame's paint is still to come. Each input alone; all false is not held.
+TEST(PlaybackPrepInFlightGate, EveryFrameAdvanceHeldTruthTable)
+{
+    PlaybackPrepInFlightGate idle;
+    PlaybackPrepInFlightGate busy;
+    busy.beginLocked( 9, 4 );
+    ASSERT_FALSE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, false, idle, false ) );
+    ASSERT_TRUE( playbackPrepEveryFrameAdvanceHeldLocked( true, 0, false, idle, false ) );    // pending
+    ASSERT_TRUE( playbackPrepEveryFrameAdvanceHeldLocked( false, 1, false, idle, false ) );   // one unconsumed result
+    ASSERT_TRUE( playbackPrepEveryFrameAdvanceHeldLocked( false, 2, false, idle, false ) );
+    ASSERT_FALSE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, true, idle, false ) );   // dispatch window, worker idle
+    ASSERT_FALSE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, false, busy, false ) );  // in flight, no dispatch window
+    ASSERT_TRUE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, true, busy, false ) );    // in flight inside the window
+    ASSERT_TRUE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, false, idle, true ) );    // displayed paint pending
+    for( int bits = 0; bits < 32; ++bits )
+    {
+        const bool pendingValid = bits & 1;
+        const size_t unconsumed = ( bits & 2 ) ? 1 : 0;
+        const bool dispatchActive = bits & 4;
+        const bool inFlight = bits & 8;
+        const bool paintPending = bits & 16;
+        const bool expected = pendingValid || unconsumed > 0 || ( dispatchActive && inFlight ) || paintPending;
+        ASSERT_EQ( expected, playbackPrepEveryFrameAdvanceHeldLocked( pendingValid, unconsumed, dispatchActive,
+                                                                      inFlight ? busy : idle, paintPending ) );
+    }
+    busy.endLocked();
+    ASSERT_FALSE( playbackPrepEveryFrameAdvanceHeldLocked( false, 0, true, busy, false ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: MainWindow wires the four points, each keyed on Drop Frame OFF (the task's everyFrame flag,
+// or actionDropFrameMode unchecked), so Drop Frame ON takes the pre-change path.
+TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsTheResultsAndDefersThePresent)
+{
+    const QString source = efpoReadRepoFile( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    ASSERT_FALSE( source.isEmpty() );
+    const QString header = efpoReadRepoFile( QStringLiteral( "platform/qt/MainWindow.h" ) );
+    ASSERT_TRUE( header.contains( QStringLiteral( "bool everyFrame = false;" ) ) );
+    ASSERT_TRUE( header.contains( QStringLiteral( "std::condition_variable m_playbackPrepTakenCv;" ) ) );
+
+    // drawFrameReady sets the flag on the GUI thread before the enqueue
+    const QString draw = efpoBodyBetween( source, QStringLiteral( "void MainWindow::drawFrameReady()\n{" ),
+                                          QStringLiteral( "//Paintmode for gradient enabled/disabled" ) );
+    ASSERT_FALSE( draw.isEmpty() );
+    const int flagAt = draw.indexOf( QStringLiteral( "task.everyFrame = ui->actionPlay->isChecked() && !ui->actionDropFrameMode->isChecked();" ) );
+    const int enqueueAt = draw.indexOf( QStringLiteral( "enqueuePlaybackPrepTask( std::move( task ), handoffStartStageTime );" ) );
+    ASSERT_TRUE( flagAt > 0 );
+    ASSERT_TRUE( enqueueAt > flagAt );
+
+    // the tick holds before the outer last-frame branch (Loop wrap and stop) and before any pace-guard credit is spent
+    const QString handling = efpoBodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
+                                              QStringLiteral( "void MainWindow::showPerformanceProfilingDialog" ) );
+    ASSERT_FALSE( handling.isEmpty() );
+    const int holdAt = handling.indexOf( QStringLiteral( "if( !ui->actionDropFrameMode->isChecked() && everyFramePrepAdvanceHeld() )" ) );
+    ASSERT_TRUE( holdAt > handling.indexOf( QStringLiteral( "playback_frame_range::pinnedUnpacedHoldReached(" ) ) );
+    ASSERT_TRUE( holdAt < handling.indexOf( QStringLiteral( "if( playback_frame_range::outerLastFrameBranchHandlesTick(" ) ) );
+    ASSERT_TRUE( holdAt < handling.indexOf( QStringLiteral( "m_playbackPaceGuard.grantLoopWrap(" ) ) );
+    ASSERT_TRUE( holdAt < handling.indexOf( QStringLiteral( "m_playbackPaceGuard.grantWholeFrame(" ) ) );
+    ASSERT_TRUE( handling.indexOf( QStringLiteral( "++m_playbackEveryFramePrepHolds;" ) ) > holdAt );
+    const QString held = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFramePrepAdvanceHeld()" ), QStringLiteral( "\n}\n" ) );
+    ASSERT_FALSE( held.isEmpty() );
+    ASSERT_TRUE( held.contains( QStringLiteral( "std::lock_guard<std::mutex> lk( m_playbackPrepMutex );" ) ) );
+    ASSERT_TRUE( held.contains( QStringLiteral( "playbackPrepEveryFrameAdvanceHeldLocked( m_playbackPrepPendingValid, m_playbackPrepResults.size()," ) ) );
+    ASSERT_TRUE( held.contains( QStringLiteral( "m_playbackPresentDispatchFrame >= 0" ) ) );
+
+    // the enqueue waits (bounded) before it replaces an every-frame pending task, and counts the escape
+    const QString enqueue = efpoBodyBetween( source, QStringLiteral( "void MainWindow::enqueuePlaybackPrepTask( PlaybackPrepTask &&task, double handoffStartStageTime )" ),
+                                             QStringLiteral( "void MainWindow::invalidatePlaybackPrepForDisplayChange( const char *reason )" ) );
+    ASSERT_FALSE( enqueue.isEmpty() );
+    const int everyFrameAt = enqueue.indexOf( QStringLiteral( "if( ownedTask.everyFrame && m_playbackPrepPendingValid )" ) );
+    const int waitAt = enqueue.indexOf( QStringLiteral( "playbackPrepEveryFrameWaitForPendingSlot( lk, m_playbackPrepTakenCv, m_playbackPrepPendingValid," ) );
+    const int replaceAt = enqueue.indexOf( QStringLiteral( "++m_playbackPrepReplacedBeforeComputeCount;" ) );
+    ASSERT_TRUE( everyFrameAt > 0 );
+    ASSERT_TRUE( waitAt > everyFrameAt );
+    ASSERT_TRUE( replaceAt > waitAt );
+    ASSERT_TRUE( enqueue.contains( QStringLiteral( "++m_playbackPrepEveryFrameOverwriteEscapes;" ) ) );
+    ASSERT_TRUE( enqueue.contains( QStringLiteral( "++m_playbackPrepEveryFrameEnqueueWaits;" ) ) );
+    ASSERT_TRUE( enqueue.contains( QStringLiteral( "playback_prep.every_frame_overwrite_escape" ) ) );
+    ASSERT_TRUE( enqueue.contains( QStringLiteral( "m_playbackPrepStop.load( std::memory_order_acquire )" ) ) );
+
+    // the worker notifies the taken slot, computes an every-frame task whatever the latest serial, and keeps older results
+    const QString loop = efpoBodyBetween( source, QStringLiteral( "void MainWindow::playbackPrepThreadLoop( void )" ),
+                                          QStringLiteral( "void MainWindow::onPlaybackPrepResultReady( void )" ) );
+    ASSERT_FALSE( loop.isEmpty() );
+    const int takeAt = loop.indexOf( QStringLiteral( "            m_playbackPrepPendingValid = false;\n" ) );
+    const int notifyAt = loop.indexOf( QStringLiteral( "m_playbackPrepTakenCv.notify_all();" ) );
+    ASSERT_TRUE( takeAt > 0 );
+    ASSERT_TRUE( notifyAt > takeAt );
+    ASSERT_TRUE( notifyAt < loop.indexOf( QStringLiteral( "m_playbackPrepInFlight.beginLocked(" ) ) );
+    ASSERT_TRUE( loop.contains( QStringLiteral( "                                            activeGenerationBeforeCompute,\n"
+                                                "                                            task.everyFrame ) )" ) ) );
+    ASSERT_TRUE( loop.contains( QStringLiteral( "if( playbackPrepResultReplacesUnconsumed( result.task.everyFrame ) && !m_playbackPrepResults.empty() )" ) ) );
+
+    // the present of an every-frame result waits for the displayed frame's paint (bounded), through one posted retry
+    const QString ready = efpoBodyBetween( source, QStringLiteral( "void MainWindow::onPlaybackPrepResultReady( void )" ),
+                                           QStringLiteral( "void MainWindow::openGuiPresentGap( void )" ) );
+    ASSERT_FALSE( ready.isEmpty() );
+    const int pumpAt = ready.indexOf( QStringLiteral( "m_lookAssistPump.holdsPresentation()" ) );
+    const int deferAt = ready.indexOf( QStringLiteral( "if( everyFramePresentHeldForPaint() ) return;" ) );
+    const int popAt = ready.indexOf( QStringLiteral( "m_playbackPrepResults.pop_front();" ) );
+    ASSERT_TRUE( pumpAt > 0 );
+    ASSERT_TRUE( deferAt > pumpAt );
+    ASSERT_TRUE( popAt > deferAt );
+    const QString defer = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFramePresentHeldForPaint()" ), QStringLiteral( "\n}\n" ) );
+    ASSERT_FALSE( defer.isEmpty() );
+    ASSERT_TRUE( defer.contains( QStringLiteral( ".task.everyFrame" ) ) );
+    ASSERT_TRUE( defer.contains( QStringLiteral( "++m_playbackEveryFramePresentPaintWaits;" ) ) );
+    const QString retry = efpoBodyBetween( source, QStringLiteral( "void MainWindow::postEveryFramePresentRetry()" ), QStringLiteral( "\n}\n" ) );
+    ASSERT_FALSE( retry.isEmpty() );
+    ASSERT_TRUE( retry.contains( QStringLiteral( "if( m_everyFramePresentRetryPosted ) return;" ) ) );
+    ASSERT_TRUE( retry.contains( QStringLiteral( "QTimer::singleShot( 1, this, [this]() {" ) ) );
+    ASSERT_TRUE( retry.contains( QStringLiteral( "onPlaybackPrepResultReady();" ) ) );
 }
