@@ -1832,7 +1832,7 @@ if ($null -eq $dvModule) { 'GATE_UNKNOWN the module could not be bounded by the 
         if ([DateTime]::UtcNow -ge $script:CscDeadlineUtc) { [Console]::Out.WriteLine('PAST_DEADLINE'); [Console]::Out.Flush(); [Environment]::Exit(0) }
         Invoke-DvGitCscInner -RepoRoot $RepoRoot -GitArgs $GitArgs } } $deadlineUtc
 Assert-Room
-$s1 =Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
+$s1 = Resolve-DvAdmissionSources -RepoRoot $repo -ConsentPath '' -VenueTablePath '' -OfflineTestMode:$false
 if (-not $s1.ok) { 'SOURCES_NOT_OK ' + [string]$s1.reason; exit 0 }
 $head = [string]$s1.headCommit
 'HEAD ' + $head

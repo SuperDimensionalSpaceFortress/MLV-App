@@ -4708,7 +4708,10 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         text = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(text.count("Get-UncommittedLegRefusal @($pending)"), 1, "one post-claim check")
         recheck = text.index("$rejudge = Get-UncommittedLegRefusal @($pending)")
-        self.assertEqual(text[:recheck].rstrip().splitlines()[-1].strip(), "if ($req.granted -and -not $retryRoomGone) {", "on every claim granted that is used")
+        # r5 (adversary-e8732c68.json A3): the absolute cap is computed on the line just above the re-check, inside the same block
+        above = [ln.strip() for ln in text[:recheck].rstrip().splitlines()[-6:] if ln.strip() and not ln.strip().startswith("#")]
+        self.assertTrue(above[-1].startswith("$capNowUtc = [DateTime]::UtcNow; "), above)
+        self.assertEqual(above[-2], "if ($req.granted -and -not $retryRoomGone) {", "on every claim granted that is used")
         self.assertLess(recheck, text.index("try { $hit = Invoke-InputGuard }", recheck), "before the claim guard re-reads the inputs")
         # r3: and before the room a retry-granted claim's guard is cut from is measured (the fake-clock sweep proves the timing)
         self.assertLess(recheck, text.index("$retryRoom = ($deadline - [DateTime]::UtcNow).TotalSeconds", recheck), "before the retry guard's room is measured")
@@ -4721,7 +4724,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         prog = body[body.index("$childProgram = @'"):body.index("\n'@")]
         self.assertNotRegex(prog, r"__[A-Z]+__", "no placeholder in the child's text")
         self.assertNotIn(".Replace(", body)
-        for read in ("Import-Module (Get-CscInput 'MODULE')", "$s1 = Resolve-DvAdmissionSources", "$b = Get-DvBlobById", "$s2 = Resolve-DvAdmissionSources"):
+        for read in ("$dvModule = @(Import-Module (Get-CscInput 'MODULE')", "$s1 = Resolve-DvAdmissionSources", "$b = Get-DvBlobById", "$s2 = Resolve-DvAdmissionSources"):
             at = prog.index(read)
             self.assertEqual(prog[:at].rstrip().splitlines()[-1].strip().endswith("Assert-Room"), True, f"the deadline is asked right before: {read}")
         # adversary-8278018d.json A4: and between the two admission-file probes (a slow first probe cannot carry the second past the deadline)
