@@ -10334,7 +10334,14 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 ("abbreviated-literal", "co[2]", "$r = (Resolve-Path -lit (Join-Path $here '..')).Path\n$s = (rvpa -LP $here).Path\n", "NO_CHECK"),
                 ("comment-only", "co[3]", "# was: " + wild + "\n" + real_line[0] + "\n", "NO_CHECK"),
                 ("wildcard-leg", "co[4]", wild + "\n", "GATE_UNKNOWN "),
-                ("alias-wildcard", "co[5]", real_line[0] + "\n$x = rvpa $here\n", "GATE_UNKNOWN "))
+                ("alias-wildcard", "co[5]", real_line[0] + "\n$x = rvpa $here\n", "GATE_UNKNOWN "),
+                # r10 pass 2 (adversary-e6e86d40.json A1): a module-qualified name is the same cmdlet; the qualifier is left out before the name is compared
+                ("module-qualified-wildcard", "co[6]", "$RepoRoot = (Microsoft.PowerShell.Management\\Resolve-Path (Join-Path $here '..\\..\\..')).Path\n", "GATE_UNKNOWN "),
+                ("module-qualified-literal", "co[7]", "$RepoRoot = (Microsoft.PowerShell.Management\\Resolve-Path -LiteralPath (Join-Path $here '..\\..\\..')).Path\n", "NO_CHECK"),
+                ("invoked-by-string", "co[8]", "$RepoRoot = (& 'Resolve-Path' (Join-Path $here '..\\..\\..')).Path\n", "GATE_UNKNOWN "),
+                # adversary-e6e86d40.json A2 (DISTINGUISH): a splatted -LiteralPath is not provable from the text, so the check stays closed on it, as it is on any form it
+                # cannot read; the real leg names -LiteralPath
+                ("splatted-literal-fails-closed", "co[9]", "$p = @{ LiteralPath = (Join-Path $here '..\\..\\..') }\n$RepoRoot = (Resolve-Path @p).Path\n", "GATE_UNKNOWN "))
         for name, folder, text, want in rows:
             with self.subTest(row=name):
                 co = base / folder; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
