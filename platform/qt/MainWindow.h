@@ -1509,7 +1509,7 @@ private:
     uint64_t m_playbackSmokeConformPaintWaitEscapes = 0;
     quint64 m_conformPaintWaitEscapedSerial = 0;
     static void playbackPaintCreditSink( void *context, uint64_t serial, double swapStageTime );
-    void notePlaybackSmokePainted( uint64_t serial );
+    void notePlaybackSmokePainted( uint64_t serial, double swapStageTime );
     void noteAvSyncPainted( uint64_t serial, double swapStageTime );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5)
     QPixmap grabGraphicsViewportOffscreen();
     int m_lastPlaybackAudioSyncFrame = -1;

@@ -35080,14 +35080,16 @@ void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial, double
 {
     if( !context ) return;
     MainWindow *window = static_cast<MainWindow *>( context );
-    window->notePlaybackSmokePainted( serial );
+    window->notePlaybackSmokePainted( serial, swapStageTime );
     window->noteAvSyncPainted( serial, swapStageTime );   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r2 (A5): a deferred drift check runs at its paint
 }
 
-void MainWindow::notePlaybackSmokePainted( uint64_t serial )
+void MainWindow::notePlaybackSmokePainted( uint64_t serial, double swapStageTime )
 {
     if( !m_playbackSmokeActive || QThread::currentThread() != thread() ) return;
-    m_playbackSmokePaintCredit.notePainted( serial, mlv_stage_timing_now(), m_playbackSmokeSourceAdvance );
+    // Native swaps may be reported after a delay. Match the A/V paint clock.
+    const double paintTime = swapStageTime > 0.0 ? swapStageTime : mlv_stage_timing_now();
+    m_playbackSmokePaintCredit.notePainted( serial, paintTime, m_playbackSmokeSourceAdvance );
 }
 
 // r29 fix iteration 2 (adversary A1 on 07226bc0): every viewport grab (screenshots, contact-sheet frames) renders the GL viewport's FBO or

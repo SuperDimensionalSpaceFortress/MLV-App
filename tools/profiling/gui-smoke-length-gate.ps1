@@ -590,6 +590,9 @@ function Convert-PlaybackLogLineToObject {
     foreach ($match in $matches) {
         if ($proofRecord -and $match.Groups['location'].Success) { break }
         $key = $match.Groups["key"].Value
+        if ($proofRecord -and $result.Contains($key)) {
+            throw "Duplicate playback proof field '$key'."
+        }
         $rawValue = $match.Groups["value"].Value.Trim('"')
 
         $intValue = 0L

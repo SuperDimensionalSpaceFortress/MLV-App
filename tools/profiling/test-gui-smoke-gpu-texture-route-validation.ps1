@@ -183,6 +183,19 @@ $lines = @('[2026-12-13T19:58:04.268Z] [INFO] [0x4dcc] playback_smoke.gpu_summar
 $selected = @(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gpu_summary' -Session '7')
 Assert-True ($selected.Count -eq 1 -and $selected[0] -match 'right') 'Require the exact playback session.'
 Assert-True (@(Select-GuiSmokeSessionRecords -Lines $lines -Record 'gl_probe' -Session '7').Count -eq 0) 'Ignore unrelated probes.'
+foreach ($ambiguous in @(
+    'playback_smoke.gl_probe session=7 session=8 active=1',
+    'playback_smoke.gl_probe session=7 source=gpu_window_cuda_texture_probe source=gpu_window_gl_compute_r16_for_amaze_texture_probe',
+    'playback_smoke.gpu_summary session=7 cpu_frames=31 CPU_FRAMES=0',
+    'playback_smoke.summary session=7 presented_frames=0 presented_frames=12'
+)) {
+    $rejected = $false
+    try { $null = Convert-PlaybackLogLineToObject $ambiguous }
+    catch { $rejected = $_.Exception.Message -like 'Duplicate playback proof field*' }
+    Assert-True $rejected 'Ambiguous evidence must fail before route validation.'
+}
+$quoted = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 status="ok session=8" source=good (path session=9:35)'
+Assert-True ($quoted.session -eq 7) 'Quoted text and Qt locations are not proof fields.'
 $goodProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1 source=gpu_window_gl_compute_r16_for_amaze_texture_probe'
 $cudaProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1 source=gpu_window_cuda_texture_probe'
 $missingProbe = Convert-PlaybackLogLineToObject 'playback_smoke.gl_probe session=7 active=1'

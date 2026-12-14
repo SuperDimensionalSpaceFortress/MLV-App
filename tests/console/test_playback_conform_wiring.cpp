@@ -931,7 +931,11 @@ TEST(PlaybackConformWiring, R29ConformTrackerIsCreditedAtPaintNeverAtHandOff)
     ASSERT_TRUE(hand.contains(QStringLiteral("m_playbackSmokePaintCredit.noteSubmitted( static_cast<uint64_t>( readyFrame.requestSerial ),")));
     ASSERT_EQ(0, countOccurrences(source, QStringLiteral("m_playbackSmokeSourceAdvance.notePresented(")));
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral(
-        "    m_playbackSmokePaintCredit.notePainted( serial, mlv_stage_timing_now(), m_playbackSmokeSourceAdvance );")));
+        "    window->notePlaybackSmokePainted( serial, swapStageTime );")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral(
+        "    const double paintTime = swapStageTime > 0.0 ? swapStageTime : mlv_stage_timing_now();")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral(
+        "    m_playbackSmokePaintCredit.notePainted( serial, paintTime, m_playbackSmokeSourceAdvance );")));
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral(
         "    playback_paint_credit::setSink( &MainWindow::playbackPaintCreditSink, this );")));
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral("    playback_paint_credit::setSink( nullptr, nullptr );")));
