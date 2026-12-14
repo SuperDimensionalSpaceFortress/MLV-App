@@ -4671,6 +4671,25 @@ def test_launcher_census_the_lease_batch_probe_seams_are_classified_per_site_and
     assert len(problems) == 1 and "unclassified launch site" in problems[0] and "($LegScript)" in problems[0], problems
 
 
+def test_launcher_census_the_refusal_kill_seam_is_classified_per_site_and_a_third_executed_string_still_fails():
+    """PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1 r3 (r2 pass on 8753278e A2, blocker): the kill seam's nested
+    [scriptblock]::Create is classified on its own, beside the child prelude; one more executed string in the file fails."""
+    path = "tools/coordination/lane-provider-refusal.ps1"
+    text = (REPO / path).read_text(encoding="utf-8")
+    inventory = {path: UNRESOLVED_EXECUTED_SITES[path]}
+    assert len(inventory[path]) == 2, inventory[path]
+    assert not _census_problems({path: text}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
+    # the classification rests on the seam being test-only: one reset to $null, one read, and no production writer
+    assert text.count("LANE_BOUNDED_CHILD_KILL_HOOK") == 2
+    assert "$script:LANE_BOUNDED_CHILD_KILL_HOOK = $null" in text
+    assert "if ($null -ne $hook) {" in text[text.index("$hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK"):][:80]
+    for prod in ("tools/coordination/Invoke-Lane.ps1",):
+        assert "LANE_BOUNDED_CHILD_KILL_HOOK" not in (REPO / prod).read_text(encoding="utf-8"), prod
+    third = text + "\n$extra = [scriptblock]::Create([IO.File]::ReadAllText($LegScript))\n& $extra\n"
+    problems = _census_problems({path: third}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
+    assert len(problems) == 1 and "unclassified launch site" in problems[0] and "($LegScript)" in problems[0], problems
+
+
 def test_launcher_census_invoke_lane_ties_its_encoded_host_child_to_the_run_dir():
     """The two Invoke-Lane -EncodedCommand sites are safe only while each child names the run dir (and, for the Claude host, is recorded in it)."""
     t = (REPO / "tools/coordination/Invoke-Lane.ps1").read_text(encoding="utf-8")
