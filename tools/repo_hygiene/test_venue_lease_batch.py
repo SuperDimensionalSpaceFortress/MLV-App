@@ -10284,6 +10284,76 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                     d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[0]]])[0]
                     self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
 
+    def test_committed_spec_r7_a1_a_leg_script_that_does_not_parse_is_not_a_pass(self) -> None:
+        # adversary-27c50f53.json A1: the leg script was opened for read but never parsed (only the leg's module was), so a readable script whose text does not parse let the check
+        # answer DONE (gate on) or NO_CHECK (gate off), and the leg's -File launch failed to parse it inside the lease. The script is now parsed (never run) wherever it is opened:
+        # the first probe (sibling :1794), the re-probe before NO_CHECK (sibling :1838) and the final probe before DONE (:1848). A parse error is LEG_GONE, UNKNOWN.
+        # Rows: broken from the start (gate on, gate off); broken during the gate-on check by the fake module's first admission read; broken after git answers in the gate-off
+        # check (a git.cmd shim ahead of git on PATH). Controls: the same stub that parses is DONE (gate on) and NO_CHECK (gate off).
+        program = self._r5_child_program()
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        base = Path(tempfile.mkdtemp(prefix="r7-a1-", dir=self.case))
+        broken_text = "function Broken {\n"
+
+        def run_child(co: Path, leg: Path, module_input: Path, path_prefix: str = "") -> list[str]:
+            csc = uuid.uuid4().hex
+            e = dict(os.environ)
+            if path_prefix:
+                e["PATH"] = path_prefix + os.pathsep + os.environ.get("PATH", "")
+            e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                      f"MLV_CSC_{csc}_LEGREPO": str(co), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(co),
+                      f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(module_input), f"MLV_CSC_{csc}_SHAS": ""})
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+        rows = [("gate-on-broken-from-start", "on", "start"), ("gate-on-broken-during-check", "on", "during"), ("gate-on-control", "on", ""),
+                ("gate-off-broken-from-start", "off", "start"), ("gate-off-broken-after-git", "off", "after-git"), ("gate-off-control", "off", "")]
+        for name, gate, when in rows:
+            with self.subTest(row=name):
+                co = base / name; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+                leg = dv / "Invoke-VenueLeg.ps1"
+                leg.write_text(broken_text if when == "start" else "# stub\n", encoding="utf-8")
+                module_input = DV / "DualVenueRunner.psm1"
+                shim_dir = ""
+                if gate == "on":
+                    (dv / "venues.json").write_text("{}\n", encoding="utf-8"); (dv / "venue-clip-consent.json").write_text("{}\n", encoding="utf-8")
+                    (dv / "DualVenueRunner.psm1").write_text("# the leg's own module\n", encoding="utf-8")
+                    effect = f"if (-not $global:r7Broke) {{ $global:r7Broke = $true; [IO.File]::WriteAllText('{psq(leg)}', \"function Broken {{`n\") }}; " if when == "during" else ""
+                    module_input = base / f"{name}-fake" / "DualVenueRunner.psm1"; module_input.parent.mkdir()
+                    module_input.write_text("function Invoke-DvGit { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs) [pscustomobject]@{ exitCode = 0; bytes = [byte[]]@(); stderr = '' } }\n"
+                                            "function Resolve-DvAdmissionSources { param($RepoRoot, $ConsentPath, $VenueTablePath, [switch]$OfflineTestMode) " + effect
+                                            + "[pscustomobject]@{ ok = $true; headCommit = ('c' * 40); reason = '' } }\n"
+                                            "Export-ModuleMember -Function *\n", encoding="utf-8")
+                elif when == "after-git":
+                    shim = base / f"{name}-shim"; shim.mkdir()
+                    (shim / "git.cmd").write_text("@echo off\r\n" f"\"{real_git}\" %*\r\n" "set e=%ERRORLEVEL%\r\n" f"echo function Broken {{>\"{leg}\"\r\n" "exit /b %e%\r\n", encoding="ascii")
+                    shim_dir = str(shim)
+                lines = run_child(co, leg, module_input, shim_dir)
+                if when == "":
+                    self.assertEqual((lines[0], lines[-1]) if gate == "on" else tuple(lines), ("GATE_ON", "DONE") if gate == "on" else ("NO_CHECK",), f"{name}: {lines}")
+                    continue
+                if when in ("during", "after-git"):
+                    self.assertTrue(leg.read_text(encoding="utf-8").startswith("function Broken {"), f"the premise: the check's own read broke the leg script: {lines}")
+                self.assertNotIn("DONE", lines, f"{name}: the check answered DONE for a leg script that does not parse: {lines}")
+                self.assertNotIn("NO_CHECK", lines, f"{name}: the check answered NO_CHECK for a leg script that does not parse: {lines}")
+                self.assertTrue(lines[-1].startswith("LEG_GONE the leg script ") and "does not parse" in lines[-1], f"{name}: {lines}")
+                d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[-1]]])[0]
+                self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
+
+    def test_committed_spec_r7_a1_the_whole_runner_refuses_a_committed_checkout_whose_leg_script_does_not_parse(self) -> None:
+        # adversary-27c50f53.json A1, its own input: committed_spec_leg_checkout with the leg script's whole text replaced by "function Broken {", the sibling module, both admission
+        # files and the committed cs-a spec kept. The run used to take the claim and could open the lease before the leg's -File launch failed. Now: the typed UNKNOWN, nothing claimed.
+        repo, specs, leg = self.committed_spec_leg_checkout("r7-a1-broken-leg")
+        leg.write_text("function Broken {\n", encoding="utf-8")
+        r = self.run_plan_with_leg(self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)]), leg)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_COMMIT_UNKNOWN ", r.stderr)
+        self.assertIn("does not parse", r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing is submitted")
+        self.assertFalse(self.claim_path.exists())
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
