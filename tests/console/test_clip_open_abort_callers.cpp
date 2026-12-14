@@ -1618,6 +1618,26 @@ TEST(ClipOpenAbortR15Wiring, P8A5_TheStalledCheckComesBeforeEverySessionRowProbe
     ASSERT_TRUE(body.contains(QStringLiteral("if( clipLoadStalledSinceLastOpen( fileName ) ) openResult = kClipOpenAbortedStalled;")));
 }
 
+// r17 (adversary pass 10 A3): the Search pick probed the picked file BEFORE asking the stalled set, and a pick that became
+// the row's file left stalledRow as it was, so the not-found loop and the open guard probed a stalled file again. The
+// pick is checked first (lexical), a stalled pick is never probed, and stalledRow is re-taken whenever fileName changes.
+TEST(ClipOpenAbortR17Wiring, A3_TheSearchPickIsCheckedBeforeItsProbeAndRetakesStalledRow)
+{
+    const QString source = mainWindowSource();
+    const QString body = bodyBetween(source, QStringLiteral("void MainWindow::openSession(QString fileNameSession)"),
+                                     QStringLiteral("void MainWindow::saveSession(QString fileName)"));
+    ASSERT_FALSE(body.isEmpty());
+    const int pickCheck = body.indexOf(QStringLiteral("const bool pickStalled = !fn.isEmpty() && clipLoadStalledSinceLastOpen( fn );"));
+    const int pickProbe = body.indexOf(QStringLiteral("if( pickStalled || QFile( fn ).exists() )"));
+    const int adopt = body.indexOf(QStringLiteral("stalledRow = pickStalled;"), pickProbe);
+    std::printf("    pickCheck=%d pickProbe=%d adopt=%d unguarded=%d\n", pickCheck, pickProbe, adopt,
+                body.count(QStringLiteral("if( QFile( fn ).exists() )")));
+    ASSERT_TRUE(pickCheck >= 0);
+    ASSERT_TRUE(pickProbe > pickCheck);
+    ASSERT_TRUE(adopt > pickProbe);
+    ASSERT_EQ(0, body.count(QStringLiteral("if( QFile( fn ).exists() )")));   // no unguarded probe of the pick
+}
+
 // r12 (adversary 351d96d2 A3): the dispatch's own filesystem query (is the path a CinemaDNG folder?) can return after the
 // waiter abandoned the open; the native loader is entered only when the worker's start gate still allows it, asked AFTER
 // that query, and no loader call precedes the gate.

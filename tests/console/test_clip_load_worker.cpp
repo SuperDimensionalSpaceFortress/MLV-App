@@ -3121,3 +3121,259 @@ TEST(ClipLoadWorker, R16_P8A2_IdentityQuerySweptAcrossTheDeadline)
     ASSERT_EQ( 42, points );
     ASSERT_EQ( 0, mismatches );
 }
+
+namespace
+{
+// r17: a symbolic link (Windows: Developer Mode allows it unelevated); the target may not exist (a dangling link).
+bool makeSymLink( const QString &link, const QString &target )
+{
+#ifdef Q_OS_WIN
+    const QStringList args{ QStringLiteral( "/c" ), QStringLiteral( "mklink" ), QDir::toNativeSeparators( link ),
+                            QDir::toNativeSeparators( target ) };
+    return QProcess::execute( QStringLiteral( "cmd" ), args ) == 0 && QFileInfo( link ).isSymbolicLink();
+#else
+    return QProcess::execute( QStringLiteral( "ln" ), { QStringLiteral( "-s" ), target, link } ) == 0
+        && QFileInfo( link ).isSymbolicLink();
+#endif
+}
+}
+
+// r17 (adversary pass 10 A1): two clips whose index names are links (A.MAPP -> via-a, B.MAPP -> via-b) to links that both
+// name one absent shared.MAPP. The loader writes shared.MAPP through either chain, so the two opens must share a claim key.
+// r16 followed one link only (via-a vs via-b) and the absent file has no id: key. Oracle: A's and B's identity keys share a
+// key; control: a clip whose index is no link and does not exist has no identity key.
+TEST(ClipLoadWorker, R17_A1_DanglingLinkChainsToOneAbsentIndexShareAKey)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const QString root = QDir::fromNativeSeparators( dir.path() );
+    for( const QString &name : { QStringLiteral( "A.bin" ), QStringLiteral( "B.bin" ), QStringLiteral( "C.bin" ) } )
+    {
+        QFile f( root + QLatin1Char( '/' ) + name );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( QByteArray( 64, 'x' ) );
+    }
+    ASSERT_TRUE( makeSymLink( root + QStringLiteral( "/via-a" ), QStringLiteral( "shared.MAPP" ) ) );
+    ASSERT_TRUE( makeSymLink( root + QStringLiteral( "/via-b" ), QStringLiteral( "shared.MAPP" ) ) );
+    ASSERT_TRUE( makeSymLink( root + QStringLiteral( "/A.MAPP" ), QStringLiteral( "via-a" ) ) );
+    ASSERT_TRUE( makeSymLink( root + QStringLiteral( "/B.MAPP" ), QStringLiteral( "via-b" ) ) );
+    ASSERT_FALSE( QFileInfo::exists( root + QStringLiteral( "/shared.MAPP" ) ) );   // control: the shared index is absent
+    const QStringList a = clipload::physicalIndexKeys( root + QStringLiteral( "/A.bin" ) );
+    const QStringList b = clipload::physicalIndexKeys( root + QStringLiteral( "/B.bin" ) );
+    const QStringList c = clipload::physicalIndexKeys( root + QStringLiteral( "/C.bin" ) );
+    bool shared = false;
+    for( const QString &k : a )
+        if( b.contains( k ) ) shared = true;
+    std::printf( "    A=%s B=%s C=%s shared=%d\n", qPrintable( a.join( QLatin1Char( ',' ) ) ),
+                 qPrintable( b.join( QLatin1Char( ',' ) ) ), qPrintable( c.join( QLatin1Char( ',' ) ) ), shared ? 1 : 0 );
+    ASSERT_TRUE( shared );
+    ASSERT_TRUE( c.isEmpty() );
+    // the start gate is asked before each link query: closed, no key and no further query
+    std::atomic<int> asks{ 0 };
+    clipload::clipOpenStartGate() = [&asks]() { ++asks; return false; };
+    const QStringList gated = clipload::physicalIndexKeys( root + QStringLiteral( "/A.bin" ) );
+    clipload::clipOpenStartGate() = nullptr;
+    ASSERT_TRUE( gated.isEmpty() );
+    ASSERT_TRUE( asks.load() >= 1 );
+}
+
+// r17 (adversary pass 10 A2): StalledFiles kept the absolute spelling, and a session row naming the same file relative to
+// the working directory compared unequal, so its pathname probe ran on the stalled file. Lexical: the relative spelling is
+// made absolute against the working directory (process state, no filesystem call). Oracle: held; control: another file is not.
+TEST(ClipLoadWorker, R17_A2_ARelativeSpellingOfAStalledFileIsHeld)
+{
+    const QString abs = QDir::currentPath() + QStringLiteral( "/Take17.bin" );
+    clipload::StalledFiles stalled;
+    stalled.note( abs, 7 );
+    const bool rel = stalled.holds( QStringLiteral( "Take17.bin" ), 7 );
+    const bool dot = stalled.holds( QStringLiteral( "./Take17.bin" ), 7 );
+    const bool sidecar = clipload::sameFileOrSidecar( QStringLiteral( "Take17.dat" ), abs );
+    const bool other = stalled.holds( QStringLiteral( "Other17.bin" ), 7 );
+    std::printf( "    rel=%d dot=%d sidecar=%d other=%d\n", rel ? 1 : 0, dot ? 1 : 0, sidecar ? 1 : 0, other ? 1 : 0 );
+    ASSERT_TRUE( rel );
+    ASSERT_TRUE( dot );
+    ASSERT_TRUE( sidecar );   // a relative file that writes the same index
+    ASSERT_FALSE( other );
+}
+
+// r17 (adversary pass 10 A7): a quit dispatched by the CALLER's own event pump between two loads of a batch (no wait of
+// this loader saw it). The next worker publishes before the waiter's first check (PublishFirstClock), so the wait ran no
+// exec and r16 adopted the clip during shutdown. Oracle: that load is Stalled (Quitting) with no object, and the load after
+// it starts no worker.
+TEST(ClipLoadWorker, R17_A7_AQuitPumpedByTheCallerBetweenLoadsIsNeverAdopted)
+{
+    Clip clip( 2048, 16200 );
+    std::atomic<int> opens{ 0 };
+    PublishFirstClock clock;
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            ++opens;
+            clock.openerReturned.store( true, std::memory_order_release );
+            return &clip.video;
+        },
+        []( mlvObject_t * ) {} );
+    loader.setClock( clock.fn() );
+    QCoreApplication::exit( 0 );   // the batch's processEvents ran the scheduled exit, outside any wait of this loader
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:quit-pumped-A17" ) ), 200 );
+    const clipload::Result next = loader.load( job( 2, QStringLiteral( "seam:quit-pumped-B17" ) ), 200 );
+    QTimer::singleShot( 0, []() { QCoreApplication::exit( 0 ); } );   // undo the quit for the rows after this one
+    QCoreApplication::exec();
+    pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 );
+    std::printf( "    res=%s/%s next=%s/%s opens=%d\n", clipload::outcomeName( res.outcome ),
+                 clipload::stallReasonName( res.stallReason ), clipload::outcomeName( next.outcome ),
+                 clipload::stallReasonName( next.stallReason ), opens.load() );
+    ASSERT_TRUE( res.object == nullptr );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Quitting );
+    ASSERT_TRUE( next.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( next.stallReason == clipload::StallReason::Quitting );
+    ASSERT_EQ( 1, opens.load() );
+}
+
+namespace
+{
+struct R17StampAfterGrace
+{
+    std::shared_ptr<StampClock> clock;
+    std::atomic<int> calls{ 0 };
+    std::atomic<bool> released{ false };
+    std::chrono::steady_clock::time_point base = std::chrono::steady_clock::now();
+};
+R17StampAfterGrace &r17StampAfterGrace()
+{
+    static R17StampAfterGrace state;
+    return state;
+}
+// The grace poll's fake clock: 1 ms per read. On the read that reaches the cutoff (base + kStampGraceMs), the worker is
+// released first and makes its stamp (publishedAt 199), so the poll's last finished() read (taken BEFORE this read) was
+// false while the stamp exists when the waiter decides.
+std::chrono::steady_clock::time_point r17StampAfterGraceNow()
+{
+    R17StampAfterGrace &s = r17StampAfterGrace();
+    const int n = s.calls.fetch_add( 1, std::memory_order_acq_rel );
+    if( n >= clipload::kStampGraceMs && !s.released.exchange( true ) )
+    {
+        s.clock->now.store( 199, std::memory_order_release );
+        s.clock->gate.release();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+        while( !s.clock->stampTaken.load( std::memory_order_acquire ) && std::chrono::steady_clock::now() < until )
+            std::this_thread::yield();
+        for( int i = 0; i < 20000; ++i ) std::this_thread::yield();   // the two stores right after the stamp's read
+    }
+    return s.base + std::chrono::milliseconds( n );
+}
+void r17NoSleep( steady_poll::Duration ) {}
+}
+
+// r17 (adversary pass 10 A8): the grace wait returned false (no stamp by its cutoff), then the waiter re-read the stamp and
+// admitted a publication whose stamp landed after the cutoff. Deadline 200 ms; the worker's check reads 190, its exchange
+// 205 (the waiter's read is late, so the grace wait runs), and its stamp is released at the cutoff with publishedAt 199.
+// Oracle: the decision is the poll's: not adopted, Stalled (Deadline), the object freed exactly once off the waiter.
+TEST(ClipLoadWorker, R17_A8_AStampAfterTheGraceCutoffIsNotAdmitted)
+{
+    auto clock = std::make_shared<StampClock>();
+    clock->blockStamp.store( true, std::memory_order_release );
+    r17StampAfterGrace().clock = clock;
+    r17StampAfterGrace().calls.store( 0 );
+    r17StampAfterGrace().released.store( false );
+    FreeLog freed;
+    Clip clip( 2174, 16200 );
+    clipload::ClipLoader loader(
+        [clock, &clip]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            clock->arm( 190, 205 );
+            return &clip.video;
+        },
+        [&freed]( mlvObject_t *obj ) { freed.note( obj ); } );
+    loader.setClock( stampClockFn( clock ) );
+    loader.setStampWaitClock( &r17StampAfterGraceNow, &r17NoSleep );
+    auto stop = std::make_shared<Latch>();
+    std::thread watchdog( [clock, stop]()
+    {
+        std::unique_lock<std::mutex> lock( stop->m );
+        stop->cv.wait_for( lock, std::chrono::milliseconds( 1500 ), [&stop]() { return stop->open; } );
+        lock.unlock();
+        clock->gate.release();
+    } );
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A8-stamp-after-grace" ) ), 200 );
+    stop->release();
+    watchdog.join();
+    pumpUntil( [&]() { return clock->stampTaken.load() && loader.abandonedRunning() == 0; }, 5000 );
+    std::printf( "    released=%d pollReads=%d outcome=%s stall=%s object=%d freed=%d\n",
+                 r17StampAfterGrace().released.load() ? 1 : 0, r17StampAfterGrace().calls.load(),
+                 clipload::outcomeName( res.outcome ), clipload::stallReasonName( res.stallReason ),
+                 res.object ? 1 : 0, freed.total() );
+    ASSERT_TRUE( r17StampAfterGrace().released.load() );   // control: the stamp was released at the grace cutoff
+    ASSERT_TRUE( res.object == nullptr );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_TRUE( res.stallReason == clipload::StallReason::Deadline );
+    ASSERT_EQ( 1, freed.total() );
+    r17StampAfterGrace().clock.reset();
+}
+
+// r17 (adversary pass 10 A9): an allocation failure in the worker's preparatory queries (finalPathOf's buffer, the key
+// lists, the claim) escaped the thread entry and terminated the process. Here the identity query throws std::bad_alloc.
+// Oracle: the load returns Stalled with no object, nothing was opened, and the same file opens on the next load (no
+// abandoned registration or claim leaked).
+TEST(ClipLoadWorker, R17_A9_AnAllocationFailureInTheWorkersPreparationIsARefusal)
+{
+    Clip clip( 2048, 16200 );
+    std::atomic<int> opens{ 0 };
+    std::atomic<bool> fail{ true };
+    clipload::ClipLoader loader(
+        [&]( const QString &, int, int *, char * ) -> mlvObject_t *
+        {
+            ++opens;
+            return &clip.video;
+        },
+        []( mlvObject_t * ) {} );
+    loader.setIndexIdentity( [&fail]( const QString & ) -> QStringList
+    {
+        if( fail.load() ) throw std::bad_alloc();
+        return QStringList();
+    } );
+    const clipload::Result res = loader.load( job( 1, QStringLiteral( "seam:A9-bad-alloc" ) ), 2000 );
+    pumpUntil( [&]() { return loader.abandonedRunning() == 0; }, 5000 );
+    fail.store( false );
+    const clipload::Result again = loader.load( job( 2, QStringLiteral( "seam:A9-bad-alloc" ) ), 2000 );
+    std::printf( "    res=%s/%s opens=%d again=%s\n", clipload::outcomeName( res.outcome ),
+                 clipload::stallReasonName( res.stallReason ), opens.load(), clipload::outcomeName( again.outcome ) );
+    ASSERT_TRUE( res.object == nullptr );
+    ASSERT_TRUE( res.outcome == clipload::Outcome::Stalled );
+    ASSERT_EQ( 1, opens.load() );   // only the second load reached the loader
+    ASSERT_TRUE( again.outcome == clipload::Outcome::Adopted );
+}
+
+// r17 (adversary pass 10 A9 sibling, ClipLoadWorker.h:303): the detached stat body let an exception of its query escape
+// the thread. The start seam runs the work on a real thread and records an escape. Oracle: nothing escapes, the stat is
+// unverified (TimedOut, never Answered), and its slot is returned.
+TEST(ClipLoadWorker, R17_A9_AStatQueryThatThrowsNeverEscapesItsThread)
+{
+    std::atomic<bool> escaped{ false };
+    const int before = clipload::statThreadsRunning().load();
+    const clipload::StartFn onThread = [&escaped]( const std::function<void()> &work )
+    {
+        std::thread t( [&escaped, work]()
+        {
+            try { work(); }
+            catch( ... ) { escaped.store( true ); }
+        } );
+        t.join();
+    };
+    clipload::StatSeams seams = fakeClockSeams( clipload::StatFn(), onThread );
+    seams.statCancellable = []( const QString &, int, const std::function<bool()> & ) -> QString
+    {
+        throw std::bad_alloc();
+    };
+    clipload::StatOutcome outcome = clipload::StatOutcome::Answered;
+    const QString print = clipload::statFingerprintChecked( QStringLiteral( "seam:stat-throws" ), 1,
+                                                            clipload::kStatFingerprintWaitMs, &outcome, seams );
+    const int after = clipload::statThreadsRunning().load();
+    std::printf( "    escaped=%d outcome=%s before=%d after=%d\n", escaped.load() ? 1 : 0,
+                 qPrintable( clipload::statOutcomeReason( outcome ) ), before, after );
+    ASSERT_FALSE( escaped.load() );
+    ASSERT_TRUE( print.isEmpty() );
+    ASSERT_TRUE( outcome != clipload::StatOutcome::Answered );
+    ASSERT_EQ( before, after );
+}
