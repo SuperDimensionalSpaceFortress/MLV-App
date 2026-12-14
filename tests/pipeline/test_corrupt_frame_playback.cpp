@@ -99,7 +99,11 @@ struct LiveR4Ops
     // foreground's own paths: a fresh render sets (1, frame), a failed decode or allocation sets active 0, and a window
     // recentre sets active 0; the known-bad shortcut and a copy out of a worker's cache slot leave both untouched. So
     // before the call a sentinel (active 1, frame kSentinel, which no request can match: every index is checked below
-    // the frame count) is planted under g_mutexFind, the lock the reader writes them under, and read back after it:
+    // the frame count) is planted, and read back after it. Pass-6 A1/A2 on 601fdca9: both are plain stores and loads on
+    // this thread, never under g_mutexFind. Only the foreground touches these two fields (the reader, its window recentre
+    // in frame_caching.c, the resetMlvCachedFrame setters); no cache worker reads or writes them, so the lock orders
+    // nothing here, and taking it charged a worker's hold to a lock-free known-bad visit (inside the timer) or absorbed
+    // it untimed between visits (outside it):
     //   still the sentinel                  -> the call took neither a fresh render nor a failed decode or recentre;
     //   (1, frame)                          -> the foreground rendered this frame itself;
     //   anything else                       -> a failed decode, allocation or recentre on the foreground.
@@ -107,7 +111,8 @@ struct LiveR4Ops
     // wait loop's copy). A visit took the known-bad shortcut when the sentinel survived with no picture (the shortcut
     // zeroes the output; the reader never copies a bad frame out of the cache, and a slow path always ends in the
     // foreground's own decode attempt). The clock starts before the sentinel is planted (r4policy::timedVisit, pass-5
-    // A1), so a wait on g_mutexFind is timed exactly as the reader's own wait on it would be.
+    // A1), and the plant and read-back take no lock, so the timed interval is the reader's call and every wait in it is
+    // one the reader itself made.
     static constexpr uint64_t kSentinel = ~0ull;
     double visit( uint64_t frame )
     {
@@ -118,18 +123,14 @@ struct LiveR4Ops
             [&] { return msSince( origin ); },
             [&]
             {
-                pthread_mutex_lock( &video->g_mutexFind );
                 video->current_cached_frame_active = 1;
                 video->current_cached_frame = kSentinel;
-                pthread_mutex_unlock( &video->g_mutexFind );
             },
             [&] { getMlvRawFrameDebayered( video, frame, out.data() ); },
             [&]
             {
-                pthread_mutex_lock( &video->g_mutexFind );
                 active = video->current_cached_frame_active != 0;
                 current = video->current_cached_frame;
-                pthread_mutex_unlock( &video->g_mutexFind );
             } );
         const bool picture = anyNonZero();
         lastRendered = active && current == frame && picture;
@@ -1049,8 +1050,9 @@ TEST(CorruptFramePlayback, R4_A4p4_AMismatchedRetryIsNotCountedEvenOutOfBounds)
 }
 
 // Adversary pass-5 A1 on 6f72c6e5 (TIMING-BOUND SWEEP, fake clock): the timed interval of one visit includes every wait
-// the reader could see, the sentinel's lock included. plant() waits `lockWait` ms on the reader's lock (a worker holds
-// it) and the reader takes `call` ms (the known-bad shortcut). lockWait is swept from 0 to 1000 ms in 25 ms steps plus
+// the reader could see. plant() costs `lockWait` ms (any foreground work before the reader's call: since pass 6 the live
+// plant takes no lock, and this pins that whatever it costs is still timed) and the reader takes `call` ms (the
+// known-bad shortcut). lockWait is swept from 0 to 1000 ms in 25 ms steps plus
 // each bound minus `call` and the next double above it, for three clean references and two shortcut durations. The
 // timed visit must equal lockWait + call, and that time, fed to the entry first visit, the entry second visit and each
 // damaged span position, must stall exactly when it passes its bound (slack pinned at the literal 41.7 ms).

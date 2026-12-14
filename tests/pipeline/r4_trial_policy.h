@@ -68,12 +68,12 @@ inline bool admissibleClean( bool ok, double ms )
     return ok && finite( ms );
 }
 
-// One timed visit, the order LiveR4Ops::visit uses: plant() plants the sentinel under the reader's lock, call() is the
-// reader, read() reads the reader's state back; now() is a clock in ms (steady_clock live, a fake one in the sweep).
-// Adversary pass-5 A1 on 6f72c6e5: the clock starts BEFORE plant(), so a wait on the lock the reader also takes (a
-// worker publishing under g_mutexFind) is inside the timed interval; with the clock after plant() that wait was absorbed
-// untimed and a worker could mark the frame BAD during it, leaving only the 3 ms known-bad shortcut on the clock. The
-// read-back after the clock stops cannot hide anything: the reader has already returned.
+// One timed visit, the order LiveR4Ops::visit uses: plant() plants the sentinel, call() is the reader, read() reads the
+// reader's state back; now() is a clock in ms (steady_clock live, a fake one in the sweep). Adversary pass-5 A1 on
+// 6f72c6e5: the clock starts BEFORE plant(), so whatever plant() costs is on the clock; with the clock after plant() a
+// wait there was absorbed untimed and a worker could mark the frame BAD during it, leaving only the 3 ms known-bad
+// shortcut on the clock. Pass-6 A1/A2 on 601fdca9: LiveR4Ops' plant() and read() take no lock (plain stores and loads
+// on the foreground thread), so they neither add a wait the reader would not make nor absorb one between visits.
 template <typename Now, typename Plant, typename Call, typename Read>
 double timedVisit( Now now, Plant plant, Call call, Read read )
 {
