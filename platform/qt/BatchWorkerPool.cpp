@@ -281,7 +281,7 @@ bool BatchWorkerPool::pendingRetry( PendingNames &pending, MemberCheck ( *decide
         pending.pid[i] = pending.pid[pending.count];
         pending.attempts[i] = pending.attempts[pending.count];
     }
-    return true;
+    return pending.count == 0;
 }
 
 BatchWorkerPool::MemberCheck BatchWorkerPool::openFailure( unsigned long error, bool censusKnown, bool pidInCensus )
