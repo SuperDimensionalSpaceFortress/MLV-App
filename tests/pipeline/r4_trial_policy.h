@@ -142,6 +142,7 @@ struct SpanSample
     double cleanMs = 0.0, refMs = 0.0, worstSpanMs = 0.0, worstDamagedMs = 0.0, seekMs = 0.0;
     uint64_t cachedGood = 0;   // timed good visits (spanFirst - 1 and the seek target) that a cache worker served
     int knownAtStart = 0;      // span frames already known bad before the timed visits
+    bool seekRan = false;      // the seek was timed (seekMs is a measurement, not the default)
 };
 
 // Ops (the live reader or a fake): bool cleanRender(double *ms) (false: the render failed); bool startCache() (true
@@ -266,6 +267,23 @@ struct FakeOps
     std::vector<uint64_t> servedOnly;
     bool lastServed = false;
     uint64_t outOfRangeVisits = 0;  // visits to a frame past frameCount (never written into visitsToBad)
+    // Damaged frames a worker marks BAD after any probe but before the foreground's timed visit checks the registry
+    // (pass-4 A2 on ed43b75e): knownBad() reads false until that visit, and the visit takes the known-bad shortcut.
+    std::vector<uint64_t> markedBeforeTimer;
+    bool lastShortcut = false;
+    bool isDamaged( uint64_t frame ) const
+    {
+        for( uint64_t d : damaged )
+            if( d == frame ) return true;
+        return false;
+    }
+    bool markedLate( uint64_t frame ) const
+    {
+        for( uint64_t m : markedBeforeTimer )
+            if( m == frame ) return true;
+        return false;
+    }
+    bool lastVisitTookShortcut() { return lastShortcut; }
     bool cleanRender( double *ms )
     {
         *ms = clean;
@@ -275,6 +293,7 @@ struct FakeOps
     double visit( uint64_t frame )
     {
         if( visitsToBad.size() < frameCount ) visitsToBad.assign( frameCount, 0 );
+        lastShortcut = isDamaged( frame ) && ( knownBad( frame ) || markedLate( frame ) );
         if( frame < frameCount )
             ++visitsToBad[frame];
         else

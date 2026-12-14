@@ -907,6 +907,97 @@ TEST(CorruptFramePlayback, R4_Sweep_EveryTimingInputAcrossItsBound)
     ASSERT_EQ( 0, mismatches );
 }
 
+// Adversary A2 on ed43b75e (pure, its input): trial 1 times the bad frame's slow path (300 ms: within one render) and
+// is contended on a good frame (800 ms); in the retry the probe read UNKNOWN, a worker published BAD before the timer,
+// and the timed first visit took the known-bad shortcut. The comparability key now comes from the timed visit itself
+// (did it take the shortcut), never from a probe before it, so the retry is not counted. The span sibling: frame 4 is
+// marked during the retry's frame-3 visit.
+TEST(CorruptFramePlayback, R4_A2p4_ARetryWhoseFirstVisitTookTheShortcutIsNotCounted)
+{
+    FakeR4Ops trials[2];
+    trials[0].visits = { 300.0, 3.2, 800.0 };
+    trials[1].visits = { 3.0, 3.2, 400.0 };
+    trials[1].markedBeforeTimer = { 4 };
+    for( FakeR4Ops &t : trials )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4 };
+    }
+    r4policy::Reference reference;
+    std::vector<r4policy::Outcome> outcomes;
+    const int passing = r4policy::runRow( 2, [&]( int trial ) -> r4policy::Outcome
+    {
+        r4policy::EntrySample s;
+        outcomes.push_back( r4policy::runEntryTrial( trials[trial], 4, &reference, &s ) );
+        return outcomes.back();
+    } );
+    std::fprintf( stderr, "R4 A2p4 entry: row verdict %d after %zu trial(s)\n", passing, outcomes.size() );
+    ASSERT_EQ( -1, passing );
+    ASSERT_TRUE( outcomes[1] == r4policy::Outcome::NotComparable );
+
+    FakeR4Ops spans[2];
+    spans[0].visits = { 100.0, 300.0, 3.0, 3.0, 3.0, 800.0 };
+    spans[1].visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 400.0 };
+    spans[1].markedBeforeTimer = { 4 };
+    for( FakeR4Ops &t : spans )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4, 5, 6, 7 };
+    }
+    r4policy::Reference spanReference;
+    r4policy::SpanSample s;
+    ASSERT_TRUE( r4policy::runSpanTrial( spans[0], 4, 7, 12, &spanReference, &s ) == r4policy::Outcome::OutOfBounds );
+    ASSERT_TRUE( r4policy::runSpanTrial( spans[1], 4, 7, 12, &spanReference, &s ) == r4policy::Outcome::NotComparable );
+}
+
+// Adversary A3 on ed43b75e (pure, its input): span 4..7, seek 12, frame 4 takes 900 ms (past two renders). The trial is
+// refused right after that visit: no later span frame and no seek runs, so a waiting seek cannot postpone the verdict.
+TEST(CorruptFramePlayback, R4_A3p4_ASpanStallIsRefusedBeforeTheNextVisit)
+{
+    FakeR4Ops span;
+    span.clean = 356.6;
+    span.visits = { 100.0, 900.0, 3.0, 3.0, 3.0, 400.0 };
+    span.damaged = { 4, 5, 6, 7 };
+    r4policy::Reference reference;
+    r4policy::SpanSample s;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &reference, &s ) == r4policy::Outcome::BadFrameStalled );
+    ASSERT_EQ( (size_t)2, span.next );   // frame 3 and frame 4 only
+    ASSERT_TRUE( !s.seekRan );
+}
+
+// Adversary A4 on ed43b75e (pure, its input): a retry whose key differs from trial 1's is not counted whether or not it
+// fits the bounds (it used to be reported as a counted OUT OF BOUNDS).
+TEST(CorruptFramePlayback, R4_A4p4_AMismatchedRetryIsNotCountedEvenOutOfBounds)
+{
+    FakeR4Ops trials[2];
+    for( FakeR4Ops &t : trials )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4 };
+        t.visits = { 3.0, 3.2, 800.0 };
+    }
+    trials[1].badBeforeVisits = true;
+    r4policy::Reference reference;
+    r4policy::EntrySample s;
+    ASSERT_TRUE( r4policy::runEntryTrial( trials[0], 4, &reference, &s ) == r4policy::Outcome::OutOfBounds );
+    ASSERT_TRUE( r4policy::runEntryTrial( trials[1], 4, &reference, &s ) == r4policy::Outcome::NotComparable );
+
+    FakeR4Ops spans[2];
+    for( FakeR4Ops &t : spans )
+    {
+        t.clean = 356.6;
+        t.damaged = { 4, 5, 6, 7 };
+        t.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 800.0 };
+    }
+    spans[1].badBeforeVisits = true;
+    r4policy::Reference spanReference;
+    r4policy::SpanSample spanSample;
+    ASSERT_TRUE( r4policy::runSpanTrial( spans[0], 4, 7, 12, &spanReference, &spanSample ) ==
+                 r4policy::Outcome::OutOfBounds );
+    ASSERT_TRUE( r4policy::runSpanTrial( spans[1], 4, 7, 12, &spanReference, &spanSample ) ==
+                 r4policy::Outcome::NotComparable );
+}
+
 // R2 (decode registry), C1: each bad frame is BAD after one request, a second request does not call the decoder, the
 // count is exact, and no clean frame is ever marked.
 TEST(CorruptFramePlayback, R2_BadFrameIsDecodedOnceAndCountedExactly)
