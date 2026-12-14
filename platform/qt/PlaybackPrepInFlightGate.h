@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <mutex>
 
 // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: the prep worker's in-flight record. Once the
@@ -182,14 +183,34 @@ inline bool playbackPrepEveryFrameHeldAfterResample( bool heldUnderLock, bool pa
     return heldUnderLock && paintPendingAfterUnlock;
 }
 
-// r2 (adversary A8 on 61ab4b0c): the every-frame paint bound's start for \a serial. presentPlaybackPreparedFrame stamps its entry
-// (\a stampedSerial / \a stampedTime) before the presenter runs; the later hand-off stamp (\a handOffTime) keeps the EARLIER of the
-// two for the same serial, so a presenter that returns long after the surface took the frame never restarts the bound. A serial
-// with no entry stamp (the inline route) starts at its hand-off.
-inline double playbackPrepEveryFramePaintBoundStart( uint64_t stampedSerial, double stampedTime, uint64_t serial, double handOffTime )
+// r2 fix iteration 1 (adversary A1 on d5ea984b): an every-frame prep result is overtaken when a NEWER request serial already reached
+// the display by another route (a later frame's inline present while this one waited in the queue). Request serials only grow, so
+// presenting it would step the display backward; it is dropped instead.
+inline bool playbackPrepEveryFrameResultOvertaken( uint64_t resultSerial, uint64_t displayedSerial )
 {
-    if( stampedSerial == serial && stampedTime > 0.0 && ( !( handOffTime > 0.0 ) || stampedTime < handOffTime ) ) return stampedTime;
-    return handOffTime;
+    return displayedSerial != 0 && resultSerial < displayedSerial;
+}
+
+// r2 fix iteration 1 (adversary A4 on d5ea984b): a present-paint escape counts only when the bound had run out (\a boundExpired) AND
+// the result was actually handed to the display: finishPresentedFrame recorded its serial (\a displayedSerialAfter). A presenter that
+// submitted nothing (present_nothing_drops) leaves the previous serial there.
+inline bool playbackPrepEveryFramePresentEscapeCounts( bool boundExpired, uint64_t displayedSerialAfter, uint64_t resultSerial )
+{
+    return boundExpired && resultSerial != 0 && displayedSerialAfter == resultSerial;
+}
+
+// r2 (adversary A8 on 61ab4b0c; fix iteration 1, adversary A2 on d5ea984b): the every-frame paint bound's start for the displayed
+// serial -- the EARLIEST positive of three stamps the caller has already matched to that serial (0 = none): \a finishEntryTime
+// (finishPresentedFrame's entry, the fallback), \a handOffTime (the presenter's hand-off: the pixmap swap, or a presenter's return)
+// and \a windowSubmitTime (the GL window's own stamp of the moment it took the serial: the deferred route's real hand-off, which the
+// presenter's return can trail by a long way). Every stamp is at or after the actual hand-off, so the earliest is the closest; none
+// is taken before it (an entry stamp would start the bound before a CPU hand-off and expire it early).
+inline double playbackPrepEveryFramePaintBoundStart( double finishEntryTime, double handOffTime, double windowSubmitTime )
+{
+    double start = 0.0;
+    for( double stamp : { finishEntryTime, handOffTime, windowSubmitTime } )
+        if( stamp > 0.0 && ( start <= 0.0 || stamp < start ) ) start = stamp;
+    return start;
 }
 
 // CPU-SCOPE-PLAYSTOP-LIFETIME-HARDENING-1 r2 (CoS B1): one drain, and what it allows.

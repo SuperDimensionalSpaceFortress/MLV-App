@@ -760,6 +760,10 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     const int replaceAt = enqueue.indexOf( QStringLiteral( "if( storeAction == PlaybackPrepEnqueueAction::ReplacePending )" ) );
     ASSERT_TRUE( startAt > 0 );
     ASSERT_TRUE( acquireAt > startAt );
+    // fix iteration 1 (adversary A3 on d5ea984b): the start is the function's first statement, before the serial publish
+    ASSERT_TRUE( startAt < enqueue.indexOf( QStringLiteral( "PlaybackPrepTask ownedTask = std::move( task );" ) ) );
+    ASSERT_TRUE( startAt < enqueue.indexOf( QStringLiteral( "m_latestRequestedSerial.store( ownedTask.requestSerial, std::memory_order_release );" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( enqueue.count( QStringLiteral( "enqueueStageStart = mlv_stage_timing_now();" ) ) ) );
     ASSERT_TRUE( waitAt > acquireAt );
     ASSERT_TRUE( appendAt > waitAt );
     ASSERT_TRUE( replaceAt > appendAt );
@@ -832,15 +836,31 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     ASSERT_TRUE( waitCountAt > resampleAt );
     ASSERT_TRUE( postAt > waitCountAt );
     ASSERT_TRUE( ready.contains( QStringLiteral( "for( ;; )" ) ) );
-    // r2 (adversary A7 on 61ab4b0c): the present-paint escape is counted only after the generation check accepts the result
+    // r2 (adversary A7 on 61ab4b0c; fix iteration 1, A4 on d5ea984b): the present-paint escape is counted only after the generation
+    // check AND the present, and only when the present handed the result to the display (its serial is the displayed one)
     const int escapeAt = ready.indexOf( QStringLiteral( "++m_playbackEveryFramePresentPaintEscapes;" ) );
+    const int presentAt = ready.indexOf( QStringLiteral( "presentPlaybackPreparedFrame( result );" ) );
     ASSERT_TRUE( escapeAt > ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) ) );
-    ASSERT_TRUE( escapeAt < ready.indexOf( QStringLiteral( "presentPlaybackPreparedFrame( result );" ) ) );
+    ASSERT_TRUE( escapeAt > presentAt );
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "const quint64 everyFrameSupersededSerial = m_lastDisplayedPlaybackSerial;" ) ) < presentAt );
+    ASSERT_TRUE( ready.indexOf( QStringLiteral( "playbackPrepEveryFramePresentEscapeCounts( everyFramePaintEscaped, m_lastDisplayedPlaybackSerial, result.task.requestSerial )" ) ) > presentAt );
     ASSERT_EQ( 1, static_cast<int>( ready.count( QStringLiteral( "++m_playbackEveryFramePresentPaintEscapes;" ) ) ) );
+    // r2 fix iteration 1 (adversary A1 on d5ea984b): an every-frame result a newer displayed serial has overtaken is dropped before
+    // the present (the display never steps backward), and the next queued result gets its turn
+    const int overtakenAt = ready.indexOf( QStringLiteral( "playbackPrepEveryFrameResultOvertaken( result.task.requestSerial, m_lastDisplayedPlaybackSerial )" ) );
+    ASSERT_TRUE( overtakenAt > ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) ) );
+    ASSERT_TRUE( overtakenAt < presentAt );
+    const int overtakenReturnAt = ready.indexOf( QStringLiteral( "        return;\n    }" ), overtakenAt );
+    ASSERT_TRUE( overtakenReturnAt > overtakenAt && overtakenReturnAt < presentAt );
+    const QString overtakenBlock = ready.mid( overtakenAt, overtakenReturnAt - overtakenAt );
+    ASSERT_TRUE( overtakenBlock.contains( QStringLiteral( "releasePresentedFrameForRequestSerial( result.task.requestSerial );" ) ) );
+    ASSERT_TRUE( overtakenBlock.contains( QStringLiteral( "++m_playbackPrepEveryFrameOvertakenDrops;" ) ) );
+    ASSERT_TRUE( overtakenBlock.contains( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) );
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "everyFramePresentHeldForPaint" ) ) ) );
     // r1 fix iteration 1 (adversary A1 on b570743d): after ANY pop -- the generation drop and the present -- a queued every-frame
     // result gets its own turn
-    ASSERT_EQ( 2, static_cast<int>( ready.count( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) ) );
+    // r2 fix iteration 1: three pops now -- the generation drop, the overtaken drop and the present
+    ASSERT_EQ( 3, static_cast<int>( ready.count( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) ) );
     const int dropAt = ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) );
     const int dropRetryAt = ready.indexOf( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ), dropAt );
     const int dropReturnAt = ready.indexOf( QStringLiteral( "        return;\n    }" ), dropAt );
@@ -861,26 +881,31 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     // r1 fix iteration 1 (adversary A3 on b570743d): the every-frame paint bound runs from the hand-off to the surface
     // (presentPlaybackPreparedFrame's stamp, taken before the render-slot release), never from finishPresentedFrame's later entry
     const int anchorAt = source.indexOf( QStringLiteral( "m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 ? presentHandOffStageTime : presentEndStageTime;" ) );
-    // r2 (adversary A8 on 61ab4b0c): the hand-off stamp keeps the earlier of presentPlaybackPreparedFrame's entry stamp and the
-    // hand-off for the same serial
-    const int submitAt = source.indexOf( QStringLiteral( "    m_everyFramePaintSubmitStageTime = playbackPrepEveryFramePaintBoundStart(\n"
-                                                         "        m_everyFramePaintSubmitSerial, m_everyFramePaintSubmitStageTime,\n"
-                                                         "        static_cast<quint64>( readyFrame.requestSerial ), m_lastPlaybackPresentEndStageTime );\n"
-                                                         "    m_everyFramePaintSubmitSerial = static_cast<quint64>( readyFrame.requestSerial );" ) );
+    const int submitAt = source.indexOf( QStringLiteral( "    m_everyFramePaintSubmitSerial = static_cast<quint64>( readyFrame.requestSerial );\n"
+                                                         "    m_everyFramePaintSubmitStageTime = m_lastPlaybackPresentEndStageTime;" ) );
     ASSERT_TRUE( anchorAt > 0 );
     ASSERT_TRUE( submitAt > anchorAt );
     ASSERT_TRUE( submitAt < source.indexOf( QStringLiteral( "finishPresentedFrame( display_frame," ), anchorAt ) );
-    const QString prepPresent = efpoBodyBetween( source, QStringLiteral( "void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result )" ),
-                                                 QStringLiteral( "const double prepResultQueueMs =" ) );
-    ASSERT_FALSE( prepPresent.isEmpty() );
-    const int entryStampAt = prepPresent.indexOf( QStringLiteral( "m_everyFramePaintSubmitStageTime = prepPresentStart;" ) );
-    ASSERT_TRUE( entryStampAt > prepPresent.indexOf( QStringLiteral( "const double prepPresentStart = mlv_stage_timing_now();" ) ) );
-    ASSERT_TRUE( prepPresent.contains( QStringLiteral( "m_everyFramePaintSubmitSerial = static_cast<quint64>( readyFrame.requestSerial );" ) ) );
+    // r2 fix iteration 1 (adversary A2 on d5ea984b): no stamp from before the hand-off -- presentPlaybackPreparedFrame's entry is
+    // never the bound's start (it predates a CPU hand-off)
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "m_everyFramePaintSubmitStageTime = prepPresentStart;" ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "m_everyFramePaintSubmitStageTime =" ) ) ) );
+    // r2 (adversary A8 on 61ab4b0c): the bound runs from the earliest of the finish entry, the presenter's hand-off for this serial
+    // and the GL window's own stamp of the moment it took this serial (the deferred route's real hand-off)
     const QString bound = efpoBodyBetween( source, QStringLiteral( "bool MainWindow::everyFrameDisplayedPaintPending( bool *boundExpired )" ), QStringLiteral( "\n}\n" ) );
     ASSERT_FALSE( bound.isEmpty() );
-    ASSERT_TRUE( bound.contains( QStringLiteral( "if( m_everyFramePaintSubmitSerial == m_lastDisplayedPlaybackSerial && m_everyFramePaintSubmitStageTime > 0.0 )" ) ) );
-    ASSERT_TRUE( bound.contains( QStringLiteral( "submitStageTime = qMin( submitStageTime, m_everyFramePaintSubmitStageTime );" ) ) );
+    ASSERT_TRUE( bound.contains( QStringLiteral( "const double submitStageTime = playbackPrepEveryFramePaintBoundStart(" ) ) );
+    ASSERT_TRUE( bound.contains( QStringLiteral( "m_everyFramePaintSubmitSerial == m_lastDisplayedPlaybackSerial ? m_everyFramePaintSubmitStageTime : 0.0," ) ) );
+    ASSERT_TRUE( bound.contains( QStringLiteral( "GpuDisplayWindow::pendingSerialSubmitStageTimeIfActive( m_lastDisplayedPlaybackSerial ) );" ) ) );
     ASSERT_TRUE( bound.contains( QStringLiteral( "( mlv_stage_timing_now() - submitStageTime ) * 1000.0" ) ) );
+    // the window stamps the moment it takes the serial, at every place it does
+    const QString window = efpoReadRepoFile( QStringLiteral( "platform/qt/GpuDisplayWindow.cpp" ) );
+    ASSERT_FALSE( window.isEmpty() );
+    const int serialTakes = static_cast<int>( window.count( QStringLiteral( "m_pendingPresentationSerialValid = presentationSerial != 0;" ) )
+                                            + window.count( QStringLiteral( "m_pendingPresentationSerialValid = options.presentationSerial != 0;" ) ) );
+    ASSERT_TRUE( serialTakes > 0 );
+    ASSERT_EQ( serialTakes, static_cast<int>( window.count( QStringLiteral( "m_pendingPresentationSerialStageTime = mlv_stage_timing_now();" ) ) ) );
+    ASSERT_TRUE( window.contains( QStringLiteral( "win->m_pendingPresentationSerial != serial ) return 0.0;" ) ) );
     ASSERT_FALSE( bound.contains( QStringLiteral( "++" ) ) );   // counting is the caller's (each wait has its own counter)
 }
 
@@ -967,28 +992,66 @@ TEST(PlaybackPrepInFlightGate, EveryFrameHeldDecisionUsesThePostLockPaintSampleS
     ASSERT_FALSE( playbackPrepEveryFrameHeldAfterResample( true, playback_frame_range::conformDisplayPaintPending( true, 130.0 ) ) );
 }
 
-// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 (adversary A8 on 61ab4b0c; TIMING-BOUND-SWEEP): on the deferred GL window route the surface
-// takes the serial inside the presenter, which can return long after. The bound starts at presentPlaybackPreparedFrame's entry for
-// that serial; sweep the presenter's return delay 0..200 ms (25 ms steps) and check at 121 ms after the entry: the bound has run out
-// whatever the delay. A different serial's stamp is never borrowed.
-TEST(PlaybackPrepInFlightGate, EveryFramePaintBoundStartsAtThePrepPresentEntrySweep)
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 (TIMING-BOUND-SWEEP). The paint bound starts at the actual hand-off, from both sides:
+// (A8 on 61ab4b0c) on the deferred GL window route the window takes the serial (its own stamp) and the presenter returns later --
+// sweep that return delay 0..200 ms (25 ms steps): checked 121 ms after the window took it, the bound has run out whatever the
+// delay; (A2 on d5ea984b) on the CPU pixmap route the present stalls BEFORE the hand-off -- sweep that stall 0..200 ms: checked
+// 1 ms after the hand-off, the bound is still running whatever the stall (an entry stamp, d5ea984b's rule, expired it at a 100 ms
+// stall). No stamp from before the hand-off is ever an input.
+TEST(PlaybackPrepInFlightGate, EveryFramePaintBoundStartsAtTheActualHandOffSweep)
 {
-    const double entry = 10.0;   // seconds, any clock origin
+    const double t0 = 10.0;   // seconds, any clock origin
+    int entryRuleWouldExpire = 0;
     for( int step = 0; step <= 8; ++step )
     {
-        const double returnDelayMs = step * 25.0;
-        const double handOff = entry + returnDelayMs / 1000.0;
-        const double start = playbackPrepEveryFramePaintBoundStart( 210, entry, 210, handOff );
-        ASSERT_TRUE( start == entry );
-        const double checkMs = 121.0;
-        ASSERT_FALSE( playback_frame_range::conformDisplayPaintPending( true, checkMs - ( start - entry ) * 1000.0 ) );
-        // a stamp for another serial (the inline route, no entry stamp) starts at its own hand-off
-        ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( 209, entry, 210, handOff ) == handOff );
+        const double delayMs = step * 25.0;
+        // deferred GL window: the window took the serial at t0; the presenter returned delayMs later (its hand-off stamp); the
+        // finish entry later still
+        const double windowSubmit = t0;
+        const double presenterReturn = t0 + delayMs / 1000.0;
+        const double finishEntry = presenterReturn + 0.002;
+        const double glStart = playbackPrepEveryFramePaintBoundStart( finishEntry, presenterReturn, windowSubmit );
+        ASSERT_TRUE( glStart == windowSubmit );
+        ASSERT_FALSE( playback_frame_range::conformDisplayPaintPending( true, ( t0 + 0.121 - glStart ) * 1000.0 ) );
+        // CPU pixmap: the present entered at t0, stalled delayMs, then swapped the pixmap (hand-off); no window stamp
+        const double cpuHandOff = t0 + delayMs / 1000.0;
+        const double cpuStart = playbackPrepEveryFramePaintBoundStart( cpuHandOff + 0.002, cpuHandOff, 0.0 );
+        ASSERT_TRUE( cpuStart == cpuHandOff );
+        ASSERT_TRUE( playback_frame_range::conformDisplayPaintPending( true, ( cpuHandOff + 0.001 - cpuStart ) * 1000.0 ) );
+        if( !playback_frame_range::conformDisplayPaintPending( true, ( cpuHandOff + 0.001 - t0 ) * 1000.0 ) ) ++entryRuleWouldExpire;
     }
-    // the adversary's literal input: update posted, the presenter returns +120 ms later; checked at +121 ms -> 1 ms on 61ab4b0c
-    ASSERT_TRUE( playback_frame_range::conformDisplayPaintPending( true, 1.0 ) );
-    ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( 210, entry, 210, entry + 0.120 ) == entry );
-    // a hand-off EARLIER than the entry stamp (never expected) still wins: the earlier stamp is the bound
-    ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( 210, entry, 210, entry - 0.001 ) == entry - 0.001 );
-    ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( 0, 0.0, 210, entry ) == entry );
+    ASSERT_TRUE( entryRuleWouldExpire > 0 );   // d5ea984b's entry stamp expired the bound for the stalled CPU presents
+    // the literal inputs: A8 -- window took 210 at t0, presenter returned +120 ms, checked +121 ms (61ab4b0c measured 1 ms)
+    ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( t0 + 0.122, t0 + 0.120, t0 ) == t0 );
+    // A2 -- CPU present entered at 10.000, handed off at 10.120, checked at 10.121 (d5ea984b measured 121 ms)
+    ASSERT_TRUE( playback_frame_range::conformDisplayPaintPending(
+        true, ( 10.121 - playbackPrepEveryFramePaintBoundStart( 10.122, 10.120, 0.0 ) ) * 1000.0 ) );
+    // no stamps but the finish entry: the fallback
+    ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( t0, 0.0, 0.0 ) == t0 );
+    ASSERT_TRUE( playbackPrepEveryFramePaintBoundStart( 0.0, 0.0, 0.0 ) == 0.0 );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 1 (adversary A1 on d5ea984b): frame 10 / serial 110 waits in the prep queue
+// while frame 11 / serial 111 presents inline; when 110's result comes up it is overtaken (dropped, never presented: the display does
+// not step 11 -> 10). A result newer than the displayed serial, or with nothing displayed yet, is not.
+TEST(PlaybackPrepInFlightGate, EveryFrameOvertakenResultIsDroppedNeverPresentedBackward)
+{
+    ASSERT_TRUE( playbackPrepEveryFrameResultOvertaken( 110, 111 ) );
+    ASSERT_FALSE( playbackPrepEveryFrameResultOvertaken( 111, 111 ) );
+    ASSERT_FALSE( playbackPrepEveryFrameResultOvertaken( 112, 111 ) );
+    ASSERT_FALSE( playbackPrepEveryFrameResultOvertaken( 110, 0 ) );
+    for( uint64_t displayed = 1; displayed <= 40; ++displayed )
+        for( uint64_t serial = 1; serial <= 40; ++serial )
+            ASSERT_EQ( serial < displayed, playbackPrepEveryFrameResultOvertaken( serial, displayed ) );
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 1 (adversary A4 on d5ea984b): the present-paint escape counts a result only
+// when the bound had run out AND the present handed it to the display (its serial is now the displayed one). The adversary's input:
+// serial 211's prepared image is null, the presenter submits nothing (present_nothing_drops) and 210 stays displayed -> no escape.
+TEST(PlaybackPrepInFlightGate, EveryFramePresentEscapeCountsOnlyAnActualPresent)
+{
+    ASSERT_FALSE( playbackPrepEveryFramePresentEscapeCounts( true, 210, 211 ) );   // nothing presented
+    ASSERT_TRUE( playbackPrepEveryFramePresentEscapeCounts( true, 211, 211 ) );
+    ASSERT_FALSE( playbackPrepEveryFramePresentEscapeCounts( false, 211, 211 ) );  // the bound had not run out
+    ASSERT_FALSE( playbackPrepEveryFramePresentEscapeCounts( true, 0, 0 ) );
 }
