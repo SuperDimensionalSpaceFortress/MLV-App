@@ -353,8 +353,14 @@ if (-not $planDeadlineHit) {
     # r10 (adversary pass 13 A3): with no -SheetCopyDir the leg STILL copies its visual strip, with -Force, into <its receipt root>\..\sheets (Invoke-VenueLeg.ps1 $stripDir;
     # the chain passes no -ReceiptRoot, so the leg's default under its main checkout), a folder the census never listed. That folder (VenueLegSpecPreflight.psm1
     # Get-VenueLegDefaultStripDir, the leg's own rule) is listed now, for the strip names only: no look sheet is copied without -SheetCopyDir.
+    # r13 (adversary r12 A1): the leg reads a -SheetCopyDir that is only white space (U+00A0 included) as ABSENT ([string]::IsNullOrWhiteSpace) and copies its strip into the
+    # default folder, while a truthiness test here read it as a supplied folder and left that default folder out of the census. Such a value is refused (fail closed).
+    if ($SheetCopyDir -and [string]::IsNullOrWhiteSpace($SheetCopyDir)) { Stop-Usage "SHEET_COPY_DIR_BLANK -SheetCopyDir is only white space, which the leg reads as no folder (it copies its strip into its default folder instead); give a folder or omit the parameter; no probe or claim is taken" }
     $stripOnly = -not $SheetCopyDir
     $defaultStripDir = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript } else { '' })
+    # r13 (adversary r12 A2): '' is UNKNOWN, not "no folder": the helper returns it for a root the leg refuses AND for one it could not inspect (a venues.json held open, any
+    # exception), and the leg may still certify the root and copy its strip. A folder the census cannot list is refused (fail closed), as an unresolvable -SheetCopyDir is.
+    if ($stripOnly -and -not $defaultStripDir) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so a spec linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; no probe or claim is taken" }
     if ($SheetCopyDir -or $defaultStripDir) {
         $sheetFs = $(if ($SheetCopyDir) { Resolve-ChainOutputFsPath '-SheetCopyDir' $SheetCopyDir } else { $defaultStripDir })
         # r7 (adversary pass 10 A3): Invoke-VenueLeg names the sheet and the strip by the spec's OWN legId ("$($spec.legId)"), which the plan name may have replaced (a legId the

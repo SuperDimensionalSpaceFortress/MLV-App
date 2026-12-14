@@ -594,11 +594,17 @@ $script:ClaimDirPath = $(try { [string](Split-Path -Parent (Get-VenueClaimPath -
 $script:SheetCopyDirOutputLeafPatterns = @('^(sheet|strip)-.+\.png\z')   # (r2 adversary pass 2 A2: the visual strip, strip-<legId>-<venue>-<backend>-<commit>-<stamp>.png, too)
 # (r7, adversary c329548b A6 sibling: VenueLegSpecPreflight.psm1 Resolve-VenueFileSystemPath, the chain's rule: only a FileSystem answer is a folder; another provider's internal
 # path, Env:TEMP -> TEMP, is never retargeted to a relative folder. The leg writes no file through another provider, so that -SheetCopyDir is no file zone.)
+# r13 (adversary r12 A1, the batch sibling): a -SheetCopyDir of only white space (U+00A0 included) is ABSENT to the leg ([string]::IsNullOrWhiteSpace), which then copies its strip
+# into the default folder, but truthy here, which left that folder out of every guard. Such a value is refused before any claim (fail closed).
+if ($SheetCopyDir -and [string]::IsNullOrWhiteSpace($SheetCopyDir)) { Stop-Usage "SHEET_COPY_DIR_BLANK -SheetCopyDir is only white space, which the leg reads as no folder (it copies its strip into its default folder instead); give a folder or omit the parameter; nothing was claimed" }
 $script:SheetCopyDirPath = $(if ($SheetCopyDir) { [string](Resolve-VenueFileSystemPath -Path $SheetCopyDir) } else { '' })
 # r10 (adversary pass 13 A3, the batch sibling): with no -SheetCopyDir the leg STILL copies its visual strip, with -Force, into <its receipt root>\..\sheets (Invoke-VenueLeg.ps1
 # $stripDir: -ReceiptRoot, which the batch forwards, else the leg's default under its main checkout). That folder is a fourth zone (strip names only: no look sheet is copied
 # without -SheetCopyDir), derived by the leg's own rule (VenueLegSpecPreflight.psm1 Get-VenueLegDefaultStripDir).
 $script:DefaultStripDirPath = $(if (-not $SheetCopyDir) { [string](Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot $ReceiptRoot) } else { '' })
+# r13 (adversary r12 A2, the batch sibling): '' is UNKNOWN, not "no folder" (a refused root and a root that could not be inspected, such as a venues.json held open, read the same),
+# and the cached '' kept the zone out of every later guard while the leg could still certify the root and copy its strip. It is refused before any claim (fail closed).
+if (-not $SheetCopyDir -and -not $script:DefaultStripDirPath) { Stop-Usage "LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so an input linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; nothing was claimed" }
 $script:DefaultStripDirOutputLeafPatterns = @('^strip-.+\.png\z')
 
 function Remove-TrailingSeparator([string]$Path) {
