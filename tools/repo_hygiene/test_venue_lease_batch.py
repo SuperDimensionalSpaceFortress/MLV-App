@@ -13162,7 +13162,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
 
         names_copies = copies("(@($ExecutionContext.InvokeProvider.ChildItem.Get('Variable:\\', $false)) + [string[]]@(", ")).Where(")
         sig_copies = copies("[Linq.Enumerable]::Contains([string[]]@('?|", "), [string]$_.Name + '|'")
-        valued_copies = copies("[Linq.Enumerable]::Contains([string[]]@('HOME', ", "), [string]$_.Name, [StringComparer]::Ordinal)")
+        valued_copies = copies("[Linq.Enumerable]::Contains([string[]]@('IsCoreCLR', ", "), [string]$_.Name, [StringComparer]::Ordinal)")
         for what, found in (("engine names", names_copies), ("signatures", sig_copies), ("valued names", valued_copies)):
             self.assertEqual(len(found), 2, f"the {what} list appears in the refusal's test and in its message")
             self.assertEqual(found[0], found[1], f"both copies of the {what} list are equal")
@@ -13170,7 +13170,7 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         sig_text = "@('?|" + sig_copies[0] + ")"
         sig_heads = [s for s in re.findall(r"'((?:[^']|'')*)'", sig_text) if "|System.Management.Automation." in s]
         self.assertEqual([h.split("|")[0] for h in sig_heads], names, "every engine name has one signature, in the same order and spelling")
-        valued = ["HOME"] + re.findall(r"'((?:[^']|'')*)'", valued_copies[0])
+        valued = ["IsCoreCLR"] + re.findall(r"'((?:[^']|'')*)'", valued_copies[0])
         self.assertEqual(valued, [h.split("|")[0] for h in sig_heads if h.count("|") >= 3], "the valued names are the signatures that carry a value")
         valued_ps = "@(" + ", ".join(f"'{n}'" for n in valued) + ")"
         probe = (f"[string[]]$vlbSig = {sig_text}\n[string[]]$vlbValued = {valued_ps}\n"
@@ -13188,12 +13188,22 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             self.assertGreater(len(got_set), 5, out.stdout)
             self.assertEqual(got_set, want_set, f"{form[0]}: the engine's AllScope variables are exactly the runner's signatures")
 
+    def test_deadline_utc_engine_home_is_read_nowhere_in_the_dual_venue_tools(self) -> None:
+        # r14 iteration 1 (adversary-049327fe.json A1): the census checks $HOME by type and options only (its engine value, read from USERPROFILE at start, cannot be
+        # recovered later), so a caller's re-made ReadOnly, AllScope $HOME with another value is admitted. That is harmless only while nothing here reads $HOME: the
+        # runner, the modules it imports in-process and the scripts beside them read the home directory, if ever, from .NET or the environment, never from $HOME.
+        pat = re.compile(r"\$(?:\{\s*)?(?:global:|script:|local:)?home\b|variable:\\?home\b|GetValue\(\s*['\"]home['\"]|-Name\s+['\"]?home\b", re.IGNORECASE)
+        hits = [f"{p.name}:{n}" for p in sorted(DV.iterdir()) if p.suffix.lower() in (".ps1", ".psm1")
+                for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1) if not line.lstrip().startswith("#") and pat.search(line)]
+        self.assertEqual(hits, [], "a dual-venue script reads $HOME, which the AllScope census admits by type and options only")
+
     def test_deadline_utc_caller_replaced_engine_variable_is_refused_typed(self) -> None:
         # r14 (adversary-60b1bbd1.json A1, introduced by the r13 census): the census admitted an AllScope variable by its NAME alone, so a caller that removed an engine
         # variable (Remove-Variable IsWindows -Scope Global -Force; eight of them are ReadOnly, not Constant, so -Force removes them) and made its own AllScope one of that
         # name was admitted, and the spoofed $IsWindows reached DualVenueRunner.psm1 (Start-DvGitInJob) in place of the engine's. An engine name is now admitted only
         # when the variable seen here is the engine's: its exact type (QuestionMarkVariable, PSCultureVariable, PSUICultureVariable, else PSVariable), its exact options,
-        # and, for $IsWindows, $IsLinux, $IsMacOS, $IsCoreCLR and $HOME, the engine's value; every engine name must also be AllScope and the same variable as the global
+        # and, for $IsWindows, $IsLinux, $IsMacOS and $IsCoreCLR, the engine's value ($HOME is not value-checked, see the USERPROFILE control below, so its
+        # ReadOnly,AllScope row with another value is admitted and is not a row here); every engine name must also be AllScope and the same variable as the global
         # one, so a removed one, or one re-made without AllScope (which the modules read through the global scope), is refused too. Every row: BATCH_USAGE
         # CALLER_ALLSCOPE_VARIABLE naming the variable, exit 2, nothing written. 60b1bbd1 is RED (every row reaches DEADLINE_UTC_NOT_ISO8601 instead). Control: an
         # untouched session is admitted (it reaches the -DeadlineUtc refusal).
@@ -13211,8 +13221,19 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
         usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
         if len(usage) != 1 or usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or "UNTYPED" in r.stderr or "RC=2" not in r.stdout:
             bad.append({"row": "control (untouched session)", "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
+        # r14 iteration 1 (adversary-049327fe.json A1, introduced): the engine read $HOME from USERPROFILE (HOME off Windows) once, at start, and a session may change that
+        # environment variable later, so the live value is not the engine's: an intact $HOME was refused. Control: a session that changed both is still admitted.
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        r = subprocess.run(args[:i] + ["-Command", "$env:USERPROFILE = 'C:\\vlb-alt-profile'\n$env:HOME = 'C:\\vlb-alt-profile'\n"
+                                       f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report],
+                           capture_output=True, text=True, timeout=600, env=e)
+        usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+        if len(usage) != 1 or usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or "UNTYPED" in r.stderr or "RC=2" not in r.stdout:
+            bad.append({"row": "control (USERPROFILE and HOME changed after start, $HOME intact)", "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
         for name, value in spoof.items():
             for form, opts in forms.items():
+                if name == "HOME" and form == "allscope-readonly":
+                    continue
                 shutil.rmtree(self.run_dir, ignore_errors=True)
                 script = (f"$vlbSpoof = {value}\n"
                           f"Remove-Variable -Name '{name}' -Scope Global -Force\n"
