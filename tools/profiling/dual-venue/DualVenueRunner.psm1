@@ -7259,7 +7259,9 @@ function Get-DvAutoSessionBeginBody {
     $Message.Substring(0, $cut)
 }
 # r7 (adversary-4573fab7 A5): the app's clip_report pipeline field, whole (Get-DvAutoSessionEvidence): <label>: <badge> processing[ - scopes active] · <GPU|CPU> display
-$script:DvAutoSessionPipelineGrammar = [regex]::new('^(?<label>CUDA \(Auto\)|CPU): (?<badge>CPU|GPU Preview|GPU RB|GPU Tex RB|GPU Tex NR) processing(?: - scopes active)? · (?:GPU|CPU) display(?![\s\S])')
+$script:DvAutoSessionPipelineGrammar = [regex]::new('^(?<label>CUDA \(Auto\)|CPU): (?<badge>CPU|GPU Preview|GPU RB|GPU Tex RB|GPU Tex NR) processing(?: - scopes active)? · (?:GPU|CPU) display(?: · [\s\S]*)?(?![\s\S])')
+# (r7, adversary-84187fea A1: the app composes further fields after the display half, ` · Full | DF on (0 dropped) · 1920x1080`, so the display half ends the
+# field or is followed by the separator; the label, badge and display words are the whole grammar this reader judges)
 # (\G anchors the tail at the ` imported=` being tried; the location's path is any non-empty text, its line number ASCII digits, and it ends the message)
 $script:DvAutoSessionBeginTail = [regex]::new('\G imported=[^\s"]* target_clips=[^\s"]* play_sec=[^\s"]* flavor=[^\s"]*(?<loc> \(.+:[0-9]+\))?(?![\s\S])')
 
@@ -7501,6 +7503,8 @@ function Get-DvAutoSessionEvidence {
             $got = $(if ($bg.fields.Contains($pair[0])) { Get-DvAutoSessionInt ([string]$bg.fields[$pair[0]]) } else { $null })
             if ($null -eq $pair[1] -or $null -eq $got -or $got -ne $pair[1]) { $invalid.Add("SESSION_UNBOUND: begin $($pair[0])=$(if ($bg.fields.Contains($pair[0])) { $bg.fields[$pair[0]] } else { 'absent' }), the leg runs $(if ($null -eq $pair[1]) { 'an unstated value' } else { $pair[1] })") }
         }
+        # r7 (adversary-84187fea A8): an empty dir is no directory the app opened (MainWindow.cpp returns before begin when the smoke dir is empty)
+        if (-not $bg.malformed -and [string]::IsNullOrEmpty([string]$bg.fields['dir'])) { $invalid.Add('SESSION_UNBOUND: begin dir= is empty, so the record names no clip-view directory the app opened') }
         $gotFlavor = $(if ($bg.fields.Contains('flavor')) { [string]$bg.fields['flavor'] } else { $null })
         if ([string]::IsNullOrEmpty($LookFlavor) -or $gotFlavor -cne $LookFlavor) { $invalid.Add("SESSION_UNBOUND: begin flavor=$gotFlavor, the leg grades with '$LookFlavor'") }
     }
@@ -7655,7 +7659,9 @@ function Get-DvAutoSessionEvidence {
             $tally = @(@('zero_source_frames', $m.summaryZeroSourceFrames, $(if ($null -ne $m.clipReportSourceFrames) { $(if ($m.clipReportSourceFrames -le 0) { [long]1 } else { [long]0 }) } else { $null })),
                        @('fallbacks', $m.summaryFallbacks, $m.clipReportFallback), @('total_dropped', $m.totalDropped, $m.dropped))
             foreach ($t in $tally) {
-                if ($null -ne $t[1] -and $null -ne $t[2] -and [long]$t[1] -ne [long]$t[2]) { $invalid.Add("SUMMARY_CONTRADICTS_CLIP_REPORT: summary $($t[0])=$($t[1]), but the one clip_report makes it $($t[2])") }
+                # r7 (adversary-84187fea A3): an absent or unreadable value on either side is no agreement (the app writes all three on both records)
+                if ($null -eq $t[1] -or $null -eq $t[2]) { $invalid.Add("SUMMARY_CONTRADICTS_CLIP_REPORT: summary $($t[0]) and its clip_report value are not both readable, so the summary is not proven the tally of the one report") }
+                elseif ([long]$t[1] -ne [long]$t[2]) { $invalid.Add("SUMMARY_CONTRADICTS_CLIP_REPORT: summary $($t[0])=$($t[1]), but the one clip_report makes it $($t[2])") }
             }
         }
         # r2 (adversary-ddbc1624 A9): the app's FINAL grade ratios (MainWindow.cpp summary landed_session_clips=a/n graded_thumbnails=b/n) must agree with the clip
@@ -7749,7 +7755,9 @@ function Test-DvAutoSessionReceiptValid {
     elseif (-not $specIsAuto) { $Invalid.Add('AUTO_SESSION_LEG_MISMATCH: the receipt carries an autoSession block but its leg spec is not an auto-session leg') }
     else { $shape = Get-DvLegSpecShapeRefusal -Spec $contract; if ($null -ne $shape) { $Invalid.Add("AUTO_SESSION_LEG_MISMATCH: the leg spec is not a valid auto-session leg ($shape)") } }
     if ($null -eq $block) { $Incomplete.Add('RECEIPT_FIELD_ABSENT: an auto-session leg''s receipt carries no autoSession block') }
-    $backend = [string](Get-DvProp $subject 'backend')
+    # r7 (adversary-84187fea A7): subject.backend must BE a JSON string ([string] cast ["auto"] to 'auto'); anything else reads '' and is refused below
+    $backendRaw = Get-DvProp $subject 'backend'
+    $backend = $(if ($backendRaw -is [string]) { $backendRaw } else { '' })
     if (-not (Test-DvOrdinalIn $backend $script:AutoSessionBackends)) { $Invalid.Add("BACKEND_MISMATCH: an auto-session receipt's backend is a setting token ($($script:AutoSessionBackends -join ', ')), not '$backend'") }
     # r4 (adversary-fb9fd8e3 A8): the token must also be one the contract spec names, in EVERY mode (the production-only membership check let CPU evidence verify
     # offline under the Auto-only spec, where criteria.<role>.cpu is absent and read as informational)
@@ -7833,10 +7841,12 @@ function Test-DvAutoSessionReceiptValid {
         # r6 (adversary-fb9fd8e3 A6): settingsSeed is read directly and must be a JSON string; an absent or non-string member is unrecorded, never cast to ''
         $seedProp = $summary.PSObject.Properties['settingsSeed']
         if ($null -eq $seedProp -or $seedProp.Value -isnot [string]) { $Invalid.Add("AUTO_SESSION_SEED_MISMATCH: auto-session/summary.json records no settingsSeed string, so the store the job seeded for the '$backend' token is unrecorded") }
-        elseif ($seedProp.Value -cne $(if ($backend -ceq 'cpu') { 'cpu' } else { '' })) { $Invalid.Add("AUTO_SESSION_SEED_MISMATCH: the job seeded '$($seedProp.Value)' for the '$backend' token") }
+        # r7 (adversary-84187fea A10): ordinal (-cne compares by culture and ignores U+00AD, so a seed of "<U+00AD>" equalled '')
+        elseif (-not [string]::Equals([string]$seedProp.Value, $(if ([string]::Equals($backend, 'cpu', [StringComparison]::Ordinal)) { 'cpu' } else { '' }), [StringComparison]::Ordinal)) { $Invalid.Add("AUTO_SESSION_SEED_MISMATCH: the job seeded '$($seedProp.Value)' for the '$backend' token") }
         # r6 (adversary-fb9fd8e3 A6): the hashed stores themselves are the token's (the seed store and the store after the run)
         if ($texts.ContainsKey('settings-seed.ini') -and $texts.ContainsKey('settings-after.ini')) {
-            foreach ($p in @(Get-DvAutoSessionSettingsProblems -Backend $backend -SeedText ([string]$texts['settings-seed.ini']) -AfterText ([string]$texts['settings-after.ini']))) { $Invalid.Add($p) }
+            # r7 (adversary-84187fea A6): only for a valid setting token (BACKEND_MISMATCH above already refuses any other; an empty one threw binding the helper)
+            if (Test-DvOrdinalIn $backend $script:AutoSessionBackends) { foreach ($p in @(Get-DvAutoSessionSettingsProblems -Backend $backend -SeedText ([string]$texts['settings-seed.ini']) -AfterText ([string]$texts['settings-after.ini']))) { $Invalid.Add($p) } }
         }
         # r6 (adversary-fb9fd8e3 A7): the clip view the job named is the leg spec's clip: its base name (the app's completeBaseName, the text before the last
         # dot) is the spec's clipId, by ordinal equality, and the view is one name with one extension. The clip_report's clip= is then bound to this name by the reader.
@@ -7866,7 +7876,9 @@ function Test-DvAutoSessionReceiptValid {
                 -PlaySeconds (Get-DvProp $contract 'playSeconds') -LookFlavor ([string](Get-DvProp (Get-DvProp $contract 'autoSession') 'lookFlavor')) `
                 -NativeFpsMilli (Get-DvProp (Get-DvProp $contract 'autoSession') 'nativeFpsMilli')   # r6 (adversary-93f4d3e9 A2): the committed spec's, never the summary's
             if (-not (Test-DvJsonEquivalent (Get-DvProp $Receipt 'metrics') (ConvertFrom-Json (ConvertTo-Json $ev.metrics -Depth 8 -Compress)))) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: the receipt metrics are not the auto-session metrics of the hashed run log') }
-            if ([string](Get-DvProp $block 'backendLine') -cne [string]$ev.backendLine) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: autoSession.backendLine is not the hashed run log''s') }
+            # r7 (adversary-84187fea A10): ordinal, and the claim must BE a string (-cne compares by culture and ignores U+00AD)
+            $blClaim = Get-DvProp $block 'backendLine'
+            if (-not ($blClaim -is [string] -and [string]::Equals($blClaim, [string]$ev.backendLine, [StringComparison]::Ordinal))) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: autoSession.backendLine is not the hashed run log''s') }
             $role = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'role')
             $criteria = Get-DvProp (Get-DvProp (Get-DvProp $contract 'criteria') $role) $backend
             $derived = Get-DvAutoSessionOutcome -ResultToken ([string](Get-DvProp $umRun 'resultToken')) -ExitCode ([int]$exit) -Evidence $ev -Criteria $criteria

@@ -247,7 +247,9 @@ if ($LegSet) {
         # r7 (adversary-4573fab7 A2): also when the spec's backends name anything but the route tokens (a look spec naming "auto", omitted -Backend), and the leg's own
         # shape check (Get-DvLegSpecShapeRefusal, the predicate the child, the set planner and the batch preflight call) runs first, before any probe or claim
         $sOwnBackends = @($(if ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['backends']) { @($sSpec.PSObject.Properties['backends'].Value) } else { @() }))
-        $sOffRoute = @($sOwnBackends | Where-Object { -not ($_ -is [string] -and $_ -cmatch '^(?:cuda|cpu)\z') }).Count -gt 0
+        # (r7, adversary-84187fea A2: a route spec carrying an autoSession field is off-route too, so the shape check refuses it before any probe or claim)
+        $sOffRoute = (@($sOwnBackends | Where-Object { -not ($_ -is [string] -and $_ -cmatch '^(?:cuda|cpu)\z') }).Count -gt 0) -or
+                     ($sSpec -is [System.Management.Automation.PSCustomObject] -and $null -ne $sSpec.PSObject.Properties['autoSession'])
         if (($sLegType -is [string] -and [string]::Equals($sLegType, 'auto-session', [StringComparison]::Ordinal)) -or [string]::Equals($Backend, 'auto', [StringComparison]::Ordinal) -or $sOffRoute) {
             if (-not (Get-Command -Name Get-DvLegSpecShapeRefusal -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Function Get-DvAutoSessionRunRefusal, Get-DvBackendPairRefusal, Get-DvLegSpecShapeRefusal -DisableNameChecking -ErrorAction Stop }
             $sShapeRefusal = Get-DvLegSpecShapeRefusal -Spec $sSpec

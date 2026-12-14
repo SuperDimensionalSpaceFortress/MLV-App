@@ -724,7 +724,7 @@ foreach ($c in $cases) {
         $ev = Get-DvAutoSessionEvidence @p
         $rcpt = [pscustomobject]@{
             autoSession = [pscustomobject]@{ files = [pscustomobject]$files; backendLine = $ev.backendLine }
-            subject = [pscustomobject]@{ backend = [string]$c.backend; legSpecSha256 = (Get-DvLegSpecSha256 $specBytes); clipId = 'M16-1243'; buildManifestSha256 = ('a' * 64); lookFlavor = [string]$c.subjectFlavor }
+            subject = [pscustomobject]@{ backend = $(if ($null -ne $c.PSObject.Properties['subjectBackend']) { , $c.PSObject.Properties['subjectBackend'].Value } else { [string]$c.backend }); legSpecSha256 = (Get-DvLegSpecSha256 $specBytes); clipId = 'M16-1243'; buildManifestSha256 = ('a' * 64); lookFlavor = [string]$c.subjectFlavor }
             evidence = [pscustomobject]@{ umRunJsonSha256 = (Get-DvSha256OfBytes ([IO.File]::ReadAllBytes((Join-Path $dir 'um-run.json')))) }
             venue = [pscustomobject]@{ name = 'bachelor'; role = 'acceptance' }
             metrics = (ConvertFrom-Json (ConvertTo-Json $ev.metrics -Depth 8 -Compress)) }
@@ -823,7 +823,8 @@ class AutoDefaultVenueProofR6Tests(unittest.TestCase):
                     spec = root / "spec.json"
                     spec.write_text(c["spec_text"], encoding="utf-8", newline="")
                 payload.append({"label": label, "dir": str(root), "spec": str(spec), "backend": c["backend"], "listed": listed, "outcome": c["outcome"],
-                                "boundThumbs": c.get("boundThumbs", 1), "subjectFlavor": c["subjectFlavor"]})
+                                "boundThumbs": c.get("boundThumbs", 1), "subjectFlavor": c["subjectFlavor"],
+                                **({"subjectBackend": c["subjectBackend"]} if "subjectBackend" in c else {})})
             path = Path(d) / "cases.json"
             path.write_text(json.dumps(payload), encoding="utf-8")
             proc, got = run_pwsh_json(RECEIPT_CALL, DVE_CASES=str(path))
@@ -1339,6 +1340,39 @@ class AutoDefaultVenueProofR7Tests(unittest.TestCase):
             with self.subTest(case=label):
                 self.assertEqual(got[label]["verdict"], "INVALID", got[label])
                 self.assertTrue(any(x.startswith("SUMMARY_CONTRADICTS_CLIP_REPORT") for x in got[label]["reasons"]), got[label])
+
+    def test_r7_84187fea_rows(self) -> None:
+        """adversary-84187fea, each from its own input. A1: the app's pipeline field continues after the display half (` · Full | DF on (0 dropped) · 1920x1080`),
+        and the r7 grammar anchored there, so the honest field read 'other'. A3: an unreadable or absent tally value is no agreement. A8: an empty dir is no
+        directory the app opened (it exits before begin). A6/A7: the receipt's subject.backend must be a non-empty string. A10: settingsSeed compares ordinally.
+        A2: the scalar chain also shape-checks a route spec carrying an autoSession field."""
+        full = f"{DOT}Full | DF on (0 dropped){DOT}1920x1080"
+        cases = {
+            "A1 the app's whole field": run_log("auto", report=clip_report("auto", pipeline=f'"{PIPELINE["auto"]}{full}"')),
+            "A1 a badge the app never writes, whole field": run_log("auto", report=clip_report("auto", pipeline=f'"CUDA (Auto): GPU nonsense processing{DOT}GPU display{full}"')),
+            "A3 summary without total_dropped": run_log("auto", summ=summary(total_dropped=None)),
+            "A3 report dropped unknown": run_log("auto", report=clip_report("auto", dropped="unknown")),
+            "A8 empty dir": run_log("auto", start=begin(dir="")),
+        }
+        got = self.evidence(cases)
+        self.assertEqual(got["A1 the app's whole field"]["verdict"], "PASS", got["A1 the app's whole field"])
+        self.assertEqual(got["A1 a badge the app never writes, whole field"]["verdict"], "FAIL", got["A1 a badge the app never writes, whole field"])
+        for label in ("A3 summary without total_dropped", "A3 report dropped unknown", "A8 empty dir"):
+            with self.subTest(case=label):
+                self.assertEqual(got[label]["verdict"], "INVALID", got[label])
+        rc = {
+            "auto control": receipt_case("auto"),
+            "A6 empty subject backend": receipt_case("auto", subjectBackend=""),
+            "A7 subject backend array": receipt_case("auto", subjectBackend=["auto"]),
+            "A10 settingsSeed soft hyphen": receipt_case("auto", summary={"settingsSeed": "­"}),
+        }
+        got = AutoDefaultVenueProofR6Tests.receipts(self, rc)
+        self.assertEqual(got["auto control"]["status"], "VERIFIED_OFFLINE_TEST", got["auto control"])
+        AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A6 empty subject backend", "INVALID", "BACKEND_MISMATCH")
+        AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A7 subject backend array", "INVALID", "BACKEND_MISMATCH")
+        AutoDefaultVenueProofR6Tests.assert_reason(self, got, "A10 settingsSeed soft hyphen", "INVALID", "AUTO_SESSION_SEED_MISMATCH")
+        chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        self.assertIn("$null -ne $sSpec.PSObject.Properties['autoSession']", chain)
 
     def test_r7_4573fab7_a6_a8_receipt_rows(self) -> None:
         """A6: the contract spec is parsed strictly (a repeated nativeFpsMilli, a root array). A8: summary.json backend and the exit codes must BE a string and
