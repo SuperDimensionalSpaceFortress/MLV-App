@@ -13090,6 +13090,55 @@ class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
             bad.append({"form": "amp-scriptblock (own scope, admitted)", "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
         self.assertEqual(bad, [], bad)
 
+    def test_deadline_utc_caller_allscope_variable_named_like_a_runner_variable_is_refused_typed(self) -> None:
+        # r13 (adversary-e9c32694.json A2, introduced): an AllScope variable is ONE variable in every scope, so a caller's AllScope $deadlineGiven was the runner's own
+        # $deadlineGiven: ReadOnly, the setup's `$deadlineGiven = $null` threw VariableNotWritable untyped before -DeadlineUtc was read; writable, the setup overwrote the
+        # caller's value. The r8 guard tested only $PSDefaultParameterValues for AllScope. The class is every name the runner writes (an assignment, a [ref] argument such
+        # as TryParse's $dlParsed, the $Matches a -cmatch fills, a function parameter), so the refusal now covers EVERY AllScope variable the engine did not make
+        # (BATCH_USAGE CALLER_ALLSCOPE_VARIABLE, exit 2), before the first assignment, the caller's variable unchanged, nothing written. e9c32694 is RED (ReadOnly rows
+        # UNTYPED or a later usage line; writable rows overwritten).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "not-a-time")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        bad = []
+        for name in ("deadlineGiven", "dlParsed", "here", "Matches"):
+            for opts in ("AllScope,ReadOnly", "AllScope"):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                script = (f"Set-Variable -Name {name} -Value 'outer' -Option {opts} -Force\n"
+                          f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                          f"finally {{ [Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' CALLER=' + [string]$ExecutionContext.SessionState.PSVariable.GetValue('{name}')) }}\n")
+                r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+                usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+                if (len(usage) != 1 or not usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or f"${name}" not in usage[0] or "UNTYPED" in r.stderr
+                        or "RC=2 CALLER=outer" not in r.stdout or self.run_dir.exists()):
+                    bad.append({"name": name, "options": opts, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_allscope_engine_allowlist_covers_every_engine_allscope_variable(self) -> None:
+        # r13 (A2 above): the refusal admits an AllScope variable only when its name is one the engine itself makes AllScope. A pwsh that adds one would refuse every run,
+        # so the list is pinned against a fresh pwsh, in -Command and in -File form: every AllScope name there is on the runner's list (the refusal assigns nothing, so the
+        # runner spells the list three times, in its test and twice in its message, and every copy must be equal).
+        src = RUNNER.read_text(encoding="utf-8")
+        marker = "[Linq.Enumerable]::Contains([string[]]@("
+        lists = []
+        at = src.find(marker)
+        while at >= 0:
+            end = src.index(")", at + len(marker))
+            lists.append(re.findall(r"'((?:[^']|'')*)'", src[at + len(marker):end]))
+            at = src.find(marker, end)
+        self.assertEqual(len(lists), 3, "the engine AllScope list appears in the refusal's test and twice in its message")
+        self.assertEqual([x for x in lists if x != lists[0]], [], "every copy of the engine AllScope list is equal")
+        allowed = {n.lower() for n in lists[0]}
+        probe = "[Console]::Out.Write((@(Get-Variable | Where-Object { $_.Options -band [Management.Automation.ScopedItemOptions]::AllScope } | ForEach-Object Name) -join \"`n\"))"
+        probe_file = self.case / "allscope-probe.ps1"
+        probe_file.write_text(probe + "\n", encoding="utf-8")
+        for form in (["-Command", probe], ["-File", str(probe_file)]):
+            out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", *form], capture_output=True, text=True, timeout=120)
+            self.assertEqual(out.returncode, 0, out.stderr[-1000:])
+            names = [n for n in out.stdout.splitlines() if n]
+            self.assertGreater(len(names), 5, out.stdout)
+            self.assertEqual([n for n in names if n.lower() not in allowed], [], f"{form[0]}: engine AllScope names missing from the runner's list")
+
     def test_deadline_utc_run_dir_unnormalised_qualified_spellings_are_one_directory_not_refused(self) -> None:
         # r7 (adversary-8dc21bae.json A1, introduced): the provider-qualified resolution keeps the caller's spelling ('/' separators, a '\.' or '\sub\..' segment, a doubled
         # separator) while the unqualified re-read normalises it, so the raw comparison refused a valid file-system run dir with RUN_DIR_NOT_READ_FROM_THIS_LOCATION. The
