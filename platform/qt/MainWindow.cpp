@@ -6701,8 +6701,7 @@ void MainWindow::onPlaybackPrepResultReady( void )
         m_playbackPrepRgb8Pool.give( std::move( result.scopeSourceImage ), result.task.presentationGeneration );
         m_playbackPrepPreparedImagePool.give( std::move( result.preparedImage ), result.task.presentationGeneration );
         m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
-        openGuiPresentGap();
-        postEveryFramePresentRetryIfQueued();   // a current result behind this one gets its own turn
+        postEveryFramePresentRetryIfQueued();   // a current result behind this one gets its own turn (as after the generation drop)
         return;
     }
     // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r3 fix iteration 2 (adversary A2 on 6cf8a9b4): a current-generation every-frame result is

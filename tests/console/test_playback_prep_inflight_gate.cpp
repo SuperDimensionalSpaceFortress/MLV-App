@@ -882,8 +882,9 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "every_frame_overtaken_drop" ) ) ) );
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "everyFramePresentHeldForPaint" ) ) ) );
     // r1 fix iteration 1 (adversary A1 on b570743d): after ANY pop -- the generation drop and the present -- a queued every-frame
-    // result gets its own turn (two pops again since r3 fix iteration 2)
-    ASSERT_EQ( 2, static_cast<int>( ready.count( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) ) );
+    // result gets its own turn (two pops again since r3 fix iteration 2; r4, adversary A2 on 245169a5: three -- the present-nothing
+    // drop classified before the paint wait is a pop too)
+    ASSERT_EQ( 3, static_cast<int>( ready.count( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ) ) ) );
     const int dropAt = ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) );
     const int dropRetryAt = ready.indexOf( QStringLiteral( "postEveryFramePresentRetryIfQueued();" ), dropAt );
     const int dropReturnAt = ready.indexOf( QStringLiteral( "        return;\n    }" ), dropAt );
@@ -1666,10 +1667,12 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR4Wiring)
     const int staleAt = ready.indexOf( QStringLiteral( "QStringLiteral(\"playback_prep.drop_present_generation\")" ) );
     const int dropAt = ready.indexOf( QStringLiteral( "    if( everyFramePresentsNothing )\n    {\n" ) );
     const int presentAt = ready.indexOf( QStringLiteral( "presentPlaybackPreparedFrame( result );" ) );
+    const int dropEndAt = ready.indexOf( QStringLiteral( "        return;\n    }\n" ), dropAt );
     ASSERT_TRUE( staleAt > popAt );
     ASSERT_TRUE( dropAt > staleAt );
-    ASSERT_TRUE( presentAt > dropAt );
-    const QString drop = ready.mid( dropAt, presentAt - dropAt );
+    ASSERT_TRUE( dropEndAt > dropAt );
+    ASSERT_TRUE( presentAt > dropEndAt );
+    const QString drop = ready.mid( dropAt, dropEndAt + 22 - dropAt );   // the block, through its return and closing brace (22 chars)
     ASSERT_TRUE( drop.contains( QStringLiteral( "m_presentNothingDropCount.fetch_add( 1, std::memory_order_acq_rel );" ) ) );
     ASSERT_TRUE( drop.contains( QStringLiteral( "QStringLiteral(\"draw_frame_ready.present_nothing\")" ) ) );
     ASSERT_TRUE( drop.contains( QStringLiteral( "classified_before_paint_wait=1" ) ) );
