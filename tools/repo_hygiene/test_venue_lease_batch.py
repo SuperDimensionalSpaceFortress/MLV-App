@@ -10768,6 +10768,85 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 self.assertIn(f"BATCH_USAGE SCRIPT_PATH_NOT_NATIVE {param} '{letter}:\\{leaf}'", r.stderr, f"{name}: {r.stdout} {r.stderr}")
                 self.assertEqual(self.kinds(), [], "nothing is submitted")
 
+    def test_committed_spec_r10_a2_the_ps1_rule_is_the_one_pwsh_file_applies_to_the_normalised_name(self) -> None:
+        # adversary-9a212436.json A2: SCRIPT_NOT_PS1 read the extension of the RAW name. pwsh -File tests EndsWith('.ps1') on [IO.Path]::GetFullPath of the name: GetFullPathNameW drops a
+        # trailing space or dot, and .NET expands an 8.3 alias. So 'Invoke-VenueLeg.ps1 ' (pwsh runs it) was refused, and 'ANOTHE~1.PS1', the alias of a .ps1x (pwsh refuses it
+        # after open, inside the lease), was admitted. Each premise is probed with pwsh -File here. Admitted rows must reach the later -ClaimRenewSec usage refusal with neither
+        # SCRIPT_NOT_PS1 nor SCRIPT_PATH_NOT_NATIVE; alias rows must be SCRIPT_NOT_PS1 before anything is claimed.
+        repo, specs, leg = self.committed_spec_leg_checkout("r10-a2")
+        budget = self.tmp / "fake-budget-r10-a2.ps1"; budget.write_text("'DUAL_VENUE_EXPORT_TIME_BUDGET_OK'\n", encoding="utf-8")
+        probe = self.tmp / "r10-a2-probe.ps1"; probe.write_text("'R10_A2_RAN'\n", encoding="utf-8")
+        for spelling in (f"{probe} ", f"{probe}.", f"{probe} . "):
+            ran = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", spelling], capture_output=True, text=True, timeout=60)
+            self.assertIn("R10_A2_RAN", ran.stdout, f"the premise: pwsh -File runs {spelling!r}: {ran.stdout} {ran.stderr}")
+        stop_later = ("-ClaimTtlSec", "100", "-ClaimRenewSec", "99")
+        plan = self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)])
+        admitted = [("leg-trailing-space", f"{leg} ", None, ()), ("leg-trailing-dot", f"{leg}.", None, ()),
+                    ("quiet-trailing-space-dot", str(leg), ("-QuietScript", f"{self.tmp / 'fake-quiet.ps1'} . "), ()),
+                    ("budget-trailing-dot", str(leg), None, ("-ExportBudgetScript", f"{budget}.")),
+                    ("control-plain", str(leg), None, ())]
+        for name, leg_value, swap, extra in admitted:
+            with self.subTest(row=name):
+                self._fresh_run_dir()
+                args, e = self.plan_cmd(plan, *extra, *stop_later)
+                args[args.index("-LegScript") + 1] = leg_value
+                if swap:
+                    args[args.index(swap[0]) + 1] = swap[1]
+                r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+                self.assertNotIn("SCRIPT_NOT_PS1", r.stderr, f"{name}: pwsh -File runs this name: {r.stderr}")
+                self.assertNotIn("SCRIPT_PATH_NOT_NATIVE", r.stderr, f"{name}: pwsh -File opens this same file: {r.stderr}")
+                self.assertIn("BATCH_USAGE -ClaimRenewSec 99 is over half", r.stderr, f"{name}: must get past both startup checks: {r.stdout} {r.stderr}")
+                self.assertEqual(self.kinds(), [], "nothing is submitted")
+        # the inverse: an 8.3 alias ending .PS1 of a file whose long name ends .ps1x
+        leg_x = leg.with_name("Invoke-VenueLeg-r10-alias.ps1x"); leg_x.write_bytes(leg.read_bytes())
+        quiet_x = self.tmp / "fake-quiet-r10-alias.ps1x"; quiet_x.write_bytes((self.tmp / "fake-quiet.ps1").read_bytes())
+        short_leg_x, short_quiet_x = self._r9_short_spelling(leg_x), self._r9_short_spelling(quiet_x)
+        if not (short_leg_x and short_quiet_x):
+            self.skipTest(f"this volume gives no 8.3 names: {short_leg_x!r} {short_quiet_x!r}")
+        for s in (short_leg_x, short_quiet_x):
+            self.assertTrue(s.upper().endswith(".PS1"), f"the premise: the alias ends .PS1: {s}")
+            refused = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", s], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(refused.returncode, 0, f"the premise: pwsh -File refuses the alias of a .ps1x: {s}")
+            self.assertIn(".ps1", refused.stdout + refused.stderr, f"the premise: pwsh -File refuses {s} for its extension: {refused.stdout} {refused.stderr}")
+        for name, param, value in (("leg-alias-of-ps1x", "-LegScript", short_leg_x), ("quiet-alias-of-ps1x", "-QuietScript", short_quiet_x)):
+            with self.subTest(row=name):
+                self._fresh_run_dir()
+                args, e = self.plan_cmd(plan, *stop_later)
+                args[args.index("-LegScript") + 1] = str(leg)
+                args[args.index(param) + 1] = value
+                r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"BATCH_USAGE SCRIPT_NOT_PS1 {param} '", r.stderr, f"{name}: {r.stdout} {r.stderr}")
+                self.assertEqual(self.kinds(), [], "nothing is submitted")
+                self.assertFalse(self.claim_path.exists())
+
+    def test_committed_spec_r10_a2_the_ps1_rule_differential_against_pwsh_file_normalisation(self) -> None:
+        # Oracle for the lexical half of the rule (no 8.3 alias): pwsh -File's own test, [IO.Path]::GetFullPath(name with '/' made '\').EndsWith('.ps1', OrdinalIgnoreCase), run
+        # on generated names with no '~' (so .NET does not expand). The runner's Test-VenueScriptPs1Name must agree on every one.
+        import random
+        rng = random.Random(202612141)
+        stems = ["Invoke-VenueLeg", "a", "x.y", "Wait-VenueQuiet"]
+        exts = [".ps1", ".PS1", ".Ps1", ".ps1x", ".ps", ".txt", "", ".ps1.txt", ".txt.ps1"]
+        tails = ["", " ", ".", " .", ". ", "..", "  ", " . ", "\t"]
+        names = sorted({f"C:{rng.choice(['/', chr(92)])}r10{rng.choice(['/', chr(92)])}{rng.choice(stems)}{rng.choice(exts)}{rng.choice(tails)}" for _ in range(400)})
+        self.assertGreater(len(names), 120)
+        text = RUNNER.read_text(encoding="utf-8")
+        fn = text[text.index("function Get-LexicalFullPath("):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        rule = text[text.index("function Test-VenueScriptPs1Name("):]
+        rule = rule[:rule.index("\n}\n") + 3]
+        lst = self.tmp / "r10-a2-names.json"
+        lst.write_text(json.dumps(names), encoding="utf-8")
+        ps = (fn + rule + f"$names = Get-Content -LiteralPath '{psq(lst)}' -Raw | ConvertFrom-Json\n"
+              "foreach ($n in $names) { $o = [IO.Path]::GetFullPath($n.Replace('/', '\\')).EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase); "
+              "$g = Test-VenueScriptPs1Name $n; if ($o -ne $g) { \"DIFF [$n] oracle=$o got=$g\" } }\n'DONE'\n")
+        script = self.tmp / "r10-a2-differential.ps1"
+        script.write_text(ps, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=120)
+        out = r.stdout + r.stderr
+        self.assertTrue(r.stdout.strip().endswith("DONE"), out)
+        self.assertEqual([ln for ln in out.splitlines() if ln.startswith("DIFF")], [])
+
     def test_committed_spec_r9_a1_lexical_full_path_differential_against_get_full_path(self) -> None:
         # Oracle: [IO.Path]::GetFullPath of the same spelling with every '~' swapped for a private-use character and swapped back (GetFullPathNameW treats both as ordinary
         # characters, and with no '~' in the result .NET does not expand), run with a tilde-free current directory. Generated spellings: roots (drive, UNC, root-relative,
