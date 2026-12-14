@@ -10181,6 +10181,64 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
                 d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[0]]])[0]
                 self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
 
+    def test_committed_spec_r6_pass1_a2_every_child_read_asks_the_deadline_since_the_previous_read(self) -> None:
+        # adversary-5c360444.json A2: the venues.json probe followed the leg script's open with no deadline ask between them, so a parent-held child whose open returned past its
+        # deadline started one more read. Every read in the child's program text (a path probe, a file open, a parse, a git call, a module read) now has an Assert-Room since the
+        # previous read. Read in order over the program text, full-line comments left out.
+        prog = self._r5_child_program()
+        code = "\n".join(ln for ln in prog[prog.index("function Assert-Room"):].splitlines()[1:] if not ln.strip().startswith("#"))
+        token = re.compile(r"Assert-Room|Test-Path\b|\[IO\.FileStream\]::new|::ParseFile\(|& git\b|Import-Module\b|Resolve-DvAdmissionSources\b|Find-DvCommittedLegSpec\b|Get-DvBlobById\b")
+        reads, asked, bare = 0, True, []
+        for m in token.finditer(code):
+            if m.group(0) == "Assert-Room":
+                asked = True
+                continue
+            reads += 1
+            if not asked:
+                bare.append(code[code.rfind("\n", 0, m.start()) + 1:code.find("\n", m.start())].strip()[:160])
+            asked = False
+        self.assertGreater(reads, 15, "the premise: the scan sees the child's reads")
+        self.assertEqual(bare, [], "a child read starts with no deadline ask since the previous read")
+
+    def test_committed_spec_r6_pass1_a5_a3_a_leg_load_dependency_lost_during_the_check_or_unparsable_is_not_a_pass(self) -> None:
+        # adversary-5c360444.json A5: the leg script and the leg's own module were probed only at the start of the gate-on check; one renamed or held during its long reads still let
+        # it answer DONE and the open go ahead. Both are probed again right before DONE. adversary-5c360444.json A3: a leg module that opens but does not parse passed the open probe and
+        # fails the leg's import inside the lease; it is parsed (never run) and a parse error is LEG_GONE. (Its LegsRelativeDir diverging from this runner's module stays the
+        # adversary-b2f435be.json A5 DISTINGUISH: one digest authority.) The loss is made inside the check by the fake module's first admission read. Control: nothing lost, DONE.
+        program = self._r5_child_program()
+        base = Path(tempfile.mkdtemp(prefix="r6-p1-", dir=self.case))
+        for name in ("script-renamed-during-check", "module-held-during-check", "module-does-not-parse", "control"):
+            with self.subTest(row=name):
+                co = base / name; dv = co / "tools" / "profiling" / "dual-venue"; dv.mkdir(parents=True)
+                leg = dv / "Invoke-VenueLeg.ps1"; leg.write_text("# stub\n", encoding="utf-8")
+                (dv / "venues.json").write_text("{}\n", encoding="utf-8"); (dv / "venue-clip-consent.json").write_text("{}\n", encoding="utf-8")
+                module = dv / "DualVenueRunner.psm1"
+                module.write_text("function Broken {\n" if name == "module-does-not-parse" else "# the leg's own module\n", encoding="utf-8")
+                effect = {"script-renamed-during-check": f"if (-not $global:r6Moved) {{ $global:r6Moved = $true; [IO.File]::Move('{psq(leg)}', '{psq(str(leg) + '.away')}') }}; ",
+                          "module-held-during-check": f"if (-not $global:r6Held) {{ $global:r6Held = [IO.File]::Open('{psq(module)}', 'Open', 'Read', 'None') }}; "}.get(name, "")
+                fake = base / f"{name}-fake" / "DualVenueRunner.psm1"; fake.parent.mkdir()
+                fake.write_text("function Invoke-DvGit { param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs) [pscustomobject]@{ exitCode = 0; bytes = [byte[]]@(); stderr = '' } }\n"
+                                "function Resolve-DvAdmissionSources { param($RepoRoot, $ConsentPath, $VenueTablePath, [switch]$OfflineTestMode) " + effect
+                                + "[pscustomobject]@{ ok = $true; headCommit = ('c' * 40); reason = '' } }\n"
+                                "Export-ModuleMember -Function *\n", encoding="utf-8")
+                csc = uuid.uuid4().hex
+                e = dict(os.environ)
+                e.update({f"MLV_CSC_{csc}_DEADLINE": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                          f"MLV_CSC_{csc}_LEGREPO": str(co), f"MLV_CSC_{csc}_LEGSCRIPT": str(leg), f"MLV_CSC_{csc}_REPO": str(co),
+                          f"MLV_CSC_{csc}_SEAM": "0", f"MLV_CSC_{csc}_MODULE": str(fake), f"MLV_CSC_{csc}_SHAS": ""})
+                r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", f"$csc = '{csc}'\n" + program], capture_output=True, text=True, timeout=120, env=e, cwd=str(base))
+                lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                if name == "control":
+                    self.assertEqual((lines[0], lines[-1]), ("GATE_ON", "DONE"), lines)
+                    continue
+                if name == "script-renamed-during-check":
+                    self.assertTrue(Path(str(leg) + ".away").is_file(), f"the premise: the check's own admission read renamed the script: {lines} {r.stderr}")
+                self.assertNotIn("DONE", lines, f"{name}: the check answered DONE for a leg that cannot load: {lines} {r.stderr}")
+                self.assertTrue(lines[-1].startswith("LEG_GONE "), f"{name}: {lines} {r.stderr}")
+                d = self._r5_check_harness([[30.0, 0.0, 0.5, 400.0, lines[-1]]])[0]
+                self.assertEqual(d["code"], "LEG_SPEC_COMMIT_UNKNOWN", d)
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
