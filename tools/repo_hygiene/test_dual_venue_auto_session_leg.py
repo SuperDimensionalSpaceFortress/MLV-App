@@ -95,8 +95,11 @@ def case(token: str, log: str, exit_code=0, thumbs: int = 1, clip: str = CLIP, c
     return {"backend": token, "log": log, "exit": exit_code, "thumbs": thumbs, "clip": clip, "criteria": criteria}
 
 
+# r6 (adversary-fb9fd8e3 A5): the source window the reader needs, 23.976 fps (23976 thousandths) and a clip longer than the 25 s window, so the floor is
+# max(20, ceil(9/10 x 25 x 23.976)) = 540 source frames
+WINDOW_ARGS = "-NativeFpsMilli 23976 -ClipFrameCount 1200"
 EVIDENCE_CALL = ("Get-DvAutoSessionEvidence -Backend ([string]$c.backend) -LogText ([string]$c.log) -ClipFileName ([string]$c.clip) "
-                 "-AppExitCode $c.exit -ThumbCount ([int]$c.thumbs) -PlaySeconds 25 -LookFlavor 'cinematic'")
+                 f"-AppExitCode $c.exit -ThumbCount ([int]$c.thumbs) -PlaySeconds 25 -LookFlavor 'cinematic' {WINDOW_ARGS}")
 
 
 def run_cases(cases: list[dict]):
@@ -323,7 +326,7 @@ class AutoDefaultVenueProofShapeTests(unittest.TestCase):
             path.write_text(json.dumps(cases), encoding="utf-8")
             proc, got = run_pwsh_json("$cs = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json; $o = [ordered]@{}\n"
                                       "foreach ($p in $cs.PSObject.Properties) { $c = $p.Value; $e = Get-DvAutoSessionEvidence -Backend 'auto' -LogText ([string]$c.log) -ClipFileName 'CLIPVIEW_A' "
-                                      "-AppExitCode $c.exit -ThumbCount 1 -PlaySeconds 25 -LookFlavor 'cinematic'; $r = Get-DvAutoSessionOutcome -ResultToken 'AUTO_SESSION_EXIT_NONZERO' -ExitCode 1 -Evidence $e -Criteria @(); "
+                                      f"-AppExitCode $c.exit -ThumbCount 1 -PlaySeconds 25 -LookFlavor 'cinematic' {WINDOW_ARGS}; $r = Get-DvAutoSessionOutcome -ResultToken 'AUTO_SESSION_EXIT_NONZERO' -ExitCode 1 -Evidence $e -Criteria @(); "
                                       "$o[$p.Name] = [ordered]@{ verdict = $e.verdict; outcome = $r.outcome; detail = $r.detail } }; $o | ConvertTo-Json -Compress", DVE_CASES=str(path))
         self.assertIsNotNone(got, proc.stdout + proc.stderr)
         self.assertEqual(got["short session exit 0"]["verdict"], "FAIL", got)
@@ -593,12 +596,10 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
         with self.subTest(case="A6r fallback control"):
             # a session that fell back shows the baseline label: that is the product FAIL (fallback), not an unreadable label
             self.verdict("A6r fallback control", "FAIL", "fallback=1")
-        for label in ("A6r source frames 1", "A6r source frames 19"):
+        # r6 (adversary-fb9fd8e3 A5): 20 source frames meets the absolute floor but not the requested window (540 at 25 s x 23.976 fps), so it FAILs too
+        for label in ("A6r source frames 1", "A6r source frames 19", "A6r source frames 20"):
             with self.subTest(case=label):
-                self.verdict(label, "FAIL", "under the 20-frame floor")
-        with self.subTest(case="A6r source frames 20"):
-            r = self.got["A6r source frames 20"]
-            self.assertEqual((r["verdict"], r["outcome"]), ("PASS", "PASS"), r)
+                self.verdict(label, "FAIL", "is under the required 540 source frames")
         with self.subTest(case="A6r adversary input"):
             r = self.got["A6r adversary input"]
             self.assertEqual(r["verdict"], "INVALID", r)
@@ -650,6 +651,255 @@ class AutoDefaultVenueProofEvidenceTests(unittest.TestCase):
                       "summary zero source frames"):
             with self.subTest(case=label):
                 self.verdict(label, "FAIL")
+
+
+# --- r6: adversary-fb9fd8e3 A5 (source window), A6 (settings store) and A7 (clip view and thumbnail binding) ----------------------------------------
+CLIP_ID = "M16-1243"
+VIEW = f"{CLIP_ID}.VIEW"     # synthetic run-local clip view name: the leg's clipId, a dot and a placeholder extension (never an owner clip file name)
+THUMB = f"thumbs/thumb_00_{CLIP_ID}.png"
+
+
+def png_1x1() -> bytes:
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00"))
+            + chunk(b"IEND", b""))
+
+
+def required_frames_oracle(play: int, fps_milli: int, clip_frames: int) -> int:
+    """max(20, ceil(9/10 x min(play x fps, clip frames))) with fps = fps_milli / 1000, in exact rationals."""
+    from fractions import Fraction
+    import math
+    return max(20, math.ceil(Fraction(9, 10) * min(Fraction(play * fps_milli, 1000), Fraction(clip_frames))))
+
+
+SEED = {"auto": "", "cpu": "[Playback]\nBackend=cpu\n"}
+AFTER = {"auto": "[Playback]\nBackend=auto\n", "cpu": "[Playback]\nBackend=cpu\n"}
+
+
+def receipt_case(token: str, **over) -> dict:
+    summ = {"schema": "auto-session-job.v1", "legType": "auto-session", "clipId": CLIP_ID, "backend": token, "declaredVenue": "bachelor", "venue": "bachelor",
+            "buildManifestSha256": "a" * 64, "result": "AUTO_SESSION_CAPTURED", "lookFlavor": "cinematic", "appArguments": [],
+            "settingsSeed": "cpu" if token == "cpu" else "", "clipViewName": VIEW, "appExitCode": 0, "nativeFpsMilli": 23976, "clipFrameCount": 1200}
+    summ.update(over.pop("summary", {}))
+    for k in over.pop("drop", ()):
+        summ.pop(k, None)
+    c = {"backend": token, "summary": summ, "log": run_log(token, report=clip_report(token, clip=over.pop("clip", VIEW), **over.pop("report", {}))),
+         "seed": SEED[token], "after": AFTER[token], "thumbs": [THUMB], "unlisted": [], "outcome": "PASS"}
+    c.update(over)
+    return c
+
+
+RECEIPT_CALL = r"""
+$m = Get-Module DualVenueRunner
+$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json -NoEnumerate
+$out = [ordered]@{}
+foreach ($c in $cases) {
+    $out[[string]$c.label] = & $m { param($c)
+        $dir = [string]$c.dir
+        $specBytes = [IO.File]::ReadAllBytes([string]$c.spec)
+        $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json
+        $files = [ordered]@{}
+        foreach ($n in @($c.listed)) { $files[[string]$n] = Get-DvSha256OfBytes ([IO.File]::ReadAllBytes((Join-Path (Join-Path $dir 'auto-session') ([string]$n -replace '/', '\')))) }
+        $sum = Get-Content -Raw -LiteralPath (Join-Path $dir 'auto-session\summary.json') -Encoding utf8 | ConvertFrom-Json
+        # the receipt's metrics are the reader's own over the same inputs (a parameter the reader does not take is left out, so the fixture runs on any head)
+        $cmd = Get-Command Get-DvAutoSessionEvidence
+        $p = @{ Backend = [string]$c.backend; LogText = (Get-Content -Raw -LiteralPath (Join-Path $dir 'auto-session\run.log') -Encoding utf8); ClipFileName = [string]$sum.clipViewName
+                AppExitCode = $sum.appExitCode; ThumbCount = [int]$c.boundThumbs; PlaySeconds = $spec.playSeconds; LookFlavor = [string]$spec.autoSession.lookFlavor
+                NativeFpsMilli = $(if ($null -ne $sum.PSObject.Properties['nativeFpsMilli']) { $sum.nativeFpsMilli } else { $null })
+                ClipFrameCount = $(if ($null -ne $sum.PSObject.Properties['clipFrameCount']) { $sum.clipFrameCount } else { $null }) }
+        foreach ($k in @($p.Keys)) { if (-not $cmd.Parameters.ContainsKey($k)) { $p.Remove($k) } }
+        $ev = Get-DvAutoSessionEvidence @p
+        $rcpt = [pscustomobject]@{
+            autoSession = [pscustomobject]@{ files = [pscustomobject]$files; backendLine = $ev.backendLine }
+            subject = [pscustomobject]@{ backend = [string]$c.backend; legSpecSha256 = (Get-DvLegSpecSha256 $specBytes); clipId = 'M16-1243'; buildManifestSha256 = ('a' * 64) }
+            evidence = [pscustomobject]@{ umRunJsonSha256 = (Get-DvSha256OfBytes ([IO.File]::ReadAllBytes((Join-Path $dir 'um-run.json')))) }
+            venue = [pscustomobject]@{ name = 'bachelor'; role = 'acceptance' }
+            metrics = (ConvertFrom-Json (ConvertTo-Json $ev.metrics -Depth 8 -Compress)) }
+        $inv = [System.Collections.Generic.List[string]]::new(); $inc = [System.Collections.Generic.List[string]]::new()
+        $r = Test-DvAutoSessionReceiptValid -Receipt $rcpt -Production $false -CommittedSpec $null -AllowOffline $true -OfflineLegSpecBytes $specBytes -EvidenceDir $dir `
+            -Invalid $inv -Incomplete $inc -Unbound @() -Outcome ([string]$c.outcome) -Mode 'offline-test'
+        [ordered]@{ status = $r.status; reasons = @($r.reasons); evidence = $ev.verdict }
+    } $c
+}
+$out | ConvertTo-Json -Compress -Depth 6
+"""
+
+
+@requires_windows_pwsh
+class AutoDefaultVenueProofR6Tests(unittest.TestCase):
+    """r6: adversary-fb9fd8e3 A5, A6 and A7, each from the adversary's own input, plus the honest controls."""
+
+    def test_r6_a5_required_source_frames_matches_the_fraction_oracle(self) -> None:
+        """A5 property: the reader's floor is max(20, ceil(9/10 x min(playSeconds x nativeFps, clipFrameCount))) for generated inputs, against Fraction."""
+        import random
+        rng = random.Random(20261214)
+        rows = [(25, 23976, 1200), (25, 24000, 1200), (20, 1000, 1), (120, 1000000, 1000000000), (20, 10000, 200), (20, 10000, 199), (25, 23976, 600)]
+        rows += [(rng.randint(20, 120), rng.choice([rng.randint(1, 1000000), rng.choice([23976, 24000, 25000, 29970, 30000, 50000, 59940, 60000])]),
+                  rng.randint(1, 200000)) for _ in range(400)]
+        # exact multiples (the ceiling must not round an exact quotient up): 9 x W divisible by 10000
+        rows += [(20, 50000, 1000000), (100, 10000, 1000000), (20, 1000, 20)]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "rows.json"
+            path.write_text(json.dumps(rows), encoding="utf-8")
+            proc, got = run_pwsh_json("$rows = Get-Content -Raw -LiteralPath $env:DVE_ROWS -Encoding utf8 | ConvertFrom-Json -NoEnumerate; $m = Get-Module DualVenueRunner\n"
+                                      "@($rows | ForEach-Object { $r = $_; & $m { param($r) Get-DvAutoSessionRequiredSourceFrames -PlaySeconds ([long]$r[0]) -NativeFpsMilli ([long]$r[1]) -ClipFrameCount ([long]$r[2]) } $r }) "
+                                      "| ConvertTo-Json -Compress -AsArray", DVE_ROWS=str(path))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        self.assertEqual(len(got), len(rows), got)
+        for row, value in zip(rows, got):
+            with self.subTest(row=row):
+                self.assertEqual(value, required_frames_oracle(*row))
+        # out-of-range or non-integer inputs give no floor (the reader fails closed on it)
+        bad = [("0", "23976", "1200"), ("25", "0", "1200"), ("25", "23976", "0"), ("25", "1000001", "1200"), ("121", "23976", "1200"), ("25", "23976.0", "1200"),
+               ("25", "'23976'", "1200"), ("25", "$null", "1200")]
+        script = "$m = Get-Module DualVenueRunner; @(" + ", ".join(
+            f"(& $m {{ $v = Get-DvAutoSessionRequiredSourceFrames -PlaySeconds {a} -NativeFpsMilli {b} -ClipFrameCount {c}; $null -eq $v }})" for a, b, c in bad) + ") | ConvertTo-Json -Compress -AsArray"
+        proc, got = run_pwsh_json(script)
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        self.assertEqual(got, [True] * len(bad), list(zip(bad, got or [])))
+
+    def test_r6_a5_the_reader_floor_is_the_requested_window(self) -> None:
+        cases = {
+            # the adversary's input: play_sec=25, source_frames=20, 23.976 fps, exit 0, on both arms
+            "auto 20 frames": ("auto", "20", "23976", "1200"), "cpu 20 frames": ("cpu", "20", "23976", "1200"),
+            "auto 539 frames": ("auto", "539", "23976", "1200"), "auto 540 frames": ("auto", "540", "23976", "1200"),
+            # a clip shorter than the window ends naturally: 9/10 of its 100 frames (90) is the floor
+            "short clip 90": ("auto", "90", "23976", "100"), "short clip 89": ("auto", "89", "23976", "100"),
+            # the window inputs are unknown or out of range: no PASS
+            "fps absent": ("auto", "600", "$null", "1200"), "frames absent": ("auto", "600", "23976", "$null"), "fps zero": ("auto", "600", "0", "1200"),
+        }
+        script = ["$m = Get-Module DualVenueRunner; $o = [ordered]@{}"]
+        for label, (tok, frames, fps, clip_frames) in cases.items():
+            log = run_log(tok, report=clip_report(tok, source_frames=frames)).replace("'", "''")
+            script.append(f"$e = Get-DvAutoSessionEvidence -Backend '{tok}' -LogText '{log}' -ClipFileName 'CLIPVIEW_A' -AppExitCode 0 -ThumbCount 1 -PlaySeconds 25 "
+                          f"-LookFlavor 'cinematic' -NativeFpsMilli {fps} -ClipFrameCount {clip_frames}; "
+                          f"$o['{label}'] = [ordered]@{{ verdict = $e.verdict; reasons = @($e.invalid) + @($e.failures); required = $e.metrics.requiredSourceFrames }}")
+        script.append("$o | ConvertTo-Json -Compress -Depth 4")
+        proc, got = run_pwsh_json("\n".join(script))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        for label in ("auto 20 frames", "cpu 20 frames", "auto 539 frames"):
+            with self.subTest(case=label):
+                self.assertEqual(got[label]["verdict"], "FAIL", got[label])
+                self.assertTrue(any("is under the required 540 source frames" in x for x in got[label]["reasons"]), got[label])
+        self.assertEqual((got["auto 540 frames"]["verdict"], got["auto 540 frames"]["required"]), ("PASS", 540), got["auto 540 frames"])
+        self.assertEqual((got["short clip 90"]["verdict"], got["short clip 90"]["required"]), ("PASS", 90), got["short clip 90"])
+        self.assertEqual(got["short clip 89"]["verdict"], "FAIL", got["short clip 89"])
+        for label in ("fps absent", "frames absent", "fps zero"):
+            with self.subTest(case=label):
+                self.assertEqual(got[label]["verdict"], "INVALID", got[label])
+                self.assertTrue(any(x.startswith("SOURCE_WINDOW_UNKNOWN") for x in got[label]["reasons"]), got[label])
+
+    def receipts(self, cases: dict) -> dict:
+        png = png_1x1()
+        payload = []
+        with tempfile.TemporaryDirectory() as d:
+            for i, (label, c) in enumerate(cases.items()):
+                root = Path(d) / f"c{i}"
+                ev = root / "auto-session"
+                (ev / "thumbs").mkdir(parents=True)
+                (root / "um-run.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-um-run/v1", "exitCode": 0, "resultToken": "AUTO_SESSION_CAPTURED"}), encoding="utf-8")
+                (ev / "summary.json").write_text(json.dumps(c["summary"]), encoding="utf-8")
+                (ev / "run.log").write_text(c["log"], encoding="utf-8", newline="")
+                listed = ["summary.json", "run.log"]
+                for name, text in (("settings-seed.ini", c["seed"]), ("settings-after.ini", c["after"])):
+                    if text is not None:
+                        (ev / name).write_text(text, encoding="utf-8", newline="")
+                        listed.append(name)
+                for t in c["thumbs"]:
+                    (ev / t).write_bytes(png)
+                    listed.append(t)
+                listed = [n for n in listed if n not in c["unlisted"]]
+                spec = DV / "legs" / ("m16-1243-backend-auto-session-fullscreen-s1.json" if c["backend"] == "auto" else "m16-1243-backend-cpu-session-fullscreen-s1.json")
+                payload.append({"label": label, "dir": str(root), "spec": str(spec), "backend": c["backend"], "listed": listed, "outcome": c["outcome"],
+                                "boundThumbs": c.get("boundThumbs", 1)})
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            proc, got = run_pwsh_json(RECEIPT_CALL, DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout + proc.stderr)
+        return got
+
+    def assert_reason(self, got: dict, label: str, status: str, prefix: str) -> None:
+        r = got[label]
+        self.assertEqual(r["status"], status, f"{label}: {r}")
+        self.assertTrue(any(str(x).startswith(prefix) for x in r["reasons"]), f"{label}: no '{prefix}' in {r}")
+
+    def test_r6_a5_a6_a7_receipt_rows(self) -> None:
+        cases = {
+            # the honest controls verify on both arms
+            "auto control": receipt_case("auto"), "cpu control": receipt_case("cpu"),
+            # A6: both settings files listed and hashed, settingsSeed present, the seed INI is the token's, the post-run store holds only the token
+            "A6 settings files unlisted, seed absent": receipt_case("auto", unlisted=["settings-seed.ini", "settings-after.ini"], drop=["settingsSeed"]),
+            "A6 seed ini unlisted": receipt_case("auto", unlisted=["settings-seed.ini"]),
+            "A6 after ini unlisted": receipt_case("cpu", unlisted=["settings-after.ini"]),
+            "A6 settingsSeed absent": receipt_case("auto", drop=["settingsSeed"]),
+            "A6 auto seed ini holds Backend=auto": receipt_case("auto", seed="[Playback]\nBackend=auto\n"),
+            "A6 cpu seed ini contrary": receipt_case("cpu", seed="[Playback]\nBackend=cuda\n"),
+            "A6 cpu seed ini empty": receipt_case("cpu", seed=""),
+            "A6 cpu seed ini extra key": receipt_case("cpu", seed="[Playback]\nBackend=cpu\nPrefetch=1\n"),
+            "A6 cpu seed ini repeated key": receipt_case("cpu", seed="[Playback]\nBackend=cpu\nBackend=cpu\n"),
+            "A6 auto after ini contrary": receipt_case("auto", after="[Playback]\nBackend=cuda\n"),
+            "A6 cpu after ini lost the setting": receipt_case("cpu", after="[General]\nx=1\n"),
+            "A6 after ini unreadable line": receipt_case("auto", after="[Playback]\nBackend\n"),
+            "A6 auto after ini without the key control": receipt_case("auto", after="[General]\nx=1\n"),
+            # A7: the adversary's input (clip view OTHER, an unrelated row-99 thumbnail) and its single-field variants
+            "A7 adversary input": receipt_case("auto", summary={"clipViewName": "OTHER.VIEW"}, clip="OTHER.VIEW", thumbs=["thumbs/thumb_99_UNRELATED.png"], boundThumbs=0),
+            "A7 view of another clip": receipt_case("auto", summary={"clipViewName": "OTHER.VIEW"}, clip="OTHER.VIEW"),
+            "A7 view without an extension": receipt_case("auto", summary={"clipViewName": CLIP_ID}, clip=CLIP_ID),
+            "A7 view with a prefix": receipt_case("auto", summary={"clipViewName": "X" + VIEW}, clip="X" + VIEW),
+            "A7 thumbnail of another row": receipt_case("auto", thumbs=["thumbs/thumb_01_M16-1243.png"], boundThumbs=0),
+            "A7 thumbnail of another clip": receipt_case("cpu", thumbs=["thumbs/thumb_00_UNRELATED.png"], boundThumbs=0),
+            "A7 clip report row 1": receipt_case("auto", report={"row": "1"}),
+            # A5 wiring: the receipt branch passes the summary's window to the reader
+            "A5 window absent": receipt_case("auto", drop=["nativeFpsMilli"]),
+            "A5 window not an integer": receipt_case("auto", summary={"clipFrameCount": 1200.5}),
+            "A5 adversary input as PASS": receipt_case("auto", report={"source_frames": "20"}),
+            "A5 adversary input as FAIL control": receipt_case("auto", report={"source_frames": "20"}, outcome="FAIL"),
+        }
+        got = self.receipts(cases)
+        for label in ("auto control", "cpu control", "A6 auto after ini without the key control", "A5 adversary input as FAIL control"):
+            with self.subTest(case=label):
+                self.assertEqual((got[label]["status"], got[label]["reasons"]), ("VERIFIED_OFFLINE_TEST", []), got[label])
+        with self.subTest(case="A6 settings files unlisted, seed absent"):
+            r = got["A6 settings files unlisted, seed absent"]
+            self.assertNotEqual(r["status"], "VERIFIED_OFFLINE_TEST", r)
+            for want in ("EVIDENCE_ABSENT: auto-session/settings-seed.ini", "EVIDENCE_ABSENT: auto-session/settings-after.ini", "AUTO_SESSION_SEED_MISMATCH"):
+                self.assertTrue(any(str(x).startswith(want) for x in r["reasons"]), f"no {want} in {r}")
+        self.assert_reason(got, "A6 seed ini unlisted", "INCOMPLETE", "EVIDENCE_ABSENT: auto-session/settings-seed.ini")
+        self.assert_reason(got, "A6 after ini unlisted", "INCOMPLETE", "EVIDENCE_ABSENT: auto-session/settings-after.ini")
+        self.assert_reason(got, "A6 settingsSeed absent", "INVALID", "AUTO_SESSION_SEED_MISMATCH")
+        for label in ("A6 auto seed ini holds Backend=auto", "A6 cpu seed ini contrary", "A6 cpu seed ini empty", "A6 cpu seed ini extra key", "A6 cpu seed ini repeated key"):
+            with self.subTest(case=label):
+                self.assert_reason(got, label, "INVALID", "AUTO_SESSION_SEED_MISMATCH: settings-seed.ini")
+        for label in ("A6 auto after ini contrary", "A6 cpu after ini lost the setting", "A6 after ini unreadable line"):
+            with self.subTest(case=label):
+                self.assert_reason(got, label, "INVALID", "AUTO_SESSION_SETTINGS_AFTER_MISMATCH: settings-after.ini")
+        for label in ("A7 adversary input", "A7 view of another clip", "A7 view without an extension", "A7 view with a prefix"):
+            with self.subTest(case=label):
+                self.assert_reason(got, label, "INVALID", "AUTO_SESSION_CLIP_VIEW_NOT_BOUND")
+        for label in ("A7 adversary input", "A7 thumbnail of another row", "A7 thumbnail of another clip"):
+            with self.subTest(case=label):
+                self.assert_reason(got, label, "INVALID", "AUTO_SESSION_THUMB_NOT_BOUND")
+        with self.subTest(case="A7 clip report row 1"):
+            self.assertNotEqual(got["A7 clip report row 1"]["status"], "VERIFIED_OFFLINE_TEST", got["A7 clip report row 1"])
+            self.assertTrue(any("CLIP_REPORT_ROW_NOT_SESSION_ROW" in str(x) for x in got["A7 clip report row 1"]["reasons"]), got["A7 clip report row 1"])
+        for label in ("A5 window absent", "A5 window not an integer"):
+            with self.subTest(case=label):
+                self.assertNotEqual(got[label]["status"], "VERIFIED_OFFLINE_TEST", got[label])
+                self.assertTrue(any("SOURCE_WINDOW_UNKNOWN" in str(x) for x in got[label]["reasons"]), got[label])
+        with self.subTest(case="A5 adversary input as PASS"):
+            self.assert_reason(got, "A5 adversary input as PASS", "INVALID", "OUTCOME_NOT_DERIVED: the auto-session evidence and the leg's criteria derive FAIL")
+
+    def test_r6_a7_the_product_code_names_no_clip_extension(self) -> None:
+        """Hub ruling (HUB-TICK 20261214T0804Z item 2): A7 binds the view by the spec's clipId; the auto-session block names no clip file extension literal."""
+        text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        start = text.index("# PLAYBACK-BACKEND-AUTO-DEFAULT-VENUE-PROOF-1: the AUTO-SESSION leg")
+        end = text.index("\nfunction ", text.index("function Test-DvAutoSessionReceiptValid") + 1)
+        ext = "." + "".join(chr(c) for c in (109, 108, 118))   # built at run time, so this file carries no literal either
+        self.assertNotIn(ext, text[start:end].lower())
 
 
 if __name__ == "__main__":
