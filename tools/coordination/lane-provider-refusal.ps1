@@ -891,6 +891,10 @@ function Test-LaneOrdinalEq {
 # (symlink, junction, mount), checked TOP-DOWN so no redirect is ever followed: a local-looking C:\codex-sessions that links
 # to \\slow-host\share would otherwise reach unbounded network I/O through the lexical drive check. 'missing' when a
 # component does not exist (no reparse point met on the way), 'reparse' on a reparse point or any error.
+# NARROWED-1 r2 (adversary pass 2 A4): the component is classified by the attribute read ALONE. Directory.Exists and
+# File.Exists read false for a folder this user is denied, so a denied day folder read 'missing' and the one visible
+# rollout counted as the only one. Only FileNotFound / DirectoryNotFound mean 'missing'; access denied is 'unreadable'
+# (every caller fails closed on anything but 'ok' and 'missing'); any other error is still 'reparse'.
 function Get-LaneLocalPathState {
     param([Parameter(Mandatory)][string]$Path)
     try {
@@ -900,8 +904,13 @@ function Get-LaneLocalPathState {
         $cur = $driveRoot
         foreach ($part in $parts) {
             $cur = [System.IO.Path]::Combine($cur, $part)
-            if (-not [System.IO.Directory]::Exists($cur) -and -not [System.IO.File]::Exists($cur)) { return 'missing' }
-            $attr = [System.IO.File]::GetAttributes($cur)
+            try {
+                $attr = [System.IO.File]::GetAttributes($cur)
+            } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+                return 'missing'
+            } catch [System.UnauthorizedAccessException] {
+                return 'unreadable'
+            }
             if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return 'reparse' }
         }
         return 'ok'
@@ -983,6 +992,13 @@ $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = $null
 # milliseconds Invoke-LaneBoundedChild uses at $point ('start', 'write', 'stdin', 'exit', 'exited', 'accept'). Never read
 # from the environment.
 $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = $null
+# NARROWED-1 r2 (adversary pass 2 A2) test seam, in-process only: a scriptblock taking ($realMs, $point) that returns the
+# elapsed milliseconds of the termination grace at $point ('tree', 'tree-reap', 'single', 'single-wait', 'single-reap').
+# Never read from the environment.
+$script:LANE_BOUNDED_CHILD_GRACE_CLOCK_HOOK = $null
+# NARROWED-1 r2 (adversary pass 2 A2): a call that ends this long past TimeoutMs + the grace is recorded (scheduling
+# noise below it is not).
+$script:LANE_BOUNDED_CHILD_OVERRUN_SLACK_MS = 250
 
 # The bounded child's elapsed time, as a double (sub-millisecond), through the clock seam when a test set one.
 function Get-LaneBoundedChildElapsedMs {
@@ -1016,6 +1032,53 @@ function Register-LaneUnconfirmedChild {
     try { Write-Warning ('lane-bounded-child-termination-unconfirmed pid={0} reason={1}: {2}' -f $ProcessId, $Reason, $Detail) } catch { }
 }
 
+# NARROWED-1 r2 (adversary pass 2 A2): what is left of a share of the termination grace, in whole milliseconds rounded
+# UP (as the deadline is); 0 when spent. Read through the grace clock seam when a test set one.
+function Get-LaneGraceLeftMs {
+    param([Parameter(Mandatory)][System.Diagnostics.Stopwatch]$Stopwatch, [Parameter(Mandatory)][double]$BudgetMs, [Parameter(Mandatory)][string]$Point)
+    $elapsed = $Stopwatch.Elapsed.TotalMilliseconds
+    $hook = $script:LANE_BOUNDED_CHILD_GRACE_CLOCK_HOOK
+    if ($null -ne $hook) { $elapsed = [double](& $hook $elapsed $Point) }
+    $left = $BudgetMs - $elapsed
+    if (-not ($left -gt 0)) { return 0 }
+    return [int][Math]::Ceiling($left)
+}
+
+# NARROWED-1 r2 (adversary pass 2 A2): start ONE kill call off the caller's thread, so a kill that blocks cannot hold the
+# caller past its grace. The real kill is a compiled delegate run on a pool thread (it needs no runspace); the test seam
+# runs in a runspace of its own (a seam that sleeps is then bounded the same way).
+function Start-LaneBoundedChildKill {
+    param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][bool]$Tree)
+    $hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK
+    if ($null -ne $hook) {
+        $ps = [powershell]::Create()
+        $null = $ps.AddScript([string]$hook).AddArgument($Process).AddArgument($Tree)
+        return [pscustomobject]@{ Task = $null; Ps = $ps; Async = $ps.BeginInvoke() }
+    }
+    $x = [System.Linq.Expressions.Expression]
+    $call = $x::Call($x::Constant($Process), [System.Diagnostics.Process].GetMethod('Kill', [Type[]]@([bool])), $x::Constant($Tree))
+    $action = $x::Lambda([Action], $call).Compile()
+    return [pscustomobject]@{ Task = [System.Threading.Tasks.Task]::Run($action); Ps = $null; Async = $null }
+}
+
+# Wait at most $WaitMs for a kill started above. Returns $null when the call returned cleanly (InvalidOperationException,
+# a child that already exited, is clean), otherwise the error text. A call still running is left to finish on its own
+# thread and reads as a failed kill.
+function Wait-LaneBoundedChildKill {
+    param([Parameter(Mandatory)]$Kill, [Parameter(Mandatory)][int]$WaitMs)
+    try {
+        $done = if ($null -ne $Kill.Task) { $Kill.Task.Wait($WaitMs) } else { $Kill.Async.AsyncWaitHandle.WaitOne($WaitMs) }
+        if (-not $done) { return ('the kill call did not return within {0} ms' -f $WaitMs) }
+        if ($null -ne $Kill.Ps) { try { $null = $Kill.Ps.EndInvoke($Kill.Async) } finally { $Kill.Ps.Dispose() } }
+        return $null
+    } catch {
+        $e = $_.Exception
+        while ($null -ne $e.InnerException) { $e = $e.InnerException }
+        if ($e.GetType() -eq [System.InvalidOperationException]) { return $null }
+        return [string]$e.Message
+    }
+}
+
 # Kill the child's whole tree, reap it within the grace, and if it is still alive retry on the child alone. Returns $true
 # only when the child is gone AND the tree kill raised nothing (an already-exited child, InvalidOperationException, is
 # not a failure). Otherwise registers the child as unconfirmed and returns $false: the caller must keep the handle.
@@ -1028,23 +1091,31 @@ function Stop-LaneBoundedChild {
     # however many kills fail (two full reaps doubled it).
     # NARROWED-1 r1 (adversary A2): the grace is ONE clock for the whole termination path, kill calls included: each reap
     # waits only for what is left (the first for what is left of half the grace), so two slow kills cannot add to it.
+    # NARROWED-1 r2 (adversary pass 2 A2): a kill CALL can block (2500 ms in the finding), and it ran on this thread, so
+    # it alone carried the termination past the grace. Each kill now runs off this thread (Start-LaneBoundedChildKill)
+    # and is waited for only for what is left of its share; every wait re-reads the grace clock just before it; and no
+    # second kill starts once the grace is spent. A kill still running when its share ends counts as a failed kill.
     $grace = $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
+    $half = [Math]::Floor($grace / 2)
     $gsw = [System.Diagnostics.Stopwatch]::StartNew()
-    $hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK
     $treeError = $null
     $singleError = $null
     try {
-        if ($null -ne $hook) { & $hook $Process $true } else { $Process.Kill($true) }
-    } catch [System.InvalidOperationException] { } catch { $treeError = [string]$_.Exception.Message }
+        $kill = Start-LaneBoundedChildKill -Process $Process -Tree $true
+        $treeError = Wait-LaneBoundedChildKill -Kill $kill -WaitMs (Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree')
+    } catch { $treeError = [string]$_.Exception.Message }
     $gone = $false
-    $firstReap = [int][Math]::Max(0, [Math]::Floor($grace / 2) - $gsw.Elapsed.TotalMilliseconds)
-    try { $gone = [bool]$Process.WaitForExit($firstReap) } catch { $gone = $false }
+    try { $gone = [bool]$Process.WaitForExit((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $half -Point 'tree-reap')) } catch { $gone = $false }
     if (-not $gone) {
-        try {
-            if ($null -ne $hook) { & $hook $Process $false } else { $Process.Kill() }
-        } catch [System.InvalidOperationException] { } catch { $singleError = [string]$_.Exception.Message }
-        $secondReap = [int][Math]::Max(0, [Math]::Floor($grace - $gsw.Elapsed.TotalMilliseconds))
-        try { $gone = [bool]$Process.WaitForExit($secondReap) } catch { $gone = $false }
+        if ((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single') -gt 0) {
+            try {
+                $kill = Start-LaneBoundedChildKill -Process $Process -Tree $false
+                $singleError = Wait-LaneBoundedChildKill -Kill $kill -WaitMs (Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-wait')
+            } catch { $singleError = [string]$_.Exception.Message }
+            try { $gone = [bool]$Process.WaitForExit((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-reap')) } catch { $gone = $false }
+        } else {
+            $singleError = ('the {0} ms grace was spent before a second kill could start' -f $grace)
+        }
     }
     if ($gone -and $null -eq $treeError) { return $true }
     $procId = 0
@@ -1087,6 +1158,13 @@ function Invoke-LaneBoundedChild {
         # NARROWED-1 r1 (adversary A2): no step starts after the deadline: not the process, and (below) not the write.
         if ((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'start') -le 0) { return $null }
         $p = [System.Diagnostics.Process]::Start($psi)
+        # NARROWED-1 r2 (adversary pass 2 A2): the check above and the start are two steps; a parent descheduled between
+        # them starts the child past the deadline. The deadline is read again once the child exists: past it, the child
+        # goes straight to cleanup, and nothing is written to it.
+        if ((Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'started') -le 0) {
+            if (-not (Stop-LaneBoundedChild -Process $p -Context 'started-after-deadline')) { $keep = $true }
+            return $null
+        }
         # stdout is read as RAW BYTES: a StreamReader would silently drop a leading byte-order mark, so a child printing
         # BOM + kind would read as the bare kind. The bytes are decoded strictly below (an invalid sequence reads $null).
         $outBuf = [System.IO.MemoryStream]::new()
@@ -1138,6 +1216,17 @@ function Invoke-LaneBoundedChild {
         }
         return $null
     } finally {
+        # NARROWED-1 r2 (adversary pass 2 A2): between a grant and its call (WriteAsync, WaitForExit, a kill) the parent
+        # can still be descheduled, and no check closes that gap: the result is refused by the clock checks, but the time
+        # is spent. A call that ends past TimeoutMs + the grace is recorded, so the receipt names the overrun.
+        $spent = $sw.Elapsed.TotalMilliseconds
+        $bound = [double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
+        if ($spent -gt $bound + $script:LANE_BOUNDED_CHILD_OVERRUN_SLACK_MS) {
+            $overrunPid = 0
+            try { if ($null -ne $p) { $overrunPid = [int]$p.Id } } catch { }
+            Register-LaneUnconfirmedChild -ProcessId $overrunPid -Process $null -Reason 'deadline-overrun' `
+                -Detail ('the bounded call took {0:0} ms against TimeoutMs + grace = {1:0} ms (descheduled between a check and its call)' -f $spent, $bound)
+        }
         if ($null -ne $p -and -not $keep) { $p.Dispose() }
     }
 }

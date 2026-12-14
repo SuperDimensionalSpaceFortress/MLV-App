@@ -3593,21 +3593,26 @@ def test_nr1_adv2_a2_a_kill_that_blocks_past_the_grace_still_returns_within_it(t
     calls = tmp_path / "a2-kills.txt"
     line = _nr1_pwsh(tmp_path, "adv2-a2-block.ps1", (
         f". '{REFUSAL_HELPER}'\n"
-        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($p, $tree) [IO.File]::AppendAllText('" + str(calls) + "', [string]$tree + ';'); "
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($p, $tree) [IO.File]::AppendAllText('" + str(calls) + "', [string]$tree + '@' + [DateTime]::UtcNow.Ticks + ';'); "
         "if ($tree) { Start-Sleep -Milliseconds 2500 }; throw 'Access is denied' }\n"
         "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$t0 = [DateTime]::UtcNow.Ticks\n"
         "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
         "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' 3>$null\n"
         "$ms = $sw.ElapsedMilliseconds\n"
         "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
         "$owned = ($u.Count -eq 1) -and ($null -ne $u[0].Process)\n"
         "try { $p.Kill($true) } catch { }\n"
-        "'OK=' + $ok + '|MS=' + $ms + '|N=' + $u.Count + '|R=' + $(if ($u.Count) { $u[0].Reason } else { '' }) + '|OWNED=' + $owned\n"))
+        "'OK=' + $ok + '|MS=' + $ms + '|N=' + $u.Count + '|R=' + $(if ($u.Count) { $u[0].Reason } else { '' }) + '|OWNED=' + $owned + '|T0=' + $t0\n"))
     f = dict(kv.split("=", 1) for kv in line.split("|"))
     assert f["OK"] == "False" and f["N"] == "1" and f["R"] == "process-survived-kill" and f["OWNED"] == "True", line
     assert int(f["MS"]) <= 2000 + 250, line
-    # the second (single) kill never started: the grace was spent while the tree kill was still running
-    assert calls.read_text(encoding="utf-8") == "True;", (calls.read_text(encoding="utf-8"), line)
+    # the tree kill came first, and no kill call STARTED after the grace was spent (the old code started the single
+    # kill at ~2500 ms, once the blocking tree kill returned)
+    seen = [c.split("@") for c in calls.read_text(encoding="utf-8").split(";") if c]
+    assert seen and seen[0][0] == "True", (seen, line)
+    late = [(tree, (int(ticks) - int(f["T0"])) / 10000) for tree, ticks in seen if (int(ticks) - int(f["T0"])) / 10000 > 2000]
+    assert not late, (late, seen, line)
 
 
 def test_nr1_adv2_a2_the_kill_duration_is_charged_to_the_one_grace_sweep(tmp_path):
