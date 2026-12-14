@@ -51,8 +51,8 @@ public:
                                                  const QString &pinnedGpuUuid = QString(),
                                                  const QString &pinnedReconDllSha256 = QString() );
     /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: whether a job's tree is gone, so its slot may be given back.
-     * jobHasActiveProcesses is treeAlive(); memberHandles are SYNCHRONIZE handles (Windows) of the tree's processes
-     * (public for tests). */
+     * jobHasActiveProcesses is treeAlive(); memberHandles are SYNCHRONIZE handles (Windows) of the tree's processes.
+     * Settled = no active process AND every handle signaled (Windows); elsewhere only the first (public for tests). */
     static bool treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
@@ -106,13 +106,19 @@ private:
          * object (HANDLE) of its own, kill-on-close. Elsewhere: the process group the child leads (its pid). */
         void *job = nullptr;
         int pid = 0;
+        /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 (Windows): SYNCHRONIZE handles of the tree's processes, taken
+         * while they still ran, and their pids. The job's ActiveProcesses drops before an exiting process is signaled,
+         * so the slot waits for these handles too. */
+        QVector<void*> members;
+        QVector<quint32> memberPids;
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;
         QProcess::ExitStatus exitStatus = QProcess::CrashExit;
     };
 
-    static void killTree( const Child &child );
+    static void killTree( Child &child );
+    static void trackMembers( Child &child );
     static bool treeAlive( const Child &child );
     static void closeTree( Child &child );
     void settle( const QString &jobId );

@@ -15,6 +15,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <cstddef>
 #include <vector>
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D /* ProcThreadAttributeValue( 13, FALSE, TRUE, FALSE ), Windows 10 */
@@ -106,8 +107,16 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         process->kill();
         const bool procFinished = process->state() == QProcess::NotRunning
                                || process->waitForFinished( waitMs );
-        for( int i = 0; i < polls && !treeSettled( treeAlive( child ), QVector<void*>() ); ++i ) QThread::msleep( 10 );
-        const bool treeGone = treeSettled( treeAlive( child ), QVector<void*>() );
+        /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: gone means every process of the tree is signaled, not only that
+         * the job counts none (BatchManager cleans scratch folders after this returns). As in settle(), a process the tree
+         * still runs is tracked before the check. */
+        const auto settledNow = [&child]() {
+            const bool active = treeAlive( child );
+            if( active ) trackMembers( child );
+            return treeSettled( active, child.members );
+        };
+        for( int i = 0; i < polls && !settledNow(); ++i ) QThread::msleep( 10 );
+        const bool treeGone = settledNow();
         closeTree( child );
         if( !procFinished || !treeGone )
         {
@@ -128,9 +137,12 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
     return allExited;
 }
 
-void BatchWorkerPool::killTree( const Child &child )
+void BatchWorkerPool::killTree( Child &child )
 {
 #ifdef Q_OS_WIN
+    /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: a handle to every process of the tree is taken while each still
+     * runs, so the slot can wait for each to be signaled (settle, stopAndWaitAll). */
+    trackMembers( child );
     /* 0xf291 is the exit code QProcess::kill uses, which QProcess reports as a crash exit */
     if( child.job ) TerminateJobObject( static_cast<HANDLE>( child.job ), 0xf291 );
 #else
@@ -157,17 +169,66 @@ bool BatchWorkerPool::treeAlive( const Child &child )
 #endif
 }
 
+void BatchWorkerPool::trackMembers( Child &child )
+{
+#ifdef Q_OS_WIN
+    if( !child.job ) return;
+    HANDLE job = static_cast<HANDLE>( child.job );
+    DWORD capacity = 64;
+    std::vector<char> buffer;
+    JOBOBJECT_BASIC_PROCESS_ID_LIST *list = nullptr;
+    for( int attempt = 0; attempt < 8; ++attempt )
+    {
+        buffer.assign( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
+        list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
+        if( QueryInformationJobObject( job, JobObjectBasicProcessIdList, list, static_cast<DWORD>( buffer.size() ), nullptr ) )
+            break;
+        if( GetLastError() != ERROR_MORE_DATA ) return;
+        /* The list holds what fit; the tree may grow between calls, so it is asked again with room for all of it. */
+        const DWORD needed = list->NumberOfAssignedProcesses;
+        capacity = needed > capacity ? needed + 16 : capacity * 2;
+    }
+    for( DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i )
+    {
+        const quint32 pid = static_cast<quint32>( list->ProcessIdList[i] );
+        if( child.memberPids.contains( pid ) ) continue; /* a held handle keeps its pid from being reused */
+        HANDLE h = OpenProcess( SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid );
+        if( !h ) continue; /* ERROR_INVALID_PARAMETER: its process object is already gone; else asked again next time */
+        BOOL in = FALSE;
+        if( !IsProcessInJob( h, job, &in ) || !in )
+        {
+            CloseHandle( h ); /* the pid was reused by a process outside this job: the listed one is gone */
+            continue;
+        }
+        child.members.append( h );
+        child.memberPids.append( pid );
+    }
+#else
+    Q_UNUSED( child );
+#endif
+}
+
 bool BatchWorkerPool::treeSettled( bool jobHasActiveProcesses, const QVector<void*> &memberHandles )
 {
+#ifdef Q_OS_WIN
+    if( jobHasActiveProcesses ) return false;
+    for( void *h : memberHandles )
+        if( WaitForSingleObject( static_cast<HANDLE>( h ), 0 ) != WAIT_OBJECT_0 ) return false; /* fail closed */
+    return true;
+#else
     Q_UNUSED( memberHandles );
     return !jobHasActiveProcesses;
+#endif
 }
 
 void BatchWorkerPool::closeTree( Child &child )
 {
 #ifdef Q_OS_WIN
+    for( void *h : child.members ) CloseHandle( static_cast<HANDLE>( h ) );
     if( child.job ) CloseHandle( static_cast<HANDLE>( child.job ) ); /* kill-on-close: anything left dies here */
 #endif
+    child.members.clear();
+    child.memberPids.clear();
     child.job = nullptr;
     child.pid = 0;
 }
@@ -458,8 +519,12 @@ void BatchWorkerPool::settle( const QString &jobId )
     auto it = m_children.find( jobId );
     if( it == m_children.end() ) return;
     /* r6 (adversary b5b3d699 A3): the slot and the job's output are given back only once nothing of its tree runs. A
-     * timer, not a wait: the UI thread never blocks here, and the job cannot restart while it is listed. */
-    if( !treeSettled( treeAlive( it.value() ), QVector<void*>() ) )
+     * timer, not a wait: the UI thread never blocks here, and the job cannot restart while it is listed.
+     * CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: "nothing runs" is every tracked process object signaled, not only
+     * the job's ActiveProcesses at 0 (the kernel lowers that first). No deadline, as before: the slot is held until then. */
+    const bool active = treeAlive( it.value() );
+    if( active ) trackMembers( it.value() );
+    if( !treeSettled( active, it.value().members ) )
     {
         QTimer::singleShot( 20, this, [this, jobId]() { settle( jobId ); } );
         return;
