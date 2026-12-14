@@ -352,12 +352,51 @@ $guardPath = Join-Path $EvidenceDir $guardName
 try { [System.IO.File]::WriteAllText($guardPath, '') }
 catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- -EvidenceDir '$EvidenceDir' is not writable: $($_.Exception.Message)"; exit 2 }
 $pinInEvidence = $false
-$probeDir = [System.IO.Path]::GetDirectoryName($PinFile)
-while ($probeDir) {
-    if (Test-Path -LiteralPath (Join-Path $probeDir $guardName)) { $pinInEvidence = $true; break }
-    $parentDir = [System.IO.Path]::GetDirectoryName($probeDir)
-    if ($parentDir -eq $probeDir) { break }
-    $probeDir = $parentDir
+$probeDir = $null
+# r9 (r8 pass A2): the marker is visible from the pin's ANCESTORS, so a pin that sits BELOW the evidence dir
+# through a junction or symlink (alias -> <evidence>\sub: the alias's own ancestors never include the evidence
+# dir) passed. The pin's directory is therefore also resolved PHYSICALLY (every link on the way followed) and its
+# ancestors are probed too, and the two real paths are compared. A path that cannot be resolved is refused.
+function Get-PhysicalPath([string]$Path, [int]$Depth = 0) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $current = [System.IO.Path]::GetPathRoot($full)
+    $separators = [char[]]@('\', '/')
+    foreach ($segment in $full.Substring($current.Length).Split($separators, [System.StringSplitOptions]::RemoveEmptyEntries)) {
+        $current = [System.IO.Path]::Combine($current, $segment)
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and $item.LinkTarget) {
+            if ($Depth -ge 32) { throw "more than 32 links followed resolving '$Path'" }
+            $target = $item.ResolveLinkTarget($true)
+            if ($null -ne $target) { $current = Get-PhysicalPath $target.FullName ($Depth + 1) }
+        }
+    }
+    $current
+}
+$pinDirectories = [System.Collections.Generic.List[string]]::new()
+$pinDirectories.Add([System.IO.Path]::GetDirectoryName($PinFile))
+$physicalPinDir = $null
+$physicalEvidence = $null
+try {
+    $physicalPinDir = Get-PhysicalPath ([System.IO.Path]::GetDirectoryName($PinFile))
+    $physicalEvidence = (Get-PhysicalPath $EvidenceDir).TrimEnd('\', '/')
+    $pinDirectories.Add($physicalPinDir)
+} catch {
+    Remove-Item -LiteralPath $guardPath -Force -ErrorAction SilentlyContinue
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' or -EvidenceDir '$EvidenceDir' cannot be resolved to a physical path: $($_.Exception.Message)"; exit 2
+}
+if ($physicalPinDir.TrimEnd('\', '/').Equals($physicalEvidence, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $physicalPinDir.StartsWith($physicalEvidence + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $pinInEvidence = $true; $probeDir = $physicalPinDir
+}
+foreach ($startDir in $pinDirectories) {
+    if ($pinInEvidence) { break }
+    $probeDir = $startDir
+    while ($probeDir) {
+        if (Test-Path -LiteralPath (Join-Path $probeDir $guardName)) { $pinInEvidence = $true; break }
+        $parentDir = [System.IO.Path]::GetDirectoryName($probeDir)
+        if ($parentDir -eq $probeDir) { break }
+        $probeDir = $parentDir
+    }
 }
 Remove-Item -LiteralPath $guardPath -Force -ErrorAction SilentlyContinue
 if ($pinInEvidence) {
@@ -370,14 +409,19 @@ $claimPath = Join-Path $EvidenceDir 'promotion.json'
 # r5 pass 2 A6: the claim writes this run's evidence (result STARTED), never an empty receipt, so a run that dies
 # before its next evidence write still leaves a readable promotion.json naming what it was.
 $evidence.result = "STARTED (pid $PID; no outcome recorded yet)"
+# r9 (r8 pass A3): the claim is published WHOLE. The STARTED evidence is written to an unpredictable temp name
+# (CreateNew) and then moved to promotion.json WITHOUT overwrite, which fails when that name already exists (a
+# file, a directory or a hard link), so the claim is still exclusive, and a run killed between the open and the
+# write leaves no zero-byte promotion.json that a retry on the same evidence dir would refuse (exit 16).
+$claimTemp = "$claimPath.claim-" + [guid]::NewGuid().ToString('N')
 try {
-    $claim = [System.IO.File]::Open($claimPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-    try {
-        $claimBytes = [System.Text.UTF8Encoding]::new($false).GetBytes(($evidence | ConvertTo-Json -Depth 8))
-        $claim.Write($claimBytes, 0, $claimBytes.Length)
-    } finally { $claim.Dispose() }
+    $claimBytes = [System.Text.UTF8Encoding]::new($false).GetBytes(($evidence | ConvertTo-Json -Depth 8))
+    $claim = [System.IO.File]::Open($claimTemp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $claim.Write($claimBytes, 0, $claimBytes.Length) } finally { $claim.Dispose() }
+    [System.IO.File]::Move($claimTemp, $claimPath, $false)
 }
 catch {
+    Remove-Item -LiteralPath $claimTemp -Force -ErrorAction SilentlyContinue
     Write-Host "[promote-codex-pin] REFUSED exit 16 -- evidence write failed: cannot claim '$claimPath' for this run (another promotion's evidence or a link already holds that name): $($_.Exception.Message); no pin written"; exit 16
 }
 $evidence.evidenceDir = $EvidenceDir

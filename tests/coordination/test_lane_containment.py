@@ -890,7 +890,9 @@ foreach ($pair in @(@('launcher', $Launcher), @('promoter', $Promoter))) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Test-CodexFetchedAtFresh' }, $true)
     . ([scriptblock]::Create($fn.Extent.Text))
     # Stamps built from THIS process's clock just before the check: whole seconds plus a .999999 fraction.
-    $now = [DateTime]::UtcNow
+    # r9 (r8 pass A9): built at the START of a UTC second (fraction under 0.2 s), so a check up to 0.5 s later
+    # still sits on the same side of both boundaries; a stamp built at .9999989 could cross one before the check.
+    do { $now = [DateTime]::UtcNow } while (($now.Ticks % 10000000) -gt 2000000)
     $ahead = [DateTime]::new($now.AddDays(1).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
     $old = [DateTime]::new($now.AddDays(-7).Ticks - ($now.Ticks % 10000000), [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss') + '.999999Z'
     $result[$pair[0]] = @([bool](Test-CodexFetchedAtFresh $ahead), [bool](Test-CodexFetchedAtFresh $old))
@@ -5001,6 +5003,9 @@ def test_codex_pin_was_written_by_the_promoter_and_resolver_that_ship():
     def git(*args):
         return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, encoding="utf-8")
     if git("rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+        # r9 (Grok CoS #998 G16, ACKed for r8): on hosted CI a shallow checkout would make this guard skip silently,
+        # so it fails there; a local shallow worktree still skips.
+        assert not os.environ.get("GITHUB_ACTIONS"), "the hosted containment shard must check out with fetch-depth 0"
         pytest.skip("needs full git history (the hosted containment shard checks out with fetch-depth 0)")
     pin_commit = git("log", "-1", "--format=%H", "--", "tools/coordination/codex-pin.json").stdout.strip()
     assert re.fullmatch(r"[0-9a-f]{40}", pin_commit), pin_commit
@@ -5022,6 +5027,30 @@ def test_lane_containment_egress_table_is_measured_on_the_pinned_codex():
     section = doc[start:] if end < 0 else doc[start:end]
     assert "NOT re-measured" not in section
     assert f"measured on codex-cli {version}," in section, section[:1200]
+    # r9 (r8 pass A8): the sentence above is not a measurement. The verdict cells must still say what the
+    # elevated and unelevated modes did: DNS resolves in the elevated sandbox (so a DNS side channel stays open),
+    # every elevated TCP/HTTP cell is BLOCKED, and the unelevated TCP 443 connect is OK.
+    rows = {}
+    for line in section.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if line.startswith("|") and len(cells) == 4 and not set(cells[0]) <= set("-"):
+            rows[cells[0]] = cells
+    assert rows["DNS resolve"][2].startswith("OK"), rows.get("DNS resolve")
+    for probe in ("TCP 443 connect", "HTTPS GET, default client", "HTTPS GET, proxy bypassed (`curl --noproxy \"*\"`)",
+                  "HTTP GET :80, proxy bypassed"):
+        assert rows[probe][2].startswith("BLOCKED"), (probe, rows[probe])
+    assert rows["TCP 443 connect"][3].startswith("OK"), rows["TCP 443 connect"]
+
+
+def test_codex_pin_provenance_fields_are_well_formed_and_consistent_with_the_probed_models():
+    # r9 (r8 pass A8): promotionEvidence is a hub-local file CI cannot open, but its SHAPE and the gate sentences are
+    # checkable: an absolute path to a promotion.json, a DENIED write probe, and one EXEC_OK per probed model.
+    pin = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))
+    evidence = pin["promotionEvidence"]
+    assert re.fullmatch(r"[A-Za-z]:\\.+\\promotion\.json", evidence), evidence
+    assert pin["gate"]["writeProbe"].startswith("DENIED"), pin["gate"]["writeProbe"]
+    for model in pin["probedModels"]:
+        assert f"EXEC_OK ok=1 rejected=0 model={model}" in pin["gate"]["execProbe"], (model, pin["gate"]["execProbe"])
 
 
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
@@ -5581,6 +5610,83 @@ def test_codex_pin_promoter_refuses_a_pin_file_reached_through_a_junction_to_the
     assert "inside -EvidenceDir" in log, log
     assert (ev_dir / "promotion.json").read_text(encoding="utf-8") == _R4_OLD_PIN
     assert not [p.name for p in ev_dir.iterdir() if p.name.startswith(".pin-guard-")], "the marker is removed"
+
+
+@pytest.mark.parametrize("shape", ["junction-to-subdir", "junction-chain-to-subdir", "plain-subdir-of-a-junction"])
+def test_codex_pin_promoter_refuses_a_pin_file_physically_below_the_evidence_dir(tmp_path, shape):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r9 (r8 pass A2, Promote-CodexPin.ps1:357): the marker is visible from the pin's
+    # ANCESTORS, so an alias -> <evidence>\sub junction (whose own ancestors never include the evidence dir) put
+    # the pin physically inside the evidence scratch and promotion exited 0. The pin's directory is now resolved
+    # physically (every junction on the way followed) and refused, exit 2, before any probe runs.
+    ev_dir = tmp_path / "evidence"; sub = ev_dir / "sub"; sub.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    def junction(link, target):
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+        assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    junction(alias, sub)
+    if shape == "junction-chain-to-subdir":
+        outer = tmp_path / "outer"; junction(outer, alias); pin_dir = outer
+    elif shape == "plain-subdir-of-a-junction":
+        (sub / "deeper").mkdir(); pin_dir = alias / "deeper"
+    else:
+        pin_dir = alias
+    pin_file = pin_dir / "codex-pin.json"; pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
+    assert code == 2, log
+    assert "inside -EvidenceDir" in log, log
+    assert pin_file.read_text(encoding="utf-8") == _R4_OLD_PIN
+    assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
+    assert not [p.name for p in ev_dir.iterdir() if p.name.startswith(".pin-guard-")], "the marker is removed"
+
+
+def test_codex_pin_promoter_accepts_a_pin_file_beside_the_evidence_dir_through_a_junction(tmp_path):
+    # Control for the physical check: a junction to a directory that is NOT under the evidence dir still promotes.
+    ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
+    real = tmp_path / "pin-home"; real.mkdir(); alias = tmp_path / "alias"
+    mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(real)], capture_output=True, text=True)
+    assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=alias / "codex-pin.json")
+    assert code == 0, log
+    assert (real / "codex-pin.json").exists()
+
+
+def test_codex_pin_promoter_claim_is_never_a_zero_byte_promotion_json_when_the_run_dies_mid_claim(tmp_path):
+    # r9 (r8 pass A3, Promote-CodexPin.ps1:374): the claim opened promotion.json with CreateNew and wrote after
+    # that, so a run killed between the open and the first write left a zero-byte public promotion.json and a
+    # retry on the same evidence dir was refused (exit 16). The STARTED evidence is now published whole: written
+    # to a temp name and moved without overwrite. The process is ended at the first statement of the claim.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    needle = "$claimBytes = "
+    assert text.count(needle) == 1, "the claim changed shape; update this seam"
+    (copy_dir / PROMOTER.name).write_text(text.replace(needle, "[System.Environment]::Exit(77); " + needle), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy_dir / PROMOTER.name, read_evidence=False)
+    assert code == 77, log
+    claimed = tmp_path / "evidence" / "promotion.json"
+    assert not claimed.exists() or claimed.stat().st_size > 0, "a killed claim left a zero-byte promotion.json"
+    # the same evidence dir is usable again by the next run
+    shutil.rmtree(tmp_path / "pin-root"); shutil.rmtree(tmp_path / "work")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    assert ev["result"].startswith("PROMOTED"), ev["result"]
+
+
+def test_codex_pin_promoter_claim_killed_after_the_temp_is_written_leaves_the_name_free(tmp_path):
+    # r9 (r8 pass A3): the other window, after the temp holds the STARTED evidence and before the move that
+    # publishes it. promotion.json does not exist yet, so the retry claims it.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    needle = "[System.IO.File]::Move($claimTemp, $claimPath, $false)"
+    assert text.count(needle) == 1, "the claim changed shape; update this seam"
+    (copy_dir / PROMOTER.name).write_text(text.replace(needle, "[System.Environment]::Exit(77); " + needle), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy_dir / PROMOTER.name, read_evidence=False)
+    assert code == 77, log
+    assert not (tmp_path / "evidence" / "promotion.json").exists()
+    shutil.rmtree(tmp_path / "pin-root"); shutil.rmtree(tmp_path / "work")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
 
 
 def test_codex_pin_promoter_refuses_when_its_evidence_cannot_be_written(tmp_path):
