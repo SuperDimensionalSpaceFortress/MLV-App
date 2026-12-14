@@ -828,7 +828,8 @@ TEST(PlaybackPrepInFlightGate, EveryFrameWiringHoldsTheTickWaitsTheEnqueueKeepsT
     ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "everyFrameHeldForPaint = playbackPrepEveryFrameResultHeldForPaint(\n"
                                                         "                    everyFramePaintPending, frontGenerationCurrent, everyFramePresentsNothing );" ) ) );
     ASSERT_FALSE( decideAndPop.contains( QStringLiteral( "requestSerial, m_lastDisplayedPlaybackSerial" ) ) );
-    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "if( !everyFrameHeldForPaint )" ) ) );
+    // r4 fix iteration 1 (adversary A5 on b09a82c7): nor popped on a pass that leaves to take the probe's conversion outside the lock
+    ASSERT_TRUE( decideAndPop.contains( QStringLiteral( "if( !everyFrameHeldForPaint && !everyFrameProbeNeeded )" ) ) );
     // no separate peek of the queue before it; r4 fix iteration 1 (adversary A5 on b09a82c7): the one other lock stores the probe's
     // outcome AFTER the decide-and-pop block (the conversion itself runs outside both)
     ASSERT_EQ( 2, static_cast<int>( ready.count( QStringLiteral( "lock_guard" ) ) ) );
@@ -1715,7 +1716,7 @@ TEST(PlaybackPrepInFlightGate, EveryFrameR4Wiring)
     ASSERT_TRUE( ready.mid( storeLockAt, storeAt - storeLockAt ).contains( QStringLiteral( "m_playbackPrepResults.front().everyFrameCpuPresentProbe == 0" ) ) );
     ASSERT_TRUE( ready.indexOf( QStringLiteral( "continue;" ), storeAt ) > storeAt );
     // r4 fix iteration 1 (adversary A3 on b09a82c7): the presenter takes the probe's pixmap instead of converting again
-    const int reuseAt = source.indexOf( QStringLiteral( "else if( playbackPrepEveryFramePresenterReusesProbe( displayImage.constBits(), result.everyFrameCpuPresentSourceBits," ) );
+    const int reuseAt = source.indexOf( QStringLiteral( "if( playbackPrepEveryFramePresenterReusesProbe( displayImage.constBits(), result.everyFrameCpuPresentSourceBits," ) );
     const int takeAt = source.indexOf( QStringLiteral( "pic = std::move( result.everyFrameCpuPresentPixmap );" ) );
     const int fromImageAt = source.indexOf( QStringLiteral( "pic = QPixmap::fromImage( displayImage );" ) );
     ASSERT_TRUE( reuseAt > 0 );

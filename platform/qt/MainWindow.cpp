@@ -8912,20 +8912,23 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         {
             pic = cachedPixmap;
         }
-        else if( playbackPrepEveryFramePresenterReusesProbe( displayImage.constBits(), result.everyFrameCpuPresentSourceBits,
-                                                             displayImage.size() == result.everyFrameCpuPresentPixmap.size(),
-                                                             result.everyFrameCpuPresentPixmap.isNull() ) )
+        else
         {
             // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r4 fix iteration 1 (adversary A3 on b09a82c7): the pre-wait probe converted these
             // very bytes, unmodified since, so it IS this conversion: taken, never converted a second time (the classification and
             // the outcome cannot disagree)
-            pic = std::move( result.everyFrameCpuPresentPixmap );
-        }
-        else
-        {
-            const qint64 prepRegionImageFromImageStartNs = prepRegionClock.nsecsElapsed();
-            pic = QPixmap::fromImage( displayImage );
-            prepRegionImageFromImageMs = prepRegionElapsedMs( prepRegionImageFromImageStartNs );
+            if( playbackPrepEveryFramePresenterReusesProbe( displayImage.constBits(), result.everyFrameCpuPresentSourceBits,
+                                                            displayImage.size() == result.everyFrameCpuPresentPixmap.size(),
+                                                            result.everyFrameCpuPresentPixmap.isNull() ) )
+            {
+                pic = std::move( result.everyFrameCpuPresentPixmap );
+            }
+            else
+            {
+                const qint64 prepRegionImageFromImageStartNs = prepRegionClock.nsecsElapsed();
+                pic = QPixmap::fromImage( displayImage );
+                prepRegionImageFromImageMs = prepRegionElapsedMs( prepRegionImageFromImageStartNs );
+            }
         }
         const qint64 prepRegionImageSetPixmapStartNs = prepRegionClock.nsecsElapsed();
         if( zoomFitEnabled && pic.devicePixelRatio() == 1.0 )
