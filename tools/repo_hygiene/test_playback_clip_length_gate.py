@@ -2597,6 +2597,24 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
                 spans.assert_called_once_with(strip_cpp(text)[0])
                 spans.reset_mock()
 
+    def test_token_boundaries_against_literal_outputs(self) -> None:
+        # Independent oracles: a tokenizer with the same defect in both the
+        # isolated token and the concatenated expression could pass composition.
+        numbers = "1'000 + 0x1'abc + 0b1'0 + 1'2.3f + 1e+ + 0x1p- + .5e+2"
+        cases = [
+            (numbers, numbers, numbers),
+            ("x/**/y//tail\nz", "x y\nz", "x y\nz"),
+            ("a/*1\n2\n3*/b", "a\n\n b", "a\n\n b"),
+            ("u8'x' + L'y'", "u8' ' + L' '", "u8'x' + L'y'"),
+            (r'x="a\"b";', 'x="    ";', r'x="a\"b";'),
+            ('u8R"z(//\n/*)z"', "u8      \n     ", 'u8R"z(//\n/*)z"'),
+        ]
+        for source, blank, keep in cases:
+            with self.subTest(source=source):
+                self.assertEqual(strip_cpp(source), (blank, keep))
+                self.assertEqual(len(blank), len(keep))
+                self.assertEqual(blank.count("\n"), source.count("\n"))
+
     def test_plain_text_runs_stop_before_cpp_tokens(self) -> None:
         prefix = "alpha_8 + β::count / rate + "
         tokens = ['R"z(/*raw*/)z"', '"//literal"', "'x'", "1'000", ".5e+2", "/*a\nb*/", "//tail\n"]
