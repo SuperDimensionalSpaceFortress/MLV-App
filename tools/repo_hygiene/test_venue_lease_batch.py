@@ -10600,6 +10600,103 @@ $t = try {{ Get-UncommittedLegRefusal @($leg) }} catch {{ [pscustomobject]@{{ co
         self.assertEqual(reads, [], f"the script path check reads the filesystem: {code}")
         self.assertIn("GetFullPath", code, "the premise: the block is the path check")
 
+    @staticmethod
+    def _r9_short_spelling(path: Path) -> str:
+        """The 8.3 spelling of an existing path (GetShortPathNameW), or '' when the volume gives it none."""
+        if os.name != "nt":
+            return ""
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+        return buf.value if 0 < n < len(buf) and "~" in buf.value else ""
+
+    def test_committed_spec_r9_a1_an_8dot3_script_spelling_passes_the_path_check(self) -> None:
+        # adversary-39dd4518.json A1: the "lexical" SCRIPT_PATH_NOT_NATIVE check compared the PowerShell path with [IO.Path]::GetFullPath, which expands an 8.3 name through
+        # GetLongPathNameW: a filesystem read before -DeadlineUtc (a share that stops answering holds the parent), and, since the PowerShell side keeps the short spelling, a
+        # FALSE refusal of a script named by its 8.3 form (a hosted runner's TEMP is C:\Users\RUNNER~1). Each row names an existing script by its 8.3 spelling: it must pass the
+        # path check and stop at the later -ClaimRenewSec usage refusal, as the control does.
+        repo, specs, leg = self.committed_spec_leg_checkout("r9-a1")
+        budget = self.tmp / "fake-budget-r9-a1.ps1"; budget.write_text("'DUAL_VENUE_EXPORT_TIME_BUDGET_OK'\n", encoding="utf-8")
+        short_leg, short_quiet, short_budget = (self._r9_short_spelling(p) for p in (leg, self.tmp / "fake-quiet.ps1", budget))
+        if not (short_leg and short_quiet and short_budget):
+            self.skipTest(f"this volume gives no 8.3 names: {short_leg!r} {short_quiet!r} {short_budget!r}")
+        stop_later = ("-ClaimTtlSec", "100", "-ClaimRenewSec", "99")
+        rows = [("leg-short", short_leg, None, ()),
+                ("quiet-short", str(leg), ("-QuietScript", short_quiet), ()),
+                ("budget-short", str(leg), None, ("-ExportBudgetScript", short_budget)),
+                ("control-plain", str(leg), None, ("-ExportBudgetScript", str(budget)))]
+        plan = self.write_plan([self.item(specs["cs-a"], "A", self.commit_a)])
+        for name, leg_value, swap, extra in rows:
+            with self.subTest(row=name):
+                self._fresh_run_dir()
+                args, e = self.plan_cmd(plan, *extra, *stop_later)
+                args[args.index("-LegScript") + 1] = leg_value
+                if swap:
+                    args[args.index(swap[0]) + 1] = swap[1]
+                r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+                self.assertNotIn("SCRIPT_PATH_NOT_NATIVE", r.stderr, f"{name}: an 8.3 spelling names the same file pwsh -File opens: {r.stderr}")
+                self.assertIn("BATCH_USAGE -ClaimRenewSec 99 is over half", r.stderr, f"{name}: must get past the path check: {r.stdout} {r.stderr}")
+                self.assertEqual(self.kinds(), [], "nothing is submitted")
+
+    def test_committed_spec_r9_a1_no_startup_path_normalisation_expands_a_short_name(self) -> None:
+        # adversary-39dd4518.json A1 and its siblings: every script path the runner normalises before -DeadlineUtc is in force (the SCRIPT_PATH_NOT_NATIVE check, the real
+        # um-run.ps1 comparison, the leg checkout and the leg script the child is given) goes through the lexical Get-LexicalFullPath, never [IO.Path]::GetFullPath, whose 8.3
+        # expansion (GetLongPathNameW) is a synchronous read. Program-text pin over that startup span, comment lines left out; the bounded helpers' paths are pinned too.
+        text = RUNNER.read_text(encoding="utf-8")
+        start = text.rindex("foreach ($named in", 0, text.index("SCRIPT_PATH_NOT_NATIVE $("))
+        end = text.index("\n", text.index("$script:CommittedSpecLegScript ="))
+        code = "\n".join(ln for ln in text[start:end].splitlines() if not ln.strip().startswith("#"))
+        self.assertEqual(re.findall(r"\[IO\.Path\]::GetFullPath\b", code), [], f"a startup path normalisation can expand an 8.3 name (a disk read): {code}")
+        self.assertGreaterEqual(code.count("Get-LexicalFullPath"), 5, code)
+        for fn in ("Enable-WriteSuppression", "Get-SpecDigestKey", "Get-UnresolvedSpecKeyRefusal", "Read-SpecBytesWithin"):
+            body = text[text.index(f"function {fn}("):]
+            body = body[:body.index("\n}\n")]
+            body = "\n".join(ln for ln in body.splitlines() if not ln.strip().startswith("#"))
+            with self.subTest(fn=fn):
+                self.assertEqual(re.findall(r"\[IO\.Path\]::GetFullPath\b", body), [], f"{fn} normalises outside its bounded read: {body}")
+
+    def test_committed_spec_r9_a1_lexical_full_path_differential_against_get_full_path(self) -> None:
+        # Oracle: [IO.Path]::GetFullPath of the same spelling with every '~' swapped for a private-use character and swapped back (GetFullPathNameW treats both as ordinary
+        # characters, and with no '~' in the result .NET does not expand), run with a tilde-free current directory. Generated spellings: roots (drive, UNC, root-relative,
+        # drive-relative, relative, \\?\ extended), segments with '.', '..', trailing dots and spaces, 8.3-looking names, real short names, and mixed separators.
+        import random
+        rng = random.Random(20261214)
+        roots = ["C:\\", "C:/", "\\\\srv\\share\\", "//srv/share/", "\\", "", "C:", "\\\\?\\C:\\"]
+        segs = ["a", "b c", "x.", "y ", "..", ".", "RUNNER~1", "PROGRA~1", "Z~", "~", "d.ps1", "\u00c4", "q~2.ps1"]
+        seps = ["\\", "/", "\\\\"]
+        cases = []
+        for _ in range(240):
+            parts = [rng.choice(segs) for _ in range(rng.randint(1, 5))]
+            p = rng.choice(roots) + parts[0]
+            for s in parts[1:]:
+                p += rng.choice(seps) + s
+            cases.append(p)
+        short_tmp = self._r9_short_spelling(self.tmp / "fake-quiet.ps1")
+        if short_tmp:
+            cases.append(short_tmp)
+        listing = self.tmp / "r9-lexical-cases.json"
+        listing.write_text(json.dumps(cases), encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$def = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-LexicalFullPath' }, $true)\n"
+                  "if (-not $def) { throw 'Get-LexicalFullPath is not defined in the runner' }\n"
+                  ". ([scriptblock]::Create($def.Extent.Text))\n"
+                  "[Environment]::CurrentDirectory = 'C:\\'\n"
+                  "$pua = [string][char]0xE000\n"
+                  f"$rows = foreach ($p in (Get-Content -Raw -LiteralPath '{psq(listing)}' | ConvertFrom-Json)) {{\n"
+                  "  $lex = try { Get-LexicalFullPath $p } catch { 'THROW' }\n"
+                  "  $oracle = try { if ($p.StartsWith('\\\\?\\')) { $p } else { [IO.Path]::GetFullPath($p.Replace('~', $pua)).Replace($pua, '~') } } catch { 'THROW' }\n"
+                  "  ,@($p, $lex, $oracle)\n"
+                  "}\n"
+                  "ConvertTo-Json -Compress -Depth 3 @($rows)\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(rows), len(cases))
+        bad = [row for row in rows if row[1] != row[2]]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} spellings differ from the oracle")
+        self.assertTrue(any("~" in row[0] and row[1] != "THROW" for row in rows), "the premise: tilde spellings were judged")
+        if short_tmp:
+            self.assertEqual(rows[-1][1], short_tmp, "a real 8.3 name stays as spelled (nothing is expanded, so nothing is read)")
+
     def test_artifact_preflight_claim_wait_r3_the_refusal_says_no_answer_only_for_reads_given_up_on(self) -> None:
         # fable r2: three passes that ran out of room while every read answered are not "no answer on 3 reads", and a run of both says how many of each
         cases = [(3, 3, "(no answer on 3 reads in a row while no claim was held)"),
